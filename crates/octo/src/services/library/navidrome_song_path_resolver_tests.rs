@@ -599,3 +599,72 @@ async fn shows_at_keeps_its_meaning_and_answers_at_tells_no_answer_from_not_ther
     assert!(!nobody.shows_at("nd-1", &file).await);
     assert_eq!(nobody.answers_at("nd-1", &file).await, None);
 }
+
+#[tokio::test]
+async fn candidate_paths_with_pass_routes_library_path_by_root_match() {
+    use crate::services::gate::{Target, TargetSet, TestGate};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let music = dir.path().join("music");
+    let pool = dir.path().join("pool");
+    let other_mount = dir.path().join("other-mount");
+    std::fs::create_dir_all(&music).expect("music");
+    std::fs::create_dir_all(&pool).expect("pool");
+    std::fs::create_dir_all(&other_mount).expect("other mount");
+
+    let gate = TestGate::new(&music, &pool);
+    let mut unlocked = gate.mint_unlocked();
+    let pass = match gate
+        .gate
+        .point_one(
+            &mut unlocked,
+            TargetSet::music_root(),
+            &crate::services::gate::GateCancel::none(),
+        )
+        .await
+    {
+        crate::services::gate::PointOneOutcome::Pass(p) => p.into_passes(),
+        other => panic!("expected fresh pass, got {other:?}"),
+    };
+
+    let root = music.to_string_lossy().into_owned();
+    let outside_candidate = Candidate {
+        id: "nd-out".into(),
+        raw_path: Some("Artist/Song.flac".into()),
+        library_path: Some(other_mount.to_string_lossy().into_owned()),
+        size: 100,
+        title: "Song".into(),
+        artist: "Artist".into(),
+        album: "Album".into(),
+        suffix: "flac".into(),
+        duration: Some(120),
+        source: PathSource::NativeApi,
+        missing: false,
+        album_artist: None,
+        library_id: None,
+    };
+    let paths = NavidromeSongPathResolver::candidate_paths_with_pass(&pass, &outside_candidate, &root)
+        .await
+        .expect("outside libraryPath succeeds through unrooted route");
+    assert!(
+        paths[0].starts_with(other_mount.to_string_lossy().as_ref()),
+        "expected outside libraryPath first: {paths:?}"
+    );
+
+    let rooted_candidate = Candidate {
+        library_path: Some(root.clone()),
+        ..outside_candidate
+    };
+    let rooted_paths = NavidromeSongPathResolver::candidate_paths_with_pass(&pass, &rooted_candidate, &root)
+        .await
+        .expect("rooted libraryPath succeeds on fresh pass");
+    assert!(!rooted_paths.is_empty());
+
+    // Bumping the MusicRoot epoch makes rooted libraryPath fail as Stale, while an outside
+    // libraryPath still routes through the unrooted path without touching MusicRoot.
+    gate.gate.bump_epoch_for_tests(Target::MusicRoot);
+    let err = NavidromeSongPathResolver::candidate_paths_with_pass(&pass, &rooted_candidate, &root)
+        .await
+        .expect_err("stale pass must refuse rooted libraryPath");
+    assert!(err.is_stale(), "{err:?}");
+}

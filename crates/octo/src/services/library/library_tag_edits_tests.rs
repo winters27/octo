@@ -737,3 +737,43 @@ fn other_names_can_only_be_taken_off() {
     assert_eq!(invalid(&changes(&[("otherNames", None)])), None);
     assert_eq!(words("otherNames"), "tags' other names");
 }
+
+#[tokio::test]
+async fn write_with_pass_edits_in_place_and_propagates_stale_pass() {
+    use crate::services::gate::{Target, TargetSet, TestGate};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let music = dir.path().join("music");
+    let pool = dir.path().join("pool");
+    std::fs::create_dir_all(&music).expect("music");
+    std::fs::create_dir_all(&pool).expect("pool");
+    let song = numbered(&music, 1, &[]);
+
+    let gate = TestGate::new(&music, &pool);
+    let mut unlocked = gate.mint_unlocked();
+    let pass = match gate
+        .gate
+        .point_one(
+            &mut unlocked,
+            TargetSet::music_root(),
+            &crate::services::gate::GateCancel::none(),
+        )
+        .await
+    {
+        crate::services::gate::PointOneOutcome::Pass(p) => p.into_passes(),
+        other => panic!("expected fresh pass, got {other:?}"),
+    };
+
+    let edited =
+        write_with_pass(&pass, &song, &changes(&[("title", Some("Retitled"))])).expect("write_with_pass");
+    assert!(edited.changed, "{:?}", edited.error);
+    let reread = read_with_pass(&pass, &song)
+        .expect("read_with_pass")
+        .expect("tags");
+    assert_eq!(value(&reread, "title").as_deref(), Some("Retitled"));
+
+    gate.gate.bump_epoch_for_tests(Target::MusicRoot);
+    let err = write_with_pass(&pass, &song, &changes(&[("title", Some("Blocked"))]))
+        .expect_err("stale pass refused");
+    assert!(err.is_stale(), "{err:?}");
+}

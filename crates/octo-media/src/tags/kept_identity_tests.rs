@@ -291,3 +291,38 @@ fn navidrome_uuid_is_canonical_or_nothing() {
     );
     assert_eq!(KeptIdentityTags::navidrome_uuid("not-an-id"), None);
 }
+
+#[test]
+fn read_handle_and_apply_handle_preserve_pid_inputs() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let original = new_mp3(dir.path(), "original");
+    let replacement = new_flac(dir.path(), "replacement");
+    {
+        let mut file = open(&original);
+        file.set_title(Some("Teardrop"));
+        file.set_album(Some("Mezzanine"));
+        file.set_album_artists(&strings(&["Massive Attack"]));
+        file.set_track(3);
+        file.save().expect("saved");
+    }
+
+    let mut orig_reader = std::fs::File::open(&original).expect("open original");
+    let identity =
+        KeptIdentityTags::read_handle(&original, &mut orig_reader, None).expect("identity from handle");
+
+    let mut rep_handle = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&replacement)
+        .expect("open replacement rw");
+    KeptIdentityTags::apply_handle(&replacement, &mut rep_handle, &identity).expect("apply handle");
+    drop(rep_handle);
+
+    let mut rep_reader = std::fs::File::open(&replacement).expect("open replacement ro");
+    let reread =
+        KeptIdentityTags::read_handle(&replacement, &mut rep_reader, None).expect("reread replacement");
+    assert_eq!(
+        KeptIdentityTags::pid_inputs(&reread),
+        KeptIdentityTags::pid_inputs(&identity)
+    );
+}

@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use tracing::warn;
 
+use crate::services::gate::{GatedFsError, PassSet, RootFileError, gated_fs};
 use crate::services::state_file::{self, null_as_default};
 
 /// The tags an app can read and change on one library file, by the names the apps send.
@@ -144,6 +145,12 @@ pub fn read(path: &Path) -> Result<TagValues, TagError> {
     Ok(read_file(&file))
 }
 
+/// Pass-gated [`read`]: opens `path` through `passes` and parses tags from that handle.
+pub fn read_with_pass(passes: &PassSet, path: &Path) -> Result<Result<TagValues, TagError>, GatedFsError> {
+    let mut handle = gated_fs::open_read(passes, path)?;
+    Ok(TagFile::open_handle(path, &mut handle).map(|file| read_file(&file)))
+}
+
 /// [`read`] of a file already open.
 pub fn read_file(file: &TagFile) -> TagValues {
     // As written, spaces and all: a stray space is what splits an album, so it has to show.
@@ -240,135 +247,190 @@ pub fn invalid(changes: &IndexMap<String, Option<String>>) -> Option<String> {
     None
 }
 
+enum AppliedChanges {
+    Same(TagValues),
+    Changed { before: TagValues, after: TagValues },
+}
+
+fn apply_changes(file: &mut TagFile, changes: &IndexMap<String, Option<String>>) -> AppliedChanges {
+    let mut before = read_file(file);
+    // The ids an edit names are read too, so its undo puts back what was there.
+    for field in changes.keys().filter_map(|name| fields::canonical(name)) {
+        if fields::is_identity(field) {
+            before.insert(field.to_string(), read_identity(file, field));
+        }
+    }
+    let mut changed: IndexMap<&'static str, Option<String>> = IndexMap::new();
+    // The album artist's other names go once the album artist is written, and the journal
+    // keeps what went. They are dealt with last, so an undo puts them back after the album
+    // artist it restores.
+    let mut names_gone: Vec<NamedField> = Vec::new();
+    let mut names_back: Option<Option<String>> = None;
+    // The other fields' other names, the same way.
+    let mut others_gone: Vec<NamedField> = Vec::new();
+    let mut others_back: Option<Option<String>> = None;
+    for (name, raw) in changes {
+        let Some(field) = fields::canonical(name) else {
+            continue;
+        };
+        let kept_text = || {
+            raw.as_deref()
+                .filter(|raw| !is_null_or_white_space(Some(raw)))
+                .map(str::to_string)
+        };
+        if field == fields::ALBUM_ARTIST_NAMES {
+            names_back = Some(kept_text());
+            continue;
+        }
+        if field == fields::OTHER_NAMES {
+            others_back = Some(kept_text());
+            continue;
+        }
+        let mut value = raw
+            .as_deref()
+            .filter(|raw| !is_null_or_white_space(Some(raw)))
+            .map(|raw| raw.trim().to_string());
+        if field == fields::ISRC
+            && let Some(code) = &value
+        {
+            value = SongIdentity::normalize_isrc(code);
+        }
+        if before.get(field).cloned().flatten() == value {
+            continue;
+        }
+        set(file, field, value.as_deref());
+        if field == fields::ALBUM_ARTIST
+            && let Some(stray) = StrayAlbumArtists::of(file)
+        {
+            credit_names::remove_fields(file, &stray.fields);
+            names_gone.extend(stray.fields);
+        }
+        // A value under another name would be read beside the one just written, or in place
+        // of one just cleared.
+        if let Some(named) = field_name(field) {
+            others_gone.extend(field_names::drop_other_names(file, &[named]));
+        }
+        changed.insert(field, value);
+    }
+    match names_back {
+        Some(None) => {
+            if let Some(stray) = StrayAlbumArtists::of(file) {
+                credit_names::remove_fields(file, &stray.fields);
+                names_gone.extend(stray.fields);
+            }
+        }
+        Some(Some(text)) => {
+            if let Some(fields_back) = credit_names::from_text(&text) {
+                let now = StrayAlbumArtists::of(file).map(|stray| credit_names::to_text(&stray.fields));
+                credit_names::restore_fields(file, &fields_back);
+                before.insert(fields::ALBUM_ARTIST_NAMES.to_string(), now);
+                changed.insert(fields::ALBUM_ARTIST_NAMES, Some(text));
+            }
+        }
+        None => {}
+    }
+    if !names_gone.is_empty() {
+        before.insert(
+            fields::ALBUM_ARTIST_NAMES.to_string(),
+            Some(credit_names::to_text(&names_gone)),
+        );
+        changed.insert(fields::ALBUM_ARTIST_NAMES, None);
+    }
+    let other_fields = |file: &TagFile| -> Vec<NamedField> {
+        field_names::strays(file)
+            .into_iter()
+            .flat_map(|stray| stray.fields)
+            .collect()
+    };
+    match others_back {
+        Some(None) => {
+            let strays = other_fields(file);
+            credit_names::remove_fields(file, &strays);
+            others_gone.extend(strays);
+        }
+        Some(Some(text)) => {
+            if let Some(fields_back) = credit_names::from_text(&text) {
+                let now = Some(other_fields(file))
+                    .filter(|now| !now.is_empty())
+                    .map(|now| credit_names::to_text(&now));
+                field_names::restore_fields(file, &fields_back);
+                before.insert(fields::OTHER_NAMES.to_string(), now);
+                changed.insert(fields::OTHER_NAMES, Some(text));
+            }
+        }
+        None => {}
+    }
+    if !others_gone.is_empty() {
+        before.insert(
+            fields::OTHER_NAMES.to_string(),
+            Some(credit_names::to_text(&others_gone)),
+        );
+        changed.insert(fields::OTHER_NAMES, None);
+    }
+    if changed.is_empty() {
+        return AppliedChanges::Same(before);
+    }
+    let mut after = before.clone();
+    for (field, value) in changed {
+        after.insert(field.to_string(), value);
+    }
+    AppliedChanges::Changed { before, after }
+}
+
 /// Writes the changes that differ from what the file holds. Check them with [`invalid`] first.
 pub fn write(path: &Path, changes: &IndexMap<String, Option<String>>) -> TagEditResult {
     let run = || -> Result<TagEditResult, TagError> {
         let mut file = TagFile::open(path)?;
-        let mut before = read_file(&file);
-        // The ids an edit names are read too, so its undo puts back what was there.
-        for field in changes.keys().filter_map(|name| fields::canonical(name)) {
-            if fields::is_identity(field) {
-                before.insert(field.to_string(), read_identity(&mut file, field));
+        match apply_changes(&mut file, changes) {
+            AppliedChanges::Same(before) => Ok(TagEditResult::same(before)),
+            AppliedChanges::Changed { before, after } => {
+                file.save()?;
+                Ok(TagEditResult::done(before, after))
             }
         }
-        let mut changed: IndexMap<&'static str, Option<String>> = IndexMap::new();
-        // The album artist's other names go once the album artist is written, and the journal
-        // keeps what went. They are dealt with last, so an undo puts them back after the album
-        // artist it restores.
-        let mut names_gone: Vec<NamedField> = Vec::new();
-        let mut names_back: Option<Option<String>> = None;
-        // The other fields' other names, the same way.
-        let mut others_gone: Vec<NamedField> = Vec::new();
-        let mut others_back: Option<Option<String>> = None;
-        for (name, raw) in changes {
-            let Some(field) = fields::canonical(name) else {
-                continue;
-            };
-            let kept_text = || {
-                raw.as_deref()
-                    .filter(|raw| !is_null_or_white_space(Some(raw)))
-                    .map(str::to_string)
-            };
-            if field == fields::ALBUM_ARTIST_NAMES {
-                names_back = Some(kept_text());
-                continue;
-            }
-            if field == fields::OTHER_NAMES {
-                others_back = Some(kept_text());
-                continue;
-            }
-            let mut value = raw
-                .as_deref()
-                .filter(|raw| !is_null_or_white_space(Some(raw)))
-                .map(|raw| raw.trim().to_string());
-            if field == fields::ISRC
-                && let Some(code) = &value
-            {
-                value = SongIdentity::normalize_isrc(code);
-            }
-            if before.get(field).cloned().flatten() == value {
-                continue;
-            }
-            set(&mut file, field, value.as_deref());
-            if field == fields::ALBUM_ARTIST
-                && let Some(stray) = StrayAlbumArtists::of(&file)
-            {
-                credit_names::remove_fields(&mut file, &stray.fields);
-                names_gone.extend(stray.fields);
-            }
-            // A value under another name would be read beside the one just written, or in place
-            // of one just cleared.
-            if let Some(named) = field_name(field) {
-                others_gone.extend(field_names::drop_other_names(&mut file, &[named]));
-            }
-            changed.insert(field, value);
-        }
-        match names_back {
-            Some(None) => {
-                if let Some(stray) = StrayAlbumArtists::of(&file) {
-                    credit_names::remove_fields(&mut file, &stray.fields);
-                    names_gone.extend(stray.fields);
-                }
-            }
-            Some(Some(text)) => {
-                if let Some(fields_back) = credit_names::from_text(&text) {
-                    let now = StrayAlbumArtists::of(&file).map(|stray| credit_names::to_text(&stray.fields));
-                    credit_names::restore_fields(&mut file, &fields_back);
-                    before.insert(fields::ALBUM_ARTIST_NAMES.to_string(), now);
-                    changed.insert(fields::ALBUM_ARTIST_NAMES, Some(text));
-                }
-            }
-            None => {}
-        }
-        if !names_gone.is_empty() {
-            before.insert(
-                fields::ALBUM_ARTIST_NAMES.to_string(),
-                Some(credit_names::to_text(&names_gone)),
-            );
-            changed.insert(fields::ALBUM_ARTIST_NAMES, None);
-        }
-        let other_fields = |file: &TagFile| -> Vec<NamedField> {
-            field_names::strays(file)
-                .into_iter()
-                .flat_map(|stray| stray.fields)
-                .collect()
-        };
-        match others_back {
-            Some(None) => {
-                let strays = other_fields(&file);
-                credit_names::remove_fields(&mut file, &strays);
-                others_gone.extend(strays);
-            }
-            Some(Some(text)) => {
-                if let Some(fields_back) = credit_names::from_text(&text) {
-                    let now = Some(other_fields(&file))
-                        .filter(|now| !now.is_empty())
-                        .map(|now| credit_names::to_text(&now));
-                    field_names::restore_fields(&mut file, &fields_back);
-                    before.insert(fields::OTHER_NAMES.to_string(), now);
-                    changed.insert(fields::OTHER_NAMES, Some(text));
-                }
-            }
-            None => {}
-        }
-        if !others_gone.is_empty() {
-            before.insert(
-                fields::OTHER_NAMES.to_string(),
-                Some(credit_names::to_text(&others_gone)),
-            );
-            changed.insert(fields::OTHER_NAMES, None);
-        }
-        if changed.is_empty() {
-            return Ok(TagEditResult::same(before));
-        }
-        file.save()?;
-        let mut after = before.clone();
-        for (field, value) in changed {
-            after.insert(field.to_string(), value);
-        }
-        Ok(TagEditResult::done(before, after))
     };
     run().unwrap_or_else(|error| TagEditResult::failed(why(&error)))
+}
+
+/// Pass-gated [`write`]: opens `path` read-write through `passes`, edits in place, and saves
+/// through the same handle. Stale passes, missing target passes, and lost-disk errors propagate
+/// as `Err`; disk-answered and tag errors return `Ok(TagEditResult::failed(...))`.
+pub fn write_with_pass(
+    passes: &PassSet,
+    path: &Path,
+    changes: &IndexMap<String, Option<String>>,
+) -> Result<TagEditResult, GatedFsError> {
+    let mut handle = match gated_fs::open_read_write(passes, path) {
+        Ok(handle) => handle,
+        Err(err)
+            if err.is_stale()
+                || err.is_needs_gate()
+                || err.as_root_file().is_some_and(RootFileError::is_lost_disk) =>
+        {
+            return Err(err);
+        }
+        Err(err) => {
+            warn!("Could not change the tags of {}: {err}", path.display());
+            return Ok(TagEditResult::failed(err.to_string()));
+        }
+    };
+    let mut file = match TagFile::open_handle(path, &mut handle) {
+        Ok(file) => file,
+        Err(error) => {
+            warn!("Could not change the tags of {}: {error}", path.display());
+            return Ok(TagEditResult::failed(error.to_string()));
+        }
+    };
+    match apply_changes(&mut file, changes) {
+        AppliedChanges::Same(before) => Ok(TagEditResult::same(before)),
+        AppliedChanges::Changed { before, after } => match file.save_to_handle(&mut handle) {
+            Ok(()) => Ok(TagEditResult::done(before, after)),
+            Err(error) => {
+                warn!("Could not change the tags of {}: {error}", path.display());
+                Ok(TagEditResult::failed(error.to_string()))
+            }
+        },
+    }
 }
 
 /// One field, written; None clears it.

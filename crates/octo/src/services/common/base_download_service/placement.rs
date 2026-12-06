@@ -1791,15 +1791,34 @@ impl BaseDownloadService {
         }
 
         let revealed: Result<Placement, Exit> = async {
-            if let Ok(file) = octo_media::tags::TagFile::open(Path::new(staged)) {
-                handoff.set_arrived(ArrivedTags {
-                    title: file.title(),
-                    album: file.album(),
-                });
+            let arrived = {
+                let child = passes.for_child();
+                let staged_path = std::path::PathBuf::from(staged);
+                let identity = handoff.identity.clone();
+                let (arrived, applied) = gated_fs::run_blocking(move || {
+                    let arrived = match gated_fs::open_read(&child, &staged_path) {
+                        Ok(mut reader) => octo_media::tags::TagFile::open_handle(&staged_path, &mut reader)
+                            .ok()
+                            .map(|file| ArrivedTags {
+                                title: file.title(),
+                                album: file.album(),
+                            }),
+                        Err(err) if is_gate_or_lost_disk(&err) => return Err(err),
+                        Err(_) => None,
+                    };
+                    let mut handle = gated_fs::open_read_write(&child, &staged_path)?;
+                    let applied = KeptIdentityTags::apply_handle(&staged_path, &mut handle, &identity);
+                    Ok((arrived, applied))
+                })
+                .await
+                .map_err(Exit::from)?;
+                applied.map_err(|e| Exit::Judge(anyhow::Error::from(e)))?;
+                arrived
+            };
+            if let Some(arrived) = arrived {
+                handoff.set_arrived(arrived);
             }
-            KeptIdentityTags::apply(Path::new(staged), &handoff.identity)
-                .map_err(|e| Exit::Judge(anyhow::Error::from(e)))?;
-            if let Some(problem) = (handoff.before_reveal)(staged.to_string()).await {
+            if let Some(problem) = handoff.admit_with_pass(passes, staged).await? {
                 return Err(Exit::Judge(ReplacementRejectedException::new(problem).into()));
             }
 
@@ -1817,11 +1836,29 @@ impl BaseDownloadService {
                     return Err(Exit::Stale(stale));
                 }
                 let _ = recover_replacements(&staging, passes)?;
-                let (target, made) = match handoff.target_for(extension) {
+                let preferred = handoff
+                    .target_for_with_pass_async(passes, extension)
+                    .await
+                    .map_err(Exit::from)?;
+                let preferred_unique = match preferred {
+                    Some(target) => {
+                        let child = passes.for_child();
+                        let probe = target.clone();
+                        let unique =
+                            gated_fs::run_blocking(move || resolve_unique_path_with_pass(&child, &probe))
+                                .await
+                                .map_err(Exit::from)?;
+                        (unique == target).then_some(target)
+                    }
+                    None => None,
+                };
+                let (target, made) = match preferred_unique {
                     // The original's own name, free by every spelling: Navidrome updates the song.
-                    Some(target) if PathHelper::resolve_unique_path(&target) == target => {
+                    Some(target) => {
                         let made = if let Some(dir) = get_directory_name(&target).filter(|d| !d.is_empty()) {
-                            gated_fs::create_dir_all(passes, dir)?
+                            let child = passes.for_child();
+                            let dir = dir.to_string();
+                            gated_fs::run_blocking(move || gated_fs::create_dir_all(&child, &dir)).await?
                         } else {
                             Vec::new()
                         };
@@ -1829,7 +1866,7 @@ impl BaseDownloadService {
                     }
                     // Else filed by the layout, joining the album's folder by any name, beside
                     // whatever is already there and never over it.
-                    _ => {
+                    None => {
                         let root = self.download_path();
                         let values = Self::layout_values(song, requested, self.name_from_match());
                         let filed = self
@@ -1838,13 +1875,23 @@ impl BaseDownloadService {
                         let made =
                             make_folders_with_pass(passes, &self.gate_parts.gate, &root, &filed.settled)?;
                         let target = if filed.settled.taken.is_some() {
-                            PathHelper::resolve_unique_path(&filed.settled.path)
+                            let child = passes.for_child();
+                            let probe = filed.settled.path.clone();
+                            gated_fs::run_blocking(move || resolve_unique_path_with_pass(&child, &probe))
+                                .await
+                                .map_err(Exit::from)?
                         } else {
                             filed.settled.path
                         };
                         (target, made)
                     }
                 };
+                if let Some(qpath) = handoff.quarantine_path() {
+                    handoff
+                        .mark_revealing_with_pass_async(passes, &qpath, &target)
+                        .await
+                        .map_err(Exit::from)?;
+                }
                 if let Err(err) = commit_move_file(passes, &staging, staged, &target) {
                     if is_gate_or_lost_disk(&err) {
                         queue_leftover_folders(&self.gate_parts.gate, &made);
@@ -2716,6 +2763,55 @@ fn first_stale_in(passes: &PassSet) -> Option<Target> {
 fn is_gate_or_lost_disk(err: &GatedFsError) -> bool {
     matches!(err, GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))
         || err.as_root_file().is_some_and(RootFileError::is_lost_disk)
+}
+
+fn resolve_unique_path_with_pass(passes: &PassSet, base_path: &str) -> Result<String, GatedFsError> {
+    let dir = get_directory_name(base_path).unwrap_or_default();
+    let taken: Vec<String> = if dir.is_empty() {
+        Vec::new()
+    } else {
+        match gated_fs::read_dir(passes, &dir) {
+            Ok(entries) => entries
+                .into_iter()
+                .map(|entry| entry.name.to_string_lossy().into_owned())
+                .collect(),
+            Err(err) if err.is_not_found() => Vec::new(),
+            Err(err) => return Err(err),
+        }
+    };
+    let name_free = |name: &str| {
+        !taken
+            .iter()
+            .any(|there| there == name || PathHelper::same_name(there, name, true))
+    };
+    let base_name = Path::new(base_path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if name_free(&base_name) && !gated_fs::exists(passes, base_path)? {
+        return Ok(base_path.to_string());
+    }
+    let ext = get_extension(base_path);
+    let stem = Path::new(base_path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut counter: u32 = 1;
+    loop {
+        let candidate_name = format!("{stem} ({counter}){ext}");
+        counter += 1;
+        let candidate_path = if dir.is_empty() {
+            candidate_name.clone()
+        } else {
+            Path::new(&dir)
+                .join(&candidate_name)
+                .to_string_lossy()
+                .into_owned()
+        };
+        if name_free(&candidate_name) && !gated_fs::exists(passes, &candidate_path)? {
+            return Ok(candidate_path);
+        }
+    }
 }
 
 /// Collects unrooted parent prefixes for standalone compatibility wrappers when a unit test passes

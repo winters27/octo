@@ -417,3 +417,53 @@ async fn an_mp3_of_the_heard_master_passes_and_the_same_with_a_muted_moment_fail
         HeardMaster::Differs
     );
 }
+
+#[tokio::test]
+async fn check_once_with_pass_propagates_stale_pass_for_rooted_heard_file() {
+    use crate::services::gate::{Target, TargetSet, TestGate};
+
+    let dir = tempfile::tempdir().unwrap();
+    let music = dir.path().join("music");
+    let pool = dir.path().join("pool");
+    let scratch = dir.path().join("scratch");
+    std::fs::create_dir_all(&music).unwrap();
+    std::fs::create_dir_all(&pool).unwrap();
+    std::fs::create_dir_all(&scratch).unwrap();
+
+    let rig = rig(&scratch, "http://127.0.0.1:1");
+    let check = check_on(&rig);
+    let heard = music.join("original.flac");
+    let candidate = scratch.join("candidate.flac");
+    std::fs::write(&heard, b"x").unwrap();
+    std::fs::write(&candidate, b"x").unwrap();
+
+    let gate = TestGate::new(&music, &pool);
+    let mut unlocked = gate.mint_unlocked();
+    let pass = match gate
+        .gate
+        .point_one(
+            &mut unlocked,
+            TargetSet::music_root(),
+            &crate::services::gate::GateCancel::none(),
+        )
+        .await
+    {
+        crate::services::gate::PointOneOutcome::Pass(p) => p.into_passes(),
+        other => panic!("expected fresh pass, got {other:?}"),
+    };
+
+    assert_eq!(
+        check
+            .check_once_with_pass(&pass, HeardAudio::File(heard.clone()), &candidate)
+            .await
+            .expect("fresh pass runs"),
+        HeardMaster::Differs
+    );
+
+    gate.gate.bump_epoch_for_tests(Target::MusicRoot);
+    let err = check
+        .check_once_with_pass(&pass, HeardAudio::File(heard), &candidate)
+        .await
+        .expect_err("stale pass must not answer HeardGone");
+    assert!(err.is_stale(), "{err:?}");
+}

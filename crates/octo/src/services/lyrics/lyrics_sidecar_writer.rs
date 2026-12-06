@@ -19,8 +19,14 @@ use tracing::{info, warn};
 use super::lyrics_service::LyricsService;
 use super::lyrics_undo_journal::{LyricsUndoEntry, LyricsUndoJournal};
 use super::song_lyrics;
-use crate::services::common::AcquisitionTracker;
+use octo_gate_ticket::Park;
+
 use crate::services::common::acquisition_tracker::acquisition_event_kinds;
+use crate::services::common::{AcquisitionTracker, MusicFolder};
+use crate::services::gate::{
+    Exit, GateCancel, GateParts, GatedFsError, Locks, LocksRef, LoopOutcome, PassSet, PlacementGate,
+    RootFileError, TargetSet, Unlocked, gated_fs,
+};
 use crate::services::library::library_write_gate::LibraryWriteGate;
 use crate::services::local::ILocalLibraryService;
 
@@ -112,6 +118,37 @@ pub trait LyricsTagAccess: Send + Sync {
     /// be read as audio (the job skips the song); `Err` for an I/O error, such as a missing
     /// permission (a scan counts it as failed).
     fn read_song(&self, path: &Path) -> io::Result<Option<LyricsSongTags>>;
+
+    /// Pass-gated [`Self::read_lyrics`]; stale passes, missing target passes, and lost-disk errors
+    /// propagate as `Err(GatedFsError)`.
+    fn read_lyrics_with_pass(
+        &self,
+        _passes: &PassSet,
+        path: &Path,
+    ) -> Result<io::Result<Option<String>>, GatedFsError> {
+        Ok(self.read_lyrics(path))
+    }
+
+    /// Pass-gated [`Self::write_lyrics`]; stale passes, missing target passes, and lost-disk
+    /// errors propagate as `Err(GatedFsError)`.
+    fn write_lyrics_with_pass(
+        &self,
+        _passes: &PassSet,
+        path: &Path,
+        lyrics: Option<&str>,
+    ) -> Result<anyhow::Result<()>, GatedFsError> {
+        Ok(self.write_lyrics(path, lyrics))
+    }
+
+    /// Pass-gated [`Self::duration_seconds`]; stale passes, missing target passes, and lost-disk
+    /// errors propagate as `Err(GatedFsError)`.
+    fn duration_seconds_with_pass(
+        &self,
+        _passes: &PassSet,
+        path: &Path,
+    ) -> Result<Option<i32>, GatedFsError> {
+        Ok(self.duration_seconds(path))
+    }
 }
 
 /// A song's tags as the library job reads them.
@@ -147,6 +184,53 @@ impl LyricsTagAccess for TagLibLyricsTags {
     fn duration_seconds(&self, path: &Path) -> Option<i32> {
         let seconds = octo_media::tags::TagFile::open(path).ok()?.duration_seconds();
         (seconds > 0).then_some(seconds)
+    }
+
+    fn read_lyrics_with_pass(
+        &self,
+        passes: &PassSet,
+        path: &Path,
+    ) -> Result<io::Result<Option<String>>, GatedFsError> {
+        let mut handle = match gated_fs::open_read(passes, path) {
+            Ok(handle) => handle,
+            Err(err) if is_gate_or_lost_disk(&err) => return Err(err),
+            Err(err) => return Ok(Err(err.into_io_error())),
+        };
+        Ok(octo_media::tags::TagFile::open_handle(path, &mut handle)
+            .map(|file| file.lyrics())
+            .map_err(|e| io::Error::other(e.to_string())))
+    }
+
+    fn write_lyrics_with_pass(
+        &self,
+        passes: &PassSet,
+        path: &Path,
+        lyrics: Option<&str>,
+    ) -> Result<anyhow::Result<()>, GatedFsError> {
+        let mut handle = match gated_fs::open_read_write(passes, path) {
+            Ok(handle) => handle,
+            Err(err) if is_gate_or_lost_disk(&err) => return Err(err),
+            Err(err) => return Ok(Err(err.into_anyhow())),
+        };
+        let mut file = match octo_media::tags::TagFile::open_handle(path, &mut handle) {
+            Ok(file) => file,
+            Err(err) => return Ok(Err(anyhow::Error::from(err))),
+        };
+        file.set_lyrics(lyrics);
+        Ok(file.save_to_handle(&mut handle).map_err(anyhow::Error::from))
+    }
+
+    fn duration_seconds_with_pass(&self, passes: &PassSet, path: &Path) -> Result<Option<i32>, GatedFsError> {
+        let mut handle = match gated_fs::open_read(passes, path) {
+            Ok(handle) => handle,
+            Err(err) if is_gate_or_lost_disk(&err) => return Err(err),
+            Err(_) => return Ok(None),
+        };
+        let Ok(file) = octo_media::tags::TagFile::open_handle(path, &mut handle) else {
+            return Ok(None);
+        };
+        let seconds = file.duration_seconds();
+        Ok((seconds > 0).then_some(seconds))
     }
 
     fn read_song(&self, path: &Path) -> io::Result<Option<LyricsSongTags>> {
@@ -330,7 +414,15 @@ pub struct LyricsSidecarWriter {
     tags: Arc<dyn LyricsTagAccess>,
     /// Set once the library service exists. Without it no scan is asked for (the tests).
     library: OnceLock<Arc<dyn ILocalLibraryService>>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a worker's inbox, received at the loop's top holding nothing"
+    )]
     sender: mpsc::Sender<Queued>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a worker's inbox, received at the loop's top holding nothing"
+    )]
     receiver: tokio::sync::Mutex<mpsc::Receiver<Queued>>,
     /// Where the library tidy moved songs while their jobs waited.
     remap: LyricsPathRemap,
@@ -373,6 +465,10 @@ impl LyricsSidecarWriter {
         settings: Arc<SettingsStore>,
         tags: Arc<dyn LyricsTagAccess>,
     ) -> Self {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "a worker's inbox, received at the loop's top holding nothing"
+        )]
         let (sender, receiver) = mpsc::channel(Self::QUEUE_CAPACITY);
         Self {
             lyrics,
@@ -456,47 +552,150 @@ impl LyricsSidecarWriter {
         true
     }
 
+    fn gate_parts(&self) -> (GateParts, bool) {
+        if let Some(parts) = self.write_gate.get().and_then(LibraryWriteGate::gate_parts) {
+            return (parts, true);
+        }
+        let write = self
+            .write_gate
+            .get()
+            .map(LibraryWriteGate::raw_lock)
+            .unwrap_or_else(|| Arc::new(tokio::sync::RwLock::new(())));
+        let locks = Locks::sharing(
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            write,
+            Arc::new(tokio::sync::Mutex::new(())),
+        );
+        let parts = PlacementGate::standalone_parts(
+            Arc::clone(&self.settings),
+            MusicFolder::new(&self.settings),
+            locks,
+            CancellationToken::new(),
+        );
+        (parts, false)
+    }
+
     /// The worker's loop: one job at a time until `stopping`.
     pub async fn run(self: Arc<Self>, stopping: CancellationToken) -> anyhow::Result<()> {
-        let mut queue = self.receiver.lock().await;
-        loop {
-            let queued = tokio::select! {
-                queued = queue.recv() => queued,
-                () = stopping.cancelled() => break,
-            };
-            let Some(Queued { mut job, age }) = queued else {
-                break;
-            };
-            let share = match self.write_gate.get() {
-                Some(gate) => Some(gate.write().await),
-                None => None,
-            };
-            // The tidy may have moved the song while the job waited; it cannot move it while the
-            // share is held.
-            let (now, age) = self.remap.advance(&job.audio_path, age);
-            job.audio_path = now;
-            let written = self.write(&job, false, &stopping).await;
-            drop(share);
-            // One job's failure is logged and the loop goes on.
-            match written {
-                _ if stopping.is_cancelled() => {
-                    self.remap.release(age);
-                    break;
-                }
-                Ok(write) => {
-                    self.report(&job, &write);
-                    if write.outcome == LyricsWriteOutcome::Retrying {
-                        self.retry_later(job.clone().with_attempt(job.attempt + 1), age, stopping.clone());
+        let (gate_parts, wired) = self.gate_parts();
+        let gate_inner = Arc::clone(&gate_parts.gate);
+        gate_parts
+            .gate
+            .run_root(|mut unlocked| async move {
+                let mut queue = self.receiver.lock().await;
+                loop {
+                    let queued = tokio::select! {
+                        queued = {
+                            #[allow(
+                                clippy::disallowed_methods,
+                                reason = "a worker's inbox, received at the loop's top holding nothing"
+                            )]
+                            queue.recv()
+                        } => queued,
+                        () = stopping.cancelled() => break,
+                    };
+                    let Some(Queued { mut job, mut age }) = queued else {
+                        break;
+                    };
+                    let written: anyhow::Result<Option<LyricsWrite>> = if wired {
+                        let cancel = GateCancel::none().with_run(stopping.clone());
+                        let mut state = (job.clone(), age);
+                        loop {
+                            match gate_inner
+                                .outer_loop(
+                                    &mut unlocked,
+                                    TargetSet::music_root(),
+                                    &cancel,
+                                    &mut state,
+                                    |locks, passes, state| {
+                                        let writer = Arc::clone(&self);
+                                        let stopping = stopping.clone();
+                                        let child_passes = passes.for_child();
+                                        Box::pin(async move {
+                                            let _share = locks.write_share().await;
+                                            let (now, next_age) =
+                                                writer.remap.advance(&state.0.audio_path, state.1);
+                                            state.0.audio_path = now;
+                                            state.1 = next_age;
+                                            let wrote = writer
+                                                .write_with_pass(&child_passes, &state.0, false, &stopping)
+                                                .await
+                                                .map_err(gated_to_exit)?;
+                                            Ok(wrote)
+                                        })
+                                    },
+                                )
+                                .await
+                            {
+                                LoopOutcome::Done(write) => {
+                                    job = state.0;
+                                    age = state.1;
+                                    break Ok(Some(write));
+                                }
+                                LoopOutcome::GateClosed(wait) => {
+                                    let park = Park::new((), wait.ticket);
+                                    tokio::select! {
+                                        _ = park.wait() => {}
+                                        () = stopping.cancelled() => {
+                                            job = state.0;
+                                            age = state.1;
+                                            break Ok(None);
+                                        }
+                                    }
+                                }
+                                LoopOutcome::JudgedError(err) => {
+                                    job = state.0;
+                                    age = state.1;
+                                    break Err(err);
+                                }
+                                LoopOutcome::GateCancelled | LoopOutcome::TakenBack => {
+                                    job = state.0;
+                                    age = state.1;
+                                    break Ok(None);
+                                }
+                            }
+                        }
                     } else {
-                        self.remap.release(age);
+                        let share = LocksRef::from_unlocked(&unlocked).write_share().await;
+                        // The tidy may have moved the song while the job waited; it cannot move it
+                        // while the share is held.
+                        let (now, next_age) = self.remap.advance(&job.audio_path, age);
+                        job.audio_path = now;
+                        age = next_age;
+                        let res = self.write(&job, false, &stopping).await.map(Some);
+                        drop(share);
+                        res
+                    };
+                    // One job's failure is logged and the loop goes on.
+                    match written {
+                        _ if stopping.is_cancelled() => {
+                            self.remap.release(age);
+                            break;
+                        }
+                        Ok(Some(write)) => {
+                            self.report(&job, &write);
+                            if write.outcome == LyricsWriteOutcome::Retrying {
+                                self.retry_later(
+                                    job.clone().with_attempt(job.attempt + 1),
+                                    age,
+                                    stopping.clone(),
+                                );
+                            } else {
+                                self.remap.release(age);
+                            }
+                        }
+                        Ok(None) => {
+                            self.remap.release(age);
+                            break;
+                        }
+                        Err(error) => {
+                            self.remap.release(age);
+                            warn!("Could not write lyrics for {}: {error}", job.audio_path.display());
+                        }
                     }
                 }
-                Err(error) => {
-                    self.remap.release(age);
-                    warn!("Could not write lyrics for {}: {error}", job.audio_path.display());
-                }
-            }
-        }
+            })
+            .await;
         Ok(())
     }
 
@@ -687,33 +886,338 @@ impl LyricsSidecarWriter {
         )
     }
 
+    /// Pass-gated [`Self::write`]: reads and writes lyrics files and tags through `passes`.
+    pub async fn write_with_pass(
+        &self,
+        passes: &PassSet,
+        job: &LyricsJob,
+        upgrade: bool,
+        ct: &CancellationToken,
+    ) -> Result<LyricsWrite, GatedFsError> {
+        let (exists, has, duration) = {
+            let child = passes.for_child();
+            let tags = Arc::clone(&self.tags);
+            let audio_path = job.audio_path.clone();
+            gated_fs::run_blocking(move || {
+                if !gated_fs::exists(&child, &audio_path)? {
+                    return Ok((false, SongLyrics::NOTHING, None));
+                }
+                let has = song_lyrics_for_tags_with_pass(tags.as_ref(), &child, &audio_path)?;
+                if has.place != SongLyricsPlace::None
+                    && (!upgrade || has.timing == LyricsTiming::Word || has.unknown)
+                {
+                    return Ok((true, has, None));
+                }
+                let duration = tags.duration_seconds_with_pass(&child, &audio_path)?;
+                Ok((true, has, duration))
+            })
+            .await?
+        };
+        if !exists {
+            return Ok(LyricsWrite::new(LyricsWriteOutcome::Gone, None));
+        }
+        if has.place != SongLyricsPlace::None && (!upgrade || has.timing == LyricsTiming::Word || has.unknown)
+        {
+            return Ok(LyricsWrite::new(LyricsWriteOutcome::AlreadyThere, None));
+        }
+
+        let duration = duration.or(job.duration_seconds);
+        let query = LyricsQuery::new(job.artist.clone(), job.title.clone(), job.album.clone(), duration);
+        let lookup = self.lyrics.find(&query, ct, has.timing).await;
+        if lookup.transient {
+            if job.attempt < Self::MAX_ATTEMPTS {
+                return Ok(LyricsWrite::new(LyricsWriteOutcome::Retrying, None));
+            }
+            info!(
+                "No lyrics service answered for '{} - {}' after {} tries",
+                job.artist, job.title, job.attempt
+            );
+            return Ok(LyricsWrite::new(LyricsWriteOutcome::GaveUp, None));
+        }
+
+        if has.place != SongLyricsPlace::None {
+            let Some(better) = lookup
+                .result
+                .filter(|better| !better.is_songs_own() && better.timing() > has.timing)
+            else {
+                return Ok(LyricsWrite::new(LyricsWriteOutcome::AlreadyThere, None));
+            };
+            if !self
+                .save_with_pass(passes, &job.audio_path, &better, None)
+                .await?
+            {
+                return Ok(LyricsWrite::new(LyricsWriteOutcome::AlreadyThere, None));
+            }
+            info!(
+                "Lyrics for '{} - {}' upgraded from {:?} to {:?} from {}",
+                job.artist,
+                job.title,
+                has.timing,
+                better.timing(),
+                better.source
+            );
+            return Ok(LyricsWrite::new(LyricsWriteOutcome::Upgraded, Some(better)));
+        }
+
+        match lookup.result {
+            Some(instrumental) if instrumental.instrumental => {
+                info!(
+                    "{} says '{} - {}' is instrumental; no lyrics file",
+                    instrumental.source, job.artist, job.title
+                );
+                Ok(LyricsWrite::new(
+                    LyricsWriteOutcome::Instrumental,
+                    Some(instrumental),
+                ))
+            }
+            Some(found) if !found.is_songs_own() && (found.has_synced() || found.has_plain()) => {
+                if !self.save_with_pass(passes, &job.audio_path, &found, None).await? {
+                    return Ok(LyricsWrite::new(LyricsWriteOutcome::AlreadyThere, None));
+                }
+                info!(
+                    "Lyrics for '{} - {}' from {} ({})",
+                    job.artist,
+                    job.title,
+                    found.source,
+                    to_lower_invariant(&format!("{:?}", found.timing()))
+                );
+                Ok(LyricsWrite::new(LyricsWriteOutcome::Written, Some(found)))
+            }
+            _ => {
+                info!("No lyrics found for '{} - {}'", job.artist, job.title);
+                Ok(LyricsWrite::new(LyricsWriteOutcome::NotFound, None))
+            }
+        }
+    }
+
     /// Replace a song's lyrics with lyrics someone chose. Only where Octo may write: where the
     /// song has no lyrics, or only Octo's; lyrics the owner put there are never touched.
     pub async fn replace(
         &self,
         audio_path: &Path,
         chosen: &LyricsResult,
-        _ct: &CancellationToken,
+        ct: &CancellationToken,
     ) -> anyhow::Result<bool> {
-        if !audio_path.exists() || (!chosen.has_synced() && !chosen.has_plain()) {
+        let (gate_parts, _) = self.gate_parts();
+        gate_parts
+            .gate
+            .run_root(|mut unlocked| async move {
+                self.replace_unlocked(&mut unlocked, audio_path, chosen, ct).await
+            })
+            .await
+    }
+
+    /// Replace a song's lyrics using an existing `&mut Unlocked` root capability. When wired to
+    /// `PlacementGate`, acquires `MusicRoot` passes and `LocksRef::write_share()` inside
+    /// `outer_loop`, parking on closed roots until recovery or cancellation.
+    pub async fn replace_unlocked(
+        &self,
+        unlocked: &mut Unlocked,
+        audio_path: &Path,
+        chosen: &LyricsResult,
+        ct: &CancellationToken,
+    ) -> anyhow::Result<bool> {
+        if !chosen.has_synced() && !chosen.has_plain() {
             return Ok(false);
         }
-        let _share = match self.write_gate.get() {
-            Some(gate) => Some(gate.write().await),
-            None => None,
-        };
-        let has = self.song_lyrics(audio_path);
-        if has.place != SongLyricsPlace::None && !has.octos {
+        let (gate_parts, wired) = self.gate_parts();
+        if !wired {
+            if !audio_path.exists() {
+                return Ok(false);
+            }
+            let _share = LocksRef::from_unlocked(unlocked).write_share().await;
+            let has = self.song_lyrics(audio_path);
+            if has.place != SongLyricsPlace::None && !has.octos {
+                return Ok(false);
+            }
+            let Some(journal) = self.undo.get() else {
+                return self.save(audio_path, chosen, None).await;
+            };
+            let run_id = super::lyrics_library_job::new_run_id();
+            let record = |path: &Path, kind: &str, before: Option<&str>| -> anyhow::Result<()> {
+                Ok(journal.record(&path.to_string_lossy(), kind, before, &run_id)?)
+            };
+            return self.save(audio_path, chosen, Some(&record)).await;
+        }
+        let cancel = GateCancel::none().with_run(ct.clone());
+        let mut state = self;
+        loop {
+            match gate_parts
+                .gate
+                .outer_loop(
+                    unlocked,
+                    TargetSet::music_root(),
+                    &cancel,
+                    &mut state,
+                    |locks, passes, this| {
+                        let this = *this;
+                        let audio_path = audio_path.to_path_buf();
+                        let chosen = chosen.clone();
+                        let ct = ct.clone();
+                        let child_passes = passes.for_child();
+                        Box::pin(async move {
+                            let _share = locks.write_share().await;
+                            this.replace_with_pass(&child_passes, &audio_path, &chosen, &ct)
+                                .await
+                                .map_err(gated_to_exit)
+                        })
+                    },
+                )
+                .await
+            {
+                LoopOutcome::Done(wrote) => return Ok(wrote),
+                LoopOutcome::GateClosed(wait) => {
+                    let park = Park::new((), wait.ticket);
+                    tokio::select! {
+                        _ = park.wait() => {}
+                        () = ct.cancelled() => return Ok(false),
+                    }
+                }
+                LoopOutcome::JudgedError(err) => return Err(err),
+                LoopOutcome::GateCancelled | LoopOutcome::TakenBack => return Ok(false),
+            }
+        }
+    }
+
+    /// Pass-gated [`Self::replace`]: reads and writes lyrics files and tags through `passes`,
+    /// recording any undo entry asynchronously through `LyricsUndoJournal::record_async`.
+    pub async fn replace_with_pass(
+        &self,
+        passes: &PassSet,
+        audio_path: &Path,
+        chosen: &LyricsResult,
+        _ct: &CancellationToken,
+    ) -> Result<bool, GatedFsError> {
+        if !chosen.has_synced() && !chosen.has_plain() {
             return Ok(false);
         }
-        let Some(journal) = self.undo.get() else {
-            return self.save(audio_path, chosen, None).await;
+        let allowed = {
+            let child = passes.for_child();
+            let tags = Arc::clone(&self.tags);
+            let audio_path = audio_path.to_path_buf();
+            gated_fs::run_blocking(move || {
+                if !gated_fs::exists(&child, &audio_path)? {
+                    return Ok(false);
+                }
+                let has = song_lyrics_for_tags_with_pass(tags.as_ref(), &child, &audio_path)?;
+                Ok(has.place == SongLyricsPlace::None || has.octos)
+            })
+            .await?
         };
-        let run_id = super::lyrics_library_job::new_run_id();
-        let record = |path: &Path, kind: &str, before: Option<&str>| -> anyhow::Result<()> {
-            Ok(journal.record(&path.to_string_lossy(), kind, before, &run_id)?)
+        if !allowed {
+            return Ok(false);
+        }
+        let undo = self
+            .undo
+            .get()
+            .map(|journal| (Arc::clone(journal), super::lyrics_library_job::new_run_id()));
+        self.save_with_pass(passes, audio_path, chosen, undo.as_ref())
+            .await
+    }
+
+    async fn save_with_pass(
+        &self,
+        passes: &PassSet,
+        audio_path: &Path,
+        found: &LyricsResult,
+        undo: Option<&(Arc<LyricsUndoJournal>, String)>,
+    ) -> Result<bool, GatedFsError> {
+        let stem = song_lyrics::stem(audio_path);
+        let save_to = self.save_to();
+        let inside = if save_to != LyricsSaveTo::BESIDE {
+            let child = passes.for_child();
+            let tags = Arc::clone(&self.tags);
+            let path = audio_path.to_path_buf();
+            gated_fs::run_blocking(move || may_write_inside_for_tags_with_pass(tags.as_ref(), &child, &path))
+                .await?
+        } else {
+            false
         };
-        self.save(audio_path, chosen, Some(&record)).await
+        let beside = save_to != LyricsSaveTo::INSIDE || !inside;
+        let mut saved = false;
+        if inside {
+            if let Some((journal, run_id)) = undo {
+                let before = {
+                    let child = passes.for_child();
+                    let tags = Arc::clone(&self.tags);
+                    let path = audio_path.to_path_buf();
+                    gated_fs::run_blocking(move || {
+                        tag_lyrics_for_tags_with_pass(tags.as_ref(), &child, &path)
+                    })
+                    .await?
+                };
+                journal
+                    .record_async(
+                        &audio_path.to_string_lossy(),
+                        LyricsUndoJournal::INSIDE,
+                        before.as_deref(),
+                        run_id,
+                    )
+                    .await
+                    .map_err(|source| GatedFsError::UnrootedIo {
+                        op: "lyrics_undo_record",
+                        path: audio_path.to_path_buf(),
+                        source,
+                    })?;
+            }
+            let wrote_inside = {
+                let child = passes.for_child();
+                let tags = Arc::clone(&self.tags);
+                let path = audio_path.to_path_buf();
+                let found = found.clone();
+                gated_fs::run_blocking(move || {
+                    write_inside_for_tags_with_pass(tags.as_ref(), &child, &path, &found)
+                })
+                .await?
+            };
+            if wrote_inside {
+                saved = true;
+                self.scan_soon();
+            }
+        }
+        if beside {
+            let timed = found.has_synced();
+            let target = with_suffix(&stem, if timed { ".lrc" } else { ".txt" });
+            let read_before = undo.is_some();
+            let (allow_beside, before) = {
+                let child = passes.for_child();
+                let stem_owned = stem.clone();
+                let target_owned = target.clone();
+                gated_fs::run_blocking(move || {
+                    if !may_write_beside_with_pass(&child, &stem_owned, timed)? {
+                        return Ok((false, None));
+                    }
+                    let before = if read_before && gated_fs::exists(&child, &target_owned)? {
+                        let bytes = gated_fs::read(&child, &target_owned)?;
+                        Some(utf8_text(&bytes))
+                    } else {
+                        None
+                    };
+                    Ok((true, before))
+                })
+                .await?
+            };
+            if allow_beside {
+                if let Some((journal, run_id)) = undo {
+                    journal
+                        .record_async(
+                            &target.to_string_lossy(),
+                            LyricsUndoJournal::BESIDE,
+                            before.as_deref(),
+                            run_id,
+                        )
+                        .await
+                        .map_err(|source| GatedFsError::UnrootedIo {
+                            op: "lyrics_undo_record",
+                            path: target.clone(),
+                            source,
+                        })?;
+                }
+                Self::write_file_with_pass(passes, &stem, found).await?;
+                saved = true;
+            }
+        }
+        Ok(saved)
     }
 
     /// Save lyrics someone picked on the lyrics page, where LYRICS_SAVE_TO says and Octo may
@@ -823,6 +1327,90 @@ impl LyricsSidecarWriter {
         song_lyrics::of_with_tag_lyrics(audio_path, inside.as_deref())
     }
 
+    /// Pass-gated [`Self::song_lyrics`]: inspects sidecars and tags through `passes`.
+    pub fn song_lyrics_with_pass(
+        &self,
+        passes: &PassSet,
+        audio_path: &Path,
+    ) -> Result<SongLyrics, GatedFsError> {
+        song_lyrics_for_tags_with_pass(self.tags.as_ref(), passes, audio_path)
+    }
+
+    /// Pass-gated audio duration lookup in whole seconds.
+    pub fn duration_seconds_with_pass(
+        &self,
+        passes: &PassSet,
+        audio_path: &Path,
+    ) -> Result<Option<i32>, GatedFsError> {
+        self.tags.duration_seconds_with_pass(passes, audio_path)
+    }
+
+    /// Pass-gated [`Self::restore`]: restores one undo entry through `passes`.
+    pub fn restore_with_pass(&self, passes: &PassSet, entry: &LyricsUndoEntry) -> Result<bool, GatedFsError> {
+        let path = Path::new(&entry.path);
+        if entry.kind == LyricsUndoJournal::INSIDE {
+            if !gated_fs::exists(passes, path)? || !self.may_write_inside_with_pass(passes, path)? {
+                return Ok(false);
+            }
+            match self
+                .tags
+                .write_lyrics_with_pass(passes, path, entry.before.as_deref())?
+            {
+                Ok(()) => {
+                    self.scan_soon();
+                    return Ok(true);
+                }
+                Err(error) => {
+                    warn!("Could not put back the lyrics of {}: {error}", entry.path);
+                    return Ok(false);
+                }
+            }
+        }
+        let ours = if ends_with_ignore_case(&entry.path, ".lrc") {
+            is_octos_with_pass(passes, path)?
+        } else {
+            gated_fs::exists(passes, path)?
+        };
+        if !ours {
+            return Ok(false);
+        }
+        let res = match &entry.before {
+            None => gated_fs::remove_file(passes, path),
+            Some(before) => gated_fs::write(passes, path, before.as_bytes()).map(|_| ()),
+        };
+        match res {
+            Ok(()) => Ok(true),
+            Err(err) if is_gate_or_lost_disk(&err) => Err(err),
+            Err(error) => {
+                warn!("Could not put back the lyrics of {}: {error}", entry.path);
+                Ok(false)
+            }
+        }
+    }
+
+    fn may_write_inside_with_pass(&self, passes: &PassSet, audio_path: &Path) -> Result<bool, GatedFsError> {
+        may_write_inside_for_tags_with_pass(self.tags.as_ref(), passes, audio_path)
+    }
+
+    async fn write_file_with_pass(
+        passes: &PassSet,
+        stem: &Path,
+        found: &LyricsResult,
+    ) -> Result<(), GatedFsError> {
+        let (target, content) = if found.has_synced() {
+            let text = found.synced.as_deref().unwrap_or("").replace("\r\n", "\n");
+            (
+                with_suffix(stem, ".lrc"),
+                format!("{OCTO_MARK}\n{}\n", text.trim()),
+            )
+        } else {
+            let text = found.plain.as_deref().unwrap_or("").replace("\r\n", "\n");
+            (with_suffix(stem, ".txt"), format!("{}\n", text.trim()))
+        };
+        let child = passes.for_child();
+        gated_fs::run_blocking(move || gated_fs::write(&child, &target, content.as_bytes()).map(|_| ())).await
+    }
+
     /// Whether Octo may write inside the song: the tags hold no lyrics, or Octo's.
     fn may_write_inside(&self, audio_path: &Path) -> bool {
         match self.tags.read_lyrics(audio_path) {
@@ -928,6 +1516,150 @@ impl LyricsSidecarWriter {
             }
         });
     }
+}
+
+fn song_lyrics_for_tags_with_pass(
+    tags: &dyn LyricsTagAccess,
+    passes: &PassSet,
+    audio_path: &Path,
+) -> Result<SongLyrics, GatedFsError> {
+    let stem = song_lyrics::stem(audio_path);
+    let lrc = with_suffix(&stem, ".lrc");
+    if gated_fs::exists(passes, &lrc)? {
+        let text = read_text_with_pass(passes, &lrc)?;
+        let octos = text.as_deref().is_some_and(first_line_is_octos);
+        return Ok(SongLyrics::new(
+            SongLyricsPlace::Beside,
+            SongLyrics::timing_of(text.as_deref()),
+            octos,
+            false,
+        ));
+    }
+    let txt = with_suffix(&stem, ".txt");
+    if gated_fs::exists(passes, &txt)? {
+        let text = read_text_with_pass(passes, &txt)?;
+        return Ok(SongLyrics::new(
+            SongLyricsPlace::Beside,
+            SongLyrics::timing_of(text.as_deref()),
+            false,
+            false,
+        ));
+    }
+    if has_other_lyrics_file_with_pass(passes, &stem)? {
+        return Ok(SongLyrics::new(
+            SongLyricsPlace::Beside,
+            SongLyrics::timing_of(None),
+            false,
+            true,
+        ));
+    }
+    let inside = tags.read_lyrics_with_pass(passes, audio_path)?.ok().flatten();
+    let Some(inside) = inside.filter(|text| !is_null_or_white_space(Some(text))) else {
+        return Ok(SongLyrics::NOTHING);
+    };
+    Ok(SongLyrics::new(
+        SongLyricsPlace::Inside,
+        SongLyrics::timing_of(Some(&inside)),
+        SongLyrics::is_octos_text(&inside),
+        false,
+    ))
+}
+
+fn may_write_inside_for_tags_with_pass(
+    tags: &dyn LyricsTagAccess,
+    passes: &PassSet,
+    audio_path: &Path,
+) -> Result<bool, GatedFsError> {
+    match tags.read_lyrics_with_pass(passes, audio_path)? {
+        Ok(Some(text)) if !is_null_or_white_space(Some(&text)) => Ok(SongLyrics::is_octos_text(&text)),
+        Ok(_) => Ok(true),
+        Err(_) => Ok(false),
+    }
+}
+
+fn tag_lyrics_for_tags_with_pass(
+    tags: &dyn LyricsTagAccess,
+    passes: &PassSet,
+    audio_path: &Path,
+) -> Result<Option<String>, GatedFsError> {
+    Ok(tags
+        .read_lyrics_with_pass(passes, audio_path)?
+        .ok()
+        .flatten()
+        .filter(|text| !text.is_empty()))
+}
+
+fn write_inside_for_tags_with_pass(
+    tags: &dyn LyricsTagAccess,
+    passes: &PassSet,
+    audio_path: &Path,
+    found: &LyricsResult,
+) -> Result<bool, GatedFsError> {
+    let text = if found.has_synced() {
+        found.synced.as_deref()
+    } else {
+        found.plain.as_deref()
+    }
+    .unwrap_or("")
+    .replace("\r\n", "\n");
+    match tags.write_lyrics_with_pass(passes, audio_path, Some(&format!("{OCTO_MARK}\n{}", text.trim())))? {
+        Ok(()) => Ok(true),
+        Err(error) => {
+            warn!("Could not write lyrics inside {}: {error}", audio_path.display());
+            Ok(false)
+        }
+    }
+}
+
+fn is_gate_or_lost_disk(err: &GatedFsError) -> bool {
+    err.is_stale() || err.is_needs_gate() || err.as_root_file().is_some_and(RootFileError::is_lost_disk)
+}
+
+fn gated_to_exit(err: GatedFsError) -> Exit {
+    match err {
+        GatedFsError::Stale(target) => Exit::Stale(target),
+        GatedFsError::NeedsGate(target) => Exit::NeedsGate(target),
+        other => Exit::Judge(other.into_anyhow()),
+    }
+}
+
+fn first_line_is_octos(text: &str) -> bool {
+    let first = text.split(['\r', '\n']).next().unwrap_or("");
+    first.trim().trim_start_matches('\u{FEFF}') == OCTO_MARK
+}
+
+fn read_text_with_pass(passes: &PassSet, path: &Path) -> Result<Option<String>, GatedFsError> {
+    match gated_fs::read(passes, path) {
+        Ok(bytes) => Ok(Some(utf8_text(&bytes))),
+        Err(err) if is_gate_or_lost_disk(&err) => Err(err),
+        Err(_) => Ok(None),
+    }
+}
+
+fn is_octos_with_pass(passes: &PassSet, lrc_path: &Path) -> Result<bool, GatedFsError> {
+    Ok(read_text_with_pass(passes, lrc_path)?
+        .as_deref()
+        .is_some_and(first_line_is_octos))
+}
+
+fn has_other_lyrics_file_with_pass(passes: &PassSet, stem: &Path) -> Result<bool, GatedFsError> {
+    for extension in SongLyrics::OTHER_EXTENSIONS {
+        if gated_fs::exists(passes, with_suffix(stem, extension))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn may_write_beside_with_pass(passes: &PassSet, stem: &Path, timed: bool) -> Result<bool, GatedFsError> {
+    if has_other_lyrics_file_with_pass(passes, stem)? {
+        return Ok(false);
+    }
+    let lrc = with_suffix(stem, ".lrc");
+    if timed {
+        return Ok(!gated_fs::exists(passes, &lrc)? || is_octos_with_pass(passes, &lrc)?);
+    }
+    Ok(!gated_fs::exists(passes, &lrc)? && !gated_fs::exists(passes, with_suffix(stem, ".txt"))?)
 }
 
 /// Whether `s` ends with `suffix`, ignoring case.

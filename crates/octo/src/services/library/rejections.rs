@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use octo_core::common::dotnet::is_blank;
 use parking_lot::Mutex;
@@ -13,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::services::cover_art::RejectedCovers;
+use crate::services::gate::{UNROOTED, UnrootedGuard, gated_fs};
 use crate::services::state_file;
 
 /// The file's shape. Pictures are kept by their SHA-256 (hex), and, beside it, by how they look
@@ -28,6 +30,8 @@ struct Rejections {
 /// The rejected lyrics and covers, on disk when a path is given.
 pub struct RejectionStore {
     path: Option<PathBuf>,
+    _unrooted: Option<UnrootedGuard<'static>>,
+    save_lock: Arc<tokio::sync::Mutex<()>>,
     state: Mutex<Rejections>,
 }
 
@@ -35,10 +39,82 @@ impl RejectionStore {
     /// `path` None (or blank) keeps everything in memory only.
     pub fn new(path: Option<PathBuf>) -> Self {
         let path = path.filter(|path| !is_blank(&path.to_string_lossy()));
+        let unrooted = path.as_deref().map(allow_parent_dir);
         let state = path.as_deref().map(load).unwrap_or_default();
         Self {
             path,
+            _unrooted: unrooted,
+            save_lock: Arc::new(tokio::sync::Mutex::new(())),
             state: Mutex::new(state),
+        }
+    }
+
+    /// Async [`Self::reject_lyrics`]: saves through `gated_fs::unrooted` on a blocking thread and
+    /// rolls back in-memory state if the save fails.
+    pub async fn reject_lyrics_async(&self, song_id: &str, candidate_id: &str) -> bool {
+        if song_id.trim().is_empty() || candidate_id.trim().is_empty() {
+            return false;
+        }
+        let _saving = self.save_lock.lock().await;
+        let (before, json) = {
+            let mut state = self.state.lock();
+            let before = state.clone();
+            let added = state
+                .lyrics
+                .entry(song_id.to_string())
+                .or_default()
+                .insert(candidate_id.to_string());
+            if !added {
+                return true;
+            }
+            let json = octo_core::json::to_string(&*state);
+            (before, json)
+        };
+        self.finish_async_save(before, json).await
+    }
+
+    /// Async [`Self::reject_cover`]: saves through `gated_fs::unrooted` on a blocking thread and
+    /// rolls back in-memory state if the save fails.
+    pub async fn reject_cover_async(&self, album_key: &str, sha256: &[u8; 32], looks: Option<u64>) -> bool {
+        if album_key.trim().is_empty() {
+            return false;
+        }
+        let _saving = self.save_lock.lock().await;
+        let (before, json) = {
+            let mut state = self.state.lock();
+            let before = state.clone();
+            let mut added = state
+                .covers
+                .entry(album_key.to_string())
+                .or_default()
+                .insert(hex::encode(sha256));
+            if let Some(looks) = looks {
+                added |= state
+                    .cover_looks
+                    .entry(album_key.to_string())
+                    .or_default()
+                    .insert(format!("{looks:016x}"));
+            }
+            if !added {
+                return true;
+            }
+            let json = octo_core::json::to_string(&*state);
+            (before, json)
+        };
+        self.finish_async_save(before, json).await
+    }
+
+    async fn finish_async_save(&self, before: Rejections, json: String) -> bool {
+        let Some(path) = self.path.clone() else {
+            return true;
+        };
+        match gated_fs::unrooted(path, move |p| state_file::save_atomic(p, &json)).await {
+            Ok(()) => true,
+            Err(error) => {
+                warn!("rejected lyrics and covers could not be written: {error}");
+                *self.state.lock() = before;
+                false
+            }
         }
     }
 
@@ -129,7 +205,7 @@ impl RejectionStore {
             return true;
         };
         let json = octo_core::json::to_string(state);
-        match state_file::save_atomic(path, &json) {
+        match gated_fs::unrooted_sync(path, |p| state_file::save_atomic(p, &json)) {
             Ok(()) => true,
             Err(error) => {
                 warn!("rejected lyrics and covers could not be written: {error}");
@@ -137,6 +213,14 @@ impl RejectionStore {
             }
         }
     }
+}
+
+fn allow_parent_dir(path: &std::path::Path) -> UnrootedGuard<'static> {
+    let dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(path);
+    UNROOTED.allow(dir)
 }
 
 /// Unreadable rejections are none, never a failure to start. A file that does not read is set
@@ -147,10 +231,11 @@ fn load(path: &std::path::Path) -> Rejections {
             .unwrap_or_else(|error| {
                 let mut aside = path.as_os_str().to_owned();
                 aside.push(".bad");
-                match std::fs::rename(path, &aside) {
+                let aside_path = PathBuf::from(&aside);
+                match gated_fs::unrooted_rename(path, &aside_path) {
                     Ok(()) => warn!(
                         "rejected lyrics and covers could not be read: {error}; the file was kept as {}",
-                        std::path::Path::new(&aside).display()
+                        aside_path.display()
                     ),
                     Err(rename) => warn!(
                         "rejected lyrics and covers could not be read: {error}; nor set aside: {rename}"
@@ -250,5 +335,31 @@ mod tests {
         std::fs::remove_dir_all(&path).expect("cleared");
         assert!(store.reject_lyrics("nd-1", "lrclib:7"));
         assert!(store.rejected_lyrics("nd-1").contains("lrclib:7"));
+    }
+
+    #[tokio::test]
+    async fn unrooted_guard_refuses_rejections_under_a_gated_root() {
+        use crate::services::gate::{Roots, gated_fs};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let music = dir.path().join("music");
+        let pool = dir.path().join("pool");
+        std::fs::create_dir_all(&music).expect("music");
+        std::fs::create_dir_all(&pool).expect("pool");
+
+        let _roots_guard = gated_fs::set_live_roots_guard(Roots::new(&music, Some(pool.as_path())));
+
+        let bad_path = music.join("rejections.json");
+        let store = RejectionStore::new(Some(bad_path.clone()));
+        assert!(!store.reject_lyrics("nd-1", "lrclib:7"));
+        assert!(store.rejected_lyrics("nd-1").is_empty());
+        assert!(!store.reject_lyrics_async("nd-1", "lrclib:7").await);
+        assert!(store.rejected_lyrics("nd-1").is_empty());
+        assert!(!bad_path.exists());
+
+        let ok_path = dir.path().join("config").join("rejections.json");
+        let ok_store = RejectionStore::new(Some(ok_path.clone()));
+        assert!(ok_store.reject_lyrics_async("nd-1", "lrclib:7").await);
+        assert!(ok_path.exists());
     }
 }

@@ -116,7 +116,22 @@ impl KeptIdentityTags {
     /// when the file names none.
     pub fn read(path: &Path, navidrome_album_artist: Option<&str>) -> Option<KeptIdentity> {
         let file = TagFile::open(path).ok()?;
-        let view = Self::navidrome_view(&file);
+        Some(Self::read_file(&file, path, navidrome_album_artist))
+    }
+
+    /// Reads the original's identity from an already-open readable file handle.
+    pub fn read_handle(
+        path: &Path,
+        reader: &mut std::fs::File,
+        navidrome_album_artist: Option<&str>,
+    ) -> Option<KeptIdentity> {
+        let file = TagFile::open_handle(path, reader).ok()?;
+        Some(Self::read_file(&file, path, navidrome_album_artist))
+    }
+
+    /// Reads the original's identity from an already-parsed [`TagFile`].
+    pub fn read_file(file: &TagFile, path: &Path, navidrome_album_artist: Option<&str>) -> KeptIdentity {
+        let view = Self::navidrome_view(file);
         let mut album_artist = values(&view, &ALBUM_ARTIST_KEYS);
         let album_artists = values(&view, &ALBUM_ARTISTS_KEYS);
         // No album artist tag: Navidrome made one up, and that name is what its album id
@@ -125,10 +140,10 @@ impl KeptIdentityTags {
             album_artist = vec![Self::fallback_album_artist(
                 &view,
                 navidrome_album_artist,
-                extras::is_compilation(&file),
+                extras::is_compilation(file),
             )];
         }
-        Some(KeptIdentity {
+        KeptIdentity {
             // No title tag: Navidrome titles it by its file name, which the replacement keeps.
             title: values(&view, &TITLE_KEYS)
                 .into_iter()
@@ -151,15 +166,33 @@ impl KeptIdentityTags {
             track_count: file.track_count(),
             disc: file.disc(),
             disc_count: file.disc_count(),
-            compilation: extras::is_compilation(&file),
-        })
+            compilation: extras::is_compilation(file),
+        }
     }
 
     /// Overwrite the replacement's identity with the original's and remove what the original
     /// lacked. Cover, ReplayGain, lyrics, genre, ISRC, label and recording id stay.
     pub fn apply(path: &Path, identity: &KeptIdentity) -> Result<(), TagError> {
         let mut file = TagFile::open(path)?;
-        remove(&mut file);
+        Self::apply_to_file(&mut file, identity);
+        file.save()
+    }
+
+    /// Applies `identity` and saves through an already-open read-write handle without reopening
+    /// `path`.
+    pub fn apply_handle(
+        path: &Path,
+        handle: &mut std::fs::File,
+        identity: &KeptIdentity,
+    ) -> Result<(), TagError> {
+        let mut file = TagFile::open_handle(path, handle)?;
+        Self::apply_to_file(&mut file, identity);
+        file.save_to_handle(handle)
+    }
+
+    /// Mutates an in-memory [`TagFile`] to carry `identity`.
+    pub fn apply_to_file(file: &mut TagFile, identity: &KeptIdentity) {
+        remove(file);
         if let Some(id3) = &mut file.id3v2 {
             id3.remove_frames("TDRL");
             // Version 3 holds one album artist per frame; several need version 4.
@@ -181,18 +214,13 @@ impl KeptIdentityTags {
         file.set_track_count(identity.track_count);
         file.set_disc(identity.disc);
         file.set_disc_count(identity.disc_count);
-        extras::set_compilation(&mut file, identity.compilation);
-        extras::set_exact(&mut file, TagFields::ALBUM_ARTISTS, &identity.album_artists);
+        extras::set_compilation(file, identity.compilation);
+        extras::set_exact(file, TagFields::ALBUM_ARTISTS, &identity.album_artists);
         let version: Vec<String> = identity.album_version.iter().cloned().collect();
-        extras::set_exact(&mut file, TagFields::ALBUM_VERSION, &version);
-        extras::set_text(
-            &mut file,
-            TagFields::RELEASE_DATE,
-            identity.release_date.as_deref(),
-        );
-        extras::set_text(&mut file, TagFields::ALBUM_ID, identity.album_id.as_deref());
-        extras::set_release_track_id(&mut file, identity.release_track_id.as_deref());
-        file.save()
+        extras::set_exact(file, TagFields::ALBUM_VERSION, &version);
+        extras::set_text(file, TagFields::RELEASE_DATE, identity.release_date.as_deref());
+        extras::set_text(file, TagFields::ALBUM_ID, identity.album_id.as_deref());
+        extras::set_release_track_id(file, identity.release_track_id.as_deref());
     }
 
     /// Navidrome's two persistent ids' inputs as one string: equal strings, equal ids.

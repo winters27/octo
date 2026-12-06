@@ -19,6 +19,7 @@ use tracing::{info, warn};
 
 use super::lyrics_service::LyricsService;
 use super::memory_cache::MemoryCache;
+use crate::services::gate::{UNROOTED, UnrootedGuard, gated_fs};
 use crate::services::state_file;
 
 /// The pins by song id, enumerated in insertion order, except that a removed entry's slot is
@@ -77,6 +78,8 @@ impl Pins {
 /// file, since a pin is a deliberate act that happens a few times a day at most.
 pub struct LyricsChoiceStore {
     path: Option<PathBuf>,
+    _unrooted: Option<UnrootedGuard<'static>>,
+    save_lock: Arc<tokio::sync::Mutex<()>>,
     pins: Mutex<Pins>,
 }
 
@@ -84,9 +87,12 @@ impl LyricsChoiceStore {
     /// `path` None (or blank) keeps the pins in memory only.
     pub fn new(path: Option<PathBuf>) -> Self {
         let path = path.filter(|path| !is_blank(&path.to_string_lossy()));
+        let unrooted = path.as_deref().map(allow_parent_dir);
         let pins = path.as_deref().map(load).unwrap_or_default();
         Self {
             path,
+            _unrooted: unrooted,
+            save_lock: Arc::new(tokio::sync::Mutex::new(())),
             pins: Mutex::new(pins),
         }
     }
@@ -158,6 +164,19 @@ impl LyricsChoiceStore {
         self.save(&pins);
     }
 
+    /// Async [`Self::set`]: writes the choices file through `gated_fs::unrooted` on a blocking
+    /// thread.
+    pub async fn set_async(&self, pin: LyricsPin) {
+        let _saving = self.save_lock.lock().await;
+        let json = {
+            let mut pins = self.pins.lock();
+            pins.set(pin);
+            let values: Vec<&LyricsPin> = pins.values().collect();
+            octo_core::json::to_string(&values)
+        };
+        self.save_json_async(json).await;
+    }
+
     pub fn remove(&self, song_id: &str) -> bool {
         let mut pins = self.pins.lock();
         if !pins.remove(song_id) {
@@ -167,16 +186,80 @@ impl LyricsChoiceStore {
         true
     }
 
+    /// Async [`Self::remove`]: writes the choices file through `gated_fs::unrooted` on a blocking
+    /// thread.
+    pub async fn remove_async(&self, song_id: &str) -> bool {
+        let _saving = self.save_lock.lock().await;
+        let json = {
+            let mut pins = self.pins.lock();
+            if !pins.remove(song_id) {
+                return false;
+            }
+            let values: Vec<&LyricsPin> = pins.values().collect();
+            octo_core::json::to_string(&values)
+        };
+        self.save_json_async(json).await;
+        true
+    }
+
+    /// Async [`Self::remove_by_name`]: writes the choices file through `gated_fs::unrooted` on a
+    /// blocking thread.
+    pub async fn remove_by_name_async(&self, artist: Option<&str>, title: Option<&str>) -> bool {
+        let (artist, title) = (artist.unwrap_or(""), title.unwrap_or(""));
+        if SongIdentity::key(artist).is_empty() || SongIdentity::key(title).is_empty() {
+            return false;
+        }
+        let want = SongIdentity::match_key(artist, title);
+        let _saving = self.save_lock.lock().await;
+        let json = {
+            let mut pins = self.pins.lock();
+            let ids: Vec<String> = pins
+                .values()
+                .filter(|pin| match_key(pin) == want && !other_remix(pin, title))
+                .map(|pin| pin.song_id.clone())
+                .collect();
+            if ids.is_empty() {
+                return false;
+            }
+            for id in &ids {
+                pins.remove(id);
+            }
+            let values: Vec<&LyricsPin> = pins.values().collect();
+            octo_core::json::to_string(&values)
+        };
+        self.save_json_async(json).await;
+        true
+    }
+
+    async fn save_json_async(&self, json: String) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        if let Err(error) =
+            gated_fs::unrooted(path, move |p| state_file::write_atomic(p, json.as_bytes())).await
+        {
+            warn!("lyrics choices could not be written: {error}");
+        }
+    }
+
     fn save(&self, pins: &Pins) {
         let Some(path) = &self.path else {
             return;
         };
         let values: Vec<&LyricsPin> = pins.values().collect();
         let json = octo_core::json::to_string(&values);
-        if let Err(error) = state_file::write_atomic(path, json.as_bytes()) {
+        if let Err(error) = gated_fs::unrooted_sync(path, |p| state_file::write_atomic(p, json.as_bytes())) {
             warn!("lyrics choices could not be written: {error}");
         }
     }
+}
+
+fn allow_parent_dir(path: &Path) -> UnrootedGuard<'static> {
+    let dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(path);
+    UNROOTED.allow(dir)
 }
 
 /// Whether the pin is for a remix credited to someone else than the title's: the name key says
@@ -408,17 +491,19 @@ impl LyricsChoiceService {
         if !lyrics.has_synced() && !lyrics.has_plain() {
             return false;
         }
-        self.store.set(LyricsPin::new(
-            song_id,
-            candidate_id,
-            Some(lyrics.source.clone()),
-            lyrics.synced.clone(),
-            lyrics.plain.clone(),
-            artist.map(str::to_string),
-            title.map(str::to_string),
-            who.map(str::to_string),
-            Utc::now(),
-        ));
+        self.store
+            .set_async(LyricsPin::new(
+                song_id,
+                candidate_id,
+                Some(lyrics.source.clone()),
+                lyrics.synced.clone(),
+                lyrics.plain.clone(),
+                artist.map(str::to_string),
+                title.map(str::to_string),
+                who.map(str::to_string),
+                Utc::now(),
+            ))
+            .await;
         info!(
             "Lyrics for '{} - {}' pinned to {candidate_id} by {}",
             artist.unwrap_or(""),
@@ -448,6 +533,35 @@ impl LyricsChoiceService {
         );
     }
 
+    /// Async [`Self::hide`]: saves through `gated_fs::unrooted` on a blocking thread.
+    pub async fn hide_async(
+        &self,
+        song_id: &str,
+        artist: Option<&str>,
+        title: Option<&str>,
+        who: Option<&str>,
+    ) {
+        self.store
+            .set_async(LyricsPin::new(
+                song_id,
+                LyricsPin::HIDDEN,
+                None,
+                None,
+                None,
+                artist.map(str::to_string),
+                title.map(str::to_string),
+                who.map(str::to_string),
+                Utc::now(),
+            ))
+            .await;
+        info!(
+            "Lyrics for '{} - {}' hidden by {}",
+            artist.unwrap_or(""),
+            title.unwrap_or(""),
+            who.unwrap_or("the dashboard")
+        );
+    }
+
     /// `Clear(songId)`.
     pub fn clear(&self, song_id: &str) -> bool {
         self.store.remove(song_id)
@@ -459,6 +573,13 @@ impl LyricsChoiceService {
         // Both run: `|` does not short-circuit.
         let by_id = self.store.remove(song_id);
         let by_name = self.store.remove_by_name(artist, title);
+        by_id | by_name
+    }
+
+    /// Async [`Self::clear_song`]: saves through `gated_fs::unrooted` on a blocking thread.
+    pub async fn clear_song_async(&self, song_id: &str, artist: Option<&str>, title: Option<&str>) -> bool {
+        let by_id = self.store.remove_async(song_id).await;
+        let by_name = self.store.remove_by_name_async(artist, title).await;
         by_id | by_name
     }
 }
@@ -680,5 +801,34 @@ mod tests {
         assert!(store.get("old").is_none() && store.get("new").is_none());
         assert!(store.get("live").is_some());
         assert!(!store.remove_by_name(None, Some("Too Good")));
+    }
+
+    #[tokio::test]
+    async fn lyrics_choice_store_async_save_routes_through_unrooted_and_refuses_gated_root() {
+        use crate::services::gate::{Roots, gated_fs};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let music = dir.path().join("music");
+        let pool = dir.path().join("pool");
+        std::fs::create_dir_all(&music).expect("music");
+        std::fs::create_dir_all(&pool).expect("pool");
+
+        let _roots_guard = gated_fs::set_live_roots_guard(Roots::new(&music, Some(pool.as_path())));
+
+        let bad_path = music.join("lyrics-choices.json");
+        let bad_store = LyricsChoiceStore::new(Some(bad_path.clone()));
+        bad_store
+            .set_async(pin("s1", "kugou:1", "A", "T", Utc::now()))
+            .await;
+        assert!(!bad_path.exists());
+
+        let ok_path = dir.path().join("config").join("lyrics-choices.json");
+        let ok_store = LyricsChoiceStore::new(Some(ok_path.clone()));
+        ok_store
+            .set_async(pin("s1", "kugou:1", "A", "T", Utc::now()))
+            .await;
+        assert!(ok_path.exists());
+        assert!(ok_store.remove_async("s1").await);
+        assert!(LyricsChoiceStore::new(Some(ok_path)).get("s1").is_none());
     }
 }

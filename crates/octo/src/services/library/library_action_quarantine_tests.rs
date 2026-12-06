@@ -2022,3 +2022,77 @@ fn an_older_note_takes_its_words_from_its_journal_row_else_its_tags_else_its_nam
     assert!(reads.iter().all(|read| *read == cover_free), "{reads:?}");
     assert_ne!(cover_free, format!("{:?}", ParseOptions::new()));
 }
+
+#[tokio::test]
+async fn quarantine_with_pass_stamps_action_id_and_revealing_to_and_refuses_stale_pass() {
+    use crate::services::gate::{GateCancel, PointOneOutcome, Target, TargetSet, TestGate};
+
+    let f = Fixture::new();
+    let pool = f._dir.path().join("pool");
+    std::fs::create_dir_all(&pool).expect("pool");
+    let quarantine = default_quarantine();
+    let song = f.write_track("Artist/Song.flac", 11);
+
+    let gate = TestGate::new(Path::new(&f.root), &pool);
+    let mut unlocked = gate.mint_unlocked();
+    let pass = match gate
+        .gate
+        .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+        .await
+    {
+        PointOneOutcome::Pass(p) => p.into_passes(),
+        other => panic!("expected fresh pass, got {other:?}"),
+    };
+
+    let moved = quarantine
+        .move_file_with_pass(
+            &pass,
+            &song,
+            &f.root,
+            LibraryAction::WrongSong,
+            "alice",
+            Some("act-test-123"),
+        )
+        .expect("move_file_with_pass");
+    assert!(moved.moved, "{:?}", moved.error);
+    let trashed = moved.quarantine_path.expect("quarantine path");
+
+    let note = quarantine
+        .read_note_with_pass(&pass, &trashed)
+        .expect("read_note")
+        .expect("parse")
+        .expect("present");
+    assert_eq!(note.action_id.as_deref(), Some("act-test-123"));
+    assert_eq!(note.revealing_to, None);
+
+    let reveal_target = combine(&f.root, "Artist/Song.flac");
+    quarantine
+        .write_revealing_to_with_pass(&pass, &trashed, &reveal_target)
+        .expect("write_revealing_to");
+    let updated = quarantine
+        .read_note_with_pass(&pass, &trashed)
+        .expect("read_note")
+        .expect("parse")
+        .expect("present");
+    assert_eq!(updated.revealing_to.as_deref(), Some(reveal_target.as_str()));
+
+    gate.gate.bump_epoch_for_tests(Target::MusicRoot);
+    let err = quarantine
+        .restore_with_pass(&pass, &trashed, Some(&f.root))
+        .expect_err("stale pass refused");
+    assert!(err.is_stale(), "{err:?}");
+
+    let fresh = match gate
+        .gate
+        .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+        .await
+    {
+        PointOneOutcome::Pass(p) => p.into_passes(),
+        other => panic!("expected fresh pass 2, got {other:?}"),
+    };
+    let restored = quarantine
+        .restore_with_pass(&fresh, &trashed, Some(&f.root))
+        .expect("restored");
+    assert!(restored.moved, "{:?}", restored.error);
+    assert!(Path::new(&song.absolute_path).exists());
+}

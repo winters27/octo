@@ -45,14 +45,15 @@ use super::library_action_journal::{
     QueuedActionDownload, StoredActionState, action_name, denied_to_peer, ledger_time_to_utc, open_key_of,
     path_source_to_resolution, root_to_target, target_to_root, utc_to_ledger_time,
 };
-use super::library_action_quarantine::LibraryActionQuarantine;
+use super::library_action_quarantine::{LibraryActionQuarantine, QuarantineResult};
 use super::navidrome_song_path_resolver::get_full_path;
 use super::notice_queue::NoticeQueue;
 use super::rejections::RejectionStore;
 use super::replacement_handoff::{
-    BeforeReveal, OnRevealed, ReplacementHandoff, ReplacementRejectedException,
+    BeforeReveal, BeforeRevealWithPass, MarkRevealing, OnRevealed, ReplacementHandoff,
+    ReplacementRejectedException,
 };
-use super::stamp_written::{StampTarget, Stamper, same_second, time_of};
+use super::stamp_written::{StampTarget, Stamper, same_second, time_of_with_pass};
 use super::upgrade_queue::{KEPT_BUSY, KeptFor, KeptRechecks, MornyeHold, OriginalSound};
 use super::upgrade_sources::{SourcesOut, UpgradeSources};
 use super::{EditWritten, NavidromeSongPathResolver, ResolvedSongFile};
@@ -60,11 +61,11 @@ use crate::services::common::MusicFolder;
 use crate::services::common::download_picks::AnywaySong;
 use crate::services::common::{SoundDeny, StarOnArrival, TrackAcquisitionQueue};
 use crate::services::cover_art::{CoverUpgradeWorker, RejectedCovers};
-use crate::services::family::store_file;
 use crate::services::fingerprint::acoust_id_rate_limiter::LookupClass;
 use crate::services::fingerprint::heard_master_check::{HeardAudio, HeardMasterCheck};
 use crate::services::gate::{
-    GateCancel, GateParts, Locks, LoopOutcome, PlacementGate, Target, TargetSet, Unlocked,
+    Exit, GateCancel, GateParts, GatedFsError, Locks, LoopOutcome, PassSet, PlacementGate, RootFileError,
+    Target, TargetSet, Unlocked, gated_fs,
 };
 use crate::services::library::library_tag_edits::{self, song_tag_fields};
 use crate::services::library::replacement_handoff::ArrivedTags;
@@ -847,24 +848,58 @@ fn extension(path: &str) -> String {
     }
 }
 
+const MISSING_TICKS: i64 = 504_911_232_000_000_000;
+
 /// The file's last write time in 100 ns ticks: 1601-01-01 for a file that is not there.
 fn last_write_ticks(path: &str) -> i64 {
-    const MISSING: i64 = 504_911_232_000_000_000;
     std::fs::metadata(path)
         .and_then(|m| m.modified())
         .map(|modified| dotnet_ticks(chrono::DateTime::<Utc>::from(modified)))
-        .unwrap_or(MISSING)
+        .unwrap_or(MISSING_TICKS)
+}
+
+/// Pass-gated [`last_write_ticks`]: reads modified time through `gated_fs::stat`, propagating
+/// stale passes, missing target passes, and lost-disk errors.
+fn last_write_ticks_with_pass(passes: &PassSet, path: &str) -> Result<i64, GatedFsError> {
+    match gated_fs::stat(passes, path) {
+        Ok(stat) => Ok(stat
+            .modified_system_time()
+            .map(|modified| dotnet_ticks(chrono::DateTime::<Utc>::from(modified)))
+            .unwrap_or(MISSING_TICKS)),
+        Err(err) if err.is_not_found() => Ok(MISSING_TICKS),
+        Err(err) => Err(err),
+    }
+}
+
+fn gated_to_exit(err: GatedFsError) -> Exit {
+    match err {
+        GatedFsError::Stale(target) => Exit::Stale(target),
+        GatedFsError::NeedsGate(target) => Exit::NeedsGate(target),
+        other => Exit::Judge(other.into_anyhow()),
+    }
+}
+
+fn exit_from_anyhow(err: anyhow::Error) -> Exit {
+    if let Some(gated) = err.downcast_ref::<GatedFsError>() {
+        match gated {
+            GatedFsError::Stale(target) => return Exit::Stale(*target),
+            GatedFsError::NeedsGate(target) => return Exit::NeedsGate(*target),
+            _ => {}
+        }
+    }
+    Exit::Judge(err)
+}
+
+fn is_gate_or_lost_disk_anyhow(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<GatedFsError>().is_some_and(|e| {
+        e.is_stale() || e.is_needs_gate() || e.as_root_file().is_some_and(RootFileError::is_lost_disk)
+    }) || err
+        .downcast_ref::<RootFileError>()
+        .is_some_and(RootFileError::is_lost_disk)
 }
 
 fn file_exists(path: &str) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file())
-}
-
-fn try_delete(path: &str) {
-    if file_exists(path) {
-        // Best effort.
-        let _ = std::fs::remove_file(path);
-    }
 }
 
 fn describe(action: LibraryAction) -> &'static str {
@@ -1839,7 +1874,7 @@ impl LibraryActionExecutor {
             }
         };
 
-        let Some(resolved) = resolved else {
+        let Some((resolved, initial_last_write)) = resolved else {
             let detail = "Could not work out which file this is, so nothing was touched.";
             let outcome = LibraryActionOutcome::said(LibraryActionState::Unresolved, detail);
             let facts = Facts {
@@ -1866,6 +1901,7 @@ impl LibraryActionExecutor {
         if request.action.leaves_the_audio() {
             self.run_answer_worker(
                 unlocked,
+                targets,
                 &inbox,
                 worker_id,
                 &mut input,
@@ -1878,8 +1914,7 @@ impl LibraryActionExecutor {
             return;
         }
 
-        let mut fingerprint =
-            LibraryActionJournal::fingerprint(resolved.size_bytes, last_write_ticks(&resolved.absolute_path));
+        let mut fingerprint = LibraryActionJournal::fingerprint(resolved.size_bytes, initial_last_write);
         if request.picked {
             fingerprint.push_str(PICK_SUFFIX);
         }
@@ -2034,7 +2069,16 @@ impl LibraryActionExecutor {
 
         if request.action == LibraryAction::Delete {
             match self
-                .execute_delete_move(&action_id, worker_id, &inbox, &request, &resolved, &music_root)
+                .execute_delete_move(
+                    unlocked,
+                    targets,
+                    &action_id,
+                    worker_id,
+                    &inbox,
+                    &request,
+                    &resolved,
+                    &music_root,
+                )
                 .await
             {
                 Ok((del_outcome, del_quarantine)) => {
@@ -2064,12 +2108,14 @@ impl LibraryActionExecutor {
             let done = self
                 .reacquire_with_driver(
                     unlocked,
+                    targets,
                     &action_id,
                     worker_id,
                     &inbox,
                     &star_request,
                     &resolved,
                     &music_root,
+                    initial_last_write,
                 )
                 .await;
             outcome = done.outcome.clone();
@@ -2105,7 +2151,13 @@ impl LibraryActionExecutor {
                     .await;
                 if let Some(song) = tail_request.anyway.as_ref().filter(|song| song.retitle) {
                     executor
-                        .retitle(&original, &new_path_for_tail, song, arrived.as_ref())
+                        .retitle_unlocked(
+                            &mut tail_unlocked,
+                            &original,
+                            &new_path_for_tail,
+                            song,
+                            arrived.as_ref(),
+                        )
                         .await;
                 }
             });
@@ -2138,6 +2190,7 @@ impl LibraryActionExecutor {
     async fn run_answer_worker(
         self: &Arc<Self>,
         unlocked: &mut Unlocked,
+        targets: TargetSet,
         inbox: &MailboxSend<DriverMsg>,
         worker_id: WorkerId,
         input: &mut RootSignal<WorkerInput>,
@@ -2215,8 +2268,14 @@ impl LibraryActionExecutor {
         };
 
         let outcome = match request.action {
-            LibraryAction::WrongLyrics => Self::wrong_lyrics(answers, request, resolved).await,
-            LibraryAction::WrongCover => Self::wrong_cover(answers, resolved).await,
+            LibraryAction::WrongLyrics => {
+                self.wrong_lyrics_unlocked(unlocked, targets, inbox, worker_id, answers, request, resolved)
+                    .await
+            }
+            LibraryAction::WrongCover => {
+                self.wrong_cover_unlocked(unlocked, targets, inbox, worker_id, answers, resolved)
+                    .await
+            }
             _ => unreachable!("leaves_the_audio only matches WrongLyrics and WrongCover"),
         };
         if outcome.state == LibraryActionState::Applied
@@ -2242,14 +2301,15 @@ impl LibraryActionExecutor {
         );
     }
 
-    /// Resolves `navidrome_id` under `PlacementGate::outer_loop` so closed roots return
+    /// Resolves `navidrome_id` and its last-write ticks under `PlacementGate::outer_loop` using
+    /// `resolve_with_pass` and `last_write_ticks_with_pass` so closed roots return
     /// `LoopOutcome::GateClosed(WaitAnswer)` holding no locks.
     async fn resolve_for_action(
         &self,
         unlocked: &mut Unlocked,
         targets: TargetSet,
         navidrome_id: &str,
-    ) -> LoopOutcome<Option<ResolvedSongFile>> {
+    ) -> LoopOutcome<Option<(ResolvedSongFile, i64)>> {
         let gate = self.gate_parts().gate;
         let resolver = Arc::clone(&self.resolver);
         let id = navidrome_id.to_string();
@@ -2259,16 +2319,31 @@ impl LibraryActionExecutor {
             targets,
             &GateCancel::none(),
             &mut state,
-            |_locks, _passes, _s| {
+            |_locks, passes, _s| {
                 let resolver = Arc::clone(&resolver);
                 let id = id.clone();
-                Box::pin(async move { Ok(resolver.resolve(&id).await) })
+                let child = passes.for_child();
+                Box::pin(async move {
+                    let Some(resolved) = resolver
+                        .resolve_with_pass(&child, &id)
+                        .await
+                        .map_err(gated_to_exit)?
+                    else {
+                        return Ok(None);
+                    };
+                    let path = resolved.absolute_path.clone();
+                    let ticks = gated_fs::run_blocking(move || last_write_ticks_with_pass(&child, &path))
+                        .await
+                        .map_err(gated_to_exit)?;
+                    Ok(Some((resolved, ticks)))
+                })
             },
         )
         .await
     }
 
-    /// Reads song tags from Navidrome for a busy-skip record without checking any storage root.
+    /// Reads song tags from Navidrome for a busy-skip record without checking any storage root or
+    /// stating any file on disk.
     async fn song_tags_for_busy(&self, navidrome_id: &str) -> Option<SongTags> {
         let seam = self.seams.lock().song_tags.clone();
         if let Some(lookup) = seam {
@@ -2284,32 +2359,110 @@ impl LibraryActionExecutor {
             }
         }
         self.resolver
-            .resolve_legs(navidrome_id)
+            .song_tags(navidrome_id)
             .await
-            .found
-            .map(|found| SongTags {
-                title: found.title,
-                artist: found.artist,
-                album: found.album,
-            })
+            .map(|(title, artist, album)| SongTags { title, artist, album })
     }
 
+    /// Runs a gated closure inside `PlacementGate::outer_loop`, parking on closed roots until the
+    /// root recovers or the app shuts down. When `driver` is `Some`, notifies the action driver
+    /// with `ActionEvent::Parked` (`step: None`) before parking so the driver tracks the parked
+    /// root.
+    async fn run_gated_parked<T, F>(
+        &self,
+        unlocked: &mut Unlocked,
+        targets: TargetSet,
+        driver: Option<(&MailboxSend<DriverMsg>, WorkerId)>,
+        mut body: F,
+    ) -> anyhow::Result<T>
+    where
+        F: for<'l, 'p> FnMut(
+            crate::services::gate::LocksRef<'l>,
+            &'p PassSet,
+        ) -> BoxFuture<'l, Result<T, Exit>>,
+    {
+        let gate = self.gate_parts().gate;
+        let app_token = gate.app_token().clone();
+        let mut state = ();
+        loop {
+            match gate
+                .outer_loop(
+                    unlocked,
+                    targets,
+                    &GateCancel::none(),
+                    &mut state,
+                    |locks, passes, _s| body(locks, passes),
+                )
+                .await
+            {
+                LoopOutcome::Done(value) => return Ok(value),
+                LoopOutcome::GateClosed(wait) => {
+                    if let Some((inbox, worker_id)) = driver {
+                        self.send_driver_event(
+                            inbox,
+                            worker_id,
+                            ActionEvent::Parked {
+                                target: target_to_root(wait.target),
+                                step: None,
+                            },
+                        );
+                    }
+                    let park = Park::new((), wait.ticket);
+                    tokio::select! {
+                        _ = park.wait() => {}
+                        () = app_token.cancelled() => {
+                            return Err(anyhow::anyhow!("shutdown while waiting for folder"));
+                        }
+                    }
+                }
+                LoopOutcome::JudgedError(err) => return Err(err),
+                LoopOutcome::GateCancelled | LoopOutcome::TakenBack => {
+                    return Err(anyhow::anyhow!("cancelled while waiting for folder"));
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn execute_delete_move(
         &self,
-        _action_id: &ActionKey,
+        unlocked: &mut Unlocked,
+        targets: TargetSet,
+        action_id: &ActionKey,
         worker_id: WorkerId,
         inbox: &MailboxSend<DriverMsg>,
         request: &LibraryActionRequest,
         resolved: &ResolvedSongFile,
         music_root: &str,
     ) -> anyhow::Result<(LibraryActionOutcome, Option<String>)> {
-        let moved = self.quarantine.move_file_with_sidecars(
-            resolved,
-            music_root,
-            request.action,
-            &request.username,
-            true,
-        );
+        let driver = Some((inbox, worker_id));
+        let moved = self
+            .run_gated_parked(unlocked, targets, driver, |locks, passes| {
+                let quarantine = Arc::clone(&self.quarantine);
+                let resolved = resolved.clone();
+                let music_root = music_root.to_string();
+                let action = request.action;
+                let username = request.username.clone();
+                let action_id_str = action_id.as_str().to_string();
+                let child = passes.for_child();
+                Box::pin(async move {
+                    let _share = locks.write_share().await;
+                    gated_fs::run_blocking(move || {
+                        quarantine.move_file_with_sidecars_with_pass(
+                            &child,
+                            &resolved,
+                            &music_root,
+                            action,
+                            &username,
+                            true,
+                            Some(action_id_str.as_str()),
+                        )
+                    })
+                    .await
+                    .map_err(gated_to_exit)
+                })
+            })
+            .await?;
         if !moved.moved {
             return Ok((
                 LibraryActionOutcome::new(LibraryActionState::Failed, moved.error),
@@ -2321,7 +2474,9 @@ impl LibraryActionExecutor {
             let (event, ack_wait) = ActionEvent::with_ack(RecordEdit::Quarantined(trashed.to_string()));
             self.send_driver_event(inbox, worker_id, event);
             if ack_wait.wait().await == AckAnswer::NotSaved {
-                let put_back = self.restore_quarantined_file(trashed);
+                let put_back = self
+                    .restore_quarantined_file_unlocked(unlocked, targets, driver, trashed)
+                    .await;
                 if put_back.moved {
                     return Ok((
                         LibraryActionOutcome::said(
@@ -2343,9 +2498,37 @@ impl LibraryActionExecutor {
                 ));
             }
         }
-        let forgotten = self.library.forget_mapping(&resolved.absolute_path).await?;
-        if let Some(trashed) = quarantine_path.as_deref() {
-            self.quarantine.record_mappings(trashed, &forgotten);
+        let forgotten = self
+            .run_gated_parked(unlocked, targets, driver, |_locks, passes| {
+                let library = Arc::clone(&self.library);
+                let path = resolved.absolute_path.clone();
+                let child = passes.for_child();
+                Box::pin(async move {
+                    library
+                        .forget_mapping_with_pass(&path, &child)
+                        .await
+                        .map_err(exit_from_anyhow)
+                })
+            })
+            .await?;
+        if let Some(trashed) = quarantine_path.as_deref()
+            && !forgotten.is_empty()
+        {
+            let _ = self
+                .run_gated_parked(unlocked, targets, driver, |_locks, passes| {
+                    let quarantine = Arc::clone(&self.quarantine);
+                    let trashed = trashed.to_string();
+                    let forgotten = forgotten.clone();
+                    let child = passes.for_child();
+                    Box::pin(async move {
+                        gated_fs::run_blocking(move || {
+                            quarantine.record_mappings_with_pass(&child, &trashed, &forgotten)
+                        })
+                        .await
+                        .map_err(gated_to_exit)
+                    })
+                })
+                .await;
         }
         let outcome = LibraryActionOutcome::said(
             LibraryActionState::Applied,
@@ -2358,15 +2541,365 @@ impl LibraryActionExecutor {
         Ok((outcome, quarantine_path))
     }
 
-    fn restore_quarantined_file(
-        &self,
-        quarantine_path: &str,
-    ) -> super::library_action_quarantine::QuarantineResult {
+    fn restore_quarantined_file(&self, quarantine_path: &str) -> QuarantineResult {
         #[cfg(test)]
         if let Some(hook) = self.seams.lock().on_restore.clone() {
             hook(quarantine_path);
         }
         self.quarantine.restore(quarantine_path, None)
+    }
+
+    pub(crate) async fn restore_quarantined_file_unlocked(
+        &self,
+        unlocked: &mut Unlocked,
+        targets: TargetSet,
+        driver: Option<(&MailboxSend<DriverMsg>, WorkerId)>,
+        quarantine_path: &str,
+    ) -> QuarantineResult {
+        #[cfg(test)]
+        if let Some(hook) = self.seams.lock().on_restore.clone() {
+            hook(quarantine_path);
+        }
+        match self
+            .run_gated_parked(unlocked, targets, driver, |locks, passes| {
+                let quarantine = Arc::clone(&self.quarantine);
+                let qpath = quarantine_path.to_string();
+                let child = passes.for_child();
+                Box::pin(async move {
+                    let _share = locks.write_share().await;
+                    gated_fs::run_blocking(move || quarantine.restore_with_pass(&child, &qpath, None))
+                        .await
+                        .map_err(gated_to_exit)
+                })
+            })
+            .await
+        {
+            Ok(result) => result,
+            Err(err) => QuarantineResult {
+                moved: false,
+                quarantine_path: None,
+                error: Some(err.to_string()),
+                mappings: None,
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn wrong_lyrics_unlocked(
+        &self,
+        unlocked: &mut Unlocked,
+        targets: TargetSet,
+        inbox: &MailboxSend<DriverMsg>,
+        worker_id: WorkerId,
+        answers: &SongAnswers,
+        request: &LibraryActionRequest,
+        resolved: &ResolvedSongFile,
+    ) -> LibraryActionOutcome {
+        let id = request.navidrome_id.as_str();
+        let (artist, title) = (resolved.artist.as_str(), resolved.title.as_str());
+        let audio = Path::new(&resolved.absolute_path);
+
+        let inspected = self
+            .run_gated_parked(unlocked, targets, Some((inbox, worker_id)), |_locks, passes| {
+                let sidecars = Arc::clone(&answers.sidecars);
+                let audio = audio.to_path_buf();
+                let known_duration = resolved.duration_seconds;
+                let child = passes.for_child();
+                Box::pin(async move {
+                    gated_fs::run_blocking(move || {
+                        let duration = match known_duration {
+                            Some(d) => Some(d),
+                            None => sidecars.duration_seconds_with_pass(&child, &audio)?,
+                        };
+                        let has = sidecars.song_lyrics_with_pass(&child, &audio)?;
+                        Ok((duration, has))
+                    })
+                    .await
+                    .map_err(gated_to_exit)
+                })
+            })
+            .await;
+        let (duration, has) = match inspected {
+            Ok(pair) => pair,
+            Err(err) => {
+                return LibraryActionOutcome::said(
+                    LibraryActionState::Failed,
+                    format!("Could not read the song's lyrics right now: {err}"),
+                );
+            }
+        };
+
+        let query = LyricsQuery::new(
+            artist,
+            title,
+            Some(resolved.album.clone()).filter(|album| !album.trim().is_empty()),
+            duration,
+        );
+        let (own, octos_own) = (has.timing, has.octos);
+        let ct = CancellationToken::new();
+        let unanswered =
+            || LibraryActionOutcome::said(LibraryActionState::Failed, Self::NO_LYRICS_ANSWER_TEXT);
+
+        let mut skip = answers.rejections.rejected_lyrics(id);
+        let mut turned_down: Vec<String> = Vec::new();
+        match answers.choices.pin_for_song(id, Some(artist), Some(title)) {
+            Some(pin) if pin.is_hidden() => {}
+            Some(pin) => {
+                turned_down.push(pin.choice);
+                if octos_own {
+                    turned_down.push(MetadataSettings::SONG_LYRICS_SOURCE.to_string());
+                }
+            }
+            None => {
+                let now = answers.lyrics.find_skipping(&query, &ct, own, &skip).await;
+                if now.transient {
+                    return unanswered();
+                }
+                match now.result {
+                    Some(shown) if shown.is_songs_own() => {
+                        turned_down.push(MetadataSettings::SONG_LYRICS_SOURCE.to_string());
+                        if octos_own {
+                            let found = answers
+                                .lyrics
+                                .find_skipping(&query, &ct, LyricsTiming::None, &skip)
+                                .await;
+                            if found.transient {
+                                return unanswered();
+                            }
+                            turned_down.extend(found.result.and_then(|found| found.candidate_id));
+                        }
+                    }
+                    Some(shown) => turned_down.extend(shown.candidate_id),
+                    None => {}
+                }
+            }
+        }
+        skip.extend(turned_down.iter().cloned());
+
+        let next = answers.lyrics.find_skipping(&query, &ct, own, &skip).await;
+        if next.transient {
+            return unanswered();
+        }
+        for candidate in &turned_down {
+            if !answers.rejections.reject_lyrics_async(id, candidate).await {
+                return LibraryActionOutcome::said(
+                    LibraryActionState::Failed,
+                    "Could not write down the rejected lyrics, so nothing was changed.",
+                );
+            }
+        }
+
+        let who = Some(request.username.as_str());
+        let mut next = next.result;
+        for _ in 0..4 {
+            match next.take() {
+                Some(own) if own.is_songs_own() => {
+                    answers
+                        .choices
+                        .clear_song_async(id, Some(artist), Some(title))
+                        .await;
+                    return LibraryActionOutcome::said(
+                        LibraryActionState::Applied,
+                        "Now showing the lyrics the song has.",
+                    );
+                }
+                Some(found) if Self::showable(&found) => {
+                    let candidate = found.candidate_id.clone().unwrap_or_default();
+                    if answers
+                        .choices
+                        .pin(id, &candidate, Some(artist), Some(title), who, &ct)
+                        .await
+                    {
+                        if let Err(error) = answers
+                            .sidecars
+                            .replace_unlocked(unlocked, audio, &found, &ct)
+                            .await
+                        {
+                            warn!(
+                                "Wrong lyrics could not rewrite the lyrics beside {}: {error}",
+                                resolved.absolute_path
+                            );
+                        }
+                        return LibraryActionOutcome::said(
+                            LibraryActionState::Applied,
+                            format!("Now showing lyrics from {}.", found.source),
+                        );
+                    }
+                    skip.insert(candidate);
+                    let again = answers.lyrics.find_skipping(&query, &ct, own, &skip).await;
+                    next = again.result;
+                }
+                _ => break,
+            }
+        }
+        answers
+            .choices
+            .hide_async(id, Some(artist), Some(title), who)
+            .await;
+        LibraryActionOutcome::said(LibraryActionState::Applied, Self::NO_OTHER_LYRICS_TEXT)
+    }
+
+    async fn wrong_cover_unlocked(
+        &self,
+        unlocked: &mut Unlocked,
+        targets: TargetSet,
+        inbox: &MailboxSend<DriverMsg>,
+        worker_id: WorkerId,
+        answers: &SongAnswers,
+        resolved: &ResolvedSongFile,
+    ) -> LibraryActionOutcome {
+        let album = match self
+            .run_gated_parked(unlocked, targets, Some((inbox, worker_id)), |_locks, passes| {
+                let covers = Arc::clone(&answers.covers);
+                let path = resolved.absolute_path.clone();
+                let child = passes.for_child();
+                Box::pin(async move {
+                    covers
+                        .album_on_disk_with_pass(&child, &path)
+                        .await
+                        .map_err(gated_to_exit)
+                })
+            })
+            .await
+        {
+            Ok(Some(album)) => album,
+            Ok(None) | Err(_) => {
+                return LibraryActionOutcome::said(
+                    LibraryActionState::Failed,
+                    "Could not read this song's tags, so its cover was left as it is.",
+                );
+            }
+        };
+        if let Some(shown) = album.shown.as_deref()
+            && !answers
+                .rejections
+                .reject_cover_async(
+                    &album.key,
+                    &RejectedCovers::sha256(shown),
+                    octo_media::cover::cover_image::looks_hash(Some(shown)),
+                )
+                .await
+        {
+            return LibraryActionOutcome::said(
+                LibraryActionState::Failed,
+                "Could not write down the rejected cover, so nothing was changed.",
+            );
+        }
+        let rejected = answers.rejections.rejected_covers(&album.key);
+        match answers.covers.replace_album_cover(&album, &rejected).await {
+            Err(reason) => LibraryActionOutcome::said(LibraryActionState::Failed, reason),
+            Ok(None) => LibraryActionOutcome::said(LibraryActionState::Skipped, Self::NO_OTHER_COVER_TEXT),
+            Ok(Some(replaced)) => LibraryActionOutcome::said(
+                LibraryActionState::Applied,
+                format!(
+                    "Put in another cover from {} on {} song(s){}.",
+                    replaced.source,
+                    replaced.files,
+                    if replaced.folder_cover {
+                        " and the folder's cover file"
+                    } else {
+                        ""
+                    }
+                ),
+            ),
+        }
+    }
+
+    async fn try_delete_unlocked(
+        &self,
+        unlocked: &mut Unlocked,
+        targets: TargetSet,
+        driver: Option<(&MailboxSend<DriverMsg>, WorkerId)>,
+        path: &str,
+    ) {
+        if path.is_empty() {
+            return;
+        }
+        let _ = self
+            .run_gated_parked(unlocked, targets, driver, |_locks, passes| {
+                let path = path.to_string();
+                let child = passes.for_child();
+                Box::pin(async move {
+                    gated_fs::run_blocking(move || match gated_fs::remove_file(&child, &path) {
+                        Ok(()) => Ok(()),
+                        Err(err) if err.is_not_found() => Ok(()),
+                        Err(err) => Err(err),
+                    })
+                    .await
+                    .map_err(gated_to_exit)
+                })
+            })
+            .await;
+    }
+
+    async fn restore_original_unlocked(
+        &self,
+        unlocked: &mut Unlocked,
+        targets: TargetSet,
+        driver: Option<(&MailboxSend<DriverMsg>, WorkerId)>,
+        quarantine_path: &str,
+        detail: &str,
+    ) -> LibraryActionOutcome {
+        let restored = self
+            .restore_quarantined_file_unlocked(unlocked, targets, driver, quarantine_path)
+            .await;
+        if restored.moved {
+            LibraryActionOutcome::said(LibraryActionState::Failed, detail)
+        } else {
+            LibraryActionOutcome::said(
+                LibraryActionState::Failed,
+                format!(
+                    "{detail} The original could not be put back automatically and is in the quarantine folder."
+                ),
+            )
+        }
+    }
+
+    async fn settle_original_unlocked(
+        &self,
+        unlocked: &mut Unlocked,
+        targets: TargetSet,
+        driver: Option<(&MailboxSend<DriverMsg>, WorkerId)>,
+        quarantined: Option<&str>,
+        revealed: &str,
+    ) {
+        let Some(path) = quarantined else {
+            return;
+        };
+        if !self.settings.current().library_actions.keep_replaced_originals {
+            self.try_delete_unlocked(unlocked, targets, driver, path).await;
+            return;
+        }
+        if revealed.is_empty() {
+            return;
+        }
+        let revealed = revealed.to_string();
+        let updated = self
+            .run_gated_parked(unlocked, targets, driver, |_locks, passes| {
+                let quarantine = Arc::clone(&self.quarantine);
+                let path = path.to_string();
+                let revealed = revealed.clone();
+                let child = passes.for_child();
+                Box::pin(async move {
+                    gated_fs::run_blocking(move || {
+                        quarantine.update_note_with_pass(&child, &path, |note| {
+                            note.revealed_path = Some(revealed);
+                        })
+                    })
+                    .await
+                    .map_err(gated_to_exit)
+                })
+            })
+            .await;
+        match updated {
+            Ok(Ok(())) => {}
+            Ok(Err(why)) => {
+                warn!("The note of {path} could not say which file took its place: {why}");
+            }
+            Err(why) => {
+                warn!("The note of {path} could not say which file took its place: {why}");
+            }
+        }
     }
 
     fn send_driver_event(&self, inbox: &MailboxSend<DriverMsg>, worker: WorkerId, event: ActionEvent) {
@@ -2407,125 +2940,6 @@ impl LibraryActionExecutor {
         "No lyrics service answered, so the lyrics were left as they are. It will be tried again.";
     pub const NO_OTHER_LYRICS_TEXT: &'static str = "No other lyrics found; hidden.";
     pub const NO_OTHER_COVER_TEXT: &'static str = "No other cover found.";
-
-    /// Turns down the lyrics the song shows now (its pin, or what the lookup would show) and
-    /// shows the next source's, pinned so every player gets them. The song's audio is never
-    /// touched and nothing is downloaded. With nothing else to show, its lyrics are hidden.
-    async fn wrong_lyrics(
-        answers: &SongAnswers,
-        request: &LibraryActionRequest,
-        resolved: &ResolvedSongFile,
-    ) -> LibraryActionOutcome {
-        let id = request.navidrome_id.as_str();
-        let (artist, title) = (resolved.artist.as_str(), resolved.title.as_str());
-        let audio = Path::new(&resolved.absolute_path);
-        let query = LyricsQuery::new(
-            artist,
-            title,
-            Some(resolved.album.clone()).filter(|album| !album.trim().is_empty()),
-            resolved
-                .duration_seconds
-                .or_else(|| answers.sidecars.tags().duration_seconds(audio)),
-        );
-        let has = answers.sidecars.song_lyrics(audio);
-        let (own, octos_own) = (has.timing, has.octos);
-        let ct = tokio_util::sync::CancellationToken::new();
-        let unanswered =
-            || LibraryActionOutcome::said(LibraryActionState::Failed, Self::NO_LYRICS_ANSWER_TEXT);
-
-        let mut skip = answers.rejections.rejected_lyrics(id);
-        let mut turned_down: Vec<String> = Vec::new();
-        match answers.choices.pin_for_song(id, Some(artist), Some(title)) {
-            Some(pin) if pin.is_hidden() => {}
-            Some(pin) => {
-                turned_down.push(pin.choice);
-                // Lyrics Octo wrote beside the song are a copy of the pin's.
-                if octos_own {
-                    turned_down.push(MetadataSettings::SONG_LYRICS_SOURCE.to_string());
-                }
-            }
-            None => {
-                let now = answers.lyrics.find_skipping(&query, &ct, own, &skip).await;
-                if now.transient {
-                    return unanswered();
-                }
-                match now.result {
-                    Some(shown) if shown.is_songs_own() => {
-                        turned_down.push(MetadataSettings::SONG_LYRICS_SOURCE.to_string());
-                        // Lyrics Octo wrote beside the song came from a source; that one is
-                        // turned down as well, or it would come straight back.
-                        if octos_own {
-                            let found = answers
-                                .lyrics
-                                .find_skipping(&query, &ct, LyricsTiming::None, &skip)
-                                .await;
-                            if found.transient {
-                                return unanswered();
-                            }
-                            turned_down.extend(found.result.and_then(|found| found.candidate_id));
-                        }
-                    }
-                    Some(shown) => turned_down.extend(shown.candidate_id),
-                    None => {}
-                }
-            }
-        }
-        skip.extend(turned_down.iter().cloned());
-
-        let next = answers.lyrics.find_skipping(&query, &ct, own, &skip).await;
-        if next.transient {
-            return unanswered();
-        }
-        // Written down before anything changes, so the next press never offers them again.
-        for candidate in &turned_down {
-            if !answers.rejections.reject_lyrics(id, candidate) {
-                return LibraryActionOutcome::said(
-                    LibraryActionState::Failed,
-                    "Could not write down the rejected lyrics, so nothing was changed.",
-                );
-            }
-        }
-
-        let who = Some(request.username.as_str());
-        let mut next = next.result;
-        // A candidate whose lyrics cannot be fetched again is passed over for the one after it.
-        for _ in 0..4 {
-            match next.take() {
-                Some(own) if own.is_songs_own() => {
-                    answers.choices.clear_song(id, Some(artist), Some(title));
-                    return LibraryActionOutcome::said(
-                        LibraryActionState::Applied,
-                        "Now showing the lyrics the song has.",
-                    );
-                }
-                Some(found) if Self::showable(&found) => {
-                    let candidate = found.candidate_id.clone().unwrap_or_default();
-                    if answers
-                        .choices
-                        .pin(id, &candidate, Some(artist), Some(title), who, &ct)
-                        .await
-                    {
-                        if let Err(error) = answers.sidecars.replace(audio, &found, &ct).await {
-                            warn!(
-                                "Wrong lyrics could not rewrite the lyrics beside {}: {error}",
-                                resolved.absolute_path
-                            );
-                        }
-                        return LibraryActionOutcome::said(
-                            LibraryActionState::Applied,
-                            format!("Now showing lyrics from {}.", found.source),
-                        );
-                    }
-                    skip.insert(candidate);
-                    let again = answers.lyrics.find_skipping(&query, &ct, own, &skip).await;
-                    next = again.result;
-                }
-                _ => break,
-            }
-        }
-        answers.choices.hide(id, Some(artist), Some(title), who);
-        LibraryActionOutcome::said(LibraryActionState::Applied, Self::NO_OTHER_LYRICS_TEXT)
-    }
 
     /// Lyrics a pin can name and show: words from a source, not an "instrumental".
     fn showable(found: &LyricsResult) -> bool {
@@ -2632,12 +3046,14 @@ impl LibraryActionExecutor {
     async fn reacquire_with_driver(
         self: &Arc<Self>,
         unlocked: &mut Unlocked,
+        targets: TargetSet,
         action_id: &ActionKey,
         worker_id: WorkerId,
         inbox: &MailboxSend<DriverMsg>,
         request: &LibraryActionRequest,
         original: &ResolvedSongFile,
         music_root: &str,
+        started_last_write: i64,
     ) -> Replaced {
         // A file a heart kept (as heard, or anyway) is replaced only by a copy proven against it:
         // its own gate, from what it remembers of that heart, is the one every candidate meets.
@@ -2800,20 +3216,46 @@ impl LibraryActionExecutor {
             );
         }
 
-        // Read while the original is in place: Navidrome built this song's ids from these tags.
-        let identity = KeptIdentityTags::read(
-            Path::new(&original.absolute_path),
-            original.album_artist.as_deref(),
-        );
+        // Read while the original is in place through gated_fs: Navidrome built this song's ids
+        // from these tags.
+        let driver = Some((inbox, worker_id));
+        let identity = self
+            .run_gated_parked(unlocked, targets, driver, |_locks, passes| {
+                let path = PathBuf::from(&original.absolute_path);
+                let album_artist = original.album_artist.clone();
+                let child = passes.for_child();
+                Box::pin(async move {
+                    gated_fs::run_blocking(move || match gated_fs::open_read(&child, &path) {
+                        Ok(mut reader) => Ok(KeptIdentityTags::read_handle(
+                            &path,
+                            &mut reader,
+                            album_artist.as_deref(),
+                        )),
+                        Err(err)
+                            if err.is_stale()
+                                || err.is_needs_gate()
+                                || err.as_root_file().is_some_and(RootFileError::is_lost_disk) =>
+                        {
+                            Err(err)
+                        }
+                        Err(_) => Ok(None),
+                    })
+                    .await
+                    .map_err(gated_to_exit)
+                })
+            })
+            .await
+            .unwrap_or(None);
         // What the original looked like when the action started. A download takes minutes, and
         // whatever is at that path by the end may no longer be the file this action was about.
         let admission = Arc::new(Admission {
             executor: Arc::clone(self),
             action: request.action,
             username: request.username.clone(),
+            action_id: action_id.clone(),
             original: original.clone(),
             music_root: music_root.to_string(),
-            started_last_write: last_write_ticks(&original.absolute_path),
+            started_last_write,
             quarantine_path: Mutex::new(None),
             handoff: OnceLock::new(),
             driver_inbox: inbox.clone(),
@@ -2870,8 +3312,17 @@ impl LibraryActionExecutor {
             // fetching. The handoff skips that, so only a download without one needs this.
             if handoff.is_none() {
                 let forgotten = self
-                    .library
-                    .forget_mapping(&original.absolute_path)
+                    .run_gated_parked(unlocked, targets, driver, |_locks, passes| {
+                        let library = Arc::clone(&self.library);
+                        let path = original.absolute_path.clone();
+                        let child = passes.for_child();
+                        Box::pin(async move {
+                            library
+                                .forget_mapping_with_pass(&path, &child)
+                                .await
+                                .map_err(exit_from_anyhow)
+                        })
+                    })
                     .await
                     .map_err(Arc::new)?;
                 admission.forgotten.lock().extend(forgotten);
@@ -2988,7 +3439,7 @@ impl LibraryActionExecutor {
                     && let Some(held) = e.downcast_ref::<crate::services::common::AcquisitionHeld>()
                 {
                     for file in &held.files {
-                        try_delete(file);
+                        self.try_delete_unlocked(unlocked, targets, driver, file).await;
                     }
                     return Err(Arc::new(anyhow::Error::new(KeptUpgradeWaits)));
                 }
@@ -3053,8 +3504,18 @@ impl LibraryActionExecutor {
                 let forgotten = std::mem::take(&mut *admission.forgotten.lock());
                 if !forgotten.is_empty()
                     && let Err(e) = self
-                        .library
-                        .restore_mappings(&forgotten, &original.absolute_path)
+                        .run_gated_parked(unlocked, targets, driver, |_locks, passes| {
+                            let library = Arc::clone(&self.library);
+                            let forgotten = forgotten.clone();
+                            let path = original.absolute_path.clone();
+                            let child = passes.for_child();
+                            Box::pin(async move {
+                                library
+                                    .restore_mappings_with_pass(&forgotten, &path, &child)
+                                    .await
+                                    .map_err(exit_from_anyhow)
+                            })
+                        })
                         .await
                 {
                     warn!(
@@ -3091,7 +3552,14 @@ impl LibraryActionExecutor {
                         original.title
                     );
                     let quarantined = quarantine_path();
-                    self.settle_original(quarantined.as_deref(), &revealed);
+                    self.settle_original_unlocked(
+                        unlocked,
+                        targets,
+                        driver,
+                        quarantined.as_deref(),
+                        &revealed,
+                    )
+                    .await;
                     return Replaced {
                         outcome: LibraryActionOutcome::said(
                             LibraryActionState::Applied,
@@ -3144,10 +3612,15 @@ impl LibraryActionExecutor {
                 };
                 // Out, and nothing moved in: back to its exact path, whose row Navidrome still has.
                 return Replaced {
-                    outcome: self.restore_original(
-                        &quarantined,
-                        &format!("Could not finish the replacement ({e}), so nothing changed."),
-                    ),
+                    outcome: self
+                        .restore_original_unlocked(
+                            unlocked,
+                            targets,
+                            driver,
+                            &quarantined,
+                            &format!("Could not finish the replacement ({e}), so nothing changed."),
+                        )
+                        .await,
                     quarantine_path: Some(quarantined),
                     new_path: None,
                     arrived: None,
@@ -3164,12 +3637,13 @@ impl LibraryActionExecutor {
         }
         // Without the handoff the file is already in the library under its own name: judged now.
         if handoff.is_none() {
-            match admission.admit(&replacement).await {
+            match admission.admit_unlocked(unlocked, targets, &replacement).await {
                 Ok(None) => {}
                 Ok(Some(late)) => {
                     self.log_refused(request, original, &late);
                     if !replacement.is_empty() {
-                        try_delete(&replacement);
+                        self.try_delete_unlocked(unlocked, targets, driver, &replacement)
+                            .await;
                     }
                     return Replaced::failed(Self::refused_words(&late, ""));
                 }
@@ -3181,10 +3655,15 @@ impl LibraryActionExecutor {
                             earlier(&misses)
                         )),
                         Some(quarantined) => Replaced {
-                            outcome: self.restore_original(
-                                &quarantined,
-                                &format!("Could not finish the replacement ({e}), so nothing changed."),
-                            ),
+                            outcome: self
+                                .restore_original_unlocked(
+                                    unlocked,
+                                    targets,
+                                    driver,
+                                    &quarantined,
+                                    &format!("Could not finish the replacement ({e}), so nothing changed."),
+                                )
+                                .await,
                             quarantine_path: Some(quarantined),
                             new_path: None,
                             arrived: None,
@@ -3194,7 +3673,8 @@ impl LibraryActionExecutor {
             }
         }
         let quarantined = quarantine_path();
-        self.settle_original(quarantined.as_deref(), &replacement);
+        self.settle_original_unlocked(unlocked, targets, driver, quarantined.as_deref(), &replacement)
+            .await;
         Replaced {
             outcome: LibraryActionOutcome::said(
                 LibraryActionState::Applied,
@@ -3216,6 +3696,22 @@ impl LibraryActionExecutor {
         song: &AnywaySong,
         arrived: Option<&ArrivedTags>,
     ) {
+        let gate = self.gate_parts().gate;
+        gate.run_root(|mut unlocked| async move {
+            self.retitle_unlocked(&mut unlocked, original, path, song, arrived)
+                .await;
+        })
+        .await;
+    }
+
+    pub(crate) async fn retitle_unlocked(
+        &self,
+        unlocked: &mut Unlocked,
+        original: &ResolvedSongFile,
+        path: &str,
+        song: &AnywaySong,
+        arrived: Option<&ArrivedTags>,
+    ) {
         let title = arrived
             .and_then(|tags| tags.title.clone())
             .filter(|title| !title.trim().is_empty())
@@ -3229,14 +3725,53 @@ impl LibraryActionExecutor {
         if let Some(album) = &album {
             changes.insert(song_tag_fields::ALBUM.to_string(), Some(album.clone()));
         }
-        let size_before = std::fs::metadata(path).map_or(0, |metadata| metadata.len());
-        let time_before = time_of(Path::new(path));
-        let written = library_tag_edits::write(Path::new(path), &changes);
-        // The tag library has closed the file: its time is set before anything else, so the
-        // fingerprints read later see the stamped time.
-        let stamped = written
-            .changed
-            .then(|| Stamper::default().stamp(StampTarget::Path, Path::new(path), time_before));
+        let targets = if self.settings.current().family.enabled {
+            TargetSet::both()
+        } else {
+            TargetSet::music_root()
+        };
+        let done = self
+            .run_gated_parked(unlocked, targets, None, |locks, passes| {
+                let path = PathBuf::from(path);
+                let changes = changes.clone();
+                let child = passes.for_child();
+                Box::pin(async move {
+                    let _share = locks.write_share().await;
+                    gated_fs::run_blocking(move || {
+                        let size_before = match gated_fs::stat(&child, &path) {
+                            Ok(st) => st.len(),
+                            Err(err) if err.is_not_found() => 0,
+                            Err(err) => return Err(err),
+                        };
+                        let time_before = time_of_with_pass(&child, &path)?;
+                        let written = library_tag_edits::write_with_pass(&child, &path, &changes)?;
+                        let stamped = if written.changed {
+                            Some(Stamper::default().stamp_with_pass(
+                                &child,
+                                StampTarget::Path,
+                                &path,
+                                time_before,
+                            )?)
+                        } else {
+                            None
+                        };
+                        Ok((size_before, written, stamped))
+                    })
+                    .await
+                    .map_err(gated_to_exit)
+                })
+            })
+            .await;
+        let (size_before, written, stamped) = match done {
+            Ok(tuple) => tuple,
+            Err(error) => {
+                warn!(
+                    "Library action Better quality: '{} - {}' was replaced anyway, but its new title could not be written ({error})",
+                    original.artist, original.title
+                );
+                return;
+            }
+        };
         if let Some(error) = &written.error {
             warn!(
                 "Library action Better quality: '{} - {}' was replaced anyway, but its new title could not be written ({error})",
@@ -3576,29 +4111,6 @@ impl LibraryActionExecutor {
         }
     }
 
-    /// The original a replacement took the place of, now the replacement is in: deleted when
-    /// replaced originals are not kept, else its trash note learns which file is in the library
-    /// in its place.
-    fn settle_original(&self, quarantined: Option<&str>, revealed: &str) {
-        let Some(path) = quarantined else {
-            return;
-        };
-        if !self.settings.current().library_actions.keep_replaced_originals {
-            try_delete(path);
-            return;
-        }
-        if revealed.is_empty() {
-            return;
-        }
-        let revealed = revealed.to_string();
-        if let Err(why) = store_file::blocking(|| {
-            self.quarantine
-                .update_note(path, |note| note.revealed_path = Some(revealed))
-        }) {
-            warn!("The note of {path} could not say which file took its place: {why}");
-        }
-    }
-
     /// The trash this executor moves originals to (tests).
     #[cfg(test)]
     pub(crate) fn quarantine(&self) -> &Arc<LibraryActionQuarantine> {
@@ -3735,6 +4247,43 @@ impl LibraryActionExecutor {
         None
     }
 
+    fn unacceptable_with_pass(
+        passes: &PassSet,
+        action: LibraryAction,
+        path: &str,
+        original: &ResolvedSongFile,
+        any_quality: bool,
+    ) -> Result<Option<String>, GatedFsError> {
+        if path.is_empty() {
+            return Ok(Some("never arrived".into()));
+        }
+        let stat = match gated_fs::stat(passes, path) {
+            Ok(stat) if stat.is_file() => stat,
+            Ok(_) => return Ok(Some("never arrived".into())),
+            Err(err) if err.is_not_found() => return Ok(Some("never arrived".into())),
+            Err(err) => return Err(err),
+        };
+        let length = stat.len() as i64;
+        if length == 0 {
+            return Ok(Some("was empty".into()));
+        }
+        if action != LibraryAction::BetterQuality || any_quality {
+            return Ok(None);
+        }
+        const LOSSLESS: [&str; 6] = [".flac", ".wav", ".aiff", ".aif", ".alac", ".ape"];
+        let ext = extension(path);
+        if !LOSSLESS
+            .iter()
+            .any(|l| octo_core::common::dotnet::eq_ignore_case(l, &ext))
+        {
+            return Ok(Some("is not lossless".into()));
+        }
+        if length <= original.size_bytes {
+            return Ok(Some("is no larger than the original".into()));
+        }
+        Ok(None)
+    }
+
     /// Better quality means genuinely lossless: a FLAC made from an MP3 is no upgrade over the MP3
     /// it replaces, and over a real FLAC it is a downgrade. None when the spectrum says nothing
     /// against it, which includes the check being off or unable to run.
@@ -3756,20 +4305,6 @@ impl LibraryActionExecutor {
                     .await
             }
             _ => SpectrumReport::unknown("not checked", 0),
-        }
-    }
-
-    fn restore_original(&self, quarantine_path: &str, detail: &str) -> LibraryActionOutcome {
-        let restored = self.restore_quarantined_file(quarantine_path);
-        if restored.moved {
-            LibraryActionOutcome::said(LibraryActionState::Failed, detail)
-        } else {
-            LibraryActionOutcome::said(
-                LibraryActionState::Failed,
-                format!(
-                    "{detail} The original could not be put back automatically and is in the quarantine folder."
-                ),
-            )
         }
     }
 
@@ -3807,6 +4342,27 @@ impl LibraryActionExecutor {
                 .await,
             HeardMaster::Same
         )
+    }
+
+    async fn is_original_master_with_pass(
+        &self,
+        passes: &PassSet,
+        candidate: &str,
+        original: &str,
+    ) -> Result<bool, GatedFsError> {
+        let Some(master) = self.master.get() else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            master
+                .check_once_with_pass(
+                    passes,
+                    HeardAudio::File(PathBuf::from(original)),
+                    Path::new(candidate),
+                )
+                .await?,
+            HeardMaster::Same
+        ))
     }
 
     /// The words a refused replacement ends with: the reason as a sentence about it, or a copy
@@ -4078,6 +4634,7 @@ struct Admission {
     executor: Arc<LibraryActionExecutor>,
     action: LibraryAction,
     username: String,
+    action_id: ActionKey,
     original: ResolvedSongFile,
     music_root: String,
     started_last_write: i64,
@@ -4110,9 +4667,183 @@ impl Admission {
             }
             .boxed()
         });
+        let admitting_gated = self.clone();
+        let admit_gated: BeforeRevealWithPass = Arc::new(move |passes: PassSet, candidate: String| {
+            let admission = admitting_gated.clone();
+            async move { admission.admit_with_pass(&passes, &candidate).await }.boxed()
+        });
+        let quarantine = Arc::clone(&self.executor.quarantine);
+        let mark_revealing: MarkRevealing = Arc::new(move |passes: &PassSet, qpath: &str, target: &str| {
+            quarantine.write_revealing_to_with_pass(passes, qpath, target)
+        });
         let revealing = self.clone();
         let revealed: OnRevealed = Arc::new(move |path: &str| revealing.revealed(path));
         LibraryActionExecutor::handoff_for(&self.original, identity, admit, Some(revealed))
+            .with_gated_admit(admit_gated)
+            .with_mark_revealing(mark_revealing)
+    }
+
+    /// Pass-gated [`Self::admit`]: runs directly on the replacement download's active `passes`
+    /// without invoking `PlacementGate::outer_loop` under the download permit.
+    async fn admit_with_pass(&self, passes: &PassSet, candidate: &str) -> Result<Option<String>, Exit> {
+        let executor = &self.executor;
+        let mut problem = LibraryActionExecutor::unacceptable_with_pass(
+            passes,
+            self.action,
+            candidate,
+            &self.original,
+            self.any_quality,
+        )
+        .map_err(gated_to_exit)?;
+        if problem.is_none() && self.action == LibraryAction::BetterQuality && !self.any_quality {
+            problem = LibraryActionExecutor::not_really_lossless(&executor.spectrum_of(candidate).await);
+        }
+        if problem.is_some() {
+            return Ok(problem);
+        }
+        if self.picked
+            && executor
+                .is_original_master_with_pass(passes, candidate, &self.original.absolute_path)
+                .await
+                .map_err(gated_to_exit)?
+        {
+            return Ok(Some(LibraryActionExecutor::SAME_AS_REJECTED.to_string()));
+        }
+        let changed = {
+            let child = passes.for_child();
+            let orig_path = self.original.absolute_path.clone();
+            let expected_size = self.original.size_bytes;
+            let started_ticks = self.started_last_write;
+            gated_fs::run_blocking(move || match gated_fs::stat(&child, &orig_path) {
+                Ok(stat) if stat.is_file() => {
+                    let ticks = stat
+                        .modified_system_time()
+                        .map(|m| dotnet_ticks(chrono::DateTime::<Utc>::from(m)))
+                        .unwrap_or(MISSING_TICKS);
+                    Ok(stat.len() as i64 != expected_size || !same_second(ticks, started_ticks))
+                }
+                Ok(_) => Ok(true),
+                Err(err) if err.is_not_found() => Ok(true),
+                Err(err) => Err(err),
+            })
+            .await
+            .map_err(gated_to_exit)?
+        };
+        if changed {
+            return Ok(Some("found the original changed while it was downloading".into()));
+        }
+        let moved = {
+            let quarantine = Arc::clone(&executor.quarantine);
+            let original = self.original.clone();
+            let music_root = self.music_root.clone();
+            let action = self.action;
+            let username = self.username.clone();
+            let action_id = self.action_id.as_str().to_string();
+            let child = passes.for_child();
+            gated_fs::run_blocking(move || {
+                quarantine.move_file_with_pass(
+                    &child,
+                    &original,
+                    &music_root,
+                    action,
+                    &username,
+                    Some(action_id.as_str()),
+                )
+            })
+            .await
+            .map_err(gated_to_exit)?
+        };
+        if !moved.moved {
+            return Ok(Some(format!(
+                "could not take the original's place ({})",
+                moved.error.unwrap_or_default()
+            )));
+        }
+        *self.quarantine_path.lock() = moved.quarantine_path.clone();
+        if let Some(handoff) = self.handoff.get().and_then(Weak::upgrade) {
+            handoff.set_quarantine_path(moved.quarantine_path.clone());
+        }
+        if let Some(trashed) = moved.quarantine_path.as_deref() {
+            let (event, ack_wait) = ActionEvent::with_ack(RecordEdit::Quarantined(trashed.to_string()));
+            executor.send_driver_event(&self.driver_inbox, self.worker_id, event);
+            if ack_wait.wait().await == AckAnswer::NotSaved {
+                #[cfg(test)]
+                if let Some(hook) = executor.seams.lock().on_restore.clone() {
+                    hook(trashed);
+                }
+                let put_back = {
+                    let quarantine = Arc::clone(&executor.quarantine);
+                    let trashed_owned = trashed.to_string();
+                    let child = passes.for_child();
+                    gated_fs::run_blocking(move || quarantine.restore_with_pass(&child, &trashed_owned, None))
+                        .await
+                        .map_err(gated_to_exit)?
+                };
+                if put_back.moved {
+                    *self.quarantine_path.lock() = None;
+                    if let Some(handoff) = self.handoff.get().and_then(Weak::upgrade) {
+                        handoff.clear_quarantine_path();
+                    }
+                    return Ok(Some(
+                        "Could not write the action journal, so the original was put back.".into(),
+                    ));
+                }
+                return Ok(Some(format!(
+                    "Could not write the action journal, and could not put the original back ({}).",
+                    put_back.error.unwrap_or_default()
+                )));
+            }
+        }
+        let mut forgotten = std::mem::take(&mut *self.forgotten.lock());
+        match executor
+            .library
+            .forget_mapping_with_pass(&self.original.absolute_path, passes)
+            .await
+        {
+            Ok(more) => forgotten.extend(more),
+            Err(err) if is_gate_or_lost_disk_anyhow(&err) => {
+                return Err(exit_from_anyhow(err));
+            }
+            Err(err) => {
+                warn!("Library action: the original's mapping could not be forgotten: {err}");
+            }
+        }
+        if let Some(trashed) = moved.quarantine_path.as_deref()
+            && !forgotten.is_empty()
+        {
+            let quarantine = Arc::clone(&executor.quarantine);
+            let trashed_owned = trashed.to_string();
+            let child = passes.for_child();
+            gated_fs::run_blocking(move || {
+                quarantine.record_mappings_with_pass(&child, &trashed_owned, &forgotten)
+            })
+            .await
+            .map_err(gated_to_exit)?;
+        }
+        Ok(None)
+    }
+
+    /// Runs [`Self::admit_with_pass`] under `PlacementGate::outer_loop` for replacements that
+    /// completed without a handoff.
+    async fn admit_unlocked(
+        self: &Arc<Self>,
+        unlocked: &mut Unlocked,
+        targets: TargetSet,
+        candidate: &str,
+    ) -> anyhow::Result<Option<String>> {
+        self.executor
+            .run_gated_parked(
+                unlocked,
+                targets,
+                Some((&self.driver_inbox, self.worker_id)),
+                |_locks, passes| {
+                    let admission = Arc::clone(self);
+                    let candidate = candidate.to_string();
+                    let child = passes.for_child();
+                    Box::pin(async move { admission.admit_with_pass(&child, &candidate).await })
+                },
+            )
+            .await
     }
 
     /// Judges the new file and, only when it passes, moves the original out. Called by the

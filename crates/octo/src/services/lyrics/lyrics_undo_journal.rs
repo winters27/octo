@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{DateTime, Utc};
@@ -13,6 +14,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
+use crate::services::gate::{UNROOTED, UnrootedGuard, gated_fs};
 use crate::services::journal_lines::{self, Compacted, JournalLines};
 #[cfg(test)]
 use crate::services::journal_lines::{JournalPause, PauseHook};
@@ -64,6 +66,7 @@ impl LyricsUndoEntry {
 /// write, appended and never rewritten.
 pub struct LyricsUndoJournal {
     path: Option<PathBuf>,
+    _unrooted: Option<UnrootedGuard<'static>>,
     /// The entries when there is no file (tests), and the lock every file access takes.
     memory: Mutex<Vec<LyricsUndoEntry>>,
     /// Set once a compaction met a line it could not read, so that is said once.
@@ -80,8 +83,11 @@ impl LyricsUndoJournal {
 
     /// `path` None (or blank) keeps the entries in memory.
     pub fn new(path: Option<PathBuf>) -> Self {
+        let path = path.filter(|path| !is_blank(&path.to_string_lossy()));
+        let unrooted = path.as_deref().map(allow_parent_dir);
         Self {
-            path: path.filter(|path| !is_blank(&path.to_string_lossy())),
+            path,
+            _unrooted: unrooted,
             memory: Mutex::new(Vec::new()),
             unreadable_warned: AtomicBool::new(false),
             #[cfg(test)]
@@ -108,15 +114,36 @@ impl LyricsUndoJournal {
             memory.push(entry);
             return Ok(());
         };
-        if let Some(dir) = file.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)?;
-        }
         let line = octo_core::json::to_string(&entry) + "\n";
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(file)?
-            .write_all(line.as_bytes())
+        gated_fs::unrooted_sync(file, |p| {
+            if let Some(dir) = p.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+                std::fs::create_dir_all(dir)?;
+            }
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)?
+                .write_all(line.as_bytes())
+        })
+        .map_err(|err| err.into_io_error())
+    }
+
+    /// Async [`Self::record`]: runs the unrooted append on a Tokio blocking thread.
+    pub async fn record_async(
+        self: &Arc<Self>,
+        path: &str,
+        kind: &str,
+        before: Option<&str>,
+        run_id: &str,
+    ) -> io::Result<()> {
+        let journal = Arc::clone(self);
+        let path = path.to_string();
+        let kind = kind.to_string();
+        let before = before.map(str::to_string);
+        let run_id = run_id.to_string();
+        tokio::task::spawn_blocking(move || journal.record(&path, &kind, before.as_deref(), &run_id))
+            .await
+            .map_err(io::Error::other)?
     }
 
     /// Every entry, oldest first. Blank lines and lines that do not read are skipped.
@@ -273,10 +300,20 @@ impl LyricsUndoJournal {
         let mut memory = self.memory.lock();
         memory.clear();
         match &self.path {
-            Some(path) if path.exists() => std::fs::remove_file(path),
+            Some(path) if path.exists() => {
+                gated_fs::unrooted_remove_file(path).map_err(|err| err.into_io_error())
+            }
             _ => Ok(()),
         }
     }
+}
+
+fn allow_parent_dir(path: &Path) -> UnrootedGuard<'static> {
+    let dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(path);
+    UNROOTED.allow(dir)
 }
 
 /// Oldest first, every line ending in a line break, written to a temporary file and moved
@@ -286,7 +323,8 @@ fn write_entries(path: &Path, entries: &[LyricsUndoEntry]) -> io::Result<()> {
         .iter()
         .map(|entry| octo_core::json::to_string(entry) + "\n")
         .collect();
-    state_file::write_atomic(path, text.as_bytes())
+    gated_fs::unrooted_sync(path, |p| state_file::write_atomic(p, text.as_bytes()))
+        .map_err(|err| err.into_io_error())
 }
 
 /// The entries left once each entry written over Octo's own text is merged into the one before
@@ -658,5 +696,38 @@ mod tests {
         assert!(!text.contains("/m/torn"));
         assert!(text.ends_with('\n'));
         assert!(!journal.warned_unreadable());
+    }
+
+    #[tokio::test]
+    async fn undo_journal_refuses_writes_under_a_gated_root() {
+        use crate::services::gate::{Roots, gated_fs};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let music = dir.path().join("music");
+        let pool = dir.path().join("pool");
+        std::fs::create_dir_all(&music).expect("music");
+        std::fs::create_dir_all(&pool).expect("pool");
+
+        let _roots_guard = gated_fs::set_live_roots_guard(Roots::new(&music, Some(pool.as_path())));
+
+        let bad_path = music.join("lyrics-undo.jsonl");
+        let bad = Arc::new(LyricsUndoJournal::new(Some(bad_path.clone())));
+        assert!(
+            bad.record("/m/a.lrc", LyricsUndoJournal::BESIDE, None, "r1")
+                .is_err()
+        );
+        assert!(
+            bad.record_async("/m/a.lrc", LyricsUndoJournal::BESIDE, None, "r1")
+                .await
+                .is_err()
+        );
+        assert!(!bad_path.exists());
+
+        let ok_path = dir.path().join("config").join("lyrics-undo.jsonl");
+        let ok = Arc::new(LyricsUndoJournal::new(Some(ok_path.clone())));
+        ok.record_async("/m/a.lrc", LyricsUndoJournal::BESIDE, None, "r1")
+            .await
+            .expect("ok append");
+        assert!(ok_path.exists());
     }
 }

@@ -2403,3 +2403,167 @@ async fn driver_anomalies_log_on_main_runtime_never_on_drivers_thread() {
 
     fx.shutdown().await;
 }
+
+#[tokio::test]
+async fn delete_stamps_action_id_and_replacement_stamps_revealing_to_through_passes() {
+    use crate::services::gate::{GateCancel, PointOneOutcome, Target, TargetSet};
+    use crate::services::library::library_action_quarantine::stamp_revealing_to_with_pass;
+    use crate::services::library::replacement_handoff::ReplacementHandoff;
+
+    let fx = PressFixture::new(PressFixture::fast_gate_settings()).await;
+
+    // Delete runs through execute_delete_move -> move_file_with_sidecars_with_pass and stamps
+    // action_id into the quarantine manifest.
+    let del_req =
+        LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice").with_action_id("act-del-38");
+    let del_outcome = fx.executor.apply(del_req).await.expect("delete applied");
+    assert_eq!(del_outcome.state, LibraryActionState::Applied);
+    let del_qpath = del_outcome.quarantine_path.as_deref().expect("quarantine path");
+    let del_note = fx
+        .executor
+        .quarantine()
+        .read_note(del_qpath)
+        .expect("read note")
+        .expect("manifest present");
+    assert_eq!(del_note.action_id.as_deref(), Some("act-del-38"));
+    assert!(!fx.song_path.exists());
+
+    // Replacement handoff: restore the song, run gated admit + mark_revealing through an active
+    // pass, and assert both action_id and revealing_to are persisted in the quarantine manifest.
+    let restored = fx.executor.quarantine().restore(del_qpath, None);
+    assert!(restored.moved);
+
+    let mut unlocked = fx.gate.mint_unlocked();
+    let pass = match fx
+        .gate
+        .gate
+        .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+        .await
+    {
+        PointOneOutcome::Pass(p) => p.into_passes(),
+        other => panic!("expected fresh pass, got {other:?}"),
+    };
+    let resolved = fx
+        .executor
+        .resolver
+        .resolve_with_pass(&pass, "nd-1")
+        .await
+        .expect("resolve_with_pass")
+        .expect("resolved");
+    let moved = fx
+        .executor
+        .quarantine()
+        .move_file_with_pass(
+            &pass,
+            &resolved,
+            &fx.music_root.to_string_lossy(),
+            LibraryAction::WrongSong,
+            "alice",
+            Some("act-rep-38"),
+        )
+        .expect("quarantined");
+    assert!(moved.moved);
+    let rep_qpath = moved.quarantine_path.expect("rep qpath");
+
+    let handoff = ReplacementHandoff::new(
+        resolved.absolute_path.clone(),
+        KeptIdentity::default(),
+        Arc::new(|_| async { None }.boxed()),
+        None,
+    );
+    handoff.set_quarantine_path(Some(rep_qpath.clone()));
+    let target = handoff
+        .target_for_with_pass(&pass, ".flac")
+        .expect("target")
+        .expect("free");
+    handoff
+        .mark_revealing_with_pass(&pass, &rep_qpath, &target)
+        .expect("mark revealing");
+    let rep_note = fx
+        .executor
+        .quarantine()
+        .read_note_with_pass(&pass, &rep_qpath)
+        .expect("read_note_with_pass")
+        .expect("parsed")
+        .expect("present");
+    assert_eq!(rep_note.action_id.as_deref(), Some("act-rep-38"));
+    assert_eq!(rep_note.revealing_to.as_deref(), Some(target.as_str()));
+
+    // A stale pass is refused before touching disk.
+    fx.gate.gate.bump_epoch_for_tests(Target::MusicRoot);
+    let err = stamp_revealing_to_with_pass(&pass, &rep_qpath, &target).expect_err("stale pass refused");
+    assert!(err.is_stale(), "{err:?}");
+
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn wrong_lyrics_and_delete_park_on_root_outage_mid_worker_and_finish_on_reopen() {
+    use futures::FutureExt;
+    use tokio::sync::Notify;
+
+    use crate::services::gate::Target;
+
+    let fx = PressFixture::new(PressFixture::fast_gate_settings()).await;
+
+    // Close the music root right after the pre-touch verdict so execute_delete_move hits a closed
+    // root inside outer_loop, parks cleanly without moving the file, and finishes on reopen.
+    let reached_touch = Arc::new(Notify::new());
+    let release_touch = Arc::new(Notify::new());
+    {
+        let reached = Arc::clone(&reached_touch);
+        let release = Arc::clone(&release_touch);
+        fx.executor.configure(move |seams| {
+            seams.stage_hook = Some(Arc::new(move |stage: &str| {
+                let reached = Arc::clone(&reached);
+                let release = Arc::clone(&release);
+                let hit = stage == "worker_after_touch";
+                async move {
+                    if hit {
+                        reached.notify_one();
+                        release.notified().await;
+                    }
+                }
+                .boxed()
+            }));
+        });
+    }
+
+    let del_task = {
+        let exec = Arc::clone(&fx.executor);
+        tokio::spawn(async move {
+            exec.apply(LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice"))
+                .await
+                .expect("delete")
+        })
+    };
+
+    reached_touch.notified().await;
+    fx.gate
+        .checker
+        .set_wait(Target::MusicRoot, "music folder closed mid-worker", false);
+    release_touch.notify_one();
+
+    // Wait for execute_delete_move's outer_loop to park on the closed root.
+    let _ = fx.sleeper.wait_next_sleep().await;
+    assert!(fx.song_path.exists(), "file must not move while root is closed");
+
+    // While the first action is parked mid-worker and the root is closed, a second action on the
+    // same song still skips as busy using zero-disk resolver.song_tags.
+    let busy = fx
+        .executor
+        .apply(LibraryActionRequest::new(LibraryAction::WrongSong, "nd-1", "bob"))
+        .await
+        .expect("busy skip");
+    assert_eq!(busy.state, LibraryActionState::Skipped);
+    assert_eq!(busy.detail.as_deref(), Some(LibraryActionExecutor::BUSY_TEXT));
+
+    // Reopen the music root and release the probe sleeper: the parked delete finishes cleanly.
+    fx.gate.checker.set_pass(Target::MusicRoot);
+    assert!(fx.sleeper.release_one());
+    let del_outcome = del_task.await.expect("delete joined");
+    assert_eq!(del_outcome.state, LibraryActionState::Applied);
+    assert!(!fx.song_path.exists());
+
+    fx.shutdown().await;
+}

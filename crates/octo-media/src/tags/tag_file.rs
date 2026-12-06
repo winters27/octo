@@ -406,11 +406,19 @@ fn parse_options(implicit_conversions: bool) -> ParseOptions {
 impl TagFile {
     /// `TagLib.File.Create(path)`.
     pub fn open(path: impl AsRef<Path>) -> Result<TagFile, TagError> {
+        let path = path.as_ref();
+        let mut reader = std::fs::File::open(path)?;
+        Self::open_handle(path, &mut reader)
+    }
+
+    /// Opens tags from an already-open readable handle, using `path` only to determine the
+    /// container format from its extension and for diagnostics.
+    pub fn open_handle(path: impl AsRef<Path>, reader: &mut std::fs::File) -> Result<TagFile, TagError> {
         let path = path.as_ref().to_path_buf();
         let format = format_of(&path).ok_or_else(|| {
             TagError::Unsupported(path.extension().unwrap_or_default().to_string_lossy().into())
         })?;
-        let mut reader = std::fs::File::open(&path)?;
+        reader.rewind()?;
         let mut file = TagFile {
             path,
             format,
@@ -426,7 +434,7 @@ impl TagFile {
         };
         match format {
             Format::Mpeg => {
-                let mut mpeg = MpegFile::read_from(&mut reader, parse_options(false))?;
+                let mut mpeg = MpegFile::read_from(reader, parse_options(false))?;
                 file.set_properties(mpeg.properties().duration(), mpeg.properties().sample_rate());
                 file.take_id3(mpeg.remove_id3v2());
                 // TagLib# gives every MPEG file both ID3 tags.
@@ -434,7 +442,7 @@ impl TagFile {
                 file.inner = Inner::Mpeg;
             }
             Format::Flac => {
-                let mut flac = FlacFile::read_from(&mut reader, parse_options(false))?;
+                let mut flac = FlacFile::read_from(reader, parse_options(false))?;
                 // TagLib#'s FLAC length needs audio after the metadata (`StreamHeader.Duration` is
                 // zero for a stream length of zero), whatever STREAMINFO claims; lofty reads it
                 // from STREAMINFO alone, and leaves the audio bitrate at zero for no audio.
@@ -453,9 +461,9 @@ impl TagFile {
                 file.flac_pictures = flac.remove_pictures();
                 file.inner = Inner::Flac(Box::new(flac));
             }
-            Format::Ogg => file.open_ogg(&mut reader)?,
+            Format::Ogg => file.open_ogg(reader)?,
             Format::Mp4 => {
-                let mut mp4 = Mp4File::read_from(&mut reader, parse_options(false))?;
+                let mut mp4 = Mp4File::read_from(reader, parse_options(false))?;
                 file.set_properties(
                     mp4.properties().duration(),
                     mp4.properties().sample_rate().unwrap_or(0),
@@ -468,19 +476,19 @@ impl TagFile {
                 file.inner = Inner::Mp4(Box::new(mp4));
             }
             Format::Aiff => {
-                let mut aiff = AiffFile::read_from(&mut reader, parse_options(false))?;
+                let mut aiff = AiffFile::read_from(reader, parse_options(false))?;
                 file.set_properties(aiff.properties().duration(), aiff.properties().sample_rate());
                 file.take_id3(aiff.remove_id3v2());
                 file.inner = Inner::Aiff;
             }
             Format::Wav => {
-                let mut wav = WavFile::read_from(&mut reader, parse_options(false))?;
+                let mut wav = WavFile::read_from(reader, parse_options(false))?;
                 file.set_properties(wav.properties().duration(), wav.properties().sample_rate());
                 file.take_id3(wav.remove_id3v2());
                 file.inner = Inner::Wav;
             }
             Format::Other => {
-                let tagged = lofty::read_from(&mut reader)?;
+                let tagged = lofty::read_from(reader)?;
                 file.set_properties(
                     tagged.properties().duration(),
                     tagged.properties().sample_rate().unwrap_or(0),
@@ -572,6 +580,12 @@ impl TagFile {
     /// `File.Save()`.
     pub fn save(&mut self) -> Result<(), TagError> {
         let mut file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        self.save_to_handle(&mut file)
+    }
+
+    /// Saves this file's tags to an already-open read-write handle without reopening `self.path`.
+    pub fn save_to_handle(&mut self, file: &mut std::fs::File) -> Result<(), TagError> {
+        file.rewind()?;
         let options = WriteOptions::new().lossy_text_encoding(true);
         match &mut self.inner {
             Inner::Mpeg | Inner::Aiff | Inner::Wav => {
@@ -582,23 +596,23 @@ impl TagFile {
                         let mut tag_options = options.clone().use_id3v23(version3);
                         if matches!(self.inner, Inner::Mpeg) {
                             tag_options =
-                                tag_options.preferred_padding(taglib_padding(&mut file, &tag, tag_options)?);
+                                tag_options.preferred_padding(taglib_padding(file, &tag, tag_options)?);
                             file.rewind()?;
                         }
-                        tag.save_to(&mut file, tag_options)?;
+                        tag.save_to(file, tag_options)?;
                     }
-                    None => tag_type.remove_from(&mut file, options)?,
+                    None => tag_type.remove_from(file, options)?,
                 }
                 if matches!(self.inner, Inner::Mpeg) {
                     file.rewind()?;
                     match self.id3v1.as_ref().filter(|tag| !tag.is_empty()) {
-                        Some(tag) => tag.save_to(&mut file, options)?,
+                        Some(tag) => tag.save_to(file, options)?,
                         None => {
                             // TagLib# gives every MPEG file an ID3v1 tag, a blank one when it has
                             // nothing to say, so a file keeps its size across edits that empty it.
                             // Written by hand over the one there, or after the audio: lofty's
                             // remove appends a blank tag to a file that has none.
-                            write_blank_id3v1(&mut file)?;
+                            write_blank_id3v1(file)?;
                         }
                     }
                 }
@@ -615,45 +629,45 @@ impl TagFile {
                 // size of what it removed instead of to the new length. A FLAC's metadata only
                 // runs to its end when it has no audio, but then a shrinking comment would wreck
                 // it, so a byte stands in for the audio while lofty writes.
-                let stand_in = flac_metadata_reaches_end(&mut file)?;
-                let metadata_before = flac_metadata(&read_all(&mut file)?).map(|(_, start, end)| end - start);
+                let stand_in = flac_metadata_reaches_end(file)?;
+                let metadata_before = flac_metadata(&read_all(file)?).map(|(_, start, end)| end - start);
                 if stand_in {
                     file.seek(std::io::SeekFrom::End(0))?;
-                    std::io::Write::write_all(&mut file, &[0])?;
+                    std::io::Write::write_all(file, &[0])?;
                     file.rewind()?;
                 }
-                flac.save_to(&mut file, options)?;
+                flac.save_to(file, options)?;
                 if stand_in {
                     let length = file.metadata()?.len();
                     file.set_len(length.saturating_sub(1))?;
                 }
                 if let Some(before) = metadata_before {
-                    taglib_flac_padding(&mut file, before)?;
+                    taglib_flac_padding(file, before)?;
                 }
             }
             Inner::Opus(opus) => {
                 if let Some(xiph) = &mut self.xiph {
                     opus.set_vorbis_comments(xiph.render());
                 }
-                opus.save_to(&mut file, options)?;
+                opus.save_to(file, options)?;
             }
             Inner::Vorbis(vorbis) => {
                 if let Some(xiph) = &mut self.xiph {
                     vorbis.set_vorbis_comments(xiph.render());
                 }
-                vorbis.save_to(&mut file, options)?;
+                vorbis.save_to(file, options)?;
             }
             Inner::Speex(speex) => {
                 if let Some(xiph) = &mut self.xiph {
                     speex.set_vorbis_comments(xiph.render());
                 }
-                speex.save_to(&mut file, options)?;
+                speex.save_to(file, options)?;
             }
             Inner::Mp4(mp4) => {
                 if let Some(apple) = &self.apple {
                     mp4.set_ilst(apple.to_lofty());
                 }
-                mp4.save_to(&mut file, options)?;
+                mp4.save_to(file, options)?;
             }
             Inner::Other => {
                 return Err(TagError::Unsupported(format!(
@@ -1362,5 +1376,35 @@ mod padding_tests {
         // One tag, not a second one after the first.
         assert_ne!(&second[second.len() - 256..second.len() - 253], b"TAG");
         assert_eq!(&second[second.len() - 128..], tail);
+    }
+
+    #[test]
+    fn open_handle_and_save_to_handle_roundtrip_without_reopening_path() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        for (name, bytes) in [
+            ("song.flac", crate::tags::test_support::flac()),
+            ("song.mp3", mp3()),
+        ] {
+            let path = write(dir.path(), name, &bytes);
+            let mut handle = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .expect("open rw");
+            let mut tags = TagFile::open_handle(&path, &mut handle).expect("open handle");
+            tags.set_title(Some("Handle Title"));
+            tags.set_lyrics(Some("[re:Octo]\n[00:01.00]Line"));
+            tags.save_to_handle(&mut handle).expect("save handle");
+            drop(handle);
+
+            let mut reader = std::fs::File::open(&path).expect("open ro");
+            let reread = TagFile::open_handle(&path, &mut reader).expect("reread handle");
+            assert_eq!(reread.title().as_deref(), Some("Handle Title"), "{name}");
+            assert_eq!(
+                reread.lyrics().as_deref(),
+                Some("[re:Octo]\n[00:01.00]Line"),
+                "{name}"
+            );
+        }
     }
 }

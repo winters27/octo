@@ -19,6 +19,7 @@ use octo_core::library::generated_playlist_service::dotnet_ticks;
 use tracing::warn;
 
 use super::navidrome_song_path_resolver::get_full_path;
+use crate::services::gate::{GatedFsError, PassSet, RootFileError, gated_fs};
 
 /// .NET ticks in one second.
 pub const SECOND_TICKS: i64 = 10_000_000;
@@ -126,6 +127,17 @@ pub fn time_of(path: &Path) -> Option<SystemTime> {
         .filter(|metadata| metadata.is_file())?
         .modified()
         .ok()
+}
+
+/// The time a file at `path` shows now through `passes`, or `Ok(None)` when absent or not a file.
+/// Stale passes, missing target passes, and lost-disk errors propagate as `Err`.
+pub fn time_of_with_pass(passes: &PassSet, path: &Path) -> Result<Option<SystemTime>, GatedFsError> {
+    match gated_fs::stat(passes, path) {
+        Ok(stat) if stat.is_file() => Ok(stat.modified_system_time()),
+        Ok(_) => Ok(None),
+        Err(err) if err.is_not_found() => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 /// A time cut down to its whole second.
@@ -292,6 +304,118 @@ impl Stamper {
         self.bump = Some(bump);
         self
     }
+
+    /// Pass-gated [`Self::stamp`]: sets the file's modified time and reads back its metadata
+    /// through `passes`. Stale passes, missing target passes, and lost-disk errors propagate as
+    /// `Err`.
+    pub fn stamp_with_pass(
+        &self,
+        passes: &PassSet,
+        target: StampTarget<'_>,
+        path: &Path,
+        before: Option<SystemTime>,
+    ) -> Result<Stamped, GatedFsError> {
+        let now = floor_second(SystemTime::from(self.clock.now()));
+        let after_before = before.map(|before| floor_second(before) + Duration::from_secs(1));
+        let time = after_before.map_or(now, |after| after.max(now));
+
+        let set: Result<(), std::io::Error> = match target {
+            StampTarget::Handle(file) => self.set_on(file, time),
+            StampTarget::Path => match &self.set {
+                Some(set) => match gated_fs::open_read_write(passes, path) {
+                    Ok(file) => set(&file, time),
+                    Err(err) if is_gate_or_lost_disk(&err) => return Err(err),
+                    Err(err) => Err(err.into_io_error()),
+                },
+                None => match gated_fs::set_modified(passes, path, time) {
+                    Ok(()) => Ok(()),
+                    Err(err) if is_gate_or_lost_disk(&err) => return Err(err),
+                    Err(err) => Err(err.into_io_error()),
+                },
+            },
+        };
+
+        let stat = match gated_fs::stat(passes, path) {
+            Ok(stat) if stat.is_file() => stat,
+            Ok(_) => return Ok(Stamped::Unstamped { size: 0, ticks: 0 }),
+            Err(err) if err.is_not_found() => return Ok(Stamped::Unstamped { size: 0, ticks: 0 }),
+            Err(err) => return Err(err),
+        };
+        let Some(shown) = stat.modified_system_time() else {
+            return Ok(Stamped::Unstamped { size: 0, ticks: 0 });
+        };
+        let size = stat.len() as i64;
+        let stamp = |shown: SystemTime| {
+            Stamped::At(Stamp {
+                path: get_full_path(&path.to_string_lossy()),
+                size,
+                ticks: ticks_of(shown),
+            })
+        };
+        let unstamped = Stamped::Unstamped {
+            size,
+            ticks: ticks_of(shown),
+        };
+        match set {
+            Ok(()) if shown == time => Ok(stamp(shown)),
+            Ok(()) => Ok(unstamped),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                if !REFUSAL_SAID.swap(true, Ordering::SeqCst) {
+                    warn!(
+                        "Octo may write {} but not set its time: {e}. Files it writes keep the time the write gave them",
+                        path.display()
+                    );
+                }
+                let later = |shown: SystemTime| {
+                    before.is_none_or(|before| floor_second(shown) > floor_second(before))
+                };
+                if later(shown) {
+                    return Ok(stamp(shown));
+                }
+                let Some(before) = before else {
+                    return Ok(unstamped);
+                };
+                self.wait_past(floor_second(before) + Duration::from_secs(1));
+                self.bump_on_with_pass(passes, path)?;
+                let bumped = match gated_fs::stat(passes, path) {
+                    Ok(stat) if stat.is_file() => stat
+                        .modified_system_time()
+                        .map(|modified| (stat.len() as i64, modified)),
+                    Ok(_) => None,
+                    Err(err) if err.is_not_found() => None,
+                    Err(err) => return Err(err),
+                };
+                match bumped {
+                    Some((bumped_size, bumped_time)) if bumped_size == size && later(bumped_time) => {
+                        Ok(stamp(bumped_time))
+                    }
+                    _ => Ok(unstamped),
+                }
+            }
+            Err(_) => Ok(unstamped),
+        }
+    }
+
+    fn bump_on_with_pass(&self, passes: &PassSet, path: &Path) -> Result<(), GatedFsError> {
+        if let Some(bump) = &self.bump {
+            let _ = bump(path);
+            return Ok(());
+        }
+        match gated_fs::open_read_write(passes, path) {
+            Ok(file) => {
+                if let Ok(length) = file.metadata().map(|m| m.len()) {
+                    let _ = file.set_len(length);
+                }
+                Ok(())
+            }
+            Err(err) if is_gate_or_lost_disk(&err) => Err(err),
+            Err(_) => Ok(()),
+        }
+    }
+}
+
+fn is_gate_or_lost_disk(err: &GatedFsError) -> bool {
+    err.is_stale() || err.is_needs_gate() || err.as_root_file().is_some_and(RootFileError::is_lost_disk)
 }
 
 /// Moves a file's time on with write access alone (tests replace it).
