@@ -1459,6 +1459,15 @@ impl LibraryActionExecutor {
                         .complete(key, LibraryActionState::Failed, Some(&detail), None, None, None);
                     return Ok(LibraryActionOutcome::said(LibraryActionState::Failed, detail));
                 }
+                if std::fs::symlink_metadata(&resolved.absolute_path)
+                    .ok()
+                    .is_some_and(|m| m.file_type().is_symlink())
+                {
+                    let detail = "The song is still a symbolic link, so it was left untouched.";
+                    self.journal
+                        .complete(key, LibraryActionState::Failed, Some(detail), None, None, None);
+                    return Ok(LibraryActionOutcome::said(LibraryActionState::Failed, detail));
+                }
             }
             // The song's own lyrics go with it, so nothing of it stays behind in the library.
             let moved = self.quarantine.move_file_with_sidecars(
@@ -2818,6 +2827,23 @@ impl Admission {
         };
         if changed {
             return Ok(Some("found the original changed while it was downloading".into()));
+        }
+        // Detach a pooled Family symlink before quarantining the original during a replacement
+        // swap. `admit` runs before `write_gate` is acquired, matching the strict lock order.
+        if let Some(pool) = executor.pool.get() {
+            if let Some((owner, pool_path)) = pool.pooled_owner_of(&self.original.absolute_path)
+                && let Err(err) = pool.detach_for_edit(&pool_path, &owner).await
+            {
+                return Ok(Some(format!("could not detach pooled song ({err})")));
+            }
+            if std::fs::symlink_metadata(&self.original.absolute_path)
+                .ok()
+                .is_some_and(|m| m.file_type().is_symlink())
+            {
+                return Ok(Some(
+                    "the original is still a symbolic link, so it was left untouched".into(),
+                ));
+            }
         }
         let moved =
             executor

@@ -911,82 +911,124 @@ impl FamilyPool {
     /// Detaches `user`'s pooled song (`pool_path`) into a regular file owned exclusively by
     /// `user` before an in-place tag/cover edit or quarantine move.
     ///
+    /// Runs to completion as its own task (`self.whole`) so a dropped caller future never leaves
+    /// `self.claims` released while disk work runs or `FamilyPoolStore` out of sync with disk.
     /// Lock-order contract: acquires and releases `self.claims` ONLY; never acquires
     /// `LibraryWriteGate` (`naming()`). Callers MUST invoke this BEFORE taking `write_gate`.
     /// Preserves source `mtime` on copy (best-effort) so pre-checked `expected_stamp` stays valid.
     pub async fn detach_for_edit(&self, pool_path: &str, user: &str) -> Result<bool, PoolError> {
-        let member_name = self.member_name(user);
-        let Some(link) = self.link_path(pool_path, &member_name) else {
-            return Ok(false);
-        };
-        let _claim = self.claims.claim(&[pool_path]).await;
-        let places = self.places();
-        let Some(relative) = places.relative(pool_path) else {
-            return Ok(false);
-        };
-        let other_names: Vec<String> = self
-            .family
-            .members()
-            .into_iter()
-            .map(|m| m.username)
-            .filter(|name| !eq_ignore_case(name, &member_name) && has_valid_folder(name))
-            .collect();
-        let entry = self.store.get(pool_path);
-        let store_has_other = entry
-            .as_ref()
-            .is_some_and(|e| e.refs.iter().any(|r| !eq_ignore_case(r, &member_name)));
-        let store_has_user = entry
-            .as_ref()
-            .is_some_and(|e| e.refs.iter().any(|r| eq_ignore_case(r, &member_name)));
+        let pool_path = pool_path.to_string();
+        let user = user.to_string();
+        self.whole(Err(stopping()), move |pool| async move {
+            let member_name = pool.member_name(&user);
+            let Some(link) = pool.link_path(&pool_path, &member_name) else {
+                return Ok(false);
+            };
+            let _claim = pool.claims.claim(&[&pool_path]).await;
+            let places = pool.places();
+            let Some(relative) = places.relative(&pool_path) else {
+                return Ok(false);
+            };
+            let other_names: Vec<String> = pool
+                .family
+                .members()
+                .into_iter()
+                .map(|m| m.username)
+                .filter(|name| !eq_ignore_case(name, &member_name) && has_valid_folder(name))
+                .collect();
+            let entry = {
+                let _records = pool.records.lock();
+                pool.store.get(&pool_path)
+            };
+            let store_has_other = entry
+                .as_ref()
+                .is_some_and(|e| e.refs.iter().any(|r| !eq_ignore_case(r, &member_name)));
+            let store_has_user = entry
+                .as_ref()
+                .is_some_and(|e| e.refs.iter().any(|r| eq_ignore_case(r, &member_name)));
 
-        let pool_owned = pool_path.to_string();
-        let link_owned = link.clone();
-        let member_owned = member_name.clone();
-        let outcome = on_disk(move || -> io::Result<DetachedKind> {
-            let link_path = Path::new(&link_owned);
-            let pool_file = Path::new(&pool_owned);
-            if is_symlink_to_pool(link_path, &pool_owned) {
-                let disk_has_other = other_names
-                    .iter()
-                    .any(|name| is_symlink_to_pool(Path::new(&places.under(name, &relative)), &pool_owned));
-                let sole_owner = !store_has_other && !disk_has_other;
-                let source_mtime = std::fs::metadata(pool_file).and_then(|m| m.modified()).ok();
-                let sidecars = LibraryActionQuarantine::sidecars_of(&pool_owned);
-                let member_dir = link_path.parent().map(Path::to_path_buf);
+            let pool_owned = pool_path.clone();
+            let link_owned = link.clone();
+            let member_owned = member_name.clone();
+            let pause = pool.copy_pause();
+            let outcome = on_disk(move || -> io::Result<DetachedKind> {
+                let link_path = Path::new(&link_owned);
+                let pool_file = Path::new(&pool_owned);
+                if is_symlink_to_pool(link_path, &pool_owned) {
+                    if !pause.is_zero() {
+                        std::thread::sleep(pause);
+                    }
+                    let disk_has_other = other_names.iter().any(|name| {
+                        is_symlink_to_pool(Path::new(&places.under(name, &relative)), &pool_owned)
+                    });
+                    let sole_owner = !store_has_other && !disk_has_other;
+                    let source_mtime = std::fs::metadata(pool_file).and_then(|m| m.modified()).ok();
+                    let sidecars = LibraryActionQuarantine::sidecars_of(&pool_owned);
+                    let member_dir = link_path.parent().map(Path::to_path_buf);
 
-                // Collect any COVER_FILES symlinks in the member's folder pointing into `.pool/`
-                // BEFORE moving/cleaning `.pool/` so we materialize them without dangling links.
-                let canon_pool = std::fs::canonicalize(&places.pool).ok();
-                let cover_symlinks: Vec<(PathBuf, PathBuf)> = member_dir
-                    .as_deref()
-                    .zip(canon_pool.as_deref())
-                    .map(|(dir, pool_root)| {
-                        let pool_root_str = pool_root.to_string_lossy();
-                        covers_in(dir)
-                            .into_iter()
-                            .filter_map(|cover| {
-                                let cover_path = PathBuf::from(&cover);
-                                if std::fs::symlink_metadata(&cover_path)
-                                    .ok()
-                                    .is_some_and(|m| m.file_type().is_symlink())
-                                    && let Ok(target) = std::fs::canonicalize(&cover_path)
-                                    && target.is_file()
-                                    && crate::services::library::navidrome_song_path_resolver::is_inside(
-                                        &target.to_string_lossy(),
-                                        &pool_root_str,
-                                    )
-                                {
-                                    Some((target, cover_path))
-                                } else {
-                                    None
+                    // Collect any COVER_FILES symlinks in the member's folder pointing into `.pool/`
+                    // BEFORE moving/cleaning `.pool/` so we materialize them without dangling links.
+                    let canon_pool = std::fs::canonicalize(&places.pool).ok();
+                    let cover_symlinks: Vec<(PathBuf, PathBuf)> = member_dir
+                        .as_deref()
+                        .zip(canon_pool.as_deref())
+                        .map(|(dir, pool_root)| {
+                            let pool_root_str = pool_root.to_string_lossy();
+                            covers_in(dir)
+                                .into_iter()
+                                .filter_map(|cover| {
+                                    let cover_path = PathBuf::from(&cover);
+                                    if std::fs::symlink_metadata(&cover_path)
+                                        .ok()
+                                        .is_some_and(|m| m.file_type().is_symlink())
+                                        && let Ok(target) = std::fs::canonicalize(&cover_path)
+                                        && target.is_file()
+                                        && crate::services::library::navidrome_song_path_resolver::is_inside(
+                                            &target.to_string_lossy(),
+                                            &pool_root_str,
+                                        )
+                                    {
+                                        Some((target, cover_path))
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    if sole_owner {
+                        // Materialize cover symlinks BEFORE moving `pool_file` out of the pool
+                        // folder. While `pool_file` is still present, no concurrent detach on a
+                        // sibling track in the same album folder can treat the folder as lonely
+                        // and delete the shared cover out from under `copy_staged`.
+                        for (cover_target, cover_link) in &cover_symlinks {
+                            let _ = copy_staged(&places.staging, cover_target, cover_link);
+                        }
+                        move_pool_file(&places.staging, pool_file, link_path)?;
+                        if let Some(mtime) = source_mtime {
+                            let _ = std::fs::OpenOptions::new()
+                                .write(true)
+                                .open(link_path)
+                                .and_then(|f| f.set_modified(mtime));
+                        }
+                        for sidecar in &sidecars {
+                            if let Some(sidecar_rel) = places.relative(sidecar) {
+                                let member_sidecar = PathBuf::from(places.under(&member_owned, &sidecar_rel));
+                                if is_symlink_to_pool(&member_sidecar, sidecar) {
+                                    let _ = move_file(&places.staging, Path::new(sidecar), &member_sidecar);
                                 }
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                            }
+                        }
+                        if let Some(folder) = pool_file.parent() {
+                            remove_lonely_covers(folder);
+                            prune_empty(folder, Path::new(&places.pool));
+                        }
+                        return Ok(DetachedKind::SoleOwner);
+                    }
 
-                if sole_owner {
-                    move_pool_file(&places.staging, pool_file, link_path)?;
+                    // Multiple owners: copy to member's path atomically, leaving `.pool/` intact.
+                    copy_staged(&places.staging, pool_file, link_path)?;
                     if let Some(mtime) = source_mtime {
                         let _ = std::fs::OpenOptions::new()
                             .write(true)
@@ -997,92 +1039,68 @@ impl FamilyPool {
                         if let Some(sidecar_rel) = places.relative(sidecar) {
                             let member_sidecar = PathBuf::from(places.under(&member_owned, &sidecar_rel));
                             if is_symlink_to_pool(&member_sidecar, sidecar) {
-                                let _ = move_file(&places.staging, Path::new(sidecar), &member_sidecar);
+                                let _ = copy_staged(&places.staging, Path::new(sidecar), &member_sidecar);
                             }
                         }
                     }
                     for (cover_target, cover_link) in &cover_symlinks {
                         let _ = copy_staged(&places.staging, cover_target, cover_link);
                     }
-                    if let Some(folder) = pool_file.parent() {
-                        remove_lonely_covers(folder);
-                        prune_empty(folder, Path::new(&places.pool));
+                    return Ok(DetachedKind::SharedCopy);
+                }
+
+                if store_has_user
+                    && std::fs::symlink_metadata(link_path)
+                        .ok()
+                        .is_some_and(|m| m.is_file())
+                {
+                    return Ok(DetachedKind::CopyMode);
+                }
+
+                Ok(DetachedKind::Noop)
+            })
+            .await
+            .map_err(|e| PoolError::Io(io::Error::other(format!("detach pooled song: {e}"))))?
+            .map_err(PoolError::Io)?;
+
+            match outcome {
+                DetachedKind::SoleOwner => {
+                    {
+                        let _records = pool.records.lock();
+                        pool.store.remove(&pool_path);
                     }
-                    return Ok(DetachedKind::SoleOwner);
-                }
-
-                // Multiple owners: copy to member's path atomically, leaving `.pool/` intact.
-                copy_staged(&places.staging, pool_file, link_path)?;
-                if let Some(mtime) = source_mtime {
-                    let _ = std::fs::OpenOptions::new()
-                        .write(true)
-                        .open(link_path)
-                        .and_then(|f| f.set_modified(mtime));
-                }
-                for sidecar in &sidecars {
-                    if let Some(sidecar_rel) = places.relative(sidecar) {
-                        let member_sidecar = PathBuf::from(places.under(&member_owned, &sidecar_rel));
-                        if is_symlink_to_pool(&member_sidecar, sidecar) {
-                            let _ = copy_staged(&places.staging, Path::new(sidecar), &member_sidecar);
-                        }
+                    if let Ok(mappings) = pool.library.forget_mapping(&pool_path).await
+                        && !mappings.is_empty()
+                        && let Err(e) = pool.library.restore_mappings(&mappings, &link).await
+                    {
+                        warn!("FAMILY could not re-point mapping after detach of {link}: {e}");
                     }
+                    info!("FAMILY detached sole-owner {link} from pool {pool_path}");
+                    Ok(true)
                 }
-                for (cover_target, cover_link) in &cover_symlinks {
-                    let _ = copy_staged(&places.staging, cover_target, cover_link);
+                DetachedKind::SharedCopy => {
+                    {
+                        let _records = pool.records.lock();
+                        pool.store.remove_ref(&pool_path, &member_name);
+                    }
+                    info!("FAMILY copied pooled {pool_path} to {link} for {member_name}");
+                    Ok(true)
                 }
-                return Ok(DetachedKind::SharedCopy);
+                DetachedKind::CopyMode => {
+                    let left = {
+                        let _records = pool.records.lock();
+                        pool.store.remove_ref(&pool_path, &member_name)
+                    };
+                    if left.is_none_or(|n| n == 0) {
+                        pool.gc_claimed(&pool_path).await;
+                    }
+                    info!("FAMILY dropped pool ref for copy-mode {link} ({member_name})");
+                    Ok(true)
+                }
+                DetachedKind::Noop => Ok(false),
             }
-
-            if store_has_user
-                && std::fs::symlink_metadata(link_path)
-                    .ok()
-                    .is_some_and(|m| m.is_file())
-            {
-                return Ok(DetachedKind::CopyMode);
-            }
-
-            Ok(DetachedKind::Noop)
         })
         .await
-        .map_err(|e| PoolError::Io(io::Error::other(format!("detach pooled song: {e}"))))?
-        .map_err(PoolError::Io)?;
-
-        match outcome {
-            DetachedKind::SoleOwner => {
-                {
-                    let _records = self.records.lock();
-                    self.store.remove(pool_path);
-                }
-                if let Ok(mappings) = self.library.forget_mapping(pool_path).await
-                    && !mappings.is_empty()
-                    && let Err(e) = self.library.restore_mappings(&mappings, &link).await
-                {
-                    warn!("FAMILY could not re-point mapping after detach of {link}: {e}");
-                }
-                info!("FAMILY detached sole-owner {link} from pool {pool_path}");
-                Ok(true)
-            }
-            DetachedKind::SharedCopy => {
-                {
-                    let _records = self.records.lock();
-                    self.store.remove_ref(pool_path, &member_name);
-                }
-                info!("FAMILY copied pooled {pool_path} to {link} for {member_name}");
-                Ok(true)
-            }
-            DetachedKind::CopyMode => {
-                let left = {
-                    let _records = self.records.lock();
-                    self.store.remove_ref(pool_path, &member_name)
-                };
-                if left.is_none_or(|n| n == 0) {
-                    self.gc_claimed(pool_path).await;
-                }
-                info!("FAMILY dropped pool ref for copy-mode {link} ({member_name})");
-                Ok(true)
-            }
-            DetachedKind::Noop => Ok(false),
-        }
     }
 
     /// How members' libraries get pool songs now.

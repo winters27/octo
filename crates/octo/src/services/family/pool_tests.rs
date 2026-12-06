@@ -2401,3 +2401,95 @@ async fn detach_for_edit_moves_sole_owner_and_copies_shared_owner_preserving_mti
     assert!(Path::new(&sam_lrc).is_file() && !is_link(&sam_lrc));
     assert!(world.pool.store().get(&shared_pooled).is_none());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn concurrent_detach_for_edit_preserves_shared_song_and_sibling_album_covers() {
+    let world = World::new(None);
+    let shared_song = "Artist/Album/01 Shared.mp3";
+    let alex_only_song = "Artist/Album/02 AlexOnly.mp3";
+    let sam_only_song = "Artist/Album/03 SamOnly.mp3";
+
+    let p_shared = world.pool_file(shared_song, 16);
+    let p_alex = world.pool_file(alex_only_song, 14);
+    let p_sam = world.pool_file(sam_only_song, 18);
+    let pool_cover = Path::new(&p_shared)
+        .parent()
+        .expect("album dir")
+        .join("cover.jpg");
+    std::fs::write(&pool_cover, b"cover-bytes").expect("pool cover");
+
+    let alex_shared = world.pool.link(&p_shared, "alex").await.expect("alex shared");
+    let sam_shared = world.pool.link(&p_shared, "sam").await.expect("sam shared");
+    let alex_sole = world.pool.link(&p_alex, "alex").await.expect("alex sole");
+    let sam_sole = world.pool.link(&p_sam, "sam").await.expect("sam sole");
+
+    // Both members detach the shared song concurrently: one copies, the second moves as sole owner.
+    let (r_alex, r_sam) = tokio::join!(
+        world.pool.detach_for_edit(&p_shared, "alex"),
+        world.pool.detach_for_edit(&p_shared, "sam"),
+    );
+    assert!(r_alex.expect("alex detach"));
+    assert!(r_sam.expect("sam detach"));
+    assert!(!is_link(&alex_shared) && std::fs::read(&alex_shared).expect("alex").len() == 16);
+    assert!(!is_link(&sam_shared) && std::fs::read(&sam_shared).expect("sam").len() == 16);
+    assert!(world.pool.store().get(&p_shared).is_none());
+
+    // Both members detach their own sole-owner tracks in the same album folder concurrently.
+    // Neither may delete `.pool/Artist/Album/cover.jpg` before the other materializes its cover.
+    let (r_alex_sole, r_sam_sole) = tokio::join!(
+        world.pool.detach_for_edit(&p_alex, "alex"),
+        world.pool.detach_for_edit(&p_sam, "sam"),
+    );
+    assert!(r_alex_sole.expect("alex sole"));
+    assert!(r_sam_sole.expect("sam sole"));
+    assert!(!is_link(&alex_sole) && std::fs::read(&alex_sole).expect("alex sole").len() == 14);
+    assert!(!is_link(&sam_sole) && std::fs::read(&sam_sole).expect("sam sole").len() == 18);
+    let alex_cover = Path::new(&alex_sole).parent().expect("dir").join("cover.jpg");
+    let sam_cover = Path::new(&sam_sole).parent().expect("dir").join("cover.jpg");
+    assert!(
+        alex_cover.is_file() && !is_link(&alex_cover.to_string_lossy()),
+        "Alex must have a materialized cover, not a dangling symlink"
+    );
+    assert!(
+        sam_cover.is_file() && !is_link(&sam_cover.to_string_lossy()),
+        "Sam must have a materialized cover, not a dangling symlink"
+    );
+    assert_eq!(std::fs::read(&alex_cover).expect("alex cover"), b"cover-bytes");
+    assert_eq!(std::fs::read(&sam_cover).expect("sam cover"), b"cover-bytes");
+    assert!(
+        !pool_cover.exists(),
+        "lonely pool cover cleaned up after both detaches"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn detach_for_edit_completes_cleanly_even_when_caller_future_is_dropped() {
+    use std::time::Duration;
+
+    let world = World::new(None);
+    let pooled = world.pool_file(SONG, 20);
+    let alex_link = world.pool.link(&pooled, "alex").await.expect("alex");
+    let sam_link = world.pool.link(&pooled, "sam").await.expect("sam");
+
+    world.pool.slow_copies(Duration::from_millis(80));
+    {
+        let mut fut = Box::pin(world.pool.detach_for_edit(&pooled, "alex"));
+        let _ = tokio::time::timeout(Duration::from_millis(15), &mut fut).await;
+        // Caller drops `fut` while `on_disk` is running.
+    }
+    world.pool.slow_copies(Duration::ZERO);
+    // Sam's detach waits for Alex's claim to finish cleanly, then moves the sole remaining copy.
+    assert!(
+        world
+            .pool
+            .detach_for_edit(&pooled, "sam")
+            .await
+            .expect("sam detach after dropped alex future")
+    );
+    assert!(!is_link(&alex_link) && std::fs::read(&alex_link).expect("alex").len() == 20);
+    assert!(!is_link(&sam_link) && std::fs::read(&sam_link).expect("sam").len() == 20);
+    assert!(!Path::new(&pooled).exists());
+    assert!(world.pool.store().get(&pooled).is_none());
+}
