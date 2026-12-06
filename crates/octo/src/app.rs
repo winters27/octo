@@ -43,8 +43,8 @@ use crate::services::common::{
     AcquisitionActivity, AcquisitionTracker, AcquisitionWorker, CacheCleanupService, CatalogBlanks,
     DownloadArrivals, DownloadConcurrency, DownloadCore, DownloadLogKeeper, DownloadPicks, DownloadServices,
     ExternalSearchService, FamilyHooks, HeartAcquisitionCoordinator, HeartCoordinatorExtras, MeterPreview,
-    SongFinder, SongFinderServices, SoulseekHoldResumer, SoulseekHoldStore, StarNavidrome, StarOnArrival,
-    TrackAcquisitionQueue, TrackerServices, member_visibility,
+    MusicFolder, SongFinder, SongFinderServices, SoulseekHoldResumer, SoulseekHoldStore, StarNavidrome,
+    StarOnArrival, TrackAcquisitionQueue, TrackerServices, member_visibility,
 };
 use crate::services::cover_art::{
     AlbumCoverFinder, CoverArtAggregator, CoverArtArchiveLookup, CoverUpgradeJournal, CoverUpgradeServices,
@@ -153,9 +153,7 @@ use crate::services::metadata::{
 };
 use crate::services::metadata::{GenreBackfillJournal, GenreBackfillStore, GenreBackfillWorker};
 use crate::services::notifications::{DiscordSink, INotificationSink, NotificationService, NtfySink};
-use crate::services::own_library::service::{
-    MusicRoot, NavidromeParts, OwnLibraryService, Seams, ServiceParts,
-};
+use crate::services::own_library::service::{NavidromeParts, OwnLibraryService, Seams, ServiceParts};
 use crate::services::playlists::caps::PlaylistCaps;
 use crate::services::playlists::held_playlists::{
     AdminNavidrome, AppHeldLibrary, HeldParts, HeldPlaylists, HeldSlot, HeldTiming,
@@ -277,6 +275,9 @@ pub struct AppInner {
     pub subsonic_proxy: SubsonicProxyService,
     /// `NavidromeIdentityService` (a cheap handle).
     pub navidrome_identity: NavidromeIdentityService,
+    /// `MusicFolder`: the music folder Octo writes into and reads from, built once at start and
+    /// resolved live through `navidrome_identity`.
+    pub music_folder: MusicFolder,
     /// `SubsonicDiscoveryService`.
     pub subsonic_discovery: Arc<SubsonicDiscoveryService>,
     /// `CredentialCheck`.
@@ -1205,6 +1206,7 @@ impl Acquisition {
                         album_gates: Some(album_gates.clone()),
                         id_registry: Some(stores.external_id_registry.clone()),
                         lengths: clients.lengths.clone(),
+                        music_folder: Some(navidrome.music_folder.clone()),
                     },
                     SoulseekDownloadParts {
                         slskd: downloads.soulseek_client.clone(),
@@ -1760,6 +1762,7 @@ struct NavidromeServices {
     http: reqwest::Client,
     subsonic_proxy: SubsonicProxyService,
     navidrome_identity: NavidromeIdentityService,
+    music_folder: MusicFolder,
     local_library: Arc<dyn ILocalLibraryService>,
     navidrome_song_path_resolver: Arc<NavidromeSongPathResolver>,
     navidrome_playlist_api: Arc<NavidromePlaylistApi>,
@@ -1780,17 +1783,22 @@ impl NavidromeServices {
     fn build(
         settings: &Arc<SettingsStore>,
         stores: &Stores,
+        music_folder: MusicFolder,
         create_download_directory: bool,
         more_validators: Vec<Arc<dyn IStartupValidator>>,
     ) -> Self {
         let http = http_client_factory::default_client();
         let navidrome_identity = NavidromeIdentityService::new(Arc::clone(settings), http.clone());
-        let library_index = Arc::new(LibraryIndex::new(
-            navidrome_identity.clone(),
-            http.clone(),
-            Arc::clone(settings),
-            Arc::new(tokio::sync::Notify::new()),
-        ));
+        music_folder.attach_identity(navidrome_identity.clone());
+        let library_index = Arc::new(
+            LibraryIndex::new(
+                navidrome_identity.clone(),
+                http.clone(),
+                Arc::clone(settings),
+                Arc::new(tokio::sync::Notify::new()),
+            )
+            .with_music_folder(music_folder.clone()),
+        );
         let family_store = Arc::clone(&stores.family_store);
         library_index.keep_reading_while(move || family_store.has_personal_libraries());
         let library_scope = ScopeResolver::new(
@@ -1799,11 +1807,12 @@ impl NavidromeServices {
             Arc::clone(&library_index),
         );
         let own_library_scan = Arc::new(tokio::sync::Notify::new());
-        let library = LocalLibraryService::new(
+        let library = LocalLibraryService::with_music_folder(
             Arc::clone(settings),
             http.clone(),
             Arc::clone(&stores.external_id_registry),
             navidrome_identity.clone(),
+            music_folder.clone(),
         )
         .with_scan_notice(library_index.scan_notice())
         .with_scan_notice(Arc::clone(&own_library_scan));
@@ -1818,10 +1827,7 @@ impl NavidromeServices {
         ))];
         validators.extend(more_validators);
         // The family pool and members' own libraries. Nothing of it acts while Family is off.
-        let configured_download_path = settings
-            .raw("Library:DownloadPath")
-            .unwrap_or_else(|| "./downloads".to_string());
-        let shared_identity = navidrome_identity.clone();
+        let shared_music_folder = music_folder.clone();
         let family_pool_service = FamilyPool::new(PoolParts {
             settings: Arc::clone(settings),
             store: Arc::clone(&stores.family_pool),
@@ -1838,7 +1844,7 @@ impl NavidromeServices {
                     Arc::clone(settings),
                 )),
             )),
-            shared_root: Box::new(move || shared_identity.effective_download_path(&configured_download_path)),
+            shared_root: Box::new(move || shared_music_folder.current_string()),
         });
         // Promotions, shared copies and relayouts take the music folder gate's share, so none of
         // them names a file while a library job moves folders.
@@ -1859,12 +1865,15 @@ impl NavidromeServices {
             personal_library,
             family_write_gate,
             subsonic_proxy: SubsonicProxyService::new(Arc::clone(settings)),
-            navidrome_song_path_resolver: Arc::new(NavidromeSongPathResolver::new(
-                navidrome_identity.clone(),
-                Arc::clone(&local_library),
-                http.clone(),
-                Arc::clone(settings),
-            )),
+            navidrome_song_path_resolver: Arc::new(
+                NavidromeSongPathResolver::new(
+                    navidrome_identity.clone(),
+                    Arc::clone(&local_library),
+                    http.clone(),
+                    Arc::clone(settings),
+                )
+                .with_music_folder(music_folder.clone()),
+            ),
             navidrome_playlist_api: Arc::new(NavidromePlaylistApi::new(
                 http.clone(),
                 navidrome_identity.clone(),
@@ -1880,33 +1889,22 @@ impl NavidromeServices {
             own_library_scan,
             library_scope,
             navidrome_identity,
+            music_folder,
             local_library,
             http,
         }
     }
 }
 
-/// The own library's parts from the services built before it. `base_download` is the
-/// download service's base when Soulseek's service is the real one: its folder is the one
-/// downloads land in, read with the path it captured at start.
+/// The own library's parts from the services built before it.
 fn own_library_parts(
     settings: &Arc<SettingsStore>,
     config_dir: &Path,
     navidrome: &NavidromeServices,
     stores: &Stores,
-    base_download: Option<Arc<crate::services::common::BaseDownloadService>>,
     seams: Seams,
 ) -> ServiceParts {
     let registry = Arc::clone(&stores.external_id_registry);
-    let writer_root: Option<MusicRoot> = base_download.map(|base| {
-        Arc::new(move || {
-            let folder = base.download_path();
-            let folder = folder.trim();
-            (!folder.is_empty())
-                .then(|| std::path::absolute(folder).ok())
-                .flatten()
-        }) as MusicRoot
-    });
     ServiceParts {
         settings: Arc::clone(settings),
         config_dir: config_dir.to_path_buf(),
@@ -1917,7 +1915,7 @@ fn own_library_parts(
         },
         reserved: Arc::new(move |id: &str| registry.peek(id).is_some()),
         kick: Arc::clone(&navidrome.own_library_scan),
-        writer_root,
+        music_folder: navidrome.music_folder.clone(),
         seams,
     }
 }
@@ -2531,19 +2529,22 @@ fn build_tidy(
     lyrics_remap: LyricsPathRemap,
     quarantine: &Arc<LibraryActionQuarantine>,
 ) -> Arc<TidyWorker> {
-    let (identity, http, list_settings) = (
+    let (identity, http, list_settings, music_folder) = (
         navidrome.navidrome_identity.clone(),
         navidrome.http.clone(),
         settings.clone(),
+        navidrome.music_folder.clone(),
     );
     let list_songs: ListSongs = Arc::new(move || {
-        let (identity, http, settings) = (identity.clone(), http.clone(), list_settings.clone());
+        let (identity, http, settings, music_folder) = (
+            identity.clone(),
+            http.clone(),
+            list_settings.clone(),
+            music_folder.clone(),
+        );
         Box::pin(async move {
             let base = settings.current().subsonic.url.clone();
-            let configured = settings
-                .raw("Library:DownloadPath")
-                .unwrap_or_else(|| "./downloads".to_string());
-            let root = identity.effective_download_path(&configured);
+            let root = music_folder.current_string();
             navidrome_song_list::list(Some(&identity), Some(&http), base.as_deref(), &root).await
         })
     });
@@ -2902,6 +2903,7 @@ impl SoulseekServices {
         stores: &Stores,
         clients: &MetadataClients,
         last_fm: &Arc<LastFmService>,
+        music_folder: &MusicFolder,
     ) -> Self {
         // The client deliberately keeps the address and login Octo started with.
         let client = SoulseekClient::new(&settings.current().soulseek);
@@ -2925,7 +2927,11 @@ impl SoulseekServices {
                 Arc::clone(&clients.cover_art_aggregator),
                 Some(Arc::clone(last_fm) as Arc<dyn LastFmTrackLengths>),
             )),
-            validator: Arc::new(SoulseekStartupValidator::new(settings, client.clone())),
+            validator: Arc::new(SoulseekStartupValidator::new(
+                settings,
+                client.clone(),
+                music_folder.clone(),
+            )),
             client,
         }
     }
@@ -4094,7 +4100,9 @@ impl AppState {
         workers.register("AcoustIdLinkPoller", move |stopping| {
             acoust_id.clone().run_link_poller(stopping)
         });
-        let soulseek = SoulseekServices::build(&settings, &stores, &clients, &integrations.last_fm);
+        let music_folder = MusicFolder::new(&settings);
+        let soulseek =
+            SoulseekServices::build(&settings, &stores, &clients, &integrations.last_fm, &music_folder);
         let metadata_service: Arc<dyn IMusicMetadataService> = soulseek.metadata.clone();
         // The Share my library switch: keeps slskd.yml's share list to it, and checks every 10
         // minutes.
@@ -4102,7 +4110,8 @@ impl AppState {
         workers.register("SoulseekShareSwitch", move |stopping| {
             share_switch.clone().run(stopping)
         });
-        let navidrome = NavidromeServices::build(&settings, &stores, true, vec![soulseek.validator]);
+        let navidrome =
+            NavidromeServices::build(&settings, &stores, music_folder, true, vec![soulseek.validator]);
         let family_navidrome = (
             navidrome.navidrome_admin.clone(),
             navidrome.library_index.clone(),
@@ -4477,7 +4486,6 @@ impl AppState {
             &config_dir,
             &navidrome,
             &stores,
-            acquisition.base_download.clone(),
             Seams::real(),
         ));
         {
@@ -4552,6 +4560,7 @@ impl AppState {
             http: navidrome.http,
             subsonic_proxy: navidrome.subsonic_proxy,
             navidrome_identity: navidrome.navidrome_identity,
+            music_folder: navidrome.music_folder,
             subsonic_discovery: Arc::new(SubsonicDiscoveryService::new()),
             credential_check: Arc::new(CredentialCheck::new()),
             request_identity: Arc::new(RequestIdentity::new()),
@@ -4803,12 +4812,15 @@ impl AppState {
             overrides.last_fm_base_url.as_deref(),
             &clients.last_fm_key,
         );
-        let soulseek = SoulseekServices::build(&settings, &stores, &clients, &integrations.last_fm);
+        let music_folder = MusicFolder::new(&settings);
+        let soulseek =
+            SoulseekServices::build(&settings, &stores, &clients, &integrations.last_fm, &music_folder);
         let metadata_service: Arc<dyn IMusicMetadataService> = overrides
             .metadata
             .clone()
             .unwrap_or_else(|| soulseek.metadata.clone());
-        let navidrome = NavidromeServices::build(&settings, &stores, false, vec![soulseek.validator]);
+        let navidrome =
+            NavidromeServices::build(&settings, &stores, music_folder, false, vec![soulseek.validator]);
         let family_navidrome = (
             navidrome.navidrome_admin.clone(),
             navidrome.library_index.clone(),
@@ -5070,7 +5082,6 @@ impl AppState {
             &config_dir,
             &navidrome,
             &stores,
-            acquisition.base_download.clone(),
             overrides
                 .own_library
                 .as_ref()
@@ -5141,6 +5152,7 @@ impl AppState {
             http: navidrome.http,
             subsonic_proxy: navidrome.subsonic_proxy,
             navidrome_identity: navidrome.navidrome_identity,
+            music_folder: navidrome.music_folder,
             subsonic_discovery: Arc::new(SubsonicDiscoveryService::new()),
             credential_check: Arc::new(CredentialCheck::new()),
             request_identity: Arc::new(RequestIdentity::new()),

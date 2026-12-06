@@ -29,8 +29,8 @@ use tracing::{info, warn};
 use super::family_service::{FamilyError, FamilyResult};
 use super::pool::{LinkMode, POOL_FOLDER, POOL_MARKER};
 use crate::app::AppState;
+use crate::services::common::MusicFolder;
 use crate::services::common::folder_token::{MarkerRead, ProofTimes, look_within, read_marker_file_now};
-use crate::services::subsonic::NavidromeIdentityService;
 
 /// Where members' music lived before `Auto`: a `/members` volume of its own.
 pub const LEGACY_MEMBERS_PATH: &str = "/members";
@@ -46,12 +46,9 @@ pub const NEXT_TO_MUSIC_CHOICE: &str = "NextToMusic";
 const NAVIDROME_CONFIG_WAIT: Duration = Duration::from_secs(3);
 
 /// The music folder Octo shares with Navidrome: Navidrome's detected music folder, else
-/// `Library:DownloadPath`.
-pub fn music_root(settings: &SettingsStore, identity: &NavidromeIdentityService) -> String {
-    let configured = settings
-        .raw("Library:DownloadPath")
-        .unwrap_or_else(|| "./downloads".to_string());
-    identity.effective_download_path(&configured)
+/// `Library:DownloadPath` as it stood at start.
+pub fn music_root(music_folder: &MusicFolder) -> String {
+    music_folder.current_string()
 }
 
 /// The members folder for `settings` with the music folder at `music_root`. `Auto` on an
@@ -64,13 +61,13 @@ pub fn resolve_in(settings: &AppSettings, music_root: &str) -> String {
 }
 
 /// The members folder now, without a trailing slash.
-pub fn resolve(settings: &SettingsStore, identity: &NavidromeIdentityService) -> String {
-    resolve_in(&settings.current(), &music_root(settings, identity))
+pub fn resolve(settings: &SettingsStore, music_folder: &MusicFolder) -> String {
+    resolve_in(&settings.current(), &music_root(music_folder))
 }
 
 /// The members folder `state` uses now, without a trailing slash.
 pub fn members_path(state: &AppState) -> String {
-    resolve(&state.settings, &state.navidrome_identity)
+    resolve(&state.settings, &state.music_folder)
 }
 
 /// Whether `/members` holds a marked pool, as the last look found it.
@@ -395,7 +392,7 @@ pub async fn settle(state: &AppState, choice: Choice) -> FamilyResult<String> {
     let current = members_path(state);
     let wanted = match choice {
         Choice::AsSet => current.clone(),
-        Choice::NextToMusic => next_to_music(&music_root(&state.settings, &state.navidrome_identity)),
+        Choice::NextToMusic => next_to_music(&music_root(&state.music_folder)),
         Choice::Folder(path) => path,
     };
     if wanted != current && state.family_store.has_personal_libraries() {

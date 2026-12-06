@@ -1217,18 +1217,15 @@ fn lexical(path: &std::path::Path) -> std::path::PathBuf {
     out
 }
 
-/// The folders a Prefetch folder may not be or sit in: the config folder, and the music folder
-/// Octo downloads into (as configured, and as Navidrome's detected one).
+/// The folders a Prefetch folder may not be or sit in: the config folder, the active music folder
+/// Octo downloads into right now, and any music folder saved for the next restart.
 fn taken_folders(state: &AppState) -> Vec<std::path::PathBuf> {
     let mut taken = Vec::new();
     if let Some(config) = state.settings_writer.file_path().parent() {
         taken.push(config.to_path_buf());
     }
-    let configured = state.settings.raw("Library:DownloadPath").unwrap_or_default();
-    for music in [
-        configured.clone(),
-        state.navidrome_identity.effective_download_path(&configured),
-    ] {
+    let saved = state.settings.raw("Library:DownloadPath").unwrap_or_default();
+    for music in [state.music_folder.current_string(), saved] {
         if !is_blank(&music) {
             taken.push(std::path::PathBuf::from(music));
         }
@@ -1565,6 +1562,47 @@ mod tests {
                 validate_prefetch(&obj(good), &taken, default).unwrap(),
                 None,
                 "{good}"
+            );
+        }
+    }
+
+    #[test]
+    fn taken_folders_includes_active_and_pending_music_folders() {
+        let config_dir = tempfile::tempdir().expect("config temp dir");
+        let active_dir = tempfile::tempdir().expect("active music temp dir");
+        let pending_dir = tempfile::tempdir().expect("pending music temp dir");
+        let active = active_dir.path().to_string_lossy().into_owned();
+        let pending = pending_dir.path().to_string_lossy().into_owned();
+        let state = AppState::for_tests_with(
+            octo_core::settings::AppSettings {
+                subsonic: SubsonicSettings {
+                    auto_detect_download_path: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            crate::app::TestServices {
+                config_dir: Some(config_dir.path().to_path_buf()),
+                raw_settings: vec![("Library:DownloadPath".into(), active.clone())],
+                ..Default::default()
+            },
+        );
+        state.settings.set_raw("Library:DownloadPath", Some(&pending));
+
+        let taken = taken_folders(&state);
+        assert!(taken.contains(&active_dir.path().to_path_buf()), "{taken:?}");
+        assert!(taken.contains(&pending_dir.path().to_path_buf()), "{taken:?}");
+
+        for inside in [active_dir.path().join("ahead"), pending_dir.path().join("ahead")] {
+            let folder_json = serde_json::to_string(&inside.to_string_lossy()).expect("json string");
+            let patch = obj(&format!(r#"{{"Folder":{folder_json}}}"#));
+            let refused = validate_prefetch(&patch, &taken, None).unwrap();
+            assert!(
+                refused
+                    .as_deref()
+                    .is_some_and(|m| m.starts_with("Folder must be a folder of its own")),
+                "{}: {refused:?}",
+                inside.display()
             );
         }
     }

@@ -8,6 +8,7 @@ use serde_json::Value;
 use tracing::{debug, warn};
 
 use super::quality_upgrade_worker::LibrarySongRow;
+use crate::services::common::MusicFolder;
 use crate::services::local::ILocalLibraryService;
 use crate::services::subsonic::NavidromeIdentityService;
 
@@ -80,6 +81,7 @@ pub struct NavidromeSongPathResolver {
     http: reqwest::Client,
     // The Subsonic and library settings, read at the point of use.
     settings: Arc<SettingsStore>,
+    music_folder: MusicFolder,
 }
 
 impl NavidromeSongPathResolver {
@@ -89,12 +91,20 @@ impl NavidromeSongPathResolver {
         http: reqwest::Client,
         settings: Arc<SettingsStore>,
     ) -> Self {
+        let music_folder = MusicFolder::with_identity(&settings, identity.clone());
         NavidromeSongPathResolver {
             identity,
             library,
             http,
             settings,
+            music_folder,
         }
+    }
+
+    /// Uses the app's shared music folder instead of the one constructed in [`Self::new`].
+    pub fn with_music_folder(mut self, music_folder: MusicFolder) -> Self {
+        self.music_folder = music_folder;
+        self
     }
 
     fn base_url(&self) -> Option<String> {
@@ -525,17 +535,10 @@ impl NavidromeSongPathResolver {
         paths
     }
 
-    /// The music root, read through the SAME accessor the downloader uses.
-    /// Subsonic:AutoDetectDownloadPath defaults true, so Library:DownloadPath is only a
-    /// fallback, and reading it directly would let this resolver and the downloader disagree
-    /// about where the library is. That disagreement is exactly how you act on the wrong
-    /// directory.
+    /// The music root, read through the shared [`MusicFolder`] the downloader uses so the
+    /// resolver and writers never disagree about where the library lives.
     pub fn music_root(&self) -> String {
-        let configured = self
-            .settings
-            .raw("Library:DownloadPath")
-            .unwrap_or_else(|| "./downloads".to_string());
-        self.identity.effective_download_path(&configured)
+        self.music_folder.current_string()
     }
 
     /// A candidate from a song object. `Err` for a size or duration that is not a number, which

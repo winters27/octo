@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use super::family_store::FamilyStore;
+use crate::services::common::MusicFolder;
 use crate::services::library::navidrome_song_list::{combine, each_song, full_path};
 use crate::services::library::navidrome_song_walk::{READER_RETRY_AFTER_DEEP, WalkStep};
 use crate::services::local::ILocalLibraryService;
@@ -93,6 +94,7 @@ pub struct LibraryIndex {
     identity: NavidromeIdentityService,
     http: reqwest::Client,
     settings: Arc<SettingsStore>,
+    music_folder: MusicFolder,
     songs: RwLock<Arc<Songs>>,
     placed: Mutex<Vec<PlacedFile>>,
     refreshed: Mutex<Option<DateTime<Utc>>>,
@@ -192,10 +194,12 @@ impl LibraryIndex {
         settings: Arc<SettingsStore>,
         scan_notice: Arc<Notify>,
     ) -> Self {
+        let music_folder = MusicFolder::with_identity(&settings, identity.clone());
         LibraryIndex {
             identity,
             http,
             settings,
+            music_folder,
             songs: RwLock::new(Arc::new(Songs::default())),
             placed: Mutex::new(Vec::new()),
             refreshed: Mutex::new(None),
@@ -206,6 +210,12 @@ impl LibraryIndex {
             timing: IndexTiming::default(),
             keep_reading: RwLock::new(None),
         }
+    }
+
+    /// Uses the app's shared music folder instead of the one constructed in [`Self::new`].
+    pub fn with_music_folder(mut self, music_folder: MusicFolder) -> Self {
+        self.music_folder = music_folder;
+        self
     }
 
     /// The same index read on another schedule (tests).
@@ -335,7 +345,7 @@ impl LibraryIndex {
 
     /// The members folder, without a trailing slash.
     pub fn members_path(&self) -> String {
-        super::members_place::resolve(&self.settings, &self.identity)
+        super::members_place::resolve(&self.settings, &self.music_folder)
     }
 
     /// The song whose file is at this full path.

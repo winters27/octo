@@ -12,6 +12,7 @@ use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use super::{BaseDownloadService, DownloadBackend, DownloadCore, DownloadServices, TrackDownload};
+use crate::services::common::MusicFolder;
 use crate::services::common::test_fakes::FakeMetadata;
 use crate::services::i_music_metadata_service::IMusicMetadataService;
 use crate::services::local::test_support::FakeLocalLibrary;
@@ -170,18 +171,22 @@ pub(crate) fn build(
     mut settings: AppSettings,
     library: Option<Arc<dyn ILocalLibraryService>>,
     metadata: Option<Arc<dyn IMusicMetadataService>>,
-    services: DownloadServices,
+    mut services: DownloadServices,
 ) -> Harness {
     settings.subsonic.auto_detect_download_path = false;
     let settings = Arc::new(SettingsStore::for_tests(settings));
     settings.set_raw("Library:DownloadPath", Some(&root.to_string_lossy()));
     let history = Arc::new(DownloadHistoryService::new(root.join("history.json")));
     let backend = Arc::new(TestBackend::default());
+    let navidrome_identity = NavidromeIdentityService::new(Arc::clone(&settings), reqwest::Client::new());
+    services
+        .music_folder
+        .get_or_insert_with(|| MusicFolder::with_identity(&settings, navidrome_identity.clone()));
     let core = DownloadCore {
         settings: Arc::clone(&settings),
         local_library: library.unwrap_or_else(|| Arc::new(FakeLocalLibrary::default())),
         metadata: metadata.unwrap_or_else(|| Arc::new(FakeMetadata::default())),
-        navidrome_identity: NavidromeIdentityService::new(Arc::clone(&settings), reqwest::Client::new()),
+        navidrome_identity,
         history: Arc::clone(&history),
         notifications: Arc::new(NotificationService::new(Vec::new(), Arc::clone(&settings), None)),
     };

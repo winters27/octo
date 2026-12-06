@@ -101,6 +101,7 @@ impl HeartApp {
         state
             .settings
             .set_raw("Library:DownloadPath", Some(&directory.path().to_string_lossy()));
+        state.music_folder.set_for_tests(directory.path());
         HeartApp {
             app: app(&state),
             state,

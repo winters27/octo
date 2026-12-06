@@ -39,7 +39,7 @@ pub struct Setup {
     pub mode: Mode,
     pub libraries: Option<Arc<dyn LibraryList>>,
     pub follow: Option<Arc<dyn NavidromeFollow>>,
-    /// The music folder as production finds it (the download service's folder, with Navidrome's
+    /// The music folder as production finds it (the shared `MusicFolder`, with Navidrome's
     /// detection off) instead of the kit's `move_music` folder.
     pub music_from_settings: bool,
 }
@@ -142,6 +142,9 @@ impl ServiceKit {
                 ..TestServices::default()
             },
         );
+        if !setup.music_from_settings {
+            state.music_folder.set_for_tests(MUSIC);
+        }
         let service = Arc::clone(&state.own_library);
         ServiceKit {
             state,
@@ -169,6 +172,7 @@ impl ServiceKit {
     /// Where the music folder is from now on (`apply` or a settings change acts on it).
     pub fn move_music(&self, to: &str) {
         *self.music.lock() = PathBuf::from(to);
+        self.state.music_folder.set_for_tests(to);
     }
 
     /// Applies the current settings as the worker does, and returns when the switch is done.

@@ -6,6 +6,7 @@ use octo_core::validation::{BaseStartupValidator, ConsoleColor, IStartupValidato
 use tokio_util::sync::CancellationToken;
 
 use super::soulseek_client::SoulseekClient;
+use crate::services::common::MusicFolder;
 
 /// How long the startup check keeps asking an slskd that does not answer yet. slskd started
 /// beside Octo answers its API a few seconds after Octo is up.
@@ -21,8 +22,8 @@ pub struct SoulseekStartupValidator {
     search_wait_seconds: i32,
     min_file_size_bytes: i64,
     client: SoulseekClient,
-    /// `Library:DownloadPath`, or "/music" when it is not set, read once here.
-    download_path: String,
+    /// The shared music folder the writers use, checked when startup validation runs.
+    music_folder: MusicFolder,
     /// How long an slskd that does not answer is asked again before it is reported unreachable.
     reach_for: Duration,
     /// How often it is asked again meanwhile.
@@ -30,16 +31,14 @@ pub struct SoulseekStartupValidator {
 }
 
 impl SoulseekStartupValidator {
-    pub fn new(settings: &SettingsStore, client: SoulseekClient) -> Self {
+    pub fn new(settings: &SettingsStore, client: SoulseekClient, music_folder: MusicFolder) -> Self {
         let soulseek = settings.current().soulseek.clone();
         SoulseekStartupValidator {
             base_url: soulseek.base_url,
             search_wait_seconds: soulseek.search_wait_seconds,
             min_file_size_bytes: soulseek.min_file_size_bytes,
             client,
-            download_path: settings
-                .raw("Library:DownloadPath")
-                .unwrap_or_else(|| "/music".to_string()),
+            music_folder,
             reach_for: REACH_FOR,
             ask_every: ASK_EVERY,
         }
@@ -125,8 +124,9 @@ impl IStartupValidator for SoulseekStartupValidator {
             .await
             .filter(|d| !d.is_empty())
         {
+            let download_path = self.music_folder.current_string();
             let normalized = Self::normalize(&slskd_downloads);
-            if normalized == Self::normalize(&self.download_path) || normalized == "/music" {
+            if normalized == Self::normalize(&download_path) || normalized == "/music" {
                 BaseStartupValidator::write_status(
                     "slskd downloads dir",
                     &slskd_downloads,
@@ -145,8 +145,7 @@ impl IStartupValidator for SoulseekStartupValidator {
                     "Set SLSKD_DOWNLOADS_DIR=/music on the slskd container (or point slskd's",
                 );
                 BaseStartupValidator::write_detail(&format!(
-                    "downloads dir at the same directory as Octo's DownloadPath: {}).",
-                    self.download_path
+                    "downloads dir at the same directory as Octo's DownloadPath: {download_path})."
                 ));
                 BaseStartupValidator::write_detail(
                     "If already set, check slskd.yml for a directories.downloads entry: a",
@@ -186,7 +185,11 @@ mod tests {
     }
 
     fn validator(settings: &SettingsStore) -> SoulseekStartupValidator {
-        SoulseekStartupValidator::new(settings, SoulseekClient::new(&settings.current().soulseek))
+        SoulseekStartupValidator::new(
+            settings,
+            SoulseekClient::new(&settings.current().soulseek),
+            MusicFolder::new(settings),
+        )
     }
 
     #[tokio::test]
@@ -292,10 +295,43 @@ mod tests {
         let settings = store(Some(server.uri()));
         let checker = validator(&settings);
         assert_eq!(checker.service_name(), "Soulseek");
-        assert_eq!(checker.download_path, "/music");
+        assert_eq!(
+            checker.music_folder.current(),
+            std::path::PathBuf::from("./downloads")
+        );
         let result = checker.validate(&CancellationToken::new()).await;
         assert!(result.is_valid);
         assert_eq!(result.details.as_deref(), Some("Soulseek validation passed"));
         assert_eq!(SoulseekStartupValidator::normalize(r"C:\music\"), "C:/music");
+    }
+
+    #[tokio::test]
+    async fn validate_compares_against_music_folder_current() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v0/application"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v0/options"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(r#"{"directories":{"downloads":"/srv/music"}}"#),
+            )
+            .mount(&server)
+            .await;
+        let settings = store(Some(server.uri()));
+        settings.set_raw("Library:DownloadPath", Some("/srv/music"));
+        let music_folder = MusicFolder::new(&settings);
+        let checker = SoulseekStartupValidator::new(
+            &settings,
+            SoulseekClient::new(&settings.current().soulseek),
+            music_folder.clone(),
+        );
+        // A later save to Library:DownloadPath does not change the active folder until restart.
+        settings.set_raw("Library:DownloadPath", Some("/other"));
+        assert_eq!(checker.music_folder.current_string(), "/srv/music");
+        let result = checker.validate(&CancellationToken::new()).await;
+        assert!(result.is_valid);
     }
 }

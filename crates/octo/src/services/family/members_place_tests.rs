@@ -4,6 +4,7 @@ use octo_core::settings::{AppSettings, SettingsStore, SubsonicSettings};
 use serde_json::json;
 
 use super::*;
+use crate::services::subsonic::NavidromeIdentityService;
 
 fn files_in(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
@@ -43,8 +44,14 @@ fn auto_path_is_next_to_the_music_folder() {
         store.clone(),
         crate::services::http_client_factory::default_client(),
     );
-    assert_eq!(music_root(&store, &identity), root);
-    assert_eq!(resolve(&store, &identity), format!("{root}/.octo-family"));
+    let music_folder = MusicFolder::with_identity(&store, identity);
+    assert_eq!(music_root(&music_folder), root);
+    assert_eq!(resolve(&store, &music_folder), format!("{root}/.octo-family"));
+
+    // A later Library:DownloadPath save waits for the restart.
+    store.set_raw("Library:DownloadPath", Some("/other-music"));
+    assert_eq!(music_root(&music_folder), root);
+    assert_eq!(resolve(&store, &music_folder), format!("{root}/.octo-family"));
 
     // A folder written in the setting is used as it is.
     let mut chosen = AppSettings::default();

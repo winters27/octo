@@ -48,6 +48,7 @@ use super::skips::SkipRules;
 use super::state::{LibraryState, LibraryStateCell, Mounted, ScanNoticeCell, StoreState};
 use super::timer::{RealTimer, Timer};
 use super::watcher::{FsEvent, RootTasks, spawn_root};
+use crate::services::common::MusicFolder;
 use crate::services::family::NavidromeAdmin;
 use crate::services::library::NavidromePlaylistApi;
 use crate::services::subsonic::NavidromeIdentityService;
@@ -95,8 +96,7 @@ pub struct Seams {
     pub clock: Arc<dyn Clock>,
     pub timer: Arc<dyn Timer>,
     pub mode: Mode,
-    /// `None`: the folder downloads land in (`ServiceParts::writer_root`), else
-    /// `Library:DownloadPath` as it stood when the service was built.
+    /// `None`: the shared [`MusicFolder`] (`ServiceParts::music_folder`).
     pub music_root: Option<MusicRoot>,
     pub folder_exists: FolderExists,
     /// Whether the music folder is known at start; production waits for `first_run`'s detection.
@@ -151,10 +151,8 @@ pub struct ServiceParts {
     pub reserved: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     /// Told whenever Octo starts a Navidrome scan.
     pub kick: Arc<Notify>,
-    /// The folder downloads land in, as the download service resolves it: the path it captured
-    /// at start (`Library:DownloadPath` takes a restart) or the folder Navidrome's detection
-    /// found. `None` when no real download service was built.
-    pub writer_root: Option<MusicRoot>,
+    /// The shared music folder every writer and reader resolves against.
+    pub music_folder: MusicFolder,
     pub seams: Seams,
 }
 
@@ -343,21 +341,15 @@ fn mirrored(state: &StoreLife) -> StoreState {
     }
 }
 
-/// The music folder when no download service is there to ask: `Library:DownloadPath` read once,
-/// here, since the key takes a restart, through Navidrome's detection as the download service
-/// resolves it.
-fn real_music_root(settings: &Arc<SettingsStore>, identity: &NavidromeIdentityService) -> MusicRoot {
-    let configured = settings
-        .raw("Library:DownloadPath")
-        .unwrap_or_else(|| "./downloads".to_string());
-    let identity = identity.clone();
+/// The shared music folder resolved to an absolute path, or `None` while blank.
+fn real_music_root(folder: MusicFolder) -> MusicRoot {
     Arc::new(move || {
-        let folder = identity.effective_download_path(&configured);
-        let folder = folder.trim();
-        if folder.is_empty() {
+        let current = folder.current_string();
+        let current = current.trim();
+        if current.is_empty() {
             return None;
         }
-        std::path::absolute(folder).ok()
+        std::path::absolute(current).ok()
     })
 }
 
@@ -448,8 +440,7 @@ impl OwnLibraryService {
             .seams
             .music_root
             .clone()
-            .or_else(|| parts.writer_root.clone())
-            .unwrap_or_else(|| real_music_root(&parts.settings, &parts.navidrome.identity));
+            .unwrap_or_else(|| real_music_root(parts.music_folder));
         let libraries = match parts.seams.mode {
             Mode::Octo => None,
             Mode::Navidrome => Some(parts.seams.libraries.clone().unwrap_or_else(|| {

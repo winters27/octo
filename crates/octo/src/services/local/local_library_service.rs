@@ -29,6 +29,7 @@ use tracing::{debug, error, info, warn};
 use super::ILocalLibraryService;
 use super::i_local_library_service::{ParsedExternalId, ParsedSongId};
 use super::scan_wait::ScanHold;
+use crate::services::common::MusicFolder;
 use crate::services::family::NavidromeAdmin;
 use crate::services::framework::DotnetDictionary;
 use crate::services::soulseek::ExternalIdRegistry;
@@ -236,6 +237,7 @@ impl Serialize for MappingsFile<'_> {
 /// Local library service implementation
 /// Uses a simple JSON file to store mappings (can be replaced with a database)
 pub struct LocalLibraryService {
+    music_folder: MusicFolder,
     mapping_file_path: PathBuf,
     download_directory: String,
     http: reqwest::Client,
@@ -383,7 +385,7 @@ struct TargetedScan {
 impl LocalLibraryService {
     const SCAN_DEBOUNCE_INTERVAL: TimeDelta = TimeDelta::seconds(30);
 
-    /// `Library:DownloadPath` is read once, here. Creating the directory is
+    /// `Library:DownloadPath` is read once through [`MusicFolder`]. Creating the directory is
     /// [`LocalLibraryService::create_download_directory`], which the app state calls, so that
     /// building a service does no I/O.
     pub fn new(
@@ -392,16 +394,24 @@ impl LocalLibraryService {
         id_registry: Arc<ExternalIdRegistry>,
         nav_identity: NavidromeIdentityService,
     ) -> Self {
-        let download_directory = settings.raw("Library:DownloadPath").unwrap_or_else(|| {
-            std::env::current_dir()
-                .unwrap_or_default()
-                .join("downloads")
-                .to_string_lossy()
-                .into_owned()
-        });
-        let mapping_file_path = Path::new(&download_directory).join(".mappings.json");
+        let music_folder = MusicFolder::with_identity(&settings, nav_identity.clone());
+        Self::with_music_folder(settings, http, id_registry, nav_identity, music_folder)
+    }
+
+    /// Builds the service over the shared [`MusicFolder`]. The mappings file sits in
+    /// `music_folder.configured_at_start()` so it never moves while the process runs.
+    pub fn with_music_folder(
+        settings: Arc<SettingsStore>,
+        http: reqwest::Client,
+        id_registry: Arc<ExternalIdRegistry>,
+        nav_identity: NavidromeIdentityService,
+        music_folder: MusicFolder,
+    ) -> Self {
+        let download_directory = music_folder.configured_at_start_string();
+        let mapping_file_path = music_folder.configured_at_start().join(".mappings.json");
         let admin = NavidromeAdmin::new(nav_identity.clone(), http.clone(), Arc::clone(&settings));
         LocalLibraryService {
+            music_folder,
             mapping_file_path,
             download_directory,
             http,
@@ -422,6 +432,11 @@ impl LocalLibraryService {
             #[cfg(test)]
             saves: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// The shared music folder this library service was built against.
+    pub fn music_folder(&self) -> &MusicFolder {
+        &self.music_folder
     }
 
     /// How many times the mappings file was written (tests count them).

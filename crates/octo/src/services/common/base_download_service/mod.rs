@@ -113,7 +113,7 @@ use crate::services::common::recent_placements::PlacedScope;
 use crate::services::common::shown_names;
 use crate::services::common::{
     AcquisitionHeld, AcquisitionPlace, AcquisitionState, AcquisitionTracker, AlbumGates, DownloadArrivals,
-    DownloadConcurrency, DownloadPicks, GateLedger, SharedWanted, SoundDeny, acquisition_key,
+    DownloadConcurrency, DownloadPicks, GateLedger, MusicFolder, SharedWanted, SoundDeny, acquisition_key,
 };
 use crate::services::cover_art::DownloadCoverResolver;
 use crate::services::family::FamilyPlacement;
@@ -466,8 +466,7 @@ pub trait PlaylistTrackSync: Send + Sync {
 
 /// The services every download needs.
 pub struct DownloadCore {
-    /// The Subsonic, genre, Soulseek, metadata and library action settings, all read at use;
-    /// and the raw `Library:DownloadPath`.
+    /// The Subsonic, genre, Soulseek, metadata and library action settings, all read at use.
     pub settings: Arc<SettingsStore>,
     pub local_library: Arc<dyn ILocalLibraryService>,
     pub metadata: Arc<dyn IMusicMetadataService>,
@@ -525,6 +524,8 @@ pub struct DownloadServices {
     pub id_registry: Option<Arc<crate::services::soulseek::ExternalIdRegistry>>,
     /// The catalog a download's expectation asks; Deezer's (`deezer`) when None.
     pub lengths: Option<Arc<dyn crate::services::common::expected_length::LengthCatalog>>,
+    /// The shared music folder; built from `core.settings` and `core.navidrome_identity` when `None`.
+    pub music_folder: Option<MusicFolder>,
 }
 
 /// Everything a single download is asked with beyond its provider and id: the optional
@@ -919,14 +920,13 @@ pub struct BaseDownloadService {
     settings: Arc<SettingsStore>,
     local_library: Arc<dyn ILocalLibraryService>,
     metadata: Arc<dyn IMusicMetadataService>,
-    navidrome_identity: NavidromeIdentityService,
     history: Arc<DownloadHistoryService>,
     notifications: Arc<NotificationService>,
     services: DownloadServices,
 
-    /// The configured Library:DownloadPath. With auto-detect on this is only a fallback used
-    /// until Navidrome's real music folder is detected. Read once, at construction.
-    configured_download_path: String,
+    /// The shared music folder, fixed at start for `Library:DownloadPath` and live for
+    /// Navidrome auto-detection.
+    music_folder: MusicFolder,
     cache_path: String,
 
     /// Locked on their own because the album walk reads them WITHOUT holding the download lock
@@ -1014,10 +1014,11 @@ impl BaseDownloadService {
         services: DownloadServices,
         backend: Arc<dyn DownloadBackend>,
     ) -> Arc<Self> {
-        let configured_download_path = core
-            .settings
-            .raw("Library:DownloadPath")
-            .unwrap_or_else(|| "./downloads".to_string());
+        let music_folder = services
+            .music_folder
+            .clone()
+            .unwrap_or_else(|| MusicFolder::with_identity(&core.settings, core.navidrome_identity.clone()));
+        let configured_download_path = music_folder.configured_at_start_string();
         let cache_path = PathHelper::get_cache_path();
 
         // A drive-letter path inside a Linux container is a config mistake the filesystem
@@ -1037,11 +1038,10 @@ impl BaseDownloadService {
             settings: core.settings,
             local_library: core.local_library,
             metadata: core.metadata,
-            navidrome_identity: core.navidrome_identity,
             history: core.history,
             notifications: core.notifications,
             services,
-            configured_download_path,
+            music_folder,
             cache_path,
             active_downloads: DownloadRecords::default(),
             held_albums: Mutex::new(Vec::new()),
@@ -1124,8 +1124,12 @@ impl BaseDownloadService {
     /// Effective download destination. Resolves fresh each access so that once Navidrome's
     /// music folder is detected, downloads follow it without a restart.
     pub fn download_path(&self) -> String {
-        self.navidrome_identity
-            .effective_download_path(&self.configured_download_path)
+        self.music_folder.current_string()
+    }
+
+    /// The shared music folder this download service writes into.
+    pub fn music_folder(&self) -> &MusicFolder {
+        &self.music_folder
     }
 
     pub fn cache_path(&self) -> &str {

@@ -31,6 +31,7 @@ use super::request_service::{
     RequestService,
 };
 use super::{LibraryWriteGate, PersonalLibrary};
+use crate::services::common::MusicFolder;
 use crate::services::local::i_local_library_service::{ParsedExternalId, ParsedSongId};
 use crate::services::local::{ILocalLibraryService, LocalSongMapping};
 use crate::services::subsonic::NavidromeIdentityService;
@@ -246,12 +247,12 @@ impl World {
         let settings = Arc::new(SettingsStore::for_tests(app));
         settings.set_raw("Library:DownloadPath", Some(&music.to_string_lossy()));
         let http = crate::services::http_client_factory::default_client();
-        let index = Arc::new(LibraryIndex::new(
-            NavidromeIdentityService::new(settings.clone(), http.clone()),
-            http,
-            settings.clone(),
-            Arc::new(Notify::new()),
-        ));
+        let identity = NavidromeIdentityService::new(settings.clone(), http.clone());
+        let music_folder = MusicFolder::with_identity(&settings, identity.clone());
+        let index = Arc::new(
+            LibraryIndex::new(identity, http, settings.clone(), Arc::new(Notify::new()))
+                .with_music_folder(music_folder.clone()),
+        );
         let family = Arc::new(FamilyStore::in_memory());
         family.set_owner("winters");
         family.upsert_member(member("alex", Preset::Member, 3));
@@ -259,7 +260,7 @@ impl World {
         let library = Arc::new(RecordingLibrary::default());
         let stars = Arc::new(RecordingStars::default());
         let playlists = Arc::new(FamilyPlaylistStore::in_memory());
-        let shared = music.to_string_lossy().into_owned();
+        let shared = music_folder.clone();
         let pool = FamilyPool::with_timing(
             PoolParts {
                 settings: settings.clone(),
@@ -269,7 +270,7 @@ impl World {
                 library: library.clone(),
                 playlists: playlists.clone(),
                 stars: stars.clone(),
-                shared_root: Box::new(move || shared.clone()),
+                shared_root: Box::new(move || shared.current_string()),
             },
             PoolTiming {
                 poll: Duration::from_millis(20),

@@ -20,6 +20,7 @@ pub mod heart_remove;
 pub mod heart_take_back;
 pub mod lastfm_country_names;
 pub mod listening_plays;
+pub mod music_folder;
 pub mod recent_placements;
 pub mod replace_anyway;
 pub mod shown_names;
@@ -51,6 +52,7 @@ pub use heart_acquisition_coordinator::{
     FamilyHooks, GateStart, HeartAcquisitionCoordinator, HeartCoordinatorExtras, HeartGates, HolderGate,
     TrackOutcome,
 };
+pub use music_folder::MusicFolder;
 pub use song_finder::{SongFinder, SongFinderServices};
 pub use soulseek_hold_resumer::SoulseekHoldResumer;
 pub use soulseek_hold_store::{HeldAcquisition, HeldKind, Holder, SoulseekHoldStore};
