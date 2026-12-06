@@ -1,0 +1,15 @@
+error[E0061]: this function takes 2 arguments but 1 argument was supplied
+ --> tests/ui/park_without_ticket.rs:4:17
+  |
+4 |     let _park = Park::new(1u32);
+  |                 ^^^^^^^^^------ argument #2 of type `WakeTicket<_>` is missing
+  |
+note: associated function defined here
+ --> src/park.rs
+  |
+  |     pub fn new(item: T, ticket: WakeTicket<K>) -> Self {
+  |            ^^^
+help: provide the argument
+  |
+4 |     let _park = Park::new(1u32, /* ticket */);
+  |                               ++++++++++++++

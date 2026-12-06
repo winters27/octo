@@ -1,0 +1,19 @@
+error[E0502]: cannot borrow `*unlocked` as mutable because it is also borrowed as immutable
+  --> tests/ui/await_root_under_guard.rs:11:13
+   |
+10 |     let _share = unlocked.write.read_owned(unlocked.loan()).await;
+   |                                            -------- immutable borrow occurs here
+11 |     let _ = signal.wait_for(unlocked, |ready| *ready).await;
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ mutable borrow occurs here
+12 | }
+   | - immutable borrow might be used here, when `_share` is dropped and runs the destructor for type `GatedOwnedRwLockReadGuard<'_, ()>`
+
+error[E0502]: cannot borrow `*unlocked` as mutable because it is also borrowed as immutable
+  --> tests/ui/await_root_under_guard.rs:16:13
+   |
+15 |     let _share = unlocked.write.read_owned(unlocked.loan()).await;
+   |                                            -------- immutable borrow occurs here
+16 |     let _ = handle.wait(unlocked).await;
+   |             ^^^^^^^^^^^^^^^^^^^^^ mutable borrow occurs here
+17 | }
+   | - immutable borrow might be used here, when `_share` is dropped and runs the destructor for type `GatedOwnedRwLockReadGuard<'_, ()>`

@@ -1,0 +1,22 @@
+[package]
+name = "octo-gate-ticket"
+description = "Type-enforced gate tickets, guard loans, cross-root signals, quiet marks and driver thread primitives."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# Compile-fail proofs live in tests/ui/ through trybuild; skip doctests on the lib.
+doctest = false
+
+[dependencies]
+tokio.workspace = true
+
+[dev-dependencies]
+syn.workspace = true
+trybuild.workspace = true
+
+[lints]
+workspace = true

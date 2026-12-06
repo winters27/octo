@@ -23,6 +23,7 @@ octo-subsonic = { path = "crates/octo-subsonic" }
 octo-media = { path = "crates/octo-media" }
 octo-library = { path = "crates/octo-library" }
 octo-store = { path = "crates/octo-store" }
+octo-gate-ticket = { path = "crates/octo-gate-ticket" }
 
 anyhow = "1"
 any_ascii = "0.3"
@@ -85,7 +86,9 @@ cosmic-text = "0.19"
 
 # Tests
 insta = { version = "1", features = ["json"] }
+syn = { version = "2", features = ["full", "visit", "parsing"] }
 tempfile = "3"
+trybuild = "1"
 wiremock = "0.6"
 # The test oracle only (octo-library's taglib.wasm, D12); never a normal dependency.
 wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime", "std"] }

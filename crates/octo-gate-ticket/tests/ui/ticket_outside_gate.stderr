@@ -1,0 +1,5 @@
+error[E0451]: field `_private` of struct `GateKey` is private
+  --> tests/ui/ticket_outside_gate.rs:11:90
+   |
+11 |     let _ticket: WakeTicket<gate::GateKey> = WakeTicket::new(cell, None, gate::GateKey { _private: () });
+   |                                                                                          ^^^^^^^^ private field

@@ -1,0 +1,19 @@
+error[E0502]: cannot borrow `*unlocked` as immutable because it is also borrowed as mutable
+  --> tests/ui/beside_then_guard.rs:11:18
+   |
+10 |     let (_run, beside) = unlocked.beside();
+   |                          -------- mutable borrow occurs here
+11 |     let _guard = unlocked.placement.lock_owned(unlocked.loan()).await;
+   |                  ^^^^^^^^ immutable borrow occurs here
+12 |     let _ = sig.changed_beside(&beside).await;
+   |                                ------- mutable borrow later used here
+
+error[E0502]: cannot borrow `*unlocked` as immutable because it is also borrowed as mutable
+  --> tests/ui/beside_then_guard.rs:11:48
+   |
+10 |     let (_run, beside) = unlocked.beside();
+   |                          -------- mutable borrow occurs here
+11 |     let _guard = unlocked.placement.lock_owned(unlocked.loan()).await;
+   |                                                ^^^^^^^^ immutable borrow occurs here
+12 |     let _ = sig.changed_beside(&beside).await;
+   |                                ------- mutable borrow later used here

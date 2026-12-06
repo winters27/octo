@@ -1,0 +1,15 @@
+error[E0308]: mismatched types
+  --> tests/ui/child_checks.rs:13:17
+   |
+13 |     check_entry(child).await;
+   |     ----------- ^^^^^ expected `&mut Unlocked<Locks, GateKey>`, found `&mut LockOnly<Locks, GateKey>`
+   |     |
+   |     arguments to this function are incorrect
+   |
+   = note: expected mutable reference `&mut Unlocked<Locks, GateKey>`
+              found mutable reference `&mut LockOnly<Locks, GateKey>`
+note: function defined here
+  --> tests/ui/child_checks.rs:9:10
+   |
+ 9 | async fn check_entry(_unlocked: &mut Unlocked<Locks, GateKey>) {}
+   |          ^^^^^^^^^^^ ----------------------------------------

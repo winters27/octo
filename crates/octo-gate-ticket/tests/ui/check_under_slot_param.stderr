@@ -1,0 +1,13 @@
+error[E0502]: cannot borrow `*unlocked` as mutable because it is also borrowed as immutable
+  --> tests/ui/check_under_slot_param.rs:17:5
+   |
+11 | async fn bad<'a>(
+   |              -- lifetime `'a` defined here
+...
+15 |     *slot = Some(unlocked.download.acquire_owned(unlocked.loan()).await.unwrap());
+   |     -----                                        -------- immutable borrow occurs here
+   |     |
+   |     assignment requires that `*unlocked` is borrowed for `'a`
+16 |     *slot = None;
+17 |     check_entry(unlocked).await;
+   |     ^^^^^^^^^^^^^^^^^^^^^ mutable borrow occurs here

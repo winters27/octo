@@ -1,0 +1,17 @@
+error[E0451]: field `_private` of struct `GateKey` is private
+  --> tests/ui/mint_outside_gate.rs:10:48
+   |
+10 |     let _u = Unlocked::new((), gate::GateKey { _private: () });
+   |                                                ^^^^^^^^ private field
+
+error[E0451]: field `_private` of struct `GateKey` is private
+  --> tests/ui/mint_outside_gate.rs:11:48
+   |
+11 |     let _l = LockOnly::new((), gate::GateKey { _private: () });
+   |                                                ^^^^^^^^ private field
+
+error[E0451]: field `_private` of struct `GateKey` is private
+  --> tests/ui/mint_outside_gate.rs:12:71
+   |
+12 |     let _t = WakeTicket::new(TicketCell::new(), None, gate::GateKey { _private: () });
+   |                                                                       ^^^^^^^^ private field

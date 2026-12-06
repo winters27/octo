@@ -1,0 +1,15 @@
+error[E0521]: borrowed data escapes outside of function
+  --> tests/ui/child_borrows_locks.rs:10:19
+   |
+ 9 |   fn bad(unlocked: &Unlocked<Locks, GateKey>) {
+   |          --------  - let's call the lifetime of this reference `'1`
+   |          |
+   |          `unlocked` is a reference that is only valid in the function body
+10 |       let _handle = RootHandle::spawn(async move {
+   |  ___________________^
+11 | |         let _guard = unlocked.placement.lock(unlocked.loan()).await;
+12 | |     });
+   | |      ^
+   | |      |
+   | |______`unlocked` escapes the function body here
+   |        argument requires that `'1` must outlive `'static`

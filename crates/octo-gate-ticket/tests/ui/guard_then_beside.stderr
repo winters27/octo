@@ -1,0 +1,9 @@
+error[E0502]: cannot borrow `*unlocked` as mutable because it is also borrowed as immutable
+  --> tests/ui/guard_then_beside.rs:11:27
+   |
+10 |     let _guard = unlocked.placement.lock_owned(unlocked.loan()).await;
+   |                                                -------- immutable borrow occurs here
+11 |     let (_run, _beside) = unlocked.beside();
+   |                           ^^^^^^^^^^^^^^^^^ mutable borrow occurs here
+12 | }
+   | - immutable borrow might be used here, when `_guard` is dropped and runs the destructor for type `GatedOwnedMutexGuard<'_, ()>`
