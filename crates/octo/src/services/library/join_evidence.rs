@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 
 use super::album_rule::{FileStamp, JoinRecord, JoinSource};
 use super::library_tag_edits::TagEditJournal;
-use super::stamp_written::same_second;
+use super::stamp_written::{SECOND_TICKS, same_second};
 
 /// How many of the newest joins are looked at.
 const NEWEST: usize = 300;
@@ -58,11 +58,20 @@ impl JournalJoins {
             && lead.album_version == target.album_version
             && lead.release_date == target.release_date
             && lead.compilation == target.compilation;
-        let mut known = self.equal.lock();
-        if known.len() >= MEMO_LIMIT {
-            known.clear();
+        // Only cache once at least one full second has elapsed since both files' modification
+        // times. An in-place padded tag rewrite within the same coarse filesystem mtime tick
+        // (or right across a wall-clock second boundary) can leave both size and write_ticks
+        // unchanged, which would otherwise serve a stale memo entry.
+        let now_ticks = dotnet_ticks(Utc::now());
+        if now_ticks >= key.1.write_ticks.saturating_add(SECOND_TICKS)
+            && now_ticks >= key.2.write_ticks.saturating_add(SECOND_TICKS)
+        {
+            let mut known = self.equal.lock();
+            if known.len() >= MEMO_LIMIT {
+                known.clear();
+            }
+            known.insert(key, equal);
         }
-        known.insert(key, equal);
         equal
     }
 }

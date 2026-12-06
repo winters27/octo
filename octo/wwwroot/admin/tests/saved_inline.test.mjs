@@ -42,6 +42,7 @@ const accepting = ['syncRadioDiscoveryInput', 'syncGenreMappingsInput', 'syncLib
 function world({ markup, doc = parseHtml(`<body>${markup}</body>`), server = {}, extra = '' } = {}) {
   const posts = [];
   const held = new Map();
+  const timers = new Map();
   let nextId = 1;
   const w = { doc, posts, server, onPost: null, held };
   const answer = body => ({ ok: true, status: 200, json: async () => body });
@@ -73,11 +74,25 @@ function world({ markup, doc = parseHtml(`<body>${markup}</body>`), server = {},
     failureWords: (error, fallback) => (error?.people ? error.message : fallback),
     setTimeout: (fn, ms = 0) => {
       const id = nextId++;
-      if (ms > 1000) held.set(id, fn);
-      else setTimeout(fn, Math.min(ms, 5)).unref?.();
+      if (ms > 1000) {
+        held.set(id, fn);
+      } else {
+        const handle = setTimeout(() => {
+          timers.delete(id);
+          fn();
+        }, Math.min(ms, 5));
+        timers.set(id, handle);
+      }
       return id;
     },
-    clearTimeout: id => { held.delete(id); },
+    clearTimeout: id => {
+      held.delete(id);
+      const handle = timers.get(id);
+      if (handle !== undefined) {
+        clearTimeout(handle);
+        timers.delete(id);
+      }
+    },
   };
   quiet.forEach(name => { context[name] = () => {}; });
   accepting.forEach(name => { context[name] = async () => true; });
