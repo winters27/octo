@@ -5055,3 +5055,26 @@ async fn keyless_coordinator_a_play_park_files_nothing_even_with_files() {
     );
     assert!(rig.holds.snapshot().is_empty());
 }
+
+#[test]
+fn auto_recheckable_hold_skips_exhausted_and_busy_holds() {
+    let base = |unproven_tries: u32, imitation_busy: bool| HeldAcquisition {
+        kind: HeldKind::Track,
+        provider: "soulseek".into(),
+        external_id: "track-1".into(),
+        requested_by: Some("anna".into()),
+        origin: Some(AcquisitionOrigin::Heart),
+        waiting_for: Some(WaitingFor::NotYetProven),
+        holders: vec![Holder {
+            user: "anna".into(),
+            unproven_tries,
+            imitation_busy,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(auto_recheckable_hold(&base(0, false)));
+    assert!(auto_recheckable_hold(&base(MAX_UNPROVEN_TRIES - 1, false)));
+    assert!(!auto_recheckable_hold(&base(MAX_UNPROVEN_TRIES, false)));
+    assert!(!auto_recheckable_hold(&base(0, true)));
+}

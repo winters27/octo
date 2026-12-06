@@ -506,6 +506,13 @@ fn made_by_octo(holder: &Holder) -> bool {
     holder.heard.as_ref().is_some_and(|heard| heard.server_made)
 }
 
+/// Maximum unproven verification rounds before automatic rechecks stop and the song waits for
+/// manual verification.
+pub const MAX_UNPROVEN_TRIES: u32 = 3;
+
+/// Row line shown once an unproven track has exhausted automatic verification retries.
+pub const UNPROVEN_NEEDS_CHECK: &str = "Could not match after 3 tries; needs manual check";
+
 /// `known` takes what `filed`'s imitation of a play left, unless a real play is kept for them:
 /// the record Octo made or dropped, the videos tried (with those tried before), whether YouTube
 /// did not answer, the video a first gone answer waits on, and the busy rounds counted for it.
@@ -514,6 +521,7 @@ fn settle_imitation(known: &mut Holder, filed: &Holder) {
         || !filed.imitation_tries.is_empty()
         || filed.imitation_busy
         || filed.imitation_video.is_some()
+        || filed.unproven_tries > 0
         || made_by_octo(known);
     if !imitating
         || known.heard.as_ref().is_some_and(|heard| !heard.server_made)
@@ -530,6 +538,7 @@ fn settle_imitation(known: &mut Holder, filed: &Holder) {
     known.imitation_busy = filed.imitation_busy;
     known.imitation_video = filed.imitation_video.clone();
     known.shim_tries = filed.shim_tries;
+    known.unproven_tries = known.unproven_tries.max(filed.unproven_tries);
 }
 
 /// The key of a track's holds, whatever they wait for.
@@ -3574,6 +3583,10 @@ impl HeartAcquisitionCoordinator {
                 self.run_ended.notify_waiters();
             }
             self.deezer_turn_ended(key);
+            self.shim_run_ended(key);
+            if let Some(heard) = &self.extras.heard {
+                heard.imitation_run_ended(key);
+            }
             self.gave_up.lock().remove(key);
             return false;
         }
@@ -3787,7 +3800,8 @@ impl HeartAcquisitionCoordinator {
     }
 
     /// The holds a heart's proof may check again: every hold a person waits on ("not yet
-    /// proven" hearts and held album tracks), each with since when it waits.
+    /// proven" hearts and held album tracks) that is not currently waiting on `ImitationWake` and
+    /// has not exhausted its automatic verification retries, each with since when it waits.
     pub fn rechecked_holds(&self) -> Vec<(String, DateTime<Utc>)> {
         self.extras
             .holds
@@ -3796,7 +3810,7 @@ impl HeartAcquisitionCoordinator {
                 holds
                     .snapshot()
                     .into_iter()
-                    .filter(waits_for_a_person)
+                    .filter(auto_recheckable_hold)
                     .map(|record| (record.key(), record.held_since_utc))
                     .collect()
             })
@@ -4218,6 +4232,7 @@ impl HeartAcquisitionCoordinator {
                     holder.imitation_busy = false;
                     holder.imitation_video = None;
                     holder.shim_video = None;
+                    holder.unproven_tries = 0;
                 }
             });
             if let (Some(updated), Some(heard)) = (&updated, &self.extras.heard) {
@@ -7111,8 +7126,22 @@ impl HeartAcquisitionCoordinator {
                 HeardReading::NotHeard if holder.imitation_busy => {
                     self.busy_line(provider, external_id, &mut holder)
                 }
-                HeardReading::NotHeard => NEVER_PLAYED,
-                HeardReading::AnotherSong => ANOTHER_SONG_PLAYED,
+                HeardReading::NotHeard => {
+                    holder.unproven_tries = holder.unproven_tries.saturating_add(1);
+                    if holder.unproven_tries >= MAX_UNPROVEN_TRIES {
+                        UNPROVEN_NEEDS_CHECK
+                    } else {
+                        NEVER_PLAYED
+                    }
+                }
+                HeardReading::AnotherSong => {
+                    holder.unproven_tries = holder.unproven_tries.saturating_add(1);
+                    if holder.unproven_tries >= MAX_UNPROVEN_TRIES {
+                        UNPROVEN_NEEDS_CHECK
+                    } else {
+                        ANOTHER_SONG_PLAYED
+                    }
+                }
                 _ => {
                     if gate.heard.is_some() {
                         keeping.push(gate.clone());
@@ -7981,6 +8010,24 @@ pub(crate) fn waits_for_a_person(record: &HeldAcquisition) -> bool {
             record.origin(),
             AcquisitionOrigin::Heart | AcquisitionOrigin::AlbumHeart
         )
+}
+
+/// Whether a hold is still eligible for automatic proof/startup rechecks: excludes busy-imitation
+/// holds (owned by `ImitationWake`) and unproven song holds that have hit `MAX_UNPROVEN_TRIES`.
+pub(crate) fn auto_recheckable_hold(record: &HeldAcquisition) -> bool {
+    if !waits_for_a_person(record) || crate::services::fingerprint::imitation_play::is_busy_hold(record) {
+        return false;
+    }
+    if record.album_track.is_none()
+        && !record.holders.is_empty()
+        && record
+            .holders
+            .iter()
+            .all(|holder| holder.unproven_tries >= MAX_UNPROVEN_TRIES)
+    {
+        return false;
+    }
+    true
 }
 
 /// Whether a played song is a held album track by its names: the same artist, the same core title

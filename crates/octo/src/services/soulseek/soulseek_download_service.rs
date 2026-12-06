@@ -731,13 +731,8 @@ impl SoulseekDownloadService {
         let mut last_refusal: Option<String> = None;
         for pass in 0..MAX_VIDEOS {
             let r = checked_snapshot(routing, download);
-            // A video a heart's or a play's gate refused for this version is not tried for it.
-            let refused_here: Vec<String> = r
-                .you_tube_id
-                .iter()
-                .filter(|video| self.denied_for_gates(download, YOUTUBE_PEER, video))
-                .cloned()
-                .collect();
+            // Every video a heart's or play's gate refused for this version is skipped across runs.
+            let refused_here = self.denied_filenames_for_gates(download, YOUTUBE_PEER);
             let skip: Vec<String> = r
                 .refused_videos
                 .iter()

@@ -77,6 +77,13 @@ pub struct Holder {
     /// be gone by the time a round asks), or the one their imitation waits on. None when none is
     /// known.
     pub shim_video: Option<String>,
+    /// How many full verification rounds ended unproven for this person without a match; once at
+    /// `MAX_UNPROVEN_TRIES`, automatic rechecks stop and the song waits for manual verification.
+    pub unproven_tries: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 /// A holder as `soulseek-holds.json` carries it: a listen under `Heard`, a record Octo made itself
@@ -108,6 +115,8 @@ struct HolderWire {
     imitation_video: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     shim_video: Option<String>,
+    #[serde(skip_serializing_if = "is_zero")]
+    unproven_tries: u32,
 }
 
 impl From<HolderWire> for Holder {
@@ -133,6 +142,7 @@ impl From<HolderWire> for Holder {
             imitation_busy: wire.imitation_busy,
             imitation_video: wire.imitation_video,
             shim_video: wire.shim_video,
+            unproven_tries: wire.unproven_tries,
         }
     }
 }
@@ -156,6 +166,7 @@ impl From<Holder> for HolderWire {
             imitation_busy: holder.imitation_busy,
             imitation_video: holder.imitation_video,
             shim_video: holder.shim_video,
+            unproven_tries: holder.unproven_tries,
         }
     }
 }
@@ -1427,6 +1438,7 @@ fn merge_holders(holders: &mut Vec<Holder>, joining: Vec<Holder>, own: HoldRoute
                     }
                     all
                 });
+        let tries = known.unproven_tries.max(holder.unproven_tries);
         if heard_later {
             let context = known.context.take();
             let had = std::mem::take(&mut known.routes);
@@ -1442,15 +1454,26 @@ fn merge_holders(holders: &mut Vec<Holder>, joining: Vec<Holder>, own: HoldRoute
         }
         let real = known.heard.as_ref().is_some_and(|heard| !heard.server_made);
         if real {
-            if !known.imitation_tries.is_empty() || known.imitation_busy || known.imitation_video.is_some() {
+            if !known.imitation_tries.is_empty()
+                || known.imitation_busy
+                || known.imitation_video.is_some()
+                || known.unproven_tries > 0
+            {
                 known.imitation_tries.clear();
                 known.imitation_busy = false;
                 known.imitation_video = None;
+                known.unproven_tries = 0;
                 changed = true;
             }
-        } else if known.imitation_tries != tried {
-            known.imitation_tries = tried;
-            changed = true;
+        } else {
+            if known.imitation_tries != tried {
+                known.imitation_tries = tried;
+                changed = true;
+            }
+            if known.unproven_tries != tries {
+                known.unproven_tries = tries;
+                changed = true;
+            }
         }
         let mut routes = if known.routes.is_empty() {
             vec![own]

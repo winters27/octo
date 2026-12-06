@@ -1632,11 +1632,20 @@ impl YouTubeResolver {
             Box<dyn std::future::Future<Output = Option<Option<f64>>> + Send + '_>,
         > = Box::pin(std::future::pending());
         let mut waiting = false;
+        const DOWNLOAD_MAX_WAIT: Duration = Duration::from_secs(330);
+        let deadline = tokio::time::sleep(DOWNLOAD_MAX_WAIT);
+        tokio::pin!(deadline);
         let outcome: anyhow::Result<Option<String>> = loop {
             tokio::select! {
                 // The download first: once it has answered, nothing else is heard.
                 biased;
                 done = &mut request => break done,
+                _ = &mut deadline => {
+                    break Err(anyhow::anyhow!(
+                        "timed out after {} s waiting for shim /download",
+                        DOWNLOAD_MAX_WAIT.as_secs()
+                    ));
+                }
                 answer = &mut question, if waiting => {
                     waiting = false;
                     match answer {
