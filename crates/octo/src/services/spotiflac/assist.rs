@@ -22,7 +22,12 @@ use tracing::{info, warn};
 
 use super::check::PassJob;
 use super::octo_folder_name;
-use super::{CheckSong, Connection, SPOTIFLAC_FOLDER, SpotiflacClient, TOKEN_COOKIES, make_shared_folder};
+use super::{
+    CheckSong, Connection, SPOTIFLAC_FOLDER, SpotiflacClient, TOKEN_COOKIES, make_shared_job_folder_with_pass,
+};
+use crate::services::gate::{
+    Exit, GateCancel, GateParts, LoopOutcome, Made, RootFileError, RootMatch, TargetSet, Unlocked, gated_fs,
+};
 
 /// How often a run looks at Mornye, its helper and the song's job.
 pub const RUN_LOOK_EVERY: Duration = Duration::from_secs(2);
@@ -147,6 +152,10 @@ pub struct AssistRun {
     /// takes the old page's seat over), each Close or page leaving gives up only its own.
     viewers: Mutex<HashMap<String, String>>,
     /// Woken when the run ends.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "Pass Mornye run-ended signal awaited only when joining or replacing a stopped run holding no gated lock"
+    )]
     ended: tokio::sync::Notify,
     /// The song job the run's follower took at Mornye, once it took one.
     job: Mutex<Option<PassJob>>,
@@ -177,6 +186,10 @@ impl AssistRun {
     /// Waits for the run to end (its job cancelled and its folder removed).
     async fn finish(&self) {
         loop {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "Pass Mornye run-ended signal awaited only when joining or replacing a stopped run holding no gated lock"
+            )]
             let ended = self.ended.notified();
             tokio::pin!(ended);
             ended.as_mut().enable();
@@ -195,13 +208,14 @@ impl AssistRun {
 
 /// Ends its run as unavailable when the task following the run stops before ending it (a panic),
 /// so a later Pass opens a new run instead of joining one nothing follows. What the run made goes
-/// first: its folder at once, and its song's job cancelled in a task of its own, which ends the
-/// run once the cancel has answered (or as it is dropped, when no runtime is left to run it).
+/// first: its folder at once via its [`Made`] receipt, and its song's job cancelled in a task of
+/// its own, which ends the run once the cancel has answered (or as it is dropped, when no runtime
+/// is left to run it).
 struct EndsTheRun {
     run: Arc<AssistRun>,
     client: Arc<SpotiflacClient>,
-    /// The song's job folder, once made.
-    dir: Option<String>,
+    /// Receipt for the song's job folder, once made.
+    dir_made: Option<Made>,
     /// The song's job at Mornye, once it took one Octo can cancel.
     job: Option<PassJob>,
 }
@@ -211,7 +225,7 @@ impl EndsTheRun {
         Self {
             run: Arc::clone(run),
             client: Arc::clone(client),
-            dir: None,
+            dir_made: None,
             job: None,
         }
     }
@@ -224,8 +238,8 @@ impl Drop for EndsTheRun {
         }
         // A Pass from now on waits for this run to end and opens a new one.
         self.run.stop.cancel();
-        if let Some(dir) = self.dir.take() {
-            let _ = std::fs::remove_dir_all(dir);
+        if let Some(made) = self.dir_made.take() {
+            let _ = gated_fs::undo_create(&made);
         }
         let Some(job) = self.job.take() else {
             self.run.end(
@@ -283,9 +297,14 @@ impl SpotiflacClient {
         // Jobs an earlier run of Octo left are ended now, not after the next read.
         self.left_pass_jobs_may_end();
         loop {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "background cleanup worker wakes at top of loop holding no gated lock"
+            )]
+            let wake = self.assist.left_jobs.notified();
             tokio::select! {
                 _ = stopping.cancelled() => return Ok(()),
-                _ = self.assist.left_jobs.notified() => {}
+                _ = wake => {}
             }
             tokio::select! {
                 _ = stopping.cancelled() => return Ok(()),
@@ -331,22 +350,76 @@ impl SpotiflacClient {
             if connection.url == left.url && !self.end_job(&connection, &left.id).await {
                 continue;
             }
-            remove_check_folder(&left.dir);
+            if !self.remove_check_folder_gated(&left.dir).await {
+                continue;
+            }
             self.check.store.forget_pass_job(&left);
             info!("Pass Mornye's check: ended a song job a stopped run left at Mornye");
         }
     }
-}
 
-/// Removes a Pass run's song folder, and only one Octo names that way (`octo-check-<id>`), so a
-/// damaged file never removes anything else.
-fn remove_check_folder(dir: &str) {
-    let named_by_octo = std::path::Path::new(dir)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.starts_with("octo-check-") && octo_folder_name(name));
-    if named_by_octo {
-        let _ = std::fs::remove_dir_all(dir);
+    /// Removes a Pass run's song folder through `outer_loop` over `MusicRoot` and `gated_fs`, and
+    /// only one Octo names that way (`octo-check-<id>`). Returns `false` when `MusicRoot` is
+    /// closed so the job stays queued for the next sweep.
+    async fn remove_check_folder_gated(&self, dir: &str) -> bool {
+        let path = std::path::Path::new(dir);
+        let named_by_octo = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("octo-check-") && octo_folder_name(name));
+        if !named_by_octo {
+            return true;
+        }
+        // Derive music root hint from `<music>/.octo-incoming/spotiflac/octo-check-<id>` for
+        // standalone test clients that did not wire `GateParts`.
+        let root_hint = path
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let gate_parts = self.gate_parts_for(&root_hint);
+        let gate_inner = Arc::clone(&gate_parts.gate);
+        let cancel = GateCancel::none();
+        let mut target_dir = path.to_path_buf();
+        let outcome = gate_parts
+            .gate
+            .run_root(|mut unlocked| async move {
+                gate_inner
+                    .outer_loop(
+                        &mut unlocked,
+                        TargetSet::music_root(),
+                        &cancel,
+                        &mut target_dir,
+                        |_locks, passes, dir_path| {
+                            Box::pin(async move {
+                                if !matches!(
+                                    passes.roots().match_path(dir_path.as_path()),
+                                    RootMatch::Under { .. }
+                                ) {
+                                    return Ok(true);
+                                }
+                                match gated_fs::remove_dir_all(passes, dir_path.as_path()) {
+                                    Ok(()) => Ok(true),
+                                    Err(err) if err.is_not_found() => Ok(true),
+                                    Err(err)
+                                        if err.is_stale()
+                                            || err.is_needs_gate()
+                                            || err
+                                                .as_root_file()
+                                                .is_some_and(RootFileError::is_lost_disk) =>
+                                    {
+                                        Err(Exit::from(err))
+                                    }
+                                    Err(_) => Ok(true),
+                                }
+                            })
+                        },
+                    )
+                    .await
+            })
+            .await;
+        matches!(outcome, LoopOutcome::Done(true))
     }
 }
 
@@ -363,6 +436,10 @@ pub struct Assist {
     /// One start at a time: a second start waits, then answers the run the first one made.
     starting: tokio::sync::Mutex<()>,
     /// Wakes the worker that ends song jobs stopped runs left at Mornye.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "background cleanup worker wakes at top of loop holding no gated lock"
+    )]
     left_jobs: tokio::sync::Notify,
     /// Tests stop the follower partway, right after Mornye took the song.
     #[cfg(test)]
@@ -579,6 +656,10 @@ impl SpotiflacClient {
             seq: AtomicU64::new(0),
             stop: tokio_util::sync::CancellationToken::new(),
             viewers: Mutex::new(HashMap::from([(viewer.tab.clone(), viewer.page.clone())])),
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "Pass Mornye run-ended signal awaited only when joining or replacing a stopped run holding no gated lock"
+            )]
             ended: tokio::sync::Notify::new(),
             job: Mutex::new(None),
         });
@@ -590,90 +671,166 @@ impl SpotiflacClient {
         let client = Arc::clone(self);
         let follow = Arc::clone(&run);
         let download_path = download_path.to_string();
-        tokio::spawn(async move { client.follow_pass(follow, download_path).await });
+        let gate_parts = self.gate_parts_for(&download_path);
+        let spawner = gate_parts.spawner.clone();
+        let _handle = spawner.spawn_top(move |unlocked| async move {
+            client
+                .follow_pass(unlocked, follow, download_path, gate_parts)
+                .await;
+        });
         Ok(run)
     }
 
     /// Asks Mornye for the run's song and follows it until the run ends, then cleans up.
-    async fn follow_pass(self: Arc<Self>, run: Arc<AssistRun>, download_path: String) {
-        let mut ends = EndsTheRun::new(&run, &self);
-        let _slot = tokio::select! {
-            slot = self.slot() => slot,
-            _ = run.stop.cancelled() => {
-                run.end(RunState::Unavailable, Some("Stopped from the dashboard.".into()));
-                return;
-            }
-        };
-        self.count_job();
-        let settings = self.settings();
-        let job_dir = format!(
-            "{}/{SPOTIFLAC_FOLDER}/octo-check-{}",
-            download_path.trim_end_matches('/'),
-            uuid::Uuid::new_v4().simple()
-        );
-        if let Err(e) = make_shared_folder(&job_dir) {
-            run.end(
-                RunState::Unavailable,
-                Some(format!("Octo cannot make a folder for the song: {e}.")),
-            );
-            return;
+    /// Checks `MusicRoot` through `outer_loop` before taking `self.slot()`, and drops the slot
+    /// before returning any `Stale`, `NeedsGate`, or `Judge` exit so the gate never re-checks
+    /// while holding a Mornye slot.
+    async fn follow_pass(
+        self: Arc<Self>,
+        mut unlocked: Unlocked,
+        run: Arc<AssistRun>,
+        download_path: String,
+        gate_parts: GateParts,
+    ) {
+        enum PassOutcome {
+            Stopped,
+            FolderFailed(String),
+            QueueFailed(String),
+            Finished(RunState, Option<String>),
         }
-        ends.dir = Some(job_dir.clone());
-        let their_dir = octo_core::spotiflac::path_for_spotiflac(
-            &job_dir,
-            &download_path,
-            settings.effective_folder().as_deref(),
-        );
-        let job = match self
-            .queue(&run.connection, &run.song.link, &settings, &their_dir)
-            .await
-        {
-            Ok(job) => job,
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&job_dir);
+
+        let mut ends = EndsTheRun::new(&run, &self);
+        let cancel = GateCancel::none().with_run(run.stop.clone());
+        let client_ref = Arc::clone(&self);
+        let run_ref = Arc::clone(&run);
+        let download_path_ref = download_path;
+        let loop_result = gate_parts
+            .gate
+            .outer_loop(
+                &mut unlocked,
+                TargetSet::music_root(),
+                &cancel,
+                &mut ends,
+                |_locks, passes, ends| {
+                    let client = Arc::clone(&client_ref);
+                    let run = Arc::clone(&run_ref);
+                    let download_path = download_path_ref.clone();
+                    Box::pin(async move {
+                        let _slot = tokio::select! {
+                            slot = client.slot() => slot,
+                            _ = run.stop.cancelled() => return Ok(PassOutcome::Stopped),
+                        };
+                        client.count_job();
+                        let settings = client.settings();
+                        let job_dir = format!(
+                            "{}/{SPOTIFLAC_FOLDER}/octo-check-{}",
+                            download_path.trim_end_matches('/'),
+                            uuid::Uuid::new_v4().simple()
+                        );
+                        let made = match make_shared_job_folder_with_pass(passes, &job_dir) {
+                            Ok(made) => made,
+                            Err(err) => {
+                                // Drop `_slot` implicitly on return before any `Stale`, `NeedsGate`,
+                                // or `Judge` outer-loop re-check runs.
+                                if err.is_stale()
+                                    || err.is_needs_gate()
+                                    || err.as_root_file().is_some_and(RootFileError::is_lost_disk)
+                                {
+                                    return Err(Exit::from(err));
+                                }
+                                return Ok(PassOutcome::FolderFailed(err.to_string()));
+                            }
+                        };
+                        ends.dir_made = Some(made);
+                        let their_dir = octo_core::spotiflac::path_for_spotiflac(
+                            &job_dir,
+                            &download_path,
+                            settings.effective_folder().as_deref(),
+                        );
+                        let job = match client
+                            .queue(&run.connection, &run.song.link, &settings, &their_dir)
+                            .await
+                        {
+                            Ok(job) => job,
+                            Err(e) => {
+                                if let Some(made) = ends.dir_made.take() {
+                                    let _ = gated_fs::undo_create(&made);
+                                }
+                                return Ok(PassOutcome::QueueFailed(e.to_string()));
+                            }
+                        };
+                        if job.is_pollable() {
+                            let kept = PassJob {
+                                url: run.connection.url.clone(),
+                                id: job.id.clone(),
+                                dir: job_dir.clone(),
+                            };
+                            *run.job.lock() = Some(kept.clone());
+                            client.check.store.keep_pass_job(kept.clone());
+                            ends.job = Some(kept);
+                        }
+                        #[cfg(test)]
+                        if client.assist.stop_after_queue.load(Ordering::SeqCst) {
+                            panic!("a test stops the follower here");
+                        }
+                        let outcome = client.watch_pass(&run, &job).await;
+                        if let Some(kept) = &ends.job
+                            && client.end_job(&run.connection, &job.id).await
+                        {
+                            client.check.store.forget_pass_job(kept);
+                        }
+                        if let Some(made) = ends.dir_made.take() {
+                            let _ = gated_fs::undo_create(&made);
+                        }
+                        Ok(PassOutcome::Finished(outcome.0, outcome.1))
+                    })
+                },
+            )
+            .await;
+
+        match loop_result {
+            LoopOutcome::Done(PassOutcome::Stopped) | LoopOutcome::GateCancelled | LoopOutcome::TakenBack => {
+                run.end(RunState::Unavailable, Some("Stopped from the dashboard.".into()));
+            }
+            LoopOutcome::Done(PassOutcome::FolderFailed(e)) => {
+                run.end(
+                    RunState::Unavailable,
+                    Some(format!("Octo cannot make a folder for the song: {e}.")),
+                );
+            }
+            LoopOutcome::Done(PassOutcome::QueueFailed(e)) => {
                 run.end(
                     RunState::Unavailable,
                     Some(format!("Mornye did not take the song: {e}")),
                 );
-                return;
             }
-        };
-        if job.is_pollable() {
-            let kept = PassJob {
-                url: run.connection.url.clone(),
-                id: job.id.clone(),
-                dir: job_dir.clone(),
-            };
-            *run.job.lock() = Some(kept.clone());
-            self.check.store.keep_pass_job(kept.clone());
-            ends.job = Some(kept);
-        }
-        #[cfg(test)]
-        if self.assist.stop_after_queue.load(Ordering::SeqCst) {
-            panic!("a test stops the follower here");
-        }
-        let outcome = self.watch_pass(&run, &job).await;
-        if let Some(kept) = &ends.job
-            && self.end_job(&run.connection, &job.id).await
-        {
-            self.check.store.forget_pass_job(kept);
-        }
-        let _ = std::fs::remove_dir_all(&job_dir);
-        match outcome.0 {
-            RunState::Passed => {
-                self.assist.tried.lock().clear();
-                for id in &run.extensions {
-                    self.check.store.brought(Some(&extension_id(id)), &run.song.link);
+            LoopOutcome::Done(PassOutcome::Finished(state, why)) => {
+                match state {
+                    RunState::Passed => {
+                        self.assist.tried.lock().clear();
+                        for id in &run.extensions {
+                            self.check.store.brought(Some(&extension_id(id)), &run.song.link);
+                        }
+                    }
+                    RunState::NoCheck => {
+                        self.assist.tried.lock().insert(run.song.link.clone());
+                    }
+                    _ => {}
                 }
+                info!("Pass Mornye's check ended: {:?}", state);
+                // Last, so a finished run has already cancelled its job and removed its folder.
+                run.end(state, why);
             }
-            RunState::NoCheck => {
-                self.assist.tried.lock().insert(run.song.link.clone());
+            LoopOutcome::GateClosed(wait) => {
+                run.end(RunState::Unavailable, Some(wait.line));
             }
-            _ => {}
+            LoopOutcome::JudgedError(e) => {
+                run.end(
+                    RunState::Unavailable,
+                    Some(format!("Octo cannot make a folder for the song: {e}.")),
+                );
+            }
         }
-        info!("Pass Mornye's check ended: {:?}", outcome.0);
-        // Last, so a finished run has already cancelled its job and removed its folder.
-        run.end(outcome.0, outcome.1);
     }
 
     /// Looks at the helper, the song's job and Mornye's check until the run's outcome shows.

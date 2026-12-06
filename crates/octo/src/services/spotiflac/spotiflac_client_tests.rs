@@ -785,3 +785,123 @@ async fn songs_asked_for_at_once_keep_to_the_setting() {
         .expect("the second song starts once the first is done")
         .expect("no panic");
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn mornye_test_folder_check_uses_root_handle_and_never_writes_bare_mount() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::services::gate::test_kit::ScriptedChecker;
+    use crate::services::gate::{
+        FileOps, GateOptions, HandleTracker, Locks, OpError, OpPath, OpenMode, PlacementGate, RealFileOps,
+        RootSpawner, TargetChecker,
+    };
+    use octo_gate_ticket::ViolationGuard;
+    use tokio_util::sync::CancellationToken;
+
+    struct RootOnlyOps {
+        rooted_writes: AtomicUsize,
+        unrooted_calls: AtomicUsize,
+    }
+    impl FileOps for RootOnlyOps {
+        fn mkdir_at(&self, path: OpPath<'_>, mode: u32) -> Result<(), OpError> {
+            match path {
+                OpPath::Rooted { .. } => {
+                    self.rooted_writes.fetch_add(1, Ordering::SeqCst);
+                }
+                OpPath::Unrooted(_) => {
+                    self.unrooted_calls.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            RealFileOps.mkdir_at(path, mode)
+        }
+        fn open_at(&self, path: OpPath<'_>, mode: OpenMode) -> Result<std::fs::File, OpError> {
+            match path {
+                OpPath::Rooted { .. } => {
+                    self.rooted_writes.fetch_add(1, Ordering::SeqCst);
+                }
+                OpPath::Unrooted(_) => {
+                    self.unrooted_calls.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            RealFileOps.open_at(path, mode)
+        }
+        fn remove_dir_all_at(&self, path: OpPath<'_>) -> Result<(), OpError> {
+            if matches!(path, OpPath::Unrooted(_)) {
+                self.unrooted_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            RealFileOps.remove_dir_all_at(path)
+        }
+    }
+
+    let server = spotiflac(info(true, false), two_extensions()).await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/library/scan"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"scanned": 1})))
+        .mount(&server)
+        .await;
+
+    let music = tempfile::tempdir().expect("music temp");
+    let pool = tempfile::tempdir().expect("pool temp");
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings::default()));
+    settings.set_raw("Library:DownloadPath", Some(&music.path().to_string_lossy()));
+    let music_folder = crate::services::common::MusicFolder::new(&settings);
+    let locks = Locks::new();
+    let app_token = CancellationToken::new();
+    let (violations, guard) = ViolationGuard::pair();
+    let spawner = RootSpawner::with_violations(locks.clone(), app_token.clone(), violations.clone());
+    let checker = Arc::new(ScriptedChecker::new(
+        music.path().to_path_buf(),
+        pool.path().to_path_buf(),
+    ));
+    let tracker = Arc::new(HandleTracker::new());
+    let ops = Arc::new(RootOnlyOps {
+        rooted_writes: AtomicUsize::new(0),
+        unrooted_calls: AtomicUsize::new(0),
+    });
+    let gate = PlacementGate::with_options(
+        Arc::clone(&settings),
+        music_folder,
+        locks.clone(),
+        spawner.clone(),
+        app_token,
+        GateOptions {
+            checker: Some(Arc::clone(&checker) as Arc<dyn TargetChecker>),
+            sleeper: None,
+            file_ops: Some(Arc::clone(&ops) as Arc<dyn FileOps>),
+            handle_tracker: Some(Arc::clone(&tracker)),
+            violations: Some(violations),
+        },
+    );
+    let client = SpotiflacClient::with_poll_interval(settings, Duration::from_millis(5))
+        .with_gate_parts(crate::services::gate::GateParts::new(gate, locks, spawner));
+
+    let report = client
+        .test(
+            &connection(&server.uri(), "secret-token"),
+            true,
+            None,
+            &music.path().to_string_lossy(),
+        )
+        .await;
+    assert!(report.ok, "test report passed: {report:?}");
+    assert!(
+        ops.rooted_writes.load(Ordering::SeqCst) > 0,
+        "folder_check wrote through the proven RootDir handle"
+    );
+    assert_eq!(
+        ops.unrooted_calls.load(Ordering::SeqCst),
+        0,
+        "zero bare-mount filesystem calls"
+    );
+    let spotiflac_dir = music.path().join(SPOTIFLAC_FOLDER);
+    let remaining: Vec<_> = std::fs::read_dir(&spotiflac_dir)
+        .expect("spotiflac incoming exists")
+        .collect();
+    assert!(
+        remaining.is_empty(),
+        "octo-check folder undone cleanly via Made receipt"
+    );
+    assert_eq!(tracker.open(), 0, "all RootDir handles closed");
+    guard.assert_clean();
+}

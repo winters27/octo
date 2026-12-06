@@ -15,9 +15,10 @@ use octo_core::spotiflac::{
 };
 
 use super::*;
+use crate::services::gate::Made;
 use crate::services::spotiflac::{
     CheckSong, Connection, MornyeWaiting, SPOTIFLAC_FOLDER, SpotiflacClient, SpotiflacError,
-    make_shared_folder, mornye_waited, octo_folder_name,
+    make_shared_folder_unrooted, make_shared_job_folder_with_pass, mornye_waited, octo_folder_name,
 };
 use octo_core::spotiflac::ExtensionsAnswer;
 use octo_core::spotiflac::check::{FailureFacts, failure_words, named_provider};
@@ -135,93 +136,97 @@ impl SoulseekDownloadService {
                 None,
             )
         });
-        sweep_spotiflac_folders(&download_path);
+        sweep_spotiflac_folders_with_pass(download.passes.as_ref(), &download_path)
+            .map_err(GatedFsError::into_anyhow)?;
 
-        let isrc = download.song.isrc.clone().or(routing.isrc.clone());
-        let want = Wanted {
-            artist: &artist,
-            title: &title,
-            album: routing.album.as_deref(),
-            isrc: isrc.as_deref(),
-            seconds: routing.duration,
-        };
-        let mut chosen = None;
-        let mut why_none = String::from("Mornye's search found nothing");
-        for query in search_queries(&want) {
-            base.log_step(
-                &track_key,
-                acquisition_event_kinds::SEARCH,
-                &format!("Asking Mornye for \"{query}\""),
-                None,
-            );
-            let found = or_canceled(ct, async {
-                client
-                    .search(&connection, &query)
-                    .await
-                    .map_err(anyhow::Error::from)
-            })
-            .await;
-            let found = match found {
-                // A search Mornye did not answer goes on at once: a read of its check would not
-                // be answered either.
-                Err(e)
-                    if e.downcast_ref::<OperationCanceled>().is_none()
-                        && !matches!(
-                            e.downcast_ref::<SpotiflacError>(),
-                            Some(SpotiflacError::Unreachable { .. })
-                        ) =>
-                {
-                    // Mornye 1.1 without its utilities extension cannot search: say that, with
-                    // its fix, rather than the search's own failure.
-                    if client
-                        .check_view(None)
-                        .await
-                        .is_some_and(|view| view.utilities_missing)
-                    {
-                        let words = octo_core::spotiflac::check::utilities_words();
-                        base.log_step(
-                            &track_key,
-                            acquisition_event_kinds::NOTE,
-                            &words.shown,
-                            words.detail.as_deref(),
-                        );
-                        return Err(file_not_found(words.shown));
+        let mut source_state = take_source_state(download);
+        let (track, why, link) = match source_state.spotiflac.take() {
+            Some(saved) => (saved.track, saved.why, saved.link),
+            None => {
+                let isrc = download.song.isrc.clone().or(routing.isrc.clone());
+                let want = Wanted {
+                    artist: &artist,
+                    title: &title,
+                    album: routing.album.as_deref(),
+                    isrc: isrc.as_deref(),
+                    seconds: routing.duration,
+                };
+                let mut chosen = None;
+                let mut why_none = String::from("Mornye's search found nothing");
+                for query in search_queries(&want) {
+                    base.log_step(
+                        &track_key,
+                        acquisition_event_kinds::SEARCH,
+                        &format!("Asking Mornye for \"{query}\""),
+                        None,
+                    );
+                    let found = or_canceled(ct, async {
+                        client
+                            .search(&connection, &query)
+                            .await
+                            .map_err(anyhow::Error::from)
+                    })
+                    .await;
+                    let found = match found {
+                        Err(e)
+                            if e.downcast_ref::<OperationCanceled>().is_none()
+                                && !matches!(
+                                    e.downcast_ref::<SpotiflacError>(),
+                                    Some(SpotiflacError::Unreachable { .. })
+                                ) =>
+                        {
+                            if client
+                                .check_view(None)
+                                .await
+                                .is_some_and(|view| view.utilities_missing)
+                            {
+                                let words = octo_core::spotiflac::check::utilities_words();
+                                base.log_step(
+                                    &track_key,
+                                    acquisition_event_kinds::NOTE,
+                                    &words.shown,
+                                    words.detail.as_deref(),
+                                );
+                                return Err(file_not_found(words.shown));
+                            }
+                            Err(e)
+                        }
+                        other => other,
+                    };
+                    let tracks = with_query_isrc(found?, &query);
+                    match pick_track(&tracks, &want) {
+                        Pick::Track { index, why } => {
+                            chosen = Some((tracks[index].clone(), why));
+                            break;
+                        }
+                        Pick::None { why } => why_none = why,
                     }
-                    Err(e)
                 }
-                other => other,
-            };
-            let tracks = with_query_isrc(found?, &query);
-            match pick_track(&tracks, &want) {
-                Pick::Track { index, why } => {
-                    chosen = Some((tracks[index].clone(), why));
-                    break;
-                }
-                Pick::None { why } => why_none = why,
+                let Some((track, why)) = chosen else {
+                    base.log_step(
+                        &track_key,
+                        acquisition_event_kinds::SEARCH,
+                        "Mornye has no copy that fits",
+                        Some(&why_none),
+                    );
+                    return Err(file_not_found(format!(
+                        "Mornye has no copy of '{artist} - {title}': {why_none}"
+                    )));
+                };
+                let Some(link) = track.link() else {
+                    return Err(file_not_found(format!(
+                        "Mornye's track for '{artist} - {title}' has no link"
+                    )));
+                };
+                base.log_step(
+                    &track_key,
+                    acquisition_event_kinds::FOUND,
+                    "Found it through Mornye",
+                    Some(&why),
+                );
+                (track, why, link)
             }
-        }
-        let Some((track, why)) = chosen else {
-            base.log_step(
-                &track_key,
-                acquisition_event_kinds::SEARCH,
-                "Mornye has no copy that fits",
-                Some(&why_none),
-            );
-            return Err(file_not_found(format!(
-                "Mornye has no copy of '{artist} - {title}': {why_none}"
-            )));
         };
-        let Some(link) = track.link() else {
-            return Err(file_not_found(format!(
-                "Mornye's track for '{artist} - {title}' has no link"
-            )));
-        };
-        base.log_step(
-            &track_key,
-            acquisition_event_kinds::FOUND,
-            "Found it through Mornye",
-            Some(&why),
-        );
         let check_song = CheckSong {
             link: link.clone(),
             artist: artist.clone(),
@@ -250,7 +255,28 @@ impl SoulseekDownloadService {
         client.count_job();
         let at_start = client.activity();
         let job_dir = combine(&combine(&download_path, SPOTIFLAC_FOLDER), &new_guid());
-        make_shared_folder(&job_dir)?;
+        let job_made: Option<Made> = match download.passes.as_ref() {
+            Some(passes) => match make_shared_job_folder_with_pass(passes, &job_dir) {
+                Ok(made) => Some(made),
+                Err(err) => {
+                    source_state.spotiflac = Some(SpotiflacResume { track, why, link });
+                    store_source_state(download, source_state);
+                    download.set_pending_candidate(false);
+                    return Err(err.into_anyhow());
+                }
+            },
+            None => match make_shared_folder_unrooted(&job_dir) {
+                Ok(()) => None,
+                Err(err) => return Err(err.into_anyhow()),
+            },
+        };
+        let cleanup_job_dir = |made: &Option<Made>, passes: Option<&PassSet>| {
+            if let Some(made) = made {
+                let _ = gated_fs::undo_create(made);
+            } else {
+                let _ = remove_dir_all_with_pass(passes, &job_dir);
+            }
+        };
         let their_dir = path_for_spotiflac(&job_dir, &download_path, settings.effective_folder().as_deref());
         let started_utc = Utc::now();
         download.fetched_from = Some(SPOTIFLAC_SOURCE.to_string());
@@ -275,7 +301,7 @@ impl SoulseekDownloadService {
         let job = match client.queue(&connection, &link, &settings, &their_dir).await {
             Ok(job) => job,
             Err(e) => {
-                let _ = std::fs::remove_dir_all(&job_dir);
+                cleanup_job_dir(&job_made, download.passes.as_ref());
                 return Err(anyhow::anyhow!("Mornye did not take the download: {e}"));
             }
         };
@@ -285,7 +311,15 @@ impl SoulseekDownloadService {
         );
 
         let waited = self
-            .wait_for_spotiflac(client, &connection, &job, &job_dir, client.song_timeout(), ct)
+            .wait_for_spotiflac(
+                client,
+                &connection,
+                &job,
+                &job_dir,
+                download.passes.as_ref(),
+                client.song_timeout(),
+                ct,
+            )
             .await;
         let path = match waited {
             Ok((path, through)) => {
@@ -296,10 +330,16 @@ impl SoulseekDownloadService {
                 if job.is_pollable() && !matches!(e, Waited::Failed { .. }) {
                     client.cancel(&connection, &job.id).await;
                 }
-                let _ = std::fs::remove_dir_all(&job_dir);
-                // The log line, the sentence a row shows, and what the download log adds to it.
+                cleanup_job_dir(&job_made, download.passes.as_ref());
+                if let Waited::GateError(gated_err) = e {
+                    source_state.spotiflac = Some(SpotiflacResume { track, why, link });
+                    store_source_state(download, source_state);
+                    download.set_pending_candidate(false);
+                    return Err(gated_err.into_anyhow());
+                }
                 let (words, shown, more) = match e {
                     Waited::Canceled => return Err(OperationCanceled.into()),
+                    Waited::GateError(_) => unreachable!("handled above"),
                     Waited::TimedOut(timeout) => {
                         let words = format!(
                             "Mornye took longer than {} seconds for '{artist} - {title}', so Octo stopped waiting",
@@ -362,7 +402,6 @@ impl SoulseekDownloadService {
                     }
                 };
                 warn!("{words}");
-                // Each part through user_safe: the first sentence, no server paths.
                 let detail = [user_safe(Some(&shown)), user_safe(more.as_deref())]
                     .into_iter()
                     .flatten()
@@ -388,9 +427,17 @@ impl SoulseekDownloadService {
             .check_spotiflac_file(base, routing, download, &path, started_utc)
             .await
         {
-            Ok(path) => Ok(path),
+            Ok(path) => {
+                store_source_state(download, source_state);
+                Ok(path)
+            }
             Err(e) => {
-                let _ = std::fs::remove_dir_all(&job_dir);
+                cleanup_job_dir(&job_made, download.passes.as_ref());
+                if is_gate_fs_error(&e) {
+                    source_state.spotiflac = Some(SpotiflacResume { track, why, link });
+                    store_source_state(download, source_state);
+                    download.set_pending_candidate(false);
+                }
                 Err(e)
             }
         }
@@ -399,12 +446,14 @@ impl SoulseekDownloadService {
     /// Waits for the job to end and finds its file in the job folder, with the extension it came
     /// through when Mornye says. A job Mornye cannot be asked about again is watched by its
     /// folder: a song file whose size held still for one look is the song.
+    #[allow(clippy::too_many_arguments)]
     async fn wait_for_spotiflac(
         &self,
         client: &SpotiflacClient,
         connection: &Connection,
         job: &Job,
         job_dir: &str,
+        passes: Option<&PassSet>,
         timeout: Duration,
         ct: &CancellationToken,
     ) -> Result<(String, Option<String>), Waited> {
@@ -426,11 +475,11 @@ impl SoulseekDownloadService {
                         match now.state() {
                             JobState::Done => {
                                 let through = now.provider().map(str::to_string);
-                                return self
-                                    .landed_file(job_dir, ct)
-                                    .await
-                                    .map(|path| (path, through))
-                                    .ok_or(Waited::NoFile);
+                                return match self.landed_file(job_dir, passes, ct).await {
+                                    Ok(Some(path)) => Ok((path, through)),
+                                    Ok(None) => Err(Waited::NoFile),
+                                    Err(err) => Err(Waited::GateError(err)),
+                                };
                             }
                             JobState::Failed => {
                                 return Err(Waited::Failed {
@@ -458,7 +507,7 @@ impl SoulseekDownloadService {
                     }
                 }
             } else {
-                let now = audio_in(job_dir);
+                let now = audio_in_with_pass(passes, job_dir).map_err(Waited::GateError)?;
                 if now.is_some() && now == last_seen {
                     return now.map(|(path, _)| (path, None)).ok_or(Waited::NoFile);
                 }
@@ -474,9 +523,14 @@ impl SoulseekDownloadService {
 
     /// The song file in the job folder, looked for again for a few seconds: Mornye can say a
     /// job is done a moment before the file is moved into place.
-    async fn landed_file(&self, job_dir: &str, ct: &CancellationToken) -> Option<String> {
-        retry_resolve(
-            || audio_in(job_dir).map(|(path, _)| path),
+    async fn landed_file(
+        &self,
+        job_dir: &str,
+        passes: Option<&PassSet>,
+        ct: &CancellationToken,
+    ) -> Result<Option<String>, GatedFsError> {
+        retry_resolve_res(
+            || Ok(audio_in_with_pass(passes, job_dir)?.map(|(path, _)| path)),
             Duration::from_secs(5),
             Duration::from_millis(250),
             ct,
@@ -500,7 +554,7 @@ impl SoulseekDownloadService {
         base.track(|t| t.stage(&provider, &track_key, AcquisitionState::Verifying, None, None));
 
         if download.flac_only && normalize_extension(None, path) != "flac" {
-            discard_rejected_download(path, started_utc);
+            discard_rejected_download_with_pass(download.passes.as_ref(), path, started_utc);
             base.log_step(
                 &track_key,
                 acquisition_event_kinds::CHECK,
@@ -519,7 +573,7 @@ impl SoulseekDownloadService {
             warn!(
                 "Mornye delivered {actual_secs}s for '{artist} - {title}', expected {expected}s; discarding it"
             );
-            discard_rejected_download(path, started_utc);
+            discard_rejected_download_with_pass(download.passes.as_ref(), path, started_utc);
             base.log_step(
                 &track_key,
                 acquisition_event_kinds::CHECK,
@@ -540,7 +594,7 @@ impl SoulseekDownloadService {
         let own_title = TagFile::open(path).ok().and_then(|file| file.title());
         if let Some(own_title) = own_title.filter(|own| other_version(&title, own, Against::Title)) {
             warn!("Mornye's file for '{artist} - {title}' is titled '{own_title}'; discarding it");
-            discard_rejected_download(path, started_utc);
+            discard_rejected_download_with_pass(download.passes.as_ref(), path, started_utc);
             base.log_step(
                 &track_key,
                 acquisition_event_kinds::CHECK,
@@ -560,13 +614,14 @@ impl SoulseekDownloadService {
             .await
         {
             FileJudged::Keep(verdict) => verdict,
+            FileJudged::GateError(err) => return Err(err),
             FileJudged::Hold(held) => {
                 info!("Mornye's file for '{artist} - {title}' waits: {}", held.line);
                 return Err(held.into());
             }
             FileJudged::NotProven(why) => {
                 info!("Mornye's file for the play of '{artist} - {title}' is not kept: {why}");
-                discard_rejected_download(path, started_utc);
+                discard_rejected_download_with_pass(download.passes.as_ref(), path, started_utc);
                 return Err(not_proven());
             }
             FileJudged::Refuse {
@@ -575,7 +630,7 @@ impl SoulseekDownloadService {
                 verdict,
                 ..
             } => {
-                discard_rejected_download(path, started_utc);
+                discard_rejected_download_with_pass(download.passes.as_ref(), path, started_utc);
                 if shared && verdict.verdict == VerificationVerdict::Mismatch {
                     warn!(
                         "Mornye brought {} for '{artist} - {title}' (AcoustID score {}); discarding it",
@@ -644,16 +699,18 @@ impl SoulseekDownloadService {
 }
 
 /// Whether a lossless source's failure lets the other one be asked: not when its file waits in the
-/// hold path, nor when a play's download was not proven.
-fn goes_on(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<AcquisitionHeld>().is_none()
+/// hold path, not when a play's download was not proven, and never when a gated filesystem error
+/// surfaced on a root.
+pub(super) fn goes_on(error: &anyhow::Error) -> bool {
+    !is_gate_fs_error(error)
+        && error.downcast_ref::<AcquisitionHeld>().is_none()
         && error
             .downcast_ref::<crate::services::common::PlayOutcome>()
             .is_none()
 }
 
 /// How a wait for a Mornye job ended without a file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 enum Waited {
     Canceled,
     TimedOut(Duration),
@@ -664,6 +721,7 @@ enum Waited {
     },
     NoFile,
     Unreachable(String),
+    GateError(GatedFsError),
 }
 
 /// Why a Mornye job failed: its check, or words for anything else.
@@ -803,50 +861,79 @@ impl SoulseekDownloadService {
 }
 
 /// The song file in a job folder, with its size, or None while there is none.
-fn audio_in(job_dir: &str) -> Option<(String, u64)> {
-    let files: Vec<(String, u64)> = files_under(job_dir)
-        .ok()?
-        .into_iter()
-        .filter_map(|path| std::fs::metadata(&path).ok().map(|meta| (path, meta.len())))
-        .collect();
-    let picked = pick_audio_file(&files)?;
-    files.iter().find(|(path, _)| path == picked).cloned()
+fn audio_in_with_pass(
+    passes: Option<&PassSet>,
+    job_dir: &str,
+) -> Result<Option<(String, u64)>, GatedFsError> {
+    let raw_files = match files_under_with_pass(passes, job_dir) {
+        Ok(files) => files,
+        Err(err) if err.is_not_found() => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let mut files: Vec<(String, u64)> = Vec::with_capacity(raw_files.len());
+    for path in raw_files {
+        if let Some(len) = file_size_u64_with_pass(passes, &path)? {
+            files.push((path, len));
+        }
+    }
+    let Some(picked) = pick_audio_file(&files) else {
+        return Ok(None);
+    };
+    Ok(files.iter().find(|(path, _)| path == picked).cloned())
 }
 
 /// Removes Mornye job folders a placed or discarded download left empty, after half an hour,
 /// and any a day old. Only inside Octo's own Mornye folder.
+#[cfg(test)]
 pub(super) fn sweep_spotiflac_folders(download_path: &str) {
+    let _ = sweep_spotiflac_folders_with_pass(None, download_path);
+}
+
+pub(super) fn sweep_spotiflac_folders_with_pass(
+    passes: Option<&PassSet>,
+    download_path: &str,
+) -> Result<(), GatedFsError> {
     let jobs = combine(download_path, SPOTIFLAC_FOLDER);
-    let sweep = || -> std::io::Result<()> {
-        if !Path::new(&jobs).is_dir() {
+    let sweep = || -> Result<(), GatedFsError> {
+        if !is_dir_with_pass(passes, &jobs)? {
             return Ok(());
         }
-        for entry in std::fs::read_dir(&jobs)? {
-            let dir = entry?.path();
+        for dir in subdirs_in_with_pass(passes, &jobs)? {
             // Mornye's own downloads may share this folder: only Octo's job and check folders go.
-            let named_by_octo = dir
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(octo_folder_name);
-            if !dir.is_dir() || !named_by_octo {
+            let named_by_octo = octo_folder_name(file_name(&dir));
+            if !named_by_octo {
                 continue;
             }
-            let empty = audio_in(&dir.to_string_lossy()).is_none();
-            let age = age_of(&std::fs::metadata(&dir)?.modified()?);
+            let empty = audio_in_with_pass(passes, &dir)?.is_none();
+            let Some(modified) = modified_time_with_pass(passes, &dir)? else {
+                continue;
+            };
+            let age = age_of(&modified);
             let young = if empty {
                 age < Duration::from_secs(30 * 60)
             } else {
                 age < Duration::from_secs(24 * 3600)
             };
             if !young {
-                std::fs::remove_dir_all(&dir)?;
-                debug!("Removed an old Mornye folder {}", dir.display());
+                remove_dir_all_with_pass(passes, &dir)?;
+                debug!("Removed an old Mornye folder {dir}");
             }
         }
         Ok(())
     };
-    if let Err(e) = sweep() {
-        debug!("Could not sweep {jobs}: {e}");
+    match sweep() {
+        Ok(()) => Ok(()),
+        Err(err)
+            if err.is_stale()
+                || err.is_needs_gate()
+                || err.as_root_file().is_some_and(RootFileError::is_lost_disk) =>
+        {
+            Err(err)
+        }
+        Err(err) => {
+            debug!("Could not sweep {jobs}: {err}");
+            Ok(())
+        }
     }
 }
 

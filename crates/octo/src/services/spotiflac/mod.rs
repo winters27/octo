@@ -7,8 +7,9 @@
 
 use std::collections::BTreeSet;
 use std::future::Future;
-use std::sync::Arc;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 pub mod assist;
@@ -35,6 +36,13 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use tokio::sync::Notify;
 
+use crate::services::common::MusicFolder;
+#[cfg(unix)]
+use crate::services::gate::RootMatch;
+use crate::services::gate::{
+    Exit, GateCancel, GateParts, GatedFsError, Locks, LoopOutcome, Made, PassSet, PlacementGate,
+    RootFileError, TargetSet, UNROOTED, gated_fs,
+};
 use crate::services::http_client_factory::{
     self, connect_failure_message, status_failure_message, timeout_message,
 };
@@ -98,6 +106,10 @@ pub struct SpotiflacClient {
     settings: Arc<SettingsStore>,
     http: reqwest::Client,
     busy: Mutex<usize>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "per-client Mornye concurrency waiter; Pass Mornye checks MusicRoot before taking slot and drops slot before any re-check"
+    )]
     freed: Notify,
     poll_interval: Duration,
     song_timeout: Option<Duration>,
@@ -111,6 +123,10 @@ pub struct SpotiflacClient {
     assist_look_every: Option<Duration>,
     /// slskd's link, which says whether Soulseek is asked while Mornye's check is paused.
     slskd: Option<Arc<dyn crate::services::soulseek::ISoulseekLink>>,
+    /// Gate parts shared with the download service when wired through `SoulseekDownloadService::build`.
+    gate_parts: OnceLock<GateParts>,
+    #[cfg(test)]
+    on_slot_event: Mutex<Option<Arc<dyn Fn(&'static str) + Send + Sync>>>,
 }
 
 /// A place among the songs asked for at once, given back when dropped.
@@ -123,6 +139,10 @@ impl Drop for Slot<'_> {
         let mut busy = self.client.busy.lock();
         *busy = busy.saturating_sub(1);
         drop(busy);
+        #[cfg(test)]
+        if let Some(cb) = self.client.on_slot_event.lock().clone() {
+            cb("drop");
+        }
         self.client.freed.notify_waiters();
     }
 }
@@ -134,6 +154,11 @@ impl SpotiflacClient {
 
     /// The same, asking about a job this often (tests ask quickly).
     pub fn with_poll_interval(settings: Arc<SettingsStore>, poll_interval: Duration) -> SpotiflacClient {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "per-client Mornye concurrency waiter; Pass Mornye checks MusicRoot before taking slot and drops slot before any re-check"
+        )]
+        let freed = Notify::new();
         SpotiflacClient {
             settings,
             http: http_client_factory::builder()
@@ -141,7 +166,7 @@ impl SpotiflacClient {
                 .build()
                 .expect("the Mornye client builds"),
             busy: Mutex::new(0),
-            freed: Notify::new(),
+            freed,
             poll_interval,
             song_timeout: None,
             check: MornyeCheck::in_memory(),
@@ -149,6 +174,9 @@ impl SpotiflacClient {
             assist: assist::Assist::default(),
             assist_look_every: None,
             slskd: None,
+            gate_parts: OnceLock::new(),
+            #[cfg(test)]
+            on_slot_event: Mutex::new(None),
         }
     }
 
@@ -172,6 +200,43 @@ impl SpotiflacClient {
     pub fn with_slskd(mut self, link: Arc<dyn crate::services::soulseek::ISoulseekLink>) -> SpotiflacClient {
         self.slskd = Some(link);
         self
+    }
+
+    /// Wires shared [`GateParts`] into this client (once). Called by `SoulseekDownloadService::build`.
+    pub fn set_gate_parts(&self, parts: GateParts) {
+        let _ = self.gate_parts.set(parts);
+    }
+
+    /// Builder variant of [`Self::set_gate_parts`].
+    pub fn with_gate_parts(self, parts: GateParts) -> SpotiflacClient {
+        let _ = self.gate_parts.set(parts);
+        self
+    }
+
+    /// Returns wired [`GateParts`], or constructs standalone parts over `download_path` when used
+    /// outside the full application graph.
+    pub(crate) fn gate_parts_for(&self, download_path: &str) -> GateParts {
+        if let Some(parts) = self.gate_parts.get() {
+            return parts.clone();
+        }
+        let music_folder = MusicFolder::new(&self.settings);
+        #[cfg(test)]
+        if !download_path.trim().is_empty() {
+            music_folder.set_for_tests(download_path);
+        }
+        #[cfg(not(test))]
+        let _ = download_path;
+        PlacementGate::standalone_parts(
+            Arc::clone(&self.settings),
+            music_folder,
+            Locks::new(),
+            tokio_util::sync::CancellationToken::new(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_slot_observer(&self, observer: Arc<dyn Fn(&'static str) + Send + Sync>) {
+        *self.on_slot_event.lock() = Some(observer);
     }
 
     /// slskd is in use, by the rule the downloads follow
@@ -280,6 +345,10 @@ impl SpotiflacClient {
     /// Waits for a place among the songs asked for at once.
     pub async fn slot(&self) -> Slot<'_> {
         loop {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "per-client Mornye concurrency waiter; Pass Mornye checks MusicRoot before taking slot and drops slot before any re-check"
+            )]
             let freed = self.freed.notified();
             tokio::pin!(freed);
             freed.as_mut().enable();
@@ -287,6 +356,10 @@ impl SpotiflacClient {
                 let mut busy = self.busy.lock();
                 if *busy < self.settings().effective_at_once() {
                     *busy += 1;
+                    #[cfg(test)]
+                    if let Some(cb) = self.on_slot_event.lock().clone() {
+                        cb("acquire");
+                    }
                     return Slot { client: self };
                 }
             }
@@ -688,14 +761,9 @@ impl SpotiflacClient {
             report.fail("Octo has no music folder yet, so it has nowhere for Mornye's downloads to land.");
         } else {
             let octo_side = format!("{}/{SPOTIFLAC_FOLDER}", download_path.trim_end_matches('/'));
-            match make_shared_folder(&octo_side) {
-                Ok(()) => {
-                    let theirs = path_for_spotiflac(&octo_side, download_path, folder);
-                    self.folder_check(&mut report, connection, &octo_side, &theirs)
-                        .await;
-                }
-                Err(e) => report.fail(&format!("Octo cannot make the folder {octo_side}: {e}.")),
-            }
+            let theirs = path_for_spotiflac(&octo_side, download_path, folder);
+            self.folder_check(&mut report, connection, download_path, &octo_side, &theirs)
+                .await;
         }
         if !enabled {
             report.warn("The switch is off, so downloads do not ask Mornye yet. Turn it on and save.");
@@ -705,48 +773,129 @@ impl SpotiflacClient {
 }
 
 impl SpotiflacClient {
-    /// The Test's folder round trip: Octo puts one small song-named file in a fresh folder of its
-    /// own and asks Mornye how many songs it sees there. The folder is removed whatever happens.
+    /// The Test's folder round trip: runs through the gate over `MusicRoot`, creates the shared
+    /// incoming folder and a fresh `octo-check-<id>` job folder via `gated_fs`, writes one small
+    /// song-named file, and asks Mornye how many songs it sees there. The folder is undone via its
+    /// [`Made`] receipt whatever happens.
     async fn folder_check(
         &self,
         report: &mut TestReport,
         connection: &Connection,
+        download_path: &str,
         octo_side: &str,
         theirs: &str,
     ) {
-        struct RemoveOnDrop(String);
+        struct RemoveOnDrop(Option<Made>);
         impl Drop for RemoveOnDrop {
             fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
+                if let Some(made) = self.0.take() {
+                    let _ = gated_fs::undo_create(&made);
+                }
             }
         }
-        let name = format!("octo-check-{}", uuid::Uuid::new_v4().simple());
-        let octo_dir = format!("{}/{name}", octo_side.trim_end_matches('/'));
-        let their_dir = format!("{}/{name}", theirs.trim_end_matches('/'));
-        let _remove = RemoveOnDrop(octo_dir.clone());
-        let written = make_shared_folder(&octo_dir)
-            .and_then(|()| std::fs::write(format!("{octo_dir}/check.flac"), b"octo test"));
-        if let Err(e) = written {
-            report.fail(&format!("Octo cannot write into {octo_side}: {e}."));
-            return;
+        enum FolderOutcome {
+            MakeBaseFailed(String),
+            WriteFailed(String),
+            Scanned(Result<Result<ScanSaw, SpotiflacError>, tokio::time::error::Elapsed>),
         }
-        let answer =
-            tokio::time::timeout(self.check.times.call_bound, self.scan(connection, &their_dir)).await;
-        match answer {
-            Ok(Ok(ScanSaw::Songs(seen))) if seen >= 1 => report.pass(&format!(
-                "Mornye sees Octo's folder: {theirs} in Mornye is {octo_side} in Octo."
-            )),
-            Ok(Ok(ScanSaw::Songs(_))) => report.fail(&format!(
-                "Mornye does not see Octo's folder at {theirs}. Mount Octo's music folder in Mornye at that path, \
-                 or set Music folder in Mornye under More settings."
-            )),
-            Ok(Ok(ScanSaw::Outside)) => report.warn(&format!(
-                "Octo cannot check the folder from here, because it is outside Mornye's own download folder. \
-                 Make sure {theirs} in Mornye is {octo_side} in Octo."
-            )),
-            _ => report.warn(&format!(
-                "Octo cannot check the folder from here. Make sure {theirs} in Mornye is {octo_side} in Octo."
-            )),
+
+        let gate_parts = self.gate_parts_for(download_path);
+        let gate_inner = Arc::clone(&gate_parts.gate);
+        let cancel = GateCancel::none();
+        let mut loop_state = (self, connection, octo_side, theirs);
+        let outcome = gate_parts
+            .gate
+            .run_root(|mut unlocked| async move {
+                gate_inner
+                    .outer_loop(
+                        &mut unlocked,
+                        TargetSet::music_root(),
+                        &cancel,
+                        &mut loop_state,
+                        |_locks, passes, (client, connection, octo_side, theirs)| {
+                            Box::pin(async move {
+                                if let Err(err) = make_shared_folder_with_pass(passes, octo_side) {
+                                    if err.is_stale()
+                                        || err.is_needs_gate()
+                                        || err.as_root_file().is_some_and(RootFileError::is_lost_disk)
+                                    {
+                                        return Err(Exit::from(err));
+                                    }
+                                    return Ok(FolderOutcome::MakeBaseFailed(err.to_string()));
+                                }
+                                let name = format!("octo-check-{}", uuid::Uuid::new_v4().simple());
+                                let octo_dir = format!("{}/{name}", octo_side.trim_end_matches('/'));
+                                let their_dir = format!("{}/{name}", theirs.trim_end_matches('/'));
+                                let made = match make_shared_job_folder_with_pass(passes, &octo_dir) {
+                                    Ok(made) => made,
+                                    Err(err) => {
+                                        if err.is_stale()
+                                            || err.is_needs_gate()
+                                            || err.as_root_file().is_some_and(RootFileError::is_lost_disk)
+                                        {
+                                            return Err(Exit::from(err));
+                                        }
+                                        return Ok(FolderOutcome::WriteFailed(err.to_string()));
+                                    }
+                                };
+                                let _remove = RemoveOnDrop(Some(made));
+                                let probe_path = format!("{octo_dir}/check.flac");
+                                if let Err(err) =
+                                    gated_fs::write(passes, Path::new(&probe_path), b"octo test")
+                                {
+                                    if err.is_stale()
+                                        || err.is_needs_gate()
+                                        || err.as_root_file().is_some_and(RootFileError::is_lost_disk)
+                                    {
+                                        return Err(Exit::from(err));
+                                    }
+                                    return Ok(FolderOutcome::WriteFailed(err.to_string()));
+                                }
+                                let answer = tokio::time::timeout(
+                                    client.check.times.call_bound,
+                                    client.scan(connection, &their_dir),
+                                )
+                                .await;
+                                Ok(FolderOutcome::Scanned(answer))
+                            })
+                        },
+                    )
+                    .await
+            })
+            .await;
+
+        match outcome {
+            LoopOutcome::Done(FolderOutcome::MakeBaseFailed(e)) => {
+                report.fail(&format!("Octo cannot make the folder {octo_side}: {e}."));
+            }
+            LoopOutcome::Done(FolderOutcome::WriteFailed(e)) => {
+                report.fail(&format!("Octo cannot write into {octo_side}: {e}."));
+            }
+            LoopOutcome::Done(FolderOutcome::Scanned(answer)) => match answer {
+                Ok(Ok(ScanSaw::Songs(seen))) if seen >= 1 => report.pass(&format!(
+                    "Mornye sees Octo's folder: {theirs} in Mornye is {octo_side} in Octo."
+                )),
+                Ok(Ok(ScanSaw::Songs(_))) => report.fail(&format!(
+                    "Mornye does not see Octo's folder at {theirs}. Mount Octo's music folder in Mornye at that path, \
+                     or set Music folder in Mornye under More settings."
+                )),
+                Ok(Ok(ScanSaw::Outside)) => report.warn(&format!(
+                    "Octo cannot check the folder from here, because it is outside Mornye's own download folder. \
+                     Make sure {theirs} in Mornye is {octo_side} in Octo."
+                )),
+                _ => report.warn(&format!(
+                    "Octo cannot check the folder from here. Make sure {theirs} in Mornye is {octo_side} in Octo."
+                )),
+            },
+            LoopOutcome::GateClosed(wait) => {
+                report.fail(&wait.line);
+            }
+            LoopOutcome::JudgedError(e) => {
+                report.fail(&format!("Octo cannot write into {octo_side}: {e}."));
+            }
+            LoopOutcome::GateCancelled | LoopOutcome::TakenBack => {
+                report.fail("Octo is shutting down.");
+            }
         }
     }
 }
@@ -827,28 +976,73 @@ async fn bounded<T>(bound: Duration, call: impl Future<Output = Reading<T>>) -> 
     })
 }
 
-/// Makes a folder Mornye writes into. Mornye's container usually runs as another user
-/// than Octo's, so the folder is open to every user.
-pub fn make_shared_folder(path: &str) -> std::io::Result<()> {
-    std::fs::create_dir_all(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        use std::path::Path;
-        let mut at = Path::new(path);
-        // The folder and its parents up to the incoming folder.
-        for _ in 0..3 {
-            let _ = std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o777));
-            if at.file_name().is_some_and(|name| name == ".octo-incoming") {
-                break;
+/// Opens Unix permissions (`0o777`) on `path` and up to two parent levels through `passes`,
+/// stopping at `.octo-incoming` or before leaving the gated root (never touching the root itself).
+#[cfg(unix)]
+fn set_shared_mode_walk(passes: &PassSet, path: &Path) -> Result<(), GatedFsError> {
+    let mut at = path;
+    for _ in 0..3 {
+        let strictly_under_root = matches!(
+            passes.roots().match_path(at),
+            RootMatch::Under { rel, .. } if !rel.as_os_str().is_empty()
+        );
+        if !strictly_under_root {
+            break;
+        }
+        match gated_fs::set_mode(passes, at, 0o777) {
+            Ok(()) => {}
+            Err(err)
+                if err.is_stale()
+                    || err.is_needs_gate()
+                    || err.as_root_file().is_some_and(RootFileError::is_lost_disk) =>
+            {
+                return Err(err);
             }
-            match at.parent() {
-                Some(parent) => at = parent,
-                None => break,
-            }
+            Err(_) => {}
+        }
+        if at.file_name().is_some_and(|name| name == ".octo-incoming") {
+            break;
+        }
+        match at.parent() {
+            Some(parent) => at = parent,
+            None => break,
         }
     }
     Ok(())
+}
+
+/// Makes a folder Mornye writes into through `gated_fs::create_dir_all` and `gated_fs::set_mode`
+/// (walking up at most 3 levels and stopping at `.octo-incoming` or the root).
+pub fn make_shared_folder_with_pass(passes: &PassSet, path: &str) -> Result<Vec<Made>, GatedFsError> {
+    let target = Path::new(path);
+    let made = gated_fs::create_dir_all(passes, target)?;
+    #[cfg(unix)]
+    set_shared_mode_walk(passes, target)?;
+    Ok(made)
+}
+
+/// Makes a fresh unique Mornye job or check folder (`make_job_folder` after ensuring its parent
+/// exists), sets shared Unix permissions up to `.octo-incoming`, and returns its [`Made`] receipt
+/// so callers clean up via `gated_fs::undo_create(&made)`.
+pub fn make_shared_job_folder_with_pass(passes: &PassSet, path: &str) -> Result<Made, GatedFsError> {
+    let target = Path::new(path);
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        gated_fs::create_dir_all(passes, parent)?;
+    }
+    let made = gated_fs::make_job_folder(passes, target)?;
+    #[cfg(unix)]
+    set_shared_mode_walk(passes, target)?;
+    Ok(made)
+}
+
+/// Unrooted fallback for standalone unit tests that invoke Mornye helpers without a `PassSet`.
+/// Refuses any path under a gated root through `gated_fs::unrooted_create_dir_all`.
+pub fn make_shared_folder_unrooted(path: &str) -> Result<(), GatedFsError> {
+    let target = Path::new(path);
+    let _allow = UNROOTED.allow(target);
+    gated_fs::unrooted_create_dir_all(target)
 }
 
 /// One line of a Test: passed, a warning, or what is missing.

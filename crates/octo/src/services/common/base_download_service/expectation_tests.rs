@@ -198,6 +198,10 @@ fn download_with(
         names_rerun: false,
         expected_seconds: ExpectedSeconds::None,
         lengths: Some(lengths),
+        judged: None,
+        passes: None,
+        source_state: None,
+        pending_candidate: false,
     }
 }
 

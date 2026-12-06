@@ -1251,3 +1251,235 @@ async fn a_song_is_not_counted_as_tried_when_the_helper_missed_a_look() {
         "the song can still open the check"
     );
 }
+
+#[tokio::test]
+async fn pass_mornye_checks_music_root_before_taking_slot_and_drops_slot_before_stale_recheck() {
+    use crate::services::gate::test_kit::ScriptedChecker;
+    use crate::services::gate::{
+        FileOps, GateOptions, HandleTracker, Locks, OpError, OpPath, PlacementGate, RealFileOps, RootSpawner,
+        Target, TargetChecker,
+    };
+    use octo_gate_ticket::ViolationGuard;
+    use tokio_util::sync::CancellationToken;
+
+    struct StaleOnceOps {
+        gate_slot: Mutex<Option<Arc<PlacementGate>>>,
+        tripped: AtomicBool,
+    }
+    impl FileOps for StaleOnceOps {
+        fn mkdir_at(&self, path: OpPath<'_>, mode: u32) -> Result<(), OpError> {
+            // On the first folder creation inside the part, advance the lease epoch and return
+            // a lost-disk error so outer_loop must re-check; `_slot` must drop before that re-check.
+            if !self.tripped.swap(true, Ordering::SeqCst) {
+                return Err(OpError::from_errno(crate::services::gate::OsErrno::Io));
+            }
+            let _ = &self.gate_slot;
+            RealFileOps.mkdir_at(path, mode)
+        }
+    }
+
+    let w = world(
+        sessions("active", 0.0),
+        no_browser(),
+        json!({"id": "job-1", "status": "completed"}),
+    )
+    .await;
+    let music_path = w.music.path().to_path_buf();
+    let pool_dir = tempfile::tempdir().expect("pool temp");
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings {
+        spotiflac: w.client.settings(),
+        ..Default::default()
+    }));
+    settings.set_raw("Library:DownloadPath", Some(&music_path.to_string_lossy()));
+    let music_folder = crate::services::common::MusicFolder::new(&settings);
+    let locks = Locks::new();
+    let app_token = CancellationToken::new();
+    let (violations, guard) = ViolationGuard::pair();
+    let spawner = RootSpawner::with_violations(locks.clone(), app_token.clone(), violations.clone());
+    let checker = Arc::new(ScriptedChecker::new(
+        music_path.clone(),
+        pool_dir.path().to_path_buf(),
+    ));
+    let tracker = Arc::new(HandleTracker::new());
+    let ops = Arc::new(StaleOnceOps {
+        gate_slot: Mutex::new(None),
+        tripped: AtomicBool::new(false),
+    });
+    let gate = PlacementGate::with_options(
+        Arc::clone(&settings),
+        music_folder,
+        locks.clone(),
+        spawner.clone(),
+        app_token,
+        GateOptions {
+            checker: Some(Arc::clone(&checker) as Arc<dyn TargetChecker>),
+            sleeper: None,
+            file_ops: Some(Arc::clone(&ops) as Arc<dyn FileOps>),
+            handle_tracker: Some(Arc::clone(&tracker)),
+            violations: Some(violations),
+        },
+    );
+    *ops.gate_slot.lock() = Some(Arc::clone(&gate));
+    let parts = crate::services::gate::GateParts::new(Arc::clone(&gate), locks, spawner);
+    w.client.set_gate_parts(parts);
+
+    // Record the exact ordering of checks and slot acquisitions/drops.
+    let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let events = Arc::clone(&events);
+        w.client.set_slot_observer(Arc::new(move |ev| {
+            events.lock().push(ev);
+        }));
+    }
+
+    // Hold the very first MusicRoot check so we can assert zero slot acquisitions while the gate
+    // check is in flight.
+    let first_hold = checker.hold_next(Target::MusicRoot);
+    let folder = music_path.to_string_lossy().into_owned();
+    let run = w.client.start_pass(&folder, &tab_a()).await.expect("starts");
+    first_hold.wait_entered().await;
+    assert_eq!(
+        w.client.activity().0,
+        0,
+        "Pass Mornye checks MusicRoot before taking a Mornye slot"
+    );
+    assert!(
+        events.lock().is_empty(),
+        "no slot acquired while initial MusicRoot check is paused"
+    );
+
+    // Hold the re-check that runs after StaleOnceOps fails mkdir_at once, and assert the slot
+    // was dropped BEFORE the re-check entered.
+    let recheck_hold = checker.hold_next(Target::MusicRoot);
+    first_hold.release();
+    recheck_hold.wait_entered().await;
+    assert_eq!(
+        w.client.activity().0,
+        0,
+        "Mornye slot must be dropped before outer_loop re-checks"
+    );
+    assert_eq!(
+        *events.lock(),
+        vec!["acquire", "drop"],
+        "slot acquired inside part and dropped before re-check"
+    );
+
+    // Release the re-check (passing -> JudgedError on healthy disk, ending the run cleanly without
+    // leaving a slot held or leaking handles).
+    recheck_hold.release();
+    let end = until_finished(&run).await;
+    assert_eq!(end, RunState::Unavailable);
+    assert_eq!(w.client.activity().0, 0, "no slot leaked");
+    assert_eq!(tracker.open(), 0, "no RootDir handle leaked");
+    guard.assert_clean();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn pass_mornye_uses_root_handle_and_stops_mode_walk_at_incoming() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use crate::services::gate::test_kit::ScriptedChecker;
+    use crate::services::gate::{
+        FileOps, GateOptions, HandleTracker, Locks, OpError, OpPath, PlacementGate, RealFileOps, RootSpawner,
+        TargetChecker,
+    };
+    use octo_gate_ticket::ViolationGuard;
+    use tokio_util::sync::CancellationToken;
+
+    struct RecordingOps {
+        unrooted_calls: AtomicUsize,
+        mode_rels: Mutex<Vec<String>>,
+    }
+    impl FileOps for RecordingOps {
+        fn mkdir_at(&self, path: OpPath<'_>, mode: u32) -> Result<(), OpError> {
+            if matches!(path, OpPath::Unrooted(_)) {
+                self.unrooted_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            RealFileOps.mkdir_at(path, mode)
+        }
+        fn set_mode_at(&self, path: OpPath<'_>, mode: u32) -> Result<(), OpError> {
+            match path {
+                OpPath::Rooted { rel, .. } => {
+                    self.mode_rels.lock().push(rel.to_string_lossy().into_owned());
+                }
+                OpPath::Unrooted(_) => {
+                    self.unrooted_calls.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            RealFileOps.set_mode_at(path, mode)
+        }
+    }
+
+    let w = world(
+        sessions("active", 0.0),
+        no_browser(),
+        json!({"id": "job-1", "status": "completed"}),
+    )
+    .await;
+    let music_path = w.music.path().to_path_buf();
+    std::fs::set_permissions(&music_path, std::fs::Permissions::from_mode(0o750)).expect("set root mode");
+    let pool_dir = tempfile::tempdir().expect("pool temp");
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings {
+        spotiflac: w.client.settings(),
+        ..Default::default()
+    }));
+    settings.set_raw("Library:DownloadPath", Some(&music_path.to_string_lossy()));
+    let music_folder = crate::services::common::MusicFolder::new(&settings);
+    let locks = Locks::new();
+    let app_token = CancellationToken::new();
+    let (violations, guard) = ViolationGuard::pair();
+    let spawner = RootSpawner::with_violations(locks.clone(), app_token.clone(), violations.clone());
+    let checker = Arc::new(ScriptedChecker::new(
+        music_path.clone(),
+        pool_dir.path().to_path_buf(),
+    ));
+    let tracker = Arc::new(HandleTracker::new());
+    let ops = Arc::new(RecordingOps {
+        unrooted_calls: AtomicUsize::new(0),
+        mode_rels: Mutex::new(Vec::new()),
+    });
+    let gate = PlacementGate::with_options(
+        Arc::clone(&settings),
+        music_folder,
+        locks.clone(),
+        spawner.clone(),
+        app_token,
+        GateOptions {
+            checker: Some(Arc::clone(&checker) as Arc<dyn TargetChecker>),
+            sleeper: None,
+            file_ops: Some(Arc::clone(&ops) as Arc<dyn FileOps>),
+            handle_tracker: Some(Arc::clone(&tracker)),
+            violations: Some(violations),
+        },
+    );
+    w.client
+        .set_gate_parts(crate::services::gate::GateParts::new(gate, locks, spawner));
+
+    let folder = music_path.to_string_lossy().into_owned();
+    let run = w.client.start_pass(&folder, &tab_a()).await.expect("starts");
+    assert_eq!(until_finished(&run).await, RunState::Passed);
+
+    assert_eq!(
+        ops.unrooted_calls.load(Ordering::SeqCst),
+        0,
+        "every folder op runs through the proven RootDir handle, never a bare mount path"
+    );
+    let rels = ops.mode_rels.lock().clone();
+    assert!(
+        rels.iter().any(|r| r == ".octo-incoming"),
+        "mode walk reaches .octo-incoming: {rels:?}"
+    );
+    assert!(
+        !rels.iter().any(|r| r.is_empty()),
+        "mode walk stops at .octo-incoming and never chmods the music root: {rels:?}"
+    );
+    let root_mode = std::fs::metadata(&music_path)
+        .expect("root meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(root_mode, 0o750, "music root permissions untouched");
+    assert_eq!(tracker.open(), 0, "all RootDir handles closed");
+    guard.assert_clean();
+}
