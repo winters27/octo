@@ -65,6 +65,10 @@ pub fn admin_controller_routes() -> RouteSet {
             "/api/admin/listenbrainz/validate",
             get(lastfm::validate_listen_brainz_get).post(lastfm::validate_listen_brainz_post),
         )
+        .route(
+            "/api/admin/listenbrainz/status",
+            get(lastfm::get_listen_brainz_status),
+        )
         .route("/api/admin/lastfm/scrobble", get(lastfm::get_last_fm_scrobbling))
         // Listening.
         .route("/api/admin/listening", get(listening::get_listening))

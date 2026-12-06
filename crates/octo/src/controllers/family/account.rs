@@ -9,6 +9,7 @@ use axum::response::Response;
 use octo_core::common::dotnet::{eq_ignore_case, is_blank};
 use octo_core::family::abilities::{RequestQuality, Role};
 use octo_core::family::quality::{DeviceQualityMode, QualityPreference, StreamQuality};
+use octo_core::json::dom::Node;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{info, warn};
@@ -816,4 +817,220 @@ pub async fn last_fm_action(State(state): State<AppState>, web: Web, Path(action
             "Use connect, finish, cancel or disconnect.",
         ),
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ListenBrainzTokenBody {
+    pub token: Option<String>,
+}
+
+/// `GET /api/family/me/listenbrainz`: whether the signed-in member has their own ListenBrainz
+/// token configured, whether the server submits plays to ListenBrainz, and any recent submission
+/// trouble (such as a rejected or rate-limited token). The saved token itself is never returned.
+pub async fn my_listen_brainz(State(state): State<AppState>, web: Web) -> Response {
+    let (signed, _) = match web.member(&state).await {
+        Ok(found) => found,
+        Err(res) => return res,
+    };
+    let settings = state.settings.current();
+    let configured = settings
+        .listen_brainz
+        .token_for_listener(signed.user(), true)
+        .is_some();
+    let trouble = state.listen_brainz.trouble_for(signed.user());
+    ok(&json!({
+        "configured": configured,
+        "enabled": settings.listen_brainz.submit_external_plays,
+        "trouble": trouble,
+    }))
+}
+
+/// `PUT /api/family/me/listenbrainz`: validates and saves the signed-in member's own ListenBrainz
+/// user token, or removes it when `token` is blank. Never touches any other listener's token.
+pub async fn set_my_listen_brainz(State(state): State<AppState>, web: Web, body: Bytes) -> Response {
+    let (signed, _) = match web.member(&state).await {
+        Ok(found) => found,
+        Err(res) => return res,
+    };
+    let input: ListenBrainzTokenBody = match body_as(&body) {
+        Ok(input) => input,
+        Err(res) => return res,
+    };
+    let user = signed.user().to_string();
+    let token = input.token.unwrap_or_default().trim().to_string();
+    if token.is_empty() {
+        return remove_member_listen_brainz_token(&state, &user);
+    }
+    let check = state.listen_brainz.validate_token(&token).await;
+    if !check.valid {
+        return refusal(StatusCode::BAD_REQUEST, &check.detail);
+    }
+    let saved = save_member_listen_brainz_token(&state, &user, Some(&token));
+    if let Err(err) = saved {
+        warn!("FAMILY ListenBrainz token for {user} could not be saved: {err}");
+        return refusal(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Octo checked your token, but could not save it. Ask the owner to check Octo's settings file.",
+        );
+    }
+    state.listen_brainz.clear_trouble(&user);
+    info!("FAMILY {user} saved their ListenBrainz token");
+    ok(&json!({
+        "configured": true,
+        "valid": true,
+        "userName": check.user_name,
+        "detail": check.detail,
+    }))
+}
+
+/// `DELETE /api/family/me/listenbrainz`: removes the signed-in member's own ListenBrainz token.
+pub async fn delete_my_listen_brainz(State(state): State<AppState>, web: Web) -> Response {
+    let (signed, _) = match web.member(&state).await {
+        Ok(found) => found,
+        Err(res) => return res,
+    };
+    remove_member_listen_brainz_token(&state, signed.user())
+}
+
+/// `POST /api/family/me/listenbrainz/validate`: validates either a typed token or the signed-in
+/// member's saved token against ListenBrainz.
+pub async fn validate_my_listen_brainz(State(state): State<AppState>, web: Web, body: Bytes) -> Response {
+    let (signed, _) = match web.member(&state).await {
+        Ok(found) => found,
+        Err(res) => return res,
+    };
+    let input: ListenBrainzTokenBody = if body.is_empty() {
+        ListenBrainzTokenBody::default()
+    } else {
+        match body_as(&body) {
+            Ok(input) => input,
+            Err(res) => return res,
+        }
+    };
+    let typed = input.token.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    let candidate = match typed {
+        Some(token) => token.to_string(),
+        None => state
+            .settings
+            .current()
+            .listen_brainz
+            .token_for_listener(signed.user(), true)
+            .unwrap_or_default(),
+    };
+    if candidate.is_empty() {
+        return ok(&json!({
+            "configured": false,
+            "valid": false,
+            "detail": "No token configured.",
+        }));
+    }
+    let check = state.listen_brainz.validate_token(&candidate).await;
+    if check.valid && typed.is_none() {
+        state.listen_brainz.clear_trouble(signed.user());
+    }
+    ok(&json!({
+        "configured": true,
+        "valid": check.valid,
+        "userName": check.user_name,
+        "detail": check.detail,
+    }))
+}
+
+fn remove_member_listen_brainz_token(state: &AppState, user: &str) -> Response {
+    if let Err(err) = save_member_listen_brainz_token(state, user, None) {
+        warn!("FAMILY ListenBrainz token for {user} could not be removed: {err}");
+        return refusal(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Octo could not update its settings file. Ask the owner to check it.",
+        );
+    }
+    state.listen_brainz.clear_trouble(user);
+    info!("FAMILY {user} removed their ListenBrainz token");
+    ok(&json!({
+        "configured": false,
+        "valid": false,
+        "detail": "Disconnected.",
+    }))
+}
+
+fn save_member_listen_brainz_token(
+    state: &AppState,
+    user: &str,
+    token: Option<&str>,
+) -> Result<bool, octo_core::settings::SettingsWriteError> {
+    let changed = state.settings_writer.update(|root| {
+        let section_key = root.keys().find(|k| eq_ignore_case(k, "ListenBrainz")).cloned();
+        let section_key = match (section_key, token) {
+            (Some(key), _) => key,
+            (None, Some(_)) => {
+                root.insert("ListenBrainz".into(), Node::object());
+                "ListenBrainz".to_string()
+            }
+            (None, None) => return false,
+        };
+        let Some(Node::Object(section)) = root.get_mut(&section_key) else {
+            return false;
+        };
+        let map_key = section.keys().find(|k| eq_ignore_case(k, "UserTokens")).cloned();
+        let map_key = match (map_key, token) {
+            (Some(key), _) => key,
+            (None, Some(_)) => {
+                section.insert("UserTokens".into(), Node::object());
+                "UserTokens".to_string()
+            }
+            (None, None) => return false,
+        };
+        let Some(Node::Object(tokens)) = section.get_mut(&map_key) else {
+            return false;
+        };
+        let existing: Vec<String> = tokens
+            .keys()
+            .filter(|k| eq_ignore_case(k, user))
+            .cloned()
+            .collect();
+        match token {
+            Some(value) => {
+                for key in existing {
+                    tokens.shift_remove(&key);
+                }
+                tokens.insert(user.to_string(), Node::String(value.to_string()));
+                true
+            }
+            None => {
+                if existing.is_empty() {
+                    return false;
+                }
+                for key in existing {
+                    tokens.shift_remove(&key);
+                }
+                if tokens.is_empty() {
+                    section.shift_remove(&map_key);
+                }
+                if section.is_empty() {
+                    root.shift_remove(&section_key);
+                }
+                true
+            }
+        }
+    })?;
+    if changed {
+        if state.settings.settings_path().is_some() {
+            let _ = state.settings.reload_now();
+        } else {
+            let mut settings = (*state.settings.current()).clone();
+            settings
+                .listen_brainz
+                .user_tokens
+                .retain(|k, _| !eq_ignore_case(k, user));
+            if let Some(value) = token {
+                settings
+                    .listen_brainz
+                    .user_tokens
+                    .insert(user.to_string(), value.to_string());
+            }
+            state.settings.set(settings);
+        }
+    }
+    Ok(changed)
 }

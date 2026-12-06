@@ -109,6 +109,16 @@ pub fn routes() -> RouteSet {
         .route("/api/family/me/quality", put(set_quality))
         .route("/api/family/me/ntfy", put(set_ntfy))
         .route("/api/family/me/lastfm", get(my_last_fm))
+        .route(
+            "/api/family/me/listenbrainz",
+            get(my_listen_brainz)
+                .put(set_my_listen_brainz)
+                .delete(delete_my_listen_brainz),
+        )
+        .route(
+            "/api/family/me/listenbrainz/validate",
+            post(validate_my_listen_brainz),
+        )
         .route("/api/family/me/listening", get(listening::my_listening))
         .route(
             "/api/family/me/keep-ready",

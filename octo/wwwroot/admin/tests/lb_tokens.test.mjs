@@ -241,3 +241,33 @@ test('a row holding the saved placeholder selects its text on focus, so typing r
   assert.equal(p.inputOf('maya').selectCount, 1);
   assert.equal(p.inputOf('sam').selectCount, 0);
 });
+
+test('runtime ListenBrainz submission troubles render on the affected listener row and main token line', async () => {
+  const p = page(url => {
+    if (url.includes('/api/admin/listenbrainz/status')) {
+      return reply({
+        troubles: {
+          maya: { status: 401, kind: 'listen', message: 'ListenBrainz rejected this token. Check or regenerate it.' },
+          sam: { status: 429, kind: 'listen', message: 'ListenBrainz rate-limited recent submissions. Octo will keep trying on future plays.' },
+        },
+        defaultTrouble: { status: 401, kind: 'listen', message: 'ListenBrainz rejected this token. Check or regenerate it.' },
+      });
+    }
+    return reply({ users: [{ user: 'maya' }, { user: 'sam' }] });
+  });
+  p.run(`renderListenBrainzTokens({ maya: '${PLACEHOLDER}', sam: '${PLACEHOLDER}' })`);
+  await p.run('loadListenBrainzListeners()');
+
+  const mayaLine = p.rowFor('maya').querySelector('.lfm-check');
+  assert.equal(mayaLine.hidden, false);
+  assert.equal(mayaLine.className, 'lfm-check lfm-check-bad');
+  assert.equal(mayaLine.textContent, 'ListenBrainz rejected this token. Check or regenerate it.');
+
+  const samLine = p.rowFor('sam').querySelector('.lfm-check');
+  assert.equal(samLine.hidden, false);
+  assert.equal(samLine.className, 'lfm-check lfm-check-warn');
+  assert.equal(samLine.textContent, 'ListenBrainz rate-limited recent submissions. Octo will keep trying on future plays.');
+
+  assert.equal(p.mainLine.hidden, false);
+  assert.equal(p.mainLine.className, 'lfm-check lfm-check-bad');
+});

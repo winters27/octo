@@ -6,7 +6,7 @@ use axum::body::Bytes;
 use axum::extract::{RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use octo_core::common::dotnet::is_blank;
+use octo_core::common::dotnet::{eq_ignore_case, is_blank};
 use octo_core::last_fm::last_fm_radio_recommendation_service::carried_note;
 use octo_core::last_fm::last_fm_radio_refresh_policy::FAILURE_RETRY_DELAY;
 use octo_core::last_fm::last_fm_scrobble_service::LastFmScrobbleException;
@@ -184,11 +184,39 @@ async fn validate_listen_brainz(state: &AppState, user: Option<&str>, token: Opt
         }));
     }
     let check = state.listen_brainz.validate_token(&candidate).await;
+    if check.valid
+        && let Some(user) = user.filter(|u| !is_blank(u))
+    {
+        state.listen_brainz.clear_trouble(user);
+    }
     ok(&json!({
         "configured": true,
         "valid": check.valid,
         "userName": check.user_name,
         "detail": check.detail,
+    }))
+}
+
+/// `GET /api/admin/listenbrainz/status`: recent runtime ListenBrainz submission failures per
+/// listener, so the ListenBrainz pane can surface 401/429 or outage trouble instead of dropping
+/// failures silently to logs.
+pub async fn get_listen_brainz_status(State(state): State<AppState>) -> Response {
+    let settings = state.settings.current();
+    let troubles = state.listen_brainz.all_troubles();
+    // Surface default-token trouble (any trouble for a listener without an explicit per-user token).
+    let default_trouble = troubles
+        .iter()
+        .find(|(user, _)| {
+            !settings
+                .listen_brainz
+                .user_tokens
+                .keys()
+                .any(|known| eq_ignore_case(known, user))
+        })
+        .map(|(_, trouble)| trouble.clone());
+    ok(&json!({
+        "troubles": troubles,
+        "defaultTrouble": default_trouble,
     }))
 }
 

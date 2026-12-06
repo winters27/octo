@@ -3394,6 +3394,8 @@ pub struct TestServices {
     pub sonic_client: Option<Arc<dyn ISonicClient>>,
     /// Where `ListenBrainzRadioClient` sends its labs and API calls, unpaced.
     pub listen_brainz_radio_urls: Option<(String, String)>,
+    /// Where `ListenBrainzService` sends token checks and listen submissions (a test's mock server).
+    pub listen_brainz_api_base: Option<String>,
     /// `Admin:SignIn`. None runs the test with the sign-in off, for the tests of what an
     /// endpoint does rather than who may call it; the sign-in tests set it.
     pub sign_in: Option<String>,
@@ -4815,13 +4817,20 @@ impl AppState {
         // the default settings give none of them a key, token or URL to use.
         let settings_writer = Arc::new(SettingsFileWriter::new(config_dir.join("settings.json")));
         let cover_art_service = Arc::new(CoverArtService::new(Some(config_dir.join("covers"))));
-        let integrations = Integrations::build(
+        let mut integrations = Integrations::build(
             &settings,
             &settings_writer,
             &clients.deezer_metadata,
             overrides.last_fm_base_url.as_deref(),
             &clients.last_fm_key,
         );
+        if let Some(base) = overrides.listen_brainz_api_base.as_deref() {
+            integrations.listen_brainz = Arc::new(ListenBrainzService::with_parts(
+                reqwest::Client::new(),
+                base,
+                Arc::clone(&settings),
+            ));
+        }
         let soulseek = SoulseekServices::build(&settings, &stores, &clients, &integrations.last_fm);
         let metadata_service: Arc<dyn IMusicMetadataService> = overrides
             .metadata

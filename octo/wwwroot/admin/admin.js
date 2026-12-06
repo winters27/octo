@@ -7286,6 +7286,21 @@ function mergeListenBrainzListeners(names) {
   lbEmptyLine();
 }
 
+function applyListenBrainzTroubles(status) {
+  if (!status || typeof status !== 'object') return;
+  const troubles = status.troubles && typeof status.troubles === 'object' ? status.troubles : {};
+  const byLower = new Map(Object.entries(troubles).map(([user, info]) => [user.toLowerCase(), info]));
+  const entryFor = info => [info.status === 429 ? 'warn' : 'bad', peopleText(info.message) || 'ListenBrainz had trouble with recent plays.'];
+  lbRows().forEach(row => {
+    const info = byLower.get(String(row.dataset.lbRow || '').toLowerCase());
+    const line = row.querySelector('.lfm-check');
+    if (info && info.message && line) showLbCheck(line, entryFor(info));
+  });
+  if (status.defaultTrouble && status.defaultTrouble.message) {
+    showLbCheck(document.getElementById('lb-token-check'), entryFor(status.defaultTrouble));
+  }
+}
+
 async function loadListenBrainzListeners() {
   try {
     const r = await api('/api/admin/lastfm/scrobble', { cache: 'no-store' });
@@ -7293,6 +7308,10 @@ async function loadListenBrainzListeners() {
     const names = ((await r.json()).users || []).map(entry => entry.user).filter(Boolean);
     lbListeners = names;
     mergeListenBrainzListeners(names);
+    try {
+      const status = await api('/api/admin/listenbrainz/status', { cache: 'no-store' });
+      if (status.ok) applyListenBrainzTroubles(await status.json());
+    } catch { /* trouble notices stay hidden when the status read is unavailable */ }
   } catch { /* the rows stay as they are */ }
 }
 

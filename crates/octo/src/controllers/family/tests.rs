@@ -463,6 +463,15 @@ async fn fam_with(change: impl FnOnce(&mut AppSettings), sign_in: Option<&str>) 
 
 /// [`fam_with`] with the YouTube helper at `shim` (None: an address that refuses at once).
 async fn fam_on(change: impl FnOnce(&mut AppSettings), sign_in: Option<&str>, shim: Option<&str>) -> Fam {
+    fam_on_with(change, sign_in, shim, None).await
+}
+
+async fn fam_on_with(
+    change: impl FnOnce(&mut AppSettings),
+    sign_in: Option<&str>,
+    shim: Option<&str>,
+    listen_brainz_api_base: Option<String>,
+) -> Fam {
     let nd = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/rest/ping"))
@@ -533,6 +542,7 @@ async fn fam_on(change: impl FnOnce(&mut AppSettings), sign_in: Option<&str>, sh
                 ),
                 ("Soulseek:BaseUrl".into(), closed),
             ],
+            listen_brainz_api_base,
             ..Default::default()
         },
     );
@@ -1370,6 +1380,143 @@ async fn my_last_fm_is_for_members() {
             .await
             .status,
         StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn my_listen_brainz_is_self_service_for_members_and_surfaces_trouble() {
+    use wiremock::matchers::{header, method, path};
+
+    let lb = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/1/validate-token"))
+        .and(header("authorization", "Token alex-good"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"valid":true,"user_name":"alex_lb"}"#))
+        .mount(&lb)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/1/validate-token"))
+        .and(header("authorization", "Token alex-bad"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&lb)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/1/submit-listens"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("unauthorized"))
+        .mount(&lb)
+        .await;
+
+    let f = fam_on_with(
+        |s| {
+            s.listen_brainz.user_tokens.insert("sam".into(), "sam-tok".into());
+        },
+        None,
+        None,
+        Some(lb.uri()),
+    )
+    .await;
+    // Seed sam's token in settings.json as well to verify alex's updates never disturb it on disk.
+    f.state
+        .settings_writer
+        .update(|root| {
+            let mut tokens = indexmap::IndexMap::new();
+            tokens.insert("sam".into(), octo_core::json::dom::Node::String("sam-tok".into()));
+            let mut section = indexmap::IndexMap::new();
+            section.insert("UserTokens".into(), octo_core::json::dom::Node::Object(tokens));
+            root.insert("ListenBrainz".into(), octo_core::json::dom::Node::Object(section));
+            true
+        })
+        .expect("seeded");
+
+    // Owner cannot use /me/listenbrainz (members only, like /me/lastfm).
+    assert_eq!(
+        f.get("/api/family/me/listenbrainz", Some(&f.owner_cookie()))
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+
+    // Initially unconfigured for alex, no trouble.
+    let initial = f.get("/api/family/me/listenbrainz", Some(&f.alex())).await;
+    assert_eq!(initial.status, StatusCode::OK);
+    assert_eq!(initial.json()["configured"], false);
+    assert!(initial.json()["trouble"].is_null());
+
+    // Rejected token returns 400 with clear 401 wording and is never saved.
+    let bad = f
+        .put(
+            "/api/family/me/listenbrainz",
+            Some(&f.alex()),
+            json!({ "token": "alex-bad" }),
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{}", bad.body);
+    assert!(bad.body.contains("rejected this token"), "{}", bad.body);
+
+    // Valid token saves for alex only, never returning the raw token in GET.
+    let good = f
+        .put(
+            "/api/family/me/listenbrainz",
+            Some(&f.alex()),
+            json!({ "token": "alex-good" }),
+        )
+        .await;
+    assert_eq!(good.status, StatusCode::OK, "{}", good.body);
+    assert_eq!(good.json()["configured"], true);
+    assert_eq!(good.json()["userName"], "alex_lb");
+    let after = f.get("/api/family/me/listenbrainz", Some(&f.alex())).await;
+    assert_eq!(after.json()["configured"], true);
+    assert!(!after.body.contains("alex-good"));
+
+    // Runtime 401 submission failure surfaces on GET /api/family/me/listenbrainz for alex only.
+    assert!(
+        !f.state
+            .listen_brainz
+            .submit_listen("alex", "Artist", "Song", None, None, Utc::now())
+            .await
+    );
+    let with_trouble = f.get("/api/family/me/listenbrainz", Some(&f.alex())).await;
+    assert_eq!(with_trouble.json()["trouble"]["status"], 401);
+    assert!(
+        with_trouble.json()["trouble"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("rejected this token")
+    );
+    let sam_view = f.get("/api/family/me/listenbrainz", Some(&f.sam())).await;
+    assert_eq!(sam_view.json()["configured"], true);
+    assert!(sam_view.json()["trouble"].is_null());
+
+    // Validating alex's saved token succeeds and clears the trouble.
+    let validated = f
+        .post("/api/family/me/listenbrainz/validate", Some(&f.alex()), json!({}))
+        .await;
+    assert_eq!(validated.status, StatusCode::OK, "{}", validated.body);
+    assert_eq!(validated.json()["valid"], true);
+    assert!(f.get("/api/family/me/listenbrainz", Some(&f.alex())).await.json()["trouble"].is_null());
+
+    // Disconnecting removes alex's token while preserving sam's token.
+    let removed = f
+        .delete("/api/family/me/listenbrainz", Some(&f.alex()), None)
+        .await;
+    assert_eq!(removed.status, StatusCode::OK, "{}", removed.body);
+    assert_eq!(removed.json()["configured"], false);
+    assert_eq!(
+        f.state
+            .settings
+            .current()
+            .listen_brainz
+            .token_for_listener("sam", true)
+            .as_deref(),
+        Some("sam-tok")
+    );
+    assert_eq!(
+        f.state
+            .settings
+            .current()
+            .listen_brainz
+            .token_for_listener("alex", true),
+        None
     );
 }
 

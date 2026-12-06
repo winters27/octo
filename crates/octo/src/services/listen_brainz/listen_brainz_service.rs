@@ -1,5 +1,6 @@
 //! Submits listens to ListenBrainz, and checks a listener's token for the dashboard.
 
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -7,7 +8,9 @@ use chrono::{DateTime, Utc};
 use octo_core::common::{dotnet, octo_user_agent};
 use octo_core::json::element::{get_boolean, get_string, try_get_property};
 use octo_core::settings::SettingsStore;
+use parking_lot::Mutex;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tracing::{info, warn};
 
@@ -15,6 +18,17 @@ use crate::services::family::MemberCredentials;
 use crate::services::framework::HttpAnswer;
 use crate::services::framework::http::client_builder;
 use crate::services::http_client_factory::{connect_failure_message, timeout_message};
+
+/// The last submission failure seen for one listener, cleared as soon as a submission or
+/// token update succeeds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmissionTrouble {
+    pub status: Option<u16>,
+    pub kind: String,
+    pub message: String,
+    pub at_utc: String,
+}
 
 /// The token check's answer: whether the token is valid, whose it is, and what to show.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +60,9 @@ pub struct ListenBrainzService {
     version: &'static str,
     /// Which listeners are family members Octo manages, once the app hands it over.
     members: OnceLock<Arc<MemberCredentials>>,
+    /// The latest submission trouble per listener (keyed by lowercased username), so Admin and
+    /// Family pages can show a plain warning when a token is rejected or rate-limited.
+    troubles: Mutex<HashMap<String, (String, SubmissionTrouble)>>,
 }
 
 impl ListenBrainzService {
@@ -76,7 +93,55 @@ impl ListenBrainzService {
             // The assembly's informational version, without its +sha.
             version: octo_user_agent::version(),
             members: OnceLock::new(),
+            troubles: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Last submission trouble recorded for `username`, if any.
+    pub fn trouble_for(&self, username: &str) -> Option<SubmissionTrouble> {
+        self.troubles
+            .lock()
+            .get(&username.trim().to_lowercase())
+            .map(|(_, trouble)| trouble.clone())
+    }
+
+    /// Every listener that currently has a recorded submission trouble, keyed by their username.
+    pub fn all_troubles(&self) -> HashMap<String, SubmissionTrouble> {
+        self.troubles
+            .lock()
+            .values()
+            .map(|(user, trouble)| (user.clone(), trouble.clone()))
+            .collect()
+    }
+
+    /// Clears any recorded submission trouble for `username` (e.g. after a successful submission,
+    /// token validation, or token update/removal).
+    pub fn clear_trouble(&self, username: &str) {
+        self.troubles.lock().remove(&username.trim().to_lowercase());
+    }
+
+    fn record_trouble(&self, username: &str, status: Option<u16>, kind: &str, message: String) {
+        let user = username.trim();
+        if user.is_empty() {
+            return;
+        }
+        let key = user.to_lowercase();
+        let mut troubles = self.troubles.lock();
+        if troubles.len() >= 256 && !troubles.contains_key(&key) {
+            return;
+        }
+        troubles.insert(
+            key,
+            (
+                user.to_string(),
+                SubmissionTrouble {
+                    status,
+                    kind: kind.to_string(),
+                    message,
+                    at_utc: octo_core::json::datetime::format_utc(&Utc::now()),
+                },
+            ),
+        );
     }
 
     /// Hands over who the family's members are: with Family on, a member Octo manages
@@ -241,19 +306,34 @@ impl ListenBrainzService {
         };
         match answer {
             Ok(answer) if answer.is_success() => {
+                self.clear_trouble(username);
                 info!("ListenBrainz {kind} submitted for {username}: {artist} - {title}");
                 true
             }
             Ok(answer) => {
+                let code = answer.status.as_u16();
+                let message = match answer.status {
+                    reqwest::StatusCode::UNAUTHORIZED => {
+                        "ListenBrainz rejected this token. Check or regenerate it.".to_string()
+                    }
+                    reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                        "ListenBrainz rate-limited recent submissions. Octo will keep trying on future plays."
+                            .to_string()
+                    }
+                    _ => "ListenBrainz could not accept recent submissions. Try again later.".to_string(),
+                };
+                self.record_trouble(username, Some(code), kind, message);
                 warn!(
                     "ListenBrainz rejected a {kind} for {username} with HTTP {}: {}",
-                    answer.status.as_u16(),
+                    code,
                     answer.text().trim()
                 );
                 false
             }
             Err(e) => {
-                warn!(error = %failure_message(&e), "ListenBrainz {kind} submission failed for {username}");
+                let message = failure_message(&e);
+                self.record_trouble(username, None, kind, message.clone());
+                warn!(error = %message, "ListenBrainz {kind} submission failed for {username}");
                 false
             }
         }
@@ -786,5 +866,13 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("Token alice-token")
         );
+        // The 429 failure for alice is recorded as user-facing runtime trouble (never for alex).
+        assert!(service.trouble_for("alex").is_none());
+        let trouble = service.trouble_for("alice").expect("alice trouble recorded");
+        assert_eq!(trouble.status, Some(429));
+        assert!(trouble.message.contains("rate-limited"), "{}", trouble.message);
+        assert!(service.all_troubles().contains_key("alice"));
+        service.clear_trouble("alice");
+        assert!(service.trouble_for("alice").is_none());
     }
 }
