@@ -11,6 +11,7 @@ pub mod crash_reports;
 pub mod family;
 pub mod fingerprint;
 pub mod framework;
+pub mod gate;
 pub mod health;
 pub mod http_client_factory;
 pub mod i_download_service;
