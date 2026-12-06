@@ -31,6 +31,7 @@
 //! Requests met without a download never count toward the weekly limit. Every change is
 //! raised on [`FamilyEvents`] so pushes and the apps can tell people.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
@@ -45,18 +46,29 @@ use octo_core::fingerprint::heart_gate::AcquisitionOrigin;
 use octo_core::models::domain::{Album, Song};
 use octo_core::settings::{DownloadSource, SettingsStore};
 use octo_core::soulseek::soulseek_metadata_service::RoutingKind;
+use octo_gate_ticket::{RootSend, RootSignal, root_channel};
+use parking_lot::Mutex;
+#[allow(
+    clippy::disallowed_types,
+    reason = "an event feed to the apps; a request's own wait is its Completion"
+)]
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use super::family_playlist_store::FamilyPlaylistStore;
 use super::family_store::{FamilyStore, Member};
 use super::personal_library::PersonalLibrary;
-use super::pool::{FamilyPool, LinkMode, MemberStars, ScanCheck, sees_shared_library};
+use super::pool::{FamilyPool, LinkMode, MemberStars, PoolMoveOutcome, ScanCheck, sees_shared_library};
 use super::request_store::RequestStore;
+use crate::services::common::MusicFolder;
 use crate::services::common::acquisition_tracker::key_of;
 use crate::services::common::base_download_service::NO_REAL_FLAC;
 use crate::services::common::heart_acquisition_coordinator::TrackOutcome;
 use crate::services::common::{AcquisitionTracker, HeartAcquisitionCoordinator, TrackAcquisitionQueue};
+use crate::services::gate::check::{GateCancel, PlacementGate, TargetSet};
+use crate::services::gate::gated_fs::Target;
+use crate::services::gate::locks::{Locks, Unlocked};
 use crate::services::i_music_metadata_service::IMusicMetadataService;
 use crate::services::imports::ImportService;
 use crate::services::library::{LibraryOwnership, OwnedCopy, UpgradeAsk, UpgradeQueue};
@@ -78,14 +90,21 @@ pub enum FamilyEvent {
 
 /// The request events, for every listener (pushes, the apps' notices).
 pub struct FamilyEvents {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "an event feed to the apps; a request's own wait is its Completion"
+    )]
     sender: broadcast::Sender<FamilyEvent>,
 }
 
 impl Default for FamilyEvents {
     fn default() -> Self {
-        FamilyEvents {
-            sender: broadcast::channel(256).0,
-        }
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "an event feed to the apps; a request's own wait is its Completion"
+        )]
+        let sender = broadcast::channel(256).0;
+        FamilyEvents { sender }
     }
 }
 
@@ -95,6 +114,11 @@ impl FamilyEvents {
     }
 
     /// Every event from now on.
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "an event feed to the apps; a request's own wait is its Completion"
+    )]
     pub fn subscribe(&self) -> broadcast::Receiver<FamilyEvent> {
         self.sender.subscribe()
     }
@@ -174,6 +198,8 @@ pub enum Fetched {
     /// Mornye's check kept it from Mornye, with the words: a FLAC request keeps them rather than
     /// reading as "no real FLAC".
     MornyeCheck(String),
+    /// Octo is shutting down or the request stopped before finishing.
+    Cancelled,
 }
 
 /// How a request's failed download reads: Mornye's check, or the reason as given.
@@ -198,6 +224,18 @@ pub trait RequestFetcher: Send + Sync {
         quality: RequestQuality,
         song: Option<&Song>,
     ) -> Fetched;
+    /// [`Self::song`] running inline on the caller's `&mut Unlocked`.
+    async fn song_unlocked(
+        &self,
+        _unlocked: &mut Unlocked,
+        user: &str,
+        provider: &str,
+        external_id: &str,
+        quality: RequestQuality,
+        song: Option<&Song>,
+    ) -> Fetched {
+        self.song(user, provider, external_id, quality, song).await
+    }
     /// Every song of an album into `user`'s own library; where each that landed is.
     async fn album(&self, user: &str, provider: &str, external_id: &str) -> Vec<String>;
     /// Queues a better copy of shared song `navidrome_id` as the owner. False when it could not
@@ -256,6 +294,9 @@ pub struct RequestService {
     timing: RequestTiming,
     /// Approved requests left unfinished by a restart have been started again.
     resumed: AtomicBool,
+    /// Per-request withdrawal signals waking any gate wait if the request is canceled, declined,
+    /// or its member leaves the family.
+    withdrawals: Mutex<HashMap<String, RootSend<bool>>>,
 }
 
 /// The target of a playlist addition request: `<playlist id>:<song id>`.
@@ -307,6 +348,7 @@ impl RequestService {
             playlists: parts.playlists,
             timing,
             resumed: AtomicBool::new(false),
+            withdrawals: Mutex::new(HashMap::new()),
         })
     }
 
@@ -956,6 +998,7 @@ impl RequestService {
                 },
             )
             .map_err(already_decided)?;
+        self.signal_withdrawn(id);
         info!("FAMILY request {id} declined by {by}");
         self.drop_playlist_entry(&decided);
         self.events.send(FamilyEvent::RequestDecided(decided.clone()));
@@ -977,6 +1020,7 @@ impl RequestService {
                 }
                 _ => RequestError::new(70, "There is no such request."),
             })?;
+        self.signal_withdrawn(id);
         self.drop_playlist_entry(&canceled);
         Ok(canceled)
     }
@@ -991,6 +1035,7 @@ impl RequestService {
     pub async fn close_member(&self, user: &str) -> usize {
         let canceled = self.requests.cancel_live_of(user);
         for request in &canceled {
+            self.signal_withdrawn(&request.id);
             self.drop_playlist_entry(request);
         }
         if !canceled.is_empty() {
@@ -1006,12 +1051,38 @@ impl RequestService {
         canceled.len()
     }
 
+    /// Whether a request id is still approved and running: false once canceled, declined, or
+    /// finished.
+    pub fn still_approved_id(&self, id: &str) -> bool {
+        self.requests
+            .get(id)
+            .is_some_and(|r| r.state == RequestState::Approved)
+    }
+
     /// Whether a request is still approved and running: false once it was canceled (its member
     /// left the family) or finished.
     fn still_approved(&self, request: &FamilyRequest) -> bool {
-        self.requests
-            .get(&request.id)
-            .is_some_and(|r| r.state == RequestState::Approved)
+        self.still_approved_id(&request.id)
+    }
+
+    fn withdrawal_signal(&self, id: &str) -> RootSignal<bool> {
+        let mut map = self.withdrawals.lock();
+        if let Some(tx) = map.get(id) {
+            return tx.subscribe();
+        }
+        let (tx, rx) = root_channel(!self.still_approved_id(id));
+        map.insert(id.to_string(), tx);
+        rx
+    }
+
+    fn signal_withdrawn(&self, id: &str) {
+        if let Some(tx) = self.withdrawals.lock().get(id) {
+            tx.send(true);
+        }
+    }
+
+    fn clear_withdrawal(&self, id: &str) {
+        self.withdrawals.lock().remove(id);
     }
 
     /// Asks again for an MP3 of a song whose FLAC request failed. The new request takes the
@@ -1068,17 +1139,21 @@ impl RequestService {
         approved.len()
     }
 
-    /// Fetches an approved request on a task of its own.
+    /// Fetches an approved request on a root task owned by the placement gate's spawner.
     fn start(&self, request: FamilyRequest, joined: bool) {
         let Some(me) = self.me.upgrade() else { return };
-        tokio::spawn(async move { me.run(request, joined).await });
+        let spawner = self.pool().gate_parts().spawner;
+        let _ = spawner.spawn_top(move |mut unlocked| async move {
+            me.run(&mut unlocked, request, joined).await;
+        });
     }
 
-    async fn run(&self, request: FamilyRequest, joined: bool) {
+    async fn run(&self, unlocked: &mut Unlocked, request: FamilyRequest, joined: bool) {
+        let cancel = GateCancel::none().with_taken_back(self.withdrawal_signal(&request.id));
         match request.kind {
-            RequestKind::Song => self.run_song(&request, joined).await,
-            RequestKind::Album => self.run_album(&request).await,
-            RequestKind::Upgrade => self.run_upgrade(&request).await,
+            RequestKind::Song => self.run_song(unlocked, &cancel, &request, joined).await,
+            RequestKind::Album => self.run_album(unlocked, &cancel, &request).await,
+            RequestKind::Upgrade => self.run_upgrade(unlocked, &cancel, &request).await,
             RequestKind::Import => match self.fetcher.import(&request.username, &request.target).await {
                 Ok(_) => self.done(&request, Some(RequestOutcome::Downloaded), None),
                 Err(reason) => self.failed(&request, &reason),
@@ -1095,9 +1170,42 @@ impl RequestService {
                 None => self.failed(&request, "The song is no longer waiting in that playlist."),
             },
         }
+        self.clear_withdrawal(&request.id);
     }
 
-    async fn run_song(&self, request: &FamilyRequest, joined: bool) {
+    /// Lets go of a pool file after a request was withdrawn or failed, waiting holding nothing
+    /// for the pool root to open if needed (stopping only on app shutdown).
+    async fn let_go_when_free(&self, unlocked: &mut Unlocked, path: &str, user: &str) {
+        let pool = self.pool();
+        let parts = pool.gate_parts();
+        let shutdown = GateCancel::none();
+        loop {
+            match pool.let_go_unlocked(unlocked, &shutdown, path, user).await {
+                PoolMoveOutcome::Done(()) | PoolMoveOutcome::GateCancelled | PoolMoveOutcome::TakenBack => {
+                    return;
+                }
+                PoolMoveOutcome::GateClosed(wait) => {
+                    drop(wait);
+                    match parts
+                        .gate
+                        .await_free(unlocked, TargetSet::pool(), &shutdown)
+                        .await
+                    {
+                        Ok(passes) => drop(passes),
+                        Err(_) => return,
+                    }
+                }
+            }
+        }
+    }
+
+    async fn run_song(
+        &self,
+        unlocked: &mut Unlocked,
+        cancel: &GateCancel,
+        request: &FamilyRequest,
+        joined: bool,
+    ) {
         let Some(outside) = self.catalog.outside(&request.target) else {
             self.failed(request, "That song was not found.");
             return;
@@ -1109,44 +1217,112 @@ impl RequestService {
         if let Some(file) = self.pooled(&outside, song.as_ref(), request.quality).await
             && self.still_approved(request)
         {
+            let parts = self.pool().gate_parts();
             if self.music_goes_to_shared(&user) {
                 let key = key_of(&outside.provider, &outside.external_id);
-                let placed = match self.pool().promote(&file.path).await {
-                    Ok(moved) => {
-                        self.outside_pool_place(&user, &moved, Some(&key), song.as_ref())
-                            .await
-                    }
-                    Err(e) => Err(e),
-                };
-                match placed {
-                    Ok((shown, _)) => {
-                        info!(
-                            "FAMILY request {} moved {} into the shared library",
-                            request.id, file.path
-                        );
-                        self.wait_done(request, &shown, RequestOutcome::AddedFromFamily)
-                            .await;
+                loop {
+                    if !self.still_approved(request) {
                         return;
                     }
-                    Err(e) => warn!(
-                        "FAMILY request {} could not move {} into the shared library: {e}",
-                        request.id, file.path
-                    ),
+                    match self.pool().promote_unlocked(unlocked, cancel, &file.path).await {
+                        PoolMoveOutcome::Done(Ok(moved)) => {
+                            match self
+                                .outside_pool_place_unlocked(
+                                    unlocked,
+                                    cancel,
+                                    request,
+                                    &user,
+                                    &moved,
+                                    Some(&key),
+                                    song.as_ref(),
+                                )
+                                .await
+                            {
+                                PoolMoveOutcome::Done(Ok((shown, _))) => {
+                                    info!(
+                                        "FAMILY request {} moved {} into the shared library",
+                                        request.id, file.path
+                                    );
+                                    self.wait_done_unlocked(
+                                        unlocked,
+                                        cancel,
+                                        request,
+                                        &shown,
+                                        RequestOutcome::AddedFromFamily,
+                                    )
+                                    .await;
+                                    return;
+                                }
+                                PoolMoveOutcome::Done(Err(e)) => {
+                                    warn!(
+                                        "FAMILY request {} could not move {} into the shared library: {e}",
+                                        request.id, file.path
+                                    );
+                                    break;
+                                }
+                                PoolMoveOutcome::GateClosed(_)
+                                | PoolMoveOutcome::GateCancelled
+                                | PoolMoveOutcome::TakenBack => return,
+                            }
+                        }
+                        PoolMoveOutcome::Done(Err(e)) => {
+                            warn!(
+                                "FAMILY request {} could not move {} into the shared library: {e}",
+                                request.id, file.path
+                            );
+                            break;
+                        }
+                        PoolMoveOutcome::GateClosed(wait) => {
+                            drop(wait);
+                            match parts.gate.await_free(unlocked, TargetSet::both(), cancel).await {
+                                Ok(passes) => drop(passes),
+                                Err(_) => return,
+                            }
+                        }
+                        PoolMoveOutcome::GateCancelled | PoolMoveOutcome::TakenBack => return,
+                    }
                 }
             } else {
-                match self.pool().link(&file.path, &user).await {
-                    Ok(link) => {
-                        self.wait_done(request, &link, RequestOutcome::AddedFromFamily)
-                            .await;
+                loop {
+                    if !self.still_approved(request) {
                         return;
                     }
-                    Err(e) => warn!("FAMILY request {} could not link {}: {e}", request.id, file.path),
+                    match self
+                        .pool()
+                        .link_unlocked(unlocked, cancel, &file.path, &user)
+                        .await
+                    {
+                        PoolMoveOutcome::Done(Ok(link)) => {
+                            self.wait_done_unlocked(
+                                unlocked,
+                                cancel,
+                                request,
+                                &link,
+                                RequestOutcome::AddedFromFamily,
+                            )
+                            .await;
+                            return;
+                        }
+                        PoolMoveOutcome::Done(Err(e)) => {
+                            warn!("FAMILY request {} could not link {}: {e}", request.id, file.path);
+                            break;
+                        }
+                        PoolMoveOutcome::GateClosed(wait) => {
+                            drop(wait);
+                            match parts.gate.await_free(unlocked, TargetSet::both(), cancel).await {
+                                Ok(passes) => drop(passes),
+                                Err(_) => return,
+                            }
+                        }
+                        PoolMoveOutcome::GateCancelled | PoolMoveOutcome::TakenBack => return,
+                    }
                 }
             }
         }
         let fetched = self
             .fetcher
-            .song(
+            .song_unlocked(
+                unlocked,
                 &user,
                 &outside.provider,
                 &outside.external_id,
@@ -1162,40 +1338,89 @@ impl RequestService {
         if let Fetched::Landed(path) = &fetched
             && !self.still_approved(request)
         {
-            self.pool().let_go(path, &user).await;
+            self.let_go_when_free(unlocked, path, &user).await;
             return;
         }
         match fetched {
             Fetched::Landed(path) => match self.pool().link_path(&path, &user) {
-                Some(_) => match self.pool().link(&path, &user).await {
-                    Ok(link) => self.wait_done(request, &link, outcome).await,
-                    Err(e) => {
-                        warn!("FAMILY request {} could not link {path}: {e}", request.id);
-                        // Not theirs after all (they left the family as it landed, or it could
-                        // not be linked): it is not kept for nobody.
-                        self.pool().let_go(&path, &user).await;
-                        self.failed(request, e.for_member());
+                Some(_) => {
+                    let parts = self.pool().gate_parts();
+                    loop {
+                        if !self.still_approved(request) {
+                            self.let_go_when_free(unlocked, &path, &user).await;
+                            return;
+                        }
+                        match self.pool().link_unlocked(unlocked, cancel, &path, &user).await {
+                            PoolMoveOutcome::Done(Ok(link)) => {
+                                self.wait_done_unlocked(unlocked, cancel, request, &link, outcome)
+                                    .await;
+                                return;
+                            }
+                            PoolMoveOutcome::Done(Err(e)) => {
+                                warn!("FAMILY request {} could not link {path}: {e}", request.id);
+                                self.let_go_when_free(unlocked, &path, &user).await;
+                                self.failed(request, e.for_member());
+                                return;
+                            }
+                            PoolMoveOutcome::GateClosed(wait) => {
+                                drop(wait);
+                                match parts.gate.await_free(unlocked, TargetSet::both(), cancel).await {
+                                    Ok(passes) => drop(passes),
+                                    Err(_) => {
+                                        if !self.still_approved(request) {
+                                            self.let_go_when_free(unlocked, &path, &user).await;
+                                        }
+                                        return;
+                                    }
+                                }
+                            }
+                            PoolMoveOutcome::TakenBack => {
+                                self.let_go_when_free(unlocked, &path, &user).await;
+                                return;
+                            }
+                            PoolMoveOutcome::GateCancelled => return,
+                        }
                     }
-                },
+                }
                 // Someone wanted it shared, so it is in the shared library.
                 None => {
                     let key = key_of(&outside.provider, &outside.external_id);
                     match self
-                        .outside_pool_place(&user, &path, Some(&key), song.as_ref())
+                        .outside_pool_place_unlocked(
+                            unlocked,
+                            cancel,
+                            request,
+                            &user,
+                            &path,
+                            Some(&key),
+                            song.as_ref(),
+                        )
                         .await
                     {
-                        Ok((shown, true)) => {
-                            self.wait_done(request, &shown, RequestOutcome::AlreadyShared)
+                        PoolMoveOutcome::Done(Ok((shown, true))) => {
+                            self.wait_done_unlocked(
+                                unlocked,
+                                cancel,
+                                request,
+                                &shown,
+                                RequestOutcome::AlreadyShared,
+                            )
+                            .await
+                        }
+                        PoolMoveOutcome::Done(Ok((shown, false))) => {
+                            self.wait_done_unlocked(unlocked, cancel, request, &shown, outcome)
                                 .await
                         }
-                        Ok((shown, false)) => self.wait_done(request, &shown, outcome).await,
-                        Err(e) => {
+                        PoolMoveOutcome::Done(Err(e)) => {
                             warn!(
                                 "FAMILY request {} could not get a copy of {path}: {e}",
                                 request.id
                             );
                             self.failed(request, e.for_member());
                         }
+                        PoolMoveOutcome::GateClosed(_)
+                        | PoolMoveOutcome::GateCancelled
+                        | PoolMoveOutcome::TakenBack => {}
                     }
                 }
             },
@@ -1204,16 +1429,16 @@ impl RequestService {
                 let reason = if request.quality == RequestQuality::Flac {
                     NO_REAL_FLAC.to_string()
                 } else {
-                    // The member reads this, on a phone: the first sentence, no server paths.
                     octo_core::common::acquisition_tracker::user_safe(Some(&reason)).unwrap_or(reason)
                 };
                 self.failed(request, &reason);
             }
             Fetched::MornyeCheck(words) => self.failed(request, &words),
+            Fetched::Cancelled => {}
         }
     }
 
-    async fn run_album(&self, request: &FamilyRequest) {
+    async fn run_album(&self, unlocked: &mut Unlocked, cancel: &GateCancel, request: &FamilyRequest) {
         let Some(outside) = self.catalog.outside(&request.target) else {
             self.failed(request, "That album was not found.");
             return;
@@ -1224,7 +1449,7 @@ impl RequestService {
             .await;
         if !self.still_approved(request) {
             for path in &landed {
-                self.pool().let_go(path, &request.username).await;
+                self.let_go_when_free(unlocked, path, &request.username).await;
             }
             return;
         }
@@ -1232,29 +1457,28 @@ impl RequestService {
         let mut failure = None;
         for path in &landed {
             if let Some(link) = self.pool().link_path(path, &request.username) {
-                // A song placed without their link (they left the family as it landed) is not
-                // kept for nobody.
-                let theirs = self
-                    .pool()
-                    .store()
-                    .get(path)
-                    .is_some_and(|file| file.refs.iter().any(|r| eq_ignore_case(r, &request.username)));
-                if theirs {
+                if self.pool().store().has_ref(path, &request.username) {
                     shown.push(link);
                 } else {
-                    self.pool().let_go(path, &request.username).await;
+                    self.let_go_when_free(unlocked, path, &request.username).await;
                 }
                 continue;
             }
-            match self.outside_pool_place(&request.username, path, None, None).await {
-                Ok((place, _)) => shown.push(place),
-                Err(e) => {
+            match self
+                .outside_pool_place_unlocked(unlocked, cancel, request, &request.username, path, None, None)
+                .await
+            {
+                PoolMoveOutcome::Done(Ok((place, _))) => shown.push(place),
+                PoolMoveOutcome::Done(Err(e)) => {
                     warn!(
                         "FAMILY request {} could not get a copy of {path}: {e}",
                         request.id
                     );
                     failure.get_or_insert(e);
                 }
+                PoolMoveOutcome::GateClosed(_)
+                | PoolMoveOutcome::GateCancelled
+                | PoolMoveOutcome::TakenBack => return,
             }
         }
         let Some(first) = shown.first() else {
@@ -1264,33 +1488,58 @@ impl RequestService {
             }
             return;
         };
-        self.wait_done(request, first, RequestOutcome::Downloaded).await;
+        self.wait_done_unlocked(unlocked, cancel, request, first, RequestOutcome::Downloaded)
+            .await;
     }
 
-    /// Where a song that landed outside the pool shows for `user`, and whether it is the shared
-    /// library's own file. A shared file is theirs as it is when they see its shared library.
-    /// When they cannot see it they get a pool copy of it ([`FamilyPool::copy_shared_for`]), and
-    /// the answer is their link to it. A file in their own folder stays where it is.
-    async fn outside_pool_place(
+    /// Where a song that landed outside the pool shows for `user`, waiting holding nothing when
+    /// the pool or music root gate is closed until it opens or the request is withdrawn.
+    #[allow(clippy::too_many_arguments)]
+    async fn outside_pool_place_unlocked(
         &self,
+        unlocked: &mut Unlocked,
+        cancel: &GateCancel,
+        request: &FamilyRequest,
         user: &str,
         path: &str,
         outside_key: Option<&str>,
         song: Option<&Song>,
-    ) -> Result<(String, bool), super::pool::PoolError> {
+    ) -> PoolMoveOutcome<Result<(String, bool), super::pool::PoolError>> {
         let pool = self.pool();
         if !pool.is_shared_file(path) {
-            return Ok((path.to_string(), false));
+            return PoolMoveOutcome::Done(Ok((path.to_string(), false)));
         }
         if pool.sees_shared_file(user, path) {
-            return Ok((path.to_string(), true));
+            return PoolMoveOutcome::Done(Ok((path.to_string(), true)));
         }
-        let link = pool.copy_shared_for(path, user, outside_key, song).await?;
-        info!("FAMILY {user} cannot see the shared library {path} is in; they get a copy");
-        Ok((link, false))
+        let parts = pool.gate_parts();
+        loop {
+            if !self.still_approved(request) {
+                return PoolMoveOutcome::TakenBack;
+            }
+            match pool
+                .copy_shared_for_unlocked(unlocked, cancel, path, user, outside_key, song)
+                .await
+            {
+                PoolMoveOutcome::Done(Ok(link)) => {
+                    info!("FAMILY {user} cannot see the shared library {path} is in; they get a copy");
+                    return PoolMoveOutcome::Done(Ok((link, false)));
+                }
+                PoolMoveOutcome::Done(Err(err)) => return PoolMoveOutcome::Done(Err(err)),
+                PoolMoveOutcome::GateClosed(wait) => {
+                    drop(wait);
+                    match parts.gate.await_free(unlocked, TargetSet::both(), cancel).await {
+                        Ok(passes) => drop(passes),
+                        Err(_) => return PoolMoveOutcome::TakenBack,
+                    }
+                }
+                PoolMoveOutcome::GateCancelled => return PoolMoveOutcome::GateCancelled,
+                PoolMoveOutcome::TakenBack => return PoolMoveOutcome::TakenBack,
+            }
+        }
     }
 
-    async fn run_upgrade(&self, request: &FamilyRequest) {
+    async fn run_upgrade(&self, unlocked: &mut Unlocked, cancel: &GateCancel, request: &FamilyRequest) {
         let facts = RequestFacts {
             title: request.title.clone(),
             artist: request.artist.clone(),
@@ -1305,8 +1554,13 @@ impl RequestService {
             );
             return;
         }
-        let started = tokio::time::Instant::now();
+        let parts = self.pool().gate_parts();
+        let deadline = parts.gate.deadline(Target::MusicRoot, self.timing.upgrade_wait);
+        let app_token = parts.gate.app_token().clone();
         loop {
+            if cancel.is_cancelled(&app_token) || cancel.is_taken_back() || !self.still_approved(request) {
+                return;
+            }
             if let Some(result) = self.fetcher.upgrade_result(&request.target) {
                 match result {
                     Ok(()) => self.done(request, Some(RequestOutcome::Downloaded), None),
@@ -1314,29 +1568,70 @@ impl RequestService {
                 }
                 return;
             }
-            if started.elapsed() >= self.timing.upgrade_wait {
+            if deadline.is_expired() {
                 self.failed(request, "No better copy came in time.");
                 return;
             }
-            tokio::time::sleep(self.timing.poll).await;
+            if deadline.remaining().is_zero() {
+                match parts
+                    .gate
+                    .await_free(unlocked, TargetSet::music_root(), cancel)
+                    .await
+                {
+                    Ok(passes) => {
+                        drop(passes);
+                        continue;
+                    }
+                    Err(_) => return,
+                }
+            }
+            let (_, beside) = unlocked.beside();
+            let sleep = tokio::time::sleep(self.timing.poll);
+            let run_cancelled = async {
+                match &cancel.run {
+                    Some(tok) => tok.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let taken_back = async {
+                match &cancel.taken_back {
+                    Some(sig) => {
+                        let _ = sig.wait_for_beside(&beside, |taken| *taken).await;
+                    }
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                () = app_token.cancelled() => return,
+                () = run_cancelled => return,
+                () = taken_back => return,
+                () = sleep => {}
+            }
         }
     }
 
     /// Done once the library index finds `path` in the member's own library (anywhere, for a
-    /// shared path). A link Navidrome does not show in time, before any link was ever shown,
-    /// becomes a real copy for this member alone and Octo looks again: a slow scan never
-    /// changes how anyone else gets songs. The song counts toward giving up on links only when
-    /// Navidrome said its scan was finished and the index read after that still did not show
-    /// the link, and Navidrome then showed the copy; each song counts once
-    /// ([`FamilyPool::copy_shown_where_link_was_not`]).
-    async fn wait_done(&self, request: &FamilyRequest, path: &str, outcome: RequestOutcome) {
+    /// shared path), using a gate deadline that pauses across disk outages.
+    async fn wait_done_unlocked(
+        &self,
+        unlocked: &mut Unlocked,
+        cancel: &GateCancel,
+        request: &FamilyRequest,
+        path: &str,
+        outcome: RequestOutcome,
+    ) {
         let pool = self.pool();
+        let app_token = pool.gate_parts().gate.app_token().clone();
         let library = pool
             .pool_path_of_link(&request.username, path)
             .and_then(|_| self.personal.library_id(&request.username));
-        if let Some(song) = pool.wait_for_path(path, library).await {
+        if let Some(song) = pool.wait_for_path_unlocked(unlocked, path, library, cancel).await {
             self.stars.star(&request.username, &song.id).await;
             self.done(request, Some(outcome), Some(song.id));
+            return;
+        }
+        if cancel.is_cancelled(&app_token) || cancel.is_taken_back() || !self.still_approved(request) {
             return;
         }
         if pool.mode() == LinkMode::Symlink {
@@ -1349,19 +1644,43 @@ impl RequestService {
                 ScanCheck::Missed => true,
                 ScanCheck::Unsure => false,
             };
-            if pool.copy_unshown_link(&request.username, path).await
-                && let Some(song) = pool.wait_for_path(path, library).await
-            {
+            let parts = pool.gate_parts();
+            let copied = loop {
+                match pool
+                    .copy_unshown_link_unlocked(unlocked, cancel, &request.username, path)
+                    .await
+                {
+                    PoolMoveOutcome::Done(copied) => break copied,
+                    PoolMoveOutcome::GateClosed(_) => {
+                        match parts.gate.await_free(unlocked, TargetSet::both(), cancel).await {
+                            Ok(passes) => {
+                                drop(passes);
+                                if !self.still_approved(request) {
+                                    return;
+                                }
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                    PoolMoveOutcome::GateCancelled | PoolMoveOutcome::TakenBack => return,
+                }
+            };
+            if copied && let Some(song) = pool.wait_for_path_unlocked(unlocked, path, library, cancel).await {
                 if missed {
                     let pool_file = pool
                         .pool_path_of_link(&request.username, path)
                         .unwrap_or_else(|| path.to_string());
-                    pool.copy_shown_where_link_was_not(&pool_file).await;
+                    let _ = pool
+                        .copy_shown_where_link_was_not_unlocked(unlocked, cancel, &pool_file)
+                        .await;
                 }
                 self.stars.star(&request.username, &song.id).await;
                 self.done(request, Some(outcome), Some(song.id));
                 return;
             }
+        }
+        if cancel.is_cancelled(&app_token) || cancel.is_taken_back() || !self.still_approved(request) {
+            return;
         }
         self.failed(request, NOT_SHOWN_MESSAGE);
     }
@@ -1535,6 +1854,29 @@ impl RequestFetcher for LiveRequestFetcher {
         quality: RequestQuality,
         song: Option<&Song>,
     ) -> Fetched {
+        let parts = self.queue.gate_parts().unwrap_or_else(|| {
+            let settings = Arc::new(SettingsStore::for_tests(Default::default()));
+            let music_folder = MusicFolder::new(&settings);
+            PlacementGate::standalone_parts(settings, music_folder, Locks::new(), CancellationToken::new())
+        });
+        parts
+            .gate
+            .run_root(|mut unlocked| async move {
+                self.song_unlocked(&mut unlocked, user, provider, external_id, quality, song)
+                    .await
+            })
+            .await
+    }
+
+    async fn song_unlocked(
+        &self,
+        unlocked: &mut Unlocked,
+        user: &str,
+        provider: &str,
+        external_id: &str,
+        quality: RequestQuality,
+        song: Option<&Song>,
+    ) -> Fetched {
         self.tracker.begin(
             provider,
             external_id,
@@ -1549,7 +1891,8 @@ impl RequestFetcher for LiveRequestFetcher {
             RequestQuality::Best => {
                 return match self
                     .coordinator
-                    .acquire_track_waiting(
+                    .acquire_track_waiting_unlocked(
+                        unlocked,
                         provider,
                         external_id,
                         Some(user),
@@ -1595,7 +1938,7 @@ impl RequestFetcher for LiveRequestFetcher {
             false,
             None,
         );
-        match completion.wait().await {
+        match completion.wait_unlocked(unlocked).await {
             Ok(path) => Fetched::Landed(path),
             Err(e) => {
                 let reason = e.to_string();

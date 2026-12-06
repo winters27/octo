@@ -7,6 +7,7 @@ use octo_core::models::domain::Song;
 use serde_json::json;
 
 use super::*;
+use crate::services::common::base_download_service::PLACEMENT;
 use crate::services::family::family_playlist_store::FamilyPlaylistEntry;
 use crate::services::family::test_support::{World, eventually, navidrome_with_songs, song_row, write_file};
 
@@ -1543,19 +1544,60 @@ fn holds_no_record(records: &Path) -> bool {
     })
 }
 
+async fn pass_for_dir(root: &Path) -> PassSet {
+    use crate::services::gate::check::{GateCancel, PointOneOutcome, TargetSet};
+    use crate::services::gate::test_kit::TestGate;
+
+    let pool = root.join(".unused-pool");
+    let tg = TestGate::new(root, &pool);
+    let mut unlocked = tg.mint_unlocked();
+    match tg
+        .gate
+        .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+        .await
+    {
+        PointOneOutcome::Pass(pass) => pass.into_passes(),
+        other => panic!("expected pass, got {other:?}"),
+    }
+}
+
+async fn move_with_in_test(
+    root: &Path,
+    staging: &Path,
+    from: &Path,
+    to: &Path,
+    staged_for: Staged,
+    rename: impl Fn(&PassSet, &Path, &Path) -> Result<(), GatedFsError>,
+) -> Result<(), GatedFsError> {
+    let passes = pass_for_dir(root).await;
+    move_with_pass(&passes, staging, from, to, staged_for, rename)
+}
+
 /// A pool file moved across disks takes its name only once the whole copy stands beside it, and
 /// the file it came from goes last.
-#[test]
-fn a_pool_move_across_disks_takes_its_name_only_once_whole() {
+#[tokio::test]
+async fn a_pool_move_across_disks_takes_its_name_only_once_whole() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let from = dir.path().join("Artist/Album/01 Song.mp3");
     write_file(&from.to_string_lossy(), 10);
     let to = dir.path().join("elsewhere/Artist/Album/01 Song.mp3");
     let staging = dir.path().join(".octo-incoming");
 
-    move_with(&staging, &from, &to, Staged::MoveOrNothing, |_, _| {
-        Err(io::Error::from(io::ErrorKind::CrossesDevices))
-    })
+    move_with_in_test(
+        dir.path(),
+        &staging,
+        &from,
+        &to,
+        Staged::MoveOrNothing,
+        |_, from, _| {
+            Err(GatedFsError::UnrootedIo {
+                op: "rename",
+                path: from.to_path_buf(),
+                source: io::Error::from(io::ErrorKind::CrossesDevices),
+            })
+        },
+    )
+    .await
     .expect("moved");
 
     assert_eq!(std::fs::read(&to).expect("there").len(), 10);
@@ -1638,9 +1680,21 @@ async fn a_pool_move_whose_source_cannot_go_fails_and_leaves_one_copy() {
     let staging = dir.path().join(".octo-incoming");
     PLACEMENT.refuse_removals(&[&from]);
 
-    let moved = move_with(&staging, &from, &to, Staged::MoveOrNothing, |_, _| {
-        Err(io::Error::from(io::ErrorKind::CrossesDevices))
-    });
+    let moved = move_with_in_test(
+        dir.path(),
+        &staging,
+        &from,
+        &to,
+        Staged::MoveOrNothing,
+        |_, from, _| {
+            Err(GatedFsError::UnrootedIo {
+                op: "rename",
+                path: from.to_path_buf(),
+                source: io::Error::from(io::ErrorKind::CrossesDevices),
+            })
+        },
+    )
+    .await;
     PLACEMENT.allow_all();
     recover_in_test(&staging, dir.path(), None).await;
 
@@ -1667,9 +1721,21 @@ async fn a_pool_move_it_cannot_take_back_is_finished_by_recovery() {
     let records = staging.join("replacing");
     PLACEMENT.refuse_removals(&[&from, &to]);
 
-    let moved = move_with(&staging, &from, &to, Staged::MoveOrNothing, |_, _| {
-        Err(io::Error::from(io::ErrorKind::CrossesDevices))
-    });
+    let moved = move_with_in_test(
+        dir.path(),
+        &staging,
+        &from,
+        &to,
+        Staged::MoveOrNothing,
+        |_, from, _| {
+            Err(GatedFsError::UnrootedIo {
+                op: "rename",
+                path: from.to_path_buf(),
+                source: io::Error::from(io::ErrorKind::CrossesDevices),
+            })
+        },
+    )
+    .await;
     PLACEMENT.allow_all();
 
     assert!(moved.is_ok(), "the copy is the song's: {moved:?}");
@@ -1699,8 +1765,8 @@ async fn a_pool_move_it_cannot_take_back_is_finished_by_recovery() {
 /// A pool move across disks writes its record, marks it whole and marks it moved each with the
 /// records folder flushed, before the move goes on: a power cut never takes back what a record
 /// said once the move acted on it.
-#[test]
-fn a_pool_moves_record_and_its_marks_last_before_the_move_goes_on() {
+#[tokio::test]
+async fn a_pool_moves_record_and_its_marks_last_before_the_move_goes_on() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let from = dir.path().join("Artist/Album/01 Song.mp3");
     write_file(&from.to_string_lossy(), 10);
@@ -1709,9 +1775,21 @@ fn a_pool_moves_record_and_its_marks_last_before_the_move_goes_on() {
     PLACEMENT.refuse_removals(&[&from, &to]);
     PLACEMENT.take_settling();
 
-    let moved = move_with(&staging, &from, &to, Staged::MoveOrNothing, |_, _| {
-        Err(io::Error::from(io::ErrorKind::CrossesDevices))
-    });
+    let moved = move_with_in_test(
+        dir.path(),
+        &staging,
+        &from,
+        &to,
+        Staged::MoveOrNothing,
+        |_, from, _| {
+            Err(GatedFsError::UnrootedIo {
+                op: "rename",
+                path: from.to_path_buf(),
+                source: io::Error::from(io::ErrorKind::CrossesDevices),
+            })
+        },
+    )
+    .await;
     let log = PLACEMENT.take_settling();
     PLACEMENT.allow_all();
 
@@ -1747,9 +1825,21 @@ async fn a_take_back_whose_folder_cannot_be_flushed_keeps_its_record() {
     let records = staging.join("replacing");
     PLACEMENT.refuse_flushes(&[&to]);
 
-    let moved = move_with(&staging, &from, &to, Staged::MoveOrNothing, |_, _| {
-        Err(io::Error::from(io::ErrorKind::CrossesDevices))
-    });
+    let moved = move_with_in_test(
+        dir.path(),
+        &staging,
+        &from,
+        &to,
+        Staged::MoveOrNothing,
+        |_, from, _| {
+            Err(GatedFsError::UnrootedIo {
+                op: "rename",
+                path: from.to_path_buf(),
+                source: io::Error::from(io::ErrorKind::CrossesDevices),
+            })
+        },
+    )
+    .await;
     let kept = !holds_no_record(&records);
     PLACEMENT.allow_all();
     recover_in_test(&staging, dir.path(), None).await;
@@ -1776,9 +1866,14 @@ async fn a_members_copy_move_whose_source_cannot_go_is_done() {
     let staging = dir.path().join(".octo-incoming");
     PLACEMENT.refuse_removals(&[&from]);
 
-    let moved = move_with(&staging, &from, &to, Staged::Move, |_, _| {
-        Err(io::Error::from(io::ErrorKind::CrossesDevices))
-    });
+    let moved = move_with_in_test(dir.path(), &staging, &from, &to, Staged::Move, |_, from, _| {
+        Err(GatedFsError::UnrootedIo {
+            op: "rename",
+            path: from.to_path_buf(),
+            source: io::Error::from(io::ErrorKind::CrossesDevices),
+        })
+    })
+    .await;
     PLACEMENT.allow_all();
     let waits = from.is_file();
     recover_in_test(&staging, dir.path(), None).await;
@@ -1802,8 +1897,10 @@ async fn a_members_copy_move_stopped_after_its_rename_keeps_its_new_place() {
     write_file(&from.to_string_lossy(), 10);
     let to = dir.path().join("alex/Artist/Album (2004)/01 Song.mp3");
     let staging = dir.path().join(".octo-incoming");
-    let (_, mut record) = copy_under_way(&staging, &to, Some(&from), false).expect("recorded");
-    record.mark_whole().expect("marked whole");
+    let passes = pass_for_dir(dir.path()).await;
+    let (_, mut record) =
+        copy_under_way_with_pass(&passes, &staging, &to, Some(&from), false).expect("recorded");
+    record.mark_whole_with_pass(&passes).expect("marked whole");
     write_file(&to.to_string_lossy(), 10);
     record.keep();
 
@@ -1830,9 +1927,21 @@ async fn a_pool_move_whose_record_cannot_say_moved_fails_and_is_taken_back() {
     PLACEMENT.refuse_removals(&[&from, &to]);
     PLACEMENT.refuse_moved_marks();
 
-    let moved = move_with(&staging, &from, &to, Staged::MoveOrNothing, |_, _| {
-        Err(io::Error::from(io::ErrorKind::CrossesDevices))
-    });
+    let moved = move_with_in_test(
+        dir.path(),
+        &staging,
+        &from,
+        &to,
+        Staged::MoveOrNothing,
+        |_, from, _| {
+            Err(GatedFsError::UnrootedIo {
+                op: "rename",
+                path: from.to_path_buf(),
+                source: io::Error::from(io::ErrorKind::CrossesDevices),
+            })
+        },
+    )
+    .await;
     PLACEMENT.allow_all();
     recover_in_test(&staging, dir.path(), None).await;
 
@@ -2368,4 +2477,468 @@ async fn a_late_disk_with_an_old_marker_is_taken_at_the_next_placement() {
     let text = std::fs::read_to_string(format!("{root}/{POOL_MARKER}")).expect("the marker");
     assert!(text.lines().any(|line| line.starts_with("token: ")), "{text}");
     assert!(world.pool.pool_ready());
+}
+
+fn wire_test_gate(world: &World) -> octo_gate_ticket::Guarded<crate::services::gate::test_kit::TestGate> {
+    use crate::services::gate::test_kit::TestGate;
+
+    let tg = TestGate::new(world.music(), world.members());
+    world.pool.set_gate_parts(tg.parts());
+    tg
+}
+
+#[tokio::test]
+async fn wait_for_path_deadline_extends_across_pool_outage() {
+    use crate::services::gate::check::GateCancel;
+    use crate::services::gate::gated_fs::Target;
+    use crate::services::gate::test_kit::TestGate;
+
+    let world = World::new(None);
+    let shared = world.music();
+    let pool = FamilyPool::with_timing(
+        PoolParts {
+            settings: world.settings.clone(),
+            store: Arc::new(FamilyPoolStore::in_memory()),
+            family: world.family.clone(),
+            index: world.index.clone(),
+            library: world.library.clone(),
+            playlists: world.playlists.clone(),
+            stars: world.stars.clone(),
+            shared_root: Box::new(move || shared.clone()),
+        },
+        PoolTiming {
+            poll: Duration::from_millis(10),
+            max_wait: Duration::from_millis(40),
+        },
+    );
+    let tg = TestGate::new(world.music(), world.members());
+    pool.set_gate_parts(tg.parts());
+
+    // Close the pool root so the deadline clock pauses while it is unavailable.
+    tg.checker.set_wait(Target::Pool, "pool offline", false);
+    let mut u_seed = tg.mint_unlocked();
+    let _ = tg
+        .gate
+        .check_now(&mut u_seed, Target::Pool, &GateCancel::none())
+        .await;
+
+    let path = format!("{}/alex/{SONG}", world.members());
+    let pool_bg = Arc::clone(&pool);
+    let path_bg = path.clone();
+    let mut u_wait = tg.mint_unlocked();
+    let waiter = tokio::spawn(async move {
+        pool_bg
+            .wait_for_path_unlocked(&mut u_wait, &path_bg, Some(10), &GateCancel::none())
+            .await
+    });
+
+    // Sleep longer than base max_wait while Pool is closed: the wait must NOT expire yet.
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    assert!(
+        !waiter.is_finished(),
+        "wait_for_path must pause deadline while Pool is closed"
+    );
+
+    // Reopen Pool and publish the song in the index: waiter resolves with the song.
+    world.index.note_placed(10, &path, 100);
+    tg.checker.set_pass(Target::Pool);
+    let mut u_open = tg.mint_unlocked();
+    let _ = tg
+        .gate
+        .check_now(&mut u_open, Target::Pool, &GateCancel::none())
+        .await;
+
+    let found = tokio::time::timeout(Duration::from_secs(3), waiter)
+        .await
+        .expect("resolved in time")
+        .expect("task joined");
+    assert!(found.is_some(), "song found after pool reopened");
+}
+
+#[tokio::test]
+async fn promote_and_link_retry_after_stale_pass_is_idempotent() {
+    use crate::services::gate::check::GateCancel;
+    use crate::services::gate::gated_fs::Target;
+
+    let world = World::new(None);
+    let tg = wire_test_gate(&world);
+    let pooled = world.pool_file(SONG, 20);
+    let mut u = tg.mint_unlocked();
+
+    // Link twice (simulating a retry): single ref, link present, zero duplicates.
+    match world
+        .pool
+        .link_unlocked(&mut u, &GateCancel::none(), &pooled, "alex")
+        .await
+    {
+        PoolMoveOutcome::Done(Ok(link)) => assert!(is_link(&link)),
+        other => panic!("expected link success, got {other:?}"),
+    }
+    match world
+        .pool
+        .link_unlocked(&mut u, &GateCancel::none(), &pooled, "alex")
+        .await
+    {
+        PoolMoveOutcome::Done(Ok(_)) => {}
+        other => panic!("expected idempotent link success, got {other:?}"),
+    }
+    assert_eq!(world.pool.store().get(&pooled).expect("recorded").refs, ["alex"]);
+
+    // Close MusicRoot before promote: file and record remain untouched.
+    tg.checker.set_wait(Target::MusicRoot, "music offline", false);
+    match world
+        .pool
+        .promote_unlocked(&mut u, &GateCancel::none(), &pooled)
+        .await
+    {
+        PoolMoveOutcome::GateClosed(wait) => assert_eq!(wait.target, Target::MusicRoot),
+        other => panic!("expected GateClosed(MusicRoot), got {other:?}"),
+    }
+    assert!(Path::new(&pooled).is_file());
+    assert_eq!(world.pool.store().get(&pooled).expect("kept").refs, ["alex"]);
+
+    // Reopen MusicRoot and retry promote: moves cleanly into shared library.
+    tg.checker.set_pass(Target::MusicRoot);
+    match world
+        .pool
+        .promote_unlocked(&mut u, &GateCancel::none(), &pooled)
+        .await
+    {
+        PoolMoveOutcome::Done(Ok(shared)) => {
+            assert!(Path::new(&shared).is_file());
+            assert!(!Path::new(&pooled).exists());
+            assert!(world.pool.store().get(&pooled).is_none());
+        }
+        other => panic!("expected promote success, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn promote_refuses_when_either_music_root_or_pool_is_closed() {
+    use crate::services::gate::check::GateCancel;
+    use crate::services::gate::gated_fs::Target;
+
+    let world = World::new(None);
+    let tg = wire_test_gate(&world);
+    let pooled = world.pool_file(SONG, 16);
+    let mut u = tg.mint_unlocked();
+
+    tg.checker.set_wait(Target::Pool, "pool closed", false);
+    match world
+        .pool
+        .promote_unlocked(&mut u, &GateCancel::none(), &pooled)
+        .await
+    {
+        PoolMoveOutcome::GateClosed(wait) => assert_eq!(wait.target, Target::Pool),
+        other => panic!("expected GateClosed(Pool), got {other:?}"),
+    }
+    assert!(Path::new(&pooled).is_file());
+
+    tg.checker.set_pass(Target::Pool);
+    tg.checker.set_wait(Target::MusicRoot, "music closed", false);
+    match world
+        .pool
+        .for_owner_unlocked(&mut u, &GateCancel::none(), &pooled)
+        .await
+    {
+        PoolMoveOutcome::GateClosed(wait) => assert_eq!(wait.target, Target::MusicRoot),
+        other => panic!("expected GateClosed(MusicRoot), got {other:?}"),
+    }
+    assert!(Path::new(&pooled).is_file());
+}
+
+#[tokio::test]
+async fn mid_run_closed_disk_judges_holding_nothing_and_returns_gate_closed() {
+    use crate::services::gate::check::GateCancel;
+    use crate::services::gate::gated_fs::Target;
+
+    let world = World::new(None);
+    let tg = wire_test_gate(&world);
+    // Point link at a non-existent pool file while Pool root transitions to closed: outer loop
+    // judges holding nothing and returns GateClosed.
+    let missing = format!("{}/{SONG}", world.pool.pool_root_path());
+    tg.checker.set_wait(Target::Pool, "pool went offline", false);
+    let mut u = tg.mint_unlocked();
+    match world
+        .pool
+        .link_unlocked(&mut u, &GateCancel::none(), &missing, "alex")
+        .await
+    {
+        PoolMoveOutcome::GateClosed(wait) => {
+            assert_eq!(wait.target, Target::Pool);
+            assert_eq!(wait.line, "pool went offline");
+        }
+        other => panic!("expected GateClosed, got {other:?}"),
+    }
+    // Claims and naming lock are completely free after GateClosed.
+    let lref = crate::services::gate::locks::LocksRef::from_unlocked(&u);
+    assert!(lref.try_pool_claim(&[&missing]).is_some());
+    assert!(lref.try_naming_lock().is_some());
+}
+
+#[tokio::test]
+async fn copy_shared_for_retries_cleanly_after_gate_reopens() {
+    use crate::services::gate::check::GateCancel;
+    use crate::services::gate::gated_fs::Target;
+
+    let world = World::new(None);
+    let tg = wire_test_gate(&world);
+    let shared = format!("{}/{SONG}", world.music());
+    write_file(&shared, 24);
+    let mut u = tg.mint_unlocked();
+
+    tg.checker.set_wait(Target::Pool, "pool offline", false);
+    match world
+        .pool
+        .copy_shared_for_unlocked(
+            &mut u,
+            &GateCancel::none(),
+            &shared,
+            "alex",
+            Some("k:1"),
+            Some(&song()),
+        )
+        .await
+    {
+        PoolMoveOutcome::GateClosed(wait) => assert_eq!(wait.target, Target::Pool),
+        other => panic!("expected GateClosed, got {other:?}"),
+    }
+    assert!(world.pool.store().list().is_empty());
+
+    tg.checker.set_pass(Target::Pool);
+    let link = match world
+        .pool
+        .copy_shared_for_unlocked(
+            &mut u,
+            &GateCancel::none(),
+            &shared,
+            "alex",
+            Some("k:1"),
+            Some(&song()),
+        )
+        .await
+    {
+        PoolMoveOutcome::Done(Ok(link)) => link,
+        other => panic!("expected copy success, got {other:?}"),
+    };
+    assert!(is_link(&link));
+    assert_eq!(world.pool.store().list().len(), 1);
+}
+
+#[tokio::test]
+async fn let_go_while_pool_closed_returns_gate_closed_and_cleans_once_open() {
+    use crate::services::gate::check::GateCancel;
+    use crate::services::gate::gated_fs::Target;
+
+    let world = World::new(None);
+    let tg = wire_test_gate(&world);
+    let pooled = world.pool_file(SONG, 18);
+    let mut u = tg.mint_unlocked();
+
+    let link = match world
+        .pool
+        .link_unlocked(&mut u, &GateCancel::none(), &pooled, "alex")
+        .await
+    {
+        PoolMoveOutcome::Done(Ok(link)) => link,
+        other => panic!("expected link, got {other:?}"),
+    };
+    assert!(is_link(&link));
+
+    tg.checker.set_wait(Target::Pool, "pool closed", false);
+    match world
+        .pool
+        .let_go_unlocked(&mut u, &GateCancel::none(), &pooled, "alex")
+        .await
+    {
+        PoolMoveOutcome::GateClosed(wait) => assert_eq!(wait.target, Target::Pool),
+        other => panic!("expected GateClosed, got {other:?}"),
+    }
+    assert!(world.pool.store().has_ref(&pooled, "alex"));
+
+    tg.checker.set_pass(Target::Pool);
+    match world
+        .pool
+        .let_go_unlocked(&mut u, &GateCancel::none(), &pooled, "alex")
+        .await
+    {
+        PoolMoveOutcome::Done(()) => {}
+        other => panic!("expected let_go Done, got {other:?}"),
+    }
+    assert!(!is_link(&link));
+    assert!(world.pool.store().get(&pooled).is_none());
+}
+
+#[tokio::test]
+async fn sweep_dangling_and_gc_keep_records_when_pool_gate_is_closed() {
+    use crate::services::gate::check::GateCancel;
+    use crate::services::gate::gated_fs::Target;
+
+    let world = World::new(None);
+    let tg = wire_test_gate(&world);
+    let pooled = world.pool_file(SONG, 12);
+    world.pool.link(&pooled, "alex").await.expect("linked");
+    std::fs::remove_file(&pooled).expect("removed by hand");
+
+    tg.checker.set_wait(Target::Pool, "pool unmounted", false);
+    let mut u = tg.mint_unlocked();
+    match world
+        .pool
+        .sweep_dangling_unlocked(&mut u, &GateCancel::none())
+        .await
+    {
+        PoolMoveOutcome::GateClosed(wait) => assert_eq!(wait.target, Target::Pool),
+        other => panic!("expected sweep GateClosed, got {other:?}"),
+    }
+    assert_eq!(world.pool.store().get(&pooled).expect("kept").refs, ["alex"]);
+
+    match world.pool.gc_unlocked(&mut u, &GateCancel::none(), &pooled).await {
+        PoolMoveOutcome::GateClosed(wait) => assert_eq!(wait.target, Target::Pool),
+        other => panic!("expected gc GateClosed, got {other:?}"),
+    }
+    assert!(world.pool.store().get(&pooled).is_some());
+}
+
+#[tokio::test]
+async fn relayout_held_routes_through_gate_and_preserves_store_when_closed() {
+    use crate::services::gate::check::GateCancel;
+    use crate::services::gate::gated_fs::Target;
+
+    let world = World::new(None);
+    let tg = wire_test_gate(&world);
+    let old = world.pool_file(SONG, 14);
+    let new = format!(
+        "{}/Artist/Album (Deluxe)/01 Song.mp3",
+        world.pool.pool_root_path()
+    );
+    world.pool.link(&old, "alex").await.expect("linked");
+    let held = world.pool.try_hold(&[&old, &new]).expect("held");
+    let mut u = tg.mint_unlocked();
+
+    tg.checker.set_wait(Target::Pool, "pool closed", false);
+    match world
+        .pool
+        .relayout_held_unlocked(&mut u, &GateCancel::none(), &held, &old, &new, None)
+        .await
+    {
+        PoolMoveOutcome::GateClosed(wait) => assert_eq!(wait.target, Target::Pool),
+        other => panic!("expected relayout GateClosed, got {other:?}"),
+    }
+    assert!(world.pool.store().get(&old).is_some());
+    assert!(world.pool.store().get(&new).is_none());
+
+    tg.checker.set_pass(Target::Pool);
+    match world
+        .pool
+        .relayout_held_unlocked(&mut u, &GateCancel::none(), &held, &old, &new, None)
+        .await
+    {
+        PoolMoveOutcome::Done(Ok(RelayoutOutcome::Moved)) => {}
+        other => panic!("expected relayout Moved, got {other:?}"),
+    }
+    assert!(world.pool.store().get(&old).is_none());
+    assert!(world.pool.store().get(&new).is_some());
+}
+
+#[tokio::test]
+async fn promote_and_gc_propagate_mapping_gate_errors() {
+    use crate::services::gate::check::GateCancel;
+    use crate::services::gate::gated_fs::Target;
+
+    let world = World::new(None);
+    let tg = wire_test_gate(&world);
+    let pooled = world.pool_file(SONG, 16);
+    world.pool.link(&pooled, "alex").await.expect("linked");
+    world
+        .library
+        .register_downloaded_song(&song(), &pooled)
+        .await
+        .expect("mapped");
+
+    let mut u = tg.mint_unlocked();
+    let promoted = match world
+        .pool
+        .promote_unlocked(&mut u, &GateCancel::none(), &pooled)
+        .await
+    {
+        PoolMoveOutcome::Done(Ok(path)) => path,
+        other => panic!("expected promote success, got {other:?}"),
+    };
+    let mappings = world.library.get_mappings().await;
+    assert!(
+        mappings.iter().any(|m| m.local_path == promoted),
+        "mapping moved to promoted path"
+    );
+
+    // Unlink + gc removes the file and forgets its mapping cleanly under passes.
+    let second = world.pool_file("Artist/Album/02 Other.mp3", 16);
+    world.pool.link(&second, "alex").await.expect("linked");
+    world
+        .library
+        .register_downloaded_song(&song(), &second)
+        .await
+        .expect("mapped");
+    tg.checker.set_pass(Target::MusicRoot);
+    world.pool.unlink(&second, "alex").await.expect("unlinked");
+    let mappings_after = world.library.get_mappings().await;
+    assert!(
+        !mappings_after.iter().any(|m| m.local_path == second),
+        "gc forgot mapping through forget_mapping_with_pass"
+    );
+}
+
+#[tokio::test]
+async fn settle_link_errors_judge_once_for_closed_pool_and_healthy_disk() {
+    use crate::services::gate::check::GateCancel;
+    use crate::services::gate::gated_fs::Target;
+
+    let world = World::new(None);
+    let tg = wire_test_gate(&world);
+    let pooled = world.pool_file(SONG, 20);
+    let mut u = tg.mint_unlocked();
+
+    // Pool closed: settle_unlocked parks with GateClosed and leaves zero partial refs.
+    tg.checker.set_wait(Target::Pool, "pool closed", false);
+    match world
+        .pool
+        .settle_unlocked(
+            &mut u,
+            &GateCancel::none(),
+            &pooled,
+            &["alex".to_string(), "sam".to_string()],
+            false,
+            None,
+        )
+        .await
+    {
+        PoolMoveOutcome::GateClosed(wait) => assert_eq!(wait.target, Target::Pool),
+        other => panic!("expected GateClosed, got {other:?}"),
+    }
+    assert!(world.pool.store().get(&pooled).is_none());
+
+    // Healthy disk with one valid member and one unknown member: settles valid member and logs
+    // the unknown member once without re-running the outer loop.
+    tg.checker.set_pass(Target::Pool);
+    let checks_before = tg.checker.checks_for(Target::Pool);
+    match world
+        .pool
+        .settle_unlocked(
+            &mut u,
+            &GateCancel::none(),
+            &pooled,
+            &["alex".to_string(), "nobody".to_string()],
+            false,
+            None,
+        )
+        .await
+    {
+        PoolMoveOutcome::Done(path) => assert_eq!(path, pooled),
+        other => panic!("expected Done on healthy disk, got {other:?}"),
+    }
+    assert!(world.pool.store().has_ref(&pooled, "alex"));
+    assert_eq!(
+        tg.checker.checks_for(Target::Pool) - checks_before,
+        1,
+        "healthy disk settles in one check with zero retry loop"
+    );
 }

@@ -122,3 +122,33 @@ async fn http_extractor_allows_one_unlocked_and_rejects_second() {
         "dropping Guarded with recorded violation must panic"
     );
 }
+
+#[tokio::test]
+async fn pool_claims_and_naming_lock_borrow_capability_and_exclude_concurrent_callers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pool = tempfile::tempdir().expect("pool tempdir");
+    let tg = TestGate::new(dir.path(), pool.path());
+    let u1 = tg.mint_unlocked();
+    let u2 = tg.mint_unlocked();
+    let l1 = LocksRef::from_unlocked(&u1);
+    let l2 = LocksRef::from_unlocked(&u2);
+
+    let c1 = l1.pool_claim(&["b.flac", "a.flac", "a.flac"]).await;
+    assert!(l2.try_pool_claim(&["a.flac"]).is_none());
+    assert!(l2.try_pool_claim(&["b.flac"]).is_none());
+    let c_other = l2.try_pool_claim(&["c.flac"]).expect("disjoint path free");
+    drop(c1);
+    let c2 = l2
+        .try_pool_claim(&["a.flac", "b.flac"])
+        .expect("freed after drop");
+    drop(c2);
+    drop(c_other);
+
+    let n1 = l1.naming_lock().await;
+    assert!(l2.try_naming_lock().is_none());
+    drop(n1);
+    let n2 = l2.naming_lock_owned().await;
+    assert!(l1.try_naming_lock().is_none());
+    drop(n2);
+    assert!(l1.try_naming_lock().is_some());
+}

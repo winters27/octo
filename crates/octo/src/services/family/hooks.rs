@@ -159,27 +159,20 @@ pub struct PoolFolders {
 #[async_trait]
 impl PersonalFolders for PoolFolders {
     async fn create(&self, username: &str) -> Result<String, String> {
-        let folder = self.personal.folder_of(username);
-        self.personal
-            .ensure_folder(username)
-            .map(|path| path.to_string_lossy().into_owned())
-            .map_err(|e| format!("Octo could not make {}: {e}", folder.display()))
+        self.personal.pool().ensure_member_folder(username).await
     }
 
     async fn remove_if_empty(&self, username: &str) {
-        let _ = std::fs::remove_dir(self.personal.folder_of(username));
+        self.personal.pool().remove_empty_member_dir(username).await;
     }
 
     /// Also writes the pool's marker file when the pool folder has none yet and plainly is the
     /// pool ([`FamilyPool::keep_marker`]).
     async fn probe_links(&self) -> LinkMode {
         let pool = Arc::clone(self.personal.pool());
-        tokio::task::spawn_blocking(move || {
-            pool.keep_marker();
-            pool.probe_links().links
-        })
-        .await
-        .unwrap_or(LinkMode::Copy)
+        let marker_pool = Arc::clone(&pool);
+        let _ = tokio::task::spawn_blocking(move || marker_pool.keep_marker()).await;
+        pool.probe_links_gated().await.links
     }
 
     /// Writes the marker only where the pool folder plainly is the pool

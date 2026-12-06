@@ -59,18 +59,36 @@ fn auto_path_is_next_to_the_music_folder() {
     assert_eq!(resolve_in(&chosen, "/srv/music"), "/srv/members");
 }
 
-#[test]
-fn ndignore_line_added_once_and_other_lines_kept() {
+async fn ensure_ndignore_in_test(music_root: &Path) -> Result<bool, GatedFsError> {
+    use crate::services::gate::check::{GateCancel, PointOneOutcome, TargetSet};
+    use crate::services::gate::test_kit::TestGate;
+
+    let pool = music_root.join(".octo-family");
+    let tg = TestGate::new(music_root, &pool);
+    let mut unlocked = tg.mint_unlocked();
+    let passes = match tg
+        .gate
+        .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+        .await
+    {
+        PointOneOutcome::Pass(pass) => pass.into_passes(),
+        other => panic!("expected pass, got {other:?}"),
+    };
+    ensure_ndignore_with_pass(&passes, music_root)
+}
+
+#[tokio::test]
+async fn ndignore_line_added_once_and_other_lines_kept() {
     let music = tempfile::tempdir().expect("a temp dir");
     let file = music.path().join(".ndignore");
     std::fs::write(&file, "# kept out\nlive/\n*.tmp").expect("written");
-    assert!(ensure_ndignore(music.path()).expect("added"));
+    assert!(ensure_ndignore_in_test(music.path()).await.expect("added"));
     assert_eq!(
         std::fs::read_to_string(&file).expect("read"),
         "# kept out\nlive/\n*.tmp\n.octo-family/\n"
     );
     assert!(
-        !ensure_ndignore(music.path()).expect("checked"),
+        !ensure_ndignore_in_test(music.path()).await.expect("checked"),
         "the line is added once"
     );
     assert_eq!(
@@ -85,19 +103,19 @@ fn ndignore_line_added_once_and_other_lines_kept() {
 
     // A line the owner wrote another way counts, and Windows line endings stay.
     std::fs::write(&file, "/.octo-family\r\n").expect("written");
-    assert!(!ensure_ndignore(music.path()).expect("checked"));
+    assert!(!ensure_ndignore_in_test(music.path()).await.expect("checked"));
     std::fs::write(&file, "a\r\nb\r\n").expect("written");
-    assert!(ensure_ndignore(music.path()).expect("added"));
+    assert!(ensure_ndignore_in_test(music.path()).await.expect("added"));
     assert_eq!(
         std::fs::read_to_string(&file).expect("read"),
         "a\r\nb\r\n.octo-family/\r\n"
     );
 }
 
-#[test]
-fn ndignore_created_when_missing() {
+#[tokio::test]
+async fn ndignore_created_when_missing() {
     let music = tempfile::tempdir().expect("a temp dir");
-    assert!(ensure_ndignore(music.path()).expect("made"));
+    assert!(ensure_ndignore_in_test(music.path()).await.expect("made"));
     assert_eq!(
         std::fs::read_to_string(music.path().join(".ndignore")).expect("read"),
         ".octo-family/\n"
@@ -231,4 +249,45 @@ async fn an_empty_members_like_folder_is_not_pinned_and_a_marked_one_sticks() {
         "nothing there: the folder in use is saved"
     );
     assert!(!nothing.in_use());
+}
+
+#[tokio::test]
+async fn settle_next_to_music_refuses_to_write_when_music_root_gate_is_closed() {
+    use std::sync::Arc;
+
+    use crate::app::TestServices;
+    use crate::services::gate::check::TargetChecker;
+    use crate::services::gate::gated_fs::Target;
+    use crate::services::gate::test_kit::ScriptedChecker;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let music_dir = dir.path().join("music");
+    std::fs::create_dir_all(&music_dir).expect("music dir");
+    let pool_dir = music_dir.join(FAMILY_FOLDER);
+
+    let checker = Arc::new(ScriptedChecker::new(music_dir.clone(), pool_dir.clone()));
+    checker.set_wait(Target::MusicRoot, "Music folder is not mounted.", false);
+
+    let mut settings = AppSettings::default();
+    settings.subsonic.auto_detect_download_path = false;
+    let state = AppState::for_tests_with_guarded(
+        settings,
+        TestServices {
+            raw_settings: vec![(
+                "Library:DownloadPath".to_string(),
+                music_dir.to_string_lossy().into_owned(),
+            )],
+            gate_checker: Some(Arc::clone(&checker) as Arc<dyn TargetChecker>),
+            ..TestServices::default()
+        },
+    );
+
+    let err = settle(&state, Choice::NextToMusic)
+        .await
+        .expect_err("must refuse writing next to a closed music root");
+    assert!(err.message().contains("not mounted"), "{}", err.message());
+    assert!(
+        !pool_dir.exists(),
+        ".octo-family must not be created on a closed music mount"
+    );
 }

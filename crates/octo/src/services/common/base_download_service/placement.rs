@@ -109,6 +109,7 @@ pub(crate) struct PlacementLock(std::sync::Arc<tokio::sync::Mutex<()>>);
 
 impl PlacementLock {
     /// The lock alone.
+    #[allow(dead_code)]
     pub(crate) async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.0.lock().await
     }
@@ -230,6 +231,7 @@ pub(crate) fn copy_under_way_with_pass(
 }
 
 /// Transition bridge for family pool callers that have not yet migrated to `PassSet`.
+#[allow(dead_code)]
 pub(crate) fn copy_under_way(
     staging: &Path,
     to: &Path,
@@ -3059,6 +3061,7 @@ fn remove_file_gated<A: GateAccess + ?Sized>(access: &A, path: &Path) -> Result<
 }
 
 /// Legacy un-gated remove for transition-bridge `UnderWay` callers in `pool.rs`.
+#[allow(dead_code)]
 fn remove_file_legacy(path: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     {
@@ -3237,6 +3240,7 @@ fn write_record_gated<A: GateAccess + ?Sized>(
 }
 
 /// Legacy atomic write for transition-bridge `UnderWay` callers in `pool.rs`.
+#[allow(dead_code)]
 fn write_record_legacy(path: &Path, record: &ReplaceRecord) -> std::io::Result<()> {
     let mut side = path.as_os_str().to_owned();
     side.push(".tmp");
@@ -3270,6 +3274,7 @@ fn read_record_gated<A: GateAccess + ?Sized>(
     Ok(serde_json::from_slice::<ReplaceRecord>(&bytes).ok())
 }
 
+#[allow(dead_code)]
 fn read_record_legacy(path: &Path) -> Option<ReplaceRecord> {
     std::fs::read(path)
         .ok()
@@ -3286,6 +3291,7 @@ fn size_of_gated<A: GateAccess + ?Sized>(access: &A, path: &Path) -> Result<u64,
     }
 }
 
+#[allow(dead_code)]
 fn size_of_legacy(path: &Path) -> u64 {
     std::fs::metadata(path).map_or(0, |meta| meta.len())
 }
@@ -3318,6 +3324,7 @@ fn flush_folder_of_gated<A: GateAccess + ?Sized>(access: &A, path: &Path) -> Res
 }
 
 /// Legacy folder flush for transition-bridge `UnderWay` callers in `pool.rs`.
+#[allow(dead_code)]
 fn flush_folder_of_legacy(path: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     SETTLING.with(|log| {
@@ -3398,6 +3405,7 @@ impl UnderWay {
     }
 
     /// Legacy constructor for transition-bridge `copy_under_way` callers in `pool.rs`.
+    #[allow(dead_code)]
     fn record_legacy(staging: &Path, id: &str, record: &ReplaceRecord) -> std::io::Result<UnderWay> {
         UNDER_WAY.lock().insert(id.to_string());
         let under_way = UnderWay {
@@ -3437,6 +3445,7 @@ impl UnderWay {
         write_record_gated(access, &self.path(), &self.record)
     }
 
+    #[allow(dead_code)]
     fn mark_legacy(&mut self, change: impl FnOnce(&mut ReplaceRecord)) -> std::io::Result<()> {
         #[cfg(test)]
         let was_moved = self.record.moved;
@@ -3454,6 +3463,7 @@ impl UnderWay {
     }
 
     /// Legacy `mark_whole` for transition-bridge callers in `pool.rs`.
+    #[allow(dead_code)]
     pub(crate) fn mark_whole(&mut self) -> std::io::Result<()> {
         self.mark_legacy(|record| record.whole = true)
     }
@@ -3500,6 +3510,7 @@ impl UnderWay {
     }
 
     /// Legacy `settle` for transition-bridge callers in `pool.rs`.
+    #[allow(dead_code)]
     pub(crate) fn settle(&self, from: Option<&Path>, to: &Path) -> std::io::Result<()> {
         if let Err(e) = flush_folder_of_legacy(to) {
             warn!("Could not flush the folder of {}: {e}", to.display());
@@ -3568,6 +3579,7 @@ impl UnderWay {
     }
 
     /// Legacy `settle_or_undo` for transition-bridge callers in `pool.rs`.
+    #[allow(dead_code)]
     pub(crate) fn settle_or_undo(self, from: &Path, to: &Path) -> std::io::Result<()> {
         let Err(e) = self.settle(Some(from), to) else {
             return Ok(());
@@ -3628,6 +3640,7 @@ impl UnderWay {
     }
 
     /// Legacy `keep_moved` for transition-bridge callers in `pool.rs`.
+    #[allow(dead_code)]
     pub(crate) fn keep_moved(mut self) -> bool {
         self.kept = true;
         match self.mark_legacy(|record| record.moved = true) {

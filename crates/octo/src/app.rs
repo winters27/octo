@@ -1660,6 +1660,7 @@ impl Acquisition {
             base.set_walk_take_back(Arc::new(CoordinatorWalkTakeBackHook(Arc::clone(
                 &heart_acquisition_coordinator,
             ))));
+            base.set_held_settle_queue(Arc::clone(&track_acquisition_queue));
             let weak_base = Arc::downgrade(base);
             stores.album_walks.set_late_load_handler(Arc::new(move |records| {
                 if let Some(base) = weak_base.upgrade() {
@@ -4227,6 +4228,7 @@ impl AppState {
             gate_spawner.clone(),
         );
         stores.library_write_gate.set_gate_parts(gate_parts.clone());
+        navidrome.family_pool_service.set_gate_parts(gate_parts.clone());
         navidrome.local_library.start_initial_load(gate_parts.clone());
         let family_navidrome = (
             navidrome.navidrome_admin.clone(),
@@ -5002,6 +5004,7 @@ impl AppState {
             gate_spawner.clone(),
         );
         stores.library_write_gate.set_gate_parts(gate_parts.clone());
+        navidrome.family_pool_service.set_gate_parts(gate_parts.clone());
         let family_navidrome = (
             navidrome.navidrome_admin.clone(),
             navidrome.library_index.clone(),

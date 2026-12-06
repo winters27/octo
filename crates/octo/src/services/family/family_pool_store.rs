@@ -242,6 +242,15 @@ impl FamilyPoolStore {
         added
     }
 
+    /// Whether `user` is already recorded as linking `path` (case-insensitive).
+    pub fn has_ref(&self, path: &str, user: &str) -> bool {
+        self.files
+            .lock()
+            .iter()
+            .find(|f| f.path == path)
+            .is_some_and(|file| file.refs.iter().any(|r| eq_ignore_case(r, user)))
+    }
+
     /// Records that `user` no longer links this file and answers how many members still do;
     /// None when there is no such file. A file nobody links stays recorded until
     /// [`FamilyPoolStore::remove`] (the caller trashes it first).
@@ -636,5 +645,21 @@ mod tests {
         on_disk.sort_by(|a, b| a.path.cmp(&b.path));
         assert_eq!(in_memory.len(), 120);
         assert_eq!(on_disk, in_memory, "the last save wrote the newest records");
+    }
+
+    #[test]
+    fn upsert_and_add_ref_are_idempotent_across_retries() {
+        let store = FamilyPoolStore::in_memory();
+        let path = "/members/.pool/Artist/Album/01.flac";
+        store.upsert(file(path, &["alex"]));
+        assert!(store.has_ref(path, "ALEX"));
+        // Retry recording the same file with empty refs keeps existing refs intact.
+        store.upsert(file(path, &[]));
+        assert_eq!(store.get(path).expect("kept").refs, vec!["alex"]);
+        // Retry adding an existing ref is a no-op with no duplicates.
+        assert!(!store.add_ref(path, "Alex"));
+        assert!(store.add_ref(path, "sam"));
+        assert!(!store.add_ref(path, "SAM"));
+        assert_eq!(store.get(path).expect("kept").refs, vec!["alex", "sam"]);
     }
 }

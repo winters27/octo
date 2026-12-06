@@ -123,13 +123,19 @@ fn assert_consistent(world: &World, when: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn claims_taken_in_opposite_orders_never_deadlock_and_never_overlap() {
+    use crate::services::gate::locks::LocksRef;
+    use crate::services::gate::test_kit::TestGate;
+
     const FILES: [&str; 4] = ["a.flac", "b.flac", "c.flac", "d.flac"];
-    let claims = Arc::new(Claims::default());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pool_dir = tempfile::tempdir().expect("pool tempdir");
+    let tg = TestGate::new(dir.path(), pool_dir.path());
     let busy: Arc<Vec<AtomicUsize>> = Arc::new(FILES.iter().map(|_| AtomicUsize::new(0)).collect());
     let tasks: Vec<_> = (0..64u64)
         .map(|seed| {
-            let (claims, busy) = (Arc::clone(&claims), Arc::clone(&busy));
+            let (unlocked, busy) = (tg.mint_unlocked(), Arc::clone(&busy));
             tokio::spawn(async move {
+                let lref = LocksRef::from_unlocked(&unlocked);
                 let mut dice = Dice::new(seed + 1);
                 for _ in 0..100 {
                     let first = dice.roll(4) as usize;
@@ -139,7 +145,7 @@ async fn claims_taken_in_opposite_orders_never_deadlock_and_never_overlap() {
                     } else {
                         [FILES[second], FILES[first]]
                     };
-                    let _claim = claims.claim(&order).await;
+                    let _claim = lref.pool_claim(&order).await;
                     for held in [first, second] {
                         assert_eq!(
                             busy[held].fetch_add(1, Ordering::SeqCst),

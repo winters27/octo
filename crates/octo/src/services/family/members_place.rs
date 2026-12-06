@@ -31,6 +31,9 @@ use super::pool::{LinkMode, POOL_FOLDER, POOL_MARKER};
 use crate::app::AppState;
 use crate::services::common::MusicFolder;
 use crate::services::common::folder_token::{MarkerRead, ProofTimes, look_within, read_marker_file_now};
+use crate::services::gate::check::{GateCancel, TargetSet};
+use crate::services::gate::gated_fs::{self, GatedFsError, PassSet, RootFileError, Target, UNROOTED};
+use crate::services::gate::outer_loop::{Exit, LoopOutcome};
 
 /// Where members' music lived before `Auto`: a `/members` volume of its own.
 pub const LEGACY_MEMBERS_PATH: &str = "/members";
@@ -400,9 +403,9 @@ pub async fn settle(state: &AppState, choice: Choice) -> FamilyResult<String> {
             "Members already have music in {current}, and Octo does not move it. Their music stays there."
         )));
     }
-    check_writable(&wanted).await?;
+    check_writable(state, &wanted).await?;
     persist(state, &wanted)?;
-    keep_out_of_library(&wanted).await;
+    keep_out_of_library(state, &wanted).await;
     Ok(wanted)
 }
 
@@ -425,7 +428,7 @@ pub async fn pin_at_start(state: &AppState) {
     }
     state.navidrome_identity.detect_music_folder(false).await;
     let path = members_path(state);
-    if let Err(e) = check_writable(&path).await {
+    if let Err(e) = check_writable(state, &path).await {
         warn!("FAMILY members folder not saved yet: {}", e.message());
         return;
     }
@@ -433,30 +436,124 @@ pub async fn pin_at_start(state: &AppState) {
         warn!("FAMILY members folder not saved: {}", e.message());
         return;
     }
-    keep_out_of_library(&path).await;
+    keep_out_of_library(state, &path).await;
 }
 
-/// Adds the `.ndignore` line for a members folder next to the music. A failure is logged; the
-/// pages then say to add the line by hand.
-async fn keep_out_of_library(path: &str) {
+/// Adds the `.ndignore` line for a members folder next to the music through the placement gate.
+/// A failure is logged; the pages then say to add the line by hand.
+async fn keep_out_of_library(state: &AppState, path: &str) {
     if mode_of(path) != PlaceMode::NextToMusic {
         return;
     }
     let music = music_of(path);
-    let folder = music.clone();
-    match tokio::task::spawn_blocking(move || ensure_ndignore(Path::new(&folder))).await {
-        Ok(Ok(true)) => info!("FAMILY added {NDIGNORE_LINE} to {music}/.ndignore"),
-        Ok(Ok(false)) => {}
-        Ok(Err(e)) => warn!("FAMILY could not add {NDIGNORE_LINE} to {music}/.ndignore: {e}"),
-        Err(e) => warn!("FAMILY could not add {NDIGNORE_LINE} to {music}/.ndignore: {e}"),
+    let gate = std::sync::Arc::clone(&state.placement_gate);
+    let gate_inner = std::sync::Arc::clone(&gate);
+    let folder = PathBuf::from(&music);
+    let outcome = gate
+        .run_root(|mut unlocked| async move {
+            gate_inner
+                .outer_loop(
+                    &mut unlocked,
+                    TargetSet::music_root(),
+                    &GateCancel::none(),
+                    &mut (),
+                    |_locks, passes, ()| {
+                        let folder = folder.clone();
+                        let child_passes = passes.for_child();
+                        Box::pin(async move {
+                            tokio::task::spawn_blocking(move || {
+                                ensure_ndignore_with_pass(&child_passes, &folder)
+                            })
+                            .await
+                            .map_err(|err| Exit::Judge(err.into()))?
+                            .map_err(Exit::from)
+                        })
+                    },
+                )
+                .await
+        })
+        .await;
+    match outcome {
+        LoopOutcome::Done(true) => info!("FAMILY added {NDIGNORE_LINE} to {music}/.ndignore"),
+        LoopOutcome::Done(false) => {}
+        LoopOutcome::GateClosed(wait) => {
+            warn!(
+                "FAMILY could not add {NDIGNORE_LINE} to {music}/.ndignore: {}",
+                wait.line
+            );
+        }
+        LoopOutcome::JudgedError(e) => {
+            warn!("FAMILY could not add {NDIGNORE_LINE} to {music}/.ndignore: {e}");
+        }
+        LoopOutcome::GateCancelled | LoopOutcome::TakenBack => {}
     }
 }
 
-/// Makes the folder and writes a file in it, with the words that fix a refusal.
-async fn check_writable(path: &str) -> FamilyResult<()> {
-    let root = Path::new(path).to_path_buf();
-    let written = tokio::task::spawn_blocking(move || -> io::Result<()> {
-        make_folder(&root)?;
+/// Makes the folder and writes a probe file in it, routing gated paths through
+/// `state.placement_gate` and custom unrooted paths through `gate::unrooted`.
+async fn check_writable(state: &AppState, path: &str) -> FamilyResult<()> {
+    let root = PathBuf::from(path);
+    let target = if mode_of(path) == PlaceMode::NextToMusic {
+        Some(Target::MusicRoot)
+    } else {
+        state.placement_gate.root_of(&root)
+    };
+    if let Some(target) = target {
+        let gate = std::sync::Arc::clone(&state.placement_gate);
+        let gate_inner = std::sync::Arc::clone(&gate);
+        let outcome = gate
+            .run_root(|mut unlocked| {
+                let root = root.clone();
+                async move {
+                    gate_inner
+                        .outer_loop(
+                            &mut unlocked,
+                            TargetSet::single(target),
+                            &GateCancel::none(),
+                            &mut (),
+                            |_locks, passes, ()| {
+                                let root = root.clone();
+                                let child_passes = passes.for_child();
+                                Box::pin(async move {
+                                    tokio::task::spawn_blocking(move || -> Result<(), GatedFsError> {
+                                        let _ = gated_fs::create_dir_all(&child_passes, &root)?;
+                                        #[cfg(unix)]
+                                        let _ = gated_fs::set_mode(&child_passes, &root, 0o775);
+                                        let probe = root.join(format!(
+                                            ".octo-write-probe-{}",
+                                            hex::encode(rand::random::<[u8; 6]>())
+                                        ));
+                                        let _ = gated_fs::write(&child_passes, &probe, b"octo")?;
+                                        gated_fs::remove_file(&child_passes, &probe)
+                                    })
+                                    .await
+                                    .map_err(|err| Exit::Judge(err.into()))?
+                                    .map_err(Exit::from)
+                                })
+                            },
+                        )
+                        .await
+                }
+            })
+            .await;
+        return match outcome {
+            LoopOutcome::Done(()) => Ok(()),
+            LoopOutcome::GateClosed(wait) => Err(FamilyError::Conflict(wait.line)),
+            LoopOutcome::JudgedError(e) => Err(writable_conflict(path, e)),
+            LoopOutcome::GateCancelled | LoopOutcome::TakenBack => {
+                Err(FamilyError::Unavailable("Octo is stopping.".into()))
+            }
+        };
+    }
+
+    let _allow = UNROOTED.allow(&root);
+    let written = gated_fs::unrooted(&root, |root| -> io::Result<()> {
+        std::fs::create_dir_all(root)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o775))?;
+        }
         let probe = root.join(format!(
             ".octo-write-probe-{}",
             hex::encode(rand::random::<[u8; 6]>())
@@ -464,29 +561,19 @@ async fn check_writable(path: &str) -> FamilyResult<()> {
         std::fs::write(&probe, b"octo")?;
         std::fs::remove_file(&probe)
     })
-    .await
-    .map_err(|e| FamilyError::Unavailable(e.to_string()))?;
-    written.map_err(|e| {
-        FamilyError::Conflict(match mode_of(path) {
-            PlaceMode::NextToMusic => format!(
-                "Octo cannot write to {path} ({e}). Members' music is kept in your music folder, so give Octo write access to it."
-            ),
-            PlaceMode::Custom => format!(
-                "Octo cannot write to {path} ({e}). Mount that folder in the octo container so Octo can write to it, and at the same path in the navidrome container."
-            ),
-        })
-    })
+    .await;
+    written.map_err(|e| writable_conflict(path, e))
 }
 
-/// Makes a folder (and its parents) that Navidrome's user can read and the group can write.
-fn make_folder(path: &Path) -> io::Result<()> {
-    std::fs::create_dir_all(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o775))?;
-    }
-    Ok(())
+fn writable_conflict(path: &str, err: impl std::fmt::Display) -> FamilyError {
+    FamilyError::Conflict(match mode_of(path) {
+        PlaceMode::NextToMusic => format!(
+            "Octo cannot write to {path} ({err}). Members' music is kept in your music folder, so give Octo write access to it."
+        ),
+        PlaceMode::Custom => format!(
+            "Octo cannot write to {path} ({err}). Mount that folder in the octo container so Octo can write to it, and at the same path in the navidrome container."
+        ),
+    })
 }
 
 /// Saves `path` as `Family:MembersPath`.
@@ -538,15 +625,15 @@ fn lists_family_folder(text: &str) -> bool {
     })
 }
 
-/// Makes sure `<music_root>/.ndignore` has the [`NDIGNORE_LINE`]: the file is made when missing,
-/// and the line is added at the end when absent; other lines stay as they were, in order. The
-/// new file replaces the old one in one rename. True when the file changed.
-pub fn ensure_ndignore(music_root: &Path) -> io::Result<bool> {
+/// Makes sure `<music_root>/.ndignore` has the [`NDIGNORE_LINE`] through `gated_fs`: the file is
+/// made when missing, and the line is added at the end when absent; other lines stay in order.
+/// The new file replaces the old one in one rename. True when the file changed.
+pub(crate) fn ensure_ndignore_with_pass(passes: &PassSet, music_root: &Path) -> Result<bool, GatedFsError> {
     let file = music_root.join(".ndignore");
-    let existing = match std::fs::read_to_string(&file) {
+    let existing = match gated_fs::read_to_string(passes, &file) {
         Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e),
+        Err(err) if err.is_not_found() => String::new(),
+        Err(err) => return Err(err),
     };
     if lists_family_folder(&existing) {
         return Ok(false);
@@ -563,19 +650,35 @@ pub fn ensure_ndignore(music_root: &Path) -> io::Result<bool> {
         ".ndignore.octo-{}",
         hex::encode(rand::random::<[u8; 6]>())
     ));
-    let written = (|| -> io::Result<()> {
-        let mut out = std::fs::File::create(&temp)?;
-        out.write_all(text.as_bytes())?;
-        out.sync_all()?;
-        if let Ok(meta) = std::fs::metadata(&file) {
-            std::fs::set_permissions(&temp, meta.permissions())?;
+    let written = (|| -> Result<(), GatedFsError> {
+        let (mut out, _made) = gated_fs::create(passes, &temp)?;
+        out.write_all(text.as_bytes())
+            .map_err(|source| GatedFsError::UnrootedIo {
+                op: "write_all",
+                path: temp.clone(),
+                source,
+            })?;
+        out.sync_all().map_err(|source| GatedFsError::UnrootedIo {
+            op: "sync_all",
+            path: temp.clone(),
+            source,
+        })?;
+        #[cfg(unix)]
+        if let Ok(meta) = gated_fs::stat(passes, &file) {
+            let _ = gated_fs::set_mode(passes, &temp, meta.mode);
         }
-        std::fs::rename(&temp, &file)
+        let _ = gated_fs::rename(passes, &temp, &file)?;
+        Ok(())
     })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temp);
+    if let Err(err) = written {
+        if !err.as_root_file().is_some_and(RootFileError::is_lost_disk)
+            && !matches!(err, GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))
+        {
+            let _ = gated_fs::remove_file(passes, &temp);
+        }
+        return Err(err);
     }
-    written.map(|()| true)
+    Ok(true)
 }
 
 // ------------------------------------------------------------------------------------------

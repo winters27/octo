@@ -1706,3 +1706,193 @@ async fn a_member_whose_music_goes_to_shared_takes_the_familys_copy_there_as_one
     let alexs = format!("{}/alex/Artist/Album/7.flac", setup.world.members());
     assert!(std::fs::symlink_metadata(&alexs).is_err());
 }
+
+#[tokio::test]
+async fn song_request_waiting_for_pool_lets_go_when_member_removed() {
+    use crate::services::gate::gated_fs::Target;
+    use crate::services::gate::test_kit::TestGate;
+
+    let world = World::new(None);
+    let tg = TestGate::new(world.music(), world.members());
+    world.pool.set_gate_parts(tg.parts());
+    // Close the pool gate so linking after download lands parks holding nothing.
+    tg.checker.set_wait(Target::Pool, "pool offline", false);
+
+    let setup = setup(world);
+    let made = setup
+        .service
+        .create("alex", "ext-test-song-42", RequestQuality::Best, None)
+        .await
+        .expect("made");
+    assert_eq!(made.state, RequestState::Approved);
+    assert!(
+        eventually(|| !setup.fetcher.asked.lock().is_empty()).await,
+        "download ran"
+    );
+
+    // Member leaves while the request is waiting for the pool gate to open.
+    setup.world.family.remove_member("alex");
+    setup.service.close_member("alex").await;
+
+    // Reopen the pool gate: the waiting request wakes, sees withdrawal, and lets go of the file.
+    tg.checker.set_pass(Target::Pool);
+    let pooled = format!("{}/Artist/Album/42.flac", setup.world.pool.pool_root_path());
+    assert!(
+        eventually(|| !std::path::Path::new(&pooled).exists()).await,
+        "withdrawn request must let go of landed pool file once pool reopens"
+    );
+    let link = format!("{}/alex/Artist/Album/42.flac", setup.world.members());
+    assert!(std::fs::symlink_metadata(&link).is_err());
+    assert!(setup.world.pool.store().get(&pooled).is_none());
+}
+
+#[tokio::test]
+async fn request_promote_waits_holding_nothing_and_stops_when_withdrawn() {
+    use crate::services::gate::gated_fs::Target;
+    use crate::services::gate::test_kit::TestGate;
+
+    let world = World::new(None);
+    let tg = TestGate::new(world.music(), world.members());
+    world.pool.set_gate_parts(tg.parts());
+    music_to_shared(&world, "alex", Preset::Member, 3);
+    let setup = setup(world);
+
+    let pooled = setup.world.pool_file("Artist/Album/88.flac", 12);
+    let song = setup.catalog.song("test", "88").await.expect("a song");
+    setup
+        .world
+        .pool
+        .placed(&pooled, &song, "test", "88", &["sam".to_string()], false)
+        .await;
+
+    // Close MusicRoot so the promote request parks holding no pool claim or naming lock.
+    tg.checker.set_wait(Target::MusicRoot, "music offline", false);
+    let made = setup
+        .service
+        .create("alex", "ext-test-song-88", RequestQuality::Best, None)
+        .await
+        .expect("made");
+    assert_eq!(made.state, RequestState::Approved);
+    assert!(
+        eventually(|| tg.checker.checks_for(Target::MusicRoot) > 0).await,
+        "promote checked MusicRoot and parked"
+    );
+
+    // Pool claim and naming lock must be free while waiting.
+    let u = tg.mint_unlocked();
+    let lref = crate::services::gate::locks::LocksRef::from_unlocked(&u);
+    assert!(lref.try_pool_claim(&[&pooled]).is_some());
+    assert!(lref.try_naming_lock().is_some());
+
+    // Member leaves while parked: request stops without moving the file when MusicRoot reopens.
+    setup.world.family.remove_member("alex");
+    setup.service.close_member("alex").await;
+    tg.checker.set_pass(Target::MusicRoot);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        std::path::Path::new(&pooled).is_file(),
+        "withdrawn promote must not move the pool file"
+    );
+    assert_eq!(state_of(&setup, &made.id), RequestState::Cancelled);
+}
+
+#[tokio::test]
+async fn upgrade_request_deadline_extends_across_music_root_outage() {
+    use crate::services::gate::check::GateCancel;
+    use crate::services::gate::gated_fs::Target;
+    use crate::services::gate::test_kit::TestGate;
+
+    struct DelayedUpgradeFetcher {
+        ready: Mutex<Option<Result<(), String>>>,
+    }
+
+    #[async_trait]
+    impl RequestFetcher for DelayedUpgradeFetcher {
+        fn in_flight(&self, _: &str, _: &str) -> bool {
+            false
+        }
+        async fn song(&self, _: &str, _: &str, _: &str, _: RequestQuality, _: Option<&Song>) -> Fetched {
+            Fetched::Failed("unused".into())
+        }
+        async fn album(&self, _: &str, _: &str, _: &str) -> Vec<String> {
+            Vec::new()
+        }
+        fn upgrade(&self, _: &str, _: &str, _: &RequestFacts) -> bool {
+            true
+        }
+        fn upgrade_result(&self, _: &str) -> Option<Result<(), String>> {
+            self.ready.lock().clone()
+        }
+        async fn import(&self, _: &str, _: &str) -> Result<String, String> {
+            Err("unused".into())
+        }
+    }
+
+    let world = World::new(None);
+    let tg = TestGate::new(world.music(), world.members());
+    world.pool.set_gate_parts(tg.parts());
+    tg.checker.set_wait(Target::MusicRoot, "music offline", false);
+    let mut u_seed = tg.mint_unlocked();
+    let _ = tg
+        .gate
+        .check_now(&mut u_seed, Target::MusicRoot, &GateCancel::none())
+        .await;
+
+    let fetcher = Arc::new(DelayedUpgradeFetcher {
+        ready: Mutex::new(None),
+    });
+    let service = RequestService::with_timing(
+        RequestParts {
+            settings: world.settings.clone(),
+            family: world.family.clone(),
+            requests: Arc::new(RequestStore::in_memory()),
+            personal: Arc::new(PersonalLibrary::new(
+                world.settings.clone(),
+                world.family.clone(),
+                world.index.clone(),
+                world.pool.clone(),
+            )),
+            catalog: Arc::new(Catalog::default()),
+            fetcher: Arc::clone(&fetcher) as Arc<dyn RequestFetcher>,
+            stars: world.stars.clone(),
+            events: Arc::new(FamilyEvents::new()),
+            playlists: world.playlists.clone(),
+        },
+        RequestTiming {
+            poll: Duration::from_millis(10),
+            upgrade_wait: Duration::from_millis(40),
+        },
+    );
+
+    let made = service
+        .create(
+            "alex",
+            "shared-song-9",
+            RequestQuality::Flac,
+            Some(RequestKind::Upgrade),
+        )
+        .await
+        .expect("upgrade request created");
+    assert_eq!(made.state, RequestState::Approved);
+
+    // Wait longer than base upgrade_wait while MusicRoot is closed: must NOT time out.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        service.get(&made.id).expect("kept").state,
+        RequestState::Approved,
+        "upgrade_wait must extend across MusicRoot outage"
+    );
+
+    // Mark upgrade complete and reopen MusicRoot: request finishes as Done.
+    *fetcher.ready.lock() = Some(Ok(()));
+    tg.checker.set_pass(Target::MusicRoot);
+    let mut u_open = tg.mint_unlocked();
+    let _ = tg
+        .gate
+        .check_now(&mut u_open, Target::MusicRoot, &GateCancel::none())
+        .await;
+    assert!(
+        eventually(|| service.get(&made.id).expect("kept").state == RequestState::Done).await,
+        "upgrade request should complete as Done once MusicRoot reopens"
+    );
+}
