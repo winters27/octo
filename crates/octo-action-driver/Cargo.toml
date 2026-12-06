@@ -1,0 +1,18 @@
+[package]
+name = "octo-action-driver"
+description = "Closed state machine and in-memory ledger for library actions; no_std with alloc only."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# No doc examples; skipping the doctest pass also keeps it off the shared target dir.
+doctest = false
+
+[dependencies]
+octo-gate-ticket.workspace = true
+
+[lints]
+workspace = true

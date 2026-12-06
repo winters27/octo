@@ -13,6 +13,8 @@ pub mod error;
 pub mod fuzzy;
 pub(crate) mod kanji_forms;
 pub mod layout;
+#[cfg(test)]
+mod lint_canary;
 pub mod live_version;
 pub mod log_redaction;
 pub mod navidrome_artist_key;

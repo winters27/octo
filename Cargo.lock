@@ -2062,7 +2062,9 @@ dependencies = [
  "md-5",
  "mime_guess",
  "notify",
+ "octo-action-driver",
  "octo-core",
+ "octo-gate-ticket",
  "octo-library",
  "octo-media",
  "octo-store",
@@ -2092,6 +2094,13 @@ dependencies = [
  "uuid",
  "wiremock",
  "zip",
+]
+
+[[package]]
+name = "octo-action-driver"
+version = "2026.10.5"
+dependencies = [
+ "octo-gate-ticket",
 ]
 
 [[package]]

@@ -24,6 +24,7 @@ octo-media = { path = "crates/octo-media" }
 octo-library = { path = "crates/octo-library" }
 octo-store = { path = "crates/octo-store" }
 octo-gate-ticket = { path = "crates/octo-gate-ticket" }
+octo-action-driver = { path = "crates/octo-action-driver" }
 
 anyhow = "1"
 any_ascii = "0.3"

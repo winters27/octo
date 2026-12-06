@@ -7,6 +7,7 @@
 
 pub mod admin;
 pub mod family;
+pub mod gate;
 pub mod generated_playlist;
 pub mod genre;
 pub mod import;
@@ -37,6 +38,7 @@ use crate::config::{BindWarning, ConfigTree, bind};
 
 pub use admin::AdminSettings;
 pub use family::FamilySettings;
+pub use gate::GateSettings;
 pub use generated_playlist::GeneratedPlaylistSettings;
 pub use genre::{
     GenreEmptyBehavior, GenreFallbackSource, GenreMappingSettings, GenreMatchMode, GenreSettings,
@@ -93,11 +95,12 @@ pub struct AppSettings {
     pub prefetch: PrefetchSettings,
     pub listening: ListeningSettings,
     pub own_library: OwnLibrarySettings,
+    pub gate: GateSettings,
 }
 
 impl AppSettings {
     /// The configuration section names, in registration order.
-    pub const SECTIONS: [&'static str; 20] = [
+    pub const SECTIONS: [&'static str; 21] = [
         "Genre",
         "LibraryActions",
         "GeneratedPlaylists",
@@ -118,6 +121,7 @@ impl AppSettings {
         "Prefetch",
         "Listening",
         "OwnLibrary",
+        "Gate",
     ];
 
     /// Binds every section from the merged configuration. A value that does not convert
@@ -146,6 +150,7 @@ impl AppSettings {
             prefetch: bind_section(tree, "Prefetch", &mut warnings),
             listening: bind_section(tree, "Listening", &mut warnings),
             own_library: bind_section(tree, "OwnLibrary", &mut warnings),
+            gate: bind_section(tree, "Gate", &mut warnings),
         };
         // Navidrome's address is read without the spaces and trailing slashes it may have been
         // typed with, so every upstream URL Octo builds from it has one slash (a trailing slash

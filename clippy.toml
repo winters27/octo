@@ -4,10 +4,26 @@ allow-expect-in-tests = true
 allow-panic-in-tests = true
 allow-indexing-slicing-in-tests = true
 
+# Custom wakers execute on the thread that wakes them, so application code must not define one.
+# Clippy's disallowed-types does not lint trait impls (std::task::Wake / futures::task::ArcWake);
+# those impls are rejected workspace-wide by octo-gate-ticket's waker_impls AST test, while the
+# raw waker types and waker builders below are enforced directly by Clippy.
+disallowed-types = [
+    { path = "std::task::RawWaker", reason = "a custom waker runs on the sending thread; use runtime or ticket signals" },
+    { path = "std::task::RawWakerVTable", reason = "a custom waker runs on the sending thread; use runtime or ticket signals" },
+]
+
 # fancy-regex's replace methods panic when a pattern hits its backtracking limit. The scrub uses
 # try_replacen, which returns the error, and turns it into a removed line.
+# Custom waker builders and raw gate capability constructors are also disallowed outside reviewed
+# sites.
 disallowed-methods = [
     { path = "fancy_regex::Regex::replace", reason = "panics at the backtracking limit; use try_replacen" },
     { path = "fancy_regex::Regex::replace_all", reason = "panics at the backtracking limit; use try_replacen" },
     { path = "fancy_regex::Regex::replacen", reason = "panics at the backtracking limit; use try_replacen" },
+    { path = "futures::task::waker", reason = "an ArcWake waker runs on the sending thread; use runtime or ticket signals" },
+    { path = "futures::task::waker_ref", reason = "an ArcWake waker runs on the sending thread; use runtime or ticket signals" },
+    { path = "octo_gate_ticket::Unlocked::new", reason = "minting Unlocked is restricted to reviewed gate and driver entry points" },
+    { path = "octo_gate_ticket::LockOnly::new", reason = "minting LockOnly is restricted to reviewed gate child entry points" },
+    { path = "octo_gate_ticket::WakeTicket::new", reason = "minting WakeTicket is restricted to reviewed gate and record waker sites" },
 ]
