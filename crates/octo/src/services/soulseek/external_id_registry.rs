@@ -223,6 +223,10 @@ pub struct ExternalIdRegistry {
     /// first; at most [`Self::MAX_RECHECKS_WANTED`].
     rechecks_wanted: Mutex<IndexSet<String>>,
     /// Told when a song joins `rechecks_wanted`.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a worker's wake for new work, awaited at its own top"
+    )]
     recheck_wake: tokio::sync::Notify,
     /// Told after a pin lands, outside the registry's locks.
     pinned_listeners: Mutex<Vec<PinnedListener>>,
@@ -456,6 +460,11 @@ impl ExternalIdRegistry {
             kept_renders: AtomicUsize::new(0),
             file_writes: AtomicUsize::new(0),
             rechecks_wanted: Mutex::new(IndexSet::new()),
+            #[allow(
+                clippy::disallowed_types,
+                clippy::disallowed_methods,
+                reason = "a worker's wake for new work, awaited at its own top"
+            )]
             recheck_wake: tokio::sync::Notify::new(),
             pinned_listeners: Mutex::new(Vec::new()),
             other_takes,
@@ -2613,6 +2622,10 @@ impl ExternalIdRegistry {
         if !self.rechecks_wanted.lock().is_empty() {
             return;
         }
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "a worker's own wake, awaited at its top holding nothing"
+        )]
         self.recheck_wake.notified().await;
     }
 

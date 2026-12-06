@@ -69,6 +69,7 @@ pub struct LastFmRadioRefreshWorker {
     warmup: Option<Arc<LastFmRadioWarmupService>>,
     watched: Mutex<Watched>,
     /// Settings changes, subscribed at construction.
+    #[allow(clippy::disallowed_types, reason = "a settings or lookup broadcast")]
     changes: watch::Receiver<Arc<AppSettings>>,
     clock: Clock,
     /// What Last.fm takes: while it refuses the key, the stations a refresh carried over are not
@@ -167,10 +168,13 @@ impl LastFmRadioRefreshWorker {
     pub async fn watch_settings(self: Arc<Self>, stopping: CancellationToken) {
         let mut changes = self.changes.clone();
         loop {
-            tokio::select! {
-                biased;
-                () = stopping.cancelled() => return,
-                changed = changes.changed() => if changed.is_err() { return },
+            #[allow(clippy::disallowed_methods, reason = "a settings or lookup broadcast")]
+            {
+                tokio::select! {
+                    biased;
+                    () = stopping.cancelled() => return,
+                    changed = changes.changed() => if changed.is_err() { return },
+                }
             }
             let snapshot = changes.borrow_and_update().clone();
             self.on_settings_changed(&snapshot.last_fm);

@@ -24,6 +24,10 @@ const CAPACITY: usize = 100;
 
 pub struct LastFmRadioWarmupService {
     sender: mpsc::Sender<String>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a worker's inbox, received at the loop's top holding nothing"
+    )]
     receiver: tokio::sync::Mutex<mpsc::Receiver<String>>,
     /// The users waiting, compared ignoring case.
     queued: Mutex<HashSet<String>>,
@@ -34,6 +38,10 @@ pub struct LastFmRadioWarmupService {
 
 impl LastFmRadioWarmupService {
     pub fn new(streams: LastFmRadioStreamService, state: Arc<LastFmRadioStateStore>) -> Self {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "a worker's inbox, received at the loop's top holding nothing"
+        )]
         let (sender, receiver) = mpsc::channel(CAPACITY);
         LastFmRadioWarmupService {
             sender,
@@ -83,10 +91,16 @@ impl LastFmRadioWarmupService {
         loop {
             let username = {
                 let mut receiver = self.receiver.lock().await;
-                tokio::select! {
-                    biased;
-                    () = stopping.cancelled() => None,
-                    username = receiver.recv() => username,
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "a worker's inbox, received at the loop's top holding nothing"
+                )]
+                {
+                    tokio::select! {
+                        biased;
+                        () = stopping.cancelled() => None,
+                        username = receiver.recv() => username,
+                    }
                 }
             };
             let Some(username) = username else { break };

@@ -437,6 +437,10 @@ pub struct YouTubeResolver {
     /// than Octo. Taken back by a fresh answer and when the shim's or yt-dlp's version changes.
     shim_older: AtomicBool,
     /// Told on every answer the shim gives, but the loudness feed's and asks'.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a network fetch's or encoder's progress, never a root's result"
+    )]
     answered: tokio::sync::Notify,
     /// The client of the held completions feed: no timeout (a held request lasts a measurement),
     /// TCP keepalive so a dead connection is found.
@@ -548,6 +552,11 @@ impl YouTubeResolver {
             features: parking_lot::Mutex::new(ShimFeatures::Unknown),
             features_epoch: AtomicU64::new(0),
             shim_older: AtomicBool::new(false),
+            #[allow(
+                clippy::disallowed_types,
+                clippy::disallowed_methods,
+                reason = "a network fetch's or encoder's progress, never a root's result"
+            )]
             answered: tokio::sync::Notify::new(),
             feed_client: reqwest::Client::builder()
                 .no_gzip()
@@ -590,6 +599,10 @@ impl YouTubeResolver {
 
     /// Waits until the shim answers anything.
     pub async fn next_answer(&self) {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "a network fetch's or encoder's progress, never a root's result"
+        )]
         self.answered.notified().await;
     }
 

@@ -37,7 +37,12 @@ use octo_core::soulseek::{SoulseekRouting, StreamFacts};
 use octo_subsonic::subsonic_response_builder::IdRegistry;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
-use tokio::sync::{Notify, Semaphore, watch};
+#[allow(
+    clippy::disallowed_types,
+    reason = "a network fetch's or encoder's progress, never a root's result"
+)]
+use tokio::sync::Notify;
+use tokio::sync::{Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -295,6 +300,10 @@ impl FlightEnd {
 /// play's pick instead of searching again.
 #[derive(Default)]
 pub struct PickFlights {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a network fetch's or encoder's progress, never a root's result"
+    )]
     plays: Mutex<HashMap<String, (u64, watch::Receiver<Option<FlightEnd>>)>>,
     next: AtomicU64,
 }
@@ -303,6 +312,10 @@ impl PickFlights {
     /// Registers a play's pick of the song registered under `id`; it lands with
     /// [`PlayFlight::land`] (a flight dropped unlanded ends as [`FlightEnd::Busy`]).
     pub fn play(self: &Arc<Self>, id: &str) -> PlayFlight {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "a network fetch's or encoder's progress, never a root's result"
+        )]
         let (sender, receiver) = watch::channel(None);
         let generation = self.next.fetch_add(1, Ordering::SeqCst);
         self.plays.lock().insert(id.to_string(), (generation, receiver));
@@ -315,6 +328,10 @@ impl PickFlights {
     }
 
     /// The running play pick of the song registered under `id`, to join.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a network fetch's or encoder's progress, never a root's result"
+    )]
     pub fn joining(&self, id: &str) -> Option<watch::Receiver<Option<FlightEnd>>> {
         self.plays
             .lock()
@@ -358,6 +375,10 @@ impl Drop for PlayFlight {
 /// One of settle's flights, as its waiters hold it.
 #[derive(Clone)]
 struct Flight {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a network fetch's or encoder's progress, never a root's result"
+    )]
     end: watch::Receiver<Option<FlightEnd>>,
     /// Cancelled when the last waiter leaves before it landed: a flight still waiting for its
     /// gate then becomes a want instead.
@@ -367,6 +388,10 @@ struct Flight {
 }
 
 impl Flight {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a network fetch's or encoder's progress, never a root's result"
+    )]
     fn new(end: watch::Receiver<Option<FlightEnd>>) -> Self {
         Flight {
             end,
@@ -526,6 +551,10 @@ pub struct StreamSizeWarmer {
     source: Arc<dyn StreamFactsSource>,
     per_minute: PerMinute,
     queues: Mutex<Queues>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a network fetch's or encoder's progress, never a root's result"
+    )]
     wake: Notify,
     memo: Mutex<IndexMap<(String, String, Fact), u64>>,
     epoch_seen: AtomicU64,
@@ -537,9 +566,17 @@ pub struct StreamSizeWarmer {
     flights: Arc<PickFlights>,
     loudness: Mutex<LoudnessAsks>,
     /// Told when an ask waits to be sent.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a network fetch's or encoder's progress, never a root's result"
+    )]
     sends_wake: Notify,
     /// Told (with a stored permit) when the shim has work Octo waits on: a set answer that queued
     /// something, or a play's interest in a video.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a network fetch's or encoder's progress, never a root's result"
+    )]
     feed_wake: Notify,
     me: Weak<StreamSizeWarmer>,
     /// Settle's joins of a running flight, for tests that wait on one.
@@ -555,6 +592,11 @@ impl StreamSizeWarmer {
             source,
             per_minute: Arc::new(|| PER_MINUTE),
             queues: Mutex::new(Queues::default()),
+            #[allow(
+                clippy::disallowed_types,
+                clippy::disallowed_methods,
+                reason = "a network fetch's or encoder's progress, never a root's result"
+            )]
             wake: Notify::new(),
             memo: Mutex::new(IndexMap::new()),
             breaker: Mutex::new(Breaker::default()),
@@ -564,7 +606,17 @@ impl StreamSizeWarmer {
             settles: Mutex::new(HashMap::new()),
             flights: Arc::new(PickFlights::default()),
             loudness: Mutex::new(LoudnessAsks::default()),
+            #[allow(
+                clippy::disallowed_types,
+                clippy::disallowed_methods,
+                reason = "a network fetch's or encoder's progress, never a root's result"
+            )]
             sends_wake: Notify::new(),
+            #[allow(
+                clippy::disallowed_types,
+                clippy::disallowed_methods,
+                reason = "a network fetch's or encoder's progress, never a root's result"
+            )]
             feed_wake: Notify::new(),
             me: Weak::new(),
             #[cfg(test)]
@@ -927,9 +979,15 @@ impl StreamSizeWarmer {
                 if let Some(id) = self.next_turn() {
                     break id;
                 }
-                tokio::select! {
-                    () = token.cancelled() => return Ok(()),
-                    () = self.wake.notified() => {}
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "a network fetch's or encoder's progress, never a root's result"
+                )]
+                {
+                    tokio::select! {
+                        () = token.cancelled() => return Ok(()),
+                        () = self.wake.notified() => {}
+                    }
                 }
             };
             let per_minute = self.per_minute();
@@ -952,9 +1010,15 @@ impl StreamSizeWarmer {
             let Some(scout) = scout else {
                 // A scout is out: this one waits for its answer.
                 self.requeue_front(&id);
-                tokio::select! {
-                    () = token.cancelled() => return Ok(()),
-                    () = self.wake.notified() => {}
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "a network fetch's or encoder's progress, never a root's result"
+                )]
+                {
+                    tokio::select! {
+                        () = token.cancelled() => return Ok(()),
+                        () = self.wake.notified() => {}
+                    }
                 }
                 continue;
             };
@@ -1028,6 +1092,10 @@ impl StreamSizeWarmer {
                     if let Some(landed) = end.borrow().clone() {
                         return Some(landed);
                     }
+                    #[allow(
+                        clippy::disallowed_methods,
+                        reason = "a network fetch's or encoder's progress, never a root's result"
+                    )]
                     if end.changed().await.is_err() {
                         return None;
                     }
@@ -1081,6 +1149,10 @@ impl StreamSizeWarmer {
             self.want(id, true);
             return None;
         }
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "a network fetch's or encoder's progress, never a root's result"
+        )]
         let (sender, end) = watch::channel(None);
         let flight = Flight::new(end);
         self.settles.lock().insert(key.clone(), flight.clone());
@@ -1169,6 +1241,10 @@ impl StreamSizeWarmer {
             self.want(&raw.id, false);
             return None;
         };
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "a network fetch's or encoder's progress, never a root's result"
+        )]
         let (sender, end) = watch::channel(None);
         let flight = Flight::new(end);
         self.settles.lock().insert(key.clone(), flight.clone());
@@ -1483,10 +1559,16 @@ impl StreamSizeWarmer {
                             () = warmer.source.next_answer() => {}
                         }
                     } else {
-                        tokio::select! {
-                            () = token.cancelled() => return,
-                            () = warmer.sends_wake.notified() => {}
-                            () = warmer.source.next_answer() => {}
+                        #[allow(
+                            clippy::disallowed_methods,
+                            reason = "a network fetch's or encoder's progress, never a root's result"
+                        )]
+                        {
+                            tokio::select! {
+                                () = token.cancelled() => return,
+                                () = warmer.sends_wake.notified() => {}
+                                () = warmer.source.next_answer() => {}
+                            }
                         }
                     }
                 }
@@ -1519,10 +1601,16 @@ impl StreamSizeWarmer {
                         after = 0;
                         new_runs += 1;
                         if new_runs >= 2 {
-                            tokio::select! {
-                                () = token.cancelled() => break Ok(()),
-                                () = self.source.next_answer() => {}
-                                () = self.feed_wake.notified() => {}
+                            #[allow(
+                                clippy::disallowed_methods,
+                                reason = "a network fetch's or encoder's progress, never a root's result"
+                            )]
+                            {
+                                tokio::select! {
+                                    () = token.cancelled() => break Ok(()),
+                                    () = self.source.next_answer() => {}
+                                    () = self.feed_wake.notified() => {}
+                                }
                             }
                         }
                         self.resend_all();
@@ -1546,17 +1634,29 @@ impl StreamSizeWarmer {
                     }
                     after = after.max(done.seq);
                     if idle {
-                        tokio::select! {
-                            () = token.cancelled() => break Ok(()),
-                            () = self.feed_wake.notified() => {}
+                        #[allow(
+                            clippy::disallowed_methods,
+                            reason = "a network fetch's or encoder's progress, never a root's result"
+                        )]
+                        {
+                            tokio::select! {
+                                () = token.cancelled() => break Ok(()),
+                                () = self.feed_wake.notified() => {}
+                            }
                         }
                     }
                 }
                 Err(_) => {
-                    tokio::select! {
-                        () = token.cancelled() => break Ok(()),
-                        () = self.source.next_answer() => {}
-                        () = self.feed_wake.notified() => {}
+                    #[allow(
+                        clippy::disallowed_methods,
+                        reason = "a network fetch's or encoder's progress, never a root's result"
+                    )]
+                    {
+                        tokio::select! {
+                            () = token.cancelled() => break Ok(()),
+                            () = self.source.next_answer() => {}
+                            () = self.feed_wake.notified() => {}
+                        }
                     }
                     self.resend_all();
                 }
@@ -1595,7 +1695,10 @@ impl IdRegistry for StreamSizeWarmer {
             None
         };
         let inputs = context.inputs(next_video);
+        debug_assert!(!inputs.check_disk, "row_facts never stats disk");
         let (provider, external) = context.held.parse_song_id(song_id);
+        // `ServeContext::inputs` sets `check_disk: false`, so `held_file_for` performs zero disk
+        // stats and reads mappings without waiting while the initial load is running or failed.
         let held = context.held.held_file_for(&inputs, &provider, &external);
         let branch = serve_branch(&held, Some(&inputs), raw.not_provable);
         let judged = match branch {

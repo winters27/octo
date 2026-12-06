@@ -22,6 +22,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+#[allow(clippy::disallowed_types, reason = "a settings or lookup broadcast")]
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use tracing::{info, warn};
@@ -147,6 +148,7 @@ pub struct LastFmKey {
     marks: Mutex<Marks>,
     seq: AtomicU64,
     recheck: Mutex<Duration>,
+    #[allow(clippy::disallowed_types, reason = "a settings or lookup broadcast")]
     changed: Notify,
     path: Mutex<Option<PathBuf>>,
     /// Held from the snapshot through the write, so saves land in the order their snapshots were
@@ -161,6 +163,11 @@ impl LastFmKey {
             marks: Mutex::new(Marks::default()),
             seq: AtomicU64::new(0),
             recheck: Mutex::new(RECHECK),
+            #[allow(
+                clippy::disallowed_types,
+                clippy::disallowed_methods,
+                reason = "a settings or lookup broadcast"
+            )]
             changed: Notify::new(),
             path: Mutex::new(None),
             saving: Mutex::new(()),
@@ -377,6 +384,7 @@ impl LastFmKey {
 
     /// Wakes the probe: a mark was set or cleared, or marks were loaded.
     pub async fn changed(&self) {
+        #[allow(clippy::disallowed_methods, reason = "a settings or lookup broadcast")]
         self.changed.notified().await;
     }
 

@@ -125,6 +125,10 @@ impl ImitationLane {
                 }
                 let place = lane.next;
                 lane.next += 1;
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "a lane's turn; its owner never waits on a check"
+                )]
                 let (sender, receiver) = oneshot::channel();
                 lane.waiting.insert((fresh, place), sender);
                 receiver

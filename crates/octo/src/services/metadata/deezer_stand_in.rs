@@ -250,6 +250,7 @@ impl DeezerStandIn {
         let mut switches = self.reach.switches();
         let this = Arc::downgrade(self);
         tokio::spawn(async move {
+            #[allow(clippy::disallowed_methods, reason = "a settings or lookup broadcast")]
             while switches.changed().await.is_ok() {
                 let Some(this) = this.upgrade() else {
                     return;

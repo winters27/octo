@@ -38,6 +38,10 @@ impl LastFmRadioRefreshJob {
 /// keys, the keys compared ignoring case.
 pub struct LastFmRadioRefreshQueue {
     sender: mpsc::Sender<LastFmRadioRefreshJob>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a worker's inbox, received at the loop's top holding nothing"
+    )]
     receiver: tokio::sync::Mutex<mpsc::Receiver<LastFmRadioRefreshJob>>,
     queued: Mutex<HashSet<(bool, String)>>,
 }
@@ -52,6 +56,10 @@ impl LastFmRadioRefreshQueue {
     pub const CAPACITY: usize = 100;
 
     pub fn new() -> Self {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "a worker's inbox, received at the loop's top holding nothing"
+        )]
         let (sender, receiver) = mpsc::channel(Self::CAPACITY);
         LastFmRadioRefreshQueue {
             sender,
@@ -94,6 +102,10 @@ impl LastFmRadioRefreshQueue {
     /// The next job, or None once `cancellation_token` is canceled.
     pub async fn dequeue(&self, cancellation_token: &CancellationToken) -> Option<LastFmRadioRefreshJob> {
         let mut receiver = self.receiver.lock().await;
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "a worker's inbox, received at the loop's top holding nothing"
+        )]
         let job = tokio::select! {
             biased;
             () = cancellation_token.cancelled() => None,

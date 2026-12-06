@@ -24,6 +24,10 @@ use octo_core::settings::{
 use parking_lot::Mutex;
 use reqwest::header::CONTENT_TYPE;
 use serde_json::Value;
+#[allow(
+    clippy::disallowed_types,
+    reason = "a worker's wake for new work, awaited at its own top"
+)]
 use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
@@ -251,6 +255,10 @@ pub struct LastFmScrobbleService {
     gate: Mutex<Gate>,
     // Cuts the drain's wait short when a play arrives, so one listener resting for an hour
     // does not hold back everyone else's.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a worker's wake for new work, awaited at its own top"
+    )]
     wake: Notify,
     now_playing_in_flight: AtomicUsize,
     next_play: AtomicU64,
@@ -343,6 +351,11 @@ impl LastFmScrobbleService {
                 rate_limit_strikes: 0,
                 draining: false,
             }),
+            #[allow(
+                clippy::disallowed_types,
+                clippy::disallowed_methods,
+                reason = "a worker's wake for new work, awaited at its own top"
+            )]
             wake: Notify::new(),
             now_playing_in_flight: AtomicUsize::new(0),
             next_play: AtomicU64::new(0),
@@ -812,9 +825,15 @@ impl LastFmScrobbleService {
                 // A new play wakes the loop early; otherwise it rests until the pause ends,
                 // timed on the service's clock.
                 let rest = (self.time.sleep)(wait.to_std().unwrap_or_default());
-                tokio::select! {
-                    _ = self.wake.notified() => {}
-                    _ = rest => {}
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "a worker's own wake, awaited at its top holding nothing"
+                )]
+                {
+                    tokio::select! {
+                        _ = self.wake.notified() => {}
+                        _ = rest => {}
+                    }
                 }
                 continue;
             }

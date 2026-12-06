@@ -18,6 +18,7 @@ use octo_core::models::radio::{LastFmRadioPlay, LastFmRadioStation, LastFmRadioT
 use octo_core::settings::SettingsStore;
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[allow(clippy::disallowed_types, reason = "a rate limiter's or pace's wake")]
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -71,6 +72,7 @@ const STREAMED_KEPT: usize = 512;
 #[derive(Default)]
 pub struct StreamSlots {
     playing: Mutex<usize>,
+    #[allow(clippy::disallowed_types, reason = "a rate limiter's or pace's wake")]
     freed: Notify,
 }
 
@@ -79,6 +81,10 @@ impl StreamSlots {
     /// dropped.
     pub async fn take(&self, cap: impl Fn() -> usize) -> StreamSlot<'_> {
         loop {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a slot freed on a drop inside work that never checks"
+            )]
             let freed = self.freed.notified();
             {
                 let mut playing = self.playing.lock();
