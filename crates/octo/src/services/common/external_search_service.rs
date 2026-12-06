@@ -20,6 +20,9 @@ use tracing::{debug, info};
 
 use crate::services::i_music_metadata_service::{CatalogHit, IMusicMetadataService};
 use crate::services::last_fm::LastFmService;
+use crate::services::soulseek::ExternalIdRegistry;
+use crate::services::soulseek::soulseek_metadata_service::register_you_tube_row;
+use crate::services::you_tube::you_tube_music_client::{YouTubeMusicClient, YtmRow, song_and_routing};
 
 /// Rows built per query, regardless of how many the caller wants.
 ///
@@ -75,6 +78,12 @@ pub struct ExternalSearchService {
     last_fm: Option<Arc<LastFmService>>,
     /// Optional: how long a build waits for lengths, read at every build.
     settings: Option<Arc<SettingsStore>>,
+    /// YouTube Music's search, through the shim's `/ytm` endpoints: the one client the radio
+    /// shares, so discovery and radio spend one shim.
+    you_tube_music: Arc<YouTubeMusicClient>,
+    /// The registry YouTube rows are minted into: their ids are `make_short_id` of the routing
+    /// they arrive with, so the row plays, opens and stars like any outside song.
+    id_registry: Arc<ExternalIdRegistry>,
     /// The last finished builds, by query.
     recent_songs: Arc<RecentResults<Song>>,
     recent_albums: RecentResults<Album>,
@@ -90,6 +99,8 @@ impl ExternalSearchService {
         metadata: Arc<dyn IMusicMetadataService>,
         last_fm: Option<Arc<LastFmService>>,
         settings: Option<Arc<SettingsStore>>,
+        you_tube_music: Arc<YouTubeMusicClient>,
+        id_registry: Arc<ExternalIdRegistry>,
     ) -> Self {
         ExternalSearchService {
             song_builds: SupersedableBuildCoordinator::new(),
@@ -97,6 +108,8 @@ impl ExternalSearchService {
             metadata,
             last_fm,
             settings,
+            you_tube_music,
+            id_registry,
             recent_songs: Arc::new(RecentResults::new(RECENT_RESULTS_TTL, RECENT_RESULTS_MAX)),
             recent_albums: RecentResults::new(RECENT_RESULTS_TTL, RECENT_RESULTS_MAX),
             last_fm_answers: Arc::new(RecentResults::new(RECENT_RESULTS_TTL, RECENT_RESULTS_MAX)),
@@ -144,8 +157,10 @@ impl ExternalSearchService {
         }
         // Only the key, not the radio switch. Discovery in the search bar is a different
         // feature from radio, and gating it on EnableRadio made turning radio off empty
-        // the search results too. Without a key, or with one Last.fm refuses, the rows are
-        // Deezer's own song search.
+        // the search results too. Without a key, or with one Last.fm refuses, the catalog's rows
+        // are Deezer's own song search. The YouTube half needs no key: without one the build
+        // answers from YouTube Music beside Deezer's rows; with one, the catalogs keep their
+        // priority and YouTube Music supplements them.
         let last_fm = self.last_fm.clone().filter(|l| l.key_usable_for("track.search"));
 
         let key = key.to_string();
@@ -169,6 +184,10 @@ impl ExternalSearchService {
         let wait = subsonic.effective_search_duration_wait();
         let last_fm_wait = subsonic.effective_search_last_fm_wait();
         let query_text = query.to_string();
+        let you_tube = YouTubeSources {
+            music: Arc::clone(&self.you_tube_music),
+            registry: Arc::clone(&self.id_registry),
+        };
         let shared = BuildShared {
             key: key.clone(),
             last_fm_answers: Arc::clone(&self.last_fm_answers),
@@ -184,7 +203,7 @@ impl ExternalSearchService {
                 query.trim(),
                 move |token: CancellationToken| async move {
                     tokio::select! {
-                        (built, source) = build(query_text, last_fm, metadata, wait, last_fm_wait, shared, rows_done) => Ok((Arc::new(built), source)),
+                        (built, source) = build(query_text, last_fm, metadata, wait, last_fm_wait, you_tube, shared, rows_done) => Ok((Arc::new(built), source)),
                         () = token.cancelled() => Err(anyhow::anyhow!("The operation was canceled.")),
                     }
                 },
@@ -396,6 +415,7 @@ async fn build(
     metadata: Arc<dyn IMusicMetadataService>,
     duration_wait: Duration,
     last_fm_wait: Duration,
+    you_tube: YouTubeSources,
     shared: BuildShared,
     rows_done: RowsDone,
 ) -> (Vec<Song>, SongSource) {
@@ -407,10 +427,38 @@ async fn build(
         let (metadata, query) = (Arc::clone(&metadata), query.clone());
         tokio::spawn(async move { metadata.search_catalog_tracks(&query, BUILD_SIZE).await })
     });
-    let (collected, source) = song_rows(&query, last_fm.as_ref(), &metadata, last_fm_wait, &shared).await;
+    let (mut collected, source) = song_rows(&query, last_fm.as_ref(), &metadata, last_fm_wait, &shared).await;
     let searched = started.elapsed();
 
-    let mut songs = Vec::with_capacity(collected.len());
+    // The YouTube half: rows registered with its video and its length at once, deduped
+    // version-aware, in two blocks — the query's own rows and the rest. A catalog row the
+    // SONGS catalog's row covers is left out rather than minted: that row is the richer
+    // duplicate of the same recording (the video is pinned and the length is the video's
+    // own) and the songs catalog folds its own duplicates. A video row covers nothing: a
+    // video and a song are two different rows that never merge, and the catalog row keeps its
+    // own place beside them.
+    let (querys_own_rows, rest_rows) = you_tube_songs(&query, &you_tube).await;
+    if !(querys_own_rows.is_empty() && rest_rows.is_empty()) {
+        collected.retain(|(artist, title, _)| {
+            querys_own_rows
+                .iter()
+                .chain(rest_rows.iter())
+                .all(|row| !row.covers(artist, title))
+        });
+    }
+
+    // The query's own YouTube rows LEAD the answer, the catalog's rows follow, and the
+    // unrelated YouTube rows close. The order matters: with a Last.fm key the catalog half
+    // fills BUILD_SIZE pairs on its own (a thin track.search padded with the artist's top
+    // tracks), and rows appended BEHIND the catalog were what the BUILD_SIZE cut dropped — a
+    // keyed install answered 60 catalog placeholders and no YouTube row at all. Leading, the
+    // query's own rows (the answer the query is asking for, the upload first and the release
+    // beside it) cannot be pushed past the cut by any catalog bulk; without a key the catalog
+    // half is Deezer's own rows, led the same way.
+    let mut songs = Vec::with_capacity(querys_own_rows.len() + collected.len() + rest_rows.len());
+    for row in querys_own_rows {
+        songs.push(row.song);
+    }
     for (artist, title, seconds) in &collected {
         // A row from the catalog's own track search is that track: its length is the catalog's.
         let catalog = seconds.map(|seconds| (seconds, CatalogSource::Deezer));
@@ -423,6 +471,10 @@ async fn build(
             songs.push(hit);
         }
     }
+    for row in rest_rows {
+        songs.push(row.song);
+    }
+    songs.truncate(BUILD_SIZE as usize);
     let placed = started.elapsed();
     info!("External search '{query}' -> {} placeholder songs", songs.len());
 
@@ -513,6 +565,8 @@ async fn build(
 
 /// The artist and title of each row, deduped, at most [`BUILD_SIZE`]: Last.fm's, or Deezer's
 /// when Last.fm is late, has no working key or finds nothing (see [`build`]).
+/// The YouTube half joins whatever these rows are in [`build`]: when no catalog answers,
+/// it is the build's songs alone.
 async fn song_rows(
     query: &str,
     last_fm: Option<&Arc<LastFmService>>,
@@ -657,6 +711,234 @@ fn deduped(rows: impl Iterator<Item = (String, String, Option<i32>)>) -> Vec<(St
         }
     }
     collected
+}
+
+// ---- The YouTube half ----------------------------------------------------------------------
+
+/// The YouTube half's dependencies, into the build.
+#[derive(Clone)]
+struct YouTubeSources {
+    music: Arc<YouTubeMusicClient>,
+    registry: Arc<ExternalIdRegistry>,
+}
+
+/// Which of YouTube Music's two catalogs a row came from. A video and a song are two different
+/// things that never merge into one row, and the choice between them belongs to the user, not
+/// to the algorithm. So the merge rules and the answer's order both read this: only the songs
+/// catalog folds its own duplicates, and among the query's own rows the videos filter's come
+/// first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowOrigin {
+    /// YouTube Music's `songs` catalog: a release.
+    Songs,
+    /// YouTube Music's `videos` catalog: an upload.
+    Videos,
+}
+
+impl RowOrigin {
+    /// What the clients show on the row (`octoSuggestedBy`, the badge the radio answers made
+    /// a convention): the user sees what a row is — a YouTube Music song or a YouTube Music
+    /// video — and chooses between the two.
+    fn label(self) -> &'static str {
+        match self {
+            RowOrigin::Songs => "YouTube Music (song)",
+            RowOrigin::Videos => "YouTube Music (video)",
+        }
+    }
+}
+
+/// A YouTube Music row: the registered song, the video it was minted with, the catalog it came
+/// from, and whether it is the query's own row (a row the query's words name — see
+/// [`you_tube_songs`]). The song itself has no field for the catalog (the source label rides
+/// `suggested_by`, which nothing stores).
+struct YouTubeSong {
+    song: Song,
+    you_tube_id: Option<String>,
+    origin: RowOrigin,
+    /// Whether the row is the query's own: such rows lead the answer, ahead of the catalogs'
+    /// rows, so the BUILD_SIZE cut — which the catalog half alone can fill on a keyed install
+    /// — cannot drop them. The dedup keeps the winner's flag: rows arrive with the query's own
+    /// first, so a fold always merges a later row into an earlier one.
+    matched: bool,
+}
+
+/// The YouTube half of a search: YouTube Music's `songs` and `videos` filters asked at once,
+/// the rows that match the query first with the videos filter's rows ahead of the songs
+/// catalog's (the upload the query means is the answer, ahead of the release of the same
+/// recording). Every row is registered with its video and its length at once, carries its
+/// catalog's label, and the version-aware dedup folds only what it may: the songs catalog's
+/// own duplicates. A shim that cannot answer — 502 `ytm_failed`, 503 busy, unreachable — leaves
+/// no rows: the search still answers from its other sources (degradation, not panic).
+///
+/// The rows come back as the query's own and the rest: the query's own lead the answer, ahead
+/// of the catalogs' rows, so no catalog bulk can push them past the BUILD_SIZE cut (a keyed
+/// install's catalog fills the cut on its own, and rows appended behind it answered nothing).
+async fn you_tube_songs(query: &str, sources: &YouTubeSources) -> (Vec<YouTubeSong>, Vec<YouTubeSong>) {
+    // Both filters at once: the songs catalog answers releases, the videos one uploads, and
+    // the song asked for can sit in either (measured: K3KHA - Lost in Sound is only in
+    // videos). A filter the shim could not answer is no rows from it, never a failure.
+    let (songs, videos) = tokio::join!(
+        sources.music.search(query, "songs"),
+        sources.music.search(query, "videos"),
+    );
+    let (exact, rest) = split_ytm_rows(
+        query,
+        songs.unwrap_or_default().unwrap_or_default(),
+        videos.unwrap_or_default().unwrap_or_default(),
+    );
+    // The query's own rows are the exact rows: the rows before `rest` begins.
+    let querys_own = exact.len();
+    let rows = exact.into_iter().chain(rest);
+    let registered = rows
+        .enumerate()
+        .map(|(index, (row, origin))| {
+            let (song, routing) = song_and_routing(&row);
+            let you_tube_id = routing.you_tube_id.clone();
+            let mut song = register_you_tube_row(&sources.registry, (song, routing));
+            song.suggested_by = Some(origin.label().to_string());
+            YouTubeSong {
+                song,
+                you_tube_id,
+                origin,
+                matched: index < querys_own,
+            }
+        })
+        .collect();
+    dedupe_you_tube_songs(registered)
+        .into_iter()
+        .partition(|row| row.matched)
+}
+
+/// Splits the two catalogs' answers into the rows that are the query's own song and the rest.
+/// Among the query's own rows the videos filter's come first, the songs catalog's after them:
+/// a video and a song of the same recording are two different rows, and the upload the query
+/// means is the answer ahead of the release of it. The rest keep the index-by-index interleave:
+/// songs[i] before videos[i], row by row.
+fn split_ytm_rows(
+    query: &str,
+    songs: Vec<YtmRow>,
+    videos: Vec<YtmRow>,
+) -> (Vec<(YtmRow, RowOrigin)>, Vec<(YtmRow, RowOrigin)>) {
+    let mut exact_videos = Vec::new();
+    let mut exact_songs = Vec::new();
+    let mut rest = Vec::new();
+    for i in 0..songs.len().max(videos.len()) {
+        for (rows, origin) in [(&songs, RowOrigin::Songs), (&videos, RowOrigin::Videos)] {
+            let Some(row) = rows.get(i) else {
+                continue;
+            };
+            if !row_matches_query(query, row) {
+                rest.push((row.clone(), origin));
+            } else if origin == RowOrigin::Videos {
+                exact_videos.push((row.clone(), origin));
+            } else {
+                exact_songs.push((row.clone(), origin));
+            }
+        }
+    }
+    (exact_videos.into_iter().chain(exact_songs).collect(), rest)
+}
+
+/// Whether a row is the query's own song: the query's key names one of the row's artists and
+/// the row's title.
+fn row_matches_query(query: &str, row: &YtmRow) -> bool {
+    let query_key = SongIdentity::key(query);
+    let artist_hit = row.artists.iter().any(|artist| {
+        let key = SongIdentity::key(artist);
+        !key.is_empty() && query_key.contains(&key)
+    });
+    artist_hit && query_key.contains(&SongIdentity::key(&row.title))
+}
+
+/// How far apart two rows' lengths may be and still be one recording in the songs catalog's
+/// own dedup.
+const SAME_RECORDING_WITHIN_SECONDS: i32 = 8;
+
+impl YouTubeSong {
+    /// Whether this row is the songs catalog's own row of the catalog row `artist - title`:
+    /// a song row covers its catalog twin (the richer duplicate of the same recording — the
+    /// video is pinned and the length is the video's own), while a video row covers nothing: a
+    /// video and a song never merge, so the catalog row keeps its own place beside them.
+    /// Versions keep their own rows (`match_key` is versioned).
+    fn covers(&self, artist: &str, title: &str) -> bool {
+        self.origin == RowOrigin::Songs
+            && SongIdentity::match_key(&self.song.artist, &self.song.title)
+                .eq_ignore_ascii_case(&SongIdentity::match_key(artist, title))
+    }
+}
+
+/// Whether two YouTube Music rows are one recording: the very same upload (the same
+/// `videoId`), or — inside the songs catalog alone — a shared ISRC, the same MusicBrainz
+/// recording, or the same versioned `match_key` with lengths within
+/// [`SAME_RECORDING_WITHIN_SECONDS`] when both are known. Everything else stays apart: a
+/// YouTube Music video and a YouTube Music song are two different rows, whatever the same
+/// recording's length in each says. Versions stay apart in every catalog: an Extended Mix, a
+/// Live take or a radio edit is its own row.
+fn same_recording(kept: &YouTubeSong, item: &YouTubeSong) -> bool {
+    // The same upload seen from both filters is one row: literally the same video.
+    if let (Some(a), Some(b)) = (kept.you_tube_id.as_deref(), item.you_tube_id.as_deref())
+        && !a.is_empty()
+        && a == b
+    {
+        return true;
+    }
+    // Only the songs catalog folds its own duplicates; every other pair is two rows.
+    if kept.origin != RowOrigin::Songs || item.origin != RowOrigin::Songs {
+        return false;
+    }
+    // A shared ISRC, or the same MusicBrainz recording.
+    if SongIdentity::shares_isrc(kept.song.isrc.as_deref(), item.song.isrc.as_deref()) {
+        return true;
+    }
+    if let (Some(a), Some(b)) = (
+        kept.song.music_brainz_recording_id.as_deref(),
+        item.song.music_brainz_recording_id.as_deref(),
+    ) && !a.is_empty()
+        && a.eq_ignore_ascii_case(b)
+    {
+        return true;
+    }
+    // The same versioned key, with lengths close enough when both are known.
+    let kept_key = SongIdentity::match_key(&kept.song.artist, &kept.song.title);
+    let item_key = SongIdentity::match_key(&item.song.artist, &item.song.title);
+    if !kept_key.eq_ignore_ascii_case(&item_key) {
+        return false;
+    }
+    match (kept.song.duration, item.song.duration) {
+        (Some(a), Some(b)) => (a - b).abs() <= SAME_RECORDING_WITHIN_SECONDS,
+        _ => true,
+    }
+}
+
+/// Folds the duplicate rows: the first of a set of duplicates wins, keeps its video, its
+/// length and its catalog's label (a video a row was minted with is never replaced), and
+/// takes what it lacks — the ISRC, the MusicBrainz recording, a blank album — from the rows
+/// folded into it.
+fn dedupe_you_tube_songs(rows: Vec<YouTubeSong>) -> Vec<YouTubeSong> {
+    let mut kept: Vec<YouTubeSong> = Vec::new();
+    for row in rows {
+        match kept.iter_mut().find(|existing| same_recording(existing, &row)) {
+            Some(existing) => {
+                if existing.you_tube_id.is_none() {
+                    existing.you_tube_id = row.you_tube_id;
+                }
+                if existing.song.duration.is_none() {
+                    existing.song.duration = row.song.duration;
+                }
+                if existing.song.album.is_empty() {
+                    existing.song.album = row.song.album.clone();
+                }
+                if existing.song.isrc.is_none() {
+                    existing.song.isrc = row.song.isrc.clone();
+                }
+                if existing.song.music_brainz_recording_id.is_none() {
+                    existing.song.music_brainz_recording_id = row.song.music_brainz_recording_id.clone();
+                }
+            }
+            None => kept.push(row),
+        }
+    }
+    kept
 }
 
 /// Who waits for each query's row lookups: album ownership reads its tracklists from the same
