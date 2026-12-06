@@ -156,6 +156,54 @@ pub enum EditScope {
     },
 }
 
+/// Enforces canonical symlink containment for a lexically verified path inside a `PersonalOnly`
+/// root, blocking both leaf symlinks and symlinked ancestor directories that escape the member's
+/// personal folder (unless the target is an authorized FamilyPool entry owned by `user`).
+pub(crate) fn check_canonical_personal_scope(
+    full: &str,
+    user: &str,
+    root: &str,
+    pool: Option<&crate::services::family::FamilyPool>,
+) -> Result<(), &'static str> {
+    if std::fs::symlink_metadata(full).is_ok() {
+        let Ok(canon_target) = std::fs::canonicalize(full) else {
+            return Err(OWNER_ONLY_SHARED);
+        };
+        let target_str = canon_target.to_string_lossy();
+        let inside_member_root = std::fs::canonicalize(root)
+            .ok()
+            .is_some_and(|canon_root| is_inside(&target_str, &canon_root.to_string_lossy()));
+        let inside_pool = pool.is_some_and(|pool| {
+            pool.is_pooled_for(user, full).is_some()
+                && std::fs::canonicalize(pool.pool_root_path())
+                    .ok()
+                    .is_some_and(|canon_pool| is_inside(&target_str, &canon_pool.to_string_lossy()))
+        });
+        if !inside_member_root && !inside_pool {
+            return Err(OWNER_ONLY_SHARED);
+        }
+        return Ok(());
+    }
+    if let Ok(canon_root) = std::fs::canonicalize(root) {
+        let canon_root_str = canon_root.to_string_lossy();
+        let mut cursor = Path::new(full).parent();
+        while let Some(ancestor) = cursor {
+            if std::fs::symlink_metadata(ancestor).is_ok() {
+                let Ok(canon_anc) = std::fs::canonicalize(ancestor) else {
+                    return Err(OWNER_ONLY_SHARED);
+                };
+                let anc_str = canon_anc.to_string_lossy();
+                if canon_anc != canon_root && !is_inside(&anc_str, &canon_root_str) {
+                    return Err(OWNER_ONLY_SHARED);
+                }
+                break;
+            }
+            cursor = ancestor.parent();
+        }
+    }
+    Ok(())
+}
+
 /// Refusal message returned (with zero path echo) when a `PersonalOnly` caller targets a song or
 /// path outside their own personal library.
 pub const OWNER_ONLY_SHARED: &str = "Only the server owner can change songs in the shared library.";
@@ -414,27 +462,8 @@ impl LibraryEditService {
         if !is_inside(&full, root) {
             return Err(OWNER_ONLY_SHARED.to_string());
         }
-        if let Ok(meta) = std::fs::symlink_metadata(&full)
-            && meta.file_type().is_symlink()
-        {
-            let Ok(canon_target) = std::fs::canonicalize(&full) else {
-                return Err(OWNER_ONLY_SHARED.to_string());
-            };
-            let target_str = canon_target.to_string_lossy();
-            let inside_member_root = std::fs::canonicalize(root)
-                .ok()
-                .is_some_and(|canon_root| is_inside(&target_str, &canon_root.to_string_lossy()));
-            let inside_pool = self.pool.get().is_some_and(|pool| {
-                pool.is_pooled_for(user, &full).is_some()
-                    && std::fs::canonicalize(pool.pool_root_path())
-                        .ok()
-                        .is_some_and(|canon_pool| is_inside(&target_str, &canon_pool.to_string_lossy()))
-            });
-            if !inside_member_root && !inside_pool {
-                return Err(OWNER_ONLY_SHARED.to_string());
-            }
-        }
-        Ok(())
+        check_canonical_personal_scope(&full, user, root, self.pool.get().map(Arc::as_ref))
+            .map_err(str::to_string)
     }
 
     /// Detaches a pooled symlink before acquiring `write_gate` (strict lock order).
@@ -2761,5 +2790,54 @@ mod tests {
         marks.mark();
         marks.mark();
         assert!(snapshot.is_stale());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn personal_scope_blocks_ancestor_directory_and_leaf_symlink_escapes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let shared = dir.path().join("shared");
+        let member_root = dir.path().join("members").join("sam");
+        std::fs::create_dir_all(&shared).expect("shared dir");
+        std::fs::create_dir_all(&member_root).expect("member dir");
+
+        let shared_song = shared.join("song.mp3");
+        std::fs::write(&shared_song, b"shared").expect("shared song");
+
+        let own_song = member_root.join("own.mp3");
+        std::fs::write(&own_song, b"own").expect("own song");
+
+        let root_str = member_root.to_string_lossy().into_owned();
+
+        // Regular file inside member root is allowed.
+        assert!(check_canonical_personal_scope(&own_song.to_string_lossy(), "sam", &root_str, None).is_ok());
+
+        // Leaf symlink pointing outside member root (not pooled) is blocked.
+        let leaf_link = member_root.join("leaf-escape.mp3");
+        std::os::unix::fs::symlink(&shared_song, &leaf_link).expect("leaf symlink");
+        assert!(
+            check_canonical_personal_scope(&leaf_link.to_string_lossy(), "sam", &root_str, None).is_err()
+        );
+
+        // Broken leaf symlink inside member root is blocked.
+        let broken_link = member_root.join("broken.mp3");
+        std::os::unix::fs::symlink(shared.join("missing.mp3"), &broken_link).expect("broken symlink");
+        assert!(
+            check_canonical_personal_scope(&broken_link.to_string_lossy(), "sam", &root_str, None).is_err()
+        );
+
+        // Ancestor directory symlink pointing outside member root is blocked for BOTH an
+        // existing regular file inside it AND a not-yet-existing target inside it.
+        let dir_link = member_root.join("album-link");
+        std::os::unix::fs::symlink(&shared, &dir_link).expect("dir symlink");
+        let existing_via_dir = dir_link.join("song.mp3");
+        assert!(
+            check_canonical_personal_scope(&existing_via_dir.to_string_lossy(), "sam", &root_str, None)
+                .is_err()
+        );
+        let new_via_dir = dir_link.join("new.mp3");
+        assert!(
+            check_canonical_personal_scope(&new_via_dir.to_string_lossy(), "sam", &root_str, None).is_err()
+        );
     }
 }

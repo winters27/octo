@@ -32,7 +32,7 @@ use super::library_action_journal::{
 };
 use super::library_action_policy::LibraryActionPolicy;
 use super::library_action_quarantine::LibraryActionQuarantine;
-use super::library_edit_service::{EditScope, OWNER_ONLY_SHARED};
+use super::library_edit_service::{EditScope, OWNER_ONLY_SHARED, check_canonical_personal_scope};
 use super::navidrome_song_path_resolver::{get_full_path, is_inside};
 use super::notice_queue::NoticeQueue;
 use super::rejections::RejectionStore;
@@ -760,27 +760,7 @@ impl LibraryActionExecutor {
         if !is_inside(&full, root) {
             return Err(OWNER_ONLY_SHARED);
         }
-        if let Ok(meta) = std::fs::symlink_metadata(&full)
-            && meta.file_type().is_symlink()
-        {
-            let Ok(canon_target) = std::fs::canonicalize(&full) else {
-                return Err(OWNER_ONLY_SHARED);
-            };
-            let target_str = canon_target.to_string_lossy();
-            let inside_member_root = std::fs::canonicalize(root)
-                .ok()
-                .is_some_and(|canon_root| is_inside(&target_str, &canon_root.to_string_lossy()));
-            let inside_pool = self.pool.get().is_some_and(|pool| {
-                pool.is_pooled_for(user, &full).is_some()
-                    && std::fs::canonicalize(pool.pool_root_path())
-                        .ok()
-                        .is_some_and(|canon_pool| is_inside(&target_str, &canon_pool.to_string_lossy()))
-            });
-            if !inside_member_root && !inside_pool {
-                return Err(OWNER_ONLY_SHARED);
-            }
-        }
-        Ok(())
+        check_canonical_personal_scope(&full, user, root, self.pool.get().map(Arc::as_ref))
     }
 
     /// Judges every Better quality of a file a heart kept by that heart's own gate, and reads what

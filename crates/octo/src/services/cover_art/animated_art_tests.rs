@@ -540,3 +540,22 @@ async fn a_request_joining_a_sweep_lookup_turns_it_urgent() {
     assert!(background.is_now(), "the running lookup reads interactively now");
     assert_eq!(covers.urgent.lock().len(), 1, "one lookup, one lane");
 }
+
+#[test]
+fn is_still_rejects_authority_confusion_and_non_https_urls() {
+    assert!(is_still("https://is1-ssl.mzstatic.com/image/thumb/a.jpg"));
+    assert!(is_still("https://IS2-SSL.MZSTATIC.COM/image/thumb/a.jpg"));
+    for bad in [
+        "https://attacker.com?.mzstatic.com",
+        "https://attacker.com#.mzstatic.com",
+        "https://attacker.com?.mzstatic.com/a.jpg",
+        "https://.mzstatic.com/a.jpg",
+        "https://mzstatic.com/a.jpg",
+        "https://user:pass@is1-ssl.mzstatic.com/a.jpg",
+        "https://is1-ssl.mzstatic.com:8443/a.jpg",
+        "http://is1-ssl.mzstatic.com/a.jpg",
+        "https://evilmzstatic.com/a.jpg",
+    ] {
+        assert!(!is_still(bad), "should reject {bad}");
+    }
+}
