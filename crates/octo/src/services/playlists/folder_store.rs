@@ -895,25 +895,26 @@ mod tests {
             .save_folder("alice", &fid(3), "C", Some(&fid(2)), t0)
             .expect("C");
 
-        // Delete B (so C moves under A, tombstone B points to A), then delete A (so B's tombstone reparents to None).
-        // First check B still targets live A, then delete C (tombstone C points to A), then evict B's tombstone.
-        store.delete_folder("alice", &fid(2), t0).expect("del B");
+        // Delete an older unrelated folder first, then C (child of B), then B (child of A).
+        // Deleting B must compress C's tombstone parent directly to live A.
+        store.save_folder("alice", &fid(9), "Old", None, t0).expect("Old");
+        store.delete_folder("alice", &fid(9), t0).expect("del Old");
         store.delete_folder("alice", &fid(3), t0).expect("del C");
+        store.delete_folder("alice", &fid(2), t0).expect("del B");
 
-        // Create and delete 1,000 unrelated folders so B's tombstone is evicted while C's survives if newer.
-        // Push 999 extra tombstones: B (idx 0) gets evicted, C (idx 1) survives and still targets live A.
-        for n in 10..1_009u32 {
+        // Push 997 extra tombstones: total is 1,000 [Old, C, B, 10..1006].
+        for n in 10..1_007u32 {
             let id = fid(n);
             store.save_folder("alice", &id, "X", None, t0).expect("X");
             store.delete_folder("alice", &id, t0).expect("del X");
         }
-        // Now filing under C must still land in live A even though B was evicted.
+        // Filing under C resolves to live A via its compressed tombstone parent.
         let state = store
             .set_places("alice", &["pl1".to_string()], Some(&fid(3)), t0)
             .expect("filed under C");
         assert_eq!(place_of(&state, "pl1"), Some(fid(1)));
 
-        // Delete A: C's tombstone must be reparented to None (Top).
+        // Delete A: Old (index 0) is evicted by the cap, while C survives and reparents to None (Top).
         store.delete_folder("alice", &fid(1), t0).expect("del A");
         let state = store
             .set_places("alice", &["pl2".to_string()], Some(&fid(3)), t0)

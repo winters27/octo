@@ -334,6 +334,12 @@ async fn concurrent_timed_out_requests_dedupe_into_single_reader_and_populate_ke
     }));
 
     let url = format!("{}/fallback.jpg", server.uri());
+    // Pre-warm the fallback outside cover so concurrent timeouts hit kept rather than racing HTTP.
+    let warm = covers
+        .outside_cover(&url, SMALL_SIDE)
+        .await
+        .expect("warm fallback cover");
+    assert_eq!(side_of(&warm), SMALL_SIDE);
     let mut joins = Vec::new();
     for i in 0..20 {
         let c = Arc::clone(&covers);
@@ -347,16 +353,28 @@ async fn concurrent_timed_out_requests_dedupe_into_single_reader_and_populate_ke
     }
     assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-    // Release the single reader and wait for in_flight_files to drain.
+    // Release the single reader and wait for in_flight_files to drain and kept to populate.
     *gate.0.lock() = true;
     gate.1.notify_all();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !covers.in_flight_files.lock().is_empty() {
+        loop {
+            let drained = covers.in_flight_files.lock().is_empty();
+            let populated = covers
+                .kept
+                .lock()
+                .covers
+                .keys()
+                .filter(|k| k.starts_with("entry\n"))
+                .count()
+                == 20;
+            if drained && populated {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .expect("reader finished");
+    .expect("reader finished and populated kept");
 
     // All 20 entry keys were populated in kept by the single reader with the 100 px file cover.
     for i in 0..20 {

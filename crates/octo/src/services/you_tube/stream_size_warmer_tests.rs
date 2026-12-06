@@ -1110,7 +1110,7 @@ struct PanickingOrHeldShim {
 impl StreamFactsSource for PanickingOrHeldShim {
     async fn facts(&self, _video_id: &str) -> Lookup<StreamFacts> {
         self.facts_calls.fetch_add(1, Ordering::SeqCst);
-        self.facts_started.notify_waiters();
+        self.facts_started.notify_one();
         self.facts_gate.notified().await;
         Lookup::Found(StreamFacts {
             seconds: Some(210),
@@ -1210,7 +1210,7 @@ async fn concurrent_facts_flight_joins_existing_flight_even_when_gate_is_full() 
     let t2 = tokio::spawn(async move { w2.settle_now(&id2, Duration::from_secs(5)).await });
     until(|| warmer.joins.load(Ordering::SeqCst) == 1).await;
 
-    facts_gate.notify_waiters();
+    facts_gate.notify_one();
     t1.await.expect("t1");
     t2.await.expect("t2");
     drop(held_permits);

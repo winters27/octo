@@ -246,7 +246,13 @@ async fn waiting_is_capped_and_dedupes_preserving_max_attempts() {
     rows.waiting.lock().insert("dup".into(), 5);
     let r1 = Arc::clone(&rows);
     let t = tokio::spawn(async move { r1.forget(vec!["dup".into(), "dup".into()]).await });
-    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !rows.waiting.lock().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("forget drained waiting");
     // Simulate a concurrent caller re-enqueuing "dup" with attempt 0 while t is in flight.
     rows.waiting.lock().insert("dup".into(), 0);
     let done = t.await.expect("join");
@@ -259,9 +265,16 @@ async fn waiting_is_capped_and_dedupes_preserving_max_attempts() {
 
     // Verify MAX_WAITING cap when concurrent entries push waiting above the limit.
     let rows2 = Arc::new(rows_for(&server.uri()));
+    rows2.waiting.lock().insert("dup".into(), 0);
     let r2 = Arc::clone(&rows2);
     let t2 = tokio::spawn(async move { r2.forget(vec!["dup".into()]).await });
-    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !rows2.waiting.lock().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("forget2 drained waiting");
     {
         let mut waiting = rows2.waiting.lock();
         for i in 0..(MAX_WAITING + 15) {
