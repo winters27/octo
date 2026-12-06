@@ -3,18 +3,16 @@ use octo_gate_ticket::quiet::{QuietHold, QuietLevel};
 
 struct Key;
 
+fn assert_send<T: Send>(_value: T) {}
+
 fn bad_mutex_guard(mutex: &'static DataMutex<u32, Key>) {
     let guard = mutex.lock(&Key);
-    let _ = std::thread::spawn(move || {
-        let _ = *guard;
-    });
+    assert_send(guard);
 }
 
 fn bad_quiet_hold() {
     let hold = QuietHold::new(QuietLevel::Guarded);
-    let _ = std::thread::spawn(move || {
-        let _ = hold.level();
-    });
+    assert_send(hold);
 }
 
 fn main() {

@@ -826,12 +826,12 @@ impl RootDir {
     }
 
     #[cfg(unix)]
-    pub(super) fn unix(&self) -> &unix::UnixRootDir {
+    fn unix(&self) -> &unix::UnixRootDir {
         &self.inner
     }
 
     #[cfg(not(unix))]
-    pub(super) fn portable(&self) -> &portable::PortableRootDir {
+    fn portable(&self) -> &portable::PortableRootDir {
         &self.inner
     }
 

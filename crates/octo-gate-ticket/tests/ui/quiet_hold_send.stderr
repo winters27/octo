@@ -1,44 +1,36 @@
 error[E0277]: `std::sync::MutexGuard<'_, u32>` cannot be sent between threads safely
-  --> tests/ui/quiet_hold_send.rs:8:32
+  --> tests/ui/quiet_hold_send.rs:10:17
    |
- 8 |       let _ = std::thread::spawn(move || {
-   |               ------------------ ^------
-   |               |                  |
-   |  _____________|__________________within this `{closure@$DIR/tests/ui/quiet_hold_send.rs:8:32: 8:39}`
-   | |             |
-   | |             required by a bound introduced by this call
- 9 | |         let _ = *guard;
-10 | |     });
-   | |_____^ `std::sync::MutexGuard<'_, u32>` cannot be sent between threads safely
+10 |     assert_send(guard);
+   |     ----------- ^^^^^ `std::sync::MutexGuard<'_, u32>` cannot be sent between threads safely
+   |     |
+   |     required by a bound introduced by this call
    |
-   = help: within `{closure@$DIR/tests/ui/quiet_hold_send.rs:8:32: 8:39}`, the trait `Send` is not implemented for `std::sync::MutexGuard<'_, u32>`
+   = help: within `DataMutexGuard<'_, u32>`, the trait `Send` is not implemented for `std::sync::MutexGuard<'_, u32>`
 note: required because it appears within the type `DataMutexGuard<'_, u32>`
   --> src/thread.rs
    |
    | pub struct DataMutexGuard<'a, T> {
    |            ^^^^^^^^^^^^^^
-note: required because it's used within this closure
-  --> tests/ui/quiet_hold_send.rs:8:32
+note: required by a bound in `assert_send`
+  --> tests/ui/quiet_hold_send.rs:6:19
    |
- 8 |     let _ = std::thread::spawn(move || {
-   |                                ^^^^^^^
-note: required by a bound in `spawn`
-  --> $RUST/std/src/thread/functions.rs
+ 6 | fn assert_send<T: Send>(_value: T) {}
+   |                   ^^^^ required by this bound in `assert_send`
+help: consider dereferencing here
+   |
+10 |     assert_send(*guard);
+   |                 +
 
 error[E0277]: `*const ()` cannot be sent between threads safely
-  --> tests/ui/quiet_hold_send.rs:8:32
+  --> tests/ui/quiet_hold_send.rs:10:17
    |
- 8 |       let _ = std::thread::spawn(move || {
-   |               ------------------ ^------
-   |               |                  |
-   |  _____________|__________________within this `{closure@$DIR/tests/ui/quiet_hold_send.rs:8:32: 8:39}`
-   | |             |
-   | |             required by a bound introduced by this call
- 9 | |         let _ = *guard;
-10 | |     });
-   | |_____^ `*const ()` cannot be sent between threads safely
+10 |     assert_send(guard);
+   |     ----------- ^^^^^ `*const ()` cannot be sent between threads safely
+   |     |
+   |     required by a bound introduced by this call
    |
-   = help: within `{closure@$DIR/tests/ui/quiet_hold_send.rs:8:32: 8:39}`, the trait `Send` is not implemented for `*const ()`
+   = help: within `DataMutexGuard<'_, u32>`, the trait `Send` is not implemented for `*const ()`
 note: required because it appears within the type `PhantomData<*const ()>`
   --> $RUST/core/src/marker.rs
 note: required because it appears within the type `QuietHold`
@@ -51,28 +43,25 @@ note: required because it appears within the type `DataMutexGuard<'_, u32>`
    |
    | pub struct DataMutexGuard<'a, T> {
    |            ^^^^^^^^^^^^^^
-note: required because it's used within this closure
-  --> tests/ui/quiet_hold_send.rs:8:32
+note: required by a bound in `assert_send`
+  --> tests/ui/quiet_hold_send.rs:6:19
    |
- 8 |     let _ = std::thread::spawn(move || {
-   |                                ^^^^^^^
-note: required by a bound in `spawn`
-  --> $RUST/std/src/thread/functions.rs
+ 6 | fn assert_send<T: Send>(_value: T) {}
+   |                   ^^^^ required by this bound in `assert_send`
+help: consider dereferencing here
+   |
+10 |     assert_send(*guard);
+   |                 +
 
 error[E0277]: `*const ()` cannot be sent between threads safely
-  --> tests/ui/quiet_hold_send.rs:15:32
+  --> tests/ui/quiet_hold_send.rs:15:17
    |
-15 |       let _ = std::thread::spawn(move || {
-   |               ------------------ ^------
-   |               |                  |
-   |  _____________|__________________within this `{closure@$DIR/tests/ui/quiet_hold_send.rs:15:32: 15:39}`
-   | |             |
-   | |             required by a bound introduced by this call
-16 | |         let _ = hold.level();
-17 | |     });
-   | |_____^ `*const ()` cannot be sent between threads safely
+15 |     assert_send(hold);
+   |     ----------- ^^^^ `*const ()` cannot be sent between threads safely
+   |     |
+   |     required by a bound introduced by this call
    |
-   = help: within `{closure@$DIR/tests/ui/quiet_hold_send.rs:15:32: 15:39}`, the trait `Send` is not implemented for `*const ()`
+   = help: within `QuietHold`, the trait `Send` is not implemented for `*const ()`
 note: required because it appears within the type `PhantomData<*const ()>`
   --> $RUST/core/src/marker.rs
 note: required because it appears within the type `QuietHold`
@@ -80,10 +69,8 @@ note: required because it appears within the type `QuietHold`
    |
    | pub struct QuietHold {
    |            ^^^^^^^^^
-note: required because it's used within this closure
-  --> tests/ui/quiet_hold_send.rs:15:32
+note: required by a bound in `assert_send`
+  --> tests/ui/quiet_hold_send.rs:6:19
    |
-15 |     let _ = std::thread::spawn(move || {
-   |                                ^^^^^^^
-note: required by a bound in `spawn`
-  --> $RUST/std/src/thread/functions.rs
+ 6 | fn assert_send<T: Send>(_value: T) {}
+   |                   ^^^^ required by this bound in `assert_send`
