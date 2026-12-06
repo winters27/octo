@@ -23,6 +23,10 @@ use octo_core::settings::{AppSettings, SettingsStore, SoulseekSettings};
 use parking_lot::Mutex;
 use reqwest::StatusCode;
 use serde_json::Value;
+#[allow(
+    clippy::disallowed_types,
+    reason = "a worker's wake for new work, awaited at its own top"
+)]
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -207,6 +211,10 @@ struct Keys {
     /// Per lane (the user's, Octo's): the last call ended with no verdict.
     no_verdict: [AtomicBool; 2],
     /// Asks the link's worker to check the connected key once.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a worker's wake for new work, awaited at its own top"
+    )]
     check: Notify,
     listeners: Mutex<Vec<OnListener>>,
     last_on: Mutex<Option<bool>>,
@@ -525,6 +533,7 @@ impl Keys {
         let mut changes = self.settings.subscribe();
         let keys: Weak<Keys> = Arc::downgrade(self);
         runtime.spawn(async move {
+            #[allow(clippy::disallowed_methods, reason = "a settings or lookup broadcast")]
             while changes.changed().await.is_ok() {
                 let Some(keys) = keys.upgrade() else {
                     return;
@@ -663,6 +672,11 @@ impl AcoustIdClient {
                 refused_pasted: Mutex::new(None),
                 refused_linked: Mutex::new(None),
                 no_verdict: [AtomicBool::new(false), AtomicBool::new(false)],
+                #[allow(
+                    clippy::disallowed_types,
+                    clippy::disallowed_methods,
+                    reason = "a worker's wake for new work, awaited at its own top"
+                )]
                 check: Notify::new(),
                 listeners: Mutex::new(Vec::new()),
                 last_on: Mutex::new(None),
@@ -1448,16 +1462,19 @@ impl AcoustIdClient {
                 [poll_due, check_due, probe_due].into_iter().flatten().min()
             };
             let due = [calls, retry_due, date_due].into_iter().flatten().min();
-            tokio::select! {
-                _ = stopping.cancelled() => return Ok(()),
-                Ok(()) = generation.changed() => {}
-                Ok(()) = settings.changed() => {}
-                _ = self.keys.check.notified() => {
-                    if self.keys.link.state().kind() == LinkKind::Approved {
-                        check_due = Some(Instant::now());
+            #[allow(clippy::disallowed_methods, reason = "a settings or lookup broadcast")]
+            {
+                tokio::select! {
+                    _ = stopping.cancelled() => return Ok(()),
+                    Ok(()) = generation.changed() => {}
+                    Ok(()) = settings.changed() => {}
+                    _ = self.keys.check.notified() => {
+                        if self.keys.link.state().kind() == LinkKind::Approved {
+                            check_due = Some(Instant::now());
+                        }
                     }
+                    _ = sleep_until_some(due) => {}
                 }
-                _ = sleep_until_some(due) => {}
             }
         }
     }

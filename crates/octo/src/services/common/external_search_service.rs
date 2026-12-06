@@ -134,6 +134,10 @@ impl ExternalSearchService {
     pub fn rows_looked_up(&self, query: &str) -> impl Future<Output = ()> + Send + 'static {
         let mut done = self.row_signals.subscribe(&recent_key(query));
         async move {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a network fetch's or encoder's progress, never a root's result"
+            )]
             let _ = tokio::time::timeout(ROWS_WAIT, done.wait_for(|done| *done)).await;
         }
     }
@@ -665,6 +669,11 @@ fn deduped(rows: impl Iterator<Item = (String, String, Option<i32>)>) -> Vec<(St
 pub struct RowSignals(Arc<Mutex<HashMap<String, watch::Sender<bool>>>>);
 
 impl RowSignals {
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "a settings or lookup broadcast"
+    )]
     fn subscribe(&self, key: &str) -> watch::Receiver<bool> {
         self.0
             .lock()

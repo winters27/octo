@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use octo_core::fingerprint::heart_gate::AcquisitionOrigin;
 use parking_lot::Mutex;
+#[allow(clippy::disallowed_types, reason = "a rate limiter's or pace's wake")]
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
@@ -160,6 +161,7 @@ struct Pacing {
 struct Lane {
     kind: KeyLane,
     pacing: Mutex<Pacing>,
+    #[allow(clippy::disallowed_types, reason = "a rate limiter's or pace's wake")]
     changed: Notify,
     window: Option<SlidingWindowRateLimiter>,
 }
@@ -466,6 +468,11 @@ impl AcoustIdRateLimiter {
                 user: Lane {
                     kind: KeyLane::User,
                     pacing: pacing([user_gap, user_gap]),
+                    #[allow(
+                        clippy::disallowed_types,
+                        clippy::disallowed_methods,
+                        reason = "a rate limiter's or pace's wake"
+                    )]
                     changed: Notify::new(),
                     window: Some(SlidingWindowRateLimiter::new(SlidingWindowRateLimiterOptions {
                         permit_limit: Self::PERMITS_PER_SECOND,
@@ -481,6 +488,11 @@ impl AcoustIdRateLimiter {
                 built_in: Lane {
                     kind: KeyLane::BuiltIn,
                     pacing: pacing([person_gap, bulk_gap]),
+                    #[allow(
+                        clippy::disallowed_types,
+                        clippy::disallowed_methods,
+                        reason = "a rate limiter's or pace's wake"
+                    )]
                     changed: Notify::new(),
                     window: None,
                 },
@@ -607,6 +619,10 @@ impl AcoustIdRateLimiter {
             taken: false,
         };
         loop {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a rate limiter's or pace's wake; its sender is a timer"
+            )]
             let notified = shared.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();

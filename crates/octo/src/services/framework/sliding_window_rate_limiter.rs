@@ -106,6 +106,7 @@ impl SlidingWindowRateLimiter {
             if state.queue.len() as u32 >= self.options.queue_limit {
                 return RateLimitLease { acquired: false };
             }
+            #[allow(clippy::disallowed_methods, reason = "a rate limiter's or pace's wake")]
             let (tx, rx) = oneshot::channel();
             state.queue.push_back(Waiter { tx });
             rx

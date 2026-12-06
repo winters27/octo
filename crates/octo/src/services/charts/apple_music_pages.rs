@@ -116,6 +116,7 @@ pub struct Gate {
     /// The tickets of the background reads waiting, the oldest first.
     serving_behind: Mutex<BTreeSet<u64>>,
     /// Signaled whenever a waiter leaves or a read turns urgent.
+    #[allow(clippy::disallowed_types, reason = "a rate limiter's or pace's wake")]
     freed: tokio::sync::Notify,
 }
 
@@ -151,6 +152,11 @@ impl Gate {
             now_streak: AtomicUsize::new(0),
             behind_order: AtomicU64::new(0),
             serving_behind: Mutex::new(BTreeSet::new()),
+            #[allow(
+                clippy::disallowed_types,
+                clippy::disallowed_methods,
+                reason = "a rate limiter's or pace's wake"
+            )]
             freed: tokio::sync::Notify::new(),
         }
     }
@@ -207,6 +213,10 @@ impl Gate {
             behind_wait = Some(self.join_behind());
         }
         loop {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a slot freed on a drop inside work that never checks"
+            )]
             let note = self.freed.notified();
             tokio::pin!(note);
             note.as_mut().enable();

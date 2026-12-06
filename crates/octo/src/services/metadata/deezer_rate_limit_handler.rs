@@ -96,6 +96,7 @@ struct Sent {
 impl Sent {
     fn new() -> Self {
         Self {
+            #[allow(clippy::disallowed_methods, reason = "a settings or lookup broadcast")]
             tx: watch::Sender::new(None),
             in_flight: 0,
         }
@@ -230,6 +231,7 @@ impl DeezerRateLimitHandler {
             return None;
         }
         let key = (parsed.as_str().to_string(), background);
+        #[allow(clippy::disallowed_methods, reason = "a settings or lookup broadcast")]
         let updates = self
             .sent
             .lock()
@@ -513,6 +515,7 @@ impl DeezerRateLimitHandler {
 pub(crate) struct SentWatch {
     door: Arc<DeezerRateLimitHandler>,
     key: SentKey,
+    #[allow(clippy::disallowed_types, reason = "a settings or lookup broadcast")]
     updates: Option<watch::Receiver<Option<(Instant, Instant)>>>,
 }
 
@@ -524,6 +527,7 @@ impl SentWatch {
 
     /// Waits for the next change of the send; false when there will be none.
     pub(crate) async fn changed(&mut self) -> bool {
+        #[allow(clippy::disallowed_methods, reason = "a settings or lookup broadcast")]
         match self.updates.as_mut() {
             Some(updates) => updates.changed().await.is_ok(),
             None => false,

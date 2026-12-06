@@ -20,6 +20,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use parking_lot::Mutex;
+#[allow(clippy::disallowed_types, reason = "a rate limiter's or pace's wake")]
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
@@ -325,6 +326,7 @@ impl State {
 /// One pace for Apple. [`ApplePace::shared`] is the process's; tests make their own.
 pub struct ApplePace {
     state: Mutex<State>,
+    #[allow(clippy::disallowed_types, reason = "a rate limiter's or pace's wake")]
     changed: Notify,
 }
 
@@ -374,6 +376,11 @@ impl ApplePace {
     pub fn new(config: PaceConfig) -> Self {
         Self {
             state: Mutex::new(State::new(config)),
+            #[allow(
+                clippy::disallowed_types,
+                clippy::disallowed_methods,
+                reason = "a rate limiter's or pace's wake"
+            )]
             changed: Notify::new(),
         }
     }
@@ -464,6 +471,10 @@ impl ApplePace {
             done: false,
         };
         loop {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a rate limiter's or pace's wake; its sender is a timer"
+            )]
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();

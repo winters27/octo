@@ -337,6 +337,7 @@ impl DeezerMetadataService {
         let mut switches = reach.switches();
         let inner = Arc::downgrade(&self.inner);
         tokio::spawn(async move {
+            #[allow(clippy::disallowed_methods, reason = "a settings or lookup broadcast")]
             while switches.changed().await.is_ok() {
                 let Some(inner) = inner.upgrade() else {
                     return;

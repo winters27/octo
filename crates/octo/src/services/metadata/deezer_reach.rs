@@ -168,6 +168,7 @@ pub struct DeezerReach {
 
 impl DeezerReach {
     pub fn new(pace: Arc<ApplePace>) -> Self {
+        #[allow(clippy::disallowed_methods, reason = "a settings or lookup broadcast")]
         let (switches, _) = watch::channel(0);
         Self {
             state: Mutex::new(State {
@@ -208,6 +209,11 @@ impl DeezerReach {
     }
 
     /// Each catalog switch's new generation.
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "a settings or lookup broadcast"
+    )]
     pub fn switches(&self) -> watch::Receiver<u64> {
         self.switches.subscribe()
     }

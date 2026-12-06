@@ -414,6 +414,7 @@ impl AcoustIdLink {
             path: Mutex::new(None),
             unwritable: AtomicBool::new(false),
             saved: AtomicBool::new(true),
+            #[allow(clippy::disallowed_methods, reason = "a settings or lookup broadcast")]
             generation: watch::channel(0).0,
             clock,
         }
@@ -479,6 +480,11 @@ impl AcoustIdLink {
     }
 
     /// Moves on every applied change.
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "a settings or lookup broadcast"
+    )]
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.generation.subscribe()
     }

@@ -29,7 +29,12 @@ use octo_core::soulseek::SoulseekRouting;
 use octo_core::tagging::{ReleaseDetails, ReleaseLookup};
 use parking_lot::Mutex;
 use serde_json::Value;
-use tokio::sync::{Notify, watch};
+#[allow(
+    clippy::disallowed_types,
+    reason = "a worker's wake for new work, awaited at its own top"
+)]
+use tokio::sync::Notify;
+use tokio::sync::watch;
 use tokio::time::Instant;
 use tracing::{debug, warn};
 use url::Url;
@@ -209,6 +214,10 @@ pub struct MusicBrainzClient {
     /// The questions held until MusicBrainz answers them, oldest first.
     held: Mutex<HeldQuestions>,
     /// A question held again while the re-asker waits: it tries again at once.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a worker's wake for new work, awaited at its own top"
+    )]
     nudge: Notify,
     /// What held questions came to, each kept for the next ask of that question, with when.
     settled: Mutex<VecDeque<(String, Asked, Instant)>>,
@@ -278,8 +287,14 @@ impl MusicBrainzClient {
             heart_line: tokio::sync::Mutex::new(()),
             hearts_waiting: AtomicUsize::new(0),
             not_before: Mutex::new(None),
+            #[allow(clippy::disallowed_methods, reason = "a settings or lookup broadcast")]
             answers: watch::Sender::new(0),
             held: Mutex::new(HeldQuestions::default()),
+            #[allow(
+                clippy::disallowed_types,
+                clippy::disallowed_methods,
+                reason = "a worker's wake for new work, awaited at its own top"
+            )]
             nudge: Notify::new(),
             settled: Mutex::new(VecDeque::new()),
             code_flights: Mutex::new(HashMap::new()),
@@ -1502,6 +1517,7 @@ impl MusicBrainzClient {
     /// answers nothing: the re-asker waits for its next answer to any question, a question held
     /// again, or the end of a `Retry-After`.
     async fn re_ask_held(self: Arc<Self>) {
+        #[allow(clippy::disallowed_methods, reason = "a settings or lookup broadcast")]
         let mut answers = self.answers.subscribe();
         loop {
             let first = {
@@ -1531,6 +1547,7 @@ impl MusicBrainzClient {
 
     /// One turn of the re-asker at its oldest held question: asked again, then ended, counted as a
     /// failure, or left waiting for MusicBrainz to answer anything.
+    #[allow(clippy::disallowed_types, reason = "a settings or lookup broadcast")]
     async fn re_ask_once(&self, question: &str, seen: u64, answers: &mut watch::Receiver<u64>) {
         #[cfg(test)]
         self.panic_if_told(question);
@@ -1609,6 +1626,7 @@ impl MusicBrainzClient {
 
     /// Waits for MusicBrainz to answer any question, for a question held again, or for the end of
     /// MusicBrainz's `Retry-After`.
+    #[allow(clippy::disallowed_types, reason = "a settings or lookup broadcast")]
     async fn wait_for_work(&self, answers: &mut watch::Receiver<u64>) {
         let left = self.retry_after_left();
         let retry_after_ends = async move {
@@ -1617,10 +1635,13 @@ impl MusicBrainzClient {
                 None => std::future::pending::<()>().await,
             }
         };
-        tokio::select! {
-            _ = answers.changed() => {}
-            () = self.nudge.notified() => {}
-            () = retry_after_ends => {}
+        #[allow(clippy::disallowed_methods, reason = "a settings or lookup broadcast")]
+        {
+            tokio::select! {
+                _ = answers.changed() => {}
+                () = self.nudge.notified() => {}
+                () = retry_after_ends => {}
+            }
         }
     }
 
