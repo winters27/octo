@@ -156,9 +156,9 @@ impl QuarantineSweepWorker {
         let members = roots
             .members
             .filter(|members| !members.is_empty() && *members != roots.music);
-        let mut sweeps = vec![(roots.music, true)];
+        let mut sweeps = vec![roots.music.clone()];
         if let Some(members) = members {
-            sweeps.push((members, false));
+            sweeps.push(members);
         }
         let days = self
             .settings
@@ -167,22 +167,15 @@ impl QuarantineSweepWorker {
             .effective_quarantine_retention_days();
 
         let mut report = TickReport::default();
-        for (root, is_music) in sweeps {
+        for root in &sweeps {
             let quarantine = Arc::clone(&self.quarantine);
-            let journal = Arc::clone(&self.journal);
             let at = root.clone();
-            let swept = tokio::task::spawn_blocking(move || {
-                let swept = quarantine.sweep_gone_at(&at, Utc::now());
-                if is_music {
-                    quarantine.fill_index(&at, &journal);
-                }
-                swept
-            })
-            .await
-            .unwrap_or_else(|e| Swept {
-                failed: vec![format!("could not sweep the trash of {root} ({e})")],
-                ..Swept::default()
-            });
+            let swept = tokio::task::spawn_blocking(move || quarantine.sweep_gone_at(&at, Utc::now()))
+                .await
+                .unwrap_or_else(|e| Swept {
+                    failed: vec![format!("could not sweep the trash of {root} ({e})")],
+                    ..Swept::default()
+                });
             for line in &swept.failed {
                 warn!("Trash: {line}");
             }
@@ -197,6 +190,23 @@ impl QuarantineSweepWorker {
             report.folders.extend(swept.folders);
             report.failed.extend(swept.failed);
         }
+
+        // Fill the note index ONCE across all distinct non-nested trash roots after sweeping them.
+        let mut index_roots = vec![roots.music.clone()];
+        if let Some(members) = sweeps.get(1)
+            && !super::navidrome_song_path_resolver::is_inside(
+                &super::navidrome_song_path_resolver::get_full_path(members),
+                &roots.music,
+            )
+            && super::navidrome_song_path_resolver::get_full_path(members)
+                != super::navidrome_song_path_resolver::get_full_path(&roots.music)
+        {
+            index_roots.push(members.clone());
+        }
+        let quarantine = Arc::clone(&self.quarantine);
+        let journal = Arc::clone(&self.journal);
+        let _ =
+            tokio::task::spawn_blocking(move || quarantine.fill_index_roots(&index_roots, &journal)).await;
 
         let step = self.after_sweep.as_ref().filter(|_| !stopping.is_cancelled());
         if let Some(step) = step {

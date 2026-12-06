@@ -653,7 +653,7 @@ pub enum Refusal {
     NoSourceListener(String),
     NotListedListener,
     RehearsalListener,
-    ActionOffListener,
+    ActionOffListener(ActionOff),
 }
 
 impl Refusal {
@@ -736,9 +736,17 @@ pub fn refusal_text(refusal: &Refusal, verb: &str) -> String {
             format!("Finding a higher quality copy needs {sources} set up on this server.")
         }
         Refusal::NoSourceListener(sources) => format!("Your server's owner has not set up {sources} here."),
-        Refusal::NotListedListener => "Your server's owner can add you to the library actions allowed list to find better copies of these songs here.".to_string(),
+        Refusal::NotListedListener => {
+            format!("Your server's owner can add you to the library actions allowed list to {verb} here.")
+        }
         Refusal::RehearsalListener => "Library actions are in rehearsal mode on this server, so your server's owner has paused fixes for now.".to_string(),
-        Refusal::ActionOffListener => "Your server's owner has not turned on Better quality here.".to_string(),
+        Refusal::ActionOffListener(action) => {
+            let name = match action {
+                ActionOff::Delete => "Delete",
+                ActionOff::BetterQuality => "Better quality",
+            };
+            format!("Your server's owner has not turned on {name} here.")
+        }
     }
 }
 

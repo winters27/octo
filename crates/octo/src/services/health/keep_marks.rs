@@ -830,6 +830,8 @@ pub struct KeepMarks {
     held: Mutex<Option<Arc<HeldPlaylists>>>,
     /// Told of each marked copy a better sound moved into.
     edit_written: OnceLock<Arc<EditWritten>>,
+    /// Detaches pooled Family symlinks before staging/moving sound.
+    pool: OnceLock<Arc<crate::services::family::FamilyPool>>,
     /// The time each moved-in file is given (the system clock unless a test names another).
     stamper: Mutex<Stamper>,
     #[cfg(test)]
@@ -897,6 +899,7 @@ impl KeepMarks {
             notes: Mutex::new(Vec::new()),
             held: Mutex::new(None),
             edit_written: OnceLock::new(),
+            pool: OnceLock::new(),
             stamper: Mutex::new(Stamper::default()),
             #[cfg(test)]
             seams: KeepSeams::default(),
@@ -921,6 +924,24 @@ impl KeepMarks {
     /// Notes every marked copy a better sound moved into in `written`. Once only.
     pub fn use_edit_written(&self, written: Arc<EditWritten>) {
         let _ = self.edit_written.set(written);
+    }
+
+    /// Connects the Family pool so pooled symlinks are detached before `move_sound` stages or
+    /// replaces them. Once only.
+    pub fn use_family_pool(&self, pool: Arc<crate::services::family::FamilyPool>) {
+        let _ = self.pool.set(pool);
+    }
+
+    async fn detach_if_pooled(&self, path: &str) -> Result<(), String> {
+        let Some(pool) = self.pool.get() else {
+            return Ok(());
+        };
+        if let Some((owner, pool_path)) = pool.pooled_owner_of(path) {
+            pool.detach_for_edit(&pool_path, &owner)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     /// Swaps playlist entries under the held playlists' locks from now on.
@@ -1386,12 +1407,30 @@ impl KeepMarks {
                 )),
             );
         }
+        let Some(root) = self
+            .resolver
+            .root_for(&target.absolute_path)
+            .filter(|r| self.resolver.root_for(&audio.absolute_path).as_deref() == Some(r.as_str()))
+        else {
+            return FixAnswer::new(
+                "failed",
+                Some("Both copies must be inside the same library folder."),
+            );
+        };
         let changes: IndexMap<String, Option<String>> = tags
             .iter()
             .filter_map(|(key, value)| {
                 song_tag_fields::canonical(key).map(|tag| (tag.to_string(), Some(value.clone())))
             })
             .collect();
+
+        // Strict lock order: claim_songs -> pool.detach_for_edit -> write_share -> spawn_blocking.
+        if let Err(why) = self.detach_if_pooled(&target.absolute_path).await {
+            return FixAnswer::new("failed", Some(&format!("Nothing changed: {why}.")));
+        }
+        if let Err(why) = self.detach_if_pooled(&audio.absolute_path).await {
+            return FixAnswer::new("failed", Some(&format!("Nothing changed: {why}.")));
+        }
 
         let _share = self.write_share().await;
         let staged = {
@@ -1413,7 +1452,6 @@ impl KeepMarks {
             }
         };
 
-        let root = self.resolver.music_root();
         let stamp = format!("{KEEP_MARKS_MARK}{}", dotnet_ticks(Utc::now()));
         let target_key = LibraryActionJournal::make_key(LibraryAction::BetterQuality, target_id, &stamp);
         self.journal.record(Self::entry(
@@ -1670,12 +1708,12 @@ impl KeepMarks {
         store_file::blocking(|| self.quarantine.file_state(path))
     }
 
-    /// One walk of the music folder's trash for every keep-marks note and restored note, off the
+    /// One walk of every library root's trash for keep-marks notes and restored notes, off the
     /// async threads.
     async fn walk_notes(&self) -> KeptWalk {
         let quarantine = Arc::clone(&self.quarantine);
-        let root = self.resolver.music_root();
-        tokio::task::spawn_blocking(move || quarantine.walk_kept(&root))
+        let roots = self.resolver.allowed_roots();
+        tokio::task::spawn_blocking(move || quarantine.walk_kept_roots(&roots))
             .await
             .unwrap_or_default()
     }
@@ -1843,7 +1881,6 @@ impl KeepMarks {
     /// never takes one. Each half's state is read from the disk, so a Put back that stopped part
     /// way finishes by running it again. Both halves are checked before anything moves.
     async fn put_back_held(self: &Arc<Self>, key: &str, detail: &str) -> Result<(), String> {
-        let root = self.resolver.music_root();
         let Some(note) = self.read(key)? else {
             return Err(NO_MOVE.to_string());
         };
@@ -1863,6 +1900,9 @@ impl KeepMarks {
         };
         let Some(record) = note.kept_move.clone() else {
             return Err(NO_MOVE.to_string());
+        };
+        let Some(root) = self.resolver.root_for(&note.original_path) else {
+            return Err("The file's original folder is outside the library.".to_string());
         };
         self.paths_ok(key, &note, &root)?;
         match self.state_of(key) {
@@ -2031,7 +2071,6 @@ impl KeepMarks {
     /// another's.
     async fn undo_uncommitted(&self, aside_trash: &str, routed: bool) -> Undone {
         self.hold(HoldAt::Uncommitted).await;
-        let root = self.resolver.music_root();
         let _claim = if routed {
             None
         } else {
@@ -2069,6 +2108,9 @@ impl KeepMarks {
         let (note, aside) = match read(self) {
             Ok(found) => found,
             Err(left) => return left,
+        };
+        let Some(root) = self.resolver.root_for(&note.original_path) else {
+            return Undone::Left("The file's original folder is outside the library.".to_string());
         };
         if let Err(why) = self.paths_ok(aside_trash, &note, &root) {
             return Undone::Left(why);
@@ -2155,8 +2197,13 @@ impl KeepMarks {
     /// Removes the hidden copies a move makes beside a song (`.octo-keep-…`), which a stop part
     /// way leaves behind. Run at startup, when no move is going. Answers how many went.
     pub async fn sweep_staging(&self) -> usize {
-        let root = PathBuf::from(self.resolver.music_root());
-        tokio::task::spawn_blocking(move || sweep_staging_under(&root))
+        let roots: Vec<PathBuf> = self
+            .resolver
+            .allowed_roots()
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        tokio::task::spawn_blocking(move || roots.iter().map(|root| sweep_staging_under(root)).sum())
             .await
             .unwrap_or(0)
     }
@@ -2199,7 +2246,6 @@ impl KeepMarks {
         let Some(_claim) = self.try_claim(&key) else {
             return (String::new(), Finished::Skipped);
         };
-        let root = self.resolver.music_root();
         let Ok(Some(note)) = self.read(&key) else {
             return (String::new(), Finished::Skipped);
         };
@@ -2210,6 +2256,9 @@ impl KeepMarks {
         if record.finished || (others_only && record.owner == self.owner) {
             return (target, Finished::Skipped);
         }
+        let Some(root) = self.resolver.root_for(&note.original_path) else {
+            return (target, Finished::Skipped);
+        };
         if self.paths_ok(&key, &note, &root).is_err() {
             return (target, Finished::Skipped);
         }
@@ -2489,8 +2538,8 @@ impl KeepMarks {
         let walk_began = Utc::now();
         self.hold(HoldAt::StartWalk).await;
         let me = Arc::clone(self);
-        let root = self.resolver.music_root();
-        let Ok(walk) = tokio::task::spawn_blocking(move || me.start_disk(&root, walk_began)).await else {
+        let roots = self.resolver.allowed_roots();
+        let Ok(walk) = tokio::task::spawn_blocking(move || me.start_disk(&roots, walk_began)).await else {
             return;
         };
         self.cache.lock().learn(&walk);
@@ -2499,19 +2548,23 @@ impl KeepMarks {
     }
 
     /// The start pass's disk work, on the blocking pool: notes whose file never moved deleted,
-    /// one walk, the trash's note index filled, every move's marked copy named its move, moves
-    /// made before this build given notes, copies put back whose note could not be renamed found,
-    /// and the journal's keep-marks entries no note names settled. Answers what the walk found.
-    fn start_disk(&self, root: &str, walk_began: DateTime<Utc>) -> KeptWalk {
-        let unmoved = self.quarantine.forget_unmoved(root, walk_began);
+    /// one walk across all allowed roots, the trash's note index filled, every move's marked copy
+    /// named its move, moves made before this build given notes, copies put back whose note could
+    /// not be renamed found, and the journal's keep-marks entries no note names settled. Answers
+    /// what the walk found.
+    fn start_disk(&self, roots: &[String], walk_began: DateTime<Utc>) -> KeptWalk {
+        let unmoved: usize = roots
+            .iter()
+            .map(|root| self.quarantine.forget_unmoved(root, walk_began))
+            .sum();
         if unmoved > 0 {
             info!("Deleted {unmoved} trash note(s) whose files never moved");
         }
-        let mut walk = self.quarantine.walk_kept(root);
-        self.quarantine.fill_index(root, &self.journal);
+        let mut walk = self.quarantine.walk_kept_roots(roots);
+        self.quarantine.fill_index_roots(roots, &self.journal);
         self.name_moves(&walk);
         if self.backfill(&walk) > 0 {
-            walk = self.quarantine.walk_kept(root);
+            walk = self.quarantine.walk_kept_roots(roots);
         }
         self.settle_restored(&mut walk);
         let leftover = self.leftover_rows(&walk, walk_began);
@@ -2792,11 +2845,13 @@ impl KeepMarks {
         let Some(_claim) = self.try_claim(trash_path) else {
             return;
         };
-        let root = self.resolver.music_root();
         let Ok(Some(note)) = self.read(trash_path) else {
             return;
         };
         let Some(carry) = note.kept_carry.clone() else {
+            return;
+        };
+        let Some(root) = self.resolver.root_for(&note.original_path) else {
             return;
         };
         if carry.done || carry.owner == self.owner || self.paths_ok(trash_path, &note, &root).is_err() {

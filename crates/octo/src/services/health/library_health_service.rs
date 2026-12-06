@@ -26,8 +26,8 @@ use super::health_words::{self as words, ActionOff, Blockers, Refusal, count_tex
 use super::keep_marks::{self, KeepMarks};
 use super::library_health::{self as health, HealthCheck, HealthReport, IHealthFields};
 use super::server_song_fields::ServerSongFields;
+use crate::services::family::ScopeResolver;
 use crate::services::family::library_index::row_full_path;
-use crate::services::family::{LibraryScope, ScopeResolver};
 use crate::services::library::duplicate_fixer::{DuplicateFixAnswer, DuplicateFixer};
 use crate::services::library::library_action_policy::LibraryActionPolicy;
 use crate::services::library::library_tag_edits::{self as tag_edits, song_tag_fields};
@@ -49,9 +49,61 @@ pub fn cross_library(album: &health::SplitAlbum<Row>) -> bool {
     libraries.len() > 1
 }
 
+/// Which library Library health checks and acts on.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HealthScope {
+    /// The shared library (or the whole library when Family has no personal libraries).
+    #[default]
+    Shared,
+    /// One Family member's personal library, named by their canonical username.
+    Member(String),
+}
+
+impl HealthScope {
+    pub const SHARED: &'static str = "shared";
+    pub const MEMBER_PREFIX: &'static str = "member:";
+
+    pub fn id(&self) -> String {
+        match self {
+            HealthScope::Shared => Self::SHARED.to_string(),
+            HealthScope::Member(user) => format!("{}{}", Self::MEMBER_PREFIX, user),
+        }
+    }
+
+    pub fn parse(raw: Option<&str>) -> Option<Self> {
+        let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Some(HealthScope::Shared);
+        };
+        if eq_ignore_case(raw, Self::SHARED) {
+            return Some(HealthScope::Shared);
+        }
+        let rest = raw.strip_prefix(Self::MEMBER_PREFIX)?;
+        let user = rest.trim();
+        if user.is_empty() {
+            return None;
+        }
+        Some(HealthScope::Member(user.to_string()))
+    }
+
+    pub fn is_shared(&self) -> bool {
+        matches!(self, HealthScope::Shared)
+    }
+}
+
+/// One entry in the dashboard's Library health scope selector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthLibraryOption {
+    pub id: String,
+    pub label: String,
+    pub songs: usize,
+}
+
 /// The report on the library as last read, with the songs fixed here left out.
 #[derive(Clone)]
 pub struct HealthSnapshot {
+    pub scope: HealthScope,
+    pub libraries: Vec<HealthLibraryOption>,
     pub report: HealthReport<Row>,
     pub songs: Vec<Row>,
     pub fields: Arc<ServerSongFields>,
@@ -94,6 +146,7 @@ pub struct HealthRun {
     pub kind: String,
     pub label: String,
     pub check: Option<HealthCheck>,
+    pub scope: HealthScope,
     pub user: String,
     pub total: usize,
     pub started_utc: DateTime<Utc>,
@@ -106,10 +159,12 @@ pub struct HealthRun {
 }
 
 impl HealthRun {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         kind: &str,
         label: String,
         check: Option<HealthCheck>,
+        scope: HealthScope,
         user: &str,
         total: usize,
         now: DateTime<Utc>,
@@ -121,6 +176,7 @@ impl HealthRun {
             kind: kind.to_string(),
             label,
             check,
+            scope,
             user: user.to_string(),
             total,
             started_utc: now,
@@ -261,9 +317,11 @@ pub struct HealthSeams {
 
 type Checking = Shared<BoxFuture<'static, Option<Arc<HealthSnapshot>>>>;
 
-/// The report of a library read, kept while that read is the current one.
+/// The report of a library read for one scope, kept while that read and scope partition are current.
 struct Checked {
     index: Arc<LibraryAlbumIndex>,
+    filter_key: (bool, Vec<(i64, String)>),
+    libraries: Vec<HealthLibraryOption>,
     report: HealthReport<Row>,
     fields: Arc<ServerSongFields>,
     read_utc: DateTime<Utc>,
@@ -271,8 +329,8 @@ struct Checked {
 
 #[derive(Default)]
 struct State {
-    checked: Option<Checked>,
-    checking: Option<Checking>,
+    checked: HashMap<HealthScope, Checked>,
+    checking: HashMap<HealthScope, Checking>,
     checking_since: Option<DateTime<Utc>>,
     // Songs fixed here: by check, each with when; and songs removed here, with when.
     settled: IndexMap<HealthCheck, HashMap<String, DateTime<Utc>>>,
@@ -282,8 +340,8 @@ struct State {
 }
 
 /// The page's Undo the last change: who ran the fix, the steps that put it back (the last
-/// first) and the run's id.
-type UndoOffer = (String, Vec<FixStep>, String);
+/// first), the run's id, and which library scope it ran on.
+type UndoOffer = (String, Vec<FixStep>, String, HealthScope);
 
 /// How an undo step answers when its change was already put back another way, or its trash is
 /// gone: it is skipped and the run goes on.
@@ -295,6 +353,8 @@ const NOTHING_TO_PUT_BACK: &str = "There is nothing to put back.";
 struct SavedUndo {
     user: String,
     run_id: String,
+    #[serde(default)]
+    scope: HealthScope,
     steps: Vec<SavedStep>,
 }
 
@@ -311,7 +371,7 @@ struct SavedStep {
 
 /// Writes `offer` to `path` atomically, or removes `path` when there is none.
 fn save_offer(path: &Path, offer: Option<&UndoOffer>) -> std::io::Result<()> {
-    let Some((user, steps, run_id)) = offer else {
+    let Some((user, steps, run_id, scope)) = offer else {
         return match std::fs::remove_file(path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
@@ -320,6 +380,7 @@ fn save_offer(path: &Path, offer: Option<&UndoOffer>) -> std::io::Result<()> {
     let saved = SavedUndo {
         user: user.clone(),
         run_id: run_id.clone(),
+        scope: scope.clone(),
         steps: steps
             .iter()
             .map(|step| SavedStep {
@@ -353,7 +414,7 @@ fn read_offer(path: &Path) -> Result<Option<UndoOffer>, String> {
             with: step.with,
         })
         .collect();
-    Ok((!steps.is_empty()).then_some((saved.user, steps, saved.run_id)))
+    Ok((!steps.is_empty()).then_some((saved.user, steps, saved.run_id, saved.scope)))
 }
 
 /// A save of the offer held, for tests: it tells `reached` and waits for `release`.
@@ -481,7 +542,16 @@ impl LibraryHealthService {
             .lock()
             .undo
             .as_ref()
-            .map_or(0, |(_, steps, _)| steps.len())
+            .map_or(0, |(_, steps, _, _)| steps.len())
+    }
+
+    /// Which library scope the last finished undoable run acted on, if any.
+    pub fn undo_scope(&self) -> Option<HealthScope> {
+        self.state
+            .lock()
+            .undo
+            .as_ref()
+            .map(|(_, _, _, scope)| scope.clone())
     }
 
     /// Why the library could not be read, as a sentence, when the last read failed.
@@ -489,9 +559,14 @@ impl LibraryHealthService {
         self.snapshot.failure_words()
     }
 
-    /// The report, checking the library first when it changed since: `fresh` reads it again
-    /// from Navidrome (the page's Check again). None when Navidrome cannot be read.
+    /// The report for the shared library, checking the library first when it changed since: `fresh`
+    /// reads it again from Navidrome (the page's Check again). None when Navidrome cannot be read.
     pub async fn report(self: &Arc<Self>, fresh: bool) -> Option<HealthSnapshot> {
+        self.report_for(&HealthScope::Shared, fresh).await
+    }
+
+    /// The report for `scope`, checking the library first when it changed since.
+    pub async fn report_for(self: &Arc<Self>, scope: &HealthScope, fresh: bool) -> Option<HealthSnapshot> {
         if fresh {
             {
                 let mut state = self.state.lock();
@@ -505,13 +580,14 @@ impl LibraryHealthService {
         }
         let checking = {
             let mut state = self.state.lock();
-            match &state.checking {
+            match state.checking.get(scope) {
                 Some(checking) => checking.clone(),
                 None => {
                     let service = Arc::clone(self);
-                    let task = tokio::spawn(async move { service.check().await });
+                    let target = scope.clone();
+                    let task = tokio::spawn(async move { service.check(target).await });
                     let checking: Checking = task.map(Result::unwrap_or_default).boxed().shared();
-                    state.checking = Some(checking.clone());
+                    state.checking.insert(scope.clone(), checking.clone());
                     checking
                 }
             }
@@ -520,7 +596,7 @@ impl LibraryHealthService {
         Some(self.settled(&found))
     }
 
-    async fn check(self: Arc<Self>) -> Option<Arc<HealthSnapshot>> {
+    async fn check(self: Arc<Self>, scope: HealthScope) -> Option<Arc<HealthSnapshot>> {
         tokio::task::yield_now().await;
         {
             let mut state = self.state.lock();
@@ -528,24 +604,30 @@ impl LibraryHealthService {
                 state.checking_since = Some(self.clock.now());
             }
         }
-        let _done = CheckDone(&self);
+        let _done = CheckDone(&self, scope.clone());
         let index = self.snapshot.current().await?;
         let read_utc = self.snapshot.read_at_utc().unwrap_or_else(|| self.clock.now());
+        let filter_key = self.scope_filter_key();
         {
             let state = self.state.lock();
-            if let Some(known) = &state.checked
+            if let Some(known) = state.checked.get(&scope)
                 && Arc::ptr_eq(&known.index, &index)
+                && known.filter_key == filter_key
             {
+                let (songs, _) = self.partition_rows(index.rows(), &scope);
                 return Some(Arc::new(HealthSnapshot {
+                    scope: scope.clone(),
+                    libraries: known.libraries.clone(),
                     report: known.report.clone(),
-                    songs: self.shared_rows(index.rows()),
+                    songs,
                     fields: Arc::clone(&known.fields),
                     read_utc: known.read_utc,
                 }));
             }
         }
         let started = Instant::now();
-        let rows = in_search_order(&self.shared_rows(index.rows()));
+        let (scoped_rows, libraries) = self.partition_rows(index.rows(), &scope);
+        let rows = in_search_order(&scoped_rows);
         let checked = tokio::task::spawn_blocking(move || {
             let fields = ServerSongFields::new(rows.iter().map(|row| &**row));
             let report = health::check(&rows, &fields);
@@ -565,19 +647,27 @@ impl LibraryHealthService {
             .map(|check| format!("{} {}", check.name(), report.count(check)))
             .collect();
         info!(
-            "Library health checked {} songs in {} ms: {}",
+            "Library health ({}) checked {} songs in {} ms: {}",
+            scope.id(),
             report.checked,
             started.elapsed().as_millis(),
             findings.join(", ")
         );
         let fields = Arc::new(fields);
-        self.state.lock().checked = Some(Checked {
-            index,
-            report: report.clone(),
-            fields: Arc::clone(&fields),
-            read_utc,
-        });
+        self.state.lock().checked.insert(
+            scope.clone(),
+            Checked {
+                index,
+                filter_key,
+                libraries: libraries.clone(),
+                report: report.clone(),
+                fields: Arc::clone(&fields),
+                read_utc,
+            },
+        );
         Some(Arc::new(HealthSnapshot {
+            scope,
+            libraries,
             report,
             songs: rows,
             fields,
@@ -585,22 +675,75 @@ impl LibraryHealthService {
         }))
     }
 
-    /// The rows Library health looks at: every row, or the shared library's while members have
-    /// libraries of their own (Family on, or turned off with their libraries still there).
-    fn shared_rows(&self, rows: &[Row]) -> Vec<Row> {
-        match self.services.scope.as_ref().filter(|scope| scope.keeps_shared()) {
+    fn scope_filter_key(&self) -> (bool, Vec<(i64, String)>) {
+        match self.services.scope.as_ref().filter(|s| s.keeps_shared()) {
             Some(scope) => {
-                let view = scope.shared_view();
-                rows.iter()
-                    .filter(|row| {
-                        let full = row_full_path(row.library_path.as_deref(), &row.path);
-                        view.allows(&LibraryScope::Shared, Some(&row.id), Some(&full))
-                    })
-                    .cloned()
-                    .collect()
+                let mut libs = scope.personal_libraries();
+                libs.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then(a.0.cmp(&b.0)));
+                (true, libs)
             }
-            None => rows.to_vec(),
+            None => (false, Vec::new()),
         }
+    }
+
+    /// Partitions `rows` across `Shared` and each member's personal library, returning the rows
+    /// for `target` and the library selector options computed from the same snapshot.
+    fn partition_rows(&self, rows: &[Row], target: &HealthScope) -> (Vec<Row>, Vec<HealthLibraryOption>) {
+        let Some(scope) = self.services.scope.as_ref().filter(|s| s.keeps_shared()) else {
+            let selected = if target.is_shared() {
+                rows.to_vec()
+            } else {
+                Vec::new()
+            };
+            return (selected, Vec::new());
+        };
+        let view = scope.shared_view();
+        let mut personal = scope.personal_libraries();
+        personal.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then(a.0.cmp(&b.0)));
+        let mut shared_count: usize = 0;
+        let mut member_counts: HashMap<String, usize> = HashMap::new();
+        let mut selected: Vec<Row> = Vec::new();
+        for row in rows {
+            let full = row_full_path(row.library_path.as_deref(), &row.path);
+            match view.owner_of_row(row.library_id, &row.id, &full) {
+                None => {
+                    shared_count += 1;
+                    if target.is_shared() {
+                        selected.push(Arc::clone(row));
+                    }
+                }
+                Some(owner) if owner.is_empty() => {
+                    // Pool or kept-aside internal file: excluded from every scope.
+                }
+                Some(owner) => {
+                    if let Some((_, canonical)) =
+                        personal.iter().find(|(_, name)| eq_ignore_case(name, &owner))
+                    {
+                        *member_counts.entry(canonical.clone()).or_insert(0) += 1;
+                        if let HealthScope::Member(wanted) = target
+                            && eq_ignore_case(canonical, wanted)
+                        {
+                            selected.push(Arc::clone(row));
+                        }
+                    }
+                }
+            }
+        }
+        let mut libraries = Vec::with_capacity(1 + personal.len());
+        libraries.push(HealthLibraryOption {
+            id: HealthScope::SHARED.to_string(),
+            label: "Shared library".to_string(),
+            songs: shared_count,
+        });
+        for (_, username) in personal {
+            let songs = member_counts.get(&username).copied().unwrap_or(0);
+            libraries.push(HealthLibraryOption {
+                id: HealthScope::Member(username.clone()).id(),
+                label: format!("{username}'s library"),
+                songs,
+            });
+        }
+        (selected, libraries)
     }
 
     /// The report with what was fixed here left out, while the library read is older than the fix.
@@ -630,6 +773,12 @@ impl LibraryHealthService {
     /// What `policy`'s run may do from the page, the same flags the app reads. A dashboard
     /// policy is on, listed and never rehearses, so only what the server can do limits it.
     pub fn abilities(&self, policy: &LibraryActionPolicy) -> HealthAbilities {
+        self.abilities_for_scope(policy, &HealthScope::Shared)
+    }
+
+    /// [`Self::abilities`] for a specific dashboard `scope`: Better quality upgrades run on the
+    /// shared library only, so `upgrade` is disabled on member scopes.
+    pub fn abilities_for_scope(&self, policy: &LibraryActionPolicy, scope: &HealthScope) -> HealthAbilities {
         let edits = self.services.edits.as_ref();
         let allowed = policy.listed();
         let real = policy.may_run() && !policy.rehearse();
@@ -664,7 +813,8 @@ impl LibraryHealthService {
             look_up: real && edits.is_some(),
             add_cover: real && edits.is_some_and(|edits| edits.has_cover_finder()),
             restore: real && edits.is_some(),
-            upgrade: real
+            upgrade: scope.is_shared()
+                && real
                 && policy.action_on(LibraryAction::BetterQuality)
                 && upgrade_ready
                 && executor_ready,
@@ -779,10 +929,24 @@ impl LibraryHealthService {
         user: &str,
         policy: LibraryActionPolicy,
     ) -> Option<Arc<HealthRun>> {
-        self.start_fix_as(label, check, steps, user, None, policy)
+        self.start_fix_in(label, check, steps, user, policy, HealthScope::Shared)
+    }
+
+    /// Starts a run of fix steps as `user` in `scope`; the run going now, when one is.
+    pub fn start_fix_in(
+        self: &Arc<Self>,
+        label: &str,
+        check: Option<HealthCheck>,
+        steps: Vec<FixStep>,
+        user: &str,
+        policy: LibraryActionPolicy,
+        scope: HealthScope,
+    ) -> Option<Arc<HealthRun>> {
+        self.start_fix_as(label, check, steps, user, None, policy, scope)
     }
 
     /// `undo_of`: for an undo run, the id of the run whose offer it puts back.
+    #[allow(clippy::too_many_arguments)]
     fn start_fix_as(
         self: &Arc<Self>,
         label: &str,
@@ -791,6 +955,7 @@ impl LibraryHealthService {
         user: &str,
         undo_of: Option<String>,
         policy: LibraryActionPolicy,
+        scope: HealthScope,
     ) -> Option<Arc<HealthRun>> {
         let is_undo = undo_of.is_some();
         let run = {
@@ -803,6 +968,7 @@ impl LibraryHealthService {
                 kind,
                 label.to_string(),
                 check,
+                scope,
                 user,
                 steps.len(),
                 self.clock.now(),
@@ -856,6 +1022,17 @@ impl LibraryHealthService {
         check: Option<HealthCheck>,
         user: &str,
     ) -> Option<Arc<HealthRun>> {
+        self.start_lookup_in(songs, check, user, HealthScope::Shared)
+    }
+
+    /// Starts a lookup of these songs in `scope`; the run going now, when one is.
+    pub fn start_lookup_in(
+        self: &Arc<Self>,
+        songs: Vec<(String, String)>,
+        check: Option<HealthCheck>,
+        user: &str,
+        scope: HealthScope,
+    ) -> Option<Arc<HealthRun>> {
         let run = {
             let mut state = self.state.lock();
             if let Some(busy) = state.run.as_ref().filter(|run| run.is_running()) {
@@ -870,6 +1047,7 @@ impl LibraryHealthService {
                 "lookup",
                 label,
                 check,
+                scope,
                 user,
                 songs.len(),
                 self.clock.now(),
@@ -899,18 +1077,26 @@ impl LibraryHealthService {
 
     /// Puts back everything the last finished run did. None when it started; else why not.
     pub fn start_undo(self: &Arc<Self>, user: &str, policy: LibraryActionPolicy) -> Option<String> {
-        let (undo, run_id) = {
+        let (undo, run_id, scope) = {
             let state = self.state.lock();
             if state.run.as_ref().is_some_and(|run| run.is_running()) {
                 return Some("A fix is still running. Undo once it is done.".to_string());
             }
-            let Some((_, steps, run_id)) = &state.undo else {
+            let Some((_, steps, run_id, scope)) = &state.undo else {
                 return Some("There is nothing to undo.".to_string());
             };
-            (steps.clone(), run_id.clone())
+            (steps.clone(), run_id.clone(), scope.clone())
         };
-        self.start_fix_as("Undoing the last change", None, undo, user, Some(run_id), policy)
-            .map(|_| "A fix is still running.".to_string())
+        self.start_fix_as(
+            "Undoing the last change",
+            None,
+            undo,
+            user,
+            Some(run_id),
+            policy,
+            scope,
+        )
+        .map(|_| "A fix is still running.".to_string())
     }
 
     /// Whether a step of an undo run still has something to put back: the steps of an offer are
@@ -1105,7 +1291,7 @@ impl LibraryHealthService {
             }
             let undo = outcome.undo_steps();
             if run.kind != "undo" && !undo.is_empty() {
-                state.undo = Some((run.user.clone(), undo, run.id.clone()));
+                state.undo = Some((run.user.clone(), undo, run.id.clone(), run.scope.clone()));
             }
         }
         // The saved offer ends on what memory holds (this run's, or the older one when it had
@@ -1127,7 +1313,7 @@ impl LibraryHealthService {
             outcome.summary()
         );
         if any_done {
-            self.schedule_read();
+            self.schedule_read(run.scope.clone());
         }
         self.start_pending();
     }
@@ -1553,8 +1739,10 @@ impl LibraryHealthService {
     pub fn split_notes(&self) -> Option<Vec<SplitNote>> {
         let found = {
             let state = self.state.lock();
-            let known = state.checked.as_ref()?;
+            let known = state.checked.get(&HealthScope::Shared)?;
             HealthSnapshot {
+                scope: HealthScope::Shared,
+                libraries: known.libraries.clone(),
                 report: HealthReport {
                     checked: known.report.checked,
                     duplicates: Vec::new(),
@@ -1588,12 +1776,12 @@ impl LibraryHealthService {
     }
 
     /// A read of the library a little after Navidrome's scan, so the page catches up by itself.
-    fn schedule_read(self: &Arc<Self>) {
+    fn schedule_read(self: &Arc<Self>, scope: HealthScope) {
         let service = Arc::clone(self);
         let wait = self.settle_for().to_std().unwrap_or_default();
         tokio::spawn(async move {
             tokio::time::sleep(wait).await;
-            if service.report(true).await.is_none() {
+            if service.report_for(&scope, true).await.is_none() {
                 debug!("Library health re-read failed: the library could not be read");
             }
         });
@@ -1646,20 +1834,22 @@ struct RefreshDone<'a>(&'a LibraryHealthService);
 impl Drop for RefreshDone<'_> {
     fn drop(&mut self) {
         let mut state = self.0.state.lock();
-        if state.checking.is_none() {
+        if state.checking.is_empty() {
             state.checking_since = None;
         }
     }
 }
 
-/// `finally { _checking = null; _checkingSince = null; }` at the end of a check.
-struct CheckDone<'a>(&'a LibraryHealthService);
+/// Clears one scope's in-flight check future when it ends, and `checking_since` when none remain.
+struct CheckDone<'a>(&'a LibraryHealthService, HealthScope);
 
 impl Drop for CheckDone<'_> {
     fn drop(&mut self) {
         let mut state = self.0.state.lock();
-        state.checking = None;
-        state.checking_since = None;
+        state.checking.remove(&self.1);
+        if state.checking.is_empty() {
+            state.checking_since = None;
+        }
     }
 }
 

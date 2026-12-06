@@ -1514,6 +1514,7 @@ fn octo_extensions_match_the_recordings() {
                 upgrade_sources: "Soulseek",
                 album_rule: None,
                 split_notes: None,
+                personal_edits: false,
             },
         ),
         want,

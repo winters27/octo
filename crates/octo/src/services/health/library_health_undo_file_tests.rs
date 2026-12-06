@@ -81,7 +81,12 @@ async fn fixed(health: &Arc<LibraryHealthService>, steps: Vec<FixStep>) -> Arc<H
 
 /// An offer of the run `run_id` that puts back `steps`.
 fn offer(run_id: &str, steps: Vec<FixStep>) -> UndoOffer {
-    ("winters".to_string(), steps, run_id.to_string())
+    (
+        "winters".to_string(),
+        steps,
+        run_id.to_string(),
+        HealthScope::Shared,
+    )
 }
 
 #[tokio::test]
@@ -176,7 +181,7 @@ async fn two_saves_of_the_offer_keep_the_newest() {
 
     let restarted = service_at(dir.path(), HealthServices::default());
     let saved = restarted.state.lock().undo.clone();
-    assert_eq!(saved.map(|(_, _, run_id)| run_id).as_deref(), Some("run-b"));
+    assert_eq!(saved.map(|(_, _, run_id, _)| run_id).as_deref(), Some("run-b"));
 }
 
 #[tokio::test]

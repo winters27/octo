@@ -69,6 +69,11 @@ pub trait WrittenSources: Send + Sync {
     fn path_of(&self, row: &LibrarySongRow) -> Option<String>;
     /// The music folder.
     fn root(&self) -> String;
+    /// The allowed library root (`music_root` or external Family `members_root`) containing `path`.
+    fn root_for(&self, path: &str) -> Option<String> {
+        let root = self.root();
+        is_inside(&get_full_path(path), &root).then_some(root)
+    }
 }
 
 /// The running server's sources: the library snapshot's latest copy and the resolver.
@@ -94,6 +99,10 @@ impl WrittenSources for LibraryWrittenSources {
 
     fn root(&self) -> String {
         self.resolver.music_root()
+    }
+
+    fn root_for(&self, path: &str) -> Option<String> {
+        self.resolver.root_for(path)
     }
 }
 
@@ -703,7 +712,7 @@ impl EditWritten {
     /// the music folder and is younger than 30 days. A changed or vanished file ends the entry.
     pub fn find(&self, navidrome_id: &str) -> Option<ResolvedSongFile> {
         let entry = self.state.lock().entries.get(navidrome_id).cloned()?;
-        let root = self.sources.get()?.root();
+        let root = self.sources.get()?.root_for(&entry.file.absolute_path)?;
         match standing(&entry, Some(root.as_str())) {
             Standing::Same => {}
             Standing::Changed | Standing::Gone => {
@@ -760,7 +769,10 @@ impl EditWritten {
             return;
         }
         let file_now = |entry: &Entry| {
-            let root = self.sources.get().map(|sources| sources.root());
+            let root = self
+                .sources
+                .get()
+                .and_then(|sources| sources.root_for(&entry.file.absolute_path));
             standing(entry, root.as_deref())
         };
         let now = self.clock.now();

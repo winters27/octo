@@ -142,6 +142,36 @@ pub struct ReplacedFiles {
     pub now: Option<String>,
 }
 
+/// Scope of a library edit, lookup, undo, restore, or trash listing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum EditScope {
+    /// Server owner / dashboard admin: any allowed library root.
+    #[default]
+    Any,
+    /// Listed managed Family member: strictly inside their own personal library.
+    PersonalOnly {
+        user: String,
+        library_id: i64,
+        root: String,
+    },
+}
+
+/// Refusal message returned (with zero path echo) when a `PersonalOnly` caller targets a song or
+/// path outside their own personal library.
+pub const OWNER_ONLY_SHARED: &str = "Only the server owner can change songs in the shared library.";
+
+/// RAII guard for `LibraryEditService.busy` so cancelled futures never leak a busy key.
+struct BusyGuard<'a> {
+    busy: &'a Mutex<HashSet<String>>,
+    key: String,
+}
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.busy.lock().remove(&self.key);
+    }
+}
+
 /// What a Put back answers when the file another one replaced was not kept.
 pub const NOT_KEPT_TEXT: &str = "Your old copy was not kept on this server, so there is nothing to put back.";
 
@@ -217,6 +247,9 @@ pub struct LibraryEditService {
 
     /// Library health's keep-marks, which puts back what a duplicate fix moved or carried.
     kept: OnceLock<Arc<dyn KeptUndo>>,
+
+    /// FamilyPool, wired so pooled symlinks are detached before write_gate & in-place edits.
+    pool: OnceLock<Arc<crate::services::family::FamilyPool>>,
 
     /// A test's hold on the next restore.
     #[cfg(test)]
@@ -341,6 +374,7 @@ impl LibraryEditService {
             stale,
             stamper: Mutex::new(Stamper::default()),
             kept: OnceLock::new(),
+            pool: OnceLock::new(),
             #[cfg(test)]
             restore_hold: Mutex::new(None),
         }
@@ -350,6 +384,76 @@ impl LibraryEditService {
     /// on. Once only.
     pub fn use_kept_undo(&self, kept: Arc<dyn KeptUndo>) {
         let _ = self.kept.set(kept);
+    }
+
+    /// Connects the Family pool so pooled symlinks are detached before in-place tag/cover writes.
+    pub fn use_family_pool(&self, pool: Arc<crate::services::family::FamilyPool>) {
+        let _ = self.pool.set(pool);
+    }
+
+    /// Enforces `scope` on a resolved song file before any rehearsal, preview, or file read.
+    pub fn check_scope(&self, scope: &EditScope, file: &ResolvedSongFile) -> Result<(), String> {
+        let EditScope::PersonalOnly { library_id, .. } = scope else {
+            return Ok(());
+        };
+        if self.library_of(file) != Some(*library_id) {
+            return Err(OWNER_ONLY_SHARED.to_string());
+        }
+        self.check_path_scope(scope, &file.absolute_path)
+    }
+
+    /// Enforces lexical + canonical symlink containment of `path` inside a `PersonalOnly` root.
+    pub fn check_path_scope(&self, scope: &EditScope, path: &str) -> Result<(), String> {
+        let EditScope::PersonalOnly { user, root, .. } = scope else {
+            return Ok(());
+        };
+        if path.trim().is_empty() {
+            return Err(OWNER_ONLY_SHARED.to_string());
+        }
+        let full = get_full_path(path);
+        if !is_inside(&full, root) {
+            return Err(OWNER_ONLY_SHARED.to_string());
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&full)
+            && meta.file_type().is_symlink()
+        {
+            let Ok(canon_target) = std::fs::canonicalize(&full) else {
+                return Err(OWNER_ONLY_SHARED.to_string());
+            };
+            let target_str = canon_target.to_string_lossy();
+            let inside_member_root = std::fs::canonicalize(root)
+                .ok()
+                .is_some_and(|canon_root| is_inside(&target_str, &canon_root.to_string_lossy()));
+            let inside_pool = self.pool.get().is_some_and(|pool| {
+                pool.is_pooled_for(user, &full).is_some()
+                    && std::fs::canonicalize(pool.pool_root_path())
+                        .ok()
+                        .is_some_and(|canon_pool| is_inside(&target_str, &canon_pool.to_string_lossy()))
+            });
+            if !inside_member_root && !inside_pool {
+                return Err(OWNER_ONLY_SHARED.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// Detaches a pooled symlink before acquiring `write_gate` (strict lock order).
+    async fn detach_if_pooled(&self, path: &str, scope: &EditScope) -> Result<(), String> {
+        let Some(pool) = self.pool.get() else {
+            return Ok(());
+        };
+        let target = match scope {
+            EditScope::PersonalOnly { user, .. } => pool
+                .is_pooled_for(user, path)
+                .map(|pool_path| (user.clone(), pool_path)),
+            EditScope::Any => pool.pooled_owner_of(path),
+        };
+        if let Some((owner, pool_path)) = target {
+            pool.detach_for_edit(&pool_path, &owner)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     /// Whether the song's newest edit not undone yet is one the library-wide run `run_id` made,
@@ -393,6 +497,17 @@ impl LibraryEditService {
     /// Why `policy`'s run may not change library files, or None when it may. The person is the
     /// policy's user.
     pub fn refusal(&self, policy: &LibraryActionPolicy, admin: bool) -> Option<String> {
+        self.refusal_for(policy, admin, false)
+    }
+
+    /// [`Self::refusal`] allowing managed Family members with `personal_edits == true` to pass
+    /// the role check (per-file containment is enforced by [`EditScope::PersonalOnly`]).
+    pub fn refusal_for(
+        &self,
+        policy: &LibraryActionPolicy,
+        admin: bool,
+        personal_edits: bool,
+    ) -> Option<String> {
         let Some(username) = policy.user().filter(|name| !is_blank(name)) else {
             return Some(
                 "Sign in with a username to change songs; an API key alone does not say who is asking."
@@ -405,7 +520,7 @@ impl LibraryEditService {
         if !policy.listed() {
             return Some(format!("{username} is not on the library actions allowed list."));
         }
-        if !admin {
+        if !admin && !personal_edits {
             return Some("Only a server admin can change the files in the library.".into());
         }
         None
@@ -419,7 +534,21 @@ impl LibraryEditService {
         changes: IndexMap<String, Option<String>>,
         policy: &LibraryActionPolicy,
     ) -> LibraryEditOutcome {
-        self.retag_unchanged(id, username, changes, None, policy).await
+        self.retag_scoped(id, username, changes, policy, &EditScope::Any)
+            .await
+    }
+
+    /// [`Self::retag`] restricted to `scope`.
+    pub async fn retag_scoped(
+        self: &Arc<Self>,
+        id: &str,
+        username: &str,
+        changes: IndexMap<String, Option<String>>,
+        policy: &LibraryActionPolicy,
+        scope: &EditScope,
+    ) -> LibraryEditOutcome {
+        self.retag_as(id, username, changes, None, None, policy, scope)
+            .await
     }
 
     /// Writes these tags into the song's file, unless its size and last write are no longer
@@ -433,8 +562,16 @@ impl LibraryEditService {
         expected_stamp: Option<&str>,
         policy: &LibraryActionPolicy,
     ) -> LibraryEditOutcome {
-        self.retag_as(id, username, changes, expected_stamp, None, policy)
-            .await
+        self.retag_as(
+            id,
+            username,
+            changes,
+            expected_stamp,
+            None,
+            policy,
+            &EditScope::Any,
+        )
+        .await
     }
 
     /// [`Self::retag_unchanged`] as one step of a library-wide run, whose id the edit carries.
@@ -454,10 +591,12 @@ impl LibraryEditService {
             expected_stamp,
             Some(run_id.to_string()),
             policy,
+            &EditScope::Any,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn retag_as(
         self: &Arc<Self>,
         id: &str,
@@ -466,13 +605,17 @@ impl LibraryEditService {
         expected_stamp: Option<&str>,
         run_id: Option<String>,
         policy: &LibraryActionPolicy,
+        scope: &EditScope,
     ) -> LibraryEditOutcome {
         if let Some(invalid) = tag_edits::invalid(&changes) {
             return LibraryEditOutcome::new("failed", invalid);
         }
-        let Some(file) = self.resolve(id).await else {
+        let Some(file) = self.resolve_in_scope(id, scope).await else {
             return unresolved();
         };
+        if let Err(msg) = self.check_scope(scope, &file) {
+            return LibraryEditOutcome::new("skipped", msg);
+        }
         if policy.rehearse() {
             return LibraryEditOutcome::new(
                 "rehearsed",
@@ -483,9 +626,15 @@ impl LibraryEditService {
                 ),
             );
         }
+        // Pre-check expected_stamp BEFORE detaching a pooled symlink so stale lookups never detach.
+        if let Some(expected) = expected_stamp
+            && stamp_of(&file.absolute_path).is_none_or(|stamp| !same_stamp(&stamp, expected))
+        {
+            return LibraryEditOutcome::new("skipped", CHANGED_SINCE_TEXT);
+        }
         let username = username.to_string();
         let expected_stamp = expected_stamp.map(str::to_string);
-        self.locked(&file, move |this, file| {
+        self.locked_scoped(&file, scope, true, move |this, file| {
             // Checked inside the lock, so no other edit lands between the check and the write.
             if let Some(expected) = expected_stamp
                 && stamp_of(&file.absolute_path).is_none_or(|stamp| !same_stamp(&stamp, &expected))
@@ -512,13 +661,6 @@ impl LibraryEditService {
     }
 
     /// Makes the song part of the album the lead song is on.
-    ///
-    /// With `marker` (a client that reads "still shows apart" in the answer) only the album's tags
-    /// are written, the song keeps its own MusicBrainz release id, and the answer says whether the
-    /// song now shows on the lead's album. Without it (an app that cannot say so) the join is the
-    /// one that also copies the lead's release id, and it runs only where that merges; anywhere
-    /// else it is skipped and points to Octo's dashboard. Songs in different libraries are never
-    /// joined, for anyone.
     pub async fn join_album(
         self: &Arc<Self>,
         id: &str,
@@ -527,7 +669,21 @@ impl LibraryEditService {
         marker: bool,
         policy: &LibraryActionPolicy,
     ) -> LibraryEditOutcome {
-        self.join_album_as(id, lead_id, username, marker, None, policy)
+        self.join_album_scoped(id, lead_id, username, marker, policy, &EditScope::Any)
+            .await
+    }
+
+    /// [`Self::join_album`] restricted to `scope` (checks BOTH song and lead).
+    pub async fn join_album_scoped(
+        self: &Arc<Self>,
+        id: &str,
+        lead_id: &str,
+        username: &str,
+        marker: bool,
+        policy: &LibraryActionPolicy,
+        scope: &EditScope,
+    ) -> LibraryEditOutcome {
+        self.join_album_as(id, lead_id, username, marker, None, policy, scope)
             .await
     }
 
@@ -541,10 +697,19 @@ impl LibraryEditService {
         run_id: &str,
         policy: &LibraryActionPolicy,
     ) -> LibraryEditOutcome {
-        self.join_album_as(id, lead_id, username, marker, Some(run_id.to_string()), policy)
-            .await
+        self.join_album_as(
+            id,
+            lead_id,
+            username,
+            marker,
+            Some(run_id.to_string()),
+            policy,
+            &EditScope::Any,
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn join_album_as(
         self: &Arc<Self>,
         id: &str,
@@ -553,23 +718,48 @@ impl LibraryEditService {
         marker: bool,
         run_id: Option<String>,
         policy: &LibraryActionPolicy,
+        scope: &EditScope,
     ) -> LibraryEditOutcome {
         if id == lead_id {
             return LibraryEditOutcome::new("skipped", "The song is already on that album.");
         }
-        let file = self.resolve(id).await;
-        let lead = self.resolve(lead_id).await;
+        let file = self.resolve_in_scope(id, scope).await;
+        let lead = self.resolve_in_scope(lead_id, scope).await;
         let (Some(file), Some(lead)) = (file, lead) else {
             return unresolved();
         };
+        if let Err(msg) = self.check_scope(scope, &file) {
+            return LibraryEditOutcome::new("skipped", msg);
+        }
+        if let Err(msg) = self.check_scope(scope, &lead) {
+            return LibraryEditOutcome::new("skipped", msg);
+        }
         let (rule, source) = match &self.services.rules {
             Some(rules) => rules.rules_waiting(self.library_of(&lead)).await,
             None => (LibraryRule::Unknown, RuleSource::None),
         };
-        let username = username.to_string();
+        // Pre-check skip/rehearsal BEFORE detaching a pooled symlink so rehearsal or non-merging
+        // joins never mutate or detach pooled files.
+        let plan = self.join_plan(&file, &lead, marker, &rule, source);
+        if plan.merge == Merge::No && plan.reason == Some(MergeReason::Libraries) {
+            return plan.said("skipped", CROSS_LIBRARY_LINE);
+        }
+        if !marker && !plan.merges_today() {
+            return plan.said("skipped", OLD_APP_LINE);
+        }
         let rehearse = policy.rehearse();
-        self.locked(&file, move |this, file| {
-            this.join_locked(file, &lead, &username, marker, &rule, source, run_id, rehearse)
+        if rehearse {
+            return LibraryEditOutcome::new(
+                "rehearsed",
+                format!(
+                    "Rehearsal: would put {} on the album of {}",
+                    file.absolute_path, lead.absolute_path
+                ),
+            );
+        }
+        let username = username.to_string();
+        self.locked_scoped(&file, scope, true, move |this, file| {
+            this.join_locked(file, &lead, &username, marker, &rule, source, run_id, false)
         })
         .await
     }
@@ -783,7 +973,21 @@ impl LibraryEditService {
         preview: bool,
         policy: &LibraryActionPolicy,
     ) -> LibraryEditOutcome {
-        self.add_cover_as(id, username, preview, None, policy).await
+        self.add_cover_scoped(id, username, preview, policy, &EditScope::Any)
+            .await
+    }
+
+    /// [`Self::add_cover`] restricted to `scope`.
+    pub async fn add_cover_scoped(
+        self: &Arc<Self>,
+        id: &str,
+        username: &str,
+        preview: bool,
+        policy: &LibraryActionPolicy,
+        scope: &EditScope,
+    ) -> LibraryEditOutcome {
+        self.add_cover_as(id, username, preview, None, policy, scope)
+            .await
     }
 
     /// [`Self::add_cover`] as one step of a library-wide run, whose id the edit carries.
@@ -794,8 +998,15 @@ impl LibraryEditService {
         run_id: &str,
         policy: &LibraryActionPolicy,
     ) -> LibraryEditOutcome {
-        self.add_cover_as(id, username, false, Some(run_id.to_string()), policy)
-            .await
+        self.add_cover_as(
+            id,
+            username,
+            false,
+            Some(run_id.to_string()),
+            policy,
+            &EditScope::Any,
+        )
+        .await
     }
 
     async fn add_cover_as(
@@ -805,10 +1016,14 @@ impl LibraryEditService {
         preview: bool,
         run_id: Option<String>,
         policy: &LibraryActionPolicy,
+        scope: &EditScope,
     ) -> LibraryEditOutcome {
-        let Some(file) = self.resolve(id).await else {
+        let Some(file) = self.resolve_in_scope(id, scope).await else {
             return unresolved();
         };
+        if let Err(msg) = self.check_scope(scope, &file) {
+            return LibraryEditOutcome::new("skipped", msg);
+        }
         if tag_edits::has_picture(Path::new(&file.absolute_path)) {
             return LibraryEditOutcome::new(
                 "skipped",
@@ -830,7 +1045,7 @@ impl LibraryEditService {
         }
         let cover = cover_image::fit_within(&found.bytes, MetadataSettings::EMBEDDED_COVER_SIDE as u32);
         let username = username.to_string();
-        self.locked(&file, move |this, file| {
+        self.locked_scoped(&file, scope, true, move |this, file| {
             let before = time_of(Path::new(&file.absolute_path));
             let result = tag_edits::add_cover(Path::new(&file.absolute_path), &cover);
             this.finish(
@@ -856,17 +1071,34 @@ impl LibraryEditService {
         username: &str,
         policy: &LibraryActionPolicy,
     ) -> LibraryEditOutcome {
+        self.undo_scoped(id, username, policy, &EditScope::Any).await
+    }
+
+    /// [`Self::undo`] restricted to `scope`.
+    pub async fn undo_scoped(
+        self: &Arc<Self>,
+        id: &str,
+        username: &str,
+        policy: &LibraryActionPolicy,
+        scope: &EditScope,
+    ) -> LibraryEditOutcome {
         let Some(entry) = self.journal.last(id) else {
             return LibraryEditOutcome::new("skipped", "There is no change to this song to undo.");
         };
-        let file = self.resolve(id).await;
+        if let Err(msg) = self.check_path_scope(scope, &entry.path) {
+            return LibraryEditOutcome::new("skipped", msg);
+        }
+        let file = self.resolve_in_scope(id, scope).await;
         let path = file
             .as_ref()
             .map_or_else(|| entry.path.clone(), |file| file.absolute_path.clone());
+        if let Err(msg) = self.check_path_scope(scope, &path) {
+            return LibraryEditOutcome::new("skipped", msg);
+        }
         let metadata = std::fs::metadata(&path).ok().filter(|m| m.is_file());
-        let Some(metadata) = metadata.filter(|_| {
-            same_path(&path, &entry.path) && is_inside(&get_full_path(&path), &self.resolver.music_root())
-        }) else {
+        let Some(metadata) =
+            metadata.filter(|_| same_path(&path, &entry.path) && self.resolver.is_allowed(&path))
+        else {
             return unresolved();
         };
         if metadata.len() as i64 != entry.size_after
@@ -896,7 +1128,7 @@ impl LibraryEditService {
             library_id: None,
         });
         let username = username.to_string();
-        self.locked(&target, move |this, target| {
+        self.locked_scoped(&target, scope, true, move |this, target| {
             let at = Path::new(&path);
             let before = time_of(at);
             let result = match entry.kind.as_str() {
@@ -956,8 +1188,20 @@ impl LibraryEditService {
         username: &str,
         policy: &LibraryActionPolicy,
     ) -> LibraryEditOutcome {
+        self.restore_scoped(id, username, policy, &EditScope::Any).await
+    }
+
+    /// [`Self::restore`] restricted to `scope`, checking original and all paired paths BEFORE
+    /// claiming keep-marks or rehearsing.
+    pub async fn restore_scoped(
+        &self,
+        id: &str,
+        username: &str,
+        policy: &LibraryActionPolicy,
+        scope: &EditScope,
+    ) -> LibraryEditOutcome {
         let held = self.held_restore().await;
-        let outcome = self.restore_now(id, username, policy).await;
+        let outcome = self.restore_now(id, username, policy, scope).await;
         held.finished(&outcome);
         outcome
     }
@@ -983,10 +1227,21 @@ impl LibraryEditService {
         id: &str,
         username: &str,
         policy: &LibraryActionPolicy,
+        scope: &EditScope,
     ) -> LibraryEditOutcome {
         let Some(found) = self.find_trashed(id).await else {
             return LibraryEditOutcome::new("skipped", "This song is not in the server's trash.");
         };
+        // Pre-claim scope check on known original and revealed paths.
+        if let Err(msg) = self.check_path_scope(scope, found.original_path()) {
+            return LibraryEditOutcome::new("skipped", msg);
+        }
+        if let Trashed::Row(entry) = &found
+            && let Some(revealed) = entry.revealed_path.as_deref()
+            && let Err(msg) = self.check_path_scope(scope, revealed)
+        {
+            return LibraryEditOutcome::new("skipped", msg);
+        }
         let trash_path = found.trash_path();
         let kept = match self.kept.get() {
             None => None,
@@ -1002,6 +1257,31 @@ impl LibraryEditService {
                 None
             }
         };
+        if let Some(note) = &note {
+            if let Err(msg) = self.check_path_scope(scope, &note.original_path) {
+                return LibraryEditOutcome::new("skipped", msg);
+            }
+            if let Some(km) = &note.kept_move
+                && let Err(msg) = self.check_path_scope(scope, &km.target_path)
+            {
+                return LibraryEditOutcome::new("skipped", msg);
+            }
+            if let Some(aside) = &note.kept_aside
+                && let Err(msg) = self.check_path_scope(scope, &aside.audio_path)
+            {
+                return LibraryEditOutcome::new("skipped", msg);
+            }
+            if let Some(revealed) = note.revealed_path.as_deref()
+                && let Err(msg) = self.check_path_scope(scope, revealed)
+            {
+                return LibraryEditOutcome::new("skipped", msg);
+            }
+            for sidecar in note.sidecars.iter().flatten() {
+                if let Err(msg) = self.check_path_scope(scope, &sidecar.original_path) {
+                    return LibraryEditOutcome::new("skipped", msg);
+                }
+            }
+        }
         let moved = note
             .as_ref()
             .is_some_and(|note| note.kept_move.is_some() || note.kept_aside.is_some());
@@ -1027,7 +1307,7 @@ impl LibraryEditService {
                 self.put_back_replaced(entry, username, policy).await
             }
             Trashed::Note(noted) if action_named(&noted.action).is_some_and(is_replacement_action) => {
-                self.put_back_noted(noted, username, policy).await
+                self.put_back_noted(noted, username, policy, scope).await
             }
             _ => self.restore_plain(&found, username, policy).await,
         };
@@ -1063,8 +1343,8 @@ impl LibraryEditService {
         }
         let quarantine = Arc::clone(&self.quarantine);
         let journal = Arc::clone(&self.actions);
-        let music_root = self.resolver.music_root();
-        tokio::task::spawn_blocking(move || quarantine.fill_index(&music_root, &journal))
+        let roots = self.resolver.allowed_roots();
+        tokio::task::spawn_blocking(move || quarantine.fill_index_roots(&roots, &journal))
             .await
             .ok()?;
         self.noted(id).map(Trashed::Note)
@@ -1072,10 +1352,17 @@ impl LibraryEditService {
 
     /// The newest note in the trash's index for this song whose file is still in the trash.
     fn noted(&self, id: &str) -> Option<TrashedNote> {
+        if id.trim().is_empty() {
+            return None;
+        }
         self.quarantine
             .trashed_notes()
             .into_iter()
-            .filter(|note| note.navidrome_id == id && file_exists(&note.trash_path))
+            .filter(|note| {
+                note.navidrome_id == id
+                    && !self.resolver.is_pool_internal(&note.original_path)
+                    && file_exists(&note.trash_path)
+            })
             .max_by_key(|note| note.at_utc)
     }
 
@@ -1098,8 +1385,13 @@ impl LibraryEditService {
                 format!("Rehearsal: would put back {}", found.original_path()),
             );
         }
-        let music_root = self.resolver.music_root();
-        let restored = store_file::blocking(|| self.quarantine.restore(&trashed, Some(&music_root)));
+        let Some(root) = self.resolver.root_for(found.original_path()) else {
+            return LibraryEditOutcome::new(
+                "failed",
+                "Could not put it back: the file's original folder is outside the library.",
+            );
+        };
+        let restored = store_file::blocking(|| self.quarantine.restore(&trashed, Some(&root)));
         if !restored.moved {
             return LibraryEditOutcome::new(
                 "failed",
@@ -1159,13 +1451,17 @@ impl LibraryEditService {
         noted: &TrashedNote,
         username: &str,
         policy: &LibraryActionPolicy,
+        scope: &EditScope,
     ) -> LibraryEditOutcome {
-        let Some(now) = self.resolve(&noted.navidrome_id).await else {
+        let Some(now) = self.resolve_in_scope(&noted.navidrome_id, scope).await else {
             return LibraryEditOutcome::new(
                 "failed",
                 "Could not work out which file is in your library now, so nothing was swapped.",
             );
         };
+        if let Err(msg) = self.check_scope(scope, &now) {
+            return LibraryEditOutcome::new("skipped", msg);
+        }
         let stamp = JournalStamp::happened(policy);
         let entry = LibraryActionEntry {
             key: String::new(),
@@ -1225,7 +1521,20 @@ impl LibraryEditService {
                 format!("Rehearsal: would put back {old} in place of {now}"),
             );
         }
-        let music_root = self.resolver.music_root();
+        let Some(music_root) = self.resolver.root_for(&now) else {
+            return LibraryEditOutcome::new(
+                "failed",
+                "The file in your library now is outside the library folder, so nothing was swapped.",
+            );
+        };
+        if let Some(source_path) = entry.source_path.as_deref().filter(|s| !s.is_empty())
+            && self.resolver.root_for(source_path).as_deref() != Some(music_root.as_str())
+        {
+            return LibraryEditOutcome::new(
+                "failed",
+                "The old file and current file are in different library folders, so nothing was swapped.",
+            );
+        }
         let current = KeptIdentityTags::read(Path::new(&now), None);
         let own = KeptIdentityTags::read(Path::new(&old), None);
         let renamed = matches!((&current, &own), (Some(current), Some(own))
@@ -1430,11 +1739,25 @@ impl LibraryEditService {
     /// the history's entries, and the trash's own notes for songs whose entry the history no
     /// longer keeps. Never walks the trash: the notes come from its index as it is now.
     pub fn trash(&self) -> Vec<TrashedSong> {
+        self.trash_for(&EditScope::Any)
+    }
+
+    /// [`Self::trash`] filtered to `scope` BEFORE deduplication and the `TRASH_LISTED` cap.
+    /// Always excludes pool-internal manifests (empty `navidrome_id` or `.pool/`/`.kept/` paths).
+    pub fn trash_for(&self, scope: &EditScope) -> Vec<TrashedSong> {
         let days = self
             .settings
             .current()
             .library_actions
             .effective_quarantine_retention_days();
+        let in_scope = |path: Option<&str>| -> bool {
+            match scope {
+                EditScope::Any => true,
+                EditScope::PersonalOnly { root, .. } => {
+                    path.is_some_and(|p| !p.trim().is_empty() && is_inside(&get_full_path(p), root))
+                }
+            }
+        };
         let rows = self.actions.recent(usize::MAX);
         let listed: Vec<&LibraryActionEntry> = rows
             .iter()
@@ -1443,6 +1766,7 @@ impl LibraryEditService {
                     && !e.dry_run
                     && e.state == LibraryActionState::Applied
                     && e.quarantine_path.as_deref().is_some_and(file_exists)
+                    && in_scope(e.source_path.as_deref())
             })
             .collect();
         // Only a row that is listed stands in for its note: a note whose rows are all left out
@@ -1455,11 +1779,16 @@ impl LibraryEditService {
             .quarantine
             .trashed_notes()
             .into_iter()
-            .filter(|note| !named.contains(note.trash_path.as_str()) && file_exists(&note.trash_path))
+            .filter(|note| {
+                !note.navidrome_id.trim().is_empty()
+                    && !self.resolver.is_pool_internal(&note.original_path)
+                    && !named.contains(note.trash_path.as_str())
+                    && in_scope(Some(&note.original_path))
+                    && file_exists(&note.trash_path)
+            })
             .collect();
         notes.sort_by_key(|note| std::cmp::Reverse(note.at_utc));
         let mut notes = notes.into_iter().peekable();
-        let music_root = self.resolver.music_root();
         let mut seen: HashSet<String> = HashSet::new();
         let mut songs = Vec::new();
         'rows: for e in listed {
@@ -1468,7 +1797,7 @@ impl LibraryEditService {
                     break 'rows;
                 }
                 if seen.insert(note.navidrome_id.clone()) {
-                    songs.push(self.noted_song(&note, days, &music_root));
+                    songs.push(self.noted_song(&note, days));
                 }
             }
             if songs.len() == TRASH_LISTED {
@@ -1483,7 +1812,7 @@ impl LibraryEditService {
                 break;
             }
             if seen.insert(note.navidrome_id.clone()) {
-                songs.push(self.noted_song(&note, days, &music_root));
+                songs.push(self.noted_song(&note, days));
             }
         }
         songs
@@ -1514,14 +1843,18 @@ impl LibraryEditService {
     /// no entry to allow downloading again from, so it blocks nothing. A replacement's file in
     /// the library now is the one its note names, or for a copy a duplicate fix set aside, the
     /// moved-in file at its old place; a place outside the music folder is never read.
-    fn noted_song(&self, note: &TrashedNote, days: i32, music_root: &str) -> TrashedSong {
+    fn noted_song(&self, note: &TrashedNote, days: i32) -> TrashedSong {
         let replacement = action_named(&note.action).is_some_and(is_replacement_action);
         let now = if note.has_aside {
             Some(note.original_path.clone())
         } else {
             note.revealed_path.clone()
         }
-        .filter(|now| self.quarantine.library_path_ok(now, music_root).is_ok());
+        .filter(|now| {
+            self.resolver
+                .root_for(now)
+                .is_some_and(|root| self.quarantine.library_path_ok(now, &root).is_ok())
+        });
         TrashedSong {
             id: note.navidrome_id.clone(),
             title: note.title.clone(),
@@ -1544,9 +1877,17 @@ impl LibraryEditService {
     /// fingerprint when that is set up, then the catalogs), beside what the file says now.
     /// Writes nothing.
     pub async fn lookup(&self, id: &str) -> SongLookup {
-        let Some(file) = self.resolve(id).await else {
+        self.lookup_scoped(id, &EditScope::Any).await
+    }
+
+    /// [`Self::lookup`] restricted to `scope` (enforced before reading the file).
+    pub async fn lookup_scoped(&self, id: &str, scope: &EditScope) -> SongLookup {
+        let Some(file) = self.resolve_in_scope(id, scope).await else {
             return SongLookup::said("unresolved", UNRESOLVED_TEXT);
         };
+        if let Err(msg) = self.check_scope(scope, &file) {
+            return SongLookup::said("skipped", msg);
+        }
         let Some(identifier) = &self.services.identifier else {
             return SongLookup::said("failed", "This server cannot look songs up.");
         };
@@ -1672,16 +2013,17 @@ impl LibraryEditService {
         found
     }
 
-    /// The file Navidrome's answers prove; else the one this service wrote lately, when Navidrome
-    /// still reports its size from before the write; and only then the file Octo's own record of
-    /// a download with these tags names, which is a guess.
-    async fn resolve(&self, id: &str) -> Option<ResolvedSongFile> {
+    /// Resolves `id`; under `EditScope::PersonalOnly`, explicitly skips tag-based `resolve_guess`.
+    async fn resolve_in_scope(&self, id: &str, scope: &EditScope) -> Option<ResolvedSongFile> {
         let legs = self.resolver.resolve_legs(id).await;
         if let Some(found) = &legs.found {
             return Some(found.clone());
         }
         if let Some(written) = self.written_file(id) {
             return Some(written);
+        }
+        if matches!(scope, EditScope::PersonalOnly { .. }) {
+            return None;
         }
         self.resolver.resolve_guess(id, &legs).await
     }
@@ -1701,7 +2043,7 @@ impl LibraryEditService {
         {
             return None;
         }
-        if !is_inside(&get_full_path(&written.path), &self.resolver.music_root()) {
+        if !self.resolver.is_allowed(&written.path) {
             return None;
         }
         Some(ResolvedSongFile {
@@ -1776,8 +2118,16 @@ impl LibraryEditService {
         }
     }
 
-    /// One change to one file at a time; the file work runs off the async threads.
-    async fn locked<F>(self: &Arc<Self>, file: &ResolvedSongFile, work: F) -> LibraryEditOutcome
+    /// Strict lock-order mutation helper:
+    /// `BusyGuard` (`self.busy`) -> `pool.detach_for_edit` (when `detach`) -> `write_gate` ->
+    /// `spawn_blocking` (re-asserts `!is_symlink` before mutating).
+    async fn locked_scoped<F>(
+        self: &Arc<Self>,
+        file: &ResolvedSongFile,
+        scope: &EditScope,
+        detach: bool,
+        work: F,
+    ) -> LibraryEditOutcome
     where
         F: FnOnce(&LibraryEditService, &ResolvedSongFile) -> LibraryEditOutcome + Send + 'static,
     {
@@ -1785,15 +2135,34 @@ impl LibraryEditService {
         if !self.busy.lock().insert(key.clone()) {
             return LibraryEditOutcome::new("skipped", BUSY_TEXT);
         }
+        let _busy = BusyGuard {
+            busy: &self.busy,
+            key,
+        };
+        if detach && let Err(why) = self.detach_if_pooled(&file.absolute_path, scope).await {
+            return LibraryEditOutcome::new("failed", format!("Could not detach pooled song: {why}."));
+        }
         let share = match &self.services.write_gate {
             Some(gate) => Some(gate.write().await),
             None => None,
         };
         let this = Arc::clone(self);
         let file = file.clone();
-        let done = tokio::task::spawn_blocking(move || work(&this, &file)).await;
+        let done = tokio::task::spawn_blocking(move || {
+            if detach
+                && std::fs::symlink_metadata(&file.absolute_path)
+                    .ok()
+                    .is_some_and(|m| m.file_type().is_symlink())
+            {
+                return LibraryEditOutcome::new(
+                    "failed",
+                    "The song is still a symbolic link, so it was left untouched.",
+                );
+            }
+            work(&this, &file)
+        })
+        .await;
         drop(share);
-        self.busy.lock().remove(&key);
         done.unwrap_or_else(|e| LibraryEditOutcome::new("failed", format!("Could not change the song: {e}.")))
     }
 

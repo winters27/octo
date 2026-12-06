@@ -87,6 +87,9 @@ pub struct LibraryActionsFacts<'a> {
     pub album_rule: Option<&'a str>,
     /// The albums the caller cannot join, when a Library health report is there to say.
     pub split_notes: Option<&'a [SplitNote]>,
+    /// True when the caller is a managed non-admin Family member with a personal library,
+    /// allowing Library health edits strictly inside their own personal library.
+    pub personal_edits: bool,
 }
 
 /// What the caller may do, as the octo crate's Library actions policy answers for an app caller.
@@ -124,7 +127,7 @@ impl SubsonicResponseBuilder {
             "enabled": view.enabled,
             "allowed": view.allowed,
             "dryRun": view.dry_run,
-            "actions": offered_actions(view, upgrade_ready, edits, covers, admin),
+            "actions": offered_actions(view, upgrade_ready, edits, covers, admin, facts.personal_edits),
             // Whether the caller is a Navidrome admin. Removing and every edit need it.
             "admin": admin,
             // False when Octo could not ask Navidrome: admin is then false only for want of knowing.
@@ -143,6 +146,9 @@ impl SubsonicResponseBuilder {
             // Where it looks, even when none is set up, for words that name what is missing.
             "upgradeSources": facts.upgrade_sources,
         });
+        if facts.personal_edits {
+            actions["personalEdits"] = json!(true);
+        }
         if let Some(rule) = facts.album_rule {
             actions["albumRule"] = json!(rule);
         }
@@ -208,6 +214,7 @@ fn offered_actions(
     edits: bool,
     covers: bool,
     admin: bool,
+    personal_edits: bool,
 ) -> Vec<&'static str> {
     let enabled: Vec<LibraryAction> = view
         .actions
@@ -216,8 +223,9 @@ fn offered_actions(
         .map(|action| action.action)
         .collect();
     let mut offered = Vec::new();
-    // Removing needs a Navidrome admin, which libraryAction checks again; offered only to one.
-    if enabled.contains(&LibraryAction::Delete) && admin {
+    // Removing needs a Navidrome admin or a managed Family member with personal edits, which
+    // libraryAction enforces again on each request.
+    if enabled.contains(&LibraryAction::Delete) && (admin || personal_edits) {
         offered.push(REMOVE_ACTION);
     }
     if enabled.contains(&LibraryAction::BetterQuality) && upgrade_ready {

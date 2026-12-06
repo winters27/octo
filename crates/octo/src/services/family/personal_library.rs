@@ -5,14 +5,19 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use octo_core::settings::SettingsStore;
+use octo_core::settings::{LibraryAction, SettingsStore};
 use tracing::info;
 
 use super::family_store::{FamilyStore, Member};
 use super::library_index::{IndexedSong, LibraryIndex};
 use super::pool::FamilyPool;
+use crate::services::library::library_action_quarantine::LibraryActionQuarantine;
+use crate::services::library::library_write_gate::LibraryWriteGate;
+use crate::services::library::navidrome_song_path_resolver::{
+    NavidromeSongPathResolver, PathSource, ResolvedSongFile, get_full_path, is_inside,
+};
 
 /// Where a member's songs go: their folder and their Navidrome library.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +54,9 @@ pub struct PersonalLibrary {
     family: Arc<FamilyStore>,
     index: Arc<LibraryIndex>,
     pool: Arc<FamilyPool>,
+    quarantine: OnceLock<Arc<LibraryActionQuarantine>>,
+    resolver: OnceLock<Arc<NavidromeSongPathResolver>>,
+    write_gate: OnceLock<LibraryWriteGate>,
 }
 
 impl PersonalLibrary {
@@ -63,7 +71,24 @@ impl PersonalLibrary {
             family,
             index,
             pool,
+            quarantine: OnceLock::new(),
+            resolver: OnceLock::new(),
+            write_gate: OnceLock::new(),
         }
+    }
+
+    /// Wires `AppState`'s quarantine, resolver and write gate so removing a detached or manual
+    /// file from a member's library moves it safely into the shared quarantine (never unlinking
+    /// directly with `remove_file`) under the matching root and write gate.
+    pub fn set_quarantine_services(
+        &self,
+        quarantine: Arc<LibraryActionQuarantine>,
+        resolver: Arc<NavidromeSongPathResolver>,
+        write_gate: LibraryWriteGate,
+    ) {
+        let _ = self.quarantine.set(quarantine);
+        let _ = self.resolver.set(resolver);
+        let _ = self.write_gate.set(write_gate);
     }
 
     pub fn pool(&self) -> &Arc<FamilyPool> {
@@ -146,8 +171,11 @@ impl PersonalLibrary {
         indexed.max(self.pool.store().bytes_linked_by(&member.username))
     }
 
-    /// Takes song `song_id` out of `user`'s own library: their link goes, and the file goes to
-    /// the trash once nobody else has it. Only their own songs: a shared song is refused (50).
+    /// Takes song `song_id` out of `user`'s own library: for pooled songs, their link goes and
+    /// the pool file goes to the trash once nobody else has it; for detached or manual regular
+    /// files, moves the file into `AppState.library_action_quarantine` (recoverable in Recently
+    /// removed) instead of permanently deleting it. Only their own songs: a shared song is
+    /// refused (50).
     pub async fn remove_from_my_library(&self, user: &str, song_id: &str) -> Result<(), LibraryError> {
         let Some(member) = self.member(user) else {
             return Err(LibraryError::new(
@@ -164,19 +192,111 @@ impl PersonalLibrary {
                 "This song is in the shared library, so it cannot be removed from yours.",
             ));
         }
-        let Some(pool_path) = self.pool.pool_path_of_link(&member.username, &song.path) else {
+        if let Some(pool_path) = self.pool.is_pooled_for(&member.username, &song.path) {
+            if !Path::new(&song.path).exists() && self.pool.store().get(&pool_path).is_none() {
+                return Err(LibraryError::new(70, "That song was not found."));
+            }
+            self.pool
+                .unlink(&pool_path, &member.username)
+                .await
+                .map_err(|e| LibraryError::new(0, &e.to_string()))?;
+            info!(
+                "FAMILY {} removed pooled {} from their library",
+                member.username, song.path
+            );
+            return Ok(());
+        }
+
+        // Detached or manually placed regular file in `<members>/<user>/`: move to quarantine.
+        let member_folder = self.folder_of(&member.username).to_string_lossy().into_owned();
+        let full_song = get_full_path(&song.path);
+        if !is_inside(&full_song, &member_folder) {
+            return Err(LibraryError::new(
+                50,
+                "This song is outside your library, so it cannot be removed from yours.",
+            ));
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&full_song) else {
             return Err(LibraryError::new(70, "That song was not found."));
         };
-        if !Path::new(&song.path).exists() && self.pool.store().get(&pool_path).is_none() {
+        if !meta.is_file() {
             return Err(LibraryError::new(70, "That song was not found."));
         }
-        self.pool
-            .unlink(&pool_path, &member.username)
-            .await
-            .map_err(|e| LibraryError::new(0, &e.to_string()))?;
+        let quarantine = match self.quarantine.get() {
+            Some(q) => Arc::clone(q),
+            None => {
+                // Standalone test fallback without AppState quarantine wiring.
+                Arc::new(LibraryActionQuarantine::new(Arc::clone(&self.settings)))
+            }
+        };
+        let root = self
+            .resolver
+            .get()
+            .and_then(|r| r.root_for(&full_song))
+            .unwrap_or_else(|| self.pool.members_root());
+        let _share = match self.write_gate.get() {
+            Some(gate) => Some(gate.write().await),
+            None => None,
+        };
+        let suffix = Path::new(&full_song)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_string();
+        let fallback_title = Path::new(&full_song)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&song.id)
+            .to_string();
+        let song_id = song.id.clone();
+        let song_library_id = song.library_id;
+        let size_bytes = meta.len() as i64;
+        let full_for_move = full_song.clone();
+        let username = member.username.clone();
+        let moved = tokio::task::spawn_blocking(move || {
+            let (title, artist, album) = match octo_media::tags::TagFile::open(Path::new(&full_for_move)) {
+                Ok(tags) => (
+                    tags.title()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| fallback_title.clone()),
+                    tags.first_performer().unwrap_or_default(),
+                    tags.album().unwrap_or_default(),
+                ),
+                Err(_) => (fallback_title, String::new(), String::new()),
+            };
+            let file = ResolvedSongFile {
+                navidrome_id: song_id,
+                absolute_path: full_for_move,
+                size_bytes,
+                title,
+                artist,
+                album,
+                suffix,
+                duration_seconds: None,
+                source: PathSource::NativeApi,
+                album_artist: None,
+                raw_path: None,
+                library_id: song_library_id,
+            };
+            quarantine.move_file_with_sidecars(&file, &root, LibraryAction::Delete, &username, true)
+        })
+        .await
+        .map_err(|e| LibraryError::new(0, &e.to_string()))?;
+        drop(_share);
+        if !moved.moved {
+            return Err(LibraryError::new(
+                0,
+                &moved
+                    .error
+                    .unwrap_or_else(|| "Could not move the song to the trash.".to_string()),
+            ));
+        }
+        if let Some(library_id) = member.personal_library_id {
+            self.pool.trigger_library_scan_of(library_id).await;
+        }
         info!(
-            "FAMILY {} removed {} from their library",
-            member.username, song.path
+            "FAMILY {} quarantined {} from their library",
+            member.username, full_song
         );
         Ok(())
     }

@@ -13138,7 +13138,13 @@ let healthReport = null;
 let healthShown = {};
 let healthTimer = null;
 let healthHandledRun = null;
+let healthHandledRunKind = null;
 let healthLoading = false;
+// Which library Library health is viewing ('shared' or 'member:<user>'); kept across visits.
+const HEALTH_SCOPE_KEY = 'octo.health.scope';
+let healthScope = ambientStoreGet(HEALTH_SCOPE_KEY) || 'shared';
+let healthLoadSeq = 0;
+let healthScopeSeq = 0;
 // The check the page shows, one at a time, picked from the menu beside it; kept for the next visit.
 const HEALTH_PICKED_KEY = 'octo.health.picked';
 let healthPicked = ambientStoreGet(HEALTH_PICKED_KEY);
@@ -13167,14 +13173,81 @@ async function healthCall(path, body = undefined) {
 const healthPlural = (n, one, many = `${one}s`) => `${(n ?? 0).toLocaleString()} ${n === 1 ? one : many}`;
 const healthSong = id => healthReport?.songs?.[id] ?? { id, title: id };
 
+function renderHealthScopeBar(report) {
+  const bar = document.getElementById('health-scope-bar');
+  const select = document.getElementById('health-library-select');
+  const libs = Array.isArray(report?.libraries) ? report.libraries : [];
+  const activeScope = report?.scope || healthScope || 'shared';
+  if (report?.scope && report.scope !== healthScope) {
+    healthScope = report.scope;
+    ambientStoreSet(HEALTH_SCOPE_KEY, healthScope);
+  }
+  const tagNote = document.getElementById('health-tag-check-scope-note');
+  if (tagNote) tagNote.hidden = activeScope === 'shared';
+  if (!bar || !select) return;
+  if (libs.length <= 1) {
+    bar.hidden = true;
+    return;
+  }
+  select.innerHTML = '';
+  for (const lib of libs) {
+    const opt = document.createElement('option');
+    opt.value = lib.id;
+    const count = (lib.songs ?? 0).toLocaleString();
+    const unit = lib.songs === 1 ? 'song' : 'songs';
+    opt.textContent = `${lib.label} (${count} ${unit})`;
+    select.appendChild(opt);
+  }
+  select.value = libs.some(lib => lib.id === activeScope) ? activeScope : 'shared';
+  bar.hidden = false;
+}
+
+function selectHealthScope(nextScope) {
+  const target = nextScope || 'shared';
+  if (target === healthScope) return;
+  healthScope = target;
+  ambientStoreSet(HEALTH_SCOPE_KEY, healthScope);
+  healthScopeSeq += 1;
+  for (const key of Object.keys(healthPreviews)) delete healthPreviews[key];
+  healthShown = {};
+  if (typeof versionPicked !== 'undefined') versionPicked.clear();
+  const result = document.getElementById('health-result');
+  if (result) result.hidden = true;
+  if (healthHandledRunKind === 'lookup') {
+    healthHandledRun = null;
+    healthHandledRunKind = null;
+  }
+  healthReport = null;
+  loadHealth();
+}
+
 async function loadHealth({ fresh = false } = {}) {
   const body = document.getElementById('health-body');
-  if (!body || healthLoading) return;
+  if (!body) return;
+  const hasSeq = typeof healthLoadSeq !== 'undefined';
+  if (!hasSeq && healthLoading) return;
+  const seq = hasSeq ? ++healthLoadSeq : 0;
   healthLoading = true;
   const refresh = document.getElementById('health-refresh');
   if (refresh) refresh.disabled = true;
   if (!healthReport || fresh) body.innerHTML = stateBlock('loading', fresh ? 'Reading your library from Navidrome again…' : 'Checking your library…');
-  const { ok, data } = await healthCall(`/api/admin/health${fresh ? '?fresh=1' : ''}`);
+  const scope = typeof healthScope !== 'undefined' ? (healthScope || 'shared') : 'shared';
+  const buildUrl = target => {
+    const params = [];
+    if (fresh) params.push('fresh=1');
+    if (target && target !== 'shared') params.push(`scope=${encodeURIComponent(target)}`);
+    return `/api/admin/health${params.length ? `?${params.join('&')}` : ''}`;
+  };
+  let { ok, status, data } = await healthCall(buildUrl(scope));
+  if (hasSeq && seq !== healthLoadSeq) return;
+  if (!ok && status === 400 && scope !== 'shared') {
+    if (typeof healthScope !== 'undefined') healthScope = 'shared';
+    if (typeof ambientStoreSet === 'function' && typeof HEALTH_SCOPE_KEY !== 'undefined') {
+      ambientStoreSet(HEALTH_SCOPE_KEY, 'shared');
+    }
+    ({ ok, status, data } = await healthCall(buildUrl('shared')));
+    if (hasSeq && seq !== healthLoadSeq) return;
+  }
   healthLoading = false;
   if (refresh) refresh.disabled = false;
   if (!ok) {
@@ -13199,6 +13272,8 @@ function renderHealth() {
   const read = report.readUtc ? ` Read from Navidrome ${relTime(report.readUtc)}.` : '';
   document.getElementById('health-overview').textContent = report.overview + read;
 
+  if (typeof renderHealthScopeBar === 'function') renderHealthScopeBar(report);
+
   const gate = document.getElementById('health-gate');
   gate.hidden = !report.can?.why;
   if (report.can?.why) {
@@ -13210,7 +13285,15 @@ function renderHealth() {
   }
 
   if (report.clean) {
-    body.innerHTML = stateBlock('empty', report.allClear);
+    const activeScope = report.scope || (typeof healthScope !== 'undefined' ? healthScope : 'shared');
+    const otherHasSongs = activeScope === 'shared'
+      && report.checked === 0
+      && Array.isArray(report.libraries)
+      && report.libraries.some(lib => lib.id !== 'shared' && (lib.songs ?? 0) > 0);
+    const clearText = otherHasSongs
+      ? `${report.allClear} Choose another library above to check a member's songs.`
+      : report.allClear;
+    body.innerHTML = stateBlock('empty', clearText);
     return;
   }
   const shown = healthShownCheck();
@@ -13711,11 +13794,14 @@ function closeHealthPreview(check) {
 async function openHealthPreview(check, request) {
   const holder = healthPreviewHolder(check);
   if (!holder) return;
+  const scope = healthScope || 'shared';
+  const scopeSeq = healthScopeSeq;
   if (check === 'duplicates' && request.keepRated === undefined) request = { ...request, keepRated: healthKeepRated() };
   setHealthPreviewOpen(holder, true);
   holder.innerHTML = stateBlock('loading', 'Working out what this would change…');
   holder.scrollIntoView({ block: 'nearest', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
-  const { ok, data } = await healthCall('/api/admin/health/preview', { check, ...request });
+  const { ok, data } = await healthCall('/api/admin/health/preview', { check, scope, ...request });
+  if (scopeSeq !== healthScopeSeq) return;
   if (!ok) {
     holder.innerHTML = `${stateBlock('error', serverWords(data, "Couldn't do that. Try again in a moment."))}${healthPreviewButtons(check, null)}`;
     return;
@@ -13798,6 +13884,7 @@ function renderHealthPreview(check) {
     ${healthPreviewButtons(check, data.canFix === false ? null : data.go, steps > 0 || !!data.upgrade)}`;
   const plans = holder.querySelector?.('.health-plans');
   if (plans) updateHealthPlansFade(plans);
+  return true;
 }
 
 // Every copy of one set by name, in what stays and what goes to the trash, with who starred or
@@ -13869,7 +13956,7 @@ async function runHealthPreview(check) {
       : answer.error || 'Better quality did not take them.', false);
     return;
   }
-  await startHealthRun('/api/admin/health/apply', { label: data.label, check, steps: data.steps }, check);
+  await startHealthRun('/api/admin/health/apply', { label: data.label, check, scope: healthScope || 'shared', steps: data.steps }, check);
 }
 
 async function startHealthRun(path, body, check) {
@@ -13932,12 +14019,23 @@ function followHealthRun(run, undoCount) {
   }
   if (healthHandledRun === run.id) return;
   const fresh = !healthHandledRun;
-  healthHandledRun = run.id;
+  const activeScope = typeof healthScope !== 'undefined' ? (healthScope || 'shared') : 'shared';
   // What a lookup found waits to be looked over, however long ago it ended, until written or closed.
   if (run.kind === 'lookup') {
-    if (ambientStoreGet(HEALTH_CLOSED_LOOKUP_KEY) !== run.id) renderHealthLookups(run);
+    if (ambientStoreGet(HEALTH_CLOSED_LOOKUP_KEY) === run.id) {
+      healthHandledRun = run.id;
+      if (typeof healthHandledRunKind !== 'undefined') healthHandledRunKind = 'lookup';
+      return;
+    }
+    if ((run.scope || 'shared') !== activeScope) return;
+    if (renderHealthLookups(run) !== false) {
+      healthHandledRun = run.id;
+      if (typeof healthHandledRunKind !== 'undefined') healthHandledRunKind = 'lookup';
+    }
     return;
   }
+  healthHandledRun = run.id;
+  if (typeof healthHandledRunKind !== 'undefined') healthHandledRunKind = run.kind || null;
   // A run that ended before this page was opened is not news; one that ended while it watched is.
   if (fresh && run.finishedUtc && Date.now() - Date.parse(run.finishedUtc) > 120000) return;
   // A fix or an undo moved files to the trash or back, so Recently removed reads again.
@@ -13970,17 +14068,19 @@ function showHealthResult(text, undo) {
 // What a lookup found, each change picked when it fills a blank or the match is sure; nothing
 // is written until the button below is pressed.
 function renderHealthLookups(run) {
+  const activeScope = typeof healthScope !== 'undefined' ? (healthScope || 'shared') : 'shared';
+  if ((run.scope || 'shared') !== activeScope) return false;
   const check = run.check || 'noTrackNumber';
   // The review opens on its check's page, which is shown first when it is not.
   if (!healthPreviewHolder(check) && healthReport?.checks.some(entry => entry.check === check)) {
     healthPreviews[check] = { lookupRun: run };
     healthPicked = check;
     renderHealth();
-    return;
+    return true;
   }
   let holder = healthPreviewHolder(check);
   if (!holder) holder = healthPreviewHolder(healthShownCheck()?.check);
-  if (!holder) return;
+  if (!holder) return false;
   const found = run.lookups.filter(lookup => lookup.state === 'found');
   const misses = run.lookups.filter(lookup => lookup.state !== 'found');
   const changes = found.reduce((sum, lookup) => sum + lookup.changes.length, 0);
@@ -14012,6 +14112,7 @@ function renderHealthLookups(run) {
     </div>`;
   const plans = holder.querySelector?.('.health-plans');
   if (plans) updateHealthPlansFade(plans);
+  return true;
 }
 
 // A plan list's fades follow where it is scrolled; a scroll does not bubble, so it is caught on
@@ -14041,10 +14142,13 @@ function healthWriteLookups(check, holder) {
   });
   const steps = [...byId.values()];
   if (!steps.length) { note(holder.querySelector('.health-preview-actions'), 'Nothing is picked.', 'info'); return; }
-  startHealthRun('/api/admin/health/apply', { label: 'Writing tags', check: check || null, steps }, holder.id.replace('health-preview-', ''));
+  startHealthRun('/api/admin/health/apply', { label: 'Writing tags', check: check || null, scope: healthScope || 'shared', steps }, holder.id.replace('health-preview-', ''));
 }
 
 // ── wiring ───────────────────────────────────────────────────────
+document.getElementById('health-library-select')?.addEventListener('change', event => {
+  selectHealthScope(event.target.value);
+});
 document.getElementById('health-refresh')?.addEventListener('click', () => loadHealth({ fresh: true }));
 document.getElementById('health-result-close')?.addEventListener('click', () => { document.getElementById('health-result').hidden = true; });
 document.getElementById('health-undo')?.addEventListener('click', async event => {
@@ -14087,7 +14191,7 @@ document.querySelector('section[data-pane="health"]')?.addEventListener('click',
   if (d.healthLookupAll) {
     // No ids: the server looks up every song the check found.
     if (!checkOf(d.healthLookupAll)) return;
-    startHealthRun('/api/admin/health/lookup', { ids: [], check: d.healthLookupAll }, d.healthLookupAll);
+    startHealthRun('/api/admin/health/lookup', { ids: [], check: d.healthLookupAll, scope: healthScope || 'shared' }, d.healthLookupAll);
     return;
   }
   if (d.healthTagsUse) { openHealthPreview('tags', { keys: [d.healthTagsUse] }); return; }
@@ -14098,7 +14202,7 @@ document.querySelector('section[data-pane="health"]')?.addEventListener('click',
   if (d.healthFill) { openHealthPreview(d.healthFill, { keys: [d.id] }); return; }
   if (d.healthCover) { openHealthPreview('noCover', { keys: [d.healthCover] }); return; }
   if (d.healthUpgrade) { openHealthPreview('noLength', { keys: [d.healthUpgrade] }); return; }
-  if (d.healthLookup) { startHealthRun('/api/admin/health/lookup', { ids: [d.id], check: d.healthLookup }, d.healthLookup); return; }
+  if (d.healthLookup) { startHealthRun('/api/admin/health/lookup', { ids: [d.id], check: d.healthLookup, scope: healthScope || 'shared' }, d.healthLookup); return; }
   // A pick in one set's preview asks again, so the diff shows what the kept copy ends with.
   if (d.healthChoose || d.healthFillTag !== undefined) {
     const preview = healthPreviews.duplicates;

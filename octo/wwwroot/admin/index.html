@@ -2991,6 +2991,11 @@
           </button>
         </header>
 
+        <div class="health-scope-bar" id="health-scope-bar" hidden>
+          <label class="health-scope-label" for="health-library-select">Library</label>
+          <select class="set-input health-scope-select" id="health-library-select" aria-label="Library"></select>
+        </div>
+
         <div class="notice notice-warn" id="health-gate" hidden></div>
         <div class="notice notice-update app-banner" id="health-result" role="status" hidden>
           <span id="health-result-text"></span>
@@ -3033,6 +3038,7 @@
           <div class="set-head">
             <h3 class="set-title">Tag check</h3>
             <p class="set-desc">Octo listens to songs in the background and lists the ones whose tags disagree with the audio, under Tags that disagree with the audio.</p>
+            <p class="set-desc" id="health-tag-check-scope-note" hidden>Tag check checks the shared library.</p>
           </div>
           <form data-section="library-actions-tags" class="set-card" id="health-tag-check">
             <div class="set-row">

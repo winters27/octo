@@ -32,7 +32,8 @@ use super::library_action_journal::{
 };
 use super::library_action_policy::LibraryActionPolicy;
 use super::library_action_quarantine::LibraryActionQuarantine;
-use super::navidrome_song_path_resolver::get_full_path;
+use super::library_edit_service::{EditScope, OWNER_ONLY_SHARED};
+use super::navidrome_song_path_resolver::{get_full_path, is_inside};
 use super::notice_queue::NoticeQueue;
 use super::rejections::RejectionStore;
 use super::replacement_handoff::{
@@ -213,6 +214,9 @@ pub struct LibraryActionRequest {
     /// What the run this request belongs to may do: whether it may act at all, which actions
     /// are on for it and whether it only rehearses. Every gate below reads this and nothing else.
     pub policy: LibraryActionPolicy,
+    /// Scope boundary for this request (`Any` for admins/workers, `PersonalOnly` for listed
+    /// managed Family members removing duplicate copies inside their own personal library).
+    pub scope: EditScope,
 }
 
 impl LibraryActionRequest {
@@ -234,12 +238,19 @@ impl LibraryActionRequest {
             picked: false,
             journal_name: JournalName::Asker,
             policy,
+            scope: EditScope::Any,
         }
     }
 
     /// `OnlyACopy: true`, the `copy=true` of an app's remove.
     pub fn only_a_copy(mut self, only_a_copy: bool) -> Self {
         self.only_a_copy = only_a_copy;
+        self
+    }
+
+    /// Restricts this request to a specific edit scope (e.g. a Family member's personal library).
+    pub fn with_scope(mut self, scope: EditScope) -> Self {
+        self.scope = scope;
         self
     }
 
@@ -498,6 +509,8 @@ pub struct LibraryActionExecutor {
     identities: OnceLock<Arc<dyn ReplacementIdentity>>,
     /// Told of each file whose title is written in place.
     edit_written: OnceLock<Arc<EditWritten>>,
+    /// Family pool, so pooled symlinks are detached before Delete quarantines them.
+    pool: OnceLock<Arc<crate::services::family::FamilyPool>>,
     /// What the last Check version requests found, newest first.
     version_checks: Mutex<std::collections::VecDeque<String>>,
 }
@@ -700,6 +713,7 @@ impl LibraryActionExecutor {
             version_checker: OnceLock::new(),
             identities: OnceLock::new(),
             edit_written: OnceLock::new(),
+            pool: OnceLock::new(),
             version_checks: Mutex::new(std::collections::VecDeque::new()),
             seams: Mutex::new(ExecutorSeams::default()),
         }
@@ -722,6 +736,51 @@ impl LibraryActionExecutor {
     /// Notes every file whose title is written in place in `written`. Once only.
     pub fn use_edit_written(&self, written: Arc<EditWritten>) {
         let _ = self.edit_written.set(written);
+    }
+
+    /// Connects the Family pool so Delete detaches pooled symlinks before moving them to quarantine.
+    pub fn use_family_pool(&self, pool: Arc<crate::services::family::FamilyPool>) {
+        let _ = self.pool.set(pool);
+    }
+
+    /// Enforces `scope` on a resolved song file before already_applied, rehearsal, or busy checks.
+    fn check_scope(&self, scope: &EditScope, file: &ResolvedSongFile) -> Result<(), &'static str> {
+        let EditScope::PersonalOnly {
+            user,
+            library_id,
+            root,
+        } = scope
+        else {
+            return Ok(());
+        };
+        if file.library_id != Some(*library_id) {
+            return Err(OWNER_ONLY_SHARED);
+        }
+        let full = get_full_path(&file.absolute_path);
+        if !is_inside(&full, root) {
+            return Err(OWNER_ONLY_SHARED);
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&full)
+            && meta.file_type().is_symlink()
+        {
+            let Ok(canon_target) = std::fs::canonicalize(&full) else {
+                return Err(OWNER_ONLY_SHARED);
+            };
+            let target_str = canon_target.to_string_lossy();
+            let inside_member_root = std::fs::canonicalize(root)
+                .ok()
+                .is_some_and(|canon_root| is_inside(&target_str, &canon_root.to_string_lossy()));
+            let inside_pool = self.pool.get().is_some_and(|pool| {
+                pool.is_pooled_for(user, &full).is_some()
+                    && std::fs::canonicalize(pool.pool_root_path())
+                        .ok()
+                        .is_some_and(|canon_pool| is_inside(&target_str, &canon_pool.to_string_lossy()))
+            });
+            if !inside_member_root && !inside_pool {
+                return Err(OWNER_ONLY_SHARED);
+            }
+        }
+        Ok(())
     }
 
     /// Judges every Better quality of a file a heart kept by that heart's own gate, and reads what
@@ -909,7 +968,13 @@ impl LibraryActionExecutor {
             ));
         }
 
-        let Some(resolved) = self.resolver.resolve(&request.navidrome_id).await else {
+        let resolved = if matches!(request.scope, EditScope::PersonalOnly { .. }) {
+            // Never guess from tags across libraries under a personal-only scope.
+            self.resolver.resolve_legs(&request.navidrome_id).await.found
+        } else {
+            self.resolver.resolve(&request.navidrome_id).await
+        };
+        let Some(resolved) = resolved else {
             // Never a success and never a delete. The request stays where it is, so fixing a
             // mount and waiting makes it work rather than requiring the user to ask again.
             let detail = "Could not work out which file this is, so nothing was touched.";
@@ -922,6 +987,9 @@ impl LibraryActionExecutor {
             ));
             return Ok(LibraryActionOutcome::said(LibraryActionState::Unresolved, detail));
         };
+        if let Err(reason) = self.check_scope(&request.scope, &resolved) {
+            return Ok(LibraryActionOutcome::said(LibraryActionState::Skipped, reason));
+        }
 
         // An answer about the lyrics or the cover can be given again and again, each time turning
         // down what shows now, so it is never "already done".
@@ -1386,11 +1454,32 @@ impl LibraryActionExecutor {
             return Ok(LibraryActionOutcome::said(LibraryActionState::Failed, UNRECORDED));
         }
 
-        let music_root = self.resolver.music_root();
+        let music_root = self
+            .resolver
+            .root_for(&resolved.absolute_path)
+            .unwrap_or_else(|| self.resolver.music_root());
         let outcome;
         let mut replaced: Option<Replaced> = None;
         let quarantine_path: Option<String>;
         if request.action == LibraryAction::Delete {
+            // Detach a pooled Family symlink before quarantining so quarantine moves a real file
+            // without deleting or breaking another member's shared pool copy.
+            if let Some(pool) = self.pool.get() {
+                let target = match &request.scope {
+                    EditScope::PersonalOnly { user, .. } => pool
+                        .is_pooled_for(user, &resolved.absolute_path)
+                        .map(|pool_path| (user.clone(), pool_path)),
+                    EditScope::Any => pool.pooled_owner_of(&resolved.absolute_path),
+                };
+                if let Some((owner, pool_path)) = target
+                    && let Err(err) = pool.detach_for_edit(&pool_path, &owner).await
+                {
+                    let detail = err.to_string();
+                    self.journal
+                        .complete(key, LibraryActionState::Failed, Some(&detail), None, None, None);
+                    return Ok(LibraryActionOutcome::said(LibraryActionState::Failed, detail));
+                }
+            }
             // The song's own lyrics go with it, so nothing of it stays behind in the library.
             let moved = self.quarantine.move_file_with_sidecars(
                 resolved,

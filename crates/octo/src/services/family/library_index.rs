@@ -558,6 +558,11 @@ impl ScopeResolver {
         }
     }
 
+    /// Every member's own library id and canonical username.
+    pub fn personal_libraries(&self) -> Vec<(i64, String)> {
+        self.store.personal_libraries()
+    }
+
     /// Every member's own library id.
     pub fn personal_library_ids(&self) -> Vec<i64> {
         self.store
@@ -599,6 +604,19 @@ impl ScopeView {
     /// Whether songs are told apart in this view.
     pub fn apart(&self) -> bool {
         self.apart
+    }
+
+    /// The member whose own library holds this song row, checking `library_id` first, then the
+    /// index / placed-path map / members folder path. Returns `None` for shared songs, `Some("")`
+    /// for pool/kept internal files, and `Some(username)` for a member's own song.
+    pub fn owner_of_row(&self, library_id: Option<i64>, song_id: &str, full: &str) -> Option<String> {
+        if !self.apart {
+            return None;
+        }
+        if let Some(owner) = library_id.and_then(|id| self.owners.get(&id)) {
+            return Some(owner.clone());
+        }
+        self.owner_of(Some(song_id), Some(full))
     }
 
     /// The member whose own library holds this song, from the index, a file Octo just placed,

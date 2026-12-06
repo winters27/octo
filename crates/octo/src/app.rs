@@ -835,6 +835,7 @@ fn library_health(
         write_gate: Some(stores.library_write_gate.clone()),
     }));
     keep_marks.use_edit_written(stores.edit_written.clone());
+    keep_marks.use_family_pool(navidrome.family_pool_service.clone());
     // Every way out of the trash reaches a duplicate fix's undo through keep-marks.
     edits.use_kept_undo(keep_marks.kept_undo());
     let health = LibraryHealthService::new(
@@ -930,6 +931,7 @@ fn library_edits(
             edit_written: Some(stores.edit_written.clone()),
         },
     ));
+    edits.use_family_pool(navidrome.family_pool_service.clone());
     (rescan, edits)
 }
 
@@ -1892,17 +1894,19 @@ impl NavidromeServices {
             Arc::clone(&stores.family_store),
             Arc::clone(&personal_library),
         ));
+        let navidrome_song_path_resolver = Arc::new(NavidromeSongPathResolver::new(
+            navidrome_identity.clone(),
+            Arc::clone(&local_library),
+            http.clone(),
+            Arc::clone(settings),
+        ));
+        navidrome_song_path_resolver.set_scope(Arc::new(library_scope.clone()));
         NavidromeServices {
             family_pool_service,
             personal_library,
             family_write_gate,
             subsonic_proxy: SubsonicProxyService::new(Arc::clone(settings)),
-            navidrome_song_path_resolver: Arc::new(NavidromeSongPathResolver::new(
-                navidrome_identity.clone(),
-                Arc::clone(&local_library),
-                http.clone(),
-                Arc::clone(settings),
-            )),
+            navidrome_song_path_resolver,
             navidrome_playlist_api: Arc::new(NavidromePlaylistApi::new(
                 http.clone(),
                 navidrome_identity.clone(),
@@ -3232,6 +3236,7 @@ impl LibraryActions {
         executor.use_kept_rechecks(acquisition.kept_rechecks.clone());
         executor.use_master(Arc::new(HeardMasterCheck::new(stores.heard_samples.clone())));
         executor.use_edit_written(stores.edit_written.clone());
+        executor.use_family_pool(navidrome.family_pool_service.clone());
         let rating_worker = Arc::new(LibraryActionRatingWorker::new(
             executor.clone(),
             navidrome.subsonic_proxy.clone(),
@@ -4152,6 +4157,11 @@ impl AppState {
             LibraryActionQuarantine::new(settings.clone())
                 .with_trash_folders_file(config_dir.join("trash-folders.json")),
         );
+        navidrome.personal_library.set_quarantine_services(
+            Arc::clone(&library_action_quarantine),
+            navidrome.navidrome_song_path_resolver.clone(),
+            stores.library_write_gate.clone(),
+        );
         let tidy_worker = build_tidy(
             &settings,
             Some(&config_dir),
@@ -4841,6 +4851,11 @@ impl AppState {
         // One trash for the music folder, as in `build`; a test state keeps its trash folder names
         // in memory.
         let library_action_quarantine = Arc::new(LibraryActionQuarantine::new(settings.clone()));
+        navidrome.personal_library.set_quarantine_services(
+            Arc::clone(&library_action_quarantine),
+            navidrome.navidrome_song_path_resolver.clone(),
+            stores.library_write_gate.clone(),
+        );
         let tidy_worker = build_tidy(
             &settings,
             None,

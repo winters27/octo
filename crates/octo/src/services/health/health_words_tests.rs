@@ -50,7 +50,7 @@ fn blockers_of(value: &Value) -> Blockers {
     }
 }
 
-fn refusal_of(input: &Value) -> Option<Refusal> {
+fn refusal_of(check: HealthCheck, input: &Value) -> Option<Refusal> {
     let sources = input["sources"].as_str().unwrap_or("");
     Some(match input["refusal"].as_str()? {
         "OwnerOnly" => Refusal::OwnerOnly,
@@ -65,7 +65,11 @@ fn refusal_of(input: &Value) -> Option<Refusal> {
         "NoSourceListener" => Refusal::no_source_listener(sources),
         "NotListedListener" => Refusal::NotListedListener,
         "RehearsalListener" => Refusal::RehearsalListener,
-        "ActionOffListener" => Refusal::ActionOffListener,
+        "ActionOffListener" => Refusal::ActionOffListener(if check == HealthCheck::Duplicates {
+            ActionOff::Delete
+        } else {
+            ActionOff::BetterQuality
+        }),
         other => panic!("no refusal named {other}"),
     })
 }
@@ -88,7 +92,7 @@ fn rendered(row: &Value) -> String {
     match row["fn"].as_str().expect("fn") {
         "who" => {
             let check = check_of(input["check"].as_str().expect("check"));
-            let refusal = refusal_of(input);
+            let refusal = refusal_of(check, input);
             let mixed = input["mixed"].as_bool().unwrap_or(false);
             let banner = input["banner"].as_bool().unwrap_or(false);
             let n = input["n"].as_u64().unwrap_or(2) as usize;

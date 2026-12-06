@@ -77,7 +77,8 @@ pub use library_action_rating_worker::{
     IgnoredRating, LibraryActionRatingWorker, RatingActionRequest, RatingIgnored,
 };
 pub use library_edit_service::{
-    LibraryEditOutcome, LibraryEditService, LibraryRescan, SongLookup, TrashedSong,
+    EditScope, LibraryEditOutcome, LibraryEditService, LibraryRescan, OWNER_ONLY_SHARED, SongLookup,
+    TrashedSong,
 };
 pub use library_identity_sweep::{
     EditServiceSweepEdits, IdentitySweepStatus, IdentitySweepStore, LibraryIdentitySweep,

@@ -2038,3 +2038,100 @@ async fn get_upgrades_tells_the_person_a_hidden_askers_allowlist_skip_as_their_o
         "You are not on the allowlist."
     );
 }
+
+#[tokio::test]
+async fn managed_family_member_gets_personal_edits_and_cannot_touch_shared_songs() {
+    use crate::services::family::{FamilyCaller, Member, SharedLibraries};
+    use crate::services::library::OWNER_ONLY_SHARED;
+    use axum::body::Body;
+    use axum::extract::State;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use octo_core::family::abilities::{Abilities, Preset};
+
+    let t = LibraryApp::new(|s| {
+        s.family.enabled = true;
+        s.library_actions.allowed_users = vec!["member1".into()];
+    })
+    .await;
+    t.admin.store(false, std::sync::atomic::Ordering::SeqCst);
+    t.state.family_store.upsert_member(Member {
+        username: "member1".into(),
+        display_name: "Member 1".into(),
+        preset: Preset::Member,
+        edits: serde_json::Map::new(),
+        navidrome_user_id: "nd-member1".into(),
+        navidrome_password: String::new(),
+        personal_library_id: Some(7),
+        shared_libraries: SharedLibraries::All,
+        account_password: String::new(),
+        created: chrono::Utc::now(),
+        suspended: false,
+        ntfy_topic: String::new(),
+    });
+    let caller = FamilyCaller::member("member1", Preset::Member, Abilities::preset(Preset::Member));
+
+    // getLibraryActions reports personalEdits: true and offers "remove" for listed managed members.
+    let mut actions_req = Request::builder()
+        .uri(format!("/rest/getLibraryActions.view?{}", lib_auth("member1")))
+        .body(Body::empty())
+        .expect("req");
+    actions_req.extensions_mut().insert(caller.clone());
+    let actions_resp = super::extensions::get_library_actions(State(t.state.clone()), actions_req).await;
+    let actions_body = actions_resp.into_body().collect().await.expect("body").to_bytes();
+    let actions_doc: Value = serde_json::from_slice(&actions_body).expect("json");
+    let actions = &envelope(&actions_doc)["libraryActions"];
+    assert_eq!(actions["personalEdits"], true, "{actions}");
+    assert_eq!(actions["admin"], false, "{actions}");
+    let offered: Vec<&str> = actions["actions"]
+        .as_array()
+        .expect("actions array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        offered.contains(&"remove"),
+        "remove offered for personalEdits: {offered:?}"
+    );
+    assert!(
+        offered.contains(&"retag"),
+        "retag offered for personalEdits: {offered:?}"
+    );
+
+    // Targeting the shared song via copy=true remove is skipped with OWNER_ONLY_SHARED and zero path echo.
+    let mut remove_req = Request::builder()
+        .uri(format!(
+            "/rest/libraryAction.view?{}&id={SONG_ID}&action=remove&copy=true",
+            lib_auth("member1")
+        ))
+        .body(Body::empty())
+        .expect("req");
+    remove_req.extensions_mut().insert(caller.clone());
+    let remove_resp = super::extensions::apply_library_action(State(t.state.clone()), remove_req)
+        .await
+        .expect("ok");
+    let remove_body = remove_resp.into_body().collect().await.expect("body").to_bytes();
+    let remove_doc: Value = serde_json::from_slice(&remove_body).expect("json");
+    let remove_outcome = action(&remove_doc);
+    assert_eq!(remove_outcome["state"], "skipped", "{remove_doc}");
+    assert_eq!(remove_outcome["detail"], OWNER_ONLY_SHARED);
+    assert!(t.song_file().exists(), "shared file was never touched");
+
+    // Targeting the shared song via retag is also skipped with OWNER_ONLY_SHARED.
+    let mut retag_req = Request::builder()
+        .uri(format!(
+            "/rest/libraryAction.view?{}&id={SONG_ID}&action=retag&year=2025",
+            lib_auth("member1")
+        ))
+        .body(Body::empty())
+        .expect("req");
+    retag_req.extensions_mut().insert(caller);
+    let retag_resp = super::extensions::apply_library_action(State(t.state.clone()), retag_req)
+        .await
+        .expect("ok");
+    let retag_body = retag_resp.into_body().collect().await.expect("body").to_bytes();
+    let retag_doc: Value = serde_json::from_slice(&retag_body).expect("json");
+    let retag_outcome = &envelope(&retag_doc)["libraryAction"];
+    assert_eq!(retag_outcome["state"], "skipped", "{retag_doc}");
+    assert_eq!(retag_outcome["detail"], OWNER_ONLY_SHARED);
+}

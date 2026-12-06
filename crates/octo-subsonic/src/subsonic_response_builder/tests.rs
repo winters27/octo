@@ -1379,6 +1379,7 @@ fn named_facts() -> LibraryActionsFacts<'static> {
         upgrade_sources: "Soulseek",
         album_rule: None,
         split_notes: None,
+        personal_edits: false,
     }
 }
 
@@ -1473,6 +1474,38 @@ fn library_actions_leave_the_album_rule_and_the_split_notes_out_until_there_is_o
     let bare = said(&named_facts());
     assert!(bare.get("albumRule").is_none());
     assert!(bare.get("splitNotes").is_none());
+    assert!(bare.get("personalEdits").is_none());
+
+    let personal = json_of(&builder().create_library_actions_response(
+        &LibraryActionsView {
+            enabled: true,
+            allowed: true,
+            dry_run: false,
+            actions: vec![octo_core::settings::LibraryActionDefinition {
+                action: octo_core::settings::LibraryAction::Delete,
+                enabled: true,
+                ..Default::default()
+            }],
+        },
+        keep,
+        1,
+        false,
+        "Soulseek",
+        false,
+        true,
+        true,
+        &LibraryActionsFacts {
+            personal_edits: true,
+            ..named_facts()
+        },
+    ))["subsonic-response"]["libraryActions"]
+        .clone();
+    assert_eq!(personal["admin"], json!(false));
+    assert_eq!(personal["personalEdits"], json!(true));
+    assert!(
+        personal["actions"].as_array().unwrap().contains(&json!("remove")),
+        "personalEdits caller gets remove offered for health duplicates"
+    );
 
     let note = |songs: &[&str]| SplitNote {
         songs: songs.iter().map(|id| id.to_string()).collect(),

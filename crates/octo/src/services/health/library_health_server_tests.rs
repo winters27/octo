@@ -1325,3 +1325,86 @@ async fn health_never_sees_personal_libraries() {
     assert_eq!(off.report.checked, 2);
     assert_eq!(ids_of(&off.report.duplicates[0].copies), ["a", "b"]);
 }
+
+#[tokio::test]
+async fn health_partitions_shared_and_member_scopes_with_exact_library_counts_and_abilities() {
+    let mut shared = song("s1", "Shared Song", "Shared Album", "al-s", Some(2020), "flac");
+    shared.library_id = Some(1);
+    shared.library_path = Some("/music".into());
+    shared.path = "Artist/Shared Album/s1.flac".into();
+
+    let mut alex1 = song("a1", "Alex Song", "Alex Album", "al-a", Some(2021), "flac");
+    alex1.library_id = Some(3);
+    alex1.library_path = Some("/members/alex".into());
+    alex1.path = "Artist/Alex Album/a1.flac".into();
+
+    let mut alex2 = song("a2", "Alex Song", "Alex Album", "al-a", Some(2021), "mp3");
+    alex2.library_id = Some(3);
+    alex2.library_path = Some("/members/alex".into());
+    alex2.path = "Artist/Alex Album/a2.mp3".into();
+
+    let rows = vec![shared, alex1, alex2];
+    let read_page: ReadPage = Arc::new(move |start, _| {
+        let rows = rows.clone();
+        async move {
+            let page = if start == 0 { rows.clone() } else { Vec::new() };
+            let held = page.len();
+            Some((page, held))
+        }
+        .boxed()
+    });
+    let clock = Clock::fixed(Utc.with_ymd_and_hms(2026, 12, 5, 12, 0, 0).unwrap());
+    let snapshot = Arc::new(LibrarySnapshot::with(read_page, clock.clone()));
+    let mut app_settings = AppSettings::default();
+    use octo_core::settings::LibraryActionDefinition;
+    app_settings.library_actions.enabled = true;
+    app_settings.library_actions.allowed_users = vec!["admin".into()];
+    app_settings.library_actions.dry_run = false;
+    app_settings.library_actions.actions = vec![LibraryActionDefinition {
+        action: LibraryAction::BetterQuality,
+        enabled: true,
+        ..Default::default()
+    }];
+    let health = Arc::new(LibraryHealthService::new(
+        snapshot,
+        Arc::new(LibraryRescan::new(None)),
+        Arc::new(SettingsStore::for_tests(app_settings)),
+        HealthServices {
+            scope: Some(crate::services::family::library_index::scope_for_tests(
+                true,
+                &[("alex", 3)],
+            )),
+            ..Default::default()
+        },
+        clock,
+    ));
+
+    let shared_snap = health
+        .report_for(&HealthScope::Shared, false)
+        .await
+        .expect("shared report");
+    assert_eq!(shared_snap.scope, HealthScope::Shared);
+    assert_eq!(shared_snap.report.checked, 1);
+    assert!(shared_snap.report.duplicates.is_empty());
+    assert_eq!(shared_snap.libraries.len(), 2);
+    assert_eq!(shared_snap.libraries[0].id, "shared");
+    assert_eq!(shared_snap.libraries[0].songs, 1);
+    assert_eq!(shared_snap.libraries[1].id, "member:alex");
+    assert_eq!(shared_snap.libraries[1].songs, 2);
+
+    let alex_scope = HealthScope::Member("alex".into());
+    let alex_snap = health.report_for(&alex_scope, false).await.expect("alex report");
+    assert_eq!(alex_snap.scope, alex_scope);
+    assert_eq!(alex_snap.report.checked, 2);
+    assert_eq!(alex_snap.report.duplicates.len(), 1);
+    assert_eq!(ids_of(&alex_snap.report.duplicates[0].copies), ["a1", "a2"]);
+
+    // Better quality upgrades are disabled on member scopes.
+    let policy = health.app_policy("admin");
+    assert!(!health.abilities_for_scope(&policy, &alex_scope).upgrade);
+
+    // SavedUndo without Scope defaults cleanly to Shared.
+    let legacy: SavedUndo =
+        serde_json::from_str(r#"{"User":"admin","RunId":"r1","Steps":[]}"#).expect("parse");
+    assert_eq!(legacy.scope, HealthScope::Shared);
+}

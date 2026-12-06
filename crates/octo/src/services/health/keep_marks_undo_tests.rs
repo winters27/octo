@@ -343,7 +343,10 @@ fn every_restore_route_calls_the_one_restore() {
             include_str!("../../controllers/admin/health_versions.rs"),
         ),
     ] {
-        assert!(source.contains("edits.restore("), "{route}");
+        assert!(
+            source.contains("edits.restore(") || source.contains(".restore_scoped("),
+            "{route}"
+        );
         assert!(!source.contains("quarantine.restore("), "{route}");
     }
 }
@@ -1299,8 +1302,10 @@ fn a_claim_never_walks_and_every_miss_walk_runs_off_the_async_threads() {
     }
     // Every walk is in `walk_notes`, on the blocking pool, or in the start pass's disk work,
     // which runs only there.
-    assert_eq!(source.matches(".walk_kept(").count(), 3, "the walk sites");
-    assert!(body(&source, "async fn walk_notes(").contains("spawn_blocking(move || quarantine.walk_kept("));
+    assert_eq!(source.matches(".walk_kept_roots(").count(), 3, "the walk sites");
+    assert!(
+        body(&source, "async fn walk_notes(").contains("spawn_blocking(move || quarantine.walk_kept_roots(")
+    );
     assert_eq!(source.matches("start_disk(").count(), 2, "its one call");
     assert!(source.contains("spawn_blocking(move || me.start_disk("));
     for finding in [

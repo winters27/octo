@@ -24,13 +24,13 @@ use crate::app::AppState;
 use crate::http::error::{AppError, AppResult};
 use crate::http::routes::RouteSet;
 use crate::services::common::song_finder::UpgradeGate;
-use crate::services::family::{audio_gate, family_caller};
+use crate::services::family::{FamilyCaller, audio_gate, family_caller};
 use crate::services::library::album_rule::album_rule_wire;
 use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
 use crate::services::library::library_tag_edits::song_tag_fields;
 use crate::services::library::{
-    LibraryActionOutcome, LibraryActionRequest, LibraryActionState, LibraryEditOutcome, SongLookup,
-    UpgradeAsk,
+    EditScope, LibraryActionOutcome, LibraryActionRequest, LibraryActionState, LibraryEditOutcome,
+    SongLookup, UpgradeAsk,
 };
 use crate::services::subsonic::SubsonicResponseBuilderExt;
 
@@ -181,10 +181,33 @@ fn upgrade_source_name(state: &AppState) -> String {
     state.upgrade_sources.name()
 }
 
+/// Returns `EditScope::PersonalOnly` when the caller is an active managed Family member with a
+/// provisioned personal library. Non-managed callers, disabled Family, suspended members, and
+/// members without a personal library return `None`.
+fn personal_edit_scope(state: &AppState, caller: Option<&FamilyCaller>) -> Option<EditScope> {
+    let caller = caller.filter(|c| c.managed)?;
+    let member = state.family_store.member(&caller.user)?;
+    if member.suspended {
+        return None;
+    }
+    let library_id = member.personal_library_id?;
+    let root = state
+        .personal_library
+        .folder_of(&member.username)
+        .to_string_lossy()
+        .into_owned();
+    Some(EditScope::PersonalOnly {
+        user: member.username,
+        library_id,
+        root,
+    })
+}
+
 /// octoLibraryActions v1: what the caller may do to library files from the app, read from the
 /// settings as they are now. Always JSON. Credentials are checked with a ping to Navidrome, as
 /// getAcquisitions checks them.
 pub async fn get_library_actions(State(state): State<AppState>, req: Request) -> Response {
+    let caller = family_caller(req.extensions()).cloned();
     let call = match SubsonicCall::read(&state, req).await {
         Ok(call) => call,
         Err(response) => return response,
@@ -194,10 +217,16 @@ pub async fn get_library_actions(State(state): State<AppState>, req: Request) ->
     }
     let name = listener_name(&state, &call).await;
     let who = caller_admin(&call, &name).await;
+    let personal_scope = personal_edit_scope(&state, caller.as_ref());
+    let personal_edits = !who.admin && personal_scope.is_some();
     let sources = upgrade_source_name(&state);
     // How the server groups albums, left out when it is not known (or the libraries differ).
     // Never waited for: a read that is due starts on its own, for the next answer.
-    let (rule, rule_source) = state.album_rule.rules(None);
+    let rule_library = match personal_scope.as_ref() {
+        Some(EditScope::PersonalOnly { library_id, .. }) if personal_edits => Some(*library_id),
+        _ => None,
+    };
+    let (rule, rule_source) = state.album_rule.rules(rule_library);
     // The albums that cannot be joined, from the last finished check: only to someone who could
     // join, and never by starting a check.
     let policy = LibraryActionPolicy::for_run(
@@ -233,6 +262,7 @@ pub async fn get_library_actions(State(state): State<AppState>, req: Request) ->
                 upgrade_sources: &sources,
                 album_rule: album_rule_wire(&rule, rule_source),
                 split_notes: split_notes.as_deref(),
+                personal_edits,
             },
         )
         .into_response()
@@ -242,6 +272,7 @@ pub async fn get_library_actions(State(state): State<AppState>, req: Request) ->
 /// offer putting one back. Always JSON; credentials checked like getLibraryActions, and listed
 /// only to someone who could put them back.
 pub async fn get_library_trash(State(state): State<AppState>, req: Request) -> Response {
+    let caller = family_caller(req.extensions()).cloned();
     let call = match SubsonicCall::read(&state, req).await {
         Ok(call) => call,
         Err(response) => return response,
@@ -251,15 +282,24 @@ pub async fn get_library_trash(State(state): State<AppState>, req: Request) -> R
     }
     let name = listener_name(&state, &call).await;
     let admin = is_caller_admin(&call, &name).await;
+    let personal_scope = personal_edit_scope(&state, caller.as_ref());
+    let personal_edits = !admin && personal_scope.is_some();
     let policy = LibraryActionPolicy::for_run(
         &RunCaller::App {
             user: named(&name).map(str::to_string),
         },
         &state.settings.current().library_actions,
     );
-    let allowed = state.library_edits.refusal(&policy, admin).is_none();
-    let songs = if allowed {
-        state.library_edits.trash()
+    let allowed = state
+        .library_edits
+        .refusal_for(&policy, admin, personal_edits)
+        .is_none();
+    let songs = if !allowed {
+        Vec::new()
+    } else if admin {
+        state.library_edits.trash_for(&EditScope::Any)
+    } else if let Some(scope) = personal_scope.as_ref() {
+        state.library_edits.trash_for(scope)
     } else {
         Vec::new()
     };
@@ -346,9 +386,51 @@ pub async fn apply_library_action(State(state): State<AppState>, req: Request) -
             .create_error(FORMAT, 10, "Required parameter is missing: id and action")
             .into_response());
     }
-    // A family member's library actions: remove takes a song out of their own library only,
-    // and a better copy of a shared song is asked for.
-    if let Some(member) = caller.filter(|c| c.managed) {
+    // A family member's library actions: listed members with a personal library may fix Library
+    // health issues strictly inside their own personal library (edit actions and copy=true
+    // duplicate removals go through the scoped edit/executor paths); normal remove takes a song
+    // out of their own library, and upgrade asks for a better copy of a shared song.
+    if let Some(member) = caller.as_ref().filter(|c| c.managed) {
+        if let Some(scope) = personal_edit_scope(&state, caller.as_ref()) {
+            if let Some(edit) = EDIT_ACTIONS
+                .iter()
+                .find(|edit| dotnet::eq_ignore_case(edit, &action))
+            {
+                return Ok(
+                    apply_library_edit_scoped(&state, &call, &id, edit, &scope, Some(&member.user)).await,
+                );
+            }
+            let only_a_copy = matches!(call.param("copy"), "true" | "1");
+            if dotnet::eq_ignore_case(&action, REMOVE_ACTION) && only_a_copy {
+                let executor = Arc::clone(&state.library_action_executor);
+                let username = member.user.clone();
+                let policy = LibraryActionPolicy::for_run(
+                    &RunCaller::App {
+                        user: Some(username.clone()),
+                    },
+                    &state.settings.current().library_actions,
+                );
+                let request =
+                    LibraryActionRequest::new(LibraryAction::Delete, id.clone(), username.clone(), policy)
+                        .only_a_copy(true)
+                        .with_scope(scope);
+                let outcome = tokio::spawn(async move { executor.apply(request).await })
+                    .await
+                    .map_err(|e| AppError::Internal(anyhow::Error::new(e)))?
+                    .map_err(AppError::Internal)?;
+                info!(
+                    "Personal library action Delete (copy) for {id} by {username} from the app: {} - {}",
+                    outcome.state.name(),
+                    outcome.detail.as_deref().unwrap_or("")
+                );
+                if outcome.state == LibraryActionState::Applied {
+                    state.library_rescan.soon();
+                }
+                return Ok(builder
+                    .create_library_action_outcome_response(&id, &outcome, REMOVE_ACTION)
+                    .into_response());
+            }
+        }
         return Ok(member_library_action(&state, &member.user, &id, &action).await);
     }
     if dotnet::eq_ignore_case(&action, UPGRADE_ACTION) {
@@ -560,18 +642,38 @@ async fn member_library_action(state: &AppState, user: &str, id: &str, action: &
 /// song's last change, and restore takes a removed song out of the trash. All of them only for an
 /// admin on the allowed list; a dry run rehearses.
 async fn apply_library_edit(state: &AppState, call: &SubsonicCall, id: &str, action: &str) -> Response {
+    apply_library_edit_scoped(state, call, id, action, &EditScope::Any, None).await
+}
+
+async fn apply_library_edit_scoped(
+    state: &AppState,
+    call: &SubsonicCall,
+    id: &str,
+    action: &str,
+    scope: &EditScope,
+    managed_user: Option<&str>,
+) -> Response {
     let builder = &state.subsonic_response_builder;
-    let name = listener_name(state, call).await;
-    let username = named(&name).map(str::to_string);
     let edits = Arc::clone(&state.library_edits);
-    let admin = is_caller_admin(call, &name).await;
+    let (username, admin, personal_edits) = if let Some(user) = managed_user {
+        (
+            Some(user.to_string()),
+            false,
+            matches!(scope, EditScope::PersonalOnly { .. }),
+        )
+    } else {
+        let name = listener_name(state, call).await;
+        let username = named(&name).map(str::to_string);
+        let admin = is_caller_admin(call, &name).await;
+        (username, admin, false)
+    };
     let policy = LibraryActionPolicy::for_run(
         &RunCaller::App {
             user: username.clone(),
         },
         &state.settings.current().library_actions,
     );
-    if let Some(refusal) = edits.refusal(&policy, admin) {
+    if let Some(refusal) = edits.refusal_for(&policy, admin, personal_edits) {
         return if action == LOOKUP_ACTION {
             builder
                 .create_lookup_response(id, &SongLookup::said("skipped", refusal))
@@ -585,11 +687,16 @@ async fn apply_library_edit(state: &AppState, call: &SubsonicCall, id: &str, act
     let username = username.unwrap_or_default();
 
     if action == LOOKUP_ACTION {
-        let lookup = edits.lookup(id).await;
+        let lookup = edits.lookup_scoped(id, scope).await;
         return builder.create_lookup_response(id, &lookup).into_response();
     }
     // Not tied to the request either: a write that has started finishes.
-    let (task_id, task_user, task_action) = (id.to_string(), username.clone(), action.to_string());
+    let (task_id, task_user, task_action, task_scope) = (
+        id.to_string(),
+        username.clone(),
+        action.to_string(),
+        scope.clone(),
+    );
     // Moved into whichever write runs; only one arm does.
     let task_policy = policy;
     let outcome = match action {
@@ -601,7 +708,12 @@ async fn apply_library_edit(state: &AppState, call: &SubsonicCall, id: &str, act
                         .map(|value| (field.to_string(), Some(value.to_string())))
                 })
                 .collect();
-            tokio::spawn(async move { edits.retag(&task_id, &task_user, changes, &task_policy).await }).await
+            tokio::spawn(async move {
+                edits
+                    .retag_scoped(&task_id, &task_user, changes, &task_policy, &task_scope)
+                    .await
+            })
+            .await
         }
         JOIN_ALBUM_ACTION => {
             let like = call.param("like").trim().to_string();
@@ -614,20 +726,36 @@ async fn apply_library_edit(state: &AppState, call: &SubsonicCall, id: &str, act
             let marker = matches!(call.param("merges"), "1" | "true");
             tokio::spawn(async move {
                 edits
-                    .join_album(&task_id, &like, &task_user, marker, &task_policy)
+                    .join_album_scoped(&task_id, &like, &task_user, marker, &task_policy, &task_scope)
                     .await
             })
             .await
         }
         COVER_ACTION => {
             let preview = matches!(call.param("preview"), "true" | "1");
-            tokio::spawn(async move { edits.add_cover(&task_id, &task_user, preview, &task_policy).await })
-                .await
+            tokio::spawn(async move {
+                edits
+                    .add_cover_scoped(&task_id, &task_user, preview, &task_policy, &task_scope)
+                    .await
+            })
+            .await
         }
         UNDO_ACTION => {
-            tokio::spawn(async move { edits.undo(&task_id, &task_user, &task_policy).await }).await
+            tokio::spawn(async move {
+                edits
+                    .undo_scoped(&task_id, &task_user, &task_policy, &task_scope)
+                    .await
+            })
+            .await
         }
-        _ => tokio::spawn(async move { edits.restore(&task_id, &task_user, &task_policy).await }).await,
+        _ => {
+            tokio::spawn(async move {
+                edits
+                    .restore_scoped(&task_id, &task_user, &task_policy, &task_scope)
+                    .await
+            })
+            .await
+        }
     }
     .unwrap_or_else(|e| LibraryEditOutcome::new("failed", format!("The change did not finish ({e}).")));
     info!(

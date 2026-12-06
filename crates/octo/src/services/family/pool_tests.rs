@@ -2328,3 +2328,76 @@ async fn a_late_disk_with_an_old_marker_is_taken_at_the_next_placement() {
     assert!(text.lines().any(|line| line.starts_with("token: ")), "{text}");
     assert!(world.pool.pool_ready());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn detach_for_edit_moves_sole_owner_and_copies_shared_owner_preserving_mtime() {
+    use std::time::{Duration, SystemTime};
+
+    let world = World::new(None);
+    // Multi-owner pooled song: Alex and Sam both link to it, with a lyrics sidecar.
+    let shared_pooled = world.pool_file(SONG, 12);
+    let shared_lrc = shared_pooled.replace(".mp3", ".lrc");
+    write_file(&shared_lrc, 8);
+    let pinned_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&shared_pooled)
+        .and_then(|f| f.set_modified(pinned_time))
+        .expect("set mtime");
+    let alex_link = world
+        .pool
+        .link(&shared_pooled, "alex")
+        .await
+        .expect("alex linked");
+    let sam_link = world.pool.link(&shared_pooled, "sam").await.expect("sam linked");
+    assert_eq!(
+        world.pool.is_pooled_for("alex", &alex_link).as_deref(),
+        Some(shared_pooled.as_str())
+    );
+    assert_eq!(
+        world.pool.pooled_owner_of(&sam_link),
+        Some(("sam".to_string(), shared_pooled.clone()))
+    );
+
+    // Detaching Alex copies atomically to Alex's folder, preserves mtime, and leaves .pool + Sam intact.
+    assert!(
+        world
+            .pool
+            .detach_for_edit(&shared_pooled, "alex")
+            .await
+            .expect("detached")
+    );
+    assert!(!is_link(&alex_link), "Alex's file is now a real file");
+    assert_eq!(std::fs::read(&alex_link).expect("alex bytes").len(), 12);
+    let alex_mtime = std::fs::metadata(&alex_link)
+        .and_then(|m| m.modified())
+        .expect("alex mtime");
+    assert_eq!(alex_mtime, pinned_time, "copy_staged preserves mtime");
+    assert!(Path::new(&shared_pooled).is_file(), "pool copy stays for Sam");
+    assert!(is_link(&sam_link), "Sam stays linked");
+    assert_eq!(
+        world.pool.store().get(&shared_pooled).expect("refs").refs,
+        ["sam"]
+    );
+    assert!(
+        world.pool.is_pooled_for("alex", &alex_link).is_none(),
+        "detached file is no longer pooled for Alex"
+    );
+
+    // Detaching Sam (now sole owner) moves the file + .lrc out of .pool and removes the store record.
+    assert!(
+        world
+            .pool
+            .detach_for_edit(&shared_pooled, "sam")
+            .await
+            .expect("sole detach")
+    );
+    assert!(!is_link(&sam_link), "Sam's file is now a real file");
+    assert_eq!(std::fs::read(&sam_link).expect("sam bytes").len(), 12);
+    assert!(!Path::new(&shared_pooled).exists(), "pool file moved out");
+    assert!(!Path::new(&shared_lrc).exists(), "pool lyrics moved out");
+    let sam_lrc = sam_link.replace(".mp3", ".lrc");
+    assert!(Path::new(&sam_lrc).is_file() && !is_link(&sam_lrc));
+    assert!(world.pool.store().get(&shared_pooled).is_none());
+}
