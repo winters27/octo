@@ -17,7 +17,9 @@ use crate::http::pipeline::{self, App};
 use crate::http::static_files::{StaticAssets, StaticRoots};
 use crate::logging::{self, HOSTING_LIFETIME};
 use crate::middleware::admin_port_split::{LocalPort, effective_admin_port};
-use crate::services::crash_reports::server_panic::{IngestMode, install_panic_hook, pending_dir_in};
+use crate::services::crash_reports::server_panic::{
+    IngestMode, drain_notes, install_panic_hook, pending_dir_in, set_stop_drain_bound,
+};
 use crate::services::own_library::drain::LIBRARY_CLOSE_MARGIN;
 use crate::workers::SHUTDOWN_TIMEOUT;
 
@@ -125,17 +127,20 @@ pub fn no_https_line(cause: &str) -> String {
 /// Runs Octo until it is told to stop.
 pub async fn run() -> anyhow::Result<()> {
     let log_file = logging::init();
+    let settings_path = SettingsStore::default_settings_path();
+    let store = SettingsStore::load(&settings_path);
+    let gate = store.current().gate.clone();
+    set_stop_drain_bound(gate.config_watchdog());
     install_panic_hook(
-        pending_dir_in(&SettingsStore::default_settings_path()),
+        pending_dir_in(&settings_path),
         log_file.clone(),
+        gate.panic_note_wait(),
     );
     if let Some(line) = https_unavailable() {
         error!(target: "Program", "{line}");
         std::process::exit(SYSTEM_SETUP_EXIT);
     }
 
-    let settings_path = SettingsStore::default_settings_path();
-    let store = SettingsStore::load(&settings_path);
     if let Err(e) = store.start_watching() {
         error!("Could not watch {} for changes: {e:#}", settings_path.display());
     }
@@ -278,6 +283,8 @@ pub async fn run() -> anyhow::Result<()> {
             report.abandoned.join(", ")
         );
     }
+    let drain_bound = state.settings.current().gate.config_watchdog();
+    let _ = tokio::task::spawn_blocking(move || drain_notes(drain_bound)).await;
     Ok(())
 }
 

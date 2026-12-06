@@ -107,16 +107,35 @@ fn host_run_installs_the_panic_hook_between_logging_and_the_state() {
     assert!(hook < build, "the hook comes before the state");
     assert!(body.contains("set_log_file("), "the state gets the log file");
     assert!(body.contains("IngestMode::Startup"), "the start reads the notes");
+    let close = body.find("close_after_drain(").expect("the stores shut down");
+    let drain = body.find("drain_notes(").expect("panic notes drain at shutdown");
+    assert!(close < drain, "panic notes drain after the stores shut down");
 }
 
-/// A panic on a runtime thread names the thread in its note.
+/// A panic on a runtime thread names and marks the thread quiet in its note.
 #[test]
 fn main_names_the_runtime_threads() {
-    let main = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"))
-        .expect("main.rs");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let main = std::fs::read_to_string(manifest.join("src/main.rs")).expect("main.rs");
+    let runtime = std::fs::read_to_string(manifest.join("src/runtime.rs")).expect("runtime.rs");
     assert!(
-        main.contains("on_thread_start"),
-        "worker threads are named as they start"
+        main.contains("set_thread_name(\"main\")"),
+        "the main thread is named"
     );
-    assert!(main.contains("set_thread_name("), "the main thread is named");
+    assert!(
+        main.contains("octo::runtime::builder()"),
+        "main builds the runtime through octo::runtime::builder"
+    );
+    assert!(
+        runtime.contains("on_thread_start"),
+        "worker and blocking-pool threads are configured as they start"
+    );
+    assert!(
+        runtime.contains("set_thread_name("),
+        "runtime threads are named as they start"
+    );
+    assert!(
+        runtime.contains("mark_thread("),
+        "runtime threads are marked quiet as they start"
+    );
 }

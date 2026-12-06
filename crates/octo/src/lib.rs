@@ -6,6 +6,7 @@ pub mod host;
 pub mod http;
 pub mod logging;
 pub mod middleware;
+pub mod runtime;
 pub mod services;
 pub mod workers;
 

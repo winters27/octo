@@ -15,6 +15,7 @@ use octo::services::crash_reports::server_panic::{
 };
 use octo::services::crash_reports::store::CrashStore;
 use octo_core::common::Clock;
+use octo_core::settings::GateSettings;
 
 static PREVIOUS_CALLS: AtomicU32 = AtomicU32::new(0);
 
@@ -77,10 +78,11 @@ fn the_panic_hook_notes_each_location_once_and_never_blocks() {
         // Printed so a failing assertion in this test still shows its message.
         eprintln!("{info}");
     }));
-    assert!(install_panic_hook(pending.clone(), log.clone()));
+    let note_wait = GateSettings::default().panic_note_wait();
+    assert!(install_panic_hook(pending.clone(), log.clone(), note_wait));
     assert!(pending.is_dir(), "the folder is made at install");
     assert!(
-        !install_panic_hook(pending.clone(), log),
+        !install_panic_hook(pending.clone(), log, note_wait),
         "a second install is refused"
     );
     case("install makes the pending folder and a second install is refused");

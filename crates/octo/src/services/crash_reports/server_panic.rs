@@ -19,12 +19,14 @@ use std::fs;
 use std::future::Future;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use octo_gate_ticket::quiet::{QuietLevel, mark_thread, quiet_label, quiet_level};
 use parking_lot::{Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 use uuid::Uuid;
 
 use super::model::{
@@ -62,6 +64,37 @@ pub const FOR_ISSUE_NOTICE: &str = "Song, artist, album or playlist names in the
 const SLOT_MASK: u64 = (SLOT_COUNT as u64) - 1;
 /// The most batches the start and the stop read before they leave the rest for later.
 pub const MAX_ROUNDS: usize = 20;
+/// Maximum repeat-panic stderr lines allowed in flight on the writer queue at once.
+pub const LINE_ROOM: usize = 44;
+/// Bounded queue capacity for deferred panic notes and stderr lines.
+pub const NOTE_QUEUE: usize = (NOTES_PER_RUN as usize) + LINE_ROOM;
+/// Extra channel slots reserved for shutdown drain requests so a full panic queue never blocks drain.
+const DRAIN_ROOM: usize = 8;
+/// OS thread name and quiet label for the background panic-note writer.
+pub const WRITER_THREAD: &str = "octo-panic-notes";
+/// Timer seam label used while a runtime thread awaits writer acknowledgment of its note.
+pub const PANIC_NOTE_TIMER: &str = "panic-note";
+
+static LINES_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+static DEFERRED_DROPPED: AtomicU64 = AtomicU64::new(0);
+static STOP_DRAIN_MS: AtomicU64 = AtomicU64::new(60_000);
+static HOOK_INSTALLING: AtomicBool = AtomicBool::new(false);
+
+/// Number of deferred quiet panic notices dropped before the writer next reports them.
+pub fn deferred_dropped() -> u64 {
+    DEFERRED_DROPPED.load(Ordering::Acquire)
+}
+
+/// Sets the bound [`register_stop_worker`] passes to [`drain_notes`] before running its work.
+pub fn set_stop_drain_bound(within: Duration) {
+    let ms = u64::try_from(within.as_millis()).unwrap_or(u64::MAX).max(1);
+    STOP_DRAIN_MS.store(ms, Ordering::Release);
+}
+
+/// Returns the bound [`register_stop_worker`] passes to [`drain_notes`].
+pub fn stop_drain_bound() -> Duration {
+    Duration::from_millis(STOP_DRAIN_MS.load(Ordering::Acquire).max(1))
+}
 
 thread_local! {
     static THREAD_NAME: Cell<&'static str> = const { Cell::new(UNNAMED) };
@@ -360,6 +393,8 @@ fn note_name(ms: i64) -> String {
 /// Never locks and never panics: every error is dropped and answered with `false`. A missing
 /// folder is made once and the write tried again.
 pub fn write_note(dir: &Path, name: &str, note: &Note) -> bool {
+    #[cfg(test)]
+    test_seams::before_write_note();
     let Ok(bytes) = serde_json::to_vec(note) else {
         return false;
     };
@@ -387,6 +422,75 @@ pub fn write_note(dir: &Path, name: &str, note: &Note) -> bool {
     true
 }
 
+/// A panic note decided in memory, awaiting its log tail and disk write.
+#[derive(Debug, Clone)]
+pub struct QueuedNote {
+    pub slot: usize,
+    pub name: String,
+    pub note: Note,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decide_note_inner(
+    table: &SlotTable,
+    started_ms: i64,
+    thread: &str,
+    file: &str,
+    line: u32,
+    column: u32,
+    message: &str,
+) -> (SlotDecision, Option<QueuedNote>) {
+    let decision = table.decide(location_hash(file, line, column));
+    let SlotDecision::Note { slot } = decision else {
+        return (decision, None);
+    };
+    let panicked_ms = now_ms();
+    let name = note_name(panicked_ms);
+    let note = Note {
+        schema: NOTE_SCHEMA,
+        thread: thread.to_string(),
+        file: file.to_string(),
+        line,
+        column,
+        message: cut_units(message, MESSAGE_CAP_UNITS),
+        tail: String::new(),
+        version: octo_core::VERSION.to_string(),
+        started_ms,
+        panicked_ms,
+    };
+    (decision, Some(QueuedNote { slot, name, note }))
+}
+
+/// Decides in memory whether one panic gets a note, returning it with an empty log tail.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_note(
+    table: &SlotTable,
+    started_ms: i64,
+    thread: &str,
+    file: &str,
+    line: u32,
+    column: u32,
+    message: &str,
+) -> Option<QueuedNote> {
+    decide_note_inner(table, started_ms, thread, file, line, column, message).1
+}
+
+/// Attaches the log tail and writes a previously decided note to disk.
+///
+/// On write failure, returns the reservation to `table` and counts the panic in its slot.
+pub fn finish_note(mut queued: QueuedNote, table: &SlotTable, pending: &Path, log: &LogFile) -> bool {
+    #[cfg(test)]
+    test_seams::before_tail_read();
+    queued.note.tail = log.tail_text(TAIL_BYTES);
+    if write_note(pending, &queued.name, &queued.note) {
+        true
+    } else {
+        table.undo_note();
+        table.add_count(queued.slot, 1);
+        false
+    }
+}
+
 /// What the hook does for one panic, without the hook: decides in the table, writes the note
 /// when this panic is the first at its location, and counts it when the note cannot be written.
 #[allow(clippy::too_many_arguments)]
@@ -401,30 +505,49 @@ pub fn record_panic(
     column: u32,
     message: &str,
 ) -> SlotDecision {
-    let decision = table.decide(location_hash(file, line, column));
-    let SlotDecision::Note { slot } = decision else {
+    let (decision, queued) = decide_note_inner(table, started_ms, thread, file, line, column, message);
+    let Some(queued) = queued else {
         return decision;
     };
-    let panicked_ms = now_ms();
-    let note = Note {
-        schema: NOTE_SCHEMA,
-        thread: thread.to_string(),
-        file: file.to_string(),
-        line,
-        column,
-        message: cut_units(message, MESSAGE_CAP_UNITS),
-        tail: log.tail_text(TAIL_BYTES),
-        version: octo_core::VERSION.to_string(),
-        started_ms,
-        panicked_ms,
-    };
-    if write_note(pending, &note_name(panicked_ms), &note) {
-        decision
+    let slot = queued.slot;
+    if finish_note(queued, table, pending, log) {
+        SlotDecision::Note { slot }
     } else {
-        table.undo_note();
-        table.add_count(slot, 1);
         SlotDecision::Counted { slot }
     }
+}
+
+struct LineSlot;
+
+impl LineSlot {
+    fn reserve() -> Option<Self> {
+        LINES_IN_FLIGHT
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |in_flight| {
+                (in_flight < LINE_ROOM).then_some(in_flight + 1)
+            })
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for LineSlot {
+    fn drop(&mut self) {
+        let _ = LINES_IN_FLIGHT.try_update(Ordering::AcqRel, Ordering::Acquire, |in_flight| {
+            Some(in_flight.saturating_sub(1))
+        });
+    }
+}
+
+enum Deferred {
+    Panic {
+        line: String,
+        note: Option<QueuedNote>,
+        _line_slot: Option<LineSlot>,
+        ack: Option<std::sync::mpsc::SyncSender<()>>,
+    },
+    Drain(std::sync::mpsc::SyncSender<()>),
+    #[cfg(test)]
+    Stop(std::sync::mpsc::SyncSender<()>),
 }
 
 struct Hook {
@@ -432,6 +555,8 @@ struct Hook {
     log: LogFile,
     table: Arc<SlotTable>,
     started_ms: i64,
+    note_wait: Duration,
+    writer: Option<tokio::sync::mpsc::Sender<Deferred>>,
     previous: Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>,
 }
 
@@ -445,28 +570,406 @@ fn payload_text(info: &std::panic::PanicHookInfo<'_>) -> String {
     payload.downcast_ref::<String>().cloned().unwrap_or_default()
 }
 
+fn effective_thread_name() -> &'static str {
+    let name = thread_name();
+    if name != UNNAMED {
+        return name;
+    }
+    quiet_label().unwrap_or(UNNAMED)
+}
+
+fn format_stderr_lines(thread: &str, file: &str, line: u32, column: u32, message: &str) -> String {
+    format!("thread '{thread}' panicked at {file}:{line}:{column}:\n{message}\n")
+}
+
 fn on_panic(info: &std::panic::PanicHookInfo<'_>) {
     let Some(hook) = HOOK.get() else {
         return;
     };
-    (hook.previous)(info);
     let (file, line, column) = match info.location() {
         Some(place) => (place.file(), place.line(), place.column()),
         None => ("unknown", 0, 0),
     };
-    let _ = record_panic(
-        &hook.table,
-        &hook.pending,
-        &hook.log,
-        hook.started_ms,
-        thread_name(),
-        file,
-        line,
-        column,
-        &payload_text(info),
-    );
+    let message = payload_text(info);
+
+    let Some(level) = quiet_level() else {
+        (hook.previous)(info);
+        let _ = record_panic(
+            &hook.table,
+            &hook.pending,
+            &hook.log,
+            hook.started_ms,
+            effective_thread_name(),
+            file,
+            line,
+            column,
+            &message,
+        );
+        return;
+    };
+
+    let thread = effective_thread_name();
+    let queued = decide_note(&hook.table, hook.started_ms, thread, file, line, column, &message);
+    let Some(writer) = hook.writer.as_ref() else {
+        DEFERRED_DROPPED.fetch_add(1, Ordering::Relaxed);
+        if let Some(note) = queued {
+            hook.table.undo_note();
+            hook.table.add_count(note.slot, 1);
+        }
+        return;
+    };
+    let line_slot = if queued.is_none() {
+        match LineSlot::reserve() {
+            Some(slot) => Some(slot),
+            None => {
+                DEFERRED_DROPPED.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let ack_pair = if level == QuietLevel::Runtime && queued.is_some() {
+        Some(std::sync::mpsc::sync_channel::<()>(1))
+    } else {
+        None
+    };
+    let (ack_for_writer, ack_wait) = match ack_pair {
+        Some((tx, rx)) => (Some(tx.clone()), Some((tx, rx))),
+        None => (None, None),
+    };
+    let deferred = Deferred::Panic {
+        line: format_stderr_lines(thread, file, line, column, &message),
+        note: queued,
+        _line_slot: line_slot,
+        ack: ack_for_writer,
+    };
+    match writer.try_send(deferred) {
+        Ok(()) => {
+            if let Some((ack_tx, ack_rx)) = ack_wait {
+                wait_for_note_ack(ack_rx, ack_tx, hook.note_wait);
+            }
+        }
+        Err(error) => {
+            DEFERRED_DROPPED.fetch_add(1, Ordering::Relaxed);
+            if let Deferred::Panic { note: Some(note), .. } = error.into_inner() {
+                hook.table.undo_note();
+                hook.table.add_count(note.slot, 1);
+            }
+        }
+    }
 }
 // ---- end of hook path ----
+
+/// Result of waiting for the background panic-note writer to finish queued work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainOutcome {
+    Drained,
+    TimedOut,
+}
+
+fn wait_for_note_ack(
+    ack_rx: std::sync::mpsc::Receiver<()>,
+    ack_tx: std::sync::mpsc::SyncSender<()>,
+    within: Duration,
+) {
+    #[cfg(test)]
+    if let Some(seam) = test_seams::note_wait_timer() {
+        if ack_rx.try_recv().is_ok() {
+            return;
+        }
+        let timer_tx = ack_tx.clone();
+        if std::thread::Builder::new()
+            .name("panic-note-timer".to_string())
+            .spawn(move || {
+                seam.arm_blocking(PANIC_NOTE_TIMER, within);
+                let _ = timer_tx.try_send(());
+            })
+            .is_ok()
+        {
+            drop(ack_tx);
+            let _ = ack_rx.recv();
+            return;
+        }
+    }
+    drop(ack_tx);
+    let _ = ack_rx.recv_timeout(within);
+}
+
+#[allow(
+    clippy::disallowed_types,
+    reason = "dedicated OS panic-note writer thread drains its lock-free bounded channel"
+)]
+fn writer_loop(
+    mut rx: tokio::sync::mpsc::Receiver<Deferred>,
+    pending: PathBuf,
+    log: LogFile,
+    table: Arc<SlotTable>,
+) {
+    set_thread_name(WRITER_THREAD);
+    mark_thread(WRITER_THREAD, QuietLevel::Guarded);
+
+    while let Some(item) = rx.blocking_recv() {
+        let dropped = DEFERRED_DROPPED.swap(0, Ordering::AcqRel);
+        if dropped > 0 {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                warn!("{dropped} panic notices could not be queued.");
+            }));
+        }
+
+        match item {
+            Deferred::Panic {
+                line,
+                note,
+                _line_slot,
+                ack,
+            } => {
+                let note_slot = note.as_ref().map(|queued| queued.slot);
+                let note_handled = AtomicBool::new(false);
+                let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = std::io::stderr().write_all(line.as_bytes());
+                    if let Some(queued) = note {
+                        let _ = finish_note(queued, &table, &pending, &log);
+                        note_handled.store(true, Ordering::Release);
+                    }
+                }));
+                if finished.is_err()
+                    && !note_handled.load(Ordering::Acquire)
+                    && let Some(slot) = note_slot
+                {
+                    table.undo_note();
+                    table.add_count(slot, 1);
+                }
+                if let Some(ack) = ack {
+                    let _ = ack.try_send(());
+                }
+                drop(_line_slot);
+            }
+            Deferred::Drain(ack) => {
+                let _ = ack.try_send(());
+            }
+            #[cfg(test)]
+            Deferred::Stop(done) => {
+                drop(rx);
+                let _ = done.try_send(());
+                return;
+            }
+        }
+    }
+}
+
+/// Waits up to `within` for the panic-note writer thread to finish every item queued before
+/// this call. Returns [`DrainOutcome::Drained`] immediately when the hook is not installed or
+/// the writer has already stopped.
+pub fn drain_notes(within: Duration) -> DrainOutcome {
+    let Some(writer) = HOOK.get().and_then(|hook| hook.writer.as_ref()) else {
+        return DrainOutcome::Drained;
+    };
+    let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    match writer.try_send(Deferred::Drain(ack_tx)) {
+        Ok(()) => match ack_rx.recv_timeout(within) {
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => DrainOutcome::Drained,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => DrainOutcome::TimedOut,
+        },
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => DrainOutcome::Drained,
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => DrainOutcome::TimedOut,
+    }
+}
+
+#[cfg(test)]
+pub mod test_seams {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex as StdMutex, MutexGuard as StdMutexGuard};
+
+    use octo_gate_ticket::TimerSeam;
+
+    use super::{Deferred, HOOK, UNNAMED, effective_thread_name};
+
+    struct WriteHoldState {
+        held: bool,
+        entered: usize,
+        threads: Vec<String>,
+    }
+
+    struct WriteHoldInner {
+        state: StdMutex<WriteHoldState>,
+        cv: Condvar,
+    }
+
+    /// Test seam inside `write_note` before file creation that records calling thread names and
+    /// optionally blocks note writes until released.
+    #[derive(Clone)]
+    pub struct NoteWriteSeam {
+        inner: Arc<WriteHoldInner>,
+    }
+
+    impl NoteWriteSeam {
+        /// Creates a seam that holds every `write_note` call when `held` is `true`.
+        pub fn new(held: bool) -> Self {
+            Self {
+                inner: Arc::new(WriteHoldInner {
+                    state: StdMutex::new(WriteHoldState {
+                        held,
+                        entered: 0,
+                        threads: Vec::new(),
+                    }),
+                    cv: Condvar::new(),
+                }),
+            }
+        }
+
+        /// Blocks until `write_note` has been entered at least `count` times.
+        pub fn wait_entered(&self, count: usize) {
+            let mut guard = self.lock_recover();
+            while guard.entered < count {
+                guard = match self.inner.cv.wait(guard) {
+                    Ok(g) => g,
+                    Err(poisoned) => {
+                        self.inner.state.clear_poison();
+                        poisoned.into_inner()
+                    }
+                };
+            }
+        }
+
+        /// Releases any held `write_note` calls and lets future calls proceed immediately.
+        pub fn release(&self) {
+            let mut guard = self.lock_recover();
+            guard.held = false;
+            self.inner.cv.notify_all();
+        }
+
+        /// Re-arms the hold for subsequent `write_note` calls.
+        pub fn hold(&self) {
+            let mut guard = self.lock_recover();
+            guard.held = true;
+        }
+
+        /// Returns the recorded thread names for every `write_note` call seen so far.
+        pub fn threads(&self) -> Vec<String> {
+            self.lock_recover().threads.clone()
+        }
+
+        fn lock_recover(&self) -> StdMutexGuard<'_, WriteHoldState> {
+            match self.inner.state.lock() {
+                Ok(g) => g,
+                Err(poisoned) => {
+                    self.inner.state.clear_poison();
+                    poisoned.into_inner()
+                }
+            }
+        }
+
+        fn on_enter(&self) {
+            let named = effective_thread_name();
+            let thread = if named != UNNAMED {
+                named.to_string()
+            } else {
+                std::thread::current().name().unwrap_or(UNNAMED).to_string()
+            };
+            let mut guard = self.lock_recover();
+            guard.entered += 1;
+            guard.threads.push(thread);
+            self.inner.cv.notify_all();
+            while guard.held {
+                guard = match self.inner.cv.wait(guard) {
+                    Ok(g) => g,
+                    Err(poisoned) => {
+                        self.inner.state.clear_poison();
+                        poisoned.into_inner()
+                    }
+                };
+            }
+        }
+    }
+
+    static WRITE_SEAM: StdMutex<Option<NoteWriteSeam>> = StdMutex::new(None);
+    static PANIC_ON_TAIL_ONCE: AtomicBool = AtomicBool::new(false);
+    static NOTE_WAIT_TIMER: StdMutex<Option<TimerSeam>> = StdMutex::new(None);
+
+    fn lock_static<T>(mutex: &StdMutex<T>) -> StdMutexGuard<'_, T> {
+        match mutex.lock() {
+            Ok(g) => g,
+            Err(poisoned) => {
+                mutex.clear_poison();
+                poisoned.into_inner()
+            }
+        }
+    }
+
+    /// Guard that uninstalls a [`NoteWriteSeam`] and releases any blocked writers on drop.
+    #[must_use = "keep NoteWriteSeamGuard alive while the seam should remain active"]
+    pub struct NoteWriteSeamGuard {
+        seam: NoteWriteSeam,
+    }
+
+    impl Drop for NoteWriteSeamGuard {
+        fn drop(&mut self) {
+            self.seam.release();
+            *lock_static(&WRITE_SEAM) = None;
+        }
+    }
+
+    /// Installs `seam` inside `write_note` until the returned guard drops.
+    pub fn install_write_seam(seam: NoteWriteSeam) -> NoteWriteSeamGuard {
+        *lock_static(&WRITE_SEAM) = Some(seam.clone());
+        NoteWriteSeamGuard { seam }
+    }
+
+    pub(super) fn before_write_note() {
+        let seam = lock_static(&WRITE_SEAM).clone();
+        if let Some(seam) = seam {
+            seam.on_enter();
+        }
+    }
+
+    /// Arms a one-shot panic before the next log tail read inside `finish_note`.
+    pub fn arm_tail_panic_once() {
+        PANIC_ON_TAIL_ONCE.store(true, Ordering::SeqCst);
+    }
+
+    #[allow(clippy::panic)]
+    pub(super) fn before_tail_read() {
+        if PANIC_ON_TAIL_ONCE.swap(false, Ordering::SeqCst) {
+            std::panic::panic_any("simulated tail read failure");
+        }
+    }
+
+    /// Guard that uninstalls the runtime panic-note timer seam and fires any armed timers on drop.
+    #[must_use = "keep NoteWaitTimerGuard alive while the timer seam should remain active"]
+    pub struct NoteWaitTimerGuard {
+        seam: TimerSeam,
+    }
+
+    impl Drop for NoteWaitTimerGuard {
+        fn drop(&mut self) {
+            *lock_static(&NOTE_WAIT_TIMER) = None;
+            let _ = self.seam.fire_all();
+        }
+    }
+
+    /// Installs `seam` for runtime panic-note acknowledgment waits until the guard drops.
+    pub fn install_note_wait_timer(seam: TimerSeam) -> NoteWaitTimerGuard {
+        *lock_static(&NOTE_WAIT_TIMER) = Some(seam.clone());
+        NoteWaitTimerGuard { seam }
+    }
+
+    pub(super) fn note_wait_timer() -> Option<TimerSeam> {
+        lock_static(&NOTE_WAIT_TIMER).clone()
+    }
+
+    /// Stops the `octo-panic-notes` writer thread and waits until its channel receiver is dropped.
+    pub fn stop_writer() -> bool {
+        let Some(writer) = HOOK.get().and_then(|hook| hook.writer.as_ref()) else {
+            return false;
+        };
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        if writer.blocking_send(Deferred::Stop(done_tx)).is_err() {
+            return false;
+        }
+        done_rx.recv().is_ok()
+    }
+}
 
 /// Makes the folder, adopts every note a dead process left half-renamed (`.part` becomes
 /// `.json`), and seeds the waiting total with the notes there. False when the folder could not
@@ -502,19 +1005,46 @@ pub fn pending_dir_in(settings_path: &Path) -> PathBuf {
         .join("pending")
 }
 
-/// Installs the panic hook once: the folder first, then the adopted notes, then the hook, which
-/// calls whatever hook was set before it and then leaves a note. False when already installed.
-pub fn install_panic_hook(pending_dir: PathBuf, log: LogFile) -> bool {
-    if HOOK.get().is_some() {
+/// Installs the panic hook once: the folder first, then the adopted notes, then the background
+/// writer thread, then the hook. Loud threads call the previous hook and write inline; guarded
+/// threads queue via lock-free `try_send` without waiting; runtime threads queue and wait at
+/// most `note_wait` for the writer's acknowledgment. Returns `false` when already installed.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "panic hook sends to its dedicated OS writer thread over tokio's lock-free bounded mpsc"
+)]
+pub fn install_panic_hook(pending_dir: PathBuf, log: LogFile, note_wait: Duration) -> bool {
+    if HOOK.get().is_some()
+        || HOOK_INSTALLING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+    {
         return false;
     }
     let table = global_table();
     start_pending(&pending_dir, &table);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Deferred>(NOTE_QUEUE + DRAIN_ROOM);
+    let writer = match std::thread::Builder::new()
+        .name(WRITER_THREAD.to_string())
+        .spawn({
+            let pending = pending_dir.clone();
+            let log = log.clone();
+            let table = Arc::clone(&table);
+            move || writer_loop(rx, pending, log, table)
+        }) {
+        Ok(_) => Some(tx),
+        Err(error) => {
+            warn!("Could not start the panic note writer thread: {error}");
+            None
+        }
+    };
     let hook = Hook {
         pending: pending_dir,
         log,
         table,
         started_ms: now_ms(),
+        note_wait,
+        writer,
         previous: std::panic::take_hook(),
     };
     match HOOK.set(hook) {
@@ -875,8 +1405,9 @@ impl ServerPanics {
     pub fn check_seam(&self, _stem: &str) {}
 }
 
-/// Registers the worker that waits for the stop and then runs `run` once. The supervisor
-/// cancels the token when the server stops, so the work happens while the runtime is still up.
+/// Registers the worker that waits for the stop, drains queued panic notes within
+/// [`stop_drain_bound`], and then runs `run` once. The supervisor cancels the token when the
+/// server stops, so the work happens while the runtime is still up.
 pub fn register_stop_worker<F, Fut>(workers: &WorkerSupervisor, run: F)
 where
     F: Fn() -> Fut + Send + Sync + 'static,
@@ -887,6 +1418,8 @@ where
         let run = Arc::clone(&run);
         async move {
             token.cancelled().await;
+            let bound = stop_drain_bound();
+            let _ = tokio::task::spawn_blocking(move || drain_notes(bound)).await;
             run().await;
             Ok(())
         }

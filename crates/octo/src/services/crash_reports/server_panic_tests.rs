@@ -8,13 +8,15 @@ use std::fs;
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Barrier, mpsc};
 use std::time::Duration;
 
 use chrono::{TimeZone, Utc};
 use octo_core::common::Clock;
-use octo_core::settings::SettingsStore;
+use octo_core::settings::{GateSettings, SettingsStore};
+use octo_gate_ticket::quiet::{QuietHold, QuietLevel};
+use octo_gate_ticket::{DataMutex, DriverThread, TimerSeam};
 
 use super::model::{DetailsHeading, HeadingTable, RemovedGroup, heading_shaped_lines};
 use super::needles::{NeedleSources, server_needles};
@@ -983,4 +985,895 @@ fn a_hit_after_a_write_failure_still_leaves_no_partial_file() {
     file.write_all(b"x").expect("write");
     assert!(!write_note(&blocker.join("p"), "n", &note("src/a.rs", 1, "boom")));
     assert!(!blocker.join("p").exists());
+}
+
+fn run_child_test(env_key: &str, test_name: &str, extra_env: &[(&str, &str)]) -> std::process::Output {
+    let exe = std::env::current_exe().expect("test executable path");
+    let mut cmd = std::process::Command::new(exe);
+    cmd.env(env_key, "1").args([
+        "--exact",
+        "--test-threads=1",
+        &format!("services::crash_reports::server_panic_tests::{test_name}"),
+    ]);
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
+    cmd.output().expect("spawn child test")
+}
+
+fn read_notes_in(dir: &Path) -> Vec<Note> {
+    names_in(dir, ".json")
+        .iter()
+        .map(|name| serde_json::from_slice(&fs::read(dir.join(name)).expect("note file")).expect("note json"))
+        .collect()
+}
+
+#[track_caller]
+fn panic_recording_location(
+    recorded: &std::sync::Mutex<Option<(&'static str, u32, u32)>>,
+    message: &'static str,
+) {
+    let loc = std::panic::Location::caller();
+    *recorded.lock().expect("location lock") = Some((loc.file(), loc.line(), loc.column()));
+    panic!("{message}");
+}
+
+#[test]
+fn decide_note_leaves_tail_empty_and_finish_note_attaches_tail() {
+    let w = world();
+    let log_path = w._dir.path().join("server.log");
+    fs::write(&log_path, "2026-12-05T10:00:00.000Z  WARN octo::a: tail line\n").expect("log");
+    let log = LogFile::at(log_path);
+
+    let queued = decide_note(
+        w.panics.table(),
+        1_000,
+        "probe",
+        "src/split.rs",
+        12,
+        3,
+        "split boom",
+    )
+    .expect("first location gets a note");
+    assert!(queued.note.tail.is_empty(), "decide_note performs no file I/O");
+    assert!(finish_note(queued, w.panics.table(), &w.pending, &log));
+
+    let notes = read_notes_in(&w.pending);
+    assert_eq!(notes.len(), 1);
+    assert_eq!(
+        notes[0].tail,
+        "2026-12-05T10:00:00.000Z  WARN octo::a: tail line\n"
+    );
+
+    let blocker = w._dir.path().join("blocker");
+    fs::write(&blocker, "file").expect("blocker");
+    let failing = decide_note(
+        w.panics.table(),
+        1_000,
+        "probe",
+        "src/split_fail.rs",
+        20,
+        4,
+        "fail boom",
+    )
+    .expect("second location gets a note");
+    let slot = failing.slot;
+    assert!(!finish_note(
+        failing,
+        w.panics.table(),
+        &blocker.join("pending"),
+        &log
+    ));
+    assert_eq!(w.panics.table().count_at(slot), 1);
+    assert_eq!(w.panics.table().waiting(), 1);
+}
+
+#[test]
+fn runtime_worker_and_blocking_panics_release_locks_while_note_write_is_held() {
+    const ENV_KEY: &str = "OCTO_PANIC_CHILD_RUNTIME_LOCKS";
+    if std::env::var_os(ENV_KEY).is_none() {
+        let output = run_child_test(
+            ENV_KEY,
+            "runtime_worker_and_blocking_panics_release_locks_while_note_write_is_held",
+            &[],
+        );
+        assert!(
+            output.status.success(),
+            "child failed: status={:?}\nstdout={}\nstderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+
+    struct LocalKey;
+
+    let root = tempfile::tempdir().expect("temp dir");
+    let pending = root.path().join("crash-reports").join("pending");
+    let write_seam = test_seams::NoteWriteSeam::new(true);
+    let _write_guard = test_seams::install_write_seam(write_seam.clone());
+    let timer = TimerSeam::new();
+    let _timer_guard = test_seams::install_note_wait_timer(timer.clone());
+    let note_wait = Duration::from_secs(60);
+    assert!(install_panic_hook(pending.clone(), LogFile::off(), note_wait));
+
+    let rt = crate::runtime::builder()
+        .worker_threads(2)
+        .build()
+        .expect("runtime");
+
+    // Worker thread holding async locks (placement lock and download permit equivalent).
+    let placement = Arc::new(tokio::sync::Mutex::new(()));
+    let downloads = Arc::new(tokio::sync::Semaphore::new(1));
+    let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+    let placement_for_panic = Arc::clone(&placement);
+    let downloads_for_panic = Arc::clone(&downloads);
+    let worker_handle = rt.spawn(async move {
+        let _place = placement_for_panic.lock().await;
+        let _permit = downloads_for_panic.acquire().await.expect("permit");
+        let _ = entered_tx.send(());
+        panic!("worker panic under placement lock");
+    });
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker acquired locks");
+    write_seam.wait_entered(1);
+    let armed = timer.wait_armed_blocking(PANIC_NOTE_TIMER);
+    assert_eq!(armed.duration, note_wait);
+    assert!(
+        names_in(&pending, ".json").is_empty(),
+        "no note lands while write is held"
+    );
+    assert!(timer.fire_label(PANIC_NOTE_TIMER));
+
+    let join_err = rt.block_on(worker_handle).expect_err("worker task panicked");
+    assert!(join_err.is_panic());
+
+    // Second task takes both locks and completes while the note write is still held.
+    let placed_second = rt.block_on(async {
+        let _place = placement.lock().await;
+        let _permit = downloads.acquire().await.expect("permit");
+        true
+    });
+    assert!(placed_second);
+    assert!(
+        names_in(&pending, ".json").is_empty(),
+        "second placement finished while note write remained held"
+    );
+
+    write_seam.release();
+    assert_eq!(drain_notes(Duration::from_secs(5)), DrainOutcome::Drained);
+    let notes = read_notes_in(&pending);
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].thread, crate::runtime::RUNTIME_THREAD_NAME);
+    assert_eq!(notes[0].message, "worker panic under placement lock");
+
+    // Blocking-pool thread from the same runtime builder behaves the same way.
+    write_seam.hold();
+    let blocking_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let blocking_guard = blocking_lock
+        .clone()
+        .try_lock_owned()
+        .expect("take lock for blocking task");
+    let blocking_handle = rt.spawn_blocking(move || {
+        let _held = blocking_guard;
+        panic!("blocking pool panic");
+    });
+
+    write_seam.wait_entered(2);
+    let armed = timer.wait_armed_blocking(PANIC_NOTE_TIMER);
+    assert_eq!(armed.duration, note_wait);
+    assert_eq!(names_in(&pending, ".json").len(), 1);
+    assert!(timer.fire_label(PANIC_NOTE_TIMER));
+
+    let blocking_err = rt.block_on(blocking_handle).expect_err("blocking task panicked");
+    assert!(blocking_err.is_panic());
+    let second_blocking = rt.block_on(async {
+        let _guard = blocking_lock.lock().await;
+        true
+    });
+    assert!(second_blocking);
+    assert_eq!(names_in(&pending, ".json").len(), 1);
+
+    write_seam.release();
+    assert_eq!(drain_notes(Duration::from_secs(5)), DrainOutcome::Drained);
+    let notes = read_notes_in(&pending);
+    assert_eq!(notes.len(), 2);
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.thread == crate::runtime::RUNTIME_THREAD_NAME && n.message == "blocking pool panic")
+    );
+
+    // A DataMutex hold on a runtime thread elevates to Guarded and returns without waiting on the timer.
+    write_seam.hold();
+    let guarded_data = Arc::new(DataMutex::<u32, LocalKey>::new(0));
+    let data_for_task = Arc::clone(&guarded_data);
+    let guarded_handle = rt.spawn(async move {
+        let _guard = data_for_task.lock(&LocalKey);
+        panic!("guarded hold on runtime thread");
+    });
+    let guarded_err = rt
+        .block_on(guarded_handle)
+        .expect_err("guarded runtime task panicked");
+    assert!(guarded_err.is_panic());
+    assert!(
+        timer.armed().is_empty(),
+        "guarded hold on a runtime thread must not arm the panic-note ack wait"
+    );
+    write_seam.wait_entered(3);
+    write_seam.release();
+    assert_eq!(drain_notes(Duration::from_secs(5)), DrainOutcome::Drained);
+    let notes = read_notes_in(&pending);
+    assert_eq!(notes.len(), 3);
+    assert!(notes.iter().any(|n| {
+        n.thread == crate::runtime::RUNTIME_THREAD_NAME && n.message == "guarded hold on runtime thread"
+    }));
+}
+
+#[test]
+fn nested_data_mutex_holds_keep_panic_quiet_until_outer_guard_drops() {
+    const ENV_KEY: &str = "OCTO_PANIC_CHILD_NESTED_HOLDS";
+    if std::env::var_os(ENV_KEY).is_none() {
+        let output = run_child_test(
+            ENV_KEY,
+            "nested_data_mutex_holds_keep_panic_quiet_until_outer_guard_drops",
+            &[],
+        );
+        assert!(
+            output.status.success(),
+            "child failed: status={:?}\nstdout={}\nstderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+
+    struct KeyA;
+    struct KeyB;
+    static PREVIOUS_CALLS: AtomicU32 = AtomicU32::new(0);
+
+    let root = tempfile::tempdir().expect("temp dir");
+    let pending = root.path().join("crash-reports").join("pending");
+    std::panic::set_hook(Box::new(|_| {
+        PREVIOUS_CALLS.fetch_add(1, Ordering::SeqCst);
+    }));
+    let write_seam = test_seams::NoteWriteSeam::new(false);
+    let _write_guard = test_seams::install_write_seam(write_seam.clone());
+    assert!(install_panic_hook(
+        pending.clone(),
+        LogFile::off(),
+        GateSettings::default().panic_note_wait(),
+    ));
+
+    let outer_lock = DataMutex::<u32, KeyA>::new(1);
+    let inner_lock = DataMutex::<u32, KeyB>::new(2);
+    let handle = std::thread::Builder::new()
+        .name("plain-probe".to_string())
+        .spawn(move || {
+            set_thread_name("plain-probe");
+            let outer = outer_lock.lock(&KeyA);
+            {
+                let _inner = inner_lock.lock(&KeyB);
+            }
+            // Inner guard dropped; outer guard is still held so panic stays quiet.
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                panic!("quiet under outer data mutex");
+            }));
+            assert_eq!(drain_notes(Duration::from_secs(5)), DrainOutcome::Drained);
+            assert_eq!(PREVIOUS_CALLS.load(Ordering::SeqCst), 0);
+
+            drop(outer);
+            // Both guards dropped; panic runs loud on the panicking thread.
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                panic!("loud after both data mutexes dropped");
+            }));
+            assert_eq!(PREVIOUS_CALLS.load(Ordering::SeqCst), 1);
+        })
+        .expect("spawn probe thread");
+    handle.join().expect("probe thread finished");
+
+    let threads = write_seam.threads();
+    assert_eq!(
+        threads,
+        vec![WRITER_THREAD.to_string(), "plain-probe".to_string()]
+    );
+    assert_eq!(read_notes_in(&pending).len(), 2);
+}
+
+#[test]
+fn full_line_room_drops_repeats_keeps_note_room_and_closed_writer_counts_only() {
+    const ENV_KEY: &str = "OCTO_PANIC_CHILD_FULL_AND_CLOSED";
+    if std::env::var_os(ENV_KEY).is_none() {
+        let output = run_child_test(
+            ENV_KEY,
+            "full_line_room_drops_repeats_keeps_note_room_and_closed_writer_counts_only",
+            &[],
+        );
+        assert!(
+            output.status.success(),
+            "child failed: status={:?}\nstdout={}\nstderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+
+    fn repeat_site() {
+        panic!("repeat quiet site");
+    }
+
+    fn second_site() {
+        panic!("second quiet site");
+    }
+
+    fn third_site() -> (&'static str, u32, u32) {
+        let recorded = std::sync::Mutex::new(None);
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            panic_recording_location(&recorded, "third quiet site after writer stop");
+        }));
+        recorded
+            .into_inner()
+            .expect("location lock")
+            .expect("location recorded")
+    }
+
+    let root = tempfile::tempdir().expect("temp dir");
+    let pending = root.path().join("crash-reports").join("pending");
+    let write_seam = test_seams::NoteWriteSeam::new(true);
+    let _write_guard = test_seams::install_write_seam(write_seam.clone());
+    assert!(install_panic_hook(
+        pending.clone(),
+        LogFile::off(),
+        GateSettings::default().panic_note_wait(),
+    ));
+
+    // First panic claims the slot and blocks the writer inside write_note.
+    let _ = std::thread::spawn(|| {
+        let _quiet = QuietHold::new(QuietLevel::Guarded);
+        let _ = catch_unwind(repeat_site);
+    })
+    .join();
+    write_seam.wait_entered(1);
+
+    // Forty-five repeats at the same known location exceed LINE_ROOM (44), all return without blocking.
+    let (done_tx, done_rx) = mpsc::channel();
+    for _ in 0..45 {
+        let tx = done_tx.clone();
+        std::thread::spawn(move || {
+            let _quiet = QuietHold::new(QuietLevel::Guarded);
+            let _ = catch_unwind(repeat_site);
+            let _ = tx.send(());
+        });
+    }
+    for _ in 0..45 {
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("repeat panic thread returned");
+    }
+    assert!(
+        deferred_dropped() >= 1,
+        "expected at least one repeat line dropped past LINE_ROOM"
+    );
+
+    // A new panic location still finds room in NOTE_QUEUE even while LINE_ROOM is full.
+    let _ = std::thread::spawn(|| {
+        let _quiet = QuietHold::new(QuietLevel::Guarded);
+        let _ = catch_unwind(second_site);
+    })
+    .join();
+    assert!(names_in(&pending, ".json").is_empty());
+
+    write_seam.release();
+    assert_eq!(drain_notes(Duration::from_secs(5)), DrainOutcome::Drained);
+    assert_eq!(read_notes_in(&pending).len(), 2);
+
+    // Stop the writer; a quiet panic at a third location returns at once, counts 1, and writes no file.
+    assert!(test_seams::stop_writer());
+    let waiting_before = global_table().waiting();
+    let (file, line, col) = std::thread::spawn(|| {
+        let _quiet = QuietHold::new(QuietLevel::Guarded);
+        third_site()
+    })
+    .join()
+    .expect("third site thread");
+
+    let hash = location_hash(file, line, col);
+    let slot = global_table().find(hash).expect("third location claimed a slot");
+    assert_eq!(global_table().count_at(slot), 1);
+    assert_eq!(global_table().waiting(), waiting_before);
+    assert_eq!(read_notes_in(&pending).len(), 2);
+}
+
+#[test]
+fn runtime_panic_followed_by_immediate_abort_leaves_its_note_on_disk() {
+    const ENV_KEY: &str = "OCTO_PANIC_CHILD_ABORT";
+    const DIR_KEY: &str = "OCTO_PANIC_CHILD_ABORT_DIR";
+    if std::env::var_os(ENV_KEY).is_some() {
+        struct AbortOnUnwind;
+        impl Drop for AbortOnUnwind {
+            fn drop(&mut self) {
+                std::process::abort();
+            }
+        }
+
+        let root = PathBuf::from(std::env::var_os(DIR_KEY).expect("child dir"));
+        let pending = root.join("crash-reports").join("pending");
+        let log_path = root.join("server.log");
+        fs::write(
+            &log_path,
+            "2026-12-05T10:00:00.000Z  WARN octo::probe: abort tail marker\n",
+        )
+        .expect("log");
+        assert!(install_panic_hook(
+            pending,
+            LogFile::at(log_path),
+            GateSettings::default().panic_note_wait(),
+        ));
+
+        let rt = crate::runtime::builder()
+            .worker_threads(1)
+            .build()
+            .expect("runtime");
+        let _ = rt.block_on(rt.spawn(async {
+            let _abort = AbortOnUnwind;
+            panic!("runtime panic before abort");
+        }));
+        return;
+    }
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let dir_str = dir.path().to_str().expect("utf8 path").to_string();
+    let output = run_child_test(
+        ENV_KEY,
+        "runtime_panic_followed_by_immediate_abort_leaves_its_note_on_disk",
+        &[(DIR_KEY, &dir_str)],
+    );
+    assert!(
+        !output.status.success(),
+        "child must abort right after the panic hook returns"
+    );
+
+    let pending = dir.path().join("crash-reports").join("pending");
+    let notes = read_notes_in(&pending);
+    assert_eq!(notes.len(), 1, "note must be on disk before process abort");
+    assert_eq!(notes[0].schema, NOTE_SCHEMA);
+    assert_eq!(notes[0].thread, crate::runtime::RUNTIME_THREAD_NAME);
+    assert_eq!(notes[0].message, "runtime panic before abort");
+    assert!(notes[0].tail.contains("abort tail marker"));
+
+    let store = CrashStore::open(dir.path().join("crash-reports"), Clock::system());
+    let panics = ServerPanics::new(Arc::new(SlotTable::new()));
+    let report = store
+        .ingest(&panics, IngestMode::Startup, IngestScrub::default)
+        .expect("ingest");
+    assert_eq!(report.stored, 1);
+}
+
+#[test]
+fn runtime_panic_returns_when_panic_note_timer_fires_under_held_write() {
+    const ENV_KEY: &str = "OCTO_PANIC_CHILD_TIMER_BOUND";
+    if std::env::var_os(ENV_KEY).is_none() {
+        let output = run_child_test(
+            ENV_KEY,
+            "runtime_panic_returns_when_panic_note_timer_fires_under_held_write",
+            &[],
+        );
+        assert!(
+            output.status.success(),
+            "child failed: status={:?}\nstdout={}\nstderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+
+    let root = tempfile::tempdir().expect("temp dir");
+    let pending = root.path().join("crash-reports").join("pending");
+    let write_seam = test_seams::NoteWriteSeam::new(true);
+    let _write_guard = test_seams::install_write_seam(write_seam.clone());
+    let timer = TimerSeam::new();
+    let _timer_guard = test_seams::install_note_wait_timer(timer.clone());
+    let configured_wait = Duration::from_secs(300);
+    assert!(install_panic_hook(
+        pending.clone(),
+        LogFile::off(),
+        configured_wait,
+    ));
+
+    let rt = crate::runtime::builder()
+        .worker_threads(1)
+        .build()
+        .expect("runtime");
+    let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+    let handle = rt.spawn(async move {
+        let _ = catch_unwind(|| {
+            panic!("held write runtime panic");
+        });
+        let _ = done_tx.send(());
+    });
+
+    write_seam.wait_entered(1);
+    let armed = timer.wait_armed_blocking(PANIC_NOTE_TIMER);
+    assert_eq!(armed.duration, configured_wait);
+    assert!(
+        done_rx.try_recv().is_err(),
+        "runtime hook stays waiting until ack or panic-note timer"
+    );
+    assert!(names_in(&pending, ".json").is_empty());
+
+    assert!(timer.fire_label(PANIC_NOTE_TIMER));
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("runtime hook returned when timer fired");
+    rt.block_on(handle).expect("task completed");
+    assert!(
+        names_in(&pending, ".json").is_empty(),
+        "hook returned before held write was released"
+    );
+
+    write_seam.release();
+    assert_eq!(drain_notes(Duration::from_secs(5)), DrainOutcome::Drained);
+    let notes = read_notes_in(&pending);
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].thread, crate::runtime::RUNTIME_THREAD_NAME);
+    assert_eq!(notes[0].message, "held write runtime panic");
+}
+
+#[test]
+fn writer_panic_in_tail_read_counts_item_and_writes_writer_and_next_notes() {
+    const ENV_KEY: &str = "OCTO_PANIC_CHILD_WRITER_PANIC";
+    if std::env::var_os(ENV_KEY).is_none() {
+        let output = run_child_test(
+            ENV_KEY,
+            "writer_panic_in_tail_read_counts_item_and_writes_writer_and_next_notes",
+            &[],
+        );
+        assert!(
+            output.status.success(),
+            "child failed: status={:?}\nstdout={}\nstderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+
+    fn first_item() -> (&'static str, u32, u32) {
+        let recorded = std::sync::Mutex::new(None);
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            panic_recording_location(&recorded, "first item hits writer tail panic");
+        }));
+        recorded
+            .into_inner()
+            .expect("location lock")
+            .expect("location recorded")
+    }
+
+    fn next_item() {
+        panic!("second item after writer recovers");
+    }
+
+    let root = tempfile::tempdir().expect("temp dir");
+    let pending = root.path().join("crash-reports").join("pending");
+    assert!(install_panic_hook(
+        pending.clone(),
+        LogFile::off(),
+        GateSettings::default().panic_note_wait(),
+    ));
+    test_seams::arm_tail_panic_once();
+
+    let (file, line, col) = std::thread::spawn(|| {
+        let _quiet = QuietHold::new(QuietLevel::Guarded);
+        first_item()
+    })
+    .join()
+    .expect("first item thread");
+
+    // First drain waits for item 1's turn (which panics and queues the writer's own note).
+    assert_eq!(drain_notes(Duration::from_secs(5)), DrainOutcome::Drained);
+
+    let _ = std::thread::spawn(|| {
+        let _quiet = QuietHold::new(QuietLevel::Guarded);
+        let _ = catch_unwind(next_item);
+    })
+    .join();
+
+    // Second drain waits for both the writer's own note and item 2's note.
+    assert_eq!(drain_notes(Duration::from_secs(5)), DrainOutcome::Drained);
+
+    let slot = global_table()
+        .find(location_hash(file, line, col))
+        .expect("first item slot");
+    assert_eq!(
+        global_table().count_at(slot),
+        1,
+        "panicked writer turn counts the lost note as a failed write"
+    );
+
+    let notes = read_notes_in(&pending);
+    assert_eq!(notes.len(), 2, "writer panic note and next item note both land");
+    assert!(
+        notes
+            .iter()
+            .all(|n| n.message != "first item hits writer tail panic")
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.thread == WRITER_THREAD && n.message == "simulated tail read failure"),
+        "writer's own panic got a note on the next turn: {notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.message == "second item after writer recovers"),
+        "next item landed after writer recovered: {notes:?}"
+    );
+}
+
+#[test]
+fn driver_thread_quiet_panic_ingests_with_ticket_label_and_tail() {
+    const ENV_KEY: &str = "OCTO_PANIC_CHILD_DRIVER_INGEST";
+    if std::env::var_os(ENV_KEY).is_none() {
+        let output = run_child_test(
+            ENV_KEY,
+            "driver_thread_quiet_panic_ingests_with_ticket_label_and_tail",
+            &[],
+        );
+        assert!(
+            output.status.success(),
+            "child failed: status={:?}\nstdout={}\nstderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+
+    struct DriverKey;
+    struct DoneOnDrop(mpsc::SyncSender<()>);
+    impl Drop for DoneOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.try_send(());
+        }
+    }
+
+    let root = tempfile::tempdir().expect("temp dir");
+    let pending = root.path().join("crash-reports").join("pending");
+    let log_path = root.path().join("server.log");
+    fs::write(
+        &log_path,
+        "2026-12-05T10:00:00.000Z  WARN octo::driver: driver quiet tail marker\n",
+    )
+    .expect("log");
+    assert!(install_panic_hook(
+        pending.clone(),
+        LogFile::at(log_path),
+        GateSettings::default().panic_note_wait(),
+    ));
+
+    let driver = DriverThread::<DriverKey>::start().expect("driver thread");
+    let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+    let _handle = driver.spawn(&DriverKey, async move {
+        let _done = DoneOnDrop(done_tx);
+        panic!("driver thread boom");
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("driver future unwound");
+    driver.shutdown();
+
+    assert_eq!(drain_notes(Duration::from_secs(5)), DrainOutcome::Drained);
+    let notes = read_notes_in(&pending);
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].schema, NOTE_SCHEMA);
+    assert_eq!(notes[0].thread, "octo-action-drivers");
+    assert_eq!(notes[0].message, "driver thread boom");
+    assert!(notes[0].tail.contains("driver quiet tail marker"));
+
+    let expected_sig = server_panic_signature(&notes[0].file, &notes[0].message);
+    let store = CrashStore::open(root.path().join("crash-reports"), Clock::system());
+    let panics = ServerPanics::new(global_table());
+    let report = store
+        .ingest(&panics, IngestMode::Read, IngestScrub::default)
+        .expect("ingest");
+    assert_eq!(report.stored, 1);
+
+    let view = store.list().expect("list");
+    assert_eq!(view.groups.len(), 1);
+    assert_eq!(view.groups[0].group.signature, expected_sig);
+    let detail = store
+        .detail(&expected_sig)
+        .expect("detail")
+        .expect("group")
+        .text
+        .expect("detail text");
+    assert!(
+        detail.contains("thread 'octo-action-drivers' panicked at"),
+        "{detail}"
+    );
+    assert!(detail.contains("driver quiet tail marker"), "{detail}");
+}
+
+#[test]
+fn stop_worker_drains_queued_notes_before_ingest_and_times_out_when_held() {
+    const ENV_KEY: &str = "OCTO_PANIC_CHILD_DRAIN";
+    if std::env::var_os(ENV_KEY).is_none() {
+        let output = run_child_test(
+            ENV_KEY,
+            "stop_worker_drains_queued_notes_before_ingest_and_times_out_when_held",
+            &[],
+        );
+        assert!(
+            output.status.success(),
+            "child failed: status={:?}\nstdout={}\nstderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+
+    let root = tempfile::tempdir().expect("temp dir");
+    let pending = root.path().join("crash-reports").join("pending");
+    let write_seam = test_seams::NoteWriteSeam::new(true);
+    let _write_guard = test_seams::install_write_seam(write_seam.clone());
+    assert!(install_panic_hook(
+        pending.clone(),
+        LogFile::off(),
+        GateSettings::default().panic_note_wait(),
+    ));
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+
+    // Part 1: stop worker waits in drain_notes until the held write is released, then ingests the note.
+    set_stop_drain_bound(Duration::from_secs(5));
+    let store = Arc::new(CrashStore::open(
+        root.path().join("crash-reports"),
+        Clock::system(),
+    ));
+    let panics = Arc::new(ServerPanics::new(global_table()));
+    let workers = Arc::new(WorkerSupervisor::new());
+    let ingest_started = Arc::new(AtomicBool::new(false));
+    {
+        let store = Arc::clone(&store);
+        let panics = Arc::clone(&panics);
+        let ingest_started = Arc::clone(&ingest_started);
+        register_stop_worker(&workers, move || {
+            let store = Arc::clone(&store);
+            let panics = Arc::clone(&panics);
+            let ingest_started = Arc::clone(&ingest_started);
+            async move {
+                ingest_started.store(true, Ordering::SeqCst);
+                let _ = panics.ingest_on_stop(&store, IngestScrub::default);
+            }
+        });
+    }
+    rt.block_on(async { workers.start() });
+
+    let _ = std::thread::spawn(|| {
+        let _quiet = QuietHold::new(QuietLevel::Guarded);
+        let _ = catch_unwind(|| {
+            panic!("queued before shutdown drain");
+        });
+    })
+    .join();
+    write_seam.wait_entered(1);
+
+    let shutdown_workers = Arc::clone(&workers);
+    let shutdown_task = rt.spawn(async move { shutdown_workers.shutdown(Duration::from_secs(5)).await });
+    assert!(!ingest_started.load(Ordering::SeqCst));
+    write_seam.release();
+
+    let report = rt.block_on(shutdown_task).expect("shutdown task");
+    assert!(report.stopped.iter().any(|name| name == STOP_WORKER));
+    assert!(ingest_started.load(Ordering::SeqCst));
+    let list = store.list().expect("list");
+    assert_eq!(list.groups.len(), 1);
+    assert_eq!(
+        list.groups[0].group.message.as_deref(),
+        Some("queued before shutdown drain")
+    );
+
+    // Part 2: with a 50 ms bound and an unreleased write, drain_notes returns TimedOut and shutdown goes on.
+    write_seam.hold();
+    set_stop_drain_bound(Duration::from_millis(50));
+    let _ = std::thread::spawn(|| {
+        let _quiet = QuietHold::new(QuietLevel::Guarded);
+        let _ = catch_unwind(|| {
+            panic!("held past short drain bound");
+        });
+    })
+    .join();
+    write_seam.wait_entered(2);
+    assert_eq!(drain_notes(Duration::from_millis(50)), DrainOutcome::TimedOut);
+
+    let workers2 = WorkerSupervisor::new();
+    let second_ran = Arc::new(AtomicBool::new(false));
+    {
+        let second_ran = Arc::clone(&second_ran);
+        register_stop_worker(&workers2, move || {
+            let second_ran = Arc::clone(&second_ran);
+            async move {
+                second_ran.store(true, Ordering::SeqCst);
+            }
+        });
+    }
+    let report2 = rt.block_on(async {
+        workers2.start();
+        workers2.shutdown(Duration::from_secs(5)).await
+    });
+    assert!(second_ran.load(Ordering::SeqCst));
+    assert!(report2.stopped.iter().any(|name| name == STOP_WORKER));
+    write_seam.release();
+}
+
+#[test]
+fn quiet_panic_writes_two_default_lines_to_stderr_without_backtrace() {
+    const ENV_KEY: &str = "OCTO_PANIC_CHILD_STDERR";
+    if std::env::var_os(ENV_KEY).is_some() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let pending = root.path().join("crash-reports").join("pending");
+        assert!(install_panic_hook(
+            pending,
+            LogFile::off(),
+            GateSettings::default().panic_note_wait(),
+        ));
+
+        let _ = std::thread::spawn(|| {
+            set_thread_name("quiet-alpha");
+            let _quiet = QuietHold::new(QuietLevel::Guarded);
+            let _ = catch_unwind(|| {
+                panic!("quiet alpha boom");
+            });
+        })
+        .join();
+
+        let rt = crate::runtime::builder()
+            .worker_threads(1)
+            .build()
+            .expect("runtime");
+        let _ = rt.block_on(rt.spawn(async {
+            panic!("quiet runtime boom");
+        }));
+        assert_eq!(drain_notes(Duration::from_secs(5)), DrainOutcome::Drained);
+        return;
+    }
+
+    let output = run_child_test(
+        ENV_KEY,
+        "quiet_panic_writes_two_default_lines_to_stderr_without_backtrace",
+        &[("RUST_BACKTRACE", "1")],
+    );
+    assert!(
+        output.status.success(),
+        "child failed: status={:?}\nstdout={}\nstderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("thread 'quiet-alpha' panicked at ") && stderr.contains("\nquiet alpha boom\n"),
+        "missing guarded quiet panic lines: {stderr}"
+    );
+    assert!(
+        stderr.contains("thread 'tokio-runtime-worker' panicked at ")
+            && stderr.contains("\nquiet runtime boom\n"),
+        "missing runtime quiet panic lines: {stderr}"
+    );
+    assert!(
+        !stderr.contains("stack backtrace:"),
+        "quiet panics must not capture or print a backtrace even with RUST_BACKTRACE=1: {stderr}"
+    );
 }
