@@ -285,7 +285,7 @@ impl HeartAcquisitionCoordinator {
                 self.book.pause_in_take_back();
             }
             let plain = self.plain_take_back(provider, external_id, who);
-            if plain && book.starred_after(&pair, arrival.n) {
+            if book.starred_after(&pair, arrival.n) {
                 info!("{who} hearted {provider}:{external_id} again after this unstar; it stays");
                 taken.skipped.push(pair.0.clone());
                 taken.reached.push(pair.0);

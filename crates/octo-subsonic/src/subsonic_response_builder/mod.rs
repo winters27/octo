@@ -377,6 +377,29 @@ impl SubsonicResponseBuilder {
         SubsonicReply::xml(&envelope("ok").child(subsonic_element(element_name)))
     }
 
+    /// Creates an empty `getSimilarSongs` / `getSimilarSongs2` response, optionally carrying an
+    /// additive `octoRadioNotice` explaining when radio is off, unconfigured, or degraded.
+    pub fn create_empty_radio_response(
+        &self,
+        format: &str,
+        element_name: &str,
+        notice: Option<&str>,
+    ) -> SubsonicReply {
+        let Some(notice) = notice else {
+            return self.create_response(format, element_name);
+        };
+        if format.eq_ignore_ascii_case("json") {
+            return self.create_json_response(json!({
+                "status": "ok",
+                "version": SUBSONIC_VERSION,
+                "octoRadioNotice": notice
+            }));
+        }
+        SubsonicReply::xml(
+            &envelope("ok").child(subsonic_element(element_name).attr("octoRadioNotice", notice)),
+        )
+    }
+
     /// Creates an ok answer to an Octo-marked `reportPlayback` call, telling the app whether the
     /// server is still counting playing time for that song (`octoListening`).
     pub fn create_playback_report_response(&self, format: &str, listening: bool) -> SubsonicReply {

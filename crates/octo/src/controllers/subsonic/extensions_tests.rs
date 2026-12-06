@@ -2052,6 +2052,16 @@ async fn managed_family_member_gets_personal_edits_and_cannot_touch_shared_songs
     let t = LibraryApp::new(|s| {
         s.family.enabled = true;
         s.library_actions.allowed_users = vec!["member1".into()];
+        s.library_actions.actions.push(LibraryActionDefinition {
+            action: LibraryAction::WrongLyrics,
+            enabled: true,
+            ..Default::default()
+        });
+        s.library_actions.actions.push(LibraryActionDefinition {
+            action: LibraryAction::WrongCover,
+            enabled: true,
+            ..Default::default()
+        });
     })
     .await;
     t.admin.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -2134,6 +2144,27 @@ async fn managed_family_member_gets_personal_edits_and_cannot_touch_shared_songs
     let retag_outcome = &envelope(&retag_doc)["libraryAction"];
     assert_eq!(retag_outcome["state"], "skipped", "{retag_doc}");
     assert_eq!(retag_outcome["detail"], OWNER_ONLY_SHARED);
+
+    // Targeting the shared song via lyrics or cover-swap is also skipped with
+    // OWNER_ONLY_SHARED (routed through the scoped executor rather than refused as owner-only error).
+    for action_name in ["lyrics", "cover-swap"] {
+        let mut req = Request::builder()
+            .uri(format!(
+                "/rest/libraryAction.view?{}&id={SONG_ID}&action={action_name}",
+                lib_auth("member1")
+            ))
+            .body(Body::empty())
+            .expect("req");
+        req.extensions_mut().insert(caller.clone());
+        let resp = super::extensions::apply_library_action(State(t.state.clone()), req)
+            .await
+            .expect("ok");
+        let body = resp.into_body().collect().await.expect("body").to_bytes();
+        let doc: Value = serde_json::from_slice(&body).expect("json");
+        let outcome = action(&doc);
+        assert_eq!(outcome["state"], "skipped", "{action_name}: {doc}");
+        assert_eq!(outcome["detail"], OWNER_ONLY_SHARED, "{action_name}: {doc}");
+    }
 
     // Asking for a better copy of a shared song returns a clean sentence without internal IDs.
     let mut upgrade_req = Request::builder()

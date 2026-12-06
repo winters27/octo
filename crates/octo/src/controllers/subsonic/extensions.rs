@@ -404,6 +404,16 @@ pub async fn apply_library_action(State(state): State<AppState>, req: Request) -
                     apply_library_edit_scoped(&state, &call, &id, edit, &scope, Some(&member.user)).await,
                 );
             }
+            if let Some((answer, name)) = [
+                (LibraryAction::WrongLyrics, LYRICS_ACTION),
+                (LibraryAction::WrongCover, COVER_SWAP_ACTION),
+            ]
+            .into_iter()
+            .find(|(_, name)| dotnet::eq_ignore_case(name, &action))
+            {
+                return apply_song_answer_scoped(&state, &call, &id, answer, name, Some(&member.user), scope)
+                    .await;
+            }
             let only_a_copy = matches!(call.param("copy"), "true" | "1");
             if dotnet::eq_ignore_case(&action, REMOVE_ACTION) && only_a_copy {
                 let executor = Arc::clone(&state.library_action_executor);
@@ -543,22 +553,42 @@ async fn apply_song_answer(
     answer: LibraryAction,
     name: &str,
 ) -> AppResult {
+    apply_song_answer_scoped(state, call, id, answer, name, None, EditScope::Any).await
+}
+
+async fn apply_song_answer_scoped(
+    state: &AppState,
+    call: &SubsonicCall,
+    id: &str,
+    answer: LibraryAction,
+    name: &str,
+    known_user: Option<&str>,
+    scope: EditScope,
+) -> AppResult {
     let builder = &state.subsonic_response_builder;
-    let listener = listener_name(state, call).await;
-    let Some(username) = named(&listener).map(str::to_string) else {
-        return Ok(builder
-            .create_library_action_outcome_response(
-                id,
-                &LibraryActionOutcome::new(
-                    LibraryActionState::Skipped,
-                    Some(
-                        "Sign in with a username for this; an API key alone does not say who is asking."
-                            .into(),
-                    ),
-                ),
-                name,
-            )
-            .into_response());
+    let username = match known_user {
+        Some(user) => user.to_string(),
+        None => {
+            let listener = listener_name(state, call).await;
+            match named(&listener).map(str::to_string) {
+                Some(user) => user,
+                None => {
+                    return Ok(builder
+                        .create_library_action_outcome_response(
+                            id,
+                            &LibraryActionOutcome::new(
+                                LibraryActionState::Skipped,
+                                Some(
+                                    "Sign in with a username for this; an API key alone does not say who is asking."
+                                        .into(),
+                                ),
+                            ),
+                            name,
+                        )
+                        .into_response());
+                }
+            }
+        }
     };
     // Not tied to the request: a client that hangs up must not stop a write halfway.
     let executor = Arc::clone(&state.library_action_executor);
@@ -568,7 +598,8 @@ async fn apply_song_answer(
         },
         &state.settings.current().library_actions,
     );
-    let request = LibraryActionRequest::new(answer, id.to_string(), username.clone(), policy);
+    let request =
+        LibraryActionRequest::new(answer, id.to_string(), username.clone(), policy).with_scope(scope);
     let outcome = tokio::spawn(async move { executor.apply(request).await })
         .await
         .map_err(|e| AppError::Internal(anyhow::Error::new(e)))?

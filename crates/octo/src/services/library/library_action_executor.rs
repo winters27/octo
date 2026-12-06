@@ -1167,7 +1167,7 @@ impl LibraryActionExecutor {
         let outcome = if request.action == LibraryAction::WrongLyrics {
             Self::wrong_lyrics(answers, request, resolved).await
         } else {
-            Self::wrong_cover(answers, resolved).await
+            self.wrong_cover_scoped(answers, resolved, &request.scope).await
         };
         record(&outcome);
         info!(
@@ -1366,6 +1366,48 @@ impl LibraryActionExecutor {
         }
     }
 
+    async fn wrong_cover_scoped(
+        &self,
+        answers: &SongAnswers,
+        resolved: &ResolvedSongFile,
+        scope: &EditScope,
+    ) -> LibraryActionOutcome {
+        let Some(album) = answers.covers.album_on_disk(&resolved.absolute_path).await else {
+            return LibraryActionOutcome::said(
+                LibraryActionState::Failed,
+                "Could not read this song's tags, so its cover was left as it is.",
+            );
+        };
+        if let EditScope::PersonalOnly { user, root, .. } = scope {
+            let pool = self.pool.get().map(Arc::as_ref);
+            for path in &album.paths {
+                if let Err(reason) = check_canonical_personal_scope(path, user, root, pool) {
+                    return LibraryActionOutcome::said(LibraryActionState::Skipped, reason);
+                }
+            }
+        }
+        if let Some(pool) = self.pool.get() {
+            for path in &album.paths {
+                let target = match scope {
+                    EditScope::PersonalOnly { user, .. } => pool
+                        .is_pooled_for(user, path)
+                        .map(|pool_path| (user.clone(), pool_path)),
+                    EditScope::Any => pool.pooled_owner_of(path),
+                };
+                if let Some((owner, pool_path)) = target
+                    && let Err(err) = pool.detach_for_edit(&pool_path, &owner).await
+                {
+                    warn!("Could not detach {path} from the family pool before replacing cover: {err}");
+                    return LibraryActionOutcome::said(
+                        LibraryActionState::Failed,
+                        "Could not separate this song from the family pool, so its cover was left as it is.",
+                    );
+                }
+            }
+        }
+        Self::wrong_cover_album(answers, &album).await
+    }
+
     async fn wrong_cover(answers: &SongAnswers, resolved: &ResolvedSongFile) -> LibraryActionOutcome {
         let Some(album) = answers.covers.album_on_disk(&resolved.absolute_path).await else {
             return LibraryActionOutcome::said(
@@ -1373,6 +1415,13 @@ impl LibraryActionExecutor {
                 "Could not read this song's tags, so its cover was left as it is.",
             );
         };
+        Self::wrong_cover_album(answers, &album).await
+    }
+
+    async fn wrong_cover_album(
+        answers: &SongAnswers,
+        album: &crate::services::cover_art::cover_upgrade::AlbumOnDisk,
+    ) -> LibraryActionOutcome {
         // Written down first, so a stop part way can never bring this picture back.
         if let Some(shown) = album.shown.as_deref()
             && !answers.rejections.reject_cover(
@@ -1387,7 +1436,7 @@ impl LibraryActionExecutor {
             );
         }
         let rejected = answers.rejections.rejected_covers(&album.key);
-        match answers.covers.replace_album_cover(&album, &rejected).await {
+        match answers.covers.replace_album_cover(album, &rejected).await {
             Err(reason) => LibraryActionOutcome::said(LibraryActionState::Failed, reason),
             Ok(None) => LibraryActionOutcome::said(LibraryActionState::Skipped, Self::NO_OTHER_COVER_TEXT),
             Ok(Some(replaced)) => LibraryActionOutcome::said(

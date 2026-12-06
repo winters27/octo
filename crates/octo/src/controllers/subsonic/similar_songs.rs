@@ -66,14 +66,19 @@ pub async fn get_similar_songs(State(state): State<AppState>, req: Request) -> R
 
     // Check if radio is configured and enabled
     if !state.song_radio.enabled() {
+        let notice = disabled_radio_notice(&state);
         // Navidrome has never seen an outside id, so it would only answer "not found".
         if state.local_library.parse_song_id(&id).0 {
-            return builder.create_response(format, response_key).into_response();
+            return builder
+                .create_empty_radio_response(format, response_key, Some(notice))
+                .into_response();
         }
         debug!("Last.fm radio not configured, relaying to upstream server");
         return match call.proxy.relay(&endpoint, &call.parameters).await {
             Ok(result) => call.file(&result.body, result.content_type.as_deref()),
-            Err(_) => builder.create_response(format, response_key).into_response(),
+            Err(_) => builder
+                .create_empty_radio_response(format, response_key, Some(notice))
+                .into_response(),
         };
     }
 
@@ -172,9 +177,8 @@ pub async fn get_similar_songs(State(state): State<AppState>, req: Request) -> R
         library_song: library_seed,
         you_tube_id: seed_video,
     };
-    let mut resolved_songs = state
-        .song_radio
-        .build(
+    let (mut resolved_songs, trouble) =
+        crate::services::last_fm::lookup_trouble::watch(state.song_radio.build(
             &seed,
             count,
             listener.as_deref(),
@@ -182,7 +186,7 @@ pub async fn get_similar_songs(State(state): State<AppState>, req: Request) -> R
             &bans,
             &resolver,
             client_order,
-        )
+        ))
         .await;
     if resolved_songs.is_empty() {
         // Nothing from Octo's sources (no Last.fm key, say, and an artist none of the others
@@ -194,7 +198,12 @@ pub async fn get_similar_songs(State(state): State<AppState>, req: Request) -> R
         {
             return call.file(&upstream.body, upstream.content_type.as_deref());
         }
-        return builder.create_response(format, response_key).into_response();
+        let notice = trouble
+            .any()
+            .then_some("Radio sources are temporarily unavailable. Try again in a moment.");
+        return builder
+            .create_empty_radio_response(format, response_key, notice)
+            .into_response();
     }
 
     // Outside picks take the lengths already known for them; the rest are looked up in the
@@ -242,6 +251,17 @@ pub async fn get_similar_songs(State(state): State<AppState>, req: Request) -> R
     tokio::spawn(async move { metadata.prewarm_you_tube_ids(&prewarm, 8).await });
 
     build_similar_songs_response(&state, format, &resolved_songs, response_key)
+}
+
+/// Plain-language reason why song radio is currently inactive on this server.
+fn disabled_radio_notice(state: &AppState) -> &'static str {
+    if !state.settings.current().last_fm.enable_radio {
+        "Radio is turned off on this server."
+    } else if state.song_radio.sources().has_resting() {
+        "Radio sources are temporarily unavailable. Try again in a moment."
+    } else {
+        "No radio sources are configured on this server."
+    }
 }
 
 /// The video song radio seeds from for the outside song under `id`: the song's video for new
