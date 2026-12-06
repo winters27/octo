@@ -497,6 +497,47 @@ async fn a_relayed_playlist_is_fetched_once_and_served_from_memory() {
 }
 
 #[tokio::test]
+async fn relayed_playlist_enforces_exact_max_playlist_size_bound() {
+    let apple = Apple::new().await;
+    let video = MockServer::start().await;
+    let exact_path = "/HLSMusic1/v4/aa/exact.m3u8";
+    let over_path = "/HLSMusic1/v4/aa/over.m3u8";
+    let exact_body = format!("#EXTM3U\n{}", "#".repeat(MAX_PLAYLIST - 8));
+    assert_eq!(exact_body.len(), MAX_PLAYLIST);
+    let over_body = format!("#EXTM3U\n{}", "#".repeat(MAX_PLAYLIST - 7));
+    assert_eq!(over_body.len(), MAX_PLAYLIST + 1);
+    Mock::given(path(exact_path))
+        .respond_with(ResponseTemplate::new(200).set_body_string(exact_body))
+        .mount(&video)
+        .await;
+    Mock::given(path(over_path))
+        .respond_with(ResponseTemplate::new(200).set_body_string(over_body))
+        .mount(&video)
+        .await;
+
+    let covers = {
+        let itunes = Arc::new(ITunesCoverArtLookup::with_base_url(
+            None,
+            &apple.itunes.uri(),
+            Clock::system(),
+        ));
+        let pages = Arc::new(AppleMusicPages::with_base_url(&apple.music.uri(), Duration::ZERO));
+        Arc::new(AnimatedArt::new(store("bounds"), itunes, pages, None).with_video_origin(&video.uri()))
+    };
+    let exact_url = Url::parse(&format!("{}{exact_path}", video.uri())).expect("url");
+    let over_url = Url::parse(&format!("{}{over_path}", video.uri())).expect("url");
+
+    assert!(
+        covers.relayed_playlist(&exact_url).await.is_some(),
+        "a playlist of exactly MAX_PLAYLIST bytes must be accepted"
+    );
+    assert!(
+        covers.relayed_playlist(&over_url).await.is_none(),
+        "a playlist larger than MAX_PLAYLIST bytes must be rejected"
+    );
+}
+
+#[tokio::test]
 async fn a_request_joining_a_sweep_lookup_turns_it_urgent() {
     let apple = Apple::new().await;
     // The match is slow to answer, so the lookup is still running when the request arrives.

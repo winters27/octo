@@ -192,3 +192,45 @@ fn recent_writes_are_not_memoized_until_older_than_one_second() {
     assert!(j2.holds);
     assert_eq!(joins.equal.lock().len(), 1);
 }
+
+#[test]
+fn join_evidence_requires_both_stamps_to_match_and_both_files_past_one_second_to_memoize() {
+    use std::time::{Duration, SystemTime};
+
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let lead = song(dir.path(), "lead.mp3", "Jazz");
+    let target = song(dir.path(), "target.mp3", "Jazz (Disc 2)");
+
+    // Backdate only lead past 1s before recording the join while keeping target fresh: memoization
+    // must still wait until both files are older than one second.
+    let older = SystemTime::now() - Duration::from_secs(5);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&lead)
+        .expect("open")
+        .set_modified(older)
+        .expect("backdate");
+
+    let journal = Arc::new(TagEditJournal::new(None));
+    joined(&journal, "j-one-old", &lead, &target);
+    let joins = JournalJoins::new(Arc::clone(&journal));
+    assert!(joins.joins()[0].holds);
+    assert!(
+        joins.equal.lock().is_empty(),
+        "memoization must require both files to be older than 1s"
+    );
+
+    // Changing only target's mtime (while lead is unchanged and tags still match) must invalidate
+    // the join record because both stamps are required to match.
+    let shifted = SystemTime::now() - Duration::from_secs(30);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&target)
+        .expect("open")
+        .set_modified(shifted)
+        .expect("shift mtime");
+    assert!(
+        !joins.joins()[0].holds,
+        "modifying only target stamp must invalidate holds even when lead still matches"
+    );
+}
