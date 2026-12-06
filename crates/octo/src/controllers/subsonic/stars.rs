@@ -1716,7 +1716,7 @@ fn note_now_playing(
 /// What a completed scrobble teaches: the radio profile (when personalised radio is
 /// on), the listener's Last.fm history (outside songs, and library songs unless they are
 /// left to Navidrome) and, for an external track, ListenBrainz. A start-of-play event
-/// becomes Last.fm's Now Playing.
+/// becomes Last.fm's Now Playing and, for an external track, ListenBrainz's `playing_now`.
 async fn learn_from_scrobbles(
     state: &AppState,
     call: &SubsonicCall,
@@ -1763,12 +1763,13 @@ async fn learn_from_scrobbles(
         // those to a Navidrome that scrobbles them itself (else they would count twice).
         let outside = state.local_library.parse_song_id(song_id).0;
         let last_fm_takes = scrobbling && (outside || state.last_fm_scrobbles.takes_library_plays());
+        let listen_brainz_takes = submitting && outside;
         // A start of play ends the play before it, which the listening log then writes down.
         if !completed && listening {
             let ended = state.listening.now_playing(&username, song_id, Utc::now());
             listening::write_settled(state.listening.clone(), state.last_fm.clone(), ended);
         }
-        if !completed && !last_fm_takes {
+        if !completed && !last_fm_takes && !listen_brainz_takes {
             continue;
         }
         // A client that sends the same completed play again is not playing it again.
@@ -1808,6 +1809,23 @@ async fn learn_from_scrobbles(
         if !completed {
             if last_fm_takes {
                 state.last_fm_scrobbles.now_playing(&username, track);
+            }
+            if listen_brainz_takes && !song.is_local {
+                let proven = song
+                    .external_id
+                    .as_deref()
+                    .and_then(|id| state.external_id_registry.proven_for_listen(id, &username));
+                state
+                    .listen_brainz
+                    .submit_playing_now(
+                        &username,
+                        &song.artist,
+                        &song.title,
+                        Some(&song.album),
+                        song.duration,
+                        proven.as_ref(),
+                    )
+                    .await;
             }
             continue;
         }

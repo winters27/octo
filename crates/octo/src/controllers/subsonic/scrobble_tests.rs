@@ -617,6 +617,11 @@ async fn outside_song_start_of_play_is_now_playing() {
     assert_eq!(call["track"], "Be Nice 2 Me");
     assert_eq!(call["album"], "Icedancer");
     assert_eq!(call["duration"], "154");
+    let lb = fixture.listens(1).await;
+    assert_eq!(lb.len(), 1, "{lb:?}");
+    assert!(lb[0].1.contains(r#""listen_type":"playing_now""#), "{}", lb[0].1);
+    assert!(!lb[0].1.contains("listened_at"), "{}", lb[0].1);
+    assert!(lb[0].1.contains(r#""track_name":"Be Nice 2 Me""#), "{}", lb[0].1);
 }
 
 /// Navidrome scrobbles only a listener linked in its own settings, so Octo sends library plays
@@ -703,8 +708,21 @@ async fn user_without_a_session_sends_nothing() {
     fixture.when_idle().await;
 
     assert!(fixture.last_fm.calls().is_empty());
-    // ListenBrainz still has alice's default token, so the play was not lost there.
-    assert_eq!(fixture.listens(1).await.len(), 1);
+    // ListenBrainz still has alice's default token, so both playing_now and the completed listen arrived.
+    let lb = fixture.listens(2).await;
+    assert_eq!(lb.len(), 2, "{lb:?}");
+    assert_eq!(
+        lb.iter()
+            .filter(|(_, body)| body.contains(r#""listen_type":"playing_now""#))
+            .count(),
+        1
+    );
+    assert_eq!(
+        lb.iter()
+            .filter(|(_, body)| body.contains(r#""listen_type":"single""#))
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -754,7 +772,12 @@ async fn one_submission_flag_applies_to_every_id() {
 
     assert_eq!(fixture.last_fm.calls_to("track.updateNowPlaying").len(), 2);
     assert!(fixture.last_fm.calls_to("track.scrobble").is_empty());
-    assert!(fixture.listens(0).await.is_empty());
+    let lb = fixture.listens(2).await;
+    assert_eq!(lb.len(), 2, "{lb:?}");
+    assert!(
+        lb.iter()
+            .all(|(_, body)| body.contains(r#""listen_type":"playing_now""#))
+    );
     assert_eq!(fixture.plays("bob"), 0);
 }
 
@@ -895,9 +918,24 @@ async fn api_key_scrobble_reaches_the_key_owners_last_fm() {
     assert_eq!(scrobbles.len(), 1, "{scrobbles:?}");
     assert_eq!(scrobbles[0]["sk"], "sk-bob");
     assert_eq!(fixture.last_fm.calls_to("track.updateNowPlaying").len(), 1);
-    let submissions = fixture.listens(1).await;
-    assert_eq!(submissions.len(), 1, "{submissions:?}");
-    assert_eq!(submissions[0].0, "Token lb-bob-token");
+    let submissions = fixture.listens(2).await;
+    assert_eq!(submissions.len(), 2, "{submissions:?}");
+    assert!(
+        submissions.iter().all(|(auth, _)| auth == "Token lb-bob-token"),
+        "{submissions:?}"
+    );
+    assert!(
+        submissions
+            .iter()
+            .any(|(_, body)| body.contains(r#""listen_type":"single""#)),
+        "{submissions:?}"
+    );
+    assert!(
+        submissions
+            .iter()
+            .any(|(_, body)| body.contains(r#""listen_type":"playing_now""#)),
+        "{submissions:?}"
+    );
     assert_eq!(fixture.plays("bob"), 1);
     // Asked once, then remembered.
     assert_eq!(fixture.token_info_calls(), 1);

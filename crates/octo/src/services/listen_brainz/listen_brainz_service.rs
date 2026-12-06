@@ -122,6 +122,34 @@ impl ListenBrainzService {
         .await
     }
 
+    /// Sends a `playing_now` update for a track that just started playing. Uses the same
+    /// `track_metadata` as a completed listen, without `listened_at`.
+    pub async fn submit_playing_now(
+        &self,
+        username: &str,
+        artist: &str,
+        title: &str,
+        album: Option<&str>,
+        duration_seconds: Option<i32>,
+        proven: Option<&octo_core::soulseek::ProvenIds>,
+    ) -> bool {
+        let Some(token) = self.token_for(username) else {
+            return false;
+        };
+        if dotnet::is_blank(artist) || dotnet::is_blank(title) {
+            return false;
+        }
+        let metadata = self.track_metadata(artist, title, album, duration_seconds, proven);
+        let body = octo_core::json::to_string(&json!({
+            "listen_type": "playing_now",
+            "payload": [{
+                "track_metadata": Value::Object(metadata),
+            }],
+        }));
+        self.post_submission(username, &token, artist, title, "playing_now", body)
+            .await
+    }
+
     /// [`Self::submit_listen`] with the ids a proof by sound tied to the very video the listener
     /// heard: the recording, its artists and, when exactly one is known, its ISRC.
     #[allow(clippy::too_many_arguments)] // the listen's facts and its proven ids
@@ -141,7 +169,26 @@ impl ListenBrainzService {
         if dotnet::is_blank(artist) || dotnet::is_blank(title) {
             return false;
         }
+        let metadata = self.track_metadata(artist, title, album, duration_seconds, proven);
+        let body = octo_core::json::to_string(&json!({
+            "listen_type": "single",
+            "payload": [{
+                "listened_at": listened_at_utc.timestamp(),
+                "track_metadata": Value::Object(metadata),
+            }],
+        }));
+        self.post_submission(username, &token, artist, title, "listen", body)
+            .await
+    }
 
+    fn track_metadata(
+        &self,
+        artist: &str,
+        title: &str,
+        album: Option<&str>,
+        duration_seconds: Option<i32>,
+        proven: Option<&octo_core::soulseek::ProvenIds>,
+    ) -> Map<String, Value> {
         let mut additional = Map::new();
         additional.insert("media_player".into(), json!("Octo"));
         additional.insert("submission_client".into(), json!("Octo"));
@@ -168,14 +215,18 @@ impl ListenBrainzService {
         if let Some(album) = album.filter(|a| !dotnet::is_blank(a)) {
             metadata.insert("release_name".into(), json!(album.trim()));
         }
-        let body = octo_core::json::to_string(&json!({
-            "listen_type": "single",
-            "payload": [{
-                "listened_at": listened_at_utc.timestamp(),
-                "track_metadata": Value::Object(metadata),
-            }],
-        }));
+        metadata
+    }
 
+    async fn post_submission(
+        &self,
+        username: &str,
+        token: &str,
+        artist: &str,
+        title: &str,
+        kind: &str,
+        body: String,
+    ) -> bool {
         let sent = self
             .http
             .post(&self.submit_url)
@@ -190,19 +241,19 @@ impl ListenBrainzService {
         };
         match answer {
             Ok(answer) if answer.is_success() => {
-                info!("ListenBrainz listen submitted for {username}: {artist} - {title}");
+                info!("ListenBrainz {kind} submitted for {username}: {artist} - {title}");
                 true
             }
             Ok(answer) => {
                 warn!(
-                    "ListenBrainz rejected a listen for {username} with HTTP {}: {}",
+                    "ListenBrainz rejected a {kind} for {username} with HTTP {}: {}",
                     answer.status.as_u16(),
                     answer.text().trim()
                 );
                 false
             }
             Err(e) => {
-                warn!(error = %failure_message(&e), "ListenBrainz submission failed for {username}");
+                warn!(error = %failure_message(&e), "ListenBrainz {kind} submission failed for {username}");
                 false
             }
         }
@@ -399,6 +450,56 @@ mod tests {
                 octo_user_agent::version()
             )
         );
+    }
+
+    /// A `playing_now` notification uses the same metadata shape without `listened_at`.
+    #[tokio::test]
+    async fn playing_now_is_submitted_without_listened_at() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(path("/1/submit-listens"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"status":"ok"}"#))
+            .mount(&server)
+            .await;
+        let service = service(&server, tokens());
+        let proven = octo_core::soulseek::ProvenIds {
+            video: "AAAAAAAAAA1".into(),
+            recording: Some("rec-1".into()),
+            artist_ids: vec!["artist-1".into()],
+            isrcs: vec!["GBAAA0000001".into()],
+        };
+
+        assert!(
+            service
+                .submit_playing_now(
+                    "alice",
+                    " Sigur Rós ",
+                    "Hoppípolla",
+                    Some("Takk..."),
+                    Some(268),
+                    Some(&proven),
+                )
+                .await
+        );
+        assert!(
+            !service
+                .submit_playing_now("alice", " ", "Hoppípolla", None, None, None)
+                .await
+        );
+
+        let requests = received(&server).await;
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(
+            request.headers.get("authorization").and_then(|v| v.to_str().ok()),
+            Some("Token alice-token")
+        );
+        let body = String::from_utf8_lossy(&request.body);
+        assert!(body.contains(r#""listen_type":"playing_now""#), "{body}");
+        assert!(!body.contains("listened_at"), "{body}");
+        assert!(body.contains(r#""recording_mbid":"rec-1""#), "{body}");
+        assert!(body.contains(r#""duration_ms":268000"#), "{body}");
+        assert!(body.contains(r#""release_name":"Takk...""#), "{body}");
     }
 
     /// Nothing is sent without a token or a song, and a refusal is false.
