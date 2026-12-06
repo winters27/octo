@@ -1632,6 +1632,8 @@ async fn last_liked_truncates_before_storing_and_caps_users_and_offline_fallback
     // Cap last_liked at MAX_LAST_LIKED_USERS = 256.
     for i in 0..(MAX_LAST_LIKED_USERS + 15) {
         let user = format!("user-{i}");
+        // Clear starred_songs (MemoryCache(256)) so compaction does not drop the seeded entry before liked() reads it.
+        service.starred_songs.clear();
         service
             .starred_songs
             .set(marks_key(&user), Arc::new(starred.clone()), 1, MARKS_FOR);
