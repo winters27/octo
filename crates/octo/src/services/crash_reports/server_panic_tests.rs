@@ -1759,7 +1759,16 @@ fn stop_worker_drains_queued_notes_before_ingest_and_times_out_when_held() {
             }
         });
     }
-    rt.block_on(async { workers.start() });
+    rt.block_on(async {
+        workers.start();
+        while !workers
+            .status()
+            .iter()
+            .any(|w| w.name == STOP_WORKER && w.state == crate::workers::WorkerState::Running)
+        {
+            tokio::task::yield_now().await;
+        }
+    });
 
     let _ = std::thread::spawn(|| {
         let _quiet = QuietHold::new(QuietLevel::Guarded);
@@ -1811,11 +1820,18 @@ fn stop_worker_drains_queued_notes_before_ingest_and_times_out_when_held() {
     }
     let report2 = rt.block_on(async {
         workers2.start();
+        while !workers2
+            .status()
+            .iter()
+            .any(|w| w.name == STOP_WORKER && w.state == crate::workers::WorkerState::Running)
+        {
+            tokio::task::yield_now().await;
+        }
         workers2.shutdown(Duration::from_secs(5)).await
     });
+    write_seam.release();
     assert!(second_ran.load(Ordering::SeqCst));
     assert!(report2.stopped.iter().any(|name| name == STOP_WORKER));
-    write_seam.release();
 }
 
 #[test]
