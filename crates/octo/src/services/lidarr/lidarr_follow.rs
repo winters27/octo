@@ -56,12 +56,14 @@ use tracing::{info, warn};
 use super::{AlbumJob, Inner, translate_imported_path};
 use crate::services::common::acquisition_tracker::acquisition_event_kinds;
 use crate::services::common::folder_token::FileState;
+use crate::services::gate::{CheckAbort, GateCancel, TargetSet, Unlocked};
 use crate::services::i_download_service::HeldEnd;
 use crate::services::lidarr::lidarr_pending_albums::{
     FollowEnd, FollowedGrab, FollowedItem, HELD_FOR_LIDARR, HeldPlacement, PROVEN_ELSEWHERE, PendingAlbum,
     REPLACED_YOURS,
 };
 use crate::services::lidarr::lidarr_pick::{put_back_searched, restore_after_landing, retry_moved_records};
+use tokio_util::sync::CancellationToken;
 
 /// The commands inside which Lidarr writes a file and its row, holding its disk lock.
 const IMPORT_COMMANDS: [&str; 3] = [
@@ -180,18 +182,18 @@ struct Windows {
 }
 
 /// What a running follow keeps between its reads.
-struct FollowRun {
-    key: String,
-    album_id: i32,
-    artist_id: i32,
-    artist_path: Option<String>,
+pub(super) struct FollowRun {
+    pub(super) key: String,
+    pub(super) album_id: i32,
+    pub(super) artist_id: i32,
+    pub(super) artist_path: Option<String>,
     /// The pipeline's work on the files handed to it.
-    handed: Vec<JoinHandle<()>>,
+    pub(super) handed: Vec<JoinHandle<()>>,
     /// Every watched download was accounted for at the end of the last read, so this read began
     /// after the last accounting event and saw what came of it.
-    quiet: bool,
+    pub(super) quiet: bool,
     /// Another Lidarr is set now: nothing is put back in it, since nothing of it is Octo's.
-    lidarr_gone: bool,
+    pub(super) lidarr_gone: bool,
 }
 
 /// What a read decided.
@@ -231,12 +233,18 @@ impl Inner {
                         // waits on a Lidarr Octo cannot read meanwhile.
                         warn!("Could not read Octo's Lidarr at its new address for the follow of {key}: {e}");
                         for held in self.pending.release(&key) {
-                            self.place_held(held, FollowEnd::Failed).await;
+                            self.spawn_place_held(held, FollowEnd::Failed);
                         }
-                        tokio::select! {
-                            () = tokio::time::sleep(self.poll(&settings)) => {}
-                            () = wake.notified() => {}
-                            () = self.stopping.cancelled() => break false,
+                        #[allow(
+                            clippy::disallowed_methods,
+                            reason = "a wake for new Lidarr events, awaited at the follow's top"
+                        )]
+                        {
+                            tokio::select! {
+                                () = tokio::time::sleep(self.poll(&settings)) => {}
+                                () = wake.notified() => {}
+                                () = self.stopping.cancelled() => break false,
+                            }
                         }
                         continue;
                     }
@@ -247,12 +255,18 @@ impl Inner {
                 Some(LidarrMoved::Cleared) => {
                     // Octo no longer has a Lidarr: nobody's copy waits on it.
                     for held in self.pending.release(&key) {
-                        self.place_held(held, FollowEnd::Failed).await;
+                        self.spawn_place_held(held, FollowEnd::Failed);
                     }
-                    tokio::select! {
-                        () = tokio::time::sleep(self.poll(&settings)) => {}
-                        () = wake.notified() => {}
-                        () = self.stopping.cancelled() => break false,
+                    #[allow(
+                        clippy::disallowed_methods,
+                        reason = "a wake for new Lidarr events, awaited at the follow's top"
+                    )]
+                    {
+                        tokio::select! {
+                            () = tokio::time::sleep(self.poll(&settings)) => {}
+                            () = wake.notified() => {}
+                            () = self.stopping.cancelled() => break false,
+                        }
                     }
                     continue;
                 }
@@ -290,10 +304,16 @@ impl Inner {
                 Next::Wait { ready: true } => self.turn_pace(&settings),
                 Next::Wait { ready: false } => self.poll(&settings),
             };
-            tokio::select! {
-                () = tokio::time::sleep(pace) => {}
-                () = wake.notified() => {}
-                () = self.stopping.cancelled() => break false,
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a wake for new Lidarr events, awaited at the follow's top"
+            )]
+            {
+                tokio::select! {
+                    () = tokio::time::sleep(pace) => {}
+                    () = wake.notified() => {}
+                    () = self.stopping.cancelled() => break false,
+                }
             }
         };
         if finished {
@@ -1369,60 +1389,136 @@ impl Inner {
 
     /// The follow lets go of the files it held: it is over from this moment, so a file that lands
     /// for its artist meanwhile never waits for it, and each one it held that no other follow that
-    /// may still import holds is placed now (or gives way to its song's proven Lidarr file). A
-    /// file an earlier end could not place, and one whose follows are gone or over, is tried again
-    /// with them.
-    async fn let_go(&self, key: &str, why: FollowEnd) {
+    /// may still import holds is handed to its own root task in the gate's held-task set (never
+    /// awaited by the follow). A file an earlier end could not place, and one whose follows are
+    /// gone or over, is tried again with them.
+    pub(super) fn let_go(self: &Arc<Self>, key: &str, why: FollowEnd) {
         let mut free = self.pending.let_go_of(key);
         free.extend(self.pending.release_unfollowed());
         for held in free {
-            self.place_held(held, why).await;
+            self.spawn_place_held(held, why);
         }
     }
 
-    /// Places a held file now, or has a kept copy whose song's Lidarr file passed the gate of
-    /// someone it was kept for give way to that file. One that can be neither now stays on the
-    /// list, waiting for no follow, plays from where it waits, and is tried again when the next
-    /// follow is over and at the next start.
+    /// Spawns one detached root task into the placement gate's held-task set to place `held`, so
+    /// the follow never awaits placement and the task outlives its follow (cancelled only by the
+    /// app lifetime token).
+    pub(super) fn spawn_place_held(self: &Arc<Self>, held: HeldPlacement, why: FollowEnd) {
+        let me = Arc::clone(self);
+        self.gate_parts
+            .gate
+            .held_tasks()
+            .spawn(move |mut unlocked, app_token| async move {
+                me.place_held_unlocked(&mut unlocked, &app_token, held, why).await;
+            });
+    }
+
+    /// Places a held file inline on a fresh root capability (used by direct unit tests).
+    #[cfg(test)]
     pub(super) async fn place_held(&self, held: HeldPlacement, why: FollowEnd) {
-        let end = match &self.downloads {
-            Some(downloads) => downloads.place_held(&held).await,
-            None => HeldEnd::Later,
-        };
-        match end {
-            HeldEnd::Placed(path) => {
-                info!(
-                    "Placed {} now that Octo no longer waits for Lidarr: {path}",
-                    held.song
-                );
+        let app_token = self.gate_parts.gate.app_token().clone();
+        self.gate_parts
+            .gate
+            .run_root(|mut unlocked| async move {
+                self.place_held_unlocked(&mut unlocked, &app_token, held, why)
+                    .await;
+            })
+            .await;
+    }
+
+    /// Places a held file, or has a kept copy whose song's Lidarr file passed the gate of someone
+    /// it was kept for give way to that file. On `HeldEnd::GateClosed { target }`, puts the file
+    /// back on the saved list before parking without probing disk, awaits `target` free holding
+    /// nothing, re-claims the saved entry once released, and tries again.
+    pub(super) async fn place_held_unlocked(
+        &self,
+        unlocked: &mut Unlocked,
+        app_token: &CancellationToken,
+        held: HeldPlacement,
+        why: FollowEnd,
+    ) {
+        let cancel = GateCancel::none().with_run(app_token.clone());
+        let mut current = held;
+        loop {
+            if app_token.is_cancelled() {
+                self.pending
+                    .hold_again_on_disk(HeldPlacement {
+                        follows: Vec::new(),
+                        ..current
+                    })
+                    .await;
+                return;
             }
-            HeldEnd::GaveWay => {
-                info!(
-                    "The kept copy of {} gave way to its proven Lidarr file: {}",
-                    held.song, held.held_path
-                );
-            }
-            HeldEnd::Later => {
-                warn!(
-                    "Could not place {} from {}; it plays from there and is placed again later",
-                    held.song, held.held_path
-                );
-                let judged = self.pending.tell_copy(&held).await;
-                if judged.state == FileState::Gone {
+            let end = match &self.downloads {
+                Some(downloads) => downloads.place_held(&current).await,
+                None => HeldEnd::Later,
+            };
+            match end {
+                HeldEnd::Placed(path) => {
                     info!(
-                        "The held {} is gone from where it waited; it is let go",
-                        held.held_path
+                        "Placed {} now that Octo no longer waits for Lidarr: {path}",
+                        current.song
                     );
-                } else {
+                    break;
+                }
+                HeldEnd::GaveWay => {
+                    info!(
+                        "The kept copy of {} gave way to its proven Lidarr file: {}",
+                        current.song, current.held_path
+                    );
+                    break;
+                }
+                HeldEnd::GateClosed { target } => {
                     let again = HeldPlacement {
                         follows: Vec::new(),
-                        token: held.token.clone().or(judged.stamped),
-                        ..held.clone()
+                        ..current.clone()
                     };
-                    self.pending.hold_again(again.clone());
-                    if judged.state == FileState::CannotTell {
-                        self.park_copy(&again);
+                    self.pending.hold_again_on_disk(again.clone()).await;
+                    info!(
+                        "Placement gate for {target} is closed while placing {}; waiting to retry",
+                        again.song
+                    );
+                    match self
+                        .gate_parts
+                        .gate
+                        .await_free(unlocked, TargetSet::single(target), &cancel)
+                        .await
+                    {
+                        Ok(_passes) => {
+                            let Some(fresh) = self.pending.take_held(&again.held_path) else {
+                                break;
+                            };
+                            current = fresh;
+                            continue;
+                        }
+                        Err(CheckAbort::Cancelled | CheckAbort::TakenBack) => {
+                            return;
+                        }
                     }
+                }
+                HeldEnd::Later => {
+                    warn!(
+                        "Could not place {} from {}; it plays from there and is placed again later",
+                        current.song, current.held_path
+                    );
+                    let judged = self.pending.tell_copy(&current).await;
+                    if judged.state == FileState::Gone {
+                        info!(
+                            "The held {} is gone from where it waited; it is let go",
+                            current.held_path
+                        );
+                    } else {
+                        let again = HeldPlacement {
+                            follows: Vec::new(),
+                            token: current.token.clone().or(judged.stamped),
+                            ..current.clone()
+                        };
+                        self.pending.hold_again(again.clone());
+                        if judged.state == FileState::CannotTell {
+                            self.park_copy(&again);
+                        }
+                    }
+                    break;
                 }
             }
         }
@@ -1430,9 +1526,9 @@ impl Inner {
         // proven copy that ended the wait is its last line); while another copy of it still
         // waits, it says so for the people that copy waits for.
         if let Some(tracker) = &self.tracker
-            && let Some((provider, id)) = held.song.split_once(':')
+            && let Some((provider, id)) = current.song.split_once(':')
         {
-            let waiting = self.pending.kept_copies_waiting(&held.song);
+            let waiting = self.pending.kept_copies_waiting(&current.song);
             if waiting.is_empty() {
                 let last = (why == FollowEnd::ProvenElsewhere).then_some(PROVEN_ELSEWHERE);
                 tracker.end_aside(provider, id, last);
@@ -1448,10 +1544,10 @@ impl Inner {
 
     /// The follow is over: the pipeline's work waited for, the album's hold folder settled for the
     /// last time (its tracks handed on when a hearted song passed, else deleted), the files it held
-    /// let go (placed, or given way to their song's proven Lidarr file), even when its entry is
-    /// gone, the pick put back unless its song landed (the pin restored either way), and the
-    /// hearts still waiting told.
-    async fn finish_follow(self: &Arc<Self>, job: &Arc<AlbumJob>, run: FollowRun) {
+    /// let go onto their own held-file tasks (never awaited here), even when its entry is gone,
+    /// the pick put back unless its song landed (the pin restored either way), and the hearts
+    /// still waiting told.
+    pub(super) async fn finish_follow(self: &Arc<Self>, job: &Arc<AlbumJob>, run: FollowRun) {
         for handoff in run.handed {
             let _ = handoff.await;
         }
@@ -1463,7 +1559,7 @@ impl Inner {
             return;
         }
         if self.pending.get(&key).is_none() {
-            self.let_go(&key, FollowEnd::Done).await;
+            self.let_go(&key, FollowEnd::Done);
         }
         let landed_titles = job
             .landed
@@ -1473,7 +1569,7 @@ impl Inner {
             .count() as i32;
         if let Some(entry) = self.pending.get(&key) {
             if !entry.released {
-                self.let_go(&key, entry.ended.unwrap_or(FollowEnd::Done)).await;
+                self.let_go(&key, entry.ended.unwrap_or(FollowEnd::Done));
             }
             if landed_titles > 0 {
                 self.pending.update(&key, |saved| saved.landed = true);
@@ -1622,13 +1718,8 @@ impl Inner {
     }
 
     fn spawn_place_unfollowed(self: &Arc<Self>) {
-        tokio::spawn(self.clone().place_unfollowed());
-    }
-
-    /// Places every held file that waits for no follow that may still import.
-    async fn place_unfollowed(self: Arc<Self>) {
         for held in self.pending.release_unfollowed() {
-            self.place_held(held, FollowEnd::Done).await;
+            self.spawn_place_held(held, FollowEnd::Done);
         }
     }
 

@@ -17,6 +17,7 @@ use octo_core::settings::DownloadSource;
 use tokio_util::sync::CancellationToken;
 
 use crate::services::common::AcquisitionPlace;
+use crate::services::gate::Target;
 use crate::services::library::ReplacementHandoff;
 use crate::services::lidarr::HeldPlacement;
 
@@ -34,6 +35,9 @@ pub enum HeldEnd {
     GaveWay,
     /// Neither, for now: it stays where it plays from and is tried again later.
     Later,
+    /// The placement gate for `target` is closed: the caller puts the file back on its saved
+    /// list without probing disk, awaits `target` free, and tries again.
+    GateClosed { target: Target },
 }
 
 /// Interface for the music download service (Deezspot or other)

@@ -4,24 +4,34 @@ use std::collections::{HashMap, HashSet};
 
 use octo_core::common::dotnet;
 use parking_lot::Mutex;
-use tokio::sync::Notify;
+
+use crate::services::gate::{RootSend, Unlocked};
 
 /// Which Lidarr albums a heart or an upgrade is working on, by MusicBrainz release group id. The
 /// two must not share an album: a heart moves every imported file into Octo's layout, which
 /// would pull the file an upgrade is waiting on out from under it, and an upgrade deletes the
 /// files its search brought in, which would take a heart's songs.
-#[derive(Default)]
 pub struct LidarrAlbumClaims {
     // Keyed ignoring case (ordinal case folding).
     hearts: Mutex<HashSet<String>>,
     upgrades: Mutex<HashMap<String, i32>>,
-    /// Woken whenever an upgrade lets go of an album.
-    released: Notify,
+    /// Bumped whenever an upgrade lets go of an album.
+    released: RootSend<u64>,
+}
+
+impl Default for LidarrAlbumClaims {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LidarrAlbumClaims {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            hearts: Mutex::new(HashSet::new()),
+            upgrades: Mutex::new(HashMap::new()),
+            released: RootSend::new(0),
+        }
     }
 
     pub fn heart_started(&self, album_id: &str) {
@@ -60,7 +70,7 @@ impl LidarrAlbumClaims {
                 upgrades.remove(&key);
             }
         }
-        self.released.notify_waiters();
+        self.released.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     pub fn upgrade_busy(&self, album_id: &str) -> bool {
@@ -72,15 +82,16 @@ impl LidarrAlbumClaims {
 
     /// Waits until no upgrade borrows the album: ended by the last upgrade letting go of it, and
     /// never by a clock.
-    pub async fn upgrades_let_go(&self, album_id: &str) {
+    pub async fn upgrades_let_go(&self, unlocked: &mut Unlocked, album_id: &str) {
+        let mut rx = self.released.subscribe();
         loop {
-            let released = self.released.notified();
-            tokio::pin!(released);
-            released.as_mut().enable();
+            let seen = rx.current_and_mark();
             if !self.upgrade_busy(album_id) {
                 return;
             }
-            released.await;
+            if rx.wait_for(unlocked, |n| *n != seen).await.is_err() {
+                return;
+            }
         }
     }
 }
@@ -115,12 +126,18 @@ mod tests {
     /// still waits, and the upgrade's end ends it.
     #[tokio::test(start_paused = true)]
     async fn a_wait_for_an_upgrade_ends_only_when_it_lets_go() {
+        use crate::services::gate::Locks;
+        use crate::services::gate::test_kit::TestGate;
+
         let claims = Arc::new(LidarrAlbumClaims::new());
         claims.upgrade_started("rg-1");
         claims.upgrade_started("rg-1");
         let waiting = {
             let claims = claims.clone();
-            tokio::spawn(async move { claims.upgrades_let_go("RG-1").await })
+            tokio::spawn(async move {
+                let mut unlocked = TestGate::mint_unlocked_with(Locks::new());
+                claims.upgrades_let_go(&mut unlocked, "RG-1").await;
+            })
         };
 
         tokio::time::advance(Duration::from_secs(7 * 60 * 60)).await;
@@ -136,6 +153,7 @@ mod tests {
             .expect("the last upgrade's end ends the wait")
             .expect("the task");
         // Nothing borrows it: no wait at all.
-        claims.upgrades_let_go("rg-1").await;
+        let mut unlocked = TestGate::mint_unlocked_with(Locks::new());
+        claims.upgrades_let_go(&mut unlocked, "rg-1").await;
     }
 }

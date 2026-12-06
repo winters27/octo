@@ -1000,7 +1000,7 @@ async fn a_restart_with_the_hold_folder_not_mounted_drops_no_held_track() {
 
     let service = f.service(None, 30);
     let inner = service.inner.clone();
-    inner.sweep_hold_folders();
+    inner.sweep_hold_folders().await;
     let job = Arc::new(AlbumJob::resumed(
         crate::services::lidarr::LidarrAlbumCandidate {
             id: 7,

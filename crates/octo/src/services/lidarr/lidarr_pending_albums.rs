@@ -1152,6 +1152,10 @@ struct Saves {
 pub struct LidarrPendingAlbums {
     path: Option<PathBuf>,
     listed: Mutex<Listed>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a wake for new Lidarr events, awaited at the follow's top"
+    )]
     running: Mutex<HashMap<String, Arc<Notify>>>,
     saves: Arc<Saves>,
     /// The judge of the held tracks and held copies, with its wait loop.
@@ -1362,6 +1366,11 @@ impl LidarrPendingAlbums {
     // ---- Follows that run now ----------------------------------------------------------------
 
     /// A follow of the album starts running: what wakes it. None when one runs already.
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "a wake for new Lidarr events, awaited at the follow's top"
+    )]
     pub fn start_running(&self, foreign_album_id: &str) -> Option<Arc<Notify>> {
         let mut running = self.running.lock();
         if running.contains_key(&key(foreign_album_id)) {
@@ -1706,6 +1715,33 @@ impl LidarrPendingAlbums {
         listed.held.retain(|known| known.held_path != held.held_path);
         listed.held.push(held);
         self.save(&listed);
+    }
+
+    /// Puts a held file back on the saved list and waits for the write to land on disk, so a
+    /// restart while its placement task is parked always resumes it.
+    pub async fn hold_again_on_disk(&self, held: HeldPlacement) {
+        let number = {
+            let mut listed = self.listed.lock();
+            listed.held.retain(|known| known.held_path != held.held_path);
+            listed.held.push(held);
+            self.save(&listed)
+        };
+        if let Err(e) = self.on_disk(number).await {
+            warn!("Could not flush held file to pending albums store before parking: {e}");
+        }
+    }
+
+    /// Takes the held file at `held_path` off the list if still present, returning it so a woken
+    /// retry task claims it once and never races with another release or restart.
+    pub fn take_held(&self, held_path: &str) -> Option<HeldPlacement> {
+        let mut listed = self.listed.lock();
+        let pos = listed
+            .held
+            .iter()
+            .position(|known| known.held_path == held_path)?;
+        let taken = listed.held.remove(pos);
+        self.save(&listed);
+        Some(taken)
     }
 
     /// Takes the file held at `held_path` off the list, without placing it: a proven copy of its

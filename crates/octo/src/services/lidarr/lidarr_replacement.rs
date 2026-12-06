@@ -15,7 +15,6 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use octo_core::common::dotnet;
@@ -24,12 +23,12 @@ use octo_core::fingerprint::heart_release::{HeardIdentity, HeartSong};
 use octo_core::lidarr::lidarr_track_fetcher::{is_lossless, match_track};
 use octo_core::lidarr::{LidarrAlbumCandidate, LidarrError, LidarrImportedTrack, LidarrTrackRequest};
 use octo_core::models::domain::{Album, Song};
-use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use super::{Ask, Inner, LidarrHeartAcquisitionService, PinHint};
 use crate::services::fingerprint::music_brainz_client::{HeartQuestions, Lane};
+use crate::services::gate::{DeadlineEnd, GateCancel, RootSend, Target};
 use crate::services::lidarr::lidarr_pick::delete_moved_record;
 use crate::services::lidarr::{LidarrFetched, LidarrReplacements};
 
@@ -44,7 +43,7 @@ pub(super) struct FetchWaiter {
     id: u64,
     request: LidarrTrackRequest,
     destination: String,
-    sender: Option<oneshot::Sender<LidarrFetched>>,
+    sender: Option<RootSend<Option<LidarrFetched>>>,
 }
 
 static NEXT_WAITER: AtomicU64 = AtomicU64::new(1);
@@ -155,7 +154,8 @@ impl Inner {
         }
 
         // Waiting from before anything is searched, so no file of the song goes by unseen.
-        let (sender, mut receiver) = oneshot::channel();
+        let sender = RootSend::new(None);
+        let mut receiver = sender.subscribe();
         let id = NEXT_WAITER.fetch_add(1, Ordering::Relaxed);
         self.fetches
             .lock()
@@ -225,43 +225,58 @@ impl Inner {
             ));
         }
 
-        let seconds = self.settings.current().lidarr.import_timeout_seconds.max(1);
-        let deadline = Instant::now() + Duration::from_secs(seconds as u64);
-        let mut changes = job.progress.subscribe();
-        loop {
-            if let Ok(fetched) = receiver.try_recv() {
-                return Ok(fetched);
-            }
-            if job.is_ended() {
-                return Err(LidarrError::FileNotFound(format!(
-                    "Lidarr finished the album with no {}copy of '{} - {}'.",
-                    if request.lossless_only { "lossless " } else { "" },
-                    request.artist,
-                    request.title
-                )));
-            }
-            tokio::select! {
-                biased;
-                _ = ct.cancelled() => return Err(canceled()),
-                fetched = &mut receiver => {
-                    return fetched.map_err(|_| LidarrError::FileNotFound(NOT_USED.into()));
-                }
-                changed = changes.changed() => {
-                    if changed.is_err() {
-                        return Err(LidarrError::FileNotFound(NOT_USED.into()));
+        let timeout = self.import_timeout();
+        let minutes = (timeout.as_secs() / 60).max(1);
+        let gate = Arc::clone(&self.gate_parts.gate);
+        let cancel = GateCancel::none().with_run(ct.clone());
+        self.gate_parts
+            .gate
+            .run_root(|mut unlocked| async move {
+                let deadline = gate.deadline(Target::MusicRoot, timeout);
+                let mut changes = job.progress.subscribe();
+                loop {
+                    if let Some(fetched) = receiver.current_and_mark() {
+                        return Ok(fetched);
+                    }
+                    if job.is_ended() {
+                        return Err(LidarrError::FileNotFound(format!(
+                            "Lidarr finished the album with no {}copy of '{} - {}'.",
+                            if request.lossless_only { "lossless " } else { "" },
+                            request.artist,
+                            request.title
+                        )));
+                    }
+                    let (u, beside) = unlocked.beside();
+                    tokio::select! {
+                        biased;
+                        _ = ct.cancelled() => return Err(canceled()),
+                        fetched = receiver.wait_for_beside(&beside, Option::is_some) => {
+                            return match fetched {
+                                Ok(Some(fetched)) => Ok(fetched),
+                                _ => Err(LidarrError::FileNotFound(NOT_USED.into())),
+                            };
+                        }
+                        changed = changes.changed_beside(&beside) => {
+                            if changed.is_err() {
+                                return Err(LidarrError::FileNotFound(NOT_USED.into()));
+                            }
+                        }
+                        end = deadline.wait(u, &cancel) => {
+                            return match end {
+                                DeadlineEnd::Cancelled | DeadlineEnd::TakenBack => Err(canceled()),
+                                DeadlineEnd::Expired => Err(LidarrError::FileNotFound(format!(
+                                    "Lidarr found no {}copy of '{} - {}' within {} minutes.",
+                                    if request.lossless_only { "lossless " } else { "" },
+                                    request.artist,
+                                    request.title,
+                                    minutes
+                                ))),
+                            };
+                        }
                     }
                 }
-                () = tokio::time::sleep_until(deadline.into()) => {
-                    return Err(LidarrError::FileNotFound(format!(
-                        "Lidarr found no {}copy of '{} - {}' within {} minutes.",
-                        if request.lossless_only { "lossless " } else { "" },
-                        request.artist,
-                        request.title,
-                        (seconds / 60).max(1)
-                    )));
-                }
-            }
-        }
+            })
+            .await
     }
 
     /// A file of Octo's import that a replacement's fetch waits for: it is moved into the
@@ -294,11 +309,11 @@ impl Inner {
             .unwrap_or_default();
         let copy =
             Path::new(&destination).join(format!("lidarr-{}{extension}", uuid::Uuid::new_v4().simple()));
-        let moved = std::fs::create_dir_all(&destination).is_ok()
-            && (std::fs::rename(path, &copy).is_ok()
-                || (std::fs::copy(path, &copy).is_ok() && std::fs::remove_file(path).is_ok()));
-        if !moved {
-            warn!("Could not move Lidarr's {path} out for its replacement");
+        if let Err(err) = self
+            .move_into_dir_gated(Path::new(path), Path::new(&destination), &copy)
+            .await
+        {
+            warn!("Could not move Lidarr's {path} out for its replacement: {err}");
             return false;
         }
         if track.track_file_id > 0 {
@@ -318,9 +333,11 @@ impl Inner {
             track.title,
             track.quality.as_deref().unwrap_or("its own quality")
         );
-        if let Err(fetched) = sender.send(LidarrFetched { path: copy, labels }) {
+        if sender.is_closed() {
             // The fetch stopped waiting in the meantime: nothing takes the copy.
-            let _ = std::fs::remove_file(&fetched.path);
+            let _ = self.remove_gated_file(Path::new(&copy)).await;
+        } else {
+            sender.send(Some(LidarrFetched { path: copy, labels }));
         }
         true
     }

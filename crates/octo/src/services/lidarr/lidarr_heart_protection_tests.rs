@@ -419,6 +419,8 @@ struct Options {
     rounds: Option<PauseRounds>,
     album_gates: Option<Arc<AlbumGates>>,
     gates: Option<Arc<dyn HeartGates>>,
+    gate_parts: Option<crate::services::gate::GateParts>,
+    downloads: Option<Arc<dyn IDownloadService>>,
 }
 
 fn upgrades_on() -> LibraryActionSettings {
@@ -625,7 +627,7 @@ impl Fixture {
                 claims: Some(self.claims.clone()),
                 imports: Some(self.imports.clone()),
                 ids: Some(self.ids.clone()),
-                downloads: Some(downloads),
+                downloads: Some(options.downloads.unwrap_or(downloads)),
                 journal: Some(self.journal.clone()),
                 ownership: Some(ownership),
                 upgrades: Some(self.upgrades.clone()),
@@ -639,6 +641,7 @@ impl Fixture {
                 rounds: options.rounds,
                 album_gates: options.album_gates,
                 gates: options.gates,
+                gate_parts: options.gate_parts,
             },
         );
         service.set_poll_override(Some(Duration::from_millis(20)));
@@ -2088,3 +2091,6 @@ mod fetcher;
 
 #[path = "lidarr_health_tests.rs"]
 mod health;
+
+#[path = "lidarr_gate_tests.rs"]
+mod gate;

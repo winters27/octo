@@ -40,10 +40,14 @@ use tracing::{info, warn};
 
 use std::collections::HashMap;
 
-use super::{AlbumJob, Inner, key_of, match_song, song_entry_key, translate_imported_path};
+use super::{AlbumJob, GatedRemove, Inner, key_of, match_song, song_entry_key, translate_imported_path};
 use crate::services::common::folder_token::{self, FileState, MarkerRead};
-use crate::services::common::{AcquisitionHeld, AcquisitionPlace, BaseDownloadService, GateLedger};
+use crate::services::common::{AcquisitionHeld, AcquisitionPlace, GateLedger};
 use crate::services::fingerprint::download_verification_service::LabelSource;
+use crate::services::gate::{
+    Exit, GateCancel, LoopOutcome, PassSet, RootFileError, TargetSet, UNROOTED, gated_fs, normalize_lexical,
+    unrooted,
+};
 use crate::services::lidarr::LidarrImport;
 use crate::services::lidarr::lidarr_pending_albums::{HELD_FOR_LIDARR, HeldTrack, PendingAlbum, SongGate};
 use crate::services::lidarr::lidarr_pick::delete_moved_record;
@@ -78,13 +82,26 @@ fn folder_name(foreign_album_id: &str) -> String {
         .collect()
 }
 
-/// Moves a file to a path nothing lies at, never over a file that lands there meanwhile, on a
-/// blocking thread: a move across disks copies the whole file.
-async fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    let (from, to) = (from.to_path_buf(), to.to_path_buf());
-    tokio::task::spawn_blocking(move || BaseDownloadService::move_new(&from, &to))
-        .await
-        .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+/// Removes empty parent directories of `start_dir` walking upward until `stop_at` (never removing
+/// `stop_at` itself), through `passes`.
+fn remove_empty_parents_gated(passes: &PassSet, start_dir: Option<&Path>, stop_at: &Path) {
+    let Some(start) = start_dir else {
+        return;
+    };
+    let stop = normalize_lexical(stop_at).path;
+    let mut current = normalize_lexical(start).path;
+    while current != stop && current.starts_with(&stop) {
+        let Ok(entries) = gated_fs::read_dir(passes, &current) else {
+            break;
+        };
+        if !entries.is_empty() || gated_fs::remove_dir(passes, &current).is_err() {
+            break;
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = parent.to_path_buf();
+    }
 }
 
 impl Inner {
@@ -154,25 +171,25 @@ impl Inner {
         dropped: Option<String>,
     ) -> bool {
         let folder = self.hold_folder(foreign_album_id);
-        if let Err(e) = std::fs::create_dir_all(&folder) {
-            warn!("Could not make the hold folder {}: {e}", folder.display());
-            return false;
-        }
         let name = Path::new(imported_path)
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| format!("{}.audio", track.track_file_id));
         // A fresh id in front, so no other folder can hold the same path by chance.
         let held_path = folder.join(folder_token::unique_name(&name));
-        if let Err(e) = move_file(Path::new(imported_path), &held_path).await {
+        let octo_root = self.music.octo_root();
+        if let Err(e) = self
+            .move_new_into_hold_gated(
+                Path::new(imported_path),
+                &folder,
+                &held_path,
+                Path::new(&octo_root),
+            )
+            .await
+        {
             warn!("Could not hold {imported_path} back for its album: {e}");
             return false;
         }
-        let octo_root = self.music.octo_root();
-        BaseDownloadService::try_remove_empty_parents(
-            Path::new(imported_path).parent().and_then(Path::to_str),
-            &octo_root,
-        );
         let held = HeldTrack {
             track_file_id: track.track_file_id,
             track_id: track.id,
@@ -249,7 +266,7 @@ impl Inner {
                 .await;
         }
         let Some(entry) = self.pending.get(foreign_album_id) else {
-            self.drop_hold_folder(foreign_album_id);
+            self.drop_hold_folder(foreign_album_id).await;
             return false;
         };
         let waits = if !entry.passed.is_empty() {
@@ -257,6 +274,7 @@ impl Inner {
         } else if last {
             let told = self.pending.tell_tracks(foreign_album_id).await;
             self.delete_held(foreign_album_id, "no hearted song of the album passed", &told)
+                .await
         } else {
             false
         };
@@ -267,7 +285,7 @@ impl Inner {
             return true;
         }
         if last {
-            self.drop_hold_folder(foreign_album_id);
+            self.drop_hold_folder(foreign_album_id).await;
         }
         false
     }
@@ -377,7 +395,7 @@ impl Inner {
                     // Nobody waits on it any more, so nothing can hold for it: a late import that
                     // cannot be gated now is deleted.
                     for file in &held.files {
-                        let _ = std::fs::remove_file(file);
+                        let _ = self.remove_gated_file(Path::new(file)).await;
                     }
                     info!(
                         "Lidarr's late '{}' could not be judged now and nobody waits on it; deleted",
@@ -473,9 +491,9 @@ impl Inner {
         let untouched = self.imports.withdraw(&id);
         match result {
             Ok(path) => {
-                if untouched && Path::new(&track.path).is_file() {
+                if untouched {
                     // The library already had the song for these people: this copy is not wanted.
-                    let _ = std::fs::remove_file(&track.path);
+                    let _ = self.remove_gated_file(Path::new(&track.path)).await;
                     info!(
                         "{} already had a copy for its gates ({path}); Lidarr's is deleted",
                         song.title
@@ -561,7 +579,7 @@ impl Inner {
                 .and_then(song_entry_key)
                 .is_some_and(|song| self.pending.kept_copy_for(&song));
             if kept_song {
-                let _ = std::fs::remove_file(&track.path);
+                let _ = self.remove_gated_file(Path::new(&track.path)).await;
                 info!(
                     "'{}' of {foreign_album_id} is not kept: a kept copy is that song's file",
                     track.title
@@ -569,7 +587,7 @@ impl Inner {
                 continue;
             }
             if led_by_another {
-                let _ = std::fs::remove_file(&track.path);
+                let _ = self.remove_gated_file(Path::new(&track.path)).await;
                 info!(
                     "'{}' of {foreign_album_id}, a pick another artist leads, is not kept",
                     track.title
@@ -587,10 +605,131 @@ impl Inner {
         waits
     }
 
+    /// Moves `from` into `folder` at `to` without overwriting an existing file and trims empty
+    /// parent directories under `stop_at`, routing through `gated_fs` when any endpoint lies under
+    /// a gated root (or `gate::unrooted` when outside every gated root).
+    async fn move_new_into_hold_gated(
+        &self,
+        from: &Path,
+        folder: &Path,
+        to: &Path,
+        stop_at: &Path,
+    ) -> Result<(), String> {
+        let mut targets = TargetSet::empty();
+        let mut unrooted_guards = Vec::new();
+        for p in [from, folder, to] {
+            if let Some(target) = self.gate_parts.gate.root_of(p) {
+                targets.insert(target);
+            } else {
+                unrooted_guards.push(UNROOTED.allow(p));
+            }
+        }
+        if !targets.is_empty() {
+            let from_p = from.to_path_buf();
+            let folder_p = folder.to_path_buf();
+            let to_p = to.to_path_buf();
+            let stop_p = stop_at.to_path_buf();
+            let gate = Arc::clone(&self.gate_parts.gate);
+            let res = self
+                .gate_parts
+                .gate
+                .run_root(|mut unlocked| async move {
+                    match gate
+                        .outer_loop(
+                            &mut unlocked,
+                            targets,
+                            &GateCancel::none(),
+                            &mut (),
+                            |_locks, passes, ()| {
+                                let from_p = from_p.clone();
+                                let folder_p = folder_p.clone();
+                                let to_p = to_p.clone();
+                                let stop_p = stop_p.clone();
+                                Box::pin(async move {
+                                    gated_fs::create_dir_all(passes, &folder_p).map_err(Exit::from)?;
+                                    if gated_fs::exists(passes, &to_p).map_err(Exit::from)? {
+                                        return Err(Exit::Judge(anyhow::anyhow!(
+                                            "hold destination already exists: {}",
+                                            to_p.display()
+                                        )));
+                                    }
+                                    match gated_fs::rename(passes, &from_p, &to_p) {
+                                        Ok(_) => {}
+                                        Err(err)
+                                            if err.is_stale()
+                                                || err.is_needs_gate()
+                                                || err
+                                                    .as_root_file()
+                                                    .is_some_and(RootFileError::is_lost_disk) =>
+                                        {
+                                            return Err(Exit::from(err));
+                                        }
+                                        Err(_) => {
+                                            gated_fs::copy(passes, &from_p, &to_p).map_err(Exit::from)?;
+                                            gated_fs::remove_file(passes, &from_p).map_err(Exit::from)?;
+                                        }
+                                    }
+                                    remove_empty_parents_gated(passes, from_p.parent(), &stop_p);
+                                    Ok(())
+                                })
+                            },
+                        )
+                        .await
+                    {
+                        LoopOutcome::Done(()) => Ok(()),
+                        LoopOutcome::JudgedError(err) => Err(err.to_string()),
+                        LoopOutcome::GateClosed(wait) => Err(wait.line),
+                        LoopOutcome::GateCancelled | LoopOutcome::TakenBack => Err("canceled".into()),
+                    }
+                })
+                .await;
+            drop(unrooted_guards);
+            return res;
+        }
+        let from_p = from.to_path_buf();
+        let to_p = to.to_path_buf();
+        let stop_p = stop_at.to_path_buf();
+        let res = unrooted(folder, move |dir_p| {
+            std::fs::create_dir_all(dir_p)?;
+            if to_p.exists() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "hold destination already exists",
+                ));
+            }
+            if std::fs::rename(&from_p, &to_p).is_err() {
+                std::fs::copy(&from_p, &to_p)?;
+                std::fs::remove_file(&from_p)?;
+            }
+            if let Some(parent) = from_p.parent() {
+                let stop = normalize_lexical(&stop_p).path;
+                let mut cur = normalize_lexical(parent).path;
+                while cur != stop && cur.starts_with(&stop) {
+                    let empty = std::fs::read_dir(&cur)
+                        .ok()
+                        .is_some_and(|mut it| it.next().is_none());
+                    if !empty || std::fs::remove_dir(&cur).is_err() {
+                        break;
+                    }
+                    let Some(next) = cur.parent() else {
+                        break;
+                    };
+                    cur = next.to_path_buf();
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|err| err.to_string());
+        drop(unrooted_guards);
+        res
+    }
+
     /// Deletes every track the album's hold folder still holds that `told` (by track file id) says
     /// is there, and takes those and the gone ones off the entry: Octo deletes each file itself. A
-    /// track that cannot be told, or was not looked at, stays listed; true when any does.
-    pub(super) fn delete_held(
+    /// track that cannot be told, or was not looked at, or whose root's gate is closed stays
+    /// listed; true when any does.
+    pub(super) async fn delete_held(
         &self,
         foreign_album_id: &str,
         why: &str,
@@ -606,12 +745,20 @@ impl Inner {
                 .copied()
                 .unwrap_or(FileState::CannotTell)
             {
-                FileState::Present => match std::fs::remove_file(&track.path) {
-                    Ok(()) => info!("Deleted the held '{}' of {foreign_album_id}: {why}", track.title),
-                    Err(e) if Path::new(&track.path).exists() => {
+                FileState::Present => match self.remove_gated_file(Path::new(&track.path)).await {
+                    GatedRemove::Gone => {
+                        info!("Deleted the held '{}' of {foreign_album_id}: {why}", track.title)
+                    }
+                    GatedRemove::StillPresent(e) => {
                         warn!("Could not delete the held {}: {e}", track.path);
                     }
-                    Err(_) => {}
+                    GatedRemove::GateClosed(line) => {
+                        warn!(
+                            "Could not delete the held {} while its folder is closed: {line}",
+                            track.path
+                        );
+                        kept.push(track.track_file_id);
+                    }
                 },
                 FileState::Gone => {}
                 FileState::CannotTell => kept.push(track.track_file_id),
@@ -626,29 +773,77 @@ impl Inner {
     }
 
     /// The album's hold folder goes once it is empty, and the folder of hold folders with its last.
-    fn drop_hold_folder(&self, foreign_album_id: &str) {
+    async fn drop_hold_folder(&self, foreign_album_id: &str) {
         let folder = self.hold_folder(foreign_album_id);
-        if std::fs::remove_dir(&folder).is_ok()
-            && let Some(parent) = folder.parent()
-        {
-            let _ = std::fs::remove_dir(parent);
+        let parent = folder.parent().map(Path::to_path_buf);
+        if let Some(target) = self.gate_parts.gate.root_of(&folder) {
+            let gate = Arc::clone(&self.gate_parts.gate);
+            let _ = self
+                .gate_parts
+                .gate
+                .run_root(|mut unlocked| async move {
+                    let _ = gate
+                        .outer_loop(
+                            &mut unlocked,
+                            TargetSet::single(target),
+                            &GateCancel::none(),
+                            &mut (),
+                            |_locks, passes, ()| {
+                                let folder = folder.clone();
+                                let parent = parent.clone();
+                                Box::pin(async move {
+                                    if gated_fs::remove_dir(passes, &folder).is_ok()
+                                        && let Some(parent) = &parent
+                                    {
+                                        let _ = gated_fs::remove_dir(passes, parent);
+                                    }
+                                    Ok(())
+                                })
+                            },
+                        )
+                        .await;
+                })
+                .await;
+            return;
         }
+        let _allow_folder = UNROOTED.allow(&folder);
+        let _allow_parent = parent.as_ref().map(|p| UNROOTED.allow(p));
+        let _ = unrooted(&folder, move |dir| {
+            if std::fs::remove_dir(dir).is_ok()
+                && let Some(parent) = parent
+            {
+                let _ = std::fs::remove_dir(parent);
+            }
+            Ok(())
+        })
+        .await;
     }
 
     /// After a restart: a hold folder no pending entry names is left from a pick that is over, so
     /// it goes with what it holds.
     /// Only under a marker whose token the store's own held tracks carry: a folder Octo cannot
     /// tell is the one its tracks were filed in (not mounted yet, a bare mount point, an empty
-    /// store) keeps everything. Reads the disk: call it off the async threads.
-    pub(super) fn sweep_hold_folders(&self) {
+    /// store) keeps everything.
+    pub(super) async fn sweep_hold_folders(&self) {
         let root = Path::new(&self.music.octo_root())
             .join(INCOMING_FOLDER_NAME)
             .join(HOLD_FOLDER_NAME);
-        match self.pending.folder().marker_of(&root) {
-            MarkerRead::Token(token)
-                if folder_token::owner_knows(self.pending.folder_owner(), &root, &token) => {}
-            MarkerRead::Unknown => return,
-            _ => {
+        let folder_proof = Arc::clone(self.pending.folder());
+        let owner = self.pending.folder_owner();
+        let root_for_marker = root.clone();
+        let marker_ok = tokio::task::spawn_blocking(move || match folder_proof.marker_of(&root_for_marker) {
+            MarkerRead::Token(token) if folder_token::owner_knows(owner, &root_for_marker, &token) => {
+                Ok(true)
+            }
+            MarkerRead::Unknown => Ok(false),
+            _ => Err(()),
+        })
+        .await
+        .unwrap_or(Ok(false));
+        match marker_ok {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(()) => {
                 info!(
                     "Kept the Lidarr hold folders under {}: Octo cannot tell yet that it is the folder their held tracks were filed in",
                     root.display()
@@ -656,28 +851,97 @@ impl Inner {
                 return;
             }
         }
-        let Ok(folders) = std::fs::read_dir(&root) else {
-            return;
-        };
         let listed: Vec<String> = self
             .pending
             .entries()
             .iter()
             .map(|entry| folder_name(&entry.foreign_album_id))
             .collect();
-        for folder in folders.flatten() {
-            let name = folder.file_name().to_string_lossy().into_owned();
-            if folder.path().is_dir() && !listed.contains(&name) {
-                match std::fs::remove_dir_all(folder.path()) {
-                    Ok(()) => info!("Removed the hold folder of a Lidarr pick that is over: {name}"),
-                    Err(e) => warn!(
-                        "Could not remove the hold folder {}: {e}",
-                        folder.path().display()
-                    ),
+        if let Some(target) = self.gate_parts.gate.root_of(&root) {
+            let gate = Arc::clone(&self.gate_parts.gate);
+            let _ = self
+                .gate_parts
+                .gate
+                .run_root(|mut unlocked| async move {
+                    let _ = gate
+                        .outer_loop(
+                            &mut unlocked,
+                            TargetSet::single(target),
+                            &GateCancel::none(),
+                            &mut (),
+                            |_locks, passes, ()| {
+                                let root = root.clone();
+                                let listed = listed.clone();
+                                Box::pin(async move {
+                                    let entries = match gated_fs::read_dir(passes, &root) {
+                                        Ok(entries) => entries,
+                                        Err(err) if err.is_stale() || err.is_needs_gate() => {
+                                            return Err(Exit::from(err));
+                                        }
+                                        Err(_) => return Ok(()),
+                                    };
+                                    for entry in entries {
+                                        let name = entry.name.to_string_lossy().into_owned();
+                                        let path = root.join(&entry.name);
+                                        let is_dir = match gated_fs::is_dir(passes, &path) {
+                                            Ok(v) => v,
+                                            Err(err) if err.is_stale() || err.is_needs_gate() => {
+                                                return Err(Exit::from(err));
+                                            }
+                                            Err(_) => false,
+                                        };
+                                        if is_dir && !listed.contains(&name) {
+                                            match gated_fs::remove_dir_all(passes, &path) {
+                                                Ok(()) => info!(
+                                                    "Removed the hold folder of a Lidarr pick that is over: {name}"
+                                                ),
+                                                Err(err)
+                                                    if err.is_stale()
+                                                        || err.is_needs_gate()
+                                                        || err
+                                                            .as_root_file()
+                                                            .is_some_and(RootFileError::is_lost_disk) =>
+                                                {
+                                                    return Err(Exit::from(err));
+                                                }
+                                                Err(e) => warn!(
+                                                    "Could not remove the hold folder {}: {e}",
+                                                    path.display()
+                                                ),
+                                            }
+                                        }
+                                    }
+                                    let _ = gated_fs::remove_dir(passes, &root);
+                                    Ok(())
+                                })
+                            },
+                        )
+                        .await;
+                })
+                .await;
+            return;
+        }
+        let _allow = UNROOTED.allow(&root);
+        let _ = unrooted(&root, move |root_p| {
+            let Ok(folders) = std::fs::read_dir(root_p) else {
+                return Ok(());
+            };
+            for folder in folders.flatten() {
+                let name = folder.file_name().to_string_lossy().into_owned();
+                if folder.path().is_dir() && !listed.contains(&name) {
+                    match std::fs::remove_dir_all(folder.path()) {
+                        Ok(()) => info!("Removed the hold folder of a Lidarr pick that is over: {name}"),
+                        Err(e) => warn!(
+                            "Could not remove the hold folder {}: {e}",
+                            folder.path().display()
+                        ),
+                    }
                 }
             }
-        }
-        let _ = std::fs::remove_dir(&root);
+            let _ = std::fs::remove_dir(root_p);
+            Ok(())
+        })
+        .await;
     }
 
     /// Parks the album until every held track of it can be told: it is settled again then.

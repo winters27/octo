@@ -1305,6 +1305,7 @@ impl Acquisition {
                 gates: downloads
                     .heart_gate
                     .then(|| downloads.tagging.download_verification.clone() as Arc<dyn HeartGates>),
+                gate_parts: Some(downloads.gate_parts.clone()),
             },
         );
         // A replacement's fetch is picked and followed as a heart's search is.
@@ -1633,6 +1634,41 @@ impl Acquisition {
         // The album hearts a restart interrupted start again (the owners' with the resumer, the
         // members' once Family's places are ready), and their albums are known to the registry.
         heart_acquisition_coordinator.use_album_hearts(stores.album_hearts.clone());
+        // Check family request approval before re-entering parked request settles after restart.
+        {
+            let family_requests = Arc::clone(&stores.family_requests);
+            heart_acquisition_coordinator.use_request_approval_check(Arc::new(move |id: &str| {
+                family_requests
+                    .get(id)
+                    .is_some_and(|r| r.state == octo_core::family::request::RequestState::Approved)
+            }));
+        }
+        // Connect Album-mode background walks to heart take-back and late-load journal recovery.
+        if let Some(base) = &base_download {
+            struct CoordinatorWalkTakeBackHook(Arc<HeartAcquisitionCoordinator>);
+            impl crate::services::common::WalkTakeBackHook for CoordinatorWalkTakeBackHook {
+                fn register_walk(
+                    &self,
+                    provider: &str,
+                    trigger_song: &str,
+                    person: &str,
+                    stop: CancellationToken,
+                ) -> Box<dyn Send + Sync> {
+                    Box::new(self.0.register_walk_run(provider, trigger_song, person, stop))
+                }
+            }
+            base.set_walk_take_back(Arc::new(CoordinatorWalkTakeBackHook(Arc::clone(
+                &heart_acquisition_coordinator,
+            ))));
+            let weak_base = Arc::downgrade(base);
+            stores.album_walks.set_late_load_handler(Arc::new(move |records| {
+                if let Some(base) = weak_base.upgrade() {
+                    for rec in records {
+                        base.spawn_resumed_album_walk(rec);
+                    }
+                }
+            }));
+        }
         let song_finder = Arc::new(SongFinder::new(SongFinderServices {
             settings: Some(settings.clone()),
             upgrade_queue: Some(upgrade_queue.clone()),

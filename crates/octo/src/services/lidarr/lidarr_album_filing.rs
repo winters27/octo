@@ -441,12 +441,11 @@ impl Inner {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| format!("{}.audio", track.track_file_id));
         let held_path = folder.join(format!("{}-{name}", uuid::Uuid::new_v4().simple()));
-        let moved = std::fs::create_dir_all(&folder).is_ok()
-            && (std::fs::rename(imported_path, &held_path).is_ok()
-                || (std::fs::copy(imported_path, &held_path).is_ok()
-                    && std::fs::remove_file(imported_path).is_ok()));
-        if !moved {
-            warn!("Could not hold {imported_path} for its album; it is deleted");
+        if let Err(err) = self
+            .move_into_dir_gated(Path::new(imported_path), &folder, &held_path)
+            .await
+        {
+            warn!("Could not hold {imported_path} for its album ({err}); it is deleted");
             self.drop_import(key, track, imported_path, "it could not be held for its album")
                 .await;
             return;
@@ -507,7 +506,7 @@ impl Inner {
                 track.title, held.line
             );
         } else {
-            let _ = std::fs::remove_file(&held_path);
+            let _ = self.remove_gated_file(Path::new(&held_path)).await;
             warn!(
                 "No album heart's gate lists {song} any more; Lidarr's '{}' is deleted",
                 track.title
