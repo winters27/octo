@@ -34,7 +34,9 @@ use crate::services::common::acquisition_tracker::key_of;
 use crate::services::common::heart_acquisition_coordinator::{Taken, track_base_key};
 use crate::services::common::heart_remove::{Hearts, TakeBackWho, take_back_hearts};
 use crate::services::common::heart_take_back::HeartRun;
-use crate::services::common::listening_plays::ListeningPlays;
+use crate::services::common::listening_plays::{
+    ListeningPlays, ReportState, parse_playback_rate, parse_position_ms,
+};
 use crate::services::common::star_on_arrival::WaitingStar;
 use crate::services::common::{AcquisitionTarget, StarOnArrival};
 use crate::services::family::list_rules::{Edit, edit};
@@ -1970,10 +1972,16 @@ fn from_unix_time_milliseconds(unix: i64) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp_millis(unix)
 }
 
-/// OpenSubsonic reportPlayback: Feishin pings this on play-start and during playback (176
-/// hits in one session). For external ids Navidrome has no such media and returns an error,
-/// so we ack with ok; local ids relay through so Navidrome's now-playing stays accurate.
+/// OpenSubsonic reportPlayback: players report playback state (`starting`, `playing`, `paused`,
+/// `stopped`) and position so Listen first counts real playing time. Octo-marked reports
+/// (`octoBeats=1`) are answered directly by Octo with `octoListening` and never relayed.
+/// Unmarked reports keep exact existing behavior (outside ids acked with `ok`, library ids
+/// relayed to Navidrome while recording the reporter key on a successful relay).
 pub async fn report_playback(State(state): State<AppState>, req: Request) -> AppResult {
+    let listening = state.heart_acquisition_coordinator.listening();
+    let now = listening.now();
+    let seq = listening.next_seq();
+    let address = ClientAddress::of(req.extensions());
     let call = match SubsonicCall::read(&state, req).await {
         Ok(call) => call,
         Err(response) => return Ok(response),
@@ -1982,7 +1990,61 @@ pub async fn report_playback(State(state): State<AppState>, req: Request) -> App
     let media_id = call
         .param_opt("mediaId")
         .unwrap_or_else(|| call.param("id"))
+        .trim()
         .to_string();
+    let marked = is_true(call.param("octoBeats"));
+    let octo_play = call
+        .param_opt("octoPlay")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let media_type_ok = call
+        .param_opt("mediaType")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none_or(|mt| mt.eq_ignore_ascii_case("song"));
+    let parsed_report = if media_type_ok && !media_id.is_empty() {
+        ReportState::parse(call.param("state")).and_then(|report_state| {
+            let pos_ms = parse_position_ms(call.param_opt("positionMs"), report_state)?;
+            let rate = parse_playback_rate(call.param_opt("playbackRate"));
+            Some((report_state, pos_ms, rate))
+        })
+    } else {
+        None
+    };
+
+    let mut listening_active = false;
+    if let Some((report_state, pos_ms, rate)) = parsed_report
+        && listening.could_match(&media_id, report_state, octo_play, marked)
+        && matches!(refuse_unless_signed_in(&state, &call, &format).await, Ok(None))
+    {
+        let who = listener_name(&state, &call).await;
+        if !is_blank(&who) {
+            let player = ListeningPlays::player_key(&who, address, call.param("c"));
+            if !marked {
+                listening.note_reporter(&player);
+            }
+            listening_active = listening.reported(
+                &player,
+                &who,
+                &media_id,
+                report_state,
+                pos_ms,
+                rate,
+                octo_play,
+                marked,
+                now,
+                seq,
+            );
+        }
+    }
+
+    if marked {
+        return Ok(state
+            .subsonic_response_builder
+            .create_playback_report_response(&format, listening_active)
+            .into_response());
+    }
+
     let (is_external, _, _) = state.local_library.parse_song_id(&media_id);
 
     if !is_external
@@ -1992,6 +2054,12 @@ pub async fn report_playback(State(state): State<AppState>, req: Request) -> App
             .relay_safe("rest/reportPlayback", &call.parameters)
             .await
     {
+        if parsed_report.is_some() && is_successful_subsonic_response(&relay.body, &format) {
+            let who = listener_name(&state, &call).await;
+            if !is_blank(&who) {
+                listening.note_reporter(&ListeningPlays::player_key(&who, address, call.param("c")));
+            }
+        }
         let content_type = relay
             .content_type
             .unwrap_or_else(|| format!("application/{format}"));

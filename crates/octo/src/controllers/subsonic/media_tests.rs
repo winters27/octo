@@ -563,6 +563,334 @@ fn only_a_request_from_the_first_byte_is_a_play() {
     }
 }
 
+#[tokio::test]
+async fn report_playback_marked_feeds_wait_answers_json_and_xml_and_never_relays() {
+    let navidrome = MockServer::start().await;
+    Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/rest/ping"))
+        .and(wiremock::matchers::query_param("t", "good"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "subsonic-response": { "status": "ok", "version": "1.16.1" }
+        })))
+        .mount(&navidrome)
+        .await;
+    Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/rest/ping"))
+        .and(wiremock::matchers::query_param("t", "bad"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "subsonic-response": {
+                "status": "failed",
+                "version": "1.16.1",
+                "error": { "code": 40, "message": "Wrong username or password" }
+            }
+        })))
+        .mount(&navidrome)
+        .await;
+    Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/rest/reportPlayback"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "subsonic-response": { "status": "ok", "version": "1.16.1" }
+        })))
+        .mount(&navidrome)
+        .await;
+    let downloads = Arc::new(FakeStreams::streaming(
+        "soulseek",
+        "track-id",
+        &[1, 2, 3],
+        "audio/mp4",
+    ));
+    let library = Arc::new(FakeLibrary::with_external(
+        "external-track",
+        "soulseek",
+        "track-id",
+    ));
+    let mut settings = playback_settings(&navidrome.uri(), false, true);
+    settings.subsonic.download_on_play_after_seconds = 30;
+    let state = state_with(settings, |inner| {
+        inner.download_service = downloads.clone();
+        inner.local_library = library.clone();
+    });
+    let app = app(&state);
+    let listening = state.heart_acquisition_coordinator.listening();
+    let clock = listening.hand_clock();
+
+    // Open marked stream with octoBeats=1 & octoPlay=e1.0.
+    let res = get(
+        &app,
+        "/rest/stream?id=external-track&f=json&u=alice&t=good&s=salt&v=1.16.1&c=octo&octoPlay=e1.0&octoBeats=1",
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK);
+
+    // Bad credentials on marked report: touches nothing, returns 200 with octoListening: false (no 500).
+    let bad = get(
+        &app,
+        "/rest/reportPlayback?mediaId=external-track&state=playing&positionMs=0&octoPlay=e1.0&octoBeats=1&f=json&u=alice&t=bad&s=salt&v=1.16.1&c=octo",
+    )
+    .await;
+    assert_eq!(bad.status, StatusCode::OK);
+    assert_eq!(
+        bad.text(),
+        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","octoListening":false}}"#
+    );
+
+    // Valid marked JSON report returns exact top-level octoListening: true.
+    let r1 = get(
+        &app,
+        "/rest/reportPlayback?mediaId=external-track&state=playing&positionMs=0&octoPlay=e1.0&octoBeats=1&f=json&u=alice&t=good&s=salt&v=1.16.1&c=octo",
+    )
+    .await;
+    assert_eq!(r1.status, StatusCode::OK);
+    assert_eq!(
+        r1.text(),
+        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","octoListening":true}}"#
+    );
+
+    // Valid marked XML report returns <reportPlayback octoListening="true" />.
+    clock.advance(10);
+    let r2 = get(
+        &app,
+        "/rest/reportPlayback?mediaId=external-track&state=playing&positionMs=10000&octoPlay=e1.0&octoBeats=1&f=xml&u=alice&t=good&s=salt&v=1.16.1&c=octo",
+    )
+    .await;
+    assert_eq!(r2.status, StatusCode::OK);
+    assert!(
+        r2.text().contains(r#"<reportPlayback octoListening="true" />"#),
+        "{}",
+        r2.text()
+    );
+
+    // Marked report for a library song is answered directly by Octo (octoListening: false) and NEVER relayed.
+    let lib_marked = get(
+        &app,
+        "/rest/reportPlayback?mediaId=library-track&state=playing&positionMs=0&octoPlay=l1.0&octoBeats=1&f=json&u=alice&t=good&s=salt&v=1.16.1&c=octo",
+    )
+    .await;
+    assert_eq!(lib_marked.status, StatusCode::OK);
+    assert_eq!(
+        lib_marked.text(),
+        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","octoListening":false}}"#
+    );
+    let relayed_reports = navidrome
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.url.path().ends_with("/rest/reportPlayback"))
+        .count();
+    assert_eq!(
+        relayed_reports, 0,
+        "marked reports must never be relayed to Navidrome"
+    );
+
+    // Reach 30 s -> octoListening flips false and download is queued.
+    clock.advance(20);
+    let r3 = get(
+        &app,
+        "/rest/reportPlayback?mediaId=external-track&state=playing&positionMs=30000&octoPlay=e1.0&octoBeats=1&f=json&u=alice&t=good&s=salt&v=1.16.1&c=octo",
+    )
+    .await;
+    assert_eq!(
+        r3.text(),
+        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","octoListening":false}}"#
+    );
+
+    // Unmarked reportPlayback keeps exact legacy ok body for outside ids and relays library ids (warming reporting_keys).
+    let unmarked_ext = get(
+        &app,
+        "/rest/reportPlayback?mediaId=external-track&state=playing&positionMs=0&f=json&u=alice&t=good&s=salt&v=1.16.1&c=feishin",
+    )
+    .await;
+    assert_eq!(
+        unmarked_ext.text(),
+        r#"{"subsonic-response":{"status":"ok","version":"1.16.1"}}"#
+    );
+    let unmarked_lib = get(
+        &app,
+        "/rest/reportPlayback?mediaId=library-track&state=playing&positionMs=0&f=json&u=alice&t=good&s=salt&v=1.16.1&c=feishin",
+    )
+    .await;
+    assert_eq!(unmarked_lib.status, StatusCode::OK);
+    let relayed_after = navidrome
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.url.path().ends_with("/rest/reportPlayback"))
+        .count();
+    assert_eq!(relayed_after, 1, "unmarked library report relays to Navidrome");
+    // Unmarked library relay must warm reporting_keys for `feishin` so an unmarked outside hold
+    // starts pending instead of using a Timer.
+    let feishin_key = ListeningPlays::player_key("alice", None, "feishin");
+    let feishin_wait = tokio::spawn(
+        listening
+            .hold_play(
+                &feishin_key,
+                "alice",
+                "ext-warm",
+                None,
+                None,
+                Duration::from_secs(30),
+                false,
+            )
+            .unwrap()
+            .listened(),
+    );
+    clock.advance(35);
+    tokio::task::yield_now().await;
+    assert!(
+        !feishin_wait.is_finished(),
+        "warmed unmarked reporter should wait for reports, not Timer"
+    );
+    let s_stop = listening.next_seq();
+    listening.reported(
+        &feishin_key,
+        "alice",
+        "ext-warm",
+        crate::services::common::listening_plays::ReportState::Stopped,
+        0,
+        1.0,
+        None,
+        false,
+        listening.now(),
+        s_stop,
+    );
+    assert!(!feishin_wait.await.unwrap());
+}
+
+#[tokio::test]
+async fn octo_beats_stream_does_not_drop_existing_timer_wait_and_extension_is_advertised() {
+    let navidrome = MockServer::start().await;
+    Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/rest/getOpenSubsonicExtensions"))
+        .and(wiremock::matchers::query_param("f", "json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "subsonic-response": { "status": "ok", "version": "1.16.1", "openSubsonicExtensions": [] }
+        })))
+        .mount(&navidrome)
+        .await;
+    Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/rest/getOpenSubsonicExtensions"))
+        .and(wiremock::matchers::query_param("f", "xml"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/xml")
+                .set_body_string(
+                    r#"<?xml version="1.0" encoding="UTF-8"?><subsonic-response xmlns="http://subsonic.org/restapi" status="ok" version="1.16.1" type="navidrome" serverVersion="0.54.0" openSubsonic="true"></subsonic-response>"#,
+                ),
+        )
+        .mount(&navidrome)
+        .await;
+    Mock::given(any())
+        .respond_with(navidrome_json(
+            r#"{"subsonic-response":{"status":"ok","version":"1.16.1"}}"#,
+        ))
+        .mount(&navidrome)
+        .await;
+    let downloads = Arc::new(FakeStreams::streaming(
+        "soulseek",
+        "track-id",
+        &[1, 2, 3],
+        "audio/mp4",
+    ));
+    let library = Arc::new(FakeLibrary::with_external(
+        "external-track",
+        "soulseek",
+        "track-id",
+    ));
+    let mut settings = playback_settings(&navidrome.uri(), false, true);
+    settings.subsonic.download_on_play_after_seconds = 30;
+    let state = state_with(settings, |inner| {
+        inner.download_service = downloads.clone();
+        inner.local_library = library.clone();
+    });
+    let app = app(&state);
+    let listening = state.heart_acquisition_coordinator.listening();
+    let player = ListeningPlays::player_key("alice", None, "octo");
+
+    // Advertises octoPlaybackReport v1 in both JSON and XML.
+    let ext = get(
+        &app,
+        "/rest/getOpenSubsonicExtensions?f=json&u=alice&t=good&s=salt&v=1.16.1&c=octo",
+    )
+    .await;
+    assert_eq!(ext.status, StatusCode::OK);
+    assert!(
+        ext.text().contains(r#""name":"octoPlaybackReport""#),
+        "{}",
+        ext.text()
+    );
+    let ext_xml = get(
+        &app,
+        "/rest/getOpenSubsonicExtensions?f=xml&u=alice&t=good&s=salt&v=1.16.1&c=octo",
+    )
+    .await;
+    assert_eq!(ext_xml.status, StatusCode::OK);
+    assert!(
+        ext_xml.text().contains(r#"name="octoPlaybackReport""#),
+        "{}",
+        ext_xml.text()
+    );
+
+    // Older app starts Timer wait on `player`.
+    let _timer = listening
+        .hold(&player, "older-song", Duration::from_secs(30))
+        .unwrap();
+    // New app opens a library stream with octoBeats=1 on same `player` -> must NOT drop Timer wait.
+    get(
+        &app,
+        "/rest/stream?id=library-track&f=json&u=alice&t=good&s=salt&v=1.16.1&c=octo&octoPlay=l1.0&octoBeats=1",
+    )
+    .await;
+    // New app opens an outside stream with octoBeats=1 on same `player` -> must NOT drop Timer wait.
+    get(
+        &app,
+        "/rest/stream?id=external-track&f=json&u=alice&t=good&s=salt&v=1.16.1&c=octo&octoPlay=e2.0&octoBeats=1",
+    )
+    .await;
+    assert!(
+        listening.could_match(
+            "older-song",
+            crate::services::common::listening_plays::ReportState::Playing,
+            None,
+            false
+        ),
+        "older Timer wait must still be alive"
+    );
+
+    // Without a play source (only Lidarr enabled, which is never a song play source),
+    // stream skips hold_play so reportPlayback answers octoListening: false.
+    let mut no_source_settings = playback_settings(&navidrome.uri(), false, true);
+    no_source_settings.subsonic.download_on_play_after_seconds = 30;
+    no_source_settings.soulseek.enabled = false;
+    no_source_settings.subsonic.heart_download_sources = vec![octo_core::settings::HeartDownloadStep {
+        source: octo_core::settings::HeartDownloadSource::Lidarr,
+        enabled: Some(true),
+        song_enabled: Some(true),
+        album_enabled: Some(true),
+    }];
+    let no_source_state = state_with(no_source_settings, |inner| {
+        inner.download_service = downloads.clone();
+        inner.local_library = library.clone();
+    });
+    let no_source_app = self::app(&no_source_state);
+    let s_res = get(
+        &no_source_app,
+        "/rest/stream?id=external-track&f=json&u=alice&t=good&s=salt&v=1.16.1&c=octo&octoPlay=ns1.0&octoBeats=1",
+    )
+    .await;
+    assert_eq!(s_res.status, StatusCode::OK);
+    let rp = get(
+        &no_source_app,
+        "/rest/reportPlayback?mediaId=external-track&state=playing&positionMs=0&octoPlay=ns1.0&octoBeats=1&f=json&u=alice&t=good&s=salt&v=1.16.1&c=octo",
+    )
+    .await;
+    assert_eq!(
+        rp.text(),
+        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","octoListening":false}}"#
+    );
+}
+
 // ---- The sign-in check in front of outside songs -----------------------------------------
 
 /// Navidrome as these calls need it: a ping that accepts the token "good" or the API key

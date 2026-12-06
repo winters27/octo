@@ -143,7 +143,8 @@ async fn serve_stream(
         "STREAM-IN client={client_name} id={id} isExternal={} range={range_in} ua={ua_in}",
         if is_external { "True" } else { "False" }
     );
-    if player_stream && !is_external {
+    let octo_beats = super::caller_checks::is_true(call.param("octoBeats"));
+    if player_stream && !is_external && !octo_beats {
         note_listening(&state, &call, address, &id).await;
     }
 
@@ -171,7 +172,7 @@ async fn serve_stream(
     let endpoint = if player_stream { "stream" } else { "download" };
     let outside = media_convert::read_outside(&state, &call, &request, &id, endpoint, forced, arrived);
     let _ = call.outside.set(outside);
-    if player_stream {
+    if player_stream && !octo_beats {
         note_listening(&state, &call, address, &id).await;
     }
 
@@ -796,7 +797,9 @@ async fn start_play_acquisition(
     }
     let who = signed_in_user(state, call).await.map_err(anyhow::Error::new)?;
     if first_byte {
-        state.heart_acquisition_coordinator.queue_play_from(
+        let octo_play = call.param_opt("octoPlay");
+        let octo_beats = super::caller_checks::is_true(call.param("octoBeats"));
+        state.heart_acquisition_coordinator.queue_play_from_stream(
             &ListeningPlays::player_key(&who, play.address, call.param("c")),
             play.provider,
             play.external_id,
@@ -804,6 +807,8 @@ async fn start_play_acquisition(
             Some(play.id),
             Some(&who),
             heard,
+            octo_play,
+            octo_beats,
         );
     }
     if lossless && let Some(target) = state.family_write_gate.play_target(Some(&who)) {
@@ -913,7 +918,9 @@ async fn play_external(
             return Ok::<(), anyhow::Error>(());
         }
         let who = signed_in_user(state, call).await.map_err(anyhow::Error::new)?;
-        state.heart_acquisition_coordinator.queue_play_from(
+        let octo_play = call.param_opt("octoPlay");
+        let octo_beats = super::caller_checks::is_true(call.param("octoBeats"));
+        state.heart_acquisition_coordinator.queue_play_from_stream(
             &ListeningPlays::player_key(&who, address, call.param("c")),
             provider,
             external_id,
@@ -921,6 +928,8 @@ async fn play_external(
             Some(id),
             Some(&who),
             heard,
+            octo_play,
+            octo_beats,
         );
         Ok(())
     };

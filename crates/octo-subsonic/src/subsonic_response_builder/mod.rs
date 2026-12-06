@@ -234,6 +234,29 @@ pub fn with_stream_versions_extensions(reply: SubsonicReply, format: &str, may_p
     }
 }
 
+/// octoPlaybackReport: marks stream requests (`octoBeats=1`) and answers marked `reportPlayback`
+/// calls with `octoListening` so Listen first counts real playing time. Listed for every caller.
+pub const PLAYBACK_REPORT_EXTENSION: &str = "octoPlaybackReport";
+pub const PLAYBACK_REPORT_EXTENSION_VERSION: i32 = 1;
+
+/// A getOpenSubsonicExtensions answer (already merged with Octo's own) with
+/// [`PLAYBACK_REPORT_EXTENSION`] added. A failed or unreadable answer goes out as it came.
+pub fn with_playback_report_extension(reply: SubsonicReply, format: &str) -> SubsonicReply {
+    const OWN: &[(&str, &[i32])] = &[(PLAYBACK_REPORT_EXTENSION, &[PLAYBACK_REPORT_EXTENSION_VERSION])];
+    let merged = if format.eq_ignore_ascii_case("json") {
+        merge_extensions_json(&reply.body, OWN)
+    } else {
+        merge_extensions_xml(&reply.body, OWN)
+    };
+    let Some(text) = merged else {
+        return reply;
+    };
+    SubsonicReply {
+        body: text.into_bytes(),
+        ..reply
+    }
+}
+
 /// Fields only a file in the library can truthfully have: an outside row never carries `path`
 /// or `created`, and carries `size` only when the stream's exact size is known.
 pub const FILE_ONLY_FIELDS: &[&str] = &["path", "size", "created"];
@@ -352,6 +375,21 @@ impl SubsonicResponseBuilder {
             return self.create_json_response(json!({ "status": "ok", "version": SUBSONIC_VERSION }));
         }
         SubsonicReply::xml(&envelope("ok").child(subsonic_element(element_name)))
+    }
+
+    /// Creates an ok answer to an Octo-marked `reportPlayback` call, telling the app whether the
+    /// server is still counting playing time for that song (`octoListening`).
+    pub fn create_playback_report_response(&self, format: &str, listening: bool) -> SubsonicReply {
+        if format.eq_ignore_ascii_case("json") {
+            return self.create_json_response(json!({
+                "status": "ok",
+                "version": SUBSONIC_VERSION,
+                "octoListening": listening
+            }));
+        }
+        SubsonicReply::xml(
+            &envelope("ok").child(subsonic_element("reportPlayback").attr("octoListening", listening)),
+        )
     }
 
     /// Creates an ok response with a single element carrying string child fields,

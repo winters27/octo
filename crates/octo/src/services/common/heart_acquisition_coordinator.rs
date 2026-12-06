@@ -1323,10 +1323,9 @@ impl HeartAcquisitionCoordinator {
     }
 
     /// [`Self::queue_play_heard`] from `player` ([`ListeningPlays::player_key`]). The play is a
-    /// new song on that player, which ends the wait of the song it played before. With
-    /// DownloadOnPlayAfterSeconds set, its download waits until it has played that long (half
-    /// the song at most, when its length is known), and is dropped when the player starts
-    /// another song first or scrobbles a skip; its album goes to Lidarr at once, as always.
+    /// new song on that player, which ends the wait of the song it played before (unless
+    /// `octo_beats` is set). With DownloadOnPlayAfterSeconds set, its download waits until it has
+    /// played that long (half the song at most, when its length is known).
     #[allow(clippy::too_many_arguments)] // the play's facts, who played it and what it played
     pub fn queue_play_from(
         self: &Arc<Self>,
@@ -1338,8 +1337,38 @@ impl HeartAcquisitionCoordinator {
         owner: Option<&str>,
         heard: Option<HeardRecord>,
     ) {
+        self.queue_play_from_stream(
+            player,
+            provider,
+            external_id,
+            requested_by,
+            client_id,
+            owner,
+            heard,
+            None,
+            false,
+        );
+    }
+
+    /// [`Self::queue_play_from`] carrying the stream request's `octoPlay` token and `octoBeats`
+    /// marker so players that report playback count real playing time.
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_play_from_stream(
+        self: &Arc<Self>,
+        player: &str,
+        provider: &str,
+        external_id: &str,
+        requested_by: Option<&str>,
+        client_id: Option<&str>,
+        owner: Option<&str>,
+        heard: Option<HeardRecord>,
+        octo_play: Option<&str>,
+        octo_beats: bool,
+    ) {
         let song = client_id.unwrap_or(external_id).to_string();
-        self.listening.started(player, &song);
+        if !octo_beats {
+            self.listening.started(player, &song);
+        }
         let settings = self.settings.current().subsonic.clone();
         let lossless = self.extras.frozen_lossless.unwrap_or(false);
         let wait = settings
@@ -1349,6 +1378,13 @@ impl HeartAcquisitionCoordinator {
             self.queue_play_heard(provider, external_id, requested_by, client_id, owner, heard);
             return;
         };
+        if self
+            .family
+            .get()
+            .is_some_and(|family| family.gate.play_target(owner).is_none())
+        {
+            return;
+        }
         let wait = self.listening_wait(external_id, wait);
         self.queue_play_as(
             provider,
@@ -1360,7 +1396,14 @@ impl HeartAcquisitionCoordinator {
             heard.clone(),
             PlayParts::LidarrOnly,
         );
-        let Some(ticket) = self.listening.hold(player, &song, wait) else {
+        if self.play_source().is_none() {
+            return;
+        }
+        let who = owner.unwrap_or("");
+        let Some(ticket) = self
+            .listening
+            .hold_play(player, who, &song, octo_play, heard, wait, octo_beats)
+        else {
             return;
         };
         info!(
@@ -1371,9 +1414,9 @@ impl HeartAcquisitionCoordinator {
         let (provider, external_id, requested_by) = owned3(provider, external_id, requested_by);
         let (client_id, owner) = (client_id.map(str::to_string), owner.map(str::to_string));
         tokio::spawn(async move {
-            if !ticket.listened().await {
+            let Some(heard) = ticket.listened_heard().await else {
                 return;
-            }
+            };
             info!("Download on play: {provider}:{external_id} was listened to; its download starts");
             coordinator.queue_play_as(
                 &provider,
