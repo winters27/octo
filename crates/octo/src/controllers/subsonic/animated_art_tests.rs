@@ -65,7 +65,7 @@ fn covers(settings: Arc<SettingsStore>, video: Option<&str>) -> Arc<AnimatedArt>
     })
 }
 
-fn state_for(mode: &str, navidrome: &MockServer, video: Option<&str>) -> AppState {
+fn state_for(mode: &str, navidrome: &MockServer, video: Option<&str>) -> octo_gate_ticket::Guarded<AppState> {
     state_with(with_mode(&navidrome.uri(), mode), |inner| {
         inner.animated_art = covers(inner.settings.clone(), video);
     })

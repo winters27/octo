@@ -2,6 +2,12 @@
 //! per request, the name the take-back acts as, what it leaves to the blocks that ran before it,
 //! and stars that race an unstar.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -176,7 +182,7 @@ struct Seen {
 /// The app over the stand-in, with hearts going down a YouTube-only song chain (so a chain queues
 /// its request at once and waits on it) and the handler's Lidarr follows read from `lidarr`.
 struct Rig {
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
     navidrome: MockServer,
     stand: Stand,
@@ -356,9 +362,9 @@ impl Rig {
             .expect("a request");
         request.extensions_mut().insert(caller);
         let response = if unstarring {
-            unstar_handler(State(self.state.clone()), request).await
+            unstar_handler(State((*self.state).clone()), request).await
         } else {
-            star_handler(State(self.state.clone()), request)
+            star_handler(State((*self.state).clone()), request)
                 .await
                 .expect("answered")
         };

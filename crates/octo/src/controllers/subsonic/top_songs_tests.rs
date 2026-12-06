@@ -154,7 +154,7 @@ async fn harness_over(charts: &str, discovery: bool, apple_url: Option<String>) 
     );
     Harness {
         app: app(&state),
-        _state: state,
+        _state: (*state).clone(),
         navidrome,
         _apple: apple,
         _deezer: deezer,

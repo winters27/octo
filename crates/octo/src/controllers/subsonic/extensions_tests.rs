@@ -1,6 +1,12 @@
 //! getAcquisitions, getOpenSubsonicExtensions, getLibraryActions, getUpgrades and libraryAction
 //! as the Octo app sees them through the Subsonic API, plus the stars that feed getAcquisitions.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::path::{Path, PathBuf};
 
 use octo_core::settings::{
@@ -145,7 +151,7 @@ impl Respond for AcquisitionNavidrome {
 }
 
 struct AcquisitionApp {
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
     navidrome: MockServer,
     _directory: tempfile::TempDir,
@@ -995,7 +1001,7 @@ impl Respond for LibraryNavidrome {
 /// A real executor, resolver and quarantine over a temporary music folder. Library actions
 /// are on, real (no dry run), Delete is on and alice is allowed, unless a test says otherwise.
 struct LibraryApp {
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
     navidrome: MockServer,
     directory: tempfile::TempDir,

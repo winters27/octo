@@ -64,9 +64,9 @@ fn log() -> &'static Capture {
     })
 }
 
-fn app() -> App {
+fn app() -> octo_gate_ticket::Guarded<App> {
     let routes = RouteSet::new().subsonic("ping", get(|| async { "pong" }));
-    build_with(AppState::for_tests(AppSettings::default()), routes)
+    AppState::for_tests(AppSettings::default()).map(|state| build_with(state, routes))
 }
 
 fn secret() -> String {
@@ -80,7 +80,8 @@ async fn request(uri: &str, marker: &str) -> (StatusCode, Vec<String>, String) {
         .header("Host", "octo.test")
         .body(Body::empty())
         .expect("request");
-    let res = app().oneshot(req).await.expect("infallible");
+    let app = app();
+    let res = (*app).clone().oneshot(req).await.expect("infallible");
     let status = res.status();
     res.into_body().collect().await.expect("body");
     let text = String::from_utf8_lossy(&log.0.lock().expect("capture lock")).into_owned();

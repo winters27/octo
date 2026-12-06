@@ -77,7 +77,7 @@ fn post_drop_violation_aborts_child_process_with_thread_name() {
 
 #[tokio::test]
 async fn app_state_wires_shared_gate_parts_to_write_gate_and_own_library() {
-    let state = AppState::for_tests_guarded(AppSettings::default());
+    let state = AppState::for_tests(AppSettings::default());
     let app_parts = state.gate_parts();
 
     // LibraryWriteGate exposes the same GateParts and shares the underlying RwLock.
@@ -102,10 +102,11 @@ async fn app_state_wires_shared_gate_parts_to_write_gate_and_own_library() {
     drop(job);
     assert!(LocksRef::from_unlocked(&u).try_write_share().is_some());
 
-    // Holding PLACEMENT blocks Locks::placement via the shared Arc<Mutex<()>>.
-    let legacy_place = PLACEMENT.lock().await;
+    // Holding PLACEMENT::placing through LocksRef blocks a second placement take.
+    let u2 = TestGate::mint_unlocked_with(app_parts.locks.clone());
+    let placing = PLACEMENT.placing(LocksRef::from_unlocked(&u2)).await;
     assert!(LocksRef::from_unlocked(&u).try_placement_lock().is_none());
-    drop(legacy_place);
+    drop(placing);
     assert!(LocksRef::from_unlocked(&u).try_placement_lock().is_some());
 
     // Shutting down AppState's lifetime token stops the gate cleanly.

@@ -23,7 +23,7 @@ const STUDIO: &str = "28982738-0000-4000-8000-000000000001";
 
 struct Setup {
     _dir: tempfile::TempDir,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
     token: String,
 }
@@ -131,7 +131,7 @@ fn setup(actions: LibraryActionSettings) -> Setup {
     });
     let token = state.browse_sessions.create("admin");
     Setup {
-        app: app(state.clone()),
+        app: app((*state).clone()),
         state,
         token,
         _dir: dir,

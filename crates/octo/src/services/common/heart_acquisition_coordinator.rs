@@ -3793,6 +3793,10 @@ impl HeartAcquisitionCoordinator {
                 let _ = tx.send(res);
             });
             let mut guard = AbortOnDrop(Some(handle));
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "top-level trait-boundary wrapper awaiting its own spawned root task; callers hold no gated guard"
+            )]
             let res = rx.wait_raw().await.expect("root task completed");
             guard.0 = None;
             match res {

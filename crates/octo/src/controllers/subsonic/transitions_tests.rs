@@ -51,7 +51,7 @@ async fn navidrome() -> MockServer {
 
 struct Harness {
     app: App,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     library: Arc<FakeLibrary>,
     files: tempfile::TempDir,
     _navidrome: MockServer,

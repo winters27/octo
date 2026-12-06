@@ -363,7 +363,7 @@ impl UnratedCount for FakeUnrated {
 
 struct Fam {
     app: App,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     nd: MockServer,
     accounts: Arc<FakeAccounts>,
     folders: Arc<FakeFolders>,
@@ -614,7 +614,7 @@ async fn fam_on(change: impl FnOnce(&mut AppSettings), sign_in: Option<&str>, sh
         hooks.unrated = Arc::new(FakeUnrated);
     });
     let app = build_with(
-        state.clone(),
+        (*state).clone(),
         app_routes(&StaticAssets::load(&StaticRoots::from_env())),
     );
     Fam {

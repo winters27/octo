@@ -2,6 +2,12 @@
 //! member's download gets the shared library the song however that download ends, a waiter is
 //! woken by an end that lands while it looks at the record, and a stopped walk stops waiting.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -253,8 +259,14 @@ async fn a_shared_walk_that_meets_a_members_download_a_shared_asker_joined_takes
 
     let owner = star(&AcquisitionTarget::Shared, "owner");
     held.go();
-    let alexs = member.wait().await.expect("landed for alex");
-    let owners = owner.wait().await.expect("landed for the owner");
+    let alexs = member
+        .wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+        .await
+        .expect("landed for alex");
+    let owners = owner
+        .wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+        .await
+        .expect("landed for the owner");
     assert_eq!(alexs, owners, "one request");
     assert!(in_music(&family, "mp3"), "settled into the shared library");
     at_the_wait.go_on.add_permits(8);

@@ -23,6 +23,10 @@ use octo_core::common::Clock;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[allow(
+    clippy::disallowed_types,
+    reason = "internal ffmpeg build and seek permit notifications, never under a gated lock"
+)]
 use tokio::sync::{Notify, watch};
 use tracing::{info, warn};
 
@@ -418,6 +422,7 @@ impl ConvertedCopies {
     ) -> Arc<Self> {
         let unrooted = UNROOTED.allow(&folder);
         #[allow(
+            clippy::disallowed_types,
             clippy::disallowed_methods,
             reason = "internal ffmpeg build and seek permit notifications, never under a gated lock"
         )]

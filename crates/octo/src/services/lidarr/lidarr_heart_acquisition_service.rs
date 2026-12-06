@@ -58,7 +58,7 @@ use crate::services::fingerprint::music_brainz_client::{
 };
 use crate::services::gate::{
     DeadlineEnd, Exit, GateCancel, GateParts, Locks, LoopOutcome, PlacementGate, RootFileError, RootSend,
-    Target, TargetSet, UNROOTED, Unlocked, gated_fs, unrooted,
+    Target, TargetSet, UNROOTED, Unlocked, gated_fs,
 };
 use crate::services::i_download_service::IDownloadService;
 use crate::services::i_music_metadata_service::IMusicMetadataService;
@@ -367,6 +367,7 @@ struct PutBacks {
 
 impl Default for PutBacks {
     #[allow(
+        clippy::disallowed_types,
         clippy::disallowed_methods,
         reason = "a worker's own wake, awaited at its top holding nothing"
     )]
@@ -3702,7 +3703,7 @@ impl Inner {
                 .await;
         }
         let _allow = UNROOTED.allow(path);
-        match unrooted(path, |p| {
+        match gated_fs::unrooted(path, |p| {
             if !p.is_file() {
                 return Ok(!p.exists());
             }
@@ -3786,18 +3787,20 @@ impl Inner {
             drop(unrooted_guards);
             return res;
         }
+        let dir_p = dir.to_path_buf();
         let from_p = from.to_path_buf();
         let to_p = to.to_path_buf();
-        let res = unrooted(dir, move |dir_p| {
-            std::fs::create_dir_all(dir_p)?;
-            if std::fs::rename(&from_p, &to_p).is_err() {
-                std::fs::copy(&from_p, &to_p)?;
-                std::fs::remove_file(&from_p)?;
+        let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            gated_fs::unrooted_create_dir_all(&dir_p).map_err(|err| err.to_string())?;
+            if gated_fs::unrooted_rename(&from_p, &to_p).is_err() {
+                gated_fs::unrooted_copy(&from_p, &to_p).map_err(|err| err.to_string())?;
+                gated_fs::unrooted_remove_file(&from_p).map_err(|err| err.to_string())?;
             }
             Ok(())
         })
         .await
-        .map_err(|err| err.to_string());
+        .map_err(|err| err.to_string())
+        .and_then(|inner| inner);
         drop(unrooted_guards);
         res
     }

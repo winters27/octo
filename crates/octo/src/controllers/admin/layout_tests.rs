@@ -13,7 +13,7 @@ use crate::app::AppState;
 async fn preview(body: &str) -> Value {
     let state = AppState::for_tests(AppSettings::default());
     let reply = send(
-        &app(state),
+        &app((*state).clone()),
         Method::POST,
         "/api/admin/layout/preview",
         &[("X-Octo-Admin", "1")],

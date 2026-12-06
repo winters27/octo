@@ -694,7 +694,7 @@ mod playing_length_tests {
             dir.path().to_path_buf(),
         ));
         checker.set_wait(Target::MusicRoot, "Offline at start.", false);
-        let state = AppState::for_tests_with_guarded(
+        let state = AppState::for_tests_with(
             AppSettings::default(),
             TestServices {
                 raw_settings: vec![(

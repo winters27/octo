@@ -270,7 +270,7 @@ async fn settle_next_to_music_refuses_to_write_when_music_root_gate_is_closed() 
 
     let mut settings = AppSettings::default();
     settings.subsonic.auto_detect_download_path = false;
-    let state = AppState::for_tests_with_guarded(
+    let state = AppState::for_tests_with(
         settings,
         TestServices {
             raw_settings: vec![(

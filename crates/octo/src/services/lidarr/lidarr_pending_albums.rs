@@ -18,6 +18,10 @@ use octo_core::lidarr::lidarr_client::LidarrReleaseChoice;
 use octo_core::lidarr::{LidarrError, LidarrImportedTrack};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+#[allow(
+    clippy::disallowed_types,
+    reason = "store change wake notification reviewed at each use site"
+)]
 use tokio::sync::Notify;
 use tracing::warn;
 

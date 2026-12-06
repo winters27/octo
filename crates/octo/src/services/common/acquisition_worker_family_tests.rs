@@ -1,6 +1,12 @@
 //! The worker with the family pool: a member's request is placed in the pool, everyone who
 //! joined while it ran gets a link, and a request nobody in the family made goes as always.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -266,8 +272,17 @@ async fn a_member_who_joins_while_it_runs_gets_a_link_too() {
     crate::services::common::test_fakes::until(|| !rig.downloads.places.lock().is_empty()).await;
     let sam = for_member(&rig, "sam");
     rig.release.send(true).expect("released");
-    let path = alex.wait().await.expect("landed");
-    assert_eq!(sam.wait().await.expect("landed"), path, "one download");
+    let path = alex
+        .wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+        .await
+        .expect("landed");
+    assert_eq!(
+        sam.wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+            .await
+            .expect("landed"),
+        path,
+        "one download"
+    );
     assert_eq!(
         rig.downloads.places.lock().as_slice(),
         [Some(AcquisitionPlace {
@@ -301,7 +316,7 @@ async fn a_request_nobody_in_the_family_made_goes_as_always() {
             false,
             None,
         )
-        .wait()
+        .wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
         .await
         .expect("landed");
     assert_eq!(path, format!("{}/Artist/Album/1.flac", rig.world.music()));
@@ -352,9 +367,26 @@ async fn a_member_heart_joining_the_owners_download_gets_a_pool_copy() {
     rig.release.send(true).expect("released");
 
     let shared = format!("{}/Artist/Album/1.flac", rig.world.music());
-    assert_eq!(owner.wait().await.expect("landed"), shared, "it stays shared");
-    assert_eq!(alex.wait().await.expect("landed"), shared);
-    assert_eq!(sam.wait().await.expect("landed"), shared);
+    assert_eq!(
+        owner
+            .wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+            .await
+            .expect("landed"),
+        shared,
+        "it stays shared"
+    );
+    assert_eq!(
+        alex.wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+            .await
+            .expect("landed"),
+        shared
+    );
+    assert_eq!(
+        sam.wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+            .await
+            .expect("landed"),
+        shared
+    );
     assert_eq!(rig.downloads.places.lock().as_slice(), [None], "one download");
     assert!(std::path::Path::new(&shared).is_file());
 
@@ -382,8 +414,19 @@ async fn a_member_heart_that_sees_the_shared_library_gets_no_copy() {
     rig.release.send(true).expect("released");
 
     let shared = format!("{}/Artist/Album/1.flac", rig.world.music());
-    assert_eq!(owner.wait().await.expect("landed"), shared);
-    assert_eq!(alex.wait().await.expect("landed"), shared);
+    assert_eq!(
+        owner
+            .wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+            .await
+            .expect("landed"),
+        shared
+    );
+    assert_eq!(
+        alex.wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+            .await
+            .expect("landed"),
+        shared
+    );
     assert!(rig.world.pool.store().list().is_empty(), "nothing in the pool");
     let link = format!("{}/alex/Artist/Album/1.flac", rig.world.members());
     assert!(std::fs::symlink_metadata(&link).is_err(), "no copy of their own");
@@ -448,7 +491,10 @@ async fn a_download_a_walk_took_before_it_was_settled_lands_where_the_file_is_no
     );
     assert!(handed.iter().all(|path| std::path::Path::new(path).is_file()));
 
-    let landed = alex.wait().await.expect("landed");
+    let landed = alex
+        .wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+        .await
+        .expect("landed");
     assert_eq!(landed, shared, "the request finishes where the file is now");
     assert!(std::path::Path::new(&landed).is_file());
     rig.stopping.cancel();
@@ -466,7 +512,9 @@ async fn a_row_waiting_on_a_file_a_walk_took_into_the_shared_library_ends_where_
     open_rows(&rig, &["alex"]);
     let alex = for_member(&rig, "alex");
     rig.release.send(true).expect("released");
-    alex.wait().await.expect("landed");
+    alex.wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+        .await
+        .expect("landed");
     assert!(heard.lock().is_empty(), "Navidrome has shown nothing yet");
     gate.send(true).expect("opened");
 
@@ -571,7 +619,10 @@ async fn members_who_cannot_see_the_shared_library_end_with_their_own_copies_of_
     let sam = for_member(&rig, "sam");
     rig.release.send(true).expect("released");
     for request in [owner, alex, sam] {
-        request.wait().await.expect("landed");
+        request
+            .wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+            .await
+            .expect("landed");
     }
 
     crate::services::common::test_fakes::until(|| heard.lock().len() == 3).await;
@@ -612,7 +663,10 @@ async fn a_member_who_cannot_see_the_library_a_download_landed_in_keeps_their_wa
     open_rows(&rig, &["winters", "alex"]);
     let owner = for_owner(&rig);
     rig.release.send(true).expect("released");
-    owner.wait().await.expect("landed");
+    owner
+        .wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+        .await
+        .expect("landed");
 
     crate::services::common::test_fakes::until(|| !heard.lock().is_empty()).await;
     assert_eq!(
@@ -641,8 +695,12 @@ async fn a_member_who_joins_another_members_pool_download_ends_once_they_have_th
     crate::services::common::test_fakes::until(|| !rig.downloads.places.lock().is_empty()).await;
     let sam = for_member(&rig, "sam");
     rig.release.send(true).expect("released");
-    alex.wait().await.expect("landed");
-    sam.wait().await.expect("landed");
+    alex.wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+        .await
+        .expect("landed");
+    sam.wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+        .await
+        .expect("landed");
 
     crate::services::common::test_fakes::until(|| heard.lock().len() == 2).await;
     assert_eq!(
@@ -669,8 +727,13 @@ async fn an_owner_who_joins_a_members_pool_download_ends_in_the_shared_library()
     crate::services::common::test_fakes::until(|| !rig.downloads.places.lock().is_empty()).await;
     let owner = for_owner(&rig);
     rig.release.send(true).expect("released");
-    alex.wait().await.expect("landed");
-    owner.wait().await.expect("landed");
+    alex.wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+        .await
+        .expect("landed");
+    owner
+        .wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+        .await
+        .expect("landed");
 
     crate::services::common::test_fakes::until(|| heard.lock().len() == 2).await;
     assert_eq!(
@@ -697,8 +760,13 @@ async fn an_owner_whose_landing_is_judged_after_the_pool_moved_the_file_still_en
     crate::services::common::test_fakes::until(|| !rig.downloads.places.lock().is_empty()).await;
     let owner = for_owner(&rig);
     rig.release.send(true).expect("released");
-    alex.wait().await.expect("landed");
-    owner.wait().await.expect("landed");
+    alex.wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+        .await
+        .expect("landed");
+    owner
+        .wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+        .await
+        .expect("landed");
     assert!(heard.lock().is_empty(), "Navidrome has shown nothing yet");
     gate.send(true).expect("opened");
 
@@ -731,8 +799,13 @@ async fn a_member_who_did_not_join_does_not_wait_on_the_link_of_a_file_the_pool_
     crate::services::common::test_fakes::until(|| !rig.downloads.places.lock().is_empty()).await;
     let owner = for_owner(&rig);
     rig.release.send(true).expect("released");
-    alex.wait().await.expect("landed");
-    owner.wait().await.expect("landed");
+    alex.wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+        .await
+        .expect("landed");
+    owner
+        .wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+        .await
+        .expect("landed");
     assert!(heard.lock().is_empty(), "Navidrome has shown nothing yet");
     gate.send(true).expect("opened");
 
@@ -786,8 +859,13 @@ async fn a_file_the_pool_moved_is_told_once_and_a_scan_is_asked_for_it_once() {
     crate::services::common::test_fakes::until(|| !rig.downloads.places.lock().is_empty()).await;
     let owner = for_owner(&rig);
     rig.release.send(true).expect("released");
-    alex.wait().await.expect("landed");
-    owner.wait().await.expect("landed");
+    alex.wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+        .await
+        .expect("landed");
+    owner
+        .wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+        .await
+        .expect("landed");
 
     let shared_root = format!("{}/", rig.world.music());
     let asked_there = || {

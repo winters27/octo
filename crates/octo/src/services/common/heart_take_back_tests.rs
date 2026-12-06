@@ -1,6 +1,12 @@
 //! The heart book: its runs, marks and arrival numbers, the cleaner's channel, and the test seams
 //! every other take-back test waits on.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use tokio::sync::mpsc::error::TryRecvError;

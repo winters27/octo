@@ -2,6 +2,12 @@
 //! library ids, a library service that records scans and mappings, stars that are only
 //! remembered, and the pool over all of it.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;

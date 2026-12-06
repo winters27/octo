@@ -34,6 +34,10 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
+#[allow(
+    clippy::disallowed_types,
+    reason = "per-client Mornye concurrency waiter; Pass Mornye checks MusicRoot before taking slot and drops slot before any re-check"
+)]
 use tokio::sync::Notify;
 
 use crate::services::common::MusicFolder;
@@ -155,6 +159,7 @@ impl SpotiflacClient {
     /// The same, asking about a job this often (tests ask quickly).
     pub fn with_poll_interval(settings: Arc<SettingsStore>, poll_interval: Duration) -> SpotiflacClient {
         #[allow(
+            clippy::disallowed_types,
             clippy::disallowed_methods,
             reason = "per-client Mornye concurrency waiter; Pass Mornye checks MusicRoot before taking slot and drops slot before any re-check"
         )]

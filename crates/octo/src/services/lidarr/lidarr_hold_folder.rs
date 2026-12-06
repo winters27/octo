@@ -46,7 +46,6 @@ use crate::services::common::{AcquisitionHeld, AcquisitionPlace, GateLedger};
 use crate::services::fingerprint::download_verification_service::LabelSource;
 use crate::services::gate::{
     Exit, GateCancel, LoopOutcome, PassSet, RootFileError, TargetSet, UNROOTED, gated_fs, normalize_lexical,
-    unrooted,
 };
 use crate::services::lidarr::LidarrImport;
 use crate::services::lidarr::lidarr_pending_albums::{HELD_FOR_LIDARR, HeldTrack, PendingAlbum, SongGate};
@@ -686,20 +685,18 @@ impl Inner {
             drop(unrooted_guards);
             return res;
         }
+        let folder_p = folder.to_path_buf();
         let from_p = from.to_path_buf();
         let to_p = to.to_path_buf();
         let stop_p = stop_at.to_path_buf();
-        let res = unrooted(folder, move |dir_p| {
-            std::fs::create_dir_all(dir_p)?;
+        let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            gated_fs::unrooted_create_dir_all(&folder_p).map_err(|err| err.to_string())?;
             if to_p.exists() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    "hold destination already exists",
-                ));
+                return Err("hold destination already exists".into());
             }
-            if std::fs::rename(&from_p, &to_p).is_err() {
-                std::fs::copy(&from_p, &to_p)?;
-                std::fs::remove_file(&from_p)?;
+            if gated_fs::unrooted_rename(&from_p, &to_p).is_err() {
+                gated_fs::unrooted_copy(&from_p, &to_p).map_err(|err| err.to_string())?;
+                gated_fs::unrooted_remove_file(&from_p).map_err(|err| err.to_string())?;
             }
             if let Some(parent) = from_p.parent() {
                 let stop = normalize_lexical(&stop_p).path;
@@ -708,7 +705,11 @@ impl Inner {
                     let empty = std::fs::read_dir(&cur)
                         .ok()
                         .is_some_and(|mut it| it.next().is_none());
-                    if !empty || std::fs::remove_dir(&cur).is_err() {
+                    if !empty {
+                        break;
+                    }
+                    let _allow_cur = UNROOTED.allow(&cur);
+                    if gated_fs::unrooted_sync(&cur, |p| std::fs::remove_dir(p)).is_err() {
                         break;
                     }
                     let Some(next) = cur.parent() else {
@@ -720,7 +721,8 @@ impl Inner {
             Ok(())
         })
         .await
-        .map_err(|err| err.to_string());
+        .map_err(|err| err.to_string())
+        .and_then(|inner| inner);
         drop(unrooted_guards);
         res
     }
@@ -808,15 +810,13 @@ impl Inner {
         }
         let _allow_folder = UNROOTED.allow(&folder);
         let _allow_parent = parent.as_ref().map(|p| UNROOTED.allow(p));
-        let _ = unrooted(&folder, move |dir| {
-            if std::fs::remove_dir(dir).is_ok()
-                && let Some(parent) = parent
-            {
-                let _ = std::fs::remove_dir(parent);
-            }
-            Ok(())
-        })
-        .await;
+        if gated_fs::unrooted(&folder, |dir| std::fs::remove_dir(dir))
+            .await
+            .is_ok()
+            && let Some(parent) = parent
+        {
+            let _ = gated_fs::unrooted(&parent, |p| std::fs::remove_dir(p)).await;
+        }
     }
 
     /// After a restart: a hold folder no pending entry names is left from a pick that is over, so
@@ -922,14 +922,14 @@ impl Inner {
             return;
         }
         let _allow = UNROOTED.allow(&root);
-        let _ = unrooted(&root, move |root_p| {
+        let _ = gated_fs::unrooted(&root, move |root_p| {
             let Ok(folders) = std::fs::read_dir(root_p) else {
                 return Ok(());
             };
             for folder in folders.flatten() {
                 let name = folder.file_name().to_string_lossy().into_owned();
                 if folder.path().is_dir() && !listed.contains(&name) {
-                    match std::fs::remove_dir_all(folder.path()) {
+                    match std::fs::remove_dir_all(root_p.join(folder.file_name())) {
                         Ok(()) => info!("Removed the hold folder of a Lidarr pick that is over: {name}"),
                         Err(e) => warn!(
                             "Could not remove the hold folder {}: {e}",

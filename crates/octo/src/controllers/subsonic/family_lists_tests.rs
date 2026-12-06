@@ -233,7 +233,7 @@ impl PlaylistAddRequests for HeardAdditions {
 struct Fixture {
     _server: MockServer,
     _dir: TempDir,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
 }
 
@@ -359,7 +359,7 @@ async fn fixture_with(enabled: bool, change: impl FnOnce(&mut FamilySettings)) -
         });
     }
     assert_eq!(state.library_index.refresh().await.expect("read"), SONGS.len());
-    let app = build_with(state.clone(), super::routes());
+    let app = build_with((*state).clone(), super::routes());
     Fixture {
         _server: server,
         _dir: dir,

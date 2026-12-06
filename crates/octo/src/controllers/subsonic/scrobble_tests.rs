@@ -5,6 +5,12 @@
 //! every call's signature, as the real one does; the scrobble and ListenBrainz services are
 //! pointed at them.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -237,7 +243,7 @@ struct Fixture {
     _navidrome: MockServer,
     listen_brainz: MockServer,
     last_fm: Arc<FakeLastFm>,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
 }
 

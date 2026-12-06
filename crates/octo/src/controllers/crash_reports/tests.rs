@@ -35,7 +35,7 @@ const LIST: &str = "/api/admin/crash-reports";
 
 struct Crash {
     app: App,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     nd: MockServer,
     clock: Arc<Mutex<DateTime<Utc>>>,
     dir: tempfile::TempDir,
@@ -184,7 +184,7 @@ async fn crash_with(
     assert!(state.family_vault.create_key_if_missing().expect("a key"));
     state.family_store.set_owner("winters");
     state.family_store.upsert_member(member(&state, "alex", false));
-    let router = app(state.clone());
+    let router = app((*state).clone());
     Crash {
         app: router,
         state,

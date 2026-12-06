@@ -2,6 +2,12 @@
 //! because Navidrome scrobbles those itself and a second copy would count every play twice.
 //! Everything here talks to [`FakeLastFm`]; no test reaches the real Last.fm.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

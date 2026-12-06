@@ -4,6 +4,12 @@
 //! reread trickle (racy rows, parse-deadline retries, stale keys); the quick-scan, hold and probe
 //! timers.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "scanner worker wake and settings watch; holds no gate lock"
+)]
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::hash::Hash;

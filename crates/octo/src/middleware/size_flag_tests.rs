@@ -87,7 +87,7 @@ async fn call(state: &AppState, method: Method, uri: &str, user_agent: Option<&s
     }
 }
 
-fn state() -> AppState {
+fn state() -> octo_gate_ticket::Guarded<AppState> {
     AppState::for_tests(AppSettings::default())
 }
 

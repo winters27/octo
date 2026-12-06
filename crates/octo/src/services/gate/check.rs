@@ -18,6 +18,10 @@ use octo_core::settings::SettingsStore;
 use octo_gate_ticket::{Beside, RootSignal, TicketCell, ViolationLog};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
+#[allow(
+    clippy::disallowed_types,
+    reason = "gate internal probe wake notifications and single-flight check answer watch"
+)]
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -794,9 +798,14 @@ impl TargetSlot {
             reason = "gate internal generation watch and probe notifications"
         )]
         let (generation, _rx) = watch::channel(0u64);
-        #[allow(clippy::disallowed_methods, reason = "gate internal probe wake notification")]
+        #[allow(
+            clippy::disallowed_types,
+            clippy::disallowed_methods,
+            reason = "gate internal probe wake notification"
+        )]
         let wake_loop = Arc::new(Notify::new());
         #[allow(
+            clippy::disallowed_types,
             clippy::disallowed_methods,
             reason = "gate internal probe watch-event notification"
         )]
@@ -1476,6 +1485,10 @@ impl PlacementGate {
             };
         }
 
+        #[allow(
+            clippy::disallowed_types,
+            reason = "gate internal single-flight check answer watch"
+        )]
         let mut remaining_rxs: Vec<Option<(Target, watch::Receiver<Option<FlightOutcome>>)>> = targets
             .iter()
             .map(|t| Some((t, self.start_or_join_flight(t))))
@@ -1742,6 +1755,10 @@ impl PlacementGate {
         }
     }
 
+    #[allow(
+        clippy::disallowed_types,
+        reason = "gate internal single-flight check answer watch"
+    )]
     fn start_or_join_flight(self: &Arc<Self>, target: Target) -> watch::Receiver<Option<FlightOutcome>> {
         let slot = self.slot(target);
         let mut core = slot.core.lock();

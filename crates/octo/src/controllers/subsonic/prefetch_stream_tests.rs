@@ -28,7 +28,7 @@ const FLAC: &[u8] = b"fLaC-the-whole-song";
 const PREVIEW: &[u8] = &[1, 2, 3];
 
 struct World {
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     _navidrome: MockServer,
     folder: tempfile::TempDir,
     streams: Arc<FakeStreams>,
@@ -266,7 +266,7 @@ async fn a_caller_whose_audio_has_a_ceiling_gets_the_preview() {
         .expect("a request");
     request.extensions_mut().insert(caller);
     let unlocked = crate::services::gate::test_kit::TestGate::mint_unlocked_with(w.state.gate_locks.clone());
-    let response = stream(State(w.state.clone()), unlocked, request)
+    let response = stream(State((*w.state).clone()), unlocked, request)
         .await
         .expect("answered");
     let body = response.into_body().collect().await.expect("read").to_bytes();

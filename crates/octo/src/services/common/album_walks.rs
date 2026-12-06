@@ -173,7 +173,6 @@ pub struct AlbumWalks {
     io: Arc<dyn StoreIo>,
     state: Mutex<InnerState>,
     write_lock: AsyncMutex<()>,
-    write_done: tokio::sync::Notify,
     next_id: AtomicU64,
     late_load_handler: Mutex<Option<WalkLateLoadHandler>>,
 }
@@ -208,7 +207,6 @@ impl AlbumWalks {
             io,
             state: Mutex::new(state),
             write_lock: AsyncMutex::new(()),
-            write_done: tokio::sync::Notify::new(),
             next_id: AtomicU64::new(1),
             late_load_handler: Mutex::new(None),
         }
@@ -491,7 +489,6 @@ impl AlbumWalks {
                         };
                     }
                 }
-                self.write_done.notify_waiters();
                 if current_gen >= target_gen && state.flushed_gen == state.dirty_gen {
                     break;
                 }

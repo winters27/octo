@@ -1,6 +1,12 @@
 //! The trash sweep worker over real folders: on every server, over both roots, on its schedule,
 //! and through a stop.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::path::Path;
 
 use chrono::TimeDelta;

@@ -228,7 +228,7 @@ struct Fixture {
     _server: MockServer,
     upstream: Upstream,
     metadata: Arc<TestMetadata>,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
 }
 
@@ -275,7 +275,7 @@ async fn fixture(discovery: bool) -> Fixture {
         _server: server,
         upstream,
         metadata,
-        app: app(state.clone()),
+        app: app((*state).clone()),
         state,
     }
 }

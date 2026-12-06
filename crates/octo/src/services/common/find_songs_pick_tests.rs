@@ -1,6 +1,12 @@
 //! Find songs picks as they reach the queues: a second pick of a song waiting in the upgrade
 //! queue, picks no download used, and how many looks one person may run at once.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;

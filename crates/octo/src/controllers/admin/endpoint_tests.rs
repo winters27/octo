@@ -159,7 +159,7 @@ async fn admin_read_from_another_origin_carries_no_cors_headers() {
 
 /// The test state for `allowed` and `dryRun`: library actions on, Better quality on, Soulseek
 /// set up.
-fn page(allowed: bool, dry_run: bool) -> AppState {
+fn page(allowed: bool, dry_run: bool) -> octo_gate_ticket::Guarded<AppState> {
     AppState::for_tests(AppSettings {
         library_actions: LibraryActionSettings {
             enabled: true,
@@ -406,7 +406,7 @@ const RELEASES: &str = r####"
 struct UpdateFixture {
     dir: tempfile::TempDir,
     _github: MockServer,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
 }
 
 impl UpdateFixture {
@@ -445,15 +445,18 @@ impl UpdateFixture {
             running,
         );
         check.check(false).await;
-        let mut inner = Arc::into_inner(state.inner).expect("nothing else holds a test state");
-        inner.release_check = Arc::new(check);
-        inner.update_host = Arc::new(UpdateHost::for_install(&update_dir, Clock::system(), native));
+        let state = state.map(|state| {
+            let mut inner = Arc::into_inner(state.inner).expect("nothing else holds a test state");
+            inner.release_check = Arc::new(check);
+            inner.update_host = Arc::new(UpdateHost::for_install(&update_dir, Clock::system(), native));
+            AppState {
+                inner: Arc::new(inner),
+            }
+        });
         UpdateFixture {
             dir,
             _github: github,
-            state: AppState {
-                inner: Arc::new(inner),
-            },
+            state,
         }
     }
 

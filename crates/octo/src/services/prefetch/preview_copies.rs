@@ -21,6 +21,10 @@ use octo_core::soulseek::{SecondsFrom, StreamFacts};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+#[allow(
+    clippy::disallowed_types,
+    reason = "unrooted preview fill notifications and progress watch; never under a gated lock"
+)]
 use tokio::sync::{Notify, watch};
 use tracing::{info, warn};
 
@@ -504,6 +508,7 @@ impl PreviewCopies {
     ) -> Arc<Self> {
         let unrooted = UNROOTED.allow(&folder);
         #[allow(
+            clippy::disallowed_types,
             clippy::disallowed_methods,
             reason = "unrooted preview fill capacity notification, never under a gated lock"
         )]
@@ -1561,6 +1566,11 @@ impl PreviewCopies {
     /// (`mp4_streams_from_start` answers), or `max` bytes are written, or the fill ends, or
     /// `deadline` passes: a filling copy is read again each time its fill writes more. None when
     /// there is no copy or fill to read.
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "bounded wait on in-memory preview copy fill progress; holds no gate lock"
+    )]
     pub async fn told_head(
         &self,
         video_id: &str,

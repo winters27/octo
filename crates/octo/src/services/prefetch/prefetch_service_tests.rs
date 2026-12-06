@@ -2,6 +2,12 @@
 //! queues for, what DownloadOnPlay does instead, how many run beside a heart, and the worker's
 //! download into the folder.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -172,7 +178,7 @@ impl IDownloadService for AheadDownloads {
 }
 
 struct World {
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     service: Arc<PrefetchService>,
     downloads: Arc<AheadDownloads>,
     folder: tempfile::TempDir,

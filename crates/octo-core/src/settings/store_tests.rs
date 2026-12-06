@@ -1,5 +1,11 @@
 //! How the settings store layers, binds and reloads the configuration.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use super::*;
 use crate::settings::{SettingsFileWriter, StorageMode};
 

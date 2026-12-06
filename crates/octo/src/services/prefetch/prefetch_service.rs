@@ -19,6 +19,7 @@ use octo_core::common::Clock;
 use octo_core::settings::{PrefetchSettings, SettingsStore};
 use parking_lot::Mutex;
 use serde::Serialize;
+#[allow(clippy::disallowed_types, reason = "worker wakes at loop top holding nothing")]
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
@@ -222,6 +223,7 @@ impl PrefetchService {
         }
         let sources = PlaySources::new(parts.clock.clone());
         #[allow(
+            clippy::disallowed_types,
             clippy::disallowed_methods,
             reason = "worker wakes at loop top holding nothing"
         )]

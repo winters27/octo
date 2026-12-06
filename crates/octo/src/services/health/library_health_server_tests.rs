@@ -2,6 +2,12 @@
 //! words and plans the app has, and the dashboard's runs of fixes and lookups. The activity feed
 //! is tested in `controllers::admin::activity`; the lookup test checks the run here.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;

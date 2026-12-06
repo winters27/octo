@@ -1158,6 +1158,11 @@ pub fn log_unknown(state: &AppState, caller: &FamilyCaller, endpoint: &str) {
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "test harness hold points; the test body holds no gate guard at these waits"
+    )]
     use super::*;
     use octo_core::family::abilities::{Abilities, Preset, StreamCap};
     use octo_core::family::quality::{DeviceQualityMode, QualityPreference, StreamQuality};

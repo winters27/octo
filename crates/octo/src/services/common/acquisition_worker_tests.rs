@@ -1,6 +1,12 @@
 //! Parallel downloads, the worker part: the worker runs several requests only once slskd has
 //! proven it files each download in its own folder, and never more than the width.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
@@ -167,7 +173,10 @@ async fn run(width: i32, requests: usize) {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(running.downloads.started.load(Ordering::SeqCst), width);
     running.release.send_replace(true);
-    let all = futures::future::join_all(done.iter().map(|completion| completion.wait()));
+    let all = futures::future::join_all(
+        done.iter()
+            .map(|completion| completion.wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())),
+    );
     for outcome in tokio::time::timeout(Duration::from_secs(10), all)
         .await
         .expect("every request finishes")
@@ -322,9 +331,12 @@ async fn a_star_mornyes_check_kept_sends_no_failure_push_of_its_own() {
     let running = tokio::spawn(worker.run(stopping.clone()));
     for id in ["kept", "missing"] {
         let done = queue.enqueue("soulseek", id, true, false, true, None, true, None, false, None);
-        let outcome = tokio::time::timeout(Duration::from_secs(10), done.wait())
-            .await
-            .expect("the request finishes");
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            done.wait_unlocked(crate::services::gate::test_kit::leaked_unlocked()),
+        )
+        .await
+        .expect("the request finishes");
         assert!(outcome.is_err());
     }
     until({
@@ -373,9 +385,12 @@ async fn a_finished_download_ends_its_rounds_before_it_completes() {
     let completion = queue.enqueue(
         "soulseek", "song-1", true, false, true, None, true, None, false, None,
     );
-    let outcome = tokio::time::timeout(Duration::from_secs(10), completion.wait())
-        .await
-        .expect("the request finishes");
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        completion.wait_unlocked(crate::services::gate::test_kit::leaked_unlocked()),
+    )
+    .await
+    .expect("the request finishes");
     assert!(outcome.is_ok(), "{outcome:?}");
     assert_eq!(*ended.lock(), ["soulseek:song-1"]);
     drop(release);

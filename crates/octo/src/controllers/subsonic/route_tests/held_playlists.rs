@@ -571,7 +571,7 @@ pub(super) struct Fixture {
     pub _server: MockServer,
     pub _dir: TempDir,
     pub nd: FakeNd,
-    pub state: AppState,
+    pub state: octo_gate_ticket::Guarded<AppState>,
     pub app: App,
 }
 
@@ -744,7 +744,7 @@ pub(super) async fn fixture_with(family: bool, change: impl FnOnce(&mut AppSetti
         }
     }
     state.library_index.refresh().await.expect("the library reads");
-    let app = super::app(state.clone());
+    let app = super::app((*state).clone());
     Fixture {
         _server: server,
         _dir: dir,

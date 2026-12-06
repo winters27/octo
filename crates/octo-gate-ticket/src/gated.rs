@@ -5,7 +5,7 @@ use core::fmt;
 use core::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
-use crate::unlocked::{Loan, LoanHold};
+use crate::unlocked::{Loan, LoanHold, Unlocked};
 
 /// Error returned when acquiring a permit from a closed [`GatedSemaphore`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,12 +60,6 @@ impl<T> GatedMutex<T> {
         Self {
             inner: Arc::new(tokio::sync::Mutex::new(value)),
         }
-    }
-
-    /// Wraps a shared raw Tokio mutex during migration so converted and legacy callers exclude
-    /// each other. Removed once all callers acquire through `GatedMutex`.
-    pub fn sharing(inner: Arc<tokio::sync::Mutex<T>>) -> Self {
-        Self { inner }
     }
 
     /// Locks the mutex, tying the guard's lifetime to `loan`.
@@ -170,12 +164,6 @@ impl GatedSemaphore {
         Self {
             inner: Arc::new(tokio::sync::Semaphore::new(permits)),
         }
-    }
-
-    /// Wraps a shared raw Tokio semaphore during migration so converted and legacy callers
-    /// share the same permits. Removed once all callers acquire through `GatedSemaphore`.
-    pub fn sharing(inner: Arc<tokio::sync::Semaphore>) -> Self {
-        Self { inner }
     }
 
     /// Acquires one permit, tying it to `loan`.
@@ -293,10 +281,20 @@ impl<T> GatedRwLock<T> {
         }
     }
 
-    /// Wraps a shared raw Tokio `RwLock` during migration so converted and legacy callers
-    /// exclude each other. Removed once all callers acquire through `GatedRwLock`.
-    pub fn sharing(inner: Arc<tokio::sync::RwLock<T>>) -> Self {
-        Self { inner }
+    /// Acquires an exclusive write guard that owns `&'u mut Unlocked<L, K>` so no check or
+    /// cross-root wait can execute while the write lock is held, while allowing the caller to
+    /// drop the write lock and borrow `&mut Unlocked<L, K>` via
+    /// [`GatedExclusiveWrite::pause_for_check`].
+    pub async fn write_exclusive<'u, L, K>(
+        &self,
+        unlocked: &'u mut Unlocked<L, K>,
+    ) -> GatedExclusiveWrite<'u, L, K, T> {
+        let guard = Arc::clone(&self.inner).write_owned().await;
+        GatedExclusiveWrite {
+            lock: Arc::clone(&self.inner),
+            unlocked,
+            guard: Some(guard),
+        }
     }
 
     /// Acquires a shared read guard tied to `loan`.
@@ -466,37 +464,94 @@ impl<T> DerefMut for GatedOwnedRwLockWriteGuard<'_, T> {
     }
 }
 
+/// Exclusive write guard on a [`GatedRwLock`] that holds `&'u mut Unlocked<L, K>` so no check
+/// or cross-root wait can execute while the write lock is active, while permitting a temporary
+/// pause that releases the write lock and lends `&mut Unlocked<L, K>`.
+pub struct GatedExclusiveWrite<'u, L, K, T> {
+    lock: Arc<tokio::sync::RwLock<T>>,
+    unlocked: &'u mut Unlocked<L, K>,
+    guard: Option<tokio::sync::OwnedRwLockWriteGuard<T>>,
+}
+
+impl<L, K, T> GatedExclusiveWrite<'_, L, K, T> {
+    /// Drops the write lock if held and returns `true` when a held lock was released.
+    pub fn pause(&mut self) -> bool {
+        self.guard.take().is_some()
+    }
+
+    /// Re-acquires the write lock if paused.
+    pub async fn resume(&mut self) {
+        if self.guard.is_none() {
+            self.guard = Some(Arc::clone(&self.lock).write_owned().await);
+        }
+    }
+
+    /// Reports whether the write lock is currently released.
+    pub fn is_paused(&self) -> bool {
+        self.guard.is_none()
+    }
+
+    /// Borrows the held [`Unlocked`] capability shared so callers can acquire inner locks while
+    /// holding the exclusive write guard without exposing `&mut Unlocked`.
+    pub fn unlocked_ref(&self) -> &Unlocked<L, K> {
+        self.unlocked
+    }
+
+    /// Drops the write lock and returns a guard that lends `&mut Unlocked<L, K>` until resumed.
+    pub fn pause_for_check(&mut self) -> PausedExclusiveWrite<'_, L, K, T> {
+        self.guard = None;
+        PausedExclusiveWrite {
+            lock: &self.lock,
+            guard: &mut self.guard,
+            unlocked: &mut *self.unlocked,
+        }
+    }
+}
+
+/// A paused [`GatedExclusiveWrite`] whose write lock has been released so the caller can run a
+/// gate check or ticket wait on `&mut Unlocked<L, K>`.
+pub struct PausedExclusiveWrite<'j, L, K, T> {
+    lock: &'j Arc<tokio::sync::RwLock<T>>,
+    guard: &'j mut Option<tokio::sync::OwnedRwLockWriteGuard<T>>,
+    unlocked: &'j mut Unlocked<L, K>,
+}
+
+impl<L, K, T> PausedExclusiveWrite<'_, L, K, T> {
+    /// Borrows the task's [`Unlocked`] capability while the write lock is released.
+    pub fn unlocked(&mut self) -> &mut Unlocked<L, K> {
+        self.unlocked
+    }
+
+    /// Re-acquires the write lock once concurrent readers finish.
+    pub async fn resume(self) {
+        if self.guard.is_none() {
+            *self.guard = Some(Arc::clone(self.lock).write_owned().await);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::{GatedMutex, GatedRwLock, GatedSemaphore, TryAcquireError};
     use crate::unlocked::Unlocked;
 
     struct Key;
 
     #[tokio::test]
-    async fn sharing_excludes_between_raw_and_gated_primitives() {
-        let raw_mutex = Arc::new(tokio::sync::Mutex::new(1u32));
-        let gated_mutex = GatedMutex::sharing(Arc::clone(&raw_mutex));
+    async fn gated_primitives_enforce_exclusion() {
+        let gated_mutex = GatedMutex::new(1u32);
         let unlocked = Unlocked::new((), Key);
-
-        let raw_guard = raw_mutex.lock().await;
-        assert!(gated_mutex.try_lock(unlocked.loan()).is_none());
-        assert!(gated_mutex.try_lock_owned(unlocked.loan()).is_none());
-        drop(raw_guard);
 
         let mut g = gated_mutex.lock_owned(unlocked.loan()).await;
         *g = 2;
-        assert!(raw_mutex.try_lock().is_err());
+        assert!(gated_mutex.try_lock(unlocked.loan()).is_none());
+        assert!(gated_mutex.try_lock_owned(unlocked.loan()).is_none());
         drop(g);
-        assert_eq!(*raw_mutex.lock().await, 2);
+        assert_eq!(*gated_mutex.lock(unlocked.loan()).await, 2);
 
-        let raw_sem = Arc::new(tokio::sync::Semaphore::new(1));
-        let gated_sem = GatedSemaphore::sharing(Arc::clone(&raw_sem));
+        let gated_sem = GatedSemaphore::new(1);
         let p = gated_sem.acquire_owned(unlocked.loan()).await.expect("permit");
         assert_eq!(gated_sem.available_permits(), 0);
-        assert!(raw_sem.try_acquire().is_err());
         assert_eq!(
             gated_sem.try_acquire(unlocked.loan()).unwrap_err(),
             TryAcquireError::NoPermits
@@ -504,16 +559,25 @@ mod tests {
         drop(p);
         assert_eq!(gated_sem.available_permits(), 1);
 
-        let raw_rw = Arc::new(tokio::sync::RwLock::new(5u32));
-        let gated_rw = GatedRwLock::sharing(Arc::clone(&raw_rw));
+        let gated_rw = GatedRwLock::new(5u32);
         let r = gated_rw.read_owned(unlocked.loan()).await;
         assert_eq!(*r, 5);
-        assert!(raw_rw.try_write().is_err());
+        assert!(gated_rw.try_write(unlocked.loan()).is_none());
         drop(r);
-        let mut w = gated_rw.write_owned(unlocked.loan()).await;
-        *w = 9;
-        assert!(raw_rw.try_read().is_err());
-        drop(w);
-        assert_eq!(*raw_rw.read().await, 9);
+
+        let mut job_unlocked = Unlocked::new((), Key);
+        let mut exclusive = gated_rw.write_exclusive(&mut job_unlocked).await;
+        assert!(gated_rw.try_read(unlocked.loan()).is_none());
+        assert!(!exclusive.is_paused());
+
+        {
+            let mut paused = exclusive.pause_for_check();
+            let _u: &mut Unlocked<(), Key> = paused.unlocked();
+            assert!(gated_rw.try_read(unlocked.loan()).is_some());
+            paused.resume().await;
+        }
+        assert!(gated_rw.try_read(unlocked.loan()).is_none());
+        drop(exclusive);
+        assert!(gated_rw.try_read(unlocked.loan()).is_some());
     }
 }

@@ -258,7 +258,10 @@ async fn every_sign_in_queues_the_action_and_clears_with_its_own_sign_in() {
 }
 
 /// Rates nd-1 with one star as `sign_in` and answers what Octo kept about it, if anything.
-async fn ignored_after(settings: AppSettings, sign_in: &str) -> (AppState, Option<IgnoredRating>) {
+async fn ignored_after(
+    settings: AppSettings,
+    sign_in: &str,
+) -> (octo_gate_ticket::Guarded<AppState>, Option<IgnoredRating>) {
     let state = state_with(settings, |inner| {
         inner.notice_queue = asked_about("alice", "nd-asked");
     });

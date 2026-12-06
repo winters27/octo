@@ -23,7 +23,7 @@ use crate::services::library::{
 /// The dashboard over a temporary music folder, library actions on (or in dry run), and the
 /// admin on the allowed list or not.
 struct Dashboard {
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
     root: PathBuf,
     _dir: tempfile::TempDir,
@@ -53,7 +53,7 @@ impl Dashboard {
             },
         );
         Dashboard {
-            app: app(state.clone()),
+            app: app((*state).clone()),
             state,
             root,
             _dir: dir,

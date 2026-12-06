@@ -2,6 +2,12 @@
 //! catalog as Navidrome and Deezer gave them, what search listed as not in the library, and what
 //! the library really held.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;

@@ -72,6 +72,7 @@ fn reader(rule: &str) -> Arc<AlbumRuleReader> {
 
 struct Setup {
     _dir: tempfile::TempDir,
+    _state: octo_gate_ticket::Guarded<AppState>,
     app: App,
     token: String,
 }
@@ -92,7 +93,7 @@ fn setup(rows: Vec<LibrarySongRow>) -> Setup {
         read_page,
         octo_core::common::Clock::system(),
     ));
-    let state: AppState = AppState::for_tests_with(
+    let state = AppState::for_tests_with(
         AppSettings {
             library_actions: LibraryActionSettings {
                 enabled: true,
@@ -111,7 +112,8 @@ fn setup(rows: Vec<LibrarySongRow>) -> Setup {
     );
     let token = state.browse_sessions.create("admin");
     Setup {
-        app: app(state),
+        app: app((*state).clone()),
+        _state: state,
         token,
         _dir: dir,
     }

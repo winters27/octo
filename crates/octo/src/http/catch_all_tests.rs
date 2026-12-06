@@ -12,7 +12,7 @@ use super::*;
 use crate::http::pipeline::{App, build_with};
 use crate::http::routes::RouteSet;
 
-fn state(url: &str) -> AppState {
+fn state(url: &str) -> octo_gate_ticket::Guarded<AppState> {
     AppState::for_tests(AppSettings {
         subsonic: SubsonicSettings {
             url: Some(url.to_string()),
@@ -22,8 +22,8 @@ fn state(url: &str) -> AppState {
     })
 }
 
-fn app(state: AppState) -> App {
-    build_with(state, RouteSet::new())
+fn app(state: &AppState) -> App {
+    build_with(state.clone(), RouteSet::new())
 }
 
 struct Reply {
@@ -95,7 +95,7 @@ async fn an_unknown_subsonic_call_is_relayed_with_its_status_body_and_allowliste
         )
         .mount(&server)
         .await;
-    let app = app(state(&server.uri()));
+    let app = state(&server.uri()).map(|s| app(&s));
 
     let r = send(
         &app,
@@ -128,7 +128,7 @@ async fn a_method_the_routes_do_not_take_is_relayed_with_that_method() {
         )
         .mount(&server)
         .await;
-    let app = app(state(&server.uri()));
+    let app = state(&server.uri()).map(|s| app(&s));
 
     let r = send(&app, Method::DELETE, "/rest/getAlbum?f=json&id=x", &[], "").await;
 
@@ -147,7 +147,7 @@ async fn a_json_body_is_forwarded_as_sent_with_the_parameters_in_the_query() {
         .respond_with(ResponseTemplate::new(200))
         .mount(&server)
         .await;
-    let app = app(state(&server.uri()));
+    let app = state(&server.uri()).map(|s| app(&s));
     let body = r#"{"u": "admin", "p": "pw", "f": "json", "username": "admin"}"#;
 
     let r = send(
@@ -179,7 +179,7 @@ async fn a_native_admin_login_passing_through_is_captured() {
         .mount(&server)
         .await;
     let state = state(&server.uri());
-    let app = app(state.clone());
+    let app = app(&state);
 
     let r = send(
         &app,
@@ -204,7 +204,7 @@ async fn a_native_admin_login_passing_through_is_captured() {
 #[tokio::test]
 async fn an_unreachable_navidrome_is_the_error_envelope() {
     let address = crate::services::test_support::refused_address();
-    let app = app(state(&format!("http://{address}")));
+    let app = state(&format!("http://{address}")).map(|s| app(&s));
 
     let r = send(&app, Method::GET, "/rest/getArtists?f=json", &[], "").await;
 
@@ -220,7 +220,7 @@ async fn an_unreachable_navidrome_is_the_error_envelope() {
 #[tokio::test]
 async fn octo_owned_paths_and_the_root_are_never_relayed() {
     let server = MockServer::builder().start().await;
-    let app = app(state(&server.uri()));
+    let app = state(&server.uri()).map(|s| app(&s));
 
     assert_eq!(
         send(&app, Method::GET, "/favicon.ico", &[], "").await.status,
@@ -250,7 +250,7 @@ async fn a_post_to_the_bare_address_is_relayed() {
         .respond_with(ResponseTemplate::new(405).set_body_raw("nope", "text/plain"))
         .mount(&server)
         .await;
-    let app = app(state(&server.uri()));
+    let app = state(&server.uri()).map(|s| app(&s));
 
     let r = send(&app, Method::POST, "/", &[], "").await;
 
@@ -262,7 +262,7 @@ async fn a_post_to_the_bare_address_is_relayed() {
 // ---- savePlayQueue, read for the songs fetched ahead ------------------------------------------
 
 /// A state with the songs fetched ahead on or off, and one outside song in its registry.
-fn prefetch_state(url: &str, on: bool) -> (AppState, String) {
+fn prefetch_state(url: &str, on: bool) -> (octo_gate_ticket::Guarded<AppState>, String) {
     let state = AppState::for_tests(AppSettings {
         subsonic: SubsonicSettings {
             url: Some(url.to_string()),
@@ -303,9 +303,9 @@ async fn a_saved_play_queue_is_relayed_as_it_came_and_read_for_the_songs_fetched
     let uri = "/rest/savePlayQueue?id=lib-1&id=lib-2&id=lib-3&current=lib-2&u=alice&t=tok&s=salt&v=1.16.1&c=Octo&f=json";
 
     let (off, _) = prefetch_state(&server.uri(), false);
-    let before = send(&app(off), Method::GET, uri, &[], "").await;
+    let before = send(&app(&off), Method::GET, uri, &[], "").await;
     let (on, _) = prefetch_state(&server.uri(), true);
-    let after = send(&app(on.clone()), Method::GET, uri, &[], "").await;
+    let after = send(&app(&on), Method::GET, uri, &[], "").await;
 
     assert_eq!(after.status, before.status);
     assert_eq!(after.body, before.body);
@@ -337,8 +337,8 @@ async fn a_saved_queue_that_starts_with_an_outside_song_is_answered_as_before_an
     let uri = format!(
         "/rest/savePlayQueueByIndex?id={outside}&currentIndex=0&u=alice&t=tok&s=salt&v=1.16.1&c=Octo&f=json"
     );
-    let before = send(&app(off), Method::GET, &uri, &[], "").await;
-    let after = send(&app(on.clone()), Method::GET, &uri, &[], "").await;
+    let before = send(&app(&off), Method::GET, &uri, &[], "").await;
+    let after = send(&app(&on), Method::GET, &uri, &[], "").await;
     assert_eq!(after.status, before.status);
     assert_eq!(after.body, before.body);
     crate::services::common::test_fakes::until(|| on.prefetch.saved_queue_of("alice").is_some()).await;
@@ -359,7 +359,7 @@ async fn a_saved_queue_with_a_refused_sign_in_is_not_read() {
         .await;
     let (on, outside) = prefetch_state(&server.uri(), true);
     let uri = format!("/rest/savePlayQueue?id={outside}&u=mallory&t=bad&s=salt&v=1.16.1&c=x&f=json");
-    send(&app(on.clone()), Method::GET, &uri, &[], "").await;
+    send(&app(&on), Method::GET, &uri, &[], "").await;
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert!(on.prefetch.saved_queue_of("mallory").is_none());
 }

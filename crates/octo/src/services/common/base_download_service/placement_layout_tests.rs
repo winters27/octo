@@ -3,6 +3,12 @@
 //! the album's facts pinned from the folder chosen, and a placement that never moves another
 //! song. The files are real files in a temp folder, tagged as each case needs.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -3397,7 +3403,12 @@ async fn leftover_cleanup_waits_for_write_job_then_runs_when_job_ends() {
         .begin_job(crate::services::gate::test_kit::leaked_unlocked(), "Tidy artists")
         .await
         .expect("job acquired");
-    assert!(write_gate.try_write().is_none(), "write gate held by job");
+    assert!(
+        write_gate
+            .try_write(crate::services::gate::test_kit::leaked_unlocked().loan())
+            .is_none(),
+        "write gate held by job"
+    );
 
     tg.checker.set_wait(Target::MusicRoot, "closed", false);
     let _ = tg
@@ -3412,7 +3423,12 @@ async fn leftover_cleanup_waits_for_write_job_then_runs_when_job_ends() {
 
     // Release the job and confirm try_write is free and notifies the gate.
     drop(job);
-    assert!(write_gate.try_write().is_some(), "job drop freed try_write");
+    assert!(
+        write_gate
+            .try_write(crate::services::gate::test_kit::leaked_unlocked().loan())
+            .is_some(),
+        "job drop freed try_write"
+    );
     tg.wait_loop_idle(Target::MusicRoot).await;
     assert!(
         !folder.exists(),

@@ -104,7 +104,7 @@ impl Respond for FakeServers {
 struct Fixture {
     _server: MockServer,
     servers: FakeServers,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
 }
 
@@ -133,7 +133,7 @@ async fn fixture() -> Fixture {
     Fixture {
         _server: server,
         servers,
-        app: app(state.clone()),
+        app: app((*state).clone()),
         state,
     }
 }
@@ -383,8 +383,8 @@ async fn plain_fixture(metadata: TestMetadata) -> (MockServer, AppState, App) {
             ..Default::default()
         },
     );
-    let app = app(state.clone());
-    (server, state, app)
+    let app = app((*state).clone());
+    (server, (*state).clone(), app)
 }
 
 /// Step 3: any id-shaped parameter holding an external id gets the empty ok of the endpoint's
@@ -698,7 +698,7 @@ async fn opening_help_natively_and_hearting_yesterday_reads_the_help_context() {
             ..Default::default()
         },
     );
-    let app = app(state.clone());
+    let app = app((*state).clone());
     assert!(
         state.download_verification.heart_ready(),
         "the app wired the gate"

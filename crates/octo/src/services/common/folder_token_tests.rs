@@ -411,7 +411,11 @@ async fn wait_told_answers_once_a_hidden_file_can_be_told() {
     );
     let waiting = tokio::spawn({
         let (proof, path) = (proof.clone(), path.clone());
-        async move { proof.wait_told(vec![path]).await }
+        async move {
+            proof
+                .wait_told_unlocked(crate::services::gate::test_kit::leaked_unlocked(), vec![path])
+                .await
+        }
     });
     tokio::time::timeout(Duration::from_secs(5), async {
         while proof.parked().is_empty() {

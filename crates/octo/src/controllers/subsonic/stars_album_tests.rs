@@ -20,7 +20,7 @@ use crate::services::common::test_fakes::{FakeDownloads, until};
 use crate::services::common::{AcquisitionRequest, TrackAcquisitionQueue};
 
 struct Fixture {
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     _navidrome: MockServer,
     downloads: Arc<FakeDownloads>,
     song: String,
@@ -73,7 +73,9 @@ impl Fixture {
             ))
             .body(Body::empty())
             .expect("a request");
-        let response = star(State(self.state.clone()), request).await.expect("answered");
+        let response = star(State((*self.state).clone()), request)
+            .await
+            .expect("answered");
         let body = response.into_body().collect().await.expect("read").to_bytes();
         serde_json::from_slice(&body).expect("JSON")
     }

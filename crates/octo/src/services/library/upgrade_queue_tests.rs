@@ -1,6 +1,12 @@
 //! The upgrade queue, and the worker that runs it. The Better quality page's endpoint tests
 //! belong to the admin controller.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

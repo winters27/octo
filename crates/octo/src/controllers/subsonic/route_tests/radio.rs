@@ -1,6 +1,12 @@
 //! Radio stations as Subsonic playlists, as internet radio stations with an opaque stream URL,
 //! the stream itself, and as Navidrome-native playlists.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -410,7 +416,7 @@ struct RadioFixture {
     metadata: Arc<TestMetadata>,
     transcoder: Arc<BlockingTranscoder>,
     tune_in: Arc<FixedTuneIn>,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
 }
 
@@ -472,7 +478,7 @@ impl RadioFixture {
             metadata,
             transcoder,
             tune_in,
-            app: app(state.clone()),
+            app: app((*state).clone()),
             state,
         }
     }
@@ -1177,7 +1183,7 @@ async fn opaque_internet_radio_url_streams_mp3_and_cancels_when_client_disconnec
     assert_eq!(first_bytes(&mut response, 3).await, b"MP3");
     assert_eq!(fixture.transcoder.last_bitrate_kbps.load(Ordering::SeqCst), 192);
     // The play and its relayed scrobble are recorded off the streaming request.
-    let state = fixture.state.clone();
+    let state = (*fixture.state).clone();
     let scrobbles = fixture.upstream.relayed_scrobble_ids.clone();
     until("the play and its relayed scrobble", || {
         !state.last_fm_radio_state.get_user("alice").plays.is_empty() && !scrobbles.lock().is_empty()

@@ -2,6 +2,12 @@
 //! started it, stalls, permits, a disk floor, a feed that breaks, and the sweep. A fake ffmpeg
 //! held at a gate makes every race happen in order; the real one checks the bytes.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

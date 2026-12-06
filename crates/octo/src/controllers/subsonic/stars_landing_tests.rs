@@ -81,7 +81,7 @@ impl Respond for LandingNavidrome {
 }
 
 struct Landing {
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
     navidrome: MockServer,
     _directory: tempfile::TempDir,

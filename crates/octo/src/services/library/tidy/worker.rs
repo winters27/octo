@@ -354,11 +354,7 @@ impl TidyWorker {
         if let Some(parts) = self.write_gate.gate_parts() {
             return (parts, true);
         }
-        let locks = Locks::sharing(
-            Arc::new(tokio::sync::Semaphore::new(1)),
-            self.write_gate.raw_lock(),
-            Arc::new(tokio::sync::Mutex::new(())),
-        );
+        let locks = Locks::with_write_lock(self.write_gate.gated_lock());
         let parts = PlacementGate::standalone_parts(
             Arc::clone(&self.settings),
             self.music_folder.clone(),

@@ -2,6 +2,12 @@
 //! is not really lossless, carrying a favorite over a replacement, and a replacement keeping the
 //! original's identity.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use indexmap::IndexMap;
@@ -812,7 +818,7 @@ async fn the_worker_hands_the_replacement_handoff_to_the_download() {
             true,
             Some(handoff),
         )
-        .wait()
+        .wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
         .await;
     stopping.cancel();
     let _ = running.await;

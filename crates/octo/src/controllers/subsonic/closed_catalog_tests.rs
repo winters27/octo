@@ -189,7 +189,7 @@ fn apple_only_tracklist() -> String {
 }
 
 struct Closed {
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     deezer: MockServer,
     apple: MockServer,
     _library: MockServer,
@@ -258,7 +258,11 @@ impl Closed {
 }
 
 /// The app over the library, Deezer and (when given) Apple, the stand-in wired between them.
-fn state_over(library: &MockServer, deezer: &MockServer, apple: Option<&MockServer>) -> AppState {
+fn state_over(
+    library: &MockServer,
+    deezer: &MockServer,
+    apple: Option<&MockServer>,
+) -> octo_gate_ticket::Guarded<AppState> {
     let refused = "http://127.0.0.1:0".to_string();
     AppState::for_tests_with(
         settings(&library.uri()),

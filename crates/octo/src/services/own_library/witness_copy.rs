@@ -6,6 +6,12 @@
 //! dropping or changing a witness, or adding inherited entries) are written durably before the
 //! SQLite commit opens; looser updates are written after commit.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "witness copy durability wake; holds no gate lock"
+)]
+
 use std::collections::{HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};

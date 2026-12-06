@@ -667,8 +667,14 @@ async fn a_second_members_heart_takes_the_first_ones_file_its_own_gate_passes_wi
     let alex = member_heart(&queue, "alex");
     let sam = member_heart(&queue, "sam");
     let stopping = worker_over_queue(&family, queue);
-    let alexs = alex.wait().await.expect("landed for alex");
-    let sams = sam.wait().await.expect("credited to sam");
+    let alexs = alex
+        .wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+        .await
+        .expect("landed for alex");
+    let sams = sam
+        .wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+        .await
+        .expect("credited to sam");
     assert_eq!(sams, alexs, "one file");
     assert_eq!(family.backend.transfers(), 1, "nothing downloaded again");
     assert_eq!(
@@ -695,8 +701,14 @@ async fn a_second_members_heart_whose_gate_refuses_the_first_ones_file_downloads
     let alex = member_heart(&queue, "alex");
     let sam = member_heart(&queue, "sam");
     let stopping = worker_over_queue(&family, queue);
-    let alexs = alex.wait().await.expect("landed for alex");
-    let sams = sam.wait().await.expect("sam's own");
+    let alexs = alex
+        .wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+        .await
+        .expect("landed for alex");
+    let sams = sam
+        .wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+        .await
+        .expect("sam's own");
     assert_eq!(family.backend.transfers(), 2, "sam's own download");
     assert_eq!(*family.backend.judged.lock(), std::slice::from_ref(&alexs));
     assert_ne!(sams, alexs);
@@ -722,8 +734,14 @@ async fn a_second_members_own_better_copy_never_replaces_the_first_ones_proven_f
     let alex = member_heart(&queue, "alex");
     let sam = member_heart(&queue, "sam");
     let stopping = worker_over_queue(&family, queue);
-    let alexs = alex.wait().await.expect("landed for alex");
-    let sams = sam.wait().await.expect("sam's own");
+    let alexs = alex
+        .wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+        .await
+        .expect("landed for alex");
+    let sams = sam
+        .wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+        .await
+        .expect("sam's own");
     assert!(alexs.ends_with(".mp3"), "{alexs}");
     assert!(sams.ends_with(".flac"), "{sams}");
     assert_eq!(family.backend.transfers(), 2, "sam's own download");
@@ -766,7 +784,10 @@ async fn a_gated_heart_judges_another_members_pool_file_before_taking_it() {
         let queue = Arc::new(crate::services::common::TrackAcquisitionQueue::new());
         let alex = member_heart(&queue, "alex");
         let stopping = worker_over_queue(&family, queue);
-        let alexs = alex.wait().await.expect("alex's heart lands");
+        let alexs = alex
+            .wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+            .await
+            .expect("alex's heart lands");
         assert_eq!(
             *family.backend.judged.lock(),
             std::slice::from_ref(&pooled),
@@ -834,8 +855,14 @@ async fn two_members_lossless_plays_of_one_song_are_each_judged_for_their_own_pe
         "sam's play waits as its own"
     );
     let stopping = worker_over_queue(&family, queue);
-    let alexs = alex.wait().await.expect("landed for alex");
-    let sams = sam.wait().await.expect("sam's own");
+    let alexs = alex
+        .wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+        .await
+        .expect("landed for alex");
+    let sams = sam
+        .wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+        .await
+        .expect("sam's own");
     assert_eq!(family.backend.transfers(), 2, "sam's own download");
     assert_eq!(*family.backend.judged.lock(), std::slice::from_ref(&alexs));
     assert_ne!(sams, alexs);

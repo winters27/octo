@@ -436,7 +436,7 @@ impl Respond for Answers {
 }
 
 struct Factory {
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     navidrome: Arc<FakeNavidrome>,
     /// The library as Library health reads it.
     rows: Arc<Mutex<Vec<LibrarySongRow>>>,

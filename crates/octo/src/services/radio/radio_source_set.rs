@@ -251,6 +251,11 @@ fn note_unanswered(answers: &[(RadioAnswer, bool)], resting: bool) {
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "test harness hold points; the test body holds no gate guard at these waits"
+    )]
     //! The radio sources asked together: base weights, the seed-aware Sounds alike weight, and a
     //! source that keeps failing is rested instead of costing every radio its timeout.
 

@@ -3,6 +3,12 @@
 //! then one watcher pass request for those folders. A cap fire leaves the window open; the next
 //! quiet fire closes it. A rescan event (a kernel queue overflow) asks for a whole pass.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "filesystem watcher event inbox and settings watch; holds no gate lock"
+)]
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;

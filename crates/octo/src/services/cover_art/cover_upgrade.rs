@@ -1087,17 +1087,12 @@ impl CoverUpgradeWorker {
         {
             return (parts, true);
         }
-        let write = self
+        let locks = self
             .services
             .write_gate
             .as_ref()
-            .map(LibraryWriteGate::raw_lock)
-            .unwrap_or_else(|| Arc::new(tokio::sync::RwLock::new(())));
-        let locks = Locks::sharing(
-            Arc::new(tokio::sync::Semaphore::new(1)),
-            write,
-            Arc::new(tokio::sync::Mutex::new(())),
-        );
+            .map(|gate| Locks::with_write_lock(gate.gated_lock()))
+            .unwrap_or_default();
         let parts = PlacementGate::standalone_parts(
             Arc::clone(&self.settings),
             self.music_folder.clone(),

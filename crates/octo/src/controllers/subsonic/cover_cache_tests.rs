@@ -57,7 +57,7 @@ async fn navidrome(cover: ResponseTemplate) -> MockServer {
 }
 
 /// The app over `server`, its cover cache in its own folder.
-fn cached_state(server: &MockServer) -> (AppState, tempfile::TempDir) {
+fn cached_state(server: &MockServer) -> (octo_gate_ticket::Guarded<AppState>, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("a temp dir");
     let cache = Arc::new(LocalCoverCache::new(
         dir.path().to_path_buf(),

@@ -195,7 +195,7 @@ impl Respond for Navidrome {
 
 struct Family {
     server: MockServer,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
     _dir: tempfile::TempDir,
 }
@@ -317,7 +317,7 @@ async fn family_with(enabled: bool, edits: Value) -> Family {
         .mount(&server)
         .await;
     let routes = RouteSet::new().subsonic("testEcho", routing::get(echo).post(echo));
-    let app = build_with(state.clone(), routes);
+    let app = build_with((*state).clone(), routes);
     Family {
         server,
         state,

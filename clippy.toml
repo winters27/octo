@@ -8,15 +8,23 @@ allow-indexing-slicing-in-tests = true
 # Clippy's disallowed-types does not lint trait impls (std::task::Wake / futures::task::ArcWake);
 # those impls are rejected workspace-wide by octo-gate-ticket's waker_impls AST test, while the
 # raw waker types and waker builders below are enforced directly by Clippy.
+# Raw Tokio receivers and Notify bypass borrow-checked cross-root waiting; use RootSignal instead
+# or carry a reviewed allow explaining why the wait never crosses a gate root.
 disallowed-types = [
     { path = "std::task::RawWaker", reason = "a custom waker runs on the sending thread; use runtime or ticket signals" },
     { path = "std::task::RawWakerVTable", reason = "a custom waker runs on the sending thread; use runtime or ticket signals" },
+    { path = "tokio::sync::oneshot::Receiver", reason = "cross-root waits must use RootSignal with &mut Unlocked; add a reviewed allow if this wait never crosses a root" },
+    { path = "tokio::sync::watch::Receiver", reason = "cross-root waits must use RootSignal with &mut Unlocked; add a reviewed allow if this wait never crosses a root" },
+    { path = "tokio::sync::Notify", reason = "cross-root waits must use RootSignal with &mut Unlocked; add a reviewed allow if this wait never crosses a root" },
+    { path = "tokio::sync::mpsc::Receiver", reason = "cross-root waits must use RootSignal with &mut Unlocked; add a reviewed allow if this wait never crosses a root" },
+    { path = "tokio::sync::mpsc::UnboundedReceiver", reason = "cross-root waits must use RootSignal with &mut Unlocked; add a reviewed allow if this wait never crosses a root" },
+    { path = "tokio::sync::broadcast::Receiver", reason = "cross-root waits must use RootSignal with &mut Unlocked; add a reviewed allow if this wait never crosses a root" },
 ]
 
 # fancy-regex's replace methods panic when a pattern hits its backtracking limit. The scrub uses
 # try_replacen, which returns the error, and turns it into a removed line.
-# Custom waker builders and raw gate capability constructors are also disallowed outside reviewed
-# sites.
+# Custom waker builders, raw gate capability constructors, raw channel constructors, and raw wait
+# methods are also disallowed outside reviewed sites.
 disallowed-methods = [
     { path = "fancy_regex::Regex::replace", reason = "panics at the backtracking limit; use try_replacen" },
     { path = "fancy_regex::Regex::replace_all", reason = "panics at the backtracking limit; use try_replacen" },
@@ -26,4 +34,20 @@ disallowed-methods = [
     { path = "octo_gate_ticket::Unlocked::new", reason = "minting Unlocked is restricted to reviewed gate and driver entry points" },
     { path = "octo_gate_ticket::LockOnly::new", reason = "minting LockOnly is restricted to reviewed gate child entry points" },
     { path = "octo_gate_ticket::WakeTicket::new", reason = "minting WakeTicket is restricted to reviewed gate and record waker sites" },
+    { path = "octo_gate_ticket::Once::wait_raw", reason = "unbounded raw Once waits bypass RootSignal and Unlocked; restricted to reviewed wrappers" },
+    { path = "octo_gate_ticket::Once::poll_raw", reason = "unbounded raw Once polls bypass RootSignal and Unlocked; restricted to reviewed wrappers" },
+    { path = "tokio::sync::oneshot::channel", reason = "cross-root waits must use RootSignal with &mut Unlocked; add a reviewed allow if this channel never crosses a root" },
+    { path = "tokio::sync::watch::channel", reason = "cross-root waits must use RootSignal with &mut Unlocked; add a reviewed allow if this channel never crosses a root" },
+    { path = "tokio::sync::watch::Sender::subscribe", reason = "cross-root waits must use RootSignal with &mut Unlocked; add a reviewed allow if this watch never crosses a root" },
+    { path = "tokio::sync::mpsc::channel", reason = "cross-root waits must use RootSignal with &mut Unlocked; add a reviewed allow if this channel never crosses a root" },
+    { path = "tokio::sync::mpsc::unbounded_channel", reason = "cross-root waits must use RootSignal with &mut Unlocked; add a reviewed allow if this channel never crosses a root" },
+    { path = "tokio::sync::broadcast::channel", reason = "cross-root waits must use RootSignal with &mut Unlocked; add a reviewed allow if this channel never crosses a root" },
+    { path = "tokio::sync::broadcast::Sender::subscribe", reason = "cross-root waits must use RootSignal with &mut Unlocked; add a reviewed allow if this broadcast never crosses a root" },
+    { path = "tokio::sync::watch::Receiver::changed", reason = "cross-root waits must use RootSignal with &mut Unlocked; add a reviewed allow at this wait if it never crosses a root" },
+    { path = "tokio::sync::watch::Receiver::wait_for", reason = "cross-root waits must use RootSignal with &mut Unlocked; add a reviewed allow at this wait if it never crosses a root" },
+    { path = "tokio::sync::Notify::notified", reason = "cross-root waits must use RootSignal with &mut Unlocked; add a reviewed allow at this wait if it never crosses a root" },
+    { path = "tokio::sync::Notify::notified_owned", reason = "cross-root waits must use RootSignal with &mut Unlocked; add a reviewed allow at this wait if it never crosses a root" },
+    { path = "tokio::sync::mpsc::Receiver::recv", reason = "cross-root waits must use RootSignal with &mut Unlocked; add a reviewed allow at this wait if it never crosses a root" },
+    { path = "tokio::sync::mpsc::UnboundedReceiver::recv", reason = "cross-root waits must use RootSignal with &mut Unlocked; add a reviewed allow at this wait if it never crosses a root" },
+    { path = "tokio::sync::broadcast::Receiver::recv", reason = "cross-root waits must use RootSignal with &mut Unlocked; add a reviewed allow at this wait if it never crosses a root" },
 ]

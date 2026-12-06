@@ -2,6 +2,12 @@
 //! brings back, so Put back, a carry's hand back and an unfinished move all work after the
 //! server starts again, from every way out of the trash.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::future::BoxFuture;
@@ -76,7 +82,7 @@ impl Factory {
             },
         );
         configure(&state, &self.navidrome);
-        state
+        (*state).clone()
     }
 
     fn path(&self, relative: &str) -> PathBuf {

@@ -3,6 +3,12 @@
 //! finished rows, Find songs with its reasons, and a picked copy reaching the pipeline exactly
 //! once.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::sync::Arc;
 use std::time::Duration;
 

@@ -38,7 +38,7 @@ async fn apple() -> MockServer {
     server
 }
 
-fn state(apple: &MockServer, sign_in: Option<&str>) -> AppState {
+fn state(apple: &MockServer, sign_in: Option<&str>) -> octo_gate_ticket::Guarded<AppState> {
     AppState::for_tests_with(
         AppSettings {
             subsonic: SubsonicSettings {
@@ -66,7 +66,7 @@ async fn charts_lists_country_choices_and_last_fetches() {
     let state = state(&apple, None);
     state.top_songs.chart("34").await;
 
-    let reply = get(&app(state), "/api/admin/charts").await;
+    let reply = get(&app((*state).clone()), "/api/admin/charts").await;
 
     assert_eq!(reply.status, StatusCode::OK);
     let body = reply.json();
@@ -112,7 +112,7 @@ async fn a_genre_the_country_lacks_is_not_in_country() {
         }],
     );
 
-    let reply = get(&app(state), "/api/admin/charts").await;
+    let reply = get(&app((*state).clone()), "/api/admin/charts").await;
 
     let body = reply.json();
     let lists = body["lists"].as_array().unwrap();
@@ -125,7 +125,8 @@ async fn a_genre_the_country_lacks_is_not_in_country() {
 #[tokio::test]
 async fn charts_needs_the_sign_in() {
     let apple = apple().await;
-    let reply = get(&app(state(&apple, Some("required"))), "/api/admin/charts").await;
+    let app = state(&apple, Some("required")).map(app);
+    let reply = get(&app, "/api/admin/charts").await;
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
 }
 
@@ -173,7 +174,7 @@ async fn listeners_lists_people_from_plays_and_the_store() {
         },
     );
 
-    let reply = get(&app(state), "/api/admin/charts/listeners").await;
+    let reply = get(&app((*state).clone()), "/api/admin/charts/listeners").await;
 
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
     let body = reply.json();
@@ -202,7 +203,7 @@ async fn the_dashboard_lists_no_one_navidrome_dropped() {
     );
     let listeners = state.top_songs.listeners();
     listeners.reconcile(&[("u1".to_string(), "Anna".to_string())], &listeners.revisions());
-    let app = app(state);
+    let app = app((*state).clone());
 
     let reply = get(&app, "/api/admin/charts/listeners").await;
 
@@ -336,11 +337,8 @@ async fn listeners_are_for_the_dashboard_and_admins_only() {
 
     // An app's own sign-in does not open the dashboard's route.
     let apple = apple().await;
-    let reply = get(
-        &app(state(&apple, Some("required"))),
-        "/api/admin/charts/listeners?u=alice&p=pw&v=1.16.1&c=test",
-    )
-    .await;
+    let app = state(&apple, Some("required")).map(app);
+    let reply = get(&app, "/api/admin/charts/listeners?u=alice&p=pw&v=1.16.1&c=test").await;
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
 }
 
@@ -358,7 +356,7 @@ async fn charts_say_the_countries_people_chose() {
         },
     );
 
-    let body = get(&app(state), "/api/admin/charts").await.json();
+    let body = get(&app((*state).clone()), "/api/admin/charts").await.json();
 
     assert_eq!(body["listenerCountries"], serde_json::json!(["br", "jp"]));
 }
@@ -371,7 +369,7 @@ async fn another_countrys_fetch_is_never_shown_as_the_servers() {
     // Japan's page is not served: its fetch fails, and must not stand for the server's.
     state.top_songs.chart_in(Some("jp".into()), "34").await;
 
-    let body = get(&app(state), "/api/admin/charts").await.json();
+    let body = get(&app((*state).clone()), "/api/admin/charts").await.json();
 
     let popular = &body["lists"][0];
     assert_eq!(popular["source"], "apple");

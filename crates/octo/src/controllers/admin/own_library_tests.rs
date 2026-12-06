@@ -10,7 +10,8 @@ const ADMIN: (&str, &str) = ("X-Octo-Admin", "1");
 
 #[tokio::test]
 async fn while_off_status_answers_and_every_action_says_it_is_off() {
-    let app = app(AppState::for_tests(AppSettings::default()));
+    let _guarded_state = AppState::for_tests(AppSettings::default());
+    let app = app((*_guarded_state).clone());
     let status = send(&app, Method::GET, "/api/admin/own-library/status", &[], None).await;
     assert_eq!(status.status, StatusCode::OK);
     let body = status.json();
@@ -43,14 +44,16 @@ async fn while_off_status_answers_and_every_action_says_it_is_off() {
 
 #[tokio::test]
 async fn a_write_without_the_admin_header_is_refused() {
-    let app = app(AppState::for_tests(AppSettings::default()));
+    let _guarded_state = AppState::for_tests(AppSettings::default());
+    let app = app((*_guarded_state).clone());
     let reply = send(&app, Method::POST, "/api/admin/own-library/scan", &[], Some("{}")).await;
     assert_eq!(reply.status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
 async fn bad_asks_get_a_400_that_says_what_to_send() {
-    let app = app(AppState::for_tests(AppSettings::default()));
+    let _guarded_state = AppState::for_tests(AppSettings::default());
+    let app = app((*_guarded_state).clone());
     let nameless = send(
         &app,
         Method::GET,

@@ -598,7 +598,7 @@ impl Respond for SignInNavidrome {
 
 struct SignIn {
     navidrome: MockServer,
-    state: crate::app::AppState,
+    state: octo_gate_ticket::Guarded<crate::app::AppState>,
     downloads: Arc<FakeStreams>,
 }
 
@@ -1134,7 +1134,7 @@ async fn a_cover_the_badge_failed_on_is_not_kept() {
 }
 
 /// The badged-cover state: the shipped logo and one picture for every outside cover.
-fn badging_state(settings: AppSettings) -> crate::app::AppState {
+fn badging_state(settings: AppSettings) -> octo_gate_ticket::Guarded<crate::app::AppState> {
     state_with(settings, |inner| {
         inner.cover_art_aggregator = Arc::new(crate::services::cover_art::CoverArtAggregator::new(vec![
             Arc::new(OnePicture),
@@ -1409,7 +1409,7 @@ mod heard {
     }
 
     pub(super) struct Played {
-        pub state: crate::app::AppState,
+        pub state: octo_gate_ticket::Guarded<crate::app::AppState>,
         pub downloads: Arc<FakeStreams>,
         pub library: Arc<FakeLibrary>,
         pub id: String,
@@ -1916,7 +1916,11 @@ mod outcomes {
 fn kept_song_state(
     navidrome: &MockServer,
     wait_for_lossless: bool,
-) -> (crate::app::AppState, Arc<FakeStreams>, Arc<FakeLibrary>) {
+) -> (
+    octo_gate_ticket::Guarded<crate::app::AppState>,
+    Arc<FakeStreams>,
+    Arc<FakeLibrary>,
+) {
     let downloads = Arc::new(FakeStreams::streaming(
         "soulseek",
         "track-id",
@@ -2081,7 +2085,12 @@ async fn an_octo_app_play_served_its_lossless_copy_keeps_it_on_the_next_range() 
 /// fake answers from `video`; with Navidrome, the fake streams and the song's registry id.
 async fn outside_with_video(
     video: &'static str,
-) -> (MockServer, crate::app::AppState, Arc<FakeStreams>, String) {
+) -> (
+    MockServer,
+    octo_gate_ticket::Guarded<crate::app::AppState>,
+    Arc<FakeStreams>,
+    String,
+) {
     let navidrome = ping_ok().await;
     let downloads = Arc::new(FakeStreams::default());
     let library = Arc::new(FakeLibrary::default());
@@ -2340,7 +2349,7 @@ mod api_key_charts {
 
     struct Fixture {
         navidrome: MockServer,
-        state: crate::app::AppState,
+        state: octo_gate_ticket::Guarded<crate::app::AppState>,
         _apple: MockServer,
     }
 
@@ -2561,7 +2570,7 @@ mod play_gate_tests {
         _navidrome: MockServer,
         _music: tempfile::TempDir,
         _pool: tempfile::TempDir,
-        state: crate::app::AppState,
+        state: octo_gate_ticket::Guarded<crate::app::AppState>,
         downloads: Arc<FakeStreams>,
         checker: Arc<ScriptedChecker>,
     }

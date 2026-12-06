@@ -36,7 +36,7 @@ const LIBRARY_AUDIO: &str = "library-audio-bytes";
 
 struct Family {
     server: MockServer,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
     dir: tempfile::TempDir,
 }
@@ -147,7 +147,7 @@ async fn family(enabled: bool, alex: Alex, configure: impl FnOnce(&mut AppSettin
         });
     }
     navidrome(&server).await;
-    let app = build_with(state.clone(), crate::controllers::subsonic::routes());
+    let app = build_with((*state).clone(), crate::controllers::subsonic::routes());
     Family {
         server,
         state,

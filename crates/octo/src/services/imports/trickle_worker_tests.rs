@@ -1,5 +1,11 @@
 //! The trickle worker.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1251,7 +1257,7 @@ async fn it_holds_while_music_folder_is_parked_and_clears_after() {
     ));
     checker.set_wait(Target::MusicRoot, "Music folder offline.", false);
 
-    let state = crate::app::AppState::for_tests_with_guarded(
+    let state = crate::app::AppState::for_tests_with(
         settings(12),
         crate::app::TestServices {
             config_dir: Some(config.path().to_path_buf()),

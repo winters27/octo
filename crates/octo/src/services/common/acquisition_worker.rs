@@ -12,13 +12,16 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use super::acquisition_tracker::{AcquisitionTracker, key_of};
+use super::gate_parked_store::SettleOrigin;
 use super::shown_names;
+use super::track_acquisition_queue::SettleMember;
 use super::{
     AcquisitionPlace, AcquisitionRequest, BaseDownloadService, DownloadConcurrency, DownloadGateClosed,
     DownloadOptions, ParkResult, ParkStage, QueueGateClosed, QueueTakenBack, RunOwner, TrackAcquisitionQueue,
 };
 use crate::services::family::FamilyPlacement;
-use crate::services::gate::{GateCancel, PointOneOutcome, is_gate_cancelled};
+use crate::services::family::pool::PoolMoveOutcome;
+use crate::services::gate::{GateCancel, PointOneOutcome, TargetSet, is_gate_cancelled};
 use crate::services::i_download_service::IDownloadService;
 use crate::services::library::ReplacementRejectedException;
 use crate::services::notifications::NotificationService;
@@ -149,19 +152,68 @@ impl AcquisitionWorker {
         for settle in released {
             let family = Arc::clone(family);
             let tracker = self.tracker.clone();
+            let queue = Arc::clone(&self.queue);
+            let base = self.base_download.clone();
             running.spawn(async move {
                 let members: Vec<String> = settle.members.iter().map(|m| m.person.clone()).collect();
                 let key = key_of(&settle.provider, &settle.external_id);
-                let settled = family
-                    .settle(&settle.placed_path, &members, false, Some(&key))
-                    .await;
-                if let Some(tracker) = &tracker {
-                    let moved = Some(settled.as_str()).filter(|now| *now != settle.placed_path);
-                    tracker
-                        .settled(&settle.provider, &settle.external_id, moved)
-                        .await;
+                let outcome = if let Some(base) = base {
+                    let spawner = base.gate_parts().spawner.clone();
+                    let placed_path = settle.placed_path.clone();
+                    let members_for_task = members.clone();
+                    let key_for_task = key.clone();
+                    let family_for_task = Arc::clone(&family);
+                    spawner
+                        .run_top(move |mut unlocked| async move {
+                            family_for_task
+                                .settle_unlocked(
+                                    &mut unlocked,
+                                    &GateCancel::none(),
+                                    &placed_path,
+                                    &members_for_task,
+                                    false,
+                                    Some(&key_for_task),
+                                )
+                                .await
+                        })
+                        .await
+                } else {
+                    PoolMoveOutcome::Done(
+                        family
+                            .settle(&settle.placed_path, &members, false, Some(&key))
+                            .await,
+                    )
+                };
+                match outcome {
+                    PoolMoveOutcome::Done(settled) => {
+                        if let Some(tracker) = &tracker {
+                            let moved = Some(settled.as_str()).filter(|now| *now != settle.placed_path);
+                            tracker
+                                .settled(&settle.provider, &settle.external_id, moved)
+                                .await;
+                        }
+                        drop(settle.heart_runs);
+                    }
+                    PoolMoveOutcome::GateClosed(wait) => {
+                        let _ = queue
+                            .park_settle(
+                                settle.provider,
+                                settle.external_id,
+                                settle.placed_path,
+                                settle.size,
+                                settle.mtime_ns,
+                                settle.targets,
+                                wait.target,
+                                settle.members,
+                                settle.heart_runs,
+                                wait.ticket,
+                            )
+                            .await;
+                    }
+                    PoolMoveOutcome::GateCancelled | PoolMoveOutcome::TakenBack => {
+                        drop(settle.heart_runs);
+                    }
                 }
-                drop(settle.heart_runs);
             });
         }
     }
@@ -363,16 +415,82 @@ impl AcquisitionWorker {
                     Ok(path)
                 } else {
                     let key = key_of(&request.provider, &request.external_id);
-                    let settled = family
-                        .settle(&path, &members, request.wants_shared(), Some(&key))
-                        .await;
-                    if let Some(tracker) = &self.tracker {
-                        let moved = Some(settled.as_str()).filter(|now| *now != path);
-                        tracker
-                            .settled(&request.provider, &request.external_id, moved)
-                            .await;
+                    let outcome = if let Some(base) = self.base_download.as_ref() {
+                        let spawner = base.gate_parts().spawner.clone();
+                        let path_for_task = path.clone();
+                        let members_for_task = members.clone();
+                        let wants_shared = request.wants_shared();
+                        let key_for_task = key.clone();
+                        let family_for_task = Arc::clone(family);
+                        spawner
+                            .run_top(move |mut unlocked| async move {
+                                family_for_task
+                                    .settle_unlocked(
+                                        &mut unlocked,
+                                        &GateCancel::none(),
+                                        &path_for_task,
+                                        &members_for_task,
+                                        wants_shared,
+                                        Some(&key_for_task),
+                                    )
+                                    .await
+                            })
+                            .await
+                    } else {
+                        PoolMoveOutcome::Done(
+                            family
+                                .settle(&path, &members, request.wants_shared(), Some(&key))
+                                .await,
+                        )
+                    };
+                    match outcome {
+                        PoolMoveOutcome::Done(settled) => {
+                            if let Some(tracker) = &self.tracker {
+                                let moved = Some(settled.as_str()).filter(|now| *now != path);
+                                tracker
+                                    .settled(&request.provider, &request.external_id, moved)
+                                    .await;
+                            }
+                            Ok(settled)
+                        }
+                        PoolMoveOutcome::GateClosed(wait) => {
+                            let (size, mtime_ns) = std::fs::metadata(&path)
+                                .map(|meta| {
+                                    let ns = meta
+                                        .modified()
+                                        .ok()
+                                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                        .map_or(0, |d| d.as_nanos() as i64);
+                                    (meta.len(), ns)
+                                })
+                                .unwrap_or((0, 0));
+                            let settle_members: Vec<SettleMember> = members
+                                .iter()
+                                .map(|person| SettleMember {
+                                    person: person.clone(),
+                                    origin: SettleOrigin::Heart,
+                                    pool_path: path.clone(),
+                                })
+                                .collect();
+                            let _ = self
+                                .queue
+                                .park_settle(
+                                    request.provider.clone(),
+                                    request.external_id.clone(),
+                                    path.clone(),
+                                    size,
+                                    mtime_ns,
+                                    TargetSet::both(),
+                                    wait.target,
+                                    settle_members,
+                                    Vec::new(),
+                                    wait.ticket,
+                                )
+                                .await;
+                            Ok(path)
+                        }
+                        PoolMoveOutcome::GateCancelled | PoolMoveOutcome::TakenBack => Ok(path),
                     }
-                    Ok(settled)
                 }
             }
             (attempt, _) => attempt,

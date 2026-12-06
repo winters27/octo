@@ -27,9 +27,7 @@ use super::lidarr_heart_acquisition_service::{same_path, translate_imported_path
 use super::lidarr_pending_albums::MovedRecord;
 use super::{LidarrClient, LidarrPendingAlbums, PendingAlbum};
 use crate::services::common::MusicFolder;
-use crate::services::gate::{
-    Exit, GateCancel, GateParts, LoopOutcome, TargetSet, UNROOTED, gated_fs, unrooted,
-};
+use crate::services::gate::{Exit, GateCancel, GateParts, LoopOutcome, TargetSet, UNROOTED, gated_fs};
 use crate::services::subsonic::NavidromeIdentityService;
 
 /// The downloads line of a pick whose album the user's Lidarr monitors: it is looking for it.
@@ -604,7 +602,7 @@ async fn remove_octo_import_file(gate_parts: Option<&GateParts>, local: &Path) -
             .await;
     }
     let _allow = UNROOTED.allow(local);
-    match unrooted(local, |p| {
+    match gated_fs::unrooted(local, |p| {
         if !p.is_file() {
             return Ok(false);
         }

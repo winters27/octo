@@ -3,6 +3,12 @@
 //! another way does nothing. The app wiring: one trash for the music folder, and a test state that
 //! never reads or writes the file.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::time::Duration;
 
 use octo_core::settings::{AppSettings, LibraryActionSettings, SubsonicSettings};

@@ -99,32 +99,14 @@ impl Placement {
 }
 
 /// Held by every route that settles a name and moves a file into the library, so two of them
-/// never make two folders of one name at once. Taken after `download_lock`, a family pool claim
+/// never make two folders of one name at once. Taken after `download`, a family pool claim
 /// and the write gate's share, never before them, and no other lock is awaited under it.
-pub(crate) static PLACEMENT: std::sync::LazyLock<PlacementLock> =
-    std::sync::LazyLock::new(|| PlacementLock(std::sync::Arc::new(tokio::sync::Mutex::new(()))));
+pub(crate) static PLACEMENT: PlacementLock = PlacementLock;
 
-/// The placement lock ([`PLACEMENT`]).
-pub(crate) struct PlacementLock(std::sync::Arc<tokio::sync::Mutex<()>>);
+/// The placement lock facade ([`PLACEMENT`]); all locking routes through `LocksRef`.
+pub(crate) struct PlacementLock;
 
 impl PlacementLock {
-    /// The lock alone.
-    #[allow(dead_code)]
-    pub(crate) async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.0.lock().await
-    }
-
-    /// The lock when it is free now.
-    #[allow(dead_code)]
-    pub(crate) fn try_lock(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, tokio::sync::TryLockError> {
-        self.0.try_lock()
-    }
-
-    /// Underlying placement mutex shared with `services::gate::Locks` while callers migrate.
-    pub(crate) fn raw_lock(&self) -> std::sync::Arc<tokio::sync::Mutex<()>> {
-        std::sync::Arc::clone(&self.0)
-    }
-
     /// Takes the placement lock through `locks` without running recovery; callers run
     /// [`recover_replacements`] explicitly under their own [`PassSet`].
     pub(crate) async fn placing<'l>(
@@ -222,36 +204,6 @@ pub(crate) fn copy_under_way_with_pass(
                 .map(|from| from.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             size,
-            undo: moving.is_some() && undo,
-            moved: moving.is_some() && !undo,
-            ..ReplaceRecord::default()
-        },
-    )?;
-    Ok((staged, record))
-}
-
-/// Transition bridge for family pool callers that have not yet migrated to `PassSet`.
-#[allow(dead_code)]
-pub(crate) fn copy_under_way(
-    staging: &Path,
-    to: &Path,
-    moving: Option<&Path>,
-    undo: bool,
-) -> std::io::Result<(PathBuf, UnderWay)> {
-    let mut name = to.as_os_str().to_owned();
-    name.push(COPY_SUFFIX);
-    let staged = PathBuf::from(name);
-    let id = uuid::Uuid::new_v4().simple().to_string();
-    let record = UnderWay::record_legacy(
-        staging,
-        &id,
-        &ReplaceRecord {
-            original: to.to_string_lossy().into_owned(),
-            staged: staged.to_string_lossy().into_owned(),
-            source: moving
-                .map(|from| from.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            size: moving.map_or(0, size_of_legacy),
             undo: moving.is_some() && undo,
             moved: moving.is_some() && !undo,
             ..ReplaceRecord::default()
@@ -870,7 +822,7 @@ impl BaseDownloadService {
                 TargetSet::both(),
                 &GateCancel::none(),
                 &mut state,
-                |_locks,
+                |locks,
                  passes,
                  (this, family, target, provider, external_id, members, song, saved_record)| {
                     let this = *this;
@@ -885,9 +837,18 @@ impl BaseDownloadService {
                         if let Some(stale) = first_stale_in(passes) {
                             return Err(Exit::Stale(stale));
                         }
-                        family
-                            .placed(target, &song, provider, external_id, members, true)
-                            .await;
+                        let _ = family
+                            .placed_with_pass(
+                                locks,
+                                passes,
+                                target,
+                                &song,
+                                provider,
+                                external_id,
+                                members,
+                                true,
+                            )
+                            .await?;
                         let Some(mut updated) = saved_record.filter(|record| {
                             record.heart.as_ref().is_some_and(|heart| {
                                 heart.users.len() != members.len()
@@ -2185,7 +2146,8 @@ impl BaseDownloadService {
                 Ok(mut entries) => entries.next().is_none(),
                 Err(_) => break,
             };
-            if !empty || std::fs::remove_dir(&current).is_err() {
+            let _allow = crate::services::gate::UNROOTED.allow(Path::new(&current));
+            if !empty || gated_fs::unrooted_sync(Path::new(&current), |p| std::fs::remove_dir(p)).is_err() {
                 break;
             }
             current = get_directory_name(&current).unwrap_or_default();
@@ -2264,26 +2226,6 @@ impl BaseDownloadService {
                     Some("In the background, so the next download need not wait"),
                 );
             }
-        }
-    }
-}
-
-/// Moves a file to a path nothing lies at, never over a file that lands there meanwhile (an
-/// import of Lidarr's runs outside Octo's locks), keeping no record: linked into place and the old
-/// name removed, or, on another disk or a file system with no hard links, copied into place by
-/// [`copy_new`] and the old file removed. Whatever fails leaves the file where it was and nothing
-/// new at `to`. For files kept outside the library; a move into it is [`move_file`].
-fn move_unrecorded(from: &str, to: &str) -> std::io::Result<()> {
-    match std::fs::hard_link(from, to) {
-        Ok(()) => std::fs::remove_file(from).inspect_err(|_| {
-            let _ = std::fs::remove_file(to);
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(already_there(to)),
-        Err(_) => {
-            copy_new(Path::new(from), Path::new(to))?;
-            std::fs::remove_file(from).inspect_err(|_| {
-                let _ = std::fs::remove_file(to);
-            })
         }
     }
 }
@@ -2397,6 +2339,7 @@ fn move_unrecorded_with_access<A: GateAccess + ?Sized>(
 }
 
 /// Copies a file to a path nothing lies at, never over a file that lands there meanwhile.
+#[cfg(test)]
 pub(crate) fn copy_new(from: &Path, to: &Path) -> std::io::Result<()> {
     let folder = to.parent().unwrap_or_else(|| Path::new("."));
     let name = to
@@ -2434,12 +2377,6 @@ impl BaseDownloadService {
         to: &Path,
     ) -> Result<(), GatedFsError> {
         move_unrecorded_with_access(access, from, to)
-    }
-
-    /// Moves a file to a path nothing lies at, never over a file that lands there meanwhile (see
-    /// [`move_unrecorded`]), for the services that hold files outside the library.
-    pub fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
-        move_unrecorded(&from.to_string_lossy(), &to.to_string_lossy())
     }
 }
 
@@ -3156,22 +3093,6 @@ fn remove_file_gated<A: GateAccess + ?Sized>(access: &A, path: &Path) -> Result<
     gated_fs::remove_file(access, path)
 }
 
-/// Legacy un-gated remove for transition-bridge `UnderWay` callers in `pool.rs`.
-#[allow(dead_code)]
-fn remove_file_legacy(path: &Path) -> std::io::Result<()> {
-    #[cfg(test)]
-    {
-        SETTLING.with(|log| {
-            log.borrow_mut()
-                .push(format!("remove {}", path.to_string_lossy()))
-        });
-        if REFUSED_REMOVALS.with(|refused| refused.borrow().iter().any(|refused| refused == path)) {
-            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
-        }
-    }
-    std::fs::remove_file(path)
-}
-
 /// Copies `from` onto `to` across file systems through `gated_fs`: copied to `staged`, synced and
 /// marked whole in `record`, then linked or claimed onto `to` without overwriting.
 fn copy_into_place_gated(
@@ -3335,26 +3256,6 @@ fn write_record_gated<A: GateAccess + ?Sized>(
     flush_folder_of_gated(access, path)
 }
 
-/// Legacy atomic write for transition-bridge `UnderWay` callers in `pool.rs`.
-#[allow(dead_code)]
-fn write_record_legacy(path: &Path, record: &ReplaceRecord) -> std::io::Result<()> {
-    let mut side = path.as_os_str().to_owned();
-    side.push(".tmp");
-    let side = PathBuf::from(side);
-    let written = serde_json::to_vec(record)
-        .map_err(std::io::Error::other)
-        .and_then(|bytes| {
-            let mut file = std::fs::File::create(&side)?;
-            std::io::Write::write_all(&mut file, &bytes)?;
-            file.sync_all()
-        })
-        .and_then(|()| std::fs::rename(&side, path));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&side);
-    }
-    written.and_then(|()| flush_folder_of_legacy(path))
-}
-
 /// Reads and parses a `ReplaceRecord` through `gated_fs`. Returns `Err` on gate/lost-disk errors,
 /// and `Ok(None)` when the file is missing or truncated.
 fn read_record_gated<A: GateAccess + ?Sized>(
@@ -3370,13 +3271,6 @@ fn read_record_gated<A: GateAccess + ?Sized>(
     Ok(serde_json::from_slice::<ReplaceRecord>(&bytes).ok())
 }
 
-#[allow(dead_code)]
-fn read_record_legacy(path: &Path) -> Option<ReplaceRecord> {
-    std::fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<ReplaceRecord>(&bytes).ok())
-}
-
 /// Size of the file at `path` through `gated_fs` (0 when absent).
 fn size_of_gated<A: GateAccess + ?Sized>(access: &A, path: &Path) -> Result<u64, GatedFsError> {
     match gated_fs::stat(access, path) {
@@ -3385,11 +3279,6 @@ fn size_of_gated<A: GateAccess + ?Sized>(access: &A, path: &Path) -> Result<u64,
         Err(err) if is_gate_or_lost_disk(&err) => Err(err),
         Err(_) => Ok(0),
     }
-}
-
-#[allow(dead_code)]
-fn size_of_legacy(path: &Path) -> u64 {
-    std::fs::metadata(path).map_or(0, |meta| meta.len())
 }
 
 /// Flushes the folder holding `path` to its disk through `gated_fs`.
@@ -3419,41 +3308,6 @@ fn flush_folder_of_gated<A: GateAccess + ?Sized>(access: &A, path: &Path) -> Res
     Ok(())
 }
 
-/// Legacy folder flush for transition-bridge `UnderWay` callers in `pool.rs`.
-#[allow(dead_code)]
-fn flush_folder_of_legacy(path: &Path) -> std::io::Result<()> {
-    #[cfg(test)]
-    SETTLING.with(|log| {
-        let folder = path.parent().map(|folder| folder.to_string_lossy().into_owned());
-        log.borrow_mut()
-            .push(format!("flush {}", folder.unwrap_or_default()));
-    });
-    #[cfg(test)]
-    if REFUSED_FLUSHES.with(|refused| {
-        refused
-            .borrow()
-            .iter()
-            .any(|refused| path.parent() == Some(refused.as_path()))
-    }) {
-        return Err(std::io::Error::other("the disk refused to flush the folder"));
-    }
-    #[cfg(unix)]
-    if let Some(folder) = path.parent().filter(|folder| !folder.as_os_str().is_empty()) {
-        match std::fs::File::open(folder).and_then(|folder| folder.sync_all()) {
-            Ok(()) => {}
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
-                ) => {}
-            Err(e) => return Err(e),
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
-}
-
 /// The records of the moves under way in this process, which a recovery leaves alone.
 static UNDER_WAY: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(Default::default);
@@ -3466,7 +3320,7 @@ pub(crate) struct UnderWay {
     records: PathBuf,
     record: ReplaceRecord,
     /// `MadeKind::File` receipt for `<id>.json` so `Drop` unlinks through `RootDir` via
-    /// `gated_fs::undo_create` without an epoch check. `None` only for legacy callers.
+    /// `gated_fs::undo_create` without an epoch check.
     receipt: Option<Made>,
     kept: bool,
 }
@@ -3500,24 +3354,6 @@ impl UnderWay {
         Ok(under_way)
     }
 
-    /// Legacy constructor for transition-bridge `copy_under_way` callers in `pool.rs`.
-    #[allow(dead_code)]
-    fn record_legacy(staging: &Path, id: &str, record: &ReplaceRecord) -> std::io::Result<UnderWay> {
-        UNDER_WAY.lock().insert(id.to_string());
-        let under_way = UnderWay {
-            id: id.to_string(),
-            records: staging.join(REPLACING_FOLDER),
-            record: record.clone(),
-            receipt: None,
-            kept: false,
-        };
-        std::fs::create_dir_all(&under_way.records)?;
-        flush_folder_of_legacy(&under_way.records)?;
-        flush_folder_of_legacy(staging)?;
-        write_record_legacy(&under_way.path(), record)?;
-        Ok(under_way)
-    }
-
     fn path(&self) -> PathBuf {
         self.records.join(format!("{}.json", self.id))
     }
@@ -3541,27 +3377,9 @@ impl UnderWay {
         write_record_gated(access, &self.path(), &self.record)
     }
 
-    #[allow(dead_code)]
-    fn mark_legacy(&mut self, change: impl FnOnce(&mut ReplaceRecord)) -> std::io::Result<()> {
-        #[cfg(test)]
-        let was_moved = self.record.moved;
-        change(&mut self.record);
-        #[cfg(test)]
-        if !was_moved && self.record.moved && REFUSED_MOVED_MARKS.with(std::cell::Cell::get) {
-            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
-        }
-        write_record_legacy(&self.path(), &self.record)
-    }
-
     /// Marks the copy whole on disk through `gated_fs` under `passes`.
     pub(crate) fn mark_whole_with_pass(&mut self, passes: &PassSet) -> Result<(), GatedFsError> {
         self.mark_with_access(passes, |record| record.whole = true)
-    }
-
-    /// Legacy `mark_whole` for transition-bridge callers in `pool.rs`.
-    #[allow(dead_code)]
-    pub(crate) fn mark_whole(&mut self) -> std::io::Result<()> {
-        self.mark_legacy(|record| record.whole = true)
     }
 
     /// Flushes `to`'s folder and removes `from` through `gated_fs`, routing through `committed`
@@ -3603,30 +3421,6 @@ impl UnderWay {
         to: &Path,
     ) -> Result<(), GatedFsError> {
         self.settle_post_commit(passes, None, from, to)
-    }
-
-    /// Legacy `settle` for transition-bridge callers in `pool.rs`.
-    #[allow(dead_code)]
-    pub(crate) fn settle(&self, from: Option<&Path>, to: &Path) -> std::io::Result<()> {
-        if let Err(e) = flush_folder_of_legacy(to) {
-            warn!("Could not flush the folder of {}: {e}", to.display());
-            return Err(e);
-        }
-        let Some(from) = from else {
-            return Ok(());
-        };
-        match remove_file_legacy(from) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => {
-                warn!(
-                    "{} is in place, but its copy at {} could not be removed: {e}",
-                    to.display(),
-                    from.display()
-                );
-                Err(e)
-            }
-        }
     }
 
     /// Pass-gated `settle_or_undo` for family pool moves.
@@ -3674,36 +3468,6 @@ impl UnderWay {
         }
     }
 
-    /// Legacy `settle_or_undo` for transition-bridge callers in `pool.rs`.
-    #[allow(dead_code)]
-    pub(crate) fn settle_or_undo(self, from: &Path, to: &Path) -> std::io::Result<()> {
-        let Err(e) = self.settle(Some(from), to) else {
-            return Ok(());
-        };
-        if from.is_file() && size_of_legacy(from) == size_of_legacy(to) {
-            match remove_file_legacy(to) {
-                Ok(()) => {
-                    warn!(
-                        "{} stays where it was: its copy at {} was taken back",
-                        from.display(),
-                        to.display()
-                    );
-                    if let Err(flush) = flush_folder_of_legacy(to) {
-                        warn!("Could not flush the folder of {}: {flush}", to.display());
-                        self.keep();
-                    }
-                    return Err(e);
-                }
-                Err(undo) => warn!(
-                    "Could not take back the copy at {}: {undo}; it is the song's now, and {} goes once it can",
-                    to.display(),
-                    from.display()
-                ),
-            }
-        }
-        if self.keep_moved() { Ok(()) } else { Err(e) }
-    }
-
     /// Leaves the record for the next recovery to finish.
     pub(crate) fn keep(mut self) {
         self.kept = true;
@@ -3734,29 +3498,14 @@ impl UnderWay {
             }
         }
     }
-
-    /// Legacy `keep_moved` for transition-bridge callers in `pool.rs`.
-    #[allow(dead_code)]
-    pub(crate) fn keep_moved(mut self) -> bool {
-        self.kept = true;
-        match self.mark_legacy(|record| record.moved = true) {
-            Ok(()) => true,
-            Err(e) => {
-                warn!("Could not mark {} as moved: {e}", self.path().display());
-                read_record_legacy(&self.path()).is_some_and(|record| record.moved)
-            }
-        }
-    }
 }
 
 impl Drop for UnderWay {
     fn drop(&mut self) {
-        if !self.kept {
-            if let Some(receipt) = self.receipt.as_ref() {
-                let _ = gated_fs::undo_create(receipt);
-            } else {
-                let _ = std::fs::remove_file(self.path());
-            }
+        if !self.kept
+            && let Some(receipt) = self.receipt.as_ref()
+        {
+            let _ = gated_fs::undo_create(receipt);
         }
         UNDER_WAY.lock().remove(&self.id);
     }

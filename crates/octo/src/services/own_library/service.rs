@@ -3,6 +3,12 @@
 //! scanner and watcher, follows Navidrome's scans in Navidrome mode, and closes the store after
 //! the server's requests have drained.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "own-library service control watches and scan kick; holds no gate lock"
+)]
+
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};

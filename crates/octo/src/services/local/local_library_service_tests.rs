@@ -1,6 +1,12 @@
 //! Tests of the local library service and the `.mappings.json` contract. A wiremock server
 //! stands in for Subsonic, answering every call with the scan status.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::sync::Arc;
 
 use octo_core::models::domain::Song;

@@ -2,6 +2,12 @@
 //! pasted lists, lists an earlier Spotify sign-in saved, have and missing, the trickle queue, the
 //! playlist, and a fetched song finding its place.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 

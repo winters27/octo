@@ -1,12 +1,9 @@
-use std::sync::Arc;
-
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::routing::get;
 use http_body_util::BodyExt;
 use octo_core::settings::AppSettings;
-use tokio::sync::{Mutex as TokioMutex, RwLock as TokioRwLock, Semaphore as TokioSemaphore};
 use tower::ServiceExt;
 
 use super::locks::{Locks, LocksRef, Unlocked};
@@ -14,46 +11,47 @@ use super::test_kit::TestGate;
 use crate::app::AppState;
 
 #[tokio::test]
-async fn shared_locks_exclude_legacy_and_gated_callers() {
-    let raw_sem = Arc::new(TokioSemaphore::new(1));
-    let raw_rw = Arc::new(TokioRwLock::new(()));
-    let raw_mutex = Arc::new(TokioMutex::new(()));
+async fn locks_enforce_exclusion_across_all_five_locks() {
+    let locks = Locks::new();
+    let unlocked_a = TestGate::mint_unlocked_with(locks.clone());
+    let unlocked_b = TestGate::mint_unlocked_with(locks);
+    let a = LocksRef::from_unlocked(&unlocked_a);
+    let b = LocksRef::from_unlocked(&unlocked_b);
 
-    let locks = Locks::sharing(Arc::clone(&raw_sem), Arc::clone(&raw_rw), Arc::clone(&raw_mutex));
-    let dir = tempfile::tempdir().expect("tempdir");
-    let pool = tempfile::tempdir().expect("pool tempdir");
-    let _test_gate = TestGate::new(dir.path(), pool.path());
-    let unlocked = TestGate::mint_unlocked_with(locks);
-    let lref = LocksRef::from_unlocked(&unlocked);
-
-    // Gated download permit blocks raw semaphore.
-    let permit = lref.download_permit().await.expect("permit");
-    assert!(raw_sem.try_acquire().is_err());
+    // Download permit is exclusive.
+    let permit = a.download_permit().await.expect("permit");
+    assert!(b.try_download_permit().is_err());
     drop(permit);
-    let raw_p = raw_sem.try_acquire().expect("raw permit");
-    assert!(lref.try_download_permit().is_err());
-    drop(raw_p);
+    assert!(b.try_download_permit().is_ok());
 
-    // Gated write share blocks raw exclusive write; raw exclusive write blocks gated share.
-    let share = lref.write_share().await;
-    assert!(raw_rw.try_write().is_err());
+    // Write share allows concurrent readers and blocks exclusive whole-write.
+    let share = a.write_share().await;
+    assert!(b.try_write_share().is_some());
+    assert!(b.locks().write.try_write(b.loan()).is_none());
     drop(share);
-    let raw_w = raw_rw.try_write().expect("raw write");
-    assert!(lref.try_write_share().is_none());
-    drop(raw_w);
+    let whole = a.write_whole().await;
+    assert!(b.try_write_share().is_none());
+    drop(whole);
 
-    // Gated placement lock blocks raw placement mutex and vice versa.
-    let placing = lref.placement_lock().await;
-    assert!(raw_mutex.try_lock().is_err());
+    // Placement and naming locks are mutually exclusive.
+    let placing = a.placement_lock().await;
+    assert!(b.try_placement_lock().is_none());
     drop(placing);
-    let raw_m = raw_mutex.try_lock().expect("raw mutex");
-    assert!(lref.try_placement_lock().is_none());
-    drop(raw_m);
+    let naming = a.naming_lock().await;
+    assert!(b.try_naming_lock().is_none());
+    drop(naming);
+
+    // Pool claims block overlapping paths and allow disjoint paths.
+    let claim = a.pool_claim(&["/pool/a.flac"]).await;
+    assert!(b.try_pool_claim(&["/pool/a.flac"]).is_none());
+    assert!(b.try_pool_claim(&["/pool/b.flac"]).is_some());
+    drop(claim);
+    assert!(b.try_pool_claim(&["/pool/a.flac"]).is_some());
 }
 
 #[tokio::test]
 async fn http_extractor_allows_one_unlocked_and_rejects_second() {
-    let state = AppState::for_tests_guarded(AppSettings::default());
+    let state = AppState::for_tests(AppSettings::default());
 
     async fn single_handler(unlocked: Unlocked) -> &'static str {
         let lref = LocksRef::from_unlocked(&unlocked);
@@ -86,7 +84,7 @@ async fn http_extractor_allows_one_unlocked_and_rejects_second() {
 
     // Extract twice on a fresh state without violation aborting the assertion test: check the 500
     // status and path name in the response, and verify the violation log recorded it.
-    let bad_state = AppState::for_tests_guarded(AppSettings::default());
+    let bad_state = AppState::for_tests(AppSettings::default());
     let bad_router = Router::new()
         .route("/double-check", get(double_handler))
         .with_state((*bad_state).clone());

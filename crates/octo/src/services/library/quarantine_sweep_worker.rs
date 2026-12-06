@@ -102,6 +102,11 @@ impl QuarantineSweepWorker {
             start_delay: START_DELAY,
             every: EVERY,
             #[cfg(test)]
+            #[allow(
+                clippy::disallowed_types,
+                clippy::disallowed_methods,
+                reason = "test harness hold points; the test body holds no gate guard at these waits"
+            )]
             ticks: tokio::sync::watch::channel(0).0,
             #[cfg(test)]
             hold: parking_lot::Mutex::new(None),
@@ -210,6 +215,11 @@ impl QuarantineSweepWorker {
 
 /// A tick held at its start, for a test.
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
 pub(crate) struct HeldTick {
     /// Answers once the tick is held.
     pub(crate) reached: tokio::sync::oneshot::Receiver<()>,
@@ -218,12 +228,22 @@ pub(crate) struct HeldTick {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
 struct TickHold {
     reached: tokio::sync::oneshot::Sender<()>,
     release: tokio::sync::oneshot::Receiver<()>,
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
 impl QuarantineSweepWorker {
     /// How many ticks have finished.
     pub(crate) fn ticks(&self) -> tokio::sync::watch::Receiver<u32> {

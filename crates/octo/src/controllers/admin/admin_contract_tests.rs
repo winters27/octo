@@ -31,18 +31,19 @@ fn factory_settings() -> AppSettings {
     }
 }
 
-fn factory() -> (AppState, App) {
+fn factory() -> (octo_gate_ticket::Guarded<AppState>, App) {
     factory_at("http://127.0.0.1:1")
 }
 
 /// [`factory`] with Navidrome, slskd and the shim at `url`.
-fn factory_at(url: &str) -> (AppState, App) {
+fn factory_at(url: &str) -> (octo_gate_ticket::Guarded<AppState>, App) {
     let mut settings = factory_settings();
     settings.subsonic.url = Some(url.into());
     let state = AppState::for_tests(settings);
     state.settings.set_raw("Soulseek:BaseUrl", Some(url));
     state.settings.set_raw("YouTube:ShimUrl", Some(url));
-    (state.clone(), app(state))
+    let router = app((*state).clone());
+    (state, router)
 }
 
 /// The settings sections and the property names each class carries, from the settings structs
@@ -138,7 +139,8 @@ async fn effective_document_keeps_family() {
 
     let mut settings = factory_settings();
     settings.family.enabled = true;
-    let on = app(AppState::for_tests(settings));
+    let _guarded_state = AppState::for_tests(settings);
+    let on = app((*_guarded_state).clone());
     for path in ["/api/admin/settings", "/api/admin/raw-config"] {
         let document = get(&on, path).await.json();
         assert_eq!(document["Family"]["Enabled"], Value::Bool(true), "{path}");
@@ -172,7 +174,8 @@ async fn effective_document_keeps_spotiflac() {
     settings.spotiflac.enabled = true;
     settings.spotiflac.url = "http://spotiflac:8000".into();
     settings.spotiflac.token = "s3cret".into();
-    let on = app(AppState::for_tests(settings));
+    let _guarded_state = AppState::for_tests(settings);
+    let on = app((*_guarded_state).clone());
     for path in ["/api/admin/settings", "/api/admin/raw-config"] {
         let document = get(&on, path).await.json();
         assert_eq!(document["Spotiflac"]["Enabled"], Value::Bool(true), "{path}");
@@ -245,7 +248,7 @@ async fn mornye_and_helper(state: &str, gateway_asked: bool) -> (MockServer, Moc
     (mornye, helper)
 }
 
-fn mornye_state(mornye: &MockServer, helper: Option<&MockServer>) -> AppState {
+fn mornye_state(mornye: &MockServer, helper: Option<&MockServer>) -> octo_gate_ticket::Guarded<AppState> {
     let mut settings = factory_settings();
     settings.spotiflac.enabled = true;
     settings.spotiflac.url = mornye.uri();
@@ -273,7 +276,7 @@ async fn mornyes_status_offers_pass_only_when_pass_can_help() {
 
     // No helper beside Mornye, and no song yet.
     let alone = mornye_state(&mornye, None);
-    let status = get(&app(alone.clone()), "/api/admin/spotiflac/status")
+    let status = get(&app((*alone).clone()), "/api/admin/spotiflac/status")
         .await
         .json();
     assert_eq!(status["paused"], Value::Bool(true));
@@ -285,7 +288,7 @@ async fn mornyes_status_offers_pass_only_when_pass_can_help() {
     // The helper answers and a song is kept: Pass is offered, on the card and in the status.
     let ready = mornye_state(&mornye, Some(&helper));
     remember_a_song(&ready);
-    let status = get(&app(ready.clone()), "/api/admin/spotiflac/status")
+    let status = get(&app((*ready).clone()), "/api/admin/spotiflac/status")
         .await
         .json();
     assert_eq!(status["passable"], Value::Bool(true), "{status}");
@@ -305,7 +308,7 @@ async fn a_pause_the_gateway_asked_for_offers_no_pass() {
     let (mornye, helper) = mornye_and_helper("unverified", true).await;
     let state = mornye_state(&mornye, Some(&helper));
     remember_a_song(&state);
-    let status = get(&app(state.clone()), "/api/admin/spotiflac/status")
+    let status = get(&app((*state).clone()), "/api/admin/spotiflac/status")
         .await
         .json();
     assert_eq!(status["checks"][0]["gatewayAsked"], Value::Bool(true));
@@ -323,7 +326,9 @@ async fn a_helper_that_refuses_the_token_reads_as_refused_not_absent() {
         .mount(&helper)
         .await;
     let state = mornye_state(&mornye, Some(&helper));
-    let status = get(&app(state), "/api/admin/spotiflac/status").await.json();
+    let status = get(&app((*state).clone()), "/api/admin/spotiflac/status")
+        .await
+        .json();
     assert_eq!(status["helper"], "refused");
     assert_eq!(status["passable"], Value::Bool(false));
 }
@@ -332,7 +337,7 @@ async fn a_helper_that_refuses_the_token_reads_as_refused_not_absent() {
 async fn a_passing_check_reads_as_mornye_and_its_version() {
     let (mornye, helper) = mornye_and_helper("active", false).await;
     let state = mornye_state(&mornye, Some(&helper));
-    let status = get(&app(state.clone()), "/api/admin/spotiflac/status")
+    let status = get(&app((*state).clone()), "/api/admin/spotiflac/status")
         .await
         .json();
     assert_eq!(status["paused"], Value::Bool(false));
@@ -375,14 +380,16 @@ async fn status_says_a_mornye_switched_on_with_no_address_needs_one() {
     settings.spotiflac.url = "  ".into();
     let state = AppState::for_tests(settings);
 
-    let body = get(&app(state.clone()), "/api/admin/status").await.json();
+    let body = get(&app((*state).clone()), "/api/admin/status").await.json();
     let row = &body["services"]["mornye"];
     assert_eq!(
         row["detail"],
         "Switched on, but it has no address. Set it on the Mornye page."
     );
     assert_eq!(row["warning"], Value::Bool(true));
-    let card = get(&app(state), "/api/admin/spotiflac/status").await.json();
+    let card = get(&app((*state).clone()), "/api/admin/spotiflac/status")
+        .await
+        .json();
     assert_eq!(card, serde_json::json!({"on": false, "enabled": true}));
 }
 
@@ -443,7 +450,7 @@ async fn silent_mornye() -> MockServer {
 }
 
 /// A state with Mornye on at `url` and Navidrome refusing at once.
-fn mornye_status_state(url: &str) -> AppState {
+fn mornye_status_state(url: &str) -> octo_gate_ticket::Guarded<AppState> {
     let mut settings = factory_settings();
     settings.subsonic.url = Some(format!(
         "http://{}",
@@ -507,7 +514,10 @@ async fn a_mornye_that_answers_within_the_wait_shows_on_the_first_status() {
     let state = mornye_status_state(&mornye.uri());
     state.mornye_row.set_wait(std::time::Duration::from_secs(30));
 
-    assert_eq!(mornye_row_of(&app(state)).await["detail"], "Mornye 1.0.5");
+    assert_eq!(
+        mornye_row_of(&app((*state).clone())).await["detail"],
+        "Mornye 1.0.5"
+    );
 }
 
 #[tokio::test]
@@ -627,7 +637,8 @@ async fn effective_document_keeps_prefetch() {
 
     let mut settings = factory_settings();
     settings.prefetch.enabled = true;
-    let on = app(AppState::for_tests(settings));
+    let _guarded_state = AppState::for_tests(settings);
+    let on = app((*_guarded_state).clone());
     for path in ["/api/admin/settings", "/api/admin/raw-config"] {
         let document = get(&on, path).await.json();
         assert_eq!(document["Prefetch"]["Enabled"], Value::Bool(true), "{path}");
@@ -933,7 +944,8 @@ async fn browse_auth_signs_an_admin_in_with_a_cookie_and_refuses_everyone_else()
     let navidrome = navidrome_login().await;
     let mut settings = factory_settings();
     settings.subsonic.url = Some(format!("{}/", navidrome.uri()));
-    let app = app(AppState::for_tests(settings));
+    let _guarded_state = AppState::for_tests(settings);
+    let app = app((*_guarded_state).clone());
 
     for (body, error) in [
         (
@@ -1060,7 +1072,8 @@ async fn browse_auth_signs_an_admin_in_with_a_cookie_and_refuses_everyone_else()
 async fn browse_auth_without_a_navidrome_url_is_503_and_an_unreachable_one_502() {
     let mut settings = factory_settings();
     settings.subsonic.url = None;
-    let app_without = app(AppState::for_tests(settings));
+    let _guarded_state = AppState::for_tests(settings);
+    let app_without = app((*_guarded_state).clone());
     let reply = admin_write(
         &app_without,
         Method::POST,
@@ -1401,7 +1414,8 @@ async fn last_fm_and_listen_brainz_reads_have_the_recorded_shapes() {
     settings.last_fm.enable_discovery_stations = false;
     settings.last_fm.expose_radio_as_playlists = false;
     settings.last_fm.expose_radio_as_streams = false;
-    let app = app(AppState::for_tests(settings));
+    let _guarded_state = AppState::for_tests(settings);
+    let app = app((*_guarded_state).clone());
     let radio = get(&app, "/api/admin/lastfm/radio").await;
     assert_eq!(
         radio.text(),
@@ -1521,7 +1535,8 @@ async fn the_side_effect_posts_answer_as_recorded() {
 async fn status_says_a_switched_off_soulseek_is_off_and_optional() {
     let mut settings = factory_settings();
     settings.soulseek.enabled = false;
-    let app = app(AppState::for_tests(settings));
+    let _guarded_state = AppState::for_tests(settings);
+    let app = app((*_guarded_state).clone());
 
     let body = get(&app, "/api/admin/status").await.json();
 
@@ -1542,7 +1557,7 @@ async fn status_shows_a_refused_last_fm_key_as_a_warning_without_asking() {
     let record = state.last_fm.key().clone();
     let seq = record.begin();
     record.note("key", WHOLE_KEY, seq, KeyVerdict::Refused(26));
-    let app = app(state);
+    let app = app((*state).clone());
     let before = record.begin();
 
     let body = get(&app, "/api/admin/status").await.json();
@@ -1597,7 +1612,8 @@ async fn effective_document_keeps_listening() {
     let mut settings = factory_settings();
     settings.listening.enabled = false;
     settings.listening.keep_days = 400;
-    let off = app(AppState::for_tests(settings));
+    let _guarded_state = AppState::for_tests(settings);
+    let off = app((*_guarded_state).clone());
     for path in ["/api/admin/settings", "/api/admin/raw-config"] {
         let document = get(&off, path).await.json();
         assert_eq!(document["Listening"]["Enabled"], Value::Bool(false), "{path}");
@@ -1620,7 +1636,8 @@ async fn effective_document_keeps_own_library() {
     settings.own_library.enabled = true;
     settings.own_library.scan_threads = 3;
     settings.own_library.watchdog_ms = 250;
-    let on = app(AppState::for_tests(settings));
+    let _guarded_state = AppState::for_tests(settings);
+    let on = app((*_guarded_state).clone());
     for path in ["/api/admin/settings", "/api/admin/raw-config"] {
         let document = get(&on, path).await.json();
         assert_eq!(document["OwnLibrary"]["Enabled"], Value::Bool(true), "{path}");

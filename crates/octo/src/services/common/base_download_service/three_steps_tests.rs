@@ -3,6 +3,12 @@
 //! drop-on-wait at width above 1, `flac_only` transcode refusal across a root drop, `RootMoved`
 //! detection at the top of `Finish`, and the `promote_ahead` / `keep_ahead` pass-helper handoff.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

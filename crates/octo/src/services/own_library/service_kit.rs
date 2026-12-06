@@ -69,7 +69,7 @@ impl Default for Setup {
 }
 
 pub struct ServiceKit {
-    pub state: AppState,
+    pub state: octo_gate_ticket::Guarded<AppState>,
     pub service: Arc<OwnLibraryService>,
     opens: Arc<AtomicUsize>,
     shutdowns: Arc<AtomicUsize>,

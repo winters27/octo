@@ -24,7 +24,7 @@ const AUTH: &str = "u=alice&t=good&s=salt&v=1.16.1&c=test";
 
 struct Rig {
     server: MockServer,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
     library: Arc<Mutex<Vec<LibrarySongRow>>>,
     preview: String,

@@ -1,6 +1,12 @@
 //! Tests of the Apple pace, on paused time with no HTTP: each turn is a task that records when and
 //! in which order it was let go.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::sync::Arc;
 use std::time::Duration;
 

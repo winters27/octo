@@ -2,6 +2,12 @@
 //! approver where they must, fetched into the family pool, and done only once the library
 //! index finds the song in the member's own library.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;

@@ -3,6 +3,12 @@
 //! is gone fails with its own words; a hearted album resumed from a hold taken before any song
 //! was fetched ends by what its chain brought.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use super::*;
 use crate::services::common::acquisition_tracker::{AcquisitionEnd, AcquisitionSnapshot};
 use crate::services::common::album_heart_store::{AlbumHeart, AlbumHeartStore};

@@ -7,6 +7,12 @@
 //! members it is still for. A file is moved into place only where nothing lies, never over a file
 //! that lands there meanwhile.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;

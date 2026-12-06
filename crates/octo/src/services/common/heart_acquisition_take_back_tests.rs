@@ -3,6 +3,12 @@
 //! chain checks, held runs and resumes that hold runs, and every shared or re-hearted case left as
 //! today leaves it.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::OnceLock;

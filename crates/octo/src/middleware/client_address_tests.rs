@@ -85,7 +85,7 @@ async fn navidrome() -> MockServer {
     server
 }
 
-fn octo_state(navidrome: &MockServer) -> AppState {
+fn octo_state(navidrome: &MockServer) -> octo_gate_ticket::Guarded<AppState> {
     AppState::for_tests(AppSettings {
         subsonic: SubsonicSettings {
             url: Some(navidrome.uri()),
@@ -133,7 +133,8 @@ fn who_app(state: AppState) -> App {
 /// Revert: `middleware/client_address.rs` and `http/pipeline.rs`.
 #[tokio::test]
 async fn the_client_is_worked_out_once_in_the_first_layer_of_the_pipeline() {
-    let app = who_app(AppState::for_tests(AppSettings::default()));
+    let _guarded_state = AppState::for_tests(AppSettings::default());
+    let app = who_app((*_guarded_state).clone());
     // Straight to Octo: whoever connected, whatever the headers say.
     let direct = call(
         &app,
@@ -175,7 +176,8 @@ async fn the_client_is_worked_out_once_in_the_first_layer_of_the_pipeline() {
 /// Revert: `middleware/client_address.rs` (every line of the header is read).
 #[tokio::test]
 async fn a_forged_first_line_never_names_the_client() {
-    let app = who_app(AppState::for_tests(AppSettings::default()));
+    let _guarded_state = AppState::for_tests(AppSettings::default());
+    let app = who_app((*_guarded_state).clone());
     // The client wrote a home address on a line of its own; the proxy beside Octo added the real
     // one as a line of its own.
     let reply = call(
@@ -222,7 +224,7 @@ async fn a_proxy_octo_does_not_trust_is_the_client_and_is_noted() {
 #[tokio::test]
 async fn a_relayed_call_tells_navidrome_who_made_it_and_never_what_the_client_wrote() {
     let navidrome = navidrome().await;
-    let app = app(octo_state(&navidrome));
+    let app = octo_state(&navidrome).map(app);
     let reply = call(
         &app,
         Some("203.0.113.9"),
@@ -265,7 +267,7 @@ async fn the_dashboards_app_sign_in_check_tells_navidrome_who_asked() {
             ..Default::default()
         },
     );
-    let app = app(state);
+    let app = app((*state).clone());
     call(
         &app,
         Some("203.0.113.9"),
@@ -361,7 +363,7 @@ async fn login_navidrome(is_admin: bool) -> MockServer {
 #[tokio::test]
 async fn the_dashboard_sign_in_post_tells_navidrome_who_signed_in() {
     let navidrome = login_navidrome(true).await;
-    let app = app(octo_state(&navidrome));
+    let app = octo_state(&navidrome).map(app);
     let reply = call(
         &app,
         Some("203.0.113.9"),
@@ -386,7 +388,7 @@ async fn the_dashboard_sign_in_post_tells_navidrome_who_signed_in() {
 #[tokio::test]
 async fn the_family_page_sign_in_post_tells_navidrome_who_signed_in() {
     let navidrome = login_navidrome(false).await;
-    let app = app(octo_state(&navidrome));
+    let app = octo_state(&navidrome).map(app);
     call(
         &app,
         Some("203.0.113.9"),
@@ -481,7 +483,7 @@ async fn trusted_proxies_meta(app: &App) -> Value {
 #[tokio::test]
 async fn settings_name_a_proxy_octo_met_while_it_is_untrusted_and_name_the_field() {
     let state = AppState::for_tests(AppSettings::default());
-    let app = app(state.clone());
+    let app = app((*state).clone());
     // An app request through a reverse proxy on a Docker bridge that is not trusted.
     call(
         &app,
@@ -536,7 +538,7 @@ async fn settings_name_the_variable_alone_while_the_environment_sets_the_proxies
             .family_bridge
             .note_untrusted_proxy("172.18.0.5".parse().expect("an address"));
 
-        let meta = trusted_proxies_meta(&app(state)).await;
+        let meta = trusted_proxies_meta(&app((*state).clone())).await;
 
         assert_eq!(meta["FromEnvironment"], from_environment);
         let fix = meta["Fix"].as_str().expect("a line");
@@ -551,7 +553,7 @@ async fn settings_name_the_variable_alone_while_the_environment_sets_the_proxies
 #[tokio::test]
 async fn settings_show_the_parts_of_the_field_octo_cannot_read() {
     let state = AppState::for_tests(AppSettings::default());
-    let app = app(state.clone());
+    let app = app((*state).clone());
     let mut settings = (*state.settings.current()).clone();
     settings.family.trusted_proxies = "10.0.0.0/8, nonsense 192.168.1.0/33".to_string();
     state.settings.set(settings);
@@ -571,7 +573,7 @@ fn basic(password: &str) -> String {
     )
 }
 
-fn webhook_state(lidarr_url: Option<&str>) -> AppState {
+fn webhook_state(lidarr_url: Option<&str>) -> octo_gate_ticket::Guarded<AppState> {
     AppState::for_tests(AppSettings {
         lidarr: LidarrSettings {
             webhook_secret: Some(SECRET.to_string()),
@@ -602,7 +604,7 @@ async fn webhook(app: &App, peer: &str, forwarded: Option<&str>, password: &str)
 /// Revert: `lidarr_webhook.rs`.
 #[tokio::test]
 async fn wrong_webhook_passwords_count_per_client_behind_a_trusted_proxy() {
-    let app = app(webhook_state(None));
+    let app = webhook_state(None).map(app);
     for _ in 0..10 {
         let wrong = webhook(&app, "127.0.0.1", Some("198.51.100.7"), "guess").await;
         assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
@@ -618,7 +620,7 @@ async fn wrong_webhook_passwords_count_per_client_behind_a_trusted_proxy() {
 /// configured Lidarr is at still gets its webhook in. Revert: `lidarr_webhook.rs`.
 #[tokio::test]
 async fn strangers_cannot_lock_the_configured_lidarr_out_of_its_webhook() {
-    let app = app(webhook_state(Some("http://203.0.113.50:8686")));
+    let app = webhook_state(Some("http://203.0.113.50:8686")).map(app);
     for n in 0..100 {
         let stranger = format!("198.51.{}.{}", n / 200, n % 200 + 1);
         let wrong = webhook(&app, &stranger, None, "guess").await;

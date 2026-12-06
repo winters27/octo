@@ -657,6 +657,7 @@ impl SpotiflacClient {
             stop: tokio_util::sync::CancellationToken::new(),
             viewers: Mutex::new(HashMap::from([(viewer.tab.clone(), viewer.page.clone())])),
             #[allow(
+                clippy::disallowed_types,
                 clippy::disallowed_methods,
                 reason = "Pass Mornye run-ended signal awaited only when joining or replacing a stopped run holding no gated lock"
             )]

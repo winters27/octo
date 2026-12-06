@@ -14,7 +14,6 @@ use wiremock::{Mock, MockServer, Request as MockRequest};
 
 use super::places::resolve_places_file;
 use super::test_app::*;
-use crate::app::AppState;
 use crate::http::pipeline::App;
 
 const ALICE: &str = "u=alice&t=good&s=salt&v=1.16.1&c=test";
@@ -72,7 +71,7 @@ struct Harness {
 async fn harness(with_data: bool) -> Harness {
     let navidrome = navidrome().await;
     let dir = tempfile::tempdir().expect("a temp dir");
-    let state: AppState = if with_data {
+    let state = if with_data {
         let path = write_fixture(dir.path());
         state_with(settings(&navidrome.uri()), |inner| {
             inner.places = Arc::new(PlaceIndex::new(path));

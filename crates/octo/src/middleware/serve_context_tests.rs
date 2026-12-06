@@ -113,7 +113,7 @@ async fn body_of(app: &crate::http::pipeline::App, uri: &str) -> String {
 #[tokio::test]
 async fn with_family_off_the_context_names_u_and_the_client() {
     let state = AppState::for_tests_with(Default::default(), TestServices::default());
-    let app = probe(state);
+    let app = probe((*state).clone());
     assert_eq!(
         body_of(&app, "/rest/probeRows?u=alice&c=Octo").await,
         "in:alice:Octo"
@@ -144,7 +144,7 @@ async fn an_api_keys_owner_is_named_before_the_handler_runs() {
         },
         TestServices::default(),
     );
-    let app = probe(state);
+    let app = probe((*state).clone());
     assert_eq!(body_of(&app, "/rest/probeRows?apiKey=k1&c=x").await, "in:erin:x");
 }
 
@@ -171,7 +171,7 @@ async fn an_api_keys_owner_lookup_before_the_handler_tells_navidrome_who_asked()
         },
         TestServices::default(),
     );
-    let app = probe(state);
+    let app = probe((*state).clone());
     let mut request = Request::builder()
         .method(Method::GET)
         .uri("/rest/probeRows?apiKey=k1&c=x")
@@ -215,7 +215,7 @@ async fn a_form_body_is_read_within_the_gates_limit_and_handed_on() {
             format!("{user}|{}", String::from_utf8_lossy(&body)).into_response()
         }),
     );
-    let app = build_with(state, routes);
+    let app = build_with((*state).clone(), routes);
     let response = app
         .clone()
         .oneshot(
@@ -262,8 +262,11 @@ async fn with_family_on_the_context_names_the_gates_caller() {
                 }
             }),
         )
-        .layer(axum::middleware::from_fn_with_state(state.clone(), serve_context))
-        .with_state(state);
+        .layer(axum::middleware::from_fn_with_state(
+            (*state).clone(),
+            serve_context,
+        ))
+        .with_state((*state).clone());
     let mut request = Request::builder()
         .method(Method::GET)
         .uri("/rest/probeRows?u=impostor&c=x")
@@ -396,7 +399,7 @@ fn every_api_route_is_covered_or_under_a_reviewed_prefix() {
 #[should_panic(expected = "no serve context")]
 async fn a_route_reading_rows_where_the_context_is_left_out_fails_the_test() {
     let state = AppState::for_tests_with(Default::default(), TestServices::default());
-    let reader = state.clone();
+    let reader = (*state).clone();
     let routes = RouteSet::new().subsonic(
         "stream",
         get(move || {
@@ -407,6 +410,6 @@ async fn a_route_reading_rows_where_the_context_is_left_out_fails_the_test() {
             }
         }),
     );
-    let app = build_with(state, routes);
+    let app = build_with((*state).clone(), routes);
     body_of(&app, "/rest/stream?u=alice&c=x").await;
 }

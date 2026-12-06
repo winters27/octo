@@ -2,6 +2,12 @@
 //! release, record parking/re-ownership/followers, Album-mode walk journal and take-back, startup
 //! root-create skip, and awaiting initial library load.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -129,7 +135,6 @@ impl Rig {
         let services = DownloadServices {
             concurrency: Some(Arc::clone(&concurrency)),
             music_folder: Some(music_folder),
-            download_lock: None,
             gate_parts: Some(tg.parts()),
             album_walks: Some(Arc::clone(&walks)),
             ..Default::default()
@@ -1165,7 +1170,6 @@ async fn download_awaits_library_loaded_holding_nothing_before_transfer() {
     let service = BaseDownloadService::new(
         core,
         DownloadServices {
-            download_lock: None,
             gate_parts: Some(tg.parts()),
             ..Default::default()
         },

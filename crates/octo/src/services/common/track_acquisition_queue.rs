@@ -16,7 +16,11 @@ use octo_core::fingerprint::name_check::SongSays;
 use octo_core::fingerprint::verification::{SongName, read_answer, song_says};
 use octo_core::settings::{DownloadSource, SettingsStore};
 use parking_lot::Mutex;
-use tokio::sync::{Notify, mpsc, watch};
+#[allow(
+    clippy::disallowed_types,
+    reason = "parked-entry wake and internal queue channels reviewed at each use site"
+)]
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -347,11 +351,6 @@ pub enum CompletionLevel {
 #[derive(Clone)]
 pub struct Completion {
     outcome: Arc<RootSend<Option<AcquisitionOutcome>>>,
-    #[allow(
-        clippy::disallowed_types,
-        reason = "transition bridge for legacy Completion::wait callers until all callers use wait_unlocked"
-    )]
-    legacy_outcome: Arc<watch::Sender<Option<AcquisitionOutcome>>>,
     level: Arc<RootSend<CompletionLevel>>,
     parked: Arc<RootSend<Option<Target>>>,
     ledger: GateLedger,
@@ -363,14 +362,8 @@ impl Default for Completion {
         let (outcome, _outcome_rx) = root_channel(None);
         let (level, _level_rx) = root_channel(CompletionLevel::Running);
         let (parked, _parked_rx) = root_channel(None);
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "transition bridge for legacy Completion::wait callers until all callers use wait_unlocked"
-        )]
-        let (legacy_outcome, _legacy_rx) = watch::channel(None);
         Completion {
             outcome: Arc::new(outcome),
-            legacy_outcome: Arc::new(legacy_outcome),
             level: Arc::new(level),
             parked: Arc::new(parked),
             ledger: GateLedger::default(),
@@ -461,25 +454,14 @@ impl Completion {
     }
 
     fn try_set(&self, outcome: AcquisitionOutcome) -> bool {
-        let mut stored = Some(outcome.clone());
-        let set = self.outcome.send_if_modified(|slot| {
+        let mut stored = Some(outcome);
+        self.outcome.send_if_modified(|slot| {
             if slot.is_some() {
                 return false;
             }
             *slot = stored.take();
             true
-        });
-        if set {
-            let mut legacy = Some(outcome);
-            self.legacy_outcome.send_if_modified(|slot| {
-                if slot.is_some() {
-                    return false;
-                }
-                *slot = legacy.take();
-                true
-            });
-        }
-        set
+        })
     }
 
     /// `Task.IsCompleted`.
@@ -493,24 +475,6 @@ impl Completion {
         match receiver.wait_for(unlocked, Option::is_some).await {
             Ok(Some(outcome)) => outcome,
             Ok(None) | Err(_) => Err(Arc::new(anyhow::anyhow!("the acquisition was abandoned"))),
-        }
-    }
-
-    /// Waits for the outcome (`await request.Completion.Task`).
-    pub async fn wait(&self) -> AcquisitionOutcome {
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "transition bridge for legacy Completion::wait callers until all callers use wait_unlocked"
-        )]
-        let mut receiver = self.legacy_outcome.subscribe();
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "transition bridge for legacy Completion::wait callers until all callers use wait_unlocked"
-        )]
-        match receiver.wait_for(Option::is_some).await {
-            Ok(outcome) => outcome.clone().expect("waited for an outcome"),
-            // The sender lives in `self`, so it cannot close while this waits.
-            Err(_) => Err(Arc::new(anyhow::anyhow!("the acquisition was abandoned"))),
         }
     }
 }
@@ -1784,6 +1748,7 @@ impl TrackAcquisitionQueue {
         )]
         let (stars, stars_rx) = mpsc::channel(Self::STAR_CAPACITY);
         #[allow(
+            clippy::disallowed_types,
             clippy::disallowed_methods,
             reason = "the queue's parked-entry release wake, awaited at the dispatcher's top holding nothing"
         )]

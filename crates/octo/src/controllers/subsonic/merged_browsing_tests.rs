@@ -168,7 +168,7 @@ impl Respond for FakeNavidrome {
 
 /// The app over the fake Navidrome, its catalog over the fake Deezer.
 struct Merged {
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     deezer: FakeDeezer,
     navidrome: FakeNavidrome,
     _servers: (MockServer, MockServer),

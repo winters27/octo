@@ -79,7 +79,7 @@ impl ILidarrHeartAcquisitionService for Waits {
 }
 
 struct Dashboard {
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
     waits: Arc<Waits>,
     files: tempfile::TempDir,
@@ -121,7 +121,7 @@ impl Dashboard {
             .expect("nothing else holds a fresh test state")
             .lidarr_hearts = waits.clone();
         Dashboard {
-            app: app(state.clone()),
+            app: app((*state).clone()),
             state,
             waits,
             files,

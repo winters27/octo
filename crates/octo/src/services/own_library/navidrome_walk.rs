@@ -3,6 +3,12 @@
 //! and adopts Navidrome's ids, dates and aliases once a whole pass of Octo's has seen the files
 //! Navidrome's last scan saw.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "Navidrome HTTP walk step channel; holds no gate lock"
+)]
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 

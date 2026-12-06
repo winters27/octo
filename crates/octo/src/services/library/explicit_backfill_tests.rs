@@ -602,11 +602,7 @@ async fn apply_waits_for_closed_music_root_before_taking_write_gate() {
     settings.set_raw("Library:DownloadPath", Some(&root.dir.path().to_string_lossy()));
     let music_folder = MusicFolder::new(&settings);
     let write_gate = LibraryWriteGate::new();
-    let locks = Locks::sharing(
-        Arc::new(tokio::sync::Semaphore::new(1)),
-        write_gate.raw_lock(),
-        Arc::new(tokio::sync::Mutex::new(())),
-    );
+    let locks = Locks::with_write_lock(write_gate.gated_lock());
     let app_token = CancellationToken::new();
     let base = PlacementGate::standalone_parts(
         Arc::clone(&settings),
@@ -679,7 +675,11 @@ async fn apply_waits_for_closed_music_root_before_taking_write_gate() {
         let _ = sleeper.wait_next_sleep().await;
         // Write gate must NOT be held while waiting for the closed music root before begin_job.
         assert_eq!(write_gate.job(), None);
-        assert!(write_gate.try_write().is_some());
+        assert!(
+            write_gate
+                .try_write(crate::services::gate::test_kit::leaked_unlocked().loan())
+                .is_some()
+        );
 
         checker.set_pass(Target::MusicRoot);
         assert!(sleeper.release_one());

@@ -2,6 +2,12 @@
 //! with its seam, readers and scanner, a manual clock and timer, a scripted extractor and
 //! Navidrome's derivation.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::Path;

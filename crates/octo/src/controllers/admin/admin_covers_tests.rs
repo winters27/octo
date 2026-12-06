@@ -36,7 +36,7 @@ fn side_of(picture: &[u8]) -> u32 {
 }
 
 struct Dashboard {
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
     folder: tempfile::TempDir,
 }
@@ -54,7 +54,7 @@ impl Dashboard {
             },
         );
         Dashboard {
-            app: app(state.clone()),
+            app: app((*state).clone()),
             state,
             folder,
         }

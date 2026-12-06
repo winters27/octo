@@ -3,6 +3,12 @@
 //! OpenSubsonic transcoding endpoints. Sources are real audio ffmpeg makes; with
 //! `OCTO_TESTS_NEED_FFMPEG=1` a missing ffmpeg fails a test instead of skipping it.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant as StdInstant};
@@ -431,7 +437,7 @@ struct Setup {
 }
 
 struct World {
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     downloads: Arc<FakeStreams>,
     library: Arc<FakeLibrary>,
     runner: Arc<TestRunner>,

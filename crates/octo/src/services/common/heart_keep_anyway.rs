@@ -1038,17 +1038,21 @@ impl HeartAcquisitionCoordinator {
         for (src, folder, dst) in &plan {
             let _allow_src = UNROOTED.allow(src);
             let _allow_folder = UNROOTED.allow(folder);
+            let _allow_dst = UNROOTED.allow(dst);
+            let folder_c = folder.clone();
             let src_c = src.clone();
             let dst_c = dst.clone();
-            let res = gate::unrooted(folder, move |dir| {
-                std::fs::create_dir_all(dir)?;
-                std::fs::copy(&src_c, &dst_c)?;
-                Ok(())
+            let res = tokio::task::spawn_blocking(move || {
+                gated_fs::unrooted_create_dir_all(&folder_c)?;
+                gated_fs::unrooted_copy(&src_c, &dst_c)?;
+                Ok::<(), crate::services::gate::GatedFsError>(())
             })
-            .await;
+            .await
+            .map_err(|err| std::io::Error::other(err.to_string()))
+            .and_then(|inner| inner.map_err(|err| std::io::Error::other(err.to_string())));
             if let Err(err) = res {
                 self.remove_copies_unlocked(unlocked, &copies).await;
-                return Err(std::io::Error::other(err.to_string()));
+                return Err(err);
             }
             copies.push(dst.to_string_lossy().into_owned());
         }

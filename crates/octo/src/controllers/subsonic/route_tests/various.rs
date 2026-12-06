@@ -124,7 +124,7 @@ struct MixFixture {
     _dir: TempDir,
     _server: MockServer,
     navidrome: LibraryNavidrome,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
 }
 
@@ -158,7 +158,7 @@ async fn mix_fixture() -> MixFixture {
         _dir: dir,
         _server: server,
         navidrome,
-        app: app(state.clone()),
+        app: app((*state).clone()),
         state,
     }
 }
@@ -285,7 +285,7 @@ async fn repeats_fixture() -> (MockServer, SeenRequests, App) {
         },
         ..Default::default()
     });
-    (server, seen, app(state))
+    (server, seen, app((*state).clone()))
 }
 
 const A: &str = "3vXkQ9mTz2LbW8rYcN1pDf";
@@ -571,7 +571,7 @@ impl LengthUpstream {
 struct LengthFixture {
     _server: MockServer,
     upstream: LengthUpstream,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
 }
 
@@ -617,7 +617,7 @@ async fn length_fixture_with(change: impl FnOnce(&mut AppSettings)) -> LengthFix
     LengthFixture {
         _server: server,
         upstream,
-        app: app(state.clone()),
+        app: app((*state).clone()),
         state,
     }
 }
@@ -863,8 +863,8 @@ async fn get_song_an_outside_song_carries_its_remembered_length_or_none() {
 // ping, getRandomSongs, the info endpoints, getSimilarSongs and the radio stream
 // ---------------------------------------------------------------------------------------
 
-fn unconfigured() -> App {
-    app(AppState::for_tests(AppSettings::default()))
+fn unconfigured() -> octo_gate_ticket::Guarded<App> {
+    AppState::for_tests(AppSettings::default()).map(app)
 }
 
 #[tokio::test]
@@ -910,13 +910,14 @@ async fn ping_without_a_navidrome_url_explains_how_to_set_one_up() {
 
 #[tokio::test]
 async fn ping_that_cannot_reach_navidrome_says_where_it_looked() {
-    let app = app(AppState::for_tests(AppSettings {
+    let app = AppState::for_tests(AppSettings {
         subsonic: SubsonicSettings {
             url: Some("http://127.0.0.1:1".into()),
             ..Default::default()
         },
         ..Default::default()
-    }));
+    })
+    .map(app);
     let body = get(&app, "/rest/ping?f=json").await.json();
     assert_eq!(body["subsonic-response"]["error"]["code"], 0);
     assert_eq!(
@@ -950,13 +951,14 @@ async fn random_songs_are_navidromes_body_as_text() {
         )
         .mount(&server)
         .await;
-    let app = app(AppState::for_tests(AppSettings {
+    let app = AppState::for_tests(AppSettings {
         subsonic: SubsonicSettings {
             url: Some(server.uri()),
             ..Default::default()
         },
         ..Default::default()
-    }));
+    })
+    .map(app);
     let reply = get(&app, "/rest/getRandomSongs.view?size=2").await;
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(reply.header("content-type"), Some("text/xml; charset=utf-8"));
@@ -973,7 +975,7 @@ async fn info_for_outside_ids_carries_the_catalog_picture_in_both_formats() {
             ..Default::default()
         },
     );
-    let app = app(state);
+    let app = app((*state).clone());
     // The fake knows no album: the URLs are empty, and the elements are still written.
     let xml = get(&app, "/rest/getAlbumInfo.view?id=ext-deezer-album-1")
         .await
@@ -1037,7 +1039,7 @@ async fn similar_songs_need_an_id_and_relay_their_own_endpoint_with_radio_off() 
         .await;
     // Radio is on by default, and since 2026.10.05 it answers without a Last.fm key (ListenBrainz
     // and Sounds alike need none), so this test turns it off.
-    let app = app(AppState::for_tests(AppSettings {
+    let app = AppState::for_tests(AppSettings {
         subsonic: SubsonicSettings {
             url: Some(server.uri()),
             ..Default::default()
@@ -1047,7 +1049,8 @@ async fn similar_songs_need_an_id_and_relay_their_own_endpoint_with_radio_off() 
             ..Default::default()
         },
         ..Default::default()
-    }));
+    })
+    .map(app);
     let missing = get(&app, "/rest/getSimilarSongs2?f=json").await.json();
     assert_eq!(missing["subsonic-response"]["error"]["code"], 10);
     assert_eq!(
@@ -1113,13 +1116,14 @@ async fn radio_stream_tokens_of_another_length_are_relayed_and_unknown_ones_are_
         .respond_with(ResponseTemplate::new(200).set_body_string("relayed"))
         .mount(&server)
         .await;
-    let app = app(AppState::for_tests(AppSettings {
+    let app = AppState::for_tests(AppSettings {
         subsonic: SubsonicSettings {
             url: Some(server.uri()),
             ..Default::default()
         },
         ..Default::default()
-    }));
+    })
+    .map(app);
     let token = "0".repeat(48);
     for method in [Method::GET, Method::HEAD] {
         let reply = send(
@@ -1815,13 +1819,14 @@ async fn get_artist_info_asks_navidrome_for_the_version_the_client_called() {
         .respond_with(navidrome_artist_info)
         .mount(&server)
         .await;
-    let app = app(AppState::for_tests(AppSettings {
+    let app = AppState::for_tests(AppSettings {
         subsonic: SubsonicSettings {
             url: Some(server.uri()),
             ..Default::default()
         },
         ..Default::default()
-    }));
+    })
+    .map(app);
 
     let v1_json = get(&app, "/rest/getArtistInfo?id=ar-1&f=json").await.json();
     assert_eq!(
@@ -1860,7 +1865,8 @@ async fn get_artist_info_asks_navidrome_for_the_version_the_client_called() {
 #[tokio::test]
 async fn get_artist_info_v1_with_navidrome_out_of_reach_is_the_empty_artist_info() {
     // No Navidrome address at all: the relay fails at once.
-    let app = app(AppState::for_tests(AppSettings::default()));
+    let _guarded_state = AppState::for_tests(AppSettings::default());
+    let app = app((*_guarded_state).clone());
     let xml = get(&app, "/rest/getArtistInfo.view?id=ar-1").await.body;
     assert!(xml.contains("artistInfo"), "{xml}");
     assert!(!xml.contains("artistInfo2"), "{xml}");

@@ -22,7 +22,7 @@ pub(crate) struct Library {
 
 pub(crate) struct Harness {
     pub app: App,
-    _state: AppState,
+    _state: octo_gate_ticket::Guarded<AppState>,
     pub library: Arc<Mutex<Library>>,
     _navidrome: MockServer,
 }

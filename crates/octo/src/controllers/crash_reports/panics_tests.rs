@@ -11,7 +11,7 @@ use crate::services::crash_reports::server_panic::Note;
 const LIST: &str = "/api/admin/crash-reports";
 const STATUS: &str = "/api/admin/status";
 
-fn state_in(dir: &std::path::Path) -> AppState {
+fn state_in(dir: &std::path::Path) -> octo_gate_ticket::Guarded<AppState> {
     AppState::for_tests_with(
         AppSettings::default(),
         TestServices {

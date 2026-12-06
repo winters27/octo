@@ -23,7 +23,7 @@ use crate::services::family::FamilyCaller;
 use crate::services::family::test_support::member;
 
 struct Fixture {
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     _navidrome: MockServer,
     _members: tempfile::TempDir,
     song: String,
@@ -119,9 +119,11 @@ impl Fixture {
             request.extensions_mut().insert(caller);
         }
         let response = if unstarring {
-            unstar(State(self.state.clone()), request).await
+            unstar(State((*self.state).clone()), request).await
         } else {
-            star(State(self.state.clone()), request).await.expect("answered")
+            star(State((*self.state).clone()), request)
+                .await
+                .expect("answered")
         };
         let body = response.into_body().collect().await.expect("read").to_bytes();
         serde_json::from_slice(&body).expect("JSON")

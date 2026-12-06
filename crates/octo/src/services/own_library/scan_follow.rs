@@ -3,6 +3,12 @@
 //! and on the quick timer, never while one runs; on `NeedsPass` a whole pass is asked and the
 //! sync runs again when it ends.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "Navidrome scan follower wake and settings watch; holds no gate lock"
+)]
+
 use std::sync::Arc;
 use std::time::Duration;
 

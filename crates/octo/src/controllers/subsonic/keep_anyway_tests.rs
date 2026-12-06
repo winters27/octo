@@ -54,7 +54,7 @@ impl Respond for KeepNavidrome {
 }
 
 struct KeepApp {
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
     _navidrome: MockServer,
     files: tempfile::TempDir,

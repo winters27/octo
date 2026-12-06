@@ -1,5 +1,11 @@
 //! The library's state for everyone who waits on it, on watch channels so no change is missed.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "own-library state watch broadcast; holds no gate lock"
+)]
+
 use std::sync::Arc;
 
 use serde::Serialize;

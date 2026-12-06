@@ -53,7 +53,7 @@ fn app_password(user: &str) -> String {
 
 struct Wired {
     app: App,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     nd: FakeNavidrome,
     ntfy: MockServer,
     dir: tempfile::TempDir,
@@ -248,7 +248,7 @@ async fn wired(family_on: bool) -> Wired {
     }
     state.library_index.refresh().await.expect("the index is read");
     let app = build_with(
-        state.clone(),
+        (*state).clone(),
         app_routes(&StaticAssets::load(&StaticRoots::from_env())),
     );
     Wired {

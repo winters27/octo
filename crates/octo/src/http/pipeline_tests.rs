@@ -69,12 +69,10 @@ fn dummy_routes() -> RouteSet {
         )
 }
 
-fn app() -> App {
+fn app() -> octo_gate_ticket::Guarded<App> {
     let a = assets();
-    build_with(
-        AppState::for_tests(AppSettings::default()),
-        app_routes(&a).merge(dummy_routes()),
-    )
+    AppState::for_tests(AppSettings::default())
+        .map(|state| build_with(state, app_routes(&a).merge(dummy_routes())))
 }
 
 struct Reply {
@@ -601,7 +599,8 @@ async fn the_real_admin_ui_is_served_with_content_hash_etags() {
     ] {
         assert_eq!(assets.get(url).map(|a| a.etag()), Some(etag.as_str()), "{url}");
     }
-    let app = build(AppState::for_tests(AppSettings::default()), &assets, 0);
+    let _guarded_state = AppState::for_tests(AppSettings::default());
+    let app = build((*_guarded_state).clone(), &assets, 0);
     for (url, ty) in [
         ("/admin/index.html", "text/html"),
         ("/admin/admin.js", "text/javascript"),

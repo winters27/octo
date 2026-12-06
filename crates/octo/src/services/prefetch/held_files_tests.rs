@@ -1,6 +1,12 @@
 //! The serve table, first match, and the one choice of a held file the stream path and every row
 //! share: each branch, rows and plays agreeing, Family on and off.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -686,7 +692,7 @@ fn state_with(change: impl FnOnce(&mut AppSettings)) -> (tempfile::TempDir, AppS
             ..Default::default()
         },
     );
-    (dir, state)
+    (dir, (*state).clone())
 }
 
 #[test]

@@ -1,6 +1,12 @@
 //! The external search. Last.fm is a wiremock server answering by the `method` query
 //! parameter; the metadata service is a hand-written fake.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::sync::Arc;
 use std::time::Duration;
 

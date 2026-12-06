@@ -4,6 +4,12 @@
 //! the rows say why a probe proved nothing, and the loop of the server's whole life looks again
 //! while anything waits, on its own timer and no other.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;

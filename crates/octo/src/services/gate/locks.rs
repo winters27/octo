@@ -22,7 +22,6 @@ use parking_lot::Mutex as SyncMutex;
     reason = "internal wake primitive for Claims; every Claim borrows a Loan and never checks while held"
 )]
 use tokio::sync::Notify;
-use tokio::sync::{Mutex as TokioMutex, RwLock as TokioRwLock, Semaphore as TokioSemaphore};
 
 use super::check::PlacementGate;
 use super::spawner::RootSpawner;
@@ -72,6 +71,7 @@ impl Claims {
     /// Creates an empty pool claims table.
     pub fn new() -> Self {
         #[allow(
+            clippy::disallowed_types,
             clippy::disallowed_methods,
             reason = "a pool claim's own wake primitive; holders borrow a Loan and never check while held"
         )]
@@ -196,17 +196,13 @@ impl Locks {
         }
     }
 
-    /// Builds `Locks` sharing existing Tokio synchronization primitives so converted callers and
-    /// not-yet-converted legacy callers mutually exclude each other during migration.
-    pub fn sharing(
-        download: Arc<TokioSemaphore>,
-        write: Arc<TokioRwLock<()>>,
-        placement: Arc<TokioMutex<()>>,
-    ) -> Self {
+    /// Creates a fresh lock bundle whose write gate reuses an existing `Arc<GatedRwLock<()>>`
+    /// owned by a standalone `LibraryWriteGate`.
+    pub(crate) fn with_write_lock(write: Arc<GatedRwLock<()>>) -> Self {
         Self {
-            download: Arc::new(GatedSemaphore::sharing(download)),
-            write: Arc::new(GatedRwLock::sharing(write)),
-            placement: Arc::new(GatedMutex::sharing(placement)),
+            download: Arc::new(GatedSemaphore::new(1)),
+            write,
+            placement: Arc::new(GatedMutex::new(())),
             claims: Arc::new(Claims::new()),
             naming: Arc::new(GatedMutex::new(())),
         }

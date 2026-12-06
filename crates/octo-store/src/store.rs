@@ -1,5 +1,11 @@
 //! The store's public handle, its states, its status and its errors.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "SQLite store state watch and writer-thread reply channels; never crosses a gate root"
+)]
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

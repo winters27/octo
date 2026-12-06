@@ -2,6 +2,12 @@
 //! moved songs in the playlists take the same lock, so neither writes over the other's change to
 //! a playlist file.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

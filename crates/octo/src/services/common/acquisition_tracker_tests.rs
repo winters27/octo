@@ -6,6 +6,12 @@
 //! home) are tested in `octo_core::common::acquisition_tracker`. The slskd transfer parsing of
 //! the last three transfer tests is tested with `SoulseekClient`; their tracker half is here.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;

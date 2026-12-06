@@ -740,10 +740,13 @@ async fn a_dropped_play_never_strands_a_heart() {
         queue.release(&next);
         next.completion.try_set_result("/music/b.flac");
     }
-    let path = tokio::time::timeout(Duration::from_secs(2), heart.wait())
-        .await
-        .expect("in time")
-        .expect("downloaded");
+    let path = tokio::time::timeout(
+        Duration::from_secs(2),
+        heart.wait_unlocked(crate::services::gate::test_kit::leaked_unlocked()),
+    )
+    .await
+    .expect("in time")
+    .expect("downloaded");
     assert_eq!(path, "/music/b.flac");
     assert!(next.is_star);
 }
@@ -1016,6 +1019,16 @@ impl crate::services::prefetch::PrefetchedFiles for AllReady {
 
     fn take(&self, _: &str, _: &str, _: &std::path::Path) -> Option<crate::services::prefetch::Taken> {
         None
+    }
+
+    fn take_with_pass(
+        &self,
+        _: &str,
+        _: &str,
+        _: &std::path::Path,
+        _: &crate::services::gate::PassSet,
+    ) -> Result<Option<crate::services::prefetch::Taken>, crate::services::gate::GatedFsError> {
+        Ok(None)
     }
 
     fn kept(

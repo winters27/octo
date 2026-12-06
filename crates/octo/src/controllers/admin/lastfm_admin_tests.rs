@@ -97,7 +97,7 @@ struct ScrobbleAdminFactory {
     directory: PathBuf,
     last_fm: Arc<FakeLastFm>,
     store: Arc<SettingsStore>,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
 }
 
@@ -144,7 +144,7 @@ impl ScrobbleAdminFactory {
             inner.settings_writer = writer;
             inner.last_fm_scrobbles = scrobbles;
         }
-        let app = app(state.clone());
+        let app = app((*state).clone());
         ScrobbleAdminFactory {
             directory,
             last_fm,

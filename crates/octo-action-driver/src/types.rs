@@ -693,6 +693,10 @@ impl AckWait {
     /// Waits for the driver's save acknowledgement, answering `NotSaved` at once if the
     /// sender dropped without replying.
     pub async fn wait(self) -> AckAnswer {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "bounded save acknowledgement answered by the action driver thread, never a gate check"
+        )]
         match self.0.wait_raw().await {
             Ok(answer) => answer,
             Err(_) => AckAnswer::NotSaved,

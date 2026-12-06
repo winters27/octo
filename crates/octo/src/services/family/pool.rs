@@ -4940,11 +4940,16 @@ fn trash_unless_linked_with_pass(
             raw_path: None,
             library_id: None,
         };
-        let moved =
-            quarantine.move_file_with_sidecars(&file, &places.members, LibraryAction::Delete, "family", true);
+        let moved = quarantine.move_file_with_sidecars_with_pass(
+            passes,
+            &file,
+            &places.members,
+            LibraryAction::Delete,
+            "family",
+            true,
+            None,
+        )?;
         if !moved.moved {
-            // Re-check through the pass so a stale or dropped disk surfaces as a gate error.
-            let _ = gated_fs::exists(passes, pool_path)?;
             warn!(
                 "FAMILY could not move {pool_path} to the trash: {}",
                 moved.error.unwrap_or_default()

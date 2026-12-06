@@ -196,7 +196,7 @@ async fn navidrome(
 /// folder.
 struct SignInFactory {
     navidrome: Arc<FakeNavidrome>,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
     _directory: tempfile::TempDir,
 }
@@ -254,7 +254,7 @@ impl SignInFactory {
                 ..Default::default()
             },
         );
-        let app = app(state.clone());
+        let app = app((*state).clone());
         SignInFactory {
             navidrome,
             state,
@@ -1717,7 +1717,7 @@ async fn listening_is_everyones_for_an_admin_app_and_nobodys_for_the_recovery_co
 async fn listening_is_hidden_while_the_dashboard_sign_in_is_off() {
     let state = AppState::for_tests(AppSettings::default());
     assert!(state.listening.record("admin", listened("a")));
-    let app = app(state.clone());
+    let app = app((*state).clone());
     let refused = get(&app, "/api/admin/listening").await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN);
     assert!(refused.text().contains("sign-in is off"), "{}", refused.text());
@@ -1797,7 +1797,7 @@ async fn playlists_kept_ready_are_each_persons_and_hidden_while_the_sign_in_is_o
 
     // With the sign-in off, nobody's.
     let state = AppState::for_tests(AppSettings::default());
-    let open = app(state);
+    let open = app((*state).clone());
     let refused = get(&open, "/api/admin/prefetch/keep-ready").await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN);
     assert!(refused.text().contains("dashboard sign-in"), "{}", refused.text());

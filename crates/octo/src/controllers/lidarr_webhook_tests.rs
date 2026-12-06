@@ -85,7 +85,7 @@ fn basic(user: &str, password: &str) -> String {
     )
 }
 
-fn with_secret(secret: Option<&str>) -> (crate::http::pipeline::App, Arc<Hearts>) {
+fn with_secret(secret: Option<&str>) -> (octo_gate_ticket::Guarded<crate::http::pipeline::App>, Arc<Hearts>) {
     let mut state = AppState::for_tests(AppSettings {
         lidarr: LidarrSettings {
             webhook_secret: secret.map(str::to_string),
@@ -97,7 +97,7 @@ fn with_secret(secret: Option<&str>) -> (crate::http::pipeline::App, Arc<Hearts>
     Arc::get_mut(&mut state.inner)
         .expect("nothing else holds a fresh test state")
         .lidarr_hearts = hearts.clone();
-    (app(state), hearts)
+    (state.map(app), hearts)
 }
 
 #[tokio::test]

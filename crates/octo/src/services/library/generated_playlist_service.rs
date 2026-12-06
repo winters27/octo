@@ -159,6 +159,11 @@ pub struct Liked {
 /// In tests: where every draw waits once it holds its permit and before it reads Navidrome, how
 /// many draws are past their permit, and the most there were at once.
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
 pub(crate) struct DrawGate {
     open: tokio::sync::Semaphore,
     arrived: tokio::sync::Notify,
@@ -168,6 +173,11 @@ pub(crate) struct DrawGate {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
 impl DrawGate {
     fn new() -> Self {
         DrawGate {

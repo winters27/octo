@@ -1,5 +1,7 @@
 //! Octo: a Subsonic proxy that adds Soulseek, YouTube and Last.fm to a Navidrome library.
 
+#![cfg_attr(test, deny(unused_must_use))]
+
 pub mod app;
 pub mod controllers;
 pub mod host;

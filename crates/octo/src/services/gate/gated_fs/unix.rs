@@ -142,6 +142,10 @@ fn entry_kind_from_file_type(ft: FileType) -> EntryKind {
     }
 }
 
+#[allow(
+    clippy::useless_conversion,
+    reason = "stat field widths differ across Unix targets"
+)]
 fn stat_to_file_stat(stat: rustix::fs::Stat) -> FileStat {
     let kind = entry_kind_from_file_type(FileType::from_raw_mode(stat.st_mode));
     let mtime_sec = i64::try_from(stat.st_mtime).unwrap_or(0);
@@ -362,6 +366,10 @@ pub(super) fn set_mode_at(path: OpPath<'_>, mode: u32) -> Result<(), OpError> {
     }
 }
 
+#[allow(
+    clippy::unnecessary_fallible_conversions,
+    reason = "Nsecs width differs across Unix targets"
+)]
 pub(super) fn set_modified_at(path: OpPath<'_>, time: SystemTime) -> Result<(), OpError> {
     let target = resolve_rooted_target(path, true)?;
     let (fd, rel) = target.as_dirfd_and_path();

@@ -2,6 +2,12 @@
 //! the point: tags, a scan that started after them, then whole album folders, and nothing that
 //! could lose a file or a song's stars.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::path::Path;
 use std::sync::atomic::AtomicUsize;
 use std::time::SystemTime;
@@ -1016,7 +1022,12 @@ async fn a_download_is_placed_while_the_tidy_waits_for_a_scan() {
         while rig.run_state().phase != "Waiting for Navidrome to scan" {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        let share = tokio::time::timeout(Duration::from_secs(1), gate.write()).await;
+        let share = tokio::time::timeout(
+            Duration::from_secs(1),
+            gate.gated_lock()
+                .read_owned(crate::services::gate::test_kit::leaked_unlocked().loan()),
+        )
+        .await;
         let other_job = gate
             .begin_job(
                 crate::services::gate::test_kit::leaked_unlocked(),
@@ -1936,9 +1947,13 @@ mod lidarr {
             while rig.run_state().phase != "Asking Lidarr" {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
-            tokio::time::timeout(Duration::from_millis(400), gate.write())
-                .await
-                .is_ok()
+            tokio::time::timeout(
+                Duration::from_millis(400),
+                gate.gated_lock()
+                    .read_owned(crate::services::gate::test_kit::leaked_unlocked().loan()),
+            )
+            .await
+            .is_ok()
         };
         let (placed, ()) = tokio::join!(placed, rig.layout_run(TidyMode::Apply, false));
 
@@ -2299,9 +2314,13 @@ async fn pool_moves_wait_for_a_busy_file_and_never_move_under_a_share() {
         })
         .await
         .expect("the apply reaches the members' songs");
-        let share = tokio::time::timeout(Duration::from_secs(5), gate.write())
-            .await
-            .expect("the job lets the gate go while the song is busy");
+        let share = tokio::time::timeout(
+            Duration::from_secs(5),
+            gate.gated_lock()
+                .read_owned(crate::services::gate::test_kit::leaked_unlocked().loan()),
+        )
+        .await
+        .expect("the job lets the gate go while the song is busy");
         let before = on_disk();
         drop(busy);
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -2428,11 +2447,7 @@ fn build_wired_gate(
     let settings = Arc::new(SettingsStore::for_tests(AppSettings::default()));
     settings.set_raw("Library:DownloadPath", Some(&music_root.to_string_lossy()));
     let music_folder = MusicFolder::new(&settings);
-    let locks = Locks::sharing(
-        Arc::new(tokio::sync::Semaphore::new(1)),
-        write_gate.raw_lock(),
-        Arc::new(tokio::sync::Mutex::new(())),
-    );
+    let locks = Locks::with_write_lock(write_gate.gated_lock());
     let app_token = CancellationToken::new();
     let base = PlacementGate::standalone_parts(
         Arc::clone(&settings),
@@ -2536,7 +2551,7 @@ async fn lost_disk_errnos_on_closed_root_pause_drop_write_lock_resume_and_leave_
             // While Tidy is paused on the closed root, the whole write lock is released so a
             // pool/download placement can take a share and complete, while the job slot stays held.
             let placement_share = write_gate
-                .try_write()
+                .try_write(crate::services::gate::test_kit::leaked_unlocked().loan())
                 .expect("write lock must be dropped while paused on closed root");
             assert_eq!(write_gate.job().as_deref(), Some(TidyWorker::JOB_NAME));
             drop(placement_share);

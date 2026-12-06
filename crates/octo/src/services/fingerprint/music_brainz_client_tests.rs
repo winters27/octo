@@ -2,6 +2,12 @@
 //! and a heart's questions. Reading release details and candidate sources is tested with the
 //! tagging code; the query builders and the pick are tested in `octo_core`.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::path::{Path, PathBuf};
 
 use octo_core::fingerprint::heart_release::{RecordedAnswer, RecordedAnswers, VARIOUS_ARTISTS_ID};

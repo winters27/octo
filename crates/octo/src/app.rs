@@ -60,7 +60,6 @@ use crate::services::common::HeartGates;
 use crate::services::common::IAcquisitionActivity;
 use crate::services::common::TopSongsService;
 use crate::services::common::album_gates::AlbumGates;
-use crate::services::common::base_download_service::PLACEMENT;
 use crate::services::cover_art::{AnimatedArt, ArtworkHints, HintedArtwork};
 use crate::services::family::LibraryWriteGate as FamilyWriteGate;
 use crate::services::family::family_playlist_store::FamilyKept;
@@ -1057,7 +1056,6 @@ struct DownloadDeps<'a> {
     tagging: &'a Tagging,
     lyrics: &'a Arc<LyricsSidecarWriter>,
     soulseek_client: &'a SoulseekClient,
-    download_lock: &'a Arc<tokio::sync::Semaphore>,
     gate_parts: &'a GateParts,
     /// Whether hearts and plays are judged by the heart gate.
     heart_gate: bool,
@@ -1232,7 +1230,6 @@ impl Acquisition {
                         id_registry: Some(stores.external_id_registry.clone()),
                         lengths: clients.lengths.clone(),
                         music_folder: Some(navidrome.music_folder.clone()),
-                        download_lock: Some(Arc::clone(downloads.download_lock)),
                         gate_parts: Some(downloads.gate_parts.clone()),
                         album_walks: Some(Arc::clone(&stores.album_walks)),
                     },
@@ -1837,6 +1834,10 @@ struct NavidromeServices {
     navidrome_admin: Arc<NavidromeAdmin>,
     library_index: Arc<LibraryIndex>,
     /// Told whenever Octo starts a Navidrome scan, for the own library's scan follow.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a scan notice; the own-library scan follower reads Navidrome over HTTP"
+    )]
     own_library_scan: Arc<tokio::sync::Notify>,
     library_scope: ScopeResolver,
     family_pool_service: Arc<FamilyPool>,
@@ -1857,12 +1858,17 @@ impl NavidromeServices {
         let http = http_client_factory::default_client();
         let navidrome_identity = NavidromeIdentityService::new(Arc::clone(settings), http.clone());
         music_folder.attach_identity(navidrome_identity.clone());
+        #[allow(
+            clippy::disallowed_types,
+            reason = "a scan notice; the index reads Navidrome over HTTP"
+        )]
+        let index_scan_notify = Arc::new(tokio::sync::Notify::new());
         let library_index = Arc::new(
             LibraryIndex::new(
                 navidrome_identity.clone(),
                 http.clone(),
                 Arc::clone(settings),
-                Arc::new(tokio::sync::Notify::new()),
+                index_scan_notify,
             )
             .with_music_folder(music_folder.clone()),
         );
@@ -1873,6 +1879,10 @@ impl NavidromeServices {
             Arc::clone(&stores.family_store),
             Arc::clone(&library_index),
         );
+        #[allow(
+            clippy::disallowed_types,
+            reason = "a scan notice; the own-library scan follower reads Navidrome over HTTP"
+        )]
         let own_library_scan = Arc::new(tokio::sync::Notify::new());
         let library = LocalLibraryService::with_music_folder(
             Arc::clone(settings),
@@ -3876,6 +3886,11 @@ impl AppInner {
 /// or `settings.json` edited by hand), then starts its work. Ends then, when the state is gone,
 /// or on shutdown.
 async fn watch_for_family(state: std::sync::Weak<AppInner>, token: CancellationToken) -> anyhow::Result<()> {
+    #[allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "a settings or lookup broadcast"
+    )]
     let Some(mut changes) = state.upgrade().map(|inner| inner.settings.subscribe()) else {
         return Ok(());
     };
@@ -3888,9 +3903,11 @@ async fn watch_for_family(state: std::sync::Weak<AppInner>, token: CancellationT
             }
             Some(_) => {}
         }
+        #[allow(clippy::disallowed_methods, reason = "a settings or lookup broadcast")]
+        let changed_fut = changes.changed();
         tokio::select! {
             () = token.cancelled() => return Ok(()),
-            changed = changes.changed() => {
+            changed = changed_fut => {
                 if changed.is_err() {
                     return Ok(());
                 }
@@ -4210,12 +4227,7 @@ impl AppState {
             NavidromeServices::build(&settings, &stores, music_folder, true, vec![soulseek.validator]);
         // The app's own stop, shared by the placement gate, root spawner, and downloads tracker.
         let lifetime = CancellationToken::new();
-        let download_lock = Arc::new(tokio::sync::Semaphore::new(1));
-        let gate_locks = Locks::sharing(
-            Arc::clone(&download_lock),
-            stores.library_write_gate.raw_lock(),
-            PLACEMENT.raw_lock(),
-        );
+        let gate_locks = Locks::new();
         let gate_spawner = RootSpawner::new(gate_locks.clone(), lifetime.clone());
         let placement_gate = PlacementGate::new(
             Arc::clone(&settings),
@@ -4289,7 +4301,6 @@ impl AppState {
                 tagging: &tagging,
                 lyrics: &lyrics.sidecar_writer,
                 soulseek_client: &soulseek.client,
-                download_lock: &download_lock,
                 gate_parts: &gate_parts,
                 heart_gate: true,
             },
@@ -4852,28 +4863,16 @@ impl AppState {
     /// A state for handler tests: `settings` as the live snapshot, no configuration behind it,
     /// and a settings writer, the update folder and the state files pointed at a fresh directory in the temp
     /// directory that nothing creates until a test writes. No workers are registered.
-    pub fn for_tests(settings: AppSettings) -> AppState {
+    ///
+    /// Returned inside [`octo_gate_ticket::Guarded`] so any gate invariant violation recorded on
+    /// any task fails the test on drop.
+    pub fn for_tests(settings: AppSettings) -> octo_gate_ticket::Guarded<AppState> {
         Self::for_tests_with(settings, TestServices::default())
     }
 
-    /// [`AppState::for_tests`] wrapped in a [`octo_gate_ticket::Guarded`] that panics on drop if
-    /// any gate invariant violation occurred during the test.
-    pub fn for_tests_guarded(settings: AppSettings) -> octo_gate_ticket::Guarded<AppState> {
-        Self::for_tests_with_guarded(settings, TestServices::default())
-    }
-
-    /// [`AppState::for_tests`] with some services swapped for a test's fakes.
-    pub fn for_tests_with(settings: AppSettings, overrides: TestServices) -> AppState {
-        let (state, guard) = Self::for_tests_with_inner(settings, overrides);
-        // Dropping the guard marks its violation log post-drop so any gate violation in a legacy
-        // test aborts immediately to stderr rather than being lost.
-        drop(guard);
-        state
-    }
-
-    /// [`AppState::for_tests_with`] wrapped in a [`octo_gate_ticket::Guarded`] so violations
-    /// recorded on any task fail the test cleanly when the guard drops.
-    pub fn for_tests_with_guarded(
+    /// [`AppState::for_tests`] with some services swapped for a test's fakes, wrapped in
+    /// [`octo_gate_ticket::Guarded`] so recorded violations fail the test on drop.
+    pub fn for_tests_with(
         settings: AppSettings,
         overrides: TestServices,
     ) -> octo_gate_ticket::Guarded<AppState> {
@@ -4987,12 +4986,7 @@ impl AppState {
             NavidromeServices::build(&settings, &stores, music_folder, false, vec![soulseek.validator]);
         let lifetime = CancellationToken::new();
         let (violations, violation_guard) = octo_gate_ticket::ViolationGuard::pair();
-        let download_lock = Arc::new(tokio::sync::Semaphore::new(1));
-        let gate_locks = Locks::sharing(
-            Arc::clone(&download_lock),
-            stores.library_write_gate.raw_lock(),
-            PLACEMENT.raw_lock(),
-        );
+        let gate_locks = Locks::new();
         let gate_spawner =
             RootSpawner::with_violations(gate_locks.clone(), lifetime.clone(), violations.clone());
         let placement_gate = PlacementGate::with_options(
@@ -5062,7 +5056,6 @@ impl AppState {
                 tagging: &tagging,
                 lyrics: &lyrics.sidecar_writer,
                 soulseek_client: &soulseek.client,
-                download_lock: &download_lock,
                 gate_parts: &gate_parts,
                 heart_gate: overrides.heart_gate,
             },

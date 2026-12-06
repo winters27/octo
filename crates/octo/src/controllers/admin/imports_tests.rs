@@ -63,7 +63,7 @@ async fn navidrome() -> MockServer {
 
 struct Rig {
     _navidrome: MockServer,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
 }
 
@@ -92,7 +92,7 @@ async fn rig_with(family: bool) -> Rig {
     );
     Rig {
         _navidrome: server,
-        app: app(state.clone()),
+        app: app((*state).clone()),
         state,
     }
 }
@@ -1155,7 +1155,7 @@ async fn the_import_card_says_the_pace_while_octos_own_key_checks_the_songs() {
         settings,
         Some("octo-key"),
     ));
-    let app = app(state.clone());
+    let app = app((*state).clone());
     let token = state.browse_sessions.create("alice");
     let auth = [("X-Octo-Browse-Token", token.as_str()), ("X-Octo-Admin", "1")];
 

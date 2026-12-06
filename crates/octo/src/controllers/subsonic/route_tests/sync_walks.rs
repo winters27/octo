@@ -134,7 +134,7 @@ impl Respond for SyncUpstream {
 struct Fixture {
     _server: MockServer,
     upstream: SyncUpstream,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
 }
 
@@ -183,7 +183,7 @@ async fn fixture(library_size: usize) -> Fixture {
     Fixture {
         _server: server,
         upstream,
-        app: app(state.clone()),
+        app: app((*state).clone()),
         state,
     }
 }

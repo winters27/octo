@@ -73,20 +73,24 @@ pub(crate) fn settings(url: &str) -> AppSettings {
 
 /// `AppState::for_tests`, with some of its services swapped. Only the controller's own view
 /// changes: services built over the originals keep them.
-pub(crate) fn state_with(settings: AppSettings, change: impl FnOnce(&mut AppInner)) -> AppState {
-    let state = AppState::for_tests(settings);
-    let Ok(mut inner) = Arc::try_unwrap(state.inner) else {
-        panic!("a fresh test state is held once");
-    };
-    change(&mut inner);
-    // The held files were built over the stores the state was made with: they are built again
-    // over the ones `change` put in.
-    inner.held_files = std::sync::OnceLock::new();
-    let state = AppState {
-        inner: Arc::new(inner),
-    };
-    state.rewire_held_files();
-    state
+pub(crate) fn state_with(
+    settings: AppSettings,
+    change: impl FnOnce(&mut AppInner),
+) -> octo_gate_ticket::Guarded<AppState> {
+    AppState::for_tests(settings).map(|state| {
+        let Ok(mut inner) = Arc::try_unwrap(state.inner) else {
+            panic!("a fresh test state is held once");
+        };
+        change(&mut inner);
+        // The held files were built over the stores the state was made with: they are built again
+        // over the ones `change` put in.
+        inner.held_files = std::sync::OnceLock::new();
+        let state = AppState {
+            inner: Arc::new(inner),
+        };
+        state.rewire_held_files();
+        state
+    })
 }
 
 /// The app as a client sees it: the middleware around the Subsonic routes and the catch-all.

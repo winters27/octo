@@ -2,6 +2,12 @@
 //! pick, its whole stream copied as a play copies it, and the record it leaves is Octo's own,
 //! kept only on a reading that proves it. Its tries, its skips, what holds, and the proven ids.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::sync::Arc;
 
 use octo_core::soulseek::soulseek_metadata_service::{RoutingKind, SoulseekRouting};

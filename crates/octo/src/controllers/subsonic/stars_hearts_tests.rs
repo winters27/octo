@@ -69,7 +69,7 @@ impl Respond for HeartNavidrome {
 }
 
 struct HeartApp {
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
     navidrome: MockServer,
     _directory: tempfile::TempDir,

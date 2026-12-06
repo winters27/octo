@@ -19,9 +19,10 @@ mod thread;
 mod unlocked;
 
 pub use gated::{
-    GatedMutex, GatedMutexGuard, GatedOwnedMutexGuard, GatedOwnedRwLockReadGuard, GatedOwnedRwLockWriteGuard,
-    GatedOwnedSemaphorePermit, GatedRwLock, GatedRwLockReadGuard, GatedRwLockWriteGuard, GatedSemaphore,
-    GatedSemaphorePermit, SemaphoreClosed, TryAcquireError,
+    GatedExclusiveWrite, GatedMutex, GatedMutexGuard, GatedOwnedMutexGuard, GatedOwnedRwLockReadGuard,
+    GatedOwnedRwLockWriteGuard, GatedOwnedSemaphorePermit, GatedRwLock, GatedRwLockReadGuard,
+    GatedRwLockWriteGuard, GatedSemaphore, GatedSemaphorePermit, PausedExclusiveWrite, SemaphoreClosed,
+    TryAcquireError,
 };
 pub use guarded::{Guarded, ViolationGuard, ViolationLog};
 pub use park::{Park, TicketCell, WakeTicket};

@@ -381,7 +381,7 @@ struct Fixture {
     _server: MockServer,
     dir: TempDir,
     upstream: Upstream,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
 }
 
@@ -449,7 +449,7 @@ async fn fixture(change: impl FnOnce(&mut AppSettings)) -> Fixture {
         },
     );
     let app = build_with(
-        state.clone(),
+        (*state).clone(),
         crate::controllers::subsonic::routes().merge(crate::controllers::admin::routes()),
     );
     Fixture {

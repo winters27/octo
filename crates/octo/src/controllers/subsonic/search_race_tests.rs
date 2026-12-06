@@ -34,7 +34,11 @@ impl Respond for EmptyLibrary {
     }
 }
 
-fn state_over(library: &MockServer, deezer: &MockServer, apple: &MockServer) -> AppState {
+fn state_over(
+    library: &MockServer,
+    deezer: &MockServer,
+    apple: &MockServer,
+) -> octo_gate_ticket::Guarded<AppState> {
     let refused = "http://127.0.0.1:0".to_string();
     AppState::for_tests_with(
         settings(&library.uri()),

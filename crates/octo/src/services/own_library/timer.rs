@@ -2,6 +2,12 @@
 //! the probe interval, the racy window's wake-up), behind a seam the tests move by hand. The
 //! seam's watchdog and parse deadline are bounds on real calls and use tokio's clock instead.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "own-library monotonic timer watch; holds no gate lock"
+)]
+
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;

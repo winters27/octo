@@ -3,6 +3,12 @@
 //! returns; a watchdog on every call; strikes per kind of call; the root's breaker; and the parse
 //! deadline of reads, measured as the read's time outside its filesystem calls.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "library seam status watch and internal event channel; holds no gate lock"
+)]
+
 use std::collections::BTreeMap;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::panic::{AssertUnwindSafe, catch_unwind};

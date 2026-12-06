@@ -108,7 +108,6 @@ use octo_gate_ticket::{RootSend, RootSignal, TicketCell, root_channel};
 use octo_media::audio::{ILoudnessMeter, Loudness};
 use octo_media::tags::TagWriterExtras;
 use parking_lot::Mutex;
-use tokio::sync::Semaphore;
 #[cfg(test)]
 use tokio::sync::watch;
 use tokio_util::io::ReaderStream;
@@ -158,8 +157,8 @@ use crate::services::subsonic::NavidromeIdentityService;
 
 #[allow(unused_imports)]
 pub(crate) use placement::{
-    Filed, PLACEMENT, RecoveryReport, choose_loose, copy_under_way, copy_under_way_with_pass, file_values,
-    mapping_at, recover_replacements, values_from_tags,
+    Filed, PLACEMENT, RecoveryReport, choose_loose, copy_under_way_with_pass, file_values, mapping_at,
+    recover_replacements, values_from_tags,
 };
 pub use placement::{LayoutChoice, Placement, Placing};
 pub use tagging::{CatalogBlanks, MeterPreview};
@@ -579,11 +578,8 @@ pub struct DownloadServices {
     pub lengths: Option<Arc<dyn crate::services::common::expected_length::LengthCatalog>>,
     /// The shared music folder; built from `core.settings` and `core.navidrome_identity` when `None`.
     pub music_folder: Option<MusicFolder>,
-    /// Shared download semaphore used to coordinate with `services::gate::Locks` while callers
-    /// migrate; built fresh with 1 permit when `None`.
-    pub download_lock: Option<Arc<Semaphore>>,
-    /// Placement gate, borrow-checked locks, and root spawner; built standalone over `music_folder`
-    /// and `download_lock` when `None`.
+    /// Placement gate, borrow-checked locks, and root spawner; built standalone over
+    /// `music_folder` when `None`.
     pub gate_parts: Option<GateParts>,
     /// Persisted journal of Album-mode background walks; in-memory when `None`.
     pub album_walks: Option<Arc<AlbumWalks>>,
@@ -1385,8 +1381,6 @@ pub struct BaseDownloadService {
     held_settle_queue: OnceLock<Arc<crate::services::common::track_acquisition_queue::TrackAcquisitionQueue>>,
     /// Placement gate, borrow-checked locks, and root spawner shared with the rest of the host.
     gate_parts: GateParts,
-    /// One permit: one download at a time inside the lock.
-    download_lock: Arc<Semaphore>,
 
     identifier: OnceLock<Arc<ReleaseIdentifier>>,
 
@@ -1476,16 +1470,12 @@ impl BaseDownloadService {
             );
         }
 
-        let download_lock = services
-            .download_lock
-            .clone()
-            .unwrap_or_else(|| Arc::new(Semaphore::new(1)));
         let gate_parts = services.gate_parts.clone().unwrap_or_else(|| {
-            let write_gate_raw = services.write_gate.as_ref().map_or_else(
-                || Arc::new(tokio::sync::RwLock::new(())),
-                LibraryWriteGate::raw_lock,
-            );
-            let locks = Locks::sharing(Arc::clone(&download_lock), write_gate_raw, PLACEMENT.raw_lock());
+            let locks = services
+                .write_gate
+                .as_ref()
+                .map(|gate| Locks::with_write_lock(gate.gated_lock()))
+                .unwrap_or_default();
             PlacementGate::standalone_parts(
                 Arc::clone(&core.settings),
                 music_folder.clone(),
@@ -1517,7 +1507,6 @@ impl BaseDownloadService {
             walk_take_back: OnceLock::new(),
             held_settle_queue: OnceLock::new(),
             gate_parts,
-            download_lock,
             identifier: OnceLock::new(),
             library_sources: OnceLock::new(),
             disc_count_wait: Mutex::new(Self::DISC_COUNT_WAIT),
@@ -1698,18 +1687,6 @@ impl BaseDownloadService {
     /// `Concurrency`: how many transfers may run at once, and the gate they share.
     pub fn concurrency(&self) -> Option<&Arc<DownloadConcurrency>> {
         self.services.concurrency.as_ref()
-    }
-
-    /// `DownloadLock`: placing, tagging and registering touch the library and the mapping file,
-    /// and those stay one at a time.
-    pub fn download_lock(&self) -> &Semaphore {
-        &self.download_lock
-    }
-
-    /// Underlying download semaphore shared with `services::gate::Locks` while callers migrate.
-    #[allow(dead_code)]
-    pub(crate) fn raw_download_lock(&self) -> Arc<Semaphore> {
-        Arc::clone(&self.download_lock)
     }
 
     /// Placement gate, borrow-checked locks, and root spawner used by this download service.
@@ -2402,25 +2379,28 @@ impl BaseDownloadService {
     /// owner's copy is never the pool's: a member's copy (with Family on or off) moves into the
     /// shared library, still one file, or None and the owner's copy is fetched as usual. A song
     /// fetched ahead moves nothing: any copy on disk means it is there. Answers where it is now.
+    #[allow(clippy::too_many_arguments)]
     async fn already_here(
         &self,
+        locks: LocksRef<'_>,
+        passes: &PassSet,
         external_provider: &str,
         external_id: &str,
         path: String,
         pool_members: &Option<Vec<String>>,
         prefetch: bool,
         for_owner_failed: &mut HashSet<String>,
-    ) -> Option<String> {
+    ) -> Result<Option<String>, Exit> {
         let existing = match (&self.services.family, pool_members) {
             (Some(placement), None) if !prefetch => {
                 if for_owner_failed.contains(&path) {
-                    return None;
+                    return Ok(None);
                 }
-                match placement.for_owner(&path).await {
+                match placement.for_owner_with_pass(locks, passes, &path).await? {
                     Some(promoted) => promoted,
                     None => {
                         for_owner_failed.insert(path);
-                        return None;
+                        return Ok(None);
                     }
                 }
             }
@@ -2434,7 +2414,7 @@ impl BaseDownloadService {
             .and_then(|(family, first)| family.link_path_for(&existing, first))
             .unwrap_or_else(|| existing.clone());
         self.track(|t| t.already_in_library(external_provider, external_id, None, None, Some(&shown)));
-        Some(existing)
+        Ok(Some(existing))
     }
 
     /// Acquires the gated download permit through `locks`, stopping on `cancellation_token`,
@@ -2446,7 +2426,7 @@ impl BaseDownloadService {
         stop: Option<&CancellationToken>,
     ) -> anyhow::Result<octo_gate_ticket::GatedSemaphorePermit<'l, 'l>> {
         #[cfg(test)]
-        if self.download_lock.available_permits() == 0 {
+        if locks.download.available_permits() == 0 {
             self.waits_on_another.send_modify(|waits| *waits += 1);
         }
         let app_token = self.gate_parts.gate.app_token();
@@ -2629,6 +2609,7 @@ impl BaseDownloadService {
                     song_id,
                     owner,
                     options,
+                    locks,
                     passes,
                     permit,
                     record,
@@ -2675,6 +2656,7 @@ impl BaseDownloadService {
         song_id: &str,
         owner: RunOwner,
         options: &DownloadOptions,
+        locks: LocksRef<'l>,
         passes: &PassSet,
         permit: &mut Option<octo_gate_ticket::GatedSemaphorePermit<'l, 'l>>,
         record: &mut Option<DownloadGuard>,
@@ -2706,6 +2688,8 @@ impl BaseDownloadService {
             if let Some(path) = existing
                 && let Some(existing) = self
                     .already_here(
+                        locks,
+                        passes,
                         external_provider,
                         external_id,
                         path,
@@ -2713,7 +2697,7 @@ impl BaseDownloadService {
                         options.prefetch,
                         &mut state.for_owner_failed,
                     )
-                    .await
+                    .await?
             {
                 return Ok(Some(LockedStep::Done(existing)));
             }
@@ -2873,6 +2857,8 @@ impl BaseDownloadService {
                 }
                 if let Some(existing) = self
                     .already_here(
+                        locks,
+                        passes,
                         external_provider,
                         external_id,
                         path.clone(),
@@ -2880,7 +2866,7 @@ impl BaseDownloadService {
                         options.prefetch,
                         &mut state.for_owner_failed,
                     )
-                    .await
+                    .await?
                 {
                     return Ok(Some(LockedStep::Done(existing)));
                 }
@@ -2999,7 +2985,7 @@ impl BaseDownloadService {
                     if state.for_owner_failed.contains(&found.path) {
                         None
                     } else {
-                        let res = family.for_owner(&found.path).await;
+                        let res = family.for_owner_with_pass(locks, passes, &found.path).await?;
                         if res.is_none() {
                             state.for_owner_failed.insert(found.path.clone());
                         }
@@ -3625,7 +3611,9 @@ impl BaseDownloadService {
             let pooled = match (family, &state.pool_members, pool_root) {
                 (Some(family), Some(members), Some(_)) => Some(
                     family
-                        .placed(
+                        .placed_with_pass(
+                            locks,
+                            passes,
                             &local_path,
                             song,
                             external_provider,
@@ -3633,7 +3621,7 @@ impl BaseDownloadService {
                             members,
                             personal,
                         )
-                        .await
+                        .await?
                         .unwrap_or_else(|| local_path.clone()),
                 ),
                 _ => None,

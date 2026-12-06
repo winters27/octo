@@ -708,6 +708,7 @@ struct KeptRow {
 
 impl Default for MornyeRowKeeper {
     #[allow(
+        clippy::disallowed_types,
         clippy::disallowed_methods,
         reason = "a network fetch's or encoder's progress, never a root's result"
     )]
@@ -1181,7 +1182,7 @@ mod tests {
 
     /// A test server whose Navidrome, slskd and shim refuse at once, so the status probes end
     /// quickly.
-    fn status_state() -> AppState {
+    fn status_state() -> octo_gate_ticket::Guarded<AppState> {
         let url = format!("http://{}", crate::services::test_support::refused_address());
         let state = AppState::for_tests(octo_core::settings::AppSettings {
             subsonic: octo_core::settings::SubsonicSettings {

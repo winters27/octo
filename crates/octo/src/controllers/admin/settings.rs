@@ -1830,7 +1830,8 @@ mod tests {
         settings.subsonic.folder_template = albums.to_string();
         settings.subsonic.folder_template_singles = singles.to_string();
         settings.subsonic.folder_template_compilations = compilations.to_string();
-        let reply = get(&app(AppState::for_tests(settings)), "/api/admin/settings").await;
+        let state = AppState::for_tests(settings);
+        let reply = get(&app((*state).clone()), "/api/admin/settings").await;
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
         let document = reply.json();
         let subsonic = &document["Subsonic"];
@@ -1864,7 +1865,7 @@ mod tests {
         Arc::get_mut(&mut state.inner)
             .expect("nothing else holds the test state yet")
             .settings = Arc::new(store);
-        let reply = get(&app(state), "/api/admin/settings").await;
+        let reply = get(&app((*state).clone()), "/api/admin/settings").await;
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
         let document = reply.json();
         let line = document["_meta"]["LayoutCapsProblem"]

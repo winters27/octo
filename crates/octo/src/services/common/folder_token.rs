@@ -673,42 +673,6 @@ impl FolderProof {
         let _ = rx.wait_for(unlocked, |done| *done).await;
     }
 
-    /// Waits until every one of `paths` (held by code that keeps no tokens) can be told, judged as
-    /// [`Self::judge_known`] judges them. Answers at once when they can be told now.
-    #[allow(
-        clippy::disallowed_types,
-        clippy::disallowed_methods,
-        reason = "transition bridge until library_action_executor migrates to wait_told_unlocked"
-    )]
-    pub async fn wait_told(self: &Arc<Self>, paths: Vec<String>) {
-        if self
-            .judge_known_async(paths.clone())
-            .await
-            .iter()
-            .all(|state| *state != FileState::CannotTell)
-        {
-            return;
-        }
-        let (send, told) = tokio::sync::oneshot::channel::<()>();
-        let send = Arc::new(Mutex::new(Some(send)));
-        let files: Vec<(String, Option<String>)> = paths.iter().map(|path| (path.clone(), None)).collect();
-        // A fresh key per wait, so two waits on the same files never share or steal a wake.
-        let key = format!("told:{}", new_token());
-        self.park_waiter(
-            &key,
-            files,
-            Arc::new(move || {
-                // A receiver dropped (the waiting task ended) only ends this waiter.
-                if let Some(send) = send.lock().take() {
-                    let _ = send.send(());
-                }
-                true
-            }),
-            true,
-        );
-        let _ = told.await;
-    }
-
     /// Looks at every parked judgment once now, waking each that can be told. Call from inside the async runtime.
     pub fn poke(self: &Arc<Self>) {
         let me = self.clone();

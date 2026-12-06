@@ -2,6 +2,12 @@
 //! skips without touching the disk, how failures and crashes are remembered, and new arrivals
 //! first.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use chrono::TimeZone;

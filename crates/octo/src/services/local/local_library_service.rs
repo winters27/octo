@@ -1579,7 +1579,9 @@ fn read_and_parse_unrooted(core: &MappingsCore) -> anyhow::Result<DotnetDictiona
         }
         Err(parse_err) => {
             let aside = corrupt_path(&core.mapping_file_path, Utc::now());
-            match std::fs::rename(&core.mapping_file_path, &aside) {
+            let _allow_from = UNROOTED.allow(&core.mapping_file_path);
+            let _allow_aside = UNROOTED.allow(&aside);
+            match gated_fs::unrooted_rename(&core.mapping_file_path, &aside) {
                 Ok(()) => error!(
                     "{} is not valid JSON ({parse_err}); moved it to {} and starting with no mappings",
                     core.mapping_file_path.display(),

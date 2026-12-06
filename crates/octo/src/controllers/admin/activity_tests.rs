@@ -808,7 +808,7 @@ async fn parked_25h_keeps_tracker_row_waiting_holds_trickle_and_prefetch_and_cle
     settings.prefetch.enabled = true;
     settings.own_library.enabled = true;
 
-    let state = AppState::for_tests_with_guarded(
+    let state = AppState::for_tests_with(
         settings,
         TestServices {
             config_dir: Some(config.path().to_path_buf()),
@@ -1014,7 +1014,7 @@ async fn own_library_status_includes_waiting_work_and_store_warnings() {
     ));
     checker.set_wait(Target::Pool, "Members folder offline.", false);
 
-    let state = AppState::for_tests_with_guarded(
+    let state = AppState::for_tests_with(
         AppSettings::default(),
         TestServices {
             config_dir: Some(config.path().to_path_buf()),

@@ -86,7 +86,7 @@ impl wiremock::Match for SignedAsAlex {
 
 struct Family {
     server: MockServer,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
     _dir: tempfile::TempDir,
 }
@@ -183,7 +183,7 @@ async fn family(enabled: bool) -> Family {
             quality: Default::default(),
         });
     }
-    let app = build_with(state.clone(), routes());
+    let app = build_with((*state).clone(), routes());
     Family {
         server,
         state,

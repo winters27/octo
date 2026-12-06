@@ -1,5 +1,11 @@
 //! The Subsonic relay, with Navidrome stood in for by wiremock.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use super::*;
 use http_body_util::BodyExt;
 use octo_core::settings::{AppSettings, SubsonicSettings};

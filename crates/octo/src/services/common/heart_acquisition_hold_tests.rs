@@ -3,6 +3,12 @@
 //! gate; an un-heart takes one person off; an import's busy identity goes back on the trickle; a
 //! download that holds moves to the hold path.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -2259,7 +2265,12 @@ async fn a_heart_for_a_song_an_import_fetches_waits_behind_it_as_its_own() {
         .await
         .expect("ran");
     assert_eq!(outcome, TrackOutcome::Landed("/music/help.flac".into()));
-    assert!(import.wait().await.is_ok());
+    assert!(
+        import
+            .wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+            .await
+            .is_ok()
+    );
     let taken = taken.lock().clone();
     assert_eq!(taken.len(), 2, "her own request ran");
     assert!(taken[0].gates().is_empty(), "her gate never rode on the import");

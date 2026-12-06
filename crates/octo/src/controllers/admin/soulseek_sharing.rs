@@ -97,7 +97,7 @@ mod tests {
     use crate::controllers::admin::test_app::{app, get, send};
 
     /// slskd at a port nothing listens on, and the port test off.
-    fn state(config_dir: &std::path::Path) -> AppState {
+    fn state(config_dir: &std::path::Path) -> octo_gate_ticket::Guarded<AppState> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
         let closed = listener.local_addr().expect("an address");
         drop(listener);
@@ -124,7 +124,7 @@ mod tests {
     #[tokio::test]
     async fn endpoints_with_slskd_out_of_reach() {
         let dir = tempfile::tempdir().expect("a folder");
-        let app = app(state(dir.path()));
+        let app = state(dir.path()).map(app);
 
         let card = get(&app, "/api/admin/soulseek/sharing").await;
         assert_eq!(card.status, StatusCode::OK);
@@ -162,7 +162,7 @@ mod tests {
     #[tokio::test]
     async fn share_endpoint_saves_the_choice_and_reports_what_slskd_did() {
         let dir = tempfile::tempdir().expect("a folder");
-        let app = app(state(dir.path()));
+        let app = state(dir.path()).map(app);
         let saved = || -> serde_json::Value {
             serde_json::from_str(&std::fs::read_to_string(dir.path().join("settings.json")).expect("saved"))
                 .expect("JSON")

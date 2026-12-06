@@ -541,7 +541,7 @@ async fn an_old_shim_is_told_to_update_and_a_current_one_is_not() {
                 ..Default::default()
             },
         );
-        let body = get(&app(state), "/api/admin/status").await.json();
+        let body = get(&app((*state).clone()), "/api/admin/status").await.json();
         let card = &body["services"]["ytDlpShim"];
         assert_eq!(card["detail"], expected, "current: {current}");
         assert_eq!(card["ok"], true, "current: {current}");

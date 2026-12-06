@@ -619,6 +619,7 @@ impl HeardSamples {
         let _ = gated_fs::unrooted_create_dir_all(&parts.folder);
         let _ = gated_fs::unrooted_create_dir_all(&parts.scratch);
         #[allow(
+            clippy::disallowed_types,
             clippy::disallowed_methods,
             reason = "shim round settled waiter, never under a gated lock"
         )]
@@ -1384,6 +1385,7 @@ impl HeardSamples {
 
     #[allow(
         clippy::disallowed_types,
+        clippy::disallowed_methods,
         reason = "stream tee to unrooted scratch writer, never under a gated lock"
     )]
     async fn write_sample(

@@ -1,6 +1,12 @@
 //! The writer thread and what runs on it: transactions, batches with a savepoint per row, and single-connection
 //! reads.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "dedicated SQLite writer thread job queue; never crosses a gate root"
+)]
+
 use std::io;
 use std::ops::Deref;
 use std::path::Path;

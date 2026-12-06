@@ -360,7 +360,7 @@ async fn head_and_endpoints_outside_the_listing_pass_through() {
 
 struct Relay {
     server: MockServer,
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
     _dir: tempfile::TempDir,
 }
@@ -428,7 +428,7 @@ async fn relay(family: bool) -> Relay {
         .with_priority(10)
         .mount(&server)
         .await;
-    let app = build_with(state.clone(), crate::controllers::subsonic::routes());
+    let app = build_with((*state).clone(), crate::controllers::subsonic::routes());
     Relay {
         server,
         state,

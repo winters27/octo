@@ -1,6 +1,12 @@
 //! The weekly upgrade trickles lossy songs through Better quality while nothing else is
 //! downloading (#70), and the download pipeline hands the upgrade search on.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; the test body holds no gate guard at these waits"
+)]
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -152,7 +158,9 @@ async fn the_worker_hands_the_source_and_upgrade_search_to_the_download() {
         true,
         None,
     );
-    let path = completion.wait().await;
+    let path = completion
+        .wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+        .await;
     stopping.cancel();
     let _ = running.await;
     assert_eq!(

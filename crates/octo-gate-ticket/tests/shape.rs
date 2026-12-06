@@ -15,10 +15,6 @@ const NO_BLOCKING_TYPES: &[&str] = &[
     "OnceSend",
 ];
 
-fn is_transition_sharing(file_name: &str, method_name: &str) -> bool {
-    file_name == "gated.rs" && method_name == "sharing"
-}
-
 fn collect_root_idents(tree: &UseTree, out: &mut Vec<String>) {
     match tree {
         UseTree::Path(p) => out.push(p.ident.to_string()),
@@ -264,9 +260,6 @@ fn check_items(file_name: &str, items: &[Item], tokio_imports: &HashSet<String>,
                                 "{file_name}: forbidden `{ty_name}::{method_name}` blocking method"
                             ));
                         }
-                        if is_transition_sharing(file_name, &method_name) {
-                            continue;
-                        }
                         let ctx = format!("{impl_ctx}::{method_name}");
                         let mut checker = SignatureChecker {
                             file_name,
@@ -453,6 +446,10 @@ fn shape_canaries_reject_every_forbidden_form_and_ignore_prose() {
         (
             "blocking_once.rs",
             "pub struct Once<T>(T);\nimpl<T> Once<T> { pub fn blocking_wait(self) -> Option<T> { None } }",
+        ),
+        (
+            "gated.rs",
+            "use std::sync::Arc;\npub struct GatedMutex<T>(T);\nimpl<T> GatedMutex<T> { pub fn sharing(inner: Arc<tokio::sync::Mutex<T>>) -> Self { todo!() } }",
         ),
     ];
     for (name, src) in must_reject {

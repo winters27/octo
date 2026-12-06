@@ -118,7 +118,7 @@ async fn shim() -> MockServer {
 }
 
 struct Fixture {
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     library: Arc<FakeLibrary>,
     shim: MockServer,
     files: tempfile::TempDir,
@@ -259,7 +259,7 @@ impl Fixture {
     async fn versions(&self, id: &str, user: &str) -> Value {
         envelope(
             get_stream_versions(
-                State(self.state.clone()),
+                State((*self.state).clone()),
                 request("getStreamVersions", &format!("id={id}"), user, None),
             )
             .await,
@@ -274,7 +274,7 @@ impl Fixture {
     async fn choose_as(&self, id: &str, video: &str, user: &str, caller: Option<FamilyCaller>) -> Value {
         envelope(
             set_stream_version(
-                State(self.state.clone()),
+                State((*self.state).clone()),
                 request(
                     "setStreamVersion",
                     &format!("id={id}&video={video}"),
@@ -290,7 +290,7 @@ impl Fixture {
     async fn changes(&self, query: &str) -> Value {
         envelope(
             get_stream_version_changes(
-                State(self.state.clone()),
+                State((*self.state).clone()),
                 request("getStreamVersionChanges", query, "alice", None),
             )
             .await,
@@ -477,7 +477,7 @@ async fn the_listing_refuses_what_cannot_be_given_another_version() {
     assert_eq!(f.versions(&id, "nobody").await["error"]["code"], 40);
     let missing = envelope(
         get_stream_versions(
-            State(f.state.clone()),
+            State((*f.state).clone()),
             request("getStreamVersions", "x=1", "alice", None),
         )
         .await,
@@ -727,7 +727,7 @@ async fn the_change_feed_lists_picks_in_order_with_their_ids_and_a_cursor() {
 
     let refused = envelope(
         get_stream_version_changes(
-            State(f.state.clone()),
+            State((*f.state).clone()),
             request("getStreamVersionChanges", "", "nobody", None),
         )
         .await,
@@ -750,7 +750,7 @@ async fn listed(f: &Fixture, json: bool, caller: Option<FamilyCaller>) -> Vec<St
     if let Some(caller) = caller {
         request.extensions_mut().insert(caller);
     }
-    let text = body_of(get_open_subsonic_extensions(State(f.state.clone()), request).await).await;
+    let text = body_of(get_open_subsonic_extensions(State((*f.state).clone()), request).await).await;
     if json {
         let value: Value = serde_json::from_str(&text).expect("JSON");
         return value["subsonic-response"]["openSubsonicExtensions"]
@@ -816,7 +816,7 @@ impl Fixture {
             .into_iter()
             .collect();
         admin_send(
-            &admin_app(self.state.clone()),
+            &admin_app((*self.state).clone()),
             axum::http::Method::GET,
             &format!("/api/admin/versions?id={id}"),
             &headers,
@@ -832,7 +832,7 @@ impl Fixture {
             headers.push(("X-Octo-Browse-Token", token));
         }
         admin_send(
-            &admin_app(self.state.clone()),
+            &admin_app((*self.state).clone()),
             axum::http::Method::POST,
             "/api/admin/versions",
             &headers,

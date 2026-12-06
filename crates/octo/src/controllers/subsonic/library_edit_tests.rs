@@ -120,7 +120,7 @@ impl IAlbumCoverFinder for FixedFinder {
 }
 
 struct Factory {
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     app: App,
     navidrome: Arc<FakeNavidrome>,
     finder: Arc<FixedFinder>,
@@ -1541,7 +1541,7 @@ async fn the_dashboard_lists_the_trash_and_puts_a_song_back() {
     let path = f.song("s1", "A/B/Song.flac", "Song", "A", "B");
     std::fs::write(path.with_extension("lrc"), "words").expect("written");
     assert_eq!(state(&f.call("id=s1&action=remove").await), "applied");
-    let app = admin_app(f.state.clone());
+    let app = admin_app((*f.state).clone());
 
     let anonymous = send(&app, Method::GET, "/api/admin/trash", &[], None).await;
     assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);

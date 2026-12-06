@@ -1788,11 +1788,7 @@ async fn put_album_cover_rewrites_folder_cover_through_gated_fs_and_waits_for_jo
     let settings = Arc::new(SettingsStore::for_tests(AppSettings::default()));
     settings.set_raw("Library:DownloadPath", Some(&library.music().to_string_lossy()));
     let music_folder = MusicFolder::new(&settings);
-    let locks = Locks::sharing(
-        Arc::new(tokio::sync::Semaphore::new(1)),
-        write_gate.raw_lock(),
-        Arc::new(tokio::sync::Mutex::new(())),
-    );
+    let locks = Locks::with_write_lock(write_gate.gated_lock());
     let app_token = CancellationToken::new();
     let base = PlacementGate::standalone_parts(
         Arc::clone(&settings),
@@ -1986,7 +1982,10 @@ async fn apply_awaits_mappings_loaded_before_enumerating_octo_downloads() {
 
     tokio::task::yield_now().await;
     assert_eq!(gate.job(), None);
-    assert!(gate.try_write().is_some());
+    assert!(
+        gate.try_write(crate::services::gate::test_kit::leaked_unlocked().loan())
+            .is_some()
+    );
 
     tx.send(LoadState::Loaded);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);

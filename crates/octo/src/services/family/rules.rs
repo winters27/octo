@@ -480,7 +480,7 @@ mod tests {
     use octo_core::settings::{AppSettings, FamilySettings};
     use serde_json::json;
 
-    fn state() -> AppState {
+    fn state() -> octo_gate_ticket::Guarded<AppState> {
         AppState::for_tests(AppSettings {
             family: FamilySettings {
                 enabled: true,

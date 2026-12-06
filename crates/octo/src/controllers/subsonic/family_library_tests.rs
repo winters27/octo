@@ -23,7 +23,7 @@ use crate::services::family::FamilyCaller;
 use crate::services::family::test_support::member;
 
 struct Fixture {
-    state: AppState,
+    state: octo_gate_ticket::Guarded<AppState>,
     navidrome: MockServer,
     _members: tempfile::TempDir,
     songs: Vec<String>,
@@ -121,7 +121,7 @@ impl Fixture {
 
     async fn update(&self, query: &str) -> serde_json::Value {
         let response = mutate_playlist(
-            State(self.state.clone()),
+            State((*self.state).clone()),
             self.request("updatePlaylist", query, Some(Self::sam())),
         )
         .await;
@@ -231,7 +231,7 @@ async fn a_member_removes_only_their_own_songs_with_library_actions() {
         .placement_gate
         .run_root(|unlocked| {
             apply_library_action(
-                State(fixture.state.clone()),
+                State((*fixture.state).clone()),
                 unlocked,
                 fixture.request("libraryAction", "id=shared-1&action=remove", Some(Fixture::sam())),
             )
@@ -251,7 +251,7 @@ async fn a_member_removes_only_their_own_songs_with_library_actions() {
         .placement_gate
         .run_root(|unlocked| {
             apply_library_action(
-                State(fixture.state.clone()),
+                State((*fixture.state).clone()),
                 unlocked,
                 fixture.request("libraryAction", "id=shared-1&action=retag", Some(Fixture::sam())),
             )
@@ -346,7 +346,7 @@ async fn a_look_at(state: &AppState, user: &str, outside: bool) -> (String, Stri
 
 async fn pick_anyway(fixture: &Fixture, caller: FamilyCaller, search: &str, copy: &str) -> serde_json::Value {
     let response = pick_found_song(
-        State(fixture.state.clone()),
+        State((*fixture.state).clone()),
         fixture.request(
             "pickFoundSong",
             &format!("search={search}&copy={copy}&anyway=true"),
@@ -446,7 +446,7 @@ async fn a_dashboard_pick_by_a_member_who_asks_first_asks_instead() {
         .expect("a request");
 
     let response = pick_found(
-        State(fixture.state.clone()),
+        State((*fixture.state).clone()),
         axum::extract::Path(search.clone()),
         request,
     )

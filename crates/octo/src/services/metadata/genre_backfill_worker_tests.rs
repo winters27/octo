@@ -921,7 +921,10 @@ async fn apply_awaits_mappings_loaded_and_checks_music_root_before_write_gate() 
     tokio::task::yield_now().await;
     // While mappings are still Loading, the worker has not taken the write gate yet.
     assert_eq!(gate.job(), None);
-    assert!(gate.try_write().is_some());
+    assert!(
+        gate.try_write(crate::services::gate::test_kit::leaked_unlocked().loan())
+            .is_some()
+    );
 
     tx.send(LoadState::Loaded);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);

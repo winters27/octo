@@ -257,19 +257,18 @@ pub trait PrefetchedFiles: Send + Sync {
     /// none. A song a play got in the last 15 minutes is copied, and its file stays for that play
     /// until the sweep removes it; any other is moved out of the folder for good. Either way it
     /// is never taken again.
+    #[cfg(test)]
     fn take(&self, provider: &str, external_id: &str, into: &Path) -> Option<Taken>;
 
-    /// Like [`Self::take`], routing filesystem reads and writes through `passes` so callers inside
+    /// Like `take`, routing filesystem reads and writes through `passes` so callers inside
     /// a gate outer loop never perform unchecked I/O into a gated root.
     fn take_with_pass(
         &self,
         provider: &str,
         external_id: &str,
         into: &Path,
-        _passes: &PassSet,
-    ) -> Result<Option<Taken>, GatedFsError> {
-        Ok(self.take(provider, external_id, into))
-    }
+        passes: &PassSet,
+    ) -> Result<Option<Taken>, GatedFsError>;
 
     /// A download put the song at `path`, its facts beside it.
     fn kept(
@@ -960,6 +959,7 @@ impl PrefetchedFiles for PrefetchStore {
         self.is_ready(provider, external_id)
     }
 
+    #[cfg(test)]
     fn take(&self, provider: &str, external_id: &str, into: &Path) -> Option<Taken> {
         let now = self.clock.now();
         let mut state = self.current();
@@ -984,7 +984,7 @@ impl PrefetchedFiles for PrefetchStore {
         if entry.served.is_some_and(|served| now - served < IN_USE_FOR) || !entry.holders.is_empty() {
             // Playing now: the heart gets a copy of its own, since its tags are written in place,
             // and this file stays as it is for the play.
-            if let Err(e) = gated_fs::transition_copy_to_prefetch_staging(&entry.path, into) {
+            if let Err(e) = gated_fs::unrooted_copy(&entry.path, into) {
                 warn!("Could not copy {} for a heart: {e}", entry.path.display());
                 return None;
             }
@@ -996,7 +996,7 @@ impl PrefetchedFiles for PrefetchStore {
             }
             sidecar.promoted = false;
         } else {
-            if let Err(e) = gated_fs::transition_move_to_prefetch_staging(&entry.path, into) {
+            if let Err(e) = gated_fs::unrooted_rename(&entry.path, into) {
                 warn!("Could not move {} for a heart: {e}", entry.path.display());
                 return None;
             }

@@ -289,7 +289,11 @@ async fn stars_lined_up_count_toward_the_bound() {
     star(&queue, "room-for-one", "bob");
     let over = star(&queue, "one-too-many", "bob");
     assert!(over.is_completed(), "refused at once");
-    assert!(over.wait().await.is_err());
+    assert!(
+        over.wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+            .await
+            .is_err()
+    );
     let mut taken = 0;
     while let Ok(Some(request)) =
         tokio::time::timeout(std::time::Duration::from_millis(50), queue.dequeue(&token)).await
@@ -384,7 +388,13 @@ async fn two_peoples_hearts_for_one_song_are_two_requests_the_second_behind_the_
 
     queue.release_landed(&first, Some("/pool/song.flac"));
     first.completion.try_set_result("/pool/song.flac");
-    assert_eq!(alice.wait().await.expect("landed"), "/pool/song.flac");
+    assert_eq!(
+        alice
+            .wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+            .await
+            .expect("landed"),
+        "/pool/song.flac"
+    );
     let second = next_now(&queue).await.expect("bob's own request");
     assert_eq!(users(&second), ["bob"]);
     assert_eq!(second.pool_members(), ["bob"]);
@@ -572,7 +582,11 @@ async fn a_heart_of_another_person_never_rides_on_a_running_keep() {
 
     queue.release_landed(&running, Some("/music/kept.flac"));
     running.completion.try_set_result("/music/kept.flac");
-    assert!(keep.wait().await.is_ok());
+    assert!(
+        keep.wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+            .await
+            .is_ok()
+    );
     assert!(!bob.is_completed(), "bob's heart was never answered by the keep");
     let theirs = next_now(&queue).await.expect("bob's own request");
     assert!(!theirs.place().keep_anyway);
@@ -1432,7 +1446,11 @@ async fn follower_park_releases_when_owner_ends_or_re_parks() {
     assert_eq!(dropped_records.load(Ordering::SeqCst), 1);
     assert_eq!(queue.parked_count(), 0);
     assert!(alice_req.completion.is_completed());
-    let err = alice_req.completion.wait().await.expect_err("taken back");
+    let err = alice_req
+        .completion
+        .wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+        .await
+        .expect_err("taken back");
     assert!(err.downcast_ref::<QueueTakenBack>().is_some());
 
     // Verify a follower parked on an already-released ticket enters Released with 0 probe sleeps.
