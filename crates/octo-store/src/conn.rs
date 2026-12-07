@@ -129,6 +129,10 @@ pub(crate) fn open_writer(
     }
     conn.pragma_update(None, "synchronous", "NORMAL").map_err(fail)?;
     conn.pragma_update(None, "foreign_keys", true).map_err(fail)?;
+    let _ = conn.pragma_update(None, "cache_size", -65_536i64);
+    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+    let _ = conn.pragma_update(None, "mmap_size", 268_435_456i64);
+    let _ = conn.pragma_update(None, "wal_autocheckpoint", 4000i64);
     if !checked {
         check(&conn)?;
     }
@@ -159,6 +163,9 @@ pub(crate) fn open_reader(db: &Path, vfs: Option<&str>) -> rusqlite::Result<Conn
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     conn.pragma_update(None, "foreign_keys", true)?;
     conn.pragma_update(None, "query_only", true)?;
+    let _ = conn.pragma_update(None, "cache_size", -32_768i64);
+    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+    let _ = conn.pragma_update(None, "mmap_size", 268_435_456i64);
     Ok(conn)
 }
 

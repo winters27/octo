@@ -17,7 +17,7 @@ mod t3_golden_tests;
 #[cfg(test)]
 mod tests;
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use serde_json::{Map, Value, json};
 
@@ -72,11 +72,11 @@ fn sorted_keys(value: &Value) -> Value {
     }
 }
 
-/// Navidrome's derivation. The mappings built from the settings are kept until the settings they
-/// read change.
+/// Navidrome's derivation. The mappings built from the settings are kept under a read-heavy lock
+/// so parallel scan workers never serialize on a mutex or re-hash settings JSON per track.
 #[derive(Debug, Default)]
 pub struct NavidromeDeriver {
-    cache: Mutex<Option<(String, Arc<Mappings>)>>,
+    cache: RwLock<Option<(NavidromeSettings, Arc<Mappings>)>>,
 }
 
 impl NavidromeDeriver {
@@ -85,15 +85,17 @@ impl NavidromeDeriver {
     }
 
     fn mappings(&self, settings: &NavidromeSettings) -> Arc<Mappings> {
-        let key = mappings::fingerprint(settings);
-        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((cached, built)) = cache.as_ref()
-            && *cached == key
         {
-            return Arc::clone(built);
+            let guard = self.cache.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some((cached, built)) = guard.as_ref()
+                && cached == settings
+            {
+                return Arc::clone(built);
+            }
         }
         let built = Arc::new(Mappings::build(settings));
-        *cache = Some((key, Arc::clone(&built)));
+        let mut guard = self.cache.write().unwrap_or_else(PoisonError::into_inner);
+        *guard = Some((settings.clone(), Arc::clone(&built)));
         built
     }
 }

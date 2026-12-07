@@ -711,9 +711,11 @@ fn album_id_of(conn: &Connection, sk: i64) -> Result<String, LibraryError> {
 /// changed album carries the old album's dates to a new one and records `album_moved`; every
 /// touched album's facts are derived again from its present songs, and an album with none goes
 /// missing. Album dates are set once: 0.64.2's `created_utc` is the oldest song birth, 0.65.0's
-/// the oldest song creation with `birth_utc` the oldest birth. Artists with no present song go
-/// missing; artists with one come back.
-pub fn refresh_albums(
+/// the oldest song creation with `birth_utc` the oldest birth.
+///
+/// Refreshes albums without running the full-table artist missing-status sweep (used during
+/// per-batch scan commits so we avoid O(N^2) artist scans across batches).
+pub fn refresh_albums_without_artist_prune(
     conn: &Connection,
     readers: &ReaderSet,
     lib: i64,
@@ -728,9 +730,8 @@ pub fn refresh_albums(
     let mut created: BTreeMap<i64, Option<i64>> = BTreeMap::new();
     for sk in songs {
         let Some((song_lib, old)): Option<(i64, Option<i64>)> = conn
-            .query_row("SELECT lib, album_fk FROM song WHERE sk = ?1", [sk], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
+            .prepare_cached("SELECT lib, album_fk FROM song WHERE sk = ?1")?
+            .query_row([sk], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?
         else {
             continue;
@@ -739,17 +740,18 @@ pub fn refresh_albums(
         let ak = match id_authority::live_key(conn, IdKind::Album, &album_id)? {
             Some(ak) => ak,
             None => {
-                conn.execute(
+                conn.prepare_cached(
                     "INSERT INTO album (id, lib, rule, created_utc, updated_utc) VALUES (?1, ?2, ?3, ?4, ?4)",
-                    params![album_id, song_lib, readers.rules.album, now_ms],
-                )?;
+                )?
+                .execute(params![album_id, song_lib, readers.rules.album, now_ms])?;
                 let ak = conn.last_insert_rowid();
                 created.insert(ak, old);
                 ak
             }
         };
         if old != Some(ak) {
-            conn.execute("UPDATE song SET album_fk = ?1 WHERE sk = ?2", params![ak, sk])?;
+            conn.prepare_cached("UPDATE song SET album_fk = ?1 WHERE sk = ?2")?
+                .execute(params![ak, sk])?;
             if let Some(old) = old {
                 touched.insert(old);
                 if let Some(from) = created.get_mut(&ak) {
@@ -765,6 +767,12 @@ pub fn refresh_albums(
     for ak in &touched {
         refresh_album(conn, readers, &library, *ak, now_ms)?;
     }
+    Ok(())
+}
+
+/// Marks artists with no present songs as missing and un-marks artists that gained present songs.
+/// Run once at pass end rather than inside every batch commit.
+pub fn prune_missing_artists(conn: &Connection, now_ms: i64) -> Result<(), LibraryError> {
     conn.execute(
         "UPDATE artist SET missing_since = ?1 WHERE missing_since IS NULL AND NOT EXISTS (
              SELECT 1 FROM song_artist sa JOIN song s ON s.sk = sa.sk
@@ -778,6 +786,19 @@ pub fn refresh_albums(
         [],
     )?;
     Ok(())
+}
+
+/// Refreshes albums and prunes/restores missing artist flags in one call.
+pub fn refresh_albums(
+    conn: &Connection,
+    readers: &ReaderSet,
+    lib: i64,
+    songs: &[i64],
+    albums: &[i64],
+    now_ms: i64,
+) -> Result<(), LibraryError> {
+    refresh_albums_without_artist_prune(conn, readers, lib, songs, albums, now_ms)?;
+    prune_missing_artists(conn, now_ms)
 }
 
 fn set_album_dates(

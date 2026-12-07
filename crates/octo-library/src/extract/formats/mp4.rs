@@ -519,6 +519,32 @@ fn parse_item(s: &Stream<'_>, atom_name: &[u8], data: &[u8]) -> Res<(TStr, Optio
     Ok((name, item))
 }
 
+/// Streams `covr` child `data` atom headers by seeking past each image payload so megabytes of
+/// embedded cover art are never read into RAM during metadata scans.
+fn parse_covr_stream(s: &mut Stream<'_>, body_offset: i64, body_len: i64) -> Res<Option<Item>> {
+    let limit = u64::try_from(body_len.max(0)).unwrap_or(0);
+    let mut count = 0;
+    let mut pos: u64 = 0;
+    while pos + 8 <= limit {
+        s.step()?;
+        s.seek_to(body_offset + pos as i64);
+        let hdr = s.read_block(8)?;
+        if hdr.len() < 8 {
+            break;
+        }
+        let length = bytes::to_u32(&hdr, 0, true) as i32;
+        if length < 12 {
+            break;
+        }
+        if &hdr[4..8] != b"data" {
+            break;
+        }
+        count += 1;
+        pos = pos.saturating_add(length as u64);
+    }
+    Ok((count > 0).then_some(Item::Covers(count)))
+}
+
 /// `MP4::Tag(file, atoms)`: the items of `moov.udta.meta.ilst`, then `moov.udta.stem`; the first
 /// item of a name wins.
 fn read_items(s: &mut Stream<'_>, atoms: &Atoms) -> Res<BTreeMap<TStr, Item>> {
@@ -532,6 +558,13 @@ fn read_items(s: &mut Stream<'_>, atoms: &Atoms) -> Res<BTreeMap<TStr, Item>> {
     }
     for index in sources {
         let atom = &atoms.nodes[index];
+        if handler_for(&atom.name) == Handler::Covr {
+            let name = TStr::from_bytes(&atom.name, Enc::Latin1);
+            if let Some(item) = parse_covr_stream(s, atom.offset + 8, atom.length - 8)? {
+                items.entry(name).or_insert(item);
+            }
+            continue;
+        }
         s.seek_to(atom.offset + 8);
         let data = s.read_block(block_len(atom.length - 8))?;
         let (name, item) = parse_item(s, &atom.name, &data)?;

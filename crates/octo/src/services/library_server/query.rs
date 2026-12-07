@@ -800,31 +800,47 @@ impl LibraryQuery {
         let Some(a_lib) = scope.sql_clause("a") else {
             return Ok(ArtistsResult { buckets: Vec::new() });
         };
+        let Some(a2_lib) = scope.sql_clause("a2") else {
+            return Ok(ArtistsResult { buckets: Vec::new() });
+        };
         Ok(self
             .store
             .read(move |conn| {
+                // Single-pass CTE avoids the O(N_artists * N_albums) correlated subquery.
                 let sql = format!(
-                    "SELECT ar.id, ar.name, ar.sort_artist_name, ar.order_artist_name, ar.mbz_artist_id,
-                            (SELECT COUNT(DISTINCT a.ak)
-                             FROM album a
-                             WHERE a.missing_since IS NULL AND {a_lib}
-                               AND (a.album_artist_id = ar.id OR EXISTS (
-                                   SELECT 1 FROM song s
-                                   JOIN song_artist sa ON sa.sk = s.sk
-                                   WHERE s.album_fk = a.ak AND sa.rk = ar.rk
-                                     AND sa.role IN ('albumartist', 'artist')
-                                     AND s.missing_since IS NULL AND s.outside_root = 0
-                                     AND s.rel_path IS NOT NULL AND {s_lib}
-                               ))) AS album_count
+                    "WITH active_artists AS (
+                         SELECT DISTINCT sa.rk
+                         FROM song_artist sa
+                         JOIN song s ON s.sk = sa.sk
+                         WHERE s.missing_since IS NULL AND s.outside_root = 0
+                           AND s.rel_path IS NOT NULL AND {s_lib}
+                     ),
+                     artist_albums AS (
+                         SELECT a.album_artist_id AS artist_id, a.ak AS ak
+                         FROM album a
+                         WHERE a.missing_since IS NULL AND a.album_artist_id != '' AND {a_lib}
+                         UNION
+                         SELECT ar2.id AS artist_id, s.album_fk AS ak
+                         FROM song s
+                         JOIN song_artist sa ON sa.sk = s.sk
+                         JOIN artist ar2 ON ar2.rk = sa.rk
+                         JOIN album a2 ON a2.ak = s.album_fk
+                         WHERE s.missing_since IS NULL AND s.outside_root = 0
+                           AND s.rel_path IS NOT NULL AND s.album_fk IS NOT NULL AND {s_lib}
+                           AND a2.missing_since IS NULL AND {a2_lib}
+                           AND sa.role IN ('albumartist', 'artist')
+                     ),
+                     album_counts AS (
+                         SELECT artist_id, COUNT(*) AS album_count
+                         FROM artist_albums
+                         GROUP BY artist_id
+                     )
+                     SELECT ar.id, ar.name, ar.sort_artist_name, ar.order_artist_name, ar.mbz_artist_id,
+                            COALESCE(ac.album_count, 0) AS album_count
                      FROM artist ar
+                     JOIN active_artists aa ON aa.rk = ar.rk
+                     LEFT JOIN album_counts ac ON ac.artist_id = ar.id
                      WHERE ar.missing_since IS NULL
-                       AND EXISTS (
-                           SELECT 1 FROM song_artist sa
-                           JOIN song s ON s.sk = sa.sk
-                           WHERE sa.rk = ar.rk
-                             AND s.missing_since IS NULL AND s.outside_root = 0
-                             AND s.rel_path IS NOT NULL AND {s_lib}
-                       )
                      ORDER BY LOWER(COALESCE(NULLIF(ar.order_artist_name, ''), ar.name)) ASC, ar.rk ASC"
                 );
                 let mut stmt = conn.prepare(&sql)?;
@@ -1757,15 +1773,31 @@ fn query_songs<P: rusqlite::Params>(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
 
-    let mut genre_stmt = conn.prepare_cached(
-        "SELECT g.name FROM song_genre sg JOIN genre g ON g.gk = sg.gk
-         WHERE sg.sk = ?1 ORDER BY sg.position ASC",
-    )?;
+    let mut genres_by_sk: HashMap<i64, Vec<String>> = HashMap::with_capacity(rows.len());
+    for chunk in rows.chunks(500) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let gsql = format!(
+            "SELECT sg.sk, g.name FROM song_genre sg JOIN genre g ON g.gk = sg.gk
+             WHERE sg.sk IN ({placeholders}) ORDER BY sg.sk ASC, sg.position ASC"
+        );
+        let mut gstmt = conn.prepare(&gsql)?;
+        let id_params: Vec<rusqlite::types::Value> = chunk
+            .iter()
+            .map(|(sk, _)| rusqlite::types::Value::Integer(*sk))
+            .collect();
+        let mut mapped = gstmt.query_map(rusqlite::params_from_iter(id_params), |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        while let Some(pair) = mapped.next().transpose()? {
+            genres_by_sk.entry(pair.0).or_default().push(pair.1);
+        }
+    }
+
     let mut out = Vec::with_capacity(rows.len());
     for (sk, mut song) in rows {
-        let mut genres = genre_stmt
-            .query_map([sk], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut genres = genres_by_sk.remove(&sk).unwrap_or_default();
         if genres.is_empty() && !song.genre.is_empty() {
             genres.push(song.genre.clone());
         }
@@ -1831,15 +1863,31 @@ fn query_albums<P: rusqlite::Params>(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
 
-    let mut genre_stmt = conn.prepare_cached(
-        "SELECT g.name FROM album_genre ag JOIN genre g ON g.gk = ag.gk
-         WHERE ag.ak = ?1 ORDER BY ag.position ASC",
-    )?;
+    let mut genres_by_ak: HashMap<i64, Vec<String>> = HashMap::with_capacity(rows.len());
+    for chunk in rows.chunks(500) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let gsql = format!(
+            "SELECT ag.ak, g.name FROM album_genre ag JOIN genre g ON g.gk = ag.gk
+             WHERE ag.ak IN ({placeholders}) ORDER BY ag.ak ASC, ag.position ASC"
+        );
+        let mut gstmt = conn.prepare(&gsql)?;
+        let id_params: Vec<rusqlite::types::Value> = chunk
+            .iter()
+            .map(|(ak, _)| rusqlite::types::Value::Integer(*ak))
+            .collect();
+        let mut mapped = gstmt.query_map(rusqlite::params_from_iter(id_params), |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        while let Some(pair) = mapped.next().transpose()? {
+            genres_by_ak.entry(pair.0).or_default().push(pair.1);
+        }
+    }
+
     let mut out = Vec::with_capacity(rows.len());
     for (ak, mut album) in rows {
-        let mut genres = genre_stmt
-            .query_map([ak], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut genres = genres_by_ak.remove(&ak).unwrap_or_default();
         if genres.is_empty() && !album.genre.is_empty() {
             genres.push(album.genre.clone());
         }

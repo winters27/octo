@@ -1619,7 +1619,10 @@ impl Scanner {
             folders: listing.folders.clone(),
             scope: targets.clone(),
             failed: listing.failed.iter().cloned().collect(),
-            touched: out.touched.iter().copied().collect(),
+            // Batch commits already refreshed albums for every song written in this pass;
+            // reconcile::apply will refresh any songs it moves/inserts/marks/purges and prune
+            // missing artists once at pass end.
+            touched: Vec::new(),
             readers: Arc::clone(&readers),
             ids: Arc::clone(&self.inner.ids),
             reserved: Arc::clone(&self.inner.reserved),
@@ -2044,7 +2047,7 @@ impl Scanner {
         let touched: Vec<i64> = std::mem::take(&mut out.lock().batch_touched);
         let readers_for_albums = Arc::clone(readers);
         write_lib(&self.inner.store, false, move |conn| {
-            rows::refresh_albums(conn, &readers_for_albums, lib, &touched, &[], now)
+            rows::refresh_albums_without_artist_prune(conn, &readers_for_albums, lib, &touched, &[], now)
         })
         .await?;
         self.committed();

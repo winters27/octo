@@ -678,6 +678,28 @@ fn parse_language_text(s: &Stream<'_>, data: &[u8]) -> Res<(Vec<u8>, TStr, TStr)
     Ok((language, TStr::new(), TStr::new()))
 }
 
+/// Builds a `Body::Picture` frame directly from a small prefix of an uncompressed,
+/// unencrypted, non-unsynchronised `APIC` or `PIC` frame payload so streaming ID3v2 scans can
+/// seek past megabytes of embedded cover art.
+pub(crate) fn create_picture_frame_from_prefix(header: FrameHeader, prefix: &[u8]) -> Frame {
+    if header.frame_id == b"PIC" {
+        let body = parse_picture_v22(prefix);
+        let upgraded = FrameHeader {
+            frame_id: b"APIC".to_vec(),
+            frame_size: header.frame_size,
+            version: 4,
+            ..FrameHeader::default()
+        };
+        Frame {
+            header: upgraded,
+            body,
+        }
+    } else {
+        let body = parse_picture(prefix);
+        Frame { header, body }
+    }
+}
+
 /// `AttachedPictureFrame::parseFields`.
 fn parse_picture(data: &[u8]) -> Body {
     let mut mime_type = TStr::new();

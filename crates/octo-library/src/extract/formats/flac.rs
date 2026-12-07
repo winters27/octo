@@ -125,6 +125,52 @@ struct Scan {
     stream_start: i64,
 }
 
+/// Streams only the 32-byte header fields of a FLAC `PICTURE` block via seek (never reading
+/// the megabytes of embedded JPEG/PNG payload) using the exact same wrapping-u32 bounds check as
+/// [`picture_parses`].
+fn picture_parses_stream(s: &mut Stream<'_>, block_start: i64, block_length: u32) -> Res<bool> {
+    if block_length < 32 {
+        return Ok(false);
+    }
+    let size = block_length;
+    let read_u32_at = |s: &mut Stream<'_>, pos: u32| -> Res<Option<u32>> {
+        if pos > size - 4 {
+            return Ok(None);
+        }
+        s.seek_to(block_start + i64::from(pos));
+        let b = s.read_block(4)?;
+        if b.len() < 4 {
+            return Ok(None);
+        }
+        Ok(Some(bytes::to_u32(&b, 0, true)))
+    };
+
+    let mut pos: u32 = 4;
+    let Some(mime_length) = read_u32_at(s, pos)? else {
+        return Ok(false);
+    };
+    pos = pos.wrapping_add(4);
+    if pos.wrapping_add(mime_length).wrapping_add(24) > size {
+        return Ok(false);
+    }
+    pos = pos.wrapping_add(mime_length);
+    let Some(description_length) = read_u32_at(s, pos)? else {
+        return Ok(false);
+    };
+    pos = pos.wrapping_add(4);
+    if pos.wrapping_add(description_length).wrapping_add(20) > size {
+        return Ok(false);
+    }
+    pos = pos.wrapping_add(description_length);
+    // Width, height, color depth and color count.
+    pos = pos.wrapping_add(16);
+    let Some(data_length) = read_u32_at(s, pos)? else {
+        return Ok(false);
+    };
+    pos = pos.wrapping_add(4);
+    Ok(pos.wrapping_add(data_length) <= size)
+}
+
 /// `FLAC::File::scan`: the blocks after the first `fLaC` at or after the ID3v2 tag; `None`
 /// when the file is not valid.
 fn scan(s: &mut Stream<'_>, from: i64) -> Res<Option<Scan>> {
@@ -133,6 +179,7 @@ fn scan(s: &mut Stream<'_>, from: i64) -> Res<Option<Scan>> {
         return Ok(None);
     }
     next += 4;
+    let file_len = s.length();
     let mut found = Scan {
         stream_info: Vec::new(),
         xiph_comment: Vec::new(),
@@ -162,22 +209,34 @@ fn scan(s: &mut Stream<'_>, from: i64) -> Res<Option<Scan>> {
         if block_length == 0 && block_type != PADDING && block_type != SEEK_TABLE {
             return Ok(None);
         }
-        let data = s.read_block(block_length as usize)?;
-        if data.len() != block_length as usize {
+        let body_start = next + 4;
+        let block_end = body_start + i64::from(block_length);
+        if block_end > file_len {
             return Ok(None);
         }
         if first {
-            found.stream_info = data;
-        } else if block_type == VORBIS_COMMENT {
-            // Only the first VORBIS_COMMENT block is read.
-            if found.xiph_comment.is_empty() {
-                found.xiph_comment = data;
+            let data = s.read_block(block_length as usize)?;
+            if data.len() != block_length as usize {
+                return Ok(None);
             }
-        } else if block_type == PICTURE && picture_parses(&data, data.len()) {
-            found.pictures += 1;
+            found.stream_info = data;
+        } else if block_type == VORBIS_COMMENT && found.xiph_comment.is_empty() {
+            // Only the first VORBIS_COMMENT block is read.
+            let data = s.read_block(block_length as usize)?;
+            if data.len() != block_length as usize {
+                return Ok(None);
+            }
+            found.xiph_comment = data;
+        } else if block_type == PICTURE {
+            // Validate PICTURE metadata lengths by seeking without downloading megabytes of art.
+            if picture_parses_stream(s, body_start, block_length)? {
+                found.pictures += 1;
+            }
         }
+        // PADDING, SEEKTABLE, APPLICATION, CUESHEET, and duplicate VORBIS_COMMENT blocks are
+        // skipped via `next` without reading their bodies.
         first = false;
-        next += i64::from(block_length) + 4;
+        next = block_end;
         if is_last {
             break;
         }
@@ -196,12 +255,6 @@ pub(crate) fn open(s: &mut Stream<'_>) -> Res<Option<Opened>> {
         id3v2_size = i64::from(tag.complete_tag_size());
         id3v2 = Some(tag);
     }
-    let id3v1_location = tagutils::find_id3v1(s)?;
-    let id3v1 = if id3v1_location >= 0 {
-        Some(Id3v1Tag::read(s, id3v1_location)?)
-    } else {
-        None
-    };
 
     let from = if id3v2_location >= 0 {
         id3v2_location + id3v2_size
@@ -210,6 +263,20 @@ pub(crate) fn open(s: &mut Stream<'_>) -> Res<Option<Opened>> {
     };
     let Some(found) = scan(s, from)? else {
         return Ok(None);
+    };
+
+    // Only probe EOF for a legacy ID3v1 tail when the FLAC file has no Vorbis comment block,
+    // eliminating an unnecessary EOF seek/RTT on normal tagged FLAC libraries.
+    let (id3v1_location, id3v1) = if found.xiph_comment.is_empty() {
+        let loc = tagutils::find_id3v1(s)?;
+        let tag = if loc >= 0 {
+            Some(Id3v1Tag::read(s, loc)?)
+        } else {
+            None
+        };
+        (loc, tag)
+    } else {
+        (-1, None)
     };
     let xiph = if found.xiph_comment.is_empty() {
         XiphComment::new()

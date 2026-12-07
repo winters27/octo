@@ -370,6 +370,7 @@ fn collect(mappings: BTreeMap<String, TagConf>) -> BTreeMap<String, TagConf> {
 }
 
 /// The settings the mappings are built from, as one key.
+#[allow(dead_code)]
 pub(super) fn fingerprint(settings: &NavidromeSettings) -> String {
     canonical_json(&json!({
         "artist_split_exceptions": settings.artist_split_exceptions,

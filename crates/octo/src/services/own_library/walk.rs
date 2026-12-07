@@ -303,8 +303,10 @@ mod zero_inode_symlink_tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use octo_core::common::Clock;
+    use octo_core::settings::OwnLibrarySettings;
+    use octo_library::rules::NavidromeSettings;
 
+    use crate::services::own_library::clock::SystemClock;
     use crate::services::own_library::seam::{RootSeam, SeamConfig};
     use crate::services::own_library::seam_types::{FsEntry, FsFile, MountFacts, RootFs};
     use crate::services::own_library::state::LibraryStateCell;
@@ -385,15 +387,12 @@ mod zero_inode_symlink_tests {
     async fn zero_inode_symlinks_follow_valid_targets_and_stop_canonical_loops() {
         let seam = RootSeam::new(
             Arc::new(WindowsLikeFs),
-            Clock::system(),
+            Arc::new(SystemClock),
             LibraryStateCell::new(),
-            SeamConfig::default(),
+            SeamConfig::from_settings(&OwnLibrarySettings::default()),
         );
-        let rules = SkipRules {
-            follow_symlinks: true,
-            watch: false,
-            ..SkipRules::default()
-        };
+        let mut rules = SkipRules::new(&NavidromeSettings::default(), None, None, false);
+        rules.follow_symlinks = true;
         let cancel = CancellationToken::new();
         let listing = walk(&seam, &rules, &[LibPath::root()], 2, &cancel, &|_| {})
             .await

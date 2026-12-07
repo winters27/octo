@@ -9,7 +9,8 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use self::frame::{
-    Body, Frame, FrameHeader, create_frame, encoding_from_byte, is_involved_role, synch_decode,
+    Body, Frame, FrameHeader, create_frame, create_picture_frame_from_prefix, encoding_from_byte,
+    is_involved_role, synch_decode,
 };
 use super::bytes;
 use super::id3v1;
@@ -44,8 +45,14 @@ impl Id3v2Tag {
             frames: Vec::new(),
         };
         if tag.header.tag_size != 0 {
-            let data = s.read_block(tag.header.tag_size as usize)?;
-            tag.parse(s, &data)?;
+            // Stream large non-unsynchronised ID3v2 tags frame-by-frame so embedded APIC/PIC
+            // cover art and trailing zero padding are skipped via seek instead of downloaded.
+            if !tag.header.unsynchronisation && tag.header.tag_size > 16_384 {
+                tag.parse_stream(s, offset + i64::from(HEADER_SIZE), tag.header.tag_size)?;
+            } else {
+                let data = s.read_block(tag.header.tag_size as usize)?;
+                tag.parse(s, &data)?;
+            }
         }
         let mut extra: u32 = 0;
         loop {
@@ -105,6 +112,108 @@ impl Id3v2Tag {
             if frame.header.frame_size > 0 {
                 self.frames.push(frame);
             }
+        }
+        self.rebuild_aggregate_frames();
+        Ok(())
+    }
+
+    /// Streams non-unsynchronised ID3v2 frames directly from `s`, reading only a 2 KB header
+    /// prefix of large `APIC`/`PIC` picture frames and stopping immediately at `0x00` padding.
+    fn parse_stream(&mut self, s: &mut Stream<'_>, body_start: i64, tag_size: u32) -> Res<()> {
+        let avail = u32::try_from((s.length() - body_start).max(0)).unwrap_or(u32::MAX);
+        let size = tag_size.min(avail);
+        let mut position: u32 = 0;
+        let mut length = size;
+        if self.header.extended_header && size >= 4 {
+            s.seek_to(body_start);
+            let ext_bytes = s.read_block(4)?;
+            let extended = synch_to_u32(&ext_bytes);
+            if extended <= size {
+                position = position.wrapping_add(extended);
+            }
+        }
+        if self.header.footer_present && HEADER_SIZE <= length {
+            length -= HEADER_SIZE;
+        }
+        let version = self.header.major_version;
+        let hdr_len: u32 = if version <= 2 { 6 } else { 10 };
+        let mut count: u32 = 0;
+        while position < length.wrapping_sub(HEADER_SIZE) {
+            s.step()?;
+            s.seek_to(body_start + i64::from(position));
+            let hdr_bytes = s.read_block(hdr_len as usize)?;
+            if hdr_bytes.is_empty() || hdr_bytes[0] == 0 {
+                break;
+            }
+            if hdr_bytes.len() < hdr_len as usize || count >= MAX_FRAME_COUNT {
+                break;
+            }
+            count += 1;
+            let mut original = FrameHeader::parse(&hdr_bytes, version);
+            // Mirror iTunes v2.4 plain-size fallback when synch-safe size differs from plain size.
+            if version >= 4 && hdr_bytes.len() >= 10 {
+                let synch_size = synch_to_u32(&hdr_bytes[4..8]);
+                let plain_size = bytes::to_u32(&hdr_bytes, 4, true);
+                if synch_size != plain_size {
+                    let is_id = |b: &[u8]| {
+                        b.len() == 4 && b.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                    };
+                    let after_synch_pos = position.saturating_add(hdr_len).saturating_add(synch_size);
+                    let synch_valid = after_synch_pos + 4 <= length && {
+                        s.seek_to(body_start + i64::from(after_synch_pos));
+                        let probe = s.read_block(4)?;
+                        probe.first() == Some(&0) || is_id(&probe)
+                    };
+                    if !synch_valid {
+                        let after_plain_pos = position.saturating_add(hdr_len).saturating_add(plain_size);
+                        let plain_valid = after_plain_pos + 4 <= length && {
+                            s.seek_to(body_start + i64::from(after_plain_pos));
+                            let probe = s.read_block(4)?;
+                            probe.first() == Some(&0) || is_id(&probe)
+                        };
+                        if plain_valid {
+                            original.frame_size = plain_size;
+                        }
+                    }
+                }
+            }
+
+            let remaining = length.saturating_sub(position.saturating_add(hdr_len));
+            if original.frame_size > remaining {
+                return Ok(());
+            }
+
+            let is_fast_picture = (original.frame_id == b"APIC" || original.frame_id == b"PIC")
+                && original.frame_size > 2048
+                && !original.compression
+                && !original.encryption
+                && !original.unsynchronisation
+                && !original.data_length_indicator;
+
+            if is_fast_picture {
+                s.seek_to(body_start + i64::from(position) + i64::from(hdr_len));
+                let prefix = s.read_block(2048)?;
+                let frame = create_picture_frame_from_prefix(original.clone(), &prefix);
+                if frame.header.frame_size > 0 {
+                    self.frames.push(frame);
+                }
+            } else {
+                let mut raw = Vec::with_capacity(hdr_bytes.len() + original.frame_size as usize);
+                raw.extend_from_slice(&hdr_bytes);
+                if original.frame_size > 0 {
+                    s.seek_to(body_start + i64::from(position) + i64::from(hdr_len));
+                    let payload = s.read_block(original.frame_size as usize)?;
+                    raw.extend_from_slice(&payload);
+                }
+                let Some(frame) = create_frame(s, &raw, &self.header, 0)? else {
+                    return Ok(());
+                };
+                if frame.header.frame_size > 0 {
+                    self.frames.push(frame);
+                }
+            }
+
+            position = position.wrapping_add(original.frame_size).wrapping_add(hdr_len);
         }
         self.rebuild_aggregate_frames();
         Ok(())
