@@ -24,9 +24,10 @@ pub use smart::{
     validate_rules,
 };
 pub use store::{
-    BookmarkRecord, InternetRadioRecord, ItemType, PlayQueueRecord, PlayerCapRecord, PlaylistRecord,
-    ShareRecord, USERDATA_DB, USERDATA_SCHEMA, UpdatePlaylistPatch, UserAnnotation, UserDataStore,
-    format_utc,
+    BindExternalOutcome, BookmarkRecord, ExternalTrackRecord, HybridProgress, InternetRadioRecord, ItemType,
+    MigrationJobItemError, MigrationJobRecord, PendingFavoriteRecord, PlayQueueRecord, PlayerCapRecord,
+    PlaylistRecord, ShareRecord, USERDATA_DB, USERDATA_SCHEMA, UpdatePlaylistPatch, UserAnnotation,
+    UserDataStore, format_utc,
 };
 
 /// Coordinates `userdata.db` and the ephemeral in-memory [`NowPlayingRegistry`].
@@ -382,5 +383,78 @@ impl UserDataService {
 
     pub async fn delete_player_cap(&self, username: &str, client_name: &str) -> Result<bool, UserDataError> {
         self.store.delete_player_cap(username, client_name).await
+    }
+
+    pub async fn upsert_external_tracks(
+        &self,
+        tracks: &[ExternalTrackRecord],
+    ) -> Result<usize, UserDataError> {
+        self.store.upsert_external_tracks(tracks).await
+    }
+
+    pub async fn get_external_tracks_by_ids(
+        &self,
+        ids: &[String],
+    ) -> Result<HashMap<String, ExternalTrackRecord>, UserDataError> {
+        self.store.get_external_tracks_by_ids(ids).await
+    }
+
+    pub async fn list_unbound_external_tracks(&self) -> Result<Vec<ExternalTrackRecord>, UserDataError> {
+        self.store.list_unbound_external_tracks().await
+    }
+
+    pub async fn upsert_pending_favorite(
+        &self,
+        username: &str,
+        ext_id: &str,
+        rating: i32,
+        starred_utc: Option<&str>,
+    ) -> Result<(), UserDataError> {
+        let ts = starred_utc
+            .map(str::to_string)
+            .unwrap_or_else(|| self.now_utc_str());
+        self.store
+            .upsert_pending_favorite(username, ext_id, rating, &ts)
+            .await
+    }
+
+    pub async fn list_pending_favorites(
+        &self,
+        username: &str,
+    ) -> Result<Vec<PendingFavoriteRecord>, UserDataError> {
+        self.store.list_pending_favorites(username).await
+    }
+
+    pub async fn bind_external_track(
+        &self,
+        ext_id: &str,
+        song_id: &str,
+    ) -> Result<BindExternalOutcome, UserDataError> {
+        let now = self.now_utc_str();
+        self.store.bind_external_track(ext_id, song_id, &now).await
+    }
+
+    pub async fn hybrid_progress(&self) -> Result<HybridProgress, UserDataError> {
+        self.store.hybrid_progress().await
+    }
+
+    pub async fn record_migration_job(
+        &self,
+        job: MigrationJobRecord,
+        errors: &[MigrationJobItemError],
+    ) -> Result<(), UserDataError> {
+        self.store.record_migration_job(job, errors).await
+    }
+
+    pub async fn list_migration_jobs(&self, limit: usize) -> Result<Vec<MigrationJobRecord>, UserDataError> {
+        self.store.list_migration_jobs(limit).await
+    }
+
+    pub async fn insert_scrobble_history_dedup(
+        &self,
+        username: &str,
+        events: &[(String, String)],
+    ) -> Result<usize, UserDataError> {
+        self.store.insert_scrobble_history_dedup(username, events).await
     }
 }

@@ -6,10 +6,12 @@
 
 use axum::Extension;
 use axum::body::Bytes;
-use axum::extract::State;
-use axum::http::StatusCode;
-use axum::response::Response;
-use axum::routing::post;
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use octo_core::settings::ServerMode;
+use serde::Serialize;
 use tracing::info;
 
 use super::plumbing::{error_json, ok};
@@ -17,13 +19,29 @@ use crate::app::AppState;
 use crate::http::routes::RouteSet;
 use crate::services::admin::AdminCaller;
 use crate::services::migration::{
-    MigrationError, MigrationOptions, inspect_navidrome_db, run_navidrome_migration,
+    ConnectionProbeRequest, MigrationError, MigrationOptions, SourceKind, SourcesCatalogResponse,
+    UniversalInspectRequest, UniversalRunRequest, detect_local_sources, get_unmatched_csv,
+    inspect_navidrome_db, inspect_universal, probe_connection, reconcile_unbound_tracks,
+    run_navidrome_migration, run_universal_migration,
 };
 
 pub fn routes() -> RouteSet {
     RouteSet::new()
         .route("/api/admin/migration/inspect", post(inspect_migration))
         .route("/api/admin/migration/run", post(run_migration))
+        .route("/api/admin/migration/sources", get(list_sources))
+        .route("/api/admin/migration/test-connection", post(test_connection))
+        .route(
+            "/api/admin/migration/universal/inspect",
+            post(inspect_universal_route),
+        )
+        .route("/api/admin/migration/universal/run", post(run_universal_route))
+        .route("/api/admin/migration/progress", get(migration_progress))
+        .route("/api/admin/migration/reconcile", post(reconcile_hybrid))
+        .route(
+            "/api/admin/migration/jobs/{jobId}/unmatched.csv",
+            get(download_unmatched_csv),
+        )
 }
 
 fn migration_error(err: &MigrationError) -> Response {
@@ -107,4 +125,151 @@ async fn run_migration(
         }
         Err(err) => migration_error(&err),
     }
+}
+
+async fn list_sources(State(state): State<AppState>) -> Response {
+    let detected_paths = tokio::task::spawn_blocking(detect_local_sources)
+        .await
+        .unwrap_or_default();
+    let library_song_count = match state.own_library.live_store() {
+        Some(store) => store
+            .read(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM song WHERE rel_path IS NOT NULL", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+            })
+            .await
+            .unwrap_or(0)
+            .max(0) as usize,
+        None => 0,
+    };
+    let users: Vec<String> = state
+        .accounts
+        .list_users()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|u| !u.disabled)
+        .map(|u| u.username)
+        .collect();
+    let cur = state.settings.current();
+    let resp = SourcesCatalogResponse {
+        sources: SourceKind::ALL.iter().map(|k| k.descriptor()).collect(),
+        detected_paths,
+        own_server_mode: cur.server.mode == ServerMode::Octo,
+        library_song_count,
+        trickle_per_hour: cur.imports.songs_per_hour.max(1),
+        users,
+    };
+    ok(&resp)
+}
+
+async fn test_connection(body: Bytes) -> Response {
+    let req: ConnectionProbeRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(_) => {
+            return error_json(
+                StatusCode::BAD_REQUEST,
+                "Send JSON with sourceKind and connection details.",
+            );
+        }
+    };
+    let resp = probe_connection(&req).await;
+    ok(&resp)
+}
+
+async fn inspect_universal_route(State(state): State<AppState>, body: Bytes) -> Response {
+    let req: UniversalInspectRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(_) => {
+            return error_json(
+                StatusCode::BAD_REQUEST,
+                "Send JSON with sourceKind and files, url, dbPath, or serverUrl.",
+            );
+        }
+    };
+    match inspect_universal(&state, &req).await {
+        Ok(resp) => ok(&resp),
+        Err(err) => migration_error(&err),
+    }
+}
+
+async fn run_universal_route(
+    State(state): State<AppState>,
+    caller: Option<Extension<AdminCaller>>,
+    body: Bytes,
+) -> Response {
+    let req: UniversalRunRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(_) => {
+            return error_json(
+                StatusCode::BAD_REQUEST,
+                "Send JSON with sessionId and import options.",
+            );
+        }
+    };
+    match run_universal_migration(&state, &req).await {
+        Ok(report) => {
+            info!(
+                "{} ran universal migration from {:?} (owned={}, hybrid_streaming={}, queued={}, playlists={})",
+                AdminCaller::describe(caller.as_ref().map(|Extension(c)| c)),
+                report.source_kind,
+                report.owned_matched,
+                report.streaming_hybrid_tracks,
+                report.queued_to_acquire,
+                report.playlists_imported + report.playlists_merged,
+            );
+            ok(&report)
+        }
+        Err(err) => migration_error(&err),
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MigrationProgressPayload {
+    hybrid: crate::services::user_data::HybridProgress,
+    jobs: Vec<crate::services::user_data::MigrationJobRecord>,
+}
+
+async fn migration_progress(State(state): State<AppState>) -> Response {
+    let hybrid = state.user_data.hybrid_progress().await.unwrap_or_default();
+    let jobs = state.user_data.list_migration_jobs(10).await.unwrap_or_default();
+    ok(&MigrationProgressPayload { hybrid, jobs })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReconcilePayload {
+    upgraded: usize,
+    hybrid: crate::services::user_data::HybridProgress,
+}
+
+async fn reconcile_hybrid(State(state): State<AppState>) -> Response {
+    match reconcile_unbound_tracks(&state).await {
+        Ok(upgraded) => {
+            let hybrid = state.user_data.hybrid_progress().await.unwrap_or_default();
+            ok(&ReconcilePayload { upgraded, hybrid })
+        }
+        Err(err) => migration_error(&err),
+    }
+}
+
+async fn download_unmatched_csv(AxumPath(job_id): AxumPath<String>) -> Response {
+    let Some(csv) = get_unmatched_csv(&job_id) else {
+        return error_json(
+            StatusCode::NOT_FOUND,
+            "No unmatched track list found for that migration job.",
+        );
+    };
+    let mut resp = (StatusCode::OK, csv).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/csv; charset=utf-8"),
+    );
+    resp.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"octo-unmatched-tracks.csv\""),
+    );
+    resp
 }

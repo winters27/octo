@@ -5,12 +5,26 @@
 
 pub mod aes_gcm;
 pub mod importer;
+pub mod matcher;
+pub mod model;
+pub mod normalizer;
 pub mod reader;
+pub mod sources;
+pub mod universal;
 
 pub use importer::{MigrationReport, run_navidrome_migration};
+pub use model::{
+    ConnectionProbeRequest, ConnectionProbeResponse, DetectedSourcePath, SourceDescriptor, SourceKind,
+    SourcesCatalogResponse, UniversalInspectRequest, UniversalInspectResponse, UniversalRunReport,
+    UniversalRunRequest,
+};
 pub use reader::{
     MIN_NAVIDROME_MIGRATION, MigrationCounts, MigrationError, MigrationOptions, MigrationPreview,
     inspect_navidrome_db,
+};
+pub use sources::{detect_local_sources, probe_connection};
+pub use universal::{
+    get_unmatched_csv, inspect_universal, reconcile_unbound_tracks, run_universal_migration,
 };
 
 #[cfg(test)]

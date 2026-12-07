@@ -17,9 +17,10 @@ use super::smart::{SmartPlaylistRules, validate_rules};
 /// SQLite filename inside `<config_dir>`.
 pub const USERDATA_DB: &str = "userdata.db";
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    to_version: 1,
-    sql: "
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        to_version: 1,
+        sql: "
         CREATE TABLE annotation (
             username TEXT NOT NULL COLLATE NOCASE,
             item_type TEXT NOT NULL CHECK (item_type IN ('song','album','artist')),
@@ -112,10 +113,67 @@ const MIGRATIONS: &[Migration] = &[Migration {
             PRIMARY KEY (username, client_name)
         );
     ",
-}];
+    },
+    Migration {
+        to_version: 2,
+        sql: "
+        CREATE TABLE external_track (
+            ext_id TEXT PRIMARY KEY,
+            track_key TEXT NOT NULL,
+            title TEXT NOT NULL,
+            artist TEXT NOT NULL,
+            album TEXT NOT NULL DEFAULT '',
+            duration_secs INTEGER,
+            isrc TEXT,
+            spotify_uri TEXT,
+            youtube_video_id TEXT,
+            source_kind TEXT NOT NULL,
+            bound_song_id TEXT,
+            bound_utc TEXT,
+            created_utc TEXT NOT NULL
+        );
+        CREATE INDEX idx_external_track_unbound ON external_track(track_key) WHERE bound_song_id IS NULL;
+
+        CREATE TABLE pending_favorite (
+            username TEXT NOT NULL COLLATE NOCASE,
+            ext_id TEXT NOT NULL REFERENCES external_track(ext_id) ON DELETE CASCADE,
+            starred INTEGER NOT NULL DEFAULT 1,
+            rating INTEGER NOT NULL DEFAULT 0 CHECK (rating BETWEEN 0 AND 5),
+            starred_utc TEXT NOT NULL,
+            PRIMARY KEY (username, ext_id)
+        );
+        CREATE INDEX idx_pending_favorite_user ON pending_favorite(username);
+
+        CREATE TABLE migration_job (
+            job_id TEXT PRIMARY KEY,
+            source_kind TEXT NOT NULL,
+            source_label TEXT NOT NULL,
+            status TEXT NOT NULL,
+            phase TEXT NOT NULL,
+            total_items INTEGER NOT NULL DEFAULT 0,
+            processed_items INTEGER NOT NULL DEFAULT 0,
+            pre_snapshot_id TEXT,
+            report_json TEXT,
+            started_utc TEXT NOT NULL,
+            updated_utc TEXT NOT NULL,
+            finished_utc TEXT
+        );
+
+        CREATE TABLE migration_item_error (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id TEXT NOT NULL REFERENCES migration_job(job_id) ON DELETE CASCADE,
+            phase TEXT NOT NULL,
+            item_key TEXT NOT NULL,
+            item_label TEXT NOT NULL,
+            error_message TEXT NOT NULL
+        );
+        CREATE INDEX idx_migration_item_error_job ON migration_item_error(job_id);
+    ",
+    },
+];
 
 pub const USERDATA_SCHEMA: Schema = Schema {
-    version: 1,
+    version: 2,
     min_reader_version: 1,
     migrations: MIGRATIONS,
 };
@@ -1516,6 +1574,7 @@ impl UserDataStore {
                 tx.execute("DELETE FROM bookmark WHERE username = ?1", [&username])?;
                 tx.execute("DELETE FROM share WHERE owner = ?1", [&username])?;
                 tx.execute("DELETE FROM player_cap WHERE username = ?1", [&username])?;
+                tx.execute("DELETE FROM pending_favorite WHERE username = ?1", [&username])?;
                 Ok(())
             })
             .await?;
@@ -1796,6 +1855,516 @@ impl UserDataStore {
             .await?;
         Ok(deleted)
     }
+
+    pub async fn upsert_external_tracks(
+        &self,
+        tracks: &[ExternalTrackRecord],
+    ) -> Result<usize, UserDataError> {
+        if tracks.is_empty() {
+            return Ok(0);
+        }
+        let store = self.ensure_open().await?;
+        let batch = tracks.to_vec();
+        let inserted = store
+            .write(move |tx| {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO external_track (
+                         ext_id, track_key, title, artist, album, duration_secs,
+                         isrc, spotify_uri, youtube_video_id, source_kind,
+                         bound_song_id, bound_utc, created_utc
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                     ON CONFLICT(ext_id) DO UPDATE SET
+                         youtube_video_id = COALESCE(external_track.youtube_video_id, excluded.youtube_video_id),
+                         isrc = COALESCE(external_track.isrc, excluded.isrc),
+                         spotify_uri = COALESCE(external_track.spotify_uri, excluded.spotify_uri),
+                         bound_song_id = COALESCE(external_track.bound_song_id, excluded.bound_song_id),
+                         bound_utc = COALESCE(external_track.bound_utc, excluded.bound_utc)",
+                )?;
+                let mut count = 0usize;
+                for tr in &batch {
+                    stmt.execute(params![
+                        tr.ext_id,
+                        tr.track_key,
+                        tr.title,
+                        tr.artist,
+                        tr.album,
+                        tr.duration_secs,
+                        tr.isrc,
+                        tr.spotify_uri,
+                        tr.youtube_video_id,
+                        tr.source_kind,
+                        tr.bound_song_id,
+                        tr.bound_utc,
+                        tr.created_utc,
+                    ])?;
+                    count += 1;
+                }
+                Ok(count)
+            })
+            .await?;
+        Ok(inserted)
+    }
+
+    pub async fn get_external_tracks_by_ids(
+        &self,
+        ids: &[String],
+    ) -> Result<HashMap<String, ExternalTrackRecord>, UserDataError> {
+        if ids.is_empty() || !self.exists_or_open() {
+            return Ok(HashMap::new());
+        }
+        let store = self.ensure_open().await?;
+        let unique: Vec<String> = {
+            let mut seen = HashSet::new();
+            ids.iter()
+                .filter(|id| seen.insert((*id).clone()))
+                .cloned()
+                .collect()
+        };
+        let rows = store
+            .read(move |conn| {
+                let mut map = HashMap::new();
+                for chunk in unique.chunks(500) {
+                    let placeholders = vec!["?"; chunk.len()].join(",");
+                    let sql = format!(
+                        "SELECT ext_id, track_key, title, artist, album, duration_secs,
+                                isrc, spotify_uri, youtube_video_id, source_kind,
+                                bound_song_id, bound_utc, created_utc
+                         FROM external_track WHERE ext_id IN ({placeholders})"
+                    );
+                    let mut stmt = conn.prepare(&sql)?;
+                    let iter =
+                        stmt.query_map(rusqlite::params_from_iter(chunk.iter()), read_external_track_row)?;
+                    for row in iter {
+                        let rec = row?;
+                        map.insert(rec.ext_id.clone(), rec);
+                    }
+                }
+                Ok(map)
+            })
+            .await?;
+        Ok(rows)
+    }
+
+    pub async fn list_unbound_external_tracks(&self) -> Result<Vec<ExternalTrackRecord>, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(Vec::new());
+        }
+        let store = self.ensure_open().await?;
+        let rows = store
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT ext_id, track_key, title, artist, album, duration_secs,
+                            isrc, spotify_uri, youtube_video_id, source_kind,
+                            bound_song_id, bound_utc, created_utc
+                     FROM external_track
+                     WHERE bound_song_id IS NULL
+                     ORDER BY created_utc ASC",
+                )?;
+                let list = stmt
+                    .query_map([], read_external_track_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(list)
+            })
+            .await?;
+        Ok(rows)
+    }
+
+    pub async fn upsert_pending_favorite(
+        &self,
+        username: &str,
+        ext_id: &str,
+        rating: i32,
+        starred_utc: &str,
+    ) -> Result<(), UserDataError> {
+        let store = self.ensure_open().await?;
+        let username = username.trim().to_string();
+        let ext_id = ext_id.trim().to_string();
+        let rating = rating.clamp(0, 5);
+        let ts = starred_utc.to_string();
+        store
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO pending_favorite (username, ext_id, starred, rating, starred_utc)
+                     VALUES (?1, ?2, 1, ?3, ?4)
+                     ON CONFLICT(username, ext_id) DO UPDATE SET
+                         starred = 1,
+                         rating = CASE WHEN pending_favorite.rating > 0 THEN pending_favorite.rating ELSE excluded.rating END",
+                    params![username, ext_id, rating, ts],
+                )?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn list_pending_favorites(
+        &self,
+        username: &str,
+    ) -> Result<Vec<PendingFavoriteRecord>, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(Vec::new());
+        }
+        let store = self.ensure_open().await?;
+        let username = username.trim().to_string();
+        let rows = store
+            .read(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT e.ext_id, e.track_key, e.title, e.artist, e.album, e.duration_secs,
+                            e.isrc, e.spotify_uri, e.youtube_video_id, e.source_kind,
+                            e.bound_song_id, e.bound_utc, e.created_utc,
+                            p.rating, p.starred_utc
+                     FROM pending_favorite p
+                     JOIN external_track e ON e.ext_id = p.ext_id
+                     WHERE p.username = ?1 AND p.starred != 0 AND e.bound_song_id IS NULL
+                     ORDER BY p.starred_utc DESC",
+                )?;
+                let list = stmt
+                    .query_map([&username], |r| {
+                        Ok(PendingFavoriteRecord {
+                            track: read_external_track_row(r)?,
+                            rating: r.get(13)?,
+                            starred_utc: r.get(14)?,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(list)
+            })
+            .await?;
+        Ok(rows)
+    }
+
+    /// Atomically promotes an unbound `external_track` to an owned `library.db` `song.id`:
+    /// updates `external_track`, upgrades every `playlist_track` row in place (preserving
+    /// exact playlist order), bumps `playlist.updated_utc`, and promotes every durable
+    /// `pending_favorite` row into `annotation` before removing it.
+    pub async fn bind_external_track(
+        &self,
+        ext_id: &str,
+        song_id: &str,
+        bound_utc: &str,
+    ) -> Result<BindExternalOutcome, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(BindExternalOutcome::default());
+        }
+        let store = self.ensure_open().await?;
+        let ext_id = ext_id.trim().to_string();
+        let song_id = song_id.trim().to_string();
+        let now = bound_utc.to_string();
+        let out = store
+            .write(move |tx| {
+                let updated_ext = tx.execute(
+                    "UPDATE external_track
+                     SET bound_song_id = ?1, bound_utc = ?2
+                     WHERE ext_id = ?3 AND bound_song_id IS NULL",
+                    params![song_id, now, ext_id],
+                )?;
+                if updated_ext == 0 {
+                    return Ok(BindExternalOutcome::default());
+                }
+                let playlists_touched = tx.execute(
+                    "UPDATE playlist
+                     SET updated_utc = ?1
+                     WHERE id IN (SELECT DISTINCT playlist_id FROM playlist_track WHERE song_id = ?2)",
+                    params![now, ext_id],
+                )?;
+                let playlist_entries_upgraded = tx.execute(
+                    "UPDATE playlist_track SET song_id = ?1 WHERE song_id = ?2",
+                    params![song_id, ext_id],
+                )?;
+                let pending_rows: Vec<(String, i32, String)> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT username, rating, starred_utc FROM pending_favorite WHERE ext_id = ?1",
+                    )?;
+                    let mapped = stmt.query_map([&ext_id], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i32>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })?;
+                    mapped.collect::<rusqlite::Result<Vec<_>>>()?
+                };
+                let mut favorites_promoted = 0usize;
+                for (user, rating, starred_utc) in pending_rows {
+                    tx.execute(
+                        "INSERT INTO annotation (username, item_type, item_id, starred, starred_utc, rating, play_count)
+                         VALUES (?1, 'song', ?2, 1, ?3, ?4, 0)
+                         ON CONFLICT(username, item_type, item_id) DO UPDATE SET
+                             starred = 1,
+                             starred_utc = COALESCE(annotation.starred_utc, excluded.starred_utc),
+                             rating = CASE WHEN annotation.rating > 0 THEN annotation.rating ELSE excluded.rating END",
+                        params![user, song_id, starred_utc, rating],
+                    )?;
+                    favorites_promoted += 1;
+                }
+                tx.execute("DELETE FROM pending_favorite WHERE ext_id = ?1", [&ext_id])?;
+                Ok(BindExternalOutcome {
+                    bound: true,
+                    playlist_entries_upgraded,
+                    playlists_touched,
+                    favorites_promoted,
+                })
+            })
+            .await?;
+        Ok(out)
+    }
+
+    pub async fn hybrid_progress(&self) -> Result<HybridProgress, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(HybridProgress::default());
+        }
+        let store = self.ensure_open().await?;
+        let progress = store
+            .read(|conn| {
+                let (owned, streaming): (i64, i64) = conn.query_row(
+                    "SELECT
+                        COALESCE(SUM(CASE WHEN bound_song_id IS NOT NULL THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN bound_song_id IS NULL THEN 1 ELSE 0 END), 0)
+                     FROM external_track",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let pending_favorites: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM pending_favorite p
+                     JOIN external_track e ON e.ext_id = p.ext_id
+                     WHERE e.bound_song_id IS NULL",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok(HybridProgress {
+                    owned_count: owned.max(0) as usize,
+                    streaming_count: streaming.max(0) as usize,
+                    pending_favorites: pending_favorites.max(0) as usize,
+                })
+            })
+            .await?;
+        Ok(progress)
+    }
+
+    pub async fn record_migration_job(
+        &self,
+        job: MigrationJobRecord,
+        errors: &[MigrationJobItemError],
+    ) -> Result<(), UserDataError> {
+        let store = self.ensure_open().await?;
+        let errs = errors.to_vec();
+        store
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO migration_job (
+                         job_id, source_kind, source_label, status, phase,
+                         total_items, processed_items, pre_snapshot_id, report_json,
+                         started_utc, updated_utc, finished_utc
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                     ON CONFLICT(job_id) DO UPDATE SET
+                         status = excluded.status,
+                         phase = excluded.phase,
+                         total_items = excluded.total_items,
+                         processed_items = excluded.processed_items,
+                         pre_snapshot_id = COALESCE(excluded.pre_snapshot_id, migration_job.pre_snapshot_id),
+                         report_json = COALESCE(excluded.report_json, migration_job.report_json),
+                         updated_utc = excluded.updated_utc,
+                         finished_utc = excluded.finished_utc",
+                    params![
+                        job.job_id,
+                        job.source_kind,
+                        job.source_label,
+                        job.status,
+                        job.phase,
+                        job.total_items as i64,
+                        job.processed_items as i64,
+                        job.pre_snapshot_id,
+                        job.report_json,
+                        job.started_utc,
+                        job.updated_utc,
+                        job.finished_utc,
+                    ],
+                )?;
+                if !errs.is_empty() {
+                    let mut stmt = tx.prepare_cached(
+                        "INSERT INTO migration_item_error (job_id, phase, item_key, item_label, error_message)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                    )?;
+                    for e in &errs {
+                        stmt.execute(params![
+                            job.job_id,
+                            e.phase,
+                            e.item_key,
+                            e.item_label,
+                            e.error_message,
+                        ])?;
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn list_migration_jobs(&self, limit: usize) -> Result<Vec<MigrationJobRecord>, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(Vec::new());
+        }
+        let store = self.ensure_open().await?;
+        let lim = limit.clamp(1, 50) as i64;
+        let rows = store
+            .read(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT job_id, source_kind, source_label, status, phase,
+                            total_items, processed_items, pre_snapshot_id, report_json,
+                            started_utc, updated_utc, finished_utc
+                     FROM migration_job
+                     ORDER BY started_utc DESC
+                     LIMIT ?1",
+                )?;
+                let list = stmt
+                    .query_map([lim], |r| {
+                        Ok(MigrationJobRecord {
+                            job_id: r.get(0)?,
+                            source_kind: r.get(1)?,
+                            source_label: r.get(2)?,
+                            status: r.get(3)?,
+                            phase: r.get(4)?,
+                            total_items: r.get::<_, i64>(5)?.max(0) as usize,
+                            processed_items: r.get::<_, i64>(6)?.max(0) as usize,
+                            pre_snapshot_id: r.get(7)?,
+                            report_json: r.get(8)?,
+                            started_utc: r.get(9)?,
+                            updated_utc: r.get(10)?,
+                            finished_utc: r.get(11)?,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(list)
+            })
+            .await?;
+        Ok(rows)
+    }
+
+    pub async fn insert_scrobble_history_dedup(
+        &self,
+        username: &str,
+        events: &[(String, String)],
+    ) -> Result<usize, UserDataError> {
+        if events.is_empty() {
+            return Ok(0);
+        }
+        let store = self.ensure_open().await?;
+        let username = username.trim().to_string();
+        let batch = events.to_vec();
+        let inserted = store
+            .write(move |tx| {
+                let existing: HashSet<(String, String)> = {
+                    let mut stmt =
+                        tx.prepare("SELECT song_id, played_utc FROM scrobble_history WHERE username = ?1")?;
+                    let mapped = stmt.query_map([&username], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })?;
+                    mapped.collect::<rusqlite::Result<HashSet<_>>>()?
+                };
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO scrobble_history (username, song_id, played_utc) VALUES (?1, ?2, ?3)",
+                )?;
+                let mut count = 0usize;
+                for (song_id, played_utc) in &batch {
+                    if !existing.contains(&(song_id.clone(), played_utc.clone())) {
+                        stmt.execute(params![username, song_id, played_utc])?;
+                        count += 1;
+                    }
+                }
+                Ok(count)
+            })
+            .await?;
+        Ok(inserted)
+    }
+}
+
+/// Durable metadata for an imported/streaming track awaiting local acquisition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalTrackRecord {
+    pub ext_id: String,
+    pub track_key: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration_secs: Option<i32>,
+    pub isrc: Option<String>,
+    pub spotify_uri: Option<String>,
+    pub youtube_video_id: Option<String>,
+    pub source_kind: String,
+    pub bound_song_id: Option<String>,
+    pub bound_utc: Option<String>,
+    pub created_utc: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingFavoriteRecord {
+    pub track: ExternalTrackRecord,
+    pub rating: i32,
+    pub starred_utc: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BindExternalOutcome {
+    pub bound: bool,
+    pub playlist_entries_upgraded: usize,
+    pub playlists_touched: usize,
+    pub favorites_promoted: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HybridProgress {
+    pub owned_count: usize,
+    pub streaming_count: usize,
+    pub pending_favorites: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrationJobRecord {
+    pub job_id: String,
+    pub source_kind: String,
+    pub source_label: String,
+    pub status: String,
+    pub phase: String,
+    pub total_items: usize,
+    pub processed_items: usize,
+    pub pre_snapshot_id: Option<String>,
+    pub report_json: Option<String>,
+    pub started_utc: String,
+    pub updated_utc: String,
+    pub finished_utc: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrationJobItemError {
+    pub phase: String,
+    pub item_key: String,
+    pub item_label: String,
+    pub error_message: String,
+}
+
+fn read_external_track_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExternalTrackRecord> {
+    Ok(ExternalTrackRecord {
+        ext_id: row.get(0)?,
+        track_key: row.get(1)?,
+        title: row.get(2)?,
+        artist: row.get(3)?,
+        album: row.get(4)?,
+        duration_secs: row.get(5)?,
+        isrc: row.get(6)?,
+        spotify_uri: row.get(7)?,
+        youtube_video_id: row.get(8)?,
+        source_kind: row.get(9)?,
+        bound_song_id: row.get(10)?,
+        bound_utc: row.get(11)?,
+        created_utc: row.get(12)?,
+    })
 }
 
 /// Formats a UTC timestamp in canonical RFC 3339 format (`YYYY-MM-DDTHH:MM:SSZ`).

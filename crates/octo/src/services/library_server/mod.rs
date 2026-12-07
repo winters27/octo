@@ -38,17 +38,18 @@ use crate::services::accounts::{
 };
 use crate::services::i_download_service::DirectStreamInfo;
 use crate::services::own_library::service::OwnLibraryService;
+use crate::services::soulseek::ExternalIdRegistry;
 use crate::services::subsonic::subsonic_proxy_service::{
     LocalUpstream, RawRelayResult, RelayError, RelayResponse,
 };
 use crate::services::user_data::{
-    ItemType, PlayQueueRecord, PlaylistRecord, UpdatePlaylistPatch, UserDataError, UserDataService,
-    evaluate_smart_playlist, format_utc,
+    ExternalTrackRecord, ItemType, PlayQueueRecord, PlaylistRecord, UpdatePlaylistPatch, UserDataError,
+    UserDataService, evaluate_smart_playlist, format_utc,
 };
 
 use self::query::{
     AlbumItem, AlbumListQuery, AlbumListSort, ArtistItem, LibraryQuery, LibraryScope, QueryError,
-    RandomSongsQuery, SearchQuery, SongItem, format_ms_utc,
+    RandomSongsQuery, ReplayGainItem, SearchQuery, SongItem, format_ms_utc,
 };
 use self::response::{PlayQueueView, PlaylistView, RenderedReply, ShareView, WireFormat};
 use self::transcode::{StreamPlan, TranscodeClientInfo};
@@ -59,6 +60,7 @@ pub struct LibraryServer {
     accounts: Arc<AccountService>,
     user_data: Arc<UserDataService>,
     settings: Arc<SettingsStore>,
+    external_ids: Option<Arc<ExternalIdRegistry>>,
 }
 
 impl LibraryServer {
@@ -73,7 +75,88 @@ impl LibraryServer {
             accounts,
             user_data,
             settings,
+            external_ids: None,
         })
+    }
+
+    /// Attaches Octo's `ExternalIdRegistry` so hybrid migrated playlists and pending favorites
+    /// stream seamlessly via Octo's external preview layer while awaiting local acquisition.
+    pub fn new_with_external_ids(
+        own_library: Arc<OwnLibraryService>,
+        accounts: Arc<AccountService>,
+        user_data: Arc<UserDataService>,
+        settings: Arc<SettingsStore>,
+        external_ids: Arc<ExternalIdRegistry>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            own_library,
+            accounts,
+            user_data,
+            settings,
+            external_ids: Some(external_ids),
+        })
+    }
+
+    fn external_track_to_song_item(
+        &self,
+        ext: &ExternalTrackRecord,
+        starred: Option<String>,
+        rating: i32,
+    ) -> SongItem {
+        if let Some(reg) = &self.external_ids {
+            let routing = octo_core::soulseek::SoulseekRouting {
+                kind: octo_core::soulseek::RoutingKind::Song,
+                you_tube_id: ext.youtube_video_id.clone(),
+                artist: Some(ext.artist.clone()),
+                title: Some(ext.title.clone()),
+                album: if ext.album.is_empty() {
+                    None
+                } else {
+                    Some(ext.album.clone())
+                },
+                duration: ext.duration_secs,
+                isrc: ext.isrc.clone(),
+                ..Default::default()
+            };
+            let _ = reg.register(routing);
+        }
+        SongItem {
+            id: ext.ext_id.clone(),
+            parent: String::new(),
+            title: ext.title.clone(),
+            album: ext.album.clone(),
+            artist: ext.artist.clone(),
+            album_artist: ext.artist.clone(),
+            track: 0,
+            disc_number: 1,
+            year: 0,
+            genre: String::new(),
+            genres: Vec::new(),
+            cover_art: ext.ext_id.clone(),
+            size: 0,
+            content_type: "audio/ogg".to_string(),
+            suffix: "opus".to_string(),
+            duration: i64::from(ext.duration_secs.unwrap_or(0).max(0)),
+            bit_rate: 128,
+            bit_depth: None,
+            sampling_rate: 48_000,
+            channel_count: 2,
+            path: String::new(),
+            created: ext.created_utc.clone(),
+            album_id: String::new(),
+            artist_id: String::new(),
+            explicit_status: String::new(),
+            mbz_recording_id: String::new(),
+            replay_gain: ReplayGainItem::default(),
+            bpm: None,
+            comment: "Streaming from YouTube while awaiting local copy".to_string(),
+            sort_name: ext.title.clone(),
+            compilation: false,
+            starred,
+            user_rating: rating,
+            play_count: 0,
+            played: None,
+        }
     }
 
     fn query_engine(&self) -> Option<LibraryQuery> {
@@ -902,6 +985,16 @@ impl LibraryServer {
         self.enrich_artists(principal, &mut artists).await;
         self.enrich_albums(principal, &mut albums).await;
         self.enrich_songs(principal, &mut songs).await;
+        // Include durable pending favorites on migrated streaming tracks so Streaming Refugees
+        // with 0 local files see 100% of their Liked Songs in Favorites on Day 1.
+        if let Ok(pending) = self.user_data.list_pending_favorites(username).await {
+            let mut existing_ids: HashSet<String> = songs.iter().map(|s| s.id.clone()).collect();
+            for p in pending {
+                if existing_ids.insert(p.track.ext_id.clone()) {
+                    songs.push(self.external_track_to_song_item(&p.track, Some(p.starred_utc), p.rating));
+                }
+            }
+        }
         response::starred(fmt, v2, &artists, &albums, &songs)
     }
 
@@ -1082,12 +1175,77 @@ impl LibraryServer {
                     };
                     evaluate_smart_playlist(&rules, all_songs, ann_map)
                 } else {
-                    let mut list = query.get_songs_by_ids(pl.song_ids.clone(), scope.clone()).await?;
-                    self.enrich_songs(principal, &mut list).await;
-                    list
+                    let ext_map = self
+                        .user_data
+                        .get_external_tracks_by_ids(&pl.song_ids)
+                        .await
+                        .unwrap_or_default();
+                    let local_lookup_ids: Vec<String> = pl
+                        .song_ids
+                        .iter()
+                        .filter_map(|id| match ext_map.get(id) {
+                            Some(ext) => ext.bound_song_id.clone(),
+                            None => Some(id.clone()),
+                        })
+                        .collect();
+                    let mut local_songs = query.get_songs_by_ids(local_lookup_ids, scope.clone()).await?;
+                    self.enrich_songs(principal, &mut local_songs).await;
+                    let local_by_id: HashMap<String, SongItem> =
+                        local_songs.into_iter().map(|s| (s.id.clone(), s)).collect();
+
+                    let pending_map: HashMap<String, (String, i32)> = match principal.username() {
+                        Some(u) => self
+                            .user_data
+                            .list_pending_favorites(u)
+                            .await
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|p| (p.track.ext_id, (p.starred_utc, p.rating)))
+                            .collect(),
+                        None => HashMap::new(),
+                    };
+
+                    let mut ordered = Vec::with_capacity(pl.song_ids.len());
+                    for raw_id in &pl.song_ids {
+                        if let Some(ext) = ext_map.get(raw_id) {
+                            if let Some(bound_id) = &ext.bound_song_id
+                                && let Some(local) = local_by_id.get(bound_id)
+                            {
+                                ordered.push(local.clone());
+                                continue;
+                            }
+                            let (starred, rating) = pending_map
+                                .get(&ext.ext_id)
+                                .map(|(ts, r)| (Some(ts.clone()), *r))
+                                .unwrap_or((None, 0));
+                            ordered.push(self.external_track_to_song_item(ext, starred, rating));
+                        } else if let Some(local) = local_by_id.get(raw_id) {
+                            ordered.push(local.clone());
+                        }
+                    }
+                    ordered
                 }
             }
-            None => Vec::new(),
+            None => {
+                // Even if library.db is empty/not scanned yet (0 local files), still serve
+                // migrated streaming tracks in playlists immediately!
+                if pl.parsed_rules().is_some() {
+                    Vec::new()
+                } else {
+                    let ext_map = self
+                        .user_data
+                        .get_external_tracks_by_ids(&pl.song_ids)
+                        .await
+                        .unwrap_or_default();
+                    let mut ordered = Vec::new();
+                    for raw_id in &pl.song_ids {
+                        if let Some(ext) = ext_map.get(raw_id) {
+                            ordered.push(self.external_track_to_song_item(ext, None, 0));
+                        }
+                    }
+                    ordered
+                }
+            }
         };
         let duration: i64 = songs.iter().map(|s| s.duration.max(0)).sum();
         let cover_art = songs

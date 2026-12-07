@@ -452,6 +452,15 @@
 
     setStep(1);
 
+    const hub = mountUniversalHub({
+      doc,
+      api,
+      toast,
+      onModeSwitched,
+      navCardEl: doc.getElementById('mig-navidrome-card'),
+      dbPathInput,
+    });
+
     return {
       getState: () => ({ ...state }),
       runInspect,
@@ -459,13 +468,853 @@
       renderPreview,
       renderReport,
       setStep,
+      hub,
+    };
+  }
+
+  // ── Universal "Move to Octo" 13-Source Migration Hub ───────────────────────
+
+  const DEFAULT_SOURCES = [
+    { kind: 'navidrome', id: 'navidrome', name: 'Navidrome', group: 'servers', iconId: 'b-navidrome', brandAccent: '#3B9EFF', pills: ['Users', 'Playlists', 'Ratings & plays'], inputModes: ['db'], isServer: true, supportsHybridStreaming: false },
+    { kind: 'plex', id: 'plex', name: 'Plex / Plexamp', group: 'servers', iconId: 'b-mig-plex', brandAccent: '#F5B72F', pills: ['Users', 'Playlists', 'Ratings & plays'], inputModes: ['api', 'db'], isServer: true, supportsHybridStreaming: false },
+    { kind: 'jellyfin', id: 'jellyfin', name: 'Jellyfin', group: 'servers', iconId: 'b-mig-jellyfin', brandAccent: '#38BDF8', pills: ['Users', 'Playlists', 'Favorites & plays'], inputModes: ['api', 'db'], isServer: true, supportsHybridStreaming: false },
+    { kind: 'emby', id: 'emby', name: 'Emby', group: 'servers', iconId: 'b-mig-emby', brandAccent: '#6AD063', pills: ['Users', 'Playlists', 'Favorites & plays'], inputModes: ['api', 'db'], isServer: true, supportsHybridStreaming: false },
+    { kind: 'open-subsonic', id: 'open-subsonic', name: 'OpenSubsonic', group: 'servers', iconId: 'b-mig-opensubsonic', brandAccent: '#FFD147', pills: ['Playlists', 'Favorites', 'Radios'], inputModes: ['api'], isServer: true, supportsHybridStreaming: false },
+    { kind: 'youtube-music', id: 'youtube-music', name: 'YouTube Music', group: 'streaming', iconId: 'b-svc-youtube-music', brandAccent: '#FF4444', pills: ['Playlist URL', 'Takeout', 'Zero-Wait Stream'], inputModes: ['url', 'file'], isServer: false, supportsHybridStreaming: true },
+    { kind: 'apple-music', id: 'apple-music', name: 'Apple Music / iTunes', group: 'streaming', iconId: 'b-svc-apple-music', brandAccent: '#FF4D63', pills: ['Library.xml', 'Ratings & plays', 'TuneMyMusic'], inputModes: ['file'], isServer: false, supportsHybridStreaming: true },
+    { kind: 'spotify', id: 'spotify', name: 'Spotify', group: 'streaming', iconId: 'b-svc-spotify', brandAccent: '#2EE66E', pills: ['Privacy ZIP', 'CSV / URL', 'Zero-Wait Stream'], inputModes: ['url', 'file'], isServer: false, supportsHybridStreaming: true },
+    { kind: 'tidal', id: 'tidal', name: 'TIDAL', group: 'streaming', iconId: 'b-svc-tidal', brandAccent: '#E2E8F0', pills: ['TuneMyMusic CSV', 'ISRC match', 'Zero-Wait Stream'], inputModes: ['file'], isServer: false, supportsHybridStreaming: true },
+    { kind: 'qobuz', id: 'qobuz', name: 'Qobuz', group: 'streaming', iconId: 'b-svc-qobuz', brandAccent: '#E2E8F0', pills: ['TuneMyMusic CSV', 'ISRC match', 'Zero-Wait Stream'], inputModes: ['file'], isServer: false, supportsHybridStreaming: true },
+    { kind: 'last-fm', id: 'last-fm', name: 'Last.fm', group: 'history', iconId: 'b-lastfm', brandAccent: '#F03A31', pills: ['Play history', 'Loved tracks', 'Offline CSV'], inputModes: ['api', 'file'], isServer: false, supportsHybridStreaming: false },
+    { kind: 'listen-brainz', id: 'listen-brainz', name: 'ListenBrainz', group: 'history', iconId: 'b-listenbrainz', brandAccent: '#F58F5B', pills: ['Play history', 'Loved tracks', 'Keyless API'], inputModes: ['api', 'file'], isServer: false, supportsHybridStreaming: false },
+    { kind: 'playlist-files', id: 'playlist-files', name: 'Playlist Files', group: 'history', iconId: 'b-mig-playlist-files', brandAccent: '#5DE4DB', pills: ['M3U / M3U8', 'PLS / XSPF', 'CSV / TXT'], inputModes: ['file'], isServer: false, supportsHybridStreaming: true },
+  ];
+
+  const SOURCE_GUIDES = {
+    plex: [
+      'API mode: Enter your Plex URL (e.g. your LAN IP on port 32400) and X-Plex-Token.',
+      'All Plex Home users: Switch to Database file and point to com.plexapp.plugins.library.db (read-only).',
+      '10-point Plex ratings automatically convert to Octo 1-5 stars.',
+    ],
+    jellyfin: [
+      'In Jellyfin Dashboard > API Keys, create a key for Octo and paste your server URL + key.',
+      'Octo reads every user, playlist, favorite, play count, and MusicBrainz ID without touching Jellyfin.',
+      'Already shut down Jellyfin? Switch to Database file and point to jellyfin.db or library.db.',
+    ],
+    emby: [
+      'In Emby Settings > API Keys, create a read key and enter your server URL on the left.',
+      'Octo imports playlists, favorites, and play counts cleanly across all users.',
+      'Or switch to Database file if you keep a local copy of library.db.',
+    ],
+    'open-subsonic': [
+      'Works with Subsonic, Airsonic-Advanced, Gonic, Ampache, and LMS.',
+      'Enter your server URL, username, and password to pull playlists, starred music, and radio stations.',
+      'Octo uses standard salted Subsonic token authentication and never changes anything on the remote server.',
+    ],
+    'youtube-music': [
+      'Fastest: Paste any public or unlisted YouTube or YouTube Music playlist URL on the left.',
+      'Private playlists or likes: Use TuneMyMusic Export below or drop a Google Takeout ZIP / music-library-songs.csv.',
+      'Missing tracks stream immediately via YouTube and can optionally upgrade to owned FLAC in the background.',
+    ],
+    'apple-music': [
+      'In Apple Music or iTunes desktop, choose File > Library > Export Library... to save Library.xml.',
+      'Drop Library.xml on the left to keep playlists, 5-star ratings, Loved tracks, and play counts.',
+      'On phone only? Click Export via TuneMyMusic below or drop your Apple Data & Privacy ZIP.',
+    ],
+    spotify: [
+      'Fastest for any playlist size: Click Export via TuneMyMusic below and drop the downloaded CSV here.',
+      'Full account archive: Drop your Spotify Privacy Export ZIP (YourLibrary.json, Playlist1.json, StreamingHistory).',
+      'Or paste a public Spotify playlist URL (up to 100 tracks via public embed).',
+    ],
+    tidal: [
+      'Click Export via TuneMyMusic below (or export from Soundiiz) to save your playlists and favorites as CSV.',
+      'Drop the CSV or JSON file on the left; ISRC tags match your local FLACs instantly.',
+      'Tracks not on disk stay playable via YouTube and can queue for lossless acquisition in one click.',
+    ],
+    qobuz: [
+      'Click Export via TuneMyMusic below (or export from Soundiiz) to save your Qobuz playlists as CSV.',
+      'Drop the CSV or JSON file on the left; ISRC tags match your local FLACs with near-100% precision.',
+      'Missing songs stay streamable immediately with zero empty playlist holes.',
+    ],
+    'last-fm': [
+      'Drop an offline Last.fm CSV or JSON export (for example from lastfmstats or scrobble-export).',
+      'Octo deduplicates timestamps automatically so re-running an import never double-counts plays.',
+      'Matched listens update your Octo play history and loved tracks cleanly.',
+    ],
+    'listen-brainz': [
+      'Enter your ListenBrainz username on the left to pull your recent listens and loved tracks with no API key.',
+      'Have 100,000+ historical listens? Drop your ListenBrainz export ZIP/JSONL for an instant offline import.',
+      'MusicBrainz Recording IDs match directly against your local Octo library.',
+    ],
+    'playlist-files': [
+      'Drop one or more M3U, M3U8, PLS, XSPF, CSV, or TXT playlist files at once.',
+      'Octo matches file paths first (even across Windows/Linux folders), then falls back to title and artist.',
+      'Unmatched entries can stream immediately or queue for background download.',
+    ],
+  };
+
+  function fmtBytes(n) {
+    const b = Number(n || 0);
+    if (b < 1024) return `${b} B`;
+    if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+    return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function arrayBufferToBase64(buf) {
+    const bytes = new Uint8Array(buf);
+    let binary = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(binary);
+  }
+
+  function summarizeUniversalPreviewKpis(preview) {
+    const ms = preview?.matchSummary || {};
+    const plCount = (preview?.playlists || []).length;
+    return [
+      { label: 'Matched in library', value: fmtNum(ms.matchedTotal), sub: `${Number(ms.matchPct || 0).toFixed(1)}% of ${fmtNum(ms.total)} tracks` },
+      { label: 'Not on disk yet', value: fmtNum(ms.unmatched), sub: ms.unmatched > 0 ? 'Playable immediately via YouTube' : 'Every track already owned' },
+      { label: 'Close matches', value: fmtNum(ms.ambiguous), sub: ms.ambiguous > 0 ? 'Flagged for quick review' : 'Zero ambiguous tracks' },
+      { label: 'Playlists', value: fmtNum(plCount), sub: plCount === 1 ? '1 playlist ready' : `${fmtNum(plCount)} playlists ready` },
+      { label: 'Favorites & ratings', value: fmtNum(preview?.annotationsCount), sub: 'Hearts, stars, and play counts' },
+      { label: 'Play history', value: fmtNum(preview?.playEventsCount), sub: `${fmtNum(preview?.radiosCount)} radio stations` },
+    ];
+  }
+
+  function summarizeUniversalReportKpis(report) {
+    const r = report || {};
+    const totalPl = Number(r.playlistsImported || 0) + Number(r.playlistsMerged || 0) + Number(r.smartPlaylistsImported || 0);
+    return [
+      { label: 'Owned matched', value: fmtNum(r.ownedMatched), sub: 'Bound straight to local files' },
+      { label: 'Streaming now', value: fmtNum(r.streamingHybridTracks), sub: 'Playable today with zero holes' },
+      { label: 'Queued to acquire', value: fmtNum(r.queuedToAcquire), sub: 'Upgrades to local FLAC in place' },
+      { label: 'Playlists', value: fmtNum(totalPl), sub: `${fmtNum(r.playlistsImported)} created · ${fmtNum(r.playlistsMerged)} merged` },
+      { label: 'Favorites & ratings', value: fmtNum(Number(r.annotationsImported || 0) + Number(r.pendingFavoritesSaved || 0)), sub: `${fmtNum(r.pendingFavoritesSaved)} durable pending hearts` },
+      { label: 'History & radios', value: fmtNum(Number(r.playEventsImported || 0) + Number(r.radiosImported || 0)), sub: `${fmtNum(r.playEventsImported)} listens · ${fmtNum(r.radiosImported)} radios` },
+    ];
+  }
+
+  function mountUniversalHub({ doc, api, toast, onModeSwitched, navCardEl, dbPathInput }) {
+    const hubEl = doc.getElementById('move-to-octo-hub');
+    if (!hubEl) return null;
+
+    const pills = [
+      doc.getElementById('umig-pill-1'),
+      doc.getElementById('umig-pill-2'),
+      doc.getElementById('umig-pill-3'),
+      doc.getElementById('umig-pill-4'),
+    ];
+    const step1El = doc.getElementById('umig-step-1');
+    const step2El = doc.getElementById('umig-step-2');
+    const step3El = doc.getElementById('umig-step-3');
+    const step4El = doc.getElementById('umig-step-4');
+    const groupsEl = doc.getElementById('umig-source-groups');
+    const errorEl = doc.getElementById('umig-error');
+    const hybridStripEl = doc.getElementById('umig-hybrid-strip');
+    const hybridMetaEl = doc.getElementById('umig-hybrid-meta');
+    const hybridOwnedBar = doc.getElementById('umig-hybrid-owned-bar');
+    const hybridStreamBar = doc.getElementById('umig-hybrid-stream-bar');
+    const reconcileBtn = doc.getElementById('umig-reconcile-btn');
+    const backToHubBtn = doc.getElementById('mig-back-to-hub-btn');
+
+    const hState = {
+      step: 1,
+      sources: DEFAULT_SOURCES.slice(),
+      detectedPaths: [],
+      users: [],
+      ownServerMode: true,
+      librarySongCount: 0,
+      tricklePerHour: 12,
+      selectedSource: null,
+      inputMode: 'api',
+      uploadedFiles: [], // [{ name, size, contentBase64 }]
+      preview: null,
+      report: null,
+      acquireMissing: false,
+      hybridStream: true,
+    };
+
+    function setHubError(msg) {
+      if (!errorEl) return;
+      errorEl.textContent = msg || '';
+      errorEl.hidden = !msg;
+    }
+
+    function setHubStep(n) {
+      hState.step = n;
+      if (step1El) step1El.hidden = n !== 1;
+      if (step2El) step2El.hidden = n !== 2;
+      if (step3El) step3El.hidden = n !== 3;
+      if (step4El) step4El.hidden = n !== 4;
+      pills.forEach((p, idx) => {
+        if (!p) return;
+        const stepNum = idx + 1;
+        p.classList.toggle('is-active', stepNum === n);
+        p.classList.toggle('is-done', stepNum < n);
+      });
+    }
+
+    function renderHybridStrip(hybrid) {
+      if (!hybridStripEl) return;
+      const owned = Number(hybrid?.ownedCount || 0);
+      const streaming = Number(hybrid?.streamingCount || 0);
+      const total = owned + streaming;
+      if (total <= 0) {
+        hybridStripEl.hidden = true;
+        return;
+      }
+      hybridStripEl.hidden = false;
+      const ownedPct = Math.round((owned / total) * 100);
+      if (hybridMetaEl) {
+        hybridMetaEl.textContent = `${fmtNum(owned)} / ${fmtNum(total)} Owned (${ownedPct}%) · ${fmtNum(streaming)} Streaming`;
+      }
+      if (hybridOwnedBar) hybridOwnedBar.style.width = `${ownedPct}%`;
+      if (hybridStreamBar) hybridStreamBar.style.width = `${100 - ownedPct}%`;
+    }
+
+    function renderSourcePicker() {
+      if (!groupsEl) return;
+      const groups = [
+        { key: 'servers', title: 'Self-hosted music servers' },
+        { key: 'streaming', title: 'Streaming platforms' },
+        { key: 'history', title: 'Listening history & playlist files' },
+      ];
+      groupsEl.innerHTML = groups.map((g) => {
+        const cards = hState.sources
+          .filter((s) => s.group === g.key)
+          .map((s) => `
+            <button type="button" class="mig-source-card" data-pick-source="${esc(s.kind)}" style="--brand-accent:${esc(s.brandAccent || 'var(--accent)')}">
+              <div class="mig-source-top">
+                <span class="mig-source-logo"><svg aria-hidden="true"><use href="#${esc(s.iconId)}"/></svg></span>
+                <span class="mig-source-name">${esc(s.name)}</span>
+              </div>
+              <div class="mig-source-pills">
+                ${(s.pills || []).map((pill) => `<span class="mig-source-pill">${esc(pill)}</span>`).join('')}
+              </div>
+            </button>`)
+          .join('');
+        return `<div class="mig-group"><h4 class="mig-group-title">${esc(g.title)}</h4><div class="mig-source-grid">${cards}</div></div>`;
+      }).join('');
+    }
+
+    function openSourceStep2(source) {
+      hState.selectedSource = source;
+      hState.uploadedFiles = [];
+      setHubError('');
+
+      if (source.kind === 'navidrome') {
+        hubEl.hidden = true;
+        if (navCardEl) navCardEl.hidden = false;
+        const detected = hState.detectedPaths.find((d) => d.kind === 'navidrome');
+        if (detected && dbPathInput && !dbPathInput.value.trim()) {
+          dbPathInput.value = detected.path;
+        }
+        return;
+      }
+
+      if (navCardEl) navCardEl.hidden = true;
+      hubEl.hidden = false;
+      hState.inputMode = (source.inputModes || ['file'])[0];
+      renderStep2();
+      setHubStep(2);
+    }
+
+    function renderStep2() {
+      const s = hState.selectedSource;
+      if (!s || !step2El) return;
+      const detected = hState.detectedPaths.filter((d) => d.kind === s.kind);
+      const hasDual = s.inputModes.includes('api') && s.inputModes.includes('db');
+      const showApi = s.inputModes.includes('api') && (!hasDual || hState.inputMode === 'api');
+      const showDb = s.inputModes.includes('db') && (!hasDual || hState.inputMode === 'db');
+      const showUrl = s.inputModes.includes('url');
+      const showFile = s.inputModes.includes('file');
+      const guideSteps = SOURCE_GUIDES[s.kind] || [];
+
+      step2El.innerHTML = `
+        <div class="mig-review-head">
+          <div style="display:flex;align-items:center;gap:12px">
+            <span class="mig-source-logo"><svg aria-hidden="true"><use href="#${esc(s.iconId)}"/></svg></span>
+            <div>
+              <div style="font-size:15px;font-weight:650;color:var(--ink)">Move from ${esc(s.name)}</div>
+              <div style="font-size:12px;color:var(--ink-2)">Read-only on ${esc(s.name)} · automatic safety snapshot before saving</div>
+            </div>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" id="umig-back-1">All sources</button>
+        </div>
+
+        <div class="mig-connect-grid">
+          <div class="mig-connect-main">
+            ${hasDual ? `
+              <div class="mig-mode-seg" role="tablist">
+                <button type="button" class="mig-mode-btn${hState.inputMode === 'api' ? ' is-active' : ''}" data-umig-mode="api">Connect to server</button>
+                <button type="button" class="mig-mode-btn${hState.inputMode === 'db' ? ' is-active' : ''}" data-umig-mode="db">Read database file</button>
+              </div>` : ''}
+
+            ${showDb ? `
+              ${detected.length ? `
+                <div class="mig-detected-chips">
+                  ${detected.map((d) => `<button type="button" class="mig-detected-chip" data-fill-db="${esc(d.path)}">Detected: ${esc(d.label)} (Use)</button>`).join('')}
+                </div>` : ''}
+              <div class="mig-field">
+                <label class="mig-label" for="umig-db-path">Path to ${esc(s.name)} database</label>
+                <input class="set-input" id="umig-db-path" type="text" autocomplete="off" spellcheck="false" placeholder="${s.kind === 'plex' ? '/plex/Plug-in Support/Databases/com.plexapp.plugins.library.db' : '/jellyfin/data/jellyfin.db'}" />
+              </div>` : ''}
+
+            ${showApi ? `
+              ${s.kind !== 'listen-brainz' && s.kind !== 'last-fm' ? `
+                <div class="mig-field">
+                  <label class="mig-label" for="umig-server-url">Server URL</label>
+                  <input class="set-input" id="umig-server-url" type="text" autocomplete="off" placeholder="${s.kind === 'plex' ? 'http://192.168.1.10:32400' : 'http://192.168.1.10:8096'}" />
+                </div>` : ''}
+              ${s.kind === 'plex' || s.kind === 'jellyfin' || s.kind === 'emby' ? `
+                <div class="mig-field">
+                  <label class="mig-label" for="umig-api-token">${s.kind === 'plex' ? 'X-Plex-Token' : 'API Key'}</label>
+                  <input class="set-input" id="umig-api-token" type="password" autocomplete="off" placeholder="Paste your token or API key" />
+                </div>` : ''}
+              ${s.kind === 'open-subsonic' || s.kind === 'listen-brainz' || s.kind === 'last-fm' ? `
+                <div class="mig-field-grid">
+                  <div class="mig-field">
+                    <label class="mig-label" for="umig-username">Username</label>
+                    <input class="set-input" id="umig-username" type="text" autocomplete="off" placeholder="Your ${esc(s.name)} username" />
+                  </div>
+                  ${s.kind === 'open-subsonic' ? `
+                    <div class="mig-field">
+                      <label class="mig-label" for="umig-password">Password</label>
+                      <input class="set-input" id="umig-password" type="password" autocomplete="off" placeholder="Password" />
+                    </div>` : ''}
+                </div>` : ''}
+              ${s.kind !== 'last-fm' ? `
+                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                  <button type="button" class="btn btn-ghost btn-sm" id="umig-test-conn">Test connection</button>
+                  <div id="umig-probe-result" hidden></div>
+                </div>` : ''}` : ''}
+
+            ${showUrl ? `
+              <div class="mig-field">
+                <label class="mig-label" for="umig-playlist-url">Paste a public or unlisted playlist link</label>
+                <input class="set-input" id="umig-playlist-url" type="text" autocomplete="off" placeholder="${s.kind === 'youtube-music' ? 'Paste YouTube or YouTube Music playlist URL (?list=...)' : 'Paste public Spotify playlist link'}" />
+              </div>` : ''}
+
+            ${showFile ? `
+              <label class="mig-dropzone" id="umig-dropzone">
+                <input type="file" id="umig-file-input" multiple hidden accept=".zip,.xml,.plist,.json,.jsonl,.csv,.m3u,.m3u8,.pls,.xspf,.txt" />
+                <div class="mig-dropzone-title">Drop exported files here or click to browse</div>
+                <div class="mig-dropzone-sub">Supports ZIP, Library.xml, TuneMyMusic / Soundiiz CSV, JSON, M3U8, PLS, XSPF, and TXT (up to 64 MB)</div>
+              </label>
+              <div class="mig-file-chips" id="umig-file-chips"></div>` : ''}
+
+            ${s.kind === 'plex' ? `
+              <div class="mig-switch-row">
+                <div class="mig-switch-text">
+                  <div class="mig-switch-title">Treat 4.5-5 star Plex ratings as Loved favorites</div>
+                  <div class="mig-switch-desc">Maps Plexamp top ratings straight to Octo hearts alongside 5-star ratings.</div>
+                </div>
+                <label class="switch"><input type="checkbox" id="umig-plex-love" checked /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+              </div>` : ''}
+          </div>
+
+          <aside class="mig-guide-card">
+            <h4>Where do I get this?</h4>
+            <ol class="mig-guide-list">
+              ${guideSteps.map((line) => `<li>${esc(line)}</li>`).join('')}
+            </ol>
+            ${s.tunemymusicUrl ? `
+              <div style="padding-top:6px;border-top:1px solid var(--hairline)">
+                <a class="btn btn-ghost btn-sm" href="${esc(s.tunemymusicUrl)}" target="_blank" rel="noopener">Export ${esc(s.name)} via TuneMyMusic</a>
+              </div>` : ''}
+          </aside>
+        </div>
+
+        <div class="mig-actions">
+          <span class="mig-status-note" id="umig-step2-status" aria-live="polite"></span>
+          <div class="mig-actions-group">
+            <button type="button" class="btn btn-ghost" id="umig-cancel-2">Back</button>
+            <button type="button" class="btn btn-primary" id="umig-scan-btn">Scan &amp; preview</button>
+          </div>
+        </div>`;
+
+      renderFileChips();
+    }
+
+    function renderFileChips() {
+      const box = doc.getElementById('umig-file-chips');
+      if (!box) return;
+      box.innerHTML = hState.uploadedFiles
+        .map((f, i) => `<span class="mig-file-chip"><span>${esc(f.name)} (${esc(fmtBytes(f.size))})</span><button type="button" data-rm-file="${i}" aria-label="Remove file">&times;</button></span>`)
+        .join('');
+    }
+
+    async function addBrowserFiles(fileList) {
+      const arr = Array.from(fileList || []);
+      for (const file of arr) {
+        try {
+          const buf = await file.arrayBuffer();
+          hState.uploadedFiles.push({
+            name: file.name,
+            size: file.size,
+            contentBase64: arrayBufferToBase64(buf),
+          });
+        } catch (_) {
+          toast(`Could not read ${file.name}.`);
+        }
+      }
+      renderFileChips();
+    }
+
+    function renderStep3() {
+      const p = hState.preview;
+      const s = hState.selectedSource;
+      if (!p || !s || !step3El) return;
+
+      const ms = p.matchSummary || {};
+      const total = Math.max(1, Number(ms.total || 0));
+      const matchedPct = Math.round(((ms.matchedTotal || 0) / total) * 100);
+      const ambigPct = Math.round(((ms.ambiguous || 0) / total) * 100);
+      const unmPct = Math.max(0, 100 - matchedPct - ambigPct);
+      const hasUnmatched = Number(ms.unmatched || 0) > 0;
+      const estHours = Math.max(1, Math.ceil((ms.unmatched || 0) / Math.max(1, p.tricklePerHour || 12)));
+
+      hState.hybridStream = true;
+      hState.acquireMissing = p.onboardingMode === 'collector_diff' && hasUnmatched;
+
+      const onboardingHtml = !hasUnmatched
+        ? ''
+        : p.onboardingMode === 'streaming_zero_local'
+          ? `
+            <div class="mig-group">
+              <div class="mig-group-title">Zero-Wait Onboarding (0 local files needed)</div>
+              <div class="mig-onboard-grid">
+                <button type="button" class="mig-onboard-card${!hState.acquireMissing ? ' is-selected' : ''}" data-onboard-choice="stream">
+                  <div class="mig-onboard-title">Stream Immediately (Instant, 0 disk space)</div>
+                  <div class="mig-onboard-desc">Every playlist and Liked Song plays right away via Octo's YouTube streaming layer. Nothing downloads until you heart a track.</div>
+                </button>
+                <button type="button" class="mig-onboard-card${hState.acquireMissing ? ' is-selected' : ''}" data-onboard-choice="hybrid-acquire">
+                  <div class="mig-onboard-title">Stream Now + Gradually Build My Owned Library</div>
+                  <div class="mig-onboard-desc">Play everything today via YouTube while Octo gently acquires all ${fmtNum(ms.unmatched)} tracks (~${estHours}h at ${p.tricklePerHour}/hr) and upgrades each entry to local FLAC in place.</div>
+                </button>
+              </div>
+            </div>`
+          : `
+            <div class="mig-reassurance">
+              <svg class="icon" aria-hidden="true"><use href="#i-check-circle"/></svg>
+              <span>All ${fmtNum(ms.matchedTotal)} local songs bind straight to your owned files. The remaining ${fmtNum(ms.unmatched)} tracks stay playable via YouTube so your playlists have zero empty holes.</span>
+            </div>
+            <div class="mig-switch-row">
+              <div class="mig-switch-text">
+                <div class="mig-switch-title">Curate &amp; acquire the missing diff (${fmtNum(ms.unmatched)} tracks)</div>
+                <div class="mig-switch-desc">Queues only missing tracks via your Soulseek / Lidarr pipeline (~${estHours}h at ${p.tricklePerHour}/hr) and upgrades each playlist entry to local FLAC automatically as files land.</div>
+              </div>
+              <label class="switch"><input type="checkbox" id="umig-acquire-toggle"${hState.acquireMissing ? ' checked' : ''} /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+            </div>
+            <div class="mig-switch-row">
+              <div class="mig-switch-text">
+                <div class="mig-switch-title">Keep missing tracks streamable via YouTube until downloaded</div>
+                <div class="mig-switch-desc">Keeps every imported playlist 100% playable immediately with zero dead gaps.</div>
+              </div>
+              <label class="switch"><input type="checkbox" id="umig-hybrid-toggle" checked /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+            </div>`;
+
+      step3El.innerHTML = `
+        <div class="mig-review-head">
+          <div style="display:flex;align-items:center;gap:12px">
+            <span class="mig-source-logo"><svg aria-hidden="true"><use href="#${esc(s.iconId)}"/></svg></span>
+            <div>
+              <div style="font-size:15px;font-weight:650;color:var(--ink)">${esc(p.sourceLabel)}</div>
+              <div class="mig-review-badges" style="margin-top:4px">
+                <span class="mig-badge ok">Matched ${fmtNum(ms.matchedTotal)} / ${fmtNum(ms.total)} in ${fmtNum(ms.elapsedMs)} ms</span>
+                ${ms.unmatched > 0 ? `<span class="mig-badge">${fmtNum(ms.unmatched)} streaming / missing</span>` : ''}
+              </div>
+            </div>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" id="umig-change-input">Change input</button>
+        </div>
+
+        <div class="mig-hybrid-bar-card">
+          <div class="mig-hybrid-head">
+            <span class="mig-hybrid-title">Library match accuracy</span>
+            <span class="mig-hybrid-meta">${matchedPct}% owned · ${ambigPct}% close · ${unmPct}% not on disk</span>
+          </div>
+          <div class="mig-seg-bar">
+            <div class="mig-seg-good" style="width:${matchedPct}%"></div>
+            <div class="mig-seg-warn" style="width:${ambigPct}%"></div>
+            <div class="mig-seg-accent" style="width:${unmPct}%"></div>
+          </div>
+        </div>
+
+        <div class="mig-kpi-grid">${renderKpiTiles(summarizeUniversalPreviewKpis(p))}</div>
+
+        ${(p.warnings || []).length ? `
+          <div class="mig-warn-box">
+            <div class="mig-warn-head"><svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg><span>Notes before importing</span></div>
+            <ul class="mig-bullet-list">${p.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>
+          </div>` : ''}
+
+        ${onboardingHtml}
+
+        ${(p.playlists || []).length ? `
+          <div class="mig-group">
+            <div class="mig-group-title">Playlists to import (${p.playlists.length})</div>
+            <div class="mig-pl-list">
+              ${p.playlists.map((pl) => `
+                <label class="mig-pl-row">
+                  <span class="mig-pl-left">
+                    <input type="checkbox" data-umig-pl="${esc(pl.id)}" checked />
+                    <span class="mig-pl-name">${esc(pl.name)}</span>
+                  </span>
+                  <span class="mig-pl-counts">${fmtNum(pl.matchedCount)} / ${fmtNum(pl.trackCount)} owned</span>
+                </label>`).join('')}
+            </div>
+          </div>` : ''}
+
+        ${hState.users.length > 1 ? `
+          <div class="mig-field">
+            <label class="mig-label" for="umig-target-user">Import into Octo account</label>
+            <select class="set-input" id="umig-target-user">
+              ${hState.users.map((u) => `<option value="${esc(u)}">${esc(u)}</option>`).join('')}
+            </select>
+          </div>` : ''}
+
+        <div class="mig-switch-row">
+          <div class="mig-switch-text">
+            <div class="mig-switch-title">Merge into existing playlists</div>
+            <div class="mig-switch-desc">Appends newly matched tracks to same-name playlists instead of creating duplicates.</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="umig-merge-pl" checked /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+        </div>
+        <div class="mig-switch-row">
+          <div class="mig-switch-text">
+            <div class="mig-switch-title">Keep highest play count &amp; preserve existing ratings</div>
+            <div class="mig-switch-desc">Safely merges listening history without overwriting ratings you already set in Octo.</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="umig-keep-best" checked /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+        </div>
+
+        <div class="mig-actions">
+          <span class="mig-status-note" id="umig-step3-status" aria-live="polite">Automatic safety snapshot saved before writing.</span>
+          <div class="mig-actions-group">
+            <button type="button" class="btn btn-ghost" id="umig-back-2">Back</button>
+            <button type="button" class="btn btn-primary" id="umig-run-btn">Start migration</button>
+          </div>
+        </div>`;
+    }
+
+    function renderStep4() {
+      const r = hState.report;
+      const s = hState.selectedSource;
+      if (!r || !s || !step4El) return;
+      const hasErrors = (r.itemErrors || []).length > 0;
+      const headline = hasErrors
+        ? `Migration finished with ${r.itemErrors.length} items skipped`
+        : `All set! Your ${s.name} music is now in Octo.`;
+
+      step4El.innerHTML = `
+        <div class="mig-done-banner">
+          <div class="mig-done-head">
+            <div class="mig-done-title">
+              <svg class="icon" aria-hidden="true"><use href="#${hasErrors ? 'i-warning' : 'i-check-circle'}"/></svg>
+              <span>${esc(headline)}</span>
+            </div>
+            <div class="mig-review-badges">
+              ${r.preSnapshotTaken ? '<span class="mig-badge ok">Safety snapshot saved</span>' : ''}
+              ${r.streamingHybridTracks > 0 ? `<span class="mig-badge ok">${fmtNum(r.ownedMatched + r.streamingHybridTracks)} playable now</span>` : ''}
+              ${r.queuedToAcquire > 0 ? `<span class="mig-badge">${fmtNum(r.queuedToAcquire)} queued to acquire</span>` : ''}
+            </div>
+          </div>
+          <p class="mig-done-text">Imported for account <strong>${esc(r.targetUsername)}</strong>. ${(r.notes || []).join(' ')}</p>
+        </div>
+
+        <div class="mig-kpi-grid">${renderKpiTiles(summarizeUniversalReportKpis(r))}</div>
+
+        ${hasErrors ? `
+          <div class="mig-warn-box">
+            <div class="mig-warn-head"><svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg><span>Skipped items</span></div>
+            <ul class="mig-bullet-list">${r.itemErrors.map((e) => `<li><strong>${esc(e.itemLabel)}</strong> (${esc(e.phase)}): ${esc(e.errorMessage)}</li>`).join('')}</ul>
+          </div>` : ''}
+
+        <div class="mig-actions">
+          <div class="mig-actions-group">
+            <button type="button" class="btn btn-ghost btn-sm" id="umig-import-another">Import another source</button>
+            ${r.unmatchedCount > 0 ? `<a class="btn btn-ghost btn-sm" href="/api/admin/migration/jobs/${encodeURIComponent(r.jobId)}/unmatched.csv" download>Download unmatched.csv</a>` : ''}
+          </div>
+          <div class="mig-actions-group">
+            <a class="btn btn-primary" href="/player/" target="_blank" rel="noopener">Open Web Player</a>
+          </div>
+        </div>`;
+    }
+
+    async function loadSourcesAndProgress() {
+      try {
+        const [srcRes, progRes] = await Promise.all([
+          api('/api/admin/migration/sources'),
+          api('/api/admin/migration/progress'),
+        ]);
+        if (srcRes?.ok) {
+          const data = await srcRes.json();
+          if (Array.isArray(data.sources) && data.sources.length) hState.sources = data.sources;
+          hState.detectedPaths = data.detectedPaths || [];
+          hState.users = data.users || [];
+          hState.ownServerMode = Boolean(data.ownServerMode);
+          hState.librarySongCount = Number(data.librarySongCount || 0);
+          hState.tricklePerHour = Number(data.tricklePerHour || 12);
+          renderSourcePicker();
+        }
+        if (progRes?.ok) {
+          const pdata = await progRes.json();
+          renderHybridStrip(pdata.hybrid);
+        }
+      } catch (_) {
+        // Fallback DEFAULT_SOURCES already rendered.
+      }
+    }
+
+    async function runUniversalTestConnection() {
+      const s = hState.selectedSource;
+      if (!s) return;
+      const out = doc.getElementById('umig-probe-result');
+      if (out) { out.hidden = false; out.className = 'mig-probe-pill'; out.textContent = 'Checking connection…'; }
+      try {
+        const res = await api('/api/admin/migration/test-connection', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sourceKind: s.kind,
+            dbPath: doc.getElementById('umig-db-path')?.value || '',
+            serverUrl: doc.getElementById('umig-server-url')?.value || '',
+            apiToken: doc.getElementById('umig-api-token')?.value || '',
+            username: doc.getElementById('umig-username')?.value || '',
+            password: doc.getElementById('umig-password')?.value || '',
+          }),
+        });
+        const data = await res.json();
+        if (out) {
+          out.className = `mig-probe-pill ${data.ok ? 'ok' : 'err'}`;
+          out.textContent = data.summary || (data.ok ? 'Connected.' : 'Connection failed.');
+        }
+      } catch (err) {
+        if (out) { out.className = 'mig-probe-pill err'; out.textContent = err?.message || 'Connection test failed.'; }
+      }
+    }
+
+    async function runUniversalInspect() {
+      const s = hState.selectedSource;
+      if (!s) return null;
+      setHubError('');
+      const statusEl = doc.getElementById('umig-step2-status');
+      const btn = doc.getElementById('umig-scan-btn');
+      if (btn) btn.disabled = true;
+      if (statusEl) statusEl.textContent = `Scanning ${s.name} and matching against your library…`;
+      try {
+        const payload = {
+          sourceKind: s.kind,
+          dbPath: doc.getElementById('umig-db-path')?.value?.trim() || null,
+          serverUrl: doc.getElementById('umig-server-url')?.value?.trim() || null,
+          apiToken: doc.getElementById('umig-api-token')?.value?.trim() || null,
+          username: doc.getElementById('umig-username')?.value?.trim() || null,
+          password: doc.getElementById('umig-password')?.value || null,
+          playlistUrl: doc.getElementById('umig-playlist-url')?.value?.trim() || null,
+          treatHighRatingsAsLoved: Boolean(doc.getElementById('umig-plex-love')?.checked),
+          files: hState.uploadedFiles.map((f) => ({ name: f.name, contentBase64: f.contentBase64 })),
+        };
+        const res = await api('/api/admin/migration/universal/inspect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) {
+          setHubError(await readErrorMessage(res, `Could not inspect ${s.name}.`));
+          return null;
+        }
+        hState.preview = await res.json();
+        renderStep3();
+        setHubStep(3);
+        return hState.preview;
+      } catch (err) {
+        setHubError(err?.message || 'Could not reach Octo.');
+        return null;
+      } finally {
+        if (btn) btn.disabled = false;
+        if (statusEl) statusEl.textContent = '';
+      }
+    }
+
+    async function runUniversalCommit() {
+      if (!hState.preview) return null;
+      setHubError('');
+      const btn = doc.getElementById('umig-run-btn');
+      const statusEl = doc.getElementById('umig-step3-status');
+      if (btn) btn.disabled = true;
+      if (statusEl) statusEl.textContent = 'Saving safety snapshot and importing into Octo…';
+      try {
+        const plBoxes = Array.from(step3El.querySelectorAll('[data-umig-pl]'));
+        const selectedPlaylistIds = plBoxes.length
+          ? plBoxes.filter((cb) => cb.checked).map((cb) => cb.dataset.umigPl)
+          : null;
+        const keepBest = doc.getElementById('umig-keep-best')?.checked !== false;
+        const acquireEl = doc.getElementById('umig-acquire-toggle');
+        const hybridEl = doc.getElementById('umig-hybrid-toggle');
+        const payload = {
+          sessionId: hState.preview.sessionId,
+          targetUsername: doc.getElementById('umig-target-user')?.value || null,
+          selectedPlaylistIds,
+          mergePlaylists: doc.getElementById('umig-merge-pl')?.checked !== false,
+          keepHighestPlayCount: keepBest,
+          keepExistingRatings: keepBest,
+          hybridStreamUnmatched: hybridEl ? hybridEl.checked : hState.hybridStream,
+          acquireMissing: acquireEl ? acquireEl.checked : hState.acquireMissing,
+          switchToOctoMode: false,
+        };
+        const res = await api('/api/admin/migration/universal/run', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) {
+          setHubError(await readErrorMessage(res, 'Migration could not complete.'));
+          return null;
+        }
+        hState.report = await res.json();
+        renderStep4();
+        setHubStep(4);
+        toast(`Imported from ${hState.selectedSource?.name || 'source'}.`);
+        loadSourcesAndProgress();
+        if (hState.report.switchedToOctoMode) onModeSwitched('Octo');
+        return hState.report;
+      } catch (err) {
+        setHubError(err?.message || 'Could not reach Octo.');
+        return null;
+      } finally {
+        if (btn) btn.disabled = false;
+        if (statusEl) statusEl.textContent = '';
+      }
+    }
+
+    hubEl.addEventListener('click', (ev) => {
+      const pick = ev.target.closest('[data-pick-source]');
+      if (pick) {
+        const src = hState.sources.find((s) => s.kind === pick.dataset.pickSource);
+        if (src) openSourceStep2(src);
+        return;
+      }
+      const modeBtn = ev.target.closest('[data-umig-mode]');
+      if (modeBtn) {
+        hState.inputMode = modeBtn.dataset.umigMode;
+        renderStep2();
+        return;
+      }
+      const fillDb = ev.target.closest('[data-fill-db]');
+      if (fillDb) {
+        const inp = doc.getElementById('umig-db-path');
+        if (inp) inp.value = fillDb.dataset.fillDb;
+        return;
+      }
+      const rmFile = ev.target.closest('[data-rm-file]');
+      if (rmFile) {
+        hState.uploadedFiles.splice(Number(rmFile.dataset.rmFile), 1);
+        renderFileChips();
+        return;
+      }
+      const onboardBtn = ev.target.closest('[data-onboard-choice]');
+      if (onboardBtn) {
+        hState.acquireMissing = onboardBtn.dataset.onboardChoice === 'hybrid-acquire';
+        hState.hybridStream = true;
+        step3El.querySelectorAll('[data-onboard-choice]').forEach((b) => {
+          b.classList.toggle('is-selected', b === onboardBtn);
+        });
+        return;
+      }
+      if (ev.target.closest('#umig-back-1') || ev.target.closest('#umig-cancel-2') || ev.target.closest('#umig-import-another')) {
+        setHubError('');
+        setHubStep(1);
+        return;
+      }
+      if (ev.target.closest('#umig-change-input') || ev.target.closest('#umig-back-2')) {
+        setHubError('');
+        setHubStep(2);
+        return;
+      }
+      if (ev.target.closest('#umig-test-conn')) {
+        runUniversalTestConnection();
+        return;
+      }
+      if (ev.target.closest('#umig-scan-btn')) {
+        runUniversalInspect();
+        return;
+      }
+      if (ev.target.closest('#umig-run-btn')) {
+        runUniversalCommit();
+      }
+    });
+
+    hubEl.addEventListener('change', (ev) => {
+      if (ev.target?.id === 'umig-file-input') {
+        addBrowserFiles(ev.target.files);
+      }
+    });
+
+    hubEl.addEventListener('dragover', (ev) => {
+      const dz = ev.target.closest?.('#umig-dropzone');
+      if (dz) {
+        ev.preventDefault();
+        dz.classList.add('is-dragover');
+      }
+    });
+    hubEl.addEventListener('dragleave', (ev) => {
+      const dz = ev.target.closest?.('#umig-dropzone');
+      if (dz) dz.classList.remove('is-dragover');
+    });
+    hubEl.addEventListener('drop', (ev) => {
+      const dz = ev.target.closest?.('#umig-dropzone');
+      if (dz) {
+        ev.preventDefault();
+        dz.classList.remove('is-dragover');
+        addBrowserFiles(ev.dataTransfer?.files);
+      }
+    });
+
+    backToHubBtn?.addEventListener('click', () => {
+      if (navCardEl) navCardEl.hidden = true;
+      hubEl.hidden = false;
+      setHubStep(1);
+    });
+
+    reconcileBtn?.addEventListener('click', async () => {
+      reconcileBtn.disabled = true;
+      try {
+        const res = await api('/api/admin/migration/reconcile', { method: 'POST' });
+        if (res.ok) {
+          const data = await res.json();
+          renderHybridStrip(data.hybrid);
+          toast(data.upgraded > 0
+            ? `Upgraded ${data.upgraded} streaming ${data.upgraded === 1 ? 'track' : 'tracks'} to owned local files.`
+            : 'Checked library: all landed files are already up to date.');
+        }
+      } finally {
+        reconcileBtn.disabled = false;
+      }
+    });
+
+    renderSourcePicker();
+    setHubStep(1);
+    loadSourcesAndProgress();
+
+    return {
+      getHubState: () => ({ ...hState }),
+      openSourceStep2,
+      runUniversalInspect,
+      runUniversalCommit,
+      setHubStep,
     };
   }
 
   root.OctoMigration = {
+    DEFAULT_SOURCES,
     buildPayload,
     summarizePreviewKpis,
     summarizeReportKpis,
+    summarizeUniversalPreviewKpis,
+    summarizeUniversalReportKpis,
     mount,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

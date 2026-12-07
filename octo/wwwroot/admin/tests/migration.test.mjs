@@ -312,7 +312,230 @@ test('admin index.html wires migration.css, migration.js, and wizard element IDs
   assert.match(indexHtml, /href="\/admin\/migration\.css"/);
   assert.match(indexHtml, /src="\/admin\/migration\.js"/);
   assert.match(indexHtml, /id="navidrome-migration-section"/);
+  assert.match(indexHtml, /id="move-to-octo-hub"/);
+  assert.match(indexHtml, /id="umig-step-1"/);
+  assert.match(indexHtml, /id="umig-step-2"/);
+  assert.match(indexHtml, /id="umig-step-3"/);
+  assert.match(indexHtml, /id="umig-step-4"/);
+  assert.match(indexHtml, /id="umig-hybrid-strip"/);
+  assert.match(indexHtml, /id="mig-navidrome-card"/);
   assert.match(indexHtml, /id="mig-step-inspect"/);
   assert.match(indexHtml, /id="mig-step-review"/);
   assert.match(indexHtml, /id="mig-step-done"/);
+});
+
+test('Universal Move to Octo hub ships all 13 local SVG brand marks with zero external URLs', () => {
+  const M = loadMigration();
+  const iconsSvg = fs.readFileSync(path.join(__dirname, '..', 'icons.svg'), 'utf8');
+  const migCss = fs.readFileSync(path.join(__dirname, '..', 'migration.css'), 'utf8');
+
+  assert.equal(M.DEFAULT_SOURCES.length, 13);
+  const groups = new Set(M.DEFAULT_SOURCES.map((s) => s.group));
+  assert.deepEqual([...groups].sort(), ['history', 'servers', 'streaming']);
+
+  for (const s of M.DEFAULT_SOURCES) {
+    assert.ok(s.iconId && s.iconId.startsWith('b-'), `expected brand symbol for ${s.kind}`);
+    assert.match(
+      iconsSvg,
+      new RegExp(`id="${s.iconId}"`),
+      `missing <symbol id="${s.iconId}"> in icons.svg`,
+    );
+  }
+
+  assert.doesNotMatch(iconsSvg, /(?:href|src)\s*=\s*["']https?:\/\//i);
+  assert.doesNotMatch(migCss, /https?:\/\//i);
+  assert.doesNotMatch(migrationSrc, /\u2014/);
+  assert.doesNotMatch(migCss, /\u2014/);
+});
+
+test('summarizeUniversalPreviewKpis and summarizeUniversalReportKpis return 6 balanced tiles', () => {
+  const M = loadMigration();
+  const previewTiles = M.summarizeUniversalPreviewKpis({
+    matchSummary: {
+      total: 100,
+      matchedTotal: 82,
+      exactFile: 50,
+      exactId: 20,
+      exactMeta: 10,
+      fuzzyHigh: 2,
+      ambiguous: 4,
+      unmatched: 14,
+      matchPct: 82,
+      elapsedMs: 120,
+    },
+    playlists: [
+      { id: 'pl1', name: 'Favorites', trackCount: 50, matchedCount: 45, isSmart: false },
+      { id: 'pl2', name: 'Recent', trackCount: 0, matchedCount: 0, isSmart: true },
+    ],
+    annotationsCount: 60,
+    playEventsCount: 1500,
+    radiosCount: 3,
+  });
+  assert.equal(previewTiles.length, 6);
+  assert.equal(previewTiles[0].value, '82');
+  assert.equal(previewTiles[1].value, '14');
+  assert.equal(previewTiles[2].value, '4');
+  assert.equal(previewTiles[3].value, '2');
+
+  const reportTiles = M.summarizeUniversalReportKpis({
+    ownedMatched: 82,
+    streamingHybridTracks: 14,
+    queuedToAcquire: 14,
+    playlistsImported: 2,
+    playlistsMerged: 1,
+    smartPlaylistsImported: 1,
+    annotationsImported: 60,
+    pendingFavoritesSaved: 5,
+    playEventsImported: 1500,
+    radiosImported: 3,
+  });
+  assert.equal(reportTiles.length, 6);
+  assert.equal(reportTiles[0].value, '82');
+  assert.equal(reportTiles[1].value, '14');
+  assert.equal(reportTiles[2].value, '14');
+  assert.equal(reportTiles[3].value, '4');
+});
+
+test('Universal Hub 4-step workflow handles Mode 1 zero-local Spotify streaming migration', async () => {
+  const M = loadMigration();
+  const doc = makeFakeDoc();
+  const hubIds = [
+    'move-to-octo-hub',
+    'mig-navidrome-card',
+    'mig-back-to-hub-btn',
+    'umig-error',
+    'umig-pill-1',
+    'umig-pill-2',
+    'umig-pill-3',
+    'umig-pill-4',
+    'umig-step-1',
+    'umig-step-2',
+    'umig-step-3',
+    'umig-step-4',
+    'umig-source-groups',
+    'umig-hybrid-strip',
+    'umig-hybrid-meta',
+    'umig-hybrid-owned-bar',
+    'umig-hybrid-stream-bar',
+    'umig-reconcile-btn',
+  ];
+  for (const id of hubIds) {
+    const el = makeFakeElement(id);
+    el.style = {};
+    doc.elements.set(id, el);
+  }
+
+  const calls = [];
+  const toasts = [];
+  const api = async (url, init = {}) => {
+    calls.push({ url, method: init.method || 'GET', body: init.body ? JSON.parse(init.body) : null });
+    if (url === '/api/admin/migration/sources') {
+      return {
+        ok: true,
+        json: async () => ({
+          sources: M.DEFAULT_SOURCES,
+          detectedPaths: [],
+          ownServerMode: true,
+          librarySongCount: 0,
+          tricklePerHour: 15,
+          users: ['brandon'],
+        }),
+      };
+    }
+    if (url === '/api/admin/migration/progress') {
+      return {
+        ok: true,
+        json: async () => ({
+          hybrid: { ownedCount: 0, streamingCount: 0, totalTracked: 0, pendingFavorites: 0 },
+          jobs: [],
+        }),
+      };
+    }
+    if (url === '/api/admin/migration/universal/inspect') {
+      return {
+        ok: true,
+        json: async () => ({
+          sessionId: 'mig-test-1',
+          sourceKind: 'spotify',
+          sourceLabel: 'Spotify',
+          onboardingMode: 'streaming_zero_local',
+          librarySongCount: 0,
+          matchSummary: {
+            total: 25,
+            matchedTotal: 0,
+            exactFile: 0,
+            exactId: 0,
+            exactMeta: 0,
+            fuzzyHigh: 0,
+            ambiguous: 0,
+            unmatched: 25,
+            matchPct: 0,
+            elapsedMs: 12,
+          },
+          playlists: [{ id: 'pl-1', name: 'Liked Songs', trackCount: 25, matchedCount: 0, isSmart: false }],
+          annotationsCount: 25,
+          playEventsCount: 0,
+          radiosCount: 0,
+          sourceUsers: [],
+          ambiguousSamples: [],
+          warnings: [],
+          rollbackNotes: ['Safety snapshot saved first.'],
+          tricklePerHour: 15,
+        }),
+      };
+    }
+    if (url === '/api/admin/migration/universal/run') {
+      return {
+        ok: true,
+        json: async () => ({
+          jobId: 'job-test-1',
+          sourceKind: 'spotify',
+          sourceLabel: 'Spotify',
+          status: 'completed',
+          preSnapshotTaken: true,
+          targetUsername: 'brandon',
+          ownedMatched: 0,
+          streamingHybridTracks: 25,
+          queuedToAcquire: 25,
+          playlistsImported: 1,
+          playlistsMerged: 0,
+          smartPlaylistsImported: 0,
+          annotationsImported: 0,
+          pendingFavoritesSaved: 25,
+          playEventsImported: 0,
+          radiosImported: 0,
+          unmatchedCount: 25,
+          switchedToOctoMode: false,
+          errors: [],
+          notes: ['Queued 25 missing tracks for gentle background acquisition.'],
+        }),
+      };
+    }
+    throw new Error(`unexpected url ${url}`);
+  };
+
+  const ctrl = M.mount({ document: doc, api, toast: (m) => toasts.push(m) });
+  await new Promise((r) => setTimeout(r, 10));
+
+  const groupsHtml = doc.elements.get('umig-source-groups').innerHTML;
+  assert.match(groupsHtml, /Spotify/);
+  assert.match(groupsHtml, /Plex/);
+  assert.match(groupsHtml, /ListenBrainz/);
+
+  const spotify = M.DEFAULT_SOURCES.find((s) => s.kind === 'spotify');
+  ctrl.hub.openSourceStep2(spotify);
+  assert.equal(ctrl.hub.getHubState().step, 2);
+  assert.match(doc.elements.get('umig-step-2').innerHTML, /Spotify/);
+
+  const preview = await ctrl.hub.runUniversalInspect();
+  assert.ok(preview);
+  assert.equal(ctrl.hub.getHubState().step, 3);
+  assert.match(doc.elements.get('umig-step-3').innerHTML, /Zero-Wait Onboarding \(0 local files needed\)/);
+  assert.match(doc.elements.get('umig-step-3').innerHTML, /Stream Now \+ Gradually Build My Owned Library/);
+
+  const report = await ctrl.hub.runUniversalCommit();
+  assert.ok(report);
+  assert.equal(ctrl.hub.getHubState().step, 4);
+  assert.match(doc.elements.get('umig-step-4').innerHTML, /\/api\/admin\/migration\/jobs\/job-test-1\/unmatched\.csv/);
+  assert.equal(toasts.length, 1);
 });

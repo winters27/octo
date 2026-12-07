@@ -137,6 +137,154 @@ impl ImportMatcher {
         Self::with_reader(read_all_over(navidrome))
     }
 
+    /// Attaches Octo's own `library.db` so `ServerMode::Octo` reads owned songs directly from
+    /// SQLite in a single pass instead of calling Navidrome over HTTP.
+    pub fn attach_own_library(
+        &self,
+        own: Arc<crate::services::own_library::service::OwnLibraryService>,
+        settings: Arc<octo_core::settings::SettingsStore>,
+    ) {
+        let fallback = self.read_all.lock().clone();
+        let own_reader: ReadAll = Arc::new(move |mut sink| {
+            let own = Arc::clone(&own);
+            let settings = Arc::clone(&settings);
+            let fallback = Arc::clone(&fallback);
+            Box::pin(async move {
+                if settings.current().server.mode != octo_core::settings::ServerMode::Octo {
+                    return fallback(sink).await;
+                }
+                let Some(store) = own.live_store() else {
+                    return Ok(crate::services::library::navidrome_song_walk::WalkEnd {
+                        rows: 0,
+                        deep: false,
+                    });
+                };
+                let rows_res = store
+                    .read(|conn| {
+                        let mut stmt = conn.prepare(
+                            "SELECT s.id, COALESCE(s.rel_path, s.last_rel_path), l.root,
+                                    s.size, s.suffix, s.bit_rate, s.title, s.artist, s.duration,
+                                    s.album, s.album_id, s.album_artist, s.tags, s.mbz_recording_id,
+                                    s.lib
+                             FROM song s
+                             JOIN library l ON l.lib = s.lib
+                             WHERE s.rel_path IS NOT NULL",
+                        )?;
+                        let mapped = stmt.query_map([], |r| {
+                            let blob_or_text = |col: usize| -> rusqlite::Result<String> {
+                                Ok(match r.get_ref(col)? {
+                                    rusqlite::types::ValueRef::Blob(b) => {
+                                        String::from_utf8_lossy(b).into_owned()
+                                    }
+                                    rusqlite::types::ValueRef::Text(t) => {
+                                        String::from_utf8_lossy(t).into_owned()
+                                    }
+                                    _ => String::new(),
+                                })
+                            };
+                            let rel_path = blob_or_text(1)?;
+                            let lib_root = blob_or_text(2)?;
+                            let tags_json: String = r.get(12)?;
+                            let mut isrcs = Vec::new();
+                            if let Ok(serde_json::Value::Object(map)) =
+                                serde_json::from_str::<serde_json::Value>(&tags_json)
+                                && let Some(vals) = map.get("isrc").and_then(|v| v.as_array())
+                            {
+                                for v in vals {
+                                    if let Some(s) = v.as_str()
+                                        && !s.trim().is_empty()
+                                    {
+                                        isrcs.push(s.trim().to_string());
+                                    }
+                                }
+                            }
+                            let dur_f: f64 = r.get(8)?;
+                            let dur_sec = if dur_f > 0.0 {
+                                Some(dur_f.round() as i32)
+                            } else {
+                                None
+                            };
+                            let non_empty = |s: String| if s.is_empty() { None } else { Some(s) };
+                            Ok(LibrarySongRow {
+                                id: r.get(0)?,
+                                path: rel_path,
+                                library_path: non_empty(lib_root),
+                                size: r.get(3)?,
+                                suffix: r.get(4)?,
+                                bit_rate: r.get(5)?,
+                                title: r.get(6)?,
+                                artist: r.get(7)?,
+                                duration: dur_sec,
+                                album: non_empty(r.get::<_, String>(9)?),
+                                album_id: non_empty(r.get::<_, String>(10)?),
+                                album_artist: non_empty(r.get::<_, String>(11)?),
+                                isrcs,
+                                seconds: if dur_f > 0.0 { Some(dur_f) } else { None },
+                                genres: Vec::new(),
+                                year: None,
+                                track: None,
+                                disc: None,
+                                bit_depth: None,
+                                sample_rate: None,
+                                has_cover: false,
+                                recording_id: non_empty(r.get::<_, String>(13)?),
+                                release_id: None,
+                                release_group_id: None,
+                                barcode: None,
+                                labels: Vec::new(),
+                                artists: Vec::new(),
+                                album_artists: Vec::new(),
+                                added_utc: None,
+                                bpm: None,
+                                library_id: Some(r.get::<_, i64>(14)?),
+                                release_date: None,
+                                album_version: None,
+                                updated_at: None,
+                                album_level: Arc::default(),
+                                disc_total: None,
+                            })
+                        })?;
+                        mapped.collect::<rusqlite::Result<Vec<_>>>()
+                    })
+                    .await;
+                match rows_res {
+                    Ok(rows) => {
+                        let total = rows.len();
+                        if !rows.is_empty()
+                            && let Err(msg) = sink(WalkStep::Page(rows))
+                        {
+                            return Err((
+                                WalkFailure {
+                                    kind:
+                                        crate::services::library::navidrome_song_walk::FailureKind::Unreadable(
+                                            msg,
+                                        ),
+                                    sort: crate::services::library::navidrome_song_walk::SongSort::Id,
+                                },
+                                false,
+                            ));
+                        }
+                        Ok(crate::services::library::navidrome_song_walk::WalkEnd {
+                            rows: total,
+                            deep: false,
+                        })
+                    }
+                    Err(e) => Err((
+                        WalkFailure {
+                            kind: crate::services::library::navidrome_song_walk::FailureKind::Unreadable(
+                                e.to_string(),
+                            ),
+                            sort: crate::services::library::navidrome_song_walk::SongSort::Id,
+                        },
+                        false,
+                    )),
+                }
+            })
+        });
+        *self.read_all.lock() = own_reader;
+        *self.index.lock() = None;
+    }
+
     /// Over any source of pages (the pages are walked by the same code as Navidrome's, so a page
     /// asked for a row early answers by `start` and `count` from a list).
     pub fn with_pages(read_page: ReadPage) -> Self {

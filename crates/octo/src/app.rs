@@ -4683,11 +4683,15 @@ impl AppState {
         }
         let accounts = AccountService::new(&config_dir, Clock::system());
         let user_data = UserDataService::new(&config_dir, Clock::system());
-        let library_server = crate::services::library_server::LibraryServer::new(
+        imports
+            .service
+            .attach_own_library(Arc::clone(&own_library), Arc::clone(&settings));
+        let library_server = crate::services::library_server::LibraryServer::new_with_external_ids(
             Arc::clone(&own_library),
             Arc::clone(&accounts),
             Arc::clone(&user_data),
             Arc::clone(&settings),
+            Arc::clone(&stores.external_id_registry),
         );
         navidrome.subsonic_proxy.set_local_upstream(library_server);
         let backup_registry = Arc::new(BackupRegistry::with_defaults());
@@ -5417,11 +5421,15 @@ impl AppState {
             .attach_own_library(Arc::clone(&own_library));
         let accounts = AccountService::new(&config_dir, Clock::system());
         let user_data = UserDataService::new(&config_dir, Clock::system());
-        let library_server = crate::services::library_server::LibraryServer::new(
+        imports
+            .service
+            .attach_own_library(Arc::clone(&own_library), Arc::clone(&settings));
+        let library_server = crate::services::library_server::LibraryServer::new_with_external_ids(
             Arc::clone(&own_library),
             Arc::clone(&accounts),
             Arc::clone(&user_data),
             Arc::clone(&settings),
+            Arc::clone(&stores.external_id_registry),
         );
         navidrome.subsonic_proxy.set_local_upstream(library_server);
         let backup_registry = Arc::new(BackupRegistry::with_defaults());

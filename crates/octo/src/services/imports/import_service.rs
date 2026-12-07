@@ -202,6 +202,25 @@ impl ImportService {
         *self.clock.lock() = clock;
     }
 
+    /// Attaches Octo's own `library.db` so `ServerMode::Octo` matches imported tracks directly
+    /// against SQLite with zero Navidrome HTTP calls.
+    pub fn attach_own_library(
+        &self,
+        own: Arc<crate::services::own_library::service::OwnLibraryService>,
+        settings: Arc<SettingsStore>,
+    ) {
+        self.matcher.attach_own_library(own, settings);
+    }
+
+    /// Enqueues unmatched tracks from a migration into the background trickle queue for `owner`,
+    /// returning how many new acquisition jobs were added after deduplication.
+    pub fn enqueue_migration_tracks(&self, owner: &str, tracks: &[ImportTrack]) -> usize {
+        if owner.trim().is_empty() || tracks.is_empty() {
+            return 0;
+        }
+        self.queue.add(owner, tracks.iter()).max(0) as usize
+    }
+
     /// The trickle this service hands songs to (tests).
     #[cfg(test)]
     pub(crate) fn trickle(&self) -> Arc<TrickleWorker> {
