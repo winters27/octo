@@ -61,6 +61,8 @@
   --glaze-frost: color-mix(in srgb, var(--tert) 55%, transparent);
   --glaze-bounce: inset 0 -0.5px 0 0 rgb(255 255 255 / 0.10);
   --glaze-edge: 0 0 0 0.5px rgb(0 0 0 / 0.38), 0 1px 0 0 rgb(0 0 0 / 0.05), 0 1px 3px 0 rgb(0 0 0 / 0.10);
+  --glaze-blur: blur(20px) saturate(140%);
+  --glaze-drop: 0 18px 40px -18px rgb(0 0 0 / 0.65);
   --shade: rgb(0 0 0 / 0.32);
   --shade-hover: rgb(0 0 0 / 0.22);
   --shade-depth: inset 0 1px 1.5px rgb(0 0 0 / 0.22);
@@ -166,11 +168,20 @@ html[data-theme="daylight"] {
   --tile-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.92), rgba(255, 255, 255, 0.66));
   --tile-bg-hover: linear-gradient(180deg, #ffffff, rgba(255, 255, 255, 0.86));
   --sheet-bg: rgba(252, 251, 249, 0.88);
-  --tert: #fbfaf8;
+  /* Light glass. A white floor on a pale page is paper, so the glass here stays thin and
+     reads through three cues: what is behind it shows through brighter and more saturated,
+     its rim and specular catch the light, and a soft darkening just inside the edge plus a
+     wide faint shadow give it thickness. The knobs are raised in the Materials section. */
+  --tert: #ffffff;
   --glaze-hue: #ffffff;
-  --glaze-frost: color-mix(in srgb, var(--tert) 74%, transparent);
-  --glaze-bounce: inset 0 -0.5px 0 0 rgb(24 32 38 / 0.05);
-  --glaze-edge: 0 0 0 0.5px rgb(24 32 38 / 0.16), 0 1px 0 0 rgb(24 32 38 / 0.03), 0 1px 3px 0 rgb(24 32 38 / 0.08);
+  --glaze-fill: rgb(255 255 255 / 0.10);
+  --glaze-frost: rgb(255 255 255 / 0.30);
+  --glaze-bounce:
+    inset 0 -1px 0 0 rgb(255 255 255 / 0.95),
+    inset 0 -5px 8px -6px rgb(24 32 38 / 0.07);
+  --glaze-edge: 0 0 0 0.5px rgb(24 32 38 / 0.17), 0 1px 2px 0 rgb(24 32 38 / 0.05), 0 8px 24px -12px rgb(24 32 38 / 0.18);
+  --glaze-blur: blur(18px) saturate(200%);
+  --glaze-drop: 0 20px 40px -20px rgb(24 32 38 / 0.26);
   --shade: rgb(24 32 38 / 0.075);
   --shade-hover: rgb(24 32 38 / 0.05);
   --shade-depth: inset 0 1px 1.5px rgb(24 32 38 / 0.08);
@@ -375,8 +386,8 @@ h1, h2, h3 { text-wrap: balance; }
   background-image:
     linear-gradient(color-mix(in srgb, var(--glaze-hue) var(--g-lift), transparent), color-mix(in srgb, var(--glaze-hue) var(--g-lift), transparent)),
     linear-gradient(var(--glaze-fill), var(--glaze-fill));
-  backdrop-filter: blur(20px) saturate(140%);
-  -webkit-backdrop-filter: blur(20px) saturate(140%);
+  backdrop-filter: var(--glaze-blur);
+  -webkit-backdrop-filter: var(--glaze-blur);
   box-shadow:
     inset 0 1px 0 0 color-mix(in srgb, var(--glaze-hue) var(--g-ring), transparent),
     inset 0 0 6px 1px color-mix(in srgb, var(--glaze-hue) var(--g-inner), transparent),
@@ -411,6 +422,19 @@ button.glaze:hover {
   --g-inner: 10%;
   --g-spec: 46%;
   --g-spec-soft: 19%;
+}
+/* Daylight: a white rim only shows on light glass when it is near full strength. */
+html[data-theme="daylight"] :is(.glaze, .btn, .slab) {
+  --g-ring: 100%;
+  --g-inner: 70%;
+  --g-spec: 100%;
+  --g-spec-soft: 60%;
+}
+html[data-theme="daylight"] :is(.glaze.lit, .btn:hover, .btn[aria-pressed="true"], button.glaze:hover) {
+  --g-lift: 24%;
+  --g-inner: 90%;
+  --g-spec: 100%;
+  --g-spec-soft: 80%;
 }
 /* Shade: a control inside glass. A soft pocket in the film, never a second pane. */
 .shade {
@@ -1245,13 +1269,10 @@ html[data-theme="daylight"] .album-card:focus-visible .album-art-box {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background:
-    radial-gradient(120% 90% at 50% 0%, rgba(255, 255, 255, 0.4), rgba(255, 255, 255, 0) 62%),
-    rgba(28, 33, 37, 0.62);
-  backdrop-filter: blur(14px) saturate(160%);
-  -webkit-backdrop-filter: blur(14px) saturate(160%);
-  color: #ffffff;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.4), 0 0 0 1px rgba(0, 0, 0, 0.35), 0 8px 18px -6px rgba(0, 0, 0, 0.7);
+  /* One solid light disc on every cover, so it never picks up the art's color */
+  background: #f6f5f2;
+  color: #121518;
+  box-shadow: 0 0 0 0.5px rgb(0 0 0 / 0.16), 0 6px 16px -6px rgb(0 0 0 / 0.55);
   opacity: 0;
   transform: translateY(6px) scale(0.96);
   cursor: pointer;
@@ -1267,7 +1288,20 @@ html[data-theme="daylight"] .album-card:focus-visible .album-art-box {
   transform: none;
 }
 .album-card-play:hover,
-.feature-play:hover { transform: scale(1.07) !important; }
+.feature-play:hover { transform: scale(1.07) !important; background: #ffffff; }
+/* Touch screens: a tap leaves :hover stuck on the last card, which lifted that one cover out
+ * of line with its row. Covers stay still there, and the grid carries no play discs: a tap
+ * opens the album, whose Play sits right at the top. */
+@media (hover: none) {
+  .album-card:hover .album-art-box,
+  html[data-theme="daylight"] .album-card:hover .album-art-box,
+  .feature-tile:hover .feature-art {
+    transform: none;
+    box-shadow: var(--art-depth), inset 0 0 0 1px var(--hairline);
+  }
+  .album-art-scrim,
+  .album-card-play { display: none; }
+}
 .album-card-title {
   margin-top: 12px;
   font-size: 14px;
@@ -1855,7 +1889,7 @@ body:not(.has-track) .bottom-scrim { background: linear-gradient(180deg, transpa
     inset 0 0 6px 1px color-mix(in srgb, var(--glaze-hue) var(--g-inner), transparent),
     var(--glaze-bounce),
     var(--glaze-edge),
-    0 18px 40px -18px rgb(0 0 0 / 0.65);
+    var(--glaze-drop);
 }
 /* The record's light spilling into the glass beside it */
 .dock::before {
@@ -2808,7 +2842,7 @@ body.queue-open .toast-host { right: min(436px, calc(100vw - 20px)); }
   .album-grid, .skeleton-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 22px 14px; }
   .artist-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 22px 12px; }
   .artist-avatar { font-size: 24px; }
-  .album-card-play { opacity: 1; transform: none; width: 38px; height: 38px; right: 8px; bottom: 8px; }
+  .album-card-play { width: 38px; height: 38px; right: 8px; bottom: 8px; }
   .feature-grid { grid-template-columns: 1fr; gap: 8px; }
   .feature-tile { padding: 8px 10px 8px 8px; }
   .feature-art { width: 56px; height: 56px; }
@@ -2871,16 +2905,18 @@ body.queue-open .toast-host { right: min(436px, calc(100vw - 20px)); }
     border-radius: 30px;
     background-color: var(--glaze-frost);
     background-image: linear-gradient(var(--glaze-fill), var(--glaze-fill));
-    backdrop-filter: blur(20px) saturate(140%);
-    -webkit-backdrop-filter: blur(20px) saturate(140%);
+    backdrop-filter: var(--glaze-blur);
+    -webkit-backdrop-filter: var(--glaze-blur);
     box-shadow:
-      inset 0 1px 0 0 color-mix(in srgb, var(--glaze-hue) 10%, transparent),
-      inset 0 0 6px 1px color-mix(in srgb, var(--glaze-hue) 7%, transparent),
+      inset 0 1px 0 0 color-mix(in srgb, var(--glaze-hue) var(--g-ring), transparent),
+      inset 0 0 6px 1px color-mix(in srgb, var(--glaze-hue) var(--g-inner), transparent),
       var(--glaze-bounce),
       var(--glaze-edge),
-      0 18px 40px -18px rgb(0 0 0 / 0.7);
+      var(--glaze-drop);
   }
   .slab:has(> .dock[hidden]):has(> .mobile-tabs[hidden]) { display: none; }
+  /* Covers scroll right under the phone slab with no fade, so light glass keeps a firmer floor */
+  html[data-theme="daylight"] .slab { background-color: rgb(255 255 255 / 0.52); }
   :root { --dock-bg: transparent; }
   .dock {
     position: relative;
