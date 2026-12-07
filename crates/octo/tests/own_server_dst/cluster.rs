@@ -302,12 +302,13 @@ impl DstCluster {
     pub async fn add_song_alias(&self, old_id: &str, current_id: &str) {
         let old = old_id.to_string();
         let cur = current_id.to_string();
-        let now_ms = self.clock.now().timestamp_millis();
         self.library
             .write(move |ctx| {
+                let sk: i64 =
+                    ctx.query_row("SELECT sk FROM song WHERE id = ?1", params![cur], |r| r.get(0))?;
                 ctx.execute(
-                    "INSERT OR REPLACE INTO song_alias (old_id, current_id, created_utc) VALUES (?1, ?2, ?3)",
-                    params![old, cur, now_ms],
+                    "INSERT OR REPLACE INTO song_alias (id, sk) VALUES (?1, ?2)",
+                    params![old, sk],
                 )?;
                 Ok(())
             })

@@ -1360,8 +1360,8 @@ pub async fn run_concurrent_busy_storm_and_live_backup(seed: u64) {
             lib_a
                 .write(move |ctx| {
                     ctx.execute(
-                        "INSERT OR IGNORE INTO folder (id, lib, rel_path, mtime_ns) VALUES ('fl-storm', 1, 'storm', ?1)",
-                        params![now_ms],
+                        "INSERT OR IGNORE INTO folder (id, lib, rel_path, mtime_ns) VALUES ('fl-storm', 1, ?1, ?2)",
+                        params![b"storm".as_slice(), now_ms],
                     )?;
                     let fk: i64 = ctx.query_row("SELECT fk FROM folder WHERE id = 'fl-storm'", [], |r| r.get(0))?;
                     ctx.execute(
