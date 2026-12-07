@@ -181,7 +181,7 @@ pub fn resolve_live_generation_path(base_path: &Path) -> std::path::PathBuf {
     let Some(file_name) = base_path.file_name().and_then(|n| n.to_str()) else {
         return base_path.to_path_buf();
     };
-    let names = Names::from_db(file_name);
+    let names = Names::new(file_name);
     let gen_path = folder.join(names.gen_file());
     let Ok(bytes) = std::fs::read(&gen_path) else {
         return base_path.to_path_buf();
@@ -197,7 +197,7 @@ pub fn resolve_live_generation_path(base_path: &Path) -> std::path::PathBuf {
         .filter_map(|e| e.file_name().into_string().ok())
         .collect();
     let active = live(&names, Some(rec), &listing);
-    let candidate = folder.join(names.db_file(active));
+    let candidate = folder.join(names.file(active));
     if candidate.is_file() {
         candidate
     } else {

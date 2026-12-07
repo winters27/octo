@@ -125,38 +125,46 @@ struct Scan {
     stream_start: i64,
 }
 
-/// Streams only the 32-byte header fields of a FLAC `PICTURE` block via seek (never reading
-/// the megabytes of embedded JPEG/PNG payload) using the exact same wrapping-u32 bounds check as
-/// [`picture_parses`].
+/// Streams only the header fields of a FLAC `PICTURE` block via seek (never reading the
+/// megabytes of embedded JPEG/PNG payload) using the exact same wrapping-u32 and dlmalloc
+/// header-word semantics as [`picture_parses`].
 fn picture_parses_stream(s: &mut Stream<'_>, block_start: i64, block_length: u32) -> Res<bool> {
     if block_length < 32 {
         return Ok(false);
     }
     let size = block_length;
-    let read_u32_at = |s: &mut Stream<'_>, pos: u32| -> Res<Option<u32>> {
-        if pos > size - 4 {
-            return Ok(None);
+    let header = malloc_header(block_length as usize);
+    let read_u32_at = |s: &mut Stream<'_>, pos: u32| -> Res<u32> {
+        let end = pos.wrapping_add(4);
+        if end < pos && end <= size {
+            let end_usize = end as usize;
+            let mut word = [0u8; 4];
+            word[..4 - end_usize].copy_from_slice(&header[end_usize..]);
+            if end_usize > 0 {
+                s.seek_to(block_start);
+                let head = s.read_block(end_usize)?;
+                let n = head.len().min(end_usize);
+                word[4 - end_usize..4 - end_usize + n].copy_from_slice(&head[..n]);
+            }
+            return Ok(u32::from_be_bytes(word));
         }
+        if pos >= size {
+            return Ok(0);
+        }
+        let avail = (size - pos).min(4) as usize;
         s.seek_to(block_start + i64::from(pos));
-        let b = s.read_block(4)?;
-        if b.len() < 4 {
-            return Ok(None);
-        }
-        Ok(Some(bytes::to_u32(&b, 0, true)))
+        let b = s.read_block(avail)?;
+        Ok(bytes::to_u32(&b, 0, true))
     };
 
     let mut pos: u32 = 4;
-    let Some(mime_length) = read_u32_at(s, pos)? else {
-        return Ok(false);
-    };
+    let mime_length = read_u32_at(s, pos)?;
     pos = pos.wrapping_add(4);
     if pos.wrapping_add(mime_length).wrapping_add(24) > size {
         return Ok(false);
     }
     pos = pos.wrapping_add(mime_length);
-    let Some(description_length) = read_u32_at(s, pos)? else {
-        return Ok(false);
-    };
+    let description_length = read_u32_at(s, pos)?;
     pos = pos.wrapping_add(4);
     if pos.wrapping_add(description_length).wrapping_add(20) > size {
         return Ok(false);
@@ -164,9 +172,7 @@ fn picture_parses_stream(s: &mut Stream<'_>, block_start: i64, block_length: u32
     pos = pos.wrapping_add(description_length);
     // Width, height, color depth and color count.
     pos = pos.wrapping_add(16);
-    let Some(data_length) = read_u32_at(s, pos)? else {
-        return Ok(false);
-    };
+    let data_length = read_u32_at(s, pos)?;
     pos = pos.wrapping_add(4);
     Ok(pos.wrapping_add(data_length) <= size)
 }

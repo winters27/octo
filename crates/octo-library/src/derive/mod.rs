@@ -72,11 +72,37 @@ fn sorted_keys(value: &Value) -> Value {
     }
 }
 
+/// Subset of [`NavidromeSettings`] that affects compiled [`Mappings`]. Comparing only these
+/// fields lets parallel workers reuse the same `Arc<Mappings>` even when unrelated settings
+/// such as `artist_joiner` change, without re-serializing JSON per track.
+#[derive(Debug, Clone, PartialEq)]
+struct MappingsSettings {
+    artist_split_exceptions: Vec<String>,
+    genre_separators: String,
+    tags: Value,
+}
+
+impl MappingsSettings {
+    fn from_settings(settings: &NavidromeSettings) -> Self {
+        Self {
+            artist_split_exceptions: settings.artist_split_exceptions.clone(),
+            genre_separators: settings.genre_separators.clone(),
+            tags: settings.tags.clone(),
+        }
+    }
+
+    fn matches(&self, settings: &NavidromeSettings) -> bool {
+        self.artist_split_exceptions == settings.artist_split_exceptions
+            && self.genre_separators == settings.genre_separators
+            && self.tags == settings.tags
+    }
+}
+
 /// Navidrome's derivation. The mappings built from the settings are kept under a read-heavy lock
 /// so parallel scan workers never serialize on a mutex or re-hash settings JSON per track.
 #[derive(Debug, Default)]
 pub struct NavidromeDeriver {
-    cache: RwLock<Option<(NavidromeSettings, Arc<Mappings>)>>,
+    cache: RwLock<Option<(MappingsSettings, Arc<Mappings>)>>,
 }
 
 impl NavidromeDeriver {
@@ -88,14 +114,14 @@ impl NavidromeDeriver {
         {
             let guard = self.cache.read().unwrap_or_else(PoisonError::into_inner);
             if let Some((cached, built)) = guard.as_ref()
-                && cached == settings
+                && cached.matches(settings)
             {
                 return Arc::clone(built);
             }
         }
         let built = Arc::new(Mappings::build(settings));
         let mut guard = self.cache.write().unwrap_or_else(PoisonError::into_inner);
-        *guard = Some((settings.clone(), Arc::clone(&built)));
+        *guard = Some((MappingsSettings::from_settings(settings), Arc::clone(&built)));
         built
     }
 }

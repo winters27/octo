@@ -405,11 +405,12 @@ fn a_deadline_during_a_read_stops_it_as_a_deadline() {
 
 #[test]
 fn a_deadline_stops_a_long_block_read_part_way() {
-    // fLaC and the STREAMINFO block of no-tags.flac, marked as not the last block, then a picture
-    // block that claims 16 MB, which the file holds.
+    // fLaC and the STREAMINFO block of no-tags.flac, marked as not the last block, then a
+    // VORBIS_COMMENT block (0x84) that claims 16 MB, which must be read and therefore trips
+    // the chunked deadline check part-way.
     let mut bytes = test_file("taglib-tests", "no-tags.flac")[..42].to_vec();
     bytes[4] &= 0x7f;
-    bytes.extend_from_slice(&[0x86, 0xff, 0xff, 0xff]);
+    bytes.extend_from_slice(&[0x84, 0xff, 0xff, 0xff]);
     bytes.resize(bytes.len() + 0x00ff_ffff, 0);
     let len = bytes.len() as u64;
     let budget = ParseBudget::new();
@@ -422,6 +423,27 @@ fn a_deadline_stops_a_long_block_read_part_way() {
     assert!(
         file.read < 4 << 20,
         "{} bytes read after the deadline passed",
+        file.read
+    );
+}
+
+#[test]
+fn a_large_flac_picture_block_is_validated_by_seeking_without_reading_payload() {
+    // fLaC + STREAMINFO + a 16 MB PICTURE block (0x86): metadata scan validates only the
+    // header fields via seek and skips megabytes of embedded image payload.
+    let mut bytes = test_file("taglib-tests", "no-tags.flac")[..42].to_vec();
+    bytes[4] &= 0x7f;
+    bytes.extend_from_slice(&[0x86, 0xff, 0xff, 0xff]);
+    bytes.resize(bytes.len() + 0x00ff_ffff, 0);
+    let len = bytes.len() as u64;
+    let budget = ParseBudget::new();
+    let mut file = Trip::new(bytes, 2 << 20, || {});
+    let _ = RustExtractor::new(None)
+        .extract(&mut file, &LibPath::from_text("big-art.flac"), len, &budget)
+        .expect("large picture block parses via header seek");
+    assert!(
+        file.read < 4096,
+        "expected header-only picture validation (<4 KB read), read {} bytes",
         file.read
     );
 }
