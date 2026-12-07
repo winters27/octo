@@ -472,7 +472,7 @@ mod tests {
         let auth_bytes = auth_res.into_body().collect().await.expect("body").to_bytes();
         let auth_json: Value = serde_json::from_slice(&auth_bytes).expect("json");
         assert_eq!(auth_json["username"], "owner");
-        assert_eq!(auth_json["role"], "owner");
+        assert_eq!(auth_json["role"], "Owner");
 
         // Wrong password returns 401 cleanly without touching Navidrome.
         let bad_req = Request::builder()
