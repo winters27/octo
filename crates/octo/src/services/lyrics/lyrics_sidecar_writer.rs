@@ -1020,7 +1020,11 @@ impl LyricsSidecarWriter {
             if !audio_path.exists() {
                 return Ok(false);
             }
-            let _share = LocksRef::from_unlocked(unlocked).write_share().await;
+            let _share = if self.write_gate.get().is_some() {
+                gate_parts.locks.write.read(unlocked.loan()).await
+            } else {
+                LocksRef::from_unlocked(unlocked).write_share().await
+            };
             let has = self.song_lyrics(audio_path);
             if has.place != SongLyricsPlace::None && !has.octos {
                 return Ok(false);

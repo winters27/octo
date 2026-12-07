@@ -1782,6 +1782,7 @@ async fn put_album_cover_rewrites_folder_cover_through_gated_fs_and_waits_for_jo
     let right = stripes(1200, false);
     let one = library.song("Discovery", "One More Time", Some(&wrong), Some(&wrong), false);
     let folder_cover = Path::new(&one).parent().expect("folder").join("cover.jpg");
+    std::fs::write(&folder_cover, &wrong).expect("folder cover");
     let pool_dir = tempfile::tempdir().expect("pool dir");
 
     let write_gate = crate::services::library::library_write_gate::LibraryWriteGate::new();

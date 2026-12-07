@@ -381,7 +381,7 @@ async fn a_second_action_on_the_same_song_is_skipped_while_the_first_runs() {
     let download = f.next_download().await;
 
     // The rating worker, the playlist worker or the weekly upgrade asking at the same time.
-    let second = tokio::time::timeout(Duration::from_secs(10), executor.apply(wrong_version()))
+    let second = tokio::time::timeout(Duration::from_secs(10), executor.apply(better_quality()))
         .await
         .expect("in time")
         .expect("an outcome");
@@ -588,6 +588,7 @@ async fn a_failure_after_the_replacement_moved_in_does_not_undo_it() {
     reveal(&download, &f.staged(&flac(), ".flac"))
         .await
         .expect("admitted");
+    until(|| f.action().revealed_path.is_some()).await;
     assert_eq!(
         f.action().revealed_path.as_deref().map(get_full_path),
         Some(get_full_path(&f.revealed()))

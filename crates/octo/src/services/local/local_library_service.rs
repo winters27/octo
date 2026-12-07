@@ -534,6 +534,9 @@ impl LocalLibraryService {
     /// Attaches the placement gate bundle and spawns the initial mappings load in its own outer
     /// loop. Safe to call more than once; only the first call starts the initial load.
     pub fn start_initial_load(&self, gate: GateParts) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
         if self.core.gate_parts.set(gate.clone()).is_err() {
             return;
         }

@@ -3187,7 +3187,7 @@ fn beside(path: &str, name: &str) -> PathBuf {
 }
 
 /// The folder under the staging folder that holds the records of moves under way.
-const REPLACING_FOLDER: &str = "replacing";
+pub(super) const REPLACING_FOLDER: &str = "replacing";
 
 /// How the old file of a replace is named while the new one moves in, and (with `.new`) the new
 /// one while it is copied across file systems: dot names, which Navidrome and the tidy never read.

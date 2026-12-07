@@ -1311,6 +1311,8 @@ impl SyncGate {
     async fn wait_entered(&self, count: usize) {
         loop {
             let notified = self.entered.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.entered_count.load(std::sync::atomic::Ordering::Acquire) >= count {
                 return;
             }
@@ -1718,6 +1720,8 @@ async fn failed_load_returns_at_once_reloads_single_flight_and_recovers() {
         async move {
             loop {
                 let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if count.load(std::sync::atomic::Ordering::Acquire) >= target {
                     return;
                 }

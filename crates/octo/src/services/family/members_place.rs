@@ -32,7 +32,7 @@ use crate::app::AppState;
 use crate::services::common::MusicFolder;
 use crate::services::common::folder_token::{MarkerRead, ProofTimes, look_within, read_marker_file_now};
 use crate::services::gate::check::{GateCancel, TargetSet};
-use crate::services::gate::gated_fs::{self, GatedFsError, PassSet, RootFileError, Target, UNROOTED};
+use crate::services::gate::gated_fs::{self, GatedFsError, PassSet, RootFileError};
 use crate::services::gate::outer_loop::{Exit, LoopOutcome};
 
 /// Where members' music lived before `Auto`: a `/members` volume of its own.
@@ -489,16 +489,20 @@ async fn keep_out_of_library(state: &AppState, path: &str) {
     }
 }
 
-/// Makes the folder and writes a probe file in it, routing gated paths through
-/// `state.placement_gate` and custom unrooted paths through `gate::unrooted`.
+/// Makes the folder and writes a probe file in it. Paths under `Target::MusicRoot` (such as
+/// `<music>/.octo-family`) gate on `Target::MusicRoot` alone without escalating to `Target::Pool`
+/// before the pool marker exists; standalone custom pool roots outside `Target::MusicRoot` run
+/// the bootstrap writability check directly before `mark_pool()`.
 async fn check_writable(state: &AppState, path: &str) -> FamilyResult<()> {
     let root = PathBuf::from(path);
-    let target = if mode_of(path) == PlaceMode::NextToMusic {
-        Some(Target::MusicRoot)
-    } else {
-        state.placement_gate.root_of(&root)
-    };
-    if let Some(target) = target {
+    let music = music_root(&state.music_folder);
+    let under_music = mode_of(path) == PlaceMode::NextToMusic
+        || (!music.is_empty() && {
+            let norm_root = gated_fs::normalize_lexical(&root);
+            let norm_music = gated_fs::normalize_lexical(Path::new(&music));
+            !norm_root.escaped && !norm_music.escaped && norm_root.path.starts_with(&norm_music.path)
+        });
+    if under_music {
         let gate = std::sync::Arc::clone(&state.placement_gate);
         let gate_inner = std::sync::Arc::clone(&gate);
         let outcome = gate
@@ -508,12 +512,12 @@ async fn check_writable(state: &AppState, path: &str) -> FamilyResult<()> {
                     gate_inner
                         .outer_loop(
                             &mut unlocked,
-                            TargetSet::single(target),
+                            TargetSet::music_root(),
                             &GateCancel::none(),
                             &mut (),
                             |_locks, passes, ()| {
                                 let root = root.clone();
-                                let child_passes = passes.for_child();
+                                let child_passes = passes.for_music_root_bootstrap();
                                 Box::pin(async move {
                                     tokio::task::spawn_blocking(move || -> Result<(), GatedFsError> {
                                         let _ = gated_fs::create_dir_all(&child_passes, &root)?;
@@ -546,23 +550,28 @@ async fn check_writable(state: &AppState, path: &str) -> FamilyResult<()> {
         };
     }
 
-    let _allow = UNROOTED.allow(&root);
-    let written = gated_fs::unrooted(&root, |root| -> io::Result<()> {
-        std::fs::create_dir_all(root)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o775))?;
-        }
-        let probe = root.join(format!(
-            ".octo-write-probe-{}",
-            hex::encode(rand::random::<[u8; 6]>())
-        ));
-        std::fs::write(&probe, b"octo")?;
-        std::fs::remove_file(&probe)
-    })
-    .await;
+    let root_clone = root.clone();
+    let written = tokio::task::spawn_blocking(move || check_writable_standalone_pool(&root_clone))
+        .await
+        .map_err(|e| writable_conflict(path, e))?;
     written.map_err(|e| writable_conflict(path, e))
+}
+
+/// Bootstraps standalone custom members folder writability before `mark_pool()` writes the pool
+/// marker.
+fn check_writable_standalone_pool(root: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(root)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o775))?;
+    }
+    let probe = root.join(format!(
+        ".octo-write-probe-{}",
+        hex::encode(rand::random::<[u8; 6]>())
+    ));
+    std::fs::write(&probe, b"octo")?;
+    std::fs::remove_file(&probe)
 }
 
 fn writable_conflict(path: &str, err: impl std::fmt::Display) -> FamilyError {

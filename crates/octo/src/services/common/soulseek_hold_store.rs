@@ -2668,7 +2668,7 @@ mod tests {
         )
         .expect("write marker");
 
-        let store = SoulseekHoldStore::new(Some(config.path()));
+        let store = SoulseekHoldStore::new(Some(config.path().join("holds.json")));
         let mut record = HeldAcquisition {
             kind: HeldKind::Track,
             provider: "deezer".into(),

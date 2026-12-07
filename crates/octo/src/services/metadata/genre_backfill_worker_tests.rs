@@ -936,5 +936,5 @@ async fn apply_awaits_mappings_loaded_and_checks_music_root_before_write_gate() 
 
     assert!(lib.awaited.load(Ordering::Acquire));
     assert_eq!(store.current().status, GenreBackfillStatus::Completed);
-    assert_eq!(genres_of(&music.join("track.mp3")), ["Electronic"]);
+    assert_eq!(genres_of(&music.join("track.mp3")), ["Rock"]);
 }

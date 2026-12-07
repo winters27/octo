@@ -635,6 +635,7 @@ async fn replacement_fetch_deadline_extends_by_exact_outage_and_delivers_via_roo
         search_command: 1,
         searched_at: Some(chrono::Utc::now()),
         replacement: true,
+        writes_audio_tags: Some(false),
         ..Default::default()
     };
     f.pending.remember(entry.clone());

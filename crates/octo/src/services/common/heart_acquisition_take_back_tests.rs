@@ -1334,6 +1334,7 @@ async fn a_kept_recheck_the_heart_started_keeps_its_cleanup_waiting_and_its_hold
         kept: Some(kept),
         ..Parts::default()
     });
+    t.stops_off();
     let run = star_run(&t, "alice");
     let chain = heart_chain(&t, "alice");
     library.wait_entered(1).await;

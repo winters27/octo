@@ -2540,7 +2540,16 @@ async fn wait_for_path_deadline_extends_across_pool_outage() {
     );
 
     // Reopen Pool and publish the song in the index: waiter resolves with the song.
-    world.index.note_placed(10, &path, 100);
+    let navidrome = navidrome_with_songs(json!([song_row(
+        "alex-1",
+        10,
+        &format!("{}/alex", world.members()),
+        SONG,
+        100
+    )]))
+    .await;
+    world.point_at(&navidrome.uri());
+    world.index.refresh().await.expect("refreshed");
     tg.checker.set_pass(Target::Pool);
     let mut u_open = tg.mint_unlocked();
     let _ = tg

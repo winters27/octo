@@ -279,6 +279,11 @@ const ALLOWED_SCOPED_FUNCTIONS: &[(&str, &str)] = &[
         "services/lyrics/lyrics_sidecar_writer.rs",
         "LyricsSidecarWriter::write_file",
     ),
+    // Bootstraps standalone members folder writability before pool marker is written.
+    (
+        "services/family/members_place.rs",
+        "check_writable_standalone_pool",
+    ),
     ("services/own_library/service.rs", "open_music_root_dir"),
     (
         "services/own_library/service.rs",

@@ -4315,6 +4315,7 @@ impl AppState {
         );
         if let Some(base) = &acquisition.base_download {
             base.resume_album_walks();
+            base.recover_replacements_at_start();
         }
         let library_actions = LibraryActions::build(
             &settings,

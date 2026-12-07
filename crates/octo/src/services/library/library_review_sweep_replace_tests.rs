@@ -1652,6 +1652,8 @@ async fn review_sweep_keeps_song_unchecked_and_asks_no_question_on_folder_unavai
     let settings = store(AppSettings {
         library_actions: LibraryActionSettings {
             enabled: true,
+            dry_run: false,
+            keep_replaced_originals: true,
             review_enabled: true,
             review_sweep_per_hour: 60,
             review_sweep_auto_replace: true,
@@ -1671,6 +1673,7 @@ async fn review_sweep_keeps_song_unchecked_and_asks_no_question_on_folder_unavai
         },
         subsonic: SubsonicSettings {
             admin_username: Some("admin".into()),
+            download_source: octo_core::settings::DownloadSource::SoulseekThenYouTube,
             ..Default::default()
         },
         ..Default::default()
@@ -1846,7 +1849,7 @@ async fn review_sweep_awaits_mappings_loaded_before_enumerating() {
         external_provider: "soulseek".into(),
         external_id: "kept-1".into(),
         local_path: slash_root(&song_path),
-        proof_mark: Some("kept as heard".into()),
+        proof_mark: Some("as heard (video)".into()),
         ..Default::default()
     });
     loaded_tx.send(LoadState::Loaded);

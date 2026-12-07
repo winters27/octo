@@ -837,7 +837,7 @@ fn new_fields_round_trip_and_defaults_match_existing_fixture_and_numbers() {
         asker: "alice".into(),
         by_person: true,
         promised: true,
-        refused: true,
+        refused: false,
         waiting_for_folder: Some(Target::Pool),
         anyway: Some(AnywaySong {
             title: "Joga".into(),
@@ -853,15 +853,33 @@ fn new_fields_round_trip_and_defaults_match_existing_fixture_and_numbers() {
             id: "dl-99".into(),
         }),
     };
+    let refused_entry = LibraryActionEntry {
+        key: LibraryActionJournal::make_key(LibraryAction::Delete, "nd-refused", "10:21:refuse"),
+        action: LibraryAction::Delete,
+        navidrome_id: "nd-refused".into(),
+        state: StoredActionState::Failed,
+        detail: Some("Refused before running.".into()),
+        at_utc: at - chrono::Duration::seconds(1),
+        action_id: Some("act-0002".into()),
+        asker: "bob".into(),
+        by_person: true,
+        promised: false,
+        refused: true,
+        waiting_for_folder: None,
+        ..Default::default()
+    };
 
     {
         let journal = LibraryActionJournal::with_path(Some(path.clone()));
         journal.record(rich.clone());
+        journal.record(refused_entry.clone());
         journal.shutdown();
     }
     let reloaded = LibraryActionJournal::with_path(Some(path.clone()));
     let got = reloaded.recent(10);
-    assert_eq!(got, vec![rich]);
+    assert_eq!(got.len(), 2);
+    assert!(got.contains(&rich));
+    assert!(got.contains(&refused_entry));
     reloaded.shutdown();
 
     // Default-only entry produces no new JSON keys and matches the fixture byte for byte.
@@ -1356,7 +1374,7 @@ fn rename_license_refuses_stale_promise_and_tombstone_clears_after_save() {
     let p2_seq = journal.apply(Edit::Promise { id: id2.clone() }).seq;
     seam.hold_rename(true);
     journal.want_saved(p2_seq);
-    seam.wait_rename_entered(1);
+    seam.wait_rename_entered(2);
     assert_eq!(
         journal.ledger().refuse_unless_renaming(&id2, p2_seq),
         octo_action_driver::RefuseOutcome::MayBeSaved
@@ -1365,7 +1383,7 @@ fn rename_license_refuses_stale_promise_and_tombstone_clears_after_save() {
     // Held in publish (rename already landed on disk): still MayBeSaved.
     seam.hold_publish(true);
     seam.release_rename();
-    seam.wait_publish_entered(1);
+    seam.wait_publish_entered(2);
     assert_eq!(
         journal.ledger().refuse_unless_renaming(&id2, p2_seq),
         octo_action_driver::RefuseOutcome::MayBeSaved

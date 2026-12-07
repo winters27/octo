@@ -98,6 +98,10 @@ fn missing_from(document: &Value) -> Vec<String> {
         if section == "OwnLibrary" && document.get("OwnLibrary").is_none() {
             continue;
         }
+        // And Gate timings, once changed from defaults or saved.
+        if section == "Gate" && document.get("Gate").is_none() {
+            continue;
+        }
         for name in names {
             // The family notices are listed with the Family section.
             if name.starts_with("NotifyFamily") && document.get("Family").is_none() {

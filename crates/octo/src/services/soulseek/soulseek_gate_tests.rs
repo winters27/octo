@@ -379,6 +379,7 @@ async fn gated_with(root: &Root, source: DownloadSource, peers: Vec<Peer>, optio
             rejected,
             settings,
             reviews,
+            _preview_dir: None,
             _server: server,
         },
         rig,

@@ -303,6 +303,12 @@ fn an_edited_file_is_read_again() {
     let mut file = TagFile::open(&path).expect("open");
     file.set_album(Some("After, longer"));
     file.save().expect("saved");
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .expect("open")
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2))
+        .expect("mtime");
     assert_eq!(
         read_layout_tags(&path).and_then(|t| t.album).as_deref(),
         Some("After, longer")

@@ -770,7 +770,9 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("temp dir");
         let root = dir.path().join("music");
+        let pool = dir.path().join("pool");
         std::fs::create_dir_all(root.join("Artist")).expect("music dir");
+        std::fs::create_dir_all(&pool).expect("pool dir");
         let song = root.join("Artist/Song.flac");
         std::fs::write(&song, [7u8; 64]).expect("song written");
 
@@ -817,7 +819,7 @@ mod tests {
         settings.set_raw("Library:DownloadPath", Some(&root.to_string_lossy()));
 
         let exec = executor(&settings, Extras::default());
-        let checker = Arc::new(ScriptedChecker::new(root.clone(), dir.path().join("pool")));
+        let checker = Arc::new(ScriptedChecker::new(root.clone(), pool));
         checker.set_wait(Target::MusicRoot, "The music folder is not answering.", false);
         exec.gate_parts().gate.set_checker(checker.clone());
 

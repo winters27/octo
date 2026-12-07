@@ -808,11 +808,11 @@ impl PrefetchService {
         if !settings.enabled {
             return Some("Off".to_string());
         }
-        if self.stopped(settings) {
-            return Some("Waiting for someone to play something".to_string());
-        }
         if self.music_folder_parked() {
             return Some("Waiting for the music folder".to_string());
+        }
+        if self.stopped(settings) {
+            return Some("Waiting for someone to play something".to_string());
         }
         if self.parts.settings.current().subsonic.download_on_play_at_start() {
             return None;

@@ -495,6 +495,16 @@ pub enum JudgeOutcome {
     TakenBack,
 }
 
+/// Outcome of [`PlacementGate::judge_error_with_passes`], carrying the fresh [`PassSet`] on pass
+/// so callers that continue running can reuse it without another `point_one` check.
+#[derive(Debug)]
+pub enum JudgeWithPasses {
+    Pass(anyhow::Error, PassSet),
+    GateClosed(WaitAnswer),
+    Cancelled,
+    TakenBack,
+}
+
 /// Outcome returned by a [`TargetChecker`] implementation for one target check.
 #[derive(Debug)]
 pub enum CheckVerdict {
@@ -971,9 +981,10 @@ impl GateDeadline {
             .saturating_duration_since(Instant::now())
     }
 
-    /// True only when the target is currently open and the extended deadline has elapsed.
+    /// True only when the target is not known to be waiting and the extended deadline has elapsed.
     pub fn is_expired(&self) -> bool {
-        self.gate.last_answer(self.target).is_open() && Instant::now() >= self.effective_deadline()
+        !matches!(self.gate.last_answer(self.target), LastAnswer::Wait { .. })
+            && Instant::now() >= self.effective_deadline()
     }
 
     /// Waits until the deadline expires (extending across any outages and awaiting the target
@@ -989,7 +1000,7 @@ impl GateDeadline {
             }
             let until = self.effective_deadline();
             if Instant::now() >= until {
-                if self.gate.last_answer(self.target).is_closed() {
+                if matches!(self.gate.last_answer(self.target), LastAnswer::Wait { .. }) {
                     match self
                         .gate
                         .await_free(unlocked, TargetSet::single(self.target), cancel)
@@ -1655,11 +1666,31 @@ impl PlacementGate {
         error: anyhow::Error,
         cancel: &GateCancel,
     ) -> JudgeOutcome {
+        match self
+            .judge_error_with_passes(unlocked, targets, error, cancel)
+            .await
+        {
+            JudgeWithPasses::Pass(error, _) => JudgeOutcome::Pass(error),
+            JudgeWithPasses::GateClosed(wait) => JudgeOutcome::GateClosed(wait),
+            JudgeWithPasses::Cancelled => JudgeOutcome::Cancelled,
+            JudgeWithPasses::TakenBack => JudgeOutcome::TakenBack,
+        }
+    }
+
+    /// Error rule returning the fresh [`PassSet`] alongside `error` when every target passed, so a
+    /// caller continuing to the next candidate can reuse the pass without a redundant check.
+    pub async fn judge_error_with_passes(
+        self: &Arc<Self>,
+        unlocked: &mut Unlocked,
+        targets: TargetSet,
+        error: anyhow::Error,
+        cancel: &GateCancel,
+    ) -> JudgeWithPasses {
         match self.check_targets(unlocked, targets, cancel).await {
-            Ok(Ok(_)) => JudgeOutcome::Pass(error),
-            Ok(Err(wait)) => JudgeOutcome::GateClosed(wait),
-            Err(CheckAbort::Cancelled) => JudgeOutcome::Cancelled,
-            Err(CheckAbort::TakenBack) => JudgeOutcome::TakenBack,
+            Ok(Ok(pass_set)) => JudgeWithPasses::Pass(error, pass_set),
+            Ok(Err(wait)) => JudgeWithPasses::GateClosed(wait),
+            Err(CheckAbort::Cancelled) => JudgeWithPasses::Cancelled,
+            Err(CheckAbort::TakenBack) => JudgeWithPasses::TakenBack,
         }
     }
 
@@ -2103,7 +2134,7 @@ impl PlacementGate {
     }
 
     #[cfg(test)]
-    pub(in crate::services::gate) fn is_probe_looping(&self, target: Target) -> bool {
+    pub(crate) fn is_probe_looping(&self, target: Target) -> bool {
         self.slot(target).core.lock().looping
     }
 

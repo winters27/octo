@@ -90,6 +90,7 @@ fn d_sub() -> String {
 async fn family(enabled: bool, alex: Alex, configure: impl FnOnce(&mut AppSettings)) -> Family {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().expect("a temp dir");
+    std::fs::create_dir_all(dir.path().join("members")).expect("members dir");
     let mut settings = AppSettings {
         subsonic: SubsonicSettings {
             url: Some(server.uri()),

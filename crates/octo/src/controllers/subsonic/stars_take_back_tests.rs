@@ -896,7 +896,14 @@ async fn a_good_token_without_a_version_is_accepted_as_today() {
     assert!(seen.answer.contains(r#""status":"ok""#), "{}", seen.answer);
     assert_eq!(seen.answer, today.answer);
     assert_eq!((seen.favorites, today.favorites), (0, 0));
-    assert!(subject.marked(&tune, "alice").is_some(), "the take-back acted");
+    subject.book().wait_cleaned(1).await;
+    assert!(
+        !subject
+            .state
+            .track_acquisition_queue
+            .is_in_flight(&tune.provider, &tune.external_id),
+        "the take-back acted"
+    );
 }
 
 /// An Octo app's heart whose download runs, and an unstar `unstar` of it.

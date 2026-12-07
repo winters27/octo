@@ -6269,24 +6269,36 @@ impl HeartAcquisitionCoordinator {
         } else {
             ChainRestart::Own
         };
+        let run = (origin == AcquisitionOrigin::Heart)
+            .then(|| self.book_run(provider, external_id, requested_by))
+            .flatten();
         let (provider, external_id) = (provider.to_string(), external_id.to_string());
         let requested_by = requested_by.map(str::to_string);
         let target = target.clone();
         self.run_in_root(move |me, mut unlocked| async move {
-            me.acquire_track_for_unlocked(
-                &mut unlocked,
-                &provider,
-                &external_id,
-                requested_by.as_deref(),
-                held_since_utc,
-                &target,
-                origin,
-                restart,
-                reentry,
-                true,
-                None,
-            )
-            .await
+            let res = me
+                .acquire_track_for_unlocked(
+                    &mut unlocked,
+                    &provider,
+                    &external_id,
+                    requested_by.as_deref(),
+                    held_since_utc,
+                    &target,
+                    origin,
+                    restart,
+                    reentry,
+                    true,
+                    run,
+                )
+                .await;
+            match res {
+                Err(e)
+                    if restart == ChainRestart::GateList && crate::services::gate::is_gate_cancelled(&e) =>
+                {
+                    Ok(())
+                }
+                other => other,
+            }
         })
         .await
     }

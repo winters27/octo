@@ -132,6 +132,41 @@ impl Respond for ScriptedSlskd {
         if method == "DELETE" && path.starts_with("/api/v0/searches/") {
             return ResponseTemplate::new(204);
         }
+        if method == "POST" && path == "/api/v0/transfers/downloads/batches" {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            let user = body
+                .get("username")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let job_dir = body
+                .get("options")
+                .and_then(|o| o.get("destination"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            self.enqueues.lock().push(user.clone());
+            if self.land_on_enqueue.load(Ordering::SeqCst) && !job_dir.is_empty() {
+                let folder = self.root.join(&job_dir);
+                let _ = std::fs::create_dir_all(&folder);
+                let _ = std::fs::write(folder.join("01 - Song.flac"), &self.payload);
+            }
+            let tid = format!("tid-{user}");
+            return json_resp(
+                &json!({
+                    "batch": {
+                        "transfers": [{
+                            "id": tid,
+                            "username": user,
+                            "filename": "Artist/Album/01 - Song.flac",
+                            "size": self.payload.len() as i64
+                        }]
+                    },
+                    "failures": []
+                }),
+                201,
+            );
+        }
         if method == "POST" && path.starts_with("/api/v0/transfers/downloads/") {
             let user = path
                 .trim_start_matches("/api/v0/transfers/downloads/")

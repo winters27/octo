@@ -342,7 +342,10 @@ fn every_restore_route_calls_the_one_restore() {
             include_str!("../../controllers/admin/health_versions.rs"),
         ),
     ] {
-        assert!(source.contains("edits.restore("), "{route}");
+        assert!(
+            source.contains("edits.restore(") || source.contains("edits.restore_unlocked("),
+            "{route}"
+        );
         assert!(!source.contains("quarantine.restore("), "{route}");
     }
 }

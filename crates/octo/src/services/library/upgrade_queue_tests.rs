@@ -1618,10 +1618,24 @@ async fn background_better_quality_waits_on_closed_root_and_finishes_on_reopen()
 
     let journal_path = config.join("library-actions.json");
     let journal = Arc::new(LibraryActionJournal::with_path(Some(journal_path.clone())));
+    let acq_queue = Arc::new(crate::services::common::TrackAcquisitionQueue::new());
+    let consumer_stop = CancellationToken::new();
+    let consumer = {
+        let acq_queue = Arc::clone(&acq_queue);
+        let stop = consumer_stop.clone();
+        tokio::spawn(async move {
+            while let Some(req) = acq_queue.dequeue(&stop).await {
+                acq_queue.release(&req);
+                req.completion
+                    .try_set_error(anyhow::anyhow!("no replacement found"));
+            }
+        })
+    };
     let exec = executor(
         &settings,
         Extras {
             journal: Some(journal.clone()),
+            queue: Some(acq_queue),
             ..Default::default()
         },
     );
@@ -1689,5 +1703,7 @@ async fn background_better_quality_waits_on_closed_root_and_finishes_on_reopen()
         UpgradeStates::WAITING,
         "reopened root advances the waiting upgrade job"
     );
+    consumer_stop.cancel();
+    let _ = consumer.await;
     journal.shutdown();
 }

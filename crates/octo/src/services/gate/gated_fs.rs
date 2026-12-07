@@ -1484,6 +1484,30 @@ impl PassSet {
         }
     }
 
+    /// Forks a child pass set scoped solely to `Target::MusicRoot` (ignoring any `Target::Pool`
+    /// prefix nested inside the music root). Used when bootstrapping the pool root folder inside
+    /// `MusicRoot` before the pool marker exists.
+    pub(crate) fn for_music_root_bootstrap(&self) -> Self {
+        let music_pass = self.passes[Target::MusicRoot.index()]
+            .as_ref()
+            .map(GatePass::duplicate_for_child);
+        let music_root = music_pass
+            .as_ref()
+            .map(|p| p.root().to_path_buf())
+            .or_else(|| self.roots.path_for(Target::MusicRoot).map(Path::to_path_buf));
+        Self {
+            passes: [music_pass, None],
+            roots: Roots {
+                music: music_root,
+                pool: None,
+            },
+            declared: Some([true, false]),
+            extra_unrooted: self.extra_unrooted.clone(),
+            ops: Arc::clone(&self.ops),
+            violations: self.violations.clone(),
+        }
+    }
+
     pub fn get(&self, target: Target) -> Option<&GatePass> {
         self.passes[target.index()].as_ref()
     }

@@ -1077,6 +1077,7 @@ struct Walk {
     settings: Arc<SettingsStore>,
     /// What downloads asked about in Review, once Review is switched on in `settings`.
     reviews: Arc<AskedReviews>,
+    _preview_dir: Option<tempfile::TempDir>,
     _server: MockServer,
 }
 
@@ -1321,6 +1322,7 @@ async fn build_all(
         rejected,
         settings,
         reviews,
+        _preview_dir: None,
         _server: server,
     }
 }
@@ -2941,13 +2943,14 @@ impl crate::services::prefetch::PreviewSource for SteadyPreview {
 /// A walk keeping preview copies, whose first song plays `OLD_VIDEO` while `NEW_VIDEO` waits,
 /// with a copy of the old video made.
 async fn waiting_walk(root: &Root) -> (Walk, String, Arc<PreviewCopies>) {
+    let preview_dir = tempfile::tempdir().expect("preview temp dir");
     let copies = PreviewCopies::new(
-        root.0.path().join("previews"),
+        preview_dir.path().to_path_buf(),
         Arc::new(SteadyPreview),
         octo_core::common::Clock::system(),
         || 0,
     );
-    let walk = build_full_copies(
+    let mut walk = build_full_copies(
         root,
         false,
         DownloadSource::Soulseek,
@@ -2957,6 +2960,7 @@ async fn waiting_walk(root: &Root) -> (Walk, String, Arc<PreviewCopies>) {
         |_| Arc::new(|_: &str| Vec::new()),
     )
     .await;
+    walk._preview_dir = Some(preview_dir);
     let id = walk.songs[0].external_id.clone().expect("an id");
     walk.registry.set_you_tube_id(&id, OLD_VIDEO);
     assert!(walk.registry.set_pending_video(&id, OLD_VIDEO, NEW_VIDEO, None));

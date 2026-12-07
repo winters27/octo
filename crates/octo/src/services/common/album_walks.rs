@@ -245,10 +245,8 @@ impl AlbumWalks {
                         );
                     }
                     let mut copies = io.list_bad_copies(path);
-                    if copies.is_empty()
-                        && let Some(name) = bad_path.file_name().and_then(|n| n.to_str())
-                    {
-                        copies.push(name.to_string());
+                    if copies.is_empty() {
+                        copies.push(bad_path.to_string_lossy().into_owned());
                     }
                     state.status = AlbumWalksStatus::BadFile { copies };
                 }

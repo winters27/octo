@@ -30,8 +30,9 @@ mod test_kit_tests;
 
 pub use check::{
     CheckAbort, CheckAnswer, CheckVerdict, DeadlineEnd, DefaultTargetChecker, GateCancel, GateCancelled,
-    GateDeadline, GateOptions, JudgeOutcome, LastAnswer, PlacementGate, PlayAnswer, PlayResolved, PlayWait,
-    PointOneOutcome, PointOnePass, ReadAnswers, TargetChecker, TargetSet, WaitAnswer, is_gate_cancelled,
+    GateDeadline, GateOptions, JudgeOutcome, JudgeWithPasses, LastAnswer, PlacementGate, PlayAnswer,
+    PlayResolved, PlayWait, PointOneOutcome, PointOnePass, ReadAnswers, TargetChecker, TargetSet, WaitAnswer,
+    is_gate_cancelled,
 };
 pub use gated_fs::{
     CommittedPass, CreateAccess, DirEntryInfo, EntryKind, FileId, FileOps, FileStat, GateAccess, GatePass,

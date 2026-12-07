@@ -3325,11 +3325,16 @@ async fn point_two_stale_before_folders_retries_with_zero_disk_writes() {
 async fn point_two_stale_mid_folders_queues_leftovers_and_cleans_on_reopen() {
     use crate::services::gate::check::{GateCancel, PointOneOutcome, TargetSet};
     use crate::services::gate::gated_fs::{self, Target};
-    use crate::services::gate::test_kit::TestGate;
+    use crate::services::gate::test_kit::{ManualProbeSleeper, TestGate};
 
     let music = TempDir::new().expect("music temp");
     let pool = TempDir::new().expect("pool temp");
-    let tg = TestGate::new(music.path(), pool.path());
+    let tg = TestGate::with_settings(
+        music.path(),
+        pool.path(),
+        AppSettings::default(),
+        Some(Arc::new(ManualProbeSleeper::new())),
+    );
     let mut unlocked = tg.mint_unlocked();
     let passes = match tg
         .gate
@@ -3377,12 +3382,17 @@ async fn point_two_stale_mid_folders_queues_leftovers_and_cleans_on_reopen() {
 async fn leftover_cleanup_waits_for_write_job_then_runs_when_job_ends() {
     use crate::services::gate::check::{GateCancel, PointOneOutcome, TargetSet};
     use crate::services::gate::gated_fs::{self, Target};
-    use crate::services::gate::test_kit::TestGate;
+    use crate::services::gate::test_kit::{ManualProbeSleeper, TestGate};
     use crate::services::library::library_write_gate::LibraryWriteGate;
 
     let music = TempDir::new().expect("music temp");
     let pool = TempDir::new().expect("pool temp");
-    let tg = TestGate::new(music.path(), pool.path());
+    let tg = TestGate::with_settings(
+        music.path(),
+        pool.path(),
+        AppSettings::default(),
+        Some(Arc::new(ManualProbeSleeper::new())),
+    );
     let write_gate = LibraryWriteGate::new();
     write_gate.set_gate_parts(tg.parts());
 
@@ -3440,11 +3450,16 @@ async fn leftover_cleanup_waits_for_write_job_then_runs_when_job_ends() {
 async fn commit_move_post_steps_succeed_after_late_epoch_bump() {
     use crate::services::gate::check::{GateCancel, PointOneOutcome, TargetSet};
     use crate::services::gate::gated_fs::{self, Target};
-    use crate::services::gate::test_kit::TestGate;
+    use crate::services::gate::test_kit::{ManualProbeSleeper, TestGate};
 
     let music = TempDir::new().expect("music temp");
     let pool = TempDir::new().expect("pool temp");
-    let tg = TestGate::new(music.path(), pool.path());
+    let tg = TestGate::with_settings(
+        music.path(),
+        pool.path(),
+        AppSettings::default(),
+        Some(Arc::new(ManualProbeSleeper::new())),
+    );
     let mut unlocked = tg.mint_unlocked();
     let passes = match tg
         .gate
@@ -3494,11 +3509,16 @@ async fn commit_move_post_steps_succeed_after_late_epoch_bump() {
 async fn replace_same_song_undo_move_restores_backup_after_epoch_bump_without_overwriting() {
     use crate::services::gate::check::{GateCancel, PointOneOutcome, TargetSet};
     use crate::services::gate::gated_fs::{self, Target};
-    use crate::services::gate::test_kit::TestGate;
+    use crate::services::gate::test_kit::{ManualProbeSleeper, TestGate};
 
     let music = TempDir::new().expect("music temp");
     let pool = TempDir::new().expect("pool temp");
-    let tg = TestGate::new(music.path(), pool.path());
+    let tg = TestGate::with_settings(
+        music.path(),
+        pool.path(),
+        AppSettings::default(),
+        Some(Arc::new(ManualProbeSleeper::new())),
+    );
     let mut unlocked = tg.mint_unlocked();
     let passes = match tg
         .gate
@@ -3583,7 +3603,12 @@ async fn reveal_replacement_stale_pass_leaves_staged_file_and_makes_no_folders()
             &song,
             &asked(&song),
             &staged.to_string_lossy(),
-            &handoff(Path::new(&original), Arc::new(|_| Box::pin(async { None })), None),
+            &ReplacementHandoff::new(
+                original,
+                octo_media::tags::KeptIdentity::default(),
+                Arc::new(|_| Box::pin(async { None })),
+                None,
+            ),
         )
         .await;
     assert!(
@@ -3716,7 +3741,14 @@ async fn startup_recovery_recovers_music_first_then_pool_when_pool_opens() {
     )
     .expect("write pool rec");
 
-    let tg = TestGate::new(music.path(), pool.path());
+    let tg = TestGate::with_settings(
+        music.path(),
+        pool.path(),
+        AppSettings::default(),
+        Some(Arc::new(
+            crate::services::gate::test_kit::ManualProbeSleeper::new(),
+        )),
+    );
     tg.checker.set_wait(Target::Pool, "pool unmounted", false);
 
     let harness = build(

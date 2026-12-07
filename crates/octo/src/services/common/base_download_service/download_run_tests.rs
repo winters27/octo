@@ -23,7 +23,7 @@ use octo_gate_ticket::{RootSend, RootSignal, root_channel};
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use super::test_support::{TestBackend, catalog, run_download_internal};
+use super::test_support::{TEST_ALBUM, TestBackend, catalog, run_download_internal};
 use super::*;
 use crate::services::common::album_heart_store::{AlbumHeart, AlbumHeartStore};
 use crate::services::common::album_walks::{AlbumWalks, WalkTakeBackHook};
@@ -51,7 +51,7 @@ fn test_song(id: &str, album_id: Option<&str>) -> Song {
         title: format!("Track {id}"),
         artist: "Artist".into(),
         album: "Album".into(),
-        album_id: album_id.map(|a| format!("ext-test-album-{a}")),
+        album_id: album_id.map(|a| format!("{TEST_ALBUM}{a}")),
         external_provider: Some("test".into()),
         external_id: Some(id.into()),
         ..Default::default()
@@ -1151,6 +1151,11 @@ async fn download_awaits_library_loaded_holding_nothing_before_transfer() {
     std::fs::write(&existing, crate::services::test_support::mp3()).expect("existing");
 
     let slow_lib = Arc::new(SlowLoadLibrary::new());
+    slow_lib
+        .inner
+        .files
+        .lock()
+        .push(("1".into(), existing.to_string_lossy().into_owned()));
     slow_lib
         .inner
         .register_downloaded_song(&test_song("1", None), &existing.to_string_lossy())

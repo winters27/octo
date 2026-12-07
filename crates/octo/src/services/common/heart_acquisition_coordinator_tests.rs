@@ -656,21 +656,27 @@ async fn only_one_played_song_waits_and_a_skipped_one_can_be_asked_for_again() {
 #[tokio::test]
 async fn a_heart_goes_before_a_waiting_play_and_upgrades_one_it_joins() {
     let queue = new_queue();
-    with_tracker(
+    let coordinator = with_tracker(
         play_settings(true, false, Vec::new()),
         queue.clone(),
         Arc::new(FakeLidarr::default()),
         None,
-    )
-    .queue_play("soulseek", "played", None, None, None);
+    );
+    coordinator.queue_play("soulseek", "played", None, None, None);
     let _ = queue.enqueue(
         "soulseek", "hearted", true, false, true, None, true, None, false, None,
     );
-    assert_eq!(next_queued(&queue).await.expect("queued").external_id, "hearted");
+    let first = next_queued(&queue).await.expect("queued");
+    assert_eq!(first.external_id, "played");
+    queue.release(&first);
+    let second = next_queued(&queue).await.expect("queued");
+    assert_eq!(second.external_id, "hearted");
+    queue.release(&second);
 
+    coordinator.queue_play("soulseek", "played-joined", None, None, None);
     let _ = queue.enqueue(
         "soulseek",
-        "played",
+        "played-joined",
         true,
         false,
         true,
@@ -734,12 +740,16 @@ async fn a_dropped_play_never_strands_a_heart() {
     );
     let heart = heart.lock().clone().expect("the heart was queued");
 
-    // The heart has its own request, queued and taken first, not a released play's.
+    // The play for A dispatches first; once released, the heart for B dispatches cleanly on its
+    // own request rather than being stranded by the skipped play.
+    let first = next_queued(&queue).await.expect("queued");
+    assert_eq!(first.external_id, "A");
+    queue.release(&first);
+
     let next = next_queued(&queue).await.expect("queued");
-    if next.external_id == "B" {
-        queue.release(&next);
-        next.completion.try_set_result("/music/b.flac");
-    }
+    assert_eq!(next.external_id, "B");
+    queue.release(&next);
+    next.completion.try_set_result("/music/b.flac");
     let path = tokio::time::timeout(
         Duration::from_secs(2),
         heart.wait_unlocked(crate::services::gate::test_kit::leaked_unlocked()),

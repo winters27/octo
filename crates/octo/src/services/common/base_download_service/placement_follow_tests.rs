@@ -192,28 +192,45 @@ impl Rig {
     }
 
     fn with_family(family: Option<Arc<dyn FamilyPlacement>>) -> Rig {
-        Rig::with(family, None)
+        Rig::with_members_path(family, None, None)
+    }
+
+    fn with_family_at(family: Option<Arc<dyn FamilyPlacement>>, members_path: PathBuf) -> Rig {
+        Rig::with_members_path(family, None, Some(members_path))
     }
 
     /// The rig, with the library's write gate when one is given.
     fn with_gate(write_gate: Option<LibraryWriteGate>) -> Rig {
-        Rig::with(None, write_gate)
+        Rig::with_members_path(None, write_gate, None)
     }
 
     fn with(family: Option<Arc<dyn FamilyPlacement>>, write_gate: Option<LibraryWriteGate>) -> Rig {
+        Rig::with_members_path(family, write_gate, None)
+    }
+
+    fn with_members_path(
+        family: Option<Arc<dyn FamilyPlacement>>,
+        write_gate: Option<LibraryWriteGate>,
+        members_path: Option<PathBuf>,
+    ) -> Rig {
         let dir = tempfile::tempdir().expect("a temp dir");
         let pending = Arc::new(LidarrPendingAlbums::new(None));
         let library = Arc::new(FakeLocalLibrary::default());
         let tracker = Arc::new(AcquisitionTracker::new(None, Clock::system()));
-        let harness = build(
-            dir.path(),
-            AppSettings {
-                subsonic: SubsonicSettings {
-                    folder_structure: FolderStructure::Organized,
-                    ..Default::default()
-                },
+        let mut settings = AppSettings {
+            subsonic: SubsonicSettings {
+                folder_structure: FolderStructure::Organized,
                 ..Default::default()
             },
+            ..Default::default()
+        };
+        if let Some(members) = members_path {
+            settings.family.enabled = true;
+            settings.family.members_path = members.to_string_lossy().into_owned();
+        }
+        let harness = build(
+            dir.path(),
+            settings,
             Some(Arc::new(Library(library.clone()))),
             None,
             DownloadServices {
@@ -811,11 +828,13 @@ async fn a_kept_copy_gives_way_to_a_proven_file_the_library_records_for_someone_
 #[tokio::test]
 async fn a_family_copy_lands_only_for_the_members_whose_gate_did_not_pass_lidarrs_file() {
     let dir = tempfile::tempdir().expect("a temp dir");
+    let members_dir = dir.path().join("members");
+    std::fs::create_dir_all(members_dir.join(".pool")).expect("pool dir");
     let pool = Arc::new(Pool {
         root: format!("{}/members/.pool", slashed(&dir.path().to_string_lossy())),
         placed: Mutex::new(Vec::new()),
     });
-    let rig = Rig::with_family(Some(pool.clone()));
+    let rig = Rig::with_family_at(Some(pool.clone()), members_dir);
     let pool_root = pool.root.clone();
     let held = rig.held_teardrop(&["alice", "bob"], Some(&pool_root)).await;
     assert!(

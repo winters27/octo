@@ -1898,13 +1898,16 @@ impl MusicRootChecker for OwnLibraryService {
             }
         }
 
-        // Step 6: fallback to `rows::sample_present(conn, lib, 8)` on a reader connection when
-        // the store has rows.
+        // Step 6: fallback to `rows::sample_present_excluding(conn, lib, 8, &exclude)` on a reader
+        // connection when the store has rows, skipping paths already checked in Step 5.
         if snap.has_rows
             && let (Some(store), Some(lib)) = (store_opt, lib_opt)
         {
+            let exclude = seen_paths.clone();
             let sample = store
-                .read(move |conn| Ok(rows::sample_present(conn, lib, 8).unwrap_or_default()))
+                .read(move |conn| {
+                    Ok(rows::sample_present_excluding(conn, lib, 8, &exclude).unwrap_or_default())
+                })
                 .await
                 .unwrap_or_default();
             for witness in &sample {

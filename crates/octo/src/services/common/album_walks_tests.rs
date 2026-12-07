@@ -122,7 +122,12 @@ async fn corrupt_file_copies_aside_as_bad_and_reports_bad_file() {
     match store.status() {
         AlbumWalksStatus::BadFile { copies } => {
             assert_eq!(copies.len(), 1);
-            assert!(copies[0].starts_with("album-walks.json.bad-"));
+            assert!(
+                std::path::Path::new(&copies[0])
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("album-walks.json.bad-"))
+            );
         }
         other => panic!("expected BadFile, got {other:?}"),
     }

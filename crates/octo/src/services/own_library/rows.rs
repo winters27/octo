@@ -4,7 +4,7 @@
 //! refresh.
 //! Every function runs inside the caller's write transaction.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use octo_library::LibPath;
 use octo_library::facts::{ArtistCredit, SongFacts};
@@ -910,6 +910,18 @@ pub fn sample_present(
     lib: i64,
     limit: usize,
 ) -> Result<Vec<super::meta::Witness>, LibraryError> {
+    let empty = HashSet::new();
+    sample_present_excluding(conn, lib, limit, &empty)
+}
+
+/// Like [`sample_present`], excluding any paths already checked before spreading up to `limit`
+/// witnesses across top-level folders.
+pub fn sample_present_excluding(
+    conn: &Connection,
+    lib: i64,
+    limit: usize,
+    exclude: &HashSet<LibPath>,
+) -> Result<Vec<super::meta::Witness>, LibraryError> {
     if limit == 0 {
         return Ok(Vec::new());
     }
@@ -931,6 +943,10 @@ pub fn sample_present(
                 mtime_ns: row.get(2)?,
             })
         })?
+        .filter_map(|item| match item {
+            Ok(witness) if exclude.contains(&witness.path) => None,
+            other => Some(other),
+        })
         .collect::<rusqlite::Result<_>>()?;
     Ok(super::proof::spread_n(&rows, limit))
 }

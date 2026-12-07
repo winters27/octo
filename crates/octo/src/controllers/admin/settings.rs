@@ -14,9 +14,10 @@ use octo_core::common::dotnet::{is_blank, ordinal_ignore_case_key, utf16_len};
 use octo_core::common::layout::Layout;
 use octo_core::json::dom::Node;
 use octo_core::settings::{
-    AnimatedArtMode, FamilySettings, FolderStructure, GenreMatchMode, JsonObject, LastFmUserSession,
-    LibraryAction, LibraryActionSettings, ListeningSettings, LyricsSaveTo, OwnLibrarySettings, PrefetchScope,
-    PrefetchSettings, SettingsWriteError, SpotiflacSettings, SubsonicSettings,
+    AnimatedArtMode, FamilySettings, FolderStructure, GateSettings, GenreMatchMode, JsonObject,
+    LastFmUserSession, LibraryAction, LibraryActionSettings, ListeningSettings, LyricsSaveTo,
+    OwnLibrarySettings, PrefetchScope, PrefetchSettings, SettingsWriteError, SpotiflacSettings,
+    SubsonicSettings,
 };
 use std::collections::HashSet;
 use tracing::{error, info, warn};
@@ -746,6 +747,23 @@ pub fn effective_document(state: &AppState, raw_config: bool) -> JsonObject {
                 ("RacyWindowMs", n_num(own.racy_window_ms)),
                 ("WatchdogMs", n_num(own.watchdog_ms)),
                 ("ParseDeadlineMs", n_num(own.parse_deadline_ms)),
+            ]),
+        );
+    }
+    let gate = &current.gate;
+    if *gate != GateSettings::default() || file.keys().any(|key| key.eq_ignore_ascii_case("Gate")) {
+        doc.insert(
+            "Gate".into(),
+            n_obj([
+                ("PlacementCheckMs", n_num(gate.placement_check_ms)),
+                ("GateProbeStartMs", n_num(gate.gate_probe_start_ms)),
+                ("GateProbeCapMs", n_num(gate.gate_probe_cap_ms)),
+                ("PlayStreakMax", n_num(gate.play_streak_max)),
+                ("ActionPatienceMs", n_num(gate.action_patience_ms)),
+                ("PromiseSaveMs", n_num(gate.promise_save_ms)),
+                ("JournalTickMs", n_num(gate.journal_tick_ms)),
+                ("ConfigWatchdogMs", n_num(gate.config_watchdog_ms)),
+                ("PanicNoteWaitMs", n_num(gate.panic_note_wait_ms)),
             ]),
         );
     }

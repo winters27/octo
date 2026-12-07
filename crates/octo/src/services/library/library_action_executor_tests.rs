@@ -958,6 +958,7 @@ impl PressFixture {
             },
             library_actions: LibraryActionSettings {
                 enabled: true,
+                dry_run: false,
                 allowed_users: vec!["alice".into(), "bob".into()],
                 actions: vec![
                     LibraryActionDefinition {
@@ -1151,6 +1152,8 @@ async fn press_while_closed_returns_folder_unavailable_or_pending_and_finishes_o
         .set_wait(Target::MusicRoot, "music folder still offline", false);
     hold.release();
     let _ = fx.sleeper.wait_next_sleep().await;
+    until(|| fx.journal.recent(10).first().and_then(|r| r.waiting_for_folder) == Some(Target::MusicRoot))
+        .await;
     let parked_rows = fx.journal.recent(10);
     assert_eq!(parked_rows.len(), 1);
     assert!(parked_rows[0].promised);
@@ -2628,6 +2631,7 @@ impl PressFixture {
 
         let mut library_actions = LibraryActionSettings {
             enabled: true,
+            dry_run: false,
             allowed_users: vec!["alice".into(), "bob".into()],
             actions: vec![
                 LibraryActionDefinition {

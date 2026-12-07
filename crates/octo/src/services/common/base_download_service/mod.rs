@@ -132,9 +132,10 @@ use crate::services::cover_art::DownloadCoverResolver;
 use crate::services::family::FamilyPlacement;
 use crate::services::fingerprint::MusicBrainzClient;
 use crate::services::gate::{
-    CheckAbort, Exit, GateCancel, GateCancelled, GateParts, GatePass, GatedFsError, JudgeOutcome, Locks,
-    LocksRef, PassSet, PlacementGate, PointOneOutcome, PointOnePass, ReadAnswers, RootFileError, RootMatch,
-    Target, TargetSet, Unlocked, WaitAnswer, WakeTicket, gated_fs, is_gate_cancelled,
+    CheckAbort, Exit, GateCancel, GateCancelled, GateParts, GatePass, GatedFsError, JudgeOutcome,
+    JudgeWithPasses, Locks, LocksRef, PassSet, PlacementGate, PointOneOutcome, PointOnePass, ReadAnswers,
+    RootFileError, RootMatch, Target, TargetSet, Unlocked, WaitAnswer, WakeTicket, gated_fs,
+    is_gate_cancelled,
 };
 use crate::services::i_download_service::{
     Ahead, AudioStream, DirectStreamInfo, IDownloadService, StreamPlay,
@@ -1539,14 +1540,30 @@ impl BaseDownloadService {
                 error!("Failed to create directory: {dir}: {e}");
             }
         }
-        service.recover_replacements_at_start();
         service
     }
 
     /// Puts right, once Octo starts, every replace of a library file a stop left half done, under
-    /// the gate's share and the placement lock through the placement gate. Every placement runs
-    /// recovery too before moving a file.
-    fn recover_replacements_at_start(&self) {
+    /// the gate's share and the placement lock through the placement gate. Only spawns when a
+    /// Tokio runtime is active and the staging folder actually holds pending replacement records.
+    pub(crate) fn recover_replacements_at_start(&self) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let records = self.staging_folder().join(placement::REPLACING_FOLDER);
+        let has_pending = std::fs::read_dir(&records)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.ends_with(".json") || name.ends_with(".json.tmp")
+            });
+        if !has_pending {
+            return;
+        }
         let _ = self.spawn_recover_replacements();
     }
 
@@ -1975,6 +1992,12 @@ impl BaseDownloadService {
                                 DownloadGateClosed::from_wait(wait, song_id, owner, false, None).into()
                             );
                         }
+                        if let Some(parked_err) =
+                            self.resolve_parked_record(&song_id, owner, targets, &options)
+                        {
+                            drop(wait);
+                            return Err(parked_err);
+                        }
                         return Err(self.park_or_close_on_wait(wait, &song_id, owner, record.take()));
                     }
                     PointOneOutcome::Cancelled => {
@@ -2063,20 +2086,21 @@ impl BaseDownloadService {
                 }
                 LockedStep::CandidateJudge(err) => {
                     // Judge the candidate's file error holding no gated lock. At width above 1
-                    // `state.transfer_slot` stays held across `judge_error` and drops immediately
-                    // before parking or stopping if the root is closed or the run ends.
+                    // `state.transfer_slot` stays held across `judge_error_with_passes` and drops
+                    // immediately before parking or stopping if the root is closed or the run ends.
                     match self
                         .gate_parts
                         .gate
-                        .judge_error(unlocked, targets, err, &cancel)
+                        .judge_error_with_passes(unlocked, targets, err, &cancel)
                         .await
                     {
-                        JudgeOutcome::Pass(_) => {
+                        JudgeWithPasses::Pass(_, fresh_passes) => {
                             if let Some(dl) = state.download.as_mut() {
                                 dl.judged = Some(Judged::Pass);
                             }
+                            next_passes = Some(fresh_passes);
                         }
-                        JudgeOutcome::GateClosed(wait) => {
+                        JudgeWithPasses::GateClosed(wait) => {
                             state.transfer_slot = None;
                             if options.prefetch {
                                 if let Some(guard) = record.take() {
@@ -2093,14 +2117,14 @@ impl BaseDownloadService {
                             }
                             return Err(self.park_or_close_on_wait(wait, &song_id, owner, record.take()));
                         }
-                        JudgeOutcome::Cancelled => {
+                        JudgeWithPasses::Cancelled => {
                             state.transfer_slot = None;
                             if let Some(guard) = record.take() {
                                 guard.remove();
                             }
                             return Err(GateCancelled::new().into());
                         }
-                        JudgeOutcome::TakenBack => {
+                        JudgeWithPasses::TakenBack => {
                             state.transfer_slot = None;
                             if let Some(guard) = record.take() {
                                 guard.remove();
@@ -2242,7 +2266,7 @@ impl BaseDownloadService {
     ///   target.
     /// - Otherwise returns a follower-ticket [`DownloadGateClosed`] bound to the parked record's
     ///   `park_round`.
-    fn resolve_parked_record(
+    pub(crate) fn resolve_parked_record(
         &self,
         song_id: &str,
         owner: RunOwner,
@@ -2581,7 +2605,12 @@ impl BaseDownloadService {
                         _ => {}
                     }
                 }
-                LockedStep::Error(err)
+                match err.downcast::<Exit>() {
+                    Ok(Exit::Stale(target)) => LockedStep::Retry(Exit::Stale(target)),
+                    Ok(Exit::NeedsGate(target)) => LockedStep::Retry(Exit::NeedsGate(target)),
+                    Ok(Exit::Judge(inner)) => LockedStep::Error(inner),
+                    Err(err) => LockedStep::Error(err),
+                }
             }
         }
     }
@@ -2676,6 +2705,17 @@ impl BaseDownloadService {
             file_exists(path)
                 && (!flac_only || (is_flac_path(path) && !family.is_some_and(|f| f.made_from_lossy(path))))
         };
+
+        // If another non-prefetch download of this song is already in progress, wait on it before
+        // running `already_downloaded` / `for_owner` so racing callers never promote a pool copy
+        // concurrently with the active download.
+        if !is_cache && !options.prefetch && self.is_in_progress(song_id) {
+            info!("Download already in progress for {song_id}, waiting...");
+            *permit = None;
+            return Ok(Some(LockedStep::WaitRecord {
+                pool_members: state.pool_members.clone(),
+            }));
+        }
 
         // Check if already downloaded (skipped for cache mode, which checks the cache folder).
         // A replacement is always a fresh file: an existing one is what is being replaced.
@@ -3171,7 +3211,12 @@ impl BaseDownloadService {
                         .enter_with_app(cancellation_token, app_token)
                         .await
                     {
-                        Ok(acquired) => state.transfer_slot = Some(acquired),
+                        Ok(acquired) => {
+                            state.transfer_slot = Some(acquired);
+                            if let Some(stale) = first_stale_target(passes, self.targets_for(options)) {
+                                return Ok(Some(LockedStep::Retry(Exit::Stale(stale))));
+                            }
+                        }
                         Err(_) => {
                             if app_token.is_cancelled() {
                                 return Err(GateCancelled::new().into());
@@ -3226,7 +3271,6 @@ impl BaseDownloadService {
         {
             context.place(external_id, song);
         }
-        Self::ensure_on_disk_with_pass(passes, &landed_path)?;
         if options.place.keep_anyway
             && let Some(song) = state.song.as_mut()
         {
@@ -3253,10 +3297,10 @@ impl BaseDownloadService {
                 }
             };
             *permit = Some(acquired);
-            if let Some(stale) = first_stale_target(passes, self.targets_for(options)) {
-                *permit = None;
-                return Ok(Some(LockedStep::Retry(Exit::Stale(stale))));
-            }
+        }
+        if let Some(stale) = first_stale_target(passes, self.targets_for(options)) {
+            *permit = None;
+            return Ok(Some(LockedStep::Retry(Exit::Stale(stale))));
         }
         Ok(None)
     }
@@ -3291,6 +3335,8 @@ impl BaseDownloadService {
             return Err(anyhow::Error::new(moved));
         }
 
+        Self::ensure_on_disk_with_pass(passes, &landed_path)?;
+
         if !state.extension_checked {
             let extension_fix = self.fix_landed_extension(&landed_path, external_provider, external_id);
             if let Some(fix) = &extension_fix {
@@ -3301,6 +3347,17 @@ impl BaseDownloadService {
             state.extension_checked = true;
         }
 
+        let landed_unrooted = matches!(
+            passes.roots().match_path(Path::new(&landed_path)),
+            RootMatch::Outside { .. }
+        )
+        .then(|| {
+            passes
+                .for_child()
+                .with_unrooted_paths([PathBuf::from(&landed_path)])
+        });
+        let finish_passes = landed_unrooted.as_ref().unwrap_or(passes);
+
         let song = state.song.as_mut().expect("song populated before finish");
         // Asked for a real FLAC copy: anything else, or a FLAC the spectrum check found was made
         // from lossy audio, is thrown away rather than kept.
@@ -3309,7 +3366,7 @@ impl BaseDownloadService {
                 "'{} - {}' had to be a real FLAC copy, and {landed_path} is not one; discarding it",
                 song.artist, song.title
             );
-            if let Err(err) = gated_fs::remove_file(passes, Path::new(&landed_path))
+            if let Err(err) = gated_fs::remove_file(finish_passes, Path::new(&landed_path))
                 && (err.is_stale()
                     || err.is_needs_gate()
                     || err.as_root_file().is_some_and(RootFileError::is_lost_disk))
@@ -3396,8 +3453,13 @@ impl BaseDownloadService {
         let ahead_folder = state.ahead_folder.as_deref();
         let mut placement = match (&options.replacement, pool_root, ahead_folder) {
             (_, _, Some(folder)) => {
-                match self.place_ahead_with_pass(passes, &landed_path, folder, external_provider, external_id)
-                {
+                match self.place_ahead_with_pass(
+                    finish_passes,
+                    &landed_path,
+                    folder,
+                    external_provider,
+                    external_id,
+                ) {
                     Ok(path) => Placement::new(path, false),
                     Err(Exit::Judge(err)) => return Err(err),
                     Err(exit) => {
@@ -3409,7 +3471,7 @@ impl BaseDownloadService {
             (None, None, None) => match self
                 .place_or_hold_with_pass(
                     locks,
-                    passes,
+                    finish_passes,
                     song,
                     requested,
                     &landed_path,
@@ -3429,7 +3491,7 @@ impl BaseDownloadService {
             (None, Some(root), None) => match self
                 .place_or_hold_with_pass(
                     locks,
-                    passes,
+                    finish_passes,
                     song,
                     requested,
                     &landed_path,
@@ -3446,7 +3508,7 @@ impl BaseDownloadService {
                     return Ok(LockedStep::Retry(exit));
                 }
             },
-            (Some(_), _, None) => match self.stage_replacement_with_pass(passes, &landed_path) {
+            (Some(_), _, None) => match self.stage_replacement_with_pass(finish_passes, &landed_path) {
                 Ok(placed) => placed,
                 Err(Exit::Judge(err)) => return Err(err),
                 Err(exit) => {

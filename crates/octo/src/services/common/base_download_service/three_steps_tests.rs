@@ -279,12 +279,16 @@ async fn run_one(
     .await
 }
 
-fn write_staged_file(passes: &PassSet, root: &Path, name: &str, bytes: &[u8]) -> String {
+fn try_write_staged_file(passes: &PassSet, root: &Path, name: &str, bytes: &[u8]) -> anyhow::Result<String> {
     let incoming = root.join(".octo-incoming");
-    gated_fs::create_dir_all(passes, &incoming).expect("incoming dir");
+    gated_fs::create_dir_all(passes, &incoming).map_err(GatedFsError::into_anyhow)?;
     let file = incoming.join(name);
-    gated_fs::write(passes, &file, bytes).expect("staged write");
-    file.to_string_lossy().into_owned()
+    gated_fs::write(passes, &file, bytes).map_err(GatedFsError::into_anyhow)?;
+    Ok(file.to_string_lossy().into_owned())
+}
+
+fn write_staged_file(passes: &PassSet, root: &Path, name: &str, bytes: &[u8]) -> String {
+    try_write_staged_file(passes, root, name, bytes).expect("staged file write")
 }
 
 /// A `flac_only` download that receives a transcode drops before placement when the music root
@@ -765,12 +769,12 @@ async fn three_steps_wait_drops_transfer_slot_before_parking() {
                     self.b_entered.notify_waiters();
                     self.b_release.notified().await;
                     let passes = download.passes.as_ref().expect("child pass");
-                    Ok(write_staged_file(passes, &self.root, "b.flac", b"fLaC"))
+                    try_write_staged_file(passes, &self.root, "b.flac", b"fLaC")
                 }
                 _ => {
                     self.c_entered.notify_waiters();
                     let passes = download.passes.as_ref().expect("child pass");
-                    Ok(write_staged_file(passes, &self.root, "c.flac", b"fLaC"))
+                    try_write_staged_file(passes, &self.root, "c.flac", b"fLaC")
                 }
             }
         }
@@ -875,7 +879,7 @@ async fn three_steps_stale_after_transfer_reenters_finish_without_retransfer() {
             let passes = download.passes.as_ref().expect("child pass");
             let staged = write_staged_file(passes, &self.root, "landed.flac", b"fLaC");
             // Bump the lease epoch after writing the staged file so Finish's first op hits Stale.
-            self.gate.trust_lowered(Target::MusicRoot);
+            self.gate.bump_epoch_for_tests(Target::MusicRoot);
             Ok(staged)
         }
     }
@@ -972,7 +976,7 @@ async fn three_steps_for_owner_none_cached_and_racing_requests_transfer_once() {
         root: PathBuf,
         transfers: AtomicUsize,
         entered: Arc<Notify>,
-        release: Arc<Notify>,
+        release: watch::Receiver<bool>,
     }
     #[async_trait]
     impl DownloadBackend for SlowTransferBackend {
@@ -993,22 +997,28 @@ async fn three_steps_for_owner_none_cached_and_racing_requests_transfer_once() {
         ) -> anyhow::Result<String> {
             self.transfers.fetch_add(1, Ordering::SeqCst);
             self.entered.notify_waiters();
-            self.release.notified().await;
+            let mut release = self.release.clone();
+            let _ = release.wait_for(|ready| *ready).await;
             let passes = download.passes.as_ref().expect("child pass");
-            Ok(write_staged_file(passes, &self.root, "shared.flac", b"fLaC"))
+            try_write_staged_file(passes, &self.root, "shared.flac", b"fLaC")
         }
     }
 
-    let harness = Arc::new(harness_with_ops(AppSettings::default(), None));
+    let mut settings = AppSettings::default();
+    settings.soulseek.parallel_downloads = 2;
+    let harness = Arc::new(harness_with_ops(settings, None));
+    let concurrency = Arc::new(DownloadConcurrency::new(Arc::clone(&harness.settings)));
+    concurrency.prove();
     let family = Arc::new(CountingFamily {
         pool_root: harness.pool.path().to_string_lossy().into_owned(),
         for_owner_calls: AtomicUsize::new(0),
     });
+    let (release_tx, release_rx) = watch::channel(false);
     let backend = Arc::new(SlowTransferBackend {
         root: harness.music.path().to_path_buf(),
         transfers: AtomicUsize::new(0),
         entered: Arc::new(Notify::new()),
-        release: Arc::new(Notify::new()),
+        release: release_rx,
     });
     let (base, _, local_library) = build_service(
         &harness,
@@ -1016,6 +1026,7 @@ async fn three_steps_for_owner_none_cached_and_racing_requests_transfer_once() {
         Arc::clone(&backend) as Arc<dyn DownloadBackend>,
         |s| {
             s.family = Some(Arc::clone(&family) as Arc<dyn FamilyPlacement>);
+            s.concurrency = Some(Arc::clone(&concurrency));
         },
     );
 
@@ -1029,6 +1040,8 @@ async fn three_steps_for_owner_none_cached_and_racing_requests_transfer_once() {
         .push(("1".to_string(), existing.to_string_lossy().into_owned()));
 
     let first_entered = backend.entered.notified();
+    tokio::pin!(first_entered);
+    first_entered.as_mut().enable();
     let t1 = {
         let h = Arc::clone(&harness);
         let b = Arc::clone(&base);
@@ -1037,14 +1050,16 @@ async fn three_steps_for_owner_none_cached_and_racing_requests_transfer_once() {
     first_entered.await;
 
     // A second racing request for the same song joins the in-flight download rather than starting
-    // a second transfer.
+    // a second transfer or calling `for_owner` again.
     let t2 = {
         let h = Arc::clone(&harness);
         let b = Arc::clone(&base);
         tokio::spawn(async move { run_one(&h, &b, "1", DownloadOptions::default()).await })
     };
-    tokio::task::yield_now().await;
-    backend.release.notify_waiters();
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    let _ = release_tx.send(true);
 
     let p1 = t1.await.expect("join 1").expect("first ok");
     let p2 = t2.await.expect("join 2").expect("second ok");
@@ -1056,7 +1071,7 @@ async fn three_steps_for_owner_none_cached_and_racing_requests_transfer_once() {
     assert_eq!(
         family.for_owner_calls.load(Ordering::SeqCst),
         1,
-        "for_owner None miss was recorded and not repeated on retry"
+        "for_owner None miss was recorded and not repeated on racing request"
     );
     assert!(!p1.is_empty() && !p2.is_empty());
 }
@@ -1156,7 +1171,7 @@ async fn finish_detects_moved_root_before_touching_old_path() {
             // Move MusicRoot to a new folder before Finish begins.
             self.music_folder.set_for_tests(&self.new_root);
             self.checker.move_root(Target::MusicRoot, self.new_root.clone());
-            self.gate.trust_lowered(Target::MusicRoot);
+            self.gate.bump_epoch_for_tests(Target::MusicRoot);
             Ok(staged)
         }
     }

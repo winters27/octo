@@ -120,16 +120,22 @@ async fn plays_go_before_stars_up_to_play_streak_max() {
     star(&fresh, "s1", "sam");
     star(&fresh, "s2", "alex");
     for n in 1..=4 {
-        let p = fresh
-            .try_enqueue_play(
-                "deezer",
-                &format!("p{n}"),
-                DownloadSource::YouTube,
-                Some("alex"),
-                None,
-            )
-            .expect("queued");
-        let _ = p;
+        let _ = fresh.enqueue_as(
+            Some(AcquisitionOrigin::Play),
+            Vec::new(),
+            &AcquisitionTarget::Shared,
+            false,
+            "deezer",
+            &format!("p{n}"),
+            false,
+            false,
+            true,
+            Some(DownloadSource::YouTube),
+            false,
+            Some("alex"),
+            false,
+            None,
+        );
     }
     let seq = order(&fresh, 6).await;
     assert_eq!(seq, ["p1", "p2", "p3", "s1", "p4", "s2"]);
@@ -1902,18 +1908,22 @@ async fn unheart_between_wait_and_park_insert_ends_taken_back() {
 
     // Case B: a play joined by a heart parks, then the heart unhearts leaving only the play ->
     // dropped with QueueGateClosed (plays never sit parked alone).
-    let play_req = queue
-        .try_enqueue_play(
-            "deezer",
-            "play-plus-heart",
-            DownloadSource::Soulseek,
-            Some("bob"),
-            None,
-        )
-        .expect("play queued");
-    let _heart_join = star(&queue, "play-plus-heart", "alice");
+    let play_comp = queue.enqueue(
+        "deezer",
+        "play-plus-heart",
+        false,
+        false,
+        true,
+        Some(DownloadSource::Soulseek),
+        false,
+        Some("bob"),
+        false,
+        None,
+    );
+    let heart_join = star(&queue, "play-plus-heart", "alice");
+    assert!(play_comp.same_as(&heart_join));
     let joined = queue.dequeue(&cancel).await.expect("dequeued");
-    assert!(Arc::ptr_eq(&joined, &play_req));
+    assert!(joined.completion.same_as(&play_comp));
     let level_sig = joined.completion.level_signal();
     let parked_sig = joined.completion.parked_signal();
 

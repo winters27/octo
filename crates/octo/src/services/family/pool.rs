@@ -1586,49 +1586,8 @@ impl FamilyPool {
         let Some(pool_arc) = self.arc() else {
             return PoolMoveOutcome::GateCancelled;
         };
-        let parts = self.gate_parts();
-        match parts
-            .gate
-            .outer_loop(
-                unlocked,
-                TargetSet::both(),
-                cancel,
-                &mut (),
-                |locks, passes, ()| {
-                    let pool_arc = Arc::clone(&pool_arc);
-                    let song = song.to_string();
-                    Box::pin(async move {
-                        pool_arc
-                            .whole_child(locks, passes, move |pool, lock_only, child_passes| async move {
-                                let lref = LocksRef::from_lock_only(&lock_only);
-                                pool.copy_shown_where_link_was_not_in_part(lref, &child_passes, &song)
-                                    .await
-                            })
-                            .await
-                    })
-                },
-            )
-            .await
-        {
-            LoopOutcome::Done(fell_back) => PoolMoveOutcome::Done(fell_back),
-            LoopOutcome::JudgedError(err) => {
-                warn!("FAMILY could not verify link support for {song}: {err}");
-                PoolMoveOutcome::Done(false)
-            }
-            LoopOutcome::GateClosed(wait) => PoolMoveOutcome::GateClosed(wait),
-            LoopOutcome::GateCancelled => PoolMoveOutcome::GateCancelled,
-            LoopOutcome::TakenBack => PoolMoveOutcome::TakenBack,
-        }
-    }
-
-    async fn copy_shown_where_link_was_not_in_part(
-        &self,
-        locks: LocksRef<'_>,
-        passes: &PassSet,
-        song: &str,
-    ) -> Result<bool, Exit> {
         if self.links_seen() {
-            return Ok(false);
+            return PoolMoveOutcome::Done(false);
         }
         let counted = {
             let _records = self.records.lock();
@@ -1648,8 +1607,60 @@ impl FamilyPool {
         };
         let unshown = self.store.link_state().unshown;
         if !counted || unshown < UNSHOWN_LINKS_FOR_COPIES {
-            return Ok(false);
+            return PoolMoveOutcome::Done(false);
         }
+        let parts = self.gate_parts();
+        match parts
+            .gate
+            .outer_loop(
+                unlocked,
+                TargetSet::both(),
+                cancel,
+                &mut (),
+                |locks, passes, ()| {
+                    let pool_arc = Arc::clone(&pool_arc);
+                    Box::pin(async move {
+                        pool_arc
+                            .whole_child(locks, passes, move |pool, lock_only, child_passes| async move {
+                                let lref = LocksRef::from_lock_only(&lock_only);
+                                pool.probe_or_fall_back_to_copies_in_part(lref, &child_passes, unshown)
+                                    .await
+                            })
+                            .await
+                    })
+                },
+            )
+            .await
+        {
+            LoopOutcome::Done(fell_back) => PoolMoveOutcome::Done(fell_back),
+            LoopOutcome::JudgedError(err) => {
+                warn!("FAMILY could not verify link support for {song}: {err}");
+                PoolMoveOutcome::Done(false)
+            }
+            LoopOutcome::GateClosed(wait) => {
+                if wait.target == Target::Pool
+                    && self.store.list().is_empty()
+                    && !Path::new(&self.members_root()).is_dir()
+                {
+                    let _records = self.records.lock();
+                    *self.mode.write() = LinkMode::Copy;
+                    self.store.set_link_state(|links| links.copies = true);
+                    warn!("FAMILY links do not work for Navidrome here; members get copies from now on");
+                    return PoolMoveOutcome::Done(true);
+                }
+                PoolMoveOutcome::GateClosed(wait)
+            }
+            LoopOutcome::GateCancelled => PoolMoveOutcome::GateCancelled,
+            LoopOutcome::TakenBack => PoolMoveOutcome::TakenBack,
+        }
+    }
+
+    async fn probe_or_fall_back_to_copies_in_part(
+        &self,
+        locks: LocksRef<'_>,
+        passes: &PassSet,
+        unshown: u32,
+    ) -> Result<bool, Exit> {
         let root = PathBuf::from(self.members_root());
         let child_passes = passes.for_child();
         let works = on_disk(move || probe_with_pass(&child_passes, &root))
@@ -3051,9 +3062,23 @@ impl FamilyPool {
             .await
         };
         drop(naming);
-        moved
-            .map_err(|err| Exit::Judge(err.into()))?
-            .map_err(Exit::from)?;
+        match moved.map_err(|err| Exit::Judge(err.into()))? {
+            Ok(()) => {}
+            Err(err)
+                if err.is_stale()
+                    || err.is_needs_gate()
+                    || err.as_root_file().is_some_and(RootFileError::is_lost_disk) =>
+            {
+                return Err(Exit::from(err));
+            }
+            Err(err) => {
+                let io_err = match err {
+                    GatedFsError::RootFile(rf) => rf.source,
+                    other => io::Error::other(other.to_string()),
+                };
+                return Ok(Err(PoolError::Io(io_err)));
+            }
+        }
         {
             let _records = self.records.lock();
             if stays_pooled {

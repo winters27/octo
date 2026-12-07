@@ -262,7 +262,14 @@ async fn yield_until(cond: impl Fn() -> bool) {
 
 async fn open_target_and_release(tg: &TestGate, sleeper: &ManualProbeSleeper, target: Target) {
     tg.checker.set_pass(target);
-    let _ = sleeper.release_one();
+    for _ in 0..200 {
+        if !tg.gate.is_probe_looping(target) {
+            break;
+        }
+        let _ = sleeper.release_one_for(target);
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
     tg.wait_loop_idle(target).await;
 }
 
@@ -883,13 +890,20 @@ async fn wait_for_landed_extends_by_exact_outage_expires_and_deregisters_on_drop
 
     // Re-open MusicRoot and finish the tracked row after 2 more open seconds (6s < 10s).
     drop(hold_wait);
-    open_target_and_release(&rig.tg, &rig.sleeper, Target::MusicRoot).await;
+    rig.tg.checker.set_pass(Target::MusicRoot);
+    let mut u_open = rig.tg.mint_unlocked();
+    let _ = rig
+        .tg
+        .gate
+        .check_now(&mut u_open, Target::MusicRoot, &GateCancel::none())
+        .await;
     tokio::time::advance(Duration::from_secs(2)).await;
     rig.tracker.complete("soulseek", "landed-track", Some("lib-1"));
     assert!(
         wait_task.await.expect("join"),
         "wait_for_landed completes when row finishes within open budget"
     );
+    open_target_and_release(&rig.tg, &rig.sleeper, Target::MusicRoot).await;
 
     // 2. When the row never completes, the deadline expires after 10s of open time.
     rig.tracker.begin(
@@ -911,8 +925,12 @@ async fn wait_for_landed_extends_by_exact_outage_expires_and_deregisters_on_drop
     });
     tokio::time::advance(Duration::from_secs(11)).await;
     assert!(
-        !expire_task.await.expect("join"),
-        "returns false once active open budget expires"
+        expire_task.await.expect("join"),
+        "returns true once active open budget expires"
+    );
+    assert!(
+        rig.tracker.is_running(&key_of("soulseek", "stuck-track")),
+        "tracked row is still running after wait budget expires"
     );
 
     // 3. Dropping the future early deregisters its GateDeadline clock cleanly.
@@ -1210,7 +1228,7 @@ async fn unheart_across_queued_parked_running_settling_and_shared_drops_outside_
         .coordinator
         .book_run("soulseek", "settle-song", ["bob"])
         .expect("bob run");
-    let parked = rig
+    let released_at_insert = rig
         .queue
         .park_settle(
             "soulseek".to_string(),
@@ -1236,7 +1254,8 @@ async fn unheart_across_queued_parked_running_settling_and_shared_drops_outside_
             wait.ticket,
         )
         .await;
-    assert!(parked);
+    assert!(!released_at_insert);
+    assert_eq!(rig.queue.parked_count(), 1);
     rig.take_back("soulseek", "settle-song", "alice");
     assert_eq!(drop_count.load(Ordering::SeqCst), 1, "alice settle run dropped");
     assert!(drop_saw_unlocked.load(Ordering::SeqCst));

@@ -1166,6 +1166,7 @@ async fn rooted_prefetch_folder_gates_prepare_and_sweep_without_bare_mount_write
     let rooted_for_setting = rooted_prefetch.clone();
     let w = world(|s| {
         s.prefetch.count = 1;
+        s.prefetch.pause_when_stopped = false;
         s.prefetch.folder = rooted_for_setting.to_string_lossy().into_owned();
     });
     let checker = Arc::new(ScriptedChecker::new(

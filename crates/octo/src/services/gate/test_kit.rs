@@ -266,7 +266,8 @@ impl ManualProbeSleeper {
     pub async fn wait_next_sleep(&self) -> Duration {
         loop {
             {
-                let waiters = self.waiters.lock();
+                let mut waiters = self.waiters.lock();
+                waiters.retain(|(_, _, tx)| !tx.is_closed());
                 if let Some((_, dur, _)) = waiters.back() {
                     return *dur;
                 }
@@ -279,7 +280,8 @@ impl ManualProbeSleeper {
     pub async fn wait_next_sleep_for(&self, target: Target) -> Duration {
         loop {
             {
-                let waiters = self.waiters.lock();
+                let mut waiters = self.waiters.lock();
+                waiters.retain(|(_, _, tx)| !tx.is_closed());
                 if let Some((_, dur, _)) = waiters.iter().rev().find(|(t, _, _)| *t == target) {
                     return *dur;
                 }
@@ -290,26 +292,35 @@ impl ManualProbeSleeper {
 
     /// Releases the oldest sleeping probe call across any target.
     pub fn release_one(&self) -> bool {
-        if let Some((target, _, tx)) = self.waiters.lock().pop_front() {
-            self.released[target.index()].fetch_add(1, Ordering::AcqRel);
-            let _ = tx.send(());
-            true
-        } else {
-            false
+        loop {
+            let next = self.waiters.lock().pop_front();
+            let Some((target, _, tx)) = next else {
+                return false;
+            };
+            if tx.send(()).is_ok() {
+                self.released[target.index()].fetch_add(1, Ordering::AcqRel);
+                return true;
+            }
         }
     }
 
     /// Releases the oldest sleeping probe call for `target`.
     pub fn release_one_for(&self, target: Target) -> bool {
-        let mut waiters = self.waiters.lock();
-        if let Some(pos) = waiters.iter().position(|(t, _, _)| *t == target) {
-            let (_, _, tx) = waiters.remove(pos).expect("position in bounds");
-            drop(waiters);
-            self.released[target.index()].fetch_add(1, Ordering::AcqRel);
-            let _ = tx.send(());
-            true
-        } else {
-            false
+        loop {
+            let next = {
+                let mut waiters = self.waiters.lock();
+                waiters
+                    .iter()
+                    .position(|(t, _, _)| *t == target)
+                    .map(|pos| waiters.remove(pos).expect("position in bounds"))
+            };
+            let Some((_, _, tx)) = next else {
+                return false;
+            };
+            if tx.send(()).is_ok() {
+                self.released[target.index()].fetch_add(1, Ordering::AcqRel);
+                return true;
+            }
         }
     }
 

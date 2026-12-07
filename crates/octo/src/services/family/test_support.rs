@@ -49,6 +49,7 @@ use octo_core::family::abilities::RequestQuality;
 pub(crate) struct RecordingLibrary {
     /// `provider:id` to the path Octo downloaded it to.
     pub mappings: Mutex<HashMap<String, String>>,
+    pub records: Mutex<Vec<LocalSongMapping>>,
     pub targeted: Mutex<Vec<i64>>,
     pub full_scans: AtomicUsize,
     pub forgotten: Mutex<Vec<String>>,
@@ -95,6 +96,15 @@ impl ILocalLibraryService for RecordingLibrary {
         if let (Some(provider), Some(id)) = (&song.external_provider, &song.external_id) {
             self.map(provider, id, local_path);
         }
+        self.records.lock().push(LocalSongMapping {
+            external_provider: song.external_provider.clone().unwrap_or_default(),
+            external_id: song.external_id.clone().unwrap_or_default(),
+            local_path: local_path.to_string(),
+            artist: song.artist.clone(),
+            title: song.title.clone(),
+            album: song.album.clone(),
+            ..Default::default()
+        });
         Ok(())
     }
 
@@ -114,7 +124,7 @@ impl ILocalLibraryService for RecordingLibrary {
     }
 
     async fn get_mappings(&self) -> Vec<LocalSongMapping> {
-        Vec::new()
+        self.records.lock().clone()
     }
 
     async fn find_mapping_by_tags(
@@ -129,11 +139,32 @@ impl ILocalLibraryService for RecordingLibrary {
     async fn forget_mapping(&self, local_path: &str) -> anyhow::Result<Vec<LocalSongMapping>> {
         self.forgotten.lock().push(local_path.to_string());
         self.mappings.lock().retain(|_, path| path != local_path);
-        Ok(Vec::new())
+        let mut records = self.records.lock();
+        let mut removed = Vec::new();
+        let mut kept = Vec::with_capacity(records.len());
+        for mapping in records.drain(..) {
+            if mapping.local_path == local_path {
+                removed.push(mapping);
+            } else {
+                kept.push(mapping);
+            }
+        }
+        *records = kept;
+        Ok(removed)
     }
 
-    async fn restore_mappings(&self, _: &[LocalSongMapping], local_path: &str) -> anyhow::Result<()> {
+    async fn restore_mappings(&self, mappings: &[LocalSongMapping], local_path: &str) -> anyhow::Result<()> {
         self.restored.lock().push(local_path.to_string());
+        let mut records = self.records.lock();
+        for mapping in mappings {
+            if !mapping.external_provider.is_empty() && !mapping.external_id.is_empty() {
+                self.map(&mapping.external_provider, &mapping.external_id, local_path);
+            }
+            records.push(LocalSongMapping {
+                local_path: local_path.to_string(),
+                ..mapping.clone()
+            });
+        }
         Ok(())
     }
 

@@ -258,6 +258,11 @@ impl AcquisitionWorker {
                         pass
                     }
                     PointOneOutcome::Closed(wait) => {
+                        if let Some(parked_err) =
+                            base.resolve_parked_record(&song_id, owner, targets, &options)
+                        {
+                            return Err(parked_err);
+                        }
                         return Err(base.park_or_close_on_wait(wait, &song_id, owner, None));
                     }
                     PointOneOutcome::Cancelled => {

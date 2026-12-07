@@ -79,6 +79,12 @@ fn a_join_stops_holding_when_either_file_was_written_since() {
     let mut file = octo_media::tags::TagFile::open(&target).expect("opens");
     file.set_album(Some("Somewhere else"));
     file.save().expect("saved");
+    std::fs::File::options()
+        .write(true)
+        .open(&target)
+        .expect("open")
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2))
+        .expect("mtime");
 
     assert!(!joins.joins()[0].holds);
 }
