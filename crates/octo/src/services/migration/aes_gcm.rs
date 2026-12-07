@@ -79,7 +79,7 @@ fn aes256_encrypt_block(round_keys: &[[u8; 16]; 15], input: &[u8; 16]) -> [u8; 1
     for i in 0..16 {
         s[i] ^= round_keys[0][i];
     }
-    for round in 1..14 {
+    for round_key in &round_keys[1..14] {
         for b in &mut s {
             *b = SBOX[usize::from(*b)];
         }
@@ -99,7 +99,7 @@ fn aes256_encrypt_block(round_keys: &[[u8; 16]; 15], input: &[u8; 16]) -> [u8; 1
             s[i + 3] = a3 ^ t ^ xtime(a3 ^ a0);
         }
         for i in 0..16 {
-            s[i] ^= round_keys[round][i];
+            s[i] ^= round_key[i];
         }
     }
     // Final round (no MixColumns)
