@@ -792,7 +792,7 @@ async fn find_excluding_skips_excluded_own_download_and_finds_another_mapping() 
     let ownership = LibraryOwnership::new(
         Arc::new(SettingsStore::for_tests(AppSettings::default())),
         None,
-        local,
+        Arc::clone(&local),
     );
     ownership.set_search(search_from(None));
 

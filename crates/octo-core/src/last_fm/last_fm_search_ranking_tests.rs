@@ -845,7 +845,7 @@ fn mixed_script_query_does_not_demote_native_script_and_folds_chinese_forms() {
 
     let catalog = catalog_order(
         "Mayday 派对动物",
-        vec![("Mayday", "Party Rock"), ("Mayday", "派對動物")],
+        vec![("Mayday", "Party Rock", None), ("Mayday", "派對動物", None)],
     );
     assert_eq!(catalog, [("Mayday", "派對動物"), ("Mayday", "Party Rock")]);
 }

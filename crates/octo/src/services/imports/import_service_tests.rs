@@ -1203,7 +1203,7 @@ async fn youtube_playlist_link_imports_pins_videos_and_refreshes_on_schedule() {
     // Non-Topic upload keeps duration as listed stream_seconds only; Topic track keeps catalog duration.
     assert!(rig.service.set_streaming("alice", &id, true).ok);
     assert!(rig.service.set_auto_refresh("alice", &id, true).ok);
-    let fan_routing = super::import_streaming::preview_routing(&saved.tracks[0]);
+    let fan_routing = crate::services::imports::import_streaming::preview_routing(&saved.tracks[0]);
     assert_eq!(fan_routing.you_tube_id.as_deref(), Some("dQw4w9WgXcQ"));
     assert_eq!(
         fan_routing.video_pick,
@@ -1211,7 +1211,7 @@ async fn youtube_playlist_link_imports_pins_videos_and_refreshes_on_schedule() {
     );
     assert_eq!(fan_routing.duration, None);
     assert_eq!(fan_routing.stream_seconds, Some(203));
-    let topic_routing = super::import_streaming::preview_routing(&saved.tracks[1]);
+    let topic_routing = crate::services::imports::import_streaming::preview_routing(&saved.tracks[1]);
     assert_eq!(topic_routing.duration, Some(125));
     let short_id = crate::services::soulseek::ExternalIdRegistry::make_short_id(&fan_routing);
     assert_eq!(rig.service.preview_routing(&short_id), Some(fan_routing));

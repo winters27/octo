@@ -306,7 +306,7 @@ impl LibraryOwnership {
                 }
             }
             Ok(self
-                .in_own_downloads(artist, title, album, &in_scope, exclude)
+                .in_own_downloads(artist, title, album, &in_scope, exclude.as_deref())
                 .await)
         }
         .await;

@@ -1368,7 +1368,7 @@ fn video_length_only_youtube_entry_still_matches_owned_studio_track() {
     yt_video.video_length_only = true;
     assert_eq!(
         found(&index, &yt_video),
-        Some("lib-1".to_string()),
+        Some("lib-1"),
         "an official video with a 52s intro must still match the owned studio copy"
     );
 }

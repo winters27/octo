@@ -521,7 +521,10 @@ async fn an_unauthorized_album_lookup_does_not_retry_by_title() {
         .resolve_album("David Holmes", "Bow Down To The Exit Sign", None)
         .await
         .expect_err("401 should fail immediately");
-    assert_eq!(failed.kind(), octo_core::lidarr::LidarrErrorKind::KeyRefused);
+    assert_eq!(
+        failed.kind(),
+        octo_core::lidarr::lidarr_client::LidarrErrorKind::KeyRefused
+    );
     assert_eq!(requests(&server).await.len(), 1);
 }
 

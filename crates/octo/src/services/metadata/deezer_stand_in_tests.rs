@@ -1246,7 +1246,6 @@ async fn songs_and_albums_handed_out_leave_their_apple_covers_as_hints() {
 #[tokio::test]
 async fn an_open_deezer_empty_mixed_script_search_supplements_from_apple_without_closing_reach() {
     let world = World::new().await;
-    world.deezer_has_rows().await;
     assert!(matches!(world.reach.reach(), Reach::Open { .. }));
 
     Mock::given(path("/search"))
