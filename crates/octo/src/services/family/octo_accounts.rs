@@ -14,7 +14,7 @@ use super::family_service::MemberAccounts;
 use super::navidrome_admin::{AdminError, NavidromeAdmin, NdLibrary, NdUser};
 use crate::services::accounts::{AccountError, AccountService, CreateUserInput, UpdateUserInput, UserRoles};
 use crate::services::common::MusicFolder;
-use crate::services::own_library::OwnLibraryService;
+use crate::services::own_library::service::OwnLibraryService;
 
 /// Manages Family member accounts and personal libraries directly in Octo's own `accounts.db`
 /// and `library.db` with zero Navidrome dependency.
@@ -43,17 +43,21 @@ impl OctoMemberAccounts {
 
     fn map_account_err(err: AccountError) -> AdminError {
         match err {
-            AccountError::NotFound(msg) => AdminError::Status {
+            AccountError::NotFound | AccountError::ApiKeyNotFound => AdminError::Status {
                 status: 404,
-                body: msg,
+                body: err.to_string(),
             },
-            AccountError::Conflict(msg) => AdminError::Status {
+            AccountError::AlreadyBootstrapped
+            | AccountError::UsernameTaken(_)
+            | AccountError::LastAdmin(_) => AdminError::Status {
                 status: 409,
-                body: msg,
+                body: err.to_string(),
             },
-            AccountError::InvalidInput(msg) => AdminError::Status {
+            AccountError::InvalidUsername(_)
+            | AccountError::InvalidPassword(_)
+            | AccountError::InvalidInput(_) => AdminError::Status {
                 status: 400,
-                body: msg,
+                body: err.to_string(),
             },
             other => AdminError::Http(other.to_string()),
         }
@@ -353,9 +357,9 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Method, Request, StatusCode};
     use http_body_util::BodyExt;
-    use octo_core::family::abilities::{Overrides, Preset, StreamCap};
-    use octo_core::settings::{AppSettings, FamilySettings, ServerSettings};
-    use octo_subsonic::subsonic_request_parser::parse_query;
+    use indexmap::IndexMap;
+    use octo_core::family::abilities::Preset;
+    use octo_core::settings::{AppSettings, FamilySettings};
     use tower::ServiceExt;
 
     use crate::app::{AppState, TestServices};
@@ -420,11 +424,8 @@ mod tests {
         std::fs::create_dir_all(members_dir.join("bob")).expect("mkdir bob");
 
         let mut settings = AppSettings::default();
-        settings.server = ServerSettings {
-            mode: ServerMode::Octo,
-        };
+        settings.server.mode = ServerMode::Octo;
         settings.subsonic.url = None;
-        settings.subsonic.music_folder = Some(music_dir.to_string_lossy().into_owned());
         settings.family = FamilySettings {
             enabled: true,
             ..Default::default()
@@ -562,16 +563,21 @@ mod tests {
         );
 
         // 4. PlayerCaps enforces stream cap directly in accounts.db without Navidrome!
+        let mut edits = Map::new();
+        edits.insert("streamCap".to_string(), Value::from(128));
         let mut member = Member {
             username: "alice".to_string(),
             display_name: "Alice".to_string(),
             preset: Preset::Kid,
-            overrides: Overrides {
-                stream_cap: Some(StreamCap::Kbps128),
-                ..Default::default()
-            },
+            edits,
             navidrome_user_id: alice_id.clone(),
-            ..Default::default()
+            navidrome_password: String::new(),
+            personal_library_id: Some(alice_lib),
+            shared_libraries: crate::services::family::family_store::SharedLibraries::All,
+            account_password: String::new(),
+            created: chrono::Utc::now(),
+            suspended: false,
+            ntfy_topic: String::new(),
         };
         let caps = PlayerCaps::new(
             state.settings.clone(),
@@ -589,7 +595,7 @@ mod tests {
             .expect("exists");
         assert_eq!(alice_summary.roles.max_bit_rate, 128);
         // Never raises an already lower cap
-        member.overrides.stream_cap = Some(StreamCap::Kbps320);
+        member.edits.insert("streamCap".to_string(), Value::from(320));
         assert_eq!(caps.sync_member(&member).await, 0);
         assert_eq!(
             state
@@ -604,9 +610,21 @@ mod tests {
         );
 
         // 5. Alice's LibraryScope sees ONLY libraries 1 & 2, never Bob's library 3!
-        let params = parse_query("u=alice&p=alice-hidden-pass-123&v=1.16.1&c=test&f=json");
-        let auth = state.accounts.authenticate_params(&params).await;
-        let crate::services::accounts::AccountAuthOutcome::Authenticated(alice_principal) = auth else {
+        let params: IndexMap<String, String> = [
+            ("u", "alice"),
+            ("p", "alice-hidden-pass-123"),
+            ("v", "1.16.1"),
+            ("c", "test"),
+            ("f", "json"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let auth = state
+            .accounts
+            .authenticate_params(&params, None, std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+            .await;
+        let crate::services::accounts::AccountAuthOutcome::Accepted(alice_principal) = auth else {
             panic!("expected alice to authenticate");
         };
         let scope = LibraryScope::for_principal(&alice_principal, None);

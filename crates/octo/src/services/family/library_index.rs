@@ -29,7 +29,7 @@ use crate::services::common::MusicFolder;
 use crate::services::library::navidrome_song_list::{combine, each_song, full_path};
 use crate::services::library::navidrome_song_walk::{READER_RETRY_AFTER_DEEP, WalkStep};
 use crate::services::local::ILocalLibraryService;
-use crate::services::own_library::OwnLibraryService;
+use crate::services::own_library::service::OwnLibraryService;
 use crate::services::subsonic::NavidromeIdentityService;
 
 /// One song as the index keeps it (about 80 bytes plus its strings).

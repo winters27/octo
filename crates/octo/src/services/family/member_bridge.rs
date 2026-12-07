@@ -23,7 +23,6 @@ use parking_lot::Mutex;
 use tracing::{info, warn};
 
 use super::family_store::FamilyStore;
-use super::navidrome_admin::NavidromeAdmin;
 use super::vault::FamilyVault;
 use crate::services::admin::sign_in_throttle::trim_oldest;
 
