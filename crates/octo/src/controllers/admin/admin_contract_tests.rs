@@ -1351,8 +1351,9 @@ async fn config_sources_masks_secrets_and_shows_lists() {
     // Subsonic:FolderStructure: Subsonic:FolderTemplate, :FolderTemplateSingles and
     // :FolderTemplateCompilations, Subsonic:DownloadOnPlayAfterSeconds beside
     // Subsonic:DownloadOnPlay, and Subsonic:YouTubeDownloadFormat beside Subsonic:DownloadSource,
-    // then Metadata:LyricsBesideDownloads beside Metadata:FetchLyrics.
-    assert_eq!(rows.len(), 214);
+    // then Metadata:LyricsBesideDownloads beside Metadata:FetchLyrics, and
+    // ListenBrainz:SubmitLibraryPlays beside ListenBrainz:SubmitExternalPlays.
+    assert_eq!(rows.len(), 215);
     assert!(!rows.iter().any(|r| {
         r["Key"]
             .as_str()
@@ -1373,6 +1374,11 @@ async fn config_sources_masks_secrets_and_shows_lists() {
         at("Metadata:LyricsBesideDownloads"),
         at("Metadata:FetchLyrics").map(|i| i + 1)
     );
+    assert_eq!(
+        at("ListenBrainz:SubmitLibraryPlays"),
+        at("ListenBrainz:SubmitExternalPlays").map(|i| i + 1)
+    );
+    assert_eq!(row("ListenBrainz:SubmitLibraryPlays")["IsSecret"], false);
     assert_eq!(row("Metadata:LyricsBesideDownloads")["IsSecret"], false);
     assert_eq!(rows[201]["Key"], "GeneratedPlaylists:Years");
     assert_eq!(rows[204]["Key"], "GeneratedPlaylists:ArtistCount");
