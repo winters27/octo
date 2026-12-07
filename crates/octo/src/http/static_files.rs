@@ -303,6 +303,10 @@ impl StaticAssets {
             .map(|a| a.as_ref())
     }
 
+    pub fn get_arc(&self, url_path: &str) -> Option<Arc<StaticAsset>> {
+        self.assets.iter().find(|a| a.url_path == url_path).cloned()
+    }
+
     /// One GET (and so HEAD) route per file, and the Family pages at their short addresses.
     pub fn routes(&self) -> RouteSet {
         let mut set = RouteSet::new();

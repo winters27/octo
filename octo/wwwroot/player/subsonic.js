@@ -1,0 +1,329 @@
+// Pure OpenSubsonic API client for Octo's built-in web player.
+// Talks exclusively to /rest/* endpoints using salted MD5 tokens (u+t+s) or OpenSubsonic apiKey.
+(function (root) {
+  'use strict';
+
+  const API_VERSION = '1.16.1';
+  const CLIENT_NAME = 'OctoWeb';
+  const SESSION_KEY = 'octo.webplayer.session.v1';
+  const QUALITY_KEY = 'octo.webplayer.quality.v1';
+
+  const QUALITY_PRESETS = [
+    { key: 'original', label: 'Original (Lossless / Direct)', shortLabel: 'Original', format: 'raw', maxBitRate: 0 },
+    { key: 'opus-192', label: 'Opus 192 kbps (High)', shortLabel: 'Opus 192k', format: 'opus', maxBitRate: 192 },
+    { key: 'mp3-320', label: 'MP3 320 kbps (Compat)', shortLabel: 'MP3 320k', format: 'mp3', maxBitRate: 320 },
+    { key: 'mp3-128', label: 'MP3 128 kbps (Data saver)', shortLabel: 'MP3 128k', format: 'mp3', maxBitRate: 128 },
+  ];
+
+  // Compact RFC 1321 MD5 implementation (UTF-8 safe, zero external dependencies).
+  function md5Hex(input) {
+    const bytes = new TextEncoder().encode(String(input ?? ''));
+    const bitLen = bytes.length * 8;
+    const paddedLen = (((bytes.length + 8) >> 6) + 1) << 6;
+    const buf = new Uint8Array(paddedLen);
+    buf.set(bytes);
+    buf[bytes.length] = 0x80;
+    const view = new DataView(buf.buffer);
+    view.setUint32(paddedLen - 8, bitLen >>> 0, true);
+    view.setUint32(paddedLen - 4, Math.floor(bitLen / 0x100000000) >>> 0, true);
+
+    let a0 = 0x67452301;
+    let b0 = 0xefcdab89;
+    let c0 = 0x98badcfe;
+    let d0 = 0x10325476;
+
+    const S = [
+      7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+      5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+      4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+      6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K = new Uint32Array(64);
+    for (let i = 0; i < 64; i += 1) {
+      K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) >>> 0;
+    }
+
+    const M = new Uint32Array(16);
+    for (let off = 0; off < paddedLen; off += 64) {
+      for (let i = 0; i < 16; i += 1) {
+        M[i] = view.getUint32(off + i * 4, true);
+      }
+      let A = a0;
+      let B = b0;
+      let C = c0;
+      let D = d0;
+      for (let i = 0; i < 64; i += 1) {
+        let F;
+        let g;
+        if (i < 16) {
+          F = (B & C) | (~B & D);
+          g = i;
+        } else if (i < 32) {
+          F = (D & B) | (~D & C);
+          g = (5 * i + 1) & 15;
+        } else if (i < 48) {
+          F = B ^ C ^ D;
+          g = (3 * i + 5) & 15;
+        } else {
+          F = C ^ (B | ~D);
+          g = (7 * i) & 15;
+        }
+        const sum = (A + F + K[i] + M[g]) >>> 0;
+        const shift = S[i];
+        const rot = ((sum << shift) | (sum >>> (32 - shift))) >>> 0;
+        A = D;
+        D = C;
+        C = B;
+        B = (B + rot) >>> 0;
+      }
+      a0 = (a0 + A) >>> 0;
+      b0 = (b0 + B) >>> 0;
+      c0 = (c0 + C) >>> 0;
+      d0 = (d0 + D) >>> 0;
+    }
+
+    const out = new Uint8Array(16);
+    const outView = new DataView(out.buffer);
+    outView.setUint32(0, a0, true);
+    outView.setUint32(4, b0, true);
+    outView.setUint32(8, c0, true);
+    outView.setUint32(12, d0, true);
+    return Array.from(out, b => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  function randomSalt(len = 12) {
+    const chars = 'abcdef0123456789';
+    const arr = new Uint8Array(len);
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      crypto.getRandomValues(arr);
+    } else {
+      for (let i = 0; i < len; i += 1) arr[i] = Math.floor(Math.random() * 256);
+    }
+    return Array.from(arr, b => chars[b % chars.length]).join('');
+  }
+
+  function buildAuthSession({ mode, username, password, apiKey, salt }) {
+    if (mode === 'apiKey') {
+      const key = String(apiKey || '').trim();
+      if (!key) throw new Error('Enter an OpenSubsonic API key.');
+      return { mode: 'apiKey', apiKey: key, username: String(username || '').trim() };
+    }
+    const u = String(username || '').trim();
+    const p = String(password || '');
+    if (!u || !p) throw new Error('Enter both a username and password.');
+    const s = salt || randomSalt(12);
+    const t = md5Hex(`${p}${s}`);
+    return { mode: 'token', username: u, token: t, salt: s };
+  }
+
+  function qualityByKey(key) {
+    return QUALITY_PRESETS.find(q => q.key === key) || QUALITY_PRESETS[0];
+  }
+
+  function buildRestUrl(baseOrigin, endpoint, session, params = {}) {
+    const search = new URLSearchParams();
+    if (session?.mode === 'apiKey') {
+      search.set('apiKey', session.apiKey);
+    } else if (session?.mode === 'token') {
+      search.set('u', session.username);
+      search.set('t', session.token);
+      search.set('s', session.salt);
+    }
+    search.set('v', API_VERSION);
+    search.set('c', CLIENT_NAME);
+    search.set('f', 'json');
+
+    for (const [key, value] of Object.entries(params || {})) {
+      if (value === undefined || value === null || value === '') continue;
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          if (item !== undefined && item !== null && item !== '') {
+            search.append(key, String(item));
+          }
+        }
+      } else {
+        search.set(key, String(value));
+      }
+    }
+    const prefix = baseOrigin ? String(baseOrigin).replace(/\/+$/, '') : '';
+    return `${prefix}/rest/${endpoint}?${search.toString()}`;
+  }
+
+  function createClient({ fetchImpl, storage, baseOrigin = '' } = {}) {
+    const doFetch = fetchImpl || (typeof fetch !== 'undefined' ? fetch.bind(globalThis) : null);
+    let session = null;
+    let qualityKey = 'original';
+
+    if (storage) {
+      try {
+        const raw = storage.getItem(SESSION_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && (parsed.mode === 'token' || parsed.mode === 'apiKey')) {
+            session = parsed;
+          }
+        }
+        const savedQ = storage.getItem(QUALITY_KEY);
+        if (savedQ && QUALITY_PRESETS.some(q => q.key === savedQ)) qualityKey = savedQ;
+      } catch {
+        session = null;
+      }
+    }
+
+    function persistSession(next) {
+      session = next;
+      if (!storage) return;
+      try {
+        if (next) storage.setItem(SESSION_KEY, JSON.stringify(next));
+        else storage.removeItem(SESSION_KEY);
+      } catch { /* ignore storage quota errors */ }
+    }
+
+    function setQuality(key) {
+      qualityKey = qualityByKey(key).key;
+      if (storage) {
+        try { storage.setItem(QUALITY_KEY, qualityKey); } catch { /* ignore */ }
+      }
+      return qualityByKey(qualityKey);
+    }
+
+    async function call(endpoint, params = {}, customSession = null) {
+      const active = customSession || session;
+      if (!active) {
+        const err = new Error('Sign in to access your library.');
+        err.code = 40;
+        throw err;
+      }
+      const url = buildRestUrl(baseOrigin, endpoint, active, params);
+      const res = await doFetch(url, { credentials: 'same-origin' });
+      if (!res.ok) {
+        throw new Error(`Server returned HTTP ${res.status} for ${endpoint}.`);
+      }
+      const body = await res.json().catch(() => null);
+      const env = body?.['subsonic-response'];
+      if (!env) {
+        throw new Error('Unexpected response from server.');
+      }
+      if (env.status !== 'ok') {
+        const err = new Error(env.error?.message || 'Request failed.');
+        err.code = env.error?.code || 0;
+        throw err;
+      }
+      return env;
+    }
+
+    async function signIn(creds) {
+      const candidate = buildAuthSession(creds);
+      const env = await call('ping', {}, candidate);
+      let resolvedUsername = candidate.username || '';
+      if (!resolvedUsername && candidate.mode === 'apiKey') {
+        // Resolve the real username for display via getUser (or fall back to 'API Key')
+        const userEnv = await call('getUser', {}, candidate).catch(() => null);
+        resolvedUsername = userEnv?.user?.username || 'API Key';
+      }
+      const saved = { ...candidate, username: resolvedUsername || 'Listener' };
+      persistSession(saved);
+      return { session: saved, serverVersion: env.serverVersion || env.version || '' };
+    }
+
+    function signOut() {
+      persistSession(null);
+    }
+
+    function coverArtUrl(id, size = 400) {
+      if (!id || !session) return '';
+      return buildRestUrl(baseOrigin, 'getCoverArt', session, { id, size });
+    }
+
+    function streamUrl(id, qualityOverride = null) {
+      if (!id || !session) return '';
+      const q = qualityOverride ? qualityByKey(qualityOverride) : qualityByKey(qualityKey);
+      const params = { id };
+      if (q.format && q.format !== 'raw') params.format = q.format;
+      if (q.maxBitRate > 0) params.maxBitRate = q.maxBitRate;
+      return buildRestUrl(baseOrigin, 'stream', session, params);
+    }
+
+    return {
+      getSession: () => session,
+      isSignedIn: () => Boolean(session),
+      getQuality: () => qualityByKey(qualityKey),
+      setQuality,
+      signIn,
+      signOut,
+      call,
+      coverArtUrl,
+      streamUrl,
+
+      ping: () => call('ping'),
+      getAlbumList2: (type = 'newest', size = 24, offset = 0) =>
+        call('getAlbumList2', { type, size, offset }).then(e => e.albumList2?.album || []),
+      getArtists: () =>
+        call('getArtists').then(e => {
+          const indexes = e.artists?.index || [];
+          return indexes.flatMap(idx => idx.artist || []);
+        }),
+      getArtist: id => call('getArtist', { id }).then(e => e.artist || null),
+      getAlbum: id => call('getAlbum', { id }).then(e => e.album || null),
+      getSong: id => call('getSong', { id }).then(e => e.song || null),
+      getPlaylists: () => call('getPlaylists').then(e => e.playlists?.playlist || []),
+      getPlaylist: id => call('getPlaylist', { id }).then(e => e.playlist || null),
+      createPlaylist: (name, songIds = []) =>
+        call('createPlaylist', { name, songId: songIds }).then(e => e.playlist || null),
+      updatePlaylist: (playlistId, opts = {}) =>
+        call('updatePlaylist', { playlistId, ...opts }),
+      deletePlaylist: id => call('deletePlaylist', { id }),
+      getStarred2: () =>
+        call('getStarred2').then(e => ({
+          artists: e.starred2?.artist || [],
+          albums: e.starred2?.album || [],
+          songs: e.starred2?.song || [],
+        })),
+      star: ({ id, albumId, artistId } = {}) => call('star', { id, albumId, artistId }),
+      unstar: ({ id, albumId, artistId } = {}) => call('unstar', { id, albumId, artistId }),
+      setRating: (id, rating) => call('setRating', { id, rating }),
+      search3: (query, { artistCount = 8, albumCount = 12, songCount = 24 } = {}) =>
+        call('search3', { query, artistCount, albumCount, songCount }).then(e => ({
+          artists: e.searchResult3?.artist || [],
+          albums: e.searchResult3?.album || [],
+          songs: e.searchResult3?.song || [],
+        })),
+      getGenres: () => call('getGenres').then(e => e.genres?.genre || []),
+      getSongsByGenre: (genre, count = 50, offset = 0) =>
+        call('getSongsByGenre', { genre, count, offset }).then(e => e.songsByGenre?.song || []),
+      getRandomSongs: (size = 40) =>
+        call('getRandomSongs', { size }).then(e => e.randomSongs?.song || []),
+      getLyricsBySongId: id =>
+        call('getLyricsBySongId', { id }).then(e => e.lyricsList?.structuredLyrics || []),
+      scrobble: (id, submission = true) =>
+        call('scrobble', { id, submission: submission ? 'true' : 'false', time: Date.now() }),
+      getPlayQueue: () => call('getPlayQueue').then(e => e.playQueue || null),
+      savePlayQueue: (ids, currentId, positionMs = 0) =>
+        call('savePlayQueue', {
+          id: ids,
+          current: currentId || '',
+          position: Math.max(0, Math.floor(positionMs || 0)),
+        }),
+      createShare: (ids, description = '', expiresMs = null) =>
+        call('createShare', {
+          id: ids,
+          description,
+          expires: expiresMs || undefined,
+        }).then(e => (e.shares?.share || [])[0] || null),
+      getInternetRadioStations: () =>
+        call('getInternetRadioStations').then(e => e.internetRadioStations?.internetRadioStation || []),
+    };
+  }
+
+  root.OctoSubsonic = {
+    API_VERSION,
+    CLIENT_NAME,
+    QUALITY_PRESETS,
+    md5Hex,
+    randomSalt,
+    buildAuthSession,
+    buildRestUrl,
+    qualityByKey,
+    createClient,
+  };
+})(typeof window !== 'undefined' ? window : globalThis);

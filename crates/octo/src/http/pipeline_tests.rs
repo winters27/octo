@@ -42,6 +42,12 @@ fn assets() -> StaticAssets {
         vec![0x89, b'P', b'N', b'G', 1, 2, 3],
         modified(),
     ));
+    a.push(StaticAsset::new(
+        "/player/index.html".into(),
+        "text/html",
+        b"<!doctype html><title>Octo Player</title>".to_vec(),
+        modified(),
+    ));
     // As the host does once it is listening.
     a.warm_all();
     a
@@ -771,6 +777,34 @@ async fn root_redirects_to_the_web_app() {
     let r = send(Method::HEAD, "/", &[]).await;
     assert_eq!(r.status, StatusCode::FOUND);
     assert_eq!(r.header("location"), Some("app/"));
+}
+
+#[tokio::test]
+async fn octo_mode_root_redirects_to_player_and_serves_web_player() {
+    let a = assets();
+    let mut settings = AppSettings::default();
+    settings.server.mode = octo_core::settings::ServerMode::Octo;
+    let app = AppState::for_tests(settings).map(|state| build_with(state, app_routes(&a)));
+
+    for method in [Method::GET, Method::HEAD] {
+        let r = send_to(&app, method.clone(), "/", &[]).await;
+        assert_eq!(r.status, StatusCode::FOUND, "{method} /");
+        assert_eq!(r.header("location"), Some("player/"), "{method} /");
+    }
+
+    for uri in ["/player", "/player/", "/PLAYER/"] {
+        let r = send_to(&app, Method::GET, uri, &[]).await;
+        assert_eq!(r.status, StatusCode::OK, "{uri}");
+        assert_eq!(r.header("content-type"), Some("text/html"));
+        assert!(r.text().contains("Octo Player"), "{uri}");
+    }
+
+    let head = send_to(&app, Method::HEAD, "/player/", &[]).await;
+    assert_eq!(head.status, StatusCode::OK);
+    assert!(head.body.is_empty());
+
+    let missing = send_to(&app, Method::GET, "/player/nope.js", &[]).await;
+    assert_problem_404(&missing, "/player/nope.js");
 }
 
 #[tokio::test]

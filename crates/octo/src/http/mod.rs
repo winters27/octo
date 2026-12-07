@@ -5,5 +5,6 @@ pub mod admin_root;
 pub mod catch_all;
 pub mod error;
 pub mod pipeline;
+pub mod player_root;
 pub mod routes;
 pub mod static_files;

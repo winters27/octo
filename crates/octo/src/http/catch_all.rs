@@ -17,6 +17,7 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
+use octo_core::settings::ServerMode;
 use octo_subsonic::subsonic_request_parser::unescape_data_string;
 
 use super::error::problem;
@@ -32,10 +33,14 @@ const MAX_REQUEST_BODY: usize = 30_000_000;
 pub async fn catch_all(State(state): State<AppState>, req: Request) -> Response {
     let endpoint = endpoint_of(req.uri().path());
     // The bare address binds no endpoint at all, and Amperfy checks the server address before
-    // signing in (#80). Navidrome answers it with its web app, so Octo does too; relative, so a
-    // reverse proxy's path prefix is kept. Other methods go on with an empty endpoint.
+    // signing in (#80). In Octo mode it sends to Octo's own web player (`player/`); in Navidrome
+    // mode it keeps sending to Navidrome's web app (`app/`). Relative, so a reverse proxy's path
+    // prefix is preserved. Other methods go on with an empty endpoint.
     if endpoint.is_empty() && (req.method() == Method::GET || req.method() == Method::HEAD) {
-        return redirect_to_app();
+        return match state.settings.current().server.mode {
+            ServerMode::Octo => redirect_relative("player/"),
+            ServerMode::Navidrome => redirect_relative("app/"),
+        };
     }
     if is_octo_owned(&endpoint) {
         return problem(StatusCode::NOT_FOUND);
@@ -161,12 +166,12 @@ fn is_unstar(endpoint: &str) -> bool {
     endpoint.eq_ignore_ascii_case("rest/unstar") || endpoint.eq_ignore_ascii_case("rest/unstar.view")
 }
 
-/// A 302 with an empty body, to Navidrome's web app beside this address.
-fn redirect_to_app() -> Response {
+/// A 302 with an empty body to a relative web app path beside this address (`app/` or `player/`).
+fn redirect_relative(location: &'static str) -> Response {
     let mut res = Response::new(Body::empty());
     *res.status_mut() = StatusCode::FOUND;
     res.headers_mut()
-        .insert(header::LOCATION, HeaderValue::from_static("app/"));
+        .insert(header::LOCATION, HeaderValue::from_static(location));
     res
 }
 
@@ -201,6 +206,8 @@ pub fn is_octo_owned(endpoint: &str) -> bool {
         || lower.starts_with("family/")
         || lower == "api/family"
         || lower.starts_with("api/family/")
+        || lower == "player"
+        || lower.starts_with("player/")
 }
 
 /// The answer to a faithful relay: the upstream status, the allowlisted headers (the last value

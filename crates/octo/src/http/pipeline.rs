@@ -30,7 +30,7 @@ use tower::util::BoxCloneSyncService;
 
 use super::routes::RouteSet;
 use super::static_files::StaticAssets;
-use super::{admin_root, catch_all};
+use super::{admin_root, catch_all, player_root};
 use crate::app::AppState;
 use crate::middleware::admin_sign_in_gate::GateState;
 use crate::middleware::{
@@ -47,6 +47,7 @@ pub fn app_routes(assets: &StaticAssets) -> RouteSet {
     RouteSet::new()
         .merge(assets.routes())
         .merge(admin_root::routes())
+        .merge(player_root::routes(assets))
         .merge(crate::controllers::subsonic::routes())
         .merge(crate::controllers::admin::routes())
         .merge(crate::controllers::lidarr_webhook::routes())

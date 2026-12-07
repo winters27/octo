@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="dark" />
+  <title>Octo</title>
+  <link rel="icon" type="image/png" href="/Assets/octo_logo.png" />
+  <link rel="stylesheet" href="/fonts/inter.css" />
+  <link rel="stylesheet" href="/player/player.css" />
+</head>
+<body>
+  <!-- Dynamic Afterglow ambient layer tinted from current cover art -->
+  <div class="ambient" aria-hidden="true">
+    <span class="ambient-orb orb-1"></span>
+    <span class="ambient-orb orb-2"></span>
+    <span class="ambient-orb orb-3"></span>
+  </div>
+
+  <!-- Inline crisp Phosphor-inspired SVG icon sprite (zero external network loads) -->
+  <svg class="svg-sprite" aria-hidden="true" hidden>
+    <symbol id="pi-home" viewBox="0 0 256 256"><path d="M219.31,108.68l-80-80a16,16,0,0,0-22.62,0l-80,80A15.87,15.87,0,0,0,32,120v96a8,8,0,0,0,8,8h64a8,8,0,0,0,8-8V160h32v56a8,8,0,0,0,8,8h64a8,8,0,0,0,8-8V120A15.87,15.87,0,0,0,219.31,108.68ZM208,208H160V152a8,8,0,0,0-8-8H104a8,8,0,0,0-8,8v56H48V120l80-80,80,80Z"/></symbol>
+    <symbol id="pi-disc" viewBox="0 0 256 256"><path d="M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm0,192a88,88,0,1,1,88-88A88.1,88.1,0,0,1,128,216Zm0-128a40,40,0,1,0,40,40A40,40,0,0,0,128,88Zm0,64a24,24,0,1,1,24-24A24,24,0,0,1,128,152Z"/></symbol>
+    <symbol id="pi-users" viewBox="0 0 256 256"><path d="M117.25,157.92a60,60,0,1,0-66.5,0A95.83,95.83,0,0,0,3.53,195.63a8,8,0,1,0,13.4,8.74,80,80,0,0,1,134.14,0,8,8,0,0,0,13.4-8.74A95.83,95.83,0,0,0,117.25,157.92ZM40,108a44,44,0,1,1,44,44A44.05,44.05,0,0,1,40,108Zm210.14,98.7a8,8,0,0,1-11.07-2.33A79.83,79.83,0,0,0,172,168a8,8,0,0,1,0-16,44,44,0,1,0-16.34-84.87,8,8,0,1,1-5.94-14.85,60,60,0,0,1,55.53,105.64,95.83,95.83,0,0,1,47.22,37.71A8,8,0,0,1,250.14,206.7Z"/></symbol>
+    <symbol id="pi-playlist" viewBox="0 0 256 256"><path d="M32,64a8,8,0,0,1,8-8H216a8,8,0,0,1,0,16H40A8,8,0,0,1,32,64Zm8,72H160a8,8,0,0,0,0-16H40a8,8,0,0,0,0,16Zm72,48H40a8,8,0,0,0,0,16h72a8,8,0,0,0,0-16Zm130.3-55.66-40-12A8,8,0,0,0,192,124v60.15A32,32,0,1,0,208,212V134.75l29.7,8.91a8,8,0,1,0,4.6-15.32ZM176,228a16,16,0,1,1,16-16A16,16,0,0,1,176,228Z"/></symbol>
+    <symbol id="pi-heart" viewBox="0 0 256 256"><path d="M178,40c-20.65,0-38.73,8.88-50,23.89C116.73,48.88,98.65,40,78,40a62.07,62.07,0,0,0-62,62c0,70,103.79,126.66,108.21,129a8,8,0,0,0,7.58,0C136.21,228.66,240,172,240,102A62.07,62.07,0,0,0,178,40ZM128,214.8C109.74,204.16,32,155.69,32,102A46.06,46.06,0,0,1,78,56c19.45,0,35.78,10.36,42.6,27a8,8,0,0,0,14.8,0c6.82-16.67,23.15-27,42.6-27a46.06,46.06,0,0,1,46,46C224,155.61,146.24,204.15,128,214.8Z"/></symbol>
+    <symbol id="pi-heart-fill" viewBox="0 0 256 256"><path d="M240,102c0,70-103.79,126.66-108.21,129a8,8,0,0,1-7.58,0C119.79,228.66,16,172,16,102A62.07,62.07,0,0,1,78,40c20.65,0,38.73,8.88,50,23.89C139.27,48.88,157.35,40,178,40A62.07,62.07,0,0,1,240,102Z"/></symbol>
+    <symbol id="pi-radio" viewBox="0 0 256 256"><path d="M216,72H106.34l85.32-32.5a8,8,0,0,0-5.32-15L36.58,80.52A16,16,0,0,0,24,96V200a16,16,0,0,0,16,16H216a16,16,0,0,0,16-16V88A16,16,0,0,0,216,72Zm0,128H40V88H216ZM168,112a32,32,0,1,0,32,32A32,32,0,0,0,168,112Zm0,48a16,16,0,1,1,16-16A16,16,0,0,1,168,160ZM64,120a8,8,0,0,1,8-8h32a8,8,0,0,1,0,16H72A8,8,0,0,1,64,120Zm0,32a8,8,0,0,1,8-8h32a8,8,0,0,1,0,16H72A8,8,0,0,1,64,152Zm0,32a8,8,0,0,1,8-8h32a8,8,0,0,1,0,16H72A8,8,0,0,1,64,184Z"/></symbol>
+    <symbol id="pi-search" viewBox="0 0 256 256"><path d="M229.66,218.34l-50.07-50.06a88.11,88.11,0,1,0-11.31,11.31l50.06,50.07a8,8,0,0,0,11.32-11.32ZM40,112a72,72,0,1,1,72,72A72.08,72.08,0,0,1,40,112Z"/></symbol>
+    <symbol id="pi-play" viewBox="0 0 256 256"><path d="M240,128a15.74,15.74,0,0,1-7.6,13.51L88.32,229.65a16,16,0,0,1-16.2.3A15.86,15.86,0,0,1,64,216.13V39.87a15.86,15.86,0,0,1,8.12-13.82,16,16,0,0,1,16.2.3L232.4,114.49A15.74,15.74,0,0,1,240,128Z"/></symbol>
+    <symbol id="pi-pause" viewBox="0 0 256 256"><path d="M216,48V208a16,16,0,0,1-16,16H160a16,16,0,0,1-16-16V48a16,16,0,0,1,16-16h40A16,16,0,0,1,216,48ZM96,32H56A16,16,0,0,0,40,48V208a16,16,0,0,0,16,16H96a16,16,0,0,0,16-16V48A16,16,0,0,0,96,32Z"/></symbol>
+    <symbol id="pi-prev" viewBox="0 0 256 256"><path d="M208,47.88V208.12a16,16,0,0,1-24.43,13.43L64,146.77V216a8,8,0,0,1-16,0V40a8,8,0,0,1,16,0v69.23L183.57,34.45A15.95,15.95,0,0,1,208,47.88Z"/></symbol>
+    <symbol id="pi-next" viewBox="0 0 256 256"><path d="M208,40V216a8,8,0,0,1-16,0V146.77L72.43,221.55A15.95,15.95,0,0,1,48,208.12V47.88A15.95,15.95,0,0,1,72.43,34.45L192,109.23V40a8,8,0,0,1,16,0Z"/></symbol>
+    <symbol id="pi-shuffle" viewBox="0 0 256 256"><path d="M237.66,178.34a8,8,0,0,1,0,11.32l-24,24a8,8,0,0,1-11.32-11.32L212.69,192H200.94a72.12,72.12,0,0,1-58.59-30.15l-41.72-58.4A56.1,56.1,0,0,0,55.06,80H32a8,8,0,0,1,0-16H55.06a72.12,72.12,0,0,1,58.59,30.15l41.72,58.4A56.1,56.1,0,0,0,200.94,176h11.75l-10.35-10.34a8,8,0,0,1,11.32-11.32ZM143,107a8,8,0,0,0,11.16-1.86l1.2-1.67A56.1,56.1,0,0,1,200.94,80h11.75L202.34,90.34a8,8,0,0,0,11.32,11.32l24-24a8,8,0,0,0,0-11.32l-24-24a8,8,0,0,0-11.32,11.32L212.69,64H200.94a72.12,72.12,0,0,0-58.59,30.15l-1.2,1.67A8,8,0,0,0,143,107Zm-30,42a8,8,0,0,0-11.16,1.86l-1.2,1.67A56.1,56.1,0,0,1,55.06,176H32a8,8,0,0,0,0,16H55.06a72.12,72.12,0,0,0,58.59-30.15l1.2-1.67A8,8,0,0,0,113,149Z"/></symbol>
+    <symbol id="pi-repeat" viewBox="0 0 256 256"><path d="M24,128A72.08,72.08,0,0,1,96,56H204.69l-18.35-18.34a8,8,0,0,1,11.32-11.32l32,32a8,8,0,0,1,0,11.32l-32,32a8,8,0,0,1-11.32-11.32L204.69,72H96a56.06,56.06,0,0,0-56,56,8,8,0,0,1-16,0Zm200-8a8,8,0,0,0-8,8,56.06,56.06,0,0,1-56,56H51.31l18.35-18.34a8,8,0,0,0-11.32-11.32l-32,32a8,8,0,0,0,0,11.32l32,32a8,8,0,0,0,11.32-11.32L51.31,200H160a72.08,72.08,0,0,0,72-72A8,8,0,0,0,224,120Z"/></symbol>
+    <symbol id="pi-queue" viewBox="0 0 256 256"><path d="M32,64a8,8,0,0,1,8-8H216a8,8,0,0,1,0,16H40A8,8,0,0,1,32,64Zm8,72H136a8,8,0,0,0,0-16H40a8,8,0,0,0,0,16Zm96,48H40a8,8,0,0,0,0,16h96a8,8,0,0,0,0-16Zm108.16-30.78-64-40A8,8,0,0,0,168,120v80a8,8,0,0,0,12.24,6.78l64-40a8,8,0,0,0,0-13.56ZM184,185.57V134.43L224.91,160Z"/></symbol>
+    <symbol id="pi-lyrics" viewBox="0 0 256 256"><path d="M216,40H40A16,16,0,0,0,24,56V200a16,16,0,0,0,16,16H216a16,16,0,0,0,16-16V56A16,16,0,0,0,216,40Zm0,160H40V56H216ZM184,96a8,8,0,0,1-8,8H80a8,8,0,0,1,0-16h96A8,8,0,0,1,184,96Zm0,32a8,8,0,0,1-8,8H80a8,8,0,0,1,0-16h96A8,8,0,0,1,184,128Zm-32,32a8,8,0,0,1-8,8H80a8,8,0,0,1,0-16h64A8,8,0,0,1,152,160Z"/></symbol>
+    <symbol id="pi-volume" viewBox="0 0 256 256"><path d="M155.51,24.81a8,8,0,0,0-8.42.88L77.25,80H32A16,16,0,0,0,16,96v64a16,16,0,0,0,16,16H77.25l69.84,54.31A8,8,0,0,0,160,224V32A8,8,0,0,0,155.51,24.81ZM32,96H72v64H32ZM144,207.64,88,164.09V91.91l56-43.55Zm54-106.08a40,40,0,0,1,0,52.88,8,8,0,0,1-12-10.58,24,24,0,0,0,0-31.72,8,8,0,0,1,12-10.58ZM248,128a79.9,79.9,0,0,1-20.37,53.34,8,8,0,0,1-11.92-10.67,64,64,0,0,0,0-85.33,8,8,0,1,1,11.92-10.67A79.83,79.83,0,0,1,248,128Z"/></symbol>
+    <symbol id="pi-volume-mute" viewBox="0 0 256 256"><path d="M155.51,24.81a8,8,0,0,0-8.42.88L77.25,80H32A16,16,0,0,0,16,96v64a16,16,0,0,0,16,16H77.25l69.84,54.31A8,8,0,0,0,160,224V32A8,8,0,0,0,155.51,24.81ZM32,96H72v64H32ZM144,207.64,88,164.09V91.91l56-43.55Zm101.66-101.3a8,8,0,0,1,0,11.32L227.31,136l18.35,18.34a8,8,0,0,1-11.32,11.32L216,147.31l-18.34,18.35a8,8,0,0,1-11.32-11.32L204.69,136l-18.35-18.34a8,8,0,0,1,11.32-11.32L216,124.69l18.34-18.35A8,8,0,0,1,245.66,106.34Z"/></symbol>
+    <symbol id="pi-share" viewBox="0 0 256 256"><path d="M176,160a39.89,39.89,0,0,0-28.62,12.09l-46.1-29.63a39.8,39.8,0,0,0,0-28.92l46.1-29.63a40,40,0,1,0-8.66-13.45l-46.1,29.63a40,40,0,1,0,0,55.82l46.1,29.63A40,40,0,1,0,176,160Zm0-128a24,24,0,1,1-24,24A24,24,0,0,1,176,32ZM64,152a24,24,0,1,1,24-24A24,24,0,0,1,64,152Zm112,72a24,24,0,1,1,24-24A24,24,0,0,1,176,224Z"/></symbol>
+    <symbol id="pi-plus" viewBox="0 0 256 256"><path d="M224,128a8,8,0,0,1-8,8H136v80a8,8,0,0,1-16,0V136H40a8,8,0,0,1,0-16h80V40a8,8,0,0,1,16,0v80h80A8,8,0,0,1,224,128Z"/></symbol>
+    <symbol id="pi-close" viewBox="0 0 256 256"><path d="M205.66,194.34a8,8,0,0,1-11.32,11.32L128,139.31,61.66,205.66a8,8,0,0,1-11.32-11.32L116.69,128,50.34,61.66A8,8,0,0,1,61.66,50.34L128,116.69l66.34-66.35a8,8,0,0,1,11.32,11.32L139.31,128Z"/></symbol>
+    <symbol id="pi-expand" viewBox="0 0 256 256"><path d="M216,48V96a8,8,0,0,1-16,0V67.31l-42.34,42.35a8,8,0,0,1-11.32-11.32L188.69,56H160a8,8,0,0,1,0-16h48A8,8,0,0,1,216,48ZM98.34,146.34,56,188.69V160a8,8,0,0,0-16,0v48a8,8,0,0,0,8,8H96a8,8,0,0,0,0-16H67.31l42.35-42.34a8,8,0,0,0-11.32-11.32Z"/></symbol>
+    <symbol id="pi-back" viewBox="0 0 256 256"><path d="M224,128a8,8,0,0,1-8,8H59.31l58.35,58.34a8,8,0,0,1-11.32,11.32l-72-72a8,8,0,0,1,0-11.32l72-72a8,8,0,0,1,11.32,11.32L59.31,120H216A8,8,0,0,1,224,128Z"/></symbol>
+    <symbol id="pi-note" viewBox="0 0 256 256"><path d="M210.3,56.34l-80-24A8,8,0,0,0,120,40V148.26A48,48,0,1,0,136,184V98.75l69.7,20.91A8,8,0,0,0,216,112V64A8,8,0,0,0,210.3,56.34ZM88,216a32,32,0,1,1,32-32A32,32,0,0,1,88,216ZM200,101.25l-64-19.2V50.75L200,70Z"/></symbol>
+    <symbol id="pi-signout" viewBox="0 0 256 256"><path d="M120,216a8,8,0,0,1-8,8H48a8,8,0,0,1-8-8V40a8,8,0,0,1,8-8h64a8,8,0,0,1,0,16H56V208h56A8,8,0,0,1,120,216Zm109.66-93.66-40-40a8,8,0,0,0-11.32,11.32L204.69,120H112a8,8,0,0,0,0,16h92.69l-26.35,26.34a8,8,0,0,0,11.32,11.32l40-40A8,8,0,0,0,229.66,122.34Z"/></symbol>
+  </svg>
+
+  <!-- ══ SIGN-IN OVERLAY (Top-layer modal) ══════════════════════════════ -->
+  <div class="auth-screen" id="auth-screen" hidden>
+    <form class="auth-card" id="auth-form" novalidate>
+      <div class="auth-brand">
+        <img src="/Assets/octo_logo.png" alt="" class="auth-logo" onerror="this.hidden=true" />
+        <div>
+          <h1>Octo</h1>
+          <p>Sign in to listen to your library</p>
+        </div>
+      </div>
+
+      <div class="auth-seg" role="tablist" aria-label="Sign-in method">
+        <button type="button" class="auth-seg-btn active" id="auth-mode-pass" role="tab" aria-selected="true">Password</button>
+        <button type="button" class="auth-seg-btn" id="auth-mode-key" role="tab" aria-selected="false">API Key</button>
+      </div>
+
+      <div id="auth-pass-fields" class="auth-fields">
+        <label class="field">
+          <span>Username</span>
+          <input type="text" id="auth-user" autocomplete="username" placeholder="Your account username" />
+        </label>
+        <label class="field">
+          <span>Password</span>
+          <input type="password" id="auth-pass" autocomplete="current-password" placeholder="Password" />
+        </label>
+      </div>
+
+      <div id="auth-key-fields" class="auth-fields" hidden>
+        <label class="field">
+          <span>OpenSubsonic API Key</span>
+          <input type="password" id="auth-apikey" autocomplete="off" placeholder="Paste your API key" />
+        </label>
+      </div>
+
+      <div class="auth-error" id="auth-error" role="alert" hidden></div>
+
+      <button type="submit" class="btn btn-primary btn-lg auth-submit" id="auth-submit">Sign in</button>
+
+      <div class="auth-foot">
+        <span>Need to set up an account or scan your library?</span>
+        <a href="/admin">Open Admin Dashboard</a>
+      </div>
+    </form>
+  </div>
+
+  <!-- ══ MAIN APP SHELL ═════════════════════════════════════════════════ -->
+  <div class="shell" id="app-shell" hidden>
+    <!-- Desktop sidebar -->
+    <aside class="sidebar" aria-label="Library navigation">
+      <div class="brand">
+        <img src="/Assets/octo_logo.png" alt="" class="brand-logo" onerror="this.hidden=true" />
+        <div class="brand-text">
+          <div class="brand-name">Octo</div>
+          <div class="brand-sub" id="sidebar-user">Web Player</div>
+        </div>
+      </div>
+
+      <nav class="nav-list">
+        <button type="button" class="nav-item active" data-view="home">
+          <svg class="ic" aria-hidden="true"><use href="#pi-home"/></svg>
+          <span>Home</span>
+        </button>
+        <button type="button" class="nav-item" data-view="albums">
+          <svg class="ic" aria-hidden="true"><use href="#pi-disc"/></svg>
+          <span>Albums</span>
+        </button>
+        <button type="button" class="nav-item" data-view="artists">
+          <svg class="ic" aria-hidden="true"><use href="#pi-users"/></svg>
+          <span>Artists</span>
+        </button>
+        <button type="button" class="nav-item" data-view="playlists">
+          <svg class="ic" aria-hidden="true"><use href="#pi-playlist"/></svg>
+          <span>Playlists</span>
+        </button>
+        <button type="button" class="nav-item" data-view="favorites">
+          <svg class="ic" aria-hidden="true"><use href="#pi-heart"/></svg>
+          <span>Favorites</span>
+        </button>
+        <button type="button" class="nav-item" data-view="explore">
+          <svg class="ic" aria-hidden="true"><use href="#pi-radio"/></svg>
+          <span>Genres &amp; Radio</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-playlists">
+        <div class="sidebar-section-head">
+          <span>Your playlists</span>
+          <button type="button" class="icon-btn-sm" id="sidebar-new-playlist" aria-label="New playlist" title="New playlist">
+            <svg class="ic" aria-hidden="true"><use href="#pi-plus"/></svg>
+          </button>
+        </div>
+        <div class="sidebar-playlist-list" id="sidebar-playlist-list"></div>
+      </div>
+
+      <div class="sidebar-foot">
+        <a class="foot-link" href="/admin">Admin</a>
+        <button type="button" class="foot-link" id="btn-sign-out">
+          <svg class="ic" aria-hidden="true"><use href="#pi-signout"/></svg>
+          <span>Sign out</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main column -->
+    <div class="workspace">
+      <header class="topbar">
+        <div class="search-wrap">
+          <svg class="ic search-ic" aria-hidden="true"><use href="#pi-search"/></svg>
+          <input
+            type="search"
+            id="global-search"
+            class="search-input"
+            placeholder="Search albums, artists, tracks… (press /)"
+            autocomplete="off"
+            aria-label="Search library"
+          />
+          <button type="button" class="search-clear" id="search-clear" aria-label="Clear search" hidden>
+            <svg class="ic" aria-hidden="true"><use href="#pi-close"/></svg>
+          </button>
+        </div>
+
+        <div class="topbar-actions">
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-quick-shuffle" title="Shuffle random tracks from your library">
+            <svg class="ic" aria-hidden="true"><use href="#pi-shuffle"/></svg>
+            <span class="hide-mobile">Shuffle library</span>
+          </button>
+        </div>
+      </header>
+
+      <main class="stage" id="main-stage" tabindex="-1"></main>
+    </div>
+  </div>
+
+  <!-- ══ PERSISTENT FLOATING PLAYER DOCK ════════════════════════════════ -->
+  <footer class="dock" id="player-dock" hidden aria-label="Audio player">
+    <div class="dock-track" id="dock-open-now">
+      <div class="dock-art" id="dock-art">
+        <svg class="ic" aria-hidden="true"><use href="#pi-note"/></svg>
+      </div>
+      <div class="dock-meta">
+        <div class="dock-title" id="dock-title">Nothing playing</div>
+        <div class="dock-sub" id="dock-sub">Pick an album or press Shuffle library</div>
+      </div>
+      <button type="button" class="icon-btn dock-heart" id="dock-heart" aria-label="Love track" aria-pressed="false" hidden>
+        <svg class="ic" aria-hidden="true"><use href="#pi-heart"/></svg>
+      </button>
+    </div>
+
+    <div class="dock-center">
+      <div class="dock-controls">
+        <button type="button" class="icon-btn hide-mobile" id="dock-shuffle" aria-label="Shuffle" aria-pressed="false" title="Shuffle">
+          <svg class="ic" aria-hidden="true"><use href="#pi-shuffle"/></svg>
+        </button>
+        <button type="button" class="icon-btn" id="dock-prev" aria-label="Previous track" title="Previous">
+          <svg class="ic" aria-hidden="true"><use href="#pi-prev"/></svg>
+        </button>
+        <button type="button" class="play-pill" id="dock-play" aria-label="Play" title="Play / Pause (Space)">
+          <svg class="ic" aria-hidden="true"><use href="#pi-play"/></svg>
+        </button>
+        <button type="button" class="icon-btn" id="dock-next" aria-label="Next track" title="Next">
+          <svg class="ic" aria-hidden="true"><use href="#pi-next"/></svg>
+        </button>
+        <button type="button" class="icon-btn hide-mobile" id="dock-repeat" aria-label="Repeat" title="Repeat">
+          <svg class="ic" aria-hidden="true"><use href="#pi-repeat"/></svg>
+          <span class="repeat-one-dot" id="dock-repeat-one" hidden>1</span>
+        </button>
+      </div>
+      <div class="dock-progress hide-mobile">
+        <span class="time-label" id="dock-elapsed">0:00</span>
+        <input type="range" class="range-bar" id="dock-seek" min="0" max="100" value="0" step="0.1" aria-label="Playback position" />
+        <span class="time-label" id="dock-duration">0:00</span>
+      </div>
+    </div>
+
+    <div class="dock-right hide-mobile">
+      <button type="button" class="quality-pill" id="dock-quality" title="Streaming quality">Original</button>
+      <button type="button" class="icon-btn" id="dock-lyrics-btn" aria-label="Now Playing and Lyrics" title="Now Playing &amp; Lyrics (F)">
+        <svg class="ic" aria-hidden="true"><use href="#pi-lyrics"/></svg>
+      </button>
+      <button type="button" class="icon-btn queue-btn" id="dock-queue-btn" aria-label="Queue" title="Queue (Q)">
+        <svg class="ic" aria-hidden="true"><use href="#pi-queue"/></svg>
+        <span class="queue-badge" id="dock-queue-count" hidden>0</span>
+      </button>
+      <div class="vol-wrap">
+        <button type="button" class="icon-btn" id="dock-mute" aria-label="Mute" title="Mute (M)">
+          <svg class="ic" aria-hidden="true"><use href="#pi-volume"/></svg>
+        </button>
+        <input type="range" class="range-bar vol-bar" id="dock-volume" min="0" max="1" value="0.85" step="0.01" aria-label="Volume" />
+      </div>
+      <button type="button" class="icon-btn" id="dock-expand" aria-label="Expand Now Playing" title="Full-screen Now Playing (F)">
+        <svg class="ic" aria-hidden="true"><use href="#pi-expand"/></svg>
+      </button>
+    </div>
+  </footer>
+
+  <!-- Mobile native bottom tab bar -->
+  <nav class="mobile-tabs" id="mobile-tabs" hidden aria-label="Mobile navigation">
+    <button type="button" class="mobile-tab active" data-view="home">
+      <svg class="ic" aria-hidden="true"><use href="#pi-home"/></svg>
+      <span>Home</span>
+    </button>
+    <button type="button" class="mobile-tab" data-view="albums">
+      <svg class="ic" aria-hidden="true"><use href="#pi-disc"/></svg>
+      <span>Albums</span>
+    </button>
+    <button type="button" class="mobile-tab" data-view="playlists">
+      <svg class="ic" aria-hidden="true"><use href="#pi-playlist"/></svg>
+      <span>Playlists</span>
+    </button>
+    <button type="button" class="mobile-tab" data-view="favorites">
+      <svg class="ic" aria-hidden="true"><use href="#pi-heart"/></svg>
+      <span>Loved</span>
+    </button>
+    <button type="button" class="mobile-tab" data-view="explore">
+      <svg class="ic" aria-hidden="true"><use href="#pi-radio"/></svg>
+      <span>Radio</span>
+    </button>
+  </nav>
+
+  <!-- ══ SLIDE-OVER QUEUE DRAWER (--z-drawer) ═══════════════════════════ -->
+  <div class="drawer-backdrop" id="queue-drawer-backdrop" hidden>
+    <aside class="queue-drawer" role="dialog" aria-modal="true" aria-labelledby="queue-drawer-title">
+      <header class="drawer-head">
+        <div>
+          <h2 id="queue-drawer-title">Up Next</h2>
+          <p class="drawer-sub" id="queue-drawer-sub">0 tracks in queue</p>
+        </div>
+        <div class="drawer-head-actions">
+          <button type="button" class="btn btn-ghost btn-sm" id="queue-clear-btn">Clear</button>
+          <button type="button" class="icon-btn" id="queue-close-btn" aria-label="Close queue">
+            <svg class="ic" aria-hidden="true"><use href="#pi-close"/></svg>
+          </button>
+        </div>
+      </header>
+      <div class="drawer-body" id="queue-drawer-list"></div>
+    </aside>
+  </div>
+
+  <!-- ══ FULL-SCREEN IMMERSIVE NOW PLAYING (--z-immersive) ══════════════ -->
+  <section class="immersive" id="immersive-view" hidden role="dialog" aria-modal="true" aria-label="Now Playing">
+    <header class="imm-top">
+      <button type="button" class="btn btn-ghost btn-sm" id="imm-close">
+        <svg class="ic" aria-hidden="true"><use href="#pi-close"/></svg>
+        <span>Close</span>
+      </button>
+      <div class="imm-quality-badge" id="imm-codec-badge" hidden></div>
+      <div class="imm-tabs" role="tablist">
+        <button type="button" class="imm-tab active" data-imm-tab="lyrics" role="tab" aria-selected="true">Lyrics</button>
+        <button type="button" class="imm-tab" data-imm-tab="queue" role="tab" aria-selected="false">Up Next</button>
+      </div>
+    </header>
+
+    <div class="imm-grid">
+      <div class="imm-left">
+        <div class="imm-art-frame" id="imm-art">
+          <svg class="ic" aria-hidden="true"><use href="#pi-note"/></svg>
+        </div>
+        <div class="imm-info">
+          <h2 class="imm-title" id="imm-title">Nothing playing</h2>
+          <p class="imm-artist" id="imm-artist"></p>
+        </div>
+        <div class="imm-actions-bar">
+          <button type="button" class="icon-btn" id="imm-heart" aria-label="Love track" aria-pressed="false">
+            <svg class="ic" aria-hidden="true"><use href="#pi-heart"/></svg>
+          </button>
+          <div class="star-rating" id="imm-rating" role="group" aria-label="Track rating"></div>
+          <button type="button" class="icon-btn" id="imm-share" aria-label="Share track" title="Share link">
+            <svg class="ic" aria-hidden="true"><use href="#pi-share"/></svg>
+          </button>
+          <button type="button" class="icon-btn" id="imm-add-pl" aria-label="Add to playlist" title="Add to playlist">
+            <svg class="ic" aria-hidden="true"><use href="#pi-plus"/></svg>
+          </button>
+        </div>
+        <div class="imm-seek-wrap">
+          <input type="range" class="range-bar" id="imm-seek" min="0" max="100" value="0" step="0.1" aria-label="Seek track" />
+          <div class="imm-times">
+            <span id="imm-elapsed">0:00</span>
+            <span id="imm-duration">0:00</span>
+          </div>
+        </div>
+        <div class="imm-transport">
+          <button type="button" class="icon-btn" id="imm-shuffle" aria-label="Shuffle" aria-pressed="false"><svg class="ic"><use href="#pi-shuffle"/></svg></button>
+          <button type="button" class="icon-btn" id="imm-prev" aria-label="Previous"><svg class="ic"><use href="#pi-prev"/></svg></button>
+          <button type="button" class="play-pill play-pill-lg" id="imm-play" aria-label="Play"><svg class="ic"><use href="#pi-play"/></svg></button>
+          <button type="button" class="icon-btn" id="imm-next" aria-label="Next"><svg class="ic"><use href="#pi-next"/></svg></button>
+          <button type="button" class="icon-btn" id="imm-repeat" aria-label="Repeat"><svg class="ic"><use href="#pi-repeat"/></svg></button>
+        </div>
+      </div>
+
+      <div class="imm-right">
+        <div class="imm-panel" id="imm-lyrics-panel"></div>
+        <div class="imm-panel" id="imm-queue-panel" hidden></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ══ TOP-LAYER MODALS (--z-modal) ═══════════════════════════════════ -->
+  <div class="modal-backdrop" id="modal-backdrop" hidden>
+    <div class="modal-card" id="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <header class="modal-head">
+        <h3 id="modal-title">Dialog</h3>
+        <button type="button" class="icon-btn" id="modal-close" aria-label="Close">
+          <svg class="ic" aria-hidden="true"><use href="#pi-close"/></svg>
+        </button>
+      </header>
+      <div class="modal-body" id="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- ══ TOAST STACK (--z-toast) ════════════════════════════════════════ -->
+  <div class="toast-host" id="toast-host" aria-live="polite"></div>
+
+  <audio id="audio-el" preload="metadata"></audio>
+
+  <script src="/player/subsonic.js"></script>
+  <script src="/player/engine.js"></script>
+  <script src="/player/app.js"></script>
+</body>
+</html>

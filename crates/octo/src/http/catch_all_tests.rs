@@ -64,6 +64,9 @@ fn octo_owned_paths_are_matched_as_the_controller_matched_them() {
         ("favicon.ico", true),
         ("FAVICON.ICO", true),
         ("favicon.ico/x", false),
+        ("player", true),
+        ("player/nope.js", true),
+        ("PLAYER/foo", true),
         ("rest/ping", false),
         ("api/song", false),
     ] {

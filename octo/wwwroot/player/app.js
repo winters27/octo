@@ -1,0 +1,1366 @@
+// Octo Built-in Web Player SPA controller.
+// Pure OpenSubsonic client UI: Home, Albums, Album Detail, Artists, Artist Detail,
+// Playlists, Favorites, Genres & Radio, Instant Search, Queue Drawer, and Immersive Now Playing.
+(function (root) {
+  'use strict';
+
+  function esc(value) {
+    return String(value ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function fmtTime(sec) {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const rem = s % 60;
+    if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+    return `${m}:${String(rem).padStart(2, '0')}`;
+  }
+
+  function fmtTotalDuration(sec) {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    if (h > 0) return `${h} hr ${m} min`;
+    return `${Math.max(1, m)} min`;
+  }
+
+  function greetingForHour(hour) {
+    if (hour < 5) return 'Late night listening';
+    if (hour < 12) return 'Good morning';
+    if (hour < 18) return 'Good afternoon';
+    return 'Good evening';
+  }
+
+  function formatCodecBadge(track) {
+    if (!track) return '';
+    const parts = [];
+    if (track.suffix) parts.push(String(track.suffix).toUpperCase());
+    if (track.bitDepth && track.samplingRate) {
+      parts.push(`${track.bitDepth}-bit / ${(track.samplingRate / 1000).toFixed(1).replace(/\.0$/, '')} kHz`);
+    }
+    if (track.bitRate) parts.push(`${track.bitRate} kbps`);
+    return parts.join(' · ');
+  }
+
+  function initials(name) {
+    const words = String(name || '?').trim().split(/\s+/).filter(Boolean);
+    if (words.length >= 2) return `${words[0][0]}${words[1][0]}`.toUpperCase();
+    return (words[0] || '?').slice(0, 2).toUpperCase();
+  }
+
+  // Samples warm/vivid ambient tint colors from an artwork URL (best-effort, zero hard failure).
+  function applyAmbientFromImage(doc, url) {
+    if (!url || typeof Image === 'undefined') return;
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      try {
+        const canvas = doc.createElement('canvas');
+        canvas.width = 16;
+        canvas.height = 16;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, 16, 16);
+        const data = ctx.getImageData(0, 0, 16, 16).data;
+        let r1 = 0; let g1 = 0; let b1 = 0; let c1 = 0;
+        let r2 = 0; let g2 = 0; let b2 = 0; let c2 = 0;
+        for (let i = 0; i < data.length; i += 4) {
+          const r = data[i]; const g = data[i + 1]; const b = data[i + 2];
+          const max = Math.max(r, g, b); const min = Math.min(r, g, b);
+          if (max < 35) continue;
+          if (max - min > 35) {
+            r1 += r; g1 += g; b1 += b; c1 += 1;
+          } else {
+            r2 += r; g2 += g; b2 += b; c2 += 1;
+          }
+        }
+        if (c1 > 0) {
+          doc.documentElement.style.setProperty('--glow-1', `rgba(${Math.round(r1 / c1)}, ${Math.round(g1 / c1)}, ${Math.round(b1 / c1)}, 0.28)`);
+        }
+        if (c2 > 0) {
+          doc.documentElement.style.setProperty('--glow-2', `rgba(${Math.round(r2 / c2)}, ${Math.round(g2 / c2)}, ${Math.round(b2 / c2)}, 0.22)`);
+        }
+      } catch { /* canvas tainted or unavailable */ }
+    };
+    img.src = url;
+  }
+
+  function boot() {
+    const doc = document;
+    const $ = id => doc.getElementById(id);
+
+    const client = root.OctoSubsonic.createClient({
+      storage: window.localStorage,
+      baseOrigin: '',
+    });
+
+    const ui = {
+      view: 'home', // home | albums | album | artists | artist | playlists | playlist | favorites | explore | genre | search
+      albumSort: 'newest',
+      favTab: 'songs',
+      immTab: 'lyrics',
+      playlists: [],
+      detailSongs: [],
+      searchTimer: null,
+      searchQuery: '',
+      lastArtId: '',
+      lyricsSongId: '',
+      lyrics: { synced: false, lines: [] },
+      activeLyricIdx: -1,
+      authMode: 'password',
+      historyStack: [],
+    };
+
+    function toast(message, kind = 'info') {
+      const host = $('toast-host');
+      if (!host) return;
+      const el = doc.createElement('div');
+      el.className = `toast${kind === 'error' ? ' error' : ''}`;
+      el.textContent = message;
+      host.appendChild(el);
+      setTimeout(() => el.remove(), 3200);
+    }
+
+    const engine = root.OctoPlayerEngine.createEngine({
+      audio: $('audio-el'),
+      client,
+      storage: window.localStorage,
+      navigatorObj: window.navigator,
+      onChange: renderPlayerChrome,
+      onError: msg => toast(msg, 'error'),
+    });
+
+    // ── Modal helper (--z-modal) ──────────────────────────────────────
+    function openModal(title, html, onMount) {
+      $('modal-title').textContent = title;
+      $('modal-body').innerHTML = html;
+      $('modal-backdrop').hidden = false;
+      if (typeof onMount === 'function') onMount($('modal-body'));
+    }
+
+    function closeModal() {
+      $('modal-backdrop').hidden = true;
+      $('modal-body').innerHTML = '';
+    }
+
+    // ── Art helpers ───────────────────────────────────────────────────
+    function artImgTag(coverId, size = 300) {
+      const url = client.coverArtUrl(coverId, size);
+      if (!url) return '<svg class="ic"><use href="#pi-note"/></svg>';
+      return `<img src="${esc(url)}" alt="" loading="lazy" onerror="this.remove()" />`;
+    }
+
+    function renderStarButtons(songId, currentRating) {
+      const rating = Number(currentRating) || 0;
+      let html = '';
+      for (let star = 1; star <= 5; star += 1) {
+        const filled = star <= rating;
+        html += `<button type="button" class="star-btn${filled ? ' filled' : ''}" data-rate-song="${esc(songId)}" data-rate-val="${star}" aria-label="Rate ${star} star${star === 1 ? '' : 's'}">&#9733;</button>`;
+      }
+      return html;
+    }
+
+    // ── Player Dock, Queue Drawer & Immersive Now Playing ─────────────
+    function renderPlayerChrome(snap) {
+      const track = snap.track;
+      const radio = snap.activeRadio;
+      const hasMedia = Boolean(track || radio);
+      const artId = track ? (track.coverArt || track.albumId || track.id) : '';
+
+      // Update ambient art glow when cover art changes
+      if (artId && artId !== ui.lastArtId) {
+        ui.lastArtId = artId;
+        applyAmbientFromImage(doc, client.coverArtUrl(artId, 160));
+      }
+
+      // Dock track info
+      $('dock-title').textContent = radio ? radio.name : (track ? track.title : 'Nothing playing');
+      $('dock-sub').textContent = radio
+        ? 'Live Internet Radio'
+        : (track ? [track.artist, track.album].filter(Boolean).join(' · ') : 'Pick an album or press Shuffle library');
+
+      const artUrl = artId ? client.coverArtUrl(artId, 160) : '';
+      const dockArt = $('dock-art');
+      if (artUrl) {
+        if (dockArt.dataset.artUrl !== artUrl) {
+          dockArt.dataset.artUrl = artUrl;
+          dockArt.innerHTML = `<img src="${esc(artUrl)}" alt="" onerror="this.remove()" />`;
+        }
+      } else if (dockArt.dataset.artUrl) {
+        dockArt.dataset.artUrl = '';
+        dockArt.innerHTML = '<svg class="ic"><use href="#pi-note"/></svg>';
+      }
+
+      // Heart in dock
+      const dockHeart = $('dock-heart');
+      dockHeart.hidden = !track;
+      if (track) {
+        const loved = Boolean(track.starred);
+        dockHeart.setAttribute('aria-pressed', String(loved));
+        dockHeart.innerHTML = `<svg class="ic"><use href="#${loved ? 'pi-heart-fill' : 'pi-heart'}"/></svg>`;
+      }
+
+      // Play/pause buttons
+      const playIcon = `<svg class="ic"><use href="#${snap.playing ? 'pi-pause' : 'pi-play'}"/></svg>`;
+      $('dock-play').innerHTML = playIcon;
+      $('dock-play').setAttribute('aria-label', snap.playing ? 'Pause' : 'Play');
+      $('imm-play').innerHTML = playIcon;
+      $('imm-play').setAttribute('aria-label', snap.playing ? 'Pause' : 'Play');
+
+      // Shuffle & repeat
+      $('dock-shuffle').setAttribute('aria-pressed', String(snap.shuffle));
+      $('imm-shuffle').setAttribute('aria-pressed', String(snap.shuffle));
+      $('dock-repeat').classList.toggle('is-active', snap.repeat !== 'off');
+      $('imm-repeat').classList.toggle('is-active', snap.repeat !== 'off');
+      $('dock-repeat-one').hidden = snap.repeat !== 'one';
+
+      // Progress
+      const dur = radio ? 0 : Math.max(0, Number(snap.duration) || 0);
+      const cur = radio ? 0 : Math.max(0, Number(snap.currentTime) || 0);
+      const pct = dur > 0 ? Math.min(100, (cur / dur) * 100) : 0;
+      $('dock-seek').value = String(pct);
+      $('dock-seek').disabled = !hasMedia || Boolean(radio);
+      $('dock-elapsed').textContent = radio ? 'LIVE' : fmtTime(cur);
+      $('dock-duration').textContent = radio ? '' : fmtTime(dur);
+
+      $('imm-seek').value = String(pct);
+      $('imm-seek').disabled = !hasMedia || Boolean(radio);
+      $('imm-elapsed').textContent = radio ? 'LIVE' : fmtTime(cur);
+      $('imm-duration').textContent = radio ? '' : fmtTime(dur);
+
+      // Volume & quality & queue count
+      $('dock-volume').value = String(snap.muted ? 0 : snap.volume);
+      $('dock-mute').innerHTML = `<svg class="ic"><use href="#${snap.muted || snap.volume === 0 ? 'pi-volume-mute' : 'pi-volume'}"/></svg>`;
+      $('dock-quality').textContent = snap.quality?.shortLabel || 'Original';
+      const qBadge = $('dock-queue-count');
+      qBadge.hidden = snap.queue.length === 0;
+      qBadge.textContent = String(snap.queue.length);
+
+      // Update active row highlight in track tables
+      doc.querySelectorAll('.track-row[data-song-id]').forEach(row => {
+        row.classList.toggle('is-playing', Boolean(track && row.dataset.songId === track.id));
+      });
+
+      // Immersive view updates
+      $('imm-title').textContent = radio ? radio.name : (track ? track.title : 'Nothing playing');
+      $('imm-artist').textContent = radio ? 'Live Internet Radio' : (track ? [track.artist, track.album].filter(Boolean).join(' · ') : '');
+      const codec = formatCodecBadge(track);
+      $('imm-codec-badge').hidden = !codec;
+      $('imm-codec-badge').textContent = codec;
+
+      const immArt = $('imm-art');
+      const bigArtUrl = artId ? client.coverArtUrl(artId, 600) : '';
+      if (bigArtUrl && immArt.dataset.artUrl !== bigArtUrl) {
+        immArt.dataset.artUrl = bigArtUrl;
+        immArt.innerHTML = `<img src="${esc(bigArtUrl)}" alt="" onerror="this.remove()" />`;
+      } else if (!bigArtUrl && immArt.dataset.artUrl) {
+        immArt.dataset.artUrl = '';
+        immArt.innerHTML = '<svg class="ic"><use href="#pi-note"/></svg>';
+      }
+
+      if (track) {
+        const loved = Boolean(track.starred);
+        $('imm-heart').setAttribute('aria-pressed', String(loved));
+        $('imm-heart').innerHTML = `<svg class="ic"><use href="#${loved ? 'pi-heart-fill' : 'pi-heart'}"/></svg>`;
+        $('imm-rating').innerHTML = renderStarButtons(track.id, track.userRating);
+      } else {
+        $('imm-rating').innerHTML = '';
+      }
+
+      // Sync lyrics fetch + active highlight when track changes or progresses
+      if (track && track.id !== ui.lyricsSongId) {
+        loadLyricsForTrack(track.id);
+      } else if (!track && ui.lyricsSongId) {
+        ui.lyricsSongId = '';
+        ui.lyrics = { synced: false, lines: [] };
+        renderLyricsPanel();
+      } else if (ui.lyrics.synced) {
+        const nextIdx = root.OctoPlayerEngine.findActiveLyricIndex(ui.lyrics.lines, cur);
+        if (nextIdx !== ui.activeLyricIdx) {
+          ui.activeLyricIdx = nextIdx;
+          highlightActiveLyric(nextIdx);
+        }
+      }
+
+      if (!$('queue-drawer-backdrop').hidden) renderQueueList($('queue-drawer-list'), snap);
+      if (!$('immersive-view').hidden && ui.immTab === 'queue') renderQueueList($('imm-queue-panel'), snap);
+    }
+
+    async function loadLyricsForTrack(songId) {
+      ui.lyricsSongId = songId;
+      ui.activeLyricIdx = -1;
+      ui.lyrics = { synced: false, lines: [] };
+      $('imm-lyrics-panel').innerHTML = '<div class="lyrics-empty">Loading lyrics…</div>';
+      const structured = await client.getLyricsBySongId(songId).catch(() => []);
+      if (ui.lyricsSongId !== songId) return;
+      ui.lyrics = root.OctoPlayerEngine.normalizeStructuredLyrics(structured);
+      renderLyricsPanel();
+    }
+
+    function renderLyricsPanel() {
+      const panel = $('imm-lyrics-panel');
+      if (!ui.lyrics.lines.length) {
+        panel.innerHTML = '<div class="lyrics-empty">No lyrics available for this track.</div>';
+        return;
+      }
+      panel.innerHTML = ui.lyrics.lines.map((line, i) => (
+        `<div class="lyric-line${ui.lyrics.synced ? ' is-synced' : ''}" data-lyric-idx="${i}"${line.time !== null ? ` data-lyric-time="${line.time}"` : ''}>${esc(line.text || '♪')}</div>`
+      )).join('');
+    }
+
+    function highlightActiveLyric(idx) {
+      const panel = $('imm-lyrics-panel');
+      if (!panel) return;
+      panel.querySelectorAll('.lyric-line.is-active').forEach(el => el.classList.remove('is-active'));
+      if (idx < 0) return;
+      const active = panel.querySelector(`.lyric-line[data-lyric-idx="${idx}"]`);
+      if (active) {
+        active.classList.add('is-active');
+        if (typeof active.scrollIntoView === 'function') {
+          active.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        }
+      }
+    }
+
+    function renderQueueList(container, snap) {
+      $('queue-drawer-sub').textContent = `${snap.queue.length} ${snap.queue.length === 1 ? 'track' : 'tracks'} in queue`;
+      if (!snap.queue.length) {
+        container.innerHTML = '<div class="state-card"><h3>Queue is empty</h3><p>Start an album, playlist, or press Shuffle library.</p></div>';
+        return;
+      }
+      container.innerHTML = snap.queue.map((t, i) => `
+        <div class="q-item${i === snap.index ? ' is-current' : ''}" data-q-jump="${i}">
+          <div class="track-thumb">${artImgTag(t.coverArt || t.albumId || t.id, 96)}</div>
+          <div class="q-item-meta">
+            <div class="q-item-title">${esc(t.title)}</div>
+            <div class="q-item-sub">${esc([t.artist, t.album].filter(Boolean).join(' · '))}</div>
+          </div>
+          <span class="time-label">${esc(fmtTime(t.duration))}</span>
+          <button type="button" class="icon-btn-sm" data-q-remove="${i}" aria-label="Remove from queue" title="Remove">
+            <svg class="ic"><use href="#pi-close"/></svg>
+          </button>
+        </div>`).join('');
+    }
+
+    // ── Reusable Renderers ────────────────────────────────────────────
+    function albumCardHtml(album) {
+      const art = artImgTag(album.coverArt || album.id, 360);
+      const sub = [album.artist, album.year ? String(album.year) : ''].filter(Boolean).join(' · ');
+      return `
+        <article class="album-card" data-open-album="${esc(album.id)}">
+          <div class="album-art-box">
+            ${art}
+            <button type="button" class="album-card-play" data-play-album="${esc(album.id)}" aria-label="Play ${esc(album.name || album.title)}">
+              <svg class="ic"><use href="#pi-play"/></svg>
+            </button>
+          </div>
+          <div class="album-card-title">${esc(album.name || album.title || 'Untitled Album')}</div>
+          <div class="album-card-sub">${esc(sub || 'Unknown artist')}</div>
+        </article>`;
+    }
+
+    function trackRowHtml(song, idx, { showThumb = false, showNumber = true } = {}) {
+      const playingId = engine.getSnapshot().track?.id;
+      const isPlaying = playingId === song.id;
+      const loved = Boolean(song.starred);
+      const sub = [song.artist, song.album].filter(Boolean).join(' · ');
+      return `
+        <div class="track-row${isPlaying ? ' is-playing' : ''}" data-song-id="${esc(song.id)}" data-song-idx="${idx}">
+          ${showNumber ? `<span class="track-num">${esc(song.track || (idx + 1))}</span>` : ''}
+          ${showThumb ? `<div class="track-thumb">${artImgTag(song.coverArt || song.albumId || song.id, 96)}</div>` : ''}
+          <div class="track-main">
+            <div class="track-title">${esc(song.title || 'Untitled')}</div>
+            ${sub ? `<div class="track-sub">${esc(sub)}</div>` : ''}
+          </div>
+          <div class="track-tools">
+            <div class="star-rating">${renderStarButtons(song.id, song.userRating)}</div>
+            <button type="button" class="icon-btn-sm${loved ? ' is-active' : ''}" data-toggle-star="${esc(song.id)}" aria-pressed="${loved}" aria-label="Love track" title="Love">
+              <svg class="ic"><use href="#${loved ? 'pi-heart-fill' : 'pi-heart'}"/></svg>
+            </button>
+            <button type="button" class="icon-btn-sm" data-add-to-pl="${esc(song.id)}" aria-label="Add to playlist" title="Add to playlist">
+              <svg class="ic"><use href="#pi-plus"/></svg>
+            </button>
+            <button type="button" class="icon-btn-sm" data-play-next="${idx}" aria-label="Play next" title="Play next">
+              <svg class="ic"><use href="#pi-queue"/></svg>
+            </button>
+          </div>
+          <span class="track-dur">${esc(fmtTime(song.duration))}</span>
+        </div>`;
+    }
+
+    function setNavActive(viewName) {
+      const topLevel = ['home', 'albums', 'artists', 'playlists', 'favorites', 'explore'].includes(viewName)
+        ? viewName : ui.view;
+      doc.querySelectorAll('.nav-item, .mobile-tab').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.view === topLevel);
+      });
+    }
+
+    function setLoading(label = 'Loading…') {
+      $('main-stage').innerHTML = `<div class="state-card"><h3>${esc(label)}</h3><p>Talking to your Octo library.</p></div>`;
+    }
+
+    function setError(message) {
+      $('main-stage').innerHTML = `<div class="state-card"><h3>Could not load view</h3><p>${esc(message)}</p></div>`;
+    }
+
+    // ── Sidebar Playlists Refresh ─────────────────────────────────────
+    async function refreshSidebarPlaylists() {
+      const list = await client.getPlaylists().catch(() => []);
+      ui.playlists = list;
+      const box = $('sidebar-playlist-list');
+      if (!box) return;
+      if (!list.length) {
+        box.innerHTML = '<div style="padding:8px 10px;font-size:12px;color:var(--ink-2)">No playlists yet</div>';
+        return;
+      }
+      box.innerHTML = list.map(pl => `
+        <button type="button" class="sidebar-pl-btn" data-open-playlist="${esc(pl.id)}">
+          <span>${esc(pl.name)}</span>
+          <span class="sidebar-pl-count">${esc(pl.songCount || 0)}</span>
+        </button>`).join('');
+    }
+
+    // ── Views ─────────────────────────────────────────────────────────
+    async function showHome() {
+      ui.view = 'home';
+      setNavActive('home');
+      setLoading('Loading your library…');
+      try {
+        const [newest, recent, frequent] = await Promise.all([
+          client.getAlbumList2('newest', 12),
+          client.getAlbumList2('recent', 12),
+          client.getAlbumList2('frequent', 12),
+        ]);
+        const user = client.getSession()?.username || '';
+        const greet = `${greetingForHour(new Date().getHours())}${user ? `, ${user}` : ''}`;
+
+        let html = `
+          <header class="page-head">
+            <div>
+              <h1>${esc(greet)}</h1>
+              <p>Your personal music library, served directly by Octo.</p>
+            </div>
+          </header>`;
+
+        const renderShelf = (title, albums, sortKey) => {
+          if (!albums.length) return '';
+          return `
+            <section class="shelf">
+              <div class="shelf-head">
+                <h2>${esc(title)}</h2>
+                <button type="button" class="shelf-link" data-open-albums-sort="${esc(sortKey)}">See all</button>
+              </div>
+              <div class="album-grid">${albums.slice(0, 6).map(albumCardHtml).join('')}</div>
+            </section>`;
+        };
+
+        const shelves = [
+          renderShelf('Recently added', newest, 'newest'),
+          renderShelf('Jump back in', recent, 'recent'),
+          renderShelf('Most played', frequent, 'frequent'),
+        ].filter(Boolean).join('');
+
+        if (!shelves) {
+          html += `
+            <div class="state-card">
+              <h3>Your library is ready for music</h3>
+              <p>Point Octo at your music folder in the Admin Dashboard and run a scan to populate your albums and tracks.</p>
+              <a class="btn btn-primary" href="/admin">Open Admin Dashboard</a>
+            </div>`;
+        } else {
+          html += shelves;
+        }
+        $('main-stage').innerHTML = html;
+      } catch (err) {
+        setError(err.message);
+      }
+    }
+
+    async function showAlbums(sort = ui.albumSort) {
+      ui.view = 'albums';
+      ui.albumSort = sort;
+      setNavActive('albums');
+      setLoading('Loading albums…');
+      const sorts = [
+        { key: 'newest', label: 'Recently added' },
+        { key: 'recent', label: 'Recently played' },
+        { key: 'frequent', label: 'Most played' },
+        { key: 'alphabeticalByName', label: 'A to Z' },
+        { key: 'starred', label: 'Favorites' },
+        { key: 'random', label: 'Random' },
+      ];
+      try {
+        const albums = await client.getAlbumList2(sort, 60);
+        const pills = sorts.map(s => (
+          `<button type="button" class="pill${s.key === sort ? ' active' : ''}" data-album-sort="${esc(s.key)}">${esc(s.label)}</button>`
+        )).join('');
+        $('main-stage').innerHTML = `
+          <header class="page-head">
+            <div><h1>Albums</h1><p>${albums.length} ${albums.length === 1 ? 'album' : 'albums'}</p></div>
+          </header>
+          <div class="pill-bar">${pills}</div>
+          ${albums.length
+            ? `<div class="album-grid">${albums.map(albumCardHtml).join('')}</div>`
+            : '<div class="state-card"><h3>No albums here yet</h3><p>Try another filter or scan your library folder.</p></div>'}`;
+      } catch (err) {
+        setError(err.message);
+      }
+    }
+
+    async function showAlbumDetail(albumId) {
+      ui.view = 'album';
+      setLoading('Loading album…');
+      try {
+        const album = await client.getAlbum(albumId);
+        if (!album) { setError('Album not found.'); return; }
+        const songs = album.song || [];
+        ui.detailSongs = songs;
+        const totalDur = songs.reduce((acc, s) => acc + (Number(s.duration) || 0), 0);
+        const firstCodec = formatCodecBadge(songs[0]);
+        const artId = album.coverArt || album.id;
+        applyAmbientFromImage(doc, client.coverArtUrl(artId, 160));
+
+        // Group by disc number if multi-disc
+        const discs = new Set(songs.map(s => Number(s.discNumber) || 1));
+        const multiDisc = discs.size > 1;
+        let lastDisc = null;
+        const rows = songs.map((s, idx) => {
+          let prefix = '';
+          const d = Number(s.discNumber) || 1;
+          if (multiDisc && d !== lastDisc) {
+            lastDisc = d;
+            prefix = `<div class="disc-header">Disc ${d}</div>`;
+          }
+          return prefix + trackRowHtml(s, idx, { showThumb: false, showNumber: true });
+        }).join('');
+
+        $('main-stage').innerHTML = `
+          <button type="button" class="back-btn" data-go-back="albums"><svg class="ic"><use href="#pi-back"/></svg>Back</button>
+          <section class="detail-hero">
+            <div class="detail-art">${artImgTag(artId, 500)}</div>
+            <div class="detail-info">
+              <div class="detail-eyebrow">Album</div>
+              <h1>${esc(album.name || album.title)}</h1>
+              <div class="detail-meta">
+                ${album.artistId
+                  ? `<button type="button" class="shelf-link" style="color:var(--ink);font-weight:650;font-size:15px" data-open-artist="${esc(album.artistId)}">${esc(album.artist)}</button>`
+                  : `<strong>${esc(album.artist || 'Unknown artist')}</strong>`}
+                ${album.year ? `<span class="meta-chip">${esc(album.year)}</span>` : ''}
+                ${album.genre ? `<span class="meta-chip">${esc(album.genre)}</span>` : ''}
+                <span class="meta-chip">${songs.length} ${songs.length === 1 ? 'track' : 'tracks'} · ${esc(fmtTotalDuration(totalDur))}</span>
+                ${firstCodec ? `<span class="meta-chip">${esc(firstCodec)}</span>` : ''}
+              </div>
+              <div class="detail-actions">
+                <button type="button" class="btn btn-primary" data-play-detail="0"><svg class="ic"><use href="#pi-play"/></svg>Play</button>
+                <button type="button" class="btn btn-ghost" data-shuffle-detail="1"><svg class="ic"><use href="#pi-shuffle"/></svg>Shuffle</button>
+                <button type="button" class="btn btn-ghost" data-enqueue-detail="1"><svg class="ic"><use href="#pi-queue"/></svg>Queue</button>
+                <button type="button" class="btn btn-ghost" data-share-detail="${esc(album.name || 'Shared Album')}"><svg class="ic"><use href="#pi-share"/></svg>Share</button>
+              </div>
+            </div>
+          </section>
+          <section class="track-table">${rows || '<div class="state-card"><h3>No tracks</h3></div>'}</section>`;
+      } catch (err) {
+        setError(err.message);
+      }
+    }
+
+    async function showArtists() {
+      ui.view = 'artists';
+      setNavActive('artists');
+      setLoading('Loading artists…');
+      try {
+        const artists = await client.getArtists();
+        $('main-stage').innerHTML = `
+          <header class="page-head">
+            <div><h1>Artists</h1><p>${artists.length} ${artists.length === 1 ? 'artist' : 'artists'}</p></div>
+          </header>
+          ${artists.length
+            ? `<div class="artist-grid">${artists.map(a => `
+                <article class="artist-card" data-open-artist="${esc(a.id)}">
+                  <div class="artist-avatar">${a.coverArt ? artImgTag(a.coverArt, 240) : esc(initials(a.name))}</div>
+                  <div class="album-card-title">${esc(a.name)}</div>
+                  <div class="album-card-sub">${esc(a.albumCount || 0)} ${(a.albumCount || 0) === 1 ? 'album' : 'albums'}</div>
+                </article>`).join('')}</div>`
+            : '<div class="state-card"><h3>No artists found</h3><p>Scan your library folder in the Admin Dashboard.</p></div>'}`;
+      } catch (err) {
+        setError(err.message);
+      }
+    }
+
+    async function showArtistDetail(artistId) {
+      ui.view = 'artist';
+      setLoading('Loading artist…');
+      try {
+        const artist = await client.getArtist(artistId);
+        if (!artist) { setError('Artist not found.'); return; }
+        const albums = artist.album || [];
+        $('main-stage').innerHTML = `
+          <button type="button" class="back-btn" data-go-back="artists"><svg class="ic"><use href="#pi-back"/></svg>Artists</button>
+          <section class="detail-hero">
+            <div class="detail-art" style="border-radius:50%">${artist.coverArt ? artImgTag(artist.coverArt, 400) : `<span style="font-size:56px;font-weight:700">${esc(initials(artist.name))}</span>`}</div>
+            <div class="detail-info">
+              <div class="detail-eyebrow">Artist</div>
+              <h1>${esc(artist.name)}</h1>
+              <div class="detail-meta"><span class="meta-chip">${albums.length} ${albums.length === 1 ? 'album' : 'albums'}</span></div>
+            </div>
+          </section>
+          <section class="shelf">
+            <div class="shelf-head"><h2>Discography</h2></div>
+            <div class="album-grid">${albums.map(albumCardHtml).join('')}</div>
+          </section>`;
+      } catch (err) {
+        setError(err.message);
+      }
+    }
+
+    async function showPlaylists() {
+      ui.view = 'playlists';
+      setNavActive('playlists');
+      setLoading('Loading playlists…');
+      try {
+        await refreshSidebarPlaylists();
+        const list = ui.playlists;
+        $('main-stage').innerHTML = `
+          <header class="page-head">
+            <div><h1>Playlists</h1><p>Manual and smart playlists synced across all your Subsonic apps.</p></div>
+            <button type="button" class="btn btn-primary" id="btn-create-playlist"><svg class="ic"><use href="#pi-plus"/></svg>New playlist</button>
+          </header>
+          ${list.length
+            ? `<div class="album-grid">${list.map(pl => `
+                <article class="album-card" data-open-playlist="${esc(pl.id)}">
+                  <div class="album-art-box">${pl.coverArt ? artImgTag(pl.coverArt, 320) : '<svg class="ic" style="width:42px;height:42px"><use href="#pi-playlist"/></svg>'}</div>
+                  <div class="album-card-title">${esc(pl.name)}</div>
+                  <div class="album-card-sub">${esc(pl.songCount || 0)} ${(pl.songCount || 0) === 1 ? 'track' : 'tracks'} · ${esc(fmtTotalDuration(pl.duration))}</div>
+                </article>`).join('')}</div>`
+            : '<div class="state-card"><h3>No playlists yet</h3><p>Create a playlist here or build auto-updating smart playlists in the Admin Dashboard.</p></div>'}`;
+      } catch (err) {
+        setError(err.message);
+      }
+    }
+
+    async function showPlaylistDetail(playlistId) {
+      ui.view = 'playlist';
+      setLoading('Loading playlist…');
+      try {
+        const pl = await client.getPlaylist(playlistId);
+        if (!pl) { setError('Playlist not found.'); return; }
+        const songs = pl.entry || [];
+        ui.detailSongs = songs;
+        const rows = songs.map((s, idx) => trackRowHtml(s, idx, { showThumb: true, showNumber: true })).join('');
+        $('main-stage').innerHTML = `
+          <button type="button" class="back-btn" data-go-back="playlists"><svg class="ic"><use href="#pi-back"/></svg>Playlists</button>
+          <section class="detail-hero">
+            <div class="detail-art">${pl.coverArt ? artImgTag(pl.coverArt, 400) : '<svg class="ic" style="width:56px;height:56px"><use href="#pi-playlist"/></svg>'}</div>
+            <div class="detail-info">
+              <div class="detail-eyebrow">Playlist${pl.owner ? ` · ${esc(pl.owner)}` : ''}</div>
+              <h1>${esc(pl.name)}</h1>
+              ${pl.comment ? `<p style="margin:0;color:var(--ink-1)">${esc(pl.comment)}</p>` : ''}
+              <div class="detail-meta">
+                <span class="meta-chip">${songs.length} ${songs.length === 1 ? 'track' : 'tracks'}</span>
+                <span class="meta-chip">${esc(fmtTotalDuration(pl.duration))}</span>
+              </div>
+              <div class="detail-actions">
+                <button type="button" class="btn btn-primary" data-play-detail="0"><svg class="ic"><use href="#pi-play"/></svg>Play</button>
+                <button type="button" class="btn btn-ghost" data-shuffle-detail="1"><svg class="ic"><use href="#pi-shuffle"/></svg>Shuffle</button>
+                <button type="button" class="btn btn-ghost" data-share-detail="${esc(pl.name)}"><svg class="ic"><use href="#pi-share"/></svg>Share</button>
+                <button type="button" class="btn btn-danger" data-delete-playlist="${esc(pl.id)}">Delete</button>
+              </div>
+            </div>
+          </section>
+          <section class="track-table">${rows || '<div class="state-card"><h3>This playlist has no tracks yet</h3></div>'}</section>`;
+      } catch (err) {
+        setError(err.message);
+      }
+    }
+
+    async function showFavorites(tab = ui.favTab) {
+      ui.view = 'favorites';
+      ui.favTab = tab;
+      setNavActive('favorites');
+      setLoading('Loading favorites…');
+      try {
+        const fav = await client.getStarred2();
+        ui.detailSongs = fav.songs;
+        const pills = [
+          { key: 'songs', label: `Tracks (${fav.songs.length})` },
+          { key: 'albums', label: `Albums (${fav.albums.length})` },
+          { key: 'artists', label: `Artists (${fav.artists.length})` },
+        ].map(t => `<button type="button" class="pill${t.key === tab ? ' active' : ''}" data-fav-tab="${t.key}">${esc(t.label)}</button>`).join('');
+
+        let content = '';
+        if (tab === 'songs') {
+          content = fav.songs.length
+            ? `<section class="track-table">${fav.songs.map((s, i) => trackRowHtml(s, i, { showThumb: true, showNumber: true })).join('')}</section>`
+            : '<div class="state-card"><h3>No loved tracks yet</h3><p>Tap the heart icon on any track while listening to save it here.</p></div>';
+        } else if (tab === 'albums') {
+          content = fav.albums.length
+            ? `<div class="album-grid">${fav.albums.map(albumCardHtml).join('')}</div>`
+            : '<div class="state-card"><h3>No loved albums yet</h3></div>';
+        } else {
+          content = fav.artists.length
+            ? `<div class="artist-grid">${fav.artists.map(a => `
+                <article class="artist-card" data-open-artist="${esc(a.id)}">
+                  <div class="artist-avatar">${esc(initials(a.name))}</div>
+                  <div class="album-card-title">${esc(a.name)}</div>
+                </article>`).join('')}</div>`
+            : '<div class="state-card"><h3>No loved artists yet</h3></div>';
+        }
+
+        $('main-stage').innerHTML = `
+          <header class="page-head">
+            <div><h1>Favorites</h1><p>Music you have hearted across Octo and your Subsonic apps.</p></div>
+            ${tab === 'songs' && fav.songs.length ? '<button type="button" class="btn btn-primary" data-play-detail="0"><svg class="ic"><use href="#pi-play"/></svg>Play all</button>' : ''}
+          </header>
+          <div class="pill-bar">${pills}</div>
+          ${content}`;
+      } catch (err) {
+        setError(err.message);
+      }
+    }
+
+    async function showExplore() {
+      ui.view = 'explore';
+      setNavActive('explore');
+      setLoading('Loading genres and radio…');
+      try {
+        const [genres, stations] = await Promise.all([
+          client.getGenres().catch(() => []),
+          client.getInternetRadioStations().catch(() => []),
+        ]);
+        const liveUrl = engine.getSnapshot().activeRadio?.streamUrl;
+        $('main-stage').innerHTML = `
+          <header class="page-head">
+            <div><h1>Genres &amp; Radio</h1><p>Explore your library by genre or tune in to saved internet radio streams.</p></div>
+          </header>
+          <section class="shelf">
+            <div class="shelf-head"><h2>Internet Radio</h2></div>
+            ${stations.length
+              ? `<div class="radio-grid">${stations.map(st => `
+                  <div class="radio-card${liveUrl === st.streamUrl ? ' is-live' : ''}">
+                    <div>
+                      <div class="radio-name">${esc(st.name)}</div>
+                      <div class="radio-sub">${esc(st.homePageUrl || st.streamUrl)}</div>
+                    </div>
+                    <button type="button" class="btn btn-primary btn-sm" data-play-radio="${esc(JSON.stringify(st))}">Listen</button>
+                  </div>`).join('')}</div>`
+              : '<div class="state-card"><h3>No radio stations saved</h3><p>Add internet radio streams from any OpenSubsonic app to listen here.</p></div>'}
+          </section>
+          <section class="shelf">
+            <div class="shelf-head"><h2>Genres</h2></div>
+            ${genres.length
+              ? `<div class="genre-cloud">${genres.map(g => `
+                  <button type="button" class="genre-chip" data-open-genre="${esc(g.value)}">
+                    <span>${esc(g.value)}</span>
+                    <span class="genre-count">${esc(g.songCount || 0)}</span>
+                  </button>`).join('')}</div>`
+              : '<div class="state-card"><h3>No genres indexed yet</h3></div>'}
+          </section>`;
+      } catch (err) {
+        setError(err.message);
+      }
+    }
+
+    async function showGenreDetail(genre) {
+      ui.view = 'genre';
+      setLoading(`Loading ${genre}…`);
+      try {
+        const songs = await client.getSongsByGenre(genre, 100);
+        ui.detailSongs = songs;
+        $('main-stage').innerHTML = `
+          <button type="button" class="back-btn" data-go-back="explore"><svg class="ic"><use href="#pi-back"/></svg>Genres &amp; Radio</button>
+          <header class="page-head">
+            <div><h1>${esc(genre)}</h1><p>${songs.length} ${songs.length === 1 ? 'track' : 'tracks'}</p></div>
+            ${songs.length ? '<button type="button" class="btn btn-primary" data-play-detail="0"><svg class="ic"><use href="#pi-play"/></svg>Play genre</button>' : ''}
+          </header>
+          <section class="track-table">${songs.map((s, i) => trackRowHtml(s, i, { showThumb: true, showNumber: true })).join('') || '<div class="state-card"><h3>No tracks in this genre</h3></div>'}</section>`;
+      } catch (err) {
+        setError(err.message);
+      }
+    }
+
+    async function showSearch(query) {
+      ui.view = 'search';
+      ui.searchQuery = query;
+      setLoading(`Searching for "${query}"…`);
+      try {
+        const res = await client.search3(query);
+        ui.detailSongs = res.songs;
+        const empty = !res.artists.length && !res.albums.length && !res.songs.length;
+        $('main-stage').innerHTML = `
+          <header class="page-head">
+            <div><h1>Search</h1><p>Results for "${esc(query)}"</p></div>
+          </header>
+          ${empty ? '<div class="state-card"><h3>No matches found</h3><p>Try a different artist, album, or track title.</p></div>' : ''}
+          ${res.albums.length ? `<section class="shelf"><div class="shelf-head"><h2>Albums</h2></div><div class="album-grid">${res.albums.map(albumCardHtml).join('')}</div></section>` : ''}
+          ${res.artists.length ? `<section class="shelf"><div class="shelf-head"><h2>Artists</h2></div><div class="artist-grid">${res.artists.map(a => `
+            <article class="artist-card" data-open-artist="${esc(a.id)}">
+              <div class="artist-avatar">${esc(initials(a.name))}</div>
+              <div class="album-card-title">${esc(a.name)}</div>
+            </article>`).join('')}</div></section>` : ''}
+          ${res.songs.length ? `<section class="shelf"><div class="shelf-head"><h2>Tracks</h2></div><section class="track-table">${res.songs.map((s, i) => trackRowHtml(s, i, { showThumb: true, showNumber: false })).join('')}</section></section>` : ''}`;
+      } catch (err) {
+        setError(err.message);
+      }
+    }
+
+    // ── Modals: Create Playlist, Add to Playlist, Share Link, Quality ─
+    function openCreatePlaylistModal(initialSongIds = []) {
+      openModal('New playlist', `
+        <form id="modal-pl-form" style="display:flex;flex-direction:column;gap:14px">
+          <label class="field">
+            <span>Playlist name</span>
+            <input type="text" id="modal-pl-name" placeholder="e.g. Weekend Drive" required />
+          </label>
+          <div style="display:flex;justify-content:flex-end;gap:8px">
+            <button type="button" class="btn btn-ghost" data-close-modal="1">Cancel</button>
+            <button type="submit" class="btn btn-primary">Create</button>
+          </div>
+        </form>`, body => {
+        const input = body.querySelector('#modal-pl-name');
+        input?.focus();
+        body.querySelector('#modal-pl-form')?.addEventListener('submit', async ev => {
+          ev.preventDefault();
+          const name = (input?.value || '').trim();
+          if (!name) return;
+          try {
+            await client.createPlaylist(name, initialSongIds);
+            closeModal();
+            toast(`Created "${name}".`);
+            await refreshSidebarPlaylists();
+            if (ui.view === 'playlists') showPlaylists();
+          } catch (err) {
+            toast(err.message, 'error');
+          }
+        });
+      });
+    }
+
+    function openAddToPlaylistModal(songId) {
+      const opts = ui.playlists.map(pl => `
+        <button type="button" class="modal-option" data-pick-pl="${esc(pl.id)}">
+          <span>${esc(pl.name)}</span>
+          <span style="font-size:12px;color:var(--ink-2)">${esc(pl.songCount || 0)} tracks</span>
+        </button>`).join('');
+      openModal('Add to playlist', `
+        <div class="modal-list">
+          ${opts || '<p style="margin:0;color:var(--ink-2)">No playlists yet. Create one below.</p>'}
+        </div>
+        <button type="button" class="btn btn-primary" id="modal-new-pl-with-song">+ Create new playlist</button>`, body => {
+        body.addEventListener('click', async ev => {
+          const btn = ev.target.closest('[data-pick-pl]');
+          if (btn) {
+            try {
+              await client.updatePlaylist(btn.dataset.pickPl, { songIdToAdd: songId });
+              closeModal();
+              toast('Added to playlist.');
+              refreshSidebarPlaylists();
+            } catch (err) {
+              toast(err.message, 'error');
+            }
+          }
+          if (ev.target.closest('#modal-new-pl-with-song')) {
+            openCreatePlaylistModal([songId]);
+          }
+        });
+      });
+    }
+
+    async function openShareModal(songIds, description) {
+      if (!songIds.length) return;
+      openModal('Share music', '<p style="margin:0;color:var(--ink-2)">Creating public share link…</p>');
+      try {
+        const share = await client.createShare(songIds, description);
+        const sharePath = share?.url || (share?.id ? `/share/${share.id}` : '');
+        const fullUrl = sharePath.startsWith('http') ? sharePath : `${window.location.origin}${sharePath}`;
+        openModal('Share link ready', `
+          <p style="margin:0;color:var(--ink-1)">Anyone with this link can listen in their browser with no account required.</p>
+          <div class="share-url-box">
+            <input type="text" id="share-url-input" readonly value="${esc(fullUrl)}" />
+            <button type="button" class="btn btn-primary btn-sm" id="share-copy-btn">Copy</button>
+          </div>`, body => {
+          body.querySelector('#share-copy-btn')?.addEventListener('click', async () => {
+            try {
+              await navigator.clipboard.writeText(fullUrl);
+              toast('Share link copied.');
+            } catch {
+              body.querySelector('#share-url-input')?.select();
+              toast('Select and copy the link.');
+            }
+          });
+        });
+      } catch (err) {
+        openModal('Could not create share', `<p style="margin:0;color:#fecaca">${esc(err.message)}</p>`);
+      }
+    }
+
+    function openQualityModal() {
+      const current = client.getQuality().key;
+      const items = root.OctoSubsonic.QUALITY_PRESETS.map(q => `
+        <button type="button" class="modal-option${q.key === current ? ' active' : ''}" data-pick-quality="${esc(q.key)}">
+          <span>${esc(q.label)}</span>
+          <span>${q.key === current ? 'Active' : ''}</span>
+        </button>`).join('');
+      openModal('Streaming quality', `
+        <p style="margin:0;color:var(--ink-2)">Original plays files directly from your server. Transcoding options use ffmpeg on the fly.</p>
+        <div class="modal-list">${items}</div>`, body => {
+        body.addEventListener('click', ev => {
+          const btn = ev.target.closest('[data-pick-quality]');
+          if (!btn) return;
+          engine.setQuality(btn.dataset.pickQuality);
+          closeModal();
+          toast(`Quality set to ${client.getQuality().shortLabel}.`);
+        });
+      });
+    }
+
+    // ── Star & Rating Mutations ───────────────────────────────────────
+    async function toggleStarSong(songId, currentlyStarred) {
+      try {
+        if (currentlyStarred) await client.unstar({ id: songId });
+        else await client.star({ id: songId });
+        const nextVal = !currentlyStarred;
+        engine.updateTrackMetadata(songId, { starred: nextVal ? new Date().toISOString() : undefined });
+        for (const s of ui.detailSongs) {
+          if (s.id === songId) s.starred = nextVal ? new Date().toISOString() : undefined;
+        }
+        doc.querySelectorAll(`[data-toggle-star="${CSS.escape(songId)}"]`).forEach(btn => {
+          btn.setAttribute('aria-pressed', String(nextVal));
+          btn.classList.toggle('is-active', nextVal);
+          btn.innerHTML = `<svg class="ic"><use href="#${nextVal ? 'pi-heart-fill' : 'pi-heart'}"/></svg>`;
+        });
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    }
+
+    async function rateSong(songId, rating) {
+      try {
+        const current = ui.detailSongs.find(s => s.id === songId)?.userRating
+          || (engine.getSnapshot().track?.id === songId ? engine.getSnapshot().track.userRating : 0);
+        const next = Number(current) === rating ? 0 : rating;
+        await client.setRating(songId, next);
+        engine.updateTrackMetadata(songId, { userRating: next });
+        for (const s of ui.detailSongs) {
+          if (s.id === songId) s.userRating = next;
+        }
+        doc.querySelectorAll(`.track-row[data-song-id="${CSS.escape(songId)}"] .star-rating`).forEach(box => {
+          box.innerHTML = renderStarButtons(songId, next);
+        });
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    }
+
+    // ── Auth & Session Lifecycle ──────────────────────────────────────
+    function showAuthScreen(errorMsg = '') {
+      $('app-shell').hidden = true;
+      $('player-dock').hidden = true;
+      $('mobile-tabs').hidden = true;
+      $('auth-screen').hidden = false;
+      const err = $('auth-error');
+      err.hidden = !errorMsg;
+      err.textContent = errorMsg;
+      $('auth-user')?.focus();
+    }
+
+    async function enterApp() {
+      $('auth-screen').hidden = true;
+      $('app-shell').hidden = false;
+      $('player-dock').hidden = false;
+      $('mobile-tabs').hidden = false;
+      $('sidebar-user').textContent = client.getSession()?.username || 'Listener';
+      renderPlayerChrome(engine.getSnapshot());
+      await Promise.all([
+        refreshSidebarPlaylists(),
+        engine.restoreSavedQueue(),
+        showHome(),
+      ]);
+    }
+
+    // ── Event Wiring ──────────────────────────────────────────────────
+    $('auth-mode-pass')?.addEventListener('click', () => {
+      ui.authMode = 'password';
+      $('auth-mode-pass').classList.add('active');
+      $('auth-mode-pass').setAttribute('aria-selected', 'true');
+      $('auth-mode-key').classList.remove('active');
+      $('auth-mode-key').setAttribute('aria-selected', 'false');
+      $('auth-pass-fields').hidden = false;
+      $('auth-key-fields').hidden = true;
+      $('auth-user')?.focus();
+    });
+    $('auth-mode-key')?.addEventListener('click', () => {
+      ui.authMode = 'apiKey';
+      $('auth-mode-key').classList.add('active');
+      $('auth-mode-key').setAttribute('aria-selected', 'true');
+      $('auth-mode-pass').classList.remove('active');
+      $('auth-mode-pass').setAttribute('aria-selected', 'false');
+      $('auth-pass-fields').hidden = true;
+      $('auth-key-fields').hidden = false;
+      $('auth-apikey')?.focus();
+    });
+
+    $('auth-form')?.addEventListener('submit', async ev => {
+      ev.preventDefault();
+      const err = $('auth-error');
+      const btn = $('auth-submit');
+      err.hidden = true;
+      btn.disabled = true;
+      btn.textContent = 'Signing in…';
+      try {
+        await client.signIn(ui.authMode === 'apiKey'
+          ? { mode: 'apiKey', apiKey: $('auth-apikey').value }
+          : { mode: 'token', username: $('auth-user').value, password: $('auth-pass').value });
+        $('auth-pass').value = '';
+        $('auth-apikey').value = '';
+        await enterApp();
+      } catch (e) {
+        err.textContent = e.message || 'Sign in failed.';
+        err.hidden = false;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Sign in';
+      }
+    });
+
+    $('btn-sign-out')?.addEventListener('click', () => {
+      engine.clearQueue();
+      client.signOut();
+      showAuthScreen();
+    });
+
+    // Sidebar & mobile nav
+    doc.querySelectorAll('.nav-item, .mobile-tab').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const v = btn.dataset.view;
+        if (v === 'home') showHome();
+        else if (v === 'albums') showAlbums();
+        else if (v === 'artists') showArtists();
+        else if (v === 'playlists') showPlaylists();
+        else if (v === 'favorites') showFavorites();
+        else if (v === 'explore') showExplore();
+      });
+    });
+
+    $('sidebar-new-playlist')?.addEventListener('click', () => openCreatePlaylistModal());
+    $('sidebar-playlist-list')?.addEventListener('click', ev => {
+      const btn = ev.target.closest('[data-open-playlist]');
+      if (btn) showPlaylistDetail(btn.dataset.openPlaylist);
+    });
+
+    // Global search
+    $('global-search')?.addEventListener('input', ev => {
+      const q = ev.target.value.trim();
+      $('search-clear').hidden = !q;
+      if (ui.searchTimer) clearTimeout(ui.searchTimer);
+      if (!q) {
+        if (ui.view === 'search') showHome();
+        return;
+      }
+      ui.searchTimer = setTimeout(() => showSearch(q), 220);
+    });
+    $('search-clear')?.addEventListener('click', () => {
+      $('global-search').value = '';
+      $('search-clear').hidden = true;
+      if (ui.view === 'search') showHome();
+    });
+
+    // Quick shuffle library
+    $('btn-quick-shuffle')?.addEventListener('click', async () => {
+      try {
+        const songs = await client.getRandomSongs(50);
+        if (!songs.length) { toast('No songs in your library yet.'); return; }
+        engine.playTracks(songs, 0);
+        toast(`Shuffling ${songs.length} tracks.`);
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+
+    // Stage click delegation
+    $('main-stage')?.addEventListener('click', async ev => {
+      const playAlbum = ev.target.closest('[data-play-album]');
+      if (playAlbum) {
+        ev.stopPropagation();
+        try {
+          const album = await client.getAlbum(playAlbum.dataset.playAlbum);
+          if (album?.song?.length) engine.playTracks(album.song, 0);
+        } catch (err) { toast(err.message, 'error'); }
+        return;
+      }
+      const openAlbum = ev.target.closest('[data-open-album]');
+      if (openAlbum) { showAlbumDetail(openAlbum.dataset.openAlbum); return; }
+
+      const openArtist = ev.target.closest('[data-open-artist]');
+      if (openArtist) { showArtistDetail(openArtist.dataset.openArtist); return; }
+
+      const openPl = ev.target.closest('[data-open-playlist]');
+      if (openPl) { showPlaylistDetail(openPl.dataset.openPlaylist); return; }
+
+      const openGenre = ev.target.closest('[data-open-genre]');
+      if (openGenre) { showGenreDetail(openGenre.dataset.openGenre); return; }
+
+      const openAlbumsSort = ev.target.closest('[data-open-albums-sort]');
+      if (openAlbumsSort) { showAlbums(openAlbumsSort.dataset.openAlbumsSort); return; }
+
+      const albumSort = ev.target.closest('[data-album-sort]');
+      if (albumSort) { showAlbums(albumSort.dataset.albumSort); return; }
+
+      const favTab = ev.target.closest('[data-fav-tab]');
+      if (favTab) { showFavorites(favTab.dataset.favTab); return; }
+
+      const goBack = ev.target.closest('[data-go-back]');
+      if (goBack) {
+        const target = goBack.dataset.goBack;
+        if (target === 'albums') showAlbums();
+        else if (target === 'artists') showArtists();
+        else if (target === 'playlists') showPlaylists();
+        else if (target === 'explore') showExplore();
+        else showHome();
+        return;
+      }
+
+      if (ev.target.closest('#btn-create-playlist')) { openCreatePlaylistModal(); return; }
+
+      const playDetail = ev.target.closest('[data-play-detail]');
+      if (playDetail && ui.detailSongs.length) {
+        engine.playTracks(ui.detailSongs, Number(playDetail.dataset.playDetail) || 0);
+        return;
+      }
+      if (ev.target.closest('[data-shuffle-detail]') && ui.detailSongs.length) {
+        const order = root.OctoPlayerEngine.shuffledOrder(ui.detailSongs.length, -1);
+        engine.playTracks(order.map(i => ui.detailSongs[i]), 0);
+        return;
+      }
+      if (ev.target.closest('[data-enqueue-detail]') && ui.detailSongs.length) {
+        engine.enqueue(ui.detailSongs);
+        toast(`Added ${ui.detailSongs.length} tracks to queue.`);
+        return;
+      }
+      const shareDetail = ev.target.closest('[data-share-detail]');
+      if (shareDetail && ui.detailSongs.length) {
+        openShareModal(ui.detailSongs.map(s => s.id), shareDetail.dataset.shareDetail);
+        return;
+      }
+      const delPl = ev.target.closest('[data-delete-playlist]');
+      if (delPl) {
+        try {
+          await client.deletePlaylist(delPl.dataset.deletePlaylist);
+          toast('Playlist deleted.');
+          await refreshSidebarPlaylists();
+          showPlaylists();
+        } catch (err) { toast(err.message, 'error'); }
+        return;
+      }
+
+      const playRadio = ev.target.closest('[data-play-radio]');
+      if (playRadio) {
+        try { engine.playRadio(JSON.parse(playRadio.dataset.playRadio)); } catch { /* ignore */ }
+        return;
+      }
+
+      const starBtn = ev.target.closest('[data-toggle-star]');
+      if (starBtn) {
+        ev.stopPropagation();
+        toggleStarSong(starBtn.dataset.toggleStar, starBtn.getAttribute('aria-pressed') === 'true');
+        return;
+      }
+      const rateBtn = ev.target.closest('[data-rate-song]');
+      if (rateBtn) {
+        ev.stopPropagation();
+        rateSong(rateBtn.dataset.rateSong, Number(rateBtn.dataset.rateVal));
+        return;
+      }
+      const addPlBtn = ev.target.closest('[data-add-to-pl]');
+      if (addPlBtn) {
+        ev.stopPropagation();
+        openAddToPlaylistModal(addPlBtn.dataset.addToPl);
+        return;
+      }
+      const nextBtn = ev.target.closest('[data-play-next]');
+      if (nextBtn) {
+        ev.stopPropagation();
+        const song = ui.detailSongs[Number(nextBtn.dataset.playNext)];
+        if (song) { engine.playNext(song); toast(`Playing "${song.title}" next.`); }
+        return;
+      }
+
+      const row = ev.target.closest('.track-row[data-song-idx]');
+      if (row && ui.detailSongs.length) {
+        engine.playTracks(ui.detailSongs, Number(row.dataset.songIdx) || 0);
+      }
+    });
+
+    // Dock controls
+    $('dock-play')?.addEventListener('click', () => engine.togglePlay());
+    $('dock-prev')?.addEventListener('click', () => engine.prev());
+    $('dock-next')?.addEventListener('click', () => engine.next());
+    $('dock-shuffle')?.addEventListener('click', () => engine.toggleShuffle());
+    $('dock-repeat')?.addEventListener('click', () => engine.cycleRepeat());
+    $('dock-mute')?.addEventListener('click', () => engine.toggleMute());
+    $('dock-volume')?.addEventListener('input', ev => engine.setVolume(ev.target.value));
+    $('dock-seek')?.addEventListener('input', ev => {
+      const dur = engine.getSnapshot().duration;
+      if (dur > 0) engine.seek((Number(ev.target.value) / 100) * dur);
+    });
+    $('dock-heart')?.addEventListener('click', ev => {
+      ev.stopPropagation();
+      const t = engine.getSnapshot().track;
+      if (t) toggleStarSong(t.id, Boolean(t.starred));
+    });
+    $('dock-quality')?.addEventListener('click', () => openQualityModal());
+
+    // Queue drawer
+    function toggleQueueDrawer(forceState) {
+      const bd = $('queue-drawer-backdrop');
+      const open = forceState !== undefined ? forceState : bd.hidden;
+      bd.hidden = !open;
+      if (open) renderQueueList($('queue-drawer-list'), engine.getSnapshot());
+    }
+    $('dock-queue-btn')?.addEventListener('click', () => toggleQueueDrawer());
+    $('queue-close-btn')?.addEventListener('click', () => toggleQueueDrawer(false));
+    $('queue-clear-btn')?.addEventListener('click', () => engine.clearQueue());
+    $('queue-drawer-backdrop')?.addEventListener('click', ev => {
+      if (ev.target === $('queue-drawer-backdrop')) toggleQueueDrawer(false);
+    });
+
+    function bindQueueListClicks(el) {
+      el?.addEventListener('click', ev => {
+        const rm = ev.target.closest('[data-q-remove]');
+        if (rm) { ev.stopPropagation(); engine.removeAt(Number(rm.dataset.qRemove)); return; }
+        const jump = ev.target.closest('[data-q-jump]');
+        if (jump) engine.jumpTo(Number(jump.dataset.qJump));
+      });
+    }
+    bindQueueListClicks($('queue-drawer-list'));
+    bindQueueListClicks($('imm-queue-panel'));
+
+    // Immersive Now Playing
+    function setImmersiveOpen(open) {
+      $('immersive-view').hidden = !open;
+      if (open) {
+        renderPlayerChrome(engine.getSnapshot());
+        if (ui.immTab === 'queue') renderQueueList($('imm-queue-panel'), engine.getSnapshot());
+      }
+    }
+    $('dock-open-now')?.addEventListener('click', () => {
+      if (engine.getSnapshot().track || engine.getSnapshot().activeRadio) setImmersiveOpen(true);
+    });
+    $('dock-lyrics-btn')?.addEventListener('click', () => setImmersiveOpen(true));
+    $('dock-expand')?.addEventListener('click', () => setImmersiveOpen(true));
+    $('imm-close')?.addEventListener('click', () => setImmersiveOpen(false));
+    $('imm-play')?.addEventListener('click', () => engine.togglePlay());
+    $('imm-prev')?.addEventListener('click', () => engine.prev());
+    $('imm-next')?.addEventListener('click', () => engine.next());
+    $('imm-shuffle')?.addEventListener('click', () => engine.toggleShuffle());
+    $('imm-repeat')?.addEventListener('click', () => engine.cycleRepeat());
+    $('imm-seek')?.addEventListener('input', ev => {
+      const dur = engine.getSnapshot().duration;
+      if (dur > 0) engine.seek((Number(ev.target.value) / 100) * dur);
+    });
+    $('imm-heart')?.addEventListener('click', () => {
+      const t = engine.getSnapshot().track;
+      if (t) toggleStarSong(t.id, Boolean(t.starred));
+    });
+    $('imm-rating')?.addEventListener('click', ev => {
+      const btn = ev.target.closest('[data-rate-song]');
+      if (btn) rateSong(btn.dataset.rateSong, Number(btn.dataset.rateVal));
+    });
+    $('imm-share')?.addEventListener('click', () => {
+      const t = engine.getSnapshot().track;
+      if (t) openShareModal([t.id], `${t.title}${t.artist ? ` - ${t.artist}` : ''}`);
+    });
+    $('imm-add-pl')?.addEventListener('click', () => {
+      const t = engine.getSnapshot().track;
+      if (t) openAddToPlaylistModal(t.id);
+    });
+    $('imm-lyrics-panel')?.addEventListener('click', ev => {
+      const line = ev.target.closest('.lyric-line[data-lyric-time]');
+      if (line) engine.seek(Number(line.dataset.lyricTime));
+    });
+    doc.querySelectorAll('.imm-tab').forEach(tabBtn => {
+      tabBtn.addEventListener('click', () => {
+        ui.immTab = tabBtn.dataset.immTab;
+        doc.querySelectorAll('.imm-tab').forEach(b => {
+          const active = b === tabBtn;
+          b.classList.toggle('active', active);
+          b.setAttribute('aria-selected', String(active));
+        });
+        $('imm-lyrics-panel').hidden = ui.immTab !== 'lyrics';
+        $('imm-queue-panel').hidden = ui.immTab !== 'queue';
+        if (ui.immTab === 'queue') renderQueueList($('imm-queue-panel'), engine.getSnapshot());
+      });
+    });
+
+    // Modal close handlers
+    $('modal-close')?.addEventListener('click', () => closeModal());
+    $('modal-backdrop')?.addEventListener('click', ev => {
+      if (ev.target === $('modal-backdrop') || ev.target.closest('[data-close-modal]')) closeModal();
+    });
+
+    // Global keyboard shortcuts (ignored while typing in an input)
+    doc.addEventListener('keydown', ev => {
+      const tag = (ev.target?.tagName || '').toLowerCase();
+      const typing = tag === 'input' || tag === 'textarea' || tag === 'select';
+      if (ev.key === 'Escape') {
+        if (!$('modal-backdrop').hidden) closeModal();
+        else if (!$('immersive-view').hidden) setImmersiveOpen(false);
+        else if (!$('queue-drawer-backdrop').hidden) toggleQueueDrawer(false);
+        return;
+      }
+      if (typing) return;
+      if (ev.key === ' ') { ev.preventDefault(); engine.togglePlay(); }
+      else if (ev.key === '/') { ev.preventDefault(); $('global-search')?.focus(); }
+      else if (ev.key === 'q' || ev.key === 'Q') { toggleQueueDrawer(); }
+      else if (ev.key === 'f' || ev.key === 'F') { setImmersiveOpen($('immersive-view').hidden); }
+      else if (ev.key === 'm' || ev.key === 'M') { engine.toggleMute(); }
+      else if (ev.key === 'l' || ev.key === 'L') {
+        const t = engine.getSnapshot().track;
+        if (t) toggleStarSong(t.id, Boolean(t.starred));
+      } else if (ev.key === 'ArrowRight') {
+        if (ev.shiftKey) engine.next();
+        else engine.seek(engine.getSnapshot().currentTime + 10);
+      } else if (ev.key === 'ArrowLeft') {
+        if (ev.shiftKey) engine.prev();
+        else engine.seek(engine.getSnapshot().currentTime - 10);
+      }
+    });
+
+    // Boot session check
+    (async () => {
+      if (!client.isSignedIn()) {
+        showAuthScreen();
+        return;
+      }
+      try {
+        await client.ping();
+        await enterApp();
+      } catch {
+        client.signOut();
+        showAuthScreen('Your previous session expired. Sign in again to continue.');
+      }
+    })();
+  }
+
+  root.OctoWebPlayer = {
+    fmtTime,
+    fmtTotalDuration,
+    greetingForHour,
+    formatCodecBadge,
+    initials,
+    boot,
+  };
+
+  if (typeof document !== 'undefined') {
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', boot);
+    } else {
+      boot();
+    }
+  }
+})(typeof window !== 'undefined' ? window : globalThis);
