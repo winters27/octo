@@ -182,6 +182,8 @@ impl SpotifyLinkReader {
                     seconds: seconds_of(row.get("duration")),
                     isrc: None,
                     library_id: None,
+                    video_id: None,
+                    video_length_only: false,
                 });
             }
         }

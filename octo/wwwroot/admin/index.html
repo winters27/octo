@@ -2399,8 +2399,8 @@
             <div class="set-row">
               <div class="set-info">
                 <label class="set-info-t" for="f-slskd-hires">Prefer higher-resolution audio</label>
-                <div class="set-info-d">Off favors CD quality (16-bit, 44.1 kHz): quicker downloads and smaller files. On favors 24-bit and higher sample rates.</div>
-                <div class="set-info-more">When a peer does not say what quality a file is, on picks the larger file. If no higher-resolution copy is out there, Octo takes CD quality as usual.</div>
+                <div class="set-info-d">Off favors CD quality (16-bit, 44.1 kHz): quicker downloads and smaller files. On, copies that say 24-bit or above 48 kHz go first, then copies that do not say, then CD quality.</div>
+                <div class="set-info-more">Among copies that rank the same, on picks the larger file. Most peers only say the quality of full-quality file types such as flac. If no higher-resolution copy is out there, Octo takes CD quality as usual.</div>
               </div>
               <label class="switch"><input type="checkbox" id="f-slskd-hires" name="Soulseek.PreferHigherResolution" data-restart="true" data-restart-label="Prefer higher-resolution audio" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
@@ -2806,8 +2806,8 @@
               <div class="imp-ways" id="imp-spotify" hidden>
                 <div class="imp-way stack">
                   <div class="imp-way-text">
-                    <div class="set-info-t">Or a public playlist or album</div>
-                    <div class="set-info-d">Share, then Copy link, on Spotify. No sign-in needed, though a link shows Octo only the first 100 songs.</div>
+                    <div class="set-info-t" id="imp-link-title">Or a public playlist or album</div>
+                    <div class="set-info-d" id="imp-link-desc">Share, then Copy link, on Spotify. No sign-in needed, though a link shows Octo only the first 100 songs.</div>
                   </div>
                   <div class="lfm-connect-row">
                     <input class="set-input" id="imp-link" type="url" autocomplete="off" spellcheck="false" placeholder="https://open.spotify.com/playlist/…" aria-label="Spotify playlist or album link" />

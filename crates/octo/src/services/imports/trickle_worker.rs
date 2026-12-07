@@ -334,11 +334,12 @@ impl TrickleWorker {
             owned: Arc::new(move |job| {
                 let (owned, matcher, queue) = (owned.clone(), matcher.clone(), look_queue.clone());
                 Box::pin(async move {
+                    let catalog_seconds = job.as_track().catalog_seconds();
                     let by_name = owned
                         .find(
                             Some(&job.artist),
                             Some(&job.title),
-                            job.seconds,
+                            catalog_seconds,
                             job.album.as_deref(),
                         )
                         .await
@@ -364,21 +365,39 @@ impl TrickleWorker {
                     // A family member's songs go to their own library; one whose library is full
                     // (or who only saves songs) gets nothing until that changes.
                     let target = hearts.import_target(&job.owner).map_err(TrickleHeld)?;
+                    let video_pick = if job.video_id.is_some() {
+                        SoulseekRouting::VIDEO_IMPORTED
+                    } else {
+                        0
+                    };
+                    let listed = job
+                        .video_length_only
+                        .then_some(job.seconds)
+                        .flatten()
+                        .filter(|s| *s > 0);
+                    let catalog_seconds = job.as_track().catalog_seconds();
                     let external_id = ids.register(SoulseekRouting {
                         kind: RoutingKind::Song,
+                        you_tube_id: job.video_id.clone(),
+                        video_pick,
                         artist: Some(job.artist.clone()),
                         title: Some(job.title.clone()),
                         album: job.album.clone(),
-                        duration: job.seconds,
+                        duration: catalog_seconds,
+                        stream_seconds: listed,
+                        stream_seconds_from: listed.map(|_| octo_core::soulseek::SecondsFrom::Listed),
                         isrc: job.isrc.clone(),
                         ..Default::default()
                     });
-                    // The import's source row names the track's length.
-                    ids.remember_catalog(
-                        &external_id,
-                        job.seconds,
-                        octo_core::soulseek::catalog_length::CatalogSource::Import,
-                    );
+                    // Only record catalog length when the source row carries a true track length,
+                    // not a YouTube video's upload length (which may include intros or skits).
+                    if !job.video_length_only {
+                        ids.remember_catalog(
+                            &external_id,
+                            job.seconds,
+                            octo_core::soulseek::catalog_length::CatalogSource::Import,
+                        );
+                    }
                     let provider = SoulseekMetadataService::PROVIDER_NAME;
                     let key = key_of(provider, &external_id);
                     queue.update(&job.owner, &job.key, |j| j.acquisition_key = Some(key.clone()));

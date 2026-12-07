@@ -172,6 +172,8 @@ impl TrickleQueue {
                     album: track.album.clone(),
                     seconds: track.seconds,
                     isrc: track.isrc.clone(),
+                    video_id: track.video_id.clone(),
+                    video_length_only: track.video_length_only,
                     state: import_track_states::QUEUED.to_string(),
                     queued_utc: now,
                     updated_utc: now,

@@ -57,6 +57,16 @@ impl ImportKeys {
                 .all(|c| dotnet::is_letter_utf16(c) || dotnet::is_digit_utf16(c)))
         .then(|| format!("spotify:{value}"))
     }
+
+    /// YouTube's key for a 11-character video id, or None.
+    pub fn for_youtube(video_id: Option<&str>) -> Option<String> {
+        let value = video_id.filter(|v| !is_blank(v))?.trim();
+        (value.len() == 11
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+        .then(|| format!("yt:{value}"))
+    }
 }
 
 fn find_ascii_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
@@ -100,6 +110,12 @@ mod tests {
             ImportKeys::for_words(Some("Drake, Rihanna"), Some("Too Good")),
             ImportKeys::for_words(Some("Drake feat. Rihanna"), Some("Too Good"))
         );
+        assert_eq!(
+            ImportKeys::for_youtube(Some("dQw4w9WgXcQ")).as_deref(),
+            Some("yt:dQw4w9WgXcQ")
+        );
+        assert_eq!(ImportKeys::for_youtube(Some("short")), None);
+        assert_eq!(ImportKeys::for_youtube(Some("bad/vid1234")), None);
     }
 
     #[test]

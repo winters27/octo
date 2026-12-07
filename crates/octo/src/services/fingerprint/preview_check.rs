@@ -125,6 +125,10 @@ pub struct PreviewRequest<'a> {
     pub seconds: Option<i32>,
     /// The video the song plays as, when one is pinned on it.
     pub video_id: Option<&'a str>,
+    /// True when `video_id` was explicitly picked by a person (e.g. from a YouTube playlist link
+    /// or version choice), so its audio can be believed as the song's reference even when the
+    /// uploading channel does not name the artist.
+    pub trusted_video: bool,
     /// Work nobody waits on: its YouTube Music lookup goes in the shim's background lane.
     pub background: bool,
     /// The videos the song's takes mark (none for a song a choice guards): never the reference, so
@@ -216,6 +220,14 @@ impl PreviewSource for YouTubeResolver {
         // first candidate no take marks, and with none the song is not compared.
         let marked = |video: &str| request.marked.iter().any(|known| known == video);
         let pinned = request.video_id.filter(|id| !id.trim().is_empty() && !marked(id));
+        // When a person explicitly chose this video (e.g. a YouTube playlist link), use it
+        // directly as the reference without asking search/YouTube Music to guess. Leave seconds
+        // unset so `check()` measures the actual audio length from the fetched preview.
+        if request.trusted_video
+            && let Some(id) = pinned
+        {
+            return Ok(Some(PreviewFacts::bare(id)));
+        }
         let is_pinned =
             |hit: &YouTubeHit| !marked(&hit.video_id) && pinned.is_none_or(|id| id == hit.video_id);
         // The order a play picks in: YouTube Music's row for the song, then yt-dlp's search.
@@ -355,6 +367,22 @@ pub fn wanted(verdict: &VerificationResult, length_known: bool) -> bool {
 /// channel that posted the video, so an upload by anyone else ("Artist - Song (Lyrics)" on a
 /// lyrics channel, a fan's live recording) is never believed, however its title reads.
 pub fn trustworthy(request: &PreviewRequest<'_>, preview: &PreviewFacts) -> bool {
+    if request.trusted_video
+        && request
+            .video_id
+            .is_some_and(|id| !id.trim().is_empty() && id == preview.video_id)
+    {
+        // When both a catalog track length and a measured preview length exist, still require
+        // them to agree within LENGTH_SLACK_SECONDS so an official music video with a long intro
+        // or skit does not falsely refuse a valid studio file.
+        if let (Some(want), Some(got)) = (
+            request.seconds.filter(|s| *s > 0),
+            preview.seconds.filter(|s| *s > 0),
+        ) {
+            return (want - got).abs() <= LENGTH_SLACK_SECONDS;
+        }
+        return true;
+    }
     let (Some(want), Some(got)) = (
         request.seconds.filter(|s| *s > 0),
         preview.seconds.filter(|s| *s > 0),

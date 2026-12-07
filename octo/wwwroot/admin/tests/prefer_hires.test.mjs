@@ -45,7 +45,9 @@ test('the row explains both choices and the fallback', () => {
   const d = /<div class="set-info-d">([^<]*)<\/div>/.exec(row)?.[1] ?? '';
   const more = /<div class="set-info-more">([^<]*)<\/div>/.exec(row)?.[1] ?? '';
   assert.ok(/16-bit, 44\.1 kHz/.test(d) && /24-bit/.test(d), d);
+  assert.ok(/24-bit or above 48 kHz go first, then copies that do not say, then CD quality/.test(d), 'On names the ranking order');
   assert.ok(/larger file/.test(more) && /CD quality/.test(more), more);
+  assert.ok(/flac/.test(more), 'More says which file types carry the quality');
   assert.ok(!/—/.test(row), 'no em dash');
 });
 

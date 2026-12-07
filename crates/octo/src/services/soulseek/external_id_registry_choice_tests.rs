@@ -353,6 +353,86 @@ fn an_earlier_choice_plays_on_and_can_be_undone() {
 }
 
 #[test]
+fn an_imported_playlist_pin_survives_restore_resists_octo_auto_pick_and_yields_to_person() {
+    let registry = ExternalIdRegistry::in_memory();
+    let mut imported_routing = song("Overdue", 203);
+    imported_routing.you_tube_id = Some("dQw4w9WgXcQ".into());
+    imported_routing.video_pick = SoulseekRouting::VIDEO_IMPORTED;
+    let id = registry.register(imported_routing.clone());
+    assert_eq!(
+        registry.pick_for(&routing_of(&registry, &id)),
+        PickState::Imported
+    );
+    assert!(registry.pin_guarded(&routing_of(&registry, &id)));
+
+    // settle_restored keeps VIDEO_IMPORTED (unlike VIDEO_CHOSEN without a record).
+    let mut restored = routing_of(&registry, &id);
+    registry.settle_restored(&mut restored);
+    assert_eq!(restored.video_pick, SoulseekRouting::VIDEO_IMPORTED);
+    assert_eq!(registry.pick_for(&restored), PickState::Imported);
+
+    // Re-registering the same video with VIDEO_IMPORTED upgrades a plain pin back to VIDEO_IMPORTED.
+    registry.peek(&id).unwrap().lock().video_pick = SoulseekRouting::VIDEO_PICK;
+    registry.register(imported_routing);
+    assert_eq!(
+        routing_of(&registry, &id).video_pick,
+        SoulseekRouting::VIDEO_IMPORTED
+    );
+
+    // An Octo auto record on the same song key does NOT override an imported playlist pin.
+    let other = pinned(&registry, song("Overdue", 203), "other");
+    registry
+        .choose_stream_video(&other, choice("manual", 203))
+        .expect("stored");
+    registry
+        .undo_stream_choice(&other, octo("octo"))
+        .expect("octo stored");
+    assert_eq!(
+        registry.pick_for(&routing_of(&registry, &id)),
+        PickState::Imported
+    );
+    assert_eq!(
+        registry.song_video(&routing_of(&registry, &id)).as_deref(),
+        Some("dQw4w9WgXcQ")
+    );
+
+    // An explicit person choice ("Try another version") DOES override the imported pin.
+    registry
+        .choose_stream_video(&id, choice("picked00001", 203))
+        .expect("person choice stored");
+    assert!(matches!(
+        registry.pick_for(&routing_of(&registry, &id)),
+        PickState::Person(_)
+    ));
+
+    // Undoing ("Let Octo pick") directly on an imported pin switches it to Octo's pick and stays
+    // undone even if the playlist re-registers VIDEO_IMPORTED later.
+    let mut second = song("Holy", 185);
+    second.you_tube_id = Some("abcDEF12345".into());
+    second.video_pick = SoulseekRouting::VIDEO_IMPORTED;
+    let id2 = registry.register(second.clone());
+    assert_eq!(
+        registry.pick_for(&routing_of(&registry, &id2)),
+        PickState::Imported
+    );
+    registry
+        .undo_stream_choice(&id2, octo("octoVid0001"))
+        .expect("undo on imported pin succeeds");
+    assert!(matches!(
+        registry.pick_for(&routing_of(&registry, &id2)),
+        PickState::Octo(_)
+    ));
+    registry.register(second);
+    assert!(
+        matches!(
+            registry.pick_for(&routing_of(&registry, &id2)),
+            PickState::Octo(_)
+        ),
+        "re-registering VIDEO_IMPORTED must not revert an explicit Let Octo pick undo"
+    );
+}
+
+#[test]
 fn octos_pick_put_out_of_a_full_store_switches_its_routings_at_once() {
     let registry = ExternalIdRegistry::in_memory();
     registry.choices().set_caps(ChoiceCaps {

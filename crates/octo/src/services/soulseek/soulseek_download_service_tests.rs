@@ -4156,6 +4156,30 @@ fn a_heard_video_goes_first_and_a_marked_pin_waits_for_the_pick() {
     );
 }
 
+#[test]
+fn fan_edit_title_detects_edits_without_false_positives() {
+    for edit in [
+        "Overdue (Slowed + Reverb)",
+        "Overdue [Sped Up]",
+        "Overdue (Nightcore)",
+        "Overdue - Bass Boosted",
+        "Overdue | Speed Up",
+        "Overdue (8D Audio)",
+        "Overdue (Chopped and Screwed)",
+    ] {
+        assert!(is_fan_edit_title(edit), "expected fan edit: {edit}");
+    }
+    for plain in [
+        "Reverberation",
+        "Slowed Down",
+        "Nightcore Band - Original Track",
+        "Overdue",
+        "Overdue (Official Music Video)",
+    ] {
+        assert!(!is_fan_edit_title(plain), "expected plain song: {plain}");
+    }
+}
+
 /// A play start of a marked pin queues the recheck. Fails today: nothing is queued.
 #[tokio::test]
 async fn a_play_start_of_a_marked_pin_asks_the_recheck_to_look_again() {

@@ -17,6 +17,7 @@ pub mod text_list;
 pub mod trickle_queue;
 pub mod trickle_worker;
 pub mod tunemymusic;
+pub mod youtube_link_reader;
 
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -33,6 +34,7 @@ pub use spotify_link_reader::{SpotifyException, SpotifyLinkReader};
 pub use trickle_queue::TrickleQueue;
 pub use trickle_worker::{TrickleServices, TrickleWorker};
 pub use tunemymusic::ImportServices;
+pub use youtube_link_reader::{YouTubeLinkException, YouTubeLinkReader};
 
 use std::path::Path;
 

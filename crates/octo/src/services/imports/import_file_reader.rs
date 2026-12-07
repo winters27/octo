@@ -561,6 +561,8 @@ pub(super) fn track(
         seconds,
         isrc: isrc.and_then(SongIdentity::normalize_isrc),
         library_id: None,
+        video_id: None,
+        video_length_only: false,
     })
 }
 

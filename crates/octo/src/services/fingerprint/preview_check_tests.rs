@@ -38,6 +38,7 @@ fn request(seconds: Option<i32>) -> PreviewRequest<'static> {
         title: "One Dance",
         seconds,
         video_id: None,
+        trusted_video: false,
         marked: &[],
         background: false,
     }
@@ -759,5 +760,70 @@ async fn a_marked_reference_is_passed_over_and_only_marked_videos_compare_nothin
     assert!(
         searches.iter().any(|q| q.contains("skip=markedtake1")),
         "{searches:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_person_chosen_video_is_trusted_directly_and_refuses_wrong_files() {
+    // Non-Topic upload: no studio catalog length (seconds: None), so the playlist video is
+    // trusted directly regardless of channel name.
+    let fan_upload = PreviewRequest {
+        artist: "JAEGER",
+        title: "Overdue",
+        seconds: None,
+        video_id: Some("dQw4w9WgXcQ"),
+        trusted_video: true,
+        marked: &[],
+        background: true,
+    };
+
+    let bare = PreviewFacts::bare("dQw4w9WgXcQ");
+    assert!(trustworthy(&fan_upload, &bare));
+    let fan = PreviewFacts {
+        video_id: "dQw4w9WgXcQ".into(),
+        title: Some("JAEGER - Overdue".into()),
+        artist: Some("Trap Nation".into()),
+        seconds: Some(203),
+        album: None,
+    };
+    assert!(trustworthy(&fan_upload, &fan));
+    // A different video id is never trusted through the chosen flag.
+    assert!(!trustworthy(&fan_upload, &PreviewFacts::bare("otherVid123")));
+
+    // When a studio catalog length IS known, a video whose measured audio carries a long
+    // intro/skit beyond LENGTH_SLACK_SECONDS is NOT trusted to reject a valid studio file.
+    let with_catalog = PreviewRequest {
+        seconds: Some(203),
+        ..fan_upload
+    };
+    assert!(trustworthy(&with_catalog, &fan));
+    let long_video = PreviewFacts {
+        seconds: Some(255),
+        ..fan
+    };
+    assert!(!trustworthy(&with_catalog, &long_video));
+
+    let wrong_file = Comparison {
+        bit_error: 0.42,
+        offset_seconds: 0.0,
+    };
+    assert_eq!(
+        judge(&wrong_file, trustworthy(&fan_upload, &bare)),
+        Heard::Mismatch
+    );
+
+    // YouTubeResolver::find uses the chosen video directly without calling /ytm/search or /search,
+    // leaving seconds unset so check() measures the actual fetched audio length.
+    let shim = lookup_shim(ResponseTemplate::new(500), ResponseTemplate::new(500)).await;
+    let resolver = YouTubeResolver::with_base_url(Some(&shim.uri()));
+    let found = resolver
+        .find(&with_catalog)
+        .await
+        .expect("no lookup error")
+        .expect("chosen video");
+    assert_eq!(found, PreviewFacts::bare("dQw4w9WgXcQ"));
+    assert!(
+        shim.received_requests().await.unwrap_or_default().is_empty(),
+        "a trusted chosen video must not spend search lookups"
     );
 }

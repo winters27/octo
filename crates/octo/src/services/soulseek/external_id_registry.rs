@@ -514,11 +514,24 @@ impl ExternalIdRegistry {
                 Some(previous)
             }
             Some(previous) => {
-                // A video a person chose (or one still marked chosen) stays over a fresh mint's.
-                let keeps_pin = {
+                // A video a person chose (or one still marked chosen/imported) stays over a fresh
+                // mint's; and an explicit Octo undo ("Let Octo pick") stays over a re-imported
+                // playlist pin so reopening the playlist does not undo the person's reset.
+                let (keeps_pin, undone_to_octo) = {
                     let p = previous.snapshot();
-                    p.video_pick == SoulseekRouting::VIDEO_CHOSEN || self.pin_guarded(&p)
+                    let undone = matches!(self.pick_for(&p), choices::PickState::Octo(_));
+                    let keeps = p.video_pick == SoulseekRouting::VIDEO_CHOSEN
+                        || p.video_pick == SoulseekRouting::VIDEO_IMPORTED
+                        || self.pin_guarded(&p)
+                        || undone;
+                    (keeps, undone)
                 };
+                if undone_to_octo {
+                    let mut r = routing.lock();
+                    if r.video_pick == SoulseekRouting::VIDEO_IMPORTED {
+                        r.video_pick = SoulseekRouting::VIDEO_PICK;
+                    }
+                }
                 self.merge_into_newcomer(&id, &routing, &previous, keeps_pin);
                 None
             }
@@ -687,7 +700,9 @@ impl ExternalIdRegistry {
                     }
                 }
                 Some(video) if video == prev_video => {
-                    r.video_pick = prev_pick;
+                    if r.video_pick != SoulseekRouting::VIDEO_IMPORTED {
+                        r.video_pick = prev_pick;
+                    }
                     r.fill_stream_facts(&prev_stream);
                     if r.pending.is_none() {
                         r.pending = prev_pending;
@@ -1391,8 +1406,12 @@ impl ExternalIdRegistry {
         let Some(routing) = self.peek(short_id) else {
             return false;
         };
-        // The chosen mark is written only by a play's start; a chosen song's mark stays.
-        if pick == SoulseekRouting::VIDEO_CHOSEN || self.pin_guarded(&routing.snapshot()) {
+        // The chosen/imported marks are written only by a play's start or playlist import; a
+        // guarded song's mark stays.
+        if pick == SoulseekRouting::VIDEO_CHOSEN
+            || pick == SoulseekRouting::VIDEO_IMPORTED
+            || self.pin_guarded(&routing.snapshot())
+        {
             return false;
         }
         let changed = {
@@ -1710,8 +1729,9 @@ impl ExternalIdRegistry {
         let (refused_here, artist, title, is_song) = {
             let mut r = routing.lock();
             let served = r.served_snapshot();
-            let auto_pin =
-                r.you_tube_id.as_deref() == Some(video) && r.video_pick != SoulseekRouting::VIDEO_CHOSEN;
+            let auto_pin = r.you_tube_id.as_deref() == Some(video)
+                && r.video_pick != SoulseekRouting::VIDEO_CHOSEN
+                && r.video_pick != SoulseekRouting::VIDEO_IMPORTED;
             let refused = r.refuse_video(video);
             if r.served_snapshot() != served {
                 r.stamp_facts_changed(Utc::now());
@@ -1739,7 +1759,8 @@ impl ExternalIdRegistry {
                     let mut o = other.lock();
                     let served = o.served_snapshot();
                     let auto_pin = o.you_tube_id.as_deref() == Some(video)
-                        && o.video_pick != SoulseekRouting::VIDEO_CHOSEN;
+                        && o.video_pick != SoulseekRouting::VIDEO_CHOSEN
+                        && o.video_pick != SoulseekRouting::VIDEO_IMPORTED;
                     let refused = o.kind == RoutingKind::Song
                         && Self::key_of(&o).as_deref() == Some(key.as_str())
                         && o.refuse_video(video);

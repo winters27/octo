@@ -66,6 +66,26 @@ pub struct ImportTrack {
     pub isrc: Option<String>,
     /// The library's song for it, from the last match, or None.
     pub library_id: Option<String>,
+    /// The exact YouTube video id from a YouTube / YouTube Music playlist link, used as the
+    /// song's pinned and trusted preview.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_id: Option<String>,
+    /// True when `seconds` is only the YouTube upload's listed video duration (not a Topic or
+    /// YouTube Music catalog track length), so it is kept as stream facts instead of catalog
+    /// duration.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub video_length_only: bool,
+}
+
+impl ImportTrack {
+    /// The song's catalog track length in seconds, or `None` when the stored duration is only a
+    /// YouTube video upload's length (which may include intros or skits).
+    pub fn catalog_seconds(&self) -> Option<i32> {
+        (!self.video_length_only)
+            .then_some(self.seconds)
+            .flatten()
+            .filter(|s| *s > 0)
+    }
 }
 
 /// One list of songs someone imported: their liked songs, a playlist, a link or a file.
@@ -179,6 +199,12 @@ pub struct TrickleJob {
     pub updated_utc: DateTime<Utc>,
     #[serde(with = "datetime::utc_option")]
     pub started_utc: Option<DateTime<Utc>>,
+    /// The exact YouTube video id from a YouTube / YouTube Music playlist link, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_id: Option<String>,
+    /// True when `seconds` is only the YouTube upload's listed video duration.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub video_length_only: bool,
 }
 
 impl Default for TrickleJob {
@@ -199,6 +225,8 @@ impl Default for TrickleJob {
             queued_utc: datetime::min_value(),
             updated_utc: datetime::min_value(),
             started_utc: None,
+            video_id: None,
+            video_length_only: false,
         }
     }
 }
@@ -214,6 +242,8 @@ impl TrickleJob {
             seconds: self.seconds,
             isrc: self.isrc.clone(),
             library_id: None,
+            video_id: self.video_id.clone(),
+            video_length_only: self.video_length_only,
         }
     }
 }

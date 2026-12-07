@@ -2756,7 +2756,7 @@ impl Imports {
     ) -> Imports {
         use crate::services::imports::{
             ImportMatcher, ImportParts, ImportPlaylists, ImportService, ImportStore, NavidromePlaylists,
-            SpotifyLinkReader, TrickleQueue, TrickleServices, TrickleWorker,
+            SpotifyLinkReader, TrickleQueue, TrickleServices, TrickleWorker, YouTubeLinkReader,
         };
         let file = |name: &str| config_dir.map(|dir| dir.join(name));
         let queue = Arc::new(TrickleQueue::new(file("imports-trickle.json")));
@@ -2797,6 +2797,7 @@ impl Imports {
             }))
             .with_held(Arc::clone(&held_slot)),
             links: Arc::new(SpotifyLinkReader::new(SpotifyLinkReader::client())),
+            youtube_links: YouTubeLinkReader::from_settings(settings).map(Arc::new),
             settings: settings.clone(),
             tracker: Some(acquisition.acquisition_tracker.clone()),
         });

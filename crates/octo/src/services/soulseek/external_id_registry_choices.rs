@@ -27,6 +27,10 @@ pub enum PickState {
     None,
     /// A person's choice applies: nothing but a play's start changes the routing's video.
     Person(StreamChoice),
+    /// A video imported directly from a person's YouTube / YouTube Music playlist link: guarded
+    /// against automatic re-ranking and Octo picks, survives keep/restore, and still yields to an
+    /// explicit `Person` version choice.
+    Imported,
     /// Octo's own pick, written when a choice was undone: a routing still marked chosen takes it
     /// at its next play's start.
     Octo(StreamChoice),
@@ -137,15 +141,26 @@ impl ExternalIdRegistry {
 
     /// Which choice holds `routing`.
     pub fn pick_for(&self, routing: &SoulseekRouting) -> PickState {
+        let mut octo_record: Option<StreamChoice> = None;
         if let Some(key) = StreamChoices::key_of(routing)
             && let Some(record) = self.choices.record_for_key(&key)
             && self.record_applies(routing, &record)
         {
-            return if record.auto {
-                PickState::Octo(record)
-            } else {
-                PickState::Person(record)
-            };
+            if !record.auto {
+                return PickState::Person(record);
+            }
+            octo_record = Some(record);
+        }
+        let imported = routing.video_pick == SoulseekRouting::VIDEO_IMPORTED
+            && routing
+                .you_tube_id
+                .as_deref()
+                .is_some_and(|video| !video.is_empty() && !self.refused_for(routing, video));
+        if imported {
+            return PickState::Imported;
+        }
+        if let Some(record) = octo_record {
+            return PickState::Octo(record);
         }
         let still_chosen = routing.video_pick == SoulseekRouting::VIDEO_CHOSEN
             && routing
@@ -159,9 +174,13 @@ impl ExternalIdRegistry {
         }
     }
 
-    /// Whether a person's choice (or an earlier one) holds the routing's video.
+    /// Whether a person's choice (or an imported playlist pin / earlier choice) holds the
+    /// routing's video.
     pub fn pin_guarded(&self, routing: &SoulseekRouting) -> bool {
-        matches!(self.pick_for(routing), PickState::Person(_) | PickState::Earlier)
+        matches!(
+            self.pick_for(routing),
+            PickState::Person(_) | PickState::Imported | PickState::Earlier
+        )
     }
 
     /// The video the song plays for new work (a heart's stand-in, a download, Keep ready, radio,
@@ -281,14 +300,30 @@ impl ExternalIdRegistry {
     /// Undoes a person's choice of the song `id` names: `octo` (Octo's own pick, found now) becomes
     /// its record. Routings still marked chosen take it at their next play's start.
     pub fn undo_stream_choice(&self, id: &str, octo: StreamChoice) -> Result<Vec<String>, ChooseError> {
-        self.store_choice(
+        let ids = self.store_choice(
             id,
             StreamChoice {
                 auto: true,
                 by: String::new(),
                 ..octo
             },
-        )
+        )?;
+        // Clear any VIDEO_IMPORTED mark on matching routings of this song so an explicit
+        // "Let Octo pick" genuinely switches them to Octo's pick instead of staying pinned.
+        let mut changed = Vec::new();
+        for sid in &ids {
+            if let Some(routing) = self.peek(sid) {
+                let mut r = routing.lock();
+                if r.video_pick == SoulseekRouting::VIDEO_IMPORTED {
+                    r.video_pick = SoulseekRouting::VIDEO_PICK;
+                    changed.push(sid.clone());
+                }
+            }
+        }
+        for sid in &changed {
+            self.mark_changed(sid);
+        }
+        Ok(ids)
     }
 
     fn store_choice(&self, id: &str, choice: StreamChoice) -> Result<Vec<String>, ChooseError> {
@@ -783,7 +818,7 @@ impl ExternalIdRegistry {
                 from: NextFrom::Choice,
             });
         }
-        if !matches!(state, PickState::Earlier)
+        if !matches!(state, PickState::Earlier | PickState::Imported)
             && let Some(pending) = r
                 .pending
                 .as_ref()
@@ -937,7 +972,7 @@ impl ExternalIdRegistry {
                 });
             }
             PickState::Earlier => routing.video_pick = SoulseekRouting::VIDEO_PICK,
-            PickState::Octo(_) | PickState::None => {}
+            PickState::Imported | PickState::Octo(_) | PickState::None => {}
         }
     }
 }

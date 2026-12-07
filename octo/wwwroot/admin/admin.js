@@ -12316,6 +12316,27 @@ const IMP_OTHER = [
   { id: 'file', name: 'Another file', glyph: 'i-file-arrow-up' },
   { id: 'paste', name: 'Paste a list', glyph: 'i-clipboard-text' },
 ];
+// The services whose public lists can also come in by a link, and the words of the link box.
+const IMP_LINK_WAYS = {
+  spotify: {
+    title: 'Or a public playlist or album',
+    desc: 'Share, then Copy link, on Spotify. No sign-in needed, though a link shows Octo only the first 100 songs.',
+    placeholder: 'https://open.spotify.com/playlist/…',
+    label: 'Spotify playlist or album link',
+  },
+  'youtube-music': {
+    title: 'Or a public or unlisted playlist link',
+    desc: 'Paste a YouTube Music playlist link. No sign-in needed. Octo uses each entry\'s exact video as its preview, and can follow the playlist as it changes.',
+    placeholder: 'https://music.youtube.com/playlist?list=…',
+    label: 'YouTube Music playlist link',
+  },
+  youtube: {
+    title: 'Or a public or unlisted playlist link',
+    desc: 'Paste a YouTube playlist link. No sign-in needed. Octo uses each entry\'s exact video as its preview, and can follow the playlist as it changes.',
+    placeholder: 'https://www.youtube.com/playlist?list=…',
+    label: 'YouTube playlist link',
+  },
+};
 const IMP_CHOICE_KEY = 'octo.import.choice';
 // Whom the page imports for, kept for this tab only.
 const IMP_FOR_KEY = 'octo.import.for';
@@ -12470,7 +12491,7 @@ function impAutoRefreshCell(list) {
   const words = impAutoRefreshNote(list, on);
   const note = words ? `<span class="imp-switch-note">${words}</span>` : '';
   return `<span class="imp-switch-cell"><span class="imp-cell-label">Update automatically</span><label class="switch" title="${title}"><input type="checkbox" data-imp-auto-refresh="${esc(list.id)}" ${on ? 'checked' : ''}
-              aria-label="Update ${esc(list.name)} automatically when its link changes" /><span class="sw-track"></span><span class="sw-thumb"></span></label>${note}</span>`;
+              aria-label="Read ${esc(list.name)} again on the schedule" /><span class="sw-track"></span><span class="sw-thumb"></span></label>${note}</span>`;
 }
 
 // Only TuneMyMusic's own https pages are opened from the guide.
@@ -12541,11 +12562,19 @@ function renderImportPanel() {
   impEl('imp-panel-title').textContent = service ? `From ${service.name}` : isPaste ? 'Paste a list' : 'From a file';
   impEl('imp-panel-sub').textContent = isSpotify
     ? 'TuneMyMusic exports your Spotify playlists and liked songs to a file for free, private playlists too. Three steps, then the file comes here. One public playlist or album can also come in by its link.'
-    : guided ? `TuneMyMusic exports your ${service.name} playlists and liked songs to a file for free. Three steps, then the file comes here.`
+    : guided ? `TuneMyMusic exports your ${service.name} playlists and liked songs to a file for free. Three steps, then the file comes here.${IMP_LINK_WAYS[choice] ? ' One public or unlisted playlist can also come in by its link.' : ''}`
       : isPaste ? 'One song a line, written Artist - Title. Octo reads Title - Artist too when that names more of your library.'
         : 'A CSV from Exportify, Soundiiz or any other tool with a title and an artist column, or a plain list with one Artist - Title a line.';
 
-  impEl('imp-spotify').hidden = !isSpotify;
+  const linkWay = IMP_LINK_WAYS[choice];
+  impEl('imp-spotify').hidden = !linkWay;
+  if (linkWay) {
+    impEl('imp-link-title').textContent = linkWay.title;
+    impEl('imp-link-desc').textContent = linkWay.desc;
+    const input = impEl('imp-link');
+    input.placeholder = linkWay.placeholder;
+    input.setAttribute('aria-label', linkWay.label);
+  }
   impEl('imp-paste-box').hidden = !isPaste;
   impEl('imp-drop').hidden = isPaste;
 
@@ -12837,8 +12866,10 @@ function renderImportLists() {
         const total = list.total || list.have + list.missing + list.queued + list.downloading + list.done + list.notFound + list.skipped;
         const pct = total ? Math.round(list.have / total * 100) : 0;
         const coming = list.queued + list.downloading;
+        // A list read from a YouTube or YouTube Music link.
+        const fromYouTube = String(list.id ?? '').startsWith('link-youtube-');
         const sub = [
-          impSourceWords[list.source] ?? list.source,
+          fromYouTube ? 'YouTube link' : impSourceWords[list.source] ?? list.source,
           list.by ? `by ${list.by}` : null,
           list.gone ? 'no longer on your Spotify' : null,
           `read ${impWhen(list.readUtc)}`,
@@ -12847,7 +12878,7 @@ function renderImportLists() {
           coming ? `${coming} coming` : null, list.notFound ? `${list.notFound} not found` : null].filter(Boolean).join(' · ');
         return `
           <div class="config-row imp-row${imp.open === list.id ? ' picked' : ''}" data-imp-row="${esc(list.id)}">
-            <span class="key imp-list-name">${impLogo(list.source === 'file' ? 'file' : 'spotify', 'imp-logo-s')}<span class="imp-list-words">
+            <span class="key imp-list-name">${impLogo(fromYouTube ? 'youtube' : list.source === 'file' ? 'file' : 'spotify', 'imp-logo-s')}<span class="imp-list-words">
               <button type="button" class="link-btn imp-name" data-imp-open="${esc(list.id)}">${esc(list.name)}</button>
               <span class="lossy-sub">${esc(sub)}</span>
               ${list.partial ? `<span class="lossy-detail">${esc(list.partial)}</span>` : ''}
@@ -13038,7 +13069,7 @@ impEl('imp-link-add')?.addEventListener('click', async event => {
   const url = impEl('imp-link').value.trim();
   if (!url) { note(button, 'Paste a link first.', 'error'); return; }
   button.disabled = true;
-  note(button, 'Reading the link…', 'busy');
+  note(button, 'Reading the link… Large playlists can take a few minutes.', 'busy');
   const { ok, answer } = await impPost('/api/admin/imports/link', { url }, null);
   button.disabled = false;
   note(button, ok ? '' : impRefusal(answer, 'Octo could not read that link.'), 'error');
