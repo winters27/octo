@@ -858,6 +858,85 @@ async fn a_held_file_placed_later_is_noted() {
     assert_eq!(slashed(&noted[0].path), slashed(&placed));
 }
 
+/// Track `track` of Cannons' "Everything Glows", as a Lidarr follow held it: tagged with
+/// `release_id`, the release id identify left it, and filed by the Organized layout.
+fn held_track(rig: &Rig, track: u32, title: &str, release_id: Option<&str>) -> HeldPlacement {
+    let wanted = Song {
+        track: Some(track as _),
+        ..song("Cannons", "Everything Glows", title, Some(2026))
+    };
+    let held_path = rig.at(&format!(
+        ".octo-incoming/held/lidarr-follow-test_{track}/{title}.mp3"
+    ));
+    tagged(
+        &held_path,
+        title,
+        track,
+        &Tags {
+            artist: "Cannons",
+            album: "Everything Glows",
+            album_artist: Some("Cannons"),
+            year: 2026,
+            release_type: Some("album"),
+            release_id,
+            ..Tags::default()
+        },
+    );
+    HeldPlacement {
+        song: format!("test:{track}"),
+        held_path: held_path.to_string_lossy().into_owned(),
+        values: Some(BaseDownloadService::layout_values(
+            &wanted,
+            &asked(&wanted),
+            false,
+        )),
+        ..Default::default()
+    }
+}
+
+/// Places the held file and reads the release id it carries where it landed.
+async fn placed_release_id(rig: &Rig, held: &HeldPlacement) -> Option<String> {
+    let HeldEnd::Placed(placed) = rig.harness.service.place_held_file(held).await else {
+        panic!("the held file was not placed");
+    };
+    AlbumSiblingFile::read(&placed).album_id().map(str::to_string)
+}
+
+/// An album's held files go into its folder one after another when the follow ends. The last
+/// one was tagged while the files beside it were held too, so it found no album to join and
+/// carries no release id. Placed beside the album's files, it takes theirs, and the library
+/// server shows one album rather than two.
+#[tokio::test]
+async fn a_held_file_placed_beside_its_albums_files_takes_their_release_id() {
+    let rig = Rig::new(settings_of(preset(FolderStructure::Organized)));
+    let first = held_track(&rig, 1, "All I Need", Some(BLUE));
+    let last = held_track(&rig, 11, "Take Me to Tokyo", None);
+
+    assert_eq!(placed_release_id(&rig, &first).await.as_deref(), Some(BLUE));
+    assert_eq!(placed_release_id(&rig, &last).await.as_deref(), Some(BLUE));
+}
+
+/// A held file that carries a release id its album folder's files lack gives it up, as a
+/// download joining that folder would: the album keeps one grouping.
+#[tokio::test]
+async fn a_held_file_placed_beside_files_with_no_release_id_gives_up_its_own() {
+    let rig = Rig::new(settings_of(preset(FolderStructure::Organized)));
+    let first = held_track(&rig, 1, "All I Need", None);
+    let last = held_track(&rig, 11, "Take Me to Tokyo", Some(BLUE));
+
+    assert_eq!(placed_release_id(&rig, &first).await, None);
+    assert_eq!(placed_release_id(&rig, &last).await, None);
+}
+
+/// A held file that makes its album's folder has nothing to join and keeps what it carries.
+#[tokio::test]
+async fn a_held_file_that_makes_its_album_folder_keeps_its_release_id() {
+    let rig = Rig::new(settings_of(preset(FolderStructure::Organized)));
+    let only = held_track(&rig, 1, "All I Need", Some(BLUE));
+
+    assert_eq!(placed_release_id(&rig, &only).await.as_deref(), Some(BLUE));
+}
+
 /// A replacement that moves in is noted where it landed.
 #[tokio::test]
 async fn a_replacement_is_noted_where_it_landed() {
