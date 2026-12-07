@@ -4694,7 +4694,7 @@ impl AppState {
             let trickle_reconcile = Arc::new(tokio::sync::Notify::new());
             let notify_on_trickle = Arc::clone(&trickle_reconcile);
             imports.trickle.on_finished(Arc::new(move |job| {
-                if job.state == crate::services::imports::import_models::import_track_states::FETCHED {
+                if job.state == crate::services::imports::import_models::import_track_states::DONE {
                     notify_on_trickle.notify_one();
                 }
             }));
@@ -4730,11 +4730,13 @@ impl AppState {
                         .await
                         {
                             Ok(n) if n > 0 => {
-                                info!("MIGRATION AUTO-RECONCILE upgraded {n} streaming tracks to owned local files");
+                                tracing::info!(
+                                    "MIGRATION AUTO-RECONCILE upgraded {n} streaming tracks to owned local files"
+                                );
                             }
                             Ok(_) => {}
                             Err(e) => {
-                                warn!("MIGRATION AUTO-RECONCILE skipped: {e}");
+                                tracing::warn!("MIGRATION AUTO-RECONCILE skipped: {e}");
                             }
                         }
                     }

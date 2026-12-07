@@ -642,17 +642,42 @@ impl LibraryServer {
         let Some(id) = param_non_empty(params, "id") else {
             return response::error(fmt, 10, "Required parameter 'id' is missing");
         };
-        let Some(query) = self.query_engine() else {
-            return response::error(fmt, 70, "Song not found");
-        };
-        match query.get_song(id.to_string(), scope.clone()).await {
-            Ok(Some(mut song)) => {
-                self.enrich_song(principal, &mut song).await;
-                response::song_detail(fmt, &song)
+        if let Some(query) = self.query_engine() {
+            match query.get_song(id.to_string(), scope.clone()).await {
+                Ok(Some(mut song)) => {
+                    self.enrich_song(principal, &mut song).await;
+                    return response::song_detail(fmt, &song);
+                }
+                Ok(None) => {}
+                Err(e) => return map_query_error(fmt, e),
             }
-            Ok(None) => response::error(fmt, 70, "Song not found"),
-            Err(e) => map_query_error(fmt, e),
         }
+        // Fallback to durable migrated hybrid streaming tracks (`external_track`) so `getSong`
+        // works seamlessly on Day 1 with 0 local files and on unbound playlist entries.
+        if let Ok(Some(ext)) = self.user_data.get_external_track(id).await {
+            if let Some(bound_id) = ext.bound_song_id.as_deref()
+                && let Some(query) = self.query_engine()
+                && let Ok(Some(mut song)) = query.get_song(bound_id.to_string(), scope.clone()).await
+            {
+                self.enrich_song(principal, &mut song).await;
+                return response::song_detail(fmt, &song);
+            }
+            let (starred, rating) = match principal.username() {
+                Some(u) => self
+                    .user_data
+                    .list_pending_favorites(u)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|p| p.track.ext_id == ext.ext_id)
+                    .map(|p| (Some(p.starred_utc), p.rating))
+                    .unwrap_or((None, 0)),
+                None => (None, 0),
+            };
+            let item = self.external_track_to_song_item(&ext, starred, rating);
+            return response::song_detail(fmt, &item);
+        }
+        response::error(fmt, 70, "Song not found")
     }
 
     async fn handle_album_list(
@@ -875,7 +900,7 @@ impl LibraryServer {
                     {
                         return map_user_data_error(fmt, e);
                     }
-                } else if let Err(e) = self.user_data.delete_pending_favorite(username, &raw_id).await {
+                } else if let Err(e) = self.user_data.unstar_pending_favorite(username, &raw_id).await {
                     return map_user_data_error(fmt, e);
                 }
                 continue;

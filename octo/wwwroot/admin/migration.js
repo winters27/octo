@@ -624,6 +624,7 @@
       sources: DEFAULT_SOURCES.slice(),
       detectedPaths: [],
       users: [],
+      targetUser: '',
       ownServerMode: true,
       librarySongCount: 0,
       tricklePerHour: 12,
@@ -812,6 +813,14 @@
                 </div>
                 <label class="switch"><input type="checkbox" id="umig-plex-love" checked /><span class="sw-track"></span><span class="sw-thumb"></span></label>
               </div>` : ''}
+
+            ${hState.users.length > 1 ? `
+              <div class="mig-field">
+                <label class="mig-label" for="umig-step2-target-user">Import into Octo account</label>
+                <select class="set-input" id="umig-step2-target-user">
+                  ${hState.users.map((u) => `<option value="${esc(u)}"${u === hState.targetUser ? ' selected' : ''}>${esc(u)}</option>`).join('')}
+                </select>
+              </div>` : ''}
           </div>
 
           <aside class="mig-guide-card">
@@ -901,18 +910,18 @@
                 </button>
                 <button type="button" class="mig-onboard-card${hState.acquireMissing ? ' is-selected' : ''}" data-onboard-choice="hybrid-acquire">
                   <div class="mig-onboard-title">Stream Now + Gradually Build My Owned Library</div>
-                  <div class="mig-onboard-desc">Play everything today via YouTube while Octo gently acquires all ${fmtNum(notOwnedCount)} tracks (~${estHours}h at ${p.tricklePerHour}/hr) and upgrades each entry to local FLAC in place.</div>
+                  <div class="mig-onboard-desc" id="umig-onboard-acquire-desc">Play everything today via YouTube while Octo gently acquires all ${fmtNum(notOwnedCount)} tracks (~${estHours}h at ${p.tricklePerHour}/hr) and upgrades each entry to local FLAC in place.</div>
                 </button>
               </div>
             </div>`
           : `
             <div class="mig-reassurance">
               <svg class="icon" aria-hidden="true"><use href="#i-check-circle"/></svg>
-              <span>All ${fmtNum(ms.matchedTotal)} local songs bind straight to your owned files. The remaining ${fmtNum(notOwnedCount)} tracks stay playable via YouTube so your playlists have zero empty holes.</span>
+              <span id="umig-reassure-text">All ${fmtNum(ms.matchedTotal)} local songs bind straight to your owned files. The remaining ${fmtNum(notOwnedCount)} tracks stay playable via YouTube so your playlists have zero empty holes.</span>
             </div>
             <div class="mig-switch-row">
               <div class="mig-switch-text">
-                <div class="mig-switch-title">Curate &amp; acquire the missing diff (${fmtNum(notOwnedCount)} tracks)</div>
+                <div class="mig-switch-title" id="umig-acquire-title">Curate &amp; acquire the missing diff (${fmtNum(notOwnedCount)} tracks)</div>
                 <div class="mig-switch-desc">Queues only missing tracks via your Soulseek / Lidarr pipeline (~${estHours}h at ${p.tricklePerHour}/hr) and upgrades each playlist entry to local FLAC automatically as files land.</div>
               </div>
               <label class="switch"><input type="checkbox" id="umig-acquire-toggle"${hState.acquireMissing ? ' checked' : ''} /><span class="sw-track"></span><span class="sw-thumb"></span></label>
@@ -974,8 +983,8 @@
             <div>
               <div style="font-size:15px;font-weight:650;color:var(--ink)">${esc(p.sourceLabel)}</div>
               <div class="mig-review-badges" style="margin-top:4px">
-                <span class="mig-badge ok">Matched ${fmtNum(ms.matchedTotal)} / ${fmtNum(ms.total)} in ${fmtNum(ms.elapsedMs)} ms</span>
-                ${notOwnedCount > 0 ? `<span class="mig-badge">${fmtNum(notOwnedCount)} streaming / missing</span>` : ''}
+                <span class="mig-badge ok" id="umig-matched-badge">Matched ${fmtNum(ms.matchedTotal)} / ${fmtNum(ms.total)} in ${fmtNum(ms.elapsedMs)} ms</span>
+                ${notOwnedCount > 0 ? `<span class="mig-badge" id="umig-not-owned-badge">${fmtNum(notOwnedCount)} streaming / missing</span>` : ''}
               </div>
             </div>
           </div>
@@ -1026,7 +1035,7 @@
           <div class="mig-field">
             <label class="mig-label" for="umig-target-user">Import into Octo account</label>
             <select class="set-input" id="umig-target-user">
-              ${hState.users.map((u) => `<option value="${esc(u)}">${esc(u)}</option>`).join('')}
+              ${hState.users.map((u) => `<option value="${esc(u)}"${u === hState.targetUser ? ' selected' : ''}>${esc(u)}</option>`).join('')}
             </select>
           </div>` : ''}
 
@@ -1110,6 +1119,9 @@
           if (Array.isArray(data.sources) && data.sources.length) hState.sources = data.sources;
           hState.detectedPaths = data.detectedPaths || [];
           hState.users = data.users || [];
+          if (!hState.targetUser && hState.users.length) {
+            hState.targetUser = hState.users[0];
+          }
           hState.ownServerMode = Boolean(data.ownServerMode);
           hState.librarySongCount = Number(data.librarySongCount || 0);
           hState.tricklePerHour = Number(data.tricklePerHour || 12);
@@ -1166,6 +1178,8 @@
       if (btn) btn.disabled = true;
       if (statusEl) statusEl.textContent = `Scanning ${s.name} and matching against your library…`;
       try {
+        const targetUsername = doc.getElementById('umig-step2-target-user')?.value || hState.targetUser || null;
+        if (targetUsername) hState.targetUser = targetUsername;
         const payload = {
           sourceKind: s.kind,
           dbPath: doc.getElementById('umig-db-path')?.value?.trim() || null,
@@ -1174,6 +1188,7 @@
           username: doc.getElementById('umig-username')?.value?.trim() || null,
           password: doc.getElementById('umig-password')?.value || null,
           playlistUrl: doc.getElementById('umig-playlist-url')?.value?.trim() || null,
+          targetUsername,
           treatHighRatingsAsLoved: Boolean(doc.getElementById('umig-plex-love')?.checked),
           files: hState.uploadedFiles.map((f) => ({ name: f.name, contentBase64: f.contentBase64 })),
         };
@@ -1356,10 +1371,54 @@
       }
     }
 
+    function updateMatchReviewCounts() {
+      const p = hState.preview;
+      if (!p || !step3El) return;
+      const ms = p.matchSummary || {};
+      const resolvedOverrides = Array.from(step3El.querySelectorAll('[data-umig-override]'))
+        .filter((sel) => (sel.value || '').trim().length > 0).length;
+      const baseNotOwned = Number(ms.unmatched || 0) + Number(ms.ambiguous || 0);
+      const remaining = Math.max(0, baseNotOwned - resolvedOverrides);
+      const matched = Number(ms.matchedTotal || 0) + resolvedOverrides;
+      const estHours = Math.max(1, Math.ceil(remaining / Math.max(1, p.tricklePerHour || 12)));
+
+      const matchedBadge = doc.getElementById('umig-matched-badge');
+      if (matchedBadge) {
+        matchedBadge.textContent = `Matched ${fmtNum(matched)} / ${fmtNum(ms.total)} in ${fmtNum(ms.elapsedMs)} ms`;
+      }
+      const notOwnedBadge = doc.getElementById('umig-not-owned-badge');
+      if (notOwnedBadge) {
+        notOwnedBadge.hidden = remaining === 0;
+        notOwnedBadge.textContent = `${fmtNum(remaining)} streaming / missing`;
+      }
+      const acquireTitle = doc.getElementById('umig-acquire-title');
+      if (acquireTitle) {
+        acquireTitle.textContent = `Curate & acquire the missing diff (${fmtNum(remaining)} tracks)`;
+      }
+      const reassureText = doc.getElementById('umig-reassure-text');
+      if (reassureText) {
+        reassureText.textContent = remaining === 0
+          ? `All ${fmtNum(matched)} tracks now bind straight to your owned files.`
+          : `All ${fmtNum(matched)} local songs bind straight to your owned files. The remaining ${fmtNum(remaining)} tracks stay playable via YouTube so your playlists have zero empty holes.`;
+      }
+      const onboardDesc = doc.getElementById('umig-onboard-acquire-desc');
+      if (onboardDesc) {
+        onboardDesc.textContent = `Play everything today via YouTube while Octo gently acquires all ${fmtNum(remaining)} tracks (~${estHours}h at ${p.tricklePerHour}/hr) and upgrades each entry to local FLAC in place.`;
+      }
+    }
+
     hubEl.addEventListener('change', (ev) => {
       if (ev.target?.id === 'umig-file-input') {
         addBrowserFiles(ev.target.files);
         ev.target.value = '';
+        return;
+      }
+      if (ev.target?.id === 'umig-step2-target-user' || ev.target?.id === 'umig-target-user') {
+        hState.targetUser = ev.target.value || '';
+        return;
+      }
+      if (ev.target?.matches?.('[data-umig-override]') || ev.target?.dataset?.umigOverride !== undefined) {
+        updateMatchReviewCounts();
       }
     });
 
@@ -1418,6 +1477,7 @@
       openSourceStep2,
       runUniversalInspect,
       runUniversalCommit,
+      updateMatchReviewCounts,
       setHubStep,
     };
   }

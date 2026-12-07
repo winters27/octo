@@ -265,13 +265,35 @@ fn open_snapshot(path: &Path) -> Result<SnapshotHandle, MigrationError> {
             path.display()
         )));
     }
+    const MAX_SQLITE_COPY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+    let meta = std::fs::metadata(path)
+        .map_err(|e| MigrationError::OpenFailed(format!("Could not stat '{}': {e}", path.display())))?;
+    if meta.len() > MAX_SQLITE_COPY_BYTES {
+        return Err(MigrationError::InvalidInput(format!(
+            "Database '{}' exceeds the 2 GiB safety limit.",
+            path.display()
+        )));
+    }
+    let mut magic = [0u8; 16];
+    {
+        use std::io::Read as _;
+        let mut f = std::fs::File::open(path)
+            .map_err(|e| MigrationError::OpenFailed(format!("Could not open '{}': {e}", path.display())))?;
+        if f.read_exact(&mut magic).is_err() || &magic != b"SQLite format 3\0" {
+            return Err(MigrationError::InvalidInput(format!(
+                "'{}' is not a valid SQLite 3 database file.",
+                path.display()
+            )));
+        }
+    }
     let wal_src = sibling_with_suffix(path, "-wal");
     let shm_src = sibling_with_suffix(path, "-shm");
+    let journal_src = sibling_with_suffix(path, "-journal");
     let had_uncommitted_wal = std::fs::metadata(&wal_src).is_ok_and(|m| m.len() > 0);
 
-    // Copy navidrome.db (and any -wal/-shm sidecars) into a private temp directory so SQLite can
-    // replay uncommitted WAL frames without ever touching Navidrome's live directory or using
-    // `immutable=1` (which silently ignores `-wal`).
+    // Copy navidrome.db (and any -wal/-shm/-journal sidecars) into a private temp directory so
+    // SQLite can replay uncommitted WAL/journal frames without ever touching Navidrome's live
+    // directory or using `immutable=1` (which silently ignores `-wal`).
     let tmp_dir = std::env::temp_dir().join(format!("octo-nd-mig-{}", uuid::Uuid::new_v4()));
     if std::fs::create_dir_all(&tmp_dir).is_ok() {
         let tmp_db = tmp_dir.join("navidrome.db");
@@ -282,8 +304,11 @@ fn open_snapshot(path: &Path) -> Result<SnapshotHandle, MigrationError> {
             if shm_src.is_file() {
                 let _ = std::fs::copy(&shm_src, tmp_dir.join("navidrome.db-shm"));
             }
-            let flags = if had_uncommitted_wal {
-                // Allow SQLite to recover/replay the copied WAL inside our private temp copy only.
+            if journal_src.is_file() {
+                let _ = std::fs::copy(&journal_src, tmp_dir.join("navidrome.db-journal"));
+            }
+            let flags = if had_uncommitted_wal || journal_src.is_file() {
+                // Allow SQLite to recover/replay the copied WAL/journal inside our private temp copy only.
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX
             } else {
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX

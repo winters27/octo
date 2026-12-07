@@ -2070,6 +2070,32 @@ impl UserDataStore {
         Ok(())
     }
 
+    /// Clears `starred` on a pending favorite, deleting the row ONLY when it also has no rating
+    /// so star-independent 1-5 ratings survive unstarring until local acquisition lands.
+    pub async fn unstar_pending_favorite(&self, username: &str, ext_id: &str) -> Result<bool, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(false);
+        }
+        let store = self.ensure_open().await?;
+        let username = username.trim().to_string();
+        let ext_id = ext_id.trim().to_string();
+        let touched = store
+            .write(move |tx| {
+                let updated = tx.execute(
+                    "UPDATE pending_favorite SET starred = 0 WHERE username = ?1 AND ext_id = ?2",
+                    params![username, ext_id],
+                )?;
+                tx.execute(
+                    "DELETE FROM pending_favorite
+                     WHERE username = ?1 AND ext_id = ?2 AND starred = 0 AND rating = 0",
+                    params![username, ext_id],
+                )?;
+                Ok(updated > 0)
+            })
+            .await?;
+        Ok(touched)
+    }
+
     pub async fn delete_pending_favorite(&self, username: &str, ext_id: &str) -> Result<bool, UserDataError> {
         if !self.exists_or_open() {
             return Ok(false);
@@ -2163,13 +2189,16 @@ impl UserDataStore {
     /// `pending_favorite` rows into `annotation` before removing them.
     ///
     /// When `allowed_users` is `Some(users)`, only playlists owned by those users and
-    /// `pending_favorite` rows for those users are upgraded, and `external_track.bound_song_id`
-    /// is only marked globally bound once no other users still reference `ext_id`.
+    /// `pending_favorite` rows for those users are upgraded. `external_track.bound_song_id` is
+    /// only set globally when `mark_globally_bound` is true (every active user has access to the
+    /// song's library) AND no other user still references `ext_id`, preventing private Family
+    /// library files from poisoning global bindings.
     pub async fn bind_external_track_scoped(
         &self,
         ext_id: &str,
         song_id: &str,
         allowed_users: Option<&[String]>,
+        mark_globally_bound: bool,
         bound_utc: &str,
     ) -> Result<BindExternalOutcome, UserDataError> {
         if !self.exists_or_open() {
@@ -2194,8 +2223,6 @@ impl UserDataStore {
                     return Ok(BindExternalOutcome::default());
                 }
 
-                let mut playlists_touched = 0usize;
-                let mut playlist_entries_upgraded = 0usize;
                 let mut favorites_promoted = 0usize;
 
                 if let Some(users) = &scoped_users {
@@ -2243,7 +2270,7 @@ impl UserDataStore {
                     for u in users {
                         touch_params.push(u);
                     }
-                    playlists_touched =
+                    let playlists_touched =
                         tx.execute(&touch_sql, rusqlite::params_from_iter(touch_params))?;
 
                     let upgrade_sql = format!(
@@ -2258,7 +2285,7 @@ impl UserDataStore {
                     for u in users {
                         up_params.push(u);
                     }
-                    playlist_entries_upgraded =
+                    let playlist_entries_upgraded =
                         tx.execute(&upgrade_sql, rusqlite::params_from_iter(up_params))?;
 
                     let pend_sql = format!(
@@ -2311,24 +2338,27 @@ impl UserDataStore {
                     }
                     tx.execute(&del_pend_sql, rusqlite::params_from_iter(del_params))?;
 
-                    let remaining_refs: i64 = tx.query_row(
-                        "SELECT
-                            (SELECT COUNT(*) FROM playlist_track WHERE song_id = ?1)
-                            + (SELECT COUNT(*) FROM pending_favorite WHERE ext_id = ?1)",
-                        [&ext_id],
-                        |r| r.get(0),
-                    )?;
-                    if remaining_refs == 0 {
-                        tx.execute(
-                            "UPDATE external_track
-                             SET bound_song_id = ?1, bound_utc = ?2
-                             WHERE ext_id = ?3 AND bound_song_id IS NULL",
-                            params![song_id, now, ext_id],
+                    let mut marked_global = false;
+                    if mark_globally_bound {
+                        let remaining_refs: i64 = tx.query_row(
+                            "SELECT
+                                (SELECT COUNT(*) FROM playlist_track WHERE song_id = ?1)
+                                + (SELECT COUNT(*) FROM pending_favorite WHERE ext_id = ?1)",
+                            [&ext_id],
+                            |r| r.get(0),
                         )?;
+                        if remaining_refs == 0 {
+                            tx.execute(
+                                "UPDATE external_track
+                                 SET bound_song_id = ?1, bound_utc = ?2
+                                 WHERE ext_id = ?3 AND bound_song_id IS NULL",
+                                params![song_id, now, ext_id],
+                            )?;
+                            marked_global = true;
+                        }
                     }
-                    let did_work = remaining_refs == 0
-                        || playlist_entries_upgraded > 0
-                        || favorites_promoted > 0;
+                    let did_work =
+                        marked_global || playlist_entries_upgraded > 0 || favorites_promoted > 0;
                     return Ok(BindExternalOutcome {
                         bound: did_work,
                         playlist_entries_upgraded,
@@ -2353,13 +2383,13 @@ impl UserDataStore {
                        AND playlist_id IN (SELECT playlist_id FROM playlist_track WHERE song_id = ?2)",
                     params![ext_id, song_id],
                 )?;
-                playlists_touched = tx.execute(
+                let playlists_touched = tx.execute(
                     "UPDATE playlist
                      SET updated_utc = ?1
                      WHERE id IN (SELECT DISTINCT playlist_id FROM playlist_track WHERE song_id = ?2)",
                     params![now, ext_id],
                 )?;
-                playlist_entries_upgraded = tx.execute(
+                let playlist_entries_upgraded = tx.execute(
                     "UPDATE playlist_track SET song_id = ?1 WHERE song_id = ?2",
                     params![song_id, ext_id],
                 )?;
@@ -2413,7 +2443,7 @@ impl UserDataStore {
         song_id: &str,
         bound_utc: &str,
     ) -> Result<BindExternalOutcome, UserDataError> {
-        self.bind_external_track_scoped(ext_id, song_id, None, bound_utc)
+        self.bind_external_track_scoped(ext_id, song_id, None, true, bound_utc)
             .await
     }
 

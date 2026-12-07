@@ -965,7 +965,12 @@
 
 .mig-done-banner.is-warn {
   border-color: color-mix(in srgb, var(--warn) 42%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 42%, transparent);
   background: color-mix(in srgb, var(--warn) 10%, var(--inset));
+}
+
+.mig-done-banner.is-warn .mig-done-title .icon {
+  color: var(--warn);
 }
 
 @media (max-width: 860px) {

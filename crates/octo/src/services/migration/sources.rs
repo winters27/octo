@@ -9,13 +9,15 @@
 
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::ops::Deref;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
 use md5::Digest as _;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
@@ -34,6 +36,8 @@ const MAX_ZIP_ENTRIES: usize = 2_000;
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_API_PAGES: usize = 500;
 const MAX_API_TRACKS: usize = 500_000;
+const MAX_SQLITE_SNAPSHOT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
 /// Probes well-known host/Docker paths for readable local music server databases.
 pub fn detect_local_sources() -> Vec<DetectedSourcePath> {
@@ -93,10 +97,43 @@ pub fn detect_local_sources() -> Vec<DetectedSourcePath> {
     found
 }
 
+struct SafeDnsResolver;
+
+impl Resolve for SafeDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?
+                .collect();
+            if addrs.is_empty() {
+                let err: Box<dyn std::error::Error + Send + Sync> = Box::new(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    format!("Host '{host}' did not resolve to any IP address."),
+                ));
+                return Err(err);
+            }
+            for addr in &addrs {
+                if is_blocked_ssrf_ip(addr.ip()) {
+                    let err: Box<dyn std::error::Error + Send + Sync> = Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("Host '{host}' resolved to blocked address {}.", addr.ip()),
+                    ));
+                    return Err(err);
+                }
+            }
+            let iter: Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 fn build_http_client() -> Result<reqwest::Client, MigrationError> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
         .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(SafeDnsResolver))
         .user_agent("Octo-Migration/1.0")
         .build()
         .map_err(|e| MigrationError::Failed(format!("Could not create HTTP client: {e}")))
@@ -237,9 +274,9 @@ fn sqlite_file_uri(path: &Path) -> String {
     }
 }
 
-/// Copies the target SQLite database and any sibling `-wal`/`-shm` files into a private temp
-/// directory and opens the copy read-only (without `immutable=1`) so live WAL transactions are
-/// preserved cleanly without ever touching the source server's files.
+/// Copies the target SQLite database and any sibling `-wal`/`-shm`/`-journal` files into a
+/// private temp directory after validating size and SQLite header magic bytes so live
+/// transactions are preserved cleanly without ever touching the source server's files.
 fn open_sqlite_readonly(path: &str) -> Result<ReadOnlySqlite, MigrationError> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
@@ -253,6 +290,25 @@ fn open_sqlite_readonly(path: &str) -> Result<ReadOnlySqlite, MigrationError> {
             "Could not find database file at '{trimmed}'."
         )));
     }
+    let meta = std::fs::metadata(p)
+        .map_err(|e| MigrationError::OpenFailed(format!("Could not inspect '{trimmed}': {e}")))?;
+    if meta.len() > MAX_SQLITE_SNAPSHOT_BYTES {
+        return Err(MigrationError::InvalidInput(format!(
+            "Database file '{trimmed}' exceeds the 2 GiB safety limit."
+        )));
+    }
+    let mut header = [0u8; 16];
+    std::fs::File::open(p)
+        .and_then(|mut f| f.read_exact(&mut header))
+        .map_err(|_| {
+            MigrationError::OpenFailed(format!("'{trimmed}' is not a valid SQLite database file."))
+        })?;
+    if &header != SQLITE_MAGIC {
+        return Err(MigrationError::InvalidInput(format!(
+            "'{trimmed}' does not have a valid SQLite database header."
+        )));
+    }
+
     let dir = tempfile::tempdir()
         .map_err(|e| MigrationError::Failed(format!("Could not create temp snapshot directory: {e}")))?;
     let copy_db = dir.path().join("source.db");
@@ -260,24 +316,35 @@ fn open_sqlite_readonly(path: &str) -> Result<ReadOnlySqlite, MigrationError> {
         .map_err(|e| MigrationError::OpenFailed(format!("Could not snapshot '{trimmed}' read-only: {e}")))?;
 
     let mut had_wal = false;
-    for suffix in ["-wal", "-shm"] {
+    let mut had_journal = false;
+    for suffix in ["-wal", "-shm", "-journal"] {
         let mut src_os = p.as_os_str().to_os_string();
         src_os.push(suffix);
         let src_side = Path::new(&src_os);
         if src_side.is_file() {
             if suffix == "-wal" {
                 had_wal = true;
+            } else if suffix == "-journal" {
+                had_journal = true;
             }
             let dst_side = dir.path().join(format!("source.db{suffix}"));
             let _ = std::fs::copy(src_side, dst_side);
         }
     }
 
-    let uri = sqlite_file_uri(&copy_db);
-    let conn = Connection::open_with_flags(
-        uri,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
+    let conn = if had_wal || had_journal {
+        // Open our private temp copy read-write so SQLite replays active WAL/journal frames cleanly.
+        Connection::open_with_flags(
+            &copy_db,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+    } else {
+        let uri = sqlite_file_uri(&copy_db);
+        Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+    }
     .map_err(|e| MigrationError::OpenFailed(format!("Could not open '{trimmed}' read-only: {e}")))?;
     Ok(ReadOnlySqlite {
         conn,
@@ -1341,11 +1408,18 @@ async fn extract_jellyfin_api(
     let users = users_val.as_array().cloned().unwrap_or_default();
     let mut item_id_to_idx: HashMap<String, usize> = HashMap::new();
 
-    // Fetch the shared audio catalog ONCE instead of repeating N times across every user.
-    {
+    // Fetch the shared audio catalog ONCE; if global /Items is restricted or empty,
+    // fall back once to the first user's scoped /Users/{uid}/Items endpoint.
+    let first_uid = users.first().and_then(|u| u.get("Id")).and_then(Value::as_str);
+    let catalog_endpoints: Vec<String> = match first_uid {
+        Some(uid) => vec![format!("{base}/Items"), format!("{base}/Users/{uid}/Items")],
+        None => vec![format!("{base}/Items")],
+    };
+    for endpoint in catalog_endpoints {
         let mut start = 0usize;
         let limit = 1000usize;
         let mut pages_fetched = 0usize;
+        let mut fetched_any = false;
         loop {
             if pages_fetched >= MAX_API_PAGES || b.bundle.tracks.len() >= MAX_API_TRACKS {
                 b.bundle.warnings.push(format!(
@@ -1355,15 +1429,22 @@ async fn extract_jellyfin_api(
                 break;
             }
             pages_fetched += 1;
-            let resp = client
+            let Ok(resp) = client
                 .get(format!(
-                    "{base}/Items?IncludeItemTypes=Audio&Recursive=true&Fields=Path,ProviderIds&StartIndex={start}&Limit={limit}"
+                    "{endpoint}?IncludeItemTypes=Audio&Recursive=true&Fields=Path,ProviderIds&StartIndex={start}&Limit={limit}"
                 ))
                 .header("X-Emby-Token", tok)
                 .send()
                 .await
-                .map_err(|e| MigrationError::Failed(format!("Audio catalog fetch failed: {e}")))?;
-            let items_val = read_capped_json(resp).await.unwrap_or_default();
+            else {
+                break;
+            };
+            if !resp.status().is_success() {
+                break;
+            }
+            let Ok(items_val) = read_capped_json(resp).await else {
+                break;
+            };
             let items = items_val
                 .get("Items")
                 .and_then(Value::as_array)
@@ -1373,6 +1454,7 @@ async fn extract_jellyfin_api(
             if count == 0 {
                 break;
             }
+            fetched_any = true;
             for item in items {
                 let idx = intern_jellyfin_audio(&mut b, &item);
                 if let Some(id) = item.get("Id").and_then(Value::as_str) {
@@ -1383,6 +1465,9 @@ async fn extract_jellyfin_api(
                 break;
             }
             start += count;
+        }
+        if fetched_any {
+            break;
         }
     }
 
@@ -1565,6 +1650,12 @@ fn intern_jellyfin_audio(b: &mut BundleBuilder, item: &Value) -> usize {
 fn extract_jellyfin_sqlite(db_path: &str, kind: SourceKind) -> Result<MigrationBundle, MigrationError> {
     let conn = open_sqlite_readonly(db_path)?;
     let mut b = BundleBuilder::new(kind, format!("{} DB ({db_path})", kind.display_name()));
+    if conn.had_wal {
+        b.bundle.warnings.push(format!(
+            "{} database had an active -wal file; Octo snapshotted both the DB and WAL together read-only.",
+            kind.display_name()
+        ));
+    }
 
     let table = if conn
         .query_row(
@@ -2092,80 +2183,75 @@ fn extract_apple_files(files: &[(String, Vec<u8>)]) -> Result<MigrationBundle, M
 pub fn parse_itunes_library_xml(xml: &str, b: &mut BundleBuilder) {
     let mut track_id_map: HashMap<String, usize> = HashMap::new();
 
-    // Parse <key>Tracks</key><dict> ... </dict>
+    // Parse <key>Tracks</key><dict> ... </dict> by tracking nested <dict> / </dict> depth so
+    // any nested <dict> inside a track entry cannot misalign parsing.
     if let Some(tracks_pos) = xml.find("<key>Tracks</key>") {
         let rest = &xml[tracks_pos..];
         let playlists_limit = rest.find("<key>Playlists</key>").unwrap_or(rest.len());
         let tracks_slice = &rest[..playlists_limit];
 
-        let mut cursor = 0usize;
-        while let Some(dict_start) = tracks_slice[cursor..].find("<dict>") {
-            let abs_start = cursor + dict_start + 6;
-            // Skip the outer Tracks <dict> wrapper by checking if next tag is another <key>NNN</key><dict>.
-            let Some(dict_end) = tracks_slice[abs_start..].find("</dict>") else {
-                break;
-            };
-            let block = &tracks_slice[abs_start..abs_start + dict_end];
-            cursor = abs_start + dict_end + 7;
+        if let Some(outer_start) = tracks_slice.find("<dict>") {
+            let dict_body = &tracks_slice[outer_start + 6..];
+            for block in extract_top_level_plist_dict_values(dict_body) {
+                if !block.contains("<key>Track ID</key>") {
+                    continue;
+                }
+                let tid = plist_val(block, "Track ID").unwrap_or_default();
+                let title = xml_unescape(&plist_val(block, "Name").unwrap_or_default());
+                let artist = xml_unescape(&plist_val(block, "Artist").unwrap_or_default());
+                if title.is_empty() {
+                    continue;
+                }
+                let album = plist_val(block, "Album").map(|s| xml_unescape(&s));
+                let album_artist = plist_val(block, "Album Artist").map(|s| xml_unescape(&s));
+                let location = plist_val(block, "Location").map(|s| xml_unescape(&s));
+                let total_ms = plist_val(block, "Total Time").and_then(|s| s.parse::<i64>().ok());
+                let dur_secs = total_ms.filter(|&ms| ms > 0).map(|ms| (ms / 1000) as i32);
+                let track_num = plist_val(block, "Track Number").and_then(|s| s.parse::<i32>().ok());
+                let year = plist_val(block, "Year").and_then(|s| s.parse::<i32>().ok());
 
-            if !block.contains("<key>Track ID</key>") {
-                continue;
-            }
-            let tid = plist_val(block, "Track ID").unwrap_or_default();
-            let title = xml_unescape(&plist_val(block, "Name").unwrap_or_default());
-            let artist = xml_unescape(&plist_val(block, "Artist").unwrap_or_default());
-            if title.is_empty() {
-                continue;
-            }
-            let album = plist_val(block, "Album").map(|s| xml_unescape(&s));
-            let album_artist = plist_val(block, "Album Artist").map(|s| xml_unescape(&s));
-            let location = plist_val(block, "Location").map(|s| xml_unescape(&s));
-            let total_ms = plist_val(block, "Total Time").and_then(|s| s.parse::<i64>().ok());
-            let dur_secs = total_ms.filter(|&ms| ms > 0).map(|ms| (ms / 1000) as i32);
-            let track_num = plist_val(block, "Track Number").and_then(|s| s.parse::<i32>().ok());
-            let year = plist_val(block, "Year").and_then(|s| s.parse::<i32>().ok());
-
-            let idx = b.intern_track(SourceTrack {
-                source_id: if tid.is_empty() { None } else { Some(tid.clone()) },
-                file_path: location,
-                title,
-                artist,
-                album,
-                album_artist,
-                duration_secs: dur_secs,
-                track_number: track_num,
-                year,
-                ..Default::default()
-            });
-            if !tid.is_empty() {
-                track_id_map.insert(tid, idx);
-            }
-
-            let rating_computed = plist_has_true(block, "Rating Computed");
-            let rating = if rating_computed {
-                0
-            } else {
-                plist_val(block, "Rating")
-                    .and_then(|s| s.parse::<i32>().ok())
-                    .filter(|&r| r > 0)
-                    .map(|r| (r / 20).clamp(1, 5))
-                    .unwrap_or(0)
-            };
-            let loved = plist_has_true(block, "Loved") || plist_has_true(block, "Favorited");
-            let play_count = plist_val(block, "Play Count")
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or(0);
-            let play_date = plist_val(block, "Play Date UTC");
-            if rating > 0 || loved || play_count > 0 {
-                b.bundle.annotations.push(SourceAnnotation {
-                    username: None,
-                    track_idx: idx,
-                    starred: loved,
-                    starred_utc: if loved { play_date.clone() } else { None },
-                    rating,
-                    play_count,
-                    last_played_utc: play_date,
+                let idx = b.intern_track(SourceTrack {
+                    source_id: if tid.is_empty() { None } else { Some(tid.clone()) },
+                    file_path: location,
+                    title,
+                    artist,
+                    album,
+                    album_artist,
+                    duration_secs: dur_secs,
+                    track_number: track_num,
+                    year,
+                    ..Default::default()
                 });
+                if !tid.is_empty() {
+                    track_id_map.insert(tid, idx);
+                }
+
+                let rating_computed = plist_has_true(block, "Rating Computed");
+                let rating = if rating_computed {
+                    0
+                } else {
+                    plist_val(block, "Rating")
+                        .and_then(|s| s.parse::<i32>().ok())
+                        .filter(|&r| r > 0)
+                        .map(|r| (r / 20).clamp(1, 5))
+                        .unwrap_or(0)
+                };
+                let loved = plist_has_true(block, "Loved") || plist_has_true(block, "Favorited");
+                let play_count = plist_val(block, "Play Count")
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0);
+                let play_date = plist_val(block, "Play Date UTC");
+                if rating > 0 || loved || play_count > 0 {
+                    b.bundle.annotations.push(SourceAnnotation {
+                        username: None,
+                        track_idx: idx,
+                        starred: loved,
+                        starred_utc: if loved { play_date.clone() } else { None },
+                        rating,
+                        play_count,
+                        last_played_utc: play_date,
+                    });
+                }
             }
         }
     }
@@ -2212,6 +2298,43 @@ pub fn parse_itunes_library_xml(xml: &str, b: &mut BundleBuilder) {
             }
         }
     }
+}
+
+/// Extracts direct child `<dict>...</dict>` values inside an already-opened outer `<dict>`
+/// (such as Apple Music's `<key>Tracks</key><dict>...</dict>`), tracking nesting depth so
+/// nested `<dict>` tags inside a track entry do not truncate or misalign parsing.
+fn extract_top_level_plist_dict_values(dict_body: &str) -> Vec<&str> {
+    let mut blocks = Vec::new();
+    let bytes = dict_body.as_bytes();
+    let mut i = 0usize;
+    let mut dict_depth = 1usize;
+    let mut block_start: Option<usize> = None;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let rest = &dict_body[i..];
+            if rest.starts_with("<dict>") {
+                if dict_depth == 1 {
+                    block_start = Some(i + 6);
+                }
+                dict_depth += 1;
+                i += 6;
+                continue;
+            } else if rest.starts_with("</dict>") {
+                dict_depth = dict_depth.saturating_sub(1);
+                if dict_depth == 1
+                    && let Some(start) = block_start.take()
+                {
+                    blocks.push(&dict_body[start..i]);
+                } else if dict_depth == 0 {
+                    break;
+                }
+                i += 7;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    blocks
 }
 
 /// Extracts top-level `<dict>...</dict>` blocks inside a plist `<array>` by tracking nesting
@@ -2736,11 +2859,11 @@ fn extract_scrobble_export_files(
 /// Unix epoch (`uts`) or ISO timestamps into `play_events` and aggregating play counts.
 fn parse_timestamped_scrobble_csv(bytes: &[u8], is_loved: bool, b: &mut BundleBuilder) -> bool {
     let text = String::from_utf8_lossy(bytes);
-    let mut lines = text.trim_start_matches('\u{feff}').lines();
-    let Some(header_line) = lines.next() else {
+    let mut records = parse_csv_records(text.trim_start_matches('\u{feff}')).into_iter();
+    let Some(header_row) = records.next() else {
         return false;
     };
-    let headers: Vec<String> = split_csv_line(header_line)
+    let headers: Vec<String> = header_row
         .into_iter()
         .map(|h| h.trim().to_ascii_lowercase())
         .collect();
@@ -2768,11 +2891,10 @@ fn parse_timestamped_scrobble_csv(bytes: &[u8], is_loved: bool, b: &mut BundleBu
 
     let mut counts: HashMap<usize, (i64, Option<String>)> = HashMap::new();
     let mut parsed_any = false;
-    for line in lines {
-        if line.trim().is_empty() {
+    for cols in records {
+        if cols.iter().all(|c| c.trim().is_empty()) {
             continue;
         }
-        let cols = split_csv_line(line);
         let artist = cols.get(ai).map(|s| s.trim()).unwrap_or("");
         let title = cols.get(ti).map(|s| s.trim()).unwrap_or("");
         if artist.is_empty() || title.is_empty() {
@@ -2846,11 +2968,13 @@ fn parse_scrobble_timestamp(raw: &str) -> Option<String> {
     None
 }
 
-fn split_csv_line(line: &str) -> Vec<String> {
+/// RFC 4180 CSV record splitter that preserves newlines inside quoted fields.
+fn parse_csv_records(text: &str) -> Vec<Vec<String>> {
+    let mut records = Vec::new();
     let mut fields = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
+    let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         if in_quotes {
             if c == '"' {
@@ -2867,12 +2991,23 @@ fn split_csv_line(line: &str) -> Vec<String> {
             in_quotes = true;
         } else if c == ',' {
             fields.push(std::mem::take(&mut cur));
+        } else if c == '\r' || c == '\n' {
+            if c == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            if !cur.is_empty() || !fields.is_empty() {
+                fields.push(std::mem::take(&mut cur));
+                records.push(std::mem::take(&mut fields));
+            }
         } else {
             cur.push(c);
         }
     }
-    fields.push(cur);
-    fields
+    if !cur.is_empty() || !fields.is_empty() {
+        fields.push(cur);
+        records.push(fields);
+    }
+    records
 }
 
 // -----------------------------------------------------------------------------
@@ -3441,5 +3576,52 @@ mod tests {
         assert_eq!(lb.play_events.len(), 2);
         assert_eq!(lb.annotations.len(), 1);
         assert_eq!(lb.annotations[0].play_count, 2);
+    }
+
+    #[test]
+    fn sqlite_snapshot_rejects_non_sqlite_header_and_multiline_csv_and_nested_apple_dict() {
+        // Non-SQLite file must fail header validation before copy.
+        let dir = tempfile::tempdir().unwrap();
+        let fake_db = dir.path().join("not-sqlite.db");
+        std::fs::write(&fake_db, b"this is definitely not a sqlite header").unwrap();
+        let err = open_sqlite_readonly(&fake_db.to_string_lossy())
+            .err()
+            .expect("must reject");
+        assert!(err.to_string().contains("SQLite"));
+
+        // Nested <dict> inside a track entry in Apple Library.xml must not misalign tracks.
+        let nested_xml = r#"
+        <plist><dict>
+            <key>Tracks</key><dict>
+                <key>1</key><dict>
+                    <key>Track ID</key><integer>1</integer>
+                    <key>ExtraMeta</key><dict><key>Note</key><string>Nested</string></dict>
+                    <key>Name</key><string>Track One</string>
+                    <key>Artist</key><string>Artist One</string>
+                </dict>
+                <key>2</key><dict>
+                    <key>Track ID</key><integer>2</integer>
+                    <key>Name</key><string>Track Two</string>
+                    <key>Artist</key><string>Artist Two</string>
+                </dict>
+            </dict>
+        </dict></plist>"#;
+        let ab = extract_apple_files(&[("Library.xml".to_string(), nested_xml.as_bytes().to_vec())])
+            .expect("nested apple xml");
+        assert_eq!(ab.tracks.len(), 2);
+        assert_eq!(ab.tracks[0].title, "Track One");
+        assert_eq!(ab.tracks[1].title, "Track Two");
+
+        // Quoted multiline field in scrobble CSV must stay a single record.
+        let multiline_csv =
+            "artist,album,track,uts\nRadiohead,\"Kid A\nCollector Edition\",Idioteque,1733011200\n";
+        let ml = extract_scrobble_export_files(
+            &[("scrobbles.csv".to_string(), multiline_csv.as_bytes().to_vec())],
+            SourceKind::LastFm,
+        )
+        .expect("multiline scrobble csv");
+        assert_eq!(ml.tracks.len(), 1);
+        assert_eq!(ml.play_events.len(), 1);
+        assert_eq!(ml.tracks[0].album.as_deref(), Some("Kid A\nCollector Edition"));
     }
 }

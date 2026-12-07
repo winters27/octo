@@ -44,6 +44,9 @@ struct StoredSession {
     bundle: MigrationBundle,
     matches: Vec<TrackMatch>,
     summary: MatchSummary,
+    inspected_for_user: String,
+    prefix_from: Option<String>,
+    prefix_to: String,
 }
 
 struct CachedCsv {
@@ -102,19 +105,30 @@ pub fn get_unmatched_csv(job_id: &str) -> Option<String> {
     UNMATCHED_CSVS.lock().get(job_id).map(|c| c.csv.clone())
 }
 
-async fn allowed_libraries_for_user(accounts: &AccountService, username: &str) -> Option<Vec<i64>> {
-    if let Ok(Some(user)) = accounts.get_user_by_username(username).await {
+async fn allowed_libraries_for_user(
+    accounts: &AccountService,
+    username: &str,
+) -> Result<Option<Vec<i64>>, MigrationError> {
+    if let Some(user) = accounts
+        .get_user_by_username(username)
+        .await
+        .map_err(|e| MigrationError::Failed(format!("Could not verify user library scope: {e}")))?
+    {
         let mut ids: Vec<i64> = user.library_ids.into_iter().filter(|id| *id > 0).collect();
         ids.sort_unstable();
         ids.dedup();
-        return Some(ids);
+        return Ok(Some(ids));
     }
     // Fail closed if accounts exist and target user is unknown; allow unscoped only when no
     // accounts have been created yet (fresh bootstrap / minimal unit test).
-    match accounts.list_users().await {
-        Ok(users) if users.is_empty() => None,
-        Ok(_) => Some(Vec::new()),
-        Err(_) => None,
+    let users = accounts
+        .list_users()
+        .await
+        .map_err(|e| MigrationError::Failed(format!("Could not verify account list: {e}")))?;
+    if users.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(Vec::new()))
     }
 }
 
@@ -131,7 +145,7 @@ pub async fn inspect_universal(
 
     let bundle = extract_bundle(req).await?;
     let target_user = resolve_target_username(state, req.target_username.as_deref()).await;
-    let allowed_libs = allowed_libraries_for_user(&state.accounts, &target_user).await;
+    let allowed_libs = allowed_libraries_for_user(&state.accounts, &target_user).await?;
 
     let lib_index = match state.own_library.live_store() {
         Some(store) => MigrationLibraryIndex::load_from_store_scoped(&store, allowed_libs.as_deref())
@@ -156,9 +170,11 @@ pub async fn inspect_universal(
     let tracks_clone = bundle.tracks.clone();
     let roots_clone = bundle.source_roots.clone();
     let source_kind = bundle.source_kind;
+    let prefix_from_task = prefix_from.clone();
+    let prefix_to_task = prefix_to.clone();
 
     let (matches, summary) = tokio::task::spawn_blocking(move || {
-        let pfx = prefix_from.as_deref().map(|f| (f, prefix_to.as_str()));
+        let pfx = prefix_from_task.as_deref().map(|f| (f, prefix_to_task.as_str()));
         lib_index.match_all(&tracks_clone, source_kind, &roots_clone, pfx)
     })
     .await
@@ -247,6 +263,9 @@ pub async fn inspect_universal(
             bundle,
             matches,
             summary,
+            inspected_for_user: target_user,
+            prefix_from,
+            prefix_to,
         },
     );
     Ok(resp)
@@ -279,13 +298,13 @@ pub async fn run_universal_migration(
         .map_err(|e| MigrationError::Failed(format!("Could not open userdata.db: {e}")))?;
 
     let target_user = resolve_target_username(state, req.target_username.as_deref()).await;
-    let allowed_libs = allowed_libraries_for_user(&state.accounts, &target_user).await;
-    let allowed_index = match state.own_library.live_store() {
+    let allowed_libs = allowed_libraries_for_user(&state.accounts, &target_user).await?;
+    let allowed_index = Arc::new(match state.own_library.live_store() {
         Some(store) => MigrationLibraryIndex::load_from_store_scoped(&store, allowed_libs.as_deref())
             .await
             .map_err(|e| MigrationError::Failed(format!("Could not read Octo library.db: {e}")))?,
         None => MigrationLibraryIndex::default(),
-    };
+    });
 
     let started_utc = state.user_data.now_utc_str();
     let job_id = format!("job-{}", uuid::Uuid::new_v4().simple());
@@ -306,6 +325,23 @@ pub async fn run_universal_migration(
     SESSIONS.lock().remove(&session_key);
 
     let bundle = session.bundle;
+    let matches = if target_user.eq_ignore_ascii_case(&session.inspected_for_user) {
+        session.matches
+    } else {
+        let idx_ref = Arc::clone(&allowed_index);
+        let tracks_clone = bundle.tracks.clone();
+        let roots_clone = bundle.source_roots.clone();
+        let source_kind = bundle.source_kind;
+        let prefix_from = session.prefix_from.clone();
+        let prefix_to = session.prefix_to.clone();
+        let (rematched, _) = tokio::task::spawn_blocking(move || {
+            let pfx = prefix_from.as_deref().map(|f| (f, prefix_to.as_str()));
+            idx_ref.match_all(&tracks_clone, source_kind, &roots_clone, pfx)
+        })
+        .await
+        .map_err(|e| MigrationError::Failed(format!("Track re-matching task failed: {e}")))?;
+        rematched
+    };
     let mut item_errors: Vec<MigrationJobItemError> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
 
@@ -395,7 +431,7 @@ pub async fn run_universal_migration(
     let mut unmatched_tracks: Vec<&SourceTrack> = Vec::new();
     let mut owned_matched = 0usize;
 
-    for m in &session.matches {
+    for m in &matches {
         if !referenced_indices.contains(&m.track_idx) {
             continue;
         }
@@ -614,7 +650,7 @@ pub async fn run_universal_migration(
     };
 
     // Commit selected playlists (merge with dedup OR disambiguated copy).
-    let existing_playlists = state
+    let mut existing_playlists = state
         .user_data
         .list_visible_playlists(&target_user, Some(&target_user))
         .await
@@ -660,13 +696,14 @@ pub async fn run_universal_migration(
             continue;
         }
 
-        let existing_match = existing_playlists
+        let existing_idx = existing_playlists
             .iter()
-            .find(|e| e.name.eq_ignore_ascii_case(&pl.name) && !e.is_smart());
+            .position(|e| e.name.eq_ignore_ascii_case(&pl.name) && !e.is_smart());
 
         if req.merge_playlists
-            && let Some(existing) = existing_match
+            && let Some(eidx) = existing_idx
         {
+            let existing = &existing_playlists[eidx];
             let mut have: HashSet<String> = existing.song_ids.iter().cloned().collect();
             let mut to_add: Vec<String> = Vec::new();
             for id in song_ids {
@@ -688,7 +725,10 @@ pub async fn run_universal_migration(
                     )
                     .await
                 {
-                    Ok(_) => playlists_merged += 1,
+                    Ok(updated) => {
+                        existing_playlists[eidx] = updated;
+                        playlists_merged += 1;
+                    }
                     Err(e) => item_errors.push(MigrationJobItemError {
                         phase: "playlists".to_string(),
                         item_key: pl.source_playlist_id.clone(),
@@ -710,7 +750,10 @@ pub async fn run_universal_migration(
                 .create_manual_playlist(&target_user, &final_name, &pl.comment, pl.public, song_ids)
                 .await
             {
-                Ok(_) => playlists_imported += 1,
+                Ok(created) => {
+                    existing_playlists.push(created);
+                    playlists_imported += 1;
+                }
                 Err(e) => item_errors.push(MigrationJobItemError {
                     phase: "playlists".to_string(),
                     item_key: pl.source_playlist_id.clone(),
@@ -924,8 +967,12 @@ pub async fn reconcile_unbound_tracks_with(
     .await
     .map_err(|e| MigrationError::Failed(e.to_string()))?;
 
-    let all_users = accounts.list_users().await.unwrap_or_default();
+    let all_users = accounts
+        .list_users()
+        .await
+        .map_err(|e| MigrationError::Failed(format!("Could not verify account list: {e}")))?;
     let has_accounts = !all_users.is_empty();
+    let active_users_count = all_users.iter().filter(|u| !u.disabled).count();
 
     let mut upgraded = 0usize;
     for m in matches {
@@ -945,8 +992,14 @@ pub async fn reconcile_unbound_tracks_with(
                 if allowed_users.is_empty() {
                     continue;
                 }
+                let mark_globally_bound = active_users_count > 0 && allowed_users.len() == active_users_count;
                 user_data
-                    .bind_external_track_for_users(&ext.ext_id, &local_id, &allowed_users)
+                    .bind_external_track_for_users(
+                        &ext.ext_id,
+                        &local_id,
+                        &allowed_users,
+                        mark_globally_bound,
+                    )
                     .await
             } else {
                 user_data.bind_external_track(&ext.ext_id, &local_id).await
@@ -1277,5 +1330,152 @@ mod tests {
         assert!(csv.contains("'=CMD|' /C calc'!A0"));
         assert!(csv.contains("'+1+1"));
         assert!(csv.contains("'  @SUM(A1:A9)"));
+    }
+
+    #[tokio::test]
+    async fn private_library_bind_does_not_leak_globally_and_unstar_preserves_pending_rating() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests_with(
+            AppSettings::default(),
+            TestServices {
+                config_dir: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            },
+        );
+        state.user_data.open_store().await.unwrap();
+
+        let ext = ExternalTrackRecord {
+            ext_id: "ext-shared-track".to_string(),
+            track_key: "key-shared".to_string(),
+            title: "Idioteque".to_string(),
+            artist: "Radiohead".to_string(),
+            album: "Kid A".to_string(),
+            duration_secs: Some(309),
+            isrc: None,
+            spotify_uri: None,
+            youtube_video_id: None,
+            source_kind: "spotify".to_string(),
+            bound_song_id: None,
+            bound_utc: None,
+            created_utc: "2026-12-07T00:00:00Z".to_string(),
+        };
+        state.user_data.upsert_external_tracks(&[ext]).await.unwrap();
+
+        // Both Alice and Bob have playlists and pending favorites pointing at the same external track.
+        let alice_pl = state
+            .user_data
+            .create_manual_playlist(
+                "alice",
+                "Alice Mix",
+                "",
+                false,
+                vec!["ext-shared-track".to_string()],
+            )
+            .await
+            .unwrap();
+        let bob_pl = state
+            .user_data
+            .create_manual_playlist("bob", "Bob Mix", "", false, vec!["ext-shared-track".to_string()])
+            .await
+            .unwrap();
+        state
+            .user_data
+            .upsert_pending_favorite("alice", "ext-shared-track", 5, Some("2026-12-07T00:00:00Z"))
+            .await
+            .unwrap();
+        state
+            .user_data
+            .upsert_pending_favorite("bob", "ext-shared-track", 4, Some("2026-12-07T00:00:00Z"))
+            .await
+            .unwrap();
+
+        // Unstarring Bob's rated pending favorite removes it from starred lists while keeping his 4-star rating.
+        state
+            .user_data
+            .unstar_pending_favorite("bob", "ext-shared-track")
+            .await
+            .unwrap();
+        assert!(
+            state
+                .user_data
+                .list_pending_favorites("bob")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Bind a private-library song that only Alice can access (mark_globally_bound = false).
+        let out = state
+            .user_data
+            .bind_external_track_for_users(
+                "ext-shared-track",
+                "alice-private-song",
+                &["alice".to_string()],
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(out.bound);
+        assert_eq!(out.playlist_entries_upgraded, 1);
+        assert_eq!(out.favorites_promoted, 1);
+
+        // External track MUST remain unbound globally so Bob never gets redirected to Alice's private song.
+        let ext_after = state
+            .user_data
+            .get_external_track("ext-shared-track")
+            .await
+            .unwrap()
+            .expect("ext exists");
+        assert_eq!(ext_after.bound_song_id, None);
+
+        // Alice's playlist upgraded; Bob's playlist still points at the streaming external track.
+        let alice_after = state.user_data.get_playlist(&alice_pl.id).await.unwrap().unwrap();
+        let bob_after = state.user_data.get_playlist(&bob_pl.id).await.unwrap().unwrap();
+        assert_eq!(alice_after.song_ids, vec!["alice-private-song".to_string()]);
+        assert_eq!(bob_after.song_ids, vec!["ext-shared-track".to_string()]);
+
+        // Re-running the private-library bind is a no-op (bound == false).
+        let repeat = state
+            .user_data
+            .bind_external_track_for_users(
+                "ext-shared-track",
+                "alice-private-song",
+                &["alice".to_string()],
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(!repeat.bound);
+
+        // When a song later lands in a library Bob can access, Bob's surviving 4-star unstarred
+        // rating promotes cleanly into `annotation` and `external_track` becomes globally bound.
+        let bob_bind = state
+            .user_data
+            .bind_external_track_for_users(
+                "ext-shared-track",
+                "shared-library-song",
+                &["bob".to_string()],
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(bob_bind.bound);
+        assert_eq!(bob_bind.playlist_entries_upgraded, 1);
+        assert_eq!(bob_bind.favorites_promoted, 1);
+        let bob_ann = state
+            .user_data
+            .get_annotation("bob", ItemType::Song, "shared-library-song")
+            .await
+            .unwrap()
+            .expect("bob promoted annotation");
+        assert!(!bob_ann.starred);
+        assert_eq!(bob_ann.rating, 4);
+        let ext_final = state
+            .user_data
+            .get_external_track("ext-shared-track")
+            .await
+            .unwrap()
+            .expect("ext final");
+        assert_eq!(ext_final.bound_song_id.as_deref(), Some("shared-library-song"));
     }
 }

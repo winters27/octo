@@ -448,6 +448,10 @@ impl UserDataService {
             .await
     }
 
+    pub async fn unstar_pending_favorite(&self, username: &str, ext_id: &str) -> Result<bool, UserDataError> {
+        self.store.unstar_pending_favorite(username, ext_id).await
+    }
+
     pub async fn delete_pending_favorite(&self, username: &str, ext_id: &str) -> Result<bool, UserDataError> {
         self.store.delete_pending_favorite(username, ext_id).await
     }
@@ -485,10 +489,11 @@ impl UserDataService {
         ext_id: &str,
         song_id: &str,
         allowed_users: &[String],
+        mark_globally_bound: bool,
     ) -> Result<BindExternalOutcome, UserDataError> {
         let now = self.now_utc_str();
         self.store
-            .bind_external_track_scoped(ext_id, song_id, Some(allowed_users), &now)
+            .bind_external_track_scoped(ext_id, song_id, Some(allowed_users), mark_globally_bound, &now)
             .await
     }
 

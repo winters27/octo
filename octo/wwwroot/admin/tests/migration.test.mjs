@@ -346,6 +346,131 @@ test('Universal Move to Octo hub ships all 13 local SVG brand marks with zero ex
   assert.doesNotMatch(migCss, /https?:\/\//i);
   assert.doesNotMatch(migrationSrc, /\u2014/);
   assert.doesNotMatch(migCss, /\u2014/);
+  assert.match(migCss, /\.mig-done-banner\.is-warn\s+\.mig-done-title\s+\.icon\s*\{[^}]*color:\s*var\(--warn\)/);
+});
+
+test('Universal Hub passes targetUsername on inspect and updates diff counts on Match Review override', async () => {
+  const M = loadMigration();
+  const doc = makeFakeDoc();
+  const hubIds = [
+    'move-to-octo-hub',
+    'mig-navidrome-card',
+    'mig-back-to-hub-btn',
+    'umig-error',
+    'umig-pill-1',
+    'umig-pill-2',
+    'umig-pill-3',
+    'umig-pill-4',
+    'umig-step-1',
+    'umig-step-2',
+    'umig-step-3',
+    'umig-step-4',
+    'umig-source-groups',
+    'umig-hybrid-strip',
+    'umig-hybrid-meta',
+    'umig-hybrid-owned-bar',
+    'umig-hybrid-stream-bar',
+    'umig-reconcile-btn',
+    'umig-step2-target-user',
+    'umig-matched-badge',
+    'umig-not-owned-badge',
+    'umig-acquire-title',
+    'umig-reassure-text',
+  ];
+  for (const id of hubIds) {
+    const el = makeFakeElement(id);
+    el.style = {};
+    doc.elements.set(id, el);
+  }
+  doc.elements.get('umig-step2-target-user').value = 'alice';
+
+  const overrideSel = makeFakeElement('override-0');
+  overrideSel.dataset = { umigOverride: '0' };
+  overrideSel.value = 'song-99';
+  doc.elements.get('umig-step-3').querySelectorAll = (sel) => (sel === '[data-umig-override]' ? [overrideSel] : []);
+
+  const inspectBodies = [];
+  const api = async (url, init = {}) => {
+    if (url === '/api/admin/migration/sources') {
+      return {
+        ok: true,
+        json: async () => ({
+          sources: M.DEFAULT_SOURCES,
+          detectedPaths: [],
+          ownServerMode: true,
+          librarySongCount: 50,
+          tricklePerHour: 10,
+          users: ['brandon', 'alice'],
+        }),
+      };
+    }
+    if (url === '/api/admin/migration/progress') {
+      return {
+        ok: true,
+        json: async () => ({ hybrid: { ownedCount: 0, streamingCount: 0, totalTracked: 0, pendingFavorites: 0 }, jobs: [] }),
+      };
+    }
+    if (url === '/api/admin/migration/universal/inspect') {
+      inspectBodies.push(JSON.parse(init.body));
+      return {
+        ok: true,
+        json: async () => ({
+          sessionId: 'mig-test-2',
+          sourceKind: 'spotify',
+          sourceLabel: 'Spotify',
+          onboardingMode: 'collector_diff',
+          librarySongCount: 50,
+          matchSummary: {
+            total: 10,
+            matchedTotal: 7,
+            exactFile: 5,
+            exactId: 2,
+            exactMeta: 0,
+            fuzzyHigh: 0,
+            ambiguous: 1,
+            unmatched: 2,
+            matchPct: 70,
+            elapsedMs: 8,
+          },
+          playlists: [],
+          annotationsCount: 0,
+          playEventsCount: 0,
+          radiosCount: 0,
+          sourceUsers: [],
+          ambiguousSamples: [
+            {
+              trackIdx: 0,
+              importedTitle: 'Idioteque',
+              importedArtist: 'Radiohead',
+              importedDuration: 309,
+              candidates: [{ songId: 'song-99', title: 'Idioteque', artist: 'Radiohead', suffix: 'flac', score: 0.91 }],
+            },
+          ],
+          warnings: [],
+          rollbackNotes: [],
+          tricklePerHour: 10,
+        }),
+      };
+    }
+    throw new Error(`unexpected url ${url}`);
+  };
+
+  const ctrl = M.mount({ document: doc, api, toast: () => {} });
+  await new Promise((r) => setTimeout(r, 10));
+
+  const spotify = M.DEFAULT_SOURCES.find((s) => s.kind === 'spotify');
+  ctrl.hub.openSourceStep2(spotify);
+  assert.match(doc.elements.get('umig-step-2').innerHTML, /id="umig-step2-target-user"/);
+
+  await ctrl.hub.runUniversalInspect();
+  assert.equal(inspectBodies.length, 1);
+  assert.equal(inspectBodies[0].targetUsername, 'alice');
+
+  // Selecting an override decrements missing diff count from 3 -> 2 and matched 7 -> 8 immediately.
+  ctrl.hub.updateMatchReviewCounts();
+  assert.match(doc.elements.get('umig-matched-badge').textContent, /Matched 8 \/ 10/);
+  assert.match(doc.elements.get('umig-not-owned-badge').textContent, /2 streaming \/ missing/);
+  assert.match(doc.elements.get('umig-acquire-title').textContent, /\(2 tracks\)/);
 });
 
 test('summarizeUniversalPreviewKpis and summarizeUniversalReportKpis return 6 balanced tiles', () => {
