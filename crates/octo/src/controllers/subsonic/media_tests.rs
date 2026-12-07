@@ -2954,12 +2954,6 @@ async fn outside_stream_emits_truthful_duration_headers_and_request_cancel_drops
     assert_eq!(response.header("x-content-duration"), Some("215"));
     assert_eq!(response.header("x-octo-seconds"), Some("215"));
 
-    // Request cancellation token cancels as soon as its drop guard is dropped.
-    let (token, guard) = super::media::request_cancel();
-    assert!(!token.is_cancelled());
-    drop(guard);
-    assert!(token.is_cancelled());
-
     // Only HTTP 200 full responses with positive length can seed PreviewCopies.
     let partial = crate::services::i_download_service::DirectStreamInfo {
         audio_stream: Box::pin(futures::stream::empty()),
@@ -2988,4 +2982,134 @@ async fn outside_stream_emits_truthful_duration_headers_and_request_cancel_drops
     let seeded = super::media::whole_preview_of(whole).expect("200 whole stream seeds preview copy");
     assert_eq!(seeded.total, 4);
     assert_eq!(seeded.length.seconds, Some(215));
+}
+
+#[tokio::test]
+async fn dropping_an_in_flight_stream_request_abandons_the_upstream_open() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use async_trait::async_trait;
+    use octo_core::models::download::DownloadInfo;
+    use octo_core::settings::DownloadSource;
+    use tokio::sync::Notify;
+
+    use crate::services::i_download_service::{AudioStream, DirectStreamInfo, IDownloadService, StreamPlay};
+    use crate::services::library::ReplacementHandoff;
+
+    struct PendingOpen {
+        started: Arc<Notify>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl IDownloadService for PendingOpen {
+        async fn download_song(&self, _: &str, _: &str, _: &CancellationToken) -> anyhow::Result<String> {
+            anyhow::bail!("unused")
+        }
+
+        async fn download_and_stream(
+            &self,
+            _: &str,
+            _: &str,
+            _: &CancellationToken,
+        ) -> anyhow::Result<AudioStream> {
+            anyhow::bail!("unused")
+        }
+
+        fn download_remaining_album_tracks_in_background(&self, _: &str, _: &str, _: &str) {}
+
+        async fn execute_acquisition(
+            &self,
+            _: &str,
+            _: &str,
+            _: bool,
+            _: bool,
+            _: Option<DownloadSource>,
+            _: &CancellationToken,
+            _: Option<Vec<String>>,
+            _: bool,
+            _: Option<Arc<ReplacementHandoff>>,
+        ) -> anyhow::Result<String> {
+            anyhow::bail!("unused")
+        }
+
+        async fn download_album_with_source(
+            &self,
+            _: &str,
+            _: &str,
+            _: DownloadSource,
+            _: bool,
+            _: &CancellationToken,
+            _: Option<Vec<String>>,
+        ) -> anyhow::Result<bool> {
+            anyhow::bail!("unused")
+        }
+
+        fn get_download_status(&self, _: &str) -> Option<DownloadInfo> {
+            None
+        }
+
+        async fn get_local_path_if_exists(&self, _: &str, _: &str) -> Option<String> {
+            None
+        }
+
+        async fn is_available(&self) -> bool {
+            true
+        }
+
+        async fn get_direct_stream(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&StreamPlay>,
+            _: &CancellationToken,
+        ) -> anyhow::Result<Option<DirectStreamInfo>> {
+            struct Guard(Arc<AtomicBool>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            let _guard = Guard(Arc::clone(&self.dropped));
+            self.started.notify_one();
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+    }
+
+    let navidrome = ping_ok().await;
+    let started = Arc::new(Notify::new());
+    let dropped = Arc::new(AtomicBool::new(false));
+    let library = Arc::new(FakeLibrary::with_external(
+        "external-drop",
+        "soulseek",
+        "track-drop",
+    ));
+    let state = state_with(playback_settings(&navidrome.uri(), false, false), |inner| {
+        inner.download_service = Arc::new(PendingOpen {
+            started: Arc::clone(&started),
+            dropped: Arc::clone(&dropped),
+        });
+        inner.local_library = library.clone();
+    });
+    let app = app(&state);
+
+    let in_flight = tokio::spawn(async move {
+        get(
+            &app,
+            "/rest/stream?id=external-drop&f=json&u=alice&t=good&s=salt&v=1.16.1&c=test",
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("upstream open started");
+    assert!(!dropped.load(Ordering::SeqCst));
+    in_flight.abort();
+    let _ = in_flight.await;
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "dropping the HTTP request future must immediately drop the pending upstream open"
+    );
 }

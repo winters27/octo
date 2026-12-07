@@ -199,13 +199,40 @@ test('common.js F.appList offers Open in Octo on Android, iPhone (iOS), and Desk
   }
 });
 
-test('common.js F.toast promotes #toast into the Top Layer via showPopover and hides cleanly', () => {
+test('common.js F.toast promotes #toast into the Top Layer, avoids modal inertness, and hides cleanly', () => {
   const env = runFamilyEnv({ userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X)' });
+  const body = makeNode('body');
+  const openSheet = makeNode('dialog');
+  openSheet.className = 'fam-sheet fam-pop';
+  openSheet.setAttribute('open', '');
+  body.appendChild(env.byId.toast);
+  body.appendChild(openSheet);
+  env.context.document.querySelector = sel => (sel === 'dialog.fam-sheet[open]' ? openSheet : null);
+
   env.context.OctoFamily.toast('Copied');
+  assert.equal(env.byId.toast.parentNode, openSheet, 'toast reparents inside open modal sheet so it is not inert');
+  assert.match(env.byId.toast.className, /\bover-sheet\b/);
   assert.deepEqual(env.byId.toast.popoverCalls, ['hide', 'show']);
   assert.equal(env.byId.toast.textContent, 'Copied');
   env.byId.toast.onclick();
+  assert.equal(env.byId.toast.parentNode, body, 'toast returns to its home container when dismissed');
   assert.deepEqual(env.byId.toast.popoverCalls, ['hide', 'show', 'hide']);
+});
+
+test('family.js ListenBrainz off-state copy is honest and never promises plays will wait', () => {
+  const familySrc = readFileSync(join(familyDir, 'family.js'), 'utf8');
+  assert.ok(
+    !/plays will wait/i.test(familySrc),
+    'family.js must never tell members that plays will wait when ListenBrainz sending is off',
+  );
+  assert.ok(
+    /plays are not being sent/i.test(familySrc),
+    'family.js must honestly explain that plays are not being sent when off',
+  );
+  assert.ok(
+    /libraryPlays\s*===\s*false/.test(familySrc),
+    'family.js must note when library plays are left to Navidrome',
+  );
 });
 
 test('Admin modal/gate inputs have accessible labels and Family pages use skeleton loading states', () => {

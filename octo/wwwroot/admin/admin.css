@@ -3046,11 +3046,12 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 }
 #toast:not(.show) { display: none; }
 #toast.show { opacity: 1; transform: none; pointer-events: auto; cursor: pointer; }
-#toast.ok    { box-shadow: inset 3px 0 0 var(--good), inset 0 0 0 1px rgba(255, 255, 255, 0.07), 0 18px 44px rgba(0, 0, 0, 0.45); }
-#toast.error { box-shadow: inset 3px 0 0 var(--bad), inset 0 0 0 1px rgba(255, 255, 255, 0.07), 0 18px 44px rgba(0, 0, 0, 0.45); }
+#toast.ok    { box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), inset 0 0 0 1px color-mix(in srgb, var(--good) 45%, transparent), 0 18px 44px rgba(0, 0, 0, 0.45); }
+#toast.error { box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), inset 0 0 0 1px var(--bad-line), 0 18px 44px rgba(0, 0, 0, 0.45); }
 @media (max-width: 760px) {
   .activity { right: var(--s-xl); left: var(--s-xl); bottom: var(--s-xl); width: auto; }
   #toast[popover] { right: var(--s-xl); left: var(--s-xl); bottom: var(--s-xl); width: auto; }
+  #toast.over-sheet[popover] { bottom: calc(76px + env(safe-area-inset-bottom)); }
 }
 @media (prefers-reduced-motion: reduce) { .act, .act.leaving { animation: none; } .act-bar.indeterminate > span { animation: none; width: 100%; opacity: 0.5; } }
 
@@ -3152,7 +3153,9 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 
 /* ── Touch targets ── */
 @media (pointer: coarse) {
-  .btn, .sidebar-nav-item, .seg button { min-height: 44px; }
+  .btn, .sidebar-nav-item { min-height: 44px; }
+  .seg button { min-height: 40px; }
+  .seg button::after { content: ''; position: absolute; inset: -2px 0; }
   .act-close::after { content: ''; position: absolute; inset: -8px; }
 }
 
@@ -3655,8 +3658,11 @@ body:has(> .signin-gate:not([hidden])) .app { display: none; }
  * clear of the card's edge, and their hit area reaches 44 px past them instead. A zoom choice
  * grows to 40 px, like a segmented choice. */
 @media (pointer: coarse) {
-  .mornye-head > .btn-icon, .pass-head > .btn { position: relative; min-height: 44px; min-width: 44px; }
-  .pass-zoom button { min-height: 44px; }
+  .mornye-head > .btn-icon, .pass-head > .btn { position: relative; min-height: 0; }
+  .mornye-head > .btn-icon::before { content: ''; position: absolute; inset: -5px; }
+  .pass-head > .btn::before { content: ''; position: absolute; inset: -8px -4px; }
+  .pass-zoom button { position: relative; min-height: 40px; }
+  .pass-zoom button::after { content: ''; position: absolute; inset: -2px 0; }
 }
 
 /* Mornye's check browser, drawn at its own shape. At 2x to 4x the picture is wider than the box

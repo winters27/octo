@@ -79,8 +79,8 @@
   .fam .seg { box-shadow: inset 0 1px 2px rgba(24, 18, 40, 0.08), inset 0 0 0 1px rgba(24, 18, 40, 0.07); }
   .fam .seg button.active { background: #fff; box-shadow: 0 1px 3px rgba(40, 28, 80, 0.16), inset 0 0 0 1px rgba(24, 18, 40, 0.05); }
   .fam #toast { background: rgba(255, 255, 255, 0.94); box-shadow: inset 0 0 0 1px rgba(24, 18, 40, 0.08), 0 18px 44px rgba(40, 28, 80, 0.18); }
-  .fam #toast.ok { box-shadow: inset 3px 0 0 var(--good), inset 0 0 0 1px rgba(24, 18, 40, 0.08), 0 18px 44px rgba(40, 28, 80, 0.18); }
-  .fam #toast.error { box-shadow: inset 3px 0 0 var(--bad), inset 0 0 0 1px rgba(24, 18, 40, 0.08), 0 18px 44px rgba(40, 28, 80, 0.18); }
+  .fam #toast.ok { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--good) 42%, transparent), 0 18px 44px rgba(40, 28, 80, 0.18); }
+  .fam #toast.error { box-shadow: inset 0 0 0 1px var(--bad-line), 0 18px 44px rgba(40, 28, 80, 0.18); }
   .fam .page-icon { box-shadow: var(--nest-rim), inset 0 1px 0 rgba(255, 255, 255, 0.9); background: rgba(255, 255, 255, 0.6); }
   .fam .inline-note.error, .fam .field-error { color: var(--bad); }
   .fam code { color: var(--ink); }
@@ -502,10 +502,12 @@
   .fam-pop-sub { margin-top: 2px; font-size: var(--t-meta); }
   .fam-pop-body { gap: var(--s-l); padding: 2px var(--s-xl) var(--s-l); }
   .fam-pop-foot { flex-wrap: nowrap; padding: var(--s-m) var(--s-xl) calc(var(--s-m) + env(safe-area-inset-bottom)); border-radius: 0; }
-  .fam-pop-foot .btn { min-height: 44px; }
+  .fam-pop-foot .btn { position: relative; height: 40px; }
+  .fam-pop-foot .btn::after { content: ''; position: absolute; inset: -2px 0; }
   .fam-pop-foot .fam-done { min-width: 0; padding: 0 20px; }
   .fam-foot-link { font-size: 12.5px; line-height: 1.3; }
-  .fam-pop .fam-close { min-width: 44px; min-height: 44px; }
+  .fam-pop .fam-close { position: relative; width: 32px; height: 32px; }
+  .fam-pop .fam-close::after { content: ''; position: absolute; inset: -6px; }
 }
 
 /* ── The add a device and invite dialogs ──────────────────────────────────────────────── */
@@ -630,7 +632,8 @@
   .fam-way-n { width: 20px; height: 20px; font-size: 11px; }
   .fam-linkrow { min-height: 40px; padding: 2px 2px 2px 12px; }
   .fam-pop-top { gap: 6px; }
-  .fam-pop-top .seg button { min-height: 44px; padding: 0 12px; }
+  .fam-pop-top .seg button { position: relative; height: 30px; padding: 0 12px; }
+  .fam-pop-top .seg button::after { content: ''; position: absolute; inset: -7px 0; }
   .fam-home-note, .fam-choice-note { padding: 0; background: none; box-shadow: none; font-size: 12.5px; }
   .fam-home-note.warn { background: none; box-shadow: none; }
 }

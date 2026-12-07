@@ -189,7 +189,19 @@ test('dark and light ink/muted tokens meet WCAG 2.1 4.5:1 AA contrast and --text
   }
 });
 
-test('mobile and coarse-pointer button rules preserve the 44px touch target floor', () => {
+function parseVerticalInsetExpansion(decls) {
+  const m = /(?:^|;)\s*inset\s*:\s*([^;]+)/i.exec(decls);
+  if (!m) return 0;
+  const parts = m[1].trim().split(/\s+/).map(p => {
+    const n = /^(-?\d+(?:\.\d+)?)px$/i.exec(p);
+    return n ? Number(n[1]) : 0;
+  });
+  const top = parts[0] ?? 0;
+  const bottom = parts.length >= 3 ? parts[2] : top;
+  return Math.max(0, -top) + Math.max(0, -bottom);
+}
+
+test('mobile and coarse-pointer button rules preserve the 44px touch hit target floor without bloated visuals', () => {
   const files = [
     { name: 'admin.css', text: stripComments(readFileSync(join(adminDir, 'admin.css'), 'utf8')) },
     { name: 'family.css', text: stripComments(readFileSync(join(familyDir, 'family.css'), 'utf8')) },
@@ -199,22 +211,54 @@ test('mobile and coarse-pointer button rules preserve the 44px touch target floo
     const mediaRe = /@media\s*\(([^)]*(?:pointer\s*:\s*coarse|max-width\s*:\s*(?:600|760)px)[^)]*)\)\s*\{([\s\S]*?)\n\}/gi;
     for (const block of file.text.matchAll(mediaRe)) {
       const body = block[2];
-      for (const rule of body.matchAll(/([^{}]+)\{([^{}]+)\}/g)) {
-        const sel = rule[1].trim();
-        const decls = rule[2];
-        const targets = sel.split(',').map(s => s.trim());
-        const hitsButton = targets.some(t =>
-          /(?:\.btn|\.seg\s+button|\.fam-close|\.pass-zoom\s+button)\s*$/.test(t)
+      const rules = [...body.matchAll(/([^{}]+)\{([^{}]+)\}/g)].map(r => ({
+        sel: r[1].trim(),
+        targets: r[1].trim().split(',').map(s => s.trim()),
+        decls: r[2],
+      }));
+      const pseudoExpansion = new Map();
+      for (const r of rules) {
+        const exp = parseVerticalInsetExpansion(r.decls);
+        if (exp <= 0) continue;
+        for (const t of r.targets) {
+          const base = t.replace(/::(?:before|after)\s*$/i, '').trim();
+          if (base !== t) {
+            pseudoExpansion.set(base, Math.max(pseudoExpansion.get(base) || 0, exp));
+          }
+        }
+      }
+      for (const r of rules) {
+        const buttonTargets = r.targets.filter(t =>
+          /(?:\.btn(?:-icon)?|\.seg\s+button|\.fam-close|\.pass-zoom\s+button)\s*$/.test(t)
         );
-        if (!hitsButton) continue;
-        for (const prop of decls.matchAll(/(?:^|;)\s*(min-height|height)\s*:\s*(\d+)px/gi)) {
+        if (buttonTargets.length === 0) continue;
+        for (const prop of r.decls.matchAll(/(?:^|;)\s*(min-height|height)\s*:\s*(\d+)px/gi)) {
           const px = Number(prop[2]);
           if (px > 0 && px < 44) {
-            violations.push(`${file.name} (${block[1].trim()}): ${sel} { ${prop[1]}: ${px}px }`);
+            for (const target of buttonTargets) {
+              const effective = px + (pseudoExpansion.get(target) || 0);
+              if (effective < 44) {
+                violations.push(
+                  `${file.name} (${block[1].trim()}): ${target} { ${prop[1]}: ${px}px } effective hit height ${effective}px < 44px`
+                );
+              }
+            }
           }
         }
       }
     }
   }
-  assert.deepEqual(violations, [], `Touch target rules below 44px:\n${violations.join('\n')}`);
+  assert.deepEqual(violations, [], `Touch hit targets below 44px:\n${violations.join('\n')}`);
+});
+
+test('toast styling uses a clean semantic rim with no crescent left stripe', () => {
+  for (const [name, text] of [
+    ['admin.css', stripComments(readFileSync(join(adminDir, 'admin.css'), 'utf8'))],
+    ['family.css', stripComments(readFileSync(join(familyDir, 'family.css'), 'utf8'))],
+  ]) {
+    assert.ok(
+      !/#toast\.(?:ok|error)\s*\{[^}]*inset\s+3px\s+0\s+0/i.test(text),
+      `${name} must not draw a crescent left stripe on rounded #toast`,
+    );
+  }
 });

@@ -1204,3 +1204,119 @@ async fn with_recording_off_no_play_is_written() {
     assert!(fixture.state.listening.plays_of("bob").is_empty());
     assert!(fixture.state.listening.people().is_empty());
 }
+
+#[tokio::test]
+async fn scrobble_playing_now_does_not_wait_for_slow_listen_brainz() {
+    let navidrome = MockServer::builder().start().await;
+    Mock::given(any())
+        .respond_with(Upstream::default())
+        .mount(&navidrome)
+        .await;
+    let slow_lb = MockServer::builder().start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(r#"{"status":"ok"}"#)
+                .set_delay(Duration::from_secs(2)),
+        )
+        .mount(&slow_lb)
+        .await;
+
+    let mut cfg: AppSettings = settings(&navidrome.uri());
+    cfg.listen_brainz.token = "lb-default-token".into();
+    cfg.listen_brainz
+        .user_tokens
+        .insert("bob".into(), "lb-bob-token".into());
+    let lb_url = slow_lb.uri();
+    let state = state_with(cfg, |inner| {
+        inner.listen_brainz = Arc::new(ListenBrainzService::with_parts(
+            reqwest::Client::new(),
+            &lb_url,
+            inner.settings.clone(),
+        ));
+    });
+    let id = state.external_id_registry.register(SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("Bladee".into()),
+        title: Some("Be Nice 2 Me".into()),
+        album: Some("Icedancer".into()),
+        duration: Some(154),
+        ..Default::default()
+    });
+    let app = app(&state);
+
+    let began = std::time::Instant::now();
+    let reply = get(
+        &app,
+        &format!("/rest/scrobble?u=bob&t=token&s=salt&f=json&id={id}&submission=false"),
+    )
+    .await;
+    let elapsed = began.elapsed();
+    assert_eq!(reply.status, StatusCode::OK);
+    assert!(reply.text().contains(r#""status":"ok""#), "{}", reply.text());
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "song-start scrobble waited {elapsed:?} on slow ListenBrainz"
+    );
+
+    // Background submission still completes once ListenBrainz answers.
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let got = slow_lb.received_requests().await.unwrap_or_default();
+        if !got.is_empty() {
+            let body = String::from_utf8_lossy(&got[0].body);
+            assert!(body.contains(r#""listen_type":"playing_now""#), "{body}");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "playing_now never reached ListenBrainz"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn library_song_reaches_listen_brainz_unless_left_to_navidrome() {
+    let fixture = Fixture::new(false, false).await;
+
+    fixture
+        .get("/rest/scrobble?u=bob&t=token&s=salt&f=json&id=one&submission=false")
+        .await;
+    let played_at = (Utc::now() - TimeDelta::minutes(5)).timestamp();
+    fixture
+        .get(&format!(
+            "/rest/scrobble?u=bob&t=token&s=salt&f=json&id=one&submission=true&time={played_at}000"
+        ))
+        .await;
+
+    assert_eq!(fixture.relayed_ids(), ["one"]);
+    let lb = fixture.listens(2).await;
+    assert_eq!(lb.len(), 2, "{lb:?}");
+    assert!(lb.iter().all(|(auth, _)| auth == "Token lb-bob-token"), "{lb:?}");
+    assert!(
+        lb.iter()
+            .any(|(_, body)| body.contains(r#""listen_type":"playing_now""#)
+                && body.contains(r#""track_name":"Title one""#)),
+        "{lb:?}"
+    );
+    assert!(
+        lb.iter()
+            .any(|(_, body)| body.contains(r#""listen_type":"single""#)
+                && body.contains(r#""track_name":"Title one""#)),
+        "{lb:?}"
+    );
+
+    // Turning SubmitLibraryPlays off leaves library plays to Navidrome so they never count twice.
+    let mut cfg = (*fixture.state.settings.current()).clone();
+    cfg.listen_brainz.submit_library_plays = false;
+    fixture.state.settings.set(cfg);
+    fixture
+        .get("/rest/scrobble?u=bob&t=token&s=salt&f=json&id=two&submission=false")
+        .await;
+    fixture
+        .get("/rest/scrobble?u=bob&t=token&s=salt&f=json&id=two&submission=true")
+        .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(fixture.listen_brainz_submissions().await.len(), 2);
+}

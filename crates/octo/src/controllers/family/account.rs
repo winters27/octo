@@ -842,6 +842,7 @@ pub async fn my_listen_brainz(State(state): State<AppState>, web: Web) -> Respon
     ok(&json!({
         "configured": configured,
         "enabled": settings.listen_brainz.submit_external_plays,
+        "libraryPlays": settings.listen_brainz.submit_library_plays,
         "trouble": trouble,
     }))
 }

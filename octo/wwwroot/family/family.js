@@ -1221,7 +1221,9 @@
         body.appendChild(el('p', null, 'Your ListenBrainz token is saved.'));
       }
       if (!info.enabled) {
-        body.appendChild(el('p', { class: 'fam-quiet' }, 'ListenBrainz submissions are turned off on this server right now, so plays will wait until the owner turns them on.'));
+        body.appendChild(el('p', { class: 'fam-quiet' }, 'ListenBrainz sending is off on this server right now, so plays are not being sent. Ask whoever runs it to turn it back on.'));
+      } else if (info.libraryPlays === false) {
+        body.appendChild(el('p', { class: 'fam-quiet' }, 'Only songs outside your library and internet radio are sent by Octo right now. Library songs are left to Navidrome.'));
       }
       var input = el('input', {
         class: 'set-input fam-mono',

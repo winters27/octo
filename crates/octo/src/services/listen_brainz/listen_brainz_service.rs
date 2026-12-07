@@ -120,6 +120,21 @@ impl ListenBrainzService {
         self.troubles.lock().remove(&username.trim().to_lowercase());
     }
 
+    /// Clears recorded submission trouble for `username` only when `kind` is allowed to replace it.
+    /// A successful `playing_now` never clears a failed completed `listen` trouble, because a
+    /// song-start update succeeding seconds later must not hide a lost play.
+    fn clear_trouble_for_kind(&self, username: &str, kind: &str) {
+        let key = username.trim().to_lowercase();
+        let mut troubles = self.troubles.lock();
+        if let Some((_, existing)) = troubles.get(&key)
+            && kind == "playing_now"
+            && existing.kind == "listen"
+        {
+            return;
+        }
+        troubles.remove(&key);
+    }
+
     fn record_trouble(&self, username: &str, status: Option<u16>, kind: &str, message: String) {
         let user = username.trim();
         if user.is_empty() {
@@ -162,6 +177,12 @@ impl ListenBrainzService {
     /// True when this listener has a token and submission is switched on.
     pub fn is_enabled_for(&self, username: &str) -> bool {
         self.token_for(username).is_some()
+    }
+
+    /// True when Octo should also submit plays of library songs to ListenBrainz (leave on unless
+    /// listeners linked ListenBrainz in Navidrome's own settings).
+    pub fn takes_library_plays(&self) -> bool {
+        self.settings.current().listen_brainz.submit_library_plays
     }
 
     /// Records one completed play. Returns true when ListenBrainz accepted it, false
@@ -306,7 +327,7 @@ impl ListenBrainzService {
         };
         match answer {
             Ok(answer) if answer.is_success() => {
-                self.clear_trouble(username);
+                self.clear_trouble_for_kind(username, kind);
                 info!("ListenBrainz {kind} submitted for {username}: {artist} - {title}");
                 true
             }
@@ -317,7 +338,7 @@ impl ListenBrainzService {
                         "ListenBrainz rejected this token. Check or regenerate it.".to_string()
                     }
                     reqwest::StatusCode::TOO_MANY_REQUESTS => {
-                        "ListenBrainz rate-limited recent submissions. Octo will keep trying on future plays."
+                        "Plays sent while ListenBrainz was limiting requests were not saved there."
                             .to_string()
                     }
                     _ => "ListenBrainz could not accept recent submissions. Try again later.".to_string(),
@@ -870,9 +891,54 @@ mod tests {
         assert!(service.trouble_for("alex").is_none());
         let trouble = service.trouble_for("alice").expect("alice trouble recorded");
         assert_eq!(trouble.status, Some(429));
-        assert!(trouble.message.contains("rate-limited"), "{}", trouble.message);
+        assert!(trouble.message.contains("not saved"), "{}", trouble.message);
         assert!(service.all_troubles().contains_key("alice"));
         service.clear_trouble("alice");
+        assert!(service.trouble_for("alice").is_none());
+    }
+
+    #[tokio::test]
+    async fn playing_now_success_does_not_clear_failed_listen_trouble() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(path("/1/submit-listens"))
+            .respond_with(ResponseTemplate::new(429))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/1/submit-listens"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let service = service(&server, tokens());
+        assert!(
+            !service
+                .submit_listen("alice", "Artist", "Failed Song", None, Some(180), Utc::now())
+                .await
+        );
+        let trouble = service.trouble_for("alice").expect("listen trouble recorded");
+        assert_eq!(trouble.kind, "listen");
+        assert_eq!(trouble.status, Some(429));
+
+        // Next song starts: playing_now succeeds, but must NOT wipe the failed listen trouble.
+        assert!(
+            service
+                .submit_playing_now("alice", "Artist", "Next Song", None, Some(180), None)
+                .await
+        );
+        let still = service
+            .trouble_for("alice")
+            .expect("listen trouble must remain visible after playing_now");
+        assert_eq!(still.kind, "listen");
+
+        // A later completed listen succeeding clears the listen trouble.
+        assert!(
+            service
+                .submit_listen("alice", "Artist", "Next Song", None, Some(180), Utc::now())
+                .await
+        );
         assert!(service.trouble_for("alice").is_none());
     }
 }

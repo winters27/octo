@@ -654,6 +654,10 @@ pub fn render(
                 "SubmitExternalPlays",
                 Node::Bool(listen_brainz.submit_external_plays),
             ),
+            (
+                "SubmitLibraryPlays",
+                Node::Bool(listen_brainz.submit_library_plays),
+            ),
             ("UserTokens", mask_tokens(&listen_brainz.user_tokens)),
         ]),
     );

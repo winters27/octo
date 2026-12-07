@@ -1830,11 +1830,11 @@ async fn learn_from_scrobbles(
         } else {
             index >= submissions.len() || is_true(&submissions[index])
         };
-        // Last.fm hears about outside songs, and library songs too unless the admin left
-        // those to a Navidrome that scrobbles them itself (else they would count twice).
+        // Last.fm and ListenBrainz hear about outside songs, and library songs too unless the
+        // admin left those to a Navidrome that scrobbles them itself (else they would count twice).
         let outside = state.local_library.parse_song_id(song_id).0;
         let last_fm_takes = scrobbling && (outside || state.last_fm_scrobbles.takes_library_plays());
-        let listen_brainz_takes = submitting && outside;
+        let listen_brainz_takes = submitting && (outside || state.listen_brainz.takes_library_plays());
         // A start of play ends the play before it, which the listening log then writes down.
         if !completed && listening {
             let ended = state.listening.now_playing(&username, song_id, Utc::now());
@@ -1881,22 +1881,26 @@ async fn learn_from_scrobbles(
             if last_fm_takes {
                 state.last_fm_scrobbles.now_playing(&username, track);
             }
-            if listen_brainz_takes && !song.is_local {
-                let proven = song
-                    .external_id
-                    .as_deref()
-                    .and_then(|id| state.external_id_registry.proven_for_listen(id, &username));
-                state
-                    .listen_brainz
-                    .submit_playing_now(
-                        &username,
-                        &song.artist,
-                        &song.title,
-                        Some(&song.album),
-                        song.duration,
-                        proven.as_ref(),
-                    )
-                    .await;
+            if listen_brainz_takes {
+                let proven = if song.is_local {
+                    None
+                } else {
+                    song.external_id
+                        .as_deref()
+                        .and_then(|id| state.external_id_registry.proven_for_listen(id, &username))
+                };
+                let listen_brainz = Arc::clone(&state.listen_brainz);
+                let user = username.clone();
+                let artist = song.artist.clone();
+                let title = song.title.clone();
+                let album = song.album.clone();
+                let duration = song.duration;
+                // Spawned, not awaited: the client's scrobble reply never waits on ListenBrainz.
+                tokio::spawn(async move {
+                    listen_brainz
+                        .submit_playing_now(&user, &artist, &title, Some(&album), duration, proven.as_ref())
+                        .await;
+                });
             }
             continue;
         }
@@ -1930,25 +1934,35 @@ async fn learn_from_scrobbles(
                 .last_fm_scrobbles
                 .scrobble(&username, track, played_at, true);
         }
-        if submitting && !song.is_local {
+        if listen_brainz_takes {
             // The proof's ids only while what the listener really heard is the video the song
             // plays and the video that was proven.
-            let proven = song
-                .external_id
-                .as_deref()
-                .and_then(|id| state.external_id_registry.proven_for_listen(id, &username));
-            state
-                .listen_brainz
-                .submit_proven_listen(
-                    &username,
-                    &song.artist,
-                    &song.title,
-                    Some(&song.album),
-                    song.duration,
-                    played_at,
-                    proven.as_ref(),
-                )
-                .await;
+            let proven = if song.is_local {
+                None
+            } else {
+                song.external_id
+                    .as_deref()
+                    .and_then(|id| state.external_id_registry.proven_for_listen(id, &username))
+            };
+            let listen_brainz = Arc::clone(&state.listen_brainz);
+            let user = username.clone();
+            let artist = song.artist.clone();
+            let title = song.title.clone();
+            let album = song.album.clone();
+            let duration = song.duration;
+            tokio::spawn(async move {
+                listen_brainz
+                    .submit_proven_listen(
+                        &user,
+                        &artist,
+                        &title,
+                        Some(&album),
+                        duration,
+                        played_at,
+                        proven.as_ref(),
+                    )
+                    .await;
+            });
         }
     }
     if !learning || !recorded {

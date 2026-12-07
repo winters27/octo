@@ -28,9 +28,8 @@ use tracing::warn;
 
 use super::caller_checks::{SubsonicCall, is_first_byte_request};
 use super::media::{
-    content_type_for_file, direct_play_response, heard_by_whom, keep_heard, name_video, request_cancel,
-    sample_class, serve_file, serve_handle, set_duration_headers, stand_in_video, stream_response,
-    whole_preview_of,
+    content_type_for_file, direct_play_response, heard_by_whom, keep_heard, name_video, sample_class,
+    serve_file, serve_handle, set_duration_headers, stand_in_video, stream_response, whole_preview_of,
 };
 use crate::app::AppState;
 use crate::http::error::AppError;
@@ -841,13 +840,18 @@ async fn named_video(
             )));
         }
     }
-    let (cancel, _cancel_guard) = request_cancel();
     let open_full = !head && outside.ask.offset == 0 && range.is_none();
     let probe_range = if open_full { None } else { Some("bytes=0-1") };
     let probe_play = open_full.then_some(&outside.request);
     let probe = state
         .download_service
-        .get_direct_stream(provider, external_id, probe_range, probe_play, &cancel)
+        .get_direct_stream(
+            provider,
+            external_id,
+            probe_range,
+            probe_play,
+            &CancellationToken::new(),
+        )
         .await?;
     let Some(probe) = probe else {
         return Ok(None);

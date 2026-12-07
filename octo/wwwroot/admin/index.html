@@ -671,7 +671,7 @@
               <div class="set-info">
                 <div class="set-info-t">Listen first <span class="set-opt">seconds</span></div>
                 <div class="set-info-d">Keeps a played song only once it has played this long, so a song you skip early is never downloaded. 0 keeps it as soon as it starts.</div>
-                <div class="set-info-more">Starting another song first, pausing, or skipping keeps nothing. Players that report pauses count only playing time. A short song is kept once half of it has played.</div>
+                <div class="set-info-more">Starting another song first or skipping keeps nothing. Players that report pauses count only playing time; other players count from the start. A short song is kept once half of it has played.</div>
               </div>
               <input class="set-input" id="f-download-on-play-after" name="Subsonic.DownloadOnPlayAfterSeconds" type="number" min="0" />
             </div>
@@ -1907,22 +1907,29 @@
         <header class="page-header">
           <div>
             <h1>ListenBrainz</h1>
-            <p>Sends plays of songs you don't own to ListenBrainz, and lets radio use ListenBrainz for artist and genre stations.</p>
+            <p>Sends what you play to ListenBrainz, and lets radio use ListenBrainz for artist and genre stations.</p>
           </div>
         </header>
 
         <div class="set-section">
           <div class="set-head">
             <h3 class="set-title">Sending plays</h3>
-            <p class="set-desc">Navidrome sends library plays for people who linked ListenBrainz in Navidrome. This sends the rest: songs you don't own and internet radio.</p>
+            <p class="set-desc">Octo sends songs you don't own and internet radio, and sends library songs too unless you leave those to Navidrome.</p>
           </div>
           <form data-section="listenbrainz" class="set-card">
             <div class="set-row">
               <div class="set-info">
                 <div class="set-info-t">Send plays</div>
-                <div class="set-info-d">Sent when your app scrobbles a song you don't own, or an internet radio song plays to the end.</div>
+                <div class="set-info-d">Sent when your app scrobbles a song, or an internet radio song plays to the end.</div>
               </div>
               <label class="switch"><input type="checkbox" id="f-lb-enabled" name="ListenBrainz.SubmitExternalPlays" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+            </div>
+            <div class="set-row">
+              <div class="set-info">
+                <div class="set-info-t">Also send library plays</div>
+                <div class="set-info-d">Leave on unless listeners linked ListenBrainz in Navidrome's own settings, or their library plays count twice.</div>
+              </div>
+              <label class="switch"><input type="checkbox" id="f-lb-library" name="ListenBrainz.SubmitLibraryPlays" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
             <div class="set-row stack">
               <div class="set-info">

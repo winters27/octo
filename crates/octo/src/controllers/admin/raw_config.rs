@@ -230,6 +230,7 @@ const CONFIG_SOURCE_KEYS: &[&str] = &[
     "Notifications:NotifyAlbumCompleted",
     "ListenBrainz:Token",
     "ListenBrainz:SubmitExternalPlays",
+    "ListenBrainz:SubmitLibraryPlays",
     "Imports:SongsPerHour",
     "Imports:RefreshHours",
     "Subsonic:StreamSizeWarmPerMinute",

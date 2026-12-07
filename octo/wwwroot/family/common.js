@@ -140,13 +140,32 @@
   // ── Toast ────────────────────────────────────────────────────────────────────────────
   // The dashboard's toast: news that is not beside a button.
   var toastTimer = null;
+  var toastHome = null;
   function hideToastPopover(toast) {
     if (toast && typeof toast.hidePopover === 'function') {
       try { toast.hidePopover(); } catch (ignored) { /* already closed */ }
     }
   }
+  function restoreToastHome(toast) {
+    if (toast && toastHome && toast.parentNode !== toastHome && typeof toastHome.appendChild === 'function') {
+      toastHome.appendChild(toast);
+    }
+  }
   function showToastPopover(toast) {
-    if (toast && typeof toast.showPopover === 'function') {
+    if (!toast) return;
+    if (!toastHome && toast.parentNode) toastHome = toast.parentNode;
+    var openSheet = typeof document.querySelector === 'function'
+      ? document.querySelector('dialog.fam-sheet[open]')
+      : null;
+    if (openSheet && typeof openSheet.appendChild === 'function') {
+      // Siblings outside a modal <dialog> become inert (whatwg/html#9936). Moving #toast inside
+      // the open sheet keeps click-to-dismiss live while showPopover() keeps it in the Top Layer.
+      if (toast.parentNode !== openSheet) openSheet.appendChild(toast);
+      toast.className = (toast.className || '') + ' over-sheet';
+    } else {
+      restoreToastHome(toast);
+    }
+    if (typeof toast.showPopover === 'function') {
       // Re-opening places #toast at the top of the browser Top Layer, above any open <dialog>.
       hideToastPopover(toast);
       try { toast.showPopover(); } catch (ignored) { /* unsupported or detached */ }
@@ -162,6 +181,7 @@
     var close = function () {
       toast.className = '';
       hideToastPopover(toast);
+      restoreToastHome(toast);
     };
     toastTimer = setTimeout(close, bad ? 8000 : 3500);
     toast.onclick = close;
@@ -172,6 +192,16 @@
   // sheet takes its place.
   var cleanups = [];
   function runCleanups() {
+    var toast = document.getElementById('toast');
+    if (toast && toastHome && toast.parentNode !== toastHome) {
+      var wasShown = /\bshow\b/.test(toast.className || '');
+      restoreToastHome(toast);
+      toast.className = (toast.className || '').replace(/\s*\bover-sheet\b/g, '').trim();
+      if (wasShown && typeof toast.showPopover === 'function') {
+        hideToastPopover(toast);
+        try { toast.showPopover(); } catch (ignored) { /* unsupported or detached */ }
+      }
+    }
     var list = cleanups;
     cleanups = [];
     list.forEach(function (fn) { try { fn(); } catch (ignored) { /* keep closing */ } });

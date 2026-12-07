@@ -1184,15 +1184,14 @@ async fn flac_stand_in(
             .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
         return Ok(Some((response, None)));
     }
-    let (cancel, _cancel_guard) = request_cancel();
     let (video, total, opened) = match pinned {
         Some(video) => (video, confirmed, None),
         None => {
-            // Nothing pinned yet: open the stream once (request-linked cancellation) and reuse it
-            // to seed the preview copy instead of probing bytes=0-1 and reopening a second stream.
+            // Nothing pinned yet: open the stream once and reuse it to seed the preview copy
+            // instead of probing bytes=0-1 and reopening a second stream.
             let probe = state
                 .download_service
-                .get_direct_stream(provider, external_id, None, None, &cancel)
+                .get_direct_stream(provider, external_id, None, None, &CancellationToken::new())
                 .await?;
             let Some(probe) = probe else {
                 return Ok(None);
@@ -1413,7 +1412,6 @@ async fn direct_stream(
         return Ok(Some((range_not_satisfiable(size), None)));
     }
 
-    let (cancel, _cancel_guard) = request_cancel();
     let Some(direct) = state
         .download_service
         .get_direct_stream(
@@ -1421,7 +1419,7 @@ async fn direct_stream(
             external_id,
             range_header.as_deref(),
             Some(request),
-            &cancel,
+            &CancellationToken::new(),
         )
         .await?
     else {
@@ -1510,14 +1508,6 @@ async fn finish_direct_stream(
         ..direct
     };
     Ok(Some((stream_response(direct), heard)))
-}
-
-/// Request-scoped cancellation token paired with a drop guard that cancels the instant the
-/// incoming HTTP request future is dropped on client disconnect.
-pub(super) fn request_cancel() -> (CancellationToken, tokio_util::sync::DropGuard) {
-    let token = CancellationToken::new();
-    let guard = token.clone().drop_guard();
-    (token, guard)
 }
 
 /// Converts a full (HTTP 200, known positive length) [`DirectStreamInfo`] into a [`WholePreview`]

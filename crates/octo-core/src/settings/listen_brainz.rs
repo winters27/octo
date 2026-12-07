@@ -29,6 +29,11 @@ pub struct ListenBrainzSettings {
     /// Submit a listen when an external track completes (a scrobble for an
     /// external id, or a Continuous Radio track played to the end).
     pub submit_external_plays: bool,
+
+    /// Also submit library track plays when a listener has a ListenBrainz token configured in
+    /// Octo. Leave on unless listeners linked ListenBrainz in Navidrome's own settings, or their
+    /// library plays would count twice.
+    pub submit_library_plays: bool,
 }
 
 impl Default for ListenBrainzSettings {
@@ -37,6 +42,7 @@ impl Default for ListenBrainzSettings {
             token: String::new(),
             user_tokens: IndexMap::new(),
             submit_external_plays: true,
+            submit_library_plays: true,
         }
     }
 }
@@ -125,6 +131,7 @@ mod tests {
             token: "owners".into(),
             user_tokens: [("alex".to_string(), "alexs".to_string())].into_iter().collect(),
             submit_external_plays: false,
+            ..Default::default()
         };
         assert_eq!(settings.token_for_listener("alex", true), None);
         assert_eq!(
