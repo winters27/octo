@@ -1528,16 +1528,43 @@ impl BaseDownloadService {
         external_provider: &str,
         external_id: &str,
         place: &AcquisitionPlace,
+        exclude: Option<&str>,
     ) -> Option<String> {
+        let is_excluded = |path: &str| {
+            exclude.is_some_and(|offered| {
+                crate::services::lidarr::lidarr_heart_acquisition_service::same_path(path, offered)
+            })
+        };
         let personal = matches!(
             place.origin,
             Some(AcquisitionOrigin::Heart | AcquisitionOrigin::AlbumHeart)
         ) && !place.gates.is_empty();
         if !personal {
-            return self
+            if let Some(path) = self
                 .local_library
                 .get_local_path_for_external_song(external_provider, external_id)
-                .await;
+                .await
+                .filter(|path| !is_excluded(path))
+            {
+                return Some(path);
+            }
+            if exclude.is_none() {
+                return None;
+            }
+            let mut versions: Vec<_> = self
+                .local_library
+                .get_mappings()
+                .await
+                .into_iter()
+                .filter(|mapping| {
+                    mapping.is_song(external_provider, external_id)
+                        && !mapping.local_path.is_empty()
+                        && !is_excluded(&mapping.local_path)
+                        && file_exists(&mapping.local_path)
+                })
+                .collect();
+            versions.sort_by_key(|mapping| std::cmp::Reverse(mapping.downloaded_at));
+            return versions.into_iter().map(|mapping| mapping.local_path).next();
         }
         let heard_file =
             place
@@ -1545,7 +1572,7 @@ impl BaseDownloadService {
                 .iter()
                 .find_map(|gate| match gate.heard.as_ref().map(|heard| &heard.source) {
                     Some(HeardSource::Library { path } | HeardSource::Acquired { path })
-                        if file_exists(path) =>
+                        if !is_excluded(path) && file_exists(path) =>
                     {
                         Some(path.clone())
                     }
@@ -1561,6 +1588,7 @@ impl BaseDownloadService {
             .filter(|mapping| {
                 mapping.external_provider == external_provider
                     && mapping.external_id == external_id
+                    && !is_excluded(&mapping.local_path)
                     && mapping
                         .heart
                         .as_ref()
@@ -1612,11 +1640,18 @@ impl BaseDownloadService {
         // is this download's only once its own gates pass it (below).
         let landed_first = judged_by_own(&options.place);
 
+        let offered_import = self.backend.offered_import(external_id);
+
         // Check if already downloaded (skipped for cache mode, which checks the cache folder).
         // A replacement is always a fresh file: an existing one is what is being replaced.
         if !is_cache && options.replacement.is_none() {
             let existing = self
-                .already_downloaded(external_provider, external_id, &options.place)
+                .already_downloaded(
+                    external_provider,
+                    external_id,
+                    &options.place,
+                    offered_import.as_deref(),
+                )
                 .await
                 .filter(|path| takes(path))
                 .filter(|path| !(landed_first && options.place.landed.contains(path)))
@@ -1866,11 +1901,12 @@ impl BaseDownloadService {
             && (self.settings.current().subsonic.skip_owned_songs || options.prefetch)
             && let Some(ownership) = &self.services.ownership
             && let Some(owned) = ownership
-                .find(
+                .find_excluding(
                     Some(&song.artist),
                     Some(&song.title),
                     song.duration,
                     Some(&song.album),
+                    offered_import.as_deref(),
                 )
                 .await
                 .filter(|owned| !flac_only || owned.lossless || options.prefetch)

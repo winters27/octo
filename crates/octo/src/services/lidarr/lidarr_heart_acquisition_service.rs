@@ -3412,18 +3412,17 @@ impl Inner {
             return None;
         }
         let ownership = self.ownership.as_ref()?;
+        // The import itself, once Navidrome has scanned it, is not a second copy; excluding it
+        // inside the lookup lets another genuine owned copy still surface.
         let owned = ownership
-            .find(
+            .find_excluding(
                 Some(&artist),
                 Some(&title),
                 track.duration_seconds.or_else(|| song.and_then(|s| s.duration)),
                 Some(&album.title),
+                Some(imported_path),
             )
             .await?;
-        // The import itself, once Navidrome has scanned it, is not a second copy.
-        if same_path(&owned.absolute_path, imported_path) {
-            return None;
-        }
         let suffix = dotnet::to_upper_invariant(&owned.suffix);
         if !owned.lossless
             && is_lossless(track)

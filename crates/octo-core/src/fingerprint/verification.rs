@@ -729,10 +729,13 @@ pub const MIN_SHARE: f64 = 0.01;
 /// [`SongIdentity::key`] (case, accents and punctuation aside, "&" read as "and").
 pub fn core_title(title: &str) -> String {
     let bracket = title
-        .char_indices()
-        .zip(title.chars().skip(1))
-        .find(|((_, ch), next)| ch.is_whitespace() && matches!(next, '(' | '['))
-        .map(|((at, _), _)| at);
+        .chars()
+        .zip(title.char_indices().skip(1))
+        .find(|(prev, (_, next))| {
+            matches!(next, '(' | '[')
+                && (prev.is_whitespace() || (!prev.is_ascii() && prev.is_alphabetic() && prev.script() != Script::Latin))
+        })
+        .map(|(_, (at, _))| at);
     let end = [bracket, title.find(" - ")]
         .into_iter()
         .flatten()

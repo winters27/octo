@@ -15,6 +15,7 @@ use tracing::debug;
 
 use super::NavidromeSongPathResolver;
 use super::duplicate_scan_worker::is_lossless_file;
+use super::navidrome_song_path_resolver::get_full_path;
 use crate::services::family::{LibraryScope, ScopeResolver, ScopeView};
 use crate::services::local::ILocalLibraryService;
 use crate::services::subsonic::NavidromeIdentityService;
@@ -172,6 +173,28 @@ impl LibraryOwnership {
             .await
     }
 
+    /// [`Self::find`], ignoring any copy at `exclude` (such as a Lidarr import offered for
+    /// this download that Navidrome has already scanned). A genuine copy elsewhere is still found.
+    pub async fn find_excluding(
+        &self,
+        artist: Option<&str>,
+        title: Option<&str>,
+        duration_seconds: Option<i32>,
+        album: Option<&str>,
+        exclude: Option<&str>,
+    ) -> Option<OwnedCopy> {
+        self.find_coded_in(
+            &LibraryScope::Shared,
+            artist,
+            title,
+            duration_seconds,
+            album,
+            &[],
+            exclude,
+        )
+        .await
+    }
+
     /// [`Self::find`] in one scope: the shared library, or the shared library and one member's
     /// own (never another member's). The shared library leaves members' own songs out for as
     /// long as members have libraries of their own; a member's view only while Family is on.
@@ -184,7 +207,7 @@ impl LibraryOwnership {
         duration_seconds: Option<i32>,
         album: Option<&str>,
     ) -> Option<OwnedCopy> {
-        self.find_coded_in(scope, artist, title, duration_seconds, album, &[])
+        self.find_coded_in(scope, artist, title, duration_seconds, album, &[], None)
             .await
     }
 
@@ -200,6 +223,7 @@ impl LibraryOwnership {
             song.duration,
             Some(&song.album),
             &isrcs,
+            None,
         )
         .await
     }
@@ -212,6 +236,7 @@ impl LibraryOwnership {
         duration_seconds: Option<i32>,
         album: Option<&str>,
         isrcs: &[String],
+        exclude: Option<&str>,
     ) -> Option<OwnedCopy> {
         let artist = artist.filter(|a| !dotnet::is_blank(a))?;
         let title = title.filter(|t| !dotnet::is_blank(t))?;
@@ -227,9 +252,17 @@ impl LibraryOwnership {
             (Some(_), LibraryScope::Shared) => "|shared".to_string(),
             (Some(_), LibraryScope::Viewer(user)) => format!("|viewer:{}", to_lower_invariant(user)),
         };
+        let exclude = exclude
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(get_full_path);
+        let exclude_key = exclude
+            .as_deref()
+            .map(|path| format!("|ex:{path}"))
+            .unwrap_or_default();
         let isrcs: Vec<String> = SongIdentity::isrcs(isrcs).into_iter().collect();
         let key = format!(
-            "{}|{}|{}{scope_key}|{}",
+            "{}|{}|{}{scope_key}|{}{exclude_key}",
             SongIdentity::match_key(artist, title),
             duration_seconds.map(|d| d.to_string()).unwrap_or_default(),
             SongIdentity::key(album.unwrap_or_default()),
@@ -239,6 +272,7 @@ impl LibraryOwnership {
             resolver
                 .as_ref()
                 .is_none_or(|resolver| resolver.allows(scope, id, Some(path)))
+                && exclude.as_deref().is_none_or(|ex| get_full_path(path) != ex)
         };
         if let Some((at, copy)) = self.cache.lock().get(&key).cloned()
             && self.now() - at < Self::CACHE_FOR

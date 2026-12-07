@@ -135,7 +135,7 @@ impl LidarrClient {
     ) -> Result<LidarrAlbumCandidate, LidarrError> {
         let rows = match self.album_lookup(&format!("{artist} {album}")).await {
             Ok(rows) => rows,
-            Err(failed @ (LidarrError::Http(_) | LidarrError::MaybeSent(_))) => {
+            Err(failed) if failed.is_server_error() => {
                 match self.album_lookup(album).await {
                     Ok(rows) => rows,
                     Err(_) => return Err(failed),

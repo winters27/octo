@@ -705,3 +705,55 @@ async fn answers_past_their_time_go_once_the_cache_is_large() {
         "only the new answer is still within its time"
     );
 }
+
+#[tokio::test]
+async fn find_excluding_skips_the_excluded_copy_and_keeps_cache_entries_apart() {
+    let root = Root::new();
+    let scanned_import = Candidate {
+        id: "nd-import".into(),
+        artist: "Drake".into(),
+        title: "Hold On".into(),
+        album: Some("NWTS".into()),
+        duration: Some(200),
+        suffix: "flac".into(),
+        bit_rate: 1411,
+        isrcs: Vec::new(),
+        musicbrainz_id: None,
+    };
+    let compilation_copy = Candidate {
+        id: "nd-owned".into(),
+        artist: "Drake".into(),
+        title: "Hold On".into(),
+        album: Some("Greatest Hits".into()),
+        duration: Some(200),
+        suffix: "mp3".into(),
+        bit_rate: 320,
+        isrcs: Vec::new(),
+        musicbrainz_id: None,
+    };
+    let ownership = ownership(&root, Some(vec![scanned_import, compilation_copy]), None);
+
+    let first = ownership
+        .find(Some("Drake"), Some("Hold On"), Some(200), Some("NWTS"))
+        .await
+        .expect("finds best copy");
+    assert_eq!(first.navidrome_id.as_deref(), Some("nd-import"));
+
+    let fallback = ownership
+        .find_excluding(
+            Some("Drake"),
+            Some("Hold On"),
+            Some(200),
+            Some("NWTS"),
+            Some(&first.absolute_path),
+        )
+        .await
+        .expect("finds genuine copy elsewhere");
+    assert_eq!(fallback.navidrome_id.as_deref(), Some("nd-owned"));
+
+    let cached_unexcluded = ownership
+        .find(Some("Drake"), Some("Hold On"), Some(200), Some("NWTS"))
+        .await
+        .expect("unexcluded lookup stays isolated");
+    assert_eq!(cached_unexcluded.navidrome_id.as_deref(), Some("nd-import"));
+}
