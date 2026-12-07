@@ -1557,7 +1557,8 @@ impl BaseDownloadService {
                 .await
                 .into_iter()
                 .filter(|mapping| {
-                    mapping.is_song(external_provider, external_id)
+                    mapping.external_provider == external_provider
+                        && mapping.external_id == external_id
                         && !mapping.local_path.is_empty()
                         && !is_excluded(&mapping.local_path)
                         && file_exists(&mapping.local_path)

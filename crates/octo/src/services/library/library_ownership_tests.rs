@@ -757,3 +757,54 @@ async fn find_excluding_skips_the_excluded_copy_and_keeps_cache_entries_apart() 
         .expect("unexcluded lookup stays isolated");
     assert_eq!(cached_unexcluded.navidrome_id.as_deref(), Some("nd-import"));
 }
+
+#[tokio::test]
+async fn find_excluding_skips_excluded_own_download_and_finds_another_mapping() {
+    let root = Root::new();
+    let offered_import = root.path("import.flac");
+    let genuine_copy = root.path("owned.flac");
+    std::fs::write(&offered_import, [1]).expect("written");
+    std::fs::write(&genuine_copy, [1]).expect("written");
+
+    let local = Arc::new(FakeLocalLibrary::default());
+    let import_map = LocalSongMapping {
+        external_provider: "soulseek".into(),
+        external_id: "id-1".into(),
+        artist: "Drake".into(),
+        title: "Hold On".into(),
+        local_path: offered_import.clone(),
+        ..Default::default()
+    };
+    let genuine_map = LocalSongMapping {
+        external_id: "id-2".into(),
+        local_path: genuine_copy.clone(),
+        ..import_map.clone()
+    };
+    local
+        .by_tags
+        .lock()
+        .push(("Drake".into(), "Hold On".into(), None, import_map));
+    local
+        .by_tags
+        .lock()
+        .push(("Drake".into(), "Hold On".into(), None, genuine_map));
+
+    let ownership = LibraryOwnership::new(
+        Arc::new(SettingsStore::for_tests(AppSettings::default())),
+        None,
+        local,
+    );
+    ownership.set_search(search_from(None));
+
+    let found = ownership
+        .find_excluding(
+            Some("Drake"),
+            Some("Hold On"),
+            Some(200),
+            None,
+            Some(&offered_import),
+        )
+        .await
+        .expect("genuine download mapping should still surface");
+    assert_eq!(found.absolute_path, genuine_copy);
+}
