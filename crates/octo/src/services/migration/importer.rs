@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use octo_core::common::Clock;
-use octo_core::config::json::{JsonObject, Node};
+use octo_core::json::dom::Node;
+use octo_core::settings::JsonObject;
 use rusqlite::params;
 use serde::Serialize;
 use tracing::{info, warn};
