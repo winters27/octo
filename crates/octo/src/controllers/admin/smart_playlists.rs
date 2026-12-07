@@ -136,13 +136,13 @@ async fn list_smart_playlists(
             pl.owner.clone()
         };
         let norm_key = owner_key.to_ascii_lowercase();
-        if !ann_by_owner.contains_key(&norm_key) {
+        if let std::collections::hash_map::Entry::Vacant(entry) = ann_by_owner.entry(norm_key) {
             let map = state
                 .user_data
                 .annotations_map(&owner_key, ItemType::Song)
                 .await
                 .unwrap_or_default();
-            ann_by_owner.insert(norm_key, map);
+            entry.insert(map);
         }
     }
     let empty_ann = HashMap::new();

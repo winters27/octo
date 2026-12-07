@@ -392,8 +392,8 @@ pub fn read_navidrome_snapshot(
 
     // 1. Libraries
     let mut libraries = Vec::new();
-    if table_exists(&conn, "library") {
-        let cols = table_columns(&conn, "library");
+    if table_exists(conn, "library") {
+        let cols = table_columns(conn, "library");
         let pid_album_col = if cols.contains("pid_album") {
             "COALESCE(pid_album, '')"
         } else {
@@ -430,7 +430,7 @@ pub fn read_navidrome_snapshot(
     // 2. Users
     let mut users = Vec::new();
     let mut user_id_to_name: HashMap<String, String> = HashMap::new();
-    if table_exists(&conn, "user") {
+    if table_exists(conn, "user") {
         let mut stmt = conn
             .prepare(
                 "SELECT id, user_name, COALESCE(name, ''), COALESCE(email, ''),
@@ -469,7 +469,7 @@ pub fn read_navidrome_snapshot(
 
     // 3. User-library grants
     let mut user_libraries = Vec::new();
-    if table_exists(&conn, "library_user")
+    if table_exists(conn, "library_user")
         && let Ok(mut stmt) = conn.prepare("SELECT user_id, library_id FROM library_user")
         && let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
     {
@@ -480,8 +480,8 @@ pub fn read_navidrome_snapshot(
 
     // 4. Media files, albums, artists (for alias mapping)
     let mut songs = Vec::new();
-    if table_exists(&conn, "media_file") {
-        let cols = table_columns(&conn, "media_file");
+    if table_exists(conn, "media_file") {
+        let cols = table_columns(conn, "media_file");
         let lib_col = if cols.contains("library_id") {
             "COALESCE(library_id, 1)"
         } else {
@@ -514,7 +514,7 @@ pub fn read_navidrome_snapshot(
     }
 
     let mut albums = Vec::new();
-    if table_exists(&conn, "album")
+    if table_exists(conn, "album")
         && let Ok(mut stmt) =
             conn.prepare("SELECT id, COALESCE(name, ''), COALESCE(album_artist, '') FROM album")
         && let Ok(rows) = stmt.query_map([], |r| {
@@ -531,7 +531,7 @@ pub fn read_navidrome_snapshot(
     }
 
     let mut artists = Vec::new();
-    if table_exists(&conn, "artist")
+    if table_exists(conn, "artist")
         && let Ok(mut stmt) = conn.prepare("SELECT id, COALESCE(name, '') FROM artist")
         && let Ok(rows) = stmt.query_map([], |r| {
             Ok(NdMigArtist {
@@ -547,7 +547,7 @@ pub fn read_navidrome_snapshot(
 
     // 5. Annotations (stars, ratings, play counts)
     let mut annotations = Vec::new();
-    if table_exists(&conn, "annotation")
+    if table_exists(conn, "annotation")
         && let Ok(mut stmt) = conn.prepare(
             "SELECT user_id, item_type, item_id, COALESCE(starred, 0), starred_at,
                     COALESCE(rating, 0), COALESCE(play_count, 0), play_date
@@ -594,8 +594,8 @@ pub fn read_navidrome_snapshot(
 
     // 6. Playlists (manual + smart)
     let mut playlists = Vec::new();
-    if table_exists(&conn, "playlist") {
-        let cols = table_columns(&conn, "playlist");
+    if table_exists(conn, "playlist") {
+        let cols = table_columns(conn, "playlist");
         let rules_col = if cols.contains("rules") { "rules" } else { "NULL" };
         let sql = format!(
             "SELECT id, COALESCE(owner_id, ''), COALESCE(name, ''), COALESCE(comment, ''),
@@ -627,7 +627,7 @@ pub fn read_navidrome_snapshot(
                     })
                     .unwrap_or_else(|| "admin".to_string());
                 let mut song_ids = Vec::new();
-                if table_exists(&conn, "playlist_tracks")
+                if table_exists(conn, "playlist_tracks")
                     && let Ok(mut tstmt) = conn.prepare(
                         "SELECT media_file_id FROM playlist_tracks WHERE playlist_id = ?1 ORDER BY id ASC",
                     )
@@ -655,7 +655,7 @@ pub fn read_navidrome_snapshot(
 
     // 7. Play queues
     let mut play_queues = Vec::new();
-    if table_exists(&conn, "playqueue")
+    if table_exists(conn, "playqueue")
         && let Ok(mut stmt) = conn.prepare(
             "SELECT user_id, COALESCE(current, ''), COALESCE(position, 0),
                     COALESCE(changed_by, ''), COALESCE(items, '')
@@ -696,7 +696,7 @@ pub fn read_navidrome_snapshot(
 
     // 8. Bookmarks
     let mut bookmarks = Vec::new();
-    if table_exists(&conn, "bookmark")
+    if table_exists(conn, "bookmark")
         && let Ok(mut stmt) = conn
             .prepare("SELECT user_id, item_id, COALESCE(position, 0), COALESCE(comment, '') FROM bookmark")
         && let Ok(rows) = stmt.query_map([], |r| {
@@ -723,8 +723,8 @@ pub fn read_navidrome_snapshot(
 
     // 9. Shares (select resource_type when present and expand album/artist/playlist shares to song IDs)
     let mut shares = Vec::new();
-    if table_exists(&conn, "share") {
-        let cols = table_columns(&conn, "share");
+    if table_exists(conn, "share") {
+        let cols = table_columns(conn, "share");
         let type_col = if cols.contains("resource_type") {
             "COALESCE(resource_type, 'song')"
         } else {
@@ -806,7 +806,7 @@ pub fn read_navidrome_snapshot(
 
     // 10. Internet Radio
     let mut radios = Vec::new();
-    if table_exists(&conn, "radio")
+    if table_exists(conn, "radio")
         && let Ok(mut stmt) = conn.prepare(
             "SELECT id, COALESCE(name, ''), COALESCE(stream_url, ''), COALESCE(home_page_url, '') FROM radio",
         )
@@ -828,9 +828,9 @@ pub fn read_navidrome_snapshot(
 
     // 11. Per-player bitrate caps & transcoding target formats
     let mut player_caps = Vec::new();
-    if table_exists(&conn, "player") {
-        let pcols = table_columns(&conn, "player");
-        let has_transcoding = pcols.contains("transcoding_id") && table_exists(&conn, "transcoding");
+    if table_exists(conn, "player") {
+        let pcols = table_columns(conn, "player");
+        let has_transcoding = pcols.contains("transcoding_id") && table_exists(conn, "transcoding");
         let sql = if has_transcoding {
             "SELECT COALESCE(p.user_id, ''), COALESCE(p.client, ''), COALESCE(p.max_bit_rate, 0),
                     COALESCE(t.target_format, '')
@@ -870,7 +870,7 @@ pub fn read_navidrome_snapshot(
     // 12. Scrobbler links from user_props
     let mut last_fm_sessions = Vec::new();
     let mut listen_brainz_tokens = Vec::new();
-    if table_exists(&conn, "user_props")
+    if table_exists(conn, "user_props")
         && let Ok(mut stmt) = conn.prepare("SELECT user_id, key, COALESCE(value, '') FROM user_props")
         && let Ok(rows) = stmt.query_map([], |r| {
             Ok((
