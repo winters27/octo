@@ -179,6 +179,10 @@
       lastRowPlayingSig: '',
       lastModalTrigger: null,
       lastUndo: null,
+      showRemaining: (() => {
+        try { return window.localStorage?.getItem('octo.player.timeLeft') === '1'; } catch { return false; }
+      })(),
+      lastTickDuration: 0,
     };
 
     function announce(message) {
@@ -496,7 +500,12 @@
           if ($('dock-elapsed')) $('dock-elapsed').textContent = radio ? 'LIVE' : fmtTime(cur);
         }
       }
-      if ($('dock-duration')) $('dock-duration').textContent = radio ? '' : fmtTime(dur);
+      const dockDur = $('dock-duration');
+      if (dockDur) {
+        dockDur.textContent = radio ? '' : (ui.showRemaining && dur > 0 ? `-${fmtTime(Math.max(0, dur - cur))}` : fmtTime(dur));
+        dockDur.disabled = !hasMedia || Boolean(radio);
+      }
+      ui.lastTickDuration = dur;
       const mobileProg = $('dock-mobile-progress-fill');
       if (mobileProg && !ui.isSeekingDock) mobileProg.style.width = pctStr;
 
@@ -670,7 +679,11 @@
       }
 
       // Immersive view updates
-      $('imm-title').textContent = radio ? radio.name : (track ? track.title : 'Nothing playing');
+      const immTitleText = radio ? radio.name : (track ? track.title : 'Nothing playing');
+      if ($('imm-title').textContent !== immTitleText) {
+        $('imm-title').textContent = immTitleText;
+        if (!$('immersive-view').hidden) window.requestAnimationFrame(() => fitTitles($('immersive-view')));
+      }
       $('imm-artist').textContent = radio ? 'Live Internet Radio' : (track ? [track.artist, track.album].filter(Boolean).join(' · ') : '');
       const codec = formatCodecBadge(track, snap.streamSpec);
       const immCodec = $('imm-codec-badge');
@@ -727,17 +740,27 @@
       ui.lyricsSongId = songId;
       ui.activeLyricIdx = -1;
       ui.lyrics = { synced: false, lines: [] };
-      $('imm-lyrics-panel').innerHTML = '<div class="lyrics-empty">Loading lyrics…</div>';
+      $('imm-lyrics-panel').innerHTML = '<div class="lyrics-empty is-loading"><span class="sr-only">Loading lyrics</span></div>';
       const structured = await client.getLyricsBySongId(songId).catch(() => []);
       if (ui.lyricsSongId !== songId) return;
       ui.lyrics = root.OctoPlayerEngine.normalizeStructuredLyrics(structured);
+      // A server with no lyrics can still answer one line holding an empty JSON list ("[]");
+      // that is not a lyric, so it counts as none.
+      if (ui.lyrics.lines.every(l => /^\s*\[\s*\]\s*$/.test(String(l.text || '')) && !(l.words && l.words.length))) {
+        ui.lyrics = { synced: false, lines: [] };
+      }
       renderLyricsPanel();
     }
 
     function renderLyricsPanel() {
       const panel = $('imm-lyrics-panel');
       if (!ui.lyrics.lines.length) {
-        panel.innerHTML = '<div class="lyrics-empty">No lyrics available for this track.</div>';
+        panel.innerHTML = `
+          <div class="lyrics-empty">
+            <svg class="ic" aria-hidden="true"><use href="#pi-lyrics"/></svg>
+            <span>No lyrics for this song</span>
+            <small>Lyrics show here when the file carries them or a lyrics file sits beside it.</small>
+          </div>`;
         return;
       }
       panel.innerHTML = ui.lyrics.lines.map((line, i) => {
@@ -902,6 +925,7 @@
     }
 
     function setNavActive(viewName) {
+      doc.querySelectorAll('.sidebar-pl-btn.active').forEach(b => b.classList.remove('active'));
       if (viewName === 'search') {
         doc.querySelectorAll('.nav-item, .mobile-tab').forEach(btn => btn.classList.remove('active'));
         return;
@@ -913,20 +937,56 @@
       });
     }
 
-    function setLoading(label = 'Loading…') {
-      $('main-stage').innerHTML = `<div class="state-card"><h3>${esc(label)}</h3><p>Talking to your Octo library.</p></div>`;
+    // Empty and error states always carry a mark, a plain heading and the next step
+    function stateCard(title, body = '', { icon = 'pi-note', action = '', tone = '' } = {}) {
+      return `
+        <div class="state-card${tone ? ` is-${tone}` : ''}">
+          <div class="state-mark" aria-hidden="true"><svg class="ic"><use href="#${icon}"/></svg></div>
+          <h3>${esc(title)}</h3>
+          ${body ? `<p>${esc(body)}</p>` : ''}
+          ${action}
+        </div>`;
+    }
+
+    // Loading shows the shape of what is coming: a grid of ghost covers, or a quiet spinner
+    function setLoading(label = 'Loading…', kind = 'grid') {
+      const sr = `<span class="sr-only" role="status">${esc(label)}</span>`;
+      if (kind === 'grid') {
+        const card = '<div class="skeleton-card"><div class="sk-art"></div><div class="sk-line"></div><div class="sk-line short"></div></div>';
+        $('main-stage').innerHTML = `${sr}<div class="sk-title" aria-hidden="true"></div><div class="skeleton-grid" aria-hidden="true">${card.repeat(10)}</div>`;
+        return;
+      }
+      $('main-stage').innerHTML = `<div class="state-card is-loading">${sr}<div class="state-mark" aria-hidden="true"></div></div>`;
     }
 
     function setError(message, onRetry = null) {
-      $('main-stage').innerHTML = `
-        <div class="state-card">
-          <h3>Could not load view</h3>
-          <p>${esc(message)}</p>
-          ${onRetry ? '<button type="button" class="btn btn-primary" id="btn-retry-stage">Try again</button>' : ''}
-        </div>`;
+      $('main-stage').innerHTML = stateCard('Could not load this page', message, {
+        icon: 'pi-signal',
+        tone: 'error',
+        action: onRetry ? '<button type="button" class="btn btn-primary" id="btn-retry-stage">Try again</button>' : '',
+      });
       if (onRetry) {
         $('btn-retry-stage')?.addEventListener('click', onRetry);
       }
+    }
+
+    // Titles stay whole on one line: they step down in size to fit, and only a title too
+    // long even at the floor size wraps between words. Never clipped, never an ellipsis.
+    function fitTitles(scope) {
+      const rootEl = scope || doc;
+      rootEl.querySelectorAll('.page-head h1, .detail-info h1, .imm-title').forEach(el => {
+        el.style.fontSize = '';
+        el.style.whiteSpace = '';
+        if (!el.clientWidth) return;
+        const base = parseFloat(getComputedStyle(el).fontSize) || 30;
+        const floor = el.classList.contains('imm-title') ? 17 : 20;
+        let size = base;
+        while (el.scrollWidth > el.clientWidth + 1 && size > floor) {
+          size -= 1;
+          el.style.fontSize = `${size}px`;
+        }
+        if (el.scrollWidth > el.clientWidth + 1) el.style.whiteSpace = 'normal';
+      });
     }
 
     // ── Sidebar Playlists Refresh ─────────────────────────────────────
@@ -936,14 +996,22 @@
       const box = $('sidebar-playlist-list');
       if (!box) return;
       if (!list.length) {
-        box.innerHTML = '<div style="padding:8px 10px;font-size:12px;color:var(--ink-2)">No playlists yet</div>';
+        box.innerHTML = '<div class="sidebar-empty">Playlists you make show up here.</div>';
         return;
       }
-      box.innerHTML = list.map(pl => `
-        <button type="button" class="sidebar-pl-btn" data-open-playlist="${esc(pl.id)}">
-          <span>${esc(pl.name)}</span>
-          <span class="sidebar-pl-count">${esc(pl.songCount || 0)}</span>
-        </button>`).join('');
+      box.innerHTML = list.map(pl => {
+        const coverUrl = pl.coverArt ? client.coverArtUrl(pl.coverArt, 64) : '';
+        const cover = coverUrl
+          ? `<img src="${esc(coverUrl)}" alt="" loading="lazy" onerror="this.remove()" />`
+          : '<svg class="ic"><use href="#pi-playlist"/></svg>';
+        const count = Number(pl.songCount || 0);
+        return `
+        <button type="button" class="sidebar-pl-btn" data-open-playlist="${esc(pl.id)}" title="${esc(pl.name)}">
+          <span class="sidebar-pl-cover" aria-hidden="true">${cover}</span>
+          <span class="sidebar-pl-name">${esc(pl.name)}</span>
+          <span class="sidebar-pl-count" aria-label="${count} ${count === 1 ? 'track' : 'tracks'}">${esc(count)}</span>
+        </button>`;
+      }).join('');
     }
 
     // ── Views ─────────────────────────────────────────────────────────
@@ -965,25 +1033,32 @@
 
         let html = `
           <header class="page-head">
-            <div>
-              <h1>${esc(greet)}</h1>
-              <p>Your personal music library, served directly by Octo.</p>
-            </div>
+            <h1>${esc(greet)}</h1>
           </header>`;
 
-        const renderShelf = (title, subtitle, albums, sortKey, barClass = '') => {
+        // Jump back in: the albums you were just playing, as wide tiles you can start at once
+        const featureTiles = recent.slice(0, 6).map(album => {
+          const sub = [album.artist, album.year ? String(album.year) : ''].filter(Boolean).join(' · ');
+          return `
+            <article class="feature-tile" data-open-album="${esc(album.id)}" tabindex="0" role="button" aria-label="${esc(album.name || album.title || 'Album')}">
+              <div class="feature-art">${artImgTag(album.coverArt || album.id, 160)}</div>
+              <div class="feature-text">
+                <div class="feature-title">${esc(album.name || album.title || 'Untitled Album')}</div>
+                <div class="feature-sub">${esc(sub || 'Unknown artist')}</div>
+              </div>
+              <button type="button" class="feature-play" data-play-album="${esc(album.id)}" aria-label="Play ${esc(album.name || album.title || 'album')}">
+                <svg class="ic"><use href="#pi-play"/></svg>
+              </button>
+            </article>`;
+        }).join('');
+
+        const renderShelf = (title, albums, sortKey) => {
           if (!albums.length) return '';
           return `
             <section class="shelf">
               <div class="shelf-head">
-                <div class="shelf-head-left">
-                  <div class="shelf-title-row">
-                    <span class="shelf-bar${barClass ? ` ${barClass}` : ''}" aria-hidden="true"></span>
-                    <h2>${esc(title)}</h2>
-                  </div>
-                  <div class="shelf-sub">${esc(subtitle)}</div>
-                </div>
-                <button type="button" class="shelf-link" data-open-albums-sort="${esc(sortKey)}">See all</button>
+                <h2>${esc(title)}</h2>
+                <button type="button" class="shelf-link" data-open-albums-sort="${esc(sortKey)}">See all<svg class="ic"><use href="#pi-chev-right"/></svg></button>
               </div>
               <div class="carousel-wrap">
                 <button type="button" class="carousel-arrow prev" data-carousel-dir="-1" aria-label="Scroll left">
@@ -997,19 +1072,26 @@
             </section>`;
         };
 
+        const jumpBackIn = featureTiles ? `
+          <section class="shelf">
+            <div class="shelf-head">
+              <h2>Jump back in</h2>
+              <button type="button" class="shelf-link" data-open-albums-sort="recent">See all<svg class="ic"><use href="#pi-chev-right"/></svg></button>
+            </div>
+            <div class="feature-grid">${featureTiles}</div>
+          </section>` : '';
         const shelves = [
-          renderShelf('Recently added', 'Fresh arrivals in your library', newest, 'newest', ''),
-          renderShelf('Jump back in', 'Albums you were listening to', recent, 'recent', 'bar-sky'),
-          renderShelf('Most played', 'Your heavy rotation favorites', frequent, 'frequent', 'bar-amber'),
+          jumpBackIn,
+          renderShelf('Recently added', newest, 'newest'),
+          renderShelf('Most played', frequent, 'frequent'),
         ].filter(Boolean).join('');
 
         if (!shelves) {
-          html += `
-            <div class="state-card">
-              <h3>Your library is ready for music</h3>
-              <p>Point Octo at your music folder in the Admin Dashboard and run a scan to populate your albums and tracks.</p>
-              <a class="btn btn-primary" href="/admin">Open Admin Dashboard</a>
-            </div>`;
+          html += stateCard(
+            'No music here yet',
+            'Point Octo at your music folder in the admin dashboard and run a scan. Your albums show up here as soon as it finishes.',
+            { icon: 'pi-disc', action: '<a class="btn btn-primary" href="/admin">Open admin</a>' },
+          );
         } else {
           html += shelves;
         }
@@ -1046,17 +1128,32 @@
         ui.albumOffset = ui.albumsLoaded.length;
         const hasMore = batch.length === ALBUMS_PAGE_SIZE && ui.albumSort !== 'random';
         const pills = sorts.map(s => (
-          `<button type="button" class="pill${s.key === ui.albumSort ? ' active' : ''}" data-album-sort="${esc(s.key)}">${esc(s.label)}</button>`
+          `<button type="button" class="pill${s.key === ui.albumSort ? ' active' : ''}" data-album-sort="${esc(s.key)}" aria-pressed="${s.key === ui.albumSort}">${esc(s.label)}</button>`
         )).join('');
+        const options = sorts.map(s => (
+          `<option value="${esc(s.key)}"${s.key === ui.albumSort ? ' selected' : ''}>${esc(s.label)}</option>`
+        )).join('');
+        const count = ui.albumsLoaded.length;
         $('main-stage').innerHTML = `
           <header class="page-head">
-            <div><h1>Albums</h1><p>${ui.albumsLoaded.length}${hasMore ? '+' : ''} ${ui.albumsLoaded.length === 1 ? 'album' : 'albums'}</p></div>
+            <h1>Albums</h1>
+            <div class="page-controls">
+              <div class="pill-bar is-sort" role="group" aria-label="Sort albums">${pills}</div>
+              <select class="sort-select" data-album-sort-select aria-label="Sort albums">${options}</select>
+              <span class="spacer"></span>
+              ${count ? `<span class="page-count">${count}${hasMore ? '+' : ''} ${count === 1 ? 'album' : 'albums'}</span>` : ''}
+            </div>
           </header>
-          <div class="pill-bar">${pills}</div>
-          ${ui.albumsLoaded.length
+          ${count
             ? `<div class="album-grid">${ui.albumsLoaded.map(albumCardHtml).join('')}</div>
-               ${hasMore ? '<div style="display:flex;justify-content:center;margin-top:26px"><button type="button" class="btn btn-ghost" id="btn-load-more-albums">Load more albums</button></div>' : ''}`
-            : '<div class="state-card"><h3>No albums here yet</h3><p>Try another filter or scan your library folder.</p></div>'}`;
+               ${hasMore ? '<div class="load-more"><button type="button" class="btn btn-ghost" id="btn-load-more-albums">Show more albums</button></div>' : ''}`
+            : stateCard(
+              ui.albumSort === 'starred' ? 'No favorite albums yet' : 'No albums here yet',
+              ui.albumSort === 'starred'
+                ? 'Heart an album and it shows up under this sort.'
+                : 'Try another sort, or scan your music folder from the admin dashboard.',
+              { icon: ui.albumSort === 'starred' ? 'pi-heart' : 'pi-disc' },
+            )}`;
       } catch (err) {
         if (nonce !== ui.viewNonce) return;
         setError(err.message, () => showAlbums(ui.albumSort, { updateHash: false }));
@@ -1067,7 +1164,7 @@
       const nonce = ++ui.viewNonce;
       ui.view = 'album';
       if (updateHash) pushHash(`#/album/${encodeURIComponent(albumId)}`);
-      setLoading('Loading album…');
+      setLoading('Loading album…', 'detail');
       try {
         const album = await client.getAlbum(albumId);
         if (nonce !== ui.viewNonce) return;
@@ -1095,32 +1192,36 @@
 
         const heroArtUrl = client.coverArtUrl(artId, 500);
         const heroBg = heroArtUrl ? `<div class="detail-hero-bg" style="background-image:url('${esc(heroArtUrl)}')" aria-hidden="true"></div>` : '';
+        const discCount = discs.size;
         $('main-stage').innerHTML = `
           <button type="button" class="back-btn" data-go-back="albums"><svg class="ic"><use href="#pi-back"/></svg>Back</button>
           <section class="detail-hero">
             ${heroBg}
             <div class="detail-art">${artImgTag(artId, 500)}</div>
             <div class="detail-info">
-              <div class="detail-eyebrow">Album</div>
-              <h1>${esc(album.name || album.title)}</h1>
-              <div class="detail-meta">
+              <div class="detail-eyebrow">${esc(['Album', album.year ? String(album.year) : ''].filter(Boolean).join(' · '))}</div>
+              <h1>${esc(album.name || album.title || 'Untitled Album')}</h1>
+              <div class="detail-byline">
                 ${album.artistId
-                  ? `<button type="button" class="shelf-link" style="color:var(--ink);font-weight:650;font-size:15px" data-open-artist="${esc(album.artistId)}">${esc(album.artist)}</button>`
+                  ? `<button type="button" class="detail-artist-link" data-open-artist="${esc(album.artistId)}">${esc(album.artist || 'Unknown artist')}</button>`
                   : `<strong>${esc(album.artist || 'Unknown artist')}</strong>`}
-                ${album.year ? `<span class="meta-chip">${esc(album.year)}</span>` : ''}
+              </div>
+              <div class="detail-meta">
                 ${album.genre ? `<span class="meta-chip">${esc(album.genre)}</span>` : ''}
-                <span class="meta-chip">${songs.length} ${songs.length === 1 ? 'track' : 'tracks'} · ${esc(fmtTotalDuration(totalDur))}</span>
+                <span class="meta-chip">${songs.length} ${songs.length === 1 ? 'song' : 'songs'}</span>
+                ${multiDisc ? `<span class="meta-chip">${discCount} discs</span>` : ''}
+                ${totalDur > 0 ? `<span class="meta-chip">${esc(fmtTotalDuration(totalDur))}</span>` : ''}
                 ${firstCodec ? `<span class="meta-chip badge-format">${esc(firstCodec)}</span>` : ''}
               </div>
               <div class="detail-actions">
                 <button type="button" class="btn btn-primary" data-play-detail="0"><svg class="ic"><use href="#pi-play"/></svg>Play</button>
-                <button type="button" class="btn btn-ghost" data-shuffle-detail="1"><svg class="ic"><use href="#pi-shuffle"/></svg>Shuffle</button>
-                <button type="button" class="btn btn-ghost" data-enqueue-detail="1"><svg class="ic"><use href="#pi-queue"/></svg>Queue</button>
-                ${ui.userProfile?.shareRole !== false ? `<button type="button" class="btn btn-ghost" data-share-detail="${esc(album.name || 'Shared Album')}"><svg class="ic"><use href="#pi-share"/></svg>Share</button>` : ''}
+                <button type="button" class="btn" data-shuffle-detail="1"><svg class="ic"><use href="#pi-shuffle"/></svg>Shuffle</button>
+                <button type="button" class="btn btn-icon-sm" data-enqueue-detail="1" aria-label="Add to queue" title="Add to queue"><svg class="ic"><use href="#pi-queue"/></svg><span class="btn-label">Add to queue</span></button>
+                ${ui.userProfile?.shareRole !== false ? `<button type="button" class="btn btn-icon-sm" data-share-detail="${esc(album.name || 'Shared Album')}" aria-label="Share" title="Share"><svg class="ic"><use href="#pi-share"/></svg><span class="btn-label">Share</span></button>` : ''}
               </div>
             </div>
           </section>
-          <section class="track-table">${rows || '<div class="state-card"><h3>No tracks</h3></div>'}</section>`;
+          <section class="track-table">${rows || stateCard('This album has no songs', 'Its files may have moved. A fresh library scan picks them up again.', { icon: 'pi-disc' })}</section>`;
       } catch (err) {
         if (nonce !== ui.viewNonce) return;
         setError(err.message, () => showAlbumDetail(albumId, { updateHash: false }));
@@ -1138,11 +1239,12 @@
         if (nonce !== ui.viewNonce) return;
         $('main-stage').innerHTML = `
           <header class="page-head">
-            <div><h1>Artists</h1><p>${artists.length} ${artists.length === 1 ? 'artist' : 'artists'}</p></div>
+            <h1>Artists</h1>
+            ${artists.length ? `<div class="page-controls"><span class="page-count">${artists.length} ${artists.length === 1 ? 'artist' : 'artists'}</span></div>` : ''}
           </header>
           ${artists.length
             ? `<div class="artist-grid">${artists.map(a => artistCardHtml(a)).join('')}</div>`
-            : '<div class="state-card"><h3>No artists found</h3><p>Scan your library folder in the Admin Dashboard.</p></div>'}`;
+            : stateCard('No artists yet', 'Artists appear once a library scan finds music. Start one from the admin dashboard.', { icon: 'pi-users', action: '<a class="btn" href="/admin">Open admin</a>' })}`;
       } catch (err) {
         if (nonce !== ui.viewNonce) return;
         setError(err.message, () => showArtists({ updateHash: false }));
@@ -1153,7 +1255,7 @@
       const nonce = ++ui.viewNonce;
       ui.view = 'artist';
       if (updateHash) pushHash(`#/artist/${encodeURIComponent(artistId)}`);
-      setLoading('Loading artist…');
+      setLoading('Loading artist…', 'detail');
       try {
         const artist = await client.getArtist(artistId);
         if (nonce !== ui.viewNonce) return;
@@ -1165,7 +1267,7 @@
           <button type="button" class="back-btn" data-go-back="artists"><svg class="ic"><use href="#pi-back"/></svg>Back</button>
           <section class="detail-hero">
             ${artistHeroBg}
-            <div class="detail-art" style="border-radius:50%">${artist.coverArt ? artImgTag(artist.coverArt, 400) : `<span style="font-size:56px;font-weight:800">${esc(initials(artist.name))}</span>`}</div>
+            <div class="detail-art is-round">${artist.coverArt ? artImgTag(artist.coverArt, 400) : `<span class="detail-art-initials">${esc(initials(artist.name))}</span>`}</div>
             <div class="detail-info">
               <div class="detail-eyebrow">Artist</div>
               <h1>${esc(artist.name)}</h1>
@@ -1173,8 +1275,10 @@
             </div>
           </section>
           <section class="shelf">
-            <div class="shelf-head"><h2>Discography</h2></div>
-            <div class="album-grid">${albums.map(albumCardHtml).join('')}</div>
+            <div class="shelf-head"><h2>Albums</h2></div>
+            ${albums.length
+              ? `<div class="album-grid">${albums.map(albumCardHtml).join('')}</div>`
+              : stateCard('No albums for this artist', 'Their songs may sit on compilations instead.', { icon: 'pi-disc' })}
           </section>`;
       } catch (err) {
         if (nonce !== ui.viewNonce) return;
@@ -1194,17 +1298,25 @@
         const list = ui.playlists;
         $('main-stage').innerHTML = `
           <header class="page-head">
-            <div><h1>Playlists</h1><p>Manual and smart playlists synced across all your Subsonic apps.</p></div>
-            <button type="button" class="btn btn-primary" id="btn-create-playlist"><svg class="ic"><use href="#pi-plus"/></svg>New playlist</button>
+            <h1>Playlists</h1>
+            <div class="page-controls">
+              <button type="button" class="btn btn-primary" id="btn-create-playlist"><svg class="ic"><use href="#pi-plus"/></svg>New playlist</button>
+              <span class="spacer"></span>
+              ${list.length ? `<span class="page-count">${list.length} ${list.length === 1 ? 'playlist' : 'playlists'}</span>` : ''}
+            </div>
           </header>
           ${list.length
-            ? `<div class="album-grid">${list.map(pl => `
+            ? `<div class="album-grid">${list.map(pl => {
+                const n = Number(pl.songCount || 0);
+                const sub = [`${n} ${n === 1 ? 'song' : 'songs'}`, Number(pl.duration) > 0 ? fmtTotalDuration(pl.duration) : ''].filter(Boolean).join(' · ');
+                return `
                 <article class="album-card" data-open-playlist="${esc(pl.id)}" tabindex="0" role="button">
-                  <div class="album-art-box">${pl.coverArt ? artImgTag(pl.coverArt, 320) : '<svg class="ic" style="width:42px;height:42px"><use href="#pi-playlist"/></svg>'}</div>
+                  <div class="album-art-box">${pl.coverArt ? artImgTag(pl.coverArt, 320) : '<svg class="ic"><use href="#pi-playlist"/></svg>'}</div>
                   <div class="album-card-title">${esc(pl.name)}</div>
-                  <div class="album-card-sub">${esc(pl.songCount || 0)} ${(pl.songCount || 0) === 1 ? 'track' : 'tracks'} · ${esc(fmtTotalDuration(pl.duration))}</div>
-                </article>`).join('')}</div>`
-            : '<div class="state-card"><h3>No playlists yet</h3><p>Create a playlist here or build auto-updating smart playlists in the Admin Dashboard.</p></div>'}`;
+                  <div class="album-card-sub">${esc(sub)}</div>
+                </article>`;
+              }).join('')}</div>`
+            : stateCard('No playlists yet', 'Make one here, or save your queue as a playlist from the queue panel. Every Subsonic app you use sees them too.', { icon: 'pi-playlist' })}`;
       } catch (err) {
         if (nonce !== ui.viewNonce) return;
         setError(err.message, () => showPlaylists({ updateHash: false }));
@@ -1215,7 +1327,7 @@
       const nonce = ++ui.viewNonce;
       ui.view = 'playlist';
       if (updateHash) pushHash(`#/playlist/${encodeURIComponent(playlistId)}`);
-      setLoading('Loading playlist…');
+      setLoading('Loading playlist…', 'detail');
       try {
         const pl = await client.getPlaylist(playlistId);
         if (nonce !== ui.viewNonce) return;
@@ -1229,24 +1341,25 @@
           <button type="button" class="back-btn" data-go-back="playlists"><svg class="ic"><use href="#pi-back"/></svg>Back</button>
           <section class="detail-hero">
             ${plHeroBg}
-            <div class="detail-art">${pl.coverArt ? artImgTag(pl.coverArt, 400) : '<svg class="ic" style="width:56px;height:56px"><use href="#pi-playlist"/></svg>'}</div>
+            <div class="detail-art">${pl.coverArt ? artImgTag(pl.coverArt, 400) : '<svg class="ic"><use href="#pi-playlist"/></svg>'}</div>
             <div class="detail-info">
               <div class="detail-eyebrow">Playlist${pl.owner ? ` · ${esc(pl.owner)}` : ''}</div>
               <h1>${esc(pl.name)}</h1>
-              ${pl.comment ? `<p style="margin:0;color:var(--ink-1)">${esc(pl.comment)}</p>` : ''}
+              ${pl.comment ? `<p class="detail-note">${esc(pl.comment)}</p>` : ''}
               <div class="detail-meta">
-                <span class="meta-chip">${songs.length} ${songs.length === 1 ? 'track' : 'tracks'}</span>
-                <span class="meta-chip">${esc(fmtTotalDuration(pl.duration))}</span>
+                <span class="meta-chip">${songs.length} ${songs.length === 1 ? 'song' : 'songs'}</span>
+                ${Number(pl.duration) > 0 ? `<span class="meta-chip">${esc(fmtTotalDuration(pl.duration))}</span>` : ''}
               </div>
               <div class="detail-actions">
-                <button type="button" class="btn btn-primary" data-play-detail="0"><svg class="ic"><use href="#pi-play"/></svg>Play</button>
-                <button type="button" class="btn btn-ghost" data-shuffle-detail="1"><svg class="ic"><use href="#pi-shuffle"/></svg>Shuffle</button>
-                ${ui.userProfile?.shareRole !== false ? `<button type="button" class="btn btn-ghost" data-share-detail="${esc(pl.name)}"><svg class="ic"><use href="#pi-share"/></svg>Share</button>` : ''}
+                ${songs.length ? `<button type="button" class="btn btn-primary" data-play-detail="0"><svg class="ic"><use href="#pi-play"/></svg>Play</button>
+                <button type="button" class="btn" data-shuffle-detail="1"><svg class="ic"><use href="#pi-shuffle"/></svg>Shuffle</button>` : ''}
+                ${songs.length && ui.userProfile?.shareRole !== false ? `<button type="button" class="btn btn-icon-sm" data-share-detail="${esc(pl.name)}" aria-label="Share" title="Share"><svg class="ic"><use href="#pi-share"/></svg><span class="btn-label">Share</span></button>` : ''}
                 <button type="button" class="btn btn-danger" data-delete-playlist="${esc(pl.id)}" data-delete-playlist-name="${esc(pl.name)}">Delete</button>
               </div>
             </div>
           </section>
-          <section class="track-table">${rows || '<div class="state-card"><h3>This playlist has no tracks yet</h3></div>'}</section>`;
+          <section class="track-table">${rows || stateCard('This playlist is empty', 'Use the plus button on any song to add it here.', { icon: 'pi-plus' })}</section>`;
+        doc.querySelectorAll('.sidebar-pl-btn').forEach(b => b.classList.toggle('active', b.dataset.openPlaylist === String(playlistId)));
       } catch (err) {
         if (nonce !== ui.viewNonce) return;
         setError(err.message, () => showPlaylistDetail(playlistId, { updateHash: false }));
@@ -1265,32 +1378,35 @@
         if (nonce !== ui.viewNonce) return;
         ui.detailSongs = fav.songs;
         const pills = [
-          { key: 'songs', label: `Tracks (${fav.songs.length})` },
-          { key: 'albums', label: `Albums (${fav.albums.length})` },
-          { key: 'artists', label: `Artists (${fav.artists.length})` },
-        ].map(t => `<button type="button" class="pill${t.key === ui.favTab ? ' active' : ''}" data-fav-tab="${t.key}">${esc(t.label)}</button>`).join('');
+          { key: 'songs', label: 'Songs', n: fav.songs.length },
+          { key: 'albums', label: 'Albums', n: fav.albums.length },
+          { key: 'artists', label: 'Artists', n: fav.artists.length },
+        ].map(t => `<button type="button" class="pill${t.key === ui.favTab ? ' active' : ''}" data-fav-tab="${t.key}" aria-pressed="${t.key === ui.favTab}">${esc(t.label)} <span class="pill-count">${esc(t.n)}</span></button>`).join('');
 
         let content = '';
         if (ui.favTab === 'songs') {
           content = fav.songs.length
             ? `<section class="track-table">${fav.songs.map((s, i) => trackRowHtml(s, i, { showThumb: true, showNumber: true, useListIndex: true })).join('')}</section>`
-            : '<div class="state-card"><h3>No loved tracks yet</h3><p>Tap the heart icon on any track while listening to save it here.</p></div>';
+            : stateCard('No favorite songs yet', 'Tap the heart while a song plays, or on any row, and it lands here.', { icon: 'pi-heart' });
         } else if (ui.favTab === 'albums') {
           content = fav.albums.length
             ? `<div class="album-grid">${fav.albums.map(albumCardHtml).join('')}</div>`
-            : '<div class="state-card"><h3>No loved albums yet</h3></div>';
+            : stateCard('No favorite albums yet', 'Albums you heart in any Subsonic app show up here.', { icon: 'pi-disc' });
         } else {
           content = fav.artists.length
             ? `<div class="artist-grid">${fav.artists.map(a => artistCardHtml(a, { showAlbumCount: false })).join('')}</div>`
-            : '<div class="state-card"><h3>No loved artists yet</h3></div>';
+            : stateCard('No favorite artists yet', 'Artists you heart in any Subsonic app show up here.', { icon: 'pi-users' });
         }
 
         $('main-stage').innerHTML = `
           <header class="page-head">
-            <div><h1>Favorites</h1><p>Music you have hearted across Octo and your Subsonic apps.</p></div>
-            ${ui.favTab === 'songs' && fav.songs.length ? '<button type="button" class="btn btn-primary" data-play-detail="0"><svg class="ic"><use href="#pi-play"/></svg>Play all</button>' : ''}
+            <h1>Favorites</h1>
+            <div class="page-controls">
+              <div class="pill-bar" role="group" aria-label="Show favorite">${pills}</div>
+              <span class="spacer"></span>
+              ${ui.favTab === 'songs' && fav.songs.length ? '<button type="button" class="btn btn-primary" data-play-detail="0"><svg class="ic"><use href="#pi-play"/></svg>Play all</button>' : ''}
+            </div>
           </header>
-          <div class="pill-bar">${pills}</div>
           ${content}`;
       } catch (err) {
         if (nonce !== ui.viewNonce) return;
@@ -1316,35 +1432,43 @@
           const key = String(st.id || `radio-${idx}`);
           ui.radioStations.set(key, st);
         });
+        const hostOf = url => {
+          try { return new URL(url).host.replace(/^www\./, ''); } catch { return String(url || ''); }
+        };
+        const sortedGenres = genres.slice().sort((a, b) => (Number(b.songCount) || 0) - (Number(a.songCount) || 0));
         $('main-stage').innerHTML = `
           <header class="page-head">
-            <div><h1>Genres &amp; Radio</h1><p>Explore your library by genre or tune in to saved internet radio streams.</p></div>
+            <h1>Genres &amp; Radio</h1>
           </header>
           <section class="shelf">
-            <div class="shelf-head"><h2>Internet Radio</h2></div>
+            <div class="shelf-head"><h2>Genres</h2></div>
+            ${sortedGenres.length
+              ? `<div class="genre-cloud">${sortedGenres.map(g => {
+                  const n = Number(g.songCount || 0);
+                  return `
+                  <button type="button" class="genre-chip" data-open-genre="${esc(g.value)}">
+                    <span>${esc(g.value)}</span>
+                    <span class="genre-count">${esc(n)} ${n === 1 ? 'song' : 'songs'}</span>
+                  </button>`;
+                }).join('')}</div>`
+              : stateCard('No genres yet', 'Genres come from your files\' tags and appear after a library scan.', { icon: 'pi-disc' })}
+          </section>
+          <section class="shelf">
+            <div class="shelf-head"><h2>Internet radio</h2></div>
             ${stations.length
               ? `<div class="radio-grid">${stations.map((st, idx) => {
                   const key = String(st.id || `radio-${idx}`);
+                  const live = liveUrl === st.streamUrl;
                   return `
-                  <div class="radio-card${liveUrl === st.streamUrl ? ' is-live' : ''}">
+                  <div class="radio-card${live ? ' is-live' : ''}">
                     <div class="radio-info">
                       <div class="radio-name">${esc(st.name)}</div>
-                      <div class="radio-sub">${esc(st.homePageUrl || st.streamUrl)}</div>
+                      <div class="radio-sub">${esc(live ? 'Playing now' : hostOf(st.homePageUrl || st.streamUrl))}</div>
                     </div>
-                    <button type="button" class="btn btn-primary btn-sm" data-play-radio-id="${esc(key)}">Listen</button>
+                    <button type="button" class="btn btn-sm${live ? '' : ' btn-primary'}" data-play-radio-id="${esc(key)}">${live ? 'Playing' : 'Listen'}</button>
                   </div>`;
                 }).join('')}</div>`
-              : '<div class="state-card"><h3>No radio stations saved</h3><p>Add internet radio streams from any OpenSubsonic app to listen here.</p></div>'}
-          </section>
-          <section class="shelf">
-            <div class="shelf-head"><h2>Genres</h2></div>
-            ${genres.length
-              ? `<div class="genre-cloud">${genres.map(g => `
-                  <button type="button" class="genre-chip" data-open-genre="${esc(g.value)}">
-                    <span>${esc(g.value)}</span>
-                    <span class="genre-count">${esc(g.songCount || 0)}</span>
-                  </button>`).join('')}</div>`
-              : '<div class="state-card"><h3>No genres indexed yet</h3></div>'}
+              : stateCard('No radio stations saved', 'Add internet radio streams from any OpenSubsonic app and tune in here.', { icon: 'pi-radio' })}
           </section>`;
       } catch (err) {
         if (nonce !== ui.viewNonce) return;
@@ -1364,10 +1488,15 @@
         $('main-stage').innerHTML = `
           <button type="button" class="back-btn" data-go-back="explore"><svg class="ic"><use href="#pi-back"/></svg>Back</button>
           <header class="page-head">
-            <div><h1>${esc(genre)}</h1><p>${songs.length} ${songs.length === 1 ? 'track' : 'tracks'}</p></div>
-            ${songs.length ? '<button type="button" class="btn btn-primary" data-play-detail="0"><svg class="ic"><use href="#pi-play"/></svg>Play genre</button>' : ''}
+            <h1>${esc(genre)}</h1>
+            <div class="page-controls">
+              ${songs.length ? `<button type="button" class="btn btn-primary" data-play-detail="0"><svg class="ic"><use href="#pi-play"/></svg>Play</button>
+              <button type="button" class="btn" data-shuffle-detail="1"><svg class="ic"><use href="#pi-shuffle"/></svg>Shuffle</button>` : ''}
+              <span class="spacer"></span>
+              <span class="page-count">${songs.length}${songs.length >= 100 ? '+' : ''} ${songs.length === 1 ? 'song' : 'songs'}</span>
+            </div>
           </header>
-          <section class="track-table">${songs.map((s, i) => trackRowHtml(s, i, { showThumb: true, showNumber: true, useListIndex: true })).join('') || '<div class="state-card"><h3>No tracks in this genre</h3></div>'}</section>`;
+          <section class="track-table">${songs.map((s, i) => trackRowHtml(s, i, { showThumb: true, showNumber: true, useListIndex: true })).join('') || stateCard('No songs in this genre', 'Its songs may have been retagged since the last scan.', { icon: 'pi-disc' })}</section>`;
       } catch (err) {
         if (nonce !== ui.viewNonce) return;
         setError(err.message, () => showGenreDetail(genre, { updateHash: false }));
@@ -1388,12 +1517,13 @@
         const empty = !res.artists.length && !res.albums.length && !res.songs.length;
         $('main-stage').innerHTML = `
           <header class="page-head">
-            <div><h1>Search</h1><p>Results for "${esc(query)}"</p></div>
+            <h1>Search</h1>
+            <div class="page-controls"><span class="page-count">Results for “${esc(query)}”</span></div>
           </header>
-          ${empty ? '<div class="state-card"><h3>No matches found</h3><p>Try a different artist, album, or track title.</p></div>' : ''}
+          ${empty ? stateCard(`Nothing matches “${query}”`, 'Check the spelling, or try part of an artist, album or song name.', { icon: 'pi-search' }) : ''}
+          ${res.songs.length ? `<section class="shelf"><div class="shelf-head"><h2>Songs</h2></div><section class="track-table">${res.songs.map((s, i) => trackRowHtml(s, i, { showThumb: true, showNumber: false })).join('')}</section></section>` : ''}
           ${res.albums.length ? `<section class="shelf"><div class="shelf-head"><h2>Albums</h2></div><div class="album-grid">${res.albums.map(albumCardHtml).join('')}</div></section>` : ''}
-          ${res.artists.length ? `<section class="shelf"><div class="shelf-head"><h2>Artists</h2></div><div class="artist-grid">${res.artists.map(a => artistCardHtml(a, { showAlbumCount: false })).join('')}</div></section>` : ''}
-          ${res.songs.length ? `<section class="shelf"><div class="shelf-head"><h2>Tracks</h2></div><section class="track-table">${res.songs.map((s, i) => trackRowHtml(s, i, { showThumb: true, showNumber: false })).join('')}</section></section>` : ''}`;
+          ${res.artists.length ? `<section class="shelf"><div class="shelf-head"><h2>Artists</h2></div><div class="artist-grid">${res.artists.map(a => artistCardHtml(a, { showAlbumCount: false })).join('')}</div></section>` : ''}`;
       } catch (err) {
         if (nonce !== ui.viewNonce) return;
         setError(err.message, () => showSearch(query, { updateHash: false }));
@@ -2430,9 +2560,66 @@
       }
     });
 
+    // Account menu: opens above the account button, closes on Escape, outside click or a pick
+    function setAccountMenuOpen(open) {
+      const menu = $('account-menu');
+      const trigger = $('sidebar-account');
+      if (!menu || !trigger) return;
+      menu.hidden = !open;
+      trigger.setAttribute('aria-expanded', String(open));
+      if (open) {
+        const r = trigger.getBoundingClientRect();
+        menu.style.left = `${Math.round(r.left)}px`;
+        menu.style.width = `${Math.round(r.width)}px`;
+        menu.style.bottom = `${Math.round(window.innerHeight - r.top + 8)}px`;
+        const first = menu.querySelector('.menu-item:not([hidden])');
+        if (first) first.focus();
+      }
+    }
+    $('sidebar-account')?.addEventListener('click', ev => {
+      ev.stopPropagation();
+      setAccountMenuOpen($('account-menu').hidden);
+    });
+    $('account-menu')?.addEventListener('click', ev => {
+      if (ev.target.closest('.menu-item')) setAccountMenuOpen(false);
+    });
+    $('account-menu')?.addEventListener('keydown', ev => {
+      if (ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp') return;
+      ev.preventDefault();
+      const items = Array.from($('account-menu').querySelectorAll('.menu-item')).filter(el => !el.hidden);
+      const at = items.indexOf(doc.activeElement);
+      const next = ev.key === 'ArrowDown' ? (at + 1) % items.length : (at - 1 + items.length) % items.length;
+      items[next]?.focus();
+    });
+    doc.addEventListener('click', ev => {
+      const menu = $('account-menu');
+      if (menu && !menu.hidden && !menu.contains(ev.target)) setAccountMenuOpen(false);
+    });
+    window.addEventListener('resize', () => {
+      if (!$('account-menu')?.hidden) setAccountMenuOpen(false);
+    });
+
     $('btn-open-settings')?.addEventListener('click', () => openSettingsModal('playback'));
+    $('btn-open-shortcuts')?.addEventListener('click', () => openShortcutsModal());
     $('btn-sign-out')?.addEventListener('click', signOutUser);
     $('btn-mobile-more')?.addEventListener('click', openMobileMoreModal);
+
+    // The top bar gains its glass only once the page has scrolled under it
+    const syncScrolled = () => doc.body.classList.toggle('is-scrolled', window.scrollY > 4);
+    window.addEventListener('scroll', syncScrolled, { passive: true });
+    syncScrolled();
+
+    // Page titles fit their line after every render and on resize
+    if (typeof MutationObserver === 'function' && $('main-stage')) {
+      new MutationObserver(() => {
+        window.requestAnimationFrame(() => fitTitles($('main-stage')));
+      }).observe($('main-stage'), { childList: true });
+    }
+    let fitTimer = null;
+    window.addEventListener('resize', () => {
+      clearTimeout(fitTimer);
+      fitTimer = setTimeout(() => fitTitles(doc), 120);
+    });
 
     // Sidebar & mobile nav
     doc.querySelectorAll('.nav-item, .mobile-tab').forEach(btn => {
@@ -2611,11 +2798,16 @@
       }
     });
 
+    $('main-stage')?.addEventListener('change', ev => {
+      const sel = ev.target.closest('[data-album-sort-select]');
+      if (sel) showAlbums(sel.value);
+    });
+
     // Keyboard activation for focusable cards and rows
     $('main-stage')?.addEventListener('keydown', ev => {
       if (ev.key !== 'Enter' && ev.key !== ' ') return;
-      if (ev.target.closest('button, a, input')) return;
-      const target = ev.target.closest('.album-card, .artist-card, .track-row');
+      if (ev.target.closest('button, a, input, select')) return;
+      const target = ev.target.closest('.album-card, .artist-card, .feature-tile, .track-row');
       if (target) {
         ev.preventDefault();
         target.click();
@@ -2656,6 +2848,33 @@
       const t = engine.getSnapshot().track;
       if (t) toggleStarSong(t.id, Boolean(t.starred));
     });
+    $('dock-duration')?.addEventListener('click', () => {
+      ui.showRemaining = !ui.showRemaining;
+      try { window.localStorage?.setItem('octo.player.timeLeft', ui.showRemaining ? '1' : '0'); } catch { /* private mode */ }
+      $('dock-duration').title = ui.showRemaining ? 'Show song length' : 'Show time left';
+      renderPlaybackTick(engine.getSnapshot());
+    });
+    if ($('dock-duration')) $('dock-duration').title = ui.showRemaining ? 'Show song length' : 'Show time left';
+
+    // Hovering the scrubber shows the time a click would jump to
+    (() => {
+      const wrap = $('dock-seek-wrap');
+      const tip = $('dock-seek-tip');
+      const seek = $('dock-seek');
+      if (!wrap || !tip || !seek) return;
+      wrap.addEventListener('pointermove', ev => {
+        const dur = ui.lastTickDuration;
+        if (!(dur > 0) || seek.disabled) { tip.classList.remove('is-on'); return; }
+        const r = seek.getBoundingClientRect();
+        const frac = Math.max(0, Math.min(1, (ev.clientX - r.left) / Math.max(1, r.width)));
+        tip.textContent = fmtTime(frac * dur);
+        const half = tip.offsetWidth / 2;
+        tip.style.left = `${Math.max(half, Math.min(r.width - half, frac * r.width))}px`;
+        tip.classList.add('is-on');
+      });
+      wrap.addEventListener('pointerleave', () => tip.classList.remove('is-on'));
+    })();
+
     $('dock-quality')?.addEventListener('click', () => openSignalPathModal());
     $('dock-sleep-pill')?.addEventListener('click', () => openSettingsModal('playback'));
     $('dock-speed-pill')?.addEventListener('click', () => openSettingsModal('playback'));
@@ -2747,19 +2966,46 @@
     bindQueueListClicks($('imm-queue-panel'));
 
     // Immersive Now Playing
+    function setImmersiveTab(tab) {
+      ui.immTab = tab === 'queue' ? 'queue' : 'lyrics';
+      doc.querySelectorAll('.imm-tab').forEach(b => {
+        const active = b.dataset.immTab === ui.immTab;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-selected', String(active));
+      });
+      $('imm-lyrics-panel').hidden = ui.immTab !== 'lyrics';
+      $('imm-queue-panel').hidden = ui.immTab !== 'queue';
+      if (ui.immTab === 'queue') renderQueueList($('imm-queue-panel'), engine.getSnapshot());
+    }
     function setImmersiveOpen(open) {
-      $('immersive-view').hidden = !open;
+      const view = $('immersive-view');
+      const wasOpen = !view.hidden;
+      view.hidden = !open;
       syncOverlayScrollLock();
       if (open) {
+        if (!wasOpen) ui.immReturnFocus = doc.activeElement;
         ui.lastQueueSig = '';
         renderPlayerChrome(engine.getSnapshot());
         if (ui.immTab === 'queue') renderQueueList($('imm-queue-panel'), engine.getSnapshot());
+        window.requestAnimationFrame(() => fitTitles(view));
+        if (!wasOpen) $('imm-close')?.focus();
+      } else if (wasOpen && ui.immReturnFocus && typeof ui.immReturnFocus.focus === 'function') {
+        try { ui.immReturnFocus.focus(); } catch { /* ignore */ }
+        ui.immReturnFocus = null;
       }
     }
-    $('dock-open-now')?.addEventListener('click', () => {
+    const openNowPlaying = () => {
       if (engine.getSnapshot().track || engine.getSnapshot().activeRadio) setImmersiveOpen(true);
+    };
+    $('dock-open-now')?.addEventListener('click', openNowPlaying);
+    $('dock-art')?.addEventListener('click', openNowPlaying);
+    $('dock-art')?.addEventListener('keydown', ev => {
+      if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); ev.stopPropagation(); openNowPlaying(); }
     });
-    $('dock-lyrics-btn')?.addEventListener('click', () => setImmersiveOpen(true));
+    $('dock-lyrics-btn')?.addEventListener('click', () => {
+      setImmersiveTab('lyrics');
+      setImmersiveOpen(true);
+    });
     $('dock-expand')?.addEventListener('click', () => setImmersiveOpen(true));
     $('imm-close')?.addEventListener('click', () => setImmersiveOpen(false));
     $('imm-play')?.addEventListener('click', () => engine.togglePlay());
@@ -2792,17 +3038,7 @@
       if (line) engine.seek(Number(line.dataset.lyricTime));
     });
     doc.querySelectorAll('.imm-tab').forEach(tabBtn => {
-      tabBtn.addEventListener('click', () => {
-        ui.immTab = tabBtn.dataset.immTab;
-        doc.querySelectorAll('.imm-tab').forEach(b => {
-          const active = b === tabBtn;
-          b.classList.toggle('active', active);
-          b.setAttribute('aria-selected', String(active));
-        });
-        $('imm-lyrics-panel').hidden = ui.immTab !== 'lyrics';
-        $('imm-queue-panel').hidden = ui.immTab !== 'queue';
-        if (ui.immTab === 'queue') renderQueueList($('imm-queue-panel'), engine.getSnapshot());
-      });
+      tabBtn.addEventListener('click', () => setImmersiveTab(tabBtn.dataset.immTab));
     });
 
     // Modal close handlers
@@ -2833,6 +3069,7 @@
       }
 
       if (ev.key === 'Escape') {
+        if (!$('account-menu').hidden) { setAccountMenuOpen(false); $('sidebar-account')?.focus(); return; }
         if (!$('modal-backdrop').hidden) closeModal();
         else if (!$('immersive-view').hidden) setImmersiveOpen(false);
         else if (!$('queue-drawer-backdrop').hidden) toggleQueueDrawer(false);

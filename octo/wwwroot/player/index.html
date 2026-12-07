@@ -18,10 +18,10 @@
 <body>
   <a class="skip-link" href="#main-stage">Skip to content</a>
   <div id="sr-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
-  <!-- Cadence-inspired obsidian atmosphere: blurred album art wash + masked teal aurora -->
+  <!-- Atmosphere: the playing cover's light pooling in from the top, veiled into the page -->
   <div class="ambient" aria-hidden="true">
     <div class="ambient-art" id="ambient-art"></div>
-    <div class="ambient-aurora"></div>
+    <div class="ambient-veil"></div>
   </div>
 
   <!-- Inline crisp Phosphor-inspired SVG icon sprite (zero external network loads) -->
@@ -146,7 +146,7 @@
 
       <div class="sidebar-playlists">
         <div class="sidebar-section-head">
-          <span>Your playlists</span>
+          <span>Playlists</span>
           <button type="button" class="icon-btn-sm" id="sidebar-new-playlist" aria-label="New playlist" title="New playlist">
             <svg class="ic" aria-hidden="true"><use href="#pi-plus"/></svg>
           </button>
@@ -155,28 +155,16 @@
       </div>
 
       <div class="sidebar-foot">
-        <div class="sidebar-foot-actions" id="sidebar-foot-actions">
-          <button type="button" class="foot-link" id="btn-open-settings" title="Settings (,)">
-            <svg class="ic" aria-hidden="true"><use href="#pi-gear"/></svg>
-            <span>Settings</span>
-          </button>
-          <a class="foot-link" id="sidebar-admin-link" href="/admin">
-            <svg class="ic" aria-hidden="true"><use href="#pi-sliders"/></svg>
-            <span>Admin</span>
-          </a>
-        </div>
-        <div class="sidebar-account" id="sidebar-account">
-          <div class="sidebar-account-id">
+        <button type="button" class="sidebar-account" id="sidebar-account" aria-haspopup="menu" aria-expanded="false" aria-controls="account-menu">
+          <span class="sidebar-account-id">
             <span class="sidebar-avatar" id="sidebar-avatar" aria-hidden="true">O</span>
-            <div class="sidebar-account-meta">
-              <div class="sidebar-account-name" id="sidebar-user">Listener</div>
-              <div class="sidebar-account-role" id="sidebar-role">Listener</div>
-            </div>
-          </div>
-          <button type="button" class="sidebar-signout" id="btn-sign-out" aria-label="Sign out" title="Sign out">
-            <svg class="ic" aria-hidden="true"><use href="#pi-signout"/></svg>
-          </button>
-        </div>
+            <span class="sidebar-account-meta">
+              <span class="sidebar-account-name" id="sidebar-user">Listener</span>
+              <span class="sidebar-account-role" id="sidebar-role">Listener</span>
+            </span>
+          </span>
+          <svg class="ic sidebar-account-caret" aria-hidden="true"><use href="#pi-chev-up"/></svg>
+        </button>
       </div>
     </aside>
 
@@ -189,13 +177,14 @@
             type="search"
             id="global-search"
             class="search-input"
-            placeholder="Search library…"
+            placeholder="Search your library"
             autocomplete="off"
             aria-label="Search library"
           />
           <button type="button" class="search-clear" id="search-clear" aria-label="Clear search" hidden>
             <svg class="ic" aria-hidden="true"><use href="#pi-close"/></svg>
           </button>
+          <kbd class="search-key" aria-hidden="true">/</kbd>
         </div>
 
         <div class="topbar-actions">
@@ -213,15 +202,42 @@
     </div>
   </div>
 
-  <!-- Bottom obsidian gradient dissolve scrim behind floating dock -->
+  <!-- Account menu: a top-level floating sheet so no sidebar stacking context can clip it -->
+  <div class="menu" id="account-menu" role="menu" aria-label="Account" hidden>
+    <div class="sidebar-foot-actions" id="sidebar-foot-actions">
+      <button type="button" class="menu-item foot-link" id="btn-open-settings" role="menuitem" title="Settings (,)">
+        <svg class="ic" aria-hidden="true"><use href="#pi-gear"/></svg>
+        <span>Settings</span>
+        <kbd class="menu-kbd">,</kbd>
+      </button>
+      <button type="button" class="menu-item" id="btn-open-shortcuts" role="menuitem">
+        <svg class="ic" aria-hidden="true"><use href="#pi-keyboard"/></svg>
+        <span>Keyboard shortcuts</span>
+        <kbd class="menu-kbd">?</kbd>
+      </button>
+      <a class="menu-item foot-link" id="sidebar-admin-link" href="/admin" role="menuitem">
+        <svg class="ic" aria-hidden="true"><use href="#pi-sliders"/></svg>
+        <span>Server admin</span>
+      </a>
+    </div>
+    <div class="menu-sep" role="separator"></div>
+    <button type="button" class="menu-item is-danger sidebar-signout" id="btn-sign-out" role="menuitem">
+      <svg class="ic" aria-hidden="true"><use href="#pi-signout"/></svg>
+      <span>Sign out</span>
+    </button>
+  </div>
+
+  <!-- Bottom scrim behind the floating dock -->
   <div class="bottom-scrim" id="bottom-scrim" aria-hidden="true"></div>
 
   <!-- ══ PERSISTENT FLOATING PLAYER DOCK ════════════════════════════════ -->
   <footer class="dock" id="player-dock" hidden aria-label="Audio player">
+    <div class="dock-art" id="dock-art" role="button" tabindex="0" aria-label="Open Now Playing" title="Now Playing (F)">
+      <svg class="ic" aria-hidden="true"><use href="#pi-note"/></svg>
+    </div>
+    <div class="dock-body">
+    <div class="dock-line">
     <div class="dock-track" id="dock-open-now">
-      <div class="dock-art" id="dock-art">
-        <svg class="ic" aria-hidden="true"><use href="#pi-note"/></svg>
-      </div>
       <div class="dock-meta">
         <div class="dock-title" id="dock-title">Nothing playing</div>
         <div class="dock-sub" id="dock-sub">Pick an album or press Shuffle library</div>
@@ -249,11 +265,6 @@
           <svg class="ic" aria-hidden="true"><use href="#pi-repeat"/></svg>
           <span class="repeat-one-dot" id="dock-repeat-one" hidden>1</span>
         </button>
-      </div>
-      <div class="dock-progress hide-mobile">
-        <span class="time-label" id="dock-elapsed">0:00</span>
-        <input type="range" class="range-bar" id="dock-seek" min="0" max="100" value="0" step="0.1" aria-label="Playback position" />
-        <span class="time-label" id="dock-duration">0:00</span>
       </div>
     </div>
 
@@ -284,6 +295,16 @@
       <button type="button" class="icon-btn" id="dock-expand" aria-label="Expand Now Playing" title="Full-screen Now Playing (F)">
         <svg class="ic" aria-hidden="true"><use href="#pi-expand"/></svg>
       </button>
+    </div>
+    </div>
+    <div class="dock-progress hide-mobile">
+      <span class="time-label" id="dock-elapsed">0:00</span>
+      <div class="seek-wrap" id="dock-seek-wrap">
+        <input type="range" class="range-bar" id="dock-seek" min="0" max="100" value="0" step="0.1" aria-label="Playback position" />
+        <span class="seek-tip" id="dock-seek-tip" aria-hidden="true">0:00</span>
+      </div>
+      <button type="button" class="time-label time-toggle" id="dock-duration" title="Show time left">0:00</button>
+    </div>
     </div>
     <div class="dock-mobile-progress" aria-hidden="true">
       <div class="dock-mobile-progress-fill" id="dock-mobile-progress-fill"></div>
@@ -359,9 +380,8 @@
     <div class="imm-bg-art" id="imm-bg-art" aria-hidden="true"></div>
     <div class="imm-bg-glow" aria-hidden="true"></div>
     <header class="imm-top">
-      <button type="button" class="btn btn-ghost btn-sm" id="imm-close">
-        <svg class="ic" aria-hidden="true"><use href="#pi-close"/></svg>
-        <span>Close</span>
+      <button type="button" class="icon-btn" id="imm-close" aria-label="Close Now Playing" title="Close (Esc)">
+        <svg class="ic" aria-hidden="true"><use href="#pi-chev-down"/></svg>
       </button>
       <button type="button" class="imm-quality-badge" id="imm-codec-badge" hidden title="Inspect audio signal path (I)"></button>
       <div class="imm-tabs" role="tablist">
@@ -375,22 +395,14 @@
         <div class="imm-art-frame" id="imm-art">
           <svg class="ic" aria-hidden="true"><use href="#pi-note"/></svg>
         </div>
-        <div class="imm-info">
-          <h2 class="imm-title" id="imm-title">Nothing playing</h2>
-          <p class="imm-artist" id="imm-artist"></p>
-        </div>
-        <div class="imm-actions-bar">
+        <div class="imm-head">
+          <div class="imm-info">
+            <h2 class="imm-title" id="imm-title">Nothing playing</h2>
+            <p class="imm-artist" id="imm-artist"></p>
+          </div>
           <button type="button" class="icon-btn" id="imm-heart" aria-label="Love track" aria-pressed="false">
             <svg class="ic" aria-hidden="true"><use href="#pi-heart"/></svg>
           </button>
-          <div class="star-rating" id="imm-rating" role="group" aria-label="Track rating"></div>
-          <button type="button" class="icon-btn" id="imm-share" aria-label="Share track" title="Share link">
-            <svg class="ic" aria-hidden="true"><use href="#pi-share"/></svg>
-          </button>
-          <button type="button" class="icon-btn" id="imm-add-pl" aria-label="Add to playlist" title="Add to playlist">
-            <svg class="ic" aria-hidden="true"><use href="#pi-plus"/></svg>
-          </button>
-          <button type="button" class="quality-pill" id="imm-quality" title="Streaming quality">Original</button>
         </div>
         <div class="imm-seek-wrap">
           <input type="range" class="range-bar" id="imm-seek" min="0" max="100" value="0" step="0.1" aria-label="Seek track" />
@@ -408,6 +420,16 @@
             <svg class="ic"><use href="#pi-repeat"/></svg>
             <span class="repeat-one-dot" id="imm-repeat-one" hidden>1</span>
           </button>
+        </div>
+        <div class="imm-actions-bar">
+          <div class="star-rating" id="imm-rating" role="group" aria-label="Track rating"></div>
+          <button type="button" class="icon-btn" id="imm-share" aria-label="Share track" title="Share link">
+            <svg class="ic" aria-hidden="true"><use href="#pi-share"/></svg>
+          </button>
+          <button type="button" class="icon-btn" id="imm-add-pl" aria-label="Add to playlist" title="Add to playlist">
+            <svg class="ic" aria-hidden="true"><use href="#pi-plus"/></svg>
+          </button>
+          <button type="button" class="quality-pill" id="imm-quality" title="Streaming quality">Original</button>
         </div>
       </div>
 
