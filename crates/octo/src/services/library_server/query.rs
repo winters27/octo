@@ -1688,7 +1688,9 @@ fn read_song_row(row: &Row<'_>) -> rusqlite::Result<(i64, SongItem)> {
     let channel_count: i64 = row.get(19)?;
     let rel_bytes: Option<Vec<u8>> = row.get(20)?;
     let created_utc: i64 = row.get(21)?;
-    let explicit_status: String = row.get(22)?;
+    let explicit_status =
+        crate::services::family::audio_gate::ExplicitMark::normalize_status(&row.get::<_, String>(22)?)
+            .to_string();
     let mbz_recording_id: String = row.get(23)?;
     let rg_track_gain: Option<f64> = row.get(24)?;
     let rg_track_peak: Option<f64> = row.get(25)?;
@@ -1822,7 +1824,9 @@ fn read_album_row(row: &Row<'_>) -> rusqlite::Result<(i64, AlbumItem)> {
     let year: i64 = row.get(8)?;
     let genre: String = row.get(9)?;
     let compilation: i64 = row.get(10)?;
-    let explicit_status: String = row.get(11)?;
+    let explicit_status =
+        crate::services::family::audio_gate::ExplicitMark::normalize_status(&row.get::<_, String>(11)?)
+            .to_string();
     let mbz_album_id: String = row.get(12)?;
     let sort_name: String = row.get(13)?;
     let release_date: String = row.get(14)?;

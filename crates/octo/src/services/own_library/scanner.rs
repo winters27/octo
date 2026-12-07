@@ -1353,10 +1353,66 @@ impl Scanner {
             Some((size, stat.mtime_ns, path.file_name().to_vec(), dev, ino))
         };
         let mut reuse: BTreeMap<LibPath, i64> = BTreeMap::new();
+        // Track absent rows that were renamed in place by case or Unicode NFC/NFD normalization
+        // (e.g. `01 Track.flac` -> `01 track.flac` on Windows/macOS). On case- or normalization-
+        // insensitive filesystems, `seam.stat(old_path)` still returns `Ok` for the renamed file;
+        // marking these explicitly guarantees in-place pairing without duplicate rows.
+        let mut case_renamed_absent: BTreeSet<i64> = BTreeSet::new();
+        {
+            use unicode_normalization::UnicodeNormalization;
+            let fold = |p: &LibPath| -> String { p.display().nfc().collect::<String>().to_lowercase() };
+            let mut absent_by_folded: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+            for (idx, row) in absent.iter().enumerate() {
+                if let Some(ref p) = row.path {
+                    absent_by_folded.entry(fold(p)).or_default().push(idx);
+                }
+            }
+            let mut new_by_folded: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+            for (idx, (p, _)) in new_paths.iter().enumerate() {
+                new_by_folded.entry(fold(p)).or_default().push(idx);
+            }
+            for (folded_key, absent_idxs) in absent_by_folded {
+                if absent_idxs.len() != 1 {
+                    continue;
+                }
+                let Some(new_idxs) = new_by_folded.get(&folded_key) else {
+                    continue;
+                };
+                if new_idxs.len() != 1 {
+                    continue;
+                }
+                let row = absent[absent_idxs[0]];
+                let (new_path, new_stat) = new_paths[new_idxs[0]];
+                // Confirm it is a spelling-only rename of the same file.
+                case_renamed_absent.insert(row.sk);
+                let same_file =
+                    i64::try_from(new_stat.size).ok() == Some(row.size) && new_stat.mtime_ns == row.mtime_ns;
+                if same_file
+                    && row.has_raw
+                    && !row.raw_cut
+                    && readers.extract_key_for(new_path).as_deref() == Some(row.extract_key.as_str())
+                {
+                    reuse.insert(new_path.clone(), row.sk);
+                    if row.taint.is_none() {
+                        counts.proof_found += 1;
+                        proof_hits.push(meta::Witness {
+                            path: new_path.clone(),
+                            size: row.size,
+                            mtime_ns: row.mtime_ns,
+                        });
+                    }
+                    if row.taint == Some(Taint::Seen) && row.taint_pass.is_some_and(|p| p < 0) {
+                        counts.in_place_found += 1;
+                    } else if row.taint != Some(Taint::Unproven) {
+                        counts.sound_row_found = true;
+                    }
+                }
+            }
+        }
         for (row_at, path_at) in pair_once(&absent, &new_paths, row_key, path_key) {
             let row = absent[row_at];
             let (path, _) = new_paths[path_at];
-            if !row.has_raw || row.raw_cut {
+            if reuse.contains_key(path) || !row.has_raw || row.raw_cut {
                 continue;
             }
             if readers.extract_key_for(path).as_deref() == Some(row.extract_key.as_str()) {
@@ -1469,9 +1525,24 @@ impl Scanner {
         let mut confirmed: Vec<(i64, i64)> = Vec::new();
         for row in &absent {
             let path = row.path.as_ref().expect("present rows have a path");
+            if case_renamed_absent.contains(&row.sk) {
+                confirmed.push((row.sk, row.generation));
+                continue;
+            }
             match self.inner.seam.stat(SlotClass::Pass, path).await {
                 Err(error) if is_not_found(&error) => confirmed.push((row.sk, row.generation)),
-                Ok(_) | Err(SeamError::Io(_)) => {}
+                Ok(_) => {
+                    // On case-insensitive or NFC/NFD-insensitive filesystems, `stat(old_path)` can
+                    // resolve to a renamed spelling. If the on-disk canonical file name differs
+                    // from `path`'s file name, the old spelling is genuinely absent.
+                    if let Ok(Some(canon)) = self.inner.seam.canonical_path(SlotClass::Pass, path).await
+                        && let Some(actual_name) = canon.file_name()
+                        && actual_name.as_encoded_bytes() != path.file_name()
+                    {
+                        confirmed.push((row.sk, row.generation));
+                    }
+                }
+                Err(SeamError::Io(_)) => {}
                 Err(other) => return Err(PassError::Seam(other)),
             }
         }

@@ -12,6 +12,7 @@ use tracing::warn;
 use super::archive::{BackupDbEntry, extract_and_verify_zip, verify_extracted_dir};
 use super::crypto;
 use super::error::BackupError;
+use super::registry::DEFAULT_BACKUP_FILES;
 use crate::services::state_file;
 
 /// Staged restore directory under `<config_dir>`.
@@ -331,13 +332,20 @@ pub fn apply_pending_restore_if_ready(
     let mut moves_done: usize = 0;
 
     let swap_outcome = (|| -> std::io::Result<()> {
-        // Phase A (idempotent): move all existing target SQLite files (including WAL/SHM/locks/
-        // generations) and target config files into `before-restore-<ts>/`. If a previous boot
-        // crashed after saving an original into `before_dir`, never overwrite that saved original
-        // with a partially-placed file from the interrupted attempt.
+        // Phase A (idempotent): move all existing live SQLite databases (manifest-listed AND all
+        // known Octo stores so unlisted live DBs never mix with restored state) plus WAL/SHM/
+        // journal/lock/generation sidecars and durable config/key files into `before-restore-<ts>/`.
+        // If a previous boot crashed after saving an original into `before_dir`, never overwrite
+        // that saved original with a partially-placed file from the interrupted attempt.
+        let mut db_names: Vec<String> = manifest.databases.iter().map(|d| d.filename.clone()).collect();
+        for known_db in ["library.db", "accounts.db", "userdata.db"] {
+            if !db_names.iter().any(|n| n.eq_ignore_ascii_case(known_db)) {
+                db_names.push(known_db.to_string());
+            }
+        }
         let mut db_sidecars = Vec::new();
-        for db in &manifest.databases {
-            for name in collect_db_and_sidecar_names(config_dir, &db.filename) {
+        for db_name in &db_names {
+            for name in collect_db_and_sidecar_names(config_dir, db_name) {
                 if !db_sidecars.contains(&name) {
                     db_sidecars.push(name);
                 }
@@ -355,10 +363,20 @@ pub fn apply_pending_restore_if_ready(
             }
         }
 
-        for entry in &manifest.files {
-            let live_path = config_dir.join(&entry.path);
+        let mut file_rel_paths: Vec<String> = manifest.files.iter().map(|e| e.path.clone()).collect();
+        for known_file in DEFAULT_BACKUP_FILES
+            .iter()
+            .copied()
+            .chain(std::iter::once("accounts.key"))
+        {
+            if !file_rel_paths.iter().any(|p| p == known_file) {
+                file_rel_paths.push(known_file.to_string());
+            }
+        }
+        for rel_path in file_rel_paths {
+            let live_path = config_dir.join(&rel_path);
             if live_path.exists() {
-                let backup_path = before_dir.join(&entry.path);
+                let backup_path = before_dir.join(&rel_path);
                 if backup_path.exists() {
                     std::fs::remove_file(&live_path)?;
                 } else {
@@ -441,6 +459,11 @@ pub fn apply_pending_restore_if_ready(
         error: None,
     };
     persist_restore_result(config_dir, &result);
+    // Remove `ready.json` and `applying.json` FIRST so even if antivirus/OS locks prevent
+    // `remove_dir_all(&pending_dir)` on Windows, the next startup never re-triggers a restore.
+    let _ = std::fs::remove_file(&ready_marker);
+    let _ = std::fs::remove_file(&journal_path);
+    sync_dir(&pending_dir);
     if let Err(e) = std::fs::remove_dir_all(&pending_dir) {
         warn!(
             "could not remove applied pending-restore directory {}: {e}",

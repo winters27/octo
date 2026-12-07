@@ -329,7 +329,9 @@ impl LibraryIndex {
                             s.size, s.genre, s.duration
                      FROM song s
                      JOIN library l ON l.lib = s.lib
-                     WHERE s.missing_since IS NULL",
+                     WHERE s.missing_since IS NULL
+                       AND s.outside_root = 0
+                       AND s.rel_path IS NOT NULL",
                 )?;
                 let list = stmt
                     .query_map([], |row| {
@@ -338,7 +340,9 @@ impl LibraryIndex {
                         let artist_id: String = row.get(2)?;
                         let album_artist_id: String = row.get(3)?;
                         let lib: i64 = row.get(4)?;
-                        let explicit_status: String = row.get(5)?;
+                        let explicit_status =
+                            super::audio_gate::ExplicitMark::normalize_status(&row.get::<_, String>(5)?)
+                                .to_string();
                         let root: Vec<u8> = row.get(6)?;
                         let rel: Vec<u8> = row.get(7)?;
                         let size: i64 = row.get(8)?;

@@ -99,6 +99,9 @@ pub struct NavidromeSnapshot {
     pub player_caps: Vec<NdMigPlayerCap>,
     pub last_fm_sessions: Vec<(String, String)>,
     pub listen_brainz_tokens: Vec<(String, String)>,
+    /// True when a non-empty `-wal` sidecar existed beside `navidrome.db` and was replayed from a
+    /// private temporary copy so uncommitted Navidrome writes were not lost.
+    pub had_uncommitted_wal: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -211,6 +214,23 @@ pub struct NdMigPlayerCap {
     pub transcoding_format: String,
 }
 
+/// RAII wrapper around a private temporary copy of `navidrome.db` (plus optional `-wal`/`-shm`
+/// sidecars) so Octo never writes to Navidrome's directory while still replaying uncommitted WAL
+/// frames faithfully and avoiding `immutable=1` data loss or non-ASCII URI encoding bugs.
+struct SnapshotHandle {
+    conn: Connection,
+    temp_dir: Option<std::path::PathBuf>,
+    had_uncommitted_wal: bool,
+}
+
+impl Drop for SnapshotHandle {
+    fn drop(&mut self) {
+        if let Some(dir) = self.temp_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
 fn encode_sqlite_uri(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
     let mut encoded = String::with_capacity(raw.len() + 32);
@@ -224,14 +244,81 @@ fn encode_sqlite_uri(path: &Path) -> String {
             b'#' => encoded.push_str("%23"),
             b'%' => encoded.push_str("%25"),
             b' ' => encoded.push_str("%20"),
+            0x80..=0xFF => encoded.push_str(&format!("%{byte:02X}")),
             _ => encoded.push(byte as char),
         }
     }
-    encoded.push_str("?mode=ro&immutable=1");
+    encoded.push_str("?mode=ro");
     encoded
 }
 
-/// Opens `navidrome.db` strictly read-only without creating `-wal`/`-shm` sidecars.
+fn sibling_with_suffix(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    std::path::PathBuf::from(os)
+}
+
+fn open_snapshot(path: &Path) -> Result<SnapshotHandle, MigrationError> {
+    if !path.is_file() {
+        return Err(MigrationError::InvalidInput(format!(
+            "Navidrome database file not found at '{}'.",
+            path.display()
+        )));
+    }
+    let wal_src = sibling_with_suffix(path, "-wal");
+    let shm_src = sibling_with_suffix(path, "-shm");
+    let had_uncommitted_wal = std::fs::metadata(&wal_src).is_ok_and(|m| m.len() > 0);
+
+    // Copy navidrome.db (and any -wal/-shm sidecars) into a private temp directory so SQLite can
+    // replay uncommitted WAL frames without ever touching Navidrome's live directory or using
+    // `immutable=1` (which silently ignores `-wal`).
+    let tmp_dir = std::env::temp_dir().join(format!("octo-nd-mig-{}", uuid::Uuid::new_v4()));
+    if std::fs::create_dir_all(&tmp_dir).is_ok() {
+        let tmp_db = tmp_dir.join("navidrome.db");
+        if std::fs::copy(path, &tmp_db).is_ok() {
+            if wal_src.is_file() {
+                let _ = std::fs::copy(&wal_src, tmp_dir.join("navidrome.db-wal"));
+            }
+            if shm_src.is_file() {
+                let _ = std::fs::copy(&shm_src, tmp_dir.join("navidrome.db-shm"));
+            }
+            let flags = if had_uncommitted_wal {
+                // Allow SQLite to recover/replay the copied WAL inside our private temp copy only.
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            } else {
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            };
+            match Connection::open_with_flags(&tmp_db, flags) {
+                Ok(conn) => {
+                    return Ok(SnapshotHandle {
+                        conn,
+                        temp_dir: Some(tmp_dir),
+                        had_uncommitted_wal,
+                    });
+                }
+                Err(_) => {
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                }
+            }
+        } else {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+    }
+
+    // Fallback: open directly read-only without `immutable=1` using proper UTF-8 URI encoding.
+    let uri = encode_sqlite_uri(path);
+    let flags =
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn =
+        Connection::open_with_flags(&uri, flags).map_err(|e| MigrationError::OpenFailed(e.to_string()))?;
+    Ok(SnapshotHandle {
+        conn,
+        temp_dir: None,
+        had_uncommitted_wal,
+    })
+}
+
+/// Opens `navidrome.db` read-only with proper UTF-8 URI percent-encoding (no `immutable=1`).
 pub fn open_readonly(path: &Path) -> Result<Connection, MigrationError> {
     if !path.is_file() {
         return Err(MigrationError::InvalidInput(format!(
@@ -288,8 +375,10 @@ pub fn read_navidrome_snapshot(
     path: &Path,
     password_key: Option<&str>,
 ) -> Result<NavidromeSnapshot, MigrationError> {
-    let conn = open_readonly(path)?;
-    let schema_version = read_schema_version(&conn)?;
+    let handle = open_snapshot(path)?;
+    let conn = &handle.conn;
+    let had_uncommitted_wal = handle.had_uncommitted_wal;
+    let schema_version = read_schema_version(conn)?;
     if schema_version < MIN_NAVIDROME_MIGRATION {
         return Err(MigrationError::UnsupportedVersion(format!(
             "Navidrome database schema ({schema_version}) is older than Octo's supported migration floor ({MIN_NAVIDROME_MIGRATION}): update Navidrome, let it finish a scan, then move."
@@ -763,6 +852,7 @@ pub fn read_navidrome_snapshot(
         player_caps,
         last_fm_sessions,
         listen_brainz_tokens,
+        had_uncommitted_wal,
     })
 }
 
@@ -869,6 +959,12 @@ pub fn inspect_navidrome_db(opts: &MigrationOptions) -> Result<MigrationPreview,
     // Optional admin password verification check
     let mut password_key_verified = !custom_password_key_required;
     let mut warnings = Vec::new();
+    if snap.had_uncommitted_wal {
+        warnings.push(
+            "Navidrome has an active WAL journal (-wal) beside navidrome.db. Octo copied and replayed it safely, but stopping Navidrome before migrating is recommended so no late writes are missed."
+                .to_string(),
+        );
+    }
     if let (Some(admin_user), Some(admin_pass)) = (
         opts.admin_username
             .as_deref()

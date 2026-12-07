@@ -180,7 +180,7 @@ impl MemberAccounts for OctoMemberAccounts {
         let norm_path = path.trim().trim_end_matches(['/', '\\']).to_string();
         let now_ms = self.clock.now().timestamp_millis();
 
-        store
+        let lib_id = store
             .write(move |tx| {
                 // Return existing library if one already covers this path.
                 let mut stmt = tx.prepare("SELECT lib, root FROM library ORDER BY lib ASC")?;
@@ -195,7 +195,11 @@ impl MemberAccounts for OctoMemberAccounts {
 
                 for (id, existing_path) in &existing {
                     let trimmed = existing_path.trim().trim_end_matches(['/', '\\']);
-                    if trimmed.eq_ignore_ascii_case(&norm_path) {
+                    #[cfg(any(target_os = "windows", target_os = "macos"))]
+                    let same = trimmed.eq_ignore_ascii_case(&norm_path);
+                    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                    let same = trimmed == norm_path;
+                    if same {
                         return Ok(*id);
                     }
                 }
@@ -214,7 +218,11 @@ impl MemberAccounts for OctoMemberAccounts {
                 Ok(next_lib)
             })
             .await
-            .map_err(|e| AdminError::Http(format!("Could not create library: {e}")))
+            .map_err(|e| AdminError::Http(format!("Could not create library: {e}")))?;
+
+        let own = Arc::clone(&self.own_library);
+        own.sync_secondary_libraries().await;
+        Ok(lib_id)
     }
 
     async fn delete_library(&self, id: i64) -> Result<(), AdminError> {
@@ -231,6 +239,13 @@ impl MemberAccounts for OctoMemberAccounts {
         };
         store
             .write(move |tx| {
+                // Break self-referential folder links and clear all child tables referencing
+                // `library(lib)` before deleting the library row (`PRAGMA foreign_keys = ON`).
+                tx.execute("UPDATE folder SET parent_fk = NULL WHERE lib = ?1", params![id])?;
+                tx.execute("DELETE FROM pending_move WHERE lib = ?1", params![id])?;
+                tx.execute("DELETE FROM pairing WHERE lib = ?1", params![id])?;
+                tx.execute("DELETE FROM octo_written WHERE lib = ?1", params![id])?;
+                tx.execute("DELETE FROM pass_open WHERE lib = ?1", params![id])?;
                 tx.execute("DELETE FROM song WHERE lib = ?1", params![id])?;
                 tx.execute("DELETE FROM album WHERE lib = ?1", params![id])?;
                 tx.execute("DELETE FROM folder WHERE lib = ?1", params![id])?;
@@ -238,7 +253,13 @@ impl MemberAccounts for OctoMemberAccounts {
                 Ok(())
             })
             .await
-            .map_err(|e| AdminError::Http(format!("Could not delete library {id}: {e}")))
+            .map_err(|e| AdminError::Http(format!("Could not delete library {id}: {e}")))?;
+
+        // Prune dangling library grants from `accounts.db` and stop any secondary scanner.
+        let _ = self.accounts.remove_library_grant_from_all_users(id).await;
+        let own = Arc::clone(&self.own_library);
+        own.sync_secondary_libraries().await;
+        Ok(())
     }
 
     async fn set_user_libraries(&self, user_id: &str, library_ids: &[i64]) -> Result<(), AdminError> {

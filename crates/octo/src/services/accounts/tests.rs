@@ -251,7 +251,8 @@ async fn all_four_auth_forms_invalidation_and_last_admin_protection() {
     // SubsonicCredential verification helper works across forms.
     let cred = SubsonicCredential::from(&params(&[("u", "owner"), ("t", &tok), ("s", &salt)])).expect("cred");
     assert!(matches!(
-        svc.verify_subsonic_credential(&cred).await,
+        svc.verify_subsonic_credential(&cred, IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .await,
         AccountAuthOutcome::Accepted(_)
     ));
 

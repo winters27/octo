@@ -305,6 +305,15 @@ struct RootLive {
     deferred_rebase: Option<DeferredRebase>,
 }
 
+/// Running tasks for a secondary library (`lib > 1`, such as a Family member's personal library).
+struct SecondaryRoot {
+    root: PathBuf,
+    scanner: Scanner,
+    cancel: CancellationToken,
+    tasks: RootTasks,
+    _events: mpsc::UnboundedSender<FsEvent>,
+}
+
 /// A root's running tasks.
 struct Running {
     cancel: CancellationToken,
@@ -363,6 +372,7 @@ pub struct OwnLibraryService {
     life: Mutex<Option<Life>>,
     open_retry: Mutex<Option<OpenRetry>>,
     live: Mutex<Live>,
+    secondary_roots: Mutex<std::collections::HashMap<i64, SecondaryRoot>>,
     facts: Mutex<CardFacts>,
     ingest_calls: AtomicU64,
 }
@@ -545,6 +555,7 @@ impl OwnLibraryService {
             life: Mutex::new(None),
             open_retry: Mutex::new(None),
             live: Mutex::new(Live::default()),
+            secondary_roots: Mutex::new(std::collections::HashMap::new()),
             facts: Mutex::new(CardFacts::default()),
             ingest_calls: AtomicU64::new(0),
         });
@@ -995,6 +1006,7 @@ impl OwnLibraryService {
     }
 
     async fn stop_root(&self, running: Running) {
+        self.stop_all_secondary_roots().await;
         running.cancel.cancel();
         let _ = running.tasks.scanner.await;
         let _ = running.tasks.watcher.await;
@@ -1006,6 +1018,169 @@ impl OwnLibraryService {
             state.pass = None;
             state.mounted = Mounted::Unknown;
         });
+    }
+
+    async fn stop_all_secondary_roots(&self) {
+        let taken: Vec<SecondaryRoot> = {
+            let mut map = self.secondary_roots.lock();
+            map.drain().map(|(_, v)| v).collect()
+        };
+        for sec in taken {
+            sec.cancel.cancel();
+            let _ = sec.tasks.scanner.await;
+            let _ = sec.tasks.watcher.await;
+        }
+    }
+
+    /// Synchronizes scanners and watchers for all active secondary libraries (`lib > 1`, e.g.
+    /// Family personal libraries in Octo mode) against the `library` table in `library.db`.
+    pub async fn sync_secondary_libraries(self: &Arc<Self>) {
+        let (store, main_readers) = {
+            let live = self.live.lock();
+            let Some(store) = live.store.clone() else {
+                return;
+            };
+            let Some(root) = live.root.as_ref() else {
+                return;
+            };
+            (store, root.scanner.readers())
+        };
+        let rows: Vec<(i64, PathBuf, i64, LibPath)> = match store
+            .read(|conn| {
+                let parked: Vec<i64> = meta::get_json::<Vec<i64>>(conn, PARKED_LIBRARIES)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let mut stmt = conn.prepare(
+                    "SELECT lib, root, navidrome_library_id, navidrome_prefix
+                     FROM library
+                     WHERE lib > 1
+                     ORDER BY lib ASC",
+                )?;
+                let list = stmt
+                    .query_map([], |r| {
+                        let lib: i64 = r.get(0)?;
+                        let root_bytes: Vec<u8> = r.get(1)?;
+                        let nd_lib: i64 = r.get(2)?;
+                        let prefix_bytes: Vec<u8> = r.get(3)?;
+                        Ok((lib, root_bytes, nd_lib, prefix_bytes))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(list
+                    .into_iter()
+                    .filter(|(lib, _, _, _)| !parked.contains(lib))
+                    .filter_map(|(lib, root_bytes, nd_lib, prefix_bytes)| {
+                        let root_str = String::from_utf8_lossy(&root_bytes).into_owned();
+                        if root_str.trim().is_empty() {
+                            return None;
+                        }
+                        Some((
+                            lib,
+                            PathBuf::from(root_str),
+                            nd_lib,
+                            LibPath::from_bytes(prefix_bytes),
+                        ))
+                    })
+                    .collect())
+            })
+            .await
+        {
+            Ok(list) => list,
+            Err(error) => {
+                warn!("Octo could not list secondary libraries: {error}");
+                return;
+            }
+        };
+
+        let desired: std::collections::HashMap<i64, (PathBuf, i64, LibPath)> = rows
+            .into_iter()
+            .map(|(lib, root, nd_lib, prefix)| (lib, (root, nd_lib, prefix)))
+            .collect();
+
+        // Stop any secondary library that was deleted or whose root changed.
+        let to_stop: Vec<SecondaryRoot> = {
+            let mut map = self.secondary_roots.lock();
+            let stale_ids: Vec<i64> = map
+                .iter()
+                .filter(|(lib, sec)| desired.get(lib).is_none_or(|(root, _, _)| root != &sec.root))
+                .map(|(lib, _)| *lib)
+                .collect();
+            stale_ids.into_iter().filter_map(|id| map.remove(&id)).collect()
+        };
+        for sec in to_stop {
+            sec.cancel.cancel();
+            let _ = sec.tasks.scanner.await;
+            let _ = sec.tasks.watcher.await;
+        }
+
+        // Start scanners for newly added secondary libraries whose folders exist.
+        let own = self.own.borrow().clone();
+        let watching = own.watch
+            && (self.seams.mode == Mode::Octo
+                || self.settings.current().server.mode == octo_core::settings::ServerMode::Octo);
+        let clock = Arc::clone(&self.seams.clock);
+
+        for (lib, (root, nd_lib, prefix)) in desired {
+            if self.secondary_roots.lock().contains_key(&lib) {
+                continue;
+            }
+            if !(self.seams.folder_exists)(&root) {
+                continue;
+            }
+            let (events, events_in) = mpsc::unbounded_channel();
+            let fs = (self.seams.root_fs)(&root, watching.then(|| events.clone()));
+            let seam = RootSeam::new(
+                fs,
+                Arc::clone(&clock),
+                LibraryStateCell::new(),
+                SeamConfig::from_settings(&own),
+            );
+            let readers = Arc::new(ReaderSet::new(
+                Arc::clone(&main_readers.extractor),
+                Arc::clone(&main_readers.deriver),
+                main_readers.settings.clone(),
+                main_readers.rules.clone(),
+                main_readers.version,
+                SkipRules::new(&main_readers.settings, main_readers.version, None, watching),
+                nd_lib,
+                prefix,
+            ));
+            let scanner = Scanner::new(ScanDeps {
+                lib,
+                store: store.clone(),
+                state: LibraryStateCell::new(),
+                clock: Arc::clone(&clock),
+                timer: Arc::clone(&self.seams.timer),
+                seam,
+                readers,
+                ids: (self.seams.ids)(),
+                reserved: Arc::clone(&self.reserved),
+                settings: self.own.subscribe(),
+            });
+            scanner.request(PassRequest::Whole {
+                full: false,
+                accept: AcceptMode::No,
+            });
+            let sec_cancel = CancellationToken::new();
+            let tasks = spawn_root_with_gate(
+                scanner.clone(),
+                events_in,
+                Arc::clone(&self.seams.timer),
+                self.own.subscribe(),
+                None,
+                sec_cancel.clone(),
+            );
+            self.secondary_roots.lock().insert(
+                lib,
+                SecondaryRoot {
+                    root,
+                    scanner,
+                    cancel: sec_cancel,
+                    tasks,
+                    _events: events,
+                },
+            );
+        }
     }
 
     /// Decides the root, re-bases the store when it moved, and starts its tasks.
@@ -1374,6 +1549,11 @@ impl OwnLibraryService {
             facts.root_line = none_fits.then(|| NONE_FITS.to_owned());
             facts.last_error = None;
         }
+        if self.seams.mode == Mode::Octo
+            || self.settings.current().server.mode == octo_core::settings::ServerMode::Octo
+        {
+            self.sync_secondary_libraries().await;
+        }
         Started::Running(Running {
             cancel: root_cancel,
             tasks,
@@ -1474,13 +1654,26 @@ impl OwnLibraryService {
             .ok_or_else(|| Refusal::NotOpen(self.not_ready_words(&Live::default())))
     }
 
-    /// Asks a whole pass now (`full` reads every file again).
+    /// Asks a whole pass now (`full` reads every file again) on the main library and any active
+    /// secondary libraries (e.g. Family personal libraries).
     pub fn scan(&self, full: bool) -> Result<(), Refusal> {
         let root = self.running()?;
         root.scanner.request(PassRequest::Whole {
             full,
             accept: AcceptMode::No,
         });
+        let secondary: Vec<Scanner> = self
+            .secondary_roots
+            .lock()
+            .values()
+            .map(|sec| sec.scanner.clone())
+            .collect();
+        for scanner in secondary {
+            scanner.request(PassRequest::Whole {
+                full,
+                accept: AcceptMode::No,
+            });
+        }
         Ok(())
     }
 

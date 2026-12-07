@@ -158,8 +158,18 @@ pub fn validate_db_filename(filename: &str) -> Result<(), BackupError> {
 }
 
 /// Validates a relative path stored under `files/` in an archive.
+/// Rejects excluded runtime/cache paths and any SQLite database or sidecar extension so `files/`
+/// can never bypass SQLite integrity checks or overwrite verified `databases/` entries.
 pub fn validate_file_rel_path(rel: &str) -> Result<(), BackupError> {
-    if is_excluded_rel_path(rel) {
+    let lower = rel.to_ascii_lowercase();
+    let is_db_like = lower.ends_with(".db")
+        || lower.ends_with(".sqlite")
+        || lower.ends_with(".sqlite3")
+        || lower.ends_with(".db-wal")
+        || lower.ends_with(".db-shm")
+        || lower.ends_with(".db-journal")
+        || lower.ends_with(".gen");
+    if is_db_like || is_excluded_rel_path(rel) {
         return Err(BackupError::InvalidArchive(format!(
             "disallowed or unsafe file path '{rel}'"
         )));

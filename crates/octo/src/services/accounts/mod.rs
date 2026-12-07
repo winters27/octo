@@ -337,6 +337,14 @@ impl AccountService {
         self.store.revoke_api_key(user_id, key_id, now_utc).await
     }
 
+    /// Removes a deleted library's grant rows from `user_library` across all accounts.
+    pub async fn remove_library_grant_from_all_users(&self, library_id: i64) -> Result<usize, AccountError> {
+        if !self.store.exists_or_open() {
+            return Ok(0);
+        }
+        self.store.remove_library_grant_from_all_users(library_id).await
+    }
+
     /// Direct live check whether `username` exists, is not disabled, and has `is_admin = true`.
     pub async fn is_active_admin(&self, username: &str) -> bool {
         if !self.store.exists_or_open() {
@@ -450,11 +458,15 @@ impl AccountService {
         AccountAuthOutcome::Accepted(AuthUser::from(&rec))
     }
 
-    /// Verifies a `SubsonicCredential` directly against `accounts.db` (zero stale cache).
-    pub async fn verify_subsonic_credential(&self, credential: &SubsonicCredential) -> AccountAuthOutcome {
+    /// Verifies a `SubsonicCredential` directly against `accounts.db` (zero stale cache) using
+    /// the real client IP for per-IP rate limiting.
+    pub async fn verify_subsonic_credential(
+        &self,
+        credential: &SubsonicCredential,
+        client_ip: IpAddr,
+    ) -> AccountAuthOutcome {
         let params = credential.parameters(&[]);
-        self.authenticate_params(&params, None, IpAddr::V4(Ipv4Addr::LOCALHOST))
-            .await
+        self.authenticate_params(&params, None, client_ip).await
     }
 
     /// Authenticates a Subsonic / OpenSubsonic request across all 4 auth mechanisms:

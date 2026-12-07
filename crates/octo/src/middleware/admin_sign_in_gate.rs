@@ -118,6 +118,8 @@ pub const LIBRARY_FILE_ROUTES: &[(&str, bool, &str)] = &[
     ("/api/admin/health", true, SIGN_IN_FIRST),
     // The explicit marking (writes advisories into files).
     ("/api/admin/explicit", true, SIGN_IN_FIRST),
+    // Navidrome migration reads arbitrary SQLite paths and overwrites Octo databases.
+    ("/api/admin/migration", true, SIGN_IN_FIRST),
 ];
 
 /// What a recovery-code session is answered on a library-file route, or None when the path is
@@ -236,7 +238,9 @@ pub async fn admin_sign_in_gate(State(gate): State<GateState>, mut req: Request,
     }
 
     let endpoint = endpoint_of(&gate.canon, &path);
-    let open = is_open(req.method(), &endpoint);
+    let bootstrap_blocked_in_navidrome = endpoint.eq_ignore_ascii_case("/api/admin/accounts/bootstrap")
+        && state.settings.current().server.mode != octo_core::settings::ServerMode::Octo;
+    let open = is_open(req.method(), &endpoint) && !bootstrap_blocked_in_navidrome;
     let app_call = app_call(req.method(), &endpoint);
 
     if let Some(user) = state.browse_sessions.user_of(admin_token(&req).as_deref()) {

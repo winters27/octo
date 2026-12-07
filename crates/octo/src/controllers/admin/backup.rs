@@ -96,6 +96,15 @@ async fn status(State(state): State<AppState>) -> Response {
 
 /// `POST /api/admin/backup/snapshot`: takes a manual on-box SQLite snapshot immediately.
 async fn snapshot(State(state): State<AppState>, caller: Option<Extension<AdminCaller>>) -> Response {
+    if caller
+        .as_ref()
+        .is_some_and(|Extension(c)| c.kind == AdminCallerKind::Recovery)
+    {
+        return error_json(
+            StatusCode::FORBIDDEN,
+            "Sign in with your admin account to manage backups.",
+        );
+    }
     match state.backup.take_snapshot(SnapshotReason::Manual).await {
         Ok(info) => {
             info!(
@@ -286,6 +295,15 @@ async fn restore_stage(State(state): State<AppState>, request: Request) -> Respo
 
 /// `POST /api/admin/backup/restore/cancel`: deletes a staged restore awaiting restart.
 async fn restore_cancel(State(state): State<AppState>, caller: Option<Extension<AdminCaller>>) -> Response {
+    if caller
+        .as_ref()
+        .is_some_and(|Extension(c)| c.kind == AdminCallerKind::Recovery)
+    {
+        return error_json(
+            StatusCode::FORBIDDEN,
+            "Sign in with your admin account to manage backups.",
+        );
+    }
     match state.backup.cancel_staged_restore() {
         Ok(cancelled) => {
             if cancelled {

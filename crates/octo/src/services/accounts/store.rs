@@ -512,6 +512,20 @@ impl AccountStore {
         res
     }
 
+    pub async fn remove_library_grant_from_all_users(&self, library_id: i64) -> Result<usize, AccountError> {
+        let store = self.ensure_open().await?;
+        let deleted = store
+            .write(move |tx| {
+                let n = tx.execute(
+                    "DELETE FROM user_library WHERE library_id = ?1",
+                    params![library_id],
+                )?;
+                Ok(n)
+            })
+            .await?;
+        Ok(deleted)
+    }
+
     pub async fn touch_last_login(&self, uk: i64, now_utc: String) -> Result<(), AccountError> {
         let store = self.ensure_open().await?;
         store

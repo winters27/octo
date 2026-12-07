@@ -58,14 +58,32 @@ struct BootstrapBody {
     email: Option<String>,
 }
 
+/// Recovery-code sessions may only reset a locked-out admin's password; creating, editing, or
+/// deleting accounts and minting/revoking API keys require a real dashboard admin sign-in.
+fn refuse_recovery_caller(caller: Option<&AdminCaller>) -> Option<Response> {
+    if caller.is_some_and(|c| c.kind == crate::services::admin::AdminCallerKind::Recovery) {
+        return Some(error_json(
+            StatusCode::FORBIDDEN,
+            "Sign in with your admin account to manage accounts or API keys.",
+        ));
+    }
+    None
+}
+
 /// `POST /api/admin/accounts/bootstrap`: creates the initial owner account when zero users exist,
-/// opening a dashboard session cookie for the new owner. Refuses with `409 Conflict` once any
-/// user exists.
+/// opening a dashboard session cookie for the new owner. Strictly gated on `ServerMode::Octo` and
+/// refuses with `409 Conflict` once any user exists.
 async fn bootstrap(
     State(state): State<AppState>,
     scheme: Option<Extension<RequestScheme>>,
     body: Bytes,
 ) -> Response {
+    if state.settings.current().server.mode != ServerMode::Octo {
+        return error_json(
+            StatusCode::FORBIDDEN,
+            "Owner account bootstrap is only available in Octo server mode.",
+        );
+    }
     let req: BootstrapBody = match serde_json::from_slice(&body) {
         Ok(req) => req,
         Err(_) => {
@@ -139,6 +157,9 @@ async fn create_account(
     caller: Option<Extension<AdminCaller>>,
     body: Bytes,
 ) -> Response {
+    if let Some(refused) = refuse_recovery_caller(caller.as_ref().map(|Extension(c)| c)) {
+        return refused;
+    }
     let req: CreateAccountBody = match serde_json::from_slice(&body) {
         Ok(req) => req,
         Err(_) => {
@@ -191,6 +212,9 @@ async fn update_account(
     caller: Option<Extension<AdminCaller>>,
     body: Bytes,
 ) -> Response {
+    if let Some(refused) = refuse_recovery_caller(caller.as_ref().map(|Extension(c)| c)) {
+        return refused;
+    }
     let req: UpdateAccountBody = match serde_json::from_slice(&body) {
         Ok(req) => req,
         Err(_) => return error_json(StatusCode::BAD_REQUEST, "Invalid JSON account update payload."),
@@ -263,6 +287,9 @@ async fn delete_account(
     Path(id): Path<String>,
     caller: Option<Extension<AdminCaller>>,
 ) -> Response {
+    if let Some(refused) = refuse_recovery_caller(caller.as_ref().map(|Extension(c)| c)) {
+        return refused;
+    }
     match state.accounts.delete_user_by_id(&id).await {
         Ok(username) => {
             state.browse_sessions.revoke_user(&username);
@@ -297,6 +324,9 @@ async fn create_api_key(
     caller: Option<Extension<AdminCaller>>,
     body: Bytes,
 ) -> Response {
+    if let Some(refused) = refuse_recovery_caller(caller.as_ref().map(|Extension(c)| c)) {
+        return refused;
+    }
     let req: CreateApiKeyBody = match serde_json::from_slice(&body) {
         Ok(req) => req,
         Err(_) => {
@@ -323,6 +353,9 @@ async fn revoke_api_key(
     Path((id, key_id)): Path<(String, String)>,
     caller: Option<Extension<AdminCaller>>,
 ) -> Response {
+    if let Some(refused) = refuse_recovery_caller(caller.as_ref().map(|Extension(c)| c)) {
+        return refused;
+    }
     match state.accounts.revoke_api_key(&id, &key_id).await {
         Ok(()) => {
             info!(

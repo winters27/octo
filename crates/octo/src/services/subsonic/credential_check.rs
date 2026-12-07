@@ -138,10 +138,15 @@ impl CredentialCheck {
         if self.is_octo_mode()
             && let Some(accounts) = self.accounts.get()
         {
-            return Ok(match accounts.verify_subsonic_credential(credential).await {
-                AccountAuthOutcome::Accepted(_) => CredentialVerdict::Accepted,
-                _ => CredentialVerdict::Refused,
-            });
+            let client_ip = relay
+                .client()
+                .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+            return Ok(
+                match accounts.verify_subsonic_credential(credential, client_ip).await {
+                    AccountAuthOutcome::Accepted(_) => CredentialVerdict::Accepted,
+                    _ => CredentialVerdict::Refused,
+                },
+            );
         }
         let slot = self.slot_of(credential);
         if let Some(known) = self.inner.verdicts.get(&slot) {

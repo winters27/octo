@@ -36,6 +36,7 @@ pub const KID_ENDPOINTS: &[&str] = &[
     "getStarred",
     "getStarred2",
     "getPlayQueue",
+    "getPlayQueueByIndex",
     "getSong",
 ];
 
@@ -57,10 +58,10 @@ pub fn is_kid(caller: &FamilyCaller) -> bool {
 /// `unrated_is_explicit`.
 pub fn is_explicit(indexed: Option<&str>, answered: Option<&str>, unrated_is_explicit: bool) -> bool {
     let mark = indexed.or(answered).unwrap_or("").trim();
-    if mark.eq_ignore_ascii_case(EXPLICIT_WORD) {
+    if mark.eq_ignore_ascii_case(EXPLICIT_WORD) || mark.eq_ignore_ascii_case("e") {
         return true;
     }
-    if mark.eq_ignore_ascii_case(CLEAN_WORD) {
+    if mark.eq_ignore_ascii_case(CLEAN_WORD) || mark.eq_ignore_ascii_case("c") {
         return false;
     }
     unrated_is_explicit
