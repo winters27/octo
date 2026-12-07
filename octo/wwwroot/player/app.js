@@ -181,10 +181,16 @@
       const hasMedia = Boolean(track || radio);
       const artId = track ? (track.coverArt || track.albumId || track.id) : '';
 
-      // Update ambient art glow when cover art changes
+      // Update full-bleed ambient art backdrop & color glow when cover art changes
       if (artId && artId !== ui.lastArtId) {
         ui.lastArtId = artId;
-        applyAmbientFromImage(doc, client.coverArtUrl(artId, 160));
+        const ambientUrl = client.coverArtUrl(artId, 240);
+        const ambientArt = $('ambient-art');
+        if (ambientArt && ambientUrl) {
+          ambientArt.style.backgroundImage = `url("${ambientUrl.replace(/"/g, '%22')}")`;
+          ambientArt.classList.add('has-art');
+        }
+        applyAmbientFromImage(doc, ambientUrl);
       }
 
       // Dock track info
@@ -228,22 +234,32 @@
       $('imm-repeat').classList.toggle('is-active', snap.repeat !== 'off');
       $('dock-repeat-one').hidden = snap.repeat !== 'one';
 
-      // Progress
+      // Progress & sleek custom range fill
       const dur = radio ? 0 : Math.max(0, Number(snap.duration) || 0);
       const cur = radio ? 0 : Math.max(0, Number(snap.currentTime) || 0);
       const pct = dur > 0 ? Math.min(100, (cur / dur) * 100) : 0;
-      $('dock-seek').value = String(pct);
-      $('dock-seek').disabled = !hasMedia || Boolean(radio);
+      const pctStr = `${pct.toFixed(2)}%`;
+      const dockSeek = $('dock-seek');
+      dockSeek.value = String(pct);
+      dockSeek.style.setProperty('--range-pct', pctStr);
+      dockSeek.disabled = !hasMedia || Boolean(radio);
       $('dock-elapsed').textContent = radio ? 'LIVE' : fmtTime(cur);
       $('dock-duration').textContent = radio ? '' : fmtTime(dur);
+      const mobileProg = $('dock-mobile-progress-fill');
+      if (mobileProg) mobileProg.style.width = pctStr;
 
-      $('imm-seek').value = String(pct);
-      $('imm-seek').disabled = !hasMedia || Boolean(radio);
+      const immSeek = $('imm-seek');
+      immSeek.value = String(pct);
+      immSeek.style.setProperty('--range-pct', pctStr);
+      immSeek.disabled = !hasMedia || Boolean(radio);
       $('imm-elapsed').textContent = radio ? 'LIVE' : fmtTime(cur);
       $('imm-duration').textContent = radio ? '' : fmtTime(dur);
 
       // Volume & quality & queue count
-      $('dock-volume').value = String(snap.muted ? 0 : snap.volume);
+      const volVal = snap.muted ? 0 : snap.volume;
+      const dockVol = $('dock-volume');
+      dockVol.value = String(volVal);
+      dockVol.style.setProperty('--range-pct', `${Math.round(volVal * 100)}%`);
       $('dock-mute').innerHTML = `<svg class="ic"><use href="#${snap.muted || snap.volume === 0 ? 'pi-volume-mute' : 'pi-volume'}"/></svg>`;
       $('dock-quality').textContent = snap.quality?.shortLabel || 'Original';
       const qBadge = $('dock-queue-count');
@@ -263,13 +279,16 @@
       $('imm-codec-badge').textContent = codec;
 
       const immArt = $('imm-art');
+      const immBgArt = $('imm-bg-art');
       const bigArtUrl = artId ? client.coverArtUrl(artId, 600) : '';
       if (bigArtUrl && immArt.dataset.artUrl !== bigArtUrl) {
         immArt.dataset.artUrl = bigArtUrl;
         immArt.innerHTML = `<img src="${esc(bigArtUrl)}" alt="" onerror="this.remove()" />`;
+        if (immBgArt) immBgArt.style.backgroundImage = `url("${bigArtUrl.replace(/"/g, '%22')}")`;
       } else if (!bigArtUrl && immArt.dataset.artUrl) {
         immArt.dataset.artUrl = '';
         immArt.innerHTML = '<svg class="ic"><use href="#pi-note"/></svg>';
+        if (immBgArt) immBgArt.style.backgroundImage = '';
       }
 
       if (track) {
@@ -364,6 +383,7 @@
         <article class="album-card" data-open-album="${esc(album.id)}">
           <div class="album-art-box">
             ${art}
+            <span class="album-art-scrim" aria-hidden="true"></span>
             <button type="button" class="album-card-play" data-play-album="${esc(album.id)}" aria-label="Play ${esc(album.name || album.title)}">
               <svg class="ic"><use href="#pi-play"/></svg>
             </button>
@@ -378,9 +398,12 @@
       const isPlaying = playingId === song.id;
       const loved = Boolean(song.starred);
       const sub = [song.artist, song.album].filter(Boolean).join(' · ');
+      const numCell = isPlaying
+        ? '<span class="eq-bars" aria-label="Playing"><i></i><i></i><i></i></span>'
+        : esc(song.track || (idx + 1));
       return `
         <div class="track-row${isPlaying ? ' is-playing' : ''}" data-song-id="${esc(song.id)}" data-song-idx="${idx}">
-          ${showNumber ? `<span class="track-num">${esc(song.track || (idx + 1))}</span>` : ''}
+          ${showNumber ? `<span class="track-num">${numCell}</span>` : ''}
           ${showThumb ? `<div class="track-thumb">${artImgTag(song.coverArt || song.albumId || song.id, 96)}</div>` : ''}
           <div class="track-main">
             <div class="track-title">${esc(song.title || 'Untitled')}</div>
@@ -457,22 +480,36 @@
             </div>
           </header>`;
 
-        const renderShelf = (title, albums, sortKey) => {
+        const renderShelf = (title, subtitle, albums, sortKey, barClass = '') => {
           if (!albums.length) return '';
           return `
             <section class="shelf">
               <div class="shelf-head">
-                <h2>${esc(title)}</h2>
+                <div class="shelf-head-left">
+                  <div class="shelf-title-row">
+                    <span class="shelf-bar${barClass ? ` ${barClass}` : ''}" aria-hidden="true"></span>
+                    <h2>${esc(title)}</h2>
+                  </div>
+                  <div class="shelf-sub">${esc(subtitle)}</div>
+                </div>
                 <button type="button" class="shelf-link" data-open-albums-sort="${esc(sortKey)}">See all</button>
               </div>
-              <div class="album-grid">${albums.slice(0, 6).map(albumCardHtml).join('')}</div>
+              <div class="carousel-wrap">
+                <button type="button" class="carousel-arrow prev" data-carousel-dir="-1" aria-label="Scroll left">
+                  <svg class="ic"><use href="#pi-chev-left"/></svg>
+                </button>
+                <div class="carousel-track">${albums.slice(0, 12).map(albumCardHtml).join('')}</div>
+                <button type="button" class="carousel-arrow next" data-carousel-dir="1" aria-label="Scroll right">
+                  <svg class="ic"><use href="#pi-chev-right"/></svg>
+                </button>
+              </div>
             </section>`;
         };
 
         const shelves = [
-          renderShelf('Recently added', newest, 'newest'),
-          renderShelf('Jump back in', recent, 'recent'),
-          renderShelf('Most played', frequent, 'frequent'),
+          renderShelf('Recently added', 'Fresh arrivals in your library', newest, 'newest', ''),
+          renderShelf('Jump back in', 'Albums you were listening to', recent, 'recent', 'bar-sky'),
+          renderShelf('Most played', 'Your heavy rotation favorites', frequent, 'frequent', 'bar-amber'),
         ].filter(Boolean).join('');
 
         if (!shelves) {
@@ -549,9 +586,12 @@
           return prefix + trackRowHtml(s, idx, { showThumb: false, showNumber: true });
         }).join('');
 
+        const heroArtUrl = client.coverArtUrl(artId, 500);
+        const heroBg = heroArtUrl ? `<div class="detail-hero-bg" style="background-image:url('${esc(heroArtUrl)}')" aria-hidden="true"></div>` : '';
         $('main-stage').innerHTML = `
           <button type="button" class="back-btn" data-go-back="albums"><svg class="ic"><use href="#pi-back"/></svg>Back</button>
           <section class="detail-hero">
+            ${heroBg}
             <div class="detail-art">${artImgTag(artId, 500)}</div>
             <div class="detail-info">
               <div class="detail-eyebrow">Album</div>
@@ -609,10 +649,13 @@
         const artist = await client.getArtist(artistId);
         if (!artist) { setError('Artist not found.'); return; }
         const albums = artist.album || [];
+        const artistArtUrl = artist.coverArt ? client.coverArtUrl(artist.coverArt, 400) : '';
+        const artistHeroBg = artistArtUrl ? `<div class="detail-hero-bg" style="background-image:url('${esc(artistArtUrl)}')" aria-hidden="true"></div>` : '';
         $('main-stage').innerHTML = `
           <button type="button" class="back-btn" data-go-back="artists"><svg class="ic"><use href="#pi-back"/></svg>Artists</button>
           <section class="detail-hero">
-            <div class="detail-art" style="border-radius:50%">${artist.coverArt ? artImgTag(artist.coverArt, 400) : `<span style="font-size:56px;font-weight:700">${esc(initials(artist.name))}</span>`}</div>
+            ${artistHeroBg}
+            <div class="detail-art" style="border-radius:50%">${artist.coverArt ? artImgTag(artist.coverArt, 400) : `<span style="font-size:56px;font-weight:800">${esc(initials(artist.name))}</span>`}</div>
             <div class="detail-info">
               <div class="detail-eyebrow">Artist</div>
               <h1>${esc(artist.name)}</h1>
@@ -662,9 +705,12 @@
         const songs = pl.entry || [];
         ui.detailSongs = songs;
         const rows = songs.map((s, idx) => trackRowHtml(s, idx, { showThumb: true, showNumber: true })).join('');
+        const plArtUrl = pl.coverArt ? client.coverArtUrl(pl.coverArt, 400) : '';
+        const plHeroBg = plArtUrl ? `<div class="detail-hero-bg" style="background-image:url('${esc(plArtUrl)}')" aria-hidden="true"></div>` : '';
         $('main-stage').innerHTML = `
           <button type="button" class="back-btn" data-go-back="playlists"><svg class="ic"><use href="#pi-back"/></svg>Playlists</button>
           <section class="detail-hero">
+            ${plHeroBg}
             <div class="detail-art">${pl.coverArt ? artImgTag(pl.coverArt, 400) : '<svg class="ic" style="width:56px;height:56px"><use href="#pi-playlist"/></svg>'}</div>
             <div class="detail-info">
               <div class="detail-eyebrow">Playlist${pl.owner ? ` · ${esc(pl.owner)}` : ''}</div>
@@ -1093,6 +1139,16 @@
 
     // Stage click delegation
     $('main-stage')?.addEventListener('click', async ev => {
+      const carBtn = ev.target.closest('[data-carousel-dir]');
+      if (carBtn) {
+        const track = carBtn.closest('.carousel-wrap')?.querySelector('.carousel-track');
+        if (track) {
+          const dir = Number(carBtn.dataset.carouselDir) || 1;
+          track.scrollBy({ left: dir * 540, behavior: 'smooth' });
+        }
+        return;
+      }
+
       const playAlbum = ev.target.closest('[data-play-album]');
       if (playAlbum) {
         ev.stopPropagation();

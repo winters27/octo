@@ -10,11 +10,10 @@
   <link rel="stylesheet" href="/player/player.css" />
 </head>
 <body>
-  <!-- Dynamic Afterglow ambient layer tinted from current cover art -->
+  <!-- Cadence-inspired obsidian atmosphere: blurred album art wash + masked teal aurora -->
   <div class="ambient" aria-hidden="true">
-    <span class="ambient-orb orb-1"></span>
-    <span class="ambient-orb orb-2"></span>
-    <span class="ambient-orb orb-3"></span>
+    <div class="ambient-art" id="ambient-art"></div>
+    <div class="ambient-aurora"></div>
   </div>
 
   <!-- Inline crisp Phosphor-inspired SVG icon sprite (zero external network loads) -->
@@ -44,6 +43,8 @@
     <symbol id="pi-back" viewBox="0 0 256 256"><path d="M224,128a8,8,0,0,1-8,8H59.31l58.35,58.34a8,8,0,0,1-11.32,11.32l-72-72a8,8,0,0,1,0-11.32l72-72a8,8,0,0,1,11.32,11.32L59.31,120H216A8,8,0,0,1,224,128Z"/></symbol>
     <symbol id="pi-note" viewBox="0 0 256 256"><path d="M210.3,56.34l-80-24A8,8,0,0,0,120,40V148.26A48,48,0,1,0,136,184V98.75l69.7,20.91A8,8,0,0,0,216,112V64A8,8,0,0,0,210.3,56.34ZM88,216a32,32,0,1,1,32-32A32,32,0,0,1,88,216ZM200,101.25l-64-19.2V50.75L200,70Z"/></symbol>
     <symbol id="pi-signout" viewBox="0 0 256 256"><path d="M120,216a8,8,0,0,1-8,8H48a8,8,0,0,1-8-8V40a8,8,0,0,1,8-8h64a8,8,0,0,1,0,16H56V208h56A8,8,0,0,1,120,216Zm109.66-93.66-40-40a8,8,0,0,0-11.32,11.32L204.69,120H112a8,8,0,0,0,0,16h92.69l-26.35,26.34a8,8,0,0,0,11.32,11.32l40-40A8,8,0,0,0,229.66,122.34Z"/></symbol>
+    <symbol id="pi-chev-left" viewBox="0 0 256 256"><path d="M165.66,202.34a8,8,0,0,1-11.32,11.32l-80-80a8,8,0,0,1,0-11.32l80-80a8,8,0,0,1,11.32,11.32L91.31,128Z"/></symbol>
+    <symbol id="pi-chev-right" viewBox="0 0 256 256"><path d="M181.66,133.66l-80,80a8,8,0,0,1-11.32-11.32L164.69,128,90.34,53.66a8,8,0,0,1,11.32-11.32l80,80A8,8,0,0,1,181.66,133.66Z"/></symbol>
   </svg>
 
   <!-- ══ SIGN-IN OVERLAY (Top-layer modal) ══════════════════════════════ -->
@@ -239,6 +240,9 @@
         <svg class="ic" aria-hidden="true"><use href="#pi-expand"/></svg>
       </button>
     </div>
+    <div class="dock-mobile-progress" aria-hidden="true">
+      <div class="dock-mobile-progress-fill" id="dock-mobile-progress-fill"></div>
+    </div>
   </footer>
 
   <!-- Mobile native bottom tab bar -->
@@ -268,10 +272,16 @@
   <!-- ══ SLIDE-OVER QUEUE DRAWER (--z-drawer) ═══════════════════════════ -->
   <div class="drawer-backdrop" id="queue-drawer-backdrop" hidden>
     <aside class="queue-drawer" role="dialog" aria-modal="true" aria-labelledby="queue-drawer-title">
+      <div class="drawer-handle" aria-hidden="true"><span></span></div>
       <header class="drawer-head">
-        <div>
-          <h2 id="queue-drawer-title">Up Next</h2>
-          <p class="drawer-sub" id="queue-drawer-sub">0 tracks in queue</p>
+        <div class="drawer-head-left">
+          <div class="drawer-badge" aria-hidden="true">
+            <svg class="ic"><use href="#pi-queue"/></svg>
+          </div>
+          <div>
+            <h2 id="queue-drawer-title">Up Next</h2>
+            <p class="drawer-sub" id="queue-drawer-sub">0 tracks in queue</p>
+          </div>
         </div>
         <div class="drawer-head-actions">
           <button type="button" class="btn btn-ghost btn-sm" id="queue-clear-btn">Clear</button>
@@ -286,6 +296,8 @@
 
   <!-- ══ FULL-SCREEN IMMERSIVE NOW PLAYING (--z-immersive) ══════════════ -->
   <section class="immersive" id="immersive-view" hidden role="dialog" aria-modal="true" aria-label="Now Playing">
+    <div class="imm-bg-art" id="imm-bg-art" aria-hidden="true"></div>
+    <div class="imm-bg-glow" aria-hidden="true"></div>
     <header class="imm-top">
       <button type="button" class="btn btn-ghost btn-sm" id="imm-close">
         <svg class="ic" aria-hidden="true"><use href="#pi-close"/></svg>

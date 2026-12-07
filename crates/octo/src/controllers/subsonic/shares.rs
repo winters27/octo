@@ -257,18 +257,19 @@ fn render_status_page(code: u16, heading: &str, detail: &str) -> String {
 body {{
   margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  color: #f3f1ee;
-  background: radial-gradient(circle at 20% 20%, #2d1f36 0%, #121116 55%, #09090c 100%);
+  color: #ffffff;
+  background: radial-gradient(circle at 50% 20%, rgba(52, 214, 203, 0.16) 0%, #080a0d 62%);
 }}
 .card {{
   max-width: 440px; width: 100%; padding: 36px 32px; border-radius: 20px; text-align: center;
-  background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.12);
-  backdrop-filter: blur(22px); -webkit-backdrop-filter: blur(22px);
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+  background: linear-gradient(145deg, rgba(18, 20, 25, 0.92), rgba(11, 13, 16, 0.95));
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  backdrop-filter: blur(24px); -webkit-backdrop-filter: blur(24px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 28px 72px rgba(0, 0, 0, 0.62);
 }}
-.code {{ font-size: 13px; letter-spacing: 0.14em; color: #f4a261; font-weight: 600; margin-bottom: 10px; }}
-h1 {{ margin: 0 0 10px; font-size: 24px; font-weight: 650; }}
-p {{ margin: 0; color: rgba(243, 241, 238, 0.72); line-height: 1.55; font-size: 15px; }}
+.code {{ font-size: 13px; letter-spacing: 0.14em; color: #34d6cb; font-weight: 700; margin-bottom: 10px; }}
+h1 {{ margin: 0 0 10px; font-size: 24px; font-weight: 750; }}
+p {{ margin: 0; color: rgba(255, 255, 255, 0.66); line-height: 1.55; font-size: 15px; }}
 </style>
 </head>
 <body>
@@ -374,12 +375,12 @@ fn render_player_page(
 <style>
 :root {{
   color-scheme: dark;
-  --accent: #f4a261;
-  --accent-soft: rgba(244, 162, 97, 0.18);
-  --surface: rgba(255, 255, 255, 0.06);
-  --border: rgba(255, 255, 255, 0.12);
-  --text: #f5f3ef;
-  --muted: rgba(245, 243, 239, 0.64);
+  --accent: #34d6cb;
+  --accent-soft: rgba(52, 214, 203, 0.15);
+  --surface: rgba(16, 18, 23, 0.78);
+  --border: rgba(255, 255, 255, 0.09);
+  --text: #ffffff;
+  --muted: rgba(255, 255, 255, 0.64);
 }}
 * {{ box-sizing: border-box; }}
 body {{
@@ -387,24 +388,26 @@ body {{
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   color: var(--text);
   background:
-    radial-gradient(circle at 15% 15%, rgba(231, 111, 81, 0.22), transparent 46%),
-    radial-gradient(circle at 85% 20%, rgba(138, 92, 246, 0.20), transparent 48%),
-    linear-gradient(180deg, #131218 0%, #0a0a0e 100%);
+    radial-gradient(50% 42% at 50% 10%, rgba(52, 214, 203, 0.20), transparent 72%),
+    radial-gradient(40% 40% at 85% 22%, rgba(96, 178, 255, 0.14), transparent 68%),
+    #080a0d;
 }}
 .shell {{
-  max-width: 720px; margin: 0 auto; border-radius: 24px; overflow: hidden;
-  background: var(--surface); border: 1px solid var(--border);
-  backdrop-filter: blur(26px); -webkit-backdrop-filter: blur(26px);
-  box-shadow: 0 28px 80px rgba(0, 0, 0, 0.55);
+  max-width: 720px; margin: 0 auto; border-radius: 22px; overflow: hidden;
+  background: linear-gradient(145deg, rgba(19, 21, 26, 0.86), rgba(11, 13, 16, 0.92));
+  border: 1px solid var(--border);
+  backdrop-filter: blur(28px) saturate(180%); -webkit-backdrop-filter: blur(28px) saturate(180%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 32px 90px rgba(0, 0, 0, 0.68);
 }}
 .hero {{
-  display: flex; gap: 22px; padding: 26px; align-items: center;
+  display: flex; gap: 22px; padding: 28px; align-items: center;
   border-bottom: 1px solid var(--border);
 }}
 .art {{
-  width: 120px; height: 120px; border-radius: 16px; flex-shrink: 0;
-  background: linear-gradient(135deg, rgba(244,162,97,0.3), rgba(138,92,246,0.3));
-  border: 1px solid rgba(255,255,255,0.14); overflow: hidden;
+  width: 128px; height: 128px; border-radius: 16px; flex-shrink: 0;
+  background: linear-gradient(135deg, rgba(52, 214, 203, 0.24), rgba(96, 178, 255, 0.24));
+  border: 1.5px solid rgba(255, 255, 255, 0.14); overflow: hidden;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
   display: grid; place-items: center; font-size: 38px; color: rgba(255,255,255,0.75);
 }}
 .art img {{ width: 100%; height: 100%; object-fit: cover; display: block; }}
@@ -428,23 +431,26 @@ button {{
   cursor: pointer; transition: background 120ms ease, transform 120ms ease;
 }}
 button:hover {{ background: rgba(255,255,255,0.14); }}
-button.primary {{ background: var(--accent); color: #16110d; border-color: transparent; padding: 9px 22px; }}
-button.primary:hover {{ background: #f7b278; }}
+button.primary {{
+  background: #ededed; color: #141619; border-color: transparent; padding: 9px 24px; font-weight: 700;
+  box-shadow: 0 0 0 1px rgba(0,0,0,0.5), 0 0 18px rgba(255,255,255,0.14), inset 0 1px 0.5px rgba(255,255,255,0.95);
+}}
+button.primary:hover {{ background: #ffffff; }}
 ul.tracks {{ list-style: none; margin: 0; padding: 10px 12px 14px; }}
 li.track {{
   display: flex; align-items: center; gap: 14px; padding: 11px 14px; border-radius: 12px;
   cursor: pointer; transition: background 120ms ease;
 }}
 li.track:hover {{ background: rgba(255,255,255,0.06); }}
-li.track.active {{ background: var(--accent-soft); }}
+li.track.active {{ background: var(--accent-soft); box-shadow: inset 0 0 0 1px rgba(52, 214, 203, 0.30); }}
 .num {{ width: 22px; text-align: right; color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }}
 .meta {{ flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }}
-.t-title {{ font-size: 15px; font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
+.t-title {{ font-size: 15px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
 .t-artist {{ font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
 .dur {{ color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }}
 a.dl {{
-  font-size: 12px; color: var(--accent); text-decoration: none; padding: 4px 10px;
-  border-radius: 999px; border: 1px solid rgba(244, 162, 97, 0.35);
+  font-size: 12px; color: var(--accent); text-decoration: none; padding: 4px 11px; font-weight: 600;
+  border-radius: 999px; border: 1px solid rgba(52, 214, 203, 0.35);
 }}
 a.dl:hover {{ background: var(--accent-soft); }}
 @media (max-width: 560px) {{
