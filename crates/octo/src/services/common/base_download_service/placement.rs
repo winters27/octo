@@ -16,8 +16,8 @@ use octo_core::models::domain::Song;
 use octo_core::settings::DownloadSource;
 use octo_core::tagging::candidate_sources::is_various_artists;
 use octo_media::cover::cover_files;
-use octo_media::tags::KeptIdentityTags;
 use octo_media::tags::tag_writer_extras;
+use octo_media::tags::{KeptIdentityTags, TagFile, release_fact_tags};
 use tracing::{debug, error, info, warn};
 
 use super::tagging::AlbumSiblingFile;
@@ -519,13 +519,13 @@ impl BaseDownloadService {
                 HeldEnd::Later
             };
         }
-        let target = {
+        let (target, album_id) = {
             let _placing = PLACEMENT.placing(&self.staging_folder()).await;
             if !file_exists(&held.held_path) {
                 return HeldEnd::Later;
             }
             let extension = get_extension(&held.held_path);
-            let (target, made) = match &held.values {
+            let (target, made, joins) = match &held.values {
                 Some(values) => {
                     let root = if held.root.trim().is_empty() {
                         self.download_path()
@@ -549,12 +549,18 @@ impl BaseDownloadService {
                             return HeldEnd::Later;
                         }
                     };
+                    // The album folder it goes into, when its album's files are there already.
+                    let joins = filed
+                        .album_dir
+                        .clone()
+                        .filter(|_| filed.album_existed)
+                        .map(|dir| (dir, filed.values.clone()));
                     let target = if filed.settled.taken.is_some() {
                         PathHelper::resolve_unique_path(&filed.settled.path)
                     } else {
                         filed.settled.path
                     };
-                    (target, made)
+                    (target, made, joins)
                 }
                 // Held by an Octo that kept no values: the path it worked out then.
                 None => {
@@ -568,7 +574,7 @@ impl BaseDownloadService {
                         warn!("Could not make {dir} for a held file: {e}");
                         return HeldEnd::Later;
                     }
-                    (target, Vec::new())
+                    (target, Vec::new(), None)
                 }
             };
             if let Err(e) = move_off_thread(&self.staging_folder(), &held.held_path, &target).await {
@@ -581,7 +587,11 @@ impl BaseDownloadService {
             if let Some(folder) = Path::new(&held.held_path).parent() {
                 let _ = std::fs::remove_dir(folder);
             }
-            target
+            let album_id = match &joins {
+                Some((dir, values)) => join_folder_grouping(dir, values, &target),
+                None => AlbumSiblingFile::read(&target).album_id().map(str::to_string),
+            };
+            (target, album_id)
         };
         if let Err(e) = self
             .local_library
@@ -602,7 +612,7 @@ impl BaseDownloadService {
         if let Some(values) = &held.values {
             // In the pool it is for the members it still waits for; elsewhere, for everyone.
             let scope = PlacedScope::of(pool.is_some().then_some(still_for.as_slice()));
-            self.note_placed(values, &target, scope, None);
+            self.note_placed(values, &target, scope, album_id.as_deref());
         }
         info!(
             "Placed the held {} where the layout files it: {target}",
@@ -1822,6 +1832,37 @@ fn loose_tracks_of(dir: &str, values: &LayoutValues) -> Vec<String> {
         })
         .map(|file| file.to_string_lossy().into_owned())
         .collect()
+}
+
+/// The values the library server groups an album by (its release id, release date and version)
+/// of the album folder at `dir`, written onto the held file just `placed` in it, as a download
+/// that joins an album folder takes them. A held file was tagged before the files placed beside
+/// it were there: it may carry a release id they lack, or lack the one they carry, and one file
+/// grouped apart from the rest splits the album in the library server. The folder's file is the
+/// one placement takes an album's facts from. Returns the release id the file carries after.
+fn join_folder_grouping(dir: &str, values: &LayoutValues, placed: &str) -> Option<String> {
+    let own = AlbumSiblingFile::read(placed);
+    let Some(file) = folder_fact_file(dir, values, placed) else {
+        return own.album_id().map(str::to_string);
+    };
+    let folder = AlbumSiblingFile::read(&file);
+    if folder.grouping() == own.grouping() {
+        return own.album_id().map(str::to_string);
+    }
+    let written = TagFile::open(placed).and_then(|mut tags| {
+        release_fact_tags::tidy(&mut tags, false, folder.grouping());
+        tags.save()
+    });
+    match written {
+        Ok(()) => {
+            info!("{placed} takes the album grouping of {file}, the album folder it joined");
+            folder.album_id().map(str::to_string)
+        }
+        Err(e) => {
+            warn!("Could not write the album grouping of {file} onto the held {placed}: {e}");
+            own.album_id().map(str::to_string)
+        }
+    }
 }
 
 /// One audio file of the album folder at `dir`, never the song's own `landed` file, to read the
