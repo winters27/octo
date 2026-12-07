@@ -955,9 +955,6 @@ impl FamilyPool {
                 let link_path = Path::new(&link_owned);
                 let pool_file = Path::new(&pool_owned);
                 if is_symlink_to_pool(link_path, &pool_owned) {
-                    if !pause.is_zero() {
-                        std::thread::sleep(pause);
-                    }
                     let disk_has_other = other_names.iter().any(|name| {
                         is_symlink_to_pool(Path::new(&places.under(name, &relative)), &pool_owned)
                     });
@@ -996,6 +993,10 @@ impl FamilyPool {
                                 .collect()
                         })
                         .unwrap_or_default();
+
+                    if !pause.is_zero() {
+                        std::thread::sleep(pause);
+                    }
 
                     if sole_owner {
                         // Materialize cover symlinks BEFORE moving `pool_file` out of the pool
@@ -1640,9 +1641,10 @@ impl FamilyPool {
     /// empty), on a blocking thread.
     async fn remove_link_claimed(&self, pool_path: &str, name: &str) {
         let (places, name, path) = (self.places(), name.to_string(), pool_path.to_string());
+        let copy_quarantine = (self.mode() == LinkMode::Copy).then(|| Arc::clone(&self.quarantine));
         let removed = on_disk(move || {
             let companions = companions(&path);
-            remove_member_link(&places, &name, &path, &companions);
+            remove_member_link(&places, &name, &path, &companions, copy_quarantine.as_deref());
         })
         .await;
         if let Err(e) = removed {
@@ -1737,7 +1739,7 @@ impl FamilyPool {
             }
             for user in &file.refs {
                 let (places, name, pool_path) = (self.places(), self.member_name(user), path.clone());
-                let _ = on_disk(move || remove_member_link(&places, &name, &pool_path, &[])).await;
+                let _ = on_disk(move || remove_member_link(&places, &name, &pool_path, &[], None)).await;
                 if let Some(library_id) = self.family.member(user).and_then(|m| m.personal_library_id) {
                     self.library.trigger_library_scan_of(library_id).await;
                 }
@@ -2078,6 +2080,7 @@ impl FamilyPool {
             .await?;
         let moved = {
             let target = target.clone();
+            let copy_quarantine = (self.mode() == LinkMode::Copy).then(|| Arc::clone(&self.quarantine));
             on_disk(move || -> io::Result<()> {
                 let companions = companions(&path);
                 wait_before_copy(pause);
@@ -2088,7 +2091,7 @@ impl FamilyPool {
                 }
                 carry_companions(&places.staging, &companions, Path::new(&target), stays_pooled);
                 for name in &seer_names {
-                    remove_member_link(&places, name, &path, &companions);
+                    remove_member_link(&places, name, &path, &companions, copy_quarantine.as_deref());
                 }
                 if !stays_pooled && let Some(folder) = Path::new(&path).parent() {
                     remove_lonely_covers(folder);
@@ -2742,6 +2745,7 @@ impl FamilyPool {
             .ok_or_else(|| PoolError::NotInPool(pool_path.to_string()))?;
         let target = format!("{}/{KEPT_FOLDER}/{name}/{relative}", places.members);
         let (path, name) = (pool_path.to_string(), name.to_string());
+        let copy_quarantine = (self.mode() == LinkMode::Copy).then(|| Arc::clone(&self.quarantine));
         on_disk(move || -> io::Result<()> {
             let target = if Path::new(&target).exists() {
                 PathHelper::resolve_unique_path(&target)
@@ -2751,7 +2755,7 @@ impl FamilyPool {
             let companions = companions(&path);
             move_pool_file(&places.staging, Path::new(&path), Path::new(&target))?;
             carry_companions(&places.staging, &companions, Path::new(&target), false);
-            remove_member_link(&places, &name, &path, &companions);
+            remove_member_link(&places, &name, &path, &companions, copy_quarantine.as_deref());
             if let Some(folder) = Path::new(&path).parent() {
                 remove_lonely_covers(folder);
                 prune_empty(folder, Path::new(&places.pool));
@@ -3446,16 +3450,63 @@ fn make_link(staging: &Path, mode: LinkMode, pool_path: &str, link: &str, relati
 /// Removes `name`'s link to a pool file, their links to its `companions` (read before the pool
 /// file moved; never the folder's cover, which the album shares), and their album folder's cover
 /// link and folders once nothing else is in them.
-fn remove_member_link(places: &Places, name: &str, pool_path: &str, companions: &[String]) {
+///
+/// Only symlinks are unlinked directly. If a real file stands at the member path:
+/// - when `copy_quarantine` is `Some` (explicit member removal, promote, or keep-aside in
+///   [`LinkMode::Copy`]), the regular file and its sidecars are moved to trash instead of being
+///   permanently deleted;
+/// - when `copy_quarantine` is `None` (including [`LinkMode::Symlink`] and dangling-link sweeps),
+///   the real file is left untouched so a stop mid-detach can never lose the member's song.
+fn remove_member_link(
+    places: &Places,
+    name: &str,
+    pool_path: &str,
+    companions: &[String],
+    copy_quarantine: Option<&LibraryActionQuarantine>,
+) {
     let Some(relative) = places.relative(pool_path) else {
         return;
     };
     let link = places.under(name, &relative);
     let link_path = Path::new(&link);
-    if std::fs::symlink_metadata(link_path).is_ok()
-        && let Err(e) = std::fs::remove_file(link_path)
-    {
-        warn!("FAMILY could not remove {link}: {e}");
+    if let Ok(meta) = std::fs::symlink_metadata(link_path) {
+        if meta.file_type().is_symlink() {
+            if let Err(e) = std::fs::remove_file(link_path) {
+                warn!("FAMILY could not remove {link}: {e}");
+            }
+        } else if let Some(quarantine) = copy_quarantine {
+            let size = std::fs::metadata(link_path).map(|m| m.len() as i64).unwrap_or(0);
+            let file = ResolvedSongFile {
+                navidrome_id: String::new(),
+                absolute_path: link.clone(),
+                size_bytes: size,
+                title: String::new(),
+                artist: String::new(),
+                album: String::new(),
+                suffix: extension_of(&link),
+                duration_seconds: None,
+                source: PathSource::LocalMappings,
+                album_artist: None,
+                raw_path: None,
+                library_id: None,
+            };
+            let moved = quarantine.move_file_with_sidecars(
+                &file,
+                &places.members,
+                LibraryAction::Delete,
+                "family",
+                true,
+            );
+            if !moved.moved {
+                warn!(
+                    "FAMILY could not move copy-mode {link} to the trash: {}",
+                    moved.error.unwrap_or_default()
+                );
+            }
+        } else {
+            warn!("FAMILY left real file at {link} untouched (not a pool symlink)");
+            return;
+        }
     }
     for companion in companions {
         if COVER_FILES
@@ -3465,7 +3516,14 @@ fn remove_member_link(places: &Places, name: &str, pool_path: &str, companions: 
             continue;
         }
         if let Some(companion_relative) = places.relative(companion) {
-            let _ = std::fs::remove_file(places.under(name, &companion_relative));
+            let member_comp = places.under(name, &companion_relative);
+            let comp_path = Path::new(&member_comp);
+            if std::fs::symlink_metadata(comp_path)
+                .ok()
+                .is_some_and(|m| m.file_type().is_symlink())
+            {
+                let _ = std::fs::remove_file(comp_path);
+            }
         }
     }
     if let Some(folder) = link_path.parent() {

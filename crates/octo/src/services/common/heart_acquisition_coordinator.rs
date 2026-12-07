@@ -506,12 +506,9 @@ fn made_by_octo(holder: &Holder) -> bool {
     holder.heard.as_ref().is_some_and(|heard| heard.server_made)
 }
 
-/// Maximum unproven verification rounds before automatic rechecks stop and the song waits for
-/// manual verification.
+/// Maximum unproven verification rounds before automatic rechecks stop until the person plays
+/// the song.
 pub const MAX_UNPROVEN_TRIES: u32 = 3;
-
-/// Row line shown once an unproven track has exhausted automatic verification retries.
-pub const UNPROVEN_NEEDS_CHECK: &str = "Could not match after 3 tries; needs manual check";
 
 /// `known` takes what `filed`'s imitation of a play left, unless a real play is kept for them:
 /// the record Octo made or dropped, the videos tried (with those tried before), whether YouTube
@@ -7128,19 +7125,11 @@ impl HeartAcquisitionCoordinator {
                 }
                 HeardReading::NotHeard => {
                     holder.unproven_tries = holder.unproven_tries.saturating_add(1);
-                    if holder.unproven_tries >= MAX_UNPROVEN_TRIES {
-                        UNPROVEN_NEEDS_CHECK
-                    } else {
-                        NEVER_PLAYED
-                    }
+                    NEVER_PLAYED
                 }
                 HeardReading::AnotherSong => {
                     holder.unproven_tries = holder.unproven_tries.saturating_add(1);
-                    if holder.unproven_tries >= MAX_UNPROVEN_TRIES {
-                        UNPROVEN_NEEDS_CHECK
-                    } else {
-                        ANOTHER_SONG_PLAYED
-                    }
+                    ANOTHER_SONG_PLAYED
                 }
                 _ => {
                     if gate.heard.is_some() {

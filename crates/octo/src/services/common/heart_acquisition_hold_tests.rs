@@ -5078,3 +5078,62 @@ fn auto_recheckable_hold_skips_exhausted_and_busy_holds() {
     assert!(!auto_recheckable_hold(&base(MAX_UNPROVEN_TRIES, false)));
     assert!(!auto_recheckable_hold(&base(0, true)));
 }
+
+#[tokio::test]
+async fn never_played_heart_keeps_play_instruction_after_max_unproven_tries_and_play_resets_counter() {
+    let gates = HeardGates::reading(HeardReading::OnlyHeardOrMaster);
+    let rig = rig_with(&[HeartDownloadSource::Soulseek], gates);
+    let (taken, stop) = work(&rig, sources_fail_heard_lands());
+    let key = "Track:soulseek:help:NotYetProven";
+
+    assert_eq!(
+        heart_of(&rig, "brandon").await,
+        TrackOutcome::Held(WaitingFor::NotYetProven)
+    );
+    let first = rig.holds.get(key).expect("held for a play");
+    assert_eq!(first.line.as_deref(), Some(NEVER_PLAYED));
+    assert_eq!(
+        rig.tracker.note_of("soulseek", "help").as_deref(),
+        Some(NEVER_PLAYED)
+    );
+    assert_eq!(first.holders[0].unproven_tries, 1);
+
+    for attempt in 2..=MAX_UNPROVEN_TRIES {
+        let before = taken.lock().len();
+        rig.coordinator.resume_held(key);
+        until(|| taken.lock().len() > before).await;
+        until(|| !rig.coordinator.resuming.lock().contains(key)).await;
+        let record = rig.holds.get(key).expect("still held for a play");
+        assert_eq!(
+            record.line.as_deref(),
+            Some(NEVER_PLAYED),
+            "attempt {attempt} must keep the play instruction"
+        );
+        assert_eq!(
+            rig.tracker.note_of("soulseek", "help").as_deref(),
+            Some(NEVER_PLAYED),
+            "tracker row on attempt {attempt} must keep the play instruction"
+        );
+        assert_eq!(record.holders[0].unproven_tries, attempt);
+    }
+
+    let exhausted = rig.holds.get(key).expect("still held after max tries");
+    assert!(
+        !auto_recheckable_hold(&exhausted),
+        "automatic rechecks stop once MAX_UNPROVEN_TRIES is reached"
+    );
+    assert!(rig.coordinator.rechecked_holds().is_empty());
+
+    // Pause the worker so we can verify `heard_again` resets `unproven_tries` to 0 before the
+    // resumed run finishes, then let a fresh worker land the heard audio.
+    stop.cancel();
+    tokio::task::yield_now().await;
+    rig.coordinator.heard_again("help", "brandon", &heard_video());
+    let reset = rig.holds.get(key).expect("hold kept until worker resumes it");
+    assert_eq!(reset.holders[0].unproven_tries, 0);
+    assert!(auto_recheckable_hold(&reset));
+
+    let (_after_play, stop_after) = work(&rig, sources_fail_heard_lands());
+    until(|| rig.holds.snapshot().is_empty()).await;
+    stop_after.cancel();
+}

@@ -78,7 +78,7 @@ pub struct Holder {
     /// known.
     pub shim_video: Option<String>,
     /// How many full verification rounds ended unproven for this person without a match; once at
-    /// `MAX_UNPROVEN_TRIES`, automatic rechecks stop and the song waits for manual verification.
+    /// `MAX_UNPROVEN_TRIES`, automatic rechecks stop until the person plays the song.
     pub unproven_tries: u32,
 }
 
