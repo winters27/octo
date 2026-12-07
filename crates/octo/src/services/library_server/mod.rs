@@ -2429,6 +2429,22 @@ impl LocalUpstream for LibraryServer {
             Ok(None) => return None,
             Err(reply) => return Some(reply.into_response()),
         };
+        if etag_matches_if_none_match(headers, &art.etag) {
+            let mut resp = Response::new(Body::empty());
+            *resp.status_mut() = StatusCode::NOT_MODIFIED;
+            let out = resp.headers_mut();
+            if let Ok(val) = HeaderValue::from_str(&art.last_modified) {
+                out.insert(header::LAST_MODIFIED, val);
+            }
+            if let Ok(val) = HeaderValue::from_str(&art.etag) {
+                out.insert(header::ETAG, val);
+            }
+            out.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=86400"),
+            );
+            return Some(resp);
+        }
         let mut resp = Response::new(Body::from(art.bytes));
         *resp.status_mut() = StatusCode::OK;
         let out = resp.headers_mut();
@@ -2685,4 +2701,20 @@ fn map_user_data_error(fmt: &WireFormat, err: UserDataError) -> RenderedReply {
         warn!("library_server user_data error: {err}");
     }
     response::error(fmt, code, &err.to_string())
+}
+
+/// Evaluates an HTTP `If-None-Match` header against a strong entity tag per RFC 9110 §13.1.2
+/// (weak comparison: strips optional `W/` prefixes and accepts `*` or comma-separated lists).
+pub(crate) fn etag_matches_if_none_match(headers: &HeaderMap, etag: &str) -> bool {
+    let target = etag.trim().strip_prefix("W/").unwrap_or(etag.trim());
+    if target.is_empty() {
+        return false;
+    }
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .map(str::trim)
+        .any(|candidate| candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == target)
 }

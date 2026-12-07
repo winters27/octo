@@ -2066,9 +2066,15 @@ pub async fn get_cover_art(State(state): State<AppState>, req: Request) -> AppRe
         return Ok(missing_cover(&state, plain).await);
     }
 
-    // Local library: in Octo mode, serve directly from `LibraryServer` with real `Last-Modified`
-    // and `ETag` headers (or an undated stand-in when missing art).
+    // Local library: in Octo mode, use the local cover cache (with full `Last-Modified`, `ETag`,
+    // and `If-None-Match` 304 support) for sized requests, falling back to `LibraryServer` for
+    // unsized/square/uncached requests and an undated stand-in when artwork is missing.
     if state.settings.current().server.mode == octo_core::settings::ServerMode::Octo {
+        match cached_library_cover(&state, &call, &id).await {
+            Ok(picture) => return Ok(cached_cover_response(&call.incoming.headers, &picture)),
+            Err(NotKept::Unreachable) => return Ok(serve_placeholder(&state, false).await),
+            Err(NotKept::Ask) => {}
+        }
         if let Some(response) = call.proxy.relay_cover_art(&call.parameters).await {
             return Ok(response);
         }
@@ -2168,6 +2174,63 @@ async fn cached_library_cover(
     cache
         .cover(id, size, move |side| fetch_library_cover(proxy, parameters, side))
         .await
+}
+
+/// Builds a cover art HTTP response from a `LocalCoverCache` hit with strong `ETag`,
+/// `Last-Modified`, `Cache-Control`, and `304 Not Modified` handling for `If-None-Match`.
+fn cached_cover_response(headers: &axum::http::HeaderMap, picture: &CoverPicture) -> Response {
+    use sha2::{Digest, Sha256};
+
+    let digest = Sha256::digest(picture.bytes.as_slice());
+    let etag = format!(
+        "\"{:x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}\"",
+        picture.bytes.len(),
+        digest[0],
+        digest[1],
+        digest[2],
+        digest[3],
+        digest[4],
+        digest[5],
+        digest[6],
+        digest[7]
+    );
+    let last_modified = httpdate::fmt_http_date(picture.last_modified);
+
+    if crate::services::library_server::etag_matches_if_none_match(headers, &etag) {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::NOT_MODIFIED;
+        let out = resp.headers_mut();
+        if let Ok(val) = HeaderValue::from_str(&last_modified) {
+            out.insert(header::LAST_MODIFIED, val);
+        }
+        if let Ok(val) = HeaderValue::from_str(&etag) {
+            out.insert(header::ETAG, val);
+        }
+        out.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=86400"),
+        );
+        return resp;
+    }
+
+    let mut resp = Response::new(Body::from(picture.bytes.as_ref().clone()));
+    *resp.status_mut() = StatusCode::OK;
+    let out = resp.headers_mut();
+    out.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(picture.content_type),
+    );
+    if let Ok(val) = HeaderValue::from_str(&last_modified) {
+        out.insert(header::LAST_MODIFIED, val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&etag) {
+        out.insert(header::ETAG, val);
+    }
+    out.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=86400"),
+    );
+    resp
 }
 
 /// A library cover from Navidrome at `side`, as the cover cache keeps it.

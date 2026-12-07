@@ -171,9 +171,19 @@ impl RootFs for DiskFs {
         let mut entries = Vec::new();
         for entry in fs::read_dir(self.abs(dir))? {
             let entry = entry?;
+            let ft = entry.file_type().ok();
+            let kind = ft.map(kind_of);
+            // Collect inline metadata inside the same directory-listing worker for non-symlinks.
+            // On Windows, `FindNextFileW` already provides size/mtime; on Linux, batching stat per
+            // folder avoids 100k+ individual async permit + spawn_blocking hops during walks.
+            let stat = match kind {
+                Some(FsKind::File | FsKind::Dir) => entry.metadata().ok().map(|m| to_stat(&m)),
+                _ => None,
+            };
             entries.push(FsEntry {
                 name: LibPath::from_os(&entry.file_name()),
-                kind: entry.file_type().ok().map(kind_of),
+                kind,
+                stat,
             });
         }
         Ok(entries)

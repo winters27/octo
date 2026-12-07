@@ -20,6 +20,10 @@ use crate::services::i_download_service::DirectStreamInfo;
 
 use super::query::ResolvedSongFile;
 
+/// Streaming chunk buffer for direct disk audio playback (reduces per-chunk blocking pool hops
+/// by 32x versus `ReaderStream`'s default 4 KB buffer).
+const DIRECT_STREAM_BUFFER_BYTES: usize = 128 * 1024;
+
 /// Serves an audio file directly from disk with HTTP Range (`206` / `416`), `If-Range`,
 /// `ETag`, `Last-Modified`, `Accept-Ranges: bytes`, `HEAD` empty-body headers, and optional
 /// `Content-Disposition: attachment` for `rest/download`.
@@ -72,7 +76,10 @@ pub async fn serve_library_file(
         if from > 0 {
             file.seek(SeekFrom::Start(from)).await?;
         }
-        Body::from_stream(ReaderStream::new(file.take(count)))
+        Body::from_stream(ReaderStream::with_capacity(
+            file.take(count),
+            DIRECT_STREAM_BUFFER_BYTES,
+        ))
     };
 
     let mut response = Response::new(body);
@@ -113,7 +120,7 @@ pub async fn open_library_audio_stream(resolved: &ResolvedSongFile) -> std::io::
     let length = file.metadata().await?.len();
     let content_type = content_type_for_file(&resolved.path.to_string_lossy()).to_string();
     Ok(DirectStreamInfo {
-        audio_stream: Box::pin(ReaderStream::new(file)),
+        audio_stream: Box::pin(ReaderStream::with_capacity(file, DIRECT_STREAM_BUFFER_BYTES)),
         content_type,
         content_length: Some(length),
         quality: Some("octo-library-raw".to_string()),

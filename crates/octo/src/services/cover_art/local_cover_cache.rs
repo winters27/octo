@@ -67,6 +67,7 @@ pub enum NotKept {
 pub struct CoverPicture {
     pub bytes: Arc<Vec<u8>>,
     pub content_type: &'static str,
+    pub last_modified: SystemTime,
 }
 
 /// The cache's size limit in bytes, read at every use; 0 turns the cache off.
@@ -184,12 +185,15 @@ impl LocalCoverCache {
         let key = key_of(id);
         let cut_key = format!("{key}@{size}");
         if let Some(cut) = self.inner.cuts.get(&cut_key, Instant::now()) {
+            let last_modified = self.stored_time(&key);
             return Ok(CoverPicture {
                 bytes: cut,
                 content_type: "image/jpeg",
+                last_modified,
             });
         }
         let master = self.master(id, &key, fetch).await?;
+        let last_modified = self.stored_time(&key);
         let Some((width, height)) = cover_image::measure(&master) else {
             return Err(NotKept::Ask);
         };
@@ -201,6 +205,7 @@ impl LocalCoverCache {
             return Ok(CoverPicture {
                 content_type: cover_image::mime_type(&master),
                 bytes: master,
+                last_modified,
             });
         }
         let cut = tokio::task::spawn_blocking(move || cover_image::shrink_to(&master, size, CUT_QUALITY))
@@ -213,7 +218,18 @@ impl LocalCoverCache {
         Ok(CoverPicture {
             bytes: cut,
             content_type: "image/jpeg",
+            last_modified,
         })
+    }
+
+    fn stored_time(&self, key: &str) -> SystemTime {
+        self.inner
+            .index
+            .lock()
+            .entries
+            .get(key)
+            .map(|kept| kept.stored)
+            .unwrap_or_else(SystemTime::now)
     }
 
     /// Fetches the cover `id` in the background unless a copy is kept, at most [`WARM_AT_ONCE`]

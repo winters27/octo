@@ -7,10 +7,12 @@
 //! `ETag` headers; missing artwork returns `None` so callers can answer with a stand-in that
 //! carries no `Last-Modified` header and is never cached as real art.
 
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
+use lofty::config::{ParseOptions, ParsingMode};
 use lofty::file::TaggedFileExt;
 use lofty::picture::PictureType;
 use octo_media::cover::cover_image;
@@ -110,8 +112,30 @@ fn read_embedded_from_target(target: &CoverTarget) -> Option<(Vec<u8>, PathBuf)>
 }
 
 fn read_embedded_picture(path: &Path) -> Option<Vec<u8>> {
-    if !path.is_file() {
-        return None;
+    // Fast path: 64 KB buffered reader + `read_properties(false)` skips audio-frame decoding and
+    // unbuffered syscalls when extracting only embedded artwork.
+    if let Ok(file) = std::fs::File::open(path) {
+        let reader = BufReader::with_capacity(64 * 1024, file);
+        let options = ParseOptions::new()
+            .parsing_mode(ParsingMode::Relaxed)
+            .read_properties(false)
+            .read_cover_art(true);
+        if let Ok(probe) = lofty::probe::Probe::new(reader)
+            .options(options)
+            .guess_file_type()
+            && let Ok(tagged) = probe.read()
+            && let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag())
+        {
+            let pictures = tag.pictures();
+            if let Some(chosen) = pictures
+                .iter()
+                .find(|p| p.pic_type() == PictureType::CoverFront)
+                .or_else(|| pictures.first())
+                && !chosen.data().is_empty()
+            {
+                return Some(chosen.data().to_vec());
+            }
+        }
     }
     if let Ok(file) = TagFile::open(path)
         && let Some(picture) = front_cover(&file)
@@ -119,15 +143,7 @@ fn read_embedded_picture(path: &Path) -> Option<Vec<u8>> {
     {
         return Some(picture.data);
     }
-    let tagged = lofty::read_from_path(path).ok()?;
-    let tag = tagged.primary_tag().or_else(|| tagged.first_tag())?;
-    let pictures = tag.pictures();
-    let chosen = pictures
-        .iter()
-        .find(|p| p.pic_type() == PictureType::CoverFront)
-        .or_else(|| pictures.first())?;
-    let data = chosen.data();
-    (!data.is_empty()).then(|| data.to_vec())
+    None
 }
 
 fn read_sidecar_from_target(target: &CoverTarget) -> Option<(Vec<u8>, PathBuf)> {
@@ -149,7 +165,12 @@ fn read_sidecar_from_target(target: &CoverTarget) -> Option<(Vec<u8>, PathBuf)> 
             }
         }
     }
-    // Fallback to standard cover filenames on disk.
+    // When the folder's image list was indexed during scan, trust it instead of issuing 16
+    // sequential stat() probes per coverless album (especially costly on NAS/cloud mounts).
+    if target.folder_indexed {
+        return None;
+    }
+    // Fallback to standard cover filenames on disk for unindexed folders.
     for name in FALLBACK_SIDECAR_NAMES {
         let candidate = dir.join(name);
         if candidate.is_file()

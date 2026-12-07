@@ -33,7 +33,12 @@ use super::state::{Breaker, LibraryStateCell, WatchCell};
 use crate::services::gate::gated_fs::{DirEntryInfo, EntryKind, FileStat, RootDir};
 
 /// The block size reads are served in: one counted call per block.
-pub const BLOCK_BYTES: usize = 32 * 1024;
+pub const BLOCK_BYTES: usize = 64 * 1024;
+
+/// Maximum number of cached blocks kept per open `CountedFile` (8 x 64 KB = 512 KB cap).
+/// Prevents repeated head/tail/head block eviction when tag parsers probe EOF trailers and seek
+/// back to headers on FLAC, MP3, Ogg, and MP4 files.
+const CACHE_BLOCKS: usize = 8;
 
 /// Abandoned parses in total before every container's reads stop until restart.
 pub const ABANDONED_PARSE_CAP: usize = 4;
@@ -370,8 +375,9 @@ impl CallCtx {
             budget: self.budget.clone(),
             len,
             pos: 0,
-            block: Vec::new(),
-            block_at: 0,
+            cache: Vec::new(),
+            active_idx: None,
+            lru_tick: 0,
         })
     }
 
@@ -394,16 +400,24 @@ impl CallCtx {
     }
 }
 
-/// A file read in counted blocks of [`BLOCK_BYTES`]: each block the parse asks for is one call
-/// under the watchdog; once the parse deadline passed, reads fail.
+struct CachedBlock {
+    start: u64,
+    data: Vec<u8>,
+    last_used: u64,
+}
+
+/// A file read in counted blocks of [`BLOCK_BYTES`] with a bounded LRU cache of [`CACHE_BLOCKS`]
+/// reusable buffers: each cache miss is one call under the watchdog; once the parse deadline
+/// passes, reads fail.
 pub struct CountedFile {
     file: Box<dyn FsFile>,
     events: mpsc::UnboundedSender<Event>,
     budget: ParseBudget,
     len: u64,
     pos: u64,
-    block: Vec<u8>,
-    block_at: u64,
+    cache: Vec<CachedBlock>,
+    active_idx: Option<usize>,
+    lru_tick: u64,
 }
 
 impl CountedFile {
@@ -415,12 +429,49 @@ impl CountedFile {
         result
     }
 
-    fn load(&mut self, at: u64) -> io::Result<()> {
+    fn next_tick(&mut self) -> u64 {
+        self.lru_tick = self.lru_tick.wrapping_add(1);
+        self.lru_tick
+    }
+
+    fn find_or_load(&mut self, at: u64) -> io::Result<usize> {
         let start = at - at % BLOCK_BYTES as u64;
+        if let Some(idx) = self.active_idx
+            && let Some(slot) = self.cache.get(idx)
+            && slot.start == start
+        {
+            return Ok(idx);
+        }
+        if let Some(idx) = self.cache.iter().position(|b| b.start == start) {
+            let tick = self.next_tick();
+            self.cache[idx].last_used = tick;
+            self.active_idx = Some(idx);
+            return Ok(idx);
+        }
+
+        // Reuse the least-recently-used buffer once the cache is full to avoid churn.
+        let mut recycle = if self.cache.len() >= CACHE_BLOCKS {
+            let victim = self
+                .cache
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, b)| b.last_used)
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            let mut buf = std::mem::take(&mut self.cache[victim].data);
+            buf.resize(BLOCK_BYTES, 0);
+            Some((victim, buf))
+        } else {
+            None
+        };
+
         let _ = self.events.send(Event::Start(CallKind::Read, Instant::now()));
         let result = (|| -> io::Result<Vec<u8>> {
             self.file.seek(SeekFrom::Start(start))?;
-            let mut block = vec![0u8; BLOCK_BYTES];
+            let mut block = recycle
+                .as_mut()
+                .map(|(_, b)| std::mem::take(b))
+                .unwrap_or_else(|| vec![0u8; BLOCK_BYTES]);
             let mut filled = 0;
             while filled < BLOCK_BYTES {
                 let read = self.file.read(&mut block[filled..])?;
@@ -433,9 +484,37 @@ impl CountedFile {
             Ok(block)
         })();
         let _ = self.events.send(Event::End(Instant::now()));
-        self.block = result?;
-        self.block_at = start;
-        Ok(())
+
+        let data = match result {
+            Ok(data) => data,
+            Err(err) => {
+                // Keep cache consistent if a recycled slot was emptied before the read failed.
+                if let Some((victim, _)) = recycle {
+                    self.cache.remove(victim);
+                    self.active_idx = None;
+                }
+                return Err(err);
+            }
+        };
+
+        let tick = self.next_tick();
+        let idx = if let Some((victim, _)) = recycle {
+            self.cache[victim] = CachedBlock {
+                start,
+                data,
+                last_used: tick,
+            };
+            victim
+        } else {
+            self.cache.push(CachedBlock {
+                start,
+                data,
+                last_used: tick,
+            });
+            self.cache.len() - 1
+        };
+        self.active_idx = Some(idx);
+        Ok(idx)
     }
 }
 
@@ -450,15 +529,13 @@ impl Read for CountedFile {
         if buf.is_empty() || self.pos >= self.len {
             return Ok(0);
         }
-        let in_block = self.pos >= self.block_at && self.pos < self.block_at + self.block.len() as u64;
-        if !in_block {
-            self.load(self.pos)?;
-            if self.block.is_empty() {
-                return Ok(0);
-            }
+        let idx = self.find_or_load(self.pos)?;
+        let slot = &self.cache[idx];
+        let offset = (self.pos - slot.start) as usize;
+        if offset >= slot.data.len() {
+            return Ok(0);
         }
-        let offset = (self.pos - self.block_at) as usize;
-        let available = &self.block[offset..];
+        let available = &slot.data[offset..];
         let count = available.len().min(buf.len());
         buf[..count].copy_from_slice(&available[..count]);
         self.pos += count as u64;
@@ -959,6 +1036,7 @@ fn dir_entries_to_fs_entries(entries: Vec<DirEntryInfo>) -> Vec<FsEntry> {
                 EntryKind::Symlink => FsKind::Symlink,
                 EntryKind::Other => FsKind::Other,
             }),
+            stat: None,
         })
         .collect()
 }

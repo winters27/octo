@@ -112,6 +112,7 @@ impl RootFs for SparseFs {
         Ok(vec![FsEntry {
             name: self.path.clone(),
             kind: Some(FsKind::File),
+            stat: None,
         }])
     }
 

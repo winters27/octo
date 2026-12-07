@@ -1223,6 +1223,18 @@ impl Scanner {
         let listing_seq = self.witness_tracker().map_or(0, |t| t.seq());
 
         // Listing.
+        let mount_facts = self.mount_facts().await;
+        let mut walk_skips = readers.skips.clone();
+        if walk_skips.watch
+            && let Some(ref facts) = mount_facts
+            && !facts.supports_local_watch()
+        {
+            tracing::debug!(
+                "own library: skipping per-folder watches on {} mount",
+                facts.fs_type
+            );
+            walk_skips.watch = false;
+        }
         let state = self.inner.state.clone();
         let on_files = move |count: u64| {
             state.update(|s| {
@@ -1233,7 +1245,7 @@ impl Scanner {
         };
         let listing = match walk::walk(
             &self.inner.seam,
-            &readers.skips,
+            &walk_skips,
             &targets,
             settings.effective_scan_threads(),
             cancel,
@@ -1315,7 +1327,9 @@ impl Scanner {
             .filter(|row| !row.track_pid.is_empty())
             .map(|row| row.track_pid.clone())
             .collect();
-        let inodes_kept = self.mount_keeps_inodes().await;
+        let inodes_kept = mount_facts
+            .as_ref()
+            .is_some_and(|facts| facts.inodes_kept_across_renames);
         let mut jobs: Vec<ReadJob> = Vec::new();
         let new_paths: Vec<(&LibPath, &FsStat)> = listing
             .files
@@ -1724,13 +1738,12 @@ impl Scanner {
         })
     }
 
-    async fn mount_keeps_inodes(&self) -> bool {
+    async fn mount_facts(&self) -> Option<super::seam_types::MountFacts> {
         let seam = Arc::clone(&self.inner.seam);
         seam.run(SlotClass::Pass, false, |ctx| ctx.mount_facts())
             .await
             .ok()
             .and_then(Result::ok)
-            .is_some_and(|facts| facts.inodes_kept_across_renames)
     }
 
     async fn counts(&self) -> Result<super::state::Counts, PassError> {
@@ -1911,6 +1924,7 @@ impl Scanner {
         let mut running = FuturesUnordered::new();
         let mut finished: BTreeMap<usize, (ReadJob, Result<ReadFile, ReadFailure>)> = BTreeMap::new();
         let mut next_commit = 0usize;
+        let mut batches_committed = 0usize;
         let out = Arc::new(Mutex::new(BatchOut::default()));
         let mut stop: Option<SeamError> = None;
         loop {
@@ -1953,13 +1967,21 @@ impl Scanner {
             let ready = (next_commit..total)
                 .take_while(|i| finished.contains_key(i))
                 .count();
-            if ready >= BATCH {
+            // Progressive micro-batch ramp (25 -> 100 -> 500) so the first playable albums appear
+            // immediately during large cold scans while steady-state commits stay large and fast.
+            let commit_threshold = match batches_committed {
+                0 => 25,
+                1 => 100,
+                _ => BATCH,
+            };
+            if ready >= commit_threshold {
                 let batch: Vec<_> = (next_commit..next_commit + ready)
                     .map(|i| finished.remove(&i).expect("ready"))
                     .collect();
                 next_commit += ready;
                 self.commit_batch(pass, batch, readers, &shared_pids, &out)
                     .await?;
+                batches_committed += 1;
             }
         }
         // Everything read commits in order, up to the first read the stop left undone.

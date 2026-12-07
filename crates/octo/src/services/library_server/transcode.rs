@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 
 use axum::body::Body;
@@ -14,7 +15,20 @@ use futures::Stream;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::process::{Child, ChildStdout, Command};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::io::ReaderStream;
+
+/// Pipe read chunk size for ffmpeg transcode stdout.
+const TRANSCODE_STREAM_BUFFER_BYTES: usize = 64 * 1024;
+
+/// Bounds concurrent ffmpeg transcode workers to protect CPU/RAM under bursty client traffic.
+static TRANSCODE_SEMAPHORE: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
+    let permits = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(4, 16);
+    Arc::new(Semaphore::new(permits))
+});
 
 use crate::services::user_data::PlayerCapRecord;
 
@@ -111,6 +125,10 @@ impl TranscodeFormat {
                 "libmp3lame".into(),
                 "-b:a".into(),
                 format!("{rate}k"),
+                "-write_xing".into(),
+                "0".into(),
+                "-flush_packets".into(),
+                "1".into(),
                 "-f".into(),
                 "mp3".into(),
             ],
@@ -119,6 +137,10 @@ impl TranscodeFormat {
                 "libopus".into(),
                 "-b:a".into(),
                 format!("{rate}k"),
+                "-application".into(),
+                "audio".into(),
+                "-flush_packets".into(),
+                "1".into(),
                 "-f".into(),
                 "ogg".into(),
             ],
@@ -127,6 +149,8 @@ impl TranscodeFormat {
                 "aac".into(),
                 "-b:a".into(),
                 format!("{rate}k"),
+                "-flush_packets".into(),
+                "1".into(),
                 "-f".into(),
                 "adts".into(),
             ],
@@ -135,10 +159,21 @@ impl TranscodeFormat {
                 "libvorbis".into(),
                 "-b:a".into(),
                 format!("{rate}k"),
+                "-flush_packets".into(),
+                "1".into(),
                 "-f".into(),
                 "ogg".into(),
             ],
-            Self::Flac => vec!["-c:a".into(), "flac".into(), "-f".into(), "flac".into()],
+            Self::Flac => vec![
+                "-c:a".into(),
+                "flac".into(),
+                "-compression_level".into(),
+                "3".into(),
+                "-flush_packets".into(),
+                "1".into(),
+                "-f".into(),
+                "flac".into(),
+            ],
         }
     }
 }
@@ -274,12 +309,30 @@ pub async fn stream_transcoded(
         return Ok(response);
     }
 
+    let permit = Arc::clone(&*TRANSCODE_SEMAPHORE)
+        .acquire_owned()
+        .await
+        .map_err(|_| std::io::Error::other("transcode concurrency semaphore closed"))?;
+
     let mut cmd = Command::new("ffmpeg");
     cmd.kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
+        .args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-probesize",
+            "131072",
+            "-analyzeduration",
+            "200000",
+            "-threads",
+            "2",
+            "-fflags",
+            "+nobuffer",
+        ]);
 
     if time_offset > 0 {
         cmd.args(["-ss", &time_offset.to_string()]);
@@ -296,8 +349,9 @@ pub async fn stream_transcoded(
         .ok_or_else(|| std::io::Error::other("ffmpeg stdout pipe unavailable"))?;
 
     let stream = ChildStdoutStream {
-        reader: ReaderStream::new(stdout),
+        reader: ReaderStream::with_capacity(stdout, TRANSCODE_STREAM_BUFFER_BYTES),
         _child: child,
+        _permit: permit,
     };
 
     let mut response = Response::new(Body::from_stream(stream));
@@ -342,6 +396,7 @@ fn insert_transcode_telemetry_headers(
 struct ChildStdoutStream {
     reader: ReaderStream<ChildStdout>,
     _child: Child,
+    _permit: OwnedSemaphorePermit,
 }
 
 impl Stream for ChildStdoutStream {

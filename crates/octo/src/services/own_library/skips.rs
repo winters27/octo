@@ -3,7 +3,7 @@
 //! and playlist extensions per version, and Octo's own folders. The watcher's filter is
 //! Navidrome's `isIgnoredPath` with Octo's folders added.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use octo_library::LibPath;
 use octo_library::rules::{NavidromeSettings, NavidromeVersion, RULE_TABLES, table_for};
@@ -65,6 +65,7 @@ pub fn audio_table(version: Option<NavidromeVersion>) -> &'static [&'static str]
 
 fn eq_fold(a: &[u8], b: &str) -> bool {
     match std::str::from_utf8(a) {
+        Ok(text) if b.is_ascii() => text.eq_ignore_ascii_case(b),
         Ok(text) => text.to_lowercase() == b.to_lowercase(),
         Err(_) => false,
     }
@@ -80,8 +81,9 @@ fn has_ext(name: &LibPath, table: &[&str]) -> bool {
     let Some(ext) = ext.strip_prefix(b".") else {
         return false;
     };
-    let ext = ext.to_ascii_lowercase();
-    table.iter().any(|known| known.as_bytes() == ext.as_slice())
+    table
+        .iter()
+        .any(|known| ext.eq_ignore_ascii_case(known.as_bytes()))
 }
 
 /// The skip rules of one root.
@@ -212,8 +214,9 @@ pub fn pattern_from_line(line: &str) -> Option<IgnorePattern> {
     if line.starts_with("\\#") || line.starts_with("\\!") {
         line.remove(0);
     }
-    let leading_dir = Regex::new(r"([^/+])/.*\*\.").expect("constant");
-    if leading_dir.is_match(&line) && !line.starts_with('/') {
+    static LEADING_DIR_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"([^/+])/.*\*\.").expect("constant"));
+    if LEADING_DIR_RE.is_match(&line) && !line.starts_with('/') {
         line.insert(0, '/');
     }
     line = line.replace('.', r"\.");
@@ -301,7 +304,7 @@ impl IgnoreStack {
 
     /// go-gitignore's `MatchesPath`: the last matching pattern decides.
     pub fn should_ignore(&self, rel: &LibPath) -> bool {
-        if rel.is_root() {
+        if rel.is_root() || (self.parent.is_none() && self.patterns.is_empty()) {
             return false;
         }
         let text = rel.display();

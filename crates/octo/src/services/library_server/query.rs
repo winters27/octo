@@ -303,6 +303,9 @@ pub struct CoverTarget {
     pub audio_path: Option<PathBuf>,
     pub folder_dir: Option<PathBuf>,
     pub folder_images: Vec<String>,
+    /// True when `folder_images` was loaded from an indexed `folder` row so cover extraction can
+    /// trust the index instead of probing 16 fallback filenames on disk for every coverless album.
+    pub folder_indexed: bool,
     pub prefer_embedded: bool,
 }
 
@@ -2097,6 +2100,7 @@ fn cover_for_song(conn: &Connection, id: &str, s_lib: &str) -> rusqlite::Result<
         audio_path: Some(file.path),
         folder_dir,
         folder_images: file.folder_images,
+        folder_indexed: true,
         prefer_embedded: file.has_cover_art,
     }))
 }
@@ -2205,6 +2209,7 @@ fn cover_for_album(
         audio_path,
         folder_dir,
         folder_images,
+        folder_indexed: true,
         prefer_embedded: false,
     }))
 }
@@ -2266,6 +2271,7 @@ fn cover_for_folder(conn: &Connection, id: &str, f_lib: &str) -> rusqlite::Resul
         audio_path: None,
         folder_dir: Some(dir),
         folder_images,
+        folder_indexed: true,
         prefer_embedded: false,
     }))
 }

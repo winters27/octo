@@ -640,6 +640,7 @@ impl RootFs for MemFs {
                     Kind::Dir => FsKind::Dir,
                     Kind::Symlink(_) => FsKind::Symlink,
                 }),
+                stat: None,
             });
         }
         Ok(entries)

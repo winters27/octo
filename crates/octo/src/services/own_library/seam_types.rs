@@ -43,6 +43,9 @@ pub struct FsEntry {
     pub name: LibPath,
     /// The kind the listing reported, when it reported one.
     pub kind: Option<FsKind>,
+    /// Inline stat metadata gathered during directory listing when available (avoids per-file
+    /// `stat` round-trips during walks). Always `None` for symlinks so link targets are resolved.
+    pub stat: Option<FsStat>,
 }
 
 /// An open file; each read and seek on it is one counted call.
@@ -57,6 +60,25 @@ pub struct MountFacts {
     /// Whether a rename keeps a file's inode (not FUSE).
     pub inodes_kept_across_renames: bool,
     pub birth_times: bool,
+}
+
+impl MountFacts {
+    /// Returns `false` for network or FUSE mounts where recursive `inotify` watches either do not
+    /// fire on remote changes or add thousands of wasted kernel/FUSE round-trips per scan.
+    pub fn supports_local_watch(&self) -> bool {
+        let fs = self.fs_type.trim().to_ascii_lowercase();
+        if fs.is_empty() {
+            return true;
+        }
+        !(fs.starts_with("fuse")
+            || fs.starts_with("cifs")
+            || fs.starts_with("smb")
+            || fs.starts_with("nfs")
+            || fs.starts_with("davfs")
+            || fs.starts_with("rclone")
+            || fs == "sshfs"
+            || fs == "9p")
+    }
 }
 
 /// One library root's filesystem, paths relative to the root.

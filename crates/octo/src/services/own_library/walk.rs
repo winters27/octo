@@ -80,6 +80,8 @@ struct Job {
     stack: Arc<IgnoreStack>,
     /// Identities of the folders above, for the symlink loop guard.
     chain: Arc<Vec<FolderId>>,
+    /// Inline stat collected by the parent folder listing, avoiding an extra `seam.stat` call.
+    own_stat: Option<FsStat>,
 }
 
 struct Folder {
@@ -116,7 +118,12 @@ async fn add_watch(seam: &RootSeam, dir: &LibPath) -> Result<(), WalkStop> {
 }
 
 async fn list_folder(seam: &RootSeam, rules: &SkipRules, job: Job) -> Result<Folder, WalkStop> {
-    let Job { dir, stack, chain } = job;
+    let Job {
+        dir,
+        stack,
+        chain,
+        own_stat,
+    } = job;
     let mut folder = Folder {
         dir: dir.clone(),
         seen: None,
@@ -127,14 +134,17 @@ async fn list_folder(seam: &RootSeam, rules: &SkipRules, job: Job) -> Result<Fol
     if rules.watch {
         add_watch(seam, &dir).await?;
     }
-    let own = match seam.stat(SlotClass::Pass, &dir).await {
-        Ok(stat) => stat,
-        Err(error) if is_not_found(&error) => return Ok(folder),
-        Err(SeamError::Io(_)) => {
-            folder.failed = true;
-            return Ok(folder);
-        }
-        Err(other) => return Err(WalkStop::Seam(other)),
+    let own = match own_stat {
+        Some(stat) => stat,
+        None => match seam.stat(SlotClass::Pass, &dir).await {
+            Ok(stat) => stat,
+            Err(error) if is_not_found(&error) => return Ok(folder),
+            Err(SeamError::Io(_)) => {
+                folder.failed = true;
+                return Ok(folder);
+            }
+            Err(other) => return Err(WalkStop::Seam(other)),
+        },
     };
     let mut entries = match seam.list(SlotClass::Pass, &dir).await {
         Ok(entries) => entries,
@@ -171,7 +181,7 @@ async fn list_folder(seam: &RootSeam, rules: &SkipRules, job: Job) -> Result<Fol
     let mut images = Vec::new();
     for entry in entries {
         let rel = dir.join(&entry.name);
-        let mut stat = None;
+        let mut stat = entry.stat;
         let linked = entry.kind == Some(FsKind::Symlink);
         let kind = match entry.kind {
             Some(kind) if kind != FsKind::Symlink => kind,
@@ -207,6 +217,7 @@ async fn list_folder(seam: &RootSeam, rules: &SkipRules, job: Job) -> Result<Fol
                 dir: rel,
                 stack: Arc::clone(&stack),
                 chain: Arc::clone(&chain_here),
+                own_stat: stat,
             });
             continue;
         }
@@ -254,6 +265,7 @@ pub async fn walk(
                 dir: start.clone(),
                 stack,
                 chain: Arc::new(Vec::new()),
+                own_stat: None,
             }),
             Ok(None) => {
                 listing.excluded.insert(start.clone());
@@ -322,15 +334,18 @@ mod zero_inode_symlink_tests {
                     FsEntry {
                         name: LibPath::from_os(std::ffi::OsStr::new("linked_album")),
                         kind: Some(FsKind::Symlink),
+                        stat: None,
                     },
                     FsEntry {
                         name: LibPath::from_os(std::ffi::OsStr::new("loop_to_root")),
                         kind: Some(FsKind::Symlink),
+                        stat: None,
                     },
                 ]),
                 "linked_album" => Ok(vec![FsEntry {
                     name: LibPath::from_os(std::ffi::OsStr::new("track.flac")),
                     kind: Some(FsKind::File),
+                    stat: None,
                 }]),
                 _ => Ok(Vec::new()),
             }
