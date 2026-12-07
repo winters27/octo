@@ -77,6 +77,7 @@ fn every_text(view: &CardView) -> Vec<String> {
         }
     }
     texts.extend(view.lines.iter().map(|line| line.text.clone()));
+    texts.extend(view.foot.clone());
     for action in &view.actions {
         texts.push(action.label.clone());
         if let Some(confirm) = &action.confirm {
@@ -425,7 +426,7 @@ fn lines_point_at_their_reports_and_other_modules_lines_read_as_sentences() {
         .collect();
     assert!(pointed.contains(&(
         Some(ReportKind::Held),
-        "4 songs look gone. Octo waits for the next full check before it marks them missing."
+        "4 songs look gone. Octo waits for the next folder check before it marks them missing. Click Check now to run one right away."
     )));
     assert!(pointed.contains(&(Some(ReportKind::Unreadable), "2 files could not be read.")));
     assert!(
@@ -801,5 +802,167 @@ fn off_library_surfaces_pool_waiting_work_and_stays_quiet_when_idle() {
     assert_eq!(
         shown.targets[0].closed_for.as_deref(),
         Some("Unavailable for 5 min")
+    );
+    assert_eq!(card.foot.as_deref(), Some("Members folder"));
+}
+
+#[test]
+fn auto_retry_transient_states_mark_card_busy() {
+    let facts = running();
+    let proven = library(Mounted::Proven);
+    for store in [
+        StoreLife::Held {
+            holder: "octo@nas".to_owned(),
+        },
+        StoreLife::TakenOver {
+            by: "octo@nas".to_owned(),
+        },
+        StoreLife::Failed {
+            error: "disk full".to_owned(),
+        },
+    ] {
+        let card = view_of(Some(&store), &proven, &facts);
+        assert!(card.busy, "{store:?} should poll while auto-retrying");
+    }
+
+    let open_err = view_of(
+        None,
+        &proven,
+        &CardFacts {
+            open_error: Some("permission denied".to_owned()),
+            ..CardFacts::default()
+        },
+    );
+    assert!(open_err.busy);
+    assert_eq!(
+        open_err.actions.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+        ["retry"]
+    );
+
+    let mut broken = library(Mounted::Proven);
+    broken.breaker = Breaker::Open { kind: CallKind::Stat };
+    let breaker_card = view_of(Some(&StoreLife::Open), &broken, &facts);
+    assert!(breaker_card.busy, "open breaker retries on its timer");
+}
+
+#[test]
+fn card_footer_matches_affected_target_when_off_and_music_root_when_on() {
+    let on = view_of(Some(&StoreLife::Open), &library(Mounted::Proven), &running());
+    assert_eq!(on.foot.as_deref(), Some("Your music folder, /music"));
+
+    let music_only = WaitingWork {
+        queue: ParkedSummary {
+            total: 1,
+            by_target: [1, 0],
+            by_origin: vec![(Some(AcquisitionOrigin::Heart), 1)],
+            settle_count: 0,
+        },
+        probe_tickets: [1, 0],
+        last_answers: [
+            LastAnswer::Wait {
+                line: "music folder offline".to_owned(),
+            },
+            LastAnswer::NoGuard,
+        ],
+        closed_ms: [60_000, 0],
+        ..WaitingWork::default()
+    };
+    let card_music = view(&CardInput {
+        enabled: false,
+        mode: Mode::Navidrome,
+        store: None,
+        db_file: "library.db",
+        library: &LibraryState::default(),
+        facts: &CardFacts::default(),
+        seam: None,
+        report_lines: &[],
+        waiting: Some(&music_only),
+        retry_seconds: 30,
+        now_ms: NOW,
+    });
+    assert_eq!(card_music.headline, "Waiting for the music folder");
+    assert_eq!(card_music.foot.as_deref(), Some("Music folder"));
+
+    let both = WaitingWork {
+        queue: ParkedSummary {
+            total: 2,
+            by_target: [1, 1],
+            by_origin: vec![(Some(AcquisitionOrigin::Heart), 2)],
+            settle_count: 0,
+        },
+        probe_tickets: [1, 1],
+        ..WaitingWork::default()
+    };
+    let card_both = view(&CardInput {
+        enabled: false,
+        mode: Mode::Navidrome,
+        store: None,
+        db_file: "library.db",
+        library: &LibraryState::default(),
+        facts: &CardFacts::default(),
+        seam: None,
+        report_lines: &[],
+        waiting: Some(&both),
+        retry_seconds: 30,
+        now_ms: NOW,
+    });
+    assert_eq!(card_both.foot.as_deref(), Some("Music and members folders"));
+
+    let store_only = WaitingWork {
+        parked_store: GateParkedStatus {
+            bad_copies: vec!["gate-parked.json.bad-1".to_owned()],
+            ..GateParkedStatus::default()
+        },
+        ..WaitingWork::default()
+    };
+    let card_config = view(&CardInput {
+        enabled: false,
+        mode: Mode::Navidrome,
+        store: None,
+        db_file: "library.db",
+        library: &LibraryState::default(),
+        facts: &CardFacts::default(),
+        seam: None,
+        report_lines: &[],
+        waiting: Some(&store_only),
+        retry_seconds: 30,
+        now_ms: NOW,
+    });
+    assert_eq!(card_config.foot.as_deref(), Some("Config folder"));
+}
+
+#[test]
+fn multi_library_disclosure_shows_only_in_navidrome_mode() {
+    let facts = CardFacts {
+        indexed_library_name: Some("Main Music".to_owned()),
+        other_library_count: 2,
+        ..running()
+    };
+    let nav = view_with(
+        Mode::Navidrome,
+        Some(&StoreLife::Open),
+        &library(Mounted::Proven),
+        &facts,
+        None,
+        &[],
+    );
+    assert!(
+        nav.lines.iter().any(|line| {
+            line.text == "Indexing Navidrome library 'Main Music'; 2 other libraries stay on Navidrome only."
+        }),
+        "{:?}",
+        nav.lines
+    );
+    let octo = view_with(
+        Mode::Octo,
+        Some(&StoreLife::Open),
+        &library(Mounted::Proven),
+        &facts,
+        None,
+        &[],
+    );
+    assert!(
+        !octo.lines.iter().any(|line| line.text.contains("Navidrome")),
+        "Octo mode must not show Navidrome disclosure"
     );
 }

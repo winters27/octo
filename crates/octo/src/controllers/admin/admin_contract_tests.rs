@@ -1315,12 +1315,30 @@ async fn config_sources_masks_secrets_and_lists_lists_as_empty() {
     // Subsonic:FolderStructure: Subsonic:FolderTemplate, :FolderTemplateSingles and
     // :FolderTemplateCompilations, Subsonic:DownloadOnPlayAfterSeconds beside
     // Subsonic:DownloadOnPlay, and Subsonic:YouTubeDownloadFormat beside Subsonic:DownloadSource.
-    assert_eq!(rows.len(), 213);
+    assert_eq!(rows.len(), 227);
     assert!(!rows.iter().any(|r| {
         r["Key"]
             .as_str()
             .is_some_and(|k| k.starts_with("Imports:Spotify"))
     }));
+    for key in [
+        "OwnLibrary:Enabled",
+        "OwnLibrary:ScanThreads",
+        "OwnLibrary:QuickScanMinutes",
+        "OwnLibrary:Watch",
+        "OwnLibrary:ProofRetrySeconds",
+        "Gate:PlacementCheckMs",
+        "Gate:GateProbeStartMs",
+        "Gate:GateProbeCapMs",
+        "Gate:PlayStreakMax",
+        "Gate:ActionPatienceMs",
+        "Gate:PromiseSaveMs",
+        "Gate:JournalTickMs",
+        "Gate:ConfigWatchdogMs",
+        "Gate:PanicNoteWaitMs",
+    ] {
+        assert_eq!(row(key)["IsSecret"], false, "{key}");
+    }
     let at = |key: &str| rows.iter().position(|r| r["Key"] == key);
     assert_eq!(
         at("Subsonic:DownloadOnPlayAfterSeconds"),

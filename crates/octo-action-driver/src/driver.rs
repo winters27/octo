@@ -938,13 +938,6 @@ impl DriverState {
 
     fn resolve_promise_saved(&mut self) {
         self.promise = PromiseState::Saved;
-        self.publish_intermediate(
-            ActionAnswer::Pending {
-                action_id: self.parts.id.clone(),
-                line: None,
-            },
-            PublishedAnswer::Pending,
-        );
         if let Some(park) = self.held_park.take() {
             let (seq, changed) = self.apply_expected(Edit::Update {
                 id: self.parts.id.clone(),
@@ -956,7 +949,22 @@ impl DriverState {
             if changed > 0 {
                 self.parts.save.want(seq);
             }
+            self.publish_intermediate(
+                ActionAnswer::Pending {
+                    action_id: self.parts.id.clone(),
+                    line: None,
+                },
+                PublishedAnswer::Pending,
+            );
             self.send_verdict(park.step, VerdictGo::Park);
+        } else {
+            self.publish_intermediate(
+                ActionAnswer::Pending {
+                    action_id: self.parts.id.clone(),
+                    line: None,
+                },
+                PublishedAnswer::Pending,
+            );
         }
     }
 
@@ -1026,13 +1034,6 @@ impl DriverState {
         if changed > 0 {
             self.parts.save.want(seq);
         }
-        self.publish_intermediate(
-            ActionAnswer::Pending {
-                action_id: self.parts.id.clone(),
-                line: Some(String::from(UNSAVED_AFTER_TOUCH_LINE)),
-            },
-            PublishedAnswer::Pending,
-        );
         if let Some(park) = self.held_park.take() {
             let (park_seq, park_changed) = self.apply_expected(Edit::Update {
                 id: self.parts.id.clone(),
@@ -1044,7 +1045,22 @@ impl DriverState {
             if park_changed > 0 {
                 self.parts.save.want(park_seq);
             }
+            self.publish_intermediate(
+                ActionAnswer::Pending {
+                    action_id: self.parts.id.clone(),
+                    line: Some(String::from(UNSAVED_AFTER_TOUCH_LINE)),
+                },
+                PublishedAnswer::Pending,
+            );
             self.send_verdict(park.step, VerdictGo::Park);
+        } else {
+            self.publish_intermediate(
+                ActionAnswer::Pending {
+                    action_id: self.parts.id.clone(),
+                    line: Some(String::from(UNSAVED_AFTER_TOUCH_LINE)),
+                },
+                PublishedAnswer::Pending,
+            );
         }
     }
 

@@ -41,9 +41,11 @@ pub struct RawCutReport {
     pub files: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeldReport {
     pub held: u64,
+    #[serde(default)]
+    pub files: Vec<String>,
 }
 
 /// What the library holds after a pass, and which reports were new.
@@ -181,9 +183,12 @@ pub fn write_pass(
 pub fn write(conn: &Connection, lib: i64, now_ms: i64) -> Result<Written, LibraryError> {
     let unreadable = unreadable(conn, lib)?;
     let raw_cut = raw_cut(conn, lib)?;
-    let held = HeldReport {
-        held: meta::get_json::<HeldAbsences>(conn, &meta::keys::held(lib))?
-            .map_or(0, |held| u64::try_from(held.count).unwrap_or(0)),
+    let held = match meta::get_json::<HeldAbsences>(conn, &meta::keys::held(lib))? {
+        Some(held) => HeldReport {
+            held: u64::try_from(held.count).unwrap_or(0),
+            files: held.files.into_iter().take(reports::EXAMPLES).collect(),
+        },
+        None => HeldReport::default(),
     };
     let mut new = Vec::new();
     if reports::write_if_changed(conn, ReportKind::Unreadable, now_ms, &unreadable)?.is_some() {

@@ -529,18 +529,18 @@ async function refreshStatus() {
     renderAcoustIdKeyHelp(data.acoustIdBuiltInKey);
     renderAcoustIdLink(data.acoustIdLink);
     setCrashesBadge(data.crashes?.new);
-    ownLibraryCard()?.refresh();
+    const ownStatus = await (ownLibraryCard()?.refresh()?.catch(() => lastOwnLibraryStatus) ?? Promise.resolve(lastOwnLibraryStatus));
+    if (ownStatus) {
+      lastOwnLibraryStatus = ownStatus;
+      if (ownStatus.mode) ownLibraryMode = ownStatus.mode;
+      syncOwnLibrarySettings();
+    }
 
-    // Update sidebar badge with bad count, if any. An optional service nobody set up reports
-    // ok, so it never counts here.
-    const all = [data.octo, ...Object.values(data.services || {})];
-    const badCount = all.filter(s => !s?.ok).length;
-    setStatusBadge(badCount > 0 ? String(badCount) : '',
-      `${badCount} service${badCount === 1 ? '' : 's'} need${badCount === 1 ? 's' : ''} attention`);
+    lastStatus = data;
+    updateStatusBadge(data, lastOwnLibraryStatus);
     if (statusLastChecked) {
       statusLastChecked.textContent = new Date().toLocaleTimeString();
     }
-    lastStatus = data;
     renderSetupChecklist();
     detectFamily();
   } catch (e) {
@@ -555,6 +555,17 @@ async function refreshStatus() {
     });
     setStatusBadge('!', 'Octo did not answer the status check');
   }
+}
+
+function updateStatusBadge(data, ownStatus) {
+  if (!data) return;
+  // Update sidebar badge with bad count, if any. An optional service nobody set up reports
+  // ok, so it never counts here. Own Library / Waiting Work counts whenever visible with warn/bad.
+  const all = [data.octo, ...Object.values(data.services || {})];
+  const ownBad = window.OctoOwnLibrary?.needsAttention?.(ownStatus) ? 1 : 0;
+  const badCount = all.filter(s => !s?.ok).length + ownBad;
+  setStatusBadge(badCount > 0 ? String(badCount) : '',
+    `${badCount} service${badCount === 1 ? '' : 's'} need${badCount === 1 ? 's' : ''} attention`);
 }
 
 function setStatusBadge(text, label) {
@@ -684,6 +695,32 @@ document.getElementById('download-checks-list')?.addEventListener('change', even
 
 // Octo's own library: one card under the status grid, drawn by /admin/own-library.js.
 let ownLibrary = null;
+let ownLibraryMode = 'navidrome';
+let lastOwnLibraryStatus = null;
+
+function syncOwnLibrarySettings() {
+  const watchEl = document.getElementById('f-own-library-watch');
+  const watchDesc = document.getElementById('own-library-watch-desc');
+  const watchRow = document.getElementById('own-library-watch-row');
+  const quickEl = document.getElementById('f-own-library-quick');
+  const zeroNote = document.getElementById('own-library-quick-zero-note');
+  const octoServes = ownLibraryMode === 'octo';
+  if (watchEl) watchEl.disabled = !octoServes;
+  if (watchRow) watchRow.classList.toggle('is-disabled', !octoServes);
+  if (watchDesc) {
+    watchDesc.textContent = octoServes
+      ? 'Notices added, moved, and removed files automatically.'
+      : "Available once Octo serves your library directly. Right now Octo follows Navidrome's scans and the folder check schedule above.";
+  }
+  if (zeroNote && quickEl) {
+    const minutes = Number(quickEl.value);
+    zeroNote.hidden = octoServes || quickEl.value === '' || minutes !== 0;
+  }
+}
+
+document.getElementById('f-own-library-quick')?.addEventListener('input', syncOwnLibrarySettings);
+document.getElementById('f-own-library-quick')?.addEventListener('change', syncOwnLibrarySettings);
+
 function ownLibraryCard() {
   if (ownLibrary) return ownLibrary;
   const holder = document.getElementById('own-library-card');
@@ -695,6 +732,12 @@ function ownLibraryCard() {
     note,
     setTimeout: (fn, ms) => window.setTimeout(fn, ms),
     clearTimeout: id => window.clearTimeout(id),
+    onStatus: nextStatus => {
+      lastOwnLibraryStatus = nextStatus;
+      if (nextStatus?.mode) ownLibraryMode = nextStatus.mode;
+      syncOwnLibrarySettings();
+      if (lastStatus) updateStatusBadge(lastStatus, lastOwnLibraryStatus);
+    },
   });
   return ownLibrary;
 }
@@ -1033,6 +1076,7 @@ async function loadSettings() {
 
   syncPlaybackSourceControl();
   syncMornyeNotifyRow();
+  syncOwnLibrarySettings();
   updateStreamSettings();
   updateRadioPublicationSettings();
   updateDownloadOnPlaySettings();
@@ -7689,7 +7733,7 @@ findEl('trash-list')?.addEventListener('click', async event => {
     const body = await response.json().catch(() => ({}));
     const done = restore ? body.state === 'applied' : true;
     const words = restore ? body.detail || 'Put back.' : 'It can be downloaded again.';
-    if (!done) { note(button, words, body.state === 'rehearsed' ? 'info' : 'error'); button.disabled = false; return; }
+    if (!done) { note(button, words, body.state === 'rehearsed' || body.state === 'pending' ? 'info' : 'error'); button.disabled = false; return; }
     toast(restore ? `${words} Navidrome shows it after its next scan.` : words);
     await loadTrash();
   } catch (error) {

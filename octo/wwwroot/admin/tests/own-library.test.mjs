@@ -359,3 +359,211 @@ test('the styles use the dashboard tokens and no fixed colors', () => {
   }
   assert.match(css, /prefers-reduced-motion/);
 });
+
+test('action button 409 error survives refresh and background polls until dismissed or retried', async () => {
+  const { holder } = fakeHolder();
+  const conflict = { code: 409, body: { error: 'A check is already running.' } };
+  const d = deps([
+    { status: upToDate },
+    conflict,
+    { status: upToDate },
+    { status: upToDate },
+    { body: { asked: true } },
+    { status: indexing },
+  ]);
+  const card = L.mount(holder, d);
+  await card.refresh();
+
+  click(holder, button({ actionIndex: '0' }));
+  await until(() => d.calls.length === 3, 'scan conflict and refresh');
+  assert.match(holder.innerHTML, /own-library-action-error/);
+  assert.match(holder.innerHTML, /A check is already running\./);
+
+  // Even a subsequent background refresh keeps the unresolved action error visible.
+  await card.refresh();
+  assert.match(holder.innerHTML, /A check is already running\./);
+
+  // Clicking dismiss clears the error note cleanly.
+  click(holder, button({ dismissError: '1' }));
+  assert.doesNotMatch(holder.innerHTML, /A check is already running\./);
+
+  // A subsequent successful action stays clear.
+  click(holder, button({ actionIndex: '0' }));
+  await until(() => d.calls.length === 6, 'successful scan and refresh');
+  assert.doesNotMatch(holder.innerHTML, /own-library-action-error/);
+  card.stop();
+});
+
+test('open Show files drawer survives 2 s busy poll ticks', async () => {
+  const { holder, panel } = fakeHolder();
+  const busyWithUnreadable = {
+    enabled: true,
+    root: '/music',
+    card: {
+      ...upToDate.card,
+      busy: true,
+      lines: [{ tone: 'warn', text: '2 files could not be read.', report: 'unreadable' }],
+    },
+  };
+  const report = {
+    body: {
+      reports: [{ kind: 'unreadable', body: { count: 2, files: [{ path: 'A/bad.flac', error: 'truncated' }] } }],
+    },
+  };
+  const d = deps([
+    { status: busyWithUnreadable },
+    report,
+    { status: busyWithUnreadable },
+  ]);
+  const card = L.mount(holder, d);
+  await card.refresh();
+  const show = button({ report: 'unreadable' });
+  click(holder, show);
+  await until(() => !panel.hidden, 'report opens');
+  assert.match(panel.innerHTML, /A\/bad\.flac/);
+  assert.match(holder.innerHTML, /aria-expanded="true"/);
+
+  // Fire the 2 s BUSY_MS poll timer: the open report must stay open and populated.
+  assert.ok(d.timers.length >= 1);
+  const lastTimer = d.timers[d.timers.length - 1];
+  await lastTimer.fn();
+  assert.equal(panel.hidden, false);
+  assert.match(panel.innerHTML, /A\/bad\.flac/);
+  assert.match(holder.innerHTML, /data-kind="unreadable"/);
+  assert.match(holder.innerHTML, /aria-expanded="true"/);
+  card.stop();
+});
+
+test('Show waiting items toggle expands details and survives busy polls', async () => {
+  const { holder } = fakeHolder();
+  const waitingStatus = {
+    enabled: true,
+    root: '/music',
+    card: {
+      ...upToDate.card,
+      busy: true,
+      waiting: {
+        total: 3,
+        summary: '3 items waiting',
+        targets: [
+          { id: 'music', label: 'Music folder', count: 3, state: 'warn', closedFor: 'Unavailable for 4 min', line: 'Music folder stopped answering.' },
+        ],
+        origins: [{ id: 'heart', label: 'hearts', count: 3 }],
+      },
+    },
+  };
+  const d = deps([{ status: waitingStatus }, { status: waitingStatus }]);
+  const card = L.mount(holder, d);
+  await card.refresh();
+  assert.match(holder.innerHTML, /Show waiting items/);
+  assert.match(holder.innerHTML, /class="own-library-waiting-details" hidden/);
+
+  click(holder, button({ waitingToggle: '1' }));
+  assert.match(holder.innerHTML, /Hide waiting items/);
+  assert.doesNotMatch(holder.innerHTML, /class="own-library-waiting-details" hidden/);
+  assert.match(holder.innerHTML, /Octo retries automatically as soon as each folder answers\./);
+
+  // Fire busy poll: waiting details stay open.
+  const lastTimer = d.timers[d.timers.length - 1];
+  await lastTimer.fn();
+  assert.match(holder.innerHTML, /Hide waiting items/);
+  assert.doesNotMatch(holder.innerHTML, /class="own-library-waiting-details" hidden/);
+  card.stop();
+});
+
+test('held report renders actual sample file paths and remaining count', () => {
+  const html = L.reportHtml('held', [{
+    body: {
+      held: 4,
+      files: ['Artist/Album/01.flac', 'Artist/Album/02.flac'],
+    },
+  }]);
+  assert.match(html, /own-library-report-list/);
+  assert.match(html, /Artist\/Album\/01\.flac/);
+  assert.match(html, /Artist\/Album\/02\.flac/);
+  assert.match(html, /And 2 more\./);
+});
+
+test('single-user music outage when off renders Music folder footer, never Members folder', () => {
+  const musicOff = {
+    enabled: false,
+    root: null,
+    card: {
+      tone: 'warn',
+      headline: 'Waiting for the music folder',
+      detail: 'Octo keeps waiting work queued and finishes it automatically once the folder answers.',
+      progress: null,
+      facts: [],
+      waiting: {
+        total: 1,
+        summary: '1 item waiting',
+        targets: [{ id: 'music', label: 'Music folder', count: 1, state: 'warn', closedFor: 'Unavailable for 1 min', line: null }],
+        origins: [{ id: 'heart', label: 'heart', count: 1 }],
+      },
+      lines: [],
+      actions: [],
+      busy: true,
+      showWhenOff: true,
+    },
+  };
+  const html = L.render(musicOff);
+  assert.match(html, /<div class="status-card-foot">Music folder<\/div>/);
+  assert.doesNotMatch(html, /<div class="status-card-foot">Members folder<\/div>/);
+
+  const serverFoot = L.render({ ...musicOff, card: { ...musicOff.card, foot: 'Config folder' } });
+  assert.match(serverFoot, /<div class="status-card-foot">Config folder<\/div>/);
+});
+
+test('retry action button posts to /api/admin/own-library/retry', async () => {
+  const { holder } = fakeHolder();
+  const openErrorStatus = {
+    enabled: true,
+    root: null,
+    card: {
+      tone: 'bad',
+      headline: 'The library database could not be opened',
+      detail: 'Disk full. Octo tries again every few seconds.',
+      progress: null,
+      facts: [],
+      lines: [],
+      actions: [{ id: 'retry', label: 'Try again', kind: 'quiet', confirm: null, expect: null }],
+      busy: true,
+    },
+  };
+  const d = deps([{ status: openErrorStatus }, { body: { retried: true } }, { status: upToDate }]);
+  const card = L.mount(holder, d);
+  await card.refresh();
+  click(holder, button({ actionIndex: '0' }));
+  await until(() => d.calls.length === 3, 'retry post and refresh');
+  assert.deepEqual(d.calls[1], { url: '/api/admin/own-library/retry', method: 'POST', body: {} });
+  card.stop();
+});
+
+test('needsAttention flags warn/bad Own Library and Waiting Work cards and notifies onStatus', async () => {
+  assert.equal(L.needsAttention(upToDate), false);
+  assert.equal(L.needsAttention({ enabled: false, card: { ...upToDate.card, tone: 'bad', showWhenOff: false } }), false);
+  assert.equal(L.needsAttention(unproven), true);
+  assert.equal(L.needsAttention({
+    enabled: false,
+    card: { tone: 'warn', headline: 'Waiting for the music folder', showWhenOff: true, lines: [], actions: [], facts: [], busy: true },
+  }), true);
+
+  const seen = [];
+  const { holder } = fakeHolder();
+  const d = { ...deps([{ status: unproven }]), onStatus: s => seen.push(s) };
+  const card = L.mount(holder, d);
+  await card.refresh();
+  assert.equal(seen.length, 1);
+  assert.equal(L.needsAttention(seen[0]), true);
+  card.stop();
+});
+
+test('settings UI disables Watch in Navidrome mode, explains QuickScanMinutes=0, and wires sidebar badge', () => {
+  assert.match(indexHtml, /Check folder every <span class="set-opt">minutes<\/span>/);
+  assert.match(indexHtml, /id="own-library-quick-zero-note"/);
+  assert.match(indexHtml, /id="f-own-library-watch"[^>]*disabled/);
+  assert.match(indexHtml, /Available once Octo serves your library directly\./);
+  assert.match(adminSource, /function syncOwnLibrarySettings\(\)/);
+  assert.match(adminSource, /function updateStatusBadge\(data, ownStatus\)/);
+  assert.match(adminSource, /OctoOwnLibrary\?\.needsAttention\?\.\(ownStatus\)/);
+});

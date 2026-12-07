@@ -193,10 +193,12 @@ pub fn set_witnesses(conn: &Connection, lib: i64, set_to: &WitnessSet) -> Result
 }
 
 /// Absences held until the next whole pass re-stats them.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeldAbsences {
     pub count: i64,
     pub since_pass: i64,
+    #[serde(default)]
+    pub files: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

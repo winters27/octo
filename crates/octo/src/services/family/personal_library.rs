@@ -4,7 +4,7 @@
 //! [`PersonalLibrary::ensure_folder`] before it makes the library.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use octo_core::settings::SettingsStore;
@@ -12,7 +12,7 @@ use tracing::info;
 
 use super::family_store::{FamilyStore, Member};
 use super::library_index::{IndexedSong, LibraryIndex};
-use super::pool::FamilyPool;
+use super::pool::{FamilyPool, PoolError};
 
 /// Where a member's songs go: their folder and their Navidrome library.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,13 +167,17 @@ impl PersonalLibrary {
         let Some(pool_path) = self.pool.pool_path_of_link(&member.username, &song.path) else {
             return Err(LibraryError::new(70, "That song was not found."));
         };
-        if !Path::new(&song.path).exists() && self.pool.store().get(&pool_path).is_none() {
-            return Err(LibraryError::new(70, "That song was not found."));
+        match self.pool.unlink_if_present(&pool_path, &member.username).await {
+            Ok(true) => {}
+            Ok(false) => return Err(LibraryError::new(70, "That song was not found.")),
+            Err(PoolError::GateClosed { .. }) => {
+                return Err(LibraryError::new(
+                    0,
+                    "The members folder is not available right now.",
+                ));
+            }
+            Err(e) => return Err(LibraryError::new(0, &e.to_string())),
         }
-        self.pool
-            .unlink(&pool_path, &member.username)
-            .await
-            .map_err(|e| LibraryError::new(0, &e.to_string()))?;
         info!(
             "FAMILY {} removed {} from their library",
             member.username, song.path
@@ -184,6 +188,8 @@ impl PersonalLibrary {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
     use crate::services::family::test_support::{World, navidrome_with_songs, song_row};
     use serde_json::json;
@@ -280,5 +286,48 @@ mod tests {
             .await
             .expect("removed");
         assert!(!Path::new(&pooled).exists(), "nobody has it now");
+    }
+
+    #[tokio::test]
+    async fn remove_from_my_library_returns_fast_gated_refusal_when_pool_is_closed() {
+        use crate::services::gate::check::GateCancel;
+        use crate::services::gate::gated_fs::Target;
+        use crate::services::gate::test_kit::TestGate;
+
+        let world = World::new(None);
+        let tg = TestGate::new(world.music(), world.members());
+        world.pool.set_gate_parts(tg.parts());
+        let library = personal(&world);
+        let pooled = world.pool_file(SONG, 10);
+        world.pool.link(&pooled, "alex").await.expect("linked");
+        let members = world.members();
+        let navidrome = navidrome_with_songs(json!([song_row(
+            "alex-1",
+            3,
+            &format!("{members}/alex"),
+            SONG,
+            10
+        )]))
+        .await;
+        world.point_at(&navidrome.uri());
+        world.index.refresh().await.expect("read");
+
+        tg.checker.set_wait(Target::Pool, "members folder offline", false);
+        let mut unlocked = tg.mint_unlocked();
+        let _ = tg
+            .gate
+            .check_now(&mut unlocked, Target::Pool, &GateCancel::none())
+            .await;
+
+        let err = library
+            .remove_from_my_library("alex", "alex-1")
+            .await
+            .expect_err("closed pool must refuse");
+        assert_eq!(err.message, "The members folder is not available right now.");
+        assert!(
+            Path::new(&format!("{members}/alex/{SONG}")).exists(),
+            "member link must remain untouched when pool gate is closed"
+        );
+        assert!(Path::new(&pooled).is_file(), "pool file must remain untouched");
     }
 }

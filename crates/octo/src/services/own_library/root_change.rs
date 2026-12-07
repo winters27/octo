@@ -121,6 +121,15 @@ pub fn probes(conn: &Connection, lib: i64) -> Result<Vec<Probe>, LibraryError> {
     Ok(out)
 }
 
+fn mtime_matches(actual_ns: i64, expected_ns: i64) -> bool {
+    if actual_ns == expected_ns {
+        return true;
+    }
+    const NS_PER_SEC: i64 = 1_000_000_000;
+    (actual_ns.rem_euclid(NS_PER_SEC) == 0 || expected_ns.rem_euclid(NS_PER_SEC) == 0)
+        && actual_ns.div_euclid(NS_PER_SEC) == expected_ns.div_euclid(NS_PER_SEC)
+}
+
 /// Stats the probes on the new root where `relation` puts them: more than half at their size and
 /// time fit. Two folders with no relation by name are tried as the same folder moved.
 pub async fn judge(seam: &RootSeam, relation: &Relation, probes: &[Probe]) -> Judged {
@@ -137,7 +146,7 @@ pub async fn judge(seam: &RootSeam, relation: &Relation, probes: &[Probe]) -> Ju
         match seam.stat(SlotClass::Probe, &path).await {
             Ok(stat) => {
                 if i64::try_from(stat.size).is_ok_and(|size| size == probe.size)
-                    && stat.mtime_ns == probe.mtime_ns
+                    && mtime_matches(stat.mtime_ns, probe.mtime_ns)
                 {
                     intact += 1;
                 }

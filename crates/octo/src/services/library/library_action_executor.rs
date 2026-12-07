@@ -1503,7 +1503,16 @@ impl LibraryActionExecutor {
             PressStarted::Live(mut live) => {
                 let remaining = patience.map(|dur| dur.saturating_sub(started.elapsed()));
                 let answer = self.await_http_answer(unlocked, &mut live, remaining).await;
-                answer_to_http_outcome(action, answer)
+                let waiting_target = match &answer {
+                    ActionAnswer::Pending { action_id, .. } => {
+                        match self.journal.query(Query::Entry(action_id.clone())) {
+                            Answer::Entry(Some(entry)) => entry.waiting_for_folder.map(root_to_target),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                answer_to_http_outcome(action, answer, waiting_target)
             }
         }
     }
@@ -5597,19 +5606,24 @@ fn folder_unavailable_outcome(target: Target) -> LibraryActionOutcome {
     }
 }
 
-fn pending_line_for(_action: LibraryAction) -> &'static str {
-    "Will finish when the music folder answers."
+fn pending_line_for(_action: LibraryAction, target: Option<Target>) -> &'static str {
+    match target {
+        Some(Target::MusicRoot) => "Will finish when the music folder answers.",
+        Some(Target::Pool) => "Will finish when the members folder answers.",
+        None => "Will finish when the folders answer.",
+    }
 }
 
 fn answer_to_http_outcome(
     action: LibraryAction,
     answer: ActionAnswer,
+    waiting_target: Option<Target>,
 ) -> anyhow::Result<LibraryActionOutcome> {
     match answer {
         ActionAnswer::Done(outcome) => Ok(outcome_from_driver(outcome)),
         ActionAnswer::Pending { line, .. } => Ok(LibraryActionOutcome::said(
             LibraryActionState::Pending,
-            line.unwrap_or_else(|| pending_line_for(action).to_string()),
+            line.unwrap_or_else(|| pending_line_for(action, waiting_target).to_string()),
         )),
         ActionAnswer::Closed { target } => Ok(folder_unavailable_outcome(root_to_target(target))),
         ActionAnswer::Unsaved { line } => Ok(LibraryActionOutcome::said(LibraryActionState::Failed, line)),

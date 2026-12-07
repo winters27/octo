@@ -28,6 +28,7 @@ pub fn routes() -> RouteSet {
         .route("/api/admin/own-library/scan", post(scan))
         .route("/api/admin/own-library/accept-root", post(accept_root))
         .route("/api/admin/own-library/rebuild", post(rebuild))
+        .route("/api/admin/own-library/retry", post(retry))
 }
 
 fn refused(refusal: &Refusal) -> Response {
@@ -141,6 +142,14 @@ async fn accept_root(State(state): State<AppState>, body: Bytes) -> Response {
 async fn rebuild(State(state): State<AppState>) -> Response {
     match state.own_library.rebuild().await {
         Ok(()) => ok(&json!({ "rebuilt": true })),
+        Err(refusal) => refused(&refusal),
+    }
+}
+
+/// `POST retry`: retries opening the library database after an initial open error.
+async fn retry(State(state): State<AppState>) -> Response {
+    match state.own_library.retry_open().await {
+        Ok(()) => ok(&json!({ "retried": true })),
         Err(refusal) => refused(&refusal),
     }
 }

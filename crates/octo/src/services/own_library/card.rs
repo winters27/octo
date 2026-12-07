@@ -51,6 +51,10 @@ pub struct CardFacts {
     pub last_whole_ms: Option<i64>,
     /// Navidrome's songs were found where the root says (adoption may run).
     pub verified: bool,
+    /// Selected Navidrome library name when Navidrome reports more than one library.
+    pub indexed_library_name: Option<String>,
+    /// Number of other Navidrome libraries not included in Octo's own index.
+    pub other_library_count: usize,
 }
 
 /// Snapshot of work waiting on the music folder or the members folder, plus the health of the
@@ -225,7 +229,7 @@ impl From<Expect> for RootCounts {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Action {
-    /// `scan`, `accept-preview`, `accept-apply` or `rebuild`.
+    /// `scan`, `accept-preview`, `accept-apply`, `rebuild` or `retry`.
     pub id: String,
     pub label: String,
     pub kind: ActionKind,
@@ -282,6 +286,9 @@ pub struct CardView {
     /// file needs attention).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub show_when_off: bool,
+    /// Footer caption naming the affected folder(s).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub foot: Option<String>,
 }
 
 fn card(tone: Tone, headline: &str, detail: Option<String>) -> CardView {
@@ -296,6 +303,7 @@ fn card(tone: Tone, headline: &str, detail: Option<String>) -> CardView {
         actions: Vec::new(),
         busy: false,
         show_when_off: false,
+        foot: None,
     }
 }
 
@@ -416,6 +424,7 @@ pub fn view(input: &CardInput<'_>) -> CardView {
             let mut view = card(Tone::Warn, headline, detail);
             view.show_when_off = true;
             attach_waiting(waiting, &mut view);
+            view.foot = Some(off_waiting_foot(view.waiting.as_ref()));
             return view;
         }
         return card(
@@ -425,11 +434,14 @@ pub fn view(input: &CardInput<'_>) -> CardView {
         );
     }
     let mut view = if let Some(error) = &facts.open_error {
-        card(
+        let mut view = card(
             Tone::Bad,
             "The library database could not be opened",
-            Some(error.clone()),
-        )
+            Some(format!("{} Octo tries again every few seconds.", sentence(error))),
+        );
+        view.busy = true;
+        view.actions.push(action("retry", "Try again", ActionKind::Quiet));
+        view
     } else {
         match input.store {
             None | Some(StoreLife::Opening) => {
@@ -437,22 +449,30 @@ pub fn view(input: &CardInput<'_>) -> CardView {
                 view.busy = true;
                 view
             }
-            Some(StoreLife::Held { holder }) => card(
-                Tone::Warn,
-                "Another Octo is using this library",
-                Some(format!(
-                    "{holder} holds {}. This server tries again every few seconds and starts once it is free.",
-                    input.db_file
-                )),
-            ),
-            Some(StoreLife::TakenOver { by }) => card(
-                Tone::Bad,
-                "Another Octo took over this library",
-                Some(format!(
-                    "{by} took {} over. This server stopped writing to it and tries again every few seconds.",
-                    input.db_file
-                )),
-            ),
+            Some(StoreLife::Held { holder }) => {
+                let mut view = card(
+                    Tone::Warn,
+                    "Another Octo is using this library",
+                    Some(format!(
+                        "{holder} holds {}. This server tries again every few seconds and starts once it is free.",
+                        input.db_file
+                    )),
+                );
+                view.busy = true;
+                view
+            }
+            Some(StoreLife::TakenOver { by }) => {
+                let mut view = card(
+                    Tone::Bad,
+                    "Another Octo took over this library",
+                    Some(format!(
+                        "{by} took {} over. This server stopped writing to it and tries again every few seconds.",
+                        input.db_file
+                    )),
+                );
+                view.busy = true;
+                view
+            }
             Some(StoreLife::Corrupt { detail }) => {
                 let mut view = card(Tone::Bad, "The library database is damaged", Some(detail.clone()));
                 view.actions.push(Action {
@@ -470,11 +490,15 @@ pub fn view(input: &CardInput<'_>) -> CardView {
                 "The library database is from a newer Octo",
                 Some("Update Octo to use it, or turn Octo's own library off.".to_owned()),
             ),
-            Some(StoreLife::Failed { error }) => card(
-                Tone::Bad,
-                "The library database could not be opened",
-                Some(format!("{error}. Octo tries again every few seconds.")),
-            ),
+            Some(StoreLife::Failed { error }) => {
+                let mut view = card(
+                    Tone::Bad,
+                    "The library database could not be opened",
+                    Some(format!("{} Octo tries again every few seconds.", sentence(error))),
+                );
+                view.busy = true;
+                view
+            }
             Some(StoreLife::Closed) => {
                 let mut view = card(Tone::Pending, "Closing the library database", None);
                 view.busy = true;
@@ -495,7 +519,25 @@ pub fn view(input: &CardInput<'_>) -> CardView {
     if let Some(waiting) = input.waiting {
         attach_waiting(waiting, &mut view);
     }
+    view.foot = Some(match facts.root.as_deref().filter(|root| !root.is_empty()) {
+        Some(root) => format!("Your music folder, {root}"),
+        None => "Your music folder".to_owned(),
+    });
     view
+}
+
+fn off_waiting_foot(waiting: Option<&WaitingView>) -> String {
+    let Some(waiting) = waiting else {
+        return "Config folder".to_owned();
+    };
+    let has_music = waiting.targets.iter().any(|target| target.id == "music");
+    let has_pool = waiting.targets.iter().any(|target| target.id == "pool");
+    match (has_music, has_pool) {
+        (true, true) => "Music and members folders".to_owned(),
+        (true, false) => "Music folder".to_owned(),
+        (false, true) => "Members folder".to_owned(),
+        (false, false) => "Config folder".to_owned(),
+    }
 }
 
 fn target_index(target: Target) -> usize {
@@ -810,7 +852,7 @@ fn running(input: &CardInput<'_>) -> CardView {
 fn state_card(input: &CardInput<'_>) -> CardView {
     let (facts, library) = (input.facts, input.library);
     if let Breaker::Open { kind } = library.breaker {
-        return card(
+        let mut view = card(
             Tone::Warn,
             "The music folder stopped answering",
             Some(format!(
@@ -819,6 +861,8 @@ fn state_card(input: &CardInput<'_>) -> CardView {
                 input.retry_seconds
             )),
         );
+        view.busy = true;
+        return view;
     }
     if let Some(pass) = &library.pass {
         let first = library.last_pass.is_none() && pass.kind == PassKind::Whole;
@@ -931,7 +975,7 @@ fn lines(input: &CardInput<'_>, view: &mut CardView) {
         push(
             Tone::Warn,
             format!(
-                "{} look gone. Octo waits for the next full check before it marks them missing.",
+                "{} look gone. Octo waits for the next folder check before it marks them missing. Click Check now to run one right away.",
                 plural(held, "song", "songs")
             ),
             Some(ReportKind::Held),
@@ -960,6 +1004,29 @@ fn lines(input: &CardInput<'_>, view: &mut CardView) {
         push(Tone::Warn, line.clone(), None);
     }
     if input.mode == Mode::Navidrome {
+        if facts.other_library_count > 0 {
+            let other = plural(
+                facts.other_library_count as u64,
+                "other library",
+                "other libraries",
+            );
+            let verb = if facts.other_library_count == 1 {
+                "stays"
+            } else {
+                "stay"
+            };
+            let text = match facts
+                .indexed_library_name
+                .as_deref()
+                .filter(|name| !name.is_empty())
+            {
+                Some(name) => {
+                    format!("Indexing Navidrome library '{name}'; {other} {verb} on Navidrome only.")
+                }
+                None => format!("Indexing one Navidrome library; {other} {verb} on Navidrome only."),
+            };
+            push(Tone::Ok, text, None);
+        }
         if let Some(line) = &facts.placement_line {
             push(Tone::Warn, sentence(line), None);
         }

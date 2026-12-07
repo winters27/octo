@@ -63,6 +63,7 @@ fn a_new_library_starts_with_the_none_flag_and_keeps_eight_witnesses() {
     let held = HeldAbsences {
         count: 60,
         since_pass: 4,
+        files: vec!["A/a.flac".to_owned()],
     };
     set_json(&conn, &keys::held(lib), &held).expect("sets");
     assert_eq!(get_json(&conn, &keys::held(lib)).expect("reads"), Some(held));

@@ -1220,6 +1220,24 @@ pub fn validate_prefetch(
     Ok(None)
 }
 
+/// Checks `OwnLibrary` numeric bounds before saving, so out-of-range values fail loudly instead
+/// of being written to `settings.json` and silently clamped when read.
+pub fn validate_own_library(patch: &JsonObject) -> Result<Option<String>, AppError> {
+    for (name, low, high) in [
+        ("ScanThreads", 1, 6),
+        ("QuickScanMinutes", 0, 1_440),
+        ("ProofRetrySeconds", 5, 600),
+    ] {
+        if let Some(key) = key_of(patch, name)
+            && let Some(value) = get_int(patch.get(&key))?
+            && !(low..=high).contains(&value)
+        {
+            return Ok(Some(format!("{name} must be from {low} to {high}.")));
+        }
+    }
+    Ok(None)
+}
+
 /// A path with its `.` and `..` parts worked out, without reading the disk.
 fn lexical(path: &std::path::Path) -> std::path::PathBuf {
     let mut out = std::path::PathBuf::new();
@@ -1360,6 +1378,11 @@ pub async fn save_settings(
                 .map(|config| config.join("prefetch"))
                 .as_deref(),
         )?
+    {
+        return Ok(error_json(StatusCode::BAD_REQUEST, &message));
+    }
+    if let Some(own_patch) = child(&patch, "OwnLibrary")
+        && let Some(message) = validate_own_library(own_patch)?
     {
         return Ok(error_json(StatusCode::BAD_REQUEST, &message));
     }
@@ -1649,6 +1672,50 @@ mod tests {
         ] {
             assert_eq!(
                 validate_prefetch_alone(&obj(bad)).unwrap().as_deref(),
+                Some(message),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_own_library_rejects_out_of_range_values_and_accepts_bounds() {
+        assert_eq!(
+            validate_own_library(&obj(
+                r#"{"ScanThreads":1,"QuickScanMinutes":0,"ProofRetrySeconds":5}"#
+            ))
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_own_library(&obj(
+                r#"{"ScanThreads":6,"QuickScanMinutes":1440,"ProofRetrySeconds":600}"#
+            ))
+            .unwrap(),
+            None
+        );
+        for (bad, message) in [
+            (r#"{"ScanThreads":0}"#, "ScanThreads must be from 1 to 6."),
+            (r#"{"ScanThreads":16}"#, "ScanThreads must be from 1 to 6."),
+            (
+                r#"{"QuickScanMinutes":-1}"#,
+                "QuickScanMinutes must be from 0 to 1440.",
+            ),
+            (
+                r#"{"QuickScanMinutes":1441}"#,
+                "QuickScanMinutes must be from 0 to 1440.",
+            ),
+            (
+                r#"{"ProofRetrySeconds":1}"#,
+                "ProofRetrySeconds must be from 5 to 600.",
+            ),
+            (
+                r#"{"ProofRetrySeconds":601}"#,
+                "ProofRetrySeconds must be from 5 to 600.",
+            ),
+        ] {
+            assert_eq!(
+                validate_own_library(&obj(bad)).unwrap().as_deref(),
                 Some(message),
                 "{bad}"
             );

@@ -26,6 +26,7 @@ fn each_report_is_written_when_it_changes_and_only_then() {
         &HeldAbsences {
             count: 3,
             since_pass: 1,
+            files: vec!["A/one.flac".to_owned(), "B/two.flac".to_owned()],
         },
     )
     .expect("held");
@@ -126,4 +127,35 @@ fn unreadable_new_files_from_passes_merge_with_known_rows_and_clear_on_whole_pas
     let cleared = write_pass(&conn, lib, 30, PassKind::Whole, &[]).expect("written");
     assert_eq!(cleared.unreadable, 1);
     assert_eq!(cleared.new, vec![ReportKind::Unreadable]);
+}
+
+#[test]
+fn held_report_stores_sample_file_paths_capped_at_examples_and_exact_total() {
+    let conn = test_db::conn();
+    let lib = test_db::add_library(&conn);
+    let files: Vec<String> = (0..(reports::EXAMPLES + 5))
+        .map(|i| format!("Artist/Album/{i:02} Song.flac"))
+        .collect();
+    meta::set_json(
+        &conn,
+        &meta::keys::held(lib),
+        &HeldAbsences {
+            count: (reports::EXAMPLES + 5) as i64,
+            since_pass: 2,
+            files,
+        },
+    )
+    .expect("held");
+
+    let written = write(&conn, lib, 40).expect("written");
+    assert_eq!(written.held, (reports::EXAMPLES + 5) as u64);
+    let body = reports::latest(&conn, ReportKind::Held)
+        .expect("read")
+        .expect("held report")
+        .body;
+    assert_eq!(body["held"], (reports::EXAMPLES + 5) as u64);
+    let listed = body["files"].as_array().expect("files array");
+    assert_eq!(listed.len(), reports::EXAMPLES);
+    assert_eq!(listed[0], "Artist/Album/00 Song.flac");
+    assert_eq!(listed[1], "Artist/Album/01 Song.flac");
 }

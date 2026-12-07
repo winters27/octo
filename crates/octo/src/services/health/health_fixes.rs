@@ -347,6 +347,8 @@ pub struct FixOutcome {
     pub unchanged: Vec<FixStep>,
     /// Steps that could not be done, with the server's words.
     pub failed: Vec<(FixStep, String)>,
+    /// Steps still waiting on a slow or closed folder to finish in the background.
+    pub pending: Vec<(FixStep, String)>,
     /// Only rehearsed: library actions are in dry run.
     pub rehearsed: bool,
     /// Stopped before the end.
@@ -461,12 +463,19 @@ impl FixOutcome {
             .iter()
             .any(|join| join.unchanged && !join.failed && join.merges == Some(Merge::No));
         let head = if parts.is_empty() {
-            if self.unchanged.is_empty() {
-                "Nothing was done.".to_string()
-            } else if matched {
-                words::ALBUM_TAGS_MATCHED.to_string()
+            if !self.unchanged.is_empty() {
+                if matched {
+                    words::ALBUM_TAGS_MATCHED.to_string()
+                } else {
+                    "Nothing needed changing.".to_string()
+                }
+            } else if !self.pending.is_empty() && self.failed.is_empty() {
+                format!(
+                    "Waiting on {} to finish.",
+                    count_text(self.pending.len(), "song", "songs")
+                )
             } else {
-                "Nothing needed changing.".to_string()
+                "Nothing was done.".to_string()
             }
         } else {
             format!("{}.", upper_first(&parts.join(", ")))
@@ -475,6 +484,16 @@ impl FixOutcome {
             " Stopped before the end."
         } else {
             ""
+        };
+        let wait = match self.pending.len() {
+            0 => String::new(),
+            1 => format!(" {}: {}", self.pending[0].0.title, self.pending[0].1),
+            n => format!(
+                " {} are waiting, like {}: {}",
+                count_text(n, "song", "songs"),
+                self.pending[0].0.title,
+                self.pending[0].1
+            ),
         };
         let miss = match self.failed.len() {
             0 => String::new(),
@@ -491,7 +510,7 @@ impl FixOutcome {
             .iter()
             .map(|line| format!(" {line}"))
             .collect();
-        format!("{head}{stop}{miss}{notes}{apart}")
+        format!("{head}{stop}{wait}{miss}{notes}{apart}")
     }
 }
 
@@ -502,6 +521,7 @@ pub struct RunSorted {
     pub done: Vec<FixStep>,
     pub unchanged: Vec<FixStep>,
     pub failed: Vec<(FixStep, String)>,
+    pub pending: Vec<(FixStep, String)>,
     pub rehearsed: bool,
     /// Copies kept because someone starred or rated them since the preview, or their marks could
     /// not be read.
@@ -543,6 +563,14 @@ impl RunSorted {
             {
                 self.apart.push(step)
             }
+            "pending" => {
+                let why = answer
+                    .detail
+                    .clone()
+                    .filter(|words| !words.is_empty())
+                    .unwrap_or_else(|| "Will finish when the folder answers.".to_string());
+                self.pending.push((step, why));
+            }
             state => {
                 let why = answer
                     .detail
@@ -565,6 +593,7 @@ impl RunSorted {
             done: self.done,
             unchanged: self.unchanged,
             failed: self.failed,
+            pending: self.pending,
             rehearsed: self.rehearsed,
             stopped,
             notes,

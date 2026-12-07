@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::{Extracting, LIBRARY_DB, MakeFollow, Mode, MusicRoot, OwnLibraryService, Seams};
+use super::{Extracting, LIBRARY_DB, MakeFollow, Mode, MusicRoot, OpenStore, OwnLibraryService, Seams};
 use crate::app::{AppState, TestServices};
 use crate::services::own_library::clock::{Clock, ManualClock};
 use crate::services::own_library::disk_fs::DiskFs;
@@ -50,6 +50,8 @@ pub struct Setup {
     pub music_root: Option<PathBuf>,
     /// When true, backs the root seam with real `DiskFs` instead of `MemFs`.
     pub use_disk_fs: bool,
+    /// Optional custom `open_store` seam for testing initial open failures and recovery.
+    pub open_store: Option<OpenStore>,
 }
 
 impl Default for Setup {
@@ -64,6 +66,7 @@ impl Default for Setup {
             config_dir: None,
             music_root: None,
             use_disk_fs: false,
+            open_store: None,
         }
     }
 }
@@ -75,6 +78,7 @@ pub struct ServiceKit {
     shutdowns: Arc<AtomicUsize>,
     roots: Arc<Mutex<BTreeMap<PathBuf, Arc<MemFs>>>>,
     music: Arc<Mutex<PathBuf>>,
+    timer: Arc<ManualTimer>,
     stopping: CancellationToken,
     worker: Option<JoinHandle<anyhow::Result<()>>>,
     _owned_config_dir: Option<tempfile::TempDir>,
@@ -102,12 +106,17 @@ impl ServiceKit {
         let initial_music = setup.music_root.unwrap_or_else(|| PathBuf::from(MUSIC));
         let music = Arc::new(Mutex::new(initial_music.clone()));
         let use_disk_fs = setup.use_disk_fs;
+        let custom_open = setup.open_store;
         let seams = Seams {
             open_store: {
                 let opens = Arc::clone(&opens);
                 Arc::new(move |path: &Path| {
                     opens.fetch_add(1, Ordering::SeqCst);
-                    Store::open(path, schema::schema())
+                    if let Some(open) = &custom_open {
+                        open(path)
+                    } else {
+                        Store::open(path, schema::schema())
+                    }
                 })
             },
             root_fs: {
@@ -180,6 +189,7 @@ impl ServiceKit {
             shutdowns,
             roots,
             music,
+            timer,
             stopping: CancellationToken::new(),
             worker: None,
             _owned_config_dir: owned_config_dir,
@@ -250,11 +260,16 @@ impl ServiceKit {
     }
 
     /// Returns once `count` root-retry waits have started since the service was made.
+    #[allow(dead_code)]
     pub async fn retries(&self, count: u64) {
         let mut seen = self.service.retries.subscribe();
         seen.wait_for(|seen| *seen >= count)
             .await
             .expect("the retry count stays open");
+    }
+
+    pub fn timer(&self) -> Arc<ManualTimer> {
+        Arc::clone(&self.timer)
     }
 
     pub fn opens(&self) -> usize {

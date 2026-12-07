@@ -2048,12 +2048,19 @@ impl FamilyPool {
     /// Takes a pool file out of `user`'s library and drops their reference; the file goes to
     /// the trash once nobody has it.
     pub async fn unlink(&self, pool_path: &str, user: &str) -> Result<(), PoolError> {
+        self.unlink_if_present(pool_path, user).await.map(|_| ())
+    }
+
+    /// Takes a pool file out of `user`'s library under the placement gate, answering `true` when
+    /// either the member's link existed on disk or the pool store held a record for `pool_path`,
+    /// and `false` when neither was present.
+    pub async fn unlink_if_present(&self, pool_path: &str, user: &str) -> Result<bool, PoolError> {
         let parts = self.gate_parts();
         parts
             .gate
             .run_root(|mut unlocked| async move {
                 flatten_pool_result(
-                    self.unlink_unlocked(&mut unlocked, &GateCancel::none(), pool_path, user)
+                    self.unlink_if_present_unlocked(&mut unlocked, &GateCancel::none(), pool_path, user)
                         .await,
                 )
             })
@@ -2068,6 +2075,25 @@ impl FamilyPool {
         pool_path: &str,
         user: &str,
     ) -> PoolMoveOutcome<Result<(), PoolError>> {
+        match self
+            .unlink_if_present_unlocked(unlocked, cancel, pool_path, user)
+            .await
+        {
+            PoolMoveOutcome::Done(result) => PoolMoveOutcome::Done(result.map(|_| ())),
+            PoolMoveOutcome::GateClosed(wait) => PoolMoveOutcome::GateClosed(wait),
+            PoolMoveOutcome::GateCancelled => PoolMoveOutcome::GateCancelled,
+            PoolMoveOutcome::TakenBack => PoolMoveOutcome::TakenBack,
+        }
+    }
+
+    /// [`Self::unlink_if_present`] running its own outer loop on `unlocked`.
+    pub async fn unlink_if_present_unlocked(
+        &self,
+        unlocked: &mut Unlocked,
+        cancel: &GateCancel,
+        pool_path: &str,
+        user: &str,
+    ) -> PoolMoveOutcome<Result<bool, PoolError>> {
         let member = match self.member_named(user) {
             Ok(member) => member,
             Err(err) => return PoolMoveOutcome::Done(Err(err)),
@@ -2092,9 +2118,10 @@ impl FamilyPool {
                         pool_arc
                             .whole_child(locks, passes, move |pool, lock_only, child_passes| async move {
                                 let lref = LocksRef::from_lock_only(&lock_only);
-                                pool.unlink_in_part(lref, &child_passes, &pool_path, &member)
+                                let existed = pool
+                                    .unlink_in_part(lref, &child_passes, &pool_path, &member)
                                     .await?;
-                                Ok(Ok(()))
+                                Ok(Ok(existed))
                             })
                             .await
                     })
@@ -2110,21 +2137,27 @@ impl FamilyPool {
         passes: &PassSet,
         pool_path: &str,
         member: &Member,
-    ) -> Result<(), Exit> {
+    ) -> Result<bool, Exit> {
         let _claim = locks.pool_claim(&[pool_path]).await;
-        self.remove_link_claimed_in_part(passes, pool_path, &member.username)
+        let link_existed = self
+            .remove_link_if_present_claimed_in_part(passes, pool_path, &member.username)
             .await?;
-        let left = {
+        let (had_record, left) = {
             let _records = self.records.lock();
-            self.store.remove_ref(pool_path, &member.username)
+            let had_record = self.store.get(pool_path).is_some();
+            let left = self.store.remove_ref(pool_path, &member.username);
+            (had_record, left)
         };
+        if !link_existed && !had_record {
+            return Ok(false);
+        }
         if left.is_none_or(|left| left == 0) {
             self.gc_claimed_in_part(passes, pool_path).await?;
         }
         if let Some(library_id) = member.personal_library_id {
             self.library.trigger_library_scan_of(library_id).await;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Lets go of a download that landed for `user` after they stopped wanting it (their
@@ -2224,15 +2257,26 @@ impl FamilyPool {
         pool_path: &str,
         name: &str,
     ) -> Result<(), Exit> {
+        self.remove_link_if_present_claimed_in_part(passes, pool_path, name)
+            .await
+            .map(|_| ())
+    }
+
+    async fn remove_link_if_present_claimed_in_part(
+        &self,
+        passes: &PassSet,
+        pool_path: &str,
+        name: &str,
+    ) -> Result<bool, Exit> {
         let (places, name, path, child_passes) = (
             self.places(),
             name.to_string(),
             pool_path.to_string(),
             passes.for_child(),
         );
-        on_disk(move || -> Result<(), GatedFsError> {
+        on_disk(move || -> Result<bool, GatedFsError> {
             let companions = companions_with_pass(&child_passes, &path)?;
-            remove_member_link_with_pass(&child_passes, &places, &name, &path, &companions)
+            remove_member_link_if_present_with_pass(&child_passes, &places, &name, &path, &companions)
         })
         .await
         .map_err(|err| Exit::Judge(err.into()))?
@@ -5048,22 +5092,35 @@ fn remove_member_link_with_pass(
     pool_path: &str,
     companions: &[String],
 ) -> Result<(), GatedFsError> {
+    remove_member_link_if_present_with_pass(passes, places, name, pool_path, companions).map(|_| ())
+}
+
+fn remove_member_link_if_present_with_pass(
+    passes: &PassSet,
+    places: &Places,
+    name: &str,
+    pool_path: &str,
+    companions: &[String],
+) -> Result<bool, GatedFsError> {
     let Some(relative) = places.relative(pool_path) else {
-        return Ok(());
+        return Ok(false);
     };
     let link = places.under(name, &relative);
     let link_path = Path::new(&link);
-    match gated_fs::lstat(passes, link_path) {
-        Ok(_) => match gated_fs::remove_file(passes, link_path) {
-            Ok(()) => {}
-            Err(err) if err.is_not_found() => {}
-            Err(err @ (GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))) => return Err(err),
-            Err(err) if is_lost_disk(&err) => return Err(err),
-            Err(e) => warn!("FAMILY could not remove {link}: {e}"),
-        },
-        Err(err) if err.is_not_found() => {}
+    let link_existed = match gated_fs::lstat(passes, link_path) {
+        Ok(_) => {
+            match gated_fs::remove_file(passes, link_path) {
+                Ok(()) => {}
+                Err(err) if err.is_not_found() => {}
+                Err(err @ (GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))) => return Err(err),
+                Err(err) if is_lost_disk(&err) => return Err(err),
+                Err(e) => warn!("FAMILY could not remove {link}: {e}"),
+            }
+            true
+        }
+        Err(err) if err.is_not_found() => false,
         Err(err) => return Err(err),
-    }
+    };
     for companion in companions {
         if COVER_FILES
             .iter()
@@ -5085,7 +5142,7 @@ fn remove_member_link_with_pass(
         remove_lonely_covers_with_pass(passes, folder)?;
         prune_empty_with_pass(passes, folder, Path::new(&places.member_root(name)))?;
     }
-    Ok(())
+    Ok(link_existed)
 }
 
 /// Takes a song's `companions` along to `target`'s folder where nothing is there yet: covers

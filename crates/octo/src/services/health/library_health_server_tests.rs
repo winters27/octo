@@ -1423,3 +1423,30 @@ async fn health_remove_step_keeps_finding_unsettled_and_skips_carry_on_folder_un
     assert_eq!(sorted.failed.len(), 1);
     assert!(health.state.lock().removed.is_empty());
 }
+
+#[test]
+fn pending_library_action_maps_to_pending_not_failed_and_summarizes_as_waiting() {
+    assert_eq!(action_state_name(LibraryActionState::Pending), "pending");
+    assert_ne!(action_state_name(LibraryActionState::Pending), "failed");
+
+    let step = FixStep::new(actions::REMOVE, "nd-dup", "Song");
+    let answer = FixAnswer::new("pending", Some("Will finish when the music folder answers."));
+    let mut sorted = RunSorted::default();
+    sorted.sort(step, &answer);
+    assert!(sorted.done.is_empty());
+    assert!(
+        sorted.failed.is_empty(),
+        "pending action must never count as failed"
+    );
+    assert_eq!(sorted.pending.len(), 1);
+    assert_eq!(sorted.pending[0].1, "Will finish when the music folder answers.");
+
+    let outcome = sorted.outcome(false, Vec::new());
+    let summary = outcome.summary();
+    assert!(summary.contains("Waiting on 1 song to finish."), "{summary}");
+    assert!(
+        summary.contains("Will finish when the music folder answers."),
+        "{summary}"
+    );
+    assert!(!summary.contains("could not be done"), "{summary}");
+}

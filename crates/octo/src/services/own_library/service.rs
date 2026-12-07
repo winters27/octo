@@ -271,6 +271,23 @@ struct Life {
     task: Option<JoinHandle<()>>,
 }
 
+/// Background retry loop when `open_store` fails during `turn_on`.
+struct OpenRetry {
+    cancel: CancellationToken,
+    task: Option<JoinHandle<()>>,
+}
+
+/// A parent/child root move whose probes did not fit yet: we keep the stored `library.root`
+/// untouched so a remount still rebases cleanly, while running the scanner on `root` so the admin
+/// can preview counts and accept or re-check.
+#[derive(Clone)]
+struct DeferredRebase {
+    lib: i64,
+    root: PathBuf,
+    navidrome_library_id: i64,
+    prefix: LibPath,
+}
+
 /// What the routes and the download path reach while the library is on.
 #[derive(Clone, Default)]
 struct Live {
@@ -285,6 +302,7 @@ struct RootLive {
     from: PathBuf,
     scanner: Scanner,
     ingest: Ingest,
+    deferred_rebase: Option<DeferredRebase>,
 }
 
 /// A root's running tasks.
@@ -343,6 +361,7 @@ pub struct OwnLibraryService {
     /// Serializes switching on, off and the worker's stop.
     switch: tokio::sync::Mutex<()>,
     life: Mutex<Option<Life>>,
+    open_retry: Mutex<Option<OpenRetry>>,
     live: Mutex<Live>,
     facts: Mutex<CardFacts>,
     ingest_calls: AtomicU64,
@@ -440,6 +459,21 @@ fn stored_target(stored: &Option<LibraryRow>, music_root: &Path) -> Target {
     }
 }
 
+fn multi_library_summary(libraries: &[NavLibrary], chosen: Option<&NavLibrary>) -> (Option<String>, usize) {
+    if libraries.len() <= 1 {
+        return (None, 0);
+    }
+    let name = chosen.map(|library| {
+        if !library.name.is_empty() {
+            library.name.clone()
+        } else {
+            library.folder.display().to_string()
+        }
+    });
+    let others = libraries.len().saturating_sub(usize::from(chosen.is_some()));
+    (name, others)
+}
+
 async fn mirror_store(
     store: Store,
     state: LibraryStateCell,
@@ -509,6 +543,7 @@ impl OwnLibraryService {
             retry_wake: watch::channel(0).0,
             switch: tokio::sync::Mutex::new(()),
             life: Mutex::new(None),
+            open_retry: Mutex::new(None),
             live: Mutex::new(Live::default()),
             facts: Mutex::new(CardFacts::default()),
             ingest_calls: AtomicU64::new(0),
@@ -665,7 +700,11 @@ impl OwnLibraryService {
             let trash_moved = music.is_some_and(|music| {
                 trash_in(&music, &root.root, settings) != root.scanner.readers().skips.trash
             });
-            if moved || trash_moved || (watch_changed && self.seams.mode == Mode::Octo) {
+            if moved
+                || trash_moved
+                || root.deferred_rebase.is_some()
+                || (watch_changed && self.seams.mode == Mode::Octo)
+            {
                 self.relocate.notify_one();
             }
         } else if own.enabled && self.retrying.load(Ordering::Acquire) {
@@ -673,21 +712,7 @@ impl OwnLibraryService {
         }
     }
 
-    async fn turn_on(self: &Arc<Self>) {
-        let _switch = self.switch.lock().await;
-        if self.life.lock().is_some() {
-            return;
-        }
-        let path = self.config_dir.join(LIBRARY_DB);
-        let store = match (self.seams.open_store)(&path) {
-            Ok(store) => store,
-            Err(error) => {
-                warn!("Octo's own library could not open {}: {error}", path.display());
-                self.facts.lock().open_error = Some(error.to_string());
-                self.state.update(|state| state.enabled = true);
-                return;
-            }
-        };
+    fn start_life_locked(self: &Arc<Self>, store: Store) {
         let extracting = (self.seams.extractor)();
         {
             let mut facts = self.facts.lock();
@@ -711,8 +736,87 @@ impl OwnLibraryService {
         info!("Octo's own library is on");
     }
 
+    fn ensure_open_retry_locked(self: &Arc<Self>) {
+        let mut slot = self.open_retry.lock();
+        if slot.is_some() {
+            return;
+        }
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(Arc::clone(self).open_retry_loop(cancel.clone()));
+        *slot = Some(OpenRetry {
+            cancel,
+            task: Some(task),
+        });
+    }
+
+    async fn stop_open_retry(&self) {
+        let retry = self.open_retry.lock().take();
+        if let Some(retry) = retry {
+            retry.cancel.cancel();
+            if let Some(task) = retry.task {
+                let _ = task.await;
+            }
+        }
+    }
+
+    async fn open_retry_loop(self: Arc<Self>, cancel: CancellationToken) {
+        loop {
+            let at = self.seams.timer.now() + self.own.borrow().effective_proof_retry();
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                () = self.seams.timer.sleep_until(at) => {}
+            }
+            if cancel.is_cancelled() {
+                return;
+            }
+            let _switch = tokio::select! {
+                () = cancel.cancelled() => return,
+                guard = self.switch.lock() => guard,
+            };
+            if cancel.is_cancelled() || !self.own.borrow().enabled || self.life.lock().is_some() {
+                return;
+            }
+            let path = self.config_dir.join(LIBRARY_DB);
+            match (self.seams.open_store)(&path) {
+                Ok(store) => {
+                    let _ = self.open_retry.lock().take();
+                    self.start_life_locked(store);
+                    return;
+                }
+                Err(error) => {
+                    warn!(
+                        "Octo's own library still could not open {}: {error}",
+                        path.display()
+                    );
+                    self.facts.lock().open_error = Some(error.to_string());
+                }
+            }
+        }
+    }
+
+    async fn turn_on(self: &Arc<Self>) {
+        let _switch = self.switch.lock().await;
+        if self.life.lock().is_some() {
+            return;
+        }
+        let path = self.config_dir.join(LIBRARY_DB);
+        let store = match (self.seams.open_store)(&path) {
+            Ok(store) => store,
+            Err(error) => {
+                warn!("Octo's own library could not open {}: {error}", path.display());
+                self.facts.lock().open_error = Some(error.to_string());
+                self.state.update(|state| state.enabled = true);
+                self.ensure_open_retry_locked();
+                return;
+            }
+        };
+        self.stop_open_retry().await;
+        self.start_life_locked(store);
+    }
+
     async fn turn_off(&self) {
         let _switch = self.switch.lock().await;
+        self.stop_open_retry().await;
         let taken = self.life.lock().take();
         let Some(life) = taken else {
             if self.facts.lock().open_error.take().is_some() {
@@ -754,6 +858,7 @@ impl OwnLibraryService {
     /// The worker's stop: passes and the watcher end; the store stays open for the drain.
     async fn stop_work(&self) {
         let _switch = self.switch.lock().await;
+        self.stop_open_retry().await;
         let task = {
             let mut life = self.life.lock();
             life.as_mut().and_then(|life| {
@@ -769,6 +874,7 @@ impl OwnLibraryService {
     /// Closes the store once `drained` resolves or `close_in` has passed, whichever is first,
     /// and stops the extractor's children. With the library off it returns at once.
     pub async fn close_after_drain(&self, drained: impl Future<Output = ()>, close_in: Duration) {
+        self.stop_open_retry().await;
         let taken = self.life.lock().take();
         let Some(life) = taken else {
             return;
@@ -905,17 +1011,19 @@ impl OwnLibraryService {
             None => None,
         };
         let pinned = settings.subsonic.library_path.trim().to_owned();
-        let target = match &listed {
+        let (target, indexed_library_name, other_library_count) = match &listed {
             Some(Ok(libraries)) => {
-                placement::target(&music_root, &pinned, libraries, &*self.seams.folder_exists)
+                let target = placement::target(&music_root, &pinned, libraries, &*self.seams.folder_exists);
+                let (name, others) = multi_library_summary(libraries, target.library.as_ref());
+                (target, name, others)
             }
             Some(Err(error)) => {
                 self.facts.lock().placement_line = Some(format!(
                     "Navidrome did not list its libraries ({error}), so Octo keeps the folder it used last."
                 ));
-                stored_target(&stored, &music_root)
+                (stored_target(&stored, &music_root), None, 0)
             }
-            None => stored_target(&None, &music_root),
+            None => (stored_target(&None, &music_root), None, 0),
         };
         let navidrome_library_id = target
             .library
@@ -1033,6 +1141,7 @@ impl OwnLibraryService {
         // A moved root, a moved placement, or parked rows the new root holds again.
         let mut rebased = false;
         let mut none_fits = false;
+        let mut deferred_rebase: Option<DeferredRebase> = None;
         if let Some(row) = &stored {
             let moved = row.root != target.root
                 || row.navidrome_prefix != target.prefix
@@ -1058,51 +1167,60 @@ impl OwnLibraryService {
                     };
                     root_change::judge(&seam, &relation, &probes).await
                 };
-                let relation = match judged {
+                let apply_relation = match judged {
                     Judged::CannotTell(line) => return Started::Retry(line),
-                    Judged::Fits(relation) => relation,
+                    Judged::Fits(relation) => Some(relation),
                     Judged::NoneFits
                         if matches!(relation, Relation::NewInsideOld(_) | Relation::OldInsideNew(_)) =>
                     {
-                        return Started::Retry(NONE_FITS.to_owned());
+                        none_fits = true;
+                        deferred_rebase = Some(DeferredRebase {
+                            lib,
+                            root: target.root.clone(),
+                            navidrome_library_id,
+                            prefix: target.prefix.clone(),
+                        });
+                        None
                     }
                     Judged::NoneFits => {
                         none_fits = true;
-                        Relation::Same
+                        Some(Relation::Same)
                     }
                 };
-                let input = RebaseInput {
-                    lib,
-                    relation,
-                    root: target.root.clone(),
-                    navidrome_library_id,
-                    prefix: target.prefix.clone(),
-                    now_ms: clock.now_ms(),
-                };
-                let for_write = Arc::clone(&readers);
-                let applied = store
-                    .write_with(WriteOptions { durable: true }, move |ctx| {
-                        ctx.check_lease()?;
-                        root_change::apply(ctx, &input, &for_write).map_err(into_store)
-                    })
-                    .await;
-                match applied {
-                    Ok(outcome) => {
-                        self.committed();
-                        info!(
-                            "Octo's own library moved to {}: {} paths re-based, {} parked, {} back, {} folders re-keyed",
-                            target.root.display(),
-                            outcome.moved,
-                            outcome.parked,
-                            outcome.unparked,
-                            outcome.rekeyed
-                        );
-                        rebased = true;
-                    }
-                    Err(error) => {
-                        return Started::Retry(format!(
-                            "Octo could not move the library to its new folder: {error}"
-                        ));
+                if let Some(relation) = apply_relation {
+                    let input = RebaseInput {
+                        lib,
+                        relation,
+                        root: target.root.clone(),
+                        navidrome_library_id,
+                        prefix: target.prefix.clone(),
+                        now_ms: clock.now_ms(),
+                    };
+                    let for_write = Arc::clone(&readers);
+                    let applied = store
+                        .write_with(WriteOptions { durable: true }, move |ctx| {
+                            ctx.check_lease()?;
+                            root_change::apply(ctx, &input, &for_write).map_err(into_store)
+                        })
+                        .await;
+                    match applied {
+                        Ok(outcome) => {
+                            self.committed();
+                            info!(
+                                "Octo's own library moved to {}: {} paths re-based, {} parked, {} back, {} folders re-keyed",
+                                target.root.display(),
+                                outcome.moved,
+                                outcome.parked,
+                                outcome.unparked,
+                                outcome.rekeyed
+                            );
+                            rebased = true;
+                        }
+                        Err(error) => {
+                            return Started::Retry(format!(
+                                "Octo could not move the library to its new folder: {error}"
+                            ));
+                        }
                     }
                 }
             }
@@ -1151,7 +1269,7 @@ impl OwnLibraryService {
             ingest: ingest.clone(),
             clock: Arc::clone(&clock),
         })));
-        if rebased {
+        if rebased || deferred_rebase.is_some() {
             scanner.request(PassRequest::Whole {
                 full: true,
                 accept: AcceptMode::No,
@@ -1225,11 +1343,14 @@ impl OwnLibraryService {
                 from: music_root,
                 scanner,
                 ingest,
+                deferred_rebase,
             }),
         };
         {
             let mut facts = self.facts.lock();
             facts.root = Some(target.root.display().to_string());
+            facts.indexed_library_name = indexed_library_name;
+            facts.other_library_count = other_library_count;
             // The card keeps saying the songs are not where they were until a pass proves the root.
             facts.root_line = none_fits.then(|| NONE_FITS.to_owned());
             facts.last_error = None;
@@ -1347,10 +1468,16 @@ impl OwnLibraryService {
     pub fn accept(&self, ask: AcceptAsk) -> Result<(), Refusal> {
         let root = self.running()?;
         match ask {
-            AcceptAsk::Preview => root.scanner.request(PassRequest::Whole {
-                full: false,
-                accept: AcceptMode::Preview,
-            }),
+            AcceptAsk::Preview => {
+                if root.deferred_rebase.is_some() {
+                    self.relocate.notify_one();
+                } else {
+                    root.scanner.request(PassRequest::Whole {
+                        full: false,
+                        accept: AcceptMode::Preview,
+                    });
+                }
+            }
             AcceptAsk::Apply(expect) => {
                 if self.state.get().mounted != Mounted::Unproven {
                     return Err(Refusal::NotUnproven);
@@ -1359,6 +1486,34 @@ impl OwnLibraryService {
             }
         }
         Ok(())
+    }
+
+    /// Retries opening the library database after an initial open failure.
+    pub async fn retry_open(self: &Arc<Self>) -> Result<(), Refusal> {
+        if !self.own.borrow().enabled {
+            return Err(Refusal::Off);
+        }
+        let _switch = self.switch.lock().await;
+        if !self.own.borrow().enabled {
+            return Err(Refusal::Off);
+        }
+        if self.life.lock().is_some() {
+            return Ok(());
+        }
+        let path = self.config_dir.join(LIBRARY_DB);
+        match (self.seams.open_store)(&path) {
+            Ok(store) => {
+                self.stop_open_retry().await;
+                self.start_life_locked(store);
+                Ok(())
+            }
+            Err(error) => {
+                warn!("Octo's own library could not open {}: {error}", path.display());
+                self.facts.lock().open_error = Some(error.to_string());
+                self.ensure_open_retry_locked();
+                Err(Refusal::Store(error.to_string()))
+            }
+        }
     }
 
     /// Moves a damaged database aside and opens a fresh one; the root is indexed again.
@@ -1537,6 +1692,45 @@ impl PassHooks for Around {
                 });
             }
         }
+        if outcome.accepted {
+            let pending_root = service
+                .live
+                .lock()
+                .root
+                .as_ref()
+                .and_then(|root| root.deferred_rebase.clone().map(|d| (d, root.scanner.readers())));
+            if let Some((deferred, readers)) = pending_root {
+                let input = RebaseInput {
+                    lib: deferred.lib,
+                    relation: Relation::Same,
+                    root: deferred.root.clone(),
+                    navidrome_library_id: deferred.navidrome_library_id,
+                    prefix: deferred.prefix.clone(),
+                    now_ms: self.clock.now_ms(),
+                };
+                match self
+                    .store
+                    .write_with(WriteOptions { durable: true }, move |ctx| {
+                        ctx.check_lease()?;
+                        root_change::apply(ctx, &input, &readers).map_err(into_store)
+                    })
+                    .await
+                {
+                    Ok(_) => {
+                        service.committed();
+                        if let Some(root) = service.live.lock().root.as_mut() {
+                            root.deferred_rebase = None;
+                        }
+                    }
+                    Err(error) => {
+                        warn!(
+                            "Octo's own library accepted {} but could not update the stored root: {error}",
+                            deferred.root.display()
+                        );
+                    }
+                }
+            }
+        }
         if whole
             && outcome.end.proven
             && let Some(mark) = whole_mark
@@ -1579,6 +1773,12 @@ impl FollowHooks for FollowSide {
         match self.list.libraries().await {
             Ok(libraries) => {
                 let now = placement::target(&self.from, &pinned, &libraries, &*service.seams.folder_exists);
+                let (name, others) = multi_library_summary(&libraries, now.library.as_ref());
+                {
+                    let mut facts = service.facts.lock();
+                    facts.indexed_library_name = name;
+                    facts.other_library_count = others;
+                }
                 let same_library = now.library.as_ref().map(|library| library.id) == Some(self.library.id);
                 if now.root != self.target.root || now.prefix != self.target.prefix || !same_library {
                     service.relocate.notify_one();

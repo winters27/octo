@@ -1164,7 +1164,7 @@ impl UpgradeWorker {
             UpgradeStates::WAITING if folder_wait => outcome.detail.clone().or_else(|| {
                 Some(
                     if outcome.code.as_deref() == Some(LibraryActionCodes::POOL_FOLDER_UNAVAILABLE) {
-                        "Waiting for the family pool folder".to_string()
+                        "Waiting for the members folder".to_string()
                     } else {
                         "Waiting for the music folder".to_string()
                     },
@@ -1224,7 +1224,7 @@ impl UpgradeWorker {
                 UpgradeStates::NOT_FOUND => "No lossless copy found; your copy is unchanged",
                 UpgradeStates::WAITING if folder_wait => {
                     if outcome.code.as_deref() == Some(LibraryActionCodes::POOL_FOLDER_UNAVAILABLE) {
-                        "Waiting for the family pool folder"
+                        "Waiting for the members folder"
                     } else {
                         "Waiting for the music folder"
                     }

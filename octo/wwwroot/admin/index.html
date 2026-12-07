@@ -546,17 +546,18 @@
               </div>
               <div class="set-row">
                 <div class="set-info">
-                  <label class="set-info-t" for="f-own-library-quick">Full check every <span class="set-opt">minutes</span></label>
-                  <div class="set-info-d">From the end of one full check of the folder to the next. 0 turns it off.</div>
+                  <label class="set-info-t" for="f-own-library-quick">Check folder every <span class="set-opt">minutes</span></label>
+                  <div class="set-info-d">From the end of one folder check to the next. 0 turns the schedule off.</div>
+                  <div class="set-info-more" id="own-library-quick-zero-note" hidden>With the schedule off, manual file changes made outside Octo are only picked up when Navidrome scans or when you click Check now on the Status page.</div>
                 </div>
                 <input class="set-input" id="f-own-library-quick" name="OwnLibrary.QuickScanMinutes" type="number" min="0" max="1440" value="15" />
               </div>
-              <div class="set-row">
+              <div class="set-row" id="own-library-watch-row">
                 <div class="set-info">
                   <div class="set-info-t">Watch folder for changes</div>
-                  <div class="set-info-d">Notices added, moved, and removed files automatically when Octo serves your library.</div>
+                  <div class="set-info-d" id="own-library-watch-desc">Available once Octo serves your library directly. Right now Octo follows Navidrome's scans and the folder check schedule above.</div>
                 </div>
-                <label class="switch"><input type="checkbox" id="f-own-library-watch" name="OwnLibrary.Watch" checked /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+                <label class="switch"><input type="checkbox" id="f-own-library-watch" name="OwnLibrary.Watch" checked disabled /><span class="sw-track"></span><span class="sw-thumb"></span></label>
               </div>
               <div class="set-row">
                 <div class="set-info">

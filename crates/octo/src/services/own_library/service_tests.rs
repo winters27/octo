@@ -349,9 +349,13 @@ async fn a_subfolder_move_with_missing_files_keeps_the_stored_root_until_they_fi
     let sub_root = format!("{MUSIC}/sub");
     kit.move_music(&sub_root);
     kit.apply().await;
-    kit.retries(1).await;
+    kit.wholes(2).await;
     assert_eq!(kit.main_row().await.root, original_root);
+    assert_eq!(kit.service.state().get().mounted, Mounted::Unproven);
     assert_eq!(kit.service.facts.lock().root_line.as_deref(), Some(NONE_FITS));
+    let card = kit.service.status().await.card;
+    let ids: Vec<&str> = card.actions.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(ids, ["accept-preview", "accept-apply"]);
 
     // Files become visible at `/music/sub`: re-applying rebases cleanly and parks `other/b.flac`.
     kit.fs(&sub_root).write_bytes(
@@ -360,9 +364,47 @@ async fn a_subfolder_move_with_missing_files_keeps_the_stored_root_until_they_fi
         mtime_a,
     );
     kit.apply().await;
-    kit.wholes(2).await;
+    kit.wholes(3).await;
     assert_eq!(kit.main_row().await.root, std::path::PathBuf::from(&sub_root));
     assert_eq!(kit.service.state().get().mounted, Mounted::Proven);
+    kit.stop().await;
+}
+
+#[tokio::test]
+async fn parent_child_root_move_with_shifted_timestamps_offers_actionable_unproven_flow() {
+    let kit = ServiceKit::start(Setup::default()).await;
+    let music = kit.fs(MUSIC);
+    let body_a = body("a", 1);
+    let mtime_a = music.put("sub/A/a.flac", &body_a);
+    music.put("other/b.flac", &body("b", 1));
+    kit.apply().await;
+    kit.wholes(1).await;
+
+    // Move to `/music/sub` where the file's timestamp shifted by 5 seconds (non-zero ns),
+    // so `judge` returns `NoneFits`. Admin must get actionable buttons instead of infinite retry.
+    let sub_root = format!("{MUSIC}/sub");
+    kit.fs(&sub_root).write_bytes(
+        &LibPath::from_text("A/a.flac"),
+        body_a.as_bytes(),
+        mtime_a + 5_000_000_000,
+    );
+    kit.move_music(&sub_root);
+    kit.apply().await;
+    kit.wholes(2).await;
+
+    assert_eq!(kit.service.state().get().mounted, Mounted::Unproven);
+    let card = kit.service.status().await.card;
+    assert_eq!(card.headline, "The music folder looks different");
+    let action_ids: Vec<&str> = card.actions.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(action_ids, ["accept-preview", "accept-apply"]);
+
+    // Confirming "Use this folder as the library" accepts the new root cleanly.
+    let counts = kit.service.facts.lock().last_root.expect("counts");
+    kit.service.accept(AcceptAsk::Apply(counts)).expect("apply");
+    kit.wholes(3).await;
+    assert_eq!(kit.main_row().await.root, PathBuf::from(&sub_root));
+    assert_eq!(kit.service.state().get().mounted, Mounted::Proven);
+    assert_eq!(kit.service.facts.lock().root_line, None);
     kit.stop().await;
 }
 
@@ -466,5 +508,98 @@ async fn another_server_on_the_same_file_shows_on_the_card_and_nothing_runs() {
 
     kit.set_enabled(false).await;
     holder.close().await;
+    kit.stop().await;
+}
+
+struct MultiLibraries(Vec<NavLibrary>);
+
+#[async_trait]
+impl LibraryList for MultiLibraries {
+    async fn libraries(&self) -> Result<Vec<NavLibrary>, String> {
+        Ok(self.0.clone())
+    }
+
+    async fn sample(&self, _library: &NavLibrary) -> Result<Vec<placement::SampleSong>, String> {
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn multi_library_navidrome_discloses_indexed_library_and_excluded_count() {
+    let libraries = Arc::new(MultiLibraries(vec![
+        NavLibrary {
+            id: 1,
+            name: "Main Music".to_owned(),
+            folder: PathBuf::from(MUSIC),
+            path: MUSIC.to_owned(),
+        },
+        NavLibrary {
+            id: 2,
+            name: "Kids".to_owned(),
+            folder: PathBuf::from("/kids"),
+            path: "/kids".to_owned(),
+        },
+    ]));
+    let kit = ServiceKit::start(Setup {
+        mode: Mode::Navidrome,
+        libraries: Some(libraries),
+        ..Setup::default()
+    })
+    .await;
+    kit.fs(MUSIC).put("A/a.flac", &body("a", 1));
+    kit.apply().await;
+    kit.wholes(1).await;
+
+    let card = kit.service.status().await.card;
+    assert!(
+        card.lines.iter().any(|line| {
+            line.text == "Indexing Navidrome library 'Main Music'; 1 other library stays on Navidrome only."
+        }),
+        "{:?}",
+        card.lines
+    );
+    kit.stop().await;
+}
+
+#[tokio::test]
+async fn initial_open_store_failure_exposes_retry_and_recovers_without_toggling() {
+    let fail = Arc::new(AtomicBool::new(true));
+    let fail_seam = Arc::clone(&fail);
+    let kit = ServiceKit::start(Setup {
+        open_store: Some(Arc::new(move |path: &Path| {
+            if fail_seam.load(Ordering::Acquire) {
+                Err(StoreError::NotOpen("disk full".to_owned()))
+            } else {
+                Store::open(path, schema::schema())
+            }
+        })),
+        ..Setup::default()
+    })
+    .await;
+    kit.fs(MUSIC).put("A/a.flac", &body("a", 1));
+    kit.apply().await;
+
+    let card = kit.service.status().await.card;
+    assert_eq!(card.tone, Tone::Bad);
+    assert_eq!(card.headline, "The library database could not be opened");
+    assert!(card.busy, "card polls while open retries");
+    assert_eq!(
+        card.actions.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+        ["retry"]
+    );
+
+    // Retry while still failing reports the error without losing the retry path.
+    assert!(matches!(kit.service.retry_open().await, Err(Refusal::Store(_))));
+
+    // Once the disk is healthy again, automatic timer retry recovers without toggling off/on.
+    fail.store(false, Ordering::Release);
+    kit.timer().wait_sleepers(1).await;
+    kit.timer().advance(Duration::from_secs(31));
+    kit.wholes(1).await;
+
+    let recovered = kit.service.status().await.card;
+    assert_eq!(recovered.tone, Tone::Ok);
+    assert_eq!(recovered.headline, "Up to date");
+    assert_eq!(kit.service.state().get().mounted, Mounted::Proven);
     kit.stop().await;
 }

@@ -1717,6 +1717,13 @@ pub fn run_view(run: Option<&HealthRun>) -> Value {
             .map(|(step, why)| json!({ "id": step.id, "title": step.title, "why": why }))
             .collect()
     });
+    let pending: Option<Vec<Value>> = progress.outcome.as_ref().map(|outcome| {
+        outcome
+            .pending
+            .iter()
+            .map(|(step, why)| json!({ "id": step.id, "title": step.title, "why": why }))
+            .collect()
+    });
     let lookups: Value = if run.kind != "lookup" {
         Value::Null
     } else {
@@ -1765,6 +1772,7 @@ pub fn run_view(run: Option<&HealthRun>) -> Value {
         "summary": progress.outcome.as_ref().map(|outcome| outcome.summary()),
         "changed": changed,
         "failed": failed,
+        "pending": pending,
         "lookups": lookups,
     })
 }

@@ -1433,16 +1433,7 @@ impl LibraryHealthService {
                     .await;
                 }
             }
-            let state = match outcome.state {
-                LibraryActionState::Applied => "applied",
-                LibraryActionState::Rehearsed => "rehearsed",
-                LibraryActionState::Skipped => "skipped",
-                LibraryActionState::Unresolved => "unresolved",
-                LibraryActionState::FolderUnavailable => "folderunavailable",
-                LibraryActionState::Pending | LibraryActionState::Failed | LibraryActionState::Restored => {
-                    "failed"
-                }
-            };
+            let state = action_state_name(outcome.state);
             return Ok(FixAnswer::new(state, outcome.detail.as_deref()));
         }
         let Some(edits) = &self.services.edits else {
@@ -1617,6 +1608,19 @@ impl Drop for CheckDone<'_> {
         let mut state = self.0.state.lock();
         state.checking = None;
         state.checking_since = None;
+    }
+}
+
+/// Maps a library action outcome state to the Health fix state string.
+pub(crate) fn action_state_name(state: LibraryActionState) -> &'static str {
+    match state {
+        LibraryActionState::Applied => "applied",
+        LibraryActionState::Rehearsed => "rehearsed",
+        LibraryActionState::Skipped => "skipped",
+        LibraryActionState::Unresolved => "unresolved",
+        LibraryActionState::FolderUnavailable => "folderunavailable",
+        LibraryActionState::Pending => "pending",
+        LibraryActionState::Failed | LibraryActionState::Restored => "failed",
     }
 }
 

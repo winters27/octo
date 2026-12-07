@@ -4895,3 +4895,49 @@ async fn close_row_by_id_preserves_newer_open_row_and_shutdown_cancel_leaves_row
     fx.shutdown().await;
     assert!(fx.executor.joiners().is_empty());
 }
+
+#[test]
+fn pending_line_names_the_actual_waiting_folder_target() {
+    assert_eq!(
+        pending_line_for(LibraryAction::Delete, Some(Target::MusicRoot)),
+        "Will finish when the music folder answers."
+    );
+    assert_eq!(
+        pending_line_for(LibraryAction::Delete, Some(Target::Pool)),
+        "Will finish when the members folder answers."
+    );
+    assert_eq!(
+        pending_line_for(LibraryAction::Delete, None),
+        "Will finish when the folders answer."
+    );
+
+    let music_outcome = answer_to_http_outcome(
+        LibraryAction::Delete,
+        ActionAnswer::Pending {
+            action_id: ActionKey::new("act-1".to_string()),
+            line: None,
+        },
+        Some(Target::MusicRoot),
+    )
+    .expect("outcome");
+    assert_eq!(music_outcome.state, LibraryActionState::Pending);
+    assert_eq!(
+        music_outcome.detail.as_deref(),
+        Some("Will finish when the music folder answers.")
+    );
+
+    let pool_outcome = answer_to_http_outcome(
+        LibraryAction::Delete,
+        ActionAnswer::Pending {
+            action_id: ActionKey::new("act-2".to_string()),
+            line: None,
+        },
+        Some(Target::Pool),
+    )
+    .expect("outcome");
+    assert_eq!(pool_outcome.state, LibraryActionState::Pending);
+    assert_eq!(
+        pool_outcome.detail.as_deref(),
+        Some("Will finish when the members folder answers.")
+    );
+}

@@ -328,6 +328,20 @@ const CONFIG_SOURCE_KEYS: &[&str] = &[
     "LibraryActions:YoutubeCheckPerHour",
     "LibraryActions:ReviewSweepAutoReplacePreview",
     "Notifications:NotifyMornyeCheck",
+    "OwnLibrary:Enabled",
+    "OwnLibrary:ScanThreads",
+    "OwnLibrary:QuickScanMinutes",
+    "OwnLibrary:Watch",
+    "OwnLibrary:ProofRetrySeconds",
+    "Gate:PlacementCheckMs",
+    "Gate:GateProbeStartMs",
+    "Gate:GateProbeCapMs",
+    "Gate:PlayStreakMax",
+    "Gate:ActionPatienceMs",
+    "Gate:PromiseSaveMs",
+    "Gate:JournalTickMs",
+    "Gate:ConfigWatchdogMs",
+    "Gate:PanicNoteWaitMs",
 ];
 
 /// Whether a config-sources key names a secret: a password, an API key, a secret, a token

@@ -40,7 +40,26 @@
       + '</dl>';
   }
 
-  function waitingHtml(waiting) {
+  function waitingDetailsHtml(waiting) {
+    if (!waiting || !(waiting.total > 0)) return '';
+    const rows = (waiting.targets || []).map(target => {
+      const parts = [
+        target.count > 0 ? `${target.count} waiting` : '',
+        target.closedFor || '',
+        target.line || '',
+      ].filter(Boolean).join(', ');
+      return `<li><span class="own-library-path">${esc(target.label)}</span>`
+        + (parts ? `<span class="own-library-why">${esc(parts)}</span>` : '')
+        + '</li>';
+    });
+    for (const origin of waiting.origins || []) {
+      rows.push(`<li><span class="own-library-path">${esc(origin.count)} ${esc(origin.label)}</span></li>`);
+    }
+    return `<ul class="own-library-report-list own-library-waiting-summary-list">${rows.join('')}</ul>`
+      + '<p class="own-library-report-more own-library-waiting-note">Octo retries automatically as soon as each folder answers.</p>';
+  }
+
+  function waitingHtml(waiting, waitingOpen = false) {
     if (!waiting || (!waiting.targets?.length && !waiting.origins?.length)) return '';
     const targets = (waiting.targets || []).map(target => {
       const count = target.count > 0
@@ -65,41 +84,73 @@
         + waiting.origins.map(o => `<span class="own-library-chip" data-origin="${esc(o.id)}"><span class="own-library-chip-n">${esc(o.count)}</span> ${esc(o.label)}</span>`).join('')
         + '</div>'
       : '';
+    const toggle = waiting.total > 0
+      ? ` <button type="button" class="link-button own-library-show" data-waiting-toggle="1" aria-expanded="${waitingOpen ? 'true' : 'false'}">${waitingOpen ? 'Hide waiting items' : 'Show waiting items'}</button>`
+      : '';
+    const details = waiting.total > 0
+      ? `<div class="own-library-waiting-details"${waitingOpen ? '' : ' hidden'}>${waitingDetailsHtml(waiting)}</div>`
+      : '';
     return '<section class="own-library-waiting" aria-label="Waiting work">'
-      + `<div class="own-library-waiting-head"><span class="own-library-waiting-title">${esc(waiting.summary)}</span></div>`
+      + `<div class="own-library-waiting-head"><span class="own-library-waiting-title">${esc(waiting.summary)}</span>${toggle}</div>`
       + (targets ? `<ul class="own-library-waiting-targets">${targets}</ul>` : '')
       + origins
+      + details
       + '</section>';
   }
 
-  function linesHtml(lines) {
+  function linesHtml(lines, openReport = null) {
     if (!lines?.length) return '';
     return '<ul class="own-library-lines">'
       + lines.map(line => {
+        const expanded = openReport && openReport.kind === line.report ? 'true' : 'false';
         const link = line.report
-          ? ` <button type="button" class="link-button own-library-show" data-report="${esc(line.report)}">Show files</button>`
+          ? ` <button type="button" class="link-button own-library-show" data-report="${esc(line.report)}" aria-expanded="${expanded}">Show files</button>`
           : '';
         return `<li class="own-library-line ${tone(line.tone)}">${esc(line.text)}${link}</li>`;
       }).join('')
       + '</ul>';
   }
 
-  function actionsHtml(actions) {
-    if (!actions?.length) return '';
-    return '<div class="own-library-actions">'
-      + actions.map((a, i) => `<button type="button" class="btn btn-sm ${KINDS[a.kind] || KINDS.quiet}" data-action-index="${i}">${esc(a.label)}</button>`).join('')
-      + '</div>';
+  function actionsHtml(actions, lastActionError = null) {
+    const buttons = (actions || []).map((a, i) => `<button type="button" class="btn btn-sm ${KINDS[a.kind] || KINDS.quiet}" data-action-index="${i}">${esc(a.label)}</button>`).join('');
+    const err = lastActionError?.message
+      ? `<span class="inline-note error own-library-action-error" role="alert"><span>${esc(lastActionError.message)}</span> <button type="button" class="link-button own-library-dismiss-error" data-dismiss-error="1" aria-label="Dismiss error">Dismiss</button></span>`
+      : '';
+    if (!buttons && !err) return '';
+    return `<div class="own-library-actions">${buttons}${err}</div>`;
+  }
+
+  function defaultFoot(status) {
+    if (status.enabled) {
+      return status.root ? `Your music folder, ${status.root}` : 'Your music folder';
+    }
+    const targets = status.card?.waiting?.targets || [];
+    const hasMusic = targets.some(target => target.id === 'music');
+    const hasPool = targets.some(target => target.id === 'pool');
+    if (hasMusic && hasPool) return 'Music and members folders';
+    if (hasMusic) return 'Music folder';
+    if (hasPool) return 'Members folder';
+    return 'Config folder';
+  }
+
+  function needsAttention(status) {
+    const card = status?.card;
+    if (!card || (!status.enabled && !card.showWhenOff)) return false;
+    const t = tone(card.tone);
+    return t === 'bad' || t === 'warn';
   }
 
   // The card's markup for one status answer; empty when the library is off and nothing is waiting.
-  function render(status) {
+  function render(status, viewState = {}) {
     const card = status?.card;
     if (!card || (!status.enabled && !card.showWhenOff)) return '';
     const t = tone(card.tone);
     const title = status.enabled ? "Octo's own library" : 'Waiting work';
-    const foot = status.enabled
-      ? (status.root ? `Your music folder, ${status.root}` : 'Your music folder')
-      : 'Members folder';
+    const foot = card.foot || defaultFoot(status);
+    const openReport = viewState.openReport || null;
+    const waitingOpen = Boolean(viewState.waitingOpen);
+    const lastActionError = viewState.lastActionError || null;
+    const reportAttrs = openReport ? ` data-kind="${esc(openReport.kind)}"` : ' hidden';
     return `<article class="status-card own-library-card ${t}" data-svc="own-library" aria-live="polite">`
       + '<div class="status-card-head">'
       + '<span class="status-card-mark"><svg class="icon" aria-hidden="true"><use href="#i-hard-drives"/></svg></span>'
@@ -112,21 +163,27 @@
       + progressHtml(card.progress)
       + '</div>'
       + factsHtml(card.facts)
-      + waitingHtml(card.waiting)
-      + linesHtml(card.lines)
-      + actionsHtml(card.actions)
-      + '<div class="own-library-report" hidden></div>'
+      + waitingHtml(card.waiting, waitingOpen)
+      + linesHtml(card.lines, openReport)
+      + actionsHtml(card.actions, lastActionError)
+      + `<div class="own-library-report"${reportAttrs}>${openReport ? openReport.html : ''}</div>`
       + `<div class="status-card-foot">${esc(foot)}</div>`
       + '</article>';
   }
 
   // One report's body as a list: the unreadable files with their error, the cut files, or the
-  // count of songs held.
+  // held songs with their sample file paths.
   function reportHtml(kind, reports) {
     const body = reports?.[0]?.body;
     if (!body) return '<p class="own-library-report-empty">Nothing to show yet.</p>';
     if (kind === 'held') {
-      return `<p class="own-library-report-empty">${esc(body.held)} ${body.held === 1 ? 'song looks' : 'songs look'} gone; the next full check decides.</p>`;
+      const files = Array.isArray(body.files) ? body.files : [];
+      if (files.length > 0) {
+        const more = body.held > files.length ? `<p class="own-library-report-more">And ${esc(body.held - files.length)} more.</p>` : '';
+        const items = files.map(f => `<li><span class="own-library-path">${esc(f)}</span></li>`);
+        return `<ul class="own-library-report-list">${items.join('')}</ul>${more}`;
+      }
+      return `<p class="own-library-report-empty">${esc(body.held)} ${body.held === 1 ? 'song looks' : 'songs look'} gone; the next folder check decides.</p>`;
     }
     const files = Array.isArray(body.files) ? body.files : [];
     const more = body.count > files.length ? `<p class="own-library-report-more">And ${esc(body.count - files.length)} more.</p>` : '';
@@ -140,6 +197,9 @@
     let status = null;
     let timer = null;
     let stopped = false;
+    let lastActionError = null;
+    let openReport = null;
+    let waitingOpen = false;
 
     const schedule = () => {
       if (timer !== null) deps.clearTimeout(timer);
@@ -147,11 +207,38 @@
       if (!stopped && status?.card?.busy) timer = deps.setTimeout(refresh, BUSY_MS);
     };
 
+    function syncReportPanel() {
+      const panel = holder.querySelector('.own-library-report');
+      if (!panel) return;
+      if (openReport) {
+        panel.dataset.kind = openReport.kind;
+        panel.innerHTML = openReport.html;
+        panel.hidden = false;
+      } else {
+        delete panel.dataset.kind;
+        panel.innerHTML = '';
+        panel.hidden = true;
+      }
+    }
+
     function draw() {
-      const html = render(status);
+      if (openReport && !status?.card?.lines?.some(line => line.report === openReport.kind)) {
+        openReport = null;
+      }
+      if (waitingOpen && !(status?.card?.waiting?.total > 0)) {
+        waitingOpen = false;
+      }
+      const html = render(status, { lastActionError, openReport, waitingOpen });
+      if (!html) {
+        lastActionError = null;
+        openReport = null;
+        waitingOpen = false;
+      }
       holder.hidden = !html;
       holder.innerHTML = html;
+      syncReportPanel();
       schedule();
+      deps.onStatus?.(status);
     }
 
     async function refresh() {
@@ -169,8 +256,9 @@
       return status;
     }
 
-    async function send(path, body, button) {
+    async function send(path, body, button, actionId) {
       button.disabled = true;
+      lastActionError = null;
       try {
         const r = await deps.api(`${API}/${path}`, {
           method: 'POST',
@@ -178,8 +266,13 @@
           body: JSON.stringify(body ?? {}),
         });
         const answer = await r.json().catch(() => ({}));
-        if (!r.ok) deps.note(button, answer.error || NO_ANSWER, 'error');
+        if (!r.ok) {
+          const message = answer.error || NO_ANSWER;
+          lastActionError = { actionId, message };
+          deps.note(button, message, 'error');
+        }
       } catch {
+        lastActionError = { actionId, message: NO_ANSWER };
         deps.note(button, NO_ANSWER, 'error');
       } finally {
         button.disabled = false;
@@ -189,37 +282,51 @@
 
     async function run(action, button) {
       if (action.confirm && !(await deps.askConfirm(action.confirm.title, action.confirm.body, action.confirm.ok, action.kind === 'danger'))) return;
-      if (action.id === 'scan') return send('scan', { full: false }, button);
-      if (action.id === 'accept-preview') return send('accept-root', { mode: 'preview' }, button);
-      if (action.id === 'accept-apply') return send('accept-root', { mode: 'apply', expect: action.expect }, button);
-      if (action.id === 'rebuild') return send('rebuild', {}, button);
+      if (action.id === 'scan') return send('scan', { full: false }, button, action.id);
+      if (action.id === 'accept-preview') return send('accept-root', { mode: 'preview' }, button, action.id);
+      if (action.id === 'accept-apply') return send('accept-root', { mode: 'apply', expect: action.expect }, button, action.id);
+      if (action.id === 'rebuild') return send('rebuild', {}, button, action.id);
+      if (action.id === 'retry') return send('retry', {}, button, action.id);
       return undefined;
     }
 
     async function show(kind, button) {
       const panel = holder.querySelector('.own-library-report');
       if (!panel) return;
-      if (!panel.hidden && panel.dataset.kind === kind) {
-        panel.hidden = true;
+      if (openReport && openReport.kind === kind) {
+        openReport = null;
         button.setAttribute('aria-expanded', 'false');
+        draw();
         return;
       }
+      let html;
       try {
         const r = await deps.api(`${API}/report?kind=${encodeURIComponent(kind)}&limit=1`, { cache: 'no-store' });
         const answer = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(answer.error || NO_ANSWER);
-        panel.innerHTML = reportHtml(kind, answer.reports);
+        html = reportHtml(kind, answer.reports);
       } catch (e) {
-        panel.innerHTML = `<p class="own-library-report-empty">${esc(e?.message || NO_ANSWER)}</p>`;
+        html = `<p class="own-library-report-empty">${esc(e?.message || NO_ANSWER)}</p>`;
       }
-      panel.dataset.kind = kind;
-      panel.hidden = false;
+      openReport = { kind, html };
       button.setAttribute('aria-expanded', 'true');
+      draw();
     }
 
     holder.addEventListener('click', event => {
       const button = event.target.closest?.('button');
       if (!button || !holder.contains(button)) return;
+      if (button.dataset.dismissError) {
+        lastActionError = null;
+        draw();
+        return;
+      }
+      if (button.dataset.waitingToggle) {
+        waitingOpen = !waitingOpen;
+        button.setAttribute('aria-expanded', String(waitingOpen));
+        draw();
+        return;
+      }
       if (button.dataset.report) {
         show(button.dataset.report, button);
         return;
@@ -230,6 +337,7 @@
 
     return {
       refresh,
+      status: () => status,
       stop() {
         stopped = true;
         if (timer !== null) deps.clearTimeout(timer);
@@ -238,5 +346,5 @@
     };
   }
 
-  root.OctoOwnLibrary = { render, waitingHtml, reportHtml, mount, BUSY_MS };
+  root.OctoOwnLibrary = { render, waitingHtml, reportHtml, needsAttention, mount, BUSY_MS };
 })(typeof window !== 'undefined' ? window : globalThis);

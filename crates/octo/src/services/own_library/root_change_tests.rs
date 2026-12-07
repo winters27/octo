@@ -392,3 +392,53 @@ async fn a_new_folder_that_hangs_cannot_tell() {
     fs.release_all();
     assert!(matches!(judged, Judged::CannotTell(_)), "{judged:?}");
 }
+
+#[tokio::test]
+async fn sub_second_zero_mtime_matches_same_second_with_matching_size() {
+    let fs = Arc::new(MemFs::new());
+    let whole_sec: i64 = 1_700_000_050_000_000_000;
+    let with_ns: i64 = whole_sec + 456_000_000;
+    fs.write_bytes(&LibPath::from_text("A/a.flac"), b"aaaa", whole_sec);
+    let probes = [Probe {
+        path: LibPath::from_text("A/a.flac"),
+        size: 4,
+        mtime_ns: with_ns,
+    }];
+    assert_eq!(
+        judge(&seam(&fs), &Relation::Unrelated, &probes).await,
+        Judged::Fits(Relation::Same)
+    );
+
+    // Reverse: stored probe has whole-second mtime and disk has sub-second mtime in same second.
+    let fs_sub = Arc::new(MemFs::new());
+    fs_sub.write_bytes(&LibPath::from_text("A/a.flac"), b"aaaa", with_ns);
+    let whole_probes = [Probe {
+        path: LibPath::from_text("A/a.flac"),
+        size: 4,
+        mtime_ns: whole_sec,
+    }];
+    assert_eq!(
+        judge(&seam(&fs_sub), &Relation::Unrelated, &whole_probes).await,
+        Judged::Fits(Relation::Same)
+    );
+
+    // Different second or different size still fails.
+    let wrong_sec = [Probe {
+        path: LibPath::from_text("A/a.flac"),
+        size: 4,
+        mtime_ns: whole_sec + 1_000_000_000,
+    }];
+    assert_eq!(
+        judge(&seam(&fs), &Relation::Unrelated, &wrong_sec).await,
+        Judged::NoneFits
+    );
+    let wrong_size = [Probe {
+        path: LibPath::from_text("A/a.flac"),
+        size: 5,
+        mtime_ns: with_ns,
+    }];
+    assert_eq!(
+        judge(&seam(&fs), &Relation::Unrelated, &wrong_size).await,
+        Judged::NoneFits
+    );
+}

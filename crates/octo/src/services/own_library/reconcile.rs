@@ -346,12 +346,14 @@ pub fn apply(conn: &Connection, input: &ReconcileInput) -> Result<ReconcileOutpu
             || (input.kind == PassKind::Whole && held_before.is_some_and(|held| held.since_pass < pass));
         if unpaired_absent.len() > threshold && !confirmed {
             out.held = unpaired_absent.len() as u64;
+            let files = held_sample_paths(conn, &unpaired_absent, super::reports::EXAMPLES)?;
             meta::set_json(
                 conn,
                 &held_key,
                 &HeldAbsences {
                     count: unpaired_absent.len() as i64,
                     since_pass: pass,
+                    files,
                 },
             )?;
         } else {
@@ -366,12 +368,14 @@ pub fn apply(conn: &Connection, input: &ReconcileInput) -> Result<ReconcileOutpu
         }
     } else if proof_now == Proof::ProvenEmpty && !unpaired_absent.is_empty() {
         out.held = unpaired_absent.len() as u64;
+        let files = held_sample_paths(conn, &unpaired_absent, super::reports::EXAMPLES)?;
         meta::set_json(
             conn,
             &held_key,
             &HeldAbsences {
                 count: unpaired_absent.len() as i64,
                 since_pass: held_before.map_or(pass, |held| held.since_pass),
+                files,
             },
         )?;
     }
@@ -560,4 +564,21 @@ pub fn apply(conn: &Connection, input: &ReconcileInput) -> Result<ReconcileOutpu
     out.proven = proof_now.proven();
     out.branches = applied.branches;
     Ok(out)
+}
+
+fn held_sample_paths(conn: &Connection, sks: &[i64], limit: usize) -> Result<Vec<String>, LibraryError> {
+    let mut statement =
+        conn.prepare_cached("SELECT rel_path FROM song WHERE sk = ?1 AND rel_path IS NOT NULL")?;
+    let mut paths = Vec::new();
+    for &sk in sks {
+        if let Some(bytes) = statement
+            .query_row([sk], |row| row.get::<_, Vec<u8>>(0))
+            .optional()?
+        {
+            paths.push(LibPath::from_bytes(bytes).display().into_owned());
+        }
+    }
+    paths.sort();
+    paths.truncate(limit);
+    Ok(paths)
 }

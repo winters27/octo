@@ -1707,3 +1707,26 @@ async fn background_better_quality_waits_on_closed_root_and_finishes_on_reopen()
     let _ = consumer.await;
     journal.shutdown();
 }
+
+#[tokio::test]
+async fn pool_folder_unavailable_uses_members_folder_vocabulary() {
+    let queue = Arc::new(UpgradeQueue::new());
+    queue.add(asks(&["a"]), "alice", "app");
+    let apply: Apply = Arc::new(|_| {
+        async {
+            LibraryActionOutcome {
+                state: LibraryActionState::FolderUnavailable,
+                detail: None,
+                code: Some(LibraryActionCodes::POOL_FOLDER_UNAVAILABLE.to_string()),
+                ..LibraryActionOutcome::default()
+            }
+        }
+        .boxed()
+    });
+    let worker = worker(&queue, 1, apply, None);
+    worker.tick(&CancellationToken::new()).await;
+    worker.drain().await;
+    let job = queue.snapshot().remove(0);
+    assert_eq!(job.state, UpgradeStates::WAITING);
+    assert_eq!(job.detail.as_deref(), Some("Waiting for the members folder"));
+}
