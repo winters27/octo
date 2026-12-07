@@ -65,8 +65,7 @@ async fn snapshot_during_concurrent_sqlite_writes_passes_integrity_check() {
     // Seed initial rows.
     store
         .write(|ctx| {
-            ctx.tx()
-                .execute("INSERT INTO items (id, name) VALUES (1, 'seed')", [])?;
+            ctx.execute("INSERT INTO items (id, name) VALUES (1, 'seed')", [])?;
             Ok(())
         })
         .await
@@ -99,7 +98,7 @@ async fn snapshot_during_concurrent_sqlite_writes_passes_integrity_check() {
         for i in 2i64..=80 {
             writer_store
                 .write(move |ctx| {
-                    ctx.tx().execute(
+                    ctx.execute(
                         "INSERT INTO items (id, name) VALUES (?1, ?2)",
                         rusqlite::params![i, format!("song-{i}")],
                     )?;
@@ -237,8 +236,7 @@ async fn post_migration_snapshot_triggers_once_after_schema_upgrade() {
     v1.opened().await.expect("v1 ready");
     assert_eq!(v1.status().migrated_from, None, "fresh DB is not a migration");
     v1.write(|ctx| {
-        ctx.tx()
-            .execute("INSERT INTO items (id, name) VALUES (1, 'before-upgrade')", [])?;
+        ctx.execute("INSERT INTO items (id, name) VALUES (1, 'before-upgrade')", [])?;
         Ok(())
     })
     .await
@@ -339,7 +337,7 @@ async fn full_backup_excludes_caches_reports_env_overrides_and_restores_atomical
     src_store.opened().await.expect("src db ready");
     src_store
         .write(|ctx| {
-            ctx.tx().execute(
+            ctx.execute(
                 "INSERT INTO items (id, name) VALUES (101, 'restored-album-track')",
                 [],
             )?;

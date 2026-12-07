@@ -53,6 +53,7 @@ serde_json.workspace = true
 serde_repr.workspace = true
 sha2.workspace = true
 similar.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -72,7 +73,6 @@ rustix.workspace = true
 image.workspace = true
 insta.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
-tempfile.workspace = true
 wiremock.workspace = true
 
 [lints]
