@@ -205,6 +205,7 @@ impl OctoHarness {
             subsonic: SubsonicSettings {
                 url: Some(String::new()),
                 auto_detect_download_path: false,
+                enable_search_discovery: false,
                 ..Default::default()
             },
             ..Default::default()
@@ -212,6 +213,8 @@ impl OctoHarness {
 
         let overrides = TestServices {
             config_dir: Some(config_dir),
+            deezer_base_url: Some("http://127.0.0.1:1".to_string()),
+            last_fm_base_url: Some("http://127.0.0.1:1".to_string()),
             raw_settings: vec![(
                 "Library:DownloadPath".to_string(),
                 music_dir.to_string_lossy().into_owned(),
