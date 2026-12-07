@@ -239,6 +239,7 @@ function activateTab(name, { focus = false } = {}) {
   if (name === 'backup' && typeof loadBackup === 'function') loadBackup();
   else if (typeof backupController !== 'undefined') backupController?.syncGlobalBanner();
   if (name === 'users' && typeof loadUsers === 'function') loadUsers();
+  if (name === 'smartplaylists' && typeof loadSmartPlaylists === 'function') loadSmartPlaylists();
   if (name === 'soulseek' && typeof loadSharing === 'function') loadSharing();
   if (name === 'family' && typeof loadFamily === 'function') loadFamily();
   if (name === 'downloads' && typeof loadPrefetch === 'function') loadPrefetch();
@@ -12341,6 +12342,22 @@ function ensureUsersController() {
 
 async function loadUsers() {
   return ensureUsersController()?.refresh();
+}
+
+let smartPlaylistsController = null;
+function ensureSmartPlaylistsController() {
+  if (smartPlaylistsController || !window.OctoSmartPlaylists) return smartPlaylistsController;
+  smartPlaylistsController = window.OctoSmartPlaylists.mount({
+    document,
+    api,
+    toast,
+    confirm: askConfirm,
+  });
+  return smartPlaylistsController;
+}
+
+async function loadSmartPlaylists() {
+  return ensureSmartPlaylistsController()?.refresh();
 }
 
 function syncServerModeSettings() {

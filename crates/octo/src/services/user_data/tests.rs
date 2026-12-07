@@ -262,10 +262,7 @@ fn now_playing_tracks_and_clears_entries() {
 async fn share_expiry_and_backup_restore_round_trip_preserve_userdata() {
     let dir = tempfile::tempdir().expect("tempdir");
     let config_dir = dir.path().to_path_buf();
-    let settings = Arc::new(SettingsStore::from_settings(
-        AppSettings::default(),
-        config_dir.join("settings.json"),
-    ));
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings::default()));
 
     let user_data = UserDataService::new(&config_dir, Clock::system());
     user_data.open_store().await.expect("open userdata");

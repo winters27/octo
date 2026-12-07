@@ -55,10 +55,11 @@ fn user_data_error(err: &UserDataError) -> Response {
 
 fn caller_owner(state: &AppState, caller: Option<&AdminCaller>) -> String {
     if let Some(c) = caller
-        && let AdminCallerKind::Dashboard { username } = &c.kind
+        && matches!(c.kind, AdminCallerKind::Dashboard)
+        && let Some(username) = c.user.as_deref()
         && !username.trim().is_empty()
     {
-        return username.clone();
+        return username.to_string();
     }
     state
         .accounts

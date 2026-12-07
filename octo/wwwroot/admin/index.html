@@ -13,6 +13,7 @@
   <link rel="stylesheet" href="/admin/own-library.css" />
   <link rel="stylesheet" href="/admin/backup.css" />
   <link rel="stylesheet" href="/admin/users.css" />
+  <link rel="stylesheet" href="/admin/smart-playlists.css" />
   <link rel="icon" type="image/png" href="/Assets/octo_logo.png" />
   <link rel="stylesheet" href="/fonts/inter.css" />
 </head>
@@ -117,6 +118,10 @@
 
         <div class="sidebar-nav-section">
           <div class="sidebar-nav-label">Your library</div>
+          <button class="sidebar-nav-item" data-tab="smartplaylists">
+            <svg class="icon" aria-hidden="true"><use href="#i-playlist"/></svg>
+            <span>Smart playlists</span>
+          </button>
           <button class="sidebar-nav-item" data-tab="health">
             <svg class="icon" aria-hidden="true"><use href="#i-check-circle"/></svg>
             <span>Library health</span>
@@ -264,6 +269,76 @@
         <div class="users-stats" id="users-stats"></div>
         <div class="set-card" id="users-list-root" aria-live="polite">
           <div class="users-empty">Loading accounts…</div>
+        </div>
+      </section>
+
+      <!-- ─── SMART PLAYLISTS: wired by /admin/smart-playlists.js ─ -->
+      <section data-pane="smartplaylists">
+        <header class="page-header">
+          <div>
+            <h1>Smart playlists</h1>
+            <p>Auto-updating playlists powered by rules over tags, ratings, hearts, and play counts. Appear automatically in every OpenSubsonic player.</p>
+          </div>
+          <div class="sp-header-actions">
+            <button type="button" class="btn btn-primary btn-sm" id="sp-add-btn">
+              <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>
+              <span>New smart playlist</span>
+            </button>
+            <button type="button" class="btn btn-ghost btn-icon" id="sp-refresh" aria-label="Refresh smart playlists" title="Refresh">
+              <svg class="icon" aria-hidden="true"><use href="#i-arrows-clockwise"/></svg>
+            </button>
+          </div>
+        </header>
+
+        <div class="sp-stats" id="sp-stats"></div>
+
+        <div class="set-section">
+          <div class="set-head">
+            <h3 class="set-title">Playlists</h3>
+            <p class="set-desc">Evaluated live against each listener's stars, ratings, and play counts when opened in any Subsonic app.</p>
+          </div>
+          <div class="set-card" id="sp-list-root" aria-live="polite">
+            <div class="sp-empty">Loading smart playlists…</div>
+          </div>
+        </div>
+
+        <div class="set-section">
+          <div class="set-head">
+            <h3 class="set-title">Per-player bitrate caps</h3>
+            <p class="set-desc">Limit streaming bitrate or force a transcoding format for specific player apps (combined with each user's max bitrate).</p>
+          </div>
+          <div class="set-card sp-caps-body">
+            <div id="sp-caps-list" aria-live="polite">
+              <div class="sp-caps-empty">Loading player caps…</div>
+            </div>
+            <form class="sp-cap-form" id="sp-cap-form" novalidate>
+              <div class="sp-field">
+                <label class="sp-label" for="sp-cap-user">Username</label>
+                <input class="set-input" id="sp-cap-user" type="text" autocomplete="off" placeholder="e.g. brandon" />
+              </div>
+              <div class="sp-field">
+                <label class="sp-label" for="sp-cap-client">Player app (client)</label>
+                <input class="set-input" id="sp-cap-client" type="text" autocomplete="off" placeholder="e.g. Symfonium" />
+              </div>
+              <div class="sp-field">
+                <label class="sp-label" for="sp-cap-bitrate">Max bitrate (kbps)</label>
+                <input class="set-input" id="sp-cap-bitrate" type="number" min="0" step="32" value="192" />
+              </div>
+              <div class="sp-field">
+                <label class="sp-label" for="sp-cap-format">Format</label>
+                <select class="set-input" id="sp-cap-format">
+                  <option value="">Auto</option>
+                  <option value="opus">Opus</option>
+                  <option value="mp3">MP3</option>
+                  <option value="aac">AAC</option>
+                  <option value="ogg">Ogg Vorbis</option>
+                  <option value="flac">FLAC</option>
+                </select>
+              </div>
+              <button type="submit" class="btn btn-primary btn-sm">Save cap</button>
+              <div class="sp-cap-form-err" id="sp-cap-error" role="alert" hidden></div>
+            </form>
+          </div>
         </div>
       </section>
 
@@ -4085,11 +4160,95 @@
     </div>
   </div>
 
+  <!-- Smart playlist editor modal -->
+  <div class="modal-backdrop" id="smart-playlist-modal" hidden>
+    <form class="modal sp-modal" id="sp-form" role="dialog" aria-modal="true" aria-labelledby="sp-modal-title" novalidate>
+      <div class="modal-title" id="sp-modal-title">New smart playlist</div>
+      <div class="modal-desc">Define rules, sort order, and a track limit. Use Preview to verify matches against your library before saving.</div>
+      <div class="modal-fields">
+        <div class="sp-form-grid">
+          <div class="sp-field">
+            <label class="sp-label" for="sp-name">Playlist name</label>
+            <input class="set-input" id="sp-name" type="text" autocomplete="off" placeholder="e.g. Late Night Electronic" />
+          </div>
+          <div class="sp-field">
+            <label class="sp-label" for="sp-comment">Description (optional)</label>
+            <input class="set-input" id="sp-comment" type="text" autocomplete="off" placeholder="Shown in apps that support playlist notes" />
+          </div>
+        </div>
+
+        <div class="sp-switch-row">
+          <div>
+            <div class="sp-switch-title">Public playlist</div>
+            <div class="sp-switch-desc">Visible to every account on this server in OpenSubsonic apps.</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="sp-public" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+        </div>
+
+        <div class="sp-rules-card">
+          <div class="sp-rules-head">
+            <div class="sp-match-group">
+              <span>Match</span>
+              <select class="set-input" id="sp-match-mode" aria-label="Match mode">
+                <option value="all">All rules</option>
+                <option value="any">Any rule</option>
+              </select>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm" id="sp-add-rule">+ Add rule</button>
+          </div>
+          <div class="sp-rules-rows" id="sp-rules-rows"></div>
+        </div>
+
+        <div class="sp-sort-grid">
+          <div class="sp-field">
+            <label class="sp-label" for="sp-sort">Sort by</label>
+            <select class="set-input" id="sp-sort">
+              <option value="title">Title</option>
+              <option value="artist">Artist</option>
+              <option value="album">Album</option>
+              <option value="year">Year</option>
+              <option value="created">Date added</option>
+              <option value="rating">Rating</option>
+              <option value="playCount">Play count</option>
+              <option value="lastPlayed">Last played</option>
+              <option value="random">Random</option>
+            </select>
+          </div>
+          <div class="sp-field">
+            <label class="sp-label" for="sp-order">Order</label>
+            <select class="set-input" id="sp-order">
+              <option value="asc">Ascending</option>
+              <option value="desc">Descending</option>
+            </select>
+          </div>
+          <div class="sp-field">
+            <label class="sp-label" for="sp-limit">Max tracks</label>
+            <input class="set-input" id="sp-limit" type="number" min="1" max="2000" value="200" />
+          </div>
+        </div>
+
+        <div class="sp-preview-panel">
+          <div class="sp-preview-head">
+            <span class="sp-preview-summary" id="sp-preview-summary">Run preview to check matching tracks</span>
+            <button type="button" class="btn btn-ghost btn-sm" id="sp-preview-btn">Preview tracks</button>
+          </div>
+          <div id="sp-preview-list" aria-live="polite"></div>
+        </div>
+      </div>
+      <div class="modal-error" id="sp-error" role="alert"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" id="sp-cancel">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="sp-submit">Create playlist</button>
+      </div>
+    </form>
+  </div>
+
   <script src="/admin/listening.js"></script>
   <script src="/admin/crashes.js"></script>
   <script src="/admin/own-library.js"></script>
   <script src="/admin/backup.js"></script>
   <script src="/admin/users.js"></script>
+  <script src="/admin/smart-playlists.js"></script>
   <script src="/admin/server-mode.js"></script>
   <script src="/admin/admin.js"></script>
 </body>
