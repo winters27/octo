@@ -850,15 +850,32 @@ async fn family_rows(
     caller: Option<&FamilyCaller>,
     username: &str,
 ) -> Vec<serde_json::Map<String, Value>> {
-    if !state.settings.current().family.enabled {
+    let family_settings = state.settings.current().family.clone();
+    if !family_settings.enabled {
         return Vec::new();
     }
     let Some(caller) = caller else {
         return Vec::new();
     };
+    let kid = kid_filter::is_kid(caller);
+    let unrated = family_settings.kid_unrated_is_explicit;
+    let hidden_libraries: Option<HashSet<i64>> =
+        owner_privacy::applies(caller, "getPlaylist", &family_settings)
+            .is_some_and(|o| o.libraries)
+            .then(|| state.library_scope.personal_library_ids().into_iter().collect());
+    let snapshot = state.library_index.snapshot();
     let mut rows = Vec::new();
     for playlist in family_playlists::visible_playlists(&state.family_playlists, caller) {
-        let (count, seconds, hidden_personal) = family_playlist_totals(state, &playlist, caller).await;
+        let (count, seconds, hidden_personal) = family_playlist_totals(
+            state,
+            &playlist,
+            caller,
+            &snapshot,
+            kid,
+            unrated,
+            hidden_libraries.as_ref(),
+        )
+        .await;
         let mut fields = family_playlist_fields(&playlist, caller, count, seconds);
         if hidden_personal > 0 {
             fields.insert("octoHiddenPersonalCount".into(), hidden_personal.into());
@@ -894,42 +911,38 @@ async fn family_playlist_totals(
     state: &AppState,
     playlist: &FamilyPlaylist,
     viewer: &FamilyCaller,
+    snapshot: &crate::services::family::library_index::Songs,
+    kid: bool,
+    unrated: bool,
+    hidden_libraries: Option<&HashSet<i64>>,
 ) -> (usize, i64, usize) {
-    let kid = kid_filter::is_kid(viewer);
-    let family_settings = state.settings.current().family.clone();
-    let unrated = family_settings.kid_unrated_is_explicit;
-    let hidden_libraries: Option<HashSet<i64>> =
-        owner_privacy::applies(viewer, "getPlaylist", &family_settings)
-            .is_some_and(|o| o.libraries)
-            .then(|| state.library_scope.personal_library_ids().into_iter().collect());
-    let index = &state.library_index;
     let songs: Vec<(i64, bool, bool)> =
         futures::stream::iter(family_playlists::shown_entries(playlist, viewer))
-            .map(|shown| {
-                let hidden_libraries = &hidden_libraries;
-                async move {
-                    match shown.serve {
-                        Serve::Library { id, .. } => {
-                            let song = index.song(&id);
-                            let seconds = song.as_ref().map_or(0, |s| i64::from(s.duration));
-                            let hidden_personal = hidden_libraries.as_ref().is_some_and(|libs| {
-                                song.as_ref()
-                                    .and_then(|s| s.library_id)
-                                    .is_some_and(|l| libs.contains(&l))
-                            });
-                            let explicit = kid && kid_filter::song_is_explicit(index, &id, None, unrated);
-                            (seconds, explicit, hidden_personal)
-                        }
-                        Serve::Outside(id) => {
-                            let stored = playlist.entries.get(shown.stored);
-                            let (seconds, mark) = outside_facts(state, stored, &id).await;
-                            let served = state.served_seconds(&id).map(i64::from);
-                            (
-                                served.or(seconds).unwrap_or(0),
-                                kid && mark.blocks_clean_only(unrated),
-                                false,
-                            )
-                        }
+            .map(|shown| async move {
+                match shown.serve {
+                    Serve::Library { id, .. } => {
+                        let song = snapshot.song(&id);
+                        let seconds = song.map_or(0, |s| i64::from(s.duration));
+                        let hidden_personal = hidden_libraries.is_some_and(|libs| {
+                            song.and_then(|s| s.library_id).is_some_and(|l| libs.contains(&l))
+                        });
+                        let explicit = kid
+                            && kid_filter::is_explicit(
+                                song.map(|s| s.explicit_status.as_str()),
+                                None,
+                                unrated,
+                            );
+                        (seconds, explicit, hidden_personal)
+                    }
+                    Serve::Outside(id) => {
+                        let stored = playlist.entries.get(shown.stored);
+                        let (seconds, mark) = outside_facts(state, stored, &id).await;
+                        let served = state.served_seconds(&id).map(i64::from);
+                        (
+                            served.or(seconds).unwrap_or(0),
+                            kid && mark.blocks_clean_only(unrated),
+                            false,
+                        )
                     }
                 }
             })

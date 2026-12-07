@@ -213,18 +213,19 @@ impl Walk<'_, '_> {
     /// answer is about (the album of getAlbum, the song of getSong): those are never removed.
     fn object(&mut self, object: &mut Map<String, Value>, top: bool, is_playlist: bool) {
         let mut removed = Removed::default();
-        let keys: Vec<String> = object.keys().cloned().collect();
-        for key in keys {
+        let entries = std::mem::take(object);
+        let mut kept = Map::with_capacity(entries.len());
+        for (key, mut value) in entries {
             let kind = kind_for(&key);
             let mut gone = false;
-            match (kind, object.get_mut(&key)) {
-                (Some(kind), Some(Value::Array(items))) => {
+            match (kind, &mut value) {
+                (Some(kind), Value::Array(items)) => {
                     items.retain_mut(|item| match item {
                         Value::Object(node) => self.keep_json(kind, node, &mut removed),
                         _ => true,
                     });
                 }
-                (Some(kind), Some(Value::Object(node))) if top => {
+                (Some(kind), Value::Object(node)) if top => {
                     let (kind, verdict) = self.judge_json(kind, node);
                     if verdict == Verdict::Mark {
                         self.mark_json(node);
@@ -233,11 +234,11 @@ impl Walk<'_, '_> {
                         self.object(node, false, kind == NodeKind::Playlist);
                     }
                 }
-                (Some(kind), Some(Value::Object(node))) => {
+                (Some(kind), Value::Object(node)) => {
                     gone = !self.keep_json(kind, node, &mut removed);
                 }
-                (None, Some(Value::Object(node))) => self.object(node, false, false),
-                (None, Some(Value::Array(items))) => {
+                (None, Value::Object(node)) => self.object(node, false, false),
+                (None, Value::Array(items)) => {
                     let group = key == "index";
                     items.retain_mut(|item| {
                         let Value::Object(node) = item else {
@@ -251,10 +252,11 @@ impl Walk<'_, '_> {
                 }
                 _ => {}
             }
-            if gone {
-                object.shift_remove(&key);
+            if !gone {
+                kept.insert(key, value);
             }
         }
+        *object = kept;
         if removed.any() {
             for (name, by) in removed.lowered() {
                 if by > 0
@@ -641,20 +643,21 @@ fn lists_rule(context: &AnswerContext<'_>, body: Bytes, privacy: &PrivacyCache) 
         HashSet::new()
     };
 
+    let snapshot = index.snapshot();
     let judge = |facts: &NodeFacts<'_>| -> Verdict {
         match facts.kind {
             NodeKind::Song => {
-                let indexed = index.song(facts.id);
+                let indexed = snapshot.song(facts.id);
                 if let Some(unrated) = kid
                     && kid_filter::is_explicit(
-                        indexed.as_ref().map(|s| s.explicit_status.as_str()),
+                        indexed.map(|s| s.explicit_status.as_str()),
                         facts.explicit_status,
                         unrated,
                     )
                 {
                     return Verdict::Drop;
                 }
-                let library = indexed.as_ref().and_then(|s| s.library_id);
+                let library = indexed.and_then(|s| s.library_id);
                 if view.as_ref().is_some_and(|v| v.hides_song(library)) {
                     return Verdict::Drop;
                 }

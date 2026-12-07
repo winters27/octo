@@ -101,9 +101,15 @@ impl Default for IndexTiming {
 }
 
 #[derive(Default)]
-struct Songs {
+pub(crate) struct Songs {
     by_id: HashMap<String, Arc<IndexedSong>>,
     by_path: HashMap<String, Arc<IndexedSong>>,
+}
+
+impl Songs {
+    pub(crate) fn song(&self, id: &str) -> Option<&IndexedSong> {
+        self.by_id.get(id).map(Arc::as_ref)
+    }
 }
 
 /// Every song's library, read from Navidrome as the admin and kept in memory.
@@ -327,6 +333,14 @@ impl LibraryIndex {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    pub(crate) fn snapshot(&self) -> Arc<Songs> {
+        Arc::clone(&*self.songs.read())
+    }
+
+    pub fn song_arc(&self, id: &str) -> Option<Arc<IndexedSong>> {
+        self.songs.read().by_id.get(id).cloned()
     }
 
     pub fn song(&self, id: &str) -> Option<IndexedSong> {

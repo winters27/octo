@@ -1026,6 +1026,30 @@ impl PreviewCopies {
         self.persist();
     }
 
+    /// Removes this video's index entry synchronously and offloads disk unlink + JSON flush to a
+    /// background blocking task so `rest/stream` startup never stalls on disk I/O.
+    pub fn drop_copy_background(self: &Arc<Self>, video_id: &str) {
+        let now = self.clock.now();
+        {
+            let mut state = self.state.lock();
+            if state.held(video_id) || state.index.get(video_id).is_none_or(|entry| entry.kept(now)) {
+                return;
+            }
+            state.index.remove(video_id);
+        }
+        let copies = Arc::clone(self);
+        let video = video_id.to_string();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                copies.remove_files(&video);
+                copies.persist();
+            });
+        } else {
+            copies.remove_files(&video);
+            copies.persist();
+        }
+    }
+
     /// Deletes a copy's file and its FLAC stand-in.
     fn remove_files(&self, video_id: &str) {
         if is_video_id(video_id) {

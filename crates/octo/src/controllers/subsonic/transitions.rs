@@ -63,7 +63,7 @@ async fn answer(state: &AppState, call: &SubsonicCall, caller: Option<&FamilyCal
     if let (true, Some(provider), Some(external_id)) = state.local_library.parse_song_id(id) {
         let user = listener_name(state, call).await;
         let served = served_file(state, caller, &user, &provider, &external_id).await;
-        if !read_from(store.entry(&key).as_ref(), served.as_deref()) {
+        if !read_from(store.entry(&key).as_ref(), served.as_deref()).await {
             found = None;
             if let Some(path) = &served {
                 state.sonic_worker.arrived_outside(&key, path);
@@ -77,13 +77,21 @@ async fn answer(state: &AppState, call: &SubsonicCall, caller: Option<&FamilyCal
 }
 
 /// Whether a profile was read from `served` as the file is now: the same path and stamp.
-fn read_from(entry: Option<&TransitionEntry>, served: Option<&str>) -> bool {
+async fn read_from(entry: Option<&TransitionEntry>, served: Option<&str>) -> bool {
     let (Some(entry), Some(served)) = (entry, served) else {
         return false;
     };
-    entry.path.as_deref() == Some(served)
-        && SonicFile::stat(served)
-            .is_some_and(|file| format!("{}:{}", file.length, file.last_write_ticks) == entry.stamp)
+    if entry.path.as_deref() != Some(served) {
+        return false;
+    }
+    let path = served.to_string();
+    let expected = entry.stamp.clone();
+    tokio::task::spawn_blocking(move || {
+        SonicFile::stat(&path)
+            .is_some_and(|file| format!("{}:{}", file.length, file.last_write_ticks) == expected)
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// The file an Octo app's play of an outside song gets now for this caller: the copy fetched
@@ -101,7 +109,8 @@ async fn served_file(
         && state.prefetch.may_keep_copies(user, caller)
         && let Some(path) = state.prefetch.store().ready(provider, external_id)
     {
-        let judged = std::fs::read(sidecar_path(&path))
+        let judged = tokio::fs::read(sidecar_path(&path))
+            .await
             .ok()
             .and_then(|bytes| serde_json::from_slice::<AheadSidecar>(&bytes).ok())
             .and_then(|sidecar| sidecar.judged_video);

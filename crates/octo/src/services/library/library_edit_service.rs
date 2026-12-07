@@ -450,6 +450,40 @@ impl LibraryEditService {
         self.check_path_scope(scope, &file.absolute_path)
     }
 
+    /// Async version of [`Self::check_scope`] that runs canonical symlink checks on Tokio's
+    /// blocking pool so async worker threads never stall on filesystem syscalls.
+    pub async fn check_scope_async(&self, scope: &EditScope, file: &ResolvedSongFile) -> Result<(), String> {
+        let EditScope::PersonalOnly { library_id, .. } = scope else {
+            return Ok(());
+        };
+        if self.library_of(file) != Some(*library_id) {
+            return Err(OWNER_ONLY_SHARED.to_string());
+        }
+        self.check_path_scope_async(scope, &file.absolute_path).await
+    }
+
+    /// Async version of [`Self::check_path_scope`] using `spawn_blocking` for canonicalization.
+    pub async fn check_path_scope_async(&self, scope: &EditScope, path: &str) -> Result<(), String> {
+        let EditScope::PersonalOnly { user, root, .. } = scope else {
+            return Ok(());
+        };
+        if path.trim().is_empty() {
+            return Err(OWNER_ONLY_SHARED.to_string());
+        }
+        let full = get_full_path(path);
+        if !is_inside(&full, root) {
+            return Err(OWNER_ONLY_SHARED.to_string());
+        }
+        let user = user.clone();
+        let root = root.clone();
+        let pool = self.pool.get().cloned();
+        tokio::task::spawn_blocking(move || {
+            check_canonical_personal_scope(&full, &user, &root, pool.as_deref()).map_err(str::to_string)
+        })
+        .await
+        .map_err(|_| OWNER_ONLY_SHARED.to_string())?
+    }
+
     /// Enforces lexical + canonical symlink containment of `path` inside a `PersonalOnly` root.
     pub fn check_path_scope(&self, scope: &EditScope, path: &str) -> Result<(), String> {
         let EditScope::PersonalOnly { user, root, .. } = scope else {
@@ -642,7 +676,7 @@ impl LibraryEditService {
         let Some(file) = self.resolve_in_scope(id, scope).await else {
             return unresolved();
         };
-        if let Err(msg) = self.check_scope(scope, &file) {
+        if let Err(msg) = self.check_scope_async(scope, &file).await {
             return LibraryEditOutcome::new("skipped", msg);
         }
         if policy.rehearse() {
@@ -757,10 +791,10 @@ impl LibraryEditService {
         let (Some(file), Some(lead)) = (file, lead) else {
             return unresolved();
         };
-        if let Err(msg) = self.check_scope(scope, &file) {
+        if let Err(msg) = self.check_scope_async(scope, &file).await {
             return LibraryEditOutcome::new("skipped", msg);
         }
-        if let Err(msg) = self.check_scope(scope, &lead) {
+        if let Err(msg) = self.check_scope_async(scope, &lead).await {
             return LibraryEditOutcome::new("skipped", msg);
         }
         let (rule, source) = match &self.services.rules {
@@ -1050,7 +1084,7 @@ impl LibraryEditService {
         let Some(file) = self.resolve_in_scope(id, scope).await else {
             return unresolved();
         };
-        if let Err(msg) = self.check_scope(scope, &file) {
+        if let Err(msg) = self.check_scope_async(scope, &file).await {
             return LibraryEditOutcome::new("skipped", msg);
         }
         if tag_edits::has_picture(Path::new(&file.absolute_path)) {
@@ -1114,14 +1148,14 @@ impl LibraryEditService {
         let Some(entry) = self.journal.last(id) else {
             return LibraryEditOutcome::new("skipped", "There is no change to this song to undo.");
         };
-        if let Err(msg) = self.check_path_scope(scope, &entry.path) {
+        if let Err(msg) = self.check_path_scope_async(scope, &entry.path).await {
             return LibraryEditOutcome::new("skipped", msg);
         }
         let file = self.resolve_in_scope(id, scope).await;
         let path = file
             .as_ref()
             .map_or_else(|| entry.path.clone(), |file| file.absolute_path.clone());
-        if let Err(msg) = self.check_path_scope(scope, &path) {
+        if let Err(msg) = self.check_path_scope_async(scope, &path).await {
             return LibraryEditOutcome::new("skipped", msg);
         }
         let metadata = std::fs::metadata(&path).ok().filter(|m| m.is_file());
@@ -1262,12 +1296,12 @@ impl LibraryEditService {
             return LibraryEditOutcome::new("skipped", "This song is not in the server's trash.");
         };
         // Pre-claim scope check on known original and revealed paths.
-        if let Err(msg) = self.check_path_scope(scope, found.original_path()) {
+        if let Err(msg) = self.check_path_scope_async(scope, found.original_path()).await {
             return LibraryEditOutcome::new("skipped", msg);
         }
         if let Trashed::Row(entry) = &found
             && let Some(revealed) = entry.revealed_path.as_deref()
-            && let Err(msg) = self.check_path_scope(scope, revealed)
+            && let Err(msg) = self.check_path_scope_async(scope, revealed).await
         {
             return LibraryEditOutcome::new("skipped", msg);
         }
@@ -1287,26 +1321,26 @@ impl LibraryEditService {
             }
         };
         if let Some(note) = &note {
-            if let Err(msg) = self.check_path_scope(scope, &note.original_path) {
+            if let Err(msg) = self.check_path_scope_async(scope, &note.original_path).await {
                 return LibraryEditOutcome::new("skipped", msg);
             }
             if let Some(km) = &note.kept_move
-                && let Err(msg) = self.check_path_scope(scope, &km.target_path)
+                && let Err(msg) = self.check_path_scope_async(scope, &km.target_path).await
             {
                 return LibraryEditOutcome::new("skipped", msg);
             }
             if let Some(aside) = &note.kept_aside
-                && let Err(msg) = self.check_path_scope(scope, &aside.audio_path)
+                && let Err(msg) = self.check_path_scope_async(scope, &aside.audio_path).await
             {
                 return LibraryEditOutcome::new("skipped", msg);
             }
             if let Some(revealed) = note.revealed_path.as_deref()
-                && let Err(msg) = self.check_path_scope(scope, revealed)
+                && let Err(msg) = self.check_path_scope_async(scope, revealed).await
             {
                 return LibraryEditOutcome::new("skipped", msg);
             }
             for sidecar in note.sidecars.iter().flatten() {
-                if let Err(msg) = self.check_path_scope(scope, &sidecar.original_path) {
+                if let Err(msg) = self.check_path_scope_async(scope, &sidecar.original_path).await {
                     return LibraryEditOutcome::new("skipped", msg);
                 }
             }
@@ -1488,7 +1522,7 @@ impl LibraryEditService {
                 "Could not work out which file is in your library now, so nothing was swapped.",
             );
         };
-        if let Err(msg) = self.check_scope(scope, &now) {
+        if let Err(msg) = self.check_scope_async(scope, &now).await {
             return LibraryEditOutcome::new("skipped", msg);
         }
         let stamp = JournalStamp::happened(policy);
@@ -1914,7 +1948,7 @@ impl LibraryEditService {
         let Some(file) = self.resolve_in_scope(id, scope).await else {
             return SongLookup::said("unresolved", UNRESOLVED_TEXT);
         };
-        if let Err(msg) = self.check_scope(scope, &file) {
+        if let Err(msg) = self.check_scope_async(scope, &file).await {
             return SongLookup::said("skipped", msg);
         }
         let Some(identifier) = &self.services.identifier else {

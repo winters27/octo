@@ -3402,7 +3402,7 @@ impl DownloadBackend for SoulseekDownloadService {
         );
         if let Some(copies) = &self.preview_copies {
             for video in &left {
-                copies.drop_copy(video);
+                copies.drop_copy_background(video);
             }
         }
         if starts && play.is_some() {

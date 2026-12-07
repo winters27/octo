@@ -164,20 +164,22 @@ pub async fn put_settings_file(
         }
     };
 
-    let written = state
-        .settings_writer
-        .replace_if_with(expected.as_deref(), |file| {
+    let writer = std::sync::Arc::clone(&state.settings_writer);
+    let settings_store = std::sync::Arc::clone(&state.settings);
+    let state_for_fallback = state.clone();
+    let written = tokio::task::spawn_blocking(move || {
+        let written = writer.replace_if_with(expected.as_deref(), |file| {
             let mut next = parsed;
             octo_core::settings::writer::canonical_sections(&mut next);
             let read = classify(file.clone());
             let mut existing = if read.source != "unreadable" {
                 read.object
             } else {
-                running_secrets(&state)
+                running_secrets(&state_for_fallback)
             };
             octo_core::settings::writer::canonical_sections(&mut existing);
             if let Some(elsewhere) = secret_sent_elsewhere(&next, |section, name| {
-                state.settings.raw(&format!("{section}:{name}"))
+                settings_store.raw(&format!("{section}:{name}"))
             }) {
                 return Err(elsewhere);
             }
@@ -195,11 +197,27 @@ pub async fn put_settings_file(
             normalize_saved_addresses(&mut next);
             Ok(next)
         });
+        if written.is_ok() {
+            // As a settings save does: the next request sees the new file, not the one before it.
+            let _ = settings_store.reload_now();
+        }
+        written
+    })
+    .await
+    .map_err(|err| err.to_string());
+    let written = match written {
+        Ok(written) => written,
+        Err(err) => {
+            warn!("settings.json save task failed: {err}");
+            return error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Octo could not finish saving settings.json.",
+            );
+        }
+    };
     match written {
         Ok((version, text)) => {
             let bytes = utf16_len(&text);
-            // As a settings save does: the next request sees the new file, not the one before it.
-            let _ = state.settings.reload_now();
             info!(
                 "{} saved settings.json ({bytes} bytes)",
                 AdminCaller::describe(caller.as_ref().map(|Extension(caller)| caller))
