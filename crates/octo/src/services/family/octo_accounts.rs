@@ -627,7 +627,49 @@ mod tests {
             .expect("get alice")
             .expect("exists");
         assert_eq!(alice_summary.roles.max_bit_rate, 128);
-        // Never raises an already lower cap
+        // Raising a Family-applied cap lifts the Octo account bitrate cleanly instead of
+        // permanently trapping the member at the lower cap.
+        member.edits.insert("streamCap".to_string(), Value::from(320));
+        assert_eq!(caps.sync_member(&member).await, 1);
+        assert_eq!(
+            state
+                .accounts
+                .get_user_by_id(&alice_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .roles
+                .max_bit_rate,
+            320
+        );
+        // Removing the Family cap restores unlimited (0) when Family set it.
+        member.edits.insert("streamCap".to_string(), Value::from(0));
+        assert_eq!(caps.sync_member(&member).await, 1);
+        assert_eq!(
+            state
+                .accounts
+                .get_user_by_id(&alice_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .roles
+                .max_bit_rate,
+            0
+        );
+        // Never raises a stricter manual admin cap set directly on the account.
+        let mut manual_roles = alice_summary.roles.clone();
+        manual_roles.max_bit_rate = 96;
+        state
+            .accounts
+            .update_user_by_id(
+                &alice_id,
+                crate::services::accounts::UpdateUserInput {
+                    roles: Some(manual_roles),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("manual admin cap");
         member.edits.insert("streamCap".to_string(), Value::from(320));
         assert_eq!(caps.sync_member(&member).await, 0);
         assert_eq!(
@@ -639,7 +681,7 @@ mod tests {
                 .unwrap()
                 .roles
                 .max_bit_rate,
-            128
+            96
         );
 
         // 5. Alice's LibraryScope sees ONLY libraries 1 & 2, never Bob's library 3!
