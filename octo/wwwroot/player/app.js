@@ -751,6 +751,10 @@
     function renderQueueList(container, snap, forceUpNext = false) {
       const showHistory = !forceUpNext && ui.queueTab === 'history';
       if (!forceUpNext) {
+        const titleEl = $('queue-drawer-title');
+        if (titleEl) titleEl.textContent = showHistory ? 'Recently Played' : 'Up Next';
+        const saveBtn = $('queue-save-btn');
+        if (saveBtn) saveBtn.hidden = showHistory;
         const subText = showHistory
           ? `${(snap.history || []).length} recently played`
           : `${snap.queue.length} ${snap.queue.length === 1 ? 'track' : 'tracks'} in queue`;
@@ -1578,13 +1582,15 @@
         <div class="settings-group">
           <div class="settings-group-title">Quick Sound Controls</div>
           <div class="signal-actions">
-            <button type="button" class="btn btn-ghost btn-sm" id="sp-toggle-rg">
-              ReplayGain: ${esc(u.replayGainMode && u.replayGainMode !== 'off' ? u.replayGainMode.toUpperCase() : 'Off')}
-            </button>
-            <button type="button" class="btn btn-ghost btn-sm" id="sp-toggle-eq">
-              10-Band EQ: ${u.eqEnabled ? esc(u.eqPreset || 'On') : 'Off'}
-            </button>
-            <button type="button" class="btn btn-primary btn-sm" id="sp-open-settings">All Audio Settings</button>
+            <div class="signal-actions-row">
+              <button type="button" class="btn btn-ghost btn-sm" id="sp-toggle-rg">
+                ReplayGain: ${esc(u.replayGainMode && u.replayGainMode !== 'off' ? u.replayGainMode.toUpperCase() : 'Off')}
+              </button>
+              <button type="button" class="btn btn-ghost btn-sm" id="sp-toggle-eq">
+                10-Band EQ: ${u.eqEnabled ? esc(u.eqPreset || 'On') : 'Off'}
+              </button>
+            </div>
+            <button type="button" class="btn btn-primary btn-sm signal-actions-cta" id="sp-open-settings">All Audio Settings</button>
           </div>
         </div>`, body => {
         body.addEventListener('click', ev => {
@@ -1655,11 +1661,11 @@
       }
       let activeTab = initialTab;
       const tabs = [
-        { key: 'playback', label: 'Playback & Audio' },
-        { key: 'eq', label: 'Equalizer & Sound' },
-        { key: 'appearance', label: 'Appearance' },
-        { key: 'lyrics', label: 'Lyrics & Stage' },
-        { key: 'shortcuts', label: 'Shortcuts & Account' },
+        { key: 'playback', label: 'Playback & Audio', icon: 'pi-volume' },
+        { key: 'eq', label: 'Equalizer & Sound', icon: 'pi-sliders' },
+        { key: 'appearance', label: 'Appearance', icon: 'pi-moon' },
+        { key: 'lyrics', label: 'Lyrics & Stage', icon: 'pi-lyrics' },
+        { key: 'shortcuts', label: 'Shortcuts & Account', icon: 'pi-keyboard' },
       ];
 
       function renderTabContent(tabKey) {
@@ -1852,7 +1858,7 @@
                 </div>
                 <div class="eq-presets">
                   ${presetNames.map(name => `<button type="button" class="pill${u.eqPreset === name ? ' active' : ''}" data-eq-preset="${esc(name)}">${esc(name)}</button>`).join('')}
-                  <button type="button" class="pill" data-eq-reset="1">Reset Flat</button>
+                  <button type="button" class="btn btn-ghost btn-sm eq-reset-btn" data-eq-reset="1">Reset Flat</button>
                 </div>
                 <div class="eq-grid${u.eqEnabled ? '' : ' is-disabled'}" id="settings-eq-grid">
                   ${bands.map((b, i) => {
@@ -1883,7 +1889,7 @@
                 <div class="settings-row settings-row-stack">
                   <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
                     <div class="settings-label">Stereo balance</div>
-                    <button type="button" class="shelf-link" data-reset-balance="1">Center</button>
+                    <button type="button" class="shelf-link" data-reset-balance="1"${Math.abs(bal) < 0.02 ? ' disabled' : ''}>Reset</button>
                   </div>
                   <div class="settings-slider-row">
                     <input type="range" class="range-bar" min="-1" max="1" step="0.05" value="${bal}" data-user-range="balance" style="--range-pct:${((bal + 1) / 2) * 100}%" />
@@ -2073,7 +2079,7 @@
         const html = `
           <div class="settings-shell">
             <nav class="settings-rail" role="tablist" aria-label="Settings categories">
-              ${tabs.map(t => `<button type="button" class="settings-tab${t.key === activeTab ? ' active' : ''}" data-settings-tab="${t.key}" role="tab" aria-selected="${t.key === activeTab}">${esc(t.label)}</button>`).join('')}
+              ${tabs.map(t => `<button type="button" class="settings-tab${t.key === activeTab ? ' active' : ''}" data-settings-tab="${t.key}" role="tab" aria-selected="${t.key === activeTab}"><svg class="ic" aria-hidden="true"><use href="#${t.icon}"/></svg><span>${esc(t.label)}</span></button>`).join('')}
             </nav>
             <div class="settings-pane" id="settings-pane">${renderTabContent(activeTab)}</div>
           </div>`;
@@ -2178,7 +2184,11 @@
               const out = body.querySelector(`[data-val-for="${key}"]`);
               if (out) {
                 if (key === 'crossfadeSec') out.textContent = val > 0 ? `${val}s` : 'Off';
-                else if (key === 'balance') out.textContent = Math.abs(val) < 0.02 ? 'Center' : `${val > 0 ? 'R' : 'L'} ${Math.round(Math.abs(val) * 100)}%`;
+                else if (key === 'balance') {
+                  out.textContent = Math.abs(val) < 0.02 ? 'Center' : `${val > 0 ? 'R' : 'L'} ${Math.round(Math.abs(val) * 100)}%`;
+                  const resetBtn = body.querySelector('[data-reset-balance]');
+                  if (resetBtn) resetBtn.disabled = Math.abs(val) < 0.02;
+                }
                 else out.textContent = `${val > 0 ? '+' : ''}${val} dB`;
               }
             } else if (el.matches('[data-eq-band]')) {

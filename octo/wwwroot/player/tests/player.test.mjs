@@ -655,3 +655,29 @@ test('subsonic avoids lossy-to-lossy transcoding and PWA manifest + SW obey zero
     assert.doesNotMatch(src, /https?:\/\//, `${name} must not contain external URLs`);
   }
 });
+
+test('Afterglow visual polish invariants stay enforced across mobile, Daylight, OLED, EQ, and Signal Path', () => {
+  // Mobile dock uses theme tokens instead of hardcoded dark background
+  const mobileBlock = playerCss.slice(playerCss.indexOf('@media (max-width: 768px)'));
+  assert.match(mobileBlock, /\.dock\s*\{[^}]*background:\s*var\(--dock-bg\)/);
+  assert.match(mobileBlock, /\.dock-mobile-progress\s*\{[^}]*background:\s*var\(--rim\)/);
+
+  // 10-band EQ sliders use absolute 50%/50% centering before -90deg rotation
+  assert.match(playerCss, /\.eq-slider-slot\s*\{[^}]*position:\s*relative/);
+  assert.match(playerCss, /\.eq-slider\s*\{[^}]*translate\(-50%,\s*-50%\)\s*rotate\(-90deg\)/);
+
+  // Wide modals stay within backdrop padding and stack select rows on mobile
+  assert.match(playerCss, /\.modal-card\.modal-wide\s*\{[^}]*width:\s*min\(760px,\s*100%\)/);
+  assert.match(mobileBlock, /\.settings-row:has\(\.settings-select\)\s*\{[^}]*flex-direction:\s*column/);
+
+  // Signal Path connector attaches per-node (:not(:last-child)::after) with zero overshoot
+  assert.match(playerCss, /\.signal-node:not\(:last-child\)::after/);
+  assert.doesNotMatch(playerCss, /\.signal-nodes::before/);
+
+  // History tab header updates and Settings rail uses local SVG icons
+  assert.match(appSrc, /showHistory \? 'Recently Played' : 'Up Next'/);
+  assert.match(appSrc, /icon:\s*'pi-volume'/);
+  assert.match(appSrc, /icon:\s*'pi-keyboard'/);
+  assert.doesNotMatch(appSrc, /\u2014/);
+  assert.doesNotMatch(playerCss, /\u2014/);
+});
