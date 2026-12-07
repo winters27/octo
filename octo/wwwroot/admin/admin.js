@@ -4161,8 +4161,6 @@ document.getElementById('sonic-reset')?.addEventListener('click', async (event) 
   if (!(await askConfirm('Analyze every song again?', 'Octo forgets what every song sounds like and reads them all again, one at a time.', 'Start over'))) return;
   sonicPost(button, '/api/admin/sonic/reset', 'Starting over.');
 });
-loadSonic();
-setInterval(() => { if (document.visibilityState === 'visible') loadSonic(); }, 30000);
 
 // What radio has learned from listening, per source, across listeners.
 async function loadRadioOutcomes() {
@@ -4211,8 +4209,6 @@ document.getElementById('radio-outcomes-reset')?.addEventListener('click', async
     await loadRadioOutcomes();
   }
 });
-loadRadioOutcomes();
-setInterval(() => { if (document.visibilityState === 'visible') loadRadioOutcomes(); }, 30000);
 
 const upgradeOutcomes = { Applied: 'upgraded', Failed: 'no better copy found', Rehearsed: 'dry run',
   Skipped: 'skipped', Unresolved: 'file not found', Nothing: 'nothing left to try' };
@@ -12282,6 +12278,10 @@ ready.then(() => {
   loadUpdate();
   loadBackup();
   ensureMigrationController();
+  loadSonic();
+  setInterval(() => { if (document.visibilityState === 'visible') loadSonic(); }, 30000);
+  loadRadioOutcomes();
+  setInterval(() => { if (document.visibilityState === 'visible') loadRadioOutcomes(); }, 30000);
   renderSlskdOpen();
 });
 

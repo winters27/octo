@@ -1158,9 +1158,23 @@
   #move-to-octo-hub {
     scroll-margin-top: calc(var(--strip-h, 172px) + 12px);
   }
+  #umig-step-3 {
+    scroll-margin-top: calc(var(--strip-h, 172px) + 8px);
+  }
 }
 
 @media (max-width: 720px) {
+  #move-to-octo-hub .mig-panel {
+    gap: 10px;
+  }
+  #move-to-octo-hub .mig-review-head {
+    padding: 10px 12px;
+    gap: 8px;
+  }
+  #move-to-octo-hub .mig-hybrid-bar-card {
+    padding: 10px 12px;
+    gap: 6px;
+  }
   #move-to-octo-hub .mig-stepper {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));

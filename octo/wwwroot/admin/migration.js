@@ -667,7 +667,10 @@
         p.classList.toggle('is-done', stepNum < n);
       });
       syncHybridStripVisibility();
-      if (n > 1 && typeof hubEl.getBoundingClientRect === 'function' && typeof hubEl.scrollIntoView === 'function') {
+      const isNarrow = typeof root.innerWidth === 'number' && root.innerWidth <= 760;
+      if (n === 3 && isNarrow && step3El && typeof step3El.scrollIntoView === 'function') {
+        step3El.scrollIntoView({ block: 'start', behavior: 'auto' });
+      } else if (n > 1 && typeof hubEl.getBoundingClientRect === 'function' && typeof hubEl.scrollIntoView === 'function') {
         const rect = hubEl.getBoundingClientRect();
         if (rect && rect.top < 120) {
           hubEl.scrollIntoView({ block: 'start', behavior: 'smooth' });
