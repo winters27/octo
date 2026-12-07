@@ -863,6 +863,8 @@ fn update_user_in_tx(
     existing.email = new_email;
     existing.is_admin = new_is_admin;
     existing.disabled = new_disabled;
+    existing.sealed_password = new_sealed;
+    existing.password_epoch = new_epoch;
     existing.roles = new_roles;
     existing.library_ids = new_library_ids;
     existing.updated_utc = now_utc.to_string();
