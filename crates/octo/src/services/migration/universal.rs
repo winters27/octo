@@ -469,7 +469,7 @@ pub async fn run_universal_migration(
 
         unmatched_tracks.push(tr);
         if req.hybrid_stream_unmatched {
-            let track_key = ImportKeys::current("", &tr.artist, &tr.title);
+            let track_key = import_key_for_source_track(tr);
             let mut rec = ExternalTrackRecord {
                 ext_id: String::new(),
                 track_key,
@@ -800,7 +800,7 @@ pub async fn run_universal_migration(
         let import_tracks: Vec<ImportTrack> = unmatched_tracks
             .iter()
             .map(|tr| ImportTrack {
-                key: ImportKeys::current("", &tr.artist, &tr.title),
+                key: import_key_for_source_track(tr),
                 title: tr.title.clone(),
                 artist: tr.artist.clone(),
                 album: tr.album.clone(),
@@ -1012,6 +1012,11 @@ pub async fn reconcile_unbound_tracks_with(
         }
     }
     Ok(upgraded)
+}
+
+fn import_key_for_source_track(tr: &SourceTrack) -> String {
+    ImportKeys::for_spotify(tr.spotify_uri.as_deref())
+        .unwrap_or_else(|| ImportKeys::for_words(Some(&tr.artist), Some(&tr.title)))
 }
 
 fn disambiguate_playlist_name(

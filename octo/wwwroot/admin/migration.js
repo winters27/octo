@@ -1478,6 +1478,7 @@
       runUniversalInspect,
       runUniversalCommit,
       updateMatchReviewCounts,
+      refresh: loadSourcesAndProgress,
       setHubStep,
     };
   }

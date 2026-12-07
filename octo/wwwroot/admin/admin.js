@@ -240,7 +240,7 @@ function activateTab(name, { focus = false } = {}) {
   else if (typeof backupController !== 'undefined') backupController?.syncGlobalBanner();
   if (name === 'users' && typeof loadUsers === 'function') loadUsers();
   if (name === 'smartplaylists' && typeof loadSmartPlaylists === 'function') loadSmartPlaylists();
-  if (name === 'subsonic' && typeof ensureMigrationController === 'function') ensureMigrationController();
+  if (name === 'subsonic' && typeof ensureMigrationController === 'function') ensureMigrationController()?.hub?.refresh?.();
   if (name === 'soulseek' && typeof loadSharing === 'function') loadSharing();
   if (name === 'family' && typeof loadFamily === 'function') loadFamily();
   if (name === 'downloads' && typeof loadPrefetch === 'function') loadPrefetch();
@@ -12280,6 +12280,7 @@ ready.then(() => {
   loadSignedIn();
   loadUpdate();
   loadBackup();
+  ensureMigrationController();
   renderSlskdOpen();
 });
 
@@ -12387,7 +12388,6 @@ function ensureMigrationController() {
   });
   return migrationController;
 }
-ensureMigrationController();
 
 // ── Animated art: what is known, the library sweep, and hiding a cover ──────────────────────
 

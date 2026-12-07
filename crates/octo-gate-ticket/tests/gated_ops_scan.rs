@@ -249,6 +249,10 @@ const ALLOWED_NON_ROOTED_MODULES: &[(&str, &str)] = &[
         "services/migration/reader.rs",
         "read-only navidrome.db migration inspection outside the music folder",
     ),
+    (
+        "services/migration/sources.rs",
+        "read-only external SQLite DB + WAL/SHM/journal temp snapshot for migration inspection outside the music folder",
+    ),
 ];
 
 /// Narrow reviewed function-level exceptions inside gated modules:
