@@ -836,7 +836,7 @@ pub async fn my_listen_brainz(State(state): State<AppState>, web: Web) -> Respon
     let settings = state.settings.current();
     let configured = settings
         .listen_brainz
-        .token_for_listener(signed.user(), true)
+        .saved_token_for_listener(signed.user(), true)
         .is_some();
     let trouble = state.listen_brainz.trouble_for(signed.user());
     ok(&json!({
@@ -860,19 +860,28 @@ pub async fn set_my_listen_brainz(State(state): State<AppState>, web: Web, body:
     let user = signed.user().to_string();
     let token = input.token.unwrap_or_default().trim().to_string();
     if token.is_empty() {
-        return remove_member_listen_brainz_token(&state, &user);
+        return remove_member_listen_brainz_token(&state, &user).await;
     }
     let check = state.listen_brainz.validate_token(&token).await;
     if !check.valid {
         return refusal(StatusCode::BAD_REQUEST, &check.detail);
     }
-    let saved = save_member_listen_brainz_token(&state, &user, Some(&token));
-    if let Err(err) = saved {
-        warn!("FAMILY ListenBrainz token for {user} could not be saved: {err}");
-        return refusal(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Octo checked your token, but could not save it. Ask the owner to check Octo's settings file.",
-        );
+    match save_member_listen_brainz_token(&state, &user, Some(&token)).await {
+        Ok(true) => {}
+        Ok(false) => {
+            warn!("FAMILY ListenBrainz token for {user} was not persisted");
+            return refusal(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Octo checked your token, but could not save it. Ask the owner to check Octo's settings file.",
+            );
+        }
+        Err(err) => {
+            warn!("FAMILY ListenBrainz token for {user} could not be saved: {err}");
+            return refusal(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Octo checked your token, but could not save it. Ask the owner to check Octo's settings file.",
+            );
+        }
     }
     state.listen_brainz.clear_trouble(&user);
     info!("FAMILY {user} saved their ListenBrainz token");
@@ -890,7 +899,7 @@ pub async fn delete_my_listen_brainz(State(state): State<AppState>, web: Web) ->
         Ok(found) => found,
         Err(res) => return res,
     };
-    remove_member_listen_brainz_token(&state, signed.user())
+    remove_member_listen_brainz_token(&state, signed.user()).await
 }
 
 /// `POST /api/family/me/listenbrainz/validate`: validates either a typed token or the signed-in
@@ -915,7 +924,7 @@ pub async fn validate_my_listen_brainz(State(state): State<AppState>, web: Web, 
             .settings
             .current()
             .listen_brainz
-            .token_for_listener(signed.user(), true)
+            .saved_token_for_listener(signed.user(), true)
             .unwrap_or_default(),
     };
     if candidate.is_empty() {
@@ -937,8 +946,8 @@ pub async fn validate_my_listen_brainz(State(state): State<AppState>, web: Web, 
     }))
 }
 
-fn remove_member_listen_brainz_token(state: &AppState, user: &str) -> Response {
-    if let Err(err) = save_member_listen_brainz_token(state, user, None) {
+async fn remove_member_listen_brainz_token(state: &AppState, user: &str) -> Response {
+    if let Err(err) = save_member_listen_brainz_token(state, user, None).await {
         warn!("FAMILY ListenBrainz token for {user} could not be removed: {err}");
         return refusal(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -954,83 +963,114 @@ fn remove_member_listen_brainz_token(state: &AppState, user: &str) -> Response {
     }))
 }
 
-fn save_member_listen_brainz_token(
+pub(crate) async fn save_member_listen_brainz_token(
     state: &AppState,
     user: &str,
     token: Option<&str>,
-) -> Result<bool, octo_core::settings::SettingsWriteError> {
-    let changed = state.settings_writer.update(|root| {
-        let section_key = root.keys().find(|k| eq_ignore_case(k, "ListenBrainz")).cloned();
-        let section_key = match (section_key, token) {
-            (Some(key), _) => key,
-            (None, Some(_)) => {
-                root.insert("ListenBrainz".into(), Node::object());
-                "ListenBrainz".to_string()
-            }
-            (None, None) => return false,
-        };
-        let Some(Node::Object(section)) = root.get_mut(&section_key) else {
-            return false;
-        };
-        let map_key = section.keys().find(|k| eq_ignore_case(k, "UserTokens")).cloned();
-        let map_key = match (map_key, token) {
-            (Some(key), _) => key,
-            (None, Some(_)) => {
-                section.insert("UserTokens".into(), Node::object());
-                "UserTokens".to_string()
-            }
-            (None, None) => return false,
-        };
-        let Some(Node::Object(tokens)) = section.get_mut(&map_key) else {
-            return false;
-        };
-        let existing: Vec<String> = tokens
-            .keys()
-            .filter(|k| eq_ignore_case(k, user))
-            .cloned()
-            .collect();
-        match token {
-            Some(value) => {
-                for key in existing {
-                    tokens.shift_remove(&key);
+) -> Result<bool, String> {
+    let writer = std::sync::Arc::clone(&state.settings_writer);
+    let settings_store = std::sync::Arc::clone(&state.settings);
+    let user = user.to_string();
+    let token = token.map(str::to_string);
+    tokio::task::spawn_blocking(move || -> Result<bool, String> {
+        let mut shape_error: Option<&'static str> = None;
+        let changed = writer
+            .update(|root| {
+                octo_core::settings::writer::canonical_sections(root);
+                let section_key = root.keys().find(|k| eq_ignore_case(k, "ListenBrainz")).cloned();
+                let section_key = match (section_key, token.as_deref()) {
+                    (Some(key), _) => key,
+                    (None, Some(_)) => {
+                        root.insert("ListenBrainz".into(), Node::object());
+                        "ListenBrainz".to_string()
+                    }
+                    (None, None) => return false,
+                };
+                if matches!(root.get(&section_key), Some(Node::Null)) {
+                    if token.is_some() {
+                        root.insert(section_key.clone(), Node::object());
+                    } else {
+                        return false;
+                    }
                 }
-                tokens.insert(user.to_string(), Node::String(value.to_string()));
-                true
-            }
-            None => {
-                if existing.is_empty() {
+                let Some(Node::Object(section)) = root.get_mut(&section_key) else {
+                    shape_error = Some("ListenBrainz in settings.json is not a JSON object.");
                     return false;
+                };
+                let map_key = section.keys().find(|k| eq_ignore_case(k, "UserTokens")).cloned();
+                let map_key = match (map_key, token.as_deref()) {
+                    (Some(key), _) => key,
+                    (None, Some(_)) => {
+                        section.insert("UserTokens".into(), Node::object());
+                        "UserTokens".to_string()
+                    }
+                    (None, None) => return false,
+                };
+                if matches!(section.get(&map_key), Some(Node::Null)) {
+                    if token.is_some() {
+                        section.insert(map_key.clone(), Node::object());
+                    } else {
+                        return false;
+                    }
                 }
-                for key in existing {
-                    tokens.shift_remove(&key);
+                let Some(Node::Object(tokens)) = section.get_mut(&map_key) else {
+                    shape_error = Some("ListenBrainz.UserTokens in settings.json is not a JSON object.");
+                    return false;
+                };
+                let existing: Vec<String> = tokens
+                    .keys()
+                    .filter(|k| eq_ignore_case(k, &user))
+                    .cloned()
+                    .collect();
+                match token.as_deref() {
+                    Some(value) => {
+                        for key in existing {
+                            tokens.shift_remove(&key);
+                        }
+                        tokens.insert(user.clone(), Node::String(value.to_string()));
+                        true
+                    }
+                    None => {
+                        if existing.is_empty() {
+                            return false;
+                        }
+                        for key in existing {
+                            tokens.shift_remove(&key);
+                        }
+                        if tokens.is_empty() {
+                            section.shift_remove(&map_key);
+                        }
+                        if section.is_empty() {
+                            root.shift_remove(&section_key);
+                        }
+                        true
+                    }
                 }
-                if tokens.is_empty() {
-                    section.shift_remove(&map_key);
-                }
-                if section.is_empty() {
-                    root.shift_remove(&section_key);
-                }
-                true
-            }
+            })
+            .map_err(|err| err.to_string())?;
+        if let Some(msg) = shape_error {
+            return Err(msg.to_string());
         }
-    })?;
-    if changed {
-        if state.settings.settings_path().is_some() {
-            let _ = state.settings.reload_now();
-        } else {
-            let mut settings = (*state.settings.current()).clone();
-            settings
-                .listen_brainz
-                .user_tokens
-                .retain(|k, _| !eq_ignore_case(k, user));
-            if let Some(value) = token {
+        if changed {
+            if settings_store.settings_path().is_some() {
+                let _ = settings_store.reload_now();
+            } else {
+                let mut settings = (*settings_store.current()).clone();
                 settings
                     .listen_brainz
                     .user_tokens
-                    .insert(user.to_string(), value.to_string());
+                    .retain(|k, _| !eq_ignore_case(k, &user));
+                if let Some(value) = token.as_deref() {
+                    settings
+                        .listen_brainz
+                        .user_tokens
+                        .insert(user.clone(), value.to_string());
+                }
+                settings_store.set(settings);
             }
-            state.settings.set(settings);
         }
-    }
-    Ok(changed)
+        Ok(changed)
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }

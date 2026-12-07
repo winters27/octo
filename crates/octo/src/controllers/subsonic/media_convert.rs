@@ -755,6 +755,9 @@ struct NamedVideo {
     kbps: Option<u32>,
     seconds: Option<i32>,
     decision: PlayStart,
+    /// True when `named_video` opened the full stream with `Some(&outside.request)`, so
+    /// `get_direct_stream` already ran `note_play`, `bind_play` and `bound_answer`.
+    bound_by_open: bool,
 }
 
 /// Names the play's video. A request that starts a play from its first byte takes the better
@@ -817,6 +820,7 @@ async fn named_video(
                     kbps,
                     seconds: None,
                     decision,
+                    bound_by_open: false,
                 },
                 None,
             )));
@@ -830,6 +834,7 @@ async fn named_video(
                     kbps,
                     seconds: None,
                     decision,
+                    bound_by_open: false,
                 },
                 None,
             )));
@@ -838,9 +843,10 @@ async fn named_video(
     let (cancel, _cancel_guard) = request_cancel();
     let open_full = !head && outside.ask.offset == 0 && range.is_none();
     let probe_range = if open_full { None } else { Some("bytes=0-1") };
+    let probe_play = open_full.then_some(&outside.request);
     let probe = state
         .download_service
-        .get_direct_stream(provider, external_id, probe_range, None, &cancel)
+        .get_direct_stream(provider, external_id, probe_range, probe_play, &cancel)
         .await?;
     let Some(probe) = probe else {
         return Ok(None);
@@ -873,6 +879,7 @@ async fn named_video(
             kbps,
             seconds,
             decision,
+            bound_by_open: open_full,
         },
         opened,
     )))
@@ -921,13 +928,19 @@ fn from_video(
         )
     });
     set_duration_headers(response.headers_mut(), seconds);
-    if matches!(named.decision, PlayStart::Start { .. }) {
+    if !named.bound_by_open && matches!(named.decision, PlayStart::Start { .. }) {
         let registry = &state.external_id_registry;
         registry.note_play(external_id);
         registry.bind_play(external_id, &outside.request, &named.video);
         if let Some(total) = total {
             registry.confirm_play_size(external_id, &outside.request, total);
         }
+    } else if named.bound_by_open
+        && let Some(total) = total
+    {
+        state
+            .external_id_registry
+            .confirm_play_size(external_id, &outside.request, total);
     }
     Funnel::Answer(response, heard)
 }
@@ -947,7 +960,7 @@ fn take_pending_video(state: &AppState, external_id: &str) {
     if let Some(routing) = state.external_id_registry.resolve_song(external_id, false)
         && let Some(left) = state.external_id_registry.apply_pending_video(&routing)
     {
-        state.preview_copies.drop_copy(&left);
+        state.preview_copies.drop_copy_background(&left);
     }
 }
 

@@ -1386,6 +1386,19 @@ impl FamilyService {
             state.browse_sessions.revoke_user(&member.username);
             state.last_fm_radio_stream_sessions.revoke_user(&member.username);
             state.generated_playlists.forget_person(&member.username);
+            state.listen_brainz.clear_trouble(&member.username);
+            if let Err(err) = crate::controllers::family::account::save_member_listen_brainz_token(
+                state,
+                &member.username,
+                None,
+            )
+            .await
+            {
+                warn!(
+                    "FAMILY could not remove ListenBrainz token for deleted member {}: {err}",
+                    member.username
+                );
+            }
         }
         self.applied_libraries
             .lock()

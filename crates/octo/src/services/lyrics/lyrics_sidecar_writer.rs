@@ -841,19 +841,41 @@ impl LyricsSidecarWriter {
             .filter(|text| !text.is_empty())
     }
 
-    /// UTF-8 without a byte order mark; not written atomically.
+    /// UTF-8 without a byte order mark, written atomically via a sibling temp file and refusing
+    /// symlink targets so a pooled or redirected sidecar is never overwritten in place.
     async fn write_file(stem: &Path, found: &LyricsResult) -> io::Result<()> {
-        if found.has_synced() {
+        let (target, content) = if found.has_synced() {
             let text = found.synced.as_deref().unwrap_or("").replace("\r\n", "\n");
-            tokio::fs::write(
+            (
                 with_suffix(stem, ".lrc"),
                 format!("{OCTO_MARK}\n{}\n", text.trim()),
             )
-            .await
         } else {
             let text = found.plain.as_deref().unwrap_or("").replace("\r\n", "\n");
-            tokio::fs::write(with_suffix(stem, ".txt"), format!("{}\n", text.trim())).await
+            (with_suffix(stem, ".txt"), format!("{}\n", text.trim()))
+        };
+        if let Ok(meta) = tokio::fs::symlink_metadata(&target).await
+            && meta.file_type().is_symlink()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Refusing to write lyrics sidecar through a symlink.",
+            ));
         }
+        static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = target.as_os_str().to_os_string();
+        tmp_name.push(format!(".octo-tmp-{}-{seq}", std::process::id()));
+        let tmp = PathBuf::from(tmp_name);
+        if let Err(err) = tokio::fs::write(&tmp, content.as_bytes()).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(err);
+        }
+        if let Err(err) = tokio::fs::rename(&tmp, &target).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// The lyrics in the song's own tags, marked as Octo's. False when the file could not be

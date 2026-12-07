@@ -148,13 +148,18 @@ const CACHE_LIMIT: usize = 20_000;
 struct Cached {
     size: u64,
     modified: Option<SystemTime>,
-    /// Fast head/tail byte fingerprint checked only while a file's mtime is within two seconds
-    /// of now, catching in-place padded tag rewrites inside one coarse Linux filesystem mtime tick.
+    /// True when the entry was inserted while `is_fresh(modified)` held. Provisional entries are
+    /// validated by `fresh_stamp` while fresh and are ALWAYS invalidated once the file ages past
+    /// `FRESH_WINDOW` so a racy-mtime read can never poison the cache permanently.
+    provisional: bool,
     fresh_stamp: Option<u64>,
     tags: Option<LayoutTags>,
 }
 
 const FRESH_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+const FRESH_FULL_HASH_LIMIT: u64 = 256 * 1024;
+const FRESH_HEAD_BYTES: usize = 128 * 1024;
+const FRESH_TAIL_BYTES: usize = 16 * 1024;
 
 fn is_fresh(modified: Option<SystemTime>) -> bool {
     match modified {
@@ -165,8 +170,9 @@ fn is_fresh(modified: Option<SystemTime>) -> bool {
     }
 }
 
-/// Fast non-cryptographic fingerprint of up to the first 4 KB and last 4 KB of a file, where
-/// ID3v1/ID3v2/FLAC/MP4/Vorbis metadata blocks live.
+/// Fast non-cryptographic content fingerprint checked only for provisional entries while a file's
+/// mtime is inside `FRESH_WINDOW`. Hashes the entire file up to 256 KiB, or the first 128 KiB and
+/// last 16 KiB on larger files (covering embedded cover art + ID3/FLAC/MP4/Vorbis tag regions).
 fn file_fresh_stamp(path: &Path, size: u64) -> Option<u64> {
     use std::io::{Read, Seek, SeekFrom};
 
@@ -178,15 +184,40 @@ fn file_fresh_stamp(path: &Path, size: u64) -> Option<u64> {
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
     };
-    let mut buf = [0u8; 4096];
-    let head = file.read(&mut buf).ok()?;
-    mix(&buf[..head]);
-    if size > 4096 {
-        let tail_start = size.saturating_sub(4096);
-        if file.seek(SeekFrom::Start(tail_start)).is_ok()
-            && let Ok(tail) = file.read(&mut buf)
-        {
-            mix(&buf[..tail]);
+    if size <= FRESH_FULL_HASH_LIMIT {
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = file.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            mix(&buf[..n]);
+        }
+    } else {
+        let mut head = vec![0u8; FRESH_HEAD_BYTES];
+        let mut remaining = head.len();
+        let mut offset = 0;
+        while remaining > 0 {
+            let n = file.read(&mut head[offset..]).ok()?;
+            if n == 0 {
+                break;
+            }
+            offset += n;
+            remaining -= n;
+        }
+        mix(&head[..offset]);
+        let tail_start = size.saturating_sub(FRESH_TAIL_BYTES as u64);
+        if file.seek(SeekFrom::Start(tail_start)).is_ok() {
+            let mut tail = vec![0u8; FRESH_TAIL_BYTES];
+            let mut t_off = 0;
+            while t_off < tail.len() {
+                let n = file.read(&mut tail[t_off..]).ok()?;
+                if n == 0 {
+                    break;
+                }
+                t_off += n;
+            }
+            mix(&tail[..t_off]);
         }
     }
     Some(hash)
@@ -211,9 +242,11 @@ thread_local! {
     pub(crate) static TAG_READS_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The layout's tags of the file at `path`, None when it cannot be read. A file read before with
-/// the same size and modified time is answered from the cache; the cache is never held while a
-/// file is read.
+/// The layout's tags of the file at `path`, None when it cannot be read. Steady-state files
+/// outside `FRESH_WINDOW` are answered from the cache by `(size, modified)` with zero extra reads.
+/// Freshly written files (`< 2s`) are cached provisionally with a content fingerprint (so rapid
+/// multi-track album walks stay O(N) while catching same-mtime in-place edits) and are always
+/// re-verified once they age past `FRESH_WINDOW` so a racy read can never stick permanently.
 pub fn read_layout_tags(path: &Path) -> Option<LayoutTags> {
     let meta = std::fs::metadata(path).ok()?;
     let size = meta.len();
@@ -225,7 +258,11 @@ pub fn read_layout_tags(path: &Path) -> Option<LayoutTags> {
         if let Some(cached) = cache.files.get(path)
             && cached.size == size
             && cached.modified == modified
-            && (!fresh || (cached.fresh_stamp.is_some() && cached.fresh_stamp == current_stamp))
+            && if fresh {
+                cached.fresh_stamp.is_some() && cached.fresh_stamp == current_stamp
+            } else {
+                !cached.provisional
+            }
         {
             return cached.tags.clone();
         }
@@ -245,6 +282,7 @@ pub fn read_layout_tags(path: &Path) -> Option<LayoutTags> {
         Cached {
             size,
             modified,
+            provisional: fresh,
             fresh_stamp: current_stamp,
             tags: tags.clone(),
         },
@@ -544,7 +582,9 @@ pub fn find_album_folder(
         {
             continue;
         }
-        let tags: Vec<LayoutTags> = files.iter().filter_map(|file| read_layout_tags(file)).collect();
+        let tags: Vec<LayoutTags> = std::iter::once(first)
+            .chain(files[1..].iter().filter_map(|file| read_layout_tags(file)))
+            .collect();
         if tags.len() != files.len() {
             continue;
         }

@@ -164,15 +164,16 @@ fn radio_notes(key_usable: bool, listen_brainz: &ListenBrainzSettings) -> serde_
 /// ListenBrainz, so a mistyped token shows up before a play is lost.
 async fn validate_listen_brainz(state: &AppState, user: Option<&str>, token: Option<&str>) -> Response {
     // The page only ever holds the placeholder for a saved token; checking it means the saved one.
-    let candidate = match token {
-        Some(token) if !is_blank(token) && token != SECRET_PLACEHOLDER => token.to_string(),
-        _ => {
+    let typed = token.filter(|t| !is_blank(t) && *t != SECRET_PLACEHOLDER);
+    let candidate = match typed {
+        Some(token) => token.to_string(),
+        None => {
             let user = user.unwrap_or("");
             state
                 .settings
                 .current()
                 .listen_brainz
-                .token_for_listener(user, state.family_credentials.is_member(user))
+                .saved_token_for_listener(user, state.family_credentials.is_member(user))
                 .unwrap_or_default()
         }
     };
@@ -184,10 +185,23 @@ async fn validate_listen_brainz(state: &AppState, user: Option<&str>, token: Opt
         }));
     }
     let check = state.listen_brainz.validate_token(&candidate).await;
-    if check.valid
-        && let Some(user) = user.filter(|u| !is_blank(u))
-    {
-        state.listen_brainz.clear_trouble(user);
+    if check.valid && typed.is_none() {
+        if let Some(user) = user.filter(|u| !is_blank(u)) {
+            state.listen_brainz.clear_trouble(user);
+        } else {
+            // Validating the saved default token clears troubles for listeners using the default.
+            let settings = state.settings.current();
+            for (listener, _) in state.listen_brainz.all_troubles() {
+                if !settings
+                    .listen_brainz
+                    .user_tokens
+                    .keys()
+                    .any(|known| eq_ignore_case(known, &listener))
+                {
+                    state.listen_brainz.clear_trouble(&listener);
+                }
+            }
+        }
     }
     ok(&json!({
         "configured": true,
@@ -203,16 +217,17 @@ async fn validate_listen_brainz(state: &AppState, user: Option<&str>, token: Opt
 pub async fn get_listen_brainz_status(State(state): State<AppState>) -> Response {
     let settings = state.settings.current();
     let troubles = state.listen_brainz.all_troubles();
-    // Surface default-token trouble (any trouble for a listener without an explicit per-user token).
+    // Surface the newest default-token trouble across listeners without an explicit per-user token.
     let default_trouble = troubles
         .iter()
-        .find(|(user, _)| {
+        .filter(|(user, _)| {
             !settings
                 .listen_brainz
                 .user_tokens
                 .keys()
                 .any(|known| eq_ignore_case(known, user))
         })
+        .max_by_key(|(_, trouble)| trouble.at_utc.as_str())
         .map(|(_, trouble)| trouble.clone());
     ok(&json!({
         "troubles": troubles,

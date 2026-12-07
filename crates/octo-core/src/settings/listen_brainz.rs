@@ -60,12 +60,11 @@ impl ListenBrainzSettings {
         self.token_for_listener(username, false)
     }
 
-    /// The token for a listener. A family member Octo manages (`managed`) uses their own
-    /// token or none: the default token is the owner's, and their listening is not.
-    pub fn token_for_listener(&self, username: &str, managed: bool) -> Option<String> {
-        if !self.submit_external_plays {
-            return None;
-        }
+    /// The saved token for a listener regardless of `submit_external_plays`, so account/admin
+    /// status and validation still see, check, and disconnect a saved token while play submission
+    /// is paused. A family member Octo manages (`managed`) still never inherits the owner's
+    /// default token.
+    pub fn saved_token_for_listener(&self, username: &str, managed: bool) -> Option<String> {
         if !username.trim().is_empty()
             && let Some(own) = self.user_token(username.trim())
             && !own.trim().is_empty()
@@ -77,6 +76,15 @@ impl ListenBrainzSettings {
         } else {
             Some(self.token.trim().to_string())
         }
+    }
+
+    /// The token for a listener. A family member Octo manages (`managed`) uses their own
+    /// token or none: the default token is the owner's, and their listening is not.
+    pub fn token_for_listener(&self, username: &str, managed: bool) -> Option<String> {
+        if !self.submit_external_plays {
+            return None;
+        }
+        self.saved_token_for_listener(username, managed)
     }
 }
 
@@ -105,6 +113,10 @@ mod tests {
         assert_eq!(settings.token_for("bob").as_deref(), Some("bobs"));
         settings.submit_external_plays = false;
         assert_eq!(settings.token_for("bob"), None);
+        assert_eq!(
+            settings.saved_token_for_listener("bob", true).as_deref(),
+            Some("bobs")
+        );
     }
 
     #[test]
@@ -112,15 +124,16 @@ mod tests {
         let settings = ListenBrainzSettings {
             token: "owners".into(),
             user_tokens: [("alex".to_string(), "alexs".to_string())].into_iter().collect(),
-            ..Default::default()
+            submit_external_plays: false,
         };
+        assert_eq!(settings.token_for_listener("alex", true), None);
         assert_eq!(
-            settings.token_for_listener("alex", true).as_deref(),
+            settings.saved_token_for_listener("alex", true).as_deref(),
             Some("alexs")
         );
-        assert_eq!(settings.token_for_listener("sam", true), None);
+        assert_eq!(settings.saved_token_for_listener("sam", true), None);
         assert_eq!(
-            settings.token_for_listener("sam", false).as_deref(),
+            settings.saved_token_for_listener("sam", false).as_deref(),
             Some("owners")
         );
     }

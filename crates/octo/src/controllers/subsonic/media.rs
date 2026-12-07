@@ -157,7 +157,16 @@ async fn serve_stream(
                 .library_index
                 .song(&id)
                 .filter(|song| song.duration > 0)
-                .and_then(|song| i32::try_from(song.duration).ok());
+                .and_then(|song| i32::try_from(song.duration).ok())
+                .or_else(|| {
+                    response
+                        .headers()
+                        .get("x-content-duration")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<f64>().ok())
+                        .filter(|&d| d.is_finite() && d > 0.0)
+                        .map(|d| d.round() as i32)
+                });
             set_duration_headers(response.headers_mut(), seconds);
             play_started(&state, &call, caller.as_ref(), address, &id, player_stream, start);
         }
@@ -1142,16 +1151,7 @@ async fn flac_stand_in(
                 return direct_stream(state, call, request, provider, external_id, &outside.id).await;
             }
             Funnel::AsIsOpened(direct) => {
-                return finish_direct_stream(
-                    state,
-                    call,
-                    request,
-                    provider,
-                    external_id,
-                    &outside.id,
-                    direct,
-                )
-                .await;
+                return finish_direct_stream(state, call, provider, external_id, &outside.id, direct).await;
             }
             Funnel::Today => {}
         }
@@ -1296,7 +1296,7 @@ pub(crate) fn stand_in_video(
         && let Some(routing) = &routing
         && let Some(left) = registry.apply_choice_at_start(routing)
     {
-        state.preview_copies.drop_copy(&left);
+        state.preview_copies.drop_copy_background(&left);
     }
     let bound = match decision {
         PlayStart::Continue | PlayStart::Peek => binding,
@@ -1379,7 +1379,7 @@ async fn direct_stream(
         Funnel::AsIs | Funnel::Today => None,
     };
     if let Some(direct) = preopened {
-        return finish_direct_stream(state, call, request, provider, external_id, id, direct).await;
+        return finish_direct_stream(state, call, provider, external_id, id, direct).await;
     }
     // Forward the client's Range header up the chain so the shim can
     // ask googlevideo for the requested byte range and we can return
@@ -1427,13 +1427,12 @@ async fn direct_stream(
     else {
         return Ok(None);
     };
-    finish_direct_stream(state, call, request, provider, external_id, id, direct).await
+    finish_direct_stream(state, call, provider, external_id, id, direct).await
 }
 
 async fn finish_direct_stream(
     state: &AppState,
     call: &SubsonicCall,
-    request: &StreamPlay,
     provider: &str,
     external_id: &str,
     id: &str,
@@ -1445,29 +1444,12 @@ async fn finish_direct_stream(
         direct.status_code
     );
     // The shim measures a played song's loudness while it plays; its completion reaches this
-    // song's routing through the video it played.
+    // song's routing through the video it played. Play binding, LiveGuard, note_play and
+    // finish_play were already applied inside `get_direct_stream(..., Some(request), ...)`.
     let played = matches!(direct.status_code, 200 | 206);
     if played && let Some(video) = direct.video_id.as_deref() {
         // The shim measures a video it streams, so every answered request wakes the feed for it.
         state.stream_size_warmer.note_interest(video, external_id, true);
-        if !request.peeks() && call.starts_play() {
-            state.external_id_registry.note_play(external_id);
-            state.external_id_registry.bind_play(external_id, request, video);
-            if let Some(size) = played_size(
-                direct.status_code,
-                direct.content_length,
-                direct.content_range.as_deref(),
-            ) {
-                state
-                    .external_id_registry
-                    .confirm_play_size(external_id, request, size);
-            }
-            if let Some(seconds) = direct.seconds {
-                state
-                    .external_id_registry
-                    .confirm_play_seconds(external_id, request, seconds);
-            }
-        }
     }
 
     // What played, for the listener: the video and its sample, taken from the bytes on their way.
@@ -1657,7 +1639,7 @@ pub(super) async fn serve_handle(
     if from > 0 {
         file.seek(SeekFrom::Start(from)).await?;
     }
-    let body = Body::from_stream(ReaderStream::new(file.take(count)));
+    let body = Body::from_stream(ReaderStream::with_capacity(file.take(count), 64 * 1024));
     let mut response = Response::new(body);
     *response.status_mut() = status;
     let headers = response.headers_mut();

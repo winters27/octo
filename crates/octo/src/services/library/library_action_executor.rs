@@ -1165,7 +1165,8 @@ impl LibraryActionExecutor {
             key: song_key,
         };
         let outcome = if request.action == LibraryAction::WrongLyrics {
-            Self::wrong_lyrics(answers, request, resolved).await
+            self.wrong_lyrics_scoped(answers, request, resolved, &request.scope)
+                .await
         } else {
             self.wrong_cover_scoped(answers, resolved, &request.scope).await
         };
@@ -1186,17 +1187,99 @@ impl LibraryActionExecutor {
     pub const NO_OTHER_LYRICS_TEXT: &'static str = "No other lyrics found; hidden.";
     pub const NO_OTHER_COVER_TEXT: &'static str = "No other cover found.";
 
+    async fn check_personal_paths(&self, paths: Vec<String>, scope: &EditScope) -> Result<(), &'static str> {
+        let EditScope::PersonalOnly { user, root, .. } = scope else {
+            return Ok(());
+        };
+        let user = user.clone();
+        let root = root.clone();
+        let pool = self.pool.get().cloned();
+        tokio::task::spawn_blocking(move || {
+            let pool_ref = pool.as_deref();
+            for path in &paths {
+                check_canonical_personal_scope(path, &user, &root, pool_ref)?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap_or(Err(crate::services::library::OWNER_ONLY_SHARED))
+    }
+
+    async fn detach_paths_for_edit(
+        &self,
+        paths: &[String],
+        scope: &EditScope,
+        what: &str,
+    ) -> Result<(), LibraryActionOutcome> {
+        if let Some(pool) = self.pool.get() {
+            for path in paths {
+                let target = match scope {
+                    EditScope::PersonalOnly { user, .. } => pool
+                        .is_pooled_for(user, path)
+                        .map(|pool_path| (user.clone(), pool_path)),
+                    EditScope::Any => pool.pooled_owner_of(path),
+                };
+                if let Some((owner, pool_path)) = target
+                    && let Err(err) = pool.detach_for_edit(&pool_path, &owner).await
+                {
+                    warn!("Could not detach {path} from the family pool before replacing {what}: {err}");
+                    return Err(LibraryActionOutcome::said(
+                        LibraryActionState::Failed,
+                        format!(
+                            "Could not separate this song from the family pool, so its {what} was left as it is."
+                        ),
+                    ));
+                }
+            }
+        }
+        // After pool detachment, refuse to mutate through any remaining symlink.
+        for path in paths {
+            if let Ok(meta) = tokio::fs::symlink_metadata(path).await
+                && meta.file_type().is_symlink()
+            {
+                warn!("Refusing to modify symlink {path} while replacing {what}");
+                return Err(LibraryActionOutcome::said(
+                    LibraryActionState::Skipped,
+                    crate::services::library::OWNER_ONLY_SHARED,
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Turns down the lyrics the song shows now (its pin, or what the lookup would show) and
-    /// shows the next source's, pinned so every player gets them. The song's audio is never
-    /// touched and nothing is downloaded. With nothing else to show, its lyrics are hidden.
-    async fn wrong_lyrics(
+    /// shows the next source's, pinned so every player gets them. Under `EditScope::PersonalOnly`,
+    /// checks canonical scope on audio + sidecars, detaches pooled files before writing, and pins
+    /// strictly by Navidrome `song_id` so global `(artist, title)` pins are never mutated.
+    async fn wrong_lyrics_scoped(
+        &self,
         answers: &SongAnswers,
         request: &LibraryActionRequest,
         resolved: &ResolvedSongFile,
+        scope: &EditScope,
     ) -> LibraryActionOutcome {
         let id = request.navidrome_id.as_str();
         let (artist, title) = (resolved.artist.as_str(), resolved.title.as_str());
+        let personal_only = matches!(scope, EditScope::PersonalOnly { .. });
         let audio = Path::new(&resolved.absolute_path);
+        let stem = crate::services::lyrics::song_lyrics::stem(audio);
+        let mut lrc_os = stem.as_os_str().to_os_string();
+        lrc_os.push(".lrc");
+        let lrc_path = PathBuf::from(lrc_os).to_string_lossy().into_owned();
+        let mut txt_os = stem.as_os_str().to_os_string();
+        txt_os.push(".txt");
+        let txt_path = PathBuf::from(txt_os).to_string_lossy().into_owned();
+
+        let mut scoped_paths = vec![resolved.absolute_path.clone()];
+        for sidecar in [&lrc_path, &txt_path] {
+            if tokio::fs::symlink_metadata(sidecar).await.is_ok() {
+                scoped_paths.push(sidecar.clone());
+            }
+        }
+        if let Err(reason) = self.check_personal_paths(scoped_paths.clone(), scope).await {
+            return LibraryActionOutcome::said(LibraryActionState::Skipped, reason);
+        }
+
         let query = LyricsQuery::new(
             artist,
             title,
@@ -1213,7 +1296,12 @@ impl LibraryActionExecutor {
 
         let mut skip = answers.rejections.rejected_lyrics(id);
         let mut turned_down: Vec<String> = Vec::new();
-        match answers.choices.pin_for_song(id, Some(artist), Some(title)) {
+        let current_pin = if personal_only {
+            answers.choices.pin_for(id)
+        } else {
+            answers.choices.pin_for_song(id, Some(artist), Some(title))
+        };
+        match current_pin {
             Some(pin) if pin.is_hidden() => {}
             Some(pin) => {
                 turned_down.push(pin.choice);
@@ -1265,12 +1353,21 @@ impl LibraryActionExecutor {
         }
 
         let who = Some(request.username.as_str());
+        let (pin_artist, pin_title) = if personal_only {
+            (None, None)
+        } else {
+            (Some(artist), Some(title))
+        };
         let mut next = next.result;
         // A candidate whose lyrics cannot be fetched again is passed over for the one after it.
         for _ in 0..4 {
             match next.take() {
                 Some(own) if own.is_songs_own() => {
-                    answers.choices.clear_song(id, Some(artist), Some(title));
+                    if personal_only {
+                        answers.choices.clear(id);
+                    } else {
+                        answers.choices.clear_song(id, Some(artist), Some(title));
+                    }
                     return LibraryActionOutcome::said(
                         LibraryActionState::Applied,
                         "Now showing the lyrics the song has.",
@@ -1278,9 +1375,13 @@ impl LibraryActionExecutor {
                 }
                 Some(found) if Self::showable(&found) => {
                     let candidate = found.candidate_id.clone().unwrap_or_default();
+                    // Detach pooled audio/sidecars BEFORE sidecars.replace acquires write_gate.
+                    if let Err(outcome) = self.detach_paths_for_edit(&scoped_paths, scope, "lyrics").await {
+                        return outcome;
+                    }
                     if answers
                         .choices
-                        .pin(id, &candidate, Some(artist), Some(title), who, &ct)
+                        .pin(id, &candidate, pin_artist, pin_title, who, &ct)
                         .await
                     {
                         if let Err(error) = answers.sidecars.replace(audio, &found, &ct).await {
@@ -1301,7 +1402,7 @@ impl LibraryActionExecutor {
                 _ => break,
             }
         }
-        answers.choices.hide(id, Some(artist), Some(title), who);
+        answers.choices.hide(id, pin_artist, pin_title, who);
         LibraryActionOutcome::said(LibraryActionState::Applied, Self::NO_OTHER_LYRICS_TEXT)
     }
 
@@ -1336,13 +1437,23 @@ impl LibraryActionExecutor {
                 "Octo could not find that song's file.",
             );
         };
-        let outcome = Self::wrong_cover(answers, &resolved).await;
+        let outcome = self.wrong_cover_scoped(answers, &resolved, &EditScope::Any).await;
         if outcome.state != LibraryActionState::Skipped {
             return outcome;
         }
         let Some(album) = answers.covers.album_on_disk(&resolved.absolute_path).await else {
             return outcome;
         };
+        let mut cover_paths = album.paths.clone();
+        if let Some(folder_cover) = &album.folder_cover {
+            cover_paths.push(folder_cover.clone());
+        }
+        if let Err(err_outcome) = self
+            .detach_paths_for_edit(&cover_paths, &EditScope::Any, "cover")
+            .await
+        {
+            return err_outcome;
+        }
         let title = if resolved.album.trim().is_empty() {
             &resolved.title
         } else {
@@ -1378,50 +1489,19 @@ impl LibraryActionExecutor {
                 "Could not read this song's tags, so its cover was left as it is.",
             );
         };
-        if let EditScope::PersonalOnly { user, root, .. } = scope {
-            let pool = self.pool.get().map(Arc::as_ref);
-            for path in &album.paths {
-                if let Err(reason) = check_canonical_personal_scope(path, user, root, pool) {
-                    return LibraryActionOutcome::said(LibraryActionState::Skipped, reason);
-                }
-            }
+        let mut cover_paths = album.paths.clone();
+        if let Some(folder_cover) = &album.folder_cover {
+            cover_paths.push(folder_cover.clone());
         }
-        if let Some(pool) = self.pool.get() {
-            for path in &album.paths {
-                let target = match scope {
-                    EditScope::PersonalOnly { user, .. } => pool
-                        .is_pooled_for(user, path)
-                        .map(|pool_path| (user.clone(), pool_path)),
-                    EditScope::Any => pool.pooled_owner_of(path),
-                };
-                if let Some((owner, pool_path)) = target
-                    && let Err(err) = pool.detach_for_edit(&pool_path, &owner).await
-                {
-                    warn!("Could not detach {path} from the family pool before replacing cover: {err}");
-                    return LibraryActionOutcome::said(
-                        LibraryActionState::Failed,
-                        "Could not separate this song from the family pool, so its cover was left as it is.",
-                    );
-                }
-            }
+        if let Err(reason) = self.check_personal_paths(cover_paths.clone(), scope).await {
+            return LibraryActionOutcome::said(LibraryActionState::Skipped, reason);
         }
-        Self::wrong_cover_album(answers, &album).await
-    }
-
-    async fn wrong_cover(answers: &SongAnswers, resolved: &ResolvedSongFile) -> LibraryActionOutcome {
-        let Some(album) = answers.covers.album_on_disk(&resolved.absolute_path).await else {
+        if answers.covers.is_busy() {
             return LibraryActionOutcome::said(
                 LibraryActionState::Failed,
-                "Could not read this song's tags, so its cover was left as it is.",
+                "The cover upgrade is running; this waits until it is done.",
             );
-        };
-        Self::wrong_cover_album(answers, &album).await
-    }
-
-    async fn wrong_cover_album(
-        answers: &SongAnswers,
-        album: &crate::services::cover_art::cover_upgrade::AlbumOnDisk,
-    ) -> LibraryActionOutcome {
+        }
         // Written down first, so a stop part way can never bring this picture back.
         if let Some(shown) = album.shown.as_deref()
             && !answers.rejections.reject_cover(
@@ -1436,10 +1516,23 @@ impl LibraryActionExecutor {
             );
         }
         let rejected = answers.rejections.rejected_covers(&album.key);
-        match answers.covers.replace_album_cover(album, &rejected).await {
+        let found = match answers.covers.find_replacement_cover(&album, &rejected).await {
+            Err(reason) => return LibraryActionOutcome::said(LibraryActionState::Failed, reason),
+            Ok(None) => {
+                return LibraryActionOutcome::said(LibraryActionState::Skipped, Self::NO_OTHER_COVER_TEXT);
+            }
+            Ok(Some(found)) => found,
+        };
+        if let Err(outcome) = self.detach_paths_for_edit(&cover_paths, scope, "cover").await {
+            return outcome;
+        }
+        match answers
+            .covers
+            .put_album_cover(&album, found.bytes, found.source)
+            .await
+        {
             Err(reason) => LibraryActionOutcome::said(LibraryActionState::Failed, reason),
-            Ok(None) => LibraryActionOutcome::said(LibraryActionState::Skipped, Self::NO_OTHER_COVER_TEXT),
-            Ok(Some(replaced)) => LibraryActionOutcome::said(
+            Ok(replaced) => LibraryActionOutcome::said(
                 LibraryActionState::Applied,
                 format!(
                     "Put in another cover from {} on {} song(s){}.",

@@ -12,7 +12,7 @@
 //!   `Access-Control-Allow-Methods` echoing the requested method, and
 //!   `Access-Control-Allow-Origin: *`.
 //! - Any other request with `Origin` gets `Access-Control-Allow-Origin: *` and
-//!   `Access-Control-Expose-Headers: X-Content-Duration,X-Total-Count,X-Nd-Authorization`,
+//!   `Access-Control-Expose-Headers: X-Content-Duration,X-Octo-Duration-Ms,X-Octo-Seconds,X-Total-Count,X-Nd-Authorization`,
 //!   on every status, errors included. No `Vary`.
 //!
 //! On `/api/admin*` the admin guard, which runs outside this layer, answers the preflight first
@@ -25,7 +25,8 @@ use axum::middleware::Next;
 use axum::response::Response;
 
 /// The exposed headers, comma-joined without spaces.
-pub const EXPOSED_HEADERS: &str = "X-Content-Duration,X-Total-Count,X-Nd-Authorization";
+pub const EXPOSED_HEADERS: &str =
+    "X-Content-Duration,X-Octo-Duration-Ms,X-Octo-Seconds,X-Total-Count,X-Nd-Authorization";
 
 /// Whether a path is `/api/family` or below it (ignoring case, at a segment boundary): the
 /// Family page's own API, which no other website may read or call.

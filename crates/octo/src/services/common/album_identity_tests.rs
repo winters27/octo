@@ -351,6 +351,36 @@ fn an_in_place_tag_edit_with_same_size_and_mtime_is_read_again() {
         read_layout_tags(&path).and_then(|t| t.album).as_deref(),
         Some("Album BB")
     );
+
+    // A provisional entry cached while fresh is re-read once when the file ages past FRESH_WINDOW,
+    // and then served from steady-state cache with zero additional tag reads.
+    let aged = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("reopen to age")
+        .set_modified(aged)
+        .expect("age mtime");
+    let reads = || TAG_READS_HERE.with(|reads| reads.get());
+    let before_aged = reads();
+    assert_eq!(
+        read_layout_tags(&path).and_then(|t| t.album).as_deref(),
+        Some("Album BB")
+    );
+    assert_eq!(
+        reads() - before_aged,
+        1,
+        "provisional entry re-verified once aged"
+    );
+    assert_eq!(
+        read_layout_tags(&path).and_then(|t| t.album).as_deref(),
+        Some("Album BB")
+    );
+    assert_eq!(
+        reads() - before_aged,
+        1,
+        "steady-state aged entry hits cache with zero extra reads"
+    );
 }
 
 #[test]

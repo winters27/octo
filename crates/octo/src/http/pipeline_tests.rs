@@ -156,7 +156,7 @@ async fn cors_a_request_with_origin_gets_allow_origin_and_the_exposed_headers() 
     assert_eq!(r.header("access-control-allow-origin"), Some("*"));
     assert_eq!(
         r.header("access-control-expose-headers"),
-        Some("X-Content-Duration,X-Total-Count,X-Nd-Authorization")
+        Some("X-Content-Duration,X-Octo-Duration-Ms,X-Octo-Seconds,X-Total-Count,X-Nd-Authorization")
     );
     assert!(r.header("vary").is_none(), "no Vary");
 

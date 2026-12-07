@@ -99,6 +99,23 @@ fn sent_ids(call: &SubsonicCall, key: &str) -> Vec<String> {
         .collect()
 }
 
+/// Already-installed iOS 1.15.0 builds can send search-result song IDs wrapped with a `"find:"`
+/// prefix (such as `"find:ext-deezer-song-..."`) to `star`/`unstar`. Unwrap `"find:"` only when
+/// the inner ID is a valid external song ID so library IDs are never altered.
+fn unwrap_find_external_id(state: &AppState, id: String) -> String {
+    if let Some(rest) = id.strip_prefix("find:") {
+        let trimmed = rest.trim();
+        if !trimmed.is_empty()
+            && !is_outside_artist(state, trimmed)
+            && routing_kind(state, trimmed) != Some(RoutingKind::Album)
+            && state.local_library.parse_song_id(trimmed).0
+        {
+            return trimmed.to_string();
+        }
+    }
+    id
+}
+
 /// The routing kind the registry keeps for `id`, when it is one of Octo's short ids.
 fn routing_kind(state: &AppState, id: &str) -> Option<RoutingKind> {
     state
@@ -137,7 +154,10 @@ pub async fn star(State(state): State<AppState>, req: Request) -> AppResult {
     // Numbered as it arrives, so an unstar that arrived later takes back what this star starts.
     let arrived = state.heart_acquisition_coordinator.arrive_star();
 
-    let ids = sent_ids(&call, "id");
+    let ids: Vec<String> = sent_ids(&call, "id")
+        .into_iter()
+        .map(|id| unwrap_find_external_id(&state, id))
+        .collect();
     state.imports.forget_cached_songs(&ids);
     let hearted_ids = ids.clone();
     let album_ids = sent_ids(&call, "albumId");
@@ -810,10 +830,19 @@ pub async fn unstar(State(state): State<AppState>, req: Request) -> axum::respon
     };
     let call = SubsonicCall::from_parts(&state, &parts, body.clone());
     let format = call.format();
-    state.imports.forget_cached_songs(&sent_ids(&call, "id"));
-    let ids: Vec<(&str, String)> = ["id", "albumId", "artistId"]
+    let raw_song_ids: Vec<String> = sent_ids(&call, "id")
         .into_iter()
-        .flat_map(|key| sent_ids(&call, key).into_iter().map(move |id| (key, id)))
+        .map(|id| unwrap_find_external_id(&state, id))
+        .collect();
+    state.imports.forget_cached_songs(&raw_song_ids);
+    let ids: Vec<(&str, String)> = raw_song_ids
+        .into_iter()
+        .map(|id| ("id", id))
+        .chain(
+            ["albumId", "artistId"]
+                .into_iter()
+                .flat_map(|key| sent_ids(&call, key).into_iter().map(move |id| (key, id))),
+        )
         .collect();
     // Numbered as it arrives, so a heart of one of its songs that arrives later is newer.
     let arrival = state
@@ -2125,6 +2154,30 @@ mod tests {
         assert_eq!(try_parse_long(" 12 "), Some(12));
         assert_eq!(try_parse_int("+3"), Some(3));
         assert_eq!(try_parse_int("x"), None);
+    }
+
+    #[test]
+    fn unwrap_find_external_id_strips_prefix_for_external_songs_only() {
+        let state = crate::controllers::subsonic::test_app::state_with(
+            crate::controllers::subsonic::test_app::settings("http://127.0.0.1:1"),
+            |_| {},
+        );
+        assert_eq!(
+            unwrap_find_external_id(&state, "find:ext-deezer-song-12345".into()),
+            "ext-deezer-song-12345"
+        );
+        assert_eq!(
+            unwrap_find_external_id(&state, "find:ext-deezer-artist-99".into()),
+            "find:ext-deezer-artist-99"
+        );
+        assert_eq!(
+            unwrap_find_external_id(&state, "find:library-track-42".into()),
+            "find:library-track-42"
+        );
+        assert_eq!(
+            unwrap_find_external_id(&state, "ext-deezer-song-12345".into()),
+            "ext-deezer-song-12345"
+        );
     }
 }
 

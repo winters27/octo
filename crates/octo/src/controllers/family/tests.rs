@@ -1495,6 +1495,27 @@ async fn my_listen_brainz_is_self_service_for_members_and_surfaces_trouble() {
     assert_eq!(validated.json()["valid"], true);
     assert!(f.get("/api/family/me/listenbrainz", Some(&f.alex())).await.json()["trouble"].is_null());
 
+    // Even when SubmitExternalPlays is false, alex's saved token remains visible and checkable.
+    {
+        let mut paused = (*f.state.settings.current()).clone();
+        paused.listen_brainz.submit_external_plays = false;
+        f.state.settings.set(paused);
+    }
+    let paused_view = f.get("/api/family/me/listenbrainz", Some(&f.alex())).await;
+    assert_eq!(paused_view.json()["configured"], true);
+    assert_eq!(paused_view.json()["enabled"], false);
+    let paused_check = f
+        .post("/api/family/me/listenbrainz/validate", Some(&f.alex()), json!({}))
+        .await;
+    assert_eq!(paused_check.status, StatusCode::OK, "{}", paused_check.body);
+    assert_eq!(paused_check.json()["configured"], true);
+    assert_eq!(paused_check.json()["valid"], true);
+    {
+        let mut resumed = (*f.state.settings.current()).clone();
+        resumed.listen_brainz.submit_external_plays = true;
+        f.state.settings.set(resumed);
+    }
+
     // Disconnecting removes alex's token while preserving sam's token.
     let removed = f
         .delete("/api/family/me/listenbrainz", Some(&f.alex()), None)
@@ -1517,6 +1538,57 @@ async fn my_listen_brainz_is_self_service_for_members_and_surfaces_trouble() {
             .listen_brainz
             .token_for_listener("alex", true),
         None
+    );
+
+    // A malformed non-object ListenBrainz section returns 503 instead of fake 200 OK;
+    // a null ListenBrainz section is cleanly replaced with an object on save.
+    f.state
+        .settings_writer
+        .update(|root| {
+            root.insert(
+                "ListenBrainz".into(),
+                octo_core::json::dom::Node::String("broken".into()),
+            );
+            true
+        })
+        .expect("seeded broken");
+    let broken_save = f
+        .put(
+            "/api/family/me/listenbrainz",
+            Some(&f.alex()),
+            json!({ "token": "alex-good" }),
+        )
+        .await;
+    assert_eq!(
+        broken_save.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        broken_save.body
+    );
+
+    f.state
+        .settings_writer
+        .update(|root| {
+            root.insert("ListenBrainz".into(), octo_core::json::dom::Node::Null);
+            true
+        })
+        .expect("seeded null");
+    let null_save = f
+        .put(
+            "/api/family/me/listenbrainz",
+            Some(&f.alex()),
+            json!({ "token": "alex-good" }),
+        )
+        .await;
+    assert_eq!(null_save.status, StatusCode::OK, "{}", null_save.body);
+    assert_eq!(
+        f.state
+            .settings
+            .current()
+            .listen_brainz
+            .saved_token_for_listener("alex", true)
+            .as_deref(),
+        Some("alex-good")
     );
 }
 
