@@ -510,6 +510,7 @@ async fn picked_ahead() -> PickedAhead {
                 by: "alice".into(),
                 at: chrono::Utc::now(),
                 auto: false,
+                overrides_imported: false,
                 seq: 0,
             },
         )

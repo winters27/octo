@@ -587,10 +587,16 @@ impl BaseDownloadService {
             if let Some(folder) = Path::new(&held.held_path).parent() {
                 let _ = std::fs::remove_dir(folder);
             }
-            let album_id = match &joins {
-                Some((dir, values)) => join_folder_grouping(dir, values, &target),
-                None => AlbumSiblingFile::read(&target).album_id().map(str::to_string),
-            };
+            let target_for_tags = target.clone();
+            let album_id = tokio::task::spawn_blocking(move || match joins {
+                Some((dir, values)) => join_folder_grouping(&dir, &values, &target_for_tags),
+                None => AlbumSiblingFile::read(&target_for_tags)
+                    .album_id()
+                    .map(str::to_string),
+            })
+            .await
+            .ok()
+            .flatten();
             (target, album_id)
         };
         if let Err(e) = self

@@ -306,7 +306,7 @@ impl LibraryOwnership {
                 }
             }
             Ok(self
-                .in_own_downloads(artist, title, album, &in_scope, exclude.is_some())
+                .in_own_downloads(artist, title, album, &in_scope, exclude)
                 .await)
         }
         .await;
@@ -588,56 +588,23 @@ impl LibraryOwnership {
         title: &str,
         album: Option<&str>,
         in_scope: &(dyn Fn(Option<&str>, &str) -> bool + Send + Sync),
-        has_exclude: bool,
+        exclude: Option<&str>,
     ) -> Option<OwnedCopy> {
-        let to_copy = |local_path: String| {
-            let suffix = to_lower_invariant(get_extension(&local_path).trim_start_matches('.'));
-            OwnedCopy {
-                navidrome_id: None,
-                lossless: is_lossless_file(&suffix, 0),
-                absolute_path: local_path,
-                suffix,
-                bit_rate: 0,
-            }
-        };
-        if let Some(mapping) = self
+        let mapping = self
             .library
-            .find_mapping_by_tags(Some(artist), Some(title), album)
-            .await
-            && in_scope(None, &mapping.local_path)
-        {
-            return Some(to_copy(mapping.local_path));
-        }
-        if !has_exclude {
+            .find_mapping_by_tags_excluding(Some(artist), Some(title), album, exclude)
+            .await?;
+        if !in_scope(None, &mapping.local_path) {
             return None;
         }
-        // When an offered import is excluded, scan all mappings so another genuine Octo download
-        // still surfaces even if find_mapping_by_tags returned or conflicted with the import path.
-        let wanted = SongIdentity::match_key(artist, title);
-        let album_key = album.filter(|a| !dotnet::is_blank(a)).map(SongIdentity::key);
-        let mut copies: Vec<_> = self
-            .library
-            .get_mappings()
-            .await
-            .into_iter()
-            .filter(|mapping| {
-                !mapping.local_path.is_empty()
-                    && SongIdentity::match_key(&mapping.artist, &mapping.title) == wanted
-                    && (album_key.is_none()
-                        || dotnet::is_blank(&mapping.album)
-                        || album_key.as_deref() == Some(SongIdentity::key(&mapping.album).as_str()))
-                    && in_scope(None, &mapping.local_path)
-                    && std::fs::metadata(&mapping.local_path).is_ok_and(|meta| meta.is_file())
-            })
-            .collect();
-        copies.sort_by_key(|mapping| {
-            let suffix = to_lower_invariant(get_extension(&mapping.local_path).trim_start_matches('.'));
-            std::cmp::Reverse((is_lossless_file(&suffix, 0), mapping.downloaded_at))
-        });
-        copies
-            .into_iter()
-            .next()
-            .map(|mapping| to_copy(mapping.local_path))
+        let suffix = to_lower_invariant(get_extension(&mapping.local_path).trim_start_matches('.'));
+        Some(OwnedCopy {
+            navidrome_id: None,
+            lossless: is_lossless_file(&suffix, 0),
+            absolute_path: mapping.local_path,
+            suffix,
+            bit_rate: 0,
+        })
     }
 
     async fn search_navidrome(&self, query: &str, count: u32) -> anyhow::Result<Option<Vec<Candidate>>> {

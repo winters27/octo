@@ -76,6 +76,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -984,17 +985,22 @@ def candidates():
     return jsonify(**payload)
 
 
-_PLAYLIST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{2,128}$")
+_PLAYLIST_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{1,127}$")
 _VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _UNAVAILABLE_TITLES = frozenset({"[deleted video]", "[private video]"})
 _UNAVAILABLE_AVAILABILITY = frozenset({"private", "needs_auth", "unavailable"})
 _PLAYLIST_DEFAULT_LIMIT = 10000
 _PLAYLIST_MAX_LIMIT = 25000
+_PLAYLIST_MAX_BYTES = 32 * 1024 * 1024
 _PLAYLIST_SEM = threading.Semaphore(1)
 _PLAYLIST_PRINT_SPEC = (
     "%(.{id,title,duration,channel,uploader,artist,artists,album,availability,"
     "playlist_title,playlist_uploader,playlist_channel,playlist_count})j"
 )
+
+
+def _as_str(val: object) -> str:
+    return val.strip() if isinstance(val, str) else ""
 
 
 def _is_radio_mix_playlist_id(pid: str) -> bool:
@@ -1013,33 +1019,38 @@ def _playlist_timeout(limit: int) -> int:
 def _playlist_entry_artist(entry: dict) -> Optional[str]:
     artists = entry.get("artists")
     if isinstance(artists, list):
-        names = [str(a).strip() for a in artists if isinstance(a, str) and a.strip()]
+        names = [a.strip() for a in artists if isinstance(a, str) and a.strip()]
         if names:
             return ", ".join(names)
-    artist = entry.get("artist")
-    if isinstance(artist, str) and artist.strip():
-        return artist.strip()
+    artist = _as_str(entry.get("artist"))
+    if artist:
+        return artist
     return None
 
 
 def _playlist_entry(entry: object) -> Optional[dict]:
     if not isinstance(entry, dict):
         return None
-    video_id = (entry.get("id") or "").strip()
+    video_id = _as_str(entry.get("id"))
     if not _VIDEO_ID_RE.match(video_id):
         return None
-    title = (entry.get("title") or "").strip()
+    title = _as_str(entry.get("title"))
     if not title or title.lower() in _UNAVAILABLE_TITLES:
         return None
-    availability = (entry.get("availability") or "").strip().lower()
+    availability = _as_str(entry.get("availability")).lower()
     if availability in _UNAVAILABLE_AVAILABILITY:
         return None
     raw_duration = entry.get("duration")
     duration = None
-    if isinstance(raw_duration, (int, float)) and raw_duration > 0:
+    if (
+        isinstance(raw_duration, (int, float))
+        and not isinstance(raw_duration, bool)
+        and math.isfinite(raw_duration)
+        and raw_duration > 0
+    ):
         duration = int(round(raw_duration))
-    channel = (entry.get("channel") or entry.get("uploader") or "").strip() or None
-    album = (entry.get("album") or "").strip() or None
+    channel = _as_str(entry.get("channel")) or _as_str(entry.get("uploader")) or None
+    album = _as_str(entry.get("album")) or None
     return {
         "video_id": video_id,
         "title": title,
@@ -1062,9 +1073,31 @@ def _playlist_error_kind(stderr: str) -> str:
     return "playlist_failed"
 
 
-def _run_playlist_stream(args: list[str], timeout: int, bg: bool) -> tuple[list[str], str, int, bool]:
+def _kill_proc_tree(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name != "nt":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _run_playlist_stream(
+    args: list[str],
+    timeout: int,
+    bg: bool,
+    max_lines: int = _PLAYLIST_MAX_LIMIT + 1,
+    max_bytes: int = _PLAYLIST_MAX_BYTES,
+) -> tuple[list[str], str, int, bool, bool]:
     """Stream flat-playlist JSON lines under one overall deadline (gate wait + yt-dlp run),
-    preserving lines already read if a massive playlist hits the deadline."""
+    enforcing line and byte caps and preserving lines already read if a massive playlist hits
+    the deadline or cap."""
     deadline = time.monotonic() + timeout
     wait = _BG_GATE_WAIT_SEC if bg else _GATE_WAIT_SEC
     if not _GATE.acquire(bg, wait):
@@ -1073,9 +1106,11 @@ def _run_playlist_stream(args: list[str], timeout: int, bg: bool) -> tuple[list[
         remaining = max(10.0, deadline - time.monotonic())
         exe = _exe(False)
         full = [*exe, "--no-warnings", "--yes-playlist", *args]
+        lock = threading.Lock()
         lines: list[str] = []
         err_parts: list[str] = []
         timed_out = False
+        truncated = False
         _count("ytdlp_running", 1)
         try:
             with subprocess.Popen(
@@ -1085,16 +1120,30 @@ def _run_playlist_stream(args: list[str], timeout: int, bg: bool) -> tuple[list[
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                start_new_session=(os.name != "nt"),
             ) as proc:
                 def _pump_out():
+                    nonlocal truncated
                     assert proc.stdout is not None
+                    seen_bytes = 0
                     for line in proc.stdout:
-                        lines.append(line)
+                        line_bytes = len(line.encode("utf-8", errors="replace"))
+                        with lock:
+                            if len(lines) >= max_lines or seen_bytes + line_bytes > max_bytes:
+                                truncated = True
+                                break
+                            lines.append(line)
+                            seen_bytes += line_bytes
+                    if truncated:
+                        _kill_proc_tree(proc)
+
                 def _pump_err():
                     assert proc.stderr is not None
                     for chunk in iter(lambda: proc.stderr.read(4096), ""):
-                        if len(err_parts) < 32:
-                            err_parts.append(chunk)
+                        with lock:
+                            if len(err_parts) < 32:
+                                err_parts.append(chunk)
+
                 t_out = threading.Thread(target=_pump_out, daemon=True)
                 t_err = threading.Thread(target=_pump_err, daemon=True)
                 try:
@@ -1105,24 +1154,21 @@ def _run_playlist_stream(args: list[str], timeout: int, bg: bool) -> tuple[list[
                     except subprocess.TimeoutExpired:
                         timed_out = True
                 finally:
-                    if proc.poll() is None:
-                        try:
-                            proc.kill()
-                        except OSError:
-                            pass
-                        try:
-                            proc.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            pass
+                    _kill_proc_tree(proc)
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
                     if t_out.is_alive():
                         t_out.join(timeout=2)
                     if t_err.is_alive():
                         t_err.join(timeout=2)
                 rc = proc.returncode if proc.returncode is not None else -1
-                return lines, "".join(err_parts), rc, timed_out
+                with lock:
+                    return list(lines), "".join(err_parts), rc, timed_out, truncated
         except OSError as e:
             log.warning("yt-dlp could not be executed for playlist: %s", e)
-            return [], str(e), -1, False
+            return [], str(e), -1, False, False
         finally:
             _count("ytdlp_running", -1)
     finally:
@@ -1148,17 +1194,19 @@ def playlist():
     if not acquired:
         return jsonify(error="busy"), 503
     try:
-        lines, stderr, rc, timed_out = _run_playlist_stream(
+        lines, stderr, rc, timed_out, truncated = _run_playlist_stream(
             [
                 "--flat-playlist",
                 "--skip-download",
                 "--ignore-errors",
-                "--playlist-end", str(limit),
+                "--playlist-end", str(limit + 1),
                 "--print", _PLAYLIST_PRINT_SPEC,
+                "--",
                 url,
             ],
             timeout=_playlist_timeout(limit),
             bg=bg,
+            max_lines=limit + 1,
         )
     finally:
         _PLAYLIST_SEM.release()
@@ -1187,6 +1235,10 @@ def playlist():
             return jsonify(error="not_found"), 404
         return jsonify(error="playlist_failed"), 502
 
+    has_more = len(raw_rows) > limit
+    if has_more:
+        raw_rows = raw_rows[:limit]
+
     entries = []
     skipped = 0
     title = None
@@ -1194,15 +1246,16 @@ def playlist():
     playlist_count = None
     for item in raw_rows:
         if title is None:
-            t = (item.get("playlist_title") or "").strip()
+            t = _as_str(item.get("playlist_title"))
             if t:
                 title = t
         if by is None:
-            b = (item.get("playlist_channel") or item.get("playlist_uploader") or "").strip()
+            b = _as_str(item.get("playlist_channel")) or _as_str(item.get("playlist_uploader"))
             if b:
                 by = b
-        if playlist_count is None and isinstance(item.get("playlist_count"), int):
-            playlist_count = item["playlist_count"]
+        raw_count = item.get("playlist_count")
+        if playlist_count is None and isinstance(raw_count, int) and not isinstance(raw_count, bool):
+            playlist_count = raw_count
         parsed_entry = _playlist_entry(item)
         if parsed_entry is None:
             skipped += 1
@@ -1210,7 +1263,7 @@ def playlist():
             entries.append(parsed_entry)
 
     total = playlist_count if (playlist_count is not None and playlist_count >= len(raw_rows)) else len(raw_rows)
-    capped = timed_out or len(raw_rows) >= limit
+    capped = timed_out or truncated or has_more or (playlist_count is not None and playlist_count > len(raw_rows))
 
     return jsonify(
         id=pid,

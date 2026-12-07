@@ -448,6 +448,7 @@ pub async fn choose_version(
         by: user.trim().to_string(),
         at: Utc::now(),
         auto: false,
+        overrides_imported: false,
         seq: 0,
     };
     let ids = registry
@@ -536,6 +537,7 @@ async fn undo(
         by: String::new(),
         at: Utc::now(),
         auto: true,
+        overrides_imported: false,
         seq: 0,
     };
     let ids = registry

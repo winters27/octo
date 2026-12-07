@@ -149,6 +149,9 @@ impl ExternalIdRegistry {
             if !record.auto {
                 return PickState::Person(record);
             }
+            if record.overrides_imported {
+                return PickState::Octo(record);
+            }
             octo_record = Some(record);
         }
         let imported = routing.video_pick == SoulseekRouting::VIDEO_IMPORTED
@@ -172,6 +175,16 @@ impl ExternalIdRegistry {
         } else {
             PickState::None
         }
+    }
+
+    /// True when a person explicitly clicked "Let Octo pick" on an imported YouTube playlist pin
+    /// for this song, so re-registering `VIDEO_IMPORTED` yields to Octo's pick instead.
+    pub(super) fn imported_pin_undone(&self, routing: &SoulseekRouting) -> bool {
+        StreamChoices::key_of(routing)
+            .and_then(|key| self.choices.record_for_key(&key))
+            .is_some_and(|record| {
+                record.auto && record.overrides_imported && self.record_applies(routing, &record)
+            })
     }
 
     /// Whether a person's choice (or an imported playlist pin / earlier choice) holds the
@@ -292,36 +305,45 @@ impl ExternalIdRegistry {
             id,
             StreamChoice {
                 auto: false,
+                overrides_imported: false,
                 ..choice
             },
         )
     }
 
-    /// Undoes a person's choice of the song `id` names: `octo` (Octo's own pick, found now) becomes
-    /// its record. Routings still marked chosen take it at their next play's start.
+    /// Undoes a person's choice (or an imported YouTube playlist pin) of the song `id` names:
+    /// `octo` (Octo's own pick, found now) becomes its record. Routings still marked chosen take
+    /// it at their next play's start.
     pub fn undo_stream_choice(&self, id: &str, octo: StreamChoice) -> Result<Vec<String>, ChooseError> {
+        let was_imported = self
+            .registered(id)
+            .is_some_and(|(_, routing)| routing.lock().video_pick == SoulseekRouting::VIDEO_IMPORTED);
         let ids = self.store_choice(
             id,
             StreamChoice {
                 auto: true,
+                overrides_imported: was_imported,
                 by: String::new(),
                 ..octo
             },
         )?;
-        // Clear any VIDEO_IMPORTED mark on matching routings of this song so an explicit
-        // "Let Octo pick" genuinely switches them to Octo's pick instead of staying pinned.
-        let mut changed = Vec::new();
-        for sid in &ids {
-            if let Some(routing) = self.peek(sid) {
-                let mut r = routing.lock();
-                if r.video_pick == SoulseekRouting::VIDEO_IMPORTED {
-                    r.video_pick = SoulseekRouting::VIDEO_PICK;
-                    changed.push(sid.clone());
+        // When undoing an imported playlist pin directly, move matching VIDEO_IMPORTED routings to
+        // VIDEO_CHOSEN so song_video, next_video, apply_choice_at_start, and settle_evicted switch
+        // them cleanly to Octo's pick at their next play's start.
+        if was_imported {
+            let mut changed = Vec::new();
+            for sid in &ids {
+                if let Some(routing) = self.peek(sid) {
+                    let mut r = routing.lock();
+                    if r.video_pick == SoulseekRouting::VIDEO_IMPORTED {
+                        r.video_pick = SoulseekRouting::VIDEO_CHOSEN;
+                        changed.push(sid.clone());
+                    }
                 }
             }
-        }
-        for sid in &changed {
-            self.mark_changed(sid);
+            for sid in &changed {
+                self.mark_changed(sid);
+            }
         }
         Ok(ids)
     }
@@ -562,7 +584,10 @@ impl ExternalIdRegistry {
                 let mut r = routing.lock();
                 let served = r.served_snapshot();
                 let unpinned = StreamChoices::key_of(&r).as_deref() == Some(key)
-                    && r.video_pick == SoulseekRouting::VIDEO_CHOSEN
+                    && matches!(
+                        r.video_pick,
+                        SoulseekRouting::VIDEO_CHOSEN | SoulseekRouting::VIDEO_IMPORTED
+                    )
                     && r.unpin_video(video);
                 if r.served_snapshot() != served {
                     r.stamp_facts_changed(Utc::now());

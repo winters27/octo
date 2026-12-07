@@ -1342,7 +1342,9 @@ impl ImportService {
                     let now = self.now();
                     let note = (read.message.contains("private")
                         || read.message.contains("no public")
-                        || read.message.contains("not configured"))
+                        || read.message.contains("not configured")
+                        || read.message.contains("no playable")
+                        || read.message.contains("does not support"))
                     .then(|| read.message.clone());
                     self.store.update(&list.owner, &list.id, |l| {
                         l.read_utc = now;

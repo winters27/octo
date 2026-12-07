@@ -179,7 +179,7 @@ impl LocalSongMapping {
         }
     }
 
-    fn is_song(&self, provider: &str, external_id: &str) -> bool {
+    pub(super) fn is_song(&self, provider: &str, external_id: &str) -> bool {
         self.external_provider == provider && self.external_id == external_id
     }
 }
@@ -878,15 +878,66 @@ impl ILocalLibraryService for LocalLibraryService {
             .unwrap_or_default()
     }
 
+    async fn get_local_path_for_external_song_excluding(
+        &self,
+        external_provider: &str,
+        external_id: &str,
+        exclude_path: Option<&str>,
+    ) -> Option<String> {
+        let Some(exclude_path) = exclude_path.filter(|p| !dotnet::is_blank(p)) else {
+            return self
+                .get_local_path_for_external_song(external_provider, external_id)
+                .await;
+        };
+        let excluded = full_path_or_self(exclude_path);
+        let mut candidates: Vec<LocalSongMapping> = self.read(|map| {
+            map.values()
+                .filter(|mapping| {
+                    mapping.is_song(external_provider, external_id)
+                        && !mapping.local_path.is_empty()
+                        && !eq_ignore_case(&full_path_or_self(&mapping.local_path), &excluded)
+                })
+                .cloned()
+                .collect()
+        })?;
+        if candidates.is_empty() {
+            return None;
+        }
+        candidates.sort_by_key(|mapping| std::cmp::Reverse(mapping.downloaded_at));
+        tokio::task::spawn_blocking(move || {
+            candidates
+                .into_iter()
+                .find(|mapping| file_exists(&mapping.local_path))
+                .map(|mapping| mapping.local_path)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     async fn find_mapping_by_tags(
         &self,
         artist: Option<&str>,
         title: Option<&str>,
         album: Option<&str>,
     ) -> Option<LocalSongMapping> {
+        self.find_mapping_by_tags_excluding(artist, title, album, None)
+            .await
+    }
+
+    async fn find_mapping_by_tags_excluding(
+        &self,
+        artist: Option<&str>,
+        title: Option<&str>,
+        album: Option<&str>,
+        exclude_path: Option<&str>,
+    ) -> Option<LocalSongMapping> {
         let artist = artist.filter(|a| !dotnet::is_blank(a))?;
         let title = title.filter(|t| !dotnet::is_blank(t))?;
         let album = album.filter(|a| !dotnet::is_blank(a));
+        let excluded = exclude_path
+            .filter(|p| !dotnet::is_blank(p))
+            .map(full_path_or_self);
 
         // One song in one version, however its tags write the artist and title.
         let wanted = SongIdentity::match_key(artist, title);
@@ -894,28 +945,40 @@ impl ILocalLibraryService for LocalLibraryService {
         let candidates: Vec<LocalSongMapping> = self.read(|map| {
             map.values()
                 .filter(|mapping| {
-                    SongIdentity::match_key(&mapping.artist, &mapping.title) == wanted
+                    !mapping.local_path.is_empty()
+                        && excluded.as_deref().is_none_or(|ex| {
+                            !eq_ignore_case(&full_path_or_self(&mapping.local_path), ex)
+                        })
+                        && SongIdentity::match_key(&mapping.artist, &mapping.title) == wanted
                         // Album only narrows when both sides have one; a mapping written before
                         // album enrichment should not be excluded for lacking it.
                         && (album_key.is_none()
                             || dotnet::is_blank(&mapping.album)
                             || album_key.as_deref() == Some(SongIdentity::key(&mapping.album).as_str()))
-                        && !mapping.local_path.is_empty()
                 })
                 .cloned()
                 .collect()
         })?;
-        // The file checks run outside the lock, in the same order, stopping at the second hit.
-        let matches: Vec<LocalSongMapping> = candidates
-            .into_iter()
-            .filter(|mapping| file_exists(&mapping.local_path))
-            .take(2)
-            .collect();
-        if matches.len() == 1 {
-            matches.into_iter().next()
-        } else {
-            None
+        if candidates.is_empty() {
+            return None;
         }
+        // The file checks run outside the lock and off the async runtime thread, stopping at the
+        // second hit so ambiguity never deletes the wrong file.
+        tokio::task::spawn_blocking(move || {
+            let matches: Vec<LocalSongMapping> = candidates
+                .into_iter()
+                .filter(|mapping| file_exists(&mapping.local_path))
+                .take(2)
+                .collect();
+            if matches.len() == 1 {
+                matches.into_iter().next()
+            } else {
+                None
+            }
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// Drop the mapping for a path Octo no longer owns.

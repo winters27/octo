@@ -15,14 +15,22 @@ client = app_module.app.test_client()
 
 @pytest.fixture
 def playlist_runs(monkeypatch):
-    state = {"calls": [], "rows": [], "stderr": "", "rc": 0, "timed_out": False, "busy": False}
+    state = {
+        "calls": [],
+        "rows": [],
+        "stderr": "",
+        "rc": 0,
+        "timed_out": False,
+        "truncated": False,
+        "busy": False,
+    }
 
-    def fake_stream(args, timeout, bg):
+    def fake_stream(args, timeout, bg, **_kwargs):
         state["calls"].append({"args": list(args), "timeout": timeout, "bg": bg})
         if state["busy"]:
             raise app_module.GateFull()
         lines = [json.dumps(r) + "\n" for r in state["rows"]]
-        return lines, state["stderr"], state["rc"], state["timed_out"]
+        return lines, state["stderr"], state["rc"], state["timed_out"], state["truncated"]
 
     monkeypatch.setattr(app_module, "_run_playlist_stream", fake_stream)
     return state
@@ -90,7 +98,7 @@ def test_playlist_streams_entries_skips_deleted_and_honors_music_host(playlist_r
     call = playlist_runs["calls"][-1]
     assert call["bg"] is True
     assert "--flat-playlist" in call["args"]
-    assert "https://music.youtube.com/playlist?list=PL1234567890abcdef" in call["args"]
+    assert call["args"][-2:] == ["--", "https://music.youtube.com/playlist?list=PL1234567890abcdef"]
 
 
 def test_playlist_partial_timeout_returns_200_capped(playlist_runs):
@@ -155,3 +163,31 @@ def test_playlist_classifies_bot_check_and_rate_limit_as_503_before_private(play
     playlist_runs["timed_out"] = False
     playlist_runs["busy"] = True
     assert client.get("/playlist?id=PLbusy123").status_code == 503
+
+
+def test_playlist_rejects_leading_dash_handles_bad_json_types_and_exact_limit_not_capped(playlist_runs):
+    assert client.get("/playlist?id=-PLleadingdash").status_code == 400
+    assert playlist_runs["calls"] == []
+
+    # Exact limit == playlist_count == len(raw_rows) must NOT be falsely flagged capped.
+    playlist_runs["rows"] = [
+        {"id": "vid00000001", "title": "Song 1", "duration": True, "channel": ["bad"], "playlist_count": 2},
+        {"id": "vid00000002", "title": "Song 2", "duration": float("inf"), "album": 42, "playlist_title": 99},
+    ]
+    resp = client.get("/playlist?id=PLexact2&limit=2")
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["capped"] is False
+    assert body["total"] == 2
+    assert body["entries"][0]["duration"] is None
+    assert body["entries"][0]["channel"] is None
+    assert body["entries"][1]["duration"] is None
+    assert body["entries"][1]["album"] is None
+
+    # Returning limit + 1 rows slices to limit and marks capped=True.
+    playlist_runs["rows"].append({"id": "vid00000003", "title": "Song 3", "duration": 180})
+    resp = client.get("/playlist?id=PLover2&limit=2")
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["capped"] is True
+    assert len(body["entries"]) == 2

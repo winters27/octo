@@ -507,6 +507,21 @@ impl ExternalIdRegistry {
             self.apply_refusals(&mut r);
         }
 
+        // If a person explicitly clicked "Let Octo pick" on an imported playlist pin for this
+        // song, downgrade incoming VIDEO_IMPORTED to VIDEO_CHOSEN (even after LRU eviction or
+        // restart) so song_video / apply_choice_at_start honor Octo's pick instead of resurrecting
+        // the undone playlist video.
+        let imported_undone = {
+            let snap = routing.snapshot();
+            snap.video_pick == SoulseekRouting::VIDEO_IMPORTED && self.imported_pin_undone(&snap)
+        };
+        if imported_undone {
+            let mut r = routing.lock();
+            if r.video_pick == SoulseekRouting::VIDEO_IMPORTED {
+                r.video_pick = SoulseekRouting::VIDEO_CHOSEN;
+            }
+        }
+
         let merged_into = match previous {
             Some(previous) if existing_kept => {
                 let guarded = self.pin_guarded(&previous.snapshot());
@@ -517,21 +532,13 @@ impl ExternalIdRegistry {
                 // A video a person chose (or one still marked chosen/imported) stays over a fresh
                 // mint's; and an explicit Octo undo ("Let Octo pick") stays over a re-imported
                 // playlist pin so reopening the playlist does not undo the person's reset.
-                let (keeps_pin, undone_to_octo) = {
+                let keeps_pin = {
                     let p = previous.snapshot();
-                    let undone = matches!(self.pick_for(&p), choices::PickState::Octo(_));
-                    let keeps = p.video_pick == SoulseekRouting::VIDEO_CHOSEN
+                    p.video_pick == SoulseekRouting::VIDEO_CHOSEN
                         || p.video_pick == SoulseekRouting::VIDEO_IMPORTED
                         || self.pin_guarded(&p)
-                        || undone;
-                    (keeps, undone)
+                        || imported_undone
                 };
-                if undone_to_octo {
-                    let mut r = routing.lock();
-                    if r.video_pick == SoulseekRouting::VIDEO_IMPORTED {
-                        r.video_pick = SoulseekRouting::VIDEO_PICK;
-                    }
-                }
                 self.merge_into_newcomer(&id, &routing, &previous, keeps_pin);
                 None
             }
@@ -700,7 +707,9 @@ impl ExternalIdRegistry {
                     }
                 }
                 Some(video) if video == prev_video => {
-                    if r.video_pick != SoulseekRouting::VIDEO_IMPORTED {
+                    if r.video_pick != SoulseekRouting::VIDEO_IMPORTED
+                        || prev_pick == SoulseekRouting::VIDEO_CHOSEN
+                    {
                         r.video_pick = prev_pick;
                     }
                     r.fill_stream_facts(&prev_stream);

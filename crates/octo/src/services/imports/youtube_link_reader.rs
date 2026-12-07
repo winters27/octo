@@ -216,7 +216,7 @@ impl YouTubeLinkReader {
         if background {
             url.push_str("&bg=1");
         }
-        let response = self.http.get(&url).send().await.map_err(|err| {
+        let mut response = self.http.get(&url).send().await.map_err(|err| {
             let msg = if err.is_timeout() {
                 "Reading that YouTube playlist took too long. Large playlists can take a few minutes; try again shortly."
             } else {
@@ -224,12 +224,34 @@ impl YouTubeLinkReader {
             };
             YouTubeLinkException::new(msg)
         })?;
+        const MAX_PLAYLIST_BODY_BYTES: usize = 32 * 1024 * 1024;
         let status = response.status().as_u16();
-        let body = response.text().await.map_err(|_| {
+        if response
+            .content_length()
+            .is_some_and(|len| len > MAX_PLAYLIST_BODY_BYTES as u64)
+        {
+            return Err(YouTubeLinkException::with_status(
+                "That YouTube playlist response was too large to read safely.",
+                status,
+            )
+            .into());
+        }
+        let mut buf = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| {
             YouTubeLinkException::new(
                 "The connection to the YouTube shim dropped while reading that playlist. Try again in a moment.",
             )
-        })?;
+        })? {
+            if buf.len().saturating_add(chunk.len()) > MAX_PLAYLIST_BODY_BYTES {
+                return Err(YouTubeLinkException::with_status(
+                    "That YouTube playlist response was too large to read safely.",
+                    status,
+                )
+                .into());
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        let body = String::from_utf8_lossy(&buf).into_owned();
         if status == 400 {
             let err = serde_json::from_str::<ShimErrorBody>(&body)
                 .ok()
@@ -409,10 +431,14 @@ fn is_radio_mix_playlist_id(id: &str) -> bool {
 }
 
 fn is_valid_playlist_id(id: &str) -> bool {
-    (2..=128).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    let bytes = id.as_bytes();
+    (2..=128).contains(&bytes.len())
+        && bytes
+            .first()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
 }
 
 fn strip_topic_suffix(raw: &str) -> Option<&str> {
@@ -660,6 +686,11 @@ mod tests {
             .await
             .expect_err("LM refused");
         assert!(lm.to_string().contains("private"), "{lm}");
+
+        assert!(
+            YouTubeLinkReader::parse_link("https://www.youtube.com/playlist?list=-PLleadingdash").is_none(),
+            "playlist ids starting with '-' must be rejected"
+        );
 
         let private = reader
             .read("https://www.youtube.com/playlist?list=PLprivate123")

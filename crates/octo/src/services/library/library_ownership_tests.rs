@@ -807,4 +807,36 @@ async fn find_excluding_skips_excluded_own_download_and_finds_another_mapping() 
         .await
         .expect("genuine download mapping should still surface");
     assert_eq!(found.absolute_path, genuine_copy);
+
+    // Ambiguous remaining download mappings (two non-excluded files) return None so Octo never
+    // deletes an import based on an ambiguous local-download guess.
+    let second_copy = root.path("owned-2.flac");
+    std::fs::write(&second_copy, [2]).expect("written");
+    local.by_tags.lock().push((
+        "Drake".into(),
+        "Hold On".into(),
+        None,
+        LocalSongMapping {
+            external_provider: "soulseek".into(),
+            external_id: "id-3".into(),
+            artist: "Drake".into(),
+            title: "Hold On".into(),
+            local_path: second_copy,
+            ..Default::default()
+        },
+    ));
+    ownership.forget();
+    let ambiguous = ownership
+        .find_excluding(
+            Some("Drake"),
+            Some("Hold On"),
+            Some(200),
+            None,
+            Some(&offered_import),
+        )
+        .await;
+    assert!(
+        ambiguous.is_none(),
+        "two non-excluded download mappings must remain ambiguous"
+    );
 }

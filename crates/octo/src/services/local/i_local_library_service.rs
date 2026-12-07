@@ -29,6 +29,45 @@ pub trait ILocalLibraryService: Send + Sync {
         external_id: &str,
     ) -> Option<String>;
 
+    /// Checks if an external song already exists locally, skipping any mapping whose path matches
+    /// `exclude_path` (e.g. a Lidarr offered import at the same path). Filters in-place in the
+    /// real service without cloning every mapping and checks files off the async runtime thread.
+    async fn get_local_path_for_external_song_excluding(
+        &self,
+        external_provider: &str,
+        external_id: &str,
+        exclude_path: Option<&str>,
+    ) -> Option<String> {
+        let Some(exclude_path) = exclude_path.filter(|p| !p.trim().is_empty()) else {
+            return self
+                .get_local_path_for_external_song(external_provider, external_id)
+                .await;
+        };
+        let mut candidates: Vec<LocalSongMapping> = self
+            .get_mappings()
+            .await
+            .into_iter()
+            .filter(|mapping| {
+                mapping.is_song(external_provider, external_id)
+                    && !mapping.local_path.is_empty()
+                    && !crate::services::lidarr::lidarr_heart_acquisition_service::same_path(
+                        &mapping.local_path,
+                        exclude_path,
+                    )
+            })
+            .collect();
+        candidates.sort_by_key(|mapping| std::cmp::Reverse(mapping.downloaded_at));
+        tokio::task::spawn_blocking(move || {
+            candidates
+                .into_iter()
+                .find(|mapping| std::fs::metadata(&mapping.local_path).is_ok_and(|m| m.is_file()))
+                .map(|mapping| mapping.local_path)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     /// The local file of an outside song for one person: a version kept for them (their own gate
     /// passed it, or it is the very audio they heard), else one kept for nobody in particular.
     /// None when only other people's versions are here. With no person, the most recently landed
@@ -115,6 +154,59 @@ pub trait ILocalLibraryService: Send + Sync {
         title: Option<&str>,
         album: Option<&str>,
     ) -> Option<LocalSongMapping>;
+
+    /// The mapping whose tags match after skipping any mapping at `exclude_path`, or `None` when
+    /// there is no match OR more than one. Preserves [`Self::find_mapping_by_tags`]'s unambiguous
+    /// single-file rule while filtering inside the read lock and checking files off-thread.
+    async fn find_mapping_by_tags_excluding(
+        &self,
+        artist: Option<&str>,
+        title: Option<&str>,
+        album: Option<&str>,
+        exclude_path: Option<&str>,
+    ) -> Option<LocalSongMapping> {
+        let Some(exclude_path) = exclude_path.filter(|p| !p.trim().is_empty()) else {
+            return self.find_mapping_by_tags(artist, title, album).await;
+        };
+        let artist = artist.filter(|a| !octo_core::common::dotnet::is_blank(a))?;
+        let title = title.filter(|t| !octo_core::common::dotnet::is_blank(t))?;
+        let wanted = octo_core::common::SongIdentity::match_key(artist, title);
+        let album_key = album
+            .filter(|a| !octo_core::common::dotnet::is_blank(a))
+            .map(octo_core::common::SongIdentity::key);
+        let candidates: Vec<LocalSongMapping> = self
+            .get_mappings()
+            .await
+            .into_iter()
+            .filter(|mapping| {
+                !mapping.local_path.is_empty()
+                    && !crate::services::lidarr::lidarr_heart_acquisition_service::same_path(
+                        &mapping.local_path,
+                        exclude_path,
+                    )
+                    && octo_core::common::SongIdentity::match_key(&mapping.artist, &mapping.title) == wanted
+                    && (album_key.is_none()
+                        || octo_core::common::dotnet::is_blank(&mapping.album)
+                        || album_key.as_deref()
+                            == Some(octo_core::common::SongIdentity::key(&mapping.album).as_str()))
+            })
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            let matches: Vec<LocalSongMapping> = candidates
+                .into_iter()
+                .filter(|mapping| std::fs::metadata(&mapping.local_path).is_ok_and(|m| m.is_file()))
+                .take(2)
+                .collect();
+            if matches.len() == 1 {
+                matches.into_iter().next()
+            } else {
+                None
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    }
 
     /// Drop the mapping for a path Octo no longer owns, so a re-acquire is not short-circuited by
     /// a file that has just been moved out of the library. Answers the mappings it dropped, so a

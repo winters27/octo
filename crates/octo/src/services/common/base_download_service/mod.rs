@@ -1540,32 +1540,10 @@ impl BaseDownloadService {
             Some(AcquisitionOrigin::Heart | AcquisitionOrigin::AlbumHeart)
         ) && !place.gates.is_empty();
         if !personal {
-            if let Some(path) = self
+            return self
                 .local_library
-                .get_local_path_for_external_song(external_provider, external_id)
-                .await
-                .filter(|path| !is_excluded(path))
-            {
-                return Some(path);
-            }
-            if exclude.is_none() {
-                return None;
-            }
-            let mut versions: Vec<_> = self
-                .local_library
-                .get_mappings()
-                .await
-                .into_iter()
-                .filter(|mapping| {
-                    mapping.external_provider == external_provider
-                        && mapping.external_id == external_id
-                        && !mapping.local_path.is_empty()
-                        && !is_excluded(&mapping.local_path)
-                        && file_exists(&mapping.local_path)
-                })
-                .collect();
-            versions.sort_by_key(|mapping| std::cmp::Reverse(mapping.downloaded_at));
-            return versions.into_iter().map(|mapping| mapping.local_path).next();
+                .get_local_path_for_external_song_excluding(external_provider, external_id, exclude)
+                .await;
         }
         let heard_file =
             place
