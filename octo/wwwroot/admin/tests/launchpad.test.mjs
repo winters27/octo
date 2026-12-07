@@ -38,9 +38,18 @@ function makeSlot(id) {
 test('Octo mode renders built-in Octo Player emblem, real library counts, streaming badge, and /player/ link', () => {
   const L = loadLaunchpad();
   const sideSlot = makeSlot('sidebar-player-launchpad');
+  const mobileSlot = makeSlot('mobile-player-launchpad');
   const heroSlot = makeSlot('status-player-hero');
   const doc = {
-    getElementById: (id) => (id === 'sidebar-player-launchpad' ? sideSlot : id === 'status-player-hero' ? heroSlot : null),
+    getElementById: (id) => (
+      id === 'sidebar-player-launchpad'
+        ? sideSlot
+        : id === 'mobile-player-launchpad'
+          ? mobileSlot
+          : id === 'status-player-hero'
+            ? heroSlot
+            : null
+    ),
   };
 
   const model = L.apply(doc, {
@@ -64,7 +73,10 @@ test('Octo mode renders built-in Octo Player emblem, real library counts, stream
   assert.equal(model.canLaunch, true);
   assert.equal(model.externalTarget, false);
   assert.equal(sideSlot.hidden, false);
+  assert.equal(mobileSlot.hidden, false);
   assert.equal(heroSlot.hidden, false);
+  assert.match(mobileSlot.innerHTML, /href="\/player\/"/);
+  assert.match(mobileSlot.innerHTML, /Player/);
   assert.match(sideSlot.innerHTML, /href="\/player\/"/);
   assert.match(sideSlot.innerHTML, /octo_logo\.png/);
   assert.match(sideSlot.innerHTML, /1,248 tracks · 84 albums/);
@@ -214,11 +226,21 @@ test('Admin HTML, CSS, and JS wire Launchpad cleanly with valid icons.svg symbol
     }
   }
   assert.match(indexHtml, /id="sidebar-player-launchpad"/);
+  assert.match(indexHtml, /id="mobile-player-launchpad"/);
+  assert.match(indexHtml, /id="mobile-topbar"/);
+  assert.match(indexHtml, /id="mobile-nav-toggle"/);
+  assert.match(indexHtml, /id="mobile-drawer-backdrop"/);
   assert.match(indexHtml, /id="status-player-hero"/);
   assert.match(indexHtml, /src="\/admin\/launchpad\.js"/);
   assert.match(adminJs, /window\.OctoLaunchpad\?\.apply/);
+  const onOpenTabMatch = adminJs.match(/OctoLaunchpad\?\.apply\([^)]*onOpenTab:\s*([A-Za-z0-9_$]+)/);
+  assert.ok(onOpenTabMatch, 'expected onOpenTab callback in OctoLaunchpad.apply');
+  assert.match(adminJs, new RegExp(`function\\s+${onOpenTabMatch[1]}\\s*\\(`), `missing function ${onOpenTabMatch[1]} referenced by OctoLaunchpad.apply`);
+  assert.doesNotMatch(adminJs, /\bshowTab\b/);
   assert.match(adminCss, /\.sidebar-launchpad-slot/);
   assert.match(adminCss, /\.lp-hero-card/);
+  assert.match(adminCss, /\.mobile-topbar\s*\{/);
+  assert.doesNotMatch(adminCss, /#toast\.(?:ok|error)\s*\{[^}]*inset 3px 0 0/);
   assert.doesNotMatch(launchpadSrc, /https?:\/\//);
   assert.doesNotMatch(launchpadSrc, /\u2014/);
 });

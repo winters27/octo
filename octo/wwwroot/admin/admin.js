@@ -183,13 +183,35 @@ function icon(name, extraClass = '') {
 const navItems = document.querySelectorAll('.sidebar-nav-item');
 const panes    = document.querySelectorAll('section[data-pane]');
 
-// On a phone the sidebar is a strip stuck to the top, and its height changes as its rows wrap
-// (the signed-in line, Restart). --strip-h keeps jumps to a spot on the page below it.
-const sidebarStrip = document.querySelector('.sidebar');
-if (sidebarStrip && 'ResizeObserver' in window) {
+// On a phone the 56px top bar stays stuck to the top, and the full sidebar opens as a slide-over
+// drawer. --strip-h keeps anchor jumps below the sticky top bar.
+const mobileTopbar = document.getElementById('mobile-topbar');
+const mobileNavToggle = document.getElementById('mobile-nav-toggle');
+const mobileNavClose = document.getElementById('mobile-nav-close');
+const mobileDrawerBackdrop = document.getElementById('mobile-drawer-backdrop');
+const mobileTopbarTitle = document.getElementById('mobile-topbar-title');
+
+function setMobileDrawer(open) {
+  const isOpen = Boolean(open);
+  document.body.classList.toggle('drawer-open', isOpen);
+  if (mobileNavToggle) mobileNavToggle.setAttribute('aria-expanded', String(isOpen));
+  if (mobileDrawerBackdrop) mobileDrawerBackdrop.hidden = !isOpen;
+}
+mobileNavToggle?.addEventListener('click', () => setMobileDrawer(!document.body.classList.contains('drawer-open')));
+mobileNavClose?.addEventListener('click', () => setMobileDrawer(false));
+mobileDrawerBackdrop?.addEventListener('click', () => setMobileDrawer(false));
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && document.body.classList.contains('drawer-open')) {
+    setMobileDrawer(false);
+    mobileNavToggle?.focus();
+  }
+});
+
+if (mobileTopbar && 'ResizeObserver' in window) {
   new ResizeObserver(() => {
-    document.documentElement.style.setProperty('--strip-h', `${sidebarStrip.offsetHeight}px`);
-  }).observe(sidebarStrip);
+    const h = mobileTopbar.offsetHeight || 56;
+    document.documentElement.style.setProperty('--strip-h', `${h}px`);
+  }).observe(mobileTopbar);
 }
 
 // Panes whose own page reads the part of the address after the pane's name (#crashes/<sig>).
@@ -201,21 +223,23 @@ const paneRoutes = {
 // focus: true when the user chose the pane, so keyboard and screen-reader focus follows them
 // to its heading instead of being left on a sidebar button that no longer describes the page.
 function activateTab(name, { focus = false } = {}) {
+  let activeLabel = '';
   navItems.forEach(b => {
     const on = b.dataset.tab === name;
     b.classList.toggle('active', on);
-    if (on) b.setAttribute('aria-current', 'page');
-    else b.removeAttribute('aria-current');
-    // On a phone the nav is a sideways strip; keep the current pill in view. Only the strip
-    // scrolls: the page's scroll padding covers the strip itself, so scrollIntoView would move
-    // the page as well.
-    if (on && window.matchMedia('(max-width: 760px)').matches) {
-      const nav = b.closest('.sidebar-nav');
-      const pill = b.getBoundingClientRect();
-      const box = nav?.getBoundingClientRect();
-      if (box) nav.scrollBy({ left: pill.left + pill.width / 2 - (box.left + box.width / 2) });
+    if (on) {
+      b.setAttribute('aria-current', 'page');
+      activeLabel = b.querySelector('span:not(.sidebar-nav-badge):not(.nav-flag)')?.textContent?.trim() || '';
+    } else {
+      b.removeAttribute('aria-current');
     }
   });
+  if (typeof mobileTopbarTitle !== 'undefined' && mobileTopbarTitle && activeLabel) {
+    mobileTopbarTitle.textContent = activeLabel;
+  }
+  if (document.body?.classList?.contains('drawer-open') && typeof setMobileDrawer === 'function') {
+    setMobileDrawer(false);
+  }
   panes.forEach(p => p.classList.toggle('active', p.dataset.pane === name));
   if (typeof activityTick === 'function' && activityCards) activityTick();
   const keepsAddress = Object.hasOwn(paneRoutes, name) && location.hash.startsWith(`#${name}/`);
@@ -528,17 +552,58 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) acti
 const toastEl = document.getElementById('toast');
 let toastTimer = null;
 const srAlert = document.getElementById('sr-alert');
-function toast(msg, kind = 'ok') {
-  const tone = kind === 'err' ? 'error' : kind;
-  toastEl.textContent = msg;
-  toastEl.className = `show ${tone}`;
+const TOAST_BRAND_MAP = {
+  octo: { img: '/Assets/octo_logo.png' },
+  navidrome: { symbol: 'b-navidrome' },
+  plex: { symbol: 'b-mig-plex' },
+  jellyfin: { symbol: 'b-mig-jellyfin' },
+  emby: { symbol: 'b-mig-emby' },
+  opensubsonic: { symbol: 'b-mig-opensubsonic' },
+  spotify: { symbol: 'b-svc-spotify' },
+  apple_music: { symbol: 'b-svc-apple-music' },
+  youtube_music: { symbol: 'b-svc-youtube-music' },
+  tidal: { symbol: 'b-svc-tidal' },
+  qobuz: { symbol: 'b-svc-qobuz' },
+  lastfm: { symbol: 'b-lastfm' },
+  listenbrainz: { symbol: 'b-listenbrainz' },
+  playlist_files: { symbol: 'b-mig-playlist-files' },
+  slskd: { symbol: 'b-slskd' },
+  lidarr: { symbol: 'b-lidarr' },
+};
+
+function renderToastBrand(opts) {
+  if (!opts || typeof opts !== 'object') return '';
+  if (opts.iconUrl) {
+    return `<span class="toast-brand" aria-hidden="true"><img src="${esc(opts.iconUrl)}" alt="" class="toast-brand-img" /></span>`;
+  }
+  if (opts.iconSymbol && /^[a-z0-9-]+$/i.test(opts.iconSymbol)) {
+    return `<span class="toast-brand" aria-hidden="true"><svg class="toast-brand-svg"><use href="#${esc(opts.iconSymbol)}"/></svg></span>`;
+  }
+  const entry = opts.source ? TOAST_BRAND_MAP[String(opts.source).toLowerCase()] : null;
+  if (!entry) return '';
+  if (entry.img) {
+    return `<span class="toast-brand" aria-hidden="true"><img src="${esc(entry.img)}" alt="" class="toast-brand-img" /></span>`;
+  }
+  return `<span class="toast-brand" aria-hidden="true"><svg class="toast-brand-svg"><use href="#${esc(entry.symbol)}"/></svg></span>`;
+}
+
+function toast(msg, kindOrOpts = 'ok') {
+  const isOpts = typeof kindOrOpts === 'object' && kindOrOpts !== null;
+  const opts = typeof msg === 'object' && msg !== null ? msg : (isOpts ? kindOrOpts : {});
+  const title = typeof msg === 'object' && msg !== null ? String(msg.title || msg.message || '') : String(msg || '');
+  const detail = opts.detail ? String(opts.detail) : '';
+  const rawKind = isOpts ? (opts.tone || opts.kind || 'ok') : (typeof msg === 'object' && msg !== null ? (msg.tone || msg.kind || 'ok') : kindOrOpts);
+  const tone = rawKind === 'err' ? 'error' : rawKind;
+  const brandHtml = renderToastBrand(opts);
+  toastEl.innerHTML = `${brandHtml}<span class="toast-copy"><span class="toast-title">${esc(title)}</span>${detail ? `<span class="toast-detail">${esc(detail)}</span>` : ''}</span>`;
+  toastEl.className = `show ${tone}${brandHtml ? ' has-brand' : ''}`;
   clearTimeout(toastTimer);
   // An error stays long enough to read, and is also put in an assertive region: changing the
   // polite toast's role on the fly is not reliably announced.
-  toastTimer = setTimeout(() => { toastEl.className = ''; }, tone === 'error' ? 8000 : 3500);
+  toastTimer = setTimeout(() => { toastEl.className = ''; }, tone === 'error' ? 8000 : 3800);
   if (tone === 'error' && srAlert) {
     srAlert.textContent = '';
-    setTimeout(() => { srAlert.textContent = msg; }, 50);
+    setTimeout(() => { srAlert.textContent = detail ? `${title} ${detail}` : title; }, 50);
   }
 }
 toastEl.addEventListener('click', () => { toastEl.className = ''; });
@@ -606,7 +671,7 @@ async function refreshStatus() {
       syncServerModeCopy(data.serverMode);
       window.OctoServerMode?.applyStatusMode(document, data.serverMode);
     }
-    window.OctoLaunchpad?.apply(document, data, currentSettings, { onOpenTab: showTab });
+    window.OctoLaunchpad?.apply(document, data, currentSettings, { onOpenTab: openTab });
     updateStatusBadge(data, lastOwnLibraryStatus);
     if (statusLastChecked) {
       statusLastChecked.textContent = new Date().toLocaleTimeString();

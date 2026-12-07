@@ -22,16 +22,32 @@
   <!-- Afterglow: the lights behind the glass, colored by the chosen fetched song's cover. -->
   <div class="ambient" aria-hidden="true"><span class="ambient-light a1"></span><span class="ambient-light a2"></span><span class="ambient-light a3"></span></div>
   <div class="app">
+    <!-- Mobile-only opaque 56px top bar (<= 760px) with slide-over drawer trigger -->
+    <header class="mobile-topbar" id="mobile-topbar">
+      <button type="button" class="mobile-nav-btn" id="mobile-nav-toggle" aria-label="Open navigation" aria-controls="admin-sidebar" aria-expanded="false">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>
+      </button>
+      <div class="mobile-topbar-brand">
+        <img src="/Assets/octo_logo.png" alt="" class="mobile-topbar-logo" />
+        <span class="mobile-topbar-title" id="mobile-topbar-title">Status</span>
+      </div>
+      <div class="mobile-topbar-slot" id="mobile-player-launchpad" hidden></div>
+    </header>
+    <div class="mobile-drawer-backdrop" id="mobile-drawer-backdrop" hidden></div>
+
     <!-- ══════════════════════════════════════════════════════════ -->
     <!--  SIDEBAR                                                    -->
     <!-- ══════════════════════════════════════════════════════════ -->
-    <aside class="sidebar">
+    <aside class="sidebar" id="admin-sidebar">
       <div class="sidebar-brand">
         <img src="/Assets/octo_logo.png" alt="" class="sidebar-logo" />
         <div class="sidebar-brand-text">
           <div class="sidebar-brand-name">Octo</div>
           <div class="sidebar-brand-tag">Admin</div>
         </div>
+        <button type="button" class="mobile-nav-close" id="mobile-nav-close" aria-label="Close navigation">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+        </button>
       </div>
 
       <!-- Prioritized Web Player / Music Library Launchpad (hydrated post-auth by launchpad.js) -->
@@ -1300,27 +1316,10 @@
           <!-- Universal 13-source Hub (Servers, Streaming Platforms with Zero-Wait Hybrid + Diff-Curation, History & Playlist Files) -->
           <div class="set-card mig-card" id="move-to-octo-hub">
             <div class="mig-stepper" id="mig-hub-stepper" aria-label="Move to Octo steps">
-              <span class="mig-step-pill is-active" id="umig-pill-1"><span class="mig-step-num">1</span><span>Choose source</span></span>
-              <span class="mig-step-sep" aria-hidden="true"></span>
-              <span class="mig-step-pill" id="umig-pill-2"><span class="mig-step-num">2</span><span>Connect or drop files</span></span>
-              <span class="mig-step-sep" aria-hidden="true"></span>
-              <span class="mig-step-pill" id="umig-pill-3"><span class="mig-step-num">3</span><span>Preview &amp; options</span></span>
-              <span class="mig-step-sep" aria-hidden="true"></span>
-              <span class="mig-step-pill" id="umig-pill-4"><span class="mig-step-num">4</span><span>Complete</span></span>
-            </div>
-
-            <div class="mig-hybrid-bar-card" id="umig-hybrid-strip" hidden>
-              <div class="mig-hybrid-head">
-                <div>
-                  <div class="mig-hybrid-title">Streaming-to-owned upgrade progress</div>
-                  <div class="mig-hybrid-meta" id="umig-hybrid-meta"></div>
-                </div>
-                <button type="button" class="btn btn-ghost btn-sm" id="umig-reconcile-btn">Check newly landed files</button>
-              </div>
-              <div class="mig-seg-bar">
-                <div class="mig-seg-good" id="umig-hybrid-owned-bar" style="width:0%"></div>
-                <div class="mig-seg-accent" id="umig-hybrid-stream-bar" style="width:0%"></div>
-              </div>
+              <span class="mig-step-pill is-active" id="umig-pill-1"><span class="mig-step-num">1</span><span>Source</span></span>
+              <span class="mig-step-pill" id="umig-pill-2"><span class="mig-step-num">2</span><span>Connect</span></span>
+              <span class="mig-step-pill" id="umig-pill-3"><span class="mig-step-num">3</span><span>Preview</span></span>
+              <span class="mig-step-pill" id="umig-pill-4"><span class="mig-step-num">4</span><span>Done</span></span>
             </div>
 
             <div class="mig-error" id="umig-error" role="alert" hidden></div>
@@ -1342,6 +1341,20 @@
 
             <!-- Hub Step 4: Celebration Summary -->
             <div class="mig-panel" id="umig-step-4" hidden></div>
+
+            <div class="mig-hybrid-bar-card" id="umig-hybrid-strip" hidden>
+              <div class="mig-hybrid-head">
+                <div class="mig-hybrid-copy">
+                  <span class="mig-hybrid-title">Streaming-to-owned upgrade progress</span>
+                  <span class="mig-hybrid-meta" id="umig-hybrid-meta"></span>
+                </div>
+                <button type="button" class="btn btn-ghost btn-sm" id="umig-reconcile-btn">Check files</button>
+              </div>
+              <div class="mig-seg-bar">
+                <div class="mig-seg-good" id="umig-hybrid-owned-bar" style="width:0%"></div>
+                <div class="mig-seg-accent" id="umig-hybrid-stream-bar" style="width:0%"></div>
+              </div>
+            </div>
           </div>
 
           <!-- Dedicated Navidrome SQLite read-only card (opened seamlessly when Navidrome is picked) -->

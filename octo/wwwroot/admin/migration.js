@@ -393,7 +393,7 @@
         if (report.switchedToOctoMode) {
           onModeSwitched('Octo');
         }
-        toast('Navidrome data imported into Octo.');
+        toast('Navidrome data imported into Octo.', { source: 'navidrome', iconSymbol: 'b-navidrome' });
         return report;
       } catch (err) {
         setError(err?.message || 'Could not reach Octo to run the migration.');
@@ -1309,9 +1309,15 @@
         renderStep4();
         setHubStep(4);
         if (hState.report.status === 'completed_with_errors') {
-          toast(`Imported from ${hState.selectedSource?.name || 'source'} with some skipped items.`);
+          toast(`Imported from ${hState.selectedSource?.name || 'source'} with some skipped items.`, {
+            source: hState.selectedSource?.kind,
+            iconSymbol: hState.selectedSource?.iconId,
+          });
         } else {
-          toast(`Imported from ${hState.selectedSource?.name || 'source'}.`);
+          toast(`Imported from ${hState.selectedSource?.name || 'source'}.`, {
+            source: hState.selectedSource?.kind,
+            iconSymbol: hState.selectedSource?.iconId,
+          });
         }
         loadSourcesAndProgress();
         if (hState.report.switchedToOctoMode) onModeSwitched('Octo');
@@ -1520,9 +1526,12 @@
         }
         const data = await res.json();
         renderHybridStrip(data.hybrid);
-        toast(data.upgraded > 0
-          ? `Upgraded ${data.upgraded} streaming ${data.upgraded === 1 ? 'track' : 'tracks'} to owned local files.`
-          : 'Checked library: all landed files are already up to date.');
+        toast(
+          data.upgraded > 0
+            ? `Upgraded ${data.upgraded} streaming ${data.upgraded === 1 ? 'track' : 'tracks'} to owned local files.`
+            : 'Checked library: all landed files are already up to date.',
+          { source: 'octo' },
+        );
       } catch (err) {
         toast(err?.message || 'Could not reach Octo to check library.');
       } finally {

@@ -348,10 +348,16 @@ test('Universal Move to Octo hub ships all 13 local SVG brand marks with zero ex
   assert.doesNotMatch(migCss, /\u2014/);
   assert.match(migCss, /\.mig-done-banner\.is-warn\s+\.mig-done-title\s+\.icon\s*\{[^}]*color:\s*var\(--warn\)/);
   assert.doesNotMatch(migCss, /var\(--surface-1\)/);
-  assert.match(migCss, /grid-template-columns:\s*repeat\(5,\s*minmax\(0,\s*1fr\)\)/);
+  assert.match(migCss, /grid-template-columns:\s*repeat\(auto-fill,\s*minmax\(206px,\s*1fr\)\)/);
+  assert.match(migCss, /#mig-hub-stepper\s*\{[^}]*grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\)/);
+  assert.match(migCss, /\.mig-source-logo\s*\{[^}]*background:\s*transparent/);
   assert.match(migCss, /@media\s*\(hover:\s*hover\)/);
   assert.match(migCss, /#move-to-octo-hub\s+\.set-input::placeholder/);
   assert.match(indexHtml, /Streaming-to-owned upgrade progress/);
+  assert.ok(
+    indexHtml.indexOf('id="umig-step-4"') < indexHtml.indexOf('id="umig-hybrid-strip"'),
+    'expected umig-hybrid-strip to sit below umig-step-4',
+  );
   const adminJsSrc = fs.readFileSync(path.join(__dirname, '..', 'admin.js'), 'utf8');
   assert.doesNotMatch(adminJsSrc, /\nensureMigrationController\(\);\s*\n/);
   assert.doesNotMatch(adminJsSrc, /\nloadSonic\(\);\s*\n/);

@@ -291,6 +291,21 @@
     });
   }
 
+  function renderMobilePillMarkup(model) {
+    const tag = model.canLaunch ? 'a' : 'button';
+    const attrs = model.canLaunch
+      ? `href="${esc(model.webUrl)}"${model.externalTarget ? ' target="_blank" rel="noopener noreferrer"' : ''}`
+      : 'type="button" data-lp-open-tab="subsonic"';
+    const shortLabel = model.isOcto ? 'Player' : model.kind === 'navidrome' ? 'Navidrome' : 'Library';
+    const ariaLabel = `${model.sidebarTitle} (${model.statusLabel}) - ${model.quickLine}`;
+    return `
+      <${tag} class="lp-mobile-pill is-${esc(model.kind)} is-state-${esc(model.statusKind)}" ${attrs} aria-label="${esc(ariaLabel)}" title="${esc(ariaLabel)}">
+        ${renderEmblem(model.kind, 'lp-emblem-xs')}
+        <span class="lp-mobile-label">${esc(shortLabel)}</span>
+        <span class="lp-dot is-${esc(model.statusKind)}" aria-hidden="true"></span>
+      </${tag}>`;
+  }
+
   function apply(doc, statusData, currentSettings, opts) {
     if (!doc) return null;
     const model = normalizeBackend(statusData, currentSettings);
@@ -301,6 +316,13 @@
       sideSlot.innerHTML = renderSidebarMarkup(model);
       sideSlot.hidden = false;
       wireOpenTabDelegation(sideSlot, onOpenTab, doc);
+    }
+
+    const mobileSlot = doc.getElementById('mobile-player-launchpad');
+    if (mobileSlot) {
+      mobileSlot.innerHTML = renderMobilePillMarkup(model);
+      mobileSlot.hidden = false;
+      wireOpenTabDelegation(mobileSlot, onOpenTab, doc);
     }
 
     const heroSlot = doc.getElementById('status-player-hero');
@@ -317,6 +339,7 @@
     normalizeBackend,
     safeLaunchUrl,
     renderSidebarMarkup,
+    renderMobilePillMarkup,
     renderHeroMarkup,
     apply,
   };
