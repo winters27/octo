@@ -47,7 +47,17 @@
       return {
         synced: true,
         lines: rawLines
-          .map(l => ({ time: Math.max(0, Number(l.start || 0) / 1000), text: String(l.value || '') }))
+          .map(l => ({
+            time: Math.max(0, Number(l.start || 0) / 1000),
+            text: String(l.value || ''),
+            words: Array.isArray(l.words)
+              ? l.words.map(w => ({
+                  time: Math.max(0, Number(w.start || 0) / 1000),
+                  end: typeof w.end === 'number' ? Math.max(0, Number(w.end) / 1000) : null,
+                  text: String(w.value || ''),
+                }))
+              : null,
+          }))
           .sort((a, b) => a.time - b.time),
       };
     }
@@ -97,31 +107,65 @@
     let initialVol = 0.85;
     if (storage) {
       try {
-        const saved = Number(storage.getItem(VOLUME_KEY));
-        if (Number.isFinite(saved) && saved >= 0 && saved <= 1) initialVol = saved;
+        const raw = storage.getItem(VOLUME_KEY);
+        if (raw !== null && raw !== '') {
+          const saved = Number(raw);
+          if (Number.isFinite(saved) && saved >= 0 && saved <= 1) initialVol = saved;
+        }
       } catch { /* ignore */ }
     }
 
     const state = {
       queue: [],
+      originalQueue: [],
       index: -1,
       playing: false,
       loading: false,
       shuffle: false,
       repeat: 'off', // 'off' | 'all' | 'one'
       volume: initialVol,
-      muted: false,
+      lastNonZeroVolume: initialVol > 0 ? initialVol : 0.5,
+      muted: initialVol === 0,
       currentTime: 0,
       duration: 0,
+      streamBaseOffset: 0,
+      pendingResumeTime: 0,
+      isTranscoded: false,
+      streamSpec: { format: 'raw', maxBitRate: 0, isTranscoded: false, label: 'Original' },
+      decodeRetryCount: 0,
       activeRadio: null,
       scrobbledCurrent: false,
+      playedSeconds: 0,
+      lastTickTime: 0,
       playNonce: 0,
     };
 
     let saveQueueTimer = null;
+    let pendingMetaListener = null;
 
-    if (audio) {
-      audio.volume = state.volume;
+    function applyAudioVolume() {
+      if (!audio) return;
+      // Perceptual volume curve (v^1.5) gives fine low-end control without losing top-end loudness.
+      audio.volume = state.muted ? 0 : Math.pow(Math.max(0, Math.min(1, state.volume)), 1.5);
+      audio.muted = state.muted;
+    }
+
+    applyAudioVolume();
+
+    function clearPendingMeta() {
+      if (pendingMetaListener && audio && typeof audio.removeEventListener === 'function') {
+        audio.removeEventListener('loadedmetadata', pendingMetaListener);
+      }
+      pendingMetaListener = null;
+    }
+
+    function detachAudioSrc() {
+      clearPendingMeta();
+      if (!audio) return;
+      if (typeof audio.pause === 'function') audio.pause();
+      if (typeof audio.removeAttribute === 'function') audio.removeAttribute('src');
+      audio.src = '';
+      if (typeof audio.load === 'function') audio.load();
     }
 
     function currentTrack() {
@@ -144,7 +188,36 @@
         currentTime: state.currentTime,
         duration: state.duration || currentTrack()?.duration || 0,
         quality: client?.getQuality?.() || { key: 'original', shortLabel: 'Original' },
+        streamSpec: state.streamSpec,
+        isTranscoded: state.isTranscoded,
       };
+    }
+
+    function captureQueueState() {
+      return {
+        queue: state.queue.map(t => ({ ...t })),
+        originalQueue: state.originalQueue.map(t => ({ ...t })),
+        index: state.index,
+        shuffle: state.shuffle,
+        currentTime: state.currentTime,
+      };
+    }
+
+    function restoreQueueState(snap) {
+      if (!snap || !Array.isArray(snap.queue)) return;
+      state.queue = snap.queue.map(t => ({ ...t }));
+      state.originalQueue = Array.isArray(snap.originalQueue) ? snap.originalQueue.map(t => ({ ...t })) : [];
+      state.index = Math.min(snap.index ?? -1, state.queue.length - 1);
+      state.shuffle = Boolean(snap.shuffle);
+      state.pendingResumeTime = Math.max(0, Number(snap.currentTime) || 0);
+      state.currentTime = state.pendingResumeTime;
+      state.duration = Number(currentTrack()?.duration) || 0;
+      if (state.index >= 0) {
+        loadCurrent(true, { startAt: state.pendingResumeTime });
+      } else {
+        detachAudioSrc();
+        notify();
+      }
     }
 
     function scheduleQueueSave() {
@@ -177,9 +250,22 @@
         });
       }
       ms.playbackState = state.playing ? 'playing' : 'paused';
+      if (typeof ms.setPositionState === 'function' && !state.activeRadio) {
+        const dur = state.duration || track?.duration || 0;
+        if (Number.isFinite(dur) && dur > 0) {
+          try {
+            ms.setPositionState({
+              duration: dur,
+              playbackRate: 1,
+              position: Math.max(0, Math.min(state.currentTime, dur)),
+            });
+          } catch { /* ignore unsupported position state */ }
+        }
+      }
     }
 
-    function loadCurrent(autoplay = true) {
+    function loadCurrent(autoplay = true, { startAt = 0, forceFallback = false, preserveScrobble = false } = {}) {
+      clearPendingMeta();
       const track = currentTrack();
       if (!track || !audio) {
         state.playing = false;
@@ -188,22 +274,65 @@
         return;
       }
       state.activeRadio = null;
-      state.scrobbledCurrent = false;
+      if (!preserveScrobble) {
+        state.scrobbledCurrent = false;
+        state.playedSeconds = 0;
+        state.decodeRetryCount = 0;
+      }
       state.playNonce += 1;
-      state.currentTime = 0;
+      const nonce = state.playNonce;
+      const clampedStart = Math.max(0, Number(startAt) || 0);
       state.duration = Number(track.duration) || 0;
+      state.pendingResumeTime = 0;
+
+      const spec = typeof client?.resolveStream === 'function'
+        ? client.resolveStream(track, null, forceFallback)
+        : {
+            format: client?.getQuality?.()?.format || 'raw',
+            maxBitRate: client?.getQuality?.()?.maxBitRate || 0,
+            isTranscoded: Boolean(client?.getQuality?.()?.format && client.getQuality().format !== 'raw'),
+            label: client?.getQuality?.()?.shortLabel || 'Original',
+          };
+      state.streamSpec = spec;
+      state.isTranscoded = Boolean(spec.isTranscoded);
+      state.streamBaseOffset = state.isTranscoded ? Math.floor(clampedStart) : 0;
+      state.currentTime = clampedStart;
+      state.lastTickTime = clampedStart;
       state.loading = autoplay;
 
-      const url = client.streamUrl(track.id);
+      const streamOpts = (state.isTranscoded && clampedStart > 0)
+        ? { timeOffset: Math.floor(clampedStart), track, forceFallback }
+        : (forceFallback || track ? { track, forceFallback } : null);
+      const url = streamOpts ? client.streamUrl(track.id, streamOpts) : client.streamUrl(track.id);
       audio.src = url;
       if (typeof audio.load === 'function') audio.load();
+
+      if (!state.isTranscoded && clampedStart > 0 && typeof audio.addEventListener === 'function') {
+        const onMeta = () => {
+          clearPendingMeta();
+          if (nonce !== state.playNonce) return;
+          try {
+            audio.currentTime = clampedStart;
+            state.currentTime = clampedStart;
+            state.lastTickTime = clampedStart;
+          } catch { /* ignore */ }
+        };
+        pendingMetaListener = onMeta;
+        audio.addEventListener('loadedmetadata', onMeta);
+      }
+
       syncMediaSession();
       notify();
 
       if (autoplay) {
         const playPromise = audio.play();
-        if (playPromise && typeof playPromise.catch === 'function') {
-          playPromise.catch(err => {
+        if (playPromise && typeof playPromise.then === 'function') {
+          playPromise.then(() => {
+            if (nonce !== state.playNonce) return;
+            state.loading = false;
+            notify();
+          }).catch(err => {
+            if (nonce !== state.playNonce) return;
             state.loading = false;
             state.playing = false;
             if (err && err.name !== 'AbortError') {
@@ -212,7 +341,7 @@
             notify();
           });
         }
-        if (client?.scrobble) {
+        if (!preserveScrobble && client?.scrobble) {
           client.scrobble(track.id, false).catch(() => {});
         }
       }
@@ -224,6 +353,7 @@
       state.activeRadio = null;
       const clean = tracks.map(t => ({ ...t }));
       const safeIdx = Math.max(0, Math.min(startIndex, clean.length - 1));
+      state.originalQueue = clean.map(t => ({ ...t }));
       if (state.shuffle) {
         const order = shuffledOrder(clean.length, safeIdx);
         state.queue = order.map(i => clean[i]);
@@ -265,9 +395,10 @@
       const wasCurrent = idx === state.index;
       state.queue.splice(idx, 1);
       if (state.queue.length === 0) {
+        state.originalQueue = [];
         state.index = -1;
         state.playing = false;
-        if (audio) { audio.pause(); audio.src = ''; }
+        detachAudioSrc();
       } else if (wasCurrent) {
         state.index = Math.min(idx, state.queue.length - 1);
         loadCurrent(state.playing);
@@ -280,12 +411,15 @@
 
     function clearQueue() {
       state.queue = [];
+      state.originalQueue = [];
       state.index = -1;
       state.activeRadio = null;
       state.playing = false;
       state.currentTime = 0;
       state.duration = 0;
-      if (audio) { audio.pause(); audio.src = ''; }
+      state.streamBaseOffset = 0;
+      state.pendingResumeTime = 0;
+      detachAudioSrc();
       scheduleQueueSave();
       notify();
     }
@@ -333,35 +467,77 @@
       }
     }
 
+    function play() {
+      if (!audio) return;
+      if (!currentTrack() && !state.activeRadio) return;
+      if (!audio.src && currentTrack()) {
+        const resumeAt = state.pendingResumeTime;
+        loadCurrent(true, { startAt: resumeAt });
+        return;
+      }
+      const nonce = state.playNonce;
+      const p = audio.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch(err => {
+          if (nonce !== state.playNonce) return;
+          state.loading = false;
+          state.playing = false;
+          if (err && err.name !== 'AbortError') {
+            reportErr('Could not resume playback.');
+          }
+          notify();
+        });
+      }
+    }
+
+    function pause() {
+      if (!audio) return;
+      if (!audio.paused) audio.pause();
+    }
+
     function togglePlay() {
       if (!audio) return;
       if (!currentTrack() && !state.activeRadio) return;
-      if (audio.paused) {
-        if (!audio.src && currentTrack()) {
-          loadCurrent(true);
-          return;
-        }
-        audio.play()?.catch?.(() => {});
-      } else {
-        audio.pause();
-      }
+      if (audio.paused) play();
+      else pause();
     }
 
     function seek(seconds) {
       if (!audio || state.activeRadio) return;
       const dur = state.duration || currentTrack()?.duration || 0;
       const target = Math.max(0, dur > 0 ? Math.min(seconds, dur) : Math.max(0, seconds));
+      if (state.isTranscoded && currentTrack()) {
+        // Transcoded streams are chunked without Range support: restart ffmpeg at timeOffset.
+        const wasPlaying = state.playing || !audio.paused;
+        loadCurrent(wasPlaying, { startAt: target, preserveScrobble: true });
+        return;
+      }
       audio.currentTime = target;
       state.currentTime = target;
+      state.lastTickTime = target;
+      syncMediaSession();
       notify();
     }
 
     function toggleShuffle() {
+      const cur = currentTrack();
       state.shuffle = !state.shuffle;
-      if (state.shuffle && state.queue.length > 1) {
-        const order = shuffledOrder(state.queue.length, state.index);
-        state.queue = order.map(i => state.queue[i]);
-        state.index = 0;
+      if (state.shuffle) {
+        if (state.queue.length > 0 && state.originalQueue.length === 0) {
+          state.originalQueue = state.queue.map(t => ({ ...t }));
+        }
+        if (state.queue.length > 1) {
+          const order = shuffledOrder(state.queue.length, state.index);
+          state.queue = order.map(i => state.queue[i]);
+          state.index = 0;
+          scheduleQueueSave();
+        }
+      } else if (state.originalQueue.length > 0) {
+        // Non-destructive shuffle OFF: restore original queue order anchored on current track.
+        const restored = state.originalQueue.map(t => ({ ...t }));
+        const foundIdx = cur ? restored.findIndex(t => t.id === cur.id) : 0;
+        state.queue = restored;
+        state.index = foundIdx >= 0 ? foundIdx : Math.min(state.index, restored.length - 1);
         scheduleQueueSave();
       }
       notify();
@@ -375,11 +551,9 @@
     function setVolume(vol) {
       const clamped = Math.max(0, Math.min(1, Number(vol)));
       state.volume = clamped;
+      if (clamped > 0) state.lastNonZeroVolume = clamped;
       state.muted = clamped === 0;
-      if (audio) {
-        audio.volume = clamped;
-        audio.muted = state.muted;
-      }
+      applyAudioVolume();
       if (storage) {
         try { storage.setItem(VOLUME_KEY, String(clamped)); } catch { /* ignore */ }
       }
@@ -387,8 +561,18 @@
     }
 
     function toggleMute() {
-      state.muted = !state.muted;
-      if (audio) audio.muted = state.muted;
+      if (state.muted) {
+        state.muted = false;
+        if (state.volume === 0) {
+          state.volume = state.lastNonZeroVolume || 0.5;
+          if (storage) {
+            try { storage.setItem(VOLUME_KEY, String(state.volume)); } catch { /* ignore */ }
+          }
+        }
+      } else {
+        state.muted = true;
+      }
+      applyAudioVolume();
       notify();
     }
 
@@ -397,16 +581,13 @@
       const track = currentTrack();
       if (track && audio && audio.src) {
         const resumeAt = state.currentTime;
-        const wasPlaying = state.playing;
-        audio.src = client.streamUrl(track.id);
-        if (resumeAt > 0) {
-          const onMeta = () => {
-            audio.removeEventListener('loadedmetadata', onMeta);
-            try { audio.currentTime = resumeAt; } catch { /* stream may be transcoded without seek */ }
-          };
-          audio.addEventListener('loadedmetadata', onMeta);
-        }
-        if (wasPlaying) audio.play()?.catch?.(() => {});
+        const wasPlaying = state.playing || !audio.paused;
+        loadCurrent(wasPlaying, { startAt: resumeAt, preserveScrobble: true });
+        return;
+      }
+      if (typeof client?.resolveStream === 'function') {
+        state.streamSpec = client.resolveStream(track);
+        state.isTranscoded = Boolean(state.streamSpec.isTranscoded);
       }
       notify();
     }
@@ -445,11 +626,14 @@
       const entries = saved?.entry || [];
       if (!Array.isArray(entries) || entries.length === 0) return;
       state.queue = entries.map(e => ({ ...e }));
+      state.originalQueue = entries.map(e => ({ ...e }));
       const idx = saved.current ? state.queue.findIndex(t => t.id === saved.current) : 0;
       state.index = idx >= 0 ? idx : 0;
       const track = currentTrack();
       state.duration = Number(track?.duration) || 0;
-      state.currentTime = Math.max(0, Math.floor(Number(saved.position || 0) / 1000));
+      const savedSec = Math.max(0, Math.floor(Number(saved.position || 0) / 1000));
+      state.currentTime = savedSec;
+      state.pendingResumeTime = savedSec;
       notify();
     }
 
@@ -475,19 +659,24 @@
         notify();
       });
       audio.addEventListener('loadedmetadata', () => {
-        if (Number.isFinite(audio.duration) && audio.duration > 0) {
+        if (!state.isTranscoded && Number.isFinite(audio.duration) && audio.duration > 0) {
           state.duration = audio.duration;
         }
         notify();
       });
       audio.addEventListener('timeupdate', () => {
-        state.currentTime = audio.currentTime || 0;
-        const dur = (Number.isFinite(audio.duration) && audio.duration > 0)
+        const pos = state.streamBaseOffset + (audio.currentTime || 0);
+        if (pos > state.lastTickTime) {
+          state.playedSeconds += (pos - state.lastTickTime);
+        }
+        state.lastTickTime = pos;
+        state.currentTime = pos;
+        const dur = (!state.isTranscoded && Number.isFinite(audio.duration) && audio.duration > 0)
           ? audio.duration
           : (Number(currentTrack()?.duration) || 0);
         if (dur > 0) state.duration = dur;
         const track = currentTrack();
-        if (track && !state.scrobbledCurrent && shouldSubmitScrobble(state.currentTime, dur)) {
+        if (track && !state.scrobbledCurrent && shouldSubmitScrobble(state.playedSeconds, dur)) {
           state.scrobbledCurrent = true;
           client?.scrobble?.(track.id, true)?.catch?.(() => {});
         }
@@ -497,8 +686,22 @@
         next(true);
       });
       audio.addEventListener('error', () => {
+        if (!audio.src) return;
+        const track = currentTrack();
+        const errCode = audio.error?.code || 0;
+        // Auto-retry once with a compatible server transcode when browser cannot decode the stream.
+        if (track && state.decodeRetryCount < 1 && (errCode === 3 || errCode === 4 || !state.isTranscoded)) {
+          state.decodeRetryCount += 1;
+          loadCurrent(true, { startAt: state.currentTime, forceFallback: true, preserveScrobble: true });
+          return;
+        }
         state.loading = false;
         state.playing = false;
+        if (track) {
+          reportErr(`Could not play "${track.title || 'track'}". Check your connection or try another quality.`);
+        } else if (state.activeRadio) {
+          reportErr(`Stream disconnected for ${state.activeRadio.name}.`);
+        }
         notify();
       });
     }
@@ -507,8 +710,8 @@
       const bind = (action, fn) => {
         try { navigatorObj.mediaSession.setActionHandler(action, fn); } catch { /* unsupported */ }
       };
-      bind('play', () => togglePlay());
-      bind('pause', () => togglePlay());
+      bind('play', () => play());
+      bind('pause', () => pause());
       bind('previoustrack', () => prev());
       bind('nexttrack', () => next(false));
       bind('seekto', details => { if (details?.seekTime !== undefined) seek(details.seekTime); });
@@ -516,6 +719,8 @@
 
     return {
       getSnapshot,
+      captureQueueState,
+      restoreQueueState,
       playTracks,
       playNext,
       enqueue,
@@ -524,6 +729,8 @@
       jumpTo,
       next,
       prev,
+      play,
+      pause,
       togglePlay,
       seek,
       toggleShuffle,

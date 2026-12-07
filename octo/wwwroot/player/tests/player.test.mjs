@@ -189,15 +189,202 @@ test('formatters and HTML/CSS wiring have zero external CDN loads and centralize
   assert.equal(App.fmtTime(245), '4:05');
   assert.equal(App.fmtTime(3665), '1:01:05');
   assert.equal(App.formatCodecBadge({ suffix: 'flac', bitDepth: 24, samplingRate: 96000, bitRate: 2800 }), 'FLAC · 24-bit / 96 kHz · 2800 kbps');
+  assert.equal(
+    App.formatCodecBadge({ suffix: 'flac', bitDepth: 24, samplingRate: 96000 }, { isTranscoded: true, format: 'mp3', label: 'MP3 128k' }),
+    'FLAC → MP3 128k',
+  );
   assert.equal(App.initials('Boards of Canada'), 'BO');
+  assert.equal(App.initials('Kestrel & The Glass Choir'), 'KT');
+  assert.equal(App.isSubsonicAuthError({ code: 40 }), true);
+  assert.equal(App.isSubsonicAuthError({ code: 44 }), true);
+  assert.equal(App.isSubsonicAuthError({ code: 0 }), false);
+  assert.equal(App.isSubsonicAuthError(new Error('network down')), false);
+  assert.deepEqual({ ...App.parseRouteHash('#/album/al-42') }, { name: 'album', id: 'al-42' });
+  assert.deepEqual({ ...App.parseRouteHash('#/search?q=kestrel') }, { name: 'search', q: 'kestrel' });
+  assert.deepEqual({ ...App.parseRouteHash('#/albums?sort=frequent') }, { name: 'albums', sort: 'frequent' });
 
   assert.match(indexHtml, /href="\/player\/player\.css"/);
   assert.match(indexHtml, /src="\/player\/subsonic\.js"/);
   assert.match(indexHtml, /src="\/player\/engine\.js"/);
   assert.match(indexHtml, /src="\/player\/app\.js"/);
+  assert.match(indexHtml, /id="btn-mobile-more"/);
+  assert.match(indexHtml, /id="imm-quality"/);
+  assert.match(indexHtml, /id="imm-repeat-one"/);
   assert.doesNotMatch(indexHtml, /https?:\/\//);
   assert.doesNotMatch(playerCss, /https?:\/\//);
   assert.match(playerCss, /--z-modal:\s*60/);
   assert.match(playerCss, /--z-toast:\s*70/);
   assert.match(playerCss, /@media \(max-width: 768px\)/);
+});
+
+test('fresh boot volume defaults to 0.85, perceptual volume & unmute-from-zero restore properly', () => {
+  const store = new Map();
+  const storage = {
+    getItem: k => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, v),
+    removeItem: k => store.delete(k),
+  };
+  const audio = {
+    src: '', paused: true, volume: 0, muted: false, currentTime: 0, duration: 200,
+    addEventListener() {}, removeEventListener() {}, removeAttribute() {}, load() {},
+    play() { return Promise.resolve(); }, pause() {},
+  };
+  const client = { isSignedIn: () => true, getQuality: () => ({ key: 'original', shortLabel: 'Original' }), streamUrl: id => `/rest/stream?id=${id}` };
+
+  const eng = Eng.createEngine({ audio, client, storage });
+  assert.equal(eng.getSnapshot().volume, 0.85);
+  assert.equal(eng.getSnapshot().muted, false);
+  assert.ok(Math.abs(audio.volume - Math.pow(0.85, 1.5)) < 1e-6);
+
+  // Dragging to 0 mutes, and unmuting restores lastNonZeroVolume (0.85)
+  eng.setVolume(0);
+  assert.equal(eng.getSnapshot().muted, true);
+  assert.equal(audio.volume, 0);
+  eng.toggleMute();
+  assert.equal(eng.getSnapshot().muted, false);
+  assert.equal(eng.getSnapshot().volume, 0.85);
+});
+
+test('codec negotiation handles Safari Opus->AAC fallback, non-native ALAC->FLAC, API-key tokenInfo, and enhanced lyrics', async () => {
+  const requests = [];
+  const safariCaps = { opus: false, ogg: false, flac: true, aac: true, mp3: true, wav: true };
+  const client = Sub.createClient({
+    codecCaps: safariCaps,
+    fetchImpl: async url => {
+      requests.push(url);
+      if (url.includes('/rest/tokenInfo?')) {
+        return { ok: true, status: 200, async json() { return { 'subsonic-response': { status: 'ok', tokenInfo: { username: 'listener1' } } }; } };
+      }
+      if (url.includes('/rest/getLyricsBySongId?')) {
+        return { ok: true, status: 200, async json() { return { 'subsonic-response': { status: 'ok', lyricsList: { structuredLyrics: [] } } }; } };
+      }
+      return { ok: true, status: 200, async json() { return { 'subsonic-response': { status: 'ok' } }; } };
+    },
+  });
+
+  await client.signIn({ mode: 'apiKey', apiKey: 'octo_secret_key' });
+  assert.equal(client.getSession().username, 'listener1');
+
+  // Original quality on ALAC auto-negotiates lossless FLAC
+  const alacUrl = client.streamUrl('s-alac', { track: { id: 's-alac', suffix: 'alac' } });
+  assert.match(alacUrl, /format=flac/);
+
+  // Opus 192k on Safari falls back transparently to AAC 192k
+  client.setQuality('opus-192');
+  const safariOpusUrl = client.streamUrl('s-flac', { track: { id: 's-flac', suffix: 'flac' }, timeOffset: 42 });
+  assert.match(safariOpusUrl, /format=aac/);
+  assert.match(safariOpusUrl, /maxBitRate=192/);
+  assert.match(safariOpusUrl, /timeOffset=42/);
+
+  // Enhanced lyrics param is forwarded
+  await client.getLyricsBySongId('s-flac');
+  assert.ok(requests.some(u => u.includes('/rest/getLyricsBySongId?') && u.includes('enhanced=true')));
+});
+
+test('engine handles transcoded timeOffset seeking, playNonce race, non-destructive shuffle, Undo, MediaSession, and honest scrobble gate', async () => {
+  const listeners = new Map();
+  let removedMetaCount = 0;
+  let lastMediaHandlers = {};
+  let lastPositionState = null;
+  const audio = {
+    src: '',
+    paused: true,
+    volume: 1,
+    muted: false,
+    currentTime: 0,
+    duration: NaN,
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = listeners.get(type) || [];
+      const idx = list.indexOf(fn);
+      if (idx >= 0) {
+        list.splice(idx, 1);
+        if (type === 'loadedmetadata') removedMetaCount += 1;
+      }
+    },
+    removeAttribute(attr) { if (attr === 'src') this.src = ''; },
+    emit(type) { for (const fn of [...(listeners.get(type) || [])]) fn(); },
+    load() {},
+    play() { this.paused = false; this.emit('play'); return Promise.resolve(); },
+    pause() { this.paused = true; this.emit('pause'); },
+  };
+  const navigatorObj = {
+    mediaSession: {
+      setActionHandler(action, fn) { lastMediaHandlers[action] = fn; },
+      setPositionState(pos) { lastPositionState = pos; },
+    },
+  };
+  const scrobbles = [];
+  let qKey = 'mp3-128';
+  const client = {
+    isSignedIn: () => true,
+    getQuality: () => Sub.QUALITY_PRESETS.find(q => q.key === qKey),
+    setQuality: k => { qKey = k; },
+    resolveStream: (track, _ov, force) => Sub.resolveStreamSpec(track, Sub.QUALITY_PRESETS.find(q => q.key === qKey), null, force),
+    streamUrl: (id, opts) => `/rest/stream?id=${id}&format=${qKey}&timeOffset=${opts?.timeOffset || 0}`,
+    coverArtUrl: id => `/rest/getCoverArt?id=${id}`,
+    scrobble: (id, sub) => { scrobbles.push({ id, sub }); return Promise.resolve(); },
+    savePlayQueue: () => Promise.resolve(),
+    getPlayQueue: async () => ({
+      current: 's2',
+      position: 45000,
+      entry: [
+        { id: 's1', title: 'One', duration: 200, suffix: 'flac' },
+        { id: 's2', title: 'Two', duration: 200, suffix: 'flac' },
+        { id: 's3', title: 'Three', duration: 200, suffix: 'flac' },
+      ],
+    }),
+  };
+
+  const eng = Eng.createEngine({ audio, client, navigatorObj });
+
+  // Saved queue cold-start restores position & resumes there on play()
+  await eng.restoreSavedQueue();
+  assert.equal(eng.getSnapshot().track.id, 's2');
+  assert.equal(eng.getSnapshot().currentTime, 45);
+  eng.play();
+  assert.match(audio.src, /id=s2/);
+  assert.match(audio.src, /timeOffset=45/);
+
+  // Transcoded seek restarts ffmpeg with timeOffset and reports offset + audio.currentTime
+  eng.seek(120);
+  assert.match(audio.src, /timeOffset=120/);
+  audio.currentTime = 5;
+  audio.emit('timeupdate');
+  assert.equal(eng.getSnapshot().currentTime, 125);
+  // Scrubbing to 120s and playing only 5s MUST NOT trigger a 50% scrobble!
+  assert.equal(scrobbles.filter(s => s.sub).length, 0);
+
+  // Separate MediaSession play and pause handlers
+  assert.equal(typeof lastMediaHandlers.play, 'function');
+  assert.equal(typeof lastMediaHandlers.pause, 'function');
+  lastMediaHandlers.pause();
+  assert.equal(audio.paused, true);
+  lastMediaHandlers.play();
+  assert.equal(audio.paused, false);
+  assert.ok(lastPositionState && lastPositionState.duration === 200);
+
+  // Switching to original quality cleans up loadedmetadata listener cleanly on next load
+  eng.setQuality('original');
+  assert.match(audio.src, /format=original/);
+  eng.next();
+  assert.ok(removedMetaCount >= 1);
+
+  // Non-destructive shuffle OFF restores original queue order anchored on current track
+  const beforeShuffle = eng.getSnapshot().queue.map(t => t.id);
+  eng.toggleShuffle();
+  assert.equal(eng.getSnapshot().shuffle, true);
+  eng.toggleShuffle();
+  assert.equal(eng.getSnapshot().shuffle, false);
+  assert.deepEqual(eng.getSnapshot().queue.map(t => t.id), beforeShuffle);
+
+  // Capture & restore queue state for Undo
+  const snapBeforeClear = eng.captureQueueState();
+  eng.clearQueue();
+  assert.equal(eng.getSnapshot().queue.length, 0);
+  eng.restoreQueueState(snapBeforeClear);
+  assert.equal(eng.getSnapshot().queue.length, 3);
 });

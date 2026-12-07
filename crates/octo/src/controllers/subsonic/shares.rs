@@ -20,6 +20,7 @@ use crate::http::routes::RouteSet;
 use crate::services::library_server::cover;
 use crate::services::library_server::media;
 use crate::services::library_server::query::{LibraryQuery, LibraryScope, SongItem};
+use crate::services::library_server::transcode::{self, TranscodeFormat};
 
 pub fn routes() -> RouteSet {
     RouteSet::new()
@@ -133,11 +134,43 @@ async fn share_stream(
     }
 
     let is_head = req.method() == Method::HEAD;
-    let wants_download = share.downloadable
-        && req.uri().query().is_some_and(|q| {
-            q.split('&')
-                .any(|pair| pair == "download=1" || pair == "download=true")
-        });
+    let query_str = req.uri().query().unwrap_or("");
+    let mut wants_download = false;
+    let mut requested_format: Option<TranscodeFormat> = None;
+    let mut time_offset: u64 = 0;
+    for pair in query_str.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "download" && (v == "1" || v == "true") {
+                wants_download = share.downloadable;
+            } else if k == "format" {
+                requested_format = TranscodeFormat::parse(v);
+            } else if k == "timeOffset"
+                && let Ok(secs) = v.parse::<u64>()
+            {
+                time_offset = secs;
+            }
+        }
+    }
+
+    if !wants_download && let Some(fmt) = requested_format {
+        return match transcode::stream_transcoded(
+            &resolved.path,
+            fmt,
+            fmt.default_kbps(),
+            time_offset,
+            is_head,
+        )
+        .await
+        {
+            Ok(resp) => resp,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND.into_response(),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                StatusCode::SERVICE_UNAVAILABLE.into_response()
+            }
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+    }
+
     let download_name = if wants_download {
         let fallback = format!("{}.{}", resolved.song.title, resolved.song.suffix);
         let name = resolved
@@ -367,14 +400,14 @@ fn render_player_page(
         let dl_link = if downloadable {
             let sid = escape_html(&song.id);
             format!(
-                r#"<a class="dl" href="/share/{share_id_esc}/stream/{sid}?download=1" title="Download" onclick="event.stopPropagation()">Download</a>"#
+                r#"<a class="dl-btn" href="/share/{share_id_esc}/stream/{sid}?download=1" title="Download track" aria-label="Download {t}" onclick="event.stopPropagation()"><svg class="ic" viewBox="0 0 256 256"><path d="M224,144v64a8,8,0,0,1-8,8H40a8,8,0,0,1-8-8V144a8,8,0,0,1,16,0v56H208V144a8,8,0,0,1,16,0Zm-101.66,5.66a8,8,0,0,0,11.32,0l40-40a8,8,0,0,0-11.32-11.32L136,124.69V32a8,8,0,0,0-16,0v92.69L93.66,98.34a8,8,0,0,0-11.32,11.32Z"/></svg></a>"#
             )
         } else {
             String::new()
         };
         rows_html.push_str(&format!(
-            r#"<li class="track" data-index="{idx}">
-  <span class="num">{}</span>
+            r#"<li class="track" data-index="{idx}" tabindex="0" role="button">
+  <span class="num" data-num="{num}">{num}</span>
   <span class="meta">
     <span class="t-title">{t}</span>
     <span class="t-artist">{a}</span>
@@ -382,112 +415,160 @@ fn render_player_page(
   {dl_link}
   <span class="dur">{dur}</span>
 </li>"#,
-            idx + 1
+            num = idx + 1
         ));
     }
 
-    let art_inner = match songs.first() {
-        Some(s) => {
-            let first_cover = format!("/share/{share_id_esc}/cover/{}", escape_html(&s.id));
-            format!(
-                r#"<img id="coverImg" src="{first_cover}" alt="" onerror="this.style.display='none';document.getElementById('artFallback').style.display='block'">
+    let first_cover_opt = songs
+        .first()
+        .map(|s| format!("/share/{share_id_esc}/cover/{}", escape_html(&s.id)));
+    let og_image = first_cover_opt
+        .as_deref()
+        .map(|url| format!(r#"<meta property="og:image" content="{url}">"#))
+        .unwrap_or_default();
+    let art_inner = match first_cover_opt.as_deref() {
+        Some(first_cover) => format!(
+            r#"<img id="coverImg" src="{first_cover}" alt="" onerror="this.style.display='none';document.getElementById('artFallback').style.display='block'">
       <span id="artFallback" style="display:none">&#9835;</span>"#
-            )
-        }
+        ),
         None => r#"<span id="artFallback">&#9835;</span>"#.to_string(),
     };
+    let og_desc = escape_html(&format!("Shared by {owner} · {subtitle}"));
 
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta property="og:type" content="music.playlist">
+<meta property="og:title" content="{title_esc}">
+<meta property="og:description" content="{og_desc}">
+{og_image}
 <title>{title_esc} | Octo Share</title>
+<link rel="icon" type="image/png" href="/Assets/octo_logo.png">
+<link rel="stylesheet" href="/fonts/inter.css">
 <style>
 :root {{
   color-scheme: dark;
   --accent: #34d6cb;
-  --accent-soft: rgba(52, 214, 203, 0.15);
-  --surface: rgba(16, 18, 23, 0.78);
+  --accent-bright: #52e5db;
+  --accent-soft: rgba(52, 214, 203, 0.14);
   --border: rgba(255, 255, 255, 0.09);
-  --text: #ffffff;
-  --muted: rgba(255, 255, 255, 0.64);
+  --text: #f3f6fa;
+  --muted: rgba(255, 255, 255, 0.62);
 }}
 * {{ box-sizing: border-box; }}
 body {{
-  margin: 0; min-height: 100vh; padding: 28px 18px 48px;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  margin: 0; min-height: 100vh; padding: 28px 18px 52px;
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   color: var(--text);
   background:
-    radial-gradient(50% 42% at 50% 10%, rgba(52, 214, 203, 0.20), transparent 72%),
-    radial-gradient(40% 40% at 85% 22%, rgba(96, 178, 255, 0.14), transparent 68%),
+    radial-gradient(52% 40% at 50% 8%, rgba(52, 214, 203, 0.18), transparent 72%),
+    radial-gradient(40% 38% at 86% 20%, rgba(96, 178, 255, 0.12), transparent 68%),
     #080a0d;
 }}
+.ic {{ width: 18px; height: 18px; fill: currentColor; display: block; flex-shrink: 0; }}
 .shell {{
   max-width: 720px; margin: 0 auto; border-radius: 22px; overflow: hidden;
-  background: linear-gradient(145deg, rgba(19, 21, 26, 0.86), rgba(11, 13, 16, 0.92));
+  background: linear-gradient(145deg, rgba(19, 21, 26, 0.86), rgba(11, 13, 16, 0.94));
   border: 1px solid var(--border);
   backdrop-filter: blur(28px) saturate(180%); -webkit-backdrop-filter: blur(28px) saturate(180%);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 32px 90px rgba(0, 0, 0, 0.68);
 }}
 .hero {{
-  display: flex; gap: 22px; padding: 28px; align-items: center;
+  display: flex; gap: 22px; padding: 26px 28px; align-items: center;
   border-bottom: 1px solid var(--border);
 }}
 .art {{
   width: 128px; height: 128px; border-radius: 16px; flex-shrink: 0;
-  background: linear-gradient(135deg, rgba(52, 214, 203, 0.24), rgba(96, 178, 255, 0.24));
+  background: linear-gradient(135deg, rgba(52, 214, 203, 0.22), rgba(96, 178, 255, 0.22));
   border: 1.5px solid rgba(255, 255, 255, 0.14); overflow: hidden;
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
   display: grid; place-items: center; font-size: 38px; color: rgba(255,255,255,0.75);
 }}
 .art img {{ width: 100%; height: 100%; object-fit: cover; display: block; }}
 .hero-info {{ min-width: 0; flex: 1; }}
-.eyebrow {{ font-size: 12px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--accent); font-weight: 650; }}
-h1 {{ margin: 6px 0; font-size: 26px; line-height: 1.2; font-weight: 700; overflow-wrap: anywhere; }}
-.sub {{ color: var(--muted); font-size: 14px; }}
+.hero-top {{ display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 6px; }}
+.eyebrow {{ font-size: 11.5px; letter-spacing: 0.11em; text-transform: uppercase; color: var(--accent); font-weight: 700; }}
+.brand-pill {{
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px 4px 6px;
+  border-radius: 999px; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08);
+  font-size: 11.5px; font-weight: 700; color: rgba(255,255,255,0.78); flex-shrink: 0;
+}}
+.brand-pill img {{ width: 16px; height: 16px; border-radius: 4px; display: block; }}
+h1 {{ margin: 0 0 6px; font-size: 26px; line-height: 1.18; font-weight: 800; letter-spacing: -0.02em; overflow-wrap: anywhere; }}
+.sub {{ color: var(--muted); font-size: 13.5px; }}
 .player {{
-  padding: 20px 26px; background: rgba(0, 0, 0, 0.22); border-bottom: 1px solid var(--border);
+  padding: 20px 26px 22px; background: rgba(0, 0, 0, 0.24); border-bottom: 1px solid var(--border);
 }}
 .now {{ display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 12px; }}
-.now-title {{ font-weight: 600; font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
-.now-time {{ font-variant-numeric: tabular-nums; font-size: 13px; color: var(--muted); flex-shrink: 0; }}
-.seek {{
-  width: 100%; accent-color: var(--accent); cursor: pointer; height: 6px; margin: 0 0 14px;
+.now-title {{ font-weight: 650; font-size: 14.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
+.now-time {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; font-size: 12px; color: var(--muted); flex-shrink: 0; }}
+.range {{
+  -webkit-appearance: none; appearance: none; width: 100%; height: 4px; border-radius: 999px;
+  background: linear-gradient(to right, var(--accent) 0%, var(--accent) var(--pct, 0%), rgba(255,255,255,0.14) var(--pct, 0%), rgba(255,255,255,0.14) 100%);
+  cursor: pointer; outline: none; margin: 0 0 16px;
 }}
+.range::-webkit-slider-thumb {{
+  -webkit-appearance: none; width: 12px; height: 12px; border-radius: 50%; background: #ffffff;
+  box-shadow: 0 0 8px rgba(0,0,0,0.6); transition: transform 120ms ease;
+}}
+.range:hover::-webkit-slider-thumb {{ transform: scale(1.2); }}
+.range::-moz-range-thumb {{
+  width: 12px; height: 12px; border: 0; border-radius: 50%; background: #ffffff;
+}}
+.controls-row {{ display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }}
 .controls {{ display: flex; align-items: center; gap: 10px; }}
-button {{
-  appearance: none; border: 1px solid var(--border); background: rgba(255,255,255,0.07);
-  color: var(--text); border-radius: 999px; padding: 9px 16px; font-size: 14px; font-weight: 600;
-  cursor: pointer; transition: background 120ms ease, transform 120ms ease;
+.vol-wrap {{ display: flex; align-items: center; gap: 8px; width: 136px; }}
+.vol-wrap .range {{ margin: 0; flex: 1; }}
+button.ctl {{
+  appearance: none; width: 38px; height: 38px; border-radius: 50%; border: 1px solid var(--border);
+  background: rgba(255,255,255,0.06); color: var(--text); display: inline-flex; align-items: center;
+  justify-content: center; cursor: pointer; transition: background 120ms ease, transform 120ms ease;
 }}
-button:hover {{ background: rgba(255,255,255,0.14); }}
-button.primary {{
-  background: #ededed; color: #141619; border-color: transparent; padding: 9px 24px; font-weight: 700;
-  box-shadow: 0 0 0 1px rgba(0,0,0,0.5), 0 0 18px rgba(255,255,255,0.14), inset 0 1px 0.5px rgba(255,255,255,0.95);
+button.ctl:hover {{ background: rgba(255,255,255,0.13); }}
+button.ctl:focus-visible, li.track:focus-visible, a.dl-btn:focus-visible {{
+  outline: 2px solid var(--accent-bright); outline-offset: 2px;
 }}
-button.primary:hover {{ background: #ffffff; }}
+button.ctl.primary {{
+  width: 44px; height: 44px; background: #ededed; color: #141619; border-color: transparent;
+  box-shadow: 0 0 0 1px rgba(0,0,0,0.45), 0 0 20px rgba(255,255,255,0.14), inset 0 1px 0.5px rgba(255,255,255,0.95);
+}}
+button.ctl.primary:hover {{ background: #ffffff; transform: scale(1.04); }}
+button.ctl.primary.loading {{ opacity: 0.7; }}
+.err-banner {{
+  margin-top: 12px; padding: 10px 13px; border-radius: 10px; font-size: 13px; color: #fecaca;
+  background: rgba(248, 113, 113, 0.12); border: 1px solid rgba(248, 113, 113, 0.35);
+}}
 ul.tracks {{ list-style: none; margin: 0; padding: 10px 12px 14px; }}
 li.track {{
   display: flex; align-items: center; gap: 14px; padding: 11px 14px; border-radius: 12px;
   cursor: pointer; transition: background 120ms ease;
 }}
-li.track:hover {{ background: rgba(255,255,255,0.06); }}
+li.track:hover {{ background: rgba(255,255,255,0.055); }}
 li.track.active {{ background: var(--accent-soft); box-shadow: inset 0 0 0 1px rgba(52, 214, 203, 0.30); }}
-.num {{ width: 22px; text-align: right; color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }}
+.num {{ width: 22px; text-align: right; color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; flex-shrink: 0; }}
+li.track.active .num {{ color: var(--accent-bright); font-weight: 700; }}
 .meta {{ flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }}
-.t-title {{ font-size: 15px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
-.t-artist {{ font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
-.dur {{ color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }}
-a.dl {{
-  font-size: 12px; color: var(--accent); text-decoration: none; padding: 4px 11px; font-weight: 600;
-  border-radius: 999px; border: 1px solid rgba(52, 214, 203, 0.35);
+.t-title {{ font-size: 14.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
+li.track.active .t-title {{ color: var(--accent-bright); }}
+.t-artist {{ font-size: 12.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
+.dur {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; flex-shrink: 0; }}
+a.dl-btn {{
+  width: 32px; height: 32px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
+  color: var(--muted); text-decoration: none; border: 1px solid transparent; flex-shrink: 0;
+  transition: color 120ms ease, background 120ms ease, border-color 120ms ease;
 }}
-a.dl:hover {{ background: var(--accent-soft); }}
+a.dl-btn:hover {{ color: var(--accent-bright); background: var(--accent-soft); border-color: rgba(52, 214, 203, 0.30); }}
 @media (max-width: 560px) {{
-  .hero {{ flex-direction: column; text-align: center; }}
+  body {{ padding: 14px 12px 36px; }}
+  .hero {{ flex-direction: column; text-align: center; padding: 22px 20px; }}
+  .hero-top {{ justify-content: center; flex-wrap: wrap; }}
   .art {{ width: 148px; height: 148px; }}
+  .vol-wrap {{ display: none; }}
+  .controls-row {{ justify-content: center; }}
 }}
 </style>
 </head>
@@ -498,7 +579,10 @@ a.dl:hover {{ background: var(--accent-soft); }}
       {art_inner}
     </div>
     <div class="hero-info">
-      <div class="eyebrow">Shared by {owner_esc}</div>
+      <div class="hero-top">
+        <div class="eyebrow">Shared by {owner_esc}</div>
+        <span class="brand-pill"><img src="/Assets/octo_logo.png" alt="">Octo</span>
+      </div>
       <h1>{title_esc}</h1>
       <div class="sub">{subtitle}</div>
     </div>
@@ -508,48 +592,125 @@ a.dl:hover {{ background: var(--accent-soft); }}
       <div class="now-title" id="nowTitle">Ready to play</div>
       <div class="now-time" id="nowTime">0:00 / 0:00</div>
     </div>
-    <input class="seek" id="seekBar" type="range" min="0" max="100" value="0" step="0.1" aria-label="Seek">
-    <div class="controls">
-      <button type="button" id="prevBtn">Prev</button>
-      <button type="button" class="primary" id="playBtn">Play</button>
-      <button type="button" id="nextBtn">Next</button>
+    <input class="range" id="seekBar" type="range" min="0" max="100" value="0" step="0.1" aria-label="Seek">
+    <div class="controls-row">
+      <div class="controls">
+        <button type="button" class="ctl" id="prevBtn" aria-label="Previous track">
+          <svg class="ic" viewBox="0 0 256 256"><path d="M208,47.88V208.12a16,16,0,0,1-24.43,13.43L64,146.77V216a8,8,0,0,1-16,0V40a8,8,0,0,1,16,0v69.23L183.57,34.45A15.95,15.95,0,0,1,208,47.88Z"/></svg>
+        </button>
+        <button type="button" class="ctl primary" id="playBtn" aria-label="Play">
+          <svg class="ic" id="playIcon" viewBox="0 0 256 256"><path d="M240,128a15.74,15.74,0,0,1-7.6,13.51L88.32,229.65a16,16,0,0,1-16.2.3A15.86,15.86,0,0,1,64,216.13V39.87a15.86,15.86,0,0,1,8.12-13.82,16,16,0,0,1,16.2.3L232.4,114.49A15.74,15.74,0,0,1,240,128Z"/></svg>
+        </button>
+        <button type="button" class="ctl" id="nextBtn" aria-label="Next track">
+          <svg class="ic" viewBox="0 0 256 256"><path d="M208,40V216a8,8,0,0,1-16,0V146.77L72.43,221.55A15.95,15.95,0,0,1,48,208.12V47.88A15.95,15.95,0,0,1,72.43,34.45L192,109.23V40a8,8,0,0,1,16,0Z"/></svg>
+        </button>
+      </div>
+      <div class="vol-wrap">
+        <button type="button" class="ctl" id="muteBtn" aria-label="Mute" style="width:32px;height:32px">
+          <svg class="ic" id="volIcon" viewBox="0 0 256 256"><path d="M155.51,24.81a8,8,0,0,0-8.42.88L77.25,80H32A16,16,0,0,0,16,96v64a16,16,0,0,0,16,16H77.25l69.84,54.31A8,8,0,0,0,160,224V32A8,8,0,0,0,155.51,24.81ZM197.6,102.07a8,8,0,1,0-11.2,11.42,20,20,0,0,1,0,29,8,8,0,1,0,11.2,11.42,36,36,0,0,0,0-51.86Z"/></svg>
+        </button>
+        <input class="range" id="volBar" type="range" min="0" max="1" step="0.02" value="0.85" aria-label="Volume">
+      </div>
     </div>
+    <div class="err-banner" id="errBanner" hidden></div>
     <audio id="audio" preload="metadata"></audio>
   </section>
   <ul class="tracks" id="trackList">{rows_html}</ul>
 </main>
 <script>
 const TRACKS = {tracks_json};
+const PLAY_PATH = 'M240,128a15.74,15.74,0,0,1-7.6,13.51L88.32,229.65a16,16,0,0,1-16.2.3A15.86,15.86,0,0,1,64,216.13V39.87a15.86,15.86,0,0,1,8.12-13.82,16,16,0,0,1,16.2.3L232.4,114.49A15.74,15.74,0,0,1,240,128Z';
+const PAUSE_PATH = 'M216,48V208a16,16,0,0,1-16,16H160a16,16,0,0,1-16-16V48a16,16,0,0,1,16-16h40A16,16,0,0,1,216,48ZM96,32H56A16,16,0,0,0,40,48V208a16,16,0,0,0,16,16H96a16,16,0,0,0,16-16V48A16,16,0,0,0,96,32Z';
+const VOL_ON = 'M155.51,24.81a8,8,0,0,0-8.42.88L77.25,80H32A16,16,0,0,0,16,96v64a16,16,0,0,0,16,16H77.25l69.84,54.31A8,8,0,0,0,160,224V32A8,8,0,0,0,155.51,24.81ZM197.6,102.07a8,8,0,1,0-11.2,11.42,20,20,0,0,1,0,29,8,8,0,1,0,11.2,11.42,36,36,0,0,0,0-51.86Z';
+const VOL_OFF = 'M155.51,24.81a8,8,0,0,0-8.42.88L77.25,80H32A16,16,0,0,0,16,96v64a16,16,0,0,0,16,16H77.25l69.84,54.31A8,8,0,0,0,160,224V32A8,8,0,0,0,155.51,24.81ZM245.66,154.34a8,8,0,0,1-11.32,11.32L216,147.31l-18.34,18.35a8,8,0,0,1-11.32-11.32L204.69,136l-18.35-18.34a8,8,0,0,1,11.32-11.32L216,124.69l18.34-18.35a8,8,0,0,1,11.32,11.32L227.31,136Z';
+
 const audio = document.getElementById('audio');
 const playBtn = document.getElementById('playBtn');
+const playIcon = document.getElementById('playIcon');
 const prevBtn = document.getElementById('prevBtn');
 const nextBtn = document.getElementById('nextBtn');
+const muteBtn = document.getElementById('muteBtn');
+const volIcon = document.getElementById('volIcon');
+const volBar = document.getElementById('volBar');
 const seekBar = document.getElementById('seekBar');
 const nowTitle = document.getElementById('nowTitle');
 const nowTime = document.getElementById('nowTime');
+const errBanner = document.getElementById('errBanner');
 const coverImg = document.getElementById('coverImg');
 const artFallback = document.getElementById('artFallback');
 const rows = Array.from(document.querySelectorAll('li.track'));
-let current = 0;
 
+let current = 0;
+let usingFallback = false;
+let baseOffset = 0;
+let isSeeking = false;
+let lastVol = 0.85;
+
+function setIcon(svgEl, d) {{ svgEl.innerHTML = '<path d="' + d + '"/>'; }}
 function fmt(sec) {{
   const s = Math.max(0, Math.floor(sec || 0));
   return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
 }}
-function load(index, autoplay) {{
+function applyVol(v) {{
+  const clamped = Math.max(0, Math.min(1, Number(v)));
+  if (clamped > 0) lastVol = clamped;
+  audio.muted = clamped === 0;
+  audio.volume = Math.pow(clamped, 1.5);
+  volBar.value = String(clamped);
+  volBar.style.setProperty('--pct', Math.round(clamped * 100) + '%');
+  setIcon(volIcon, clamped === 0 ? VOL_OFF : VOL_ON);
+}}
+applyVol(0.85);
+
+function showError(msg) {{
+  errBanner.hidden = !msg;
+  errBanner.textContent = msg || '';
+}}
+
+function syncMediaSession(t) {{
+  if (!('mediaSession' in navigator) || !t) return;
+  try {{
+    navigator.mediaSession.metadata = new MediaMetadata({{
+      title: t.title || 'Shared Track',
+      artist: t.artist || '',
+      album: t.album || '',
+      artwork: t.coverUrl ? [{{ src: t.coverUrl, sizes: '600x600', type: 'image/jpeg' }}] : [],
+    }});
+    navigator.mediaSession.playbackState = audio.paused ? 'paused' : 'playing';
+  }} catch (e) {{}}
+}}
+
+function load(index, autoplay, opts) {{
   if (!TRACKS.length) return;
+  const o = opts || {{}};
   current = ((index % TRACKS.length) + TRACKS.length) % TRACKS.length;
   const t = TRACKS[current];
-  audio.src = t.streamUrl;
-  nowTitle.textContent = t.title + (t.artist ? ' - ' + t.artist : '');
-  nowTime.textContent = '0:00 / ' + fmt(t.duration);
-  seekBar.value = '0';
-  coverImg.style.display = 'block';
-  artFallback.style.display = 'none';
-  coverImg.src = t.coverUrl;
+  usingFallback = Boolean(o.fallback);
+  baseOffset = usingFallback ? Math.max(0, Math.floor(o.startAt || 0)) : 0;
+  let url = t.streamUrl;
+  if (usingFallback) {{
+    url += '?format=mp3' + (baseOffset > 0 ? '&timeOffset=' + baseOffset : '');
+  }}
+  showError('');
+  audio.src = url;
+  nowTitle.textContent = t.title + (t.artist ? ' · ' + t.artist : '');
+  nowTime.textContent = fmt(baseOffset) + ' / ' + fmt(t.duration);
+  const startPct = t.duration > 0 ? Math.min(100, (baseOffset / t.duration) * 100) : 0;
+  seekBar.value = String(startPct);
+  seekBar.style.setProperty('--pct', startPct.toFixed(2) + '%');
+  if (coverImg && artFallback) {{
+    coverImg.style.display = 'block';
+    artFallback.style.display = 'none';
+    coverImg.src = t.coverUrl;
+  }}
   rows.forEach((r, i) => r.classList.toggle('active', i === current));
-  if (autoplay) audio.play().catch(() => {{}});
+  syncMediaSession(t);
+  if (autoplay) {{
+    playBtn.classList.add('loading');
+    audio.play().catch(() => {{ playBtn.classList.remove('loading'); }});
+  }}
 }}
+
 playBtn.addEventListener('click', () => {{
   if (!TRACKS.length) return;
   if (!audio.src) {{ load(0, true); return; }}
@@ -557,20 +718,85 @@ playBtn.addEventListener('click', () => {{
 }});
 prevBtn.addEventListener('click', () => load(current - 1, true));
 nextBtn.addEventListener('click', () => load(current + 1, true));
-rows.forEach((row) => row.addEventListener('click', () => load(Number(row.dataset.index || 0), true)));
-audio.addEventListener('play', () => {{ playBtn.textContent = 'Pause'; }});
-audio.addEventListener('pause', () => {{ playBtn.textContent = 'Play'; }});
-audio.addEventListener('ended', () => {{ if (current + 1 < TRACKS.length) load(current + 1, true); }});
-audio.addEventListener('timeupdate', () => {{
-  const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : (TRACKS[current]?.duration || 0);
-  if (dur > 0) seekBar.value = String((audio.currentTime / dur) * 100);
-  nowTime.textContent = fmt(audio.currentTime) + ' / ' + fmt(dur);
+muteBtn.addEventListener('click', () => applyVol(audio.muted || Number(volBar.value) === 0 ? (lastVol || 0.85) : 0));
+volBar.addEventListener('input', () => applyVol(volBar.value));
+
+rows.forEach((row) => {{
+  row.addEventListener('click', () => load(Number(row.dataset.index || 0), true));
+  row.addEventListener('keydown', (ev) => {{
+    if (ev.key === 'Enter' || ev.key === ' ') {{ ev.preventDefault(); load(Number(row.dataset.index || 0), true); }}
+  }});
 }});
+
+audio.addEventListener('play', () => {{
+  playBtn.classList.remove('loading');
+  playBtn.setAttribute('aria-label', 'Pause');
+  setIcon(playIcon, PAUSE_PATH);
+  syncMediaSession(TRACKS[current]);
+}});
+audio.addEventListener('pause', () => {{
+  playBtn.classList.remove('loading');
+  playBtn.setAttribute('aria-label', 'Play');
+  setIcon(playIcon, PLAY_PATH);
+  syncMediaSession(TRACKS[current]);
+}});
+audio.addEventListener('waiting', () => playBtn.classList.add('loading'));
+audio.addEventListener('playing', () => playBtn.classList.remove('loading'));
+audio.addEventListener('ended', () => {{ if (current + 1 < TRACKS.length) load(current + 1, true); }});
+audio.addEventListener('error', () => {{
+  if (!audio.src) return;
+  if (!usingFallback) {{
+    load(current, true, {{ fallback: true, startAt: baseOffset + (audio.currentTime || 0) }});
+    return;
+  }}
+  playBtn.classList.remove('loading');
+  showError('Could not play this track in your browser. Try downloading it or refreshing the page.');
+}});
+audio.addEventListener('timeupdate', () => {{
+  if (isSeeking) return;
+  const dur = (!usingFallback && Number.isFinite(audio.duration) && audio.duration > 0)
+    ? audio.duration : (TRACKS[current]?.duration || 0);
+  const pos = baseOffset + (audio.currentTime || 0);
+  const pct = dur > 0 ? Math.min(100, (pos / dur) * 100) : 0;
+  seekBar.value = String(pct);
+  seekBar.style.setProperty('--pct', pct.toFixed(2) + '%');
+  nowTime.textContent = fmt(pos) + ' / ' + fmt(dur);
+}});
+
 seekBar.addEventListener('input', () => {{
-  if (Number.isFinite(audio.duration) && audio.duration > 0) {{
-    audio.currentTime = (Number(seekBar.value) / 100) * audio.duration;
+  isSeeking = true;
+  const dur = (!usingFallback && Number.isFinite(audio.duration) && audio.duration > 0)
+    ? audio.duration : (TRACKS[current]?.duration || 0);
+  const pct = Math.max(0, Math.min(100, Number(seekBar.value) || 0));
+  seekBar.style.setProperty('--pct', pct.toFixed(2) + '%');
+  if (dur > 0) nowTime.textContent = fmt((pct / 100) * dur) + ' / ' + fmt(dur);
+}});
+seekBar.addEventListener('change', () => {{
+  isSeeking = false;
+  const dur = (!usingFallback && Number.isFinite(audio.duration) && audio.duration > 0)
+    ? audio.duration : (TRACKS[current]?.duration || 0);
+  if (dur <= 0) return;
+  const target = (Number(seekBar.value) / 100) * dur;
+  if (usingFallback) {{
+    load(current, !audio.paused, {{ fallback: true, startAt: target }});
+  }} else {{
+    audio.currentTime = target;
   }}
 }});
+
+document.addEventListener('keydown', (ev) => {{
+  const tag = (ev.target && ev.target.tagName || '').toLowerCase();
+  if (tag === 'input' || tag === 'button' || tag === 'a') return;
+  if (ev.key === ' ') {{ ev.preventDefault(); playBtn.click(); }}
+}});
+if ('mediaSession' in navigator && navigator.mediaSession.setActionHandler) {{
+  try {{
+    navigator.mediaSession.setActionHandler('play', () => audio.play().catch(() => {{}}));
+    navigator.mediaSession.setActionHandler('pause', () => audio.pause());
+    navigator.mediaSession.setActionHandler('previoustrack', () => load(current - 1, true));
+    navigator.mediaSession.setActionHandler('nexttrack', () => load(current + 1, true));
+  }} catch (e) {{}}
+}}
 if (TRACKS.length) load(0, false);
 </script>
 </body>

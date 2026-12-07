@@ -15,6 +15,76 @@
     { key: 'mp3-128', label: 'MP3 128 kbps (Data saver)', shortLabel: 'MP3 128k', format: 'mp3', maxBitRate: 128 },
   ];
 
+  // Formats browsers generally cannot decode natively without server-side transcoding.
+  const NON_NATIVE_SUFFIXES = new Set(['alac', 'ape', 'wv', 'dsf', 'dff', 'aiff', 'aif', 'wma', 'mpc', 'shn', 'tta']);
+
+  function detectBrowserCodecs(audioFactory) {
+    let el = null;
+    try {
+      if (typeof audioFactory === 'function') el = audioFactory();
+      else if (typeof document !== 'undefined' && document.createElement) el = document.createElement('audio');
+    } catch { /* ignore */ }
+    if (!el || typeof el.canPlayType !== 'function') {
+      return { opus: true, ogg: true, flac: true, aac: true, mp3: true, wav: true };
+    }
+    const can = mime => {
+      try { return el.canPlayType(mime) !== ''; } catch { return false; }
+    };
+    return {
+      opus: can('audio/ogg; codecs="opus"'),
+      ogg: can('audio/ogg; codecs="vorbis"'),
+      flac: can('audio/flac') || can('audio/x-flac'),
+      aac: can('audio/mp4; codecs="mp4a.40.2"') || can('audio/aac'),
+      mp3: can('audio/mpeg'),
+      wav: can('audio/wav'),
+    };
+  }
+
+  function resolveStreamSpec(track, quality, caps = null, forceFallback = false) {
+    const c = caps || { opus: true, ogg: true, flac: true, aac: true, mp3: true, wav: true };
+    const q = quality || QUALITY_PRESETS[0];
+    const suffix = String(track?.suffix || '').trim().toLowerCase();
+
+    if (forceFallback) {
+      const fmt = c.mp3 ? 'mp3' : (c.aac ? 'aac' : 'mp3');
+      const rate = q.maxBitRate > 0 ? q.maxBitRate : 320;
+      return { format: fmt, maxBitRate: rate, isTranscoded: true, label: `${fmt.toUpperCase()} ${rate}k` };
+    }
+
+    if (q.format && q.format !== 'raw') {
+      let fmt = q.format;
+      // Safari/iOS cannot decode Ogg/Opus containers; negotiate AAC/MP3 transparently.
+      if (fmt === 'opus' && !c.opus) {
+        fmt = c.aac ? 'aac' : 'mp3';
+      } else if (fmt === 'ogg' && !c.ogg) {
+        fmt = c.aac ? 'aac' : 'mp3';
+      }
+      return {
+        format: fmt,
+        maxBitRate: q.maxBitRate || 0,
+        isTranscoded: true,
+        label: q.maxBitRate > 0 ? `${fmt.toUpperCase()} ${q.maxBitRate}k` : fmt.toUpperCase(),
+      };
+    }
+
+    // Original quality: auto-negotiate lossless FLAC (or AAC/MP3) when source codec is unsupported.
+    const needsTranscode = Boolean(suffix) && (
+      NON_NATIVE_SUFFIXES.has(suffix)
+      || ((suffix === 'opus' || suffix === 'oga') && !c.opus)
+      || (suffix === 'ogg' && !c.ogg)
+      || (suffix === 'flac' && !c.flac)
+    );
+    if (needsTranscode) {
+      if (c.flac) {
+        return { format: 'flac', maxBitRate: 0, isTranscoded: true, label: 'FLAC (Lossless)' };
+      }
+      const fmt = c.aac ? 'aac' : 'mp3';
+      return { format: fmt, maxBitRate: 320, isTranscoded: true, label: `${fmt.toUpperCase()} 320k` };
+    }
+
+    return { format: 'raw', maxBitRate: 0, isTranscoded: false, label: 'Original' };
+  }
+
   // Compact RFC 1321 MD5 implementation (UTF-8 safe, zero external dependencies).
   function md5Hex(input) {
     const bytes = new TextEncoder().encode(String(input ?? ''));
@@ -149,8 +219,9 @@
     return `${prefix}/rest/${endpoint}?${search.toString()}`;
   }
 
-  function createClient({ fetchImpl, storage, baseOrigin = '' } = {}) {
+  function createClient({ fetchImpl, storage, baseOrigin = '', codecCaps = null } = {}) {
     const doFetch = fetchImpl || (typeof fetch !== 'undefined' ? fetch.bind(globalThis) : null);
+    const caps = codecCaps || detectBrowserCodecs();
     let session = null;
     let qualityKey = 'original';
 
@@ -217,9 +288,13 @@
       const env = await call('ping', {}, candidate);
       let resolvedUsername = candidate.username || '';
       if (!resolvedUsername && candidate.mode === 'apiKey') {
-        // Resolve the real username for display via getUser (or fall back to 'API Key')
-        const userEnv = await call('getUser', {}, candidate).catch(() => null);
-        resolvedUsername = userEnv?.user?.username || 'API Key';
+        // Prefer OpenSubsonic `tokenInfo` (works for all listeners), falling back to `getUser`.
+        const tokEnv = await call('tokenInfo', {}, candidate).catch(() => null);
+        resolvedUsername = tokEnv?.tokenInfo?.username || '';
+        if (!resolvedUsername) {
+          const userEnv = await call('getUser', {}, candidate).catch(() => null);
+          resolvedUsername = userEnv?.user?.username || 'API Key';
+        }
       }
       const saved = { ...candidate, username: resolvedUsername || 'Listener' };
       persistSession(saved);
@@ -235,12 +310,30 @@
       return buildRestUrl(baseOrigin, 'getCoverArt', session, { id, size });
     }
 
-    function streamUrl(id, qualityOverride = null) {
-      if (!id || !session) return '';
+    function resolveStream(track = null, qualityOverride = null, forceFallback = false) {
       const q = qualityOverride ? qualityByKey(qualityOverride) : qualityByKey(qualityKey);
+      return resolveStreamSpec(track, q, caps, forceFallback);
+    }
+
+    function streamUrl(id, qualityOrOpts = null) {
+      if (!id || !session) return '';
+      let qualityOverride = null;
+      let timeOffset = 0;
+      let track = null;
+      let forceFallback = false;
+      if (typeof qualityOrOpts === 'string') {
+        qualityOverride = qualityOrOpts;
+      } else if (qualityOrOpts && typeof qualityOrOpts === 'object') {
+        qualityOverride = qualityOrOpts.quality || null;
+        timeOffset = Math.max(0, Math.floor(Number(qualityOrOpts.timeOffset) || 0));
+        track = qualityOrOpts.track || null;
+        forceFallback = Boolean(qualityOrOpts.forceFallback);
+      }
+      const spec = resolveStream(track, qualityOverride, forceFallback);
       const params = { id };
-      if (q.format && q.format !== 'raw') params.format = q.format;
-      if (q.maxBitRate > 0) params.maxBitRate = q.maxBitRate;
+      if (spec.format && spec.format !== 'raw') params.format = spec.format;
+      if (spec.maxBitRate > 0) params.maxBitRate = spec.maxBitRate;
+      if (timeOffset > 0) params.timeOffset = timeOffset;
       return buildRestUrl(baseOrigin, 'stream', session, params);
     }
 
@@ -254,8 +347,11 @@
       call,
       coverArtUrl,
       streamUrl,
+      resolveStream,
+      getCodecCaps: () => ({ ...caps }),
 
       ping: () => call('ping'),
+      tokenInfo: () => call('tokenInfo').then(e => e.tokenInfo || null),
       getAlbumList2: (type = 'newest', size = 24, offset = 0) =>
         call('getAlbumList2', { type, size, offset }).then(e => e.albumList2?.album || []),
       getArtists: () =>
@@ -294,7 +390,7 @@
       getRandomSongs: (size = 40) =>
         call('getRandomSongs', { size }).then(e => e.randomSongs?.song || []),
       getLyricsBySongId: id =>
-        call('getLyricsBySongId', { id }).then(e => e.lyricsList?.structuredLyrics || []),
+        call('getLyricsBySongId', { id, enhanced: 'true' }).then(e => e.lyricsList?.structuredLyrics || []),
       scrobble: (id, submission = true) =>
         call('scrobble', { id, submission: submission ? 'true' : 'false', time: Date.now() }),
       getPlayQueue: () => call('getPlayQueue').then(e => e.playQueue || null),
@@ -324,6 +420,8 @@
     buildAuthSession,
     buildRestUrl,
     qualityByKey,
+    detectBrowserCodecs,
+    resolveStreamSpec,
     createClient,
   };
 })(typeof window !== 'undefined' ? window : globalThis);
