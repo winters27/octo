@@ -337,6 +337,9 @@ pub async fn run_multi_db_crash_and_scope(seed: u64, steps: usize) {
                         .await
                         .unwrap_or_else(|e| trace.fail(format!("update_user {}: {e}", u.username)));
                     let mu = model.users.get_mut(&ukey).unwrap();
+                    if new_disabled && !mu.disabled {
+                        mu.password_epoch += 1;
+                    }
                     mu.disabled = new_disabled;
                     mu.max_bit_rate = new_cap;
                     mu.library_ids = new_libs.into_iter().collect();
