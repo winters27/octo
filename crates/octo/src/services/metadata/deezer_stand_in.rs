@@ -19,6 +19,7 @@ use std::time::Duration;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use octo_core::common::{SongIdentity, dotnet};
+use octo_core::last_fm::LastFmSearchRanking;
 use octo_core::metadata::apple_as_deezer::{self, AppleRead, apple_id, code_apple_id, marked};
 use octo_core::soulseek::soulseek_metadata_service::RoutingKind;
 use reqwest::StatusCode;
@@ -425,6 +426,22 @@ impl DeezerStandIn {
             _ => false,
         };
         if !confirm {
+            // Deezer omits some mixed-script and CJK releases even when its API is open ("total":
+            // 0); ask Apple directly without altering Deezer's reach state.
+            if let Question::Tracks { q, index: 0, .. } | Question::Albums { q, index: 0, .. } = question
+                && rows == 0
+                && LastFmSearchRanking::has_non_latin_letter(q)
+            {
+                let apple = self.answer(question, origin, purpose, true).await;
+                let has_rows = apple.is_success()
+                    && serde_json::from_slice::<Value>(&apple.body)
+                        .ok()
+                        .and_then(|d| d.get("data").and_then(Value::as_array).map(|a| !a.is_empty()))
+                        .unwrap_or(false);
+                if has_rows {
+                    return Ok(apple);
+                }
+            }
             return Ok(answer);
         }
         match self.reach.read_infos().await {
