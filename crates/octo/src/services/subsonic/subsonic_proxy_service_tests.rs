@@ -1173,3 +1173,57 @@ async fn relay_stream_forwards_duration_headers_even_when_transcode_strips_conte
     assert_eq!(headers["x-octo-duration-ms"], "215000");
     assert_eq!(headers["x-octo-seconds"], "215");
 }
+
+#[tokio::test]
+async fn mid_request_reset_never_leaks_subsonic_credentials_in_errors() {
+    use tokio::io::AsyncReadExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mut request = vec![0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            drop(socket);
+        }
+    });
+
+    let credentials = params(&[
+        ("id", "song1"),
+        ("u", "alice"),
+        ("t", "SECRET_TOKEN_12345"),
+        ("s", "SECRET_SALT_99999"),
+    ]);
+
+    let response = scoped(&format!("http://{address}"), &[])
+        .relay_stream(&credentials)
+        .await;
+    let (status, _, body) = body_of(response).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    let body_text = String::from_utf8_lossy(&body);
+    assert!(
+        body_text.contains("Error streaming from Subsonic:"),
+        "{body_text}"
+    );
+    for secret in ["t=", "s=", "SECRET_TOKEN_12345", "SECRET_SALT_99999", "u=alice"] {
+        assert!(
+            !body_text.contains(secret),
+            "stream error leaked {secret:?}: {body_text}"
+        );
+    }
+
+    let err = service(&format!("http://{address}"))
+        .relay("rest/ping", &credentials)
+        .await
+        .expect_err("mid-request reset fails");
+    let err_text = err.to_string();
+    for secret in ["t=", "s=", "SECRET_TOKEN_12345", "SECRET_SALT_99999", "u=alice"] {
+        assert!(
+            !err_text.contains(secret),
+            "relay error leaked {secret:?}: {err_text}"
+        );
+    }
+}

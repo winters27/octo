@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{HeaderValue, Method, StatusCode, header};
@@ -19,7 +20,7 @@ use octo_core::fingerprint::heart_gate::{HeardRecord, HeardSource};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -1238,7 +1239,46 @@ struct SeekBody {
     feed_failed: CancellationToken,
     run: SeekRun,
     _guard: KillOnDrop,
-    _done: BoxFuture<'static, std::io::Result<bool>>,
+    done: BoxFuture<'static, std::io::Result<bool>>,
+    finish_wait: Duration,
+    song_id: String,
+}
+
+/// Feeds an upstream `AudioStream` into a seek ffmpeg process's stdin, stopping immediately and
+/// dropping the upstream stream when `cancel` fires.
+fn spawn_seek_feed(
+    mut sink: Box<dyn AsyncWrite + Send + Unpin>,
+    mut body: AudioStream,
+    failed: CancellationToken,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        loop {
+            let next = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                chunk = body.next() => chunk,
+            };
+            let Some(chunk) = next else {
+                break;
+            };
+            let Ok(bytes) = chunk else {
+                // Marked before stdin closes, so the answer ends with an error, never a
+                // clean end of a cut song.
+                failed.cancel();
+                return;
+            };
+            let write = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                res = sink.write_all(&bytes) => res,
+            };
+            if write.is_err() {
+                return;
+            }
+        }
+        let _ = sink.shutdown().await;
+    });
 }
 
 /// Runs ffmpeg for a time seek and answers once its first bytes exist: 200, the type, no length,
@@ -1255,6 +1295,8 @@ async fn seek_answer(
     run: SeekRun,
 ) -> Response {
     let until = seek_until(state, outside);
+    let stall = state.converted_copies.timings().stall;
+    let finish_wait = stall.min(Duration::from_secs(5));
     let job = match state.converted_copies.runner().spawn(args).await {
         Ok(job) => job,
         Err(error) => {
@@ -1268,24 +1310,15 @@ async fn seek_answer(
         done,
         kill,
     } = job;
-    let guard = KillOnDrop(Some(kill));
+    let feed_cancel = run.token.child_token();
+    let cancel_on_drop = feed_cancel.clone();
+    let guard = KillOnDrop(Some(Box::new(move || {
+        cancel_on_drop.cancel();
+        kill();
+    })));
     let feed_failed = CancellationToken::new();
-    if let (Some(mut sink), Some(mut body)) = (stdin, feed) {
-        let failed = feed_failed.clone();
-        tokio::spawn(async move {
-            while let Some(chunk) = body.next().await {
-                let Ok(bytes) = chunk else {
-                    // Marked before stdin closes, so the answer ends with an error, never a
-                    // clean end of a cut song.
-                    failed.cancel();
-                    return;
-                };
-                if sink.write_all(&bytes).await.is_err() {
-                    return;
-                }
-            }
-            let _ = sink.shutdown().await;
-        });
+    if let (Some(sink), Some(body)) = (stdin, feed) {
+        spawn_seek_feed(sink, body, feed_failed.clone(), feed_cancel);
     }
     // The wait for the first sound counts from the request's arrival, so a permit's wait and this
     // one together stay within one seek's wait. A newer seek of the same play ends it at once:
@@ -1303,6 +1336,11 @@ async fn seek_answer(
         match read {
             Ok(Ok(read)) if read > 0 => first.extend_from_slice(&buf[..read]),
             Ok(_) => {
+                // Poll ffmpeg's exit future briefly so stderr is logged on failure.
+                tokio::select! {
+                    () = token.cancelled() => {}
+                    _ = tokio::time::timeout(finish_wait, done) => {}
+                }
                 warn!("ffmpeg made no sound for a time seek of {}", outside.id);
                 return cannot_seek();
             }
@@ -1318,7 +1356,9 @@ async fn seek_answer(
         feed_failed,
         run,
         _guard: guard,
-        _done: done,
+        done,
+        finish_wait,
+        song_id: outside.id.clone(),
     };
     let stream = futures::stream::unfold(Some(body), |body| async move {
         let mut body = body?;
@@ -1336,7 +1376,33 @@ async fn seek_answer(
             Some(Ok(0)) if body.feed_failed.is_cancelled() => {
                 Some((Err(std::io::Error::other("the song's copy stopped short")), None))
             }
-            Some(Ok(0)) => None,
+            Some(Ok(0)) => {
+                let ended_well = tokio::select! {
+                    () = token.cancelled() => return None,
+                    res = tokio::time::timeout(body.finish_wait, body.done) => match res {
+                        Ok(Ok(well)) => well,
+                        Ok(Err(error)) => {
+                            warn!(
+                                "ffmpeg could not be waited on for a time seek of {}: {error}",
+                                body.song_id
+                            );
+                            false
+                        }
+                        Err(_) => {
+                            warn!(
+                                "ffmpeg did not end after closing output for a time seek of {}",
+                                body.song_id
+                            );
+                            false
+                        }
+                    },
+                };
+                if ended_well {
+                    None
+                } else {
+                    Some((Err(std::io::Error::other("ffmpeg failed during seek")), None))
+                }
+            }
             Some(Ok(read)) => {
                 buf.truncate(read);
                 Some((Ok(Bytes::from(buf)), Some(body)))
@@ -1875,7 +1941,6 @@ mod tests {
 
     #[test]
     fn a_seek_that_arrived_earlier_never_stops_the_plays_newer_one() {
-        use std::time::Duration;
         let runs = Arc::new(SeekRuns::default());
         let now = Instant::now();
         let newer = runs.start("play", "song", now + Duration::from_millis(5));
@@ -1891,5 +1956,50 @@ mod tests {
         assert!(!next.token.is_cancelled());
         let other = runs.start("another play", "song", now);
         assert!(!other.token.is_cancelled(), "plays never stop each other");
+    }
+
+    #[tokio::test]
+    async fn a_superseded_seek_immediately_drops_its_upstream_feed() {
+        use std::pin::Pin;
+        use std::sync::atomic::AtomicBool;
+        use std::task::{Context, Poll};
+
+        struct PendingStream(Arc<AtomicBool>);
+        impl futures::Stream for PendingStream {
+            type Item = std::io::Result<Bytes>;
+            fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                Poll::Pending
+            }
+        }
+        impl Drop for PendingStream {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let body: AudioStream = Box::pin(PendingStream(Arc::clone(&dropped)));
+        let (sink, _reader) = tokio::io::duplex(64);
+        let runs = Arc::new(SeekRuns::default());
+        let now = Instant::now();
+        let older = runs.start("play", "song", now);
+        let feed_failed = CancellationToken::new();
+        spawn_seek_feed(
+            Box::new(sink),
+            body,
+            feed_failed.clone(),
+            older.token.child_token(),
+        );
+
+        let _newer = runs.start("play", "song", now + Duration::from_millis(5));
+        let until = Instant::now() + Duration::from_secs(2);
+        while !dropped.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < until,
+                "superseded seek leaked its upstream stream"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!feed_failed.is_cancelled());
     }
 }

@@ -140,13 +140,22 @@ impl Decode {
 
     /// Stops a decode whose rest is not needed, and waits for its end.
     fn abandon(mut self) {
-        (self.stop)();
-        drop(self.done.take());
-        if let Some(watchdog) = self.watchdog.take() {
-            let _ = watchdog.join();
-        }
+        self.stop_and_reap();
+    }
+
+    fn stop_and_reap(&mut self) {
         if let Some(wait) = self.wait.take() {
+            (self.stop)();
+            drop(self.done.take());
+            if let Some(watchdog) = self.watchdog.take() {
+                let _ = watchdog.join();
+            }
             wait();
+        } else {
+            drop(self.done.take());
+            if let Some(watchdog) = self.watchdog.take() {
+                let _ = watchdog.join();
+            }
         }
     }
 
@@ -175,6 +184,12 @@ impl Decode {
         }
         let ended_well = self.wait.take().is_some_and(|wait| wait());
         ended_well && !self.failed && !self.timed_out.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Decode {
+    fn drop(&mut self) {
+        self.stop_and_reap();
     }
 }
 

@@ -275,27 +275,48 @@ pub async fn unpin_settings_file(
         }
     }
 
-    let mut kept: Vec<serde_json::Value> = Vec::new();
-    let result = state.settings_writer.remove_if(expected.as_deref(), |file| {
-        let mut remove = Vec::new();
-        for key in &keys {
-            let why = match (leaf(file, key), state.settings.env_value(key)) {
-                (None, _) => Some(NOT_IN_FILE),
-                (Some(_), None) => Some(ENV_DOES_NOT_SET),
-                (Some(value), Some(env)) if same_value(key, value, &env) => None,
-                (Some(_), Some(_)) => Some(NO_LONGER_MATCHES),
-            };
-            match why {
-                None => remove.push(key.clone()),
-                Some(why) => kept.push(json!({ "key": key, "why": why })),
+    let writer = std::sync::Arc::clone(&state.settings_writer);
+    let settings_store = std::sync::Arc::clone(&state.settings);
+    let unpin_result = tokio::task::spawn_blocking(move || {
+        let mut kept: Vec<serde_json::Value> = Vec::new();
+        let result = writer.remove_if(expected.as_deref(), |file| {
+            let mut remove = Vec::new();
+            for key in &keys {
+                let why = match (leaf(file, key), settings_store.env_value(key)) {
+                    (None, _) => Some(NOT_IN_FILE),
+                    (Some(_), None) => Some(ENV_DOES_NOT_SET),
+                    (Some(value), Some(env)) if same_value(key, value, &env) => None,
+                    (Some(_), Some(_)) => Some(NO_LONGER_MATCHES),
+                };
+                match why {
+                    None => remove.push(key.clone()),
+                    Some(why) => kept.push(json!({ "key": key, "why": why })),
+                }
             }
+            remove
+        });
+        if let Ok((removed, _)) = &result
+            && !removed.is_empty()
+        {
+            let _ = settings_store.reload_now();
         }
-        remove
-    });
+        (result, kept)
+    })
+    .await
+    .map_err(|err| err.to_string());
+    let (result, kept) = match unpin_result {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            warn!("settings.json unpin task failed: {err}");
+            return error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Octo could not finish updating settings.json.",
+            );
+        }
+    };
     match result {
         Ok((removed, version)) => {
             if !removed.is_empty() {
-                let _ = state.settings.reload_now();
                 info!(
                     "{} let the environment decide {}",
                     AdminCaller::describe(caller.as_ref().map(|Extension(caller)| caller)),

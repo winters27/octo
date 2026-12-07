@@ -180,6 +180,7 @@ struct TestRunner {
     short: bool,
     broken: bool,
     seeks_hang: bool,
+    seeks_fail_midway: bool,
     first_seek_silent: bool,
 }
 
@@ -238,6 +239,14 @@ impl Runner for TestRunner {
         }
         if !build {
             let number = self.seeks.fetch_add(1, Ordering::SeqCst);
+            if self.seeks_fail_midway {
+                return Ok(RunningJob {
+                    stdin: None,
+                    stdout: Box::new(std::io::Cursor::new(vec![0xFFu8; 4096])),
+                    done: Box::pin(async { Ok(false) }),
+                    kill: Box::new(|| {}),
+                });
+            }
             if self.seeks_hang || (self.first_seek_silent && number == 0) {
                 let sound = if self.seeks_hang {
                     vec![0xFFu8; 4096]
@@ -1737,4 +1746,44 @@ async fn an_outside_song_gets_a_real_transcode_decision_and_stream() {
     )
     .await;
     assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_time_seek_that_fails_midway_ends_the_body_with_an_error() {
+    let m4a = made_or_skip!(&steps(4), M4A, "m4a");
+    let w = world(Setup {
+        copies: vec![(VIDEO, m4a)],
+        runner: TestRunner {
+            seeks_fail_midway: true,
+            ..TestRunner::open()
+        },
+        ..Default::default()
+    })
+    .await;
+    w.facts("140", None, None);
+    let response = w
+        .open(&format!("format=mp3&maxBitRate=128&timeOffset=2&{SIGNED}"))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let mut saw_bytes = 0usize;
+    let mut saw_error = false;
+    while let Some(frame) = body.frame().await {
+        match frame {
+            Ok(frame) => {
+                if let Some(data) = frame.data_ref() {
+                    saw_bytes += data.len();
+                }
+            }
+            Err(_) => {
+                saw_error = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_bytes > 0, "first sound was streamed before ffmpeg failed");
+    assert!(
+        saw_error,
+        "a failed seek must end the body with an error, never a clean EOF"
+    );
 }

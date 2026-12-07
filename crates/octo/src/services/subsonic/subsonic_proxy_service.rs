@@ -24,7 +24,8 @@ use serde_json::json;
 use crate::http::error::{AppError, json_status, problem};
 use crate::middleware::family_gate::GateReading;
 use crate::services::http_client_factory::{
-    DEFAULT_TIMEOUT, connect_failure_message, default_client, streaming_client, timeout_message,
+    DEFAULT_TIMEOUT, connect_failure_message, default_client, reqwest_failure_message, streaming_client,
+    timeout_message,
 };
 use crate::services::i_download_service::DirectStreamInfo;
 
@@ -79,7 +80,7 @@ impl RelayError {
         } else if error.is_connect() {
             RelayError::Http(connect_failure_message(&error))
         } else {
-            RelayError::Http(error.to_string())
+            RelayError::Http(reqwest_failure_message(error))
         }
     }
 }

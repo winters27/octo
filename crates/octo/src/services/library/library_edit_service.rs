@@ -184,24 +184,25 @@ pub(crate) fn check_canonical_personal_scope(
         }
         return Ok(());
     }
-    if let Ok(canon_root) = std::fs::canonicalize(root) {
-        let canon_root_str = canon_root.to_string_lossy();
-        let mut cursor = Path::new(full).parent();
-        while let Some(ancestor) = cursor {
-            if std::fs::symlink_metadata(ancestor).is_ok() {
-                let Ok(canon_anc) = std::fs::canonicalize(ancestor) else {
-                    return Err(OWNER_ONLY_SHARED);
-                };
-                let anc_str = canon_anc.to_string_lossy();
-                if canon_anc != canon_root && !is_inside(&anc_str, &canon_root_str) {
-                    return Err(OWNER_ONLY_SHARED);
-                }
-                break;
+    let Ok(canon_root) = std::fs::canonicalize(root) else {
+        return Err(OWNER_ONLY_SHARED);
+    };
+    let canon_root_str = canon_root.to_string_lossy();
+    let mut cursor = Path::new(full).parent();
+    while let Some(ancestor) = cursor {
+        if std::fs::symlink_metadata(ancestor).is_ok() {
+            let Ok(canon_anc) = std::fs::canonicalize(ancestor) else {
+                return Err(OWNER_ONLY_SHARED);
+            };
+            let anc_str = canon_anc.to_string_lossy();
+            if canon_anc != canon_root && !is_inside(&anc_str, &canon_root_str) {
+                return Err(OWNER_ONLY_SHARED);
             }
-            cursor = ancestor.parent();
+            return Ok(());
         }
+        cursor = ancestor.parent();
     }
-    Ok(())
+    Err(OWNER_ONLY_SHARED)
 }
 
 /// Refusal message returned (with zero path echo) when a `PersonalOnly` caller targets a song or
@@ -2872,6 +2873,22 @@ mod tests {
         let new_via_dir = dir_link.join("new.mp3");
         assert!(
             check_canonical_personal_scope(&new_via_dir.to_string_lossy(), "sam", &root_str, None).is_err()
+        );
+    }
+
+    #[test]
+    fn personal_scope_refuses_when_member_root_cannot_be_resolved() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let missing_root = dir.path().join("unmounted-members").join("sam");
+        let target = missing_root.join("Album").join("new-sidecar.lrc");
+        assert_eq!(
+            check_canonical_personal_scope(
+                &target.to_string_lossy(),
+                "sam",
+                &missing_root.to_string_lossy(),
+                None,
+            ),
+            Err(OWNER_ONLY_SHARED)
         );
     }
 }

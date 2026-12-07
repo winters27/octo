@@ -83,9 +83,9 @@ impl AppError {
     /// while a timeout is an internal error (500), not [`AppError::Timeout`].
     pub fn from_reqwest(e: reqwest::Error) -> AppError {
         if e.is_timeout() {
-            AppError::Internal(anyhow::Error::new(e).context("the request timed out"))
+            AppError::Internal(anyhow::Error::new(e.without_url()).context("the request timed out"))
         } else {
-            AppError::Http(e.to_string())
+            AppError::Http(crate::services::http_client_factory::reqwest_failure_message(e))
         }
     }
 }

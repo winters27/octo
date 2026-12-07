@@ -1579,7 +1579,12 @@ pub(super) fn stream_response(direct: DirectStreamInfo) -> Response {
     if let Ok(content_type) = HeaderValue::from_str(&direct.content_type) {
         headers.insert(header::CONTENT_TYPE, content_type);
     }
-    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    let ranges = if direct.content_length.is_some() {
+        "bytes"
+    } else {
+        "none"
+    };
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static(ranges));
     if let Some(range) = direct.content_range.filter(|r| !r.is_empty())
         && let Ok(range) = HeaderValue::from_str(&range)
     {
@@ -2611,5 +2616,28 @@ mod tests {
         ] {
             assert_eq!(content_type_for_file(path), content_type, "{path}");
         }
+    }
+
+    #[test]
+    fn stream_response_sets_accept_ranges_from_known_length() {
+        let make = |content_length: Option<u64>| DirectStreamInfo {
+            audio_stream: Box::pin(futures::stream::empty()),
+            content_type: "audio/mpeg".into(),
+            content_length,
+            quality: None,
+            status_code: 200,
+            content_range: None,
+            video_id: None,
+            itag: None,
+            seconds: Some(180),
+        };
+
+        let known = stream_response(make(Some(4096)));
+        assert_eq!(known.headers()[header::ACCEPT_RANGES], "bytes");
+        assert_eq!(known.headers()[header::CONTENT_LENGTH], "4096");
+
+        let unknown = stream_response(make(None));
+        assert_eq!(unknown.headers()[header::ACCEPT_RANGES], "none");
+        assert!(unknown.headers().get(header::CONTENT_LENGTH).is_none());
     }
 }

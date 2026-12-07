@@ -24,6 +24,7 @@ use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, watch};
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use super::convert_rules::{
@@ -644,8 +645,44 @@ impl ConvertedCopies {
         play: bool,
         tx: watch::Sender<BuildState>,
     ) {
+        struct BuildGuard {
+            copies: Arc<ConvertedCopies>,
+            key: String,
+            tx: watch::Sender<BuildState>,
+            finished: bool,
+        }
+        impl Drop for BuildGuard {
+            fn drop(&mut self) {
+                if self.finished {
+                    return;
+                }
+                let part = {
+                    let now = self.copies.clock.now();
+                    let mut state = self.copies.state.lock();
+                    state.claims.remove(&self.key);
+                    let part = state.parts.remove(&self.key);
+                    state.failures.insert(self.key.clone(), now);
+                    part
+                };
+                if let Some(part) = part {
+                    let _ = std::fs::remove_file(part);
+                }
+                warn!("Converted copy of {} stopped unexpectedly", self.key);
+                self.tx.send_modify(|state| {
+                    if state.ended.is_none() {
+                        state.ended = Some(Err("the build stopped unexpectedly".to_string()));
+                    }
+                });
+            }
+        }
+        let mut guard = BuildGuard {
+            copies: Arc::clone(&self),
+            key: key.clone(),
+            tx,
+            finished: false,
+        };
         let began = std::time::Instant::now();
-        let outcome = self.run(&key, input, &plan, play, &tx).await;
+        let outcome = self.run(&key, input, &plan, play, &guard.tx).await;
         {
             let now = self.clock.now();
             let mut state = self.state.lock();
@@ -668,7 +705,8 @@ impl ConvertedCopies {
             ),
             Err(why) => warn!("Converted copy of {key} given up: {why}"),
         }
-        tx.send_modify(|state| state.ended = Some(outcome));
+        guard.tx.send_modify(|state| state.ended = Some(outcome));
+        guard.finished = true;
     }
 
     /// Waits for a permit: builds for a play from the first byte go before the others.
@@ -779,6 +817,19 @@ impl ConvertedCopies {
             done,
             kill,
         } = job;
+        struct CancelOnDrop(CancellationToken);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.cancel();
+            }
+        }
+        let feed_cancel = CancellationToken::new();
+        let _feed_cancel_guard = CancelOnDrop(feed_cancel.clone());
+        let kill_cancel = feed_cancel.clone();
+        let kill: Box<dyn FnOnce() + Send> = Box::new(move || {
+            kill_cancel.cancel();
+            kill();
+        });
         let n = self.counter.fetch_add(1, Ordering::SeqCst);
         let part = self.folder.join(format!("{key}.{n}.part"));
         let mut file = match tokio::fs::File::create(&part).await {
@@ -793,20 +844,32 @@ impl ConvertedCopies {
         let mut feeder = match (feed, stdin) {
             (Some(feed), Some(mut stdin)) => {
                 let (fed, waiting) = (Arc::clone(&fed), Arc::clone(&waiting));
+                let cancel = feed_cancel.clone();
                 let mut body = feed.body;
                 Some(tokio::spawn(async move {
                     loop {
                         waiting.store(true, Ordering::SeqCst);
-                        let next = body.next().await;
+                        let next = tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => {
+                                waiting.store(false, Ordering::SeqCst);
+                                return Err("the build stopped".to_string());
+                            }
+                            next = body.next() => next,
+                        };
                         waiting.store(false, Ordering::SeqCst);
                         match next {
                             None => break,
                             Some(Err(e)) => return Err(format!("the copy stopped: {e}")),
                             Some(Ok(chunk)) => {
-                                stdin
-                                    .write_all(&chunk)
-                                    .await
-                                    .map_err(|e| format!("ffmpeg stopped reading: {e}"))?;
+                                let wrote = tokio::select! {
+                                    biased;
+                                    () = cancel.cancelled() => {
+                                        return Err("the build stopped".to_string());
+                                    }
+                                    res = stdin.write_all(&chunk) => res,
+                                };
+                                wrote.map_err(|e| format!("ffmpeg stopped reading: {e}"))?;
                                 fed.fetch_add(chunk.len() as u64, Ordering::SeqCst);
                             }
                         }
