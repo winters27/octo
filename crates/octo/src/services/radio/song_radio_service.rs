@@ -290,6 +290,7 @@ async fn resolve(
             resolver
                 .resolve(
                     &track.artist,
+                    &track.artists,
                     &track.title,
                     track.duration,
                     track.catalog_seconds.zip(track.catalog_from),

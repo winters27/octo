@@ -20,6 +20,7 @@ use wiremock::{Mock, MockServer, Respond, ResponseTemplate};
 use super::{TestMetadata, get, get_string, send};
 use crate::app::{AppState, TestServices};
 use crate::http::pipeline::{App, build_with};
+use crate::services::i_music_metadata_service::IMusicMetadataService;
 use crate::services::sonic::SonicSong;
 
 /// Navidrome, Last.fm and the shim's YouTube Music, on one fake host.
@@ -116,7 +117,12 @@ fn ok(fields: Value) -> String {
 }
 
 fn ytm(id: &str, title: &str, artist: &str, seconds: i32, kind: &str) -> Value {
-    json!({"videoId": id, "title": title, "artists": [artist], "durationSeconds": seconds, "videoType": kind})
+    ytm_credited(id, title, &[artist], seconds, kind)
+}
+
+/// A YouTube Music row whose artists are listed apart, as a duet's are.
+fn ytm_credited(id: &str, title: &str, artists: &[&str], seconds: i32, kind: &str) -> Value {
+    json!({"videoId": id, "title": title, "artists": artists, "durationSeconds": seconds, "videoType": kind})
 }
 
 const ATV: &str = "MUSIC_VIDEO_TYPE_ATV";
@@ -139,6 +145,7 @@ fn you_tube_music(path: &str, query: &HashMap<String, String>) -> Value {
                 ytm("spooky-v", "SPOOKY", "Missigno", 180, UGC),
                 ytm("d1", "DRIFT KING", "Phonk Lord", 150, UGC),
                 ytm("d2", "NIGHT RUN", "Phonk Lord II", 160, UGC),
+                ytm_credited("duet", "Ghost Ride", &["Phonk Lord", "Missigno"], 170, UGC),
             ],
             "teardrop-v" => vec![
                 ytm("g", "Glory Box", "Portishead", 305, ATV),
@@ -394,6 +401,28 @@ impl Fixture {
 /// The defaults leave every radio source but Last.fm off, so a test switches on the ones it is
 /// about.
 async fn fixture(change: impl FnOnce(&mut AppSettings)) -> Fixture {
+    let metadata: Arc<dyn IMusicMetadataService> = Arc::new(TestMetadata::answering(|artist, title, _| {
+        vec![Song {
+            id: format!("ext-{artist}-{title}"),
+            artist: artist.into(),
+            title: title.into(),
+            is_local: false,
+            ..Default::default()
+        }]
+    }));
+    fixture_over(change, Some(metadata)).await
+}
+
+/// [`fixture`] with the real metadata service, which mints and keeps the outside songs' routings
+/// as the app does.
+async fn fixture_minting(change: impl FnOnce(&mut AppSettings)) -> Fixture {
+    fixture_over(change, None).await
+}
+
+async fn fixture_over(
+    change: impl FnOnce(&mut AppSettings),
+    metadata: Option<Arc<dyn IMusicMetadataService>>,
+) -> Fixture {
     let server = MockServer::builder().start().await;
     let upstream = Upstream::default();
     Mock::given(wiremock::matchers::any())
@@ -422,20 +451,10 @@ async fn fixture(change: impl FnOnce(&mut AppSettings)) -> Fixture {
         ..Default::default()
     };
     change(&mut settings);
-    // Every Last.fm pick not in the library comes back as an outside copy named after it.
-    let metadata = Arc::new(TestMetadata::answering(|artist, title, _| {
-        vec![Song {
-            id: format!("ext-{artist}-{title}"),
-            artist: artist.into(),
-            title: title.into(),
-            is_local: false,
-            ..Default::default()
-        }]
-    }));
     let state = AppState::for_tests_with(
         settings,
         TestServices {
-            metadata: Some(metadata),
+            metadata,
             last_fm_base_url: Some(format!("{}/2.0/", server.uri())),
             config_dir: Some(dir.path().to_path_buf()),
             raw_settings: vec![
@@ -618,6 +637,39 @@ async fn you_tube_music_joins_the_radio_of_an_upload_last_fm_does_not_know() {
     assert!(!songs.iter().any(|(id, _)| id.contains("SPOOKY")));
     // Two songs like it is a thin answer, so the playlist's own songs still lead.
     assert!(songs[0].0.starts_with("pl-"), "{songs:?}");
+}
+
+#[tokio::test]
+async fn a_you_tube_music_song_with_several_artists_is_served_with_each_of_them() {
+    let f = fixture_minting(|s| s.radio_sources.you_tube_music = true).await;
+    let body = get_string(
+        &f.app,
+        "/rest/getSimilarSongs2?id=spooky&u=alice&t=token&s=salt&f=json&count=20",
+    )
+    .await;
+    let doc: Value = serde_json::from_str(&body).expect("JSON");
+    let song = doc["subsonic-response"]["similarSongs2"]["song"]
+        .as_array()
+        .and_then(|songs| songs.iter().find(|song| song["title"] == "Ghost Ride"))
+        .expect("the duet")
+        .clone();
+    assert_eq!(song["artist"], "Phonk Lord, Missigno");
+    let artists = song["artists"].as_array().expect("artists");
+    let names: Vec<&str> = artists
+        .iter()
+        .map(|artist| artist["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Phonk Lord", "Missigno"]);
+    assert_ne!(artists[0]["id"], artists[1]["id"]);
+
+    let id = song["id"].as_str().expect("an id");
+    let got = get(
+        &f.app,
+        &format!("/rest/getSong?id={id}&u=alice&t=token&s=salt&f=json"),
+    )
+    .await
+    .json();
+    assert_eq!(got["subsonic-response"]["song"]["artists"], song["artists"]);
 }
 
 #[tokio::test]

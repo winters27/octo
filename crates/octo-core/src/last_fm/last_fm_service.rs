@@ -15,6 +15,8 @@ use crate::soulseek::catalog_length::CatalogSource;
 #[derive(Debug, Clone, PartialEq)]
 pub struct SimilarTrack {
     pub artist: String,
+    /// The names `artist` joins, when the source listed them apart; empty when it did not.
+    pub artists: Vec<String>,
     pub title: String,
     pub r#match: f64,
     pub duration: Option<i32>,
@@ -31,6 +33,7 @@ impl SimilarTrack {
     pub fn new(artist: impl Into<String>, title: impl Into<String>, r#match: f64) -> Self {
         Self {
             artist: artist.into(),
+            artists: Vec::new(),
             title: title.into(),
             r#match,
             duration: None,
@@ -46,6 +49,12 @@ impl SimilarTrack {
     /// The same track with its duration set.
     pub fn with_duration(mut self, duration: Option<i32>) -> Self {
         self.duration = duration;
+        self
+    }
+
+    /// The same track with the names its artist joins, listed apart.
+    pub fn with_artists(mut self, artists: Vec<String>) -> Self {
+        self.artists = artists;
         self
     }
 

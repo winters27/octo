@@ -116,6 +116,10 @@ pub struct Song {
     /// instead of under a new artist named after all of them (#49).
     pub artists: Vec<String>,
 
+    /// The artists an outside source listed apart, one per name, when `artist` joins several.
+    /// Served as one artist entry each; kept apart from `artists`, which tags a download.
+    pub credited_artists: Vec<String>,
+
     /// The first credited artist, when a structured source said which one that is. Names the
     /// artist folder; see the download base's `placement::primary_credit`.
     pub primary_artist: Option<String>,

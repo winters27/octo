@@ -1147,6 +1147,46 @@ fn song_rows_keep_their_field_order_and_values() {
 }
 
 #[test]
+fn an_outside_song_with_several_credited_artists_lists_each_with_its_own_id() {
+    let builder = builder();
+    let duet = Song {
+        artist: "Phonk Lord, Missigno".into(),
+        credited_artists: vec!["Phonk Lord".into(), "Missigno".into()],
+        ..external_song()
+    };
+    let row = builder.convert_song_to_json(&duet);
+    assert_eq!(row["artist"], "Phonk Lord, Missigno");
+    assert_eq!(row["displayArtist"], "Phonk Lord, Missigno");
+    assert_eq!(
+        octo_core::json::to_string(&row["artists"]),
+        r#"[{"id":"Artist:Phonk Lord:","name":"Phonk Lord"},{"id":"Artist:Missigno:","name":"Missigno"}]"#
+    );
+    assert_eq!(
+        octo_core::json::to_string(&row["albumArtists"]),
+        r#"[{"id":"Artist:Phonk Lord, Missigno:","name":"Phonk Lord, Missigno"}]"#
+    );
+    assert_eq!(row["artistId"], "Artist:Phonk Lord, Missigno:");
+}
+
+#[test]
+fn an_outside_song_with_one_credited_artist_is_the_same_row_as_without_the_list() {
+    let builder = builder();
+    let plain = external_song();
+    let one = Song {
+        credited_artists: vec!["Massive Attack".into()],
+        ..external_song()
+    };
+    assert_eq!(
+        octo_core::json::to_string(&builder.convert_song_to_json(&one)),
+        octo_core::json::to_string(&builder.convert_song_to_json(&plain)),
+    );
+    assert_eq!(
+        octo_core::json::to_string(&builder.convert_song_to_json(&plain)["artists"]),
+        r#"[{"id":"Artist:Massive Attack:","name":"Massive Attack"}]"#
+    );
+}
+
+#[test]
 fn json_shape_to_xml_follows_opensubsonic_rules() {
     let data = json!({
         "id": "a1",
