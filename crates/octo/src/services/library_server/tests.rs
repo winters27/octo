@@ -32,6 +32,7 @@ struct TestReply {
     status: StatusCode,
     headers: HeaderMap,
     body: Bytes,
+    parsed: Option<Value>,
 }
 
 impl TestReply {
@@ -39,12 +40,14 @@ impl TestReply {
         String::from_utf8_lossy(&self.body).into_owned()
     }
 
-    fn json(&self) -> Value {
-        serde_json::from_slice(&self.body).unwrap_or_else(|e| panic!("expected JSON ({e}): {}", self.text()))
+    fn json(&self) -> &Value {
+        self.parsed
+            .as_ref()
+            .unwrap_or_else(|| panic!("expected JSON: {}", self.text()))
     }
 
-    fn envelope(&self) -> Value {
-        self.json()["subsonic-response"].clone()
+    fn envelope(&self) -> &Value {
+        &self.json()["subsonic-response"]
     }
 
     fn header(&self, name: &str) -> Option<&str> {
@@ -62,10 +65,12 @@ async fn send(app: &App, method: Method, uri: &str, headers: &[(&str, &str)]) ->
     let status = resp.status();
     let headers = resp.headers().clone();
     let body = resp.into_body().collect().await.expect("read body").to_bytes();
+    let parsed = serde_json::from_slice(&body).ok();
     TestReply {
         status,
         headers,
         body,
+        parsed,
     }
 }
 

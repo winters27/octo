@@ -41,7 +41,7 @@ use crate::services::gate::{
 };
 #[cfg(test)]
 use crate::services::gate::{FileOps, OpPath, OsErrno, RootFileError};
-use crate::services::own_library::service::{OwnLibraryService, Refusal};
+use crate::services::own_library::service::OwnLibraryService;
 use crate::services::soulseek::ExternalIdRegistry;
 use crate::services::state_file;
 use crate::services::subsonic::NavidromeIdentityService;
@@ -1879,7 +1879,7 @@ impl LocalLibraryService {
                 return false;
             };
             return match own.scan(false) {
-                Ok(()) | Err(Refusal::Busy) => {
+                Ok(()) => {
                     for notice in &self.scan_notices {
                         notice.notify_one();
                     }

@@ -488,7 +488,7 @@
 
         <div class="callout callout-accent" id="point-at-octo">
           <div class="callout-title">Point your music apps here</div>
-          <p>In your Subsonic app, set the <strong>server address</strong> to Octo rather than to Navidrome.</p>
+          <p id="point-at-octo-lead">In your Subsonic app, set the <strong>server address</strong> to Octo rather than to Navidrome.</p>
           <div class="callout-address">
             <span class="callout-address-label">On this network</span>
             <code id="octo-address">http://this-host:5274</code>
@@ -499,7 +499,7 @@
             <code id="octo-public-address"></code>
             <button type="button" class="btn btn-ghost" id="copy-octo-public-address"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
           </div>
-          <p class="callout-fine">
+          <p class="callout-fine" id="point-at-octo-fine">
             Sign in with your usual Navidrome username and password. An app pointed straight at
             Navidrome skips Octo, so it gets no discovery and no downloads on heart.
           </p>
@@ -1128,11 +1128,56 @@
         <header class="page-header">
           <div>
             <h1>Music server</h1>
-            <p>The Navidrome server Octo sits in front of. Octo needs this before anything else.</p>
+            <p id="music-server-subtitle">The Navidrome server Octo sits in front of. Octo needs this before anything else.</p>
           </div>
         </header>
 
         <div class="set-section">
+          <div class="set-head">
+            <h3 class="set-title">Server mode</h3>
+            <p class="set-desc">Choose whether Octo fronts an existing Navidrome server or serves your music library directly over OpenSubsonic.</p>
+          </div>
+          <form data-section="server-mode" id="server-mode-form" class="set-card">
+            <div class="set-row">
+              <div class="set-info">
+                <div class="set-info-t">Library backend <span class="restart-badge">Restart</span></div>
+                <div class="set-info-d">Octo mode indexes your music folder directly and uses accounts from the Users page with no Navidrome needed.</div>
+              </div>
+              <div class="set-ctrl">
+                <div class="seg" data-seg-for="f-server-mode"><span class="seg-thumb"></span></div>
+                <select id="f-server-mode" name="Server.Mode" data-restart="true" class="seg-src" hidden>
+                  <option value="Navidrome" selected>Navidrome</option>
+                  <option value="Octo">Octo (built-in)</option>
+                </select>
+              </div>
+            </div>
+          </form>
+        </div>
+
+        <div class="set-section" id="octo-mode-server-section" hidden>
+          <div class="set-head">
+            <h3 class="set-title">Built-in OpenSubsonic server</h3>
+            <p class="set-desc">Octo reads your music folder directly, extracts embedded and folder cover art, reads local lyrics, and streams audio with full range support.</p>
+          </div>
+          <div class="set-card">
+            <div class="set-row">
+              <div class="set-info">
+                <div class="set-info-t">Music folder &amp; indexing</div>
+                <div class="set-info-d">Configured on the Library folder page. Octo's own library indexes automatically in Octo mode.</div>
+              </div>
+              <button type="button" class="btn btn-ghost btn-sm" data-open-tab="library">Library folder</button>
+            </div>
+            <div class="set-row">
+              <div class="set-info">
+                <div class="set-info-t">Accounts &amp; API keys</div>
+                <div class="set-info-d">Create listener accounts and OpenSubsonic API keys on the Users page.</div>
+              </div>
+              <button type="button" class="btn btn-ghost btn-sm" data-open-tab="users">Users</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="set-section" id="navidrome-connection-section">
           <div class="set-head">
             <h3 class="set-title">Connection</h3>
             <p class="set-desc">Where Navidrome is, and an admin sign-in for the jobs that need one.</p>
@@ -4045,6 +4090,7 @@
   <script src="/admin/own-library.js"></script>
   <script src="/admin/backup.js"></script>
   <script src="/admin/users.js"></script>
+  <script src="/admin/server-mode.js"></script>
   <script src="/admin/admin.js"></script>
 </body>
 </html>

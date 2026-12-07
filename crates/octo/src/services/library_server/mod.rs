@@ -33,7 +33,7 @@ use crate::services::accounts::{
     decode_subsonic_password, extract_bearer_header,
 };
 use crate::services::i_download_service::DirectStreamInfo;
-use crate::services::own_library::service::{OwnLibraryService, Refusal};
+use crate::services::own_library::service::OwnLibraryService;
 use crate::services::subsonic::subsonic_proxy_service::{
     LocalUpstream, RawRelayResult, RelayError, RelayResponse,
 };
@@ -509,7 +509,7 @@ impl LibraryServer {
         }
         let full = parse_bool(params, "fullScan").unwrap_or(false);
         match self.own_library.scan(full) {
-            Ok(()) | Err(Refusal::Busy) => self.handle_scan_status(scope, fmt).await,
+            Ok(()) => self.handle_scan_status(scope, fmt).await,
             Err(other) => response::error(fmt, 0, &other.words()),
         }
     }

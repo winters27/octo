@@ -600,6 +600,10 @@ async function refreshStatus() {
     }
 
     lastStatus = data;
+    if (data.serverMode) {
+      syncServerModeCopy(data.serverMode);
+      window.OctoServerMode?.applyStatusMode(document, data.serverMode);
+    }
     updateStatusBadge(data, lastOwnLibraryStatus);
     if (statusLastChecked) {
       statusLastChecked.textContent = new Date().toLocaleTimeString();
@@ -1140,6 +1144,7 @@ async function loadSettings() {
   syncPlaybackSourceControl();
   syncMornyeNotifyRow();
   syncOwnLibrarySettings();
+  syncServerModeSettings();
   updateStreamSettings();
   updateRadioPublicationSettings();
   updateDownloadOnPlaySettings();
@@ -8387,9 +8392,12 @@ function renderSetupChecklist() {
   const rows = [
     {
       title: 'Music server', required: true, tab: 'subsonic',
-      ...(services ? (services.navidrome?.ok
-        ? { state: 'ok', detail: 'Navidrome answers.' }
-        : { state: 'bad', detail: services.navidrome?.detail || 'Not answering.' }) : pending),
+      ...(services
+        ? (window.OctoServerMode?.setupChecklistMusicRow(lastStatus?.serverMode || currentServerMode, services.navidrome, pending)
+          || (services.navidrome?.ok
+            ? { state: 'ok', detail: 'Navidrome answers.' }
+            : { state: 'bad', detail: services.navidrome?.detail || 'Not answering.' }))
+        : pending),
     },
     {
       title: 'A library folder Octo can write to', required: true, tab: 'library',
@@ -12334,6 +12342,13 @@ function ensureUsersController() {
 async function loadUsers() {
   return ensureUsersController()?.refresh();
 }
+
+function syncServerModeSettings() {
+  const select = document.getElementById('f-server-mode');
+  const mode = select?.value || currentSettings?.Server?.Mode || currentServerMode || 'Navidrome';
+  window.OctoServerMode?.applyMusicServerPane(document, mode);
+}
+document.getElementById('f-server-mode')?.addEventListener('change', syncServerModeSettings);
 
 // ── Animated art: what is known, the library sweep, and hiding a cover ──────────────────────
 
