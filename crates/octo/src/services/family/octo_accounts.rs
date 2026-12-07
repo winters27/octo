@@ -627,7 +627,8 @@ mod tests {
         let crate::services::accounts::AccountAuthOutcome::Accepted(alice_principal) = auth else {
             panic!("expected alice to authenticate");
         };
-        let scope = LibraryScope::for_principal(&alice_principal, None);
+        let scope =
+            LibraryScope::for_principal(&crate::services::accounts::Principal::User(alice_principal), None);
         let q = LibraryQuery::new(store);
         let folders = q.list_music_folders(scope.clone()).await.expect("folders");
         let folder_ids: Vec<i64> = folders.iter().map(|f| f.id).collect();
