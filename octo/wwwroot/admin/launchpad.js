@@ -96,15 +96,15 @@
 
     const rawName = String(mb?.name || '').trim();
     const sidebarTitle = isOcto
-      ? 'Octo Player'
+      ? 'Web Player'
       : kind === 'navidrome'
         ? 'Navidrome'
         : (rawName || 'Music Server');
     const heroTitle = isOcto
-      ? 'Octo Web Player'
+      ? 'Web Player'
       : kind === 'navidrome'
-        ? 'Navidrome Music Server'
-        : (rawName ? `${rawName} Music Server` : 'Subsonic Music Server');
+        ? 'Navidrome'
+        : (rawName || 'Music Server');
 
     let statusKind = 'ok';
     let statusLabel = isOcto ? 'Online' : 'Connected';
@@ -121,25 +121,23 @@
 
     const host = hostLabelOf(webUrl);
     const subtitle = isOcto
-      ? 'Built-in library, web player & streaming catalog'
+      ? 'Personal catalog & streaming library'
       : !configured
         ? 'Connect your external Navidrome or OpenSubsonic server to browse and listen.'
         : !connected
           ? (mb?.detail || navProbe?.detail || (host ? `Cannot reach ${host} right now.` : 'Server did not answer the connection check.'))
-          : host
-            ? `External ${kind === 'navidrome' ? 'Navidrome' : (rawName || 'OpenSubsonic')} server · ${host}`
-            : `External ${kind === 'navidrome' ? 'Navidrome' : (rawName || 'OpenSubsonic')} server`;
+          : (host || 'External music server');
 
     const canLaunch = Boolean(webUrl) && (isOcto || connected);
     const ctaLabel = !configured
-      ? 'Set up music server'
+      ? 'Set up server'
       : !canLaunch
-        ? 'Check music server'
+        ? 'Check server'
         : isOcto
-          ? 'Open Octo Player'
+          ? 'Open Player'
           : kind === 'navidrome'
             ? 'Open Navidrome'
-            : `Open ${rawName || 'Music Server'}`;
+            : `Open ${rawName || 'Library'}`;
 
     let quickLine = '';
     if (!configured) {
@@ -235,13 +233,17 @@
       </${tag}>`;
   }
 
+  function renderGearIcon() {
+    return '<svg class="lp-settings-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
+  }
+
   function renderHeroMarkup(model) {
-    const statsHtml = model.stats.length
-      ? `<div class="lp-hero-stats">
+    const metricStripHtml = model.stats.length
+      ? `<div class="lp-metric-strip" style="--lp-cols:${model.stats.length}">
           ${model.stats.map((st) => `
-            <div class="lp-stat${st.accent ? ' is-accent' : ''}">
-              <span class="lp-stat-val">${esc(st.value)}</span>
-              <span class="lp-stat-label">${esc(st.label)}</span>
+            <div class="lp-metric${st.accent ? ' is-accent' : ''}">
+              <span class="lp-metric-val">${esc(st.value)}</span>
+              <span class="lp-metric-label">${esc(st.label)}</span>
             </div>`).join('')}
         </div>`
       : '';
@@ -256,33 +258,37 @@
         </button>`;
 
     const moveShortcut = model.showMoveShortcut
-      ? '<button type="button" class="btn btn-ghost btn-sm" data-lp-open-tab="subsonic" data-lp-focus="move-to-octo-hub">Move music here</button>'
+      ? '<button type="button" class="lp-settings-link" data-lp-open-tab="subsonic" data-lp-focus="move-to-octo-hub">Move music here</button>'
       : '';
 
     return `
       <div class="lp-hero-card is-${esc(model.kind)} is-state-${esc(model.statusKind)}" data-backend="${esc(model.kind)}">
-        <div class="lp-hero-main">
-          ${renderEmblem(model.kind, 'lp-emblem-lg')}
-          <div class="lp-hero-copy">
-            <div class="lp-hero-kicker-row">
-              <span class="lp-status-pill is-${esc(model.statusKind)}">
-                <span class="lp-dot is-${esc(model.statusKind)}" aria-hidden="true"></span>
-                <span>${esc(model.statusLabel)}</span>
-              </span>
-              <span class="lp-hero-mode">${model.isOcto ? 'Built-in Web Player' : 'External Music Server'}</span>
+        <div class="lp-hero-top">
+          <div class="lp-hero-main">
+            ${renderEmblem(model.kind, 'lp-emblem-lg')}
+            <div class="lp-hero-copy">
+              <div class="lp-hero-kicker-row">
+                <span class="lp-status-pill is-${esc(model.statusKind)}">
+                  <span class="lp-dot is-${esc(model.statusKind)}" aria-hidden="true"></span>
+                  <span>${esc(model.statusLabel)}</span>
+                </span>
+              </div>
+              <h2 class="lp-hero-title">${esc(model.heroTitle)}</h2>
+              <p class="lp-hero-sub">${esc(model.subtitle)}</p>
             </div>
-            <h2 class="lp-hero-title">${esc(model.heroTitle)}</h2>
-            <p class="lp-hero-sub">${esc(model.subtitle)}</p>
           </div>
-        </div>
-        <div class="lp-hero-right">
-          ${statsHtml}
           <div class="lp-hero-actions">
             ${primaryCta}
-            ${moveShortcut}
-            <button type="button" class="btn btn-ghost btn-sm" data-lp-open-tab="subsonic">Music server</button>
+            <div class="lp-hero-links">
+              ${moveShortcut}
+              <button type="button" class="lp-settings-link" data-lp-open-tab="subsonic" title="Configure music server settings">
+                ${renderGearIcon()}
+                <span>Server settings</span>
+              </button>
+            </div>
           </div>
         </div>
+        ${metricStripHtml}
       </div>`;
   }
 

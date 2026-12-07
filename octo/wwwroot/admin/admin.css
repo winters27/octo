@@ -3051,18 +3051,39 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
     padding: 12px 14px 12px 40px;
   }
   #update-banner::before {
-    top: 15px;
+    top: 14px;
+    margin-top: 0;
     transform: none;
   }
   .update-banner-actions {
     margin-left: 0;
     width: 100%;
-    gap: 8px;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 10px;
   }
-  .update-banner-actions .btn {
-    min-height: 36px;
+  #update-banner-go {
+    order: -1;
+    min-height: 32px;
     padding: 0 12px;
-    font-size: 12.5px;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  #update-banner-notes,
+  #update-banner-later {
+    min-height: 32px;
+    padding: 0 6px;
+    font-size: 12px;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+    color: var(--ink-1);
+    white-space: nowrap;
+  }
+  #update-banner-notes:hover,
+  #update-banner-later:hover {
+    color: var(--ink);
+    background: rgba(255, 255, 255, 0.06);
   }
   .settings-card, .info-card, .callout { padding: var(--s-xl); }
   .set-row { padding: var(--s-l) 14px; }
@@ -3310,32 +3331,39 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 
 .lp-hero-card {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--s-2xl);
-  flex-wrap: wrap;
-  padding: 20px 22px;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
   border-radius: 20px;
   border: 1px solid rgba(151, 177, 185, 0.18);
   background:
-    radial-gradient(65% 150% at 0% 0%, rgba(151, 177, 185, 0.18), transparent 64%),
-    radial-gradient(50% 130% at 100% 100%, rgba(151, 177, 185, 0.08), transparent 62%),
+    radial-gradient(65% 150% at 0% 0%, rgba(151, 177, 185, 0.16), transparent 64%),
+    radial-gradient(50% 130% at 100% 100%, rgba(151, 177, 185, 0.07), transparent 62%),
     var(--glass);
   box-shadow: var(--glass-rim), 0 16px 40px rgba(0, 0, 0, 0.30);
   backdrop-filter: blur(24px) saturate(140%);
   -webkit-backdrop-filter: blur(24px) saturate(140%);
 }
 
+.lp-hero-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  flex-wrap: wrap;
+  padding: 20px 22px;
+}
+
 .lp-hero-card.is-navidrome {
   background:
-    radial-gradient(65% 150% at 0% 0%, rgba(59, 158, 255, 0.22), transparent 64%),
-    radial-gradient(50% 130% at 100% 100%, rgba(37, 99, 235, 0.12), transparent 62%),
+    radial-gradient(65% 150% at 0% 0%, rgba(59, 158, 255, 0.20), transparent 64%),
+    radial-gradient(50% 130% at 100% 100%, rgba(37, 99, 235, 0.10), transparent 62%),
     var(--glass);
 }
 
 .lp-hero-card.is-subsonic {
   background:
-    radial-gradient(65% 150% at 0% 0%, rgba(245, 183, 47, 0.18), transparent 64%),
+    radial-gradient(65% 150% at 0% 0%, rgba(245, 183, 47, 0.16), transparent 64%),
     var(--glass);
 }
 
@@ -3344,14 +3372,14 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
   align-items: center;
   gap: 16px;
   min-width: 0;
-  flex: 1 1 320px;
+  flex: 1 1 280px;
 }
 
 .lp-hero-copy {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
 }
 
 .lp-hero-kicker-row {
@@ -3392,15 +3420,9 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
   box-shadow: inset 0 0 0 1px var(--warn-line);
 }
 
-.lp-hero-mode {
-  font-size: 11.5px;
-  font-weight: 550;
-  color: var(--text-muted);
-}
-
 .lp-hero-title {
-  margin: 0;
-  font-size: 19px;
+  margin: 2px 0 0;
+  font-size: 20px;
   font-weight: 700;
   letter-spacing: -0.02em;
   color: var(--ink);
@@ -3411,63 +3433,21 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
   margin: 0;
   font-size: 13px;
   color: var(--text-secondary);
-  line-height: 1.45;
-}
-
-.lp-hero-right {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 12px;
-  flex: 0 1 auto;
-}
-
-.lp-hero-stats {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-}
-
-.lp-stat {
-  display: flex;
-  align-items: baseline;
-  gap: 5px;
-  padding: 5px 11px;
-  border-radius: 10px;
-  background: var(--inset);
-  box-shadow: inset 0 0 0 1px var(--hairline);
-}
-
-.lp-stat.is-accent {
-  background: var(--accent-wash);
-  box-shadow: inset 0 0 0 1px var(--accent-line);
-}
-
-.lp-stat-val {
-  font-size: 14px;
-  font-weight: 700;
-  color: var(--ink);
-  font-variant-numeric: tabular-nums;
-}
-
-.lp-stat-label {
-  font-size: 11.5px;
-  color: var(--text-secondary);
+  line-height: 1.4;
 }
 
 .lp-hero-actions {
   display: flex;
-  align-items: center;
+  flex-direction: column;
+  align-items: flex-end;
   gap: 8px;
-  flex-wrap: wrap;
-  justify-content: flex-end;
+  flex-shrink: 0;
 }
 
 .lp-hero-cta {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 7px;
   text-decoration: none;
 }
@@ -3476,26 +3456,112 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
   text-decoration: none;
 }
 
+.lp-hero-links {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.lp-settings-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-1);
+  opacity: 0.72;
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: opacity 150ms var(--ease), color 150ms var(--ease);
+}
+
+.lp-settings-link:hover {
+  opacity: 1;
+  color: var(--ink);
+}
+
+.lp-settings-link:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  opacity: 1;
+}
+
+.lp-settings-ic {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+}
+
+/* Architectural horizontal metric strip (Winters' Glass display discipline) */
+.lp-metric-strip {
+  display: grid;
+  grid-template-columns: repeat(var(--lp-cols, 3), minmax(0, 1fr));
+  border-top: 1px solid rgba(151, 177, 185, 0.14);
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.lp-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 13px 20px;
+  min-width: 0;
+}
+
+.lp-metric + .lp-metric {
+  border-left: 1px solid rgba(151, 177, 185, 0.12);
+}
+
+.lp-metric-val {
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.lp-metric-label {
+  font-size: 11px;
+  font-weight: 550;
+  letter-spacing: 0.02em;
+  color: #97b1b9;
+}
+
+.lp-metric.is-accent .lp-metric-val {
+  color: #adc4cc;
+}
+
 @media (max-width: 760px) {
   .lp-side-card {
     width: 100%;
     padding: 10px 11px;
     border-radius: 14px;
   }
-  .lp-hero-card {
+  .lp-hero-top {
     padding: 16px;
     gap: 14px;
   }
-  .lp-hero-right {
-    align-items: stretch;
-    width: 100%;
-  }
-  .lp-hero-stats,
   .lp-hero-actions {
-    justify-content: flex-start;
+    width: 100%;
+    align-items: stretch;
   }
   .lp-hero-cta {
+    width: 100%;
     min-height: 44px;
+  }
+  .lp-hero-links {
+    justify-content: center;
+  }
+  .lp-metric {
+    padding: 12px 12px;
+  }
+  .lp-metric-val {
+    font-size: 20px;
   }
 }
 

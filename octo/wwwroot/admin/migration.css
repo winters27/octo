@@ -630,7 +630,7 @@
 @media (max-width: 680px) {
   .mig-source-grid,
   .mig-source-grid[data-count="3"] {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: minmax(0, 1fr);
     gap: 8px;
   }
 }
@@ -1274,59 +1274,59 @@
 
 @media (max-width: 680px) {
   .mig-source-card {
-    padding: 11px 12px;
-    gap: 8px;
-  }
-  .mig-source-logo,
-  .mig-source-logo svg {
-    width: 26px;
-    height: 26px;
-  }
-  .mig-source-name {
-    font-size: 13px;
-    white-space: nowrap;
-    overflow-wrap: normal;
-    word-break: normal;
-  }
-  .mig-source-pills {
-    flex-wrap: nowrap;
-    overflow: hidden;
-  }
-  .mig-source-pill:nth-child(n+3) {
-    display: none;
-  }
-}
-
-@media (max-width: 560px) {
-  .mig-source-grid,
-  .mig-source-grid[data-count="3"] {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 7px;
-  }
-  .mig-source-card {
-    flex-direction: row;
+    display: grid;
+    grid-template-columns: 28px minmax(0, 1fr);
+    column-gap: 12px;
+    row-gap: 2px;
     align-items: center;
-    justify-content: space-between;
-    padding: 11px 13px;
-    gap: 10px;
-    min-height: 52px;
+    padding: 11px 14px;
+    min-height: 56px;
   }
   .mig-source-top {
-    width: auto;
-    flex: 1 1 auto;
-    gap: 11px;
+    display: contents;
   }
-  .mig-source-logo,
+  .mig-source-logo {
+    grid-column: 1;
+    grid-row: 1 / 3;
+    align-self: center;
+    width: 28px;
+    height: 28px;
+  }
   .mig-source-logo svg {
     width: 28px;
     height: 28px;
   }
   .mig-source-name {
-    font-size: 13.5px;
+    grid-column: 2;
+    grid-row: 1;
+    font-size: 14px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    overflow-wrap: normal;
+    word-break: normal;
   }
   .mig-source-pills {
-    flex: 0 0 auto;
-    justify-content: flex-end;
-    gap: 4px;
+    grid-column: 2;
+    grid-row: 2;
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 0;
+    overflow: hidden;
+  }
+  .mig-source-pill {
+    padding: 0;
+    border-radius: 0;
+    background: transparent;
+    font-size: 12px;
+    font-weight: 450;
+    color: var(--ink-2);
+    white-space: nowrap;
+  }
+  .mig-source-pill + .mig-source-pill::before {
+    content: "\00b7";
+    margin: 0 6px;
+    opacity: 0.55;
   }
 }

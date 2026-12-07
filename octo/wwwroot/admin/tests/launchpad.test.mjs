@@ -79,9 +79,15 @@ test('Octo mode renders built-in Octo Player emblem, real library counts, stream
   assert.match(mobileSlot.innerHTML, /Player/);
   assert.match(sideSlot.innerHTML, /href="\/player\/"/);
   assert.match(sideSlot.innerHTML, /octo_logo\.png/);
+  assert.match(sideSlot.innerHTML, /Web Player/);
+  assert.doesNotMatch(sideSlot.innerHTML, /Octo Player/);
   assert.match(sideSlot.innerHTML, /1,248 tracks · 84 albums/);
-  assert.match(heroSlot.innerHTML, /Octo Web Player/);
-  assert.match(heroSlot.innerHTML, /Open Octo Player/);
+  assert.match(heroSlot.innerHTML, /<h2 class="lp-hero-title">Web Player<\/h2>/);
+  assert.match(heroSlot.innerHTML, /Personal catalog &amp; streaming library/);
+  assert.match(heroSlot.innerHTML, /Open Player/);
+  assert.match(heroSlot.innerHTML, /Server settings/);
+  assert.doesNotMatch(heroSlot.innerHTML, /Built-in Web Player/);
+  assert.match(heroSlot.innerHTML, /lp-metric-strip/);
   assert.match(heroSlot.innerHTML, /1,248/);
   assert.match(heroSlot.innerHTML, /84/);
   assert.match(heroSlot.innerHTML, /31/);
@@ -151,7 +157,7 @@ test('External Navidrome mode shows Navidrome emblem, real track count without f
   assert.match(sideSlot.innerHTML, /href="http:\/\/music\.lan:4533"/);
   assert.match(sideSlot.innerHTML, /target="_blank" rel="noopener noreferrer"/);
   assert.match(sideSlot.innerHTML, /4,320 tracks/);
-  assert.match(heroSlot.innerHTML, /Navidrome Music Server/);
+  assert.match(heroSlot.innerHTML, /<h2 class="lp-hero-title">Navidrome<\/h2>/);
   assert.match(heroSlot.innerHTML, /Open Navidrome/);
   assert.match(heroSlot.innerHTML, /music\.lan:4533/);
   // Must NOT fake 0 albums or 0 artists when external server returned null
@@ -201,7 +207,7 @@ test('Offline or unconfigured external server falls back honestly to Music serve
   assert.equal(model.canLaunch, false);
   assert.equal(model.statusLabel, 'Not configured');
   assert.match(sideSlot.innerHTML, /data-lp-open-tab="subsonic"/);
-  assert.match(heroSlot.innerHTML, /Set up music server/);
+  assert.match(heroSlot.innerHTML, /Set up server/);
   assert.doesNotMatch(heroSlot.innerHTML, /<a\b[^>]*href=/);
 
   sideSlot.clickWith({
