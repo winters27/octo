@@ -587,6 +587,12 @@ It marks songs, albums and artists that are not in your library yet, so you can 
 
 On a small disk, mind the cover copies: Octo keeps each library cover it has shown in its config folder (`cover-cache/`), up to 1024 MB by default. Set `COVER_CACHE_MB` in `.env` to a smaller number of megabytes, or to 0 to keep none.
 
+### How do I back up Octo?
+
+Open **System → Backup & restore** in the admin dashboard to download a passphrase-encrypted `.octobkp` copy of Octo's databases, settings, playlists, listening history, and Family key (your music files and replaceable caches are left out). To restore, inspect and stage an `.octobkp` file from the same page; Octo swaps it in cleanly on the next startup and keeps your previous files in a `before-restore-<date>` folder.
+
+For file-level backup tools (rsync, Duplicati, Borg, ZFS), Octo also writes consistent automatic SQLite snapshots into `<config>/backups/` (keeping the last 7 by default, plus one automatically before any schema upgrade). Back up `<config>/backups/` instead of copying live `.db` files directly.
+
 ---
 
 <details>

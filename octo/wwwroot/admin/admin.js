@@ -176,6 +176,8 @@ function activateTab(name, { focus = false } = {}) {
   if (name === 'lastfm' && typeof loadLastFmScrobbling === 'function') loadLastFmScrobbling();
   if (name === 'lastfm' && typeof loadLastFmAccount === 'function') loadLastFmAccount();
   if (name === 'about' && typeof loadUpdate === 'function') loadUpdate();
+  if (name === 'backup' && typeof loadBackup === 'function') loadBackup();
+  else if (typeof backupController !== 'undefined') backupController?.syncGlobalBanner();
   if (name === 'soulseek' && typeof loadSharing === 'function') loadSharing();
   if (name === 'family' && typeof loadFamily === 'function') loadFamily();
   if (name === 'downloads' && typeof loadPrefetch === 'function') loadPrefetch();
@@ -1476,6 +1478,7 @@ document.querySelectorAll('form[data-section]').forEach(form => {
       if (form.dataset.section === 'animated-art') setTimeout(loadAnimatedArt, 700);
       if (form.dataset.section === 'prefetch') setTimeout(loadPrefetch, 700);
       if (form.dataset.section === 'own-library') setTimeout(() => ownLibraryCard()?.refresh(), 700);
+      if (form.dataset.section === 'backup') setTimeout(loadBackup, 700);
       // The heart priority's Soulseek row says whether SpotiFLAC rides with it, and the Mornye
       // now card asks again once the running settings have caught up with the file.
       if (form.dataset.section?.startsWith('spotiflac')) {
@@ -5161,6 +5164,7 @@ document.getElementById('restart-btn').addEventListener('click', async () => {
         if (label) label.textContent = 'Restart';
         await loadSettings();
         await refreshStatus();
+        await loadBackup();
         return;
       }
     } catch { /* keep polling */ }
@@ -12204,8 +12208,54 @@ ready.then(() => {
   activityTick();
   loadSignedIn();
   loadUpdate();
+  loadBackup();
   renderSlskdOpen();
 });
+
+let backupController = null;
+function ensureBackupController() {
+  if (backupController || !window.OctoBackup) return backupController;
+  backupController = window.OctoBackup.mount({
+    document,
+    api,
+    FormData,
+    toast,
+    confirm: askConfirm,
+    triggerRestart: () => document.getElementById('restart-btn')?.click(),
+    saveBlob: (blob, filename) => {
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    },
+    reauthenticate: async () => {
+      const creds = await askCredentials();
+      if (!creds) return false;
+      const r = await api('/api/admin/browse/auth', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(creds),
+      }).catch(() => null);
+      if (!r?.ok) {
+        const data = r ? await r.json().catch(() => ({})) : {};
+        toast(data.error || 'Could not confirm your sign-in.', 'error');
+        return false;
+      }
+      const data = await r.json().catch(() => ({}));
+      if (data.user) showSignedIn(data.user, false);
+      return true;
+    },
+  });
+  return backupController;
+}
+
+async function loadBackup() {
+  return ensureBackupController()?.refresh();
+}
 
 // ── Animated art: what is known, the library sweep, and hiding a cover ──────────────────────
 

@@ -11,6 +11,7 @@
   <link rel="stylesheet" href="/admin/listening.css" />
   <link rel="stylesheet" href="/admin/crashes.css" />
   <link rel="stylesheet" href="/admin/own-library.css" />
+  <link rel="stylesheet" href="/admin/backup.css" />
   <link rel="icon" type="image/png" href="/Assets/octo_logo.png" />
   <link rel="stylesheet" href="/fonts/inter.css" />
 </head>
@@ -139,6 +140,11 @@
 
         <div class="sidebar-nav-section">
           <div class="sidebar-nav-label">System</div>
+          <button class="sidebar-nav-item" data-tab="backup">
+            <svg class="icon" aria-hidden="true"><use href="#i-hard-drives"/></svg>
+            <span>Backup &amp; restore</span>
+            <span class="sidebar-nav-badge" data-backup-badge></span>
+          </button>
           <button class="sidebar-nav-item" data-tab="crashes">
             <svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg>
             <span>Crashes &amp; logs</span>
@@ -187,6 +193,7 @@
         <span><strong>settings.json can't be read,</strong> so Octo won't save over it, and changes stored there may not be in effect. Fix it in the <button type="button" class="link-button" data-open-tab="raw">Settings file</button>.</span>
       </div>
       <div class="notice notice-warn app-banner" id="restart-pending" role="status" hidden></div>
+      <div class="notice notice-warn app-banner" id="backup-global-banner" role="status" hidden></div>
       <div class="notice notice-update app-banner" id="update-banner" role="status" hidden>
         <span id="update-banner-text"></span>
         <span class="update-banner-actions">
@@ -225,6 +232,159 @@
             <div class="set-row">
               <div class="set-info"><div class="set-info-t">Clear listening history</div><div class="set-info-d">Removes every play on record, for everyone. This can't be undone.</div></div>
               <button type="button" class="btn btn-danger" id="listening-clear">Clear history</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ─── BACKUP & RESTORE: wired by /admin/backup.js ────────── -->
+      <section data-pane="backup">
+        <header class="page-header">
+          <div>
+            <h1>Backup &amp; restore</h1>
+            <p>Download a passphrase-encrypted copy of Octo's databases and settings, restore safely on restart, or let Octo keep automatic local snapshots.</p>
+          </div>
+          <button type="button" class="btn btn-ghost btn-icon" id="backup-refresh" aria-label="Refresh backup status" title="Refresh">
+            <svg class="icon" aria-hidden="true"><use href="#i-arrows-clockwise"/></svg>
+          </button>
+        </header>
+
+        <div class="backup-banners" id="backup-banners" aria-live="polite" hidden></div>
+
+        <div class="set-section">
+          <div class="set-head">
+            <h3 class="set-title">Encrypted backup</h3>
+            <p class="set-desc">Everything Octo owns in one portable <code>.octobkp</code> file: databases, settings, playlists, listening history, and your Family key. Your music files and replaceable caches are left out.</p>
+          </div>
+          <form id="backup-download-form" class="set-card" novalidate>
+            <div class="backup-card-body">
+              <div class="backup-field-grid">
+                <div class="backup-field">
+                  <label class="backup-field-label" for="backup-dl-pass">Passphrase</label>
+                  <div class="backup-secret-wrap">
+                    <input class="set-input" id="backup-dl-pass" type="password" autocomplete="new-password" placeholder="At least 8 characters" />
+                    <button type="button" class="backup-secret-toggle" id="backup-dl-pass-toggle" aria-pressed="false">Show</button>
+                  </div>
+                </div>
+                <div class="backup-field">
+                  <label class="backup-field-label" for="backup-dl-confirm">Confirm passphrase</label>
+                  <div class="backup-secret-wrap">
+                    <input class="set-input" id="backup-dl-confirm" type="password" autocomplete="new-password" placeholder="Type it again" />
+                    <button type="button" class="backup-secret-toggle" id="backup-dl-confirm-toggle" aria-pressed="false">Show</button>
+                  </div>
+                </div>
+              </div>
+              <div class="backup-hint" id="backup-dl-hint">Use at least 8 characters.</div>
+              <div class="backup-reassurance">
+                <svg class="icon" aria-hidden="true"><use href="#i-key"/></svg>
+                <span>Octo never stores this passphrase. Save it in your password manager; without it, this backup cannot be opened.</span>
+              </div>
+              <div class="backup-actions-row">
+                <button type="submit" class="btn btn-primary" id="backup-dl-submit" disabled>Download encrypted backup</button>
+                <span class="backup-inline-msg" id="backup-dl-msg" role="alert" hidden></span>
+              </div>
+            </div>
+          </form>
+        </div>
+
+        <div class="set-section">
+          <div class="set-head">
+            <h3 class="set-title">Restore from backup</h3>
+            <p class="set-desc">Inspect an <code>.octobkp</code> file first to verify its contents, then stage it to apply cleanly on restart. Nothing on your live server changes until you restart.</p>
+          </div>
+          <form id="backup-restore-form" class="set-card" novalidate>
+            <div class="backup-card-body">
+              <div class="backup-file-zone" id="backup-file-zone">
+                <input class="backup-file-input" id="backup-file-input" type="file" accept=".octobkp,application/octet-stream" aria-label="Choose an encrypted backup file" />
+                <div class="backup-file-meta">
+                  <span class="backup-file-icon"><svg class="icon" aria-hidden="true"><use href="#i-file-arrow-up"/></svg></span>
+                  <div class="backup-file-text">
+                    <span class="backup-file-name" id="backup-file-name">Choose an .octobkp backup file</span>
+                    <span class="backup-file-sub" id="backup-file-sub">Drag and drop here, or click to browse</span>
+                  </div>
+                </div>
+                <div class="backup-file-controls">
+                  <button type="button" class="btn btn-ghost btn-sm" id="backup-file-clear" hidden>Clear</button>
+                </div>
+              </div>
+
+              <div class="backup-field">
+                <label class="backup-field-label" for="backup-restore-pass">Backup passphrase</label>
+                <div class="backup-secret-wrap">
+                  <input class="set-input" id="backup-restore-pass" type="password" autocomplete="off" placeholder="Enter the passphrase used when creating this backup" />
+                  <button type="button" class="backup-secret-toggle" id="backup-restore-pass-toggle" aria-pressed="false">Show</button>
+                </div>
+              </div>
+
+              <div class="backup-actions-row">
+                <button type="submit" class="btn btn-ghost" id="backup-restore-inspect" disabled>Inspect backup</button>
+                <span class="backup-inline-msg" id="backup-restore-msg" role="alert" hidden></span>
+              </div>
+
+              <div class="backup-preview" id="backup-restore-preview" aria-live="polite" hidden></div>
+            </div>
+          </form>
+        </div>
+
+        <div class="set-section">
+          <div class="set-head">
+            <h3 class="set-title">Automatic local snapshots</h3>
+            <p class="set-desc">Consistent SQLite copies written inside Octo's config folder so tools like rsync, Duplicati, or Borg can back them up safely without copying a live database.</p>
+          </div>
+          <form data-section="backup" id="backup-settings-form" class="set-card">
+            <div class="set-row">
+              <div class="set-info">
+                <div class="set-info-t">Take automatic snapshots</div>
+                <div class="set-info-d">Writes verified snapshots into <code>backups/</code> on schedule and automatically before any database schema upgrade.</div>
+              </div>
+              <label class="switch"><input type="checkbox" id="f-backup-snapshot-enabled" name="Backup.SnapshotEnabled" checked /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+            </div>
+            <div class="set-row">
+              <div class="set-info">
+                <div class="set-info-t">Snapshot cadence</div>
+                <div class="set-info-d">How often Octo writes a fresh on-box snapshot.</div>
+              </div>
+              <select class="set-input" id="f-backup-snapshot-interval" name="Backup.SnapshotIntervalHours" data-number="true">
+                <option value="6">Every 6 hours</option>
+                <option value="12">Every 12 hours</option>
+                <option value="24" selected>Every day</option>
+                <option value="72">Every 3 days</option>
+                <option value="168">Every week</option>
+              </select>
+            </div>
+            <div class="set-row">
+              <div class="set-info">
+                <div class="set-info-t">Keep recent snapshots</div>
+                <div class="set-info-d">Older snapshots are pruned only after a new verified snapshot succeeds.</div>
+              </div>
+              <select class="set-input" id="f-backup-keep-snapshots" name="Backup.KeepSnapshots" data-number="true">
+                <option value="3">3 snapshots</option>
+                <option value="7" selected>7 snapshots</option>
+                <option value="14">14 snapshots</option>
+                <option value="30">30 snapshots</option>
+                <option value="60">60 snapshots</option>
+              </select>
+            </div>
+          </form>
+        </div>
+
+        <div class="set-section">
+          <div class="set-card">
+            <div class="backup-snapshots-head">
+              <div class="backup-snapshots-title-group">
+                <h3 class="backup-snapshots-title">Saved snapshots</h3>
+                <span class="backup-snapshots-sub">Stored in <code>backups/</code> inside Octo's config folder</span>
+              </div>
+              <div class="backup-actions-row">
+                <span class="backup-inline-msg" id="backup-snapshot-msg" role="status" hidden></span>
+                <button type="button" class="btn btn-ghost btn-sm" id="backup-snapshot-now">Take snapshot now</button>
+              </div>
+            </div>
+            <div id="backup-snapshots-list" aria-live="polite">
+              <div class="backup-snapshots-empty">Loading snapshots…</div>
+            </div>
+            <div class="backup-snapshots-foot">
+              Using rsync, Duplicati, Borg, or ZFS? Point your backup job at <code>backups/</code> inside Octo's config folder instead of copying live <code>.db</code> files directly.
             </div>
           </div>
         </div>
@@ -3711,6 +3871,7 @@
   <script src="/admin/listening.js"></script>
   <script src="/admin/crashes.js"></script>
   <script src="/admin/own-library.js"></script>
+  <script src="/admin/backup.js"></script>
   <script src="/admin/admin.js"></script>
 </body>
 </html>
