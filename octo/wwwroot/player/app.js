@@ -207,7 +207,7 @@
       if (themeMeta) {
         themeMeta.setAttribute(
           'content',
-          resolvedTheme === 'daylight' ? '#f5f3ef' : (resolvedTheme === 'oled' ? '#000000' : '#080a0d'),
+          resolvedTheme === 'daylight' ? '#f5f3ef' : (resolvedTheme === 'oled' ? '#000000' : '#0c0c0d'),
         );
       }
     }
@@ -233,8 +233,20 @@
       const host = $('toast-host');
       if (!host) return;
       const el = doc.createElement('div');
-      el.className = `toast${kind === 'error' ? ' error' : ''}`;
+      const artUrl = opts.artUrl || (opts.track?.coverArt && client?.coverArtUrl ? client.coverArtUrl(opts.track.coverArt, 96) : '');
+      el.className = `toast${kind === 'error' ? ' error' : ''}${artUrl ? ' has-art' : ''}`;
+      if (artUrl) {
+        const img = doc.createElement('img');
+        img.src = artUrl;
+        img.alt = '';
+        img.className = 'toast-art';
+        img.loading = 'eager';
+        img.decoding = 'async';
+        img.addEventListener('error', () => img.remove());
+        el.appendChild(img);
+      }
       const span = doc.createElement('span');
+      span.className = 'toast-msg';
       span.textContent = message;
       el.appendChild(span);
       if (opts.actionLabel && typeof opts.onAction === 'function') {
@@ -2552,7 +2564,7 @@
       if (nextBtn) {
         ev.stopPropagation();
         const song = ui.detailSongs[Number(nextBtn.dataset.playNext)];
-        if (song) { engine.playNext(song); toast(`Playing "${song.title}" next.`); }
+        if (song) { engine.playNext(song); toast(`Playing "${song.title}" next.`, 'info', { track: song }); }
         return;
       }
 
@@ -2563,10 +2575,10 @@
         const clickMode = prefs?.getUser?.().defaultTrackClick || 'playQueue';
         if (clickMode === 'playNext' && song) {
           engine.playNext(song);
-          toast(`Playing "${song.title}" next.`);
+          toast(`Playing "${song.title}" next.`, 'info', { track: song });
         } else if (clickMode === 'enqueue' && song) {
           engine.enqueue([song]);
-          toast(`Added "${song.title}" to queue.`);
+          toast(`Added "${song.title}" to queue.`, 'info', { track: song });
         } else if (clickMode === 'playKeep' && song) {
           const snap = engine.getSnapshot();
           if (!snap.queue.length) engine.playTracks([song], 0);

@@ -690,4 +690,24 @@ test('Afterglow visual polish invariants stay enforced across mobile, Daylight, 
   assert.match(appSrc, /icon:\s*'pi-keyboard'/);
   assert.doesNotMatch(appSrc, /\u2014/);
   assert.doesNotMatch(playerCss, /\u2014/);
+
+  // Authentic Octo Winters' Glass visual language: zero teal/cyan remnants anywhere in /player/
+  const tealRe = /34d6cb|5de4db|2dd4bf|14b8a6|0d7a73|0a5f59|52,\s*214,\s*203|13,\s*122,\s*115|45,\s*212,\s*191/i;
+  for (const [name, src] of [
+    ['player.css', playerCss],
+    ['app.js', appSrc],
+    ['index.html', indexHtml],
+    ['prefs.js', prefsSrc],
+    ['dsp.js', dspSrc],
+    ['subsonic.js', subsonicSrc],
+    ['engine.js', engineSrc],
+  ]) {
+    assert.doesNotMatch(src, tealRe, `${name} must use Winters Glass palette instead of teal/cyan`);
+  }
+  assert.match(playerCss, /--bg:\s*#0c0c0d/);
+  assert.match(playerCss, /--accent:\s*#97b1b9/);
+  assert.match(playerCss, /--accent:\s*#3b5866/);
+  assert.match(playerCss, /text-rendering:\s*geometricPrecision/);
+  assert.match(playerCss, /\.toast-art\s*\{/);
+  assert.match(appSrc, /toast-art/);
 });
