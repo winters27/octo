@@ -222,6 +222,9 @@ pub struct AccountStore {
     db_path: PathBuf,
     live: RwLock<Option<Store>>,
     open_lock: Mutex<()>,
+    /// Cached `(username, sealed_password)` of the first active admin for synchronous
+    /// `NavidromeIdentityService::get_scan_auth()` lookups in Octo mode.
+    cached_first_admin: RwLock<Option<(String, String)>>,
 }
 
 impl AccountStore {
@@ -232,6 +235,32 @@ impl AccountStore {
             db_path: config_dir.join(ACCOUNTS_DB),
             live: RwLock::new(None),
             open_lock: Mutex::new(()),
+            cached_first_admin: RwLock::new(None),
+        }
+    }
+
+    /// Returns the cached `(username, sealed_password)` of the first active admin, if loaded.
+    pub fn cached_first_admin(&self) -> Option<(String, String)> {
+        self.cached_first_admin.read().clone()
+    }
+
+    async fn refresh_first_admin(&self, store: &Store) {
+        if let Ok(first) = store
+            .read(|conn| {
+                conn.query_row(
+                    "SELECT username, sealed_password
+                     FROM user
+                     WHERE is_admin = 1 AND disabled = 0
+                     ORDER BY uk ASC
+                     LIMIT 1",
+                    [],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()
+            })
+            .await
+        {
+            *self.cached_first_admin.write() = first;
         }
     }
 
@@ -251,6 +280,7 @@ impl AccountStore {
 
     /// Opens `accounts.db` lazily and waits until the store is usable.
     pub async fn ensure_open(&self) -> Result<Store, AccountError> {
+        let mut just_opened = false;
         let store = {
             if let Some(existing) = self.live.read().clone() {
                 existing
@@ -264,16 +294,21 @@ impl AccountStore {
                     }
                     let opened = Store::open(&self.db_path, ACCOUNTS_SCHEMA)?;
                     *self.live.write() = Some(opened.clone());
+                    just_opened = true;
                     opened
                 }
             }
         };
         store.opened().await?;
+        if just_opened {
+            self.refresh_first_admin(&store).await;
+        }
         Ok(store)
     }
 
     /// Cleanly closes `accounts.db` if it was opened.
     pub async fn close(&self) {
+        *self.cached_first_admin.write() = None;
         let store = self.live.write().take();
         if let Some(store) = store {
             store.close().await;
@@ -301,7 +336,11 @@ impl AccountStore {
                 Ok(Ok(summary))
             })
             .await;
-        map_write_outcome(outcome, "")
+        let res = map_write_outcome(outcome, "");
+        if res.is_ok() {
+            self.refresh_first_admin(&store).await;
+        }
+        res
     }
 
     pub async fn create_user(&self, row: NewUserRow) -> Result<UserSummary, AccountError> {
@@ -323,7 +362,11 @@ impl AccountStore {
                 Ok(Ok(summary))
             })
             .await;
-        map_write_outcome(outcome, &username_for_err)
+        let res = map_write_outcome(outcome, &username_for_err);
+        if res.is_ok() {
+            self.refresh_first_admin(&store).await;
+        }
+        res
     }
 
     pub async fn list_users(&self) -> Result<Vec<UserSummary>, AccountError> {
@@ -384,7 +427,11 @@ impl AccountStore {
         let outcome = store
             .write(move |tx| update_user_in_tx(tx, "id", &id, patch, &now_utc))
             .await;
-        map_write_outcome(outcome, "")
+        let res = map_write_outcome(outcome, "");
+        if res.is_ok() {
+            self.refresh_first_admin(&store).await;
+        }
+        res
     }
 
     pub async fn update_user_by_username(
@@ -398,7 +445,11 @@ impl AccountStore {
         let outcome = store
             .write(move |tx| update_user_in_tx(tx, "username", &username, patch, &now_utc))
             .await;
-        map_write_outcome(outcome, "")
+        let res = map_write_outcome(outcome, "");
+        if res.is_ok() {
+            self.refresh_first_admin(&store).await;
+        }
+        res
     }
 
     pub async fn set_password_by_id(
@@ -412,7 +463,11 @@ impl AccountStore {
         let outcome = store
             .write(move |tx| set_password_in_tx(tx, "id", &id, &sealed_password, &now_utc))
             .await;
-        map_write_outcome(outcome, "")
+        let res = map_write_outcome(outcome, "");
+        if res.is_ok() {
+            self.refresh_first_admin(&store).await;
+        }
+        res
     }
 
     pub async fn set_password_by_username(
@@ -426,14 +481,22 @@ impl AccountStore {
         let outcome = store
             .write(move |tx| set_password_in_tx(tx, "username", &username, &sealed_password, &now_utc))
             .await;
-        map_write_outcome(outcome, "")
+        let res = map_write_outcome(outcome, "");
+        if res.is_ok() {
+            self.refresh_first_admin(&store).await;
+        }
+        res
     }
 
     pub async fn delete_user_by_id(&self, id: &str) -> Result<String, AccountError> {
         let store = self.ensure_open().await?;
         let id = id.to_string();
         let outcome = store.write(move |tx| delete_user_in_tx(tx, "id", &id)).await;
-        map_write_outcome(outcome, "")
+        let res = map_write_outcome(outcome, "");
+        if res.is_ok() {
+            self.refresh_first_admin(&store).await;
+        }
+        res
     }
 
     pub async fn delete_user_by_username(&self, username: &str) -> Result<String, AccountError> {
@@ -442,7 +505,11 @@ impl AccountStore {
         let outcome = store
             .write(move |tx| delete_user_in_tx(tx, "username", &username))
             .await;
-        map_write_outcome(outcome, "")
+        let res = map_write_outcome(outcome, "");
+        if res.is_ok() {
+            self.refresh_first_admin(&store).await;
+        }
+        res
     }
 
     pub async fn touch_last_login(&self, uk: i64, now_utc: String) -> Result<(), AccountError> {

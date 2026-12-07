@@ -86,14 +86,23 @@ pub async fn discover_servers(State(state): State<AppState>) -> Response {
 /// states the whole chain (what Navidrome reports, whether Octo can see it, what is therefore
 /// in effect) so "my downloads went nowhere" is answerable from the UI instead of the logs.
 pub async fn library_status(State(state): State<AppState>, mut unlocked: Unlocked) -> Response {
-    let subsonic = state.settings.current().subsonic.clone();
+    let settings = state.settings.current();
+    let mode = settings.server.mode;
+    let subsonic = settings.subsonic.clone();
     let configured = state.settings.raw("Library:DownloadPath").unwrap_or_default();
     let identity = &state.navidrome_identity;
 
     // Cheap when already detected: this is cached inside the service.
-    identity.detect_music_folder(false).await;
+    // Skipped in Octo mode because Octo serves its own library directly.
+    if mode != octo_core::settings::ServerMode::Octo {
+        identity.detect_music_folder(false).await;
+    }
 
-    let reported = identity.detected_music_folder();
+    let reported = if mode == octo_core::settings::ServerMode::Octo {
+        None
+    } else {
+        identity.detected_music_folder()
+    };
     let effective = state.music_folder.current_string();
     let is_dir = |path: &str| std::path::Path::new(path).is_dir();
     let writable = !effective.is_empty()
@@ -113,17 +122,22 @@ pub async fn library_status(State(state): State<AppState>, mut unlocked: Unlocke
         .collect();
 
     ok(&json!({
+        "serverMode": mode.as_str(),
         "autoDetect": subsonic.auto_detect_download_path,
         "pinnedLibraryPath": subsonic.library_path,
         "navidromeReports": reported,
         // Navidrome describes paths as IT sees them. Whether Octo can see the same path is the
         // difference between downloads being scanned and vanishing, so it is stated rather than
         // implied.
-        "visibleToOcto": reported.as_deref().is_some_and(|r| !r.is_empty() && is_dir(r)),
+        "visibleToOcto": if mode == octo_core::settings::ServerMode::Octo {
+            !effective.is_empty() && is_dir(&effective)
+        } else {
+            reported.as_deref().is_some_and(|r| !r.is_empty() && is_dir(r))
+        },
         "configuredFallback": configured,
         "effectiveDownloadPath": effective,
         "writable": writable,
-        "rescanAuthenticated": identity.get_scan_auth().is_some(),
+        "rescanAuthenticated": mode == octo_core::settings::ServerMode::Octo || identity.get_scan_auth().is_some(),
         "libraries": libraries,
     }))
 }
@@ -317,6 +331,22 @@ async fn probe_get(state: &AppState, url: &str) -> Result<reqwest::StatusCode, S
 }
 
 async fn probe_navidrome(state: &AppState) -> ServiceProbe {
+    if state.settings.current().server.mode == octo_core::settings::ServerMode::Octo {
+        let lib_state = state.own_library.state().get();
+        let songs = lib_state.counts.present;
+        let albums = match state.own_library.live_store() {
+            Some(store) => crate::services::library_server::query::LibraryQuery::new(store)
+                .library_counts(crate::services::library_server::query::LibraryScope::All)
+                .await
+                .map(|(_, albums)| albums)
+                .unwrap_or(0),
+            None => 0,
+        };
+        return ServiceProbe::new(
+            true,
+            format!("Octo built-in library ({songs} songs, {albums} albums)"),
+        );
+    }
     let url = state.settings.current().subsonic.url.clone().unwrap_or_default();
     if is_blank(&url) {
         return ServiceProbe::new(false, "Not set up yet. Enter your server under Music server.");
@@ -613,7 +643,9 @@ pub async fn get_status(State(state): State<AppState>, caller: Caller) -> Respon
     if let Some(mornye) = mornye {
         services.insert("mornye".to_string(), mornye);
     }
+    let mode = state.settings.current().server.mode;
     let mut body = json!({
+        "serverMode": mode.as_str(),
         "octo": ServiceProbe::new(true, "Octo is responding"),
         "services": services,
         "downloads": download_lines(&state),
@@ -622,6 +654,23 @@ pub async fn get_status(State(state): State<AppState>, caller: Caller) -> Respon
         "memory": memory_json(&state, process_rss_bytes()),
         "time": round_trip_offset(Utc::now()),
     });
+    if mode == octo_core::settings::ServerMode::Octo {
+        let lib_state = state.own_library.state().get();
+        let albums = match state.own_library.live_store() {
+            Some(store) => crate::services::library_server::query::LibraryQuery::new(store)
+                .library_counts(crate::services::library_server::query::LibraryScope::All)
+                .await
+                .map(|(_, albums)| albums)
+                .unwrap_or(0),
+            None => 0,
+        };
+        body["library"] = json!({
+            "songs": lib_state.counts.present,
+            "albums": albums,
+            "scanning": lib_state.pass.is_some(),
+        });
+        body["rescanAuthenticated"] = json!(true);
+    }
     // How many crash groups are new, for the dashboard's badge; left out when the store cannot
     // answer, so a broken store never takes the status page down.
     if let Some(crashes) = crate::controllers::crash_reports::admin::status_crashes(&state).await {
@@ -1036,6 +1085,7 @@ async fn anonymous_status(state: &AppState) -> serde_json::Value {
         })
         .collect();
     let answer = json!({
+        "serverMode": state.settings.current().server.mode.as_str(),
         "octo": { "ok": true },
         "services": services,
         "time": round_trip_offset(Utc::now()),

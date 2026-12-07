@@ -862,11 +862,16 @@ fn queue_lossless_play(
 /// other id is Navidrome's to answer. `is_first_byte_request` never counts a HEAD as a play.
 async fn audio_head(State(state): State<AppState>, unlocked: Unlocked, req: Request) -> AppResult {
     let (parts, body) = req.into_parts();
-    let id = SubsonicCall::from_parts(&state, &parts, Default::default())
-        .param("id")
-        .to_string();
+    let call = SubsonicCall::from_parts(&state, &parts, Default::default());
+    let id = call.param("id").to_string();
+    let is_download = parts.uri.path().to_ascii_lowercase().contains("download");
     let req = Request::from_parts(parts, body);
     if !state.local_library.parse_song_id(&id).0 {
+        if state.settings.current().server.mode == octo_core::settings::ServerMode::Octo
+            && let Some(resp) = call.proxy.relay_head(&call.parameters, is_download).await
+        {
+            return Ok(resp);
+        }
         return Ok(catch_all::catch_all(State(state), req).await);
     }
     let mut reply = stream(State(state), unlocked, req).await?;
@@ -897,6 +902,10 @@ pub async fn download(State(state): State<AppState>, mut unlocked: Unlocked, req
     let req = Request::from_parts(parts, Body::from(body));
     if outside {
         serve_stream(state, &mut unlocked, req, false, None).await
+    } else if state.settings.current().server.mode == octo_core::settings::ServerMode::Octo
+        && let Some(resp) = call.proxy.relay_download(&call.parameters).await
+    {
+        Ok(resp)
     } else {
         Ok(catch_all::catch_all(State(state), req).await)
     }
@@ -1757,7 +1766,7 @@ pub(super) async fn serve_handle(
 
 /// `GetContentType`: the audio type of a file by its extension; `application/octet-stream` for
 /// one it does not know.
-pub(super) fn content_type_for_file(path: &str) -> &'static str {
+pub(crate) fn content_type_for_file(path: &str) -> &'static str {
     let extension = Path::new(path)
         .extension()
         .map(|e| dotnet::to_lower_invariant(&e.to_string_lossy()))
@@ -2055,6 +2064,15 @@ pub async fn get_cover_art(State(state): State<AppState>, req: Request) -> AppRe
             }
         }
         return Ok(missing_cover(&state, plain).await);
+    }
+
+    // Local library: in Octo mode, serve directly from `LibraryServer` with real `Last-Modified`
+    // and `ETag` headers (or an undated stand-in when missing art).
+    if state.settings.current().server.mode == octo_core::settings::ServerMode::Octo {
+        if let Some(response) = call.proxy.relay_cover_art(&call.parameters).await {
+            return Ok(response);
+        }
+        return Ok(serve_placeholder(&state, false).await);
     }
 
     // Local library: from the cover cache when it can answer, else proxied to Navidrome

@@ -1835,6 +1835,7 @@ struct NavidromeServices {
     subsonic_proxy: SubsonicProxyService,
     navidrome_identity: NavidromeIdentityService,
     music_folder: MusicFolder,
+    local_library_impl: Arc<LocalLibraryService>,
     local_library: Arc<dyn ILocalLibraryService>,
     navidrome_song_path_resolver: Arc<NavidromeSongPathResolver>,
     navidrome_playlist_api: Arc<NavidromePlaylistApi>,
@@ -1904,12 +1905,16 @@ impl NavidromeServices {
         if create_download_directory {
             library.create_download_directory();
         }
-        let local_library: Arc<dyn ILocalLibraryService> = Arc::new(library);
-        let mut validators: Vec<Arc<dyn IStartupValidator>> = vec![Arc::new(SubsonicStartupValidator::new(
-            // Deliberately the URL Octo started with, not the live one.
-            settings.current().subsonic.url.clone(),
-            http.clone(),
-        ))];
+        let local_library_impl = Arc::new(library);
+        let local_library: Arc<dyn ILocalLibraryService> = local_library_impl.clone();
+        let mut validators: Vec<Arc<dyn IStartupValidator>> = Vec::new();
+        if settings.current().server.mode != octo_core::settings::ServerMode::Octo {
+            validators.push(Arc::new(SubsonicStartupValidator::new(
+                // Deliberately the URL Octo started with, not the live one.
+                settings.current().subsonic.url.clone(),
+                http.clone(),
+            )));
+        }
         validators.extend(more_validators);
         // The family pool and members' own libraries. Nothing of it acts while Family is off.
         let shared_music_folder = music_folder.clone();
@@ -1975,6 +1980,7 @@ impl NavidromeServices {
             library_scope,
             navidrome_identity,
             music_folder,
+            local_library_impl,
             local_library,
             http,
         }
@@ -3827,6 +3833,7 @@ impl AppInner {
             .use_accounts(Arc::clone(&self.accounts), Arc::clone(&self.settings));
         self.request_identity
             .use_accounts(Arc::clone(&self.accounts), Arc::clone(&self.settings));
+        self.navidrome_identity.use_accounts(Arc::clone(&self.accounts));
     }
 
     /// Begins a graceful shutdown.
@@ -4639,19 +4646,37 @@ impl AppState {
             let keep_ready = keep_ready.clone();
             workers.register("KeepReady", move |stopping| keep_ready.clone().run(stopping));
         }
+        let own_library_seams = if settings.current().server.mode == octo_core::settings::ServerMode::Octo {
+            Seams {
+                mode: crate::services::own_library::service::Mode::Octo,
+                folder_known: true,
+                ..Seams::real()
+            }
+        } else {
+            Seams::real()
+        };
         let own_library = OwnLibraryService::new(own_library_parts(
             &settings,
             &config_dir,
             &navidrome,
             &stores,
             gate_parts,
-            Seams::real(),
+            own_library_seams,
         ));
+        navidrome
+            .local_library_impl
+            .use_own_library(Arc::clone(&own_library));
         {
             let own_library = own_library.clone();
             workers.register("OwnLibrary", move |stopping| own_library.clone().run(stopping));
         }
         let accounts = AccountService::new(&config_dir, Clock::system());
+        let library_server = crate::services::library_server::LibraryServer::new(
+            Arc::clone(&own_library),
+            Arc::clone(&accounts),
+            Arc::clone(&settings),
+        );
+        navidrome.subsonic_proxy.set_local_upstream(library_server);
         let backup_registry = Arc::new(BackupRegistry::with_defaults());
         {
             let lib = own_library.clone();
@@ -5336,18 +5361,38 @@ impl AppState {
             &imports.held_slot,
             &navidrome.navidrome_playlist_api,
         );
+        let own_library_seams = overrides.own_library.as_ref().map_or_else(
+            || {
+                if settings.current().server.mode == octo_core::settings::ServerMode::Octo {
+                    Seams {
+                        mode: crate::services::own_library::service::Mode::Octo,
+                        folder_known: true,
+                        ..Seams::real()
+                    }
+                } else {
+                    Seams::real()
+                }
+            },
+            |seams| seams(),
+        );
         let own_library = OwnLibraryService::new(own_library_parts(
             &settings,
             &config_dir,
             &navidrome,
             &stores,
             gate_parts,
-            overrides
-                .own_library
-                .as_ref()
-                .map_or_else(Seams::real, |seams| seams()),
+            own_library_seams,
         ));
+        navidrome
+            .local_library_impl
+            .use_own_library(Arc::clone(&own_library));
         let accounts = AccountService::new(&config_dir, Clock::system());
+        let library_server = crate::services::library_server::LibraryServer::new(
+            Arc::clone(&own_library),
+            Arc::clone(&accounts),
+            Arc::clone(&settings),
+        );
+        navidrome.subsonic_proxy.set_local_upstream(library_server);
         let backup_registry = Arc::new(BackupRegistry::with_defaults());
         {
             let lib = own_library.clone();

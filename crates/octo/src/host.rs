@@ -377,10 +377,11 @@ fn announce_sign_in(state: &AppState, admin_port: u16) {
     } else {
         let recovery = &state.admin_recovery_code;
         let code = recovery.current();
-        let no_navidrome = state
-            .settings
-            .raw("Subsonic:Url")
-            .is_none_or(|url| octo_core::common::dotnet::is_blank(&url));
+        let no_navidrome = settings.server.mode != octo_core::settings::ServerMode::Octo
+            && state
+                .settings
+                .raw("Subsonic:Url")
+                .is_none_or(|url| octo_core::common::dotnet::is_blank(&url));
         match code {
             Some(code) if no_navidrome => warn!(
                 target: "Program",
@@ -408,6 +409,10 @@ fn announce_sign_in(state: &AppState, admin_port: u16) {
 /// ambiguous (several servers, none found) is left for the dashboard so we never silently point
 /// at the wrong server.
 pub async fn first_run(state: AppState) {
+    if state.settings.current().server.mode == octo_core::settings::ServerMode::Octo {
+        state.own_library.music_folder_known();
+        return;
+    }
     let url_missing = state
         .settings
         .current()

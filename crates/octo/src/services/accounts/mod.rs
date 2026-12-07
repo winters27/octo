@@ -90,9 +90,25 @@ impl AccountService {
         self.store.db_path()
     }
 
-    /// Currently open `octo_store::Store`, if any (registered with `BackupRegistry`).
+    /// Returns the currently open `octo_store::Store`, if any (registered with `BackupRegistry`).
     pub fn live_store(&self) -> Option<Store> {
         self.store.live_store()
+    }
+
+    /// Synchronous `(username, subsonic_token, subsonic_salt)` for the first active admin account,
+    /// minted in memory from the cached sealed password (used by `NavidromeIdentityService::get_scan_auth`
+    /// in Octo mode).
+    pub fn first_active_admin_scan_auth(&self) -> Option<(String, String, String)> {
+        let (username, sealed) = self.store.cached_first_admin()?;
+        let plain = self.vault.open_sealed(&sealed)?;
+        let salt = hex::encode(rand::random::<[u8; 6]>());
+        let token = subsonic_token(&plain, &salt);
+        Some((username, token, salt))
+    }
+
+    /// Synchronous username of the first active admin account, if loaded.
+    pub fn first_active_admin_username(&self) -> Option<String> {
+        self.store.cached_first_admin().map(|(username, _)| username)
     }
 
     /// Ensures `accounts.db` is open (called eagerly when running in Octo mode).

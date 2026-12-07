@@ -22,6 +22,7 @@ pub mod imports;
 pub(crate) mod journal_lines;
 pub mod last_fm;
 pub mod library;
+pub mod library_server;
 pub mod lidarr;
 pub mod listen_brainz;
 pub mod listening;

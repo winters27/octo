@@ -22,7 +22,7 @@ use octo_core::fingerprint::verification::marks_octo_plays;
 use octo_core::json::{self, datetime};
 use octo_core::models::domain::Song;
 use octo_core::models::subsonic::ScanStatus;
-use octo_core::settings::SettingsStore;
+use octo_core::settings::{ServerMode, SettingsStore};
 use parking_lot::Mutex;
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
@@ -41,6 +41,7 @@ use crate::services::gate::{
 };
 #[cfg(test)]
 use crate::services::gate::{FileOps, OpPath, OsErrno, RootFileError};
+use crate::services::own_library::service::{OwnLibraryService, Refusal};
 use crate::services::soulseek::ExternalIdRegistry;
 use crate::services::state_file;
 use crate::services::subsonic::NavidromeIdentityService;
@@ -342,6 +343,8 @@ pub struct LocalLibraryService {
         reason = "a scan notice; listeners read Navidrome over HTTP or follow scans"
     )]
     scan_notices: Vec<Arc<tokio::sync::Notify>>,
+    /// Octo's own library service, used directly for scans and status in `ServerMode::Octo`.
+    own_library: OnceLock<Arc<OwnLibraryService>>,
 }
 
 /// The mappings, their by-song index, and a monotonically increasing mutation generation.
@@ -517,7 +520,14 @@ impl LocalLibraryService {
                 .to_std()
                 .unwrap_or(Duration::from_secs(30)),
             scan_notices: Vec::new(),
+            own_library: OnceLock::new(),
         }
+    }
+
+    /// Attaches Octo's own library service so scan triggers and status queries run in-process
+    /// when `Server:Mode` is `ServerMode::Octo`.
+    pub fn use_own_library(&self, own_library: Arc<OwnLibraryService>) {
+        let _ = self.own_library.set(own_library);
     }
 
     /// The shared music folder this library service was built against.
@@ -714,7 +724,8 @@ impl LocalLibraryService {
     /// Creates the download directory when it does not exist, unless the server's own library is
     /// enabled (when gated, the root must never be created over an unmounted mount point).
     pub fn create_download_directory(&self) {
-        if self.settings.current().own_library.enabled {
+        let settings = self.settings.current();
+        if settings.own_library.enabled || settings.server.mode == ServerMode::Octo {
             return;
         }
         if let Err(e) = std::fs::create_dir_all(&self.download_directory) {
@@ -1862,6 +1873,25 @@ impl LocalLibraryService {
             *last = Some(now);
         }
 
+        if self.settings.current().server.mode == ServerMode::Octo {
+            let Some(own) = self.own_library.get() else {
+                warn!("Octo own library is not wired yet; cannot trigger scan");
+                return false;
+            };
+            return match own.scan(false) {
+                Ok(()) | Err(Refusal::Busy) => {
+                    for notice in &self.scan_notices {
+                        notice.notify_one();
+                    }
+                    true
+                }
+                Err(other) => {
+                    warn!("Octo own library scan refused: {}", other.words());
+                    false
+                }
+            };
+        }
+
         // Navidrome's startScan requires an admin identity. Octo, as a proxy,
         // gets one from the NavidromeIdentityService (captured from a client's
         // relayed login or configured admin creds). When available we send the
@@ -2166,6 +2196,9 @@ impl ILocalLibraryService for LocalLibraryService {
             debug!("Scan of library {library_id} held back while the library tidy moves files");
             return true;
         }
+        if self.settings.current().server.mode == ServerMode::Octo {
+            return self.send_scan(false).await;
+        }
         let now = tokio::time::Instant::now();
         let wait = {
             let mut scans = self.targeted.lock();
@@ -2205,6 +2238,21 @@ impl ILocalLibraryService for LocalLibraryService {
     }
 
     async fn get_scan_status(&self) -> Option<ScanStatus> {
+        if self.settings.current().server.mode == ServerMode::Octo {
+            let own = self.own_library.get()?;
+            let state = own.state().get();
+            let last_scan = state
+                .last_pass
+                .as_ref()
+                .map(|p| crate::services::library_server::query::format_ms_utc(p.ended_ms));
+            return Some(ScanStatus {
+                scanning: state.pass.is_some(),
+                count: i32::try_from(state.counts.present).ok(),
+                last_scan,
+                elapsed_time: None,
+                folder_count: None,
+            });
+        }
         let result: anyhow::Result<Option<ScanStatus>> = async {
             // Navidrome answers getScanStatus only with a sign-in, so it gets the same admin
             // identity startScan uses.
@@ -2232,6 +2280,9 @@ impl ILocalLibraryService for LocalLibraryService {
     }
 
     async fn get_server_info(&self) -> Option<ServerInfo> {
+        if self.settings.current().server.mode == ServerMode::Octo {
+            return Some(ServerInfo::new(Some("octo"), Some(env!("CARGO_PKG_VERSION"))));
+        }
         let result: anyhow::Result<Option<ServerInfo>> = async {
             let base = self.settings.current().subsonic.url.clone().unwrap_or_default();
             let url = match self.nav_identity.get_scan_auth() {

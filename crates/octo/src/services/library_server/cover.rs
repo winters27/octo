@@ -1,0 +1,190 @@
+//! Cover art extraction, sidecar lookup, resizing, and HTTP cache headers for Octo's own library.
+//!
+//! Embedded art is read from audio files via `octo_media::tags::TagFile` (with a `lofty` fallback
+//! for containers `TagFile` does not open) on Tokio's blocking pool so worker threads never wait
+//! on disk I/O or image decoding. Sidecar images in the track's or album's folder act as fallback
+//! (or primary for albums without embedded art). Real artwork always returns `Last-Modified` and
+//! `ETag` headers; missing artwork returns `None` so callers can answer with a stand-in that
+//! carries no `Last-Modified` header and is never cached as real art.
+
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use lofty::file::TaggedFileExt;
+use lofty::picture::PictureType;
+use octo_media::cover::cover_image;
+use octo_media::tags::{TagFile, front_cover};
+
+use super::query::CoverTarget;
+
+/// Allowed bounds for the Subsonic `size` cover parameter (pixels on the longer side).
+const MIN_COVER_SIZE: u32 = 32;
+const MAX_COVER_SIZE: u32 = 2400;
+const RESIZE_JPEG_QUALITY: u8 = 85;
+
+/// Standard sidecar cover filenames checked when `folder.images` is empty or unavailable.
+const FALLBACK_SIDECAR_NAMES: &[&str] = &[
+    "cover.jpg",
+    "cover.jpeg",
+    "cover.png",
+    "cover.webp",
+    "folder.jpg",
+    "folder.jpeg",
+    "folder.png",
+    "folder.webp",
+    "front.jpg",
+    "front.jpeg",
+    "front.png",
+    "album.jpg",
+    "album.jpeg",
+    "album.png",
+    "artwork.jpg",
+    "artwork.png",
+];
+
+/// Preferred sidecar filename stems in priority order when selecting from `folder.images`.
+const PREFERRED_STEMS: &[&str] = &["cover", "folder", "front", "album", "artwork", "thumb"];
+
+/// Extracted (and optionally resized) artwork ready to send as an HTTP image response.
+#[derive(Debug, Clone)]
+pub struct CoverArtBytes {
+    pub bytes: Bytes,
+    pub content_type: String,
+    pub last_modified: String,
+    pub etag: String,
+}
+
+/// Extracts cover art for `target` on the blocking pool, resizing when `requested_size` is
+/// positive (clamped to `32..=2400`). Returns `None` when no readable artwork exists.
+pub async fn extract_cover(target: CoverTarget, requested_size: Option<i32>) -> Option<CoverArtBytes> {
+    tokio::task::spawn_blocking(move || extract_cover_sync(&target, requested_size))
+        .await
+        .ok()
+        .flatten()
+}
+
+fn extract_cover_sync(target: &CoverTarget, requested_size: Option<i32>) -> Option<CoverArtBytes> {
+    let clamped_size = requested_size
+        .filter(|&sz| sz > 0)
+        .map(|sz| (sz as u32).clamp(MIN_COVER_SIZE, MAX_COVER_SIZE));
+
+    let found = if target.prefer_embedded {
+        read_embedded_from_target(target).or_else(|| read_sidecar_from_target(target))
+    } else {
+        read_sidecar_from_target(target).or_else(|| read_embedded_from_target(target))
+    };
+
+    let (raw_bytes, source_path) = found?;
+    if raw_bytes.is_empty() {
+        return None;
+    }
+
+    let (final_bytes, content_type) = match clamped_size {
+        Some(max_side) => match cover_image::shrink_to(&raw_bytes, max_side, RESIZE_JPEG_QUALITY) {
+            Some(shrunk) => (shrunk, "image/jpeg".to_string()),
+            None => {
+                let mime = cover_image::mime_type(&raw_bytes).to_string();
+                (raw_bytes, mime)
+            }
+        },
+        None => {
+            let mime = cover_image::mime_type(&raw_bytes).to_string();
+            (raw_bytes, mime)
+        }
+    };
+
+    let (last_modified, etag) = cache_headers_for(&source_path, final_bytes.len(), clamped_size);
+    Some(CoverArtBytes {
+        bytes: Bytes::from(final_bytes),
+        content_type,
+        last_modified,
+        etag,
+    })
+}
+
+fn read_embedded_from_target(target: &CoverTarget) -> Option<(Vec<u8>, PathBuf)> {
+    let path = target.audio_path.as_deref()?;
+    let data = read_embedded_picture(path)?;
+    Some((data, path.to_path_buf()))
+}
+
+fn read_embedded_picture(path: &Path) -> Option<Vec<u8>> {
+    if !path.is_file() {
+        return None;
+    }
+    if let Ok(file) = TagFile::open(path)
+        && let Some(picture) = front_cover(&file)
+        && !picture.data.is_empty()
+    {
+        return Some(picture.data);
+    }
+    let tagged = lofty::read_from_path(path).ok()?;
+    let tag = tagged.primary_tag().or_else(|| tagged.first_tag())?;
+    let pictures = tag.pictures();
+    let chosen = pictures
+        .iter()
+        .find(|p| p.pic_type() == PictureType::CoverFront)
+        .or_else(|| pictures.first())?;
+    let data = chosen.data();
+    (!data.is_empty()).then(|| data.to_vec())
+}
+
+fn read_sidecar_from_target(target: &CoverTarget) -> Option<(Vec<u8>, PathBuf)> {
+    let dir = target.folder_dir.as_deref()?;
+    if !dir.is_dir() {
+        return None;
+    }
+    // First prefer images indexed in `folder.images`, ranked by standard cover stems.
+    if !target.folder_images.is_empty() {
+        let mut candidates: Vec<&str> = target.folder_images.iter().map(String::as_str).collect();
+        candidates.sort_by_key(|name| sidecar_rank(name));
+        for name in candidates {
+            let candidate = dir.join(name);
+            if candidate.is_file()
+                && let Ok(bytes) = std::fs::read(&candidate)
+                && !bytes.is_empty()
+            {
+                return Some((bytes, candidate));
+            }
+        }
+    }
+    // Fallback to standard cover filenames on disk.
+    for name in FALLBACK_SIDECAR_NAMES {
+        let candidate = dir.join(name);
+        if candidate.is_file()
+            && let Ok(bytes) = std::fs::read(&candidate)
+            && !bytes.is_empty()
+        {
+            return Some((bytes, candidate));
+        }
+    }
+    None
+}
+
+fn sidecar_rank(filename: &str) -> (usize, String) {
+    let lower = filename.to_ascii_lowercase();
+    let stem = Path::new(&lower)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let pos = PREFERRED_STEMS
+        .iter()
+        .position(|&p| p == stem)
+        .unwrap_or(PREFERRED_STEMS.len());
+    (pos, lower)
+}
+
+fn cache_headers_for(path: &Path, byte_len: usize, size: Option<u32>) -> (String, String) {
+    let modified = std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .unwrap_or_else(|_| SystemTime::now());
+    let last_modified = httpdate::fmt_http_date(modified);
+    let nanos = modified
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let size_tag = size.unwrap_or(0);
+    let etag = format!("\"{byte_len:x}-{nanos:x}-{size_tag}\"");
+    (last_modified, etag)
+}

@@ -688,6 +688,7 @@ impl OwnLibraryService {
 
     async fn apply(self: &Arc<Self>, settings: &AppSettings) {
         let own = settings.own_library.clone();
+        let enabled = self.is_enabled(&own);
         let watch_changed = self.own.borrow().watch != own.watch;
         self.own.send_if_modified(|held| {
             if *held == own {
@@ -697,7 +698,7 @@ impl OwnLibraryService {
                 true
             }
         });
-        if own.enabled {
+        if enabled {
             self.turn_on().await;
         } else {
             self.turn_off().await;
@@ -717,9 +718,17 @@ impl OwnLibraryService {
             {
                 self.relocate.notify_one();
             }
-        } else if own.enabled && self.retrying.load(Ordering::Acquire) {
+        } else if enabled && self.retrying.load(Ordering::Acquire) {
             self.retry_wake.send_modify(|count| *count += 1);
         }
+    }
+
+    fn is_enabled(&self, own: &OwnLibrarySettings) -> bool {
+        own.enabled || self.settings.current().server.mode == octo_core::settings::ServerMode::Octo
+    }
+
+    fn is_enabled_now(&self) -> bool {
+        self.is_enabled(&self.own.borrow())
     }
 
     fn start_life_locked(self: &Arc<Self>, store: Store) {
@@ -783,7 +792,7 @@ impl OwnLibraryService {
                 () = cancel.cancelled() => return,
                 guard = self.switch.lock() => guard,
             };
-            if cancel.is_cancelled() || !self.own.borrow().enabled || self.life.lock().is_some() {
+            if cancel.is_cancelled() || !self.is_enabled_now() || self.life.lock().is_some() {
                 return;
             }
             let path = self.config_dir.join(LIBRARY_DB);
@@ -1426,7 +1435,7 @@ impl OwnLibraryService {
     }
 
     fn running(&self) -> Result<RootLive, Refusal> {
-        if !self.own.borrow().enabled {
+        if !self.is_enabled_now() {
             return Err(Refusal::Off);
         }
         let live = self.live.lock().clone();
@@ -1457,7 +1466,7 @@ impl OwnLibraryService {
     }
 
     fn open_store(&self) -> Result<Store, Refusal> {
-        if !self.own.borrow().enabled {
+        if !self.is_enabled_now() {
             return Err(Refusal::Off);
         }
         let live = self.live.lock().clone();
@@ -1500,11 +1509,11 @@ impl OwnLibraryService {
 
     /// Retries opening the library database after an initial open failure.
     pub async fn retry_open(self: &Arc<Self>) -> Result<(), Refusal> {
-        if !self.own.borrow().enabled {
+        if !self.is_enabled_now() {
             return Err(Refusal::Off);
         }
         let _switch = self.switch.lock().await;
-        if !self.own.borrow().enabled {
+        if !self.is_enabled_now() {
             return Err(Refusal::Off);
         }
         if self.life.lock().is_some() {
@@ -1565,7 +1574,7 @@ impl OwnLibraryService {
     }
 
     pub async fn status_with_waiting(&self, waiting: Option<&WaitingWork>) -> Status {
-        let enabled = self.own.borrow().enabled;
+        let enabled = self.is_enabled_now();
         let library = self.state.get();
         let live = self.live.lock().clone();
         let store_status = live.store.as_ref().map(Store::status);
@@ -1881,7 +1890,10 @@ impl MusicRootChecker for OwnLibraryService {
         let mut report = CheckReport::default();
 
         // Step 1: own library is off -> NoGuard with zero witness I/O.
-        if !self.settings.current().own_library.enabled {
+        let current_settings = self.settings.current();
+        if !current_settings.own_library.enabled
+            && current_settings.server.mode != octo_core::settings::ServerMode::Octo
+        {
             let root_dir = match open_music_root_dir(root, tracker.clone(), true, &self.config_dir).await {
                 Ok(dir) => dir,
                 Err(_) => {

@@ -1,15 +1,17 @@
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use indexmap::IndexMap;
-use octo_core::settings::SettingsStore;
+use octo_core::settings::{ServerMode, SettingsStore};
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::Value;
 use tracing::{info, warn};
+
+use crate::services::accounts::AccountService;
 
 /// One library as Navidrome reports it. `folder` is the path Octo should use: remotePath when
 /// Navidrome supplies one (how other services see the same library), otherwise its own path.
@@ -104,6 +106,8 @@ struct Inner {
     detect_gate: tokio::sync::Mutex<()>,
     /// Which addresses refused `_sort=id` deep in their song list.
     walk_memory: WalkMemory,
+    /// Independent Octo accounts service, used for admin identity in `ServerMode::Octo`.
+    accounts: OnceLock<Arc<AccountService>>,
 }
 
 #[derive(Default)]
@@ -171,8 +175,15 @@ impl NavidromeIdentityService {
                 state: Mutex::new(State::default()),
                 detect_gate: tokio::sync::Mutex::new(()),
                 walk_memory: WalkMemory::default(),
+                accounts: OnceLock::new(),
             }),
         }
+    }
+
+    /// Attaches the independent `AccountService` so `get_scan_auth()`, `admin_user_name()`, and
+    /// `has_admin_identity()` resolve Octo's owner/admin account in `ServerMode::Octo`.
+    pub fn use_accounts(&self, accounts: Arc<AccountService>) {
+        let _ = self.inner.accounts.set(accounts);
     }
 
     /// Which addresses refused `_sort=id` deep in their song list (a handle to the shared set).
@@ -208,6 +219,13 @@ impl NavidromeIdentityService {
     /// Subsonic auth triplet (u/t/s) for authenticated Subsonic calls such as startScan, or
     /// `None` if no admin identity has been captured/configured yet.
     pub fn get_scan_auth(&self) -> Option<(String, String, String)> {
+        if self.inner.settings.current().server.mode == ServerMode::Octo {
+            return self
+                .inner
+                .accounts
+                .get()
+                .and_then(|accounts| accounts.first_active_admin_scan_auth());
+        }
         let state = self.inner.state.lock();
         match (&state.username, &state.subsonic_token, &state.subsonic_salt) {
             (Some(u), Some(t), Some(s)) if !u.is_empty() && !t.is_empty() && !s.is_empty() => {
@@ -219,6 +237,13 @@ impl NavidromeIdentityService {
 
     /// The user name of the admin identity, once an admin sign-in has been captured.
     pub fn admin_user_name(&self) -> Option<String> {
+        if self.inner.settings.current().server.mode == ServerMode::Octo {
+            return self
+                .inner
+                .accounts
+                .get()
+                .and_then(|accounts| accounts.first_active_admin_username());
+        }
         self.inner
             .state
             .lock()
@@ -500,6 +525,14 @@ impl NavidromeIdentityService {
     /// startup so a missing credential is one clear log line, not one silent failure per
     /// action.
     pub fn has_admin_identity(&self) -> bool {
+        let settings = self.inner.settings.current();
+        if settings.server.mode == ServerMode::Octo {
+            return self
+                .inner
+                .accounts
+                .get()
+                .is_some_and(|accounts| accounts.first_active_admin_username().is_some());
+        }
         if self
             .inner
             .state
@@ -510,7 +543,6 @@ impl NavidromeIdentityService {
         {
             return true;
         }
-        let settings = self.inner.settings.current();
         settings
             .subsonic
             .admin_username
