@@ -30,7 +30,13 @@ services:
       # week grid use it. Blank is UTC.
       TZ: ${TZ:-}
 
-      # ----- Subsonic / Navidrome upstream -----
+      # ----- Music server mode -----
+      # Octo runs as its own OpenSubsonic server and web player when set to Octo
+      # (the default for new install.sh setups). Set to Navidrome (or leave blank
+      # on existing installs) to sit in front of an external or starter Navidrome.
+      Server__Mode: ${SERVER_MODE:-}
+
+      # ----- Subsonic / Navidrome upstream (Navidrome mode only) -----
       # Your Navidrome server, reachable from THIS container (a LAN IP or service
       # name, not localhost). With the navidrome profile below (the starter stack)
       # this is http://navidrome:4533. Left blank, Octo looks for a server on the

@@ -245,6 +245,10 @@ const ALLOWED_NON_ROOTED_MODULES: &[(&str, &str)] = &[
         "services/user_data/store.rs",
         "userdata.db SQLite store directory creation under config dir",
     ),
+    (
+        "services/migration/reader.rs",
+        "read-only navidrome.db migration inspection outside the music folder",
+    ),
 ];
 
 /// Narrow reviewed function-level exceptions inside gated modules:

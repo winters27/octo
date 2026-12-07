@@ -29,6 +29,7 @@ pub mod listening;
 pub mod local;
 pub mod lyrics;
 pub mod metadata;
+pub mod migration;
 pub mod notifications;
 pub mod own_library;
 pub mod playlists;

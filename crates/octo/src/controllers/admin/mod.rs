@@ -34,6 +34,7 @@ pub mod library_actions;
 pub mod listening;
 pub mod logs;
 pub mod lyrics_admin;
+pub mod migration;
 pub mod own_library;
 pub mod plumbing;
 pub mod prefetch;
@@ -153,6 +154,7 @@ pub fn admin_controller_routes() -> RouteSet {
         .merge(backup::routes())
         .merge(accounts::routes())
         .merge(smart_playlists::routes())
+        .merge(migration::routes())
 }
 
 /// Every admin route.
