@@ -72,11 +72,39 @@ pub fn sha256_file(path: &Path) -> Result<(String, u64), BackupError> {
     Ok((hex::encode(hasher.finalize()), total))
 }
 
-/// Opens a SQLite database file read-only, verifies `PRAGMA integrity_check` returns `"ok"`,
-/// and returns its `meta.schema_version` (or `0` if no `meta` table exists).
+/// Builds an immutable SQLite `file:` URI so opening a WAL-mode database snapshot read-only
+/// never creates `-shm` or `-wal` sidecar files in the staging or snapshot directory.
+fn sqlite_immutable_uri(path: &Path) -> String {
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let raw = resolved.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let slashes = stripped.replace('\\', "/");
+    let with_leading_slash = if slashes.starts_with('/') {
+        slashes
+    } else {
+        format!("/{slashes}")
+    };
+    let mut encoded = String::with_capacity(with_leading_slash.len() + 24);
+    encoded.push_str("file://");
+    for ch in with_leading_slash.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            _ => encoded.push(ch),
+        }
+    }
+    encoded.push_str("?immutable=1");
+    encoded
+}
+
+/// Opens a SQLite database file read-only (`immutable=1`), verifies `PRAGMA integrity_check`
+/// returns `"ok"`, and returns its `meta.schema_version` (or `0` if no `meta` table exists).
 pub fn verify_sqlite_integrity(path: &Path) -> Result<u32, BackupError> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = Connection::open_with_flags(path, flags)
+    let flags =
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI;
+    let uri = sqlite_immutable_uri(path);
+    let conn = Connection::open_with_flags(&uri, flags)
         .map_err(|e| BackupError::DatabaseCorrupt(format!("{}: {e}", file_label(path))))?;
     let mut stmt = conn
         .prepare("PRAGMA integrity_check")
@@ -298,6 +326,7 @@ pub fn verify_extracted_dir(dest_dir: &Path) -> Result<BackupManifest, BackupErr
     }
 
     let mut expected_dbs = HashSet::new();
+    let mut db_paths = Vec::with_capacity(manifest.databases.len());
     for db in &manifest.databases {
         validate_db_filename(&db.filename)?;
         if !expected_dbs.insert(db.filename.clone()) {
@@ -320,7 +349,7 @@ pub fn verify_extracted_dir(dest_dir: &Path) -> Result<BackupManifest, BackupErr
                 db.filename
             )));
         }
-        verify_sqlite_integrity(&path)?;
+        db_paths.push(path);
     }
 
     let mut expected_files = HashSet::new();
@@ -368,6 +397,11 @@ pub fn verify_extracted_dir(dest_dir: &Path) -> Result<BackupManifest, BackupErr
                 )));
             }
         }
+    }
+
+    // Verify SQLite integrity after checking file lists (and with immutable=1 so no sidecar is created).
+    for path in &db_paths {
+        verify_sqlite_integrity(path)?;
     }
 
     Ok(manifest)

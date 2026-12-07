@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use chrono::TimeDelta;
+use chrono::{DateTime, TimeDelta, Timelike, Utc};
 use octo_core::common::Clock;
 use octo_core::settings::SettingsStore;
 use parking_lot::Mutex;
@@ -38,6 +38,12 @@ pub use restore::{
     RestorePreview, RestoreResult, RestoreSeams, StagedRestoreInfo, apply_pending_restore_if_ready,
 };
 pub use snapshot::{SnapshotInfo, SnapshotReason};
+
+/// Truncates a UTC timestamp to 100ns ticks so in-memory values match JSON round-trips
+/// serialized through `octo_core::json::datetime::utc` (7 fractional digits) on Linux.
+pub(crate) fn normalize_utc(dt: DateTime<Utc>) -> DateTime<Utc> {
+    dt.with_nanosecond((dt.nanosecond() / 100) * 100).unwrap_or(dt)
+}
 
 /// Default polling cadence for the background snapshot worker.
 const WORKER_CHECK_INTERVAL: Duration = Duration::from_secs(60);
@@ -173,7 +179,7 @@ impl BackupService {
         let _guard = BusyGuard::try_acquire(&self.busy)?;
         let keep = self.settings.current().backup.effective_keep_snapshots();
         let stores = self.registry.stores();
-        let now = self.clock.now();
+        let now = normalize_utc(self.clock.now());
         let fail_before_rename = self.seams.fail_snapshot_before_rename.load(Ordering::SeqCst);
 
         match snapshot::take_snapshot(&self.config_dir, &stores, reason, keep, now, fail_before_rename).await
@@ -209,7 +215,7 @@ impl BackupService {
         let reg_files = self.registry.files();
         let reg_dirs = self.registry.dirs();
         let env_overridden_keys = self.settings.env_overridden_keys();
-        let created_utc = self.clock.now();
+        let created_utc = normalize_utc(self.clock.now());
         let passphrase_owned = passphrase.to_string();
         let scrypt_params = self.scrypt_params;
 
@@ -265,7 +271,7 @@ impl BackupService {
     ) -> Result<StagedRestoreInfo, BackupError> {
         let _guard = BusyGuard::try_acquire(&self.busy)?;
         let config_dir = self.config_dir.clone();
-        let now = self.clock.now();
+        let now = normalize_utc(self.clock.now());
         let result = tokio::task::spawn_blocking(move || {
             restore::stage_encrypted_backup(&config_dir, &bytes, &passphrase, now)
         })

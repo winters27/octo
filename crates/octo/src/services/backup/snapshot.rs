@@ -220,6 +220,7 @@ pub async fn take_snapshot(
         }
     };
 
+    let now = super::normalize_utc(now);
     let manifest = SnapshotManifest {
         format_version: MANIFEST_FORMAT_VERSION,
         octo_version: octo_core::VERSION.to_string(),

@@ -143,9 +143,9 @@ pub fn stage_encrypted_backup(
         .any(|f| f.path.eq_ignore_ascii_case("family.key"));
 
     let info = StagedRestoreInfo {
-        staged_utc: now,
+        staged_utc: super::normalize_utc(now),
         octo_version: manifest.octo_version,
-        backup_created_utc: manifest.created_utc,
+        backup_created_utc: super::normalize_utc(manifest.created_utc),
         database_count: manifest.databases.len(),
         file_count: manifest.files.len(),
         total_bytes: db_bytes.saturating_add(file_bytes),
@@ -240,7 +240,7 @@ pub fn apply_pending_restore_if_ready(
         return None;
     }
 
-    let now = Utc::now();
+    let now = super::normalize_utc(Utc::now());
     let manifest = match verify_extracted_dir(&pending_dir) {
         Ok(manifest) => manifest,
         Err(err) => {
