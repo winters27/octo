@@ -1356,13 +1356,14 @@ async fn config_sources_masks_secrets_and_lists_lists_as_empty() {
     // Subsonic:FolderStructure: Subsonic:FolderTemplate, :FolderTemplateSingles and
     // :FolderTemplateCompilations, Subsonic:DownloadOnPlayAfterSeconds beside
     // Subsonic:DownloadOnPlay, and Subsonic:YouTubeDownloadFormat beside Subsonic:DownloadSource.
-    assert_eq!(rows.len(), 230);
+    assert_eq!(rows.len(), 231);
     assert!(!rows.iter().any(|r| {
         r["Key"]
             .as_str()
             .is_some_and(|k| k.starts_with("Imports:Spotify"))
     }));
     for key in [
+        "Server:Mode",
         "OwnLibrary:Enabled",
         "OwnLibrary:ScanThreads",
         "OwnLibrary:QuickScanMinutes",
