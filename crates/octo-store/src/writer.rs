@@ -136,11 +136,22 @@ impl WriterCore {
         if !self.shared.closing() || !self.shared.lease.held(&*self.shared.host, &self.shared.times) {
             return;
         }
-        if let Err(e) = self
-            .conn
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
-        {
-            warn!("could not fold the library database's write-ahead log in at close: {e}");
+        match self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        }) {
+            Ok((0, _, _)) => {}
+            Ok((busy, log, checkpointed)) => {
+                warn!(
+                    "library database wal_checkpoint(TRUNCATE) at close reported busy={busy} (checkpointed {checkpointed}/{log} frames)"
+                );
+            }
+            Err(e) => {
+                warn!("could not fold the library database's write-ahead log in at close: {e}");
+            }
         }
     }
 

@@ -230,6 +230,13 @@ pub fn validate_rules(rules: &SmartPlaylistRules) -> Result<(), UserDataError> {
                         rule.field
                     )));
                 }
+                if !matches!(rule.value, Value::String(_) | Value::Number(_) | Value::Bool(_)) {
+                    return Err(UserDataError::InvalidInput(format!(
+                        "Rule {} expects a text value for field '{}'.",
+                        idx + 1,
+                        rule.field
+                    )));
+                }
             }
         }
     }
@@ -375,8 +382,8 @@ fn eval_rule(rule: &SmartRule, song: &SongItem, ann: Option<&UserAnnotation>) ->
 }
 
 fn eval_text(op: RuleOp, actual: &str, expected: &str) -> bool {
-    let a = actual.trim().to_ascii_lowercase();
-    let e = expected.trim().to_ascii_lowercase();
+    let a = actual.trim().to_lowercase();
+    let e = expected.trim().to_lowercase();
     match op {
         RuleOp::Is => a == e,
         RuleOp::IsNot => a != e,

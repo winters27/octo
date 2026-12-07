@@ -255,6 +255,7 @@ impl BackupService {
         bytes: Vec<u8>,
         passphrase: String,
     ) -> Result<RestorePreview, BackupError> {
+        let _busy = BusyGuard::try_acquire(&self.busy)?;
         let current_env = self.settings.env_overridden_keys();
         tokio::task::spawn_blocking(move || {
             restore::preview_encrypted_backup(&bytes, &passphrase, current_env)

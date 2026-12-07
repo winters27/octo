@@ -1226,6 +1226,9 @@ impl Keeper {
     fn heartbeat(&mut self, owner: bool) -> Result<bool, Ended> {
         let path = self.shared.owner_path.clone();
         if owner {
+            // Capture monotonic timestamp BEFORE blocking host I/O so slow NFS/SMB stalls cannot
+            // stretch the fencing lease window past the configured timeout.
+            let started_ms = self.shared.host.boot_ms();
             match self.ask(self.watchdog(), move |host| host.read(&path)) {
                 Some(Ok(bytes)) if self.is_ours(&bytes) => {
                     self.holder.beat += 1;
@@ -1233,7 +1236,7 @@ impl Keeper {
                     if let Some(Ok(())) = self.ask(self.watchdog(), move |host| {
                         host.overwrite(&path, record.as_bytes())
                     }) {
-                        self.shared.lease.good(self.shared.host.boot_ms());
+                        self.shared.lease.good(started_ms);
                         return Ok(true);
                     }
                     Ok(false)
@@ -1273,14 +1276,18 @@ impl Keeper {
         Ended::Fenced
     }
 
-    /// Ends a session: no new work, the writer finishes or is interrupted every grace, the readers the same, our
-    /// owner file removed.
+    /// Ends a session: no new work, readers close first so the writer's final
+    /// `PRAGMA wal_checkpoint(TRUNCATE)` is not blocked by active reader handles, the writer
+    /// finishes or is interrupted every grace, and our owner file is removed.
     fn end_session(&mut self, live: Live, owner: bool) {
         live.ending.store(true, Ordering::SeqCst);
         live.cancel.cancel();
+        let grace = Duration::from_millis(self.shared.times.close_grace_ms.max(1));
+        if let Some(pool) = &live.pool {
+            pool.shut(grace);
+        }
         self.shared.lease.end();
         drop(self.shared.session.write().take());
-        let grace = Duration::from_millis(self.shared.times.close_grace_ms.max(1));
         loop {
             match live.done.recv_timeout(grace) {
                 Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
@@ -1295,9 +1302,6 @@ impl Keeper {
         }
         if let Some(join) = live.join {
             let _ = join.join();
-        }
-        if let Some(pool) = &live.pool {
-            pool.shut(grace);
         }
         if owner {
             self.remove_owner_if_ours(self.close_bound());

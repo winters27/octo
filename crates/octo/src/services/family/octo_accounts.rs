@@ -15,6 +15,7 @@ use super::navidrome_admin::{AdminError, NavidromeAdmin, NdLibrary, NdUser};
 use crate::services::accounts::{AccountError, AccountService, CreateUserInput, UpdateUserInput, UserRoles};
 use crate::services::common::MusicFolder;
 use crate::services::own_library::service::OwnLibraryService;
+use crate::services::user_data::UserDataService;
 
 /// Manages Family member accounts and personal libraries directly in Octo's own `accounts.db`
 /// and `library.db` with zero Navidrome dependency.
@@ -22,6 +23,7 @@ use crate::services::own_library::service::OwnLibraryService;
 pub struct OctoMemberAccounts {
     accounts: Arc<AccountService>,
     own_library: Arc<OwnLibraryService>,
+    user_data: Option<Arc<UserDataService>>,
     music_folder: MusicFolder,
     clock: Clock,
 }
@@ -36,9 +38,15 @@ impl OctoMemberAccounts {
         Self {
             accounts,
             own_library,
+            user_data: None,
             music_folder,
             clock,
         }
+    }
+
+    pub fn with_user_data(mut self, user_data: Arc<UserDataService>) -> Self {
+        self.user_data = Some(user_data);
+        self
     }
 
     fn map_account_err(err: AccountError) -> AdminError {
@@ -102,11 +110,15 @@ impl MemberAccounts for OctoMemberAccounts {
 
     async fn delete_user(&self, id: &str) -> Result<(), AdminError> {
         self.accounts.open_store().await.map_err(Self::map_account_err)?;
-        self.accounts
+        let deleted_username = self
+            .accounts
             .delete_user_by_id(id)
             .await
-            .map(|_| ())
-            .map_err(Self::map_account_err)
+            .map_err(Self::map_account_err)?;
+        if let Some(ref ud) = self.user_data {
+            let _ = ud.purge_user(&deleted_username).await;
+        }
+        Ok(())
     }
 
     async fn set_password(&self, id: &str, password: &str) -> Result<(), AdminError> {

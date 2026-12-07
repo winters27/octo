@@ -172,6 +172,39 @@ pub(crate) fn recorded(host: &dyn StoreHost, folder: &Path, names: &Names) -> io
     }
 }
 
+/// Resolves the live generation SQLite file path for a base store path (e.g. `library.db`),
+/// consulting `<stem>.gen` and finished `<stem>.<n>.db` files in the same folder when present.
+pub fn resolve_live_generation_path(base_path: &Path) -> std::path::PathBuf {
+    let Some(folder) = base_path.parent() else {
+        return base_path.to_path_buf();
+    };
+    let Some(file_name) = base_path.file_name().and_then(|n| n.to_str()) else {
+        return base_path.to_path_buf();
+    };
+    let names = Names::from_db(file_name);
+    let gen_path = folder.join(names.gen_file());
+    let Ok(bytes) = std::fs::read(&gen_path) else {
+        return base_path.to_path_buf();
+    };
+    let Some(rec) = parse_gen(&bytes) else {
+        return base_path.to_path_buf();
+    };
+    let listing: Vec<String> = std::fs::read_dir(folder)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    let active = live(&names, Some(rec), &listing);
+    let candidate = folder.join(names.db_file(active));
+    if candidate.is_file() {
+        candidate
+    } else {
+        base_path.to_path_buf()
+    }
+}
+
 /// The live generation: 0 with no record, whatever numbered files `listing` holds; with one, the higher of the
 /// recorded number and the highest finished file in `listing`.
 pub(crate) fn live(names: &Names, recorded: Option<u64>, listing: &[String]) -> u64 {

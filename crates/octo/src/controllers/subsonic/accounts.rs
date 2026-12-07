@@ -337,6 +337,7 @@ async fn delete_user(State(state): State<AppState>, req: Request) -> Response {
     match state.accounts.delete_user_by_username(username).await {
         Ok(deleted_username) => {
             state.browse_sessions.revoke_user(&deleted_username);
+            let _ = state.user_data.purge_user(&deleted_username).await;
             subsonic_ok(&call, None, None)
         }
         Err(err) => subsonic_err(&call, err.subsonic_code(), &err.to_string()),

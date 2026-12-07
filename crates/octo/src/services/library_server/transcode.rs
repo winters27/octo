@@ -242,7 +242,8 @@ pub fn decide_stream_plan(
         .filter(|f| !f.eq_ignore_ascii_case("raw"))
         .and_then(TranscodeFormat::parse);
     let player_target = player_cap.and_then(|c| TranscodeFormat::parse(&c.format));
-    let target_format = requested_target.or(player_target);
+    // Server-configured player format caps take precedence over ad-hoc client format params.
+    let target_format = player_target.or(requested_target);
 
     let format_differs = target_format.is_some_and(|fmt| !fmt.matches_suffix(&source.suffix));
     let bitrate_exceeds =
@@ -253,7 +254,7 @@ pub fn decide_stream_plan(
         return StreamPlan::DirectPlay;
     }
 
-    let chosen_format = match target_format {
+    let mut chosen_format = match target_format {
         Some(fmt) => fmt,
         None => {
             if bitrate_exceeds {
@@ -267,6 +268,12 @@ pub fn decide_stream_plan(
             }
         }
     };
+    // Never allow `format=flac` (lossless) to bypass a server-enforced bitrate cap.
+    if enforced_cap > 0 && chosen_format == TranscodeFormat::Flac {
+        chosen_format = player_target
+            .filter(|&fmt| fmt != TranscodeFormat::Flac)
+            .unwrap_or(TranscodeFormat::Mp3);
+    }
 
     let bit_rate = if chosen_format == TranscodeFormat::Flac {
         0
@@ -309,10 +316,17 @@ pub async fn stream_transcoded(
         return Ok(response);
     }
 
-    let permit = Arc::clone(&*TRANSCODE_SEMAPHORE)
-        .acquire_owned()
-        .await
-        .map_err(|_| std::io::Error::other("transcode concurrency semaphore closed"))?;
+    let permit = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        Arc::clone(&*TRANSCODE_SEMAPHORE).acquire_owned(),
+    )
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::WouldBlock, "transcode capacity saturated"))?
+    .map_err(|_| std::io::Error::other("transcode concurrency semaphore closed"))?;
+
+    // Absolutize or prefix relative paths so filenames starting with `-` or containing `scheme:`
+    // can never be interpreted by ffmpeg as stdin or a protocol handler.
+    let safe_input_path = safe_ffmpeg_input_path(path);
 
     let mut cmd = Command::new("ffmpeg");
     cmd.kill_on_drop(true)
@@ -338,7 +352,7 @@ pub async fn stream_transcoded(
         cmd.args(["-ss", &time_offset.to_string()]);
     }
 
-    cmd.arg("-i").arg(path).args(["-map", "0:a:0", "-vn"]);
+    cmd.arg("-i").arg(&safe_input_path).args(["-map", "0:a:0", "-vn"]);
     cmd.args(format.ffmpeg_output_args(bit_rate));
     cmd.arg("pipe:1");
 
@@ -368,6 +382,16 @@ pub async fn stream_transcoded(
     );
     insert_transcode_telemetry_headers(out, format, bit_rate);
     Ok(response)
+}
+
+fn safe_ffmpeg_input_path(path: &Path) -> std::path::PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    std::path::Path::new(".").join(path)
 }
 
 fn insert_transcode_telemetry_headers(

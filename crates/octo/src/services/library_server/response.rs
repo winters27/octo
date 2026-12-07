@@ -946,6 +946,21 @@ pub fn starred(
     }
 }
 
+fn stable_player_id(player_id: &str) -> i32 {
+    if let Ok(n) = player_id.trim().parse::<i32>()
+        && n > 0
+    {
+        return n;
+    }
+    // FNV-1a 32-bit hash folded to positive 31-bit integer (Subsonic XSD `xs:int`).
+    let mut hash: u32 = 2_166_136_261;
+    for b in player_id.as_bytes() {
+        hash ^= u32::from(*b);
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    ((hash & 0x7FFF_FFFF) as i32).max(1)
+}
+
 /// `getNowPlaying`
 pub fn now_playing(fmt: &WireFormat, entries: &[(SongItem, NowPlayingSnapshot)]) -> RenderedReply {
     match fmt {
@@ -955,7 +970,7 @@ pub fn now_playing(fmt: &WireFormat, entries: &[(SongItem, NowPlayingSnapshot)])
                 let mut el = song_to_xml("entry", song);
                 el.set_attr("username", snap.username.as_str());
                 el.set_attr("minutesAgo", snap.minutes_ago);
-                el.set_attr("playerId", snap.player_id.as_str());
+                el.set_attr("playerId", stable_player_id(&snap.player_id));
                 el.set_attr("playerName", snap.player_name.as_str());
                 wrap.push(el);
             }
@@ -968,7 +983,7 @@ pub fn now_playing(fmt: &WireFormat, entries: &[(SongItem, NowPlayingSnapshot)])
                     let mut obj = song_to_map(song);
                     obj.insert("username".into(), snap.username.clone().into());
                     obj.insert("minutesAgo".into(), snap.minutes_ago.into());
-                    obj.insert("playerId".into(), snap.player_id.clone().into());
+                    obj.insert("playerId".into(), stable_player_id(&snap.player_id).into());
                     obj.insert("playerName".into(), snap.player_name.clone().into());
                     Value::Object(obj)
                 })
@@ -1034,7 +1049,7 @@ pub fn playlist_detail(fmt: &WireFormat, item: &PlaylistView, entries: &[SongIte
 pub fn play_queue(fmt: &WireFormat, by_index: bool, queue: Option<&PlayQueueView>) -> RenderedReply {
     let key = if by_index { "playQueueByIndex" } else { "playQueue" };
     let Some(q) = queue else {
-        return ok_empty_element(fmt, key);
+        return ok_empty(fmt);
     };
     match fmt {
         WireFormat::Xml => {
@@ -1778,7 +1793,7 @@ fn user_to_json(user: &UserSummary) -> Value {
     obj.insert("scrobblingEnabled".into(), user.roles.scrobbling_enabled.into());
     obj.insert("maxBitRate".into(), user.roles.max_bit_rate.into());
     obj.insert("adminRole".into(), user.is_admin.into());
-    obj.insert("settingsRole".into(), true.into());
+    obj.insert("settingsRole".into(), user.is_admin.into());
     obj.insert("downloadRole".into(), user.roles.download_role.into());
     obj.insert("uploadRole".into(), user.roles.upload_role.into());
     obj.insert("playlistRole".into(), user.roles.playlist_role.into());
@@ -1804,7 +1819,7 @@ fn user_to_xml(user: &UserSummary) -> XElement {
     el.set_attr("scrobblingEnabled", bool_str(user.roles.scrobbling_enabled));
     el.set_attr("maxBitRate", user.roles.max_bit_rate);
     el.set_attr("adminRole", bool_str(user.is_admin));
-    el.set_attr("settingsRole", "true");
+    el.set_attr("settingsRole", bool_str(user.is_admin));
     el.set_attr("downloadRole", bool_str(user.roles.download_role));
     el.set_attr("uploadRole", bool_str(user.roles.upload_role));
     el.set_attr("playlistRole", bool_str(user.roles.playlist_role));

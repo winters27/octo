@@ -90,6 +90,13 @@ impl NowPlayingRegistry {
         }
     }
 
+    /// Removes all active Now Playing sessions for a deleted user.
+    pub fn clear_user(&self, username: &str) {
+        let user_lower = username.trim().to_ascii_lowercase();
+        let mut map = self.entries.lock();
+        map.retain(|(u, _), _| *u != user_lower);
+    }
+
     /// Returns all unexpired Now Playing sessions, newest first.
     pub fn list_active(&self) -> Vec<NowPlayingSnapshot> {
         let now = Instant::now();

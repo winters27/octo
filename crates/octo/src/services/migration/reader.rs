@@ -487,9 +487,14 @@ pub fn read_navidrome_snapshot(
         } else {
             "1"
         };
+        let where_clause = if cols.contains("missing") {
+            "WHERE COALESCE(missing, 0) = 0"
+        } else {
+            ""
+        };
         let sql = format!(
             "SELECT id, {lib_col}, COALESCE(path, ''), COALESCE(album_id, ''), COALESCE(artist_id, '')
-             FROM media_file"
+             FROM media_file {where_clause}"
         );
         if let Ok(mut stmt) = conn.prepare(&sql)
             && let Ok(rows) = stmt.query_map([], |r| {
@@ -613,7 +618,13 @@ pub fn read_navidrome_snapshot(
                 let owner_username = user_id_to_name
                     .get(&owner_id)
                     .cloned()
-                    .or_else(|| users.first().map(|u| u.username.clone()))
+                    .or_else(|| {
+                        users
+                            .iter()
+                            .find(|u| u.is_admin)
+                            .or_else(|| users.first())
+                            .map(|u| u.username.clone())
+                    })
                     .unwrap_or_else(|| "admin".to_string());
                 let mut song_ids = Vec::new();
                 if table_exists(&conn, "playlist_tracks")
@@ -710,47 +721,86 @@ pub fn read_navidrome_snapshot(
         }
     }
 
-    // 9. Shares
+    // 9. Shares (select resource_type when present and expand album/artist/playlist shares to song IDs)
     let mut shares = Vec::new();
-    if table_exists(&conn, "share")
-        && let Ok(mut stmt) = conn.prepare(
+    if table_exists(&conn, "share") {
+        let cols = table_columns(&conn, "share");
+        let type_col = if cols.contains("resource_type") {
+            "COALESCE(resource_type, 'song')"
+        } else {
+            "'song'"
+        };
+        let sql = format!(
             "SELECT id, COALESCE(user_id, ''), COALESCE(description, ''), COALESCE(resource_ids, ''),
-                    expires_at, COALESCE(visit_count, 0), COALESCE(downloadable, 1)
-             FROM share",
-        )
-        && let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, i64>(5)?,
-                r.get::<_, i64>(6)? != 0,
-            ))
-        })
-    {
-        for (id, user_id, description, ids_raw, expires_at, visit_count, downloadable) in rows.flatten() {
-            let username = user_id_to_name
-                .get(&user_id)
-                .cloned()
-                .or_else(|| users.first().map(|u| u.username.clone()))
-                .unwrap_or_else(|| "admin".to_string());
-            let resource_ids: Vec<String> = ids_raw
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect();
-            shares.push(NdMigShare {
-                id,
-                username,
-                description,
-                resource_ids,
-                expires_at: expires_at.filter(|s| !s.trim().is_empty()),
-                visit_count: visit_count.max(0),
-                downloadable,
-            });
+                    expires_at, COALESCE(visit_count, 0), COALESCE(downloadable, 1), {type_col}
+             FROM share"
+        );
+        if let Ok(mut stmt) = conn.prepare(&sql)
+            && let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)? != 0,
+                    r.get::<_, String>(7)?,
+                ))
+            })
+        {
+            for (id, user_id, description, ids_raw, expires_at, visit_count, downloadable, res_type) in
+                rows.flatten()
+            {
+                let username = user_id_to_name
+                    .get(&user_id)
+                    .cloned()
+                    .or_else(|| {
+                        users
+                            .iter()
+                            .find(|u| u.is_admin)
+                            .or_else(|| users.first())
+                            .map(|u| u.username.clone())
+                    })
+                    .unwrap_or_else(|| "admin".to_string());
+                let raw_ids: Vec<String> = ids_raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                let resource_ids = match res_type.trim().to_ascii_lowercase().as_str() {
+                    "album" => songs
+                        .iter()
+                        .filter(|s| raw_ids.iter().any(|aid| aid == &s.album_id))
+                        .map(|s| s.id.clone())
+                        .collect(),
+                    "artist" => songs
+                        .iter()
+                        .filter(|s| raw_ids.iter().any(|aid| aid == &s.artist_id))
+                        .map(|s| s.id.clone())
+                        .collect(),
+                    "playlist" => {
+                        let mut expanded = Vec::new();
+                        for pid in &raw_ids {
+                            if let Some(pl) = playlists.iter().find(|p| &p.id == pid) {
+                                expanded.extend(pl.song_ids.iter().cloned());
+                            }
+                        }
+                        expanded
+                    }
+                    _ => raw_ids,
+                };
+                shares.push(NdMigShare {
+                    id,
+                    username,
+                    description,
+                    resource_ids,
+                    expires_at: expires_at.filter(|s| !s.trim().is_empty()),
+                    visit_count: visit_count.max(0),
+                    downloadable,
+                });
+            }
         }
     }
 
@@ -776,32 +826,43 @@ pub fn read_navidrome_snapshot(
         }
     }
 
-    // 11. Per-player bitrate caps
+    // 11. Per-player bitrate caps & transcoding target formats
     let mut player_caps = Vec::new();
-    if table_exists(&conn, "player")
-        && let Ok(mut stmt) = conn.prepare(
-            "SELECT COALESCE(user_id, ''), COALESCE(client, ''), COALESCE(max_bit_rate, 0)
-             FROM player WHERE max_bit_rate > 0",
-        )
-        && let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i32>(2)?,
-            ))
-        })
-    {
-        for (user_id, client, max_bit_rate) in rows.flatten() {
-            let Some(username) = user_id_to_name.get(&user_id).cloned() else {
-                continue;
-            };
-            if !client.trim().is_empty() && max_bit_rate > 0 {
-                player_caps.push(NdMigPlayerCap {
-                    username,
-                    client,
-                    max_bit_rate,
-                    transcoding_format: String::new(),
-                });
+    if table_exists(&conn, "player") {
+        let pcols = table_columns(&conn, "player");
+        let has_transcoding = pcols.contains("transcoding_id") && table_exists(&conn, "transcoding");
+        let sql = if has_transcoding {
+            "SELECT COALESCE(p.user_id, ''), COALESCE(p.client, ''), COALESCE(p.max_bit_rate, 0),
+                    COALESCE(t.target_format, '')
+             FROM player p
+             LEFT JOIN transcoding t ON t.id = p.transcoding_id
+             WHERE p.max_bit_rate > 0 OR COALESCE(t.target_format, '') != ''"
+        } else {
+            "SELECT COALESCE(user_id, ''), COALESCE(client, ''), COALESCE(max_bit_rate, 0), ''
+             FROM player WHERE max_bit_rate > 0"
+        };
+        if let Ok(mut stmt) = conn.prepare(sql)
+            && let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i32>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+        {
+            for (user_id, client, max_bit_rate, transcoding_format) in rows.flatten() {
+                let Some(username) = user_id_to_name.get(&user_id).cloned() else {
+                    continue;
+                };
+                if !client.trim().is_empty() && (max_bit_rate > 0 || !transcoding_format.trim().is_empty()) {
+                    player_caps.push(NdMigPlayerCap {
+                        username,
+                        client,
+                        max_bit_rate: max_bit_rate.max(0),
+                        transcoding_format: transcoding_format.trim().to_string(),
+                    });
+                }
             }
         }
     }
@@ -856,7 +917,9 @@ pub fn read_navidrome_snapshot(
     })
 }
 
-/// Converts a Navidrome smart playlist JSON object (best-effort) into Octo's `SmartPlaylistRules`.
+/// Converts a Navidrome smart playlist JSON object into Octo's `SmartPlaylistRules`.
+/// Returns `None` if ANY clause uses an unsupported operator or field (refusing silent rule
+/// widening) or if no valid rules remain.
 pub fn convert_navidrome_smart_rules(raw: &str) -> Option<crate::services::user_data::SmartPlaylistRules> {
     let val: Value = serde_json::from_str(raw).ok()?;
     let obj = val.as_object()?;
@@ -870,11 +933,9 @@ pub fn convert_navidrome_smart_rules(raw: &str) -> Option<crate::services::user_
 
     let mut rules = Vec::new();
     for item in arr {
-        let Some(map) = item.as_object() else { continue };
+        let map = item.as_object()?;
         for (op_key, inner) in map {
-            let Some(inner_map) = inner.as_object() else {
-                continue;
-            };
+            let inner_map = inner.as_object()?;
             let octo_op = match op_key.as_str() {
                 "is" => "is",
                 "isNot" => "isNot",
@@ -885,7 +946,7 @@ pub fn convert_navidrome_smart_rules(raw: &str) -> Option<crate::services::user_
                 "gte" => "gte",
                 "lt" => "lt",
                 "lte" => "lte",
-                _ => continue,
+                _ => return None,
             };
             for (field_key, field_val) in inner_map {
                 let octo_field = match field_key.to_ascii_lowercase().as_str() {
@@ -900,7 +961,7 @@ pub fn convert_navidrome_smart_rules(raw: &str) -> Option<crate::services::user_
                     "bitrate" => "bitRate",
                     "filetype" | "suffix" => "suffix",
                     "compilation" => "compilation",
-                    _ => continue,
+                    _ => return None,
                 };
                 rules.push(crate::services::user_data::SmartRule {
                     field: octo_field.to_string(),
@@ -910,17 +971,49 @@ pub fn convert_navidrome_smart_rules(raw: &str) -> Option<crate::services::user_
             }
         }
     }
+    if rules.is_empty() {
+        return None;
+    }
 
-    let sort = obj
+    let raw_sort = obj
         .get("sort")
         .and_then(Value::as_str)
-        .map(|s| s.trim().to_string())
+        .map(str::trim)
         .filter(|s| !s.is_empty());
+    let mut inferred_order: Option<String> = None;
+    let sort = match raw_sort {
+        Some(s) => {
+            let first = s.split(',').next().unwrap_or(s).trim();
+            let (desc_prefix, bare) = if let Some(rest) = first.strip_prefix('-') {
+                (true, rest.trim())
+            } else {
+                (false, first)
+            };
+            if desc_prefix {
+                inferred_order = Some("desc".to_string());
+            }
+            let mapped = match bare.to_ascii_lowercase().as_str() {
+                "title" => "title",
+                "artist" | "albumartist" => "artist",
+                "album" => "album",
+                "year" => "year",
+                "created" | "recently_added" | "dateadded" | "date_added" => "created",
+                "rating" => "rating",
+                "playcount" | "play_count" => "playCount",
+                "lastplayed" | "last_played" | "playdate" => "lastPlayed",
+                "random" => "random",
+                _ => return None,
+            };
+            Some(mapped.to_string())
+        }
+        None => None,
+    };
     let order = obj
         .get("order")
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| s == "asc" || s == "desc");
+        .filter(|s| s == "asc" || s == "desc")
+        .or(inferred_order);
     let limit = obj
         .get("limit")
         .and_then(Value::as_u64)
@@ -1023,6 +1116,23 @@ pub fn inspect_navidrome_db(opts: &MigrationOptions) -> Result<MigrationPreview,
     }
 
     let smart_playlists = snap.playlists.iter().filter(|p| p.rules_json.is_some()).count();
+    let skipped_smart: Vec<String> = snap
+        .playlists
+        .iter()
+        .filter(|p| {
+            p.rules_json
+                .as_deref()
+                .is_some_and(|raw| convert_navidrome_smart_rules(raw).is_none())
+        })
+        .map(|p| p.name.clone())
+        .collect();
+    if !skipped_smart.is_empty() {
+        warnings.push(format!(
+            "{} smart playlist(s) use Navidrome rule operators or fields Octo does not yet support and will be skipped rather than widened: {}.",
+            skipped_smart.len(),
+            skipped_smart.join(", ")
+        ));
+    }
 
     let rollback_notes = vec![
         "Your navidrome.db file is opened strictly read-only and never modified.".to_string(),

@@ -109,20 +109,28 @@ async fn share_stream(
         return StatusCode::GONE.into_response();
     }
 
-    if !share.entry_ids.iter().any(|allowed| allowed == &song_id) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-
     let Some(store) = state.own_library.live_store() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let resolved = match LibraryQuery::new(store)
-        .resolve_song_file(song_id, LibraryScope::All)
-        .await
-    {
+    let query = LibraryQuery::new(store);
+    let resolved = match query.resolve_song_file(song_id.clone(), LibraryScope::All).await {
         Ok(Some(r)) => r,
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
+    // Match either raw entry IDs or alias-resolved live IDs so shares keep working after moves/migrations.
+    let direct_match = share
+        .entry_ids
+        .iter()
+        .any(|allowed| allowed == &song_id || allowed == &resolved.song.id);
+    if !direct_match {
+        let allowed_live = query
+            .get_songs_by_ids(share.entry_ids.clone(), LibraryScope::All)
+            .await
+            .unwrap_or_default();
+        if !allowed_live.iter().any(|s| s.id == resolved.song.id) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+    }
 
     let is_head = req.method() == Method::HEAD;
     let wants_download = share.downloadable
@@ -169,15 +177,29 @@ async fn share_cover(
         return StatusCode::GONE.into_response();
     }
 
-    if !share.entry_ids.iter().any(|allowed| allowed == &song_id) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-
     let Some(store) = state.own_library.live_store() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let target = match LibraryQuery::new(store)
-        .resolve_cover_target(format!("mf-{song_id}"), LibraryScope::All)
+    let query = LibraryQuery::new(store);
+    let resolved_id = match query.resolve_song_file(song_id.clone(), LibraryScope::All).await {
+        Ok(Some(r)) => r.song.id,
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let direct_match = share
+        .entry_ids
+        .iter()
+        .any(|allowed| allowed == &song_id || allowed == &resolved_id);
+    if !direct_match {
+        let allowed_live = query
+            .get_songs_by_ids(share.entry_ids.clone(), LibraryScope::All)
+            .await
+            .unwrap_or_default();
+        if !allowed_live.iter().any(|s| s.id == resolved_id) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+    }
+    let target = match query
+        .resolve_cover_target(format!("mf-{resolved_id}"), LibraryScope::All)
         .await
     {
         Ok(Some(t)) => t,
@@ -331,7 +353,11 @@ fn render_player_page(
             .collect::<Vec<_>>(),
     )
     .unwrap_or_else(|_| "[]".to_string())
-    .replace("</", "<\\/");
+    .replace('<', "\\u003c")
+    .replace('>', "\\u003e")
+    .replace('&', "\\u0026")
+    .replace('\u{2028}', "\\u2028")
+    .replace('\u{2029}', "\\u2029");
 
     let mut rows_html = String::new();
     for (idx, song) in songs.iter().enumerate() {
@@ -360,10 +386,16 @@ fn render_player_page(
         ));
     }
 
-    let first_cover = songs
-        .first()
-        .map(|s| format!("/share/{share_id_esc}/cover/{}", escape_html(&s.id)))
-        .unwrap_or_default();
+    let art_inner = match songs.first() {
+        Some(s) => {
+            let first_cover = format!("/share/{share_id_esc}/cover/{}", escape_html(&s.id));
+            format!(
+                r#"<img id="coverImg" src="{first_cover}" alt="" onerror="this.style.display='none';document.getElementById('artFallback').style.display='block'">
+      <span id="artFallback" style="display:none">&#9835;</span>"#
+            )
+        }
+        None => r#"<span id="artFallback">&#9835;</span>"#.to_string(),
+    };
 
     format!(
         r#"<!DOCTYPE html>
@@ -463,8 +495,7 @@ a.dl:hover {{ background: var(--accent-soft); }}
 <main class="shell">
   <header class="hero">
     <div class="art" id="artBox">
-      <img id="coverImg" src="{first_cover}" alt="" onerror="this.style.display='none';document.getElementById('artFallback').style.display='block'">
-      <span id="artFallback" style="display:none">&#9835;</span>
+      {art_inner}
     </div>
     <div class="hero-info">
       <div class="eyebrow">Shared by {owner_esc}</div>

@@ -369,7 +369,13 @@ pub(crate) fn snapshot_to(conn: &Connection, dest: &Path) -> Result<u64, StoreEr
     let tmp_text = tmp
         .to_str()
         .ok_or_else(|| StoreError::Path(format!("{} is not valid text", tmp.display())))?;
-    conn.execute("VACUUM INTO ?1", [tmp_text])?;
-    std::fs::rename(&tmp, dest)?;
+    if let Err(err) = conn.execute("VACUUM INTO ?1", [tmp_text]) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    if let Err(err) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(std::fs::metadata(dest)?.len())
 }

@@ -1491,6 +1491,37 @@ impl UserDataStore {
         flatten_write_result(outcome)
     }
 
+    /// Permanently deletes all user-owned rows from `userdata.db` (annotations, scrobble history,
+    /// playlists + playlist tracks, play queue, bookmarks, shares, and player caps) when an account
+    /// is deleted so a later user with the same username can never inherit private data.
+    pub async fn purge_user(&self, username: &str) -> Result<(), UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(());
+        }
+        let store = self.ensure_open().await?;
+        let username = username.trim().to_string();
+        if username.is_empty() {
+            return Ok(());
+        }
+        store
+            .write(move |tx| {
+                tx.execute("DELETE FROM annotation WHERE username = ?1", [&username])?;
+                tx.execute("DELETE FROM scrobble_history WHERE username = ?1", [&username])?;
+                tx.execute(
+                    "DELETE FROM playlist_track WHERE playlist_id IN (SELECT id FROM playlist WHERE owner = ?1)",
+                    [&username],
+                )?;
+                tx.execute("DELETE FROM playlist WHERE owner = ?1", [&username])?;
+                tx.execute("DELETE FROM play_queue WHERE username = ?1", [&username])?;
+                tx.execute("DELETE FROM bookmark WHERE username = ?1", [&username])?;
+                tx.execute("DELETE FROM share WHERE owner = ?1", [&username])?;
+                tx.execute("DELETE FROM player_cap WHERE username = ?1", [&username])?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
     pub async fn increment_share_visit(&self, id: &str) -> Result<(), UserDataError> {
         if !self.exists_or_open() {
             return Ok(());

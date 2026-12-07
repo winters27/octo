@@ -66,7 +66,7 @@ pub async fn run_navidrome_migration(
     // Read Navidrome strictly read-only on a blocking thread.
     let path_owned = Path::new(db_path).to_path_buf();
     let key_owned = opts.password_key.clone();
-    let snap: NavidromeSnapshot =
+    let mut snap: NavidromeSnapshot =
         tokio::task::spawn_blocking(move || read_navidrome_snapshot(&path_owned, key_owned.as_deref()))
             .await
             .map_err(|e| MigrationError::Failed(format!("Migration reader task failed: {e}")))??;
@@ -102,10 +102,10 @@ pub async fn run_navidrome_migration(
     let mut libraries_imported = 0usize;
     let mut aliases_recorded = 0usize;
     if let Some(lib_store) = state.own_library.live_store() {
-        let nd_libs = snap.libraries.clone();
-        let nd_songs = snap.songs.clone();
-        let nd_albums = snap.albums.clone();
-        let nd_artists = snap.artists.clone();
+        let nd_libs = std::mem::take(&mut snap.libraries);
+        let nd_songs = std::mem::take(&mut snap.songs);
+        let nd_albums = std::mem::take(&mut snap.albums);
+        let nd_artists = std::mem::take(&mut snap.artists);
 
         let (libs_count, alias_count) = lib_store
             .write(move |tx| {
@@ -135,10 +135,11 @@ pub async fn run_navidrome_migration(
                     }
                     let rel = song.path.replace('\\', "/");
                     let rel_trimmed = rel.trim_start_matches('/');
+                    let target_lib = song.library_id.max(1);
                     let found_sk: Option<(i64, String)> = tx
                         .query_row(
-                            "SELECT sk, id FROM song WHERE rel_path = ?1 OR last_rel_path = ?1 LIMIT 1",
-                            params![rel_trimmed.as_bytes()],
+                            "SELECT sk, id FROM song WHERE lib = ?1 AND (rel_path = ?2 OR last_rel_path = ?2) LIMIT 1",
+                            params![target_lib, rel_trimmed.as_bytes()],
                             |r| Ok((r.get(0)?, r.get(1)?)),
                         )
                         .ok();
@@ -222,17 +223,24 @@ pub async fn run_navidrome_migration(
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| vec![1]);
 
-        let password_to_use = match &u.decrypted_password {
-            Some(p) if p.len() >= 8 => p.clone(),
-            Some(_) => {
-                users_needing_password_reset.push(u.username.clone());
-                generate_fallback_password()
-            }
+        let decrypted_valid = u
+            .decrypted_password
+            .as_deref()
+            .filter(|p| p.chars().count() >= 8)
+            .map(str::to_string);
+        let password_to_use = match &decrypted_valid {
+            Some(p) => p.clone(),
             None => {
                 users_needing_password_reset.push(u.username.clone());
                 generate_fallback_password()
             }
         };
+
+        let supplied_custom_key = opts
+            .password_key
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
 
         match state.accounts.get_user_by_username(&u.username).await {
             Ok(Some(existing)) => {
@@ -243,6 +251,11 @@ pub async fn run_navidrome_migration(
                         UpdateUserInput {
                             display_name: (!u.display_name.is_empty()).then(|| u.display_name.clone()),
                             email: (!u.email.is_empty()).then(|| u.email.clone()),
+                            password: if supplied_custom_key {
+                                decrypted_valid.clone()
+                            } else {
+                                None
+                            },
                             library_ids: Some(grants),
                             ..Default::default()
                         },
@@ -286,7 +299,7 @@ pub async fn run_navidrome_migration(
     // 3. Annotations (stars, ratings, play counts) in userdata.db (idempotent upsert)
     let mut annotations_imported = 0usize;
     if let Some(ud_store) = state.user_data.live_store() {
-        let anns = snap.annotations.clone();
+        let anns = std::mem::take(&mut snap.annotations);
         annotations_imported = ud_store
             .write(move |tx| {
                 let mut count = 0usize;
@@ -324,18 +337,22 @@ pub async fn run_navidrome_migration(
     let mut playlists_imported = 0usize;
     let mut smart_playlists_imported = 0usize;
     if let Some(ud_store) = state.user_data.live_store() {
-        let pls = snap.playlists.clone();
+        let pls = std::mem::take(&mut snap.playlists);
         let now_for_pl = now_utc.clone();
         let (manual_c, smart_c) = ud_store
             .write(move |tx| {
                 let mut total_c = 0usize;
                 let mut smart_c = 0usize;
                 for pl in &pls {
-                    let converted_rules = pl
-                        .rules_json
-                        .as_deref()
-                        .and_then(convert_navidrome_smart_rules)
-                        .and_then(|r| serde_json::to_string(&r).ok());
+                    let converted_rules = if let Some(raw_rules) = pl.rules_json.as_deref() {
+                        // Never silently downgrade an unconvertible smart playlist to a 0-track manual playlist.
+                        let Some(rules) = convert_navidrome_smart_rules(raw_rules) else {
+                            continue;
+                        };
+                        serde_json::to_string(&rules).ok()
+                    } else {
+                        None
+                    };
                     let is_smart = converted_rules.is_some();
                     let inserted = tx.execute(
                         "INSERT OR IGNORE INTO playlist (id, owner, name, comment, public, rules_json, created_utc, updated_utc)
@@ -419,7 +436,7 @@ pub async fn run_navidrome_migration(
     // 7. Shares (idempotent by preserving Navidrome share ID)
     let mut shares_imported = 0usize;
     if let Some(ud_store) = state.user_data.live_store() {
-        let shares = snap.shares.clone();
+        let shares = std::mem::take(&mut snap.shares);
         let now_for_sh = now_utc.clone();
         shares_imported = ud_store
             .write(move |tx| {
@@ -536,6 +553,19 @@ pub async fn run_navidrome_migration(
         }
     }
     if !lfm_sessions_obj.is_empty() {
+        if let (Some(api_key), Some(api_secret)) = (
+            opts.last_fm_api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            opts.last_fm_secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            lfm_patch.insert("ApiKey".to_string(), Node::String(api_key.to_string()));
+            lfm_patch.insert("ApiSecret".to_string(), Node::String(api_secret.to_string()));
+        }
         lfm_patch.insert("UserSessions".to_string(), Node::Object(lfm_sessions_obj));
     }
 
@@ -573,15 +603,12 @@ pub async fn run_navidrome_migration(
     }
 
     if !root_patch.is_empty() {
-        match state.settings_writer.merge(&root_patch, &[]) {
-            Ok(_) => {
-                if opts.switch_to_octo_mode {
-                    switched_to_octo_mode = true;
-                }
-            }
-            Err(e) => {
-                warn!("MIGRATION could not write settings.json updates: {e}");
-            }
+        state
+            .settings_writer
+            .merge(&root_patch, &[])
+            .map_err(|e| MigrationError::Failed(format!("Could not write settings.json updates: {e}")))?;
+        if opts.switch_to_octo_mode {
+            switched_to_octo_mode = true;
         }
     }
 

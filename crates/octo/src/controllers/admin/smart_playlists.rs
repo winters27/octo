@@ -117,11 +117,46 @@ async fn list_smart_playlists(
         Ok(list) => list,
         Err(err) => return user_data_error(&err),
     };
-    let owner = caller_owner(&state, caller.as_ref().map(|Extension(c)| c));
-    let (songs, annotations) = load_library_and_annotations(&state, &owner).await;
+    let fallback_owner = caller_owner(&state, caller.as_ref().map(|Extension(c)| c));
+    let songs = match state.own_library.live_store() {
+        Some(store) => LibraryQuery::new(store)
+            .list_all_songs(LibraryScope::All)
+            .await
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    // Load annotations per playlist owner so each smart playlist's count reflects its owner's
+    // stars/ratings/play counts rather than the viewing admin's annotations.
+    let mut ann_by_owner: HashMap<String, HashMap<String, crate::services::user_data::UserAnnotation>> =
+        HashMap::new();
+    for pl in &records {
+        let owner_key = if pl.owner.trim().is_empty() {
+            fallback_owner.clone()
+        } else {
+            pl.owner.clone()
+        };
+        let norm_key = owner_key.to_ascii_lowercase();
+        if !ann_by_owner.contains_key(&norm_key) {
+            let map = state
+                .user_data
+                .annotations_map(&owner_key, ItemType::Song)
+                .await
+                .unwrap_or_default();
+            ann_by_owner.insert(norm_key, map);
+        }
+    }
+    let empty_ann = HashMap::new();
     let items: Vec<Value> = records
         .iter()
-        .map(|pl| smart_playlist_summary_json(pl, &songs, &annotations))
+        .map(|pl| {
+            let owner_key = if pl.owner.trim().is_empty() {
+                fallback_owner.to_ascii_lowercase()
+            } else {
+                pl.owner.to_ascii_lowercase()
+            };
+            let anns = ann_by_owner.get(&owner_key).unwrap_or(&empty_ann);
+            smart_playlist_summary_json(pl, &songs, anns)
+        })
         .collect();
     ok(&json!({ "playlists": items }))
 }

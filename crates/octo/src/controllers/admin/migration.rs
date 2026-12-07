@@ -62,6 +62,27 @@ async fn run_migration(
     caller: Option<Extension<AdminCaller>>,
     body: Bytes,
 ) -> Response {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static MIGRATION_RUNNING: AtomicBool = AtomicBool::new(false);
+    struct MigrationBusyGuard;
+    impl Drop for MigrationBusyGuard {
+        fn drop(&mut self) {
+            MIGRATION_RUNNING.store(false, Ordering::SeqCst);
+        }
+    }
+
+    if MIGRATION_RUNNING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return error_json(
+            StatusCode::CONFLICT,
+            "A Navidrome migration is already in progress. Wait for it to finish before starting another.",
+        );
+    }
+    let _guard = MigrationBusyGuard;
+
     let opts: MigrationOptions = match serde_json::from_slice(&body) {
         Ok(opts) => opts,
         Err(_) => {

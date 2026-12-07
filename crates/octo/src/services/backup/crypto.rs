@@ -98,6 +98,17 @@ impl ScryptParams {
                 MAX_SCRYPT_RAM_BYTES / (1024 * 1024)
             )));
         }
+        let total_work_bytes = romix_bytes
+            .checked_mul(u64::from(self.p))
+            .ok_or_else(|| BackupError::CorruptHeader("scrypt total work overflow".to_string()))?;
+        if total_work_bytes > MAX_SCRYPT_RAM_BYTES {
+            return Err(BackupError::CorruptHeader(format!(
+                "scrypt total work ({} MiB across p={}) exceeds the {} MiB limit",
+                total_work_bytes / (1024 * 1024),
+                self.p,
+                MAX_SCRYPT_RAM_BYTES / (1024 * 1024)
+            )));
+        }
         let b_bytes = 128u64
             .checked_mul(u64::from(self.r))
             .and_then(|v| v.checked_mul(u64::from(self.p)))

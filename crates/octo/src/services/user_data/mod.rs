@@ -312,6 +312,12 @@ impl UserDataService {
         self.store.delete_share(id, caller, is_admin).await
     }
 
+    /// Permanently removes all private records in `userdata.db` belonging to a deleted username.
+    pub async fn purge_user(&self, username: &str) -> Result<(), UserDataError> {
+        self.now_playing.clear_user(username);
+        self.store.purge_user(username).await
+    }
+
     pub async fn increment_share_visit(&self, id: &str) -> Result<(), UserDataError> {
         self.store.increment_share_visit(id).await
     }

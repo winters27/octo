@@ -392,12 +392,15 @@ impl FamilyHooks {
             IndexUnrated, LiveRequests, PersonalSongs, PersonalStorage, PoolFiles, PoolFolders,
             RulePlaylists, TrackerStreams,
         };
-        let octo_accounts = Arc::new(super::octo_accounts::OctoMemberAccounts::new(
-            state.accounts.clone(),
-            state.own_library.clone(),
-            state.music_folder.clone(),
-            octo_core::common::Clock::system(),
-        ));
+        let octo_accounts = Arc::new(
+            super::octo_accounts::OctoMemberAccounts::new(
+                state.accounts.clone(),
+                state.own_library.clone(),
+                state.music_folder.clone(),
+                octo_core::common::Clock::system(),
+            )
+            .with_user_data(state.user_data.clone()),
+        );
         let mode_accounts: Arc<dyn MemberAccounts> = Arc::new(super::octo_accounts::ModeMemberAccounts::new(
             state.settings.clone(),
             state.navidrome_admin.clone(),

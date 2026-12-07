@@ -134,9 +134,9 @@ impl LibraryServer {
             return response::open_subsonic_extensions(&fmt);
         }
 
-        // `tokenInfo` authenticates strictly via `apiKey`.
+        // `tokenInfo` authenticates strictly via `apiKey` (throttled through AccountService).
         if action.eq_ignore_ascii_case("tokenInfo") {
-            return self.handle_token_info(params, &fmt).await;
+            return self.handle_token_info(params, client_ip, &fmt).await;
         }
 
         let principal = match self.authenticate(params, headers, client_ip, &fmt).await {
@@ -915,6 +915,11 @@ impl LibraryServer {
         let Some(username) = principal.username() else {
             return response::error(fmt, 50, "User is not authorized for the given operation");
         };
+        if let Principal::User(user) = principal
+            && !user.roles.scrobbling_enabled
+        {
+            return response::error(fmt, 50, "User is not authorized to scrobble");
+        }
         let ids = param_values(params, "id");
         if ids.is_empty() {
             return response::error(fmt, 10, "Required parameter 'id' is missing");
@@ -1041,25 +1046,41 @@ impl LibraryServer {
     // Playlists (manual & smart)
     // -------------------------------------------------------------------------
 
-    async fn hydrate_playlist(
+    async fn hydrate_playlist_with_cache(
         &self,
         pl: &PlaylistRecord,
         principal: &Principal,
         scope: &LibraryScope,
+        all_songs_cache: Option<&[SongItem]>,
+        ann_cache: Option<&HashMap<String, crate::services::user_data::UserAnnotation>>,
     ) -> Result<(PlaylistView, Vec<SongItem>), QueryError> {
         let songs = match self.query_engine() {
             Some(query) => {
                 if let Some(rules) = pl.parsed_rules() {
-                    let all_songs = query.list_all_songs(scope.clone()).await?;
-                    let ann_map = match principal.username() {
-                        Some(u) => self
-                            .user_data
-                            .annotations_map(u, ItemType::Song)
-                            .await
-                            .unwrap_or_default(),
-                        None => HashMap::new(),
+                    let owned_songs;
+                    let all_songs = match all_songs_cache {
+                        Some(cached) => cached,
+                        None => {
+                            owned_songs = query.list_all_songs(scope.clone()).await?;
+                            &owned_songs
+                        }
                     };
-                    evaluate_smart_playlist(&rules, &all_songs, &ann_map)
+                    let owned_ann;
+                    let ann_map = match ann_cache {
+                        Some(cached) => cached,
+                        None => {
+                            owned_ann = match principal.username() {
+                                Some(u) => self
+                                    .user_data
+                                    .annotations_map(u, ItemType::Song)
+                                    .await
+                                    .unwrap_or_default(),
+                                None => HashMap::new(),
+                            };
+                            &owned_ann
+                        }
+                    };
+                    evaluate_smart_playlist(&rules, all_songs, ann_map)
                 } else {
                     let mut list = query.get_songs_by_ids(pl.song_ids.clone(), scope.clone()).await?;
                     self.enrich_songs(principal, &mut list).await;
@@ -1088,6 +1109,16 @@ impl LibraryServer {
         Ok((view, songs))
     }
 
+    async fn hydrate_playlist(
+        &self,
+        pl: &PlaylistRecord,
+        principal: &Principal,
+        scope: &LibraryScope,
+    ) -> Result<(PlaylistView, Vec<SongItem>), QueryError> {
+        self.hydrate_playlist_with_cache(pl, principal, scope, None, None)
+            .await
+    }
+
     async fn handle_get_playlists(
         &self,
         principal: &Principal,
@@ -1107,9 +1138,35 @@ impl LibraryServer {
             Ok(list) => list,
             Err(e) => return map_user_data_error(fmt, e),
         };
+        // Load all songs and user annotations at most ONCE across all smart playlists (fixes O(P * N) blowup).
+        let has_smart = records.iter().any(|pl| pl.parsed_rules().is_some());
+        let all_songs = if has_smart {
+            match self.query_engine() {
+                Some(query) => match query.list_all_songs(scope.clone()).await {
+                    Ok(songs) => Some(songs),
+                    Err(e) => return map_query_error(fmt, e),
+                },
+                None => Some(Vec::new()),
+            }
+        } else {
+            None
+        };
+        let ann_map = if has_smart {
+            Some(
+                self.user_data
+                    .annotations_map(username, ItemType::Song)
+                    .await
+                    .unwrap_or_default(),
+            )
+        } else {
+            None
+        };
         let mut views = Vec::with_capacity(records.len());
         for pl in &records {
-            match self.hydrate_playlist(pl, principal, scope).await {
+            match self
+                .hydrate_playlist_with_cache(pl, principal, scope, all_songs.as_deref(), ann_map.as_ref())
+                .await
+            {
                 Ok((view, _)) => views.push(view),
                 Err(e) => return map_query_error(fmt, e),
             }
@@ -1280,6 +1337,12 @@ impl LibraryServer {
         let Some(username) = principal.username() else {
             return response::error(fmt, 50, "User is not authorized for the given operation");
         };
+        if let Principal::User(user) = principal
+            && !user.is_admin
+            && !user.roles.playlist_role
+        {
+            return response::error(fmt, 50, "User is not authorized to manage playlists");
+        }
         let Some(id) = param_non_empty(params, "id") else {
             return response::error(fmt, 10, "Required parameter 'id' is missing");
         };
@@ -1320,9 +1383,41 @@ impl LibraryServer {
             Err(e) => return map_query_error(fmt, e),
         };
         self.enrich_songs(principal, &mut entries).await;
+        // Remap `current_index` and `current_id` against surviving entries so deleted or
+        // out-of-scope songs never produce out-of-bounds indices.
+        let resolved_current_id = if let Some(ref cid) = rec.current_id {
+            if entries.iter().any(|s| s.id == *cid) {
+                Some(cid.clone())
+            } else {
+                query
+                    .get_song(cid.clone(), scope.clone())
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|s| s.id)
+                    .filter(|live_id| entries.iter().any(|s| s.id == *live_id))
+            }
+        } else {
+            None
+        };
+        let remapped_index = if entries.is_empty() {
+            None
+        } else if let Some(ref live_cid) = resolved_current_id {
+            entries.iter().position(|s| s.id == *live_cid).map(|i| i as i64)
+        } else {
+            rec.current_index
+                .filter(|&i| i >= 0)
+                .map(|i| i.min((entries.len() - 1) as i64))
+        };
+        let final_current_id = resolved_current_id.or_else(|| {
+            remapped_index
+                .and_then(|i| usize::try_from(i).ok())
+                .and_then(|i| entries.get(i))
+                .map(|s| s.id.clone())
+        });
         let view = PlayQueueView {
-            current_id: rec.current_id,
-            current_index: rec.current_index,
+            current_id: final_current_id,
+            current_index: remapped_index,
             position_ms: rec.position_ms,
             username: rec.username,
             changed: rec.changed_utc,
@@ -1348,7 +1443,7 @@ impl LibraryServer {
         let changed_utc = self.user_data.now_utc_str();
 
         let (current_id, current_index) = if by_index {
-            let idx = parse_i64(params, "currentIndex").filter(|&i| i >= 0);
+            let idx = parse_i64(params, "currentIndex").filter(|&i| i >= 0 && (i as usize) < song_ids.len());
             let cid = idx
                 .and_then(|i| usize::try_from(i).ok())
                 .and_then(|i| song_ids.get(i).cloned());
@@ -1911,18 +2006,34 @@ impl LibraryServer {
         response::legacy_lyrics(fmt, found.as_ref(), &song_artist, &song_title)
     }
 
-    async fn handle_token_info(&self, params: &[(String, String)], fmt: &WireFormat) -> RenderedReply {
+    async fn handle_token_info(
+        &self,
+        params: &[(String, String)],
+        client_ip: Option<IpAddr>,
+        fmt: &WireFormat,
+    ) -> RenderedReply {
         let api_key = param_non_empty(params, "apiKey");
-        let has_user = param_non_empty(params, "u").is_some();
-        if api_key.is_some() && has_user {
+        let has_other = param_non_empty(params, "u").is_some()
+            || param_non_empty(params, "p").is_some()
+            || param_non_empty(params, "t").is_some()
+            || param_non_empty(params, "jwt").is_some();
+        if api_key.is_some() && has_other {
             return response::error(fmt, 43, "Multiple authentication mechanisms provided");
         }
-        let Some(api_key) = api_key else {
+        if api_key.is_none() {
             return response::error(fmt, 10, "Required parameter 'apiKey' is missing");
-        };
-        match self.accounts.resolve_api_key_username(api_key).await {
-            Some(username) => response::token_info(fmt, &username),
-            None => response::error(fmt, 44, "Invalid API key"),
+        }
+        let map = pairs_to_map(params);
+        let ip = client_ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        match self.accounts.authenticate_params(&map, None, ip).await {
+            AccountAuthOutcome::Accepted(user) => response::token_info(fmt, &user.username),
+            AccountAuthOutcome::MultipleAuthMechanisms => {
+                response::error(fmt, 43, "Multiple authentication mechanisms provided")
+            }
+            AccountAuthOutcome::RateLimited(_) => {
+                response::error(fmt, 40, "Too many failed sign-in attempts; try again later")
+            }
+            _ => response::error(fmt, 44, "Invalid API key"),
         }
     }
 
@@ -2052,7 +2163,10 @@ impl LibraryServer {
             return response::error(fmt, 10, "Required parameter 'username' is missing");
         };
         match self.accounts.delete_user_by_username(username).await {
-            Ok(_) => response::ok_empty(fmt),
+            Ok(deleted) => {
+                let _ = self.user_data.purge_user(&deleted).await;
+                response::ok_empty(fmt)
+            }
             Err(e) => response::error(fmt, 0, &e.to_string()),
         }
     }
@@ -2100,6 +2214,16 @@ impl LibraryServer {
     ) -> Result<Option<cover::CoverArtBytes>, Box<RenderedReply>> {
         let fmt = wire_format(params);
         let principal = self.authenticate(params, headers, client_ip, &fmt).await?;
+        if let Principal::User(user) = &principal
+            && !user.is_admin
+            && !user.roles.cover_art_role
+        {
+            return Err(Box::new(response::error(
+                &fmt,
+                50,
+                "User is not authorized to fetch cover art",
+            )));
+        }
         let Some(id) = param_non_empty(params, "id") else {
             return Ok(None);
         };
@@ -2197,6 +2321,9 @@ impl LibraryServer {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         response::error(&fmt, 70, "Media file or transcoder not found").into_response()
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        (StatusCode::SERVICE_UNAVAILABLE, "Server transcode queue is busy").into_response()
+                    }
                     Err(e) => {
                         warn!(
                             "library_server transcode failed for '{}': {e}",
@@ -2287,12 +2414,22 @@ impl LibraryServer {
             user_max_bit_rate,
             player_cap.as_ref(),
         );
-        let bit_rate = if parsed.format == transcode::TranscodeFormat::Flac {
+        let enforced = transcode::effective_bit_rate_cap(None, user_max_bit_rate, player_cap.as_ref());
+        let player_target = player_cap
+            .as_ref()
+            .and_then(|c| transcode::TranscodeFormat::parse(&c.format));
+        let mut chosen_format = parsed.format;
+        if enforced > 0 && chosen_format == transcode::TranscodeFormat::Flac {
+            chosen_format = player_target
+                .filter(|&f| f != transcode::TranscodeFormat::Flac)
+                .unwrap_or(transcode::TranscodeFormat::Mp3);
+        }
+        let bit_rate = if chosen_format == transcode::TranscodeFormat::Flac {
             0
         } else if effective > 0 {
             effective.clamp(32, 320)
         } else {
-            parsed.format.default_kbps()
+            chosen_format.default_kbps()
         };
         let offset = parse_i64(params, "offset")
             .or_else(|| parse_i64(params, "timeOffset"))
@@ -2300,10 +2437,13 @@ impl LibraryServer {
             .map(|v| v as u64)
             .unwrap_or(0);
 
-        match transcode::stream_transcoded(&resolved.path, parsed.format, bit_rate, offset, false).await {
+        match transcode::stream_transcoded(&resolved.path, chosen_format, bit_rate, offset, false).await {
             Ok(resp) => resp,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 response::error(&fmt, 70, "Media file or transcoder not found").into_response()
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                (StatusCode::SERVICE_UNAVAILABLE, "Server transcode queue is busy").into_response()
             }
             Err(e) => {
                 warn!(
@@ -2506,17 +2646,30 @@ impl LocalUpstream for LibraryServer {
     async fn handle_events(
         &self,
         _endpoint: &str,
-        _params: &[(String, String)],
-        _headers: &HeaderMap,
-        _client_ip: Option<IpAddr>,
+        params: &[(String, String)],
+        headers: &HeaderMap,
+        client_ip: Option<IpAddr>,
     ) -> Response {
-        // Minimal SSE keepalive stream for clients subscribing to `api/events` in Octo mode.
-        let stream = futures::stream::unfold(0u64, |tick| async move {
+        static SSE_SEMAPHORE: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+            std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(64)));
+
+        let fmt = wire_format(params);
+        if let Err(reply) = self.authenticate(params, headers, client_ip, &fmt).await {
+            return reply.into_response();
+        }
+        let Ok(permit) = Arc::clone(&*SSE_SEMAPHORE).try_acquire_owned() else {
+            return (StatusCode::SERVICE_UNAVAILABLE, "Too many active event streams").into_response();
+        };
+        // Authenticated, concurrency-bounded SSE keepalive stream for `api/events` in Octo mode.
+        let stream = futures::stream::unfold((0u64, permit), |(tick, permit)| async move {
             if tick > 0 {
                 tokio::time::sleep(Duration::from_secs(25)).await;
             }
             let event = format!("event: keepAlive\ndata: {{\"ts\":{tick}}}\n\n");
-            Some((Ok::<Bytes, std::io::Error>(Bytes::from(event)), tick + 1))
+            Some((
+                Ok::<Bytes, std::io::Error>(Bytes::from(event)),
+                (tick + 1, permit),
+            ))
         });
         let mut resp = Response::new(Body::from_stream(stream));
         *resp.status_mut() = StatusCode::OK;
@@ -2549,7 +2702,18 @@ fn normalize_endpoint(endpoint: &str) -> &str {
 fn pairs_to_map(params: &[(String, String)]) -> IndexMap<String, String> {
     let mut map = IndexMap::with_capacity(params.len());
     for (k, v) in params {
-        map.insert(k.clone(), v.clone());
+        // Canonicalize standard Subsonic/OpenSubsonic auth keys case-insensitively so clients
+        // sending `apikey=` or `U=` authenticate cleanly.
+        let canonical = match k.to_ascii_lowercase().as_str() {
+            "u" => "u".to_string(),
+            "p" => "p".to_string(),
+            "t" => "t".to_string(),
+            "s" => "s".to_string(),
+            "apikey" => "apiKey".to_string(),
+            "jwt" => "jwt".to_string(),
+            _ => k.clone(),
+        };
+        map.insert(canonical, v.clone());
     }
     map
 }
@@ -2630,22 +2794,23 @@ fn parse_library_ids(params: &[(String, String)]) -> Option<Vec<i64>> {
 }
 
 fn base_url_from_headers(headers: &HeaderMap) -> String {
-    let proto = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(str::trim)
-        .filter(|s| s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("http"))
-        .unwrap_or("http");
+    // Never trust unvalidated X-Forwarded-* headers from arbitrary clients (prevents host header
+    // injection into share links); validate `Host` strictly and fall back to localhost.
     let host = headers
-        .get("x-forwarded-host")
-        .or_else(|| headers.get(header::HOST))
+        .get(header::HOST)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|h| {
+            !h.is_empty()
+                && h.len() <= 253
+                && !h.bytes().any(|b| {
+                    b.is_ascii_control()
+                        || b.is_ascii_whitespace()
+                        || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#')
+                })
+        })
         .unwrap_or("localhost");
-    format!("{proto}://{host}")
+    format!("http://{host}")
 }
 
 fn roles_from_params(params: &[(String, String)], mut roles: UserRoles) -> UserRoles {

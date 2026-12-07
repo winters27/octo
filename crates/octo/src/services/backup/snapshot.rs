@@ -74,22 +74,26 @@ pub async fn snapshot_registered_stores(
                         .await
                         .map_err(|e| BackupError::Store(format!("{}: {e}", store.name)))?;
                     true
-                } else if fallback_path.is_file() {
-                    let src = fallback_path.clone();
-                    let dst = dest_path.clone();
-                    let name = store.name.clone();
-                    tokio::task::spawn_blocking(move || octo_store::snapshot_file(&src, &dst))
-                        .await
-                        .map_err(|e| BackupError::Store(format!("{name}: {e}")))?
-                        .map_err(|e| BackupError::Store(format!("{name}: {e}")))?;
-                    true
                 } else {
-                    false
+                    let resolved = octo_store::resolve_live_generation_path(fallback_path);
+                    if resolved.is_file() {
+                        let src = resolved;
+                        let dst = dest_path.clone();
+                        let name = store.name.clone();
+                        tokio::task::spawn_blocking(move || octo_store::snapshot_file(&src, &dst))
+                            .await
+                            .map_err(|e| BackupError::Store(format!("{name}: {e}")))?
+                            .map_err(|e| BackupError::Store(format!("{name}: {e}")))?;
+                        true
+                    } else {
+                        false
+                    }
                 }
             }
             StoreSource::PathOnly(path) => {
-                if path.is_file() {
-                    let src = path.clone();
+                let resolved = octo_store::resolve_live_generation_path(path);
+                if resolved.is_file() {
+                    let src = resolved;
                     let dst = dest_path.clone();
                     let name = store.name.clone();
                     tokio::task::spawn_blocking(move || octo_store::snapshot_file(&src, &dst))

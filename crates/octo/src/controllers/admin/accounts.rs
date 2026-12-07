@@ -293,6 +293,7 @@ async fn delete_account(
     match state.accounts.delete_user_by_id(&id).await {
         Ok(username) => {
             state.browse_sessions.revoke_user(&username);
+            let _ = state.user_data.purge_user(&username).await;
             info!(
                 "{} deleted Octo account {username}",
                 AdminCaller::describe(caller.as_ref().map(|Extension(c)| c))

@@ -1267,6 +1267,7 @@ impl LibraryQuery {
 
                 let songs = if song_limit > 0 {
                     let mut found = Vec::new();
+                    let mut fts_ran = false;
                     if let Some(fts_expr) = fts.as_deref() {
                         let fts_sql = format!(
                             "SELECT {SONG_SELECT_COLS}
@@ -1281,10 +1282,13 @@ impl LibraryQuery {
                         if let Ok(rows) =
                             query_songs(conn, &fts_sql, params![fts_expr, song_limit, song_offset])
                         {
+                            fts_ran = true;
                             found = rows;
                         }
                     }
-                    if found.is_empty() {
+                    // Only fall back to LIKE when FTS5 errored or matched 0 rows on page 1; never
+                    // jump into a different LIKE sort order when paging past the end of FTS5 hits.
+                    if found.is_empty() && (!fts_ran || song_offset == 0) {
                         let like_sql = format!(
                             "SELECT {SONG_SELECT_COLS}
                              {SONG_FROM_SQL}
