@@ -12367,9 +12367,6 @@ function syncServerModeSettings() {
   const select = document.getElementById('f-server-mode');
   const mode = select?.value || currentSettings?.Server?.Mode || currentServerMode || 'Navidrome';
   window.OctoServerMode?.applyMusicServerPane(document, mode);
-  if (lastStatus) {
-    window.OctoLaunchpad?.apply(document, lastStatus, currentSettings, { onOpenTab: showTab });
-  }
 }
 document.getElementById('f-server-mode')?.addEventListener('change', syncServerModeSettings);
 

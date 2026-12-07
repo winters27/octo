@@ -151,8 +151,13 @@ test('Offline or unconfigured external server falls back honestly to Music serve
   const L = loadLaunchpad();
   assert.equal(L.safeLaunchUrl('javascript:alert(1)'), null);
   assert.equal(L.safeLaunchUrl('//evil.example/x'), null);
+  assert.equal(L.safeLaunchUrl('/\\evil.example/x'), null);
   assert.equal(L.safeLaunchUrl('/player/'), '/player/');
   assert.equal(L.safeLaunchUrl('https://music.example.com/'), 'https://music.example.com');
+  assert.equal(
+    L.safeLaunchUrl('https://admin:supersecret@music.example.com:4533/app/'),
+    'https://music.example.com:4533/app',
+  );
 
   const sideSlot = makeSlot('sidebar-player-launchpad');
   const heroSlot = makeSlot('status-player-hero');
@@ -193,7 +198,21 @@ test('Offline or unconfigured external server falls back honestly to Music serve
   assert.deepEqual(opened, ['subsonic']);
 });
 
-test('Admin HTML, CSS, and JS wire Launchpad cleanly with zero external URLs and zero em dashes', () => {
+test('Admin HTML, CSS, and JS wire Launchpad cleanly with valid icons.svg symbols, zero external URLs, and zero em dashes', () => {
+  const L = loadLaunchpad();
+  const iconsSvg = fs.readFileSync(path.join(__dirname, '..', 'icons.svg'), 'utf8');
+  for (const kind of ['navidrome', 'subsonic']) {
+    const model = L.normalizeBackend({
+      serverMode: 'Navidrome',
+      musicBackend: { kind, name: 'Gonic', connected: true, configured: true, webUrl: 'http://music.lan:4747' },
+    });
+    const html = L.renderSidebarMarkup(model) + L.renderHeroMarkup(model);
+    const refs = [...html.matchAll(/href="#(b-[a-z0-9-]+)"/g)].map((m) => m[1]);
+    assert.ok(refs.length >= 2, `expected brand symbol refs for ${kind}`);
+    for (const sym of refs) {
+      assert.match(iconsSvg, new RegExp(`id="${sym}"`), `missing <symbol id="${sym}"> in icons.svg`);
+    }
+  }
   assert.match(indexHtml, /id="sidebar-player-launchpad"/);
   assert.match(indexHtml, /id="status-player-hero"/);
   assert.match(indexHtml, /src="\/admin\/launchpad\.js"/);

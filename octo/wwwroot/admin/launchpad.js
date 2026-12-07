@@ -20,13 +20,15 @@
   function safeLaunchUrl(raw) {
     const trimmed = String(raw || '').trim();
     if (!trimmed) return null;
-    if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+    if (trimmed.startsWith('/') && !/^\/[/\\]/.test(trimmed)) {
       return trimmed;
     }
     try {
       const parsed = new URL(trimmed);
       if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-        return trimmed.replace(/\/+$/, '');
+        parsed.username = '';
+        parsed.password = '';
+        return parsed.href.replace(/\/+$/, '');
       }
     } catch (_) {
       return null;
@@ -184,7 +186,7 @@
     if (kind === 'octo') {
       return `<span class="lp-emblem ${sizeClass} is-octo" aria-hidden="true"><img src="/Assets/octo_logo.png" alt="" class="lp-emblem-img" /></span>`;
     }
-    const symbolId = kind === 'navidrome' ? 'b-navidrome' : 'b-mig-subsonic';
+    const symbolId = kind === 'navidrome' ? 'b-navidrome' : 'b-mig-opensubsonic';
     return `<span class="lp-emblem ${sizeClass} is-${esc(kind)}" aria-hidden="true"><svg class="lp-emblem-svg"><use href="#${symbolId}"/></svg></span>`;
   }
 

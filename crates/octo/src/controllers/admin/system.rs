@@ -707,6 +707,27 @@ pub async fn get_status(State(state): State<AppState>, caller: Caller) -> Respon
 }
 
 const EXTERNAL_META_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_EXTERNAL_META_BYTES: usize = 256 * 1024;
+
+async fn read_capped_json_response(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Option<serde_json::Value> {
+    if !resp.status().is_success() {
+        return None;
+    }
+    if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
+        return None;
+    }
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).ok()
+}
 
 /// Builds honest launchpad metadata for an external Navidrome or OpenSubsonic server without
 /// ever fabricating zero counts when the remote server does not expose them.
@@ -721,7 +742,11 @@ async fn external_music_backend_json(
         url::Url::parse(raw_url)
             .ok()
             .filter(|u| matches!(u.scheme(), "http" | "https"))
-            .map(|_| raw_url.trim_end_matches('/').to_string())
+            .map(|mut u| {
+                let _ = u.set_username("");
+                let _ = u.set_password(None);
+                u.as_str().trim_end_matches('/').to_string()
+            })
     } else {
         None
     };
@@ -757,14 +782,14 @@ async fn external_music_backend_json(
             .as_deref()
             .filter(|s| !s.is_empty());
 
-        let resp_opt = if let (Some(u), Some(p)) = (admin_user, admin_pass) {
+        if let (Some(u), Some(p)) = (admin_user, admin_pass) {
             let salt_full = uuid::Uuid::new_v4().simple().to_string();
             let salt = &salt_full[..12];
             let token = {
                 use md5::Digest as _;
                 format!("{:x}", md5::Md5::digest(format!("{p}{salt}").as_bytes()))
             };
-            state
+            if let Ok(resp) = state
                 .http
                 .get(format!("{base}/rest/getScanStatus"))
                 .query(&[
@@ -778,39 +803,20 @@ async fn external_music_backend_json(
                 .timeout(EXTERNAL_META_TIMEOUT)
                 .send()
                 .await
-                .ok()
-        } else {
-            state
-                .http
-                .get(format!("{base}/rest/ping"))
-                .query(&[
-                    ("u", "probe"),
-                    ("p", "probe"),
-                    ("v", "1.16.1"),
-                    ("c", "octo"),
-                    ("f", "json"),
-                ])
-                .timeout(EXTERNAL_META_TIMEOUT)
-                .send()
-                .await
-                .ok()
-        };
-
-        if let Some(resp) = resp_opt
-            && resp.status().is_success()
-            && let Ok(val) = resp.json::<serde_json::Value>().await
-            && let Some(sr) = val.get("subsonic-response")
-        {
-            if let Some(server_type) = sr.get("type").and_then(|v| v.as_str()).map(str::trim)
-                && !server_type.is_empty()
-                && !server_type.to_ascii_lowercase().contains("navidrome")
+                && let Some(val) = read_capped_json_response(resp, MAX_EXTERNAL_META_BYTES).await
+                && let Some(sr) = val.get("subsonic-response")
             {
-                kind = "subsonic";
-                name = server_type.to_string();
-            }
-            if let Some(scan) = sr.get("scanStatus") {
-                tracks = scan.get("count").and_then(|v| v.as_u64());
-                scanning = scan.get("scanning").and_then(|v| v.as_bool()).unwrap_or(false);
+                if let Some(server_type) = sr.get("type").and_then(|v| v.as_str()).map(str::trim)
+                    && !server_type.is_empty()
+                    && !server_type.to_ascii_lowercase().contains("navidrome")
+                {
+                    kind = "subsonic";
+                    name = server_type.to_string();
+                }
+                if let Some(scan) = sr.get("scanStatus") {
+                    tracks = scan.get("count").and_then(|v| v.as_u64());
+                    scanning = scan.get("scanning").and_then(|v| v.as_bool()).unwrap_or(false);
+                }
             }
         }
     }
