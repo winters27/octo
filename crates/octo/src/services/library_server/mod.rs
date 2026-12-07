@@ -1,20 +1,23 @@
-//! In-process OpenSubsonic/Subsonic library server backed by Octo's own `library.db` and
-//! `accounts.db`.
+//! In-process OpenSubsonic/Subsonic library server backed by Octo's own `library.db`,
+//! `accounts.db`, and `userdata.db`.
 //!
 //! Mounted as `LocalUpstream` inside `SubsonicProxyService`. When `Server:Mode` is
 //! `ServerMode::Octo`, every Subsonic relay (`relay`, `relay_safe`, `relay_dated_image`,
-//! `relay_raw`, `relay_stream`, `relay_download`, `relay_head`, `relay_cover_art`,
-//! `open_audio_stream`, `relay_events`) routes here in-process with zero external Navidrome URL.
+//! `relay_raw`, `relay_stream`, `relay_download`, `relay_transcode_stream`, `relay_head`,
+//! `relay_cover_art`, `open_audio_stream`, `relay_events`) routes here in-process with zero
+//! external Navidrome URL.
 
 pub mod cover;
 pub mod lyrics;
 pub mod media;
 pub mod query;
 pub mod response;
+pub mod transcode;
 
 #[cfg(test)]
 mod tests;
 
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,6 +27,7 @@ use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::Response;
 use bytes::Bytes;
+use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use octo_core::settings::SettingsStore;
 use tracing::warn;
@@ -37,17 +41,23 @@ use crate::services::own_library::service::OwnLibraryService;
 use crate::services::subsonic::subsonic_proxy_service::{
     LocalUpstream, RawRelayResult, RelayError, RelayResponse,
 };
+use crate::services::user_data::{
+    ItemType, PlayQueueRecord, PlaylistRecord, UpdatePlaylistPatch, UserDataError, UserDataService,
+    evaluate_smart_playlist, format_utc,
+};
 
 use self::query::{
-    AlbumListQuery, AlbumListSort, LibraryQuery, LibraryScope, QueryError, RandomSongsQuery, SearchQuery,
-    format_ms_utc,
+    AlbumItem, AlbumListQuery, AlbumListSort, ArtistItem, LibraryQuery, LibraryScope, QueryError,
+    RandomSongsQuery, SearchQuery, SongItem, format_ms_utc,
 };
-use self::response::{RenderedReply, WireFormat};
+use self::response::{PlayQueueView, PlaylistView, RenderedReply, ShareView, WireFormat};
+use self::transcode::{StreamPlan, TranscodeClientInfo};
 
-/// In-process OpenSubsonic server over Octo's own `library.db` and `accounts.db`.
+/// In-process OpenSubsonic server over Octo's own `library.db`, `accounts.db`, and `userdata.db`.
 pub struct LibraryServer {
     own_library: Arc<OwnLibraryService>,
     accounts: Arc<AccountService>,
+    user_data: Arc<UserDataService>,
     settings: Arc<SettingsStore>,
 }
 
@@ -55,11 +65,13 @@ impl LibraryServer {
     pub fn new(
         own_library: Arc<OwnLibraryService>,
         accounts: Arc<AccountService>,
+        user_data: Arc<UserDataService>,
         settings: Arc<SettingsStore>,
     ) -> Arc<Self> {
         Arc::new(Self {
             own_library,
             accounts,
+            user_data,
             settings,
         })
     }
@@ -70,16 +82,17 @@ impl LibraryServer {
 
     async fn authenticate(
         &self,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         headers: &HeaderMap,
         client_ip: Option<IpAddr>,
         fmt: &WireFormat,
     ) -> Result<Principal, Box<RenderedReply>> {
+        let map = pairs_to_map(params);
         let bearer = extract_bearer_header(headers);
         let ip = client_ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
         match self
             .accounts
-            .authenticate_params(params, bearer.as_deref(), ip)
+            .authenticate_params(&map, bearer.as_deref(), ip)
             .await
         {
             AccountAuthOutcome::Accepted(user) => Ok(Principal::User(user)),
@@ -107,8 +120,9 @@ impl LibraryServer {
     async fn dispatch_rest(
         &self,
         endpoint: &str,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         headers: &HeaderMap,
+        body: Option<&Bytes>,
         client_ip: Option<IpAddr>,
     ) -> RenderedReply {
         let _ = &self.settings;
@@ -149,34 +163,107 @@ impl LibraryServer {
             "getscanstatus" => self.handle_scan_status(&scope, &fmt).await,
             "startscan" => self.handle_start_scan(&principal, &scope, params, &fmt).await,
 
-            // Browsing & catalog endpoints.
+            // Browsing & catalog endpoints (enriched with caller's live user annotations).
             "getmusicfolders" => self.handle_music_folders(&scope, &fmt).await,
-            "getindexes" => self.handle_indexes(&scope, params, &fmt).await,
-            "getmusicdirectory" => self.handle_music_directory(&scope, params, &fmt).await,
+            "getindexes" => self.handle_indexes(&principal, &scope, params, &fmt).await,
+            "getmusicdirectory" => {
+                self.handle_music_directory(&principal, &scope, params, &fmt)
+                    .await
+            }
             "getgenres" => self.handle_genres(&scope, &fmt).await,
-            "getartists" => self.handle_artists(&scope, &fmt).await,
-            "getartist" => self.handle_artist(&scope, params, &fmt).await,
-            "getalbum" => self.handle_album(&scope, params, &fmt).await,
-            "getsong" => self.handle_song(&scope, params, &fmt).await,
-            "getalbumlist" => self.handle_album_list(&scope, params, false, &fmt).await,
-            "getalbumlist2" => self.handle_album_list(&scope, params, true, &fmt).await,
-            "getrandomsongs" => self.handle_random_songs(&scope, params, &fmt).await,
-            "getsongsbygenre" => self.handle_songs_by_genre(&scope, params, &fmt).await,
+            "getartists" => self.handle_artists(&principal, &scope, &fmt).await,
+            "getartist" => self.handle_artist(&principal, &scope, params, &fmt).await,
+            "getalbum" => self.handle_album(&principal, &scope, params, &fmt).await,
+            "getsong" => self.handle_song(&principal, &scope, params, &fmt).await,
+            "getalbumlist" => {
+                self.handle_album_list(&principal, &scope, params, false, &fmt)
+                    .await
+            }
+            "getalbumlist2" => {
+                self.handle_album_list(&principal, &scope, params, true, &fmt)
+                    .await
+            }
+            "getrandomsongs" => self.handle_random_songs(&principal, &scope, params, &fmt).await,
+            "getsongsbygenre" => self.handle_songs_by_genre(&principal, &scope, params, &fmt).await,
 
             // Search endpoints.
-            "search" => self.handle_search(&scope, params, 1, &fmt).await,
-            "search2" => self.handle_search(&scope, params, 2, &fmt).await,
-            "search3" => self.handle_search(&scope, params, 3, &fmt).await,
+            "search" => self.handle_search(&principal, &scope, params, 1, &fmt).await,
+            "search2" => self.handle_search(&principal, &scope, params, 2, &fmt).await,
+            "search3" => self.handle_search(&principal, &scope, params, 3, &fmt).await,
 
             // Local lyrics endpoints.
             "getlyricsbysongid" => self.handle_lyrics_by_song_id(&scope, params, &fmt).await,
             "getlyrics" => self.handle_legacy_lyrics(&scope, params, &fmt).await,
 
+            // User-state endpoints: stars, ratings, scrobbles, Now Playing.
+            "star" => self.handle_star(&principal, params, true, &fmt).await,
+            "unstar" => self.handle_star(&principal, params, false, &fmt).await,
+            "setrating" => self.handle_set_rating(&principal, params, &fmt).await,
+            "getstarred" => self.handle_get_starred(&principal, &scope, false, &fmt).await,
+            "getstarred2" => self.handle_get_starred(&principal, &scope, true, &fmt).await,
+            "scrobble" => self.handle_scrobble(&principal, &scope, params, &fmt).await,
+            "reportplayback" => {
+                self.handle_report_playback(&principal, &scope, params, &fmt)
+                    .await
+            }
+            "getnowplaying" => self.handle_get_now_playing(&principal, &scope, &fmt).await,
+
+            // Playlists (manual and smart).
+            "getplaylists" => self.handle_get_playlists(&principal, &scope, params, &fmt).await,
+            "getplaylist" => self.handle_get_playlist(&principal, &scope, params, &fmt).await,
+            "createplaylist" => {
+                self.handle_create_playlist(&principal, &scope, params, &fmt)
+                    .await
+            }
+            "updateplaylist" => self.handle_update_playlist(&principal, params, &fmt).await,
+            "deleteplaylist" => self.handle_delete_playlist(&principal, params, &fmt).await,
+
+            // Play queues.
+            "getplayqueue" => self.handle_get_play_queue(&principal, &scope, false, &fmt).await,
+            "getplayqueuebyindex" => self.handle_get_play_queue(&principal, &scope, true, &fmt).await,
+            "saveplayqueue" => self.handle_save_play_queue(&principal, params, false, &fmt).await,
+            "saveplayqueuebyindex" => self.handle_save_play_queue(&principal, params, true, &fmt).await,
+
+            // Bookmarks.
+            "getbookmarks" => self.handle_get_bookmarks(&principal, &scope, &fmt).await,
+            "createbookmark" => self.handle_create_bookmark(&principal, params, &fmt).await,
+            "deletebookmark" => self.handle_delete_bookmark(&principal, params, &fmt).await,
+
+            // Shares.
+            "getshares" => self.handle_get_shares(&principal, &scope, headers, &fmt).await,
+            "createshare" => {
+                self.handle_create_share(&principal, &scope, params, headers, &fmt)
+                    .await
+            }
+            "updateshare" => self.handle_update_share(&principal, params, &fmt).await,
+            "deleteshare" => self.handle_delete_share(&principal, params, &fmt).await,
+
+            // Internet radio stations.
+            "getinternetradiostations" => self.handle_get_internet_radio_stations(&fmt).await,
+            "createinternetradiostation" => {
+                self.handle_create_internet_radio_station(&principal, params, &fmt)
+                    .await
+            }
+            "updateinternetradiostation" => {
+                self.handle_update_internet_radio_station(&principal, params, &fmt)
+                    .await
+            }
+            "deleteinternetradiostation" => {
+                self.handle_delete_internet_radio_station(&principal, params, &fmt)
+                    .await
+            }
+
+            // OpenSubsonic transcoding decision.
+            "gettranscodedecision" => {
+                self.handle_transcode_decision(&principal, &scope, params, body, &fmt)
+                    .await
+            }
+
             // Videos (music-only server).
             "getvideos" => response::ok_empty_element(&fmt, "videos"),
             "getvideoinfo" => response::error(&fmt, 70, "Video not found"),
 
-            // User-state and external metadata endpoints: clean empty Subsonic envelopes.
+            // External metadata endpoints: clean empty Subsonic envelopes.
             "getartistinfo" => response::ok_empty_element(&fmt, "artistInfo"),
             "getartistinfo2" => response::ok_empty_element(&fmt, "artistInfo2"),
             "getalbuminfo" => response::ok_empty_element(&fmt, "albumInfo"),
@@ -184,22 +271,117 @@ impl LibraryServer {
             "getsimilarsongs" => response::ok_empty_element(&fmt, "similarSongs"),
             "getsimilarsongs2" => response::ok_empty_element(&fmt, "similarSongs2"),
             "gettopsongs" => response::ok_empty_element(&fmt, "topSongs"),
-            "getnowplaying" => response::ok_empty_element(&fmt, "nowPlaying"),
-            "getstarred" => response::ok_empty_element(&fmt, "starred"),
-            "getstarred2" => response::ok_empty_element(&fmt, "starred2"),
-            "getplaylists" => response::ok_empty_element(&fmt, "playlists"),
-            "getbookmarks" => response::ok_empty_element(&fmt, "bookmarks"),
-            "getplayqueue" => response::ok_empty_element(&fmt, "playQueue"),
-            "getplayqueuebyindex" => response::ok_empty_element(&fmt, "playQueueByIndex"),
-            "getshares" => response::ok_empty_element(&fmt, "shares"),
-            "getinternetradiostations" => response::ok_empty_element(&fmt, "internetRadioStations"),
-            "scrobble" | "star" | "unstar" | "setrating" | "saveplayqueue" | "saveplayqueuebyindex" => {
-                response::ok_empty(&fmt)
-            }
 
             _ => response::error(&fmt, 0, &format!("Endpoint not supported: {action}")),
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Live user-annotation enrichment helpers
+    // -------------------------------------------------------------------------
+
+    async fn enrich_songs(&self, principal: &Principal, songs: &mut [SongItem]) {
+        let Some(username) = principal.username() else {
+            return;
+        };
+        if songs.is_empty() {
+            return;
+        }
+        let Ok(map) = self.user_data.annotations_map(username, ItemType::Song).await else {
+            return;
+        };
+        if map.is_empty() {
+            return;
+        }
+        for song in songs {
+            if let Some(ann) = map.get(&song.id) {
+                song.apply_annotation(ann);
+            }
+        }
+    }
+
+    async fn enrich_song(&self, principal: &Principal, song: &mut SongItem) {
+        let Some(username) = principal.username() else {
+            return;
+        };
+        if let Ok(Some(ann)) = self
+            .user_data
+            .get_annotation(username, ItemType::Song, &song.id)
+            .await
+        {
+            song.apply_annotation(&ann);
+        }
+    }
+
+    async fn enrich_albums(&self, principal: &Principal, albums: &mut [AlbumItem]) {
+        let Some(username) = principal.username() else {
+            return;
+        };
+        if albums.is_empty() {
+            return;
+        }
+        let Ok(map) = self.user_data.annotations_map(username, ItemType::Album).await else {
+            return;
+        };
+        if map.is_empty() {
+            return;
+        }
+        for album in albums {
+            if let Some(ann) = map.get(&album.id) {
+                album.apply_annotation(ann);
+            }
+        }
+    }
+
+    async fn enrich_album(&self, principal: &Principal, album: &mut AlbumItem) {
+        let Some(username) = principal.username() else {
+            return;
+        };
+        if let Ok(Some(ann)) = self
+            .user_data
+            .get_annotation(username, ItemType::Album, &album.id)
+            .await
+        {
+            album.apply_annotation(&ann);
+        }
+    }
+
+    async fn enrich_artists(&self, principal: &Principal, artists: &mut [ArtistItem]) {
+        let Some(username) = principal.username() else {
+            return;
+        };
+        if artists.is_empty() {
+            return;
+        }
+        let Ok(map) = self.user_data.annotations_map(username, ItemType::Artist).await else {
+            return;
+        };
+        if map.is_empty() {
+            return;
+        }
+        for artist in artists {
+            if let Some(ann) = map.get(&artist.id) {
+                artist.apply_annotation(ann);
+            }
+        }
+    }
+
+    async fn enrich_artist(&self, principal: &Principal, artist: &mut ArtistItem) {
+        let Some(username) = principal.username() else {
+            return;
+        };
+        if let Ok(Some(ann)) = self
+            .user_data
+            .get_annotation(username, ItemType::Artist, &artist.id)
+            .await
+        {
+            artist.apply_annotation(&ann);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Browsing & catalog handlers
+    // -------------------------------------------------------------------------
 
     async fn handle_music_folders(&self, scope: &LibraryScope, fmt: &WireFormat) -> RenderedReply {
         let Some(query) = self.query_engine() else {
@@ -213,8 +395,9 @@ impl LibraryServer {
 
     async fn handle_indexes(
         &self,
+        principal: &Principal,
         scope: &LibraryScope,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         fmt: &WireFormat,
     ) -> RenderedReply {
         let Some(query) = self.query_engine() else {
@@ -228,7 +411,7 @@ impl LibraryServer {
             );
         };
         match query.get_indexes(scope.clone()).await {
-            Ok(indexes) => {
+            Ok(mut indexes) => {
                 if let Some(since) = parse_i64(params, "ifModifiedSince")
                     && indexes.last_modified_ms <= since
                 {
@@ -241,6 +424,7 @@ impl LibraryServer {
                         },
                     );
                 }
+                self.enrich_songs(principal, &mut indexes.root_songs).await;
                 response::indexes(fmt, &indexes)
             }
             Err(e) => map_query_error(fmt, e),
@@ -249,8 +433,9 @@ impl LibraryServer {
 
     async fn handle_music_directory(
         &self,
+        principal: &Principal,
         scope: &LibraryScope,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         fmt: &WireFormat,
     ) -> RenderedReply {
         let Some(id) = param_non_empty(params, "id") else {
@@ -260,7 +445,10 @@ impl LibraryServer {
             return response::error(fmt, 70, "Directory not found");
         };
         match query.get_music_directory(id.to_string(), scope.clone()).await {
-            Ok(Some(dir)) => response::music_directory(fmt, &dir),
+            Ok(Some(mut dir)) => {
+                self.enrich_songs(principal, &mut dir.child_songs).await;
+                response::music_directory(fmt, &dir)
+            }
             Ok(None) => response::error(fmt, 70, "Directory not found"),
             Err(e) => map_query_error(fmt, e),
         }
@@ -276,20 +464,40 @@ impl LibraryServer {
         }
     }
 
-    async fn handle_artists(&self, scope: &LibraryScope, fmt: &WireFormat) -> RenderedReply {
+    async fn handle_artists(
+        &self,
+        principal: &Principal,
+        scope: &LibraryScope,
+        fmt: &WireFormat,
+    ) -> RenderedReply {
         let Some(query) = self.query_engine() else {
             return response::artists(fmt, &query::ArtistsResult { buckets: Vec::new() });
         };
         match query.get_artists(scope.clone()).await {
-            Ok(res) => response::artists(fmt, &res),
+            Ok(mut res) => {
+                if let Some(username) = principal.username()
+                    && let Ok(map) = self.user_data.annotations_map(username, ItemType::Artist).await
+                    && !map.is_empty()
+                {
+                    for (_, bucket) in &mut res.buckets {
+                        for artist in bucket {
+                            if let Some(ann) = map.get(&artist.id) {
+                                artist.apply_annotation(ann);
+                            }
+                        }
+                    }
+                }
+                response::artists(fmt, &res)
+            }
             Err(e) => map_query_error(fmt, e),
         }
     }
 
     async fn handle_artist(
         &self,
+        principal: &Principal,
         scope: &LibraryScope,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         fmt: &WireFormat,
     ) -> RenderedReply {
         let Some(id) = param_non_empty(params, "id") else {
@@ -299,7 +507,11 @@ impl LibraryServer {
             return response::error(fmt, 70, "Artist not found");
         };
         match query.get_artist(id.to_string(), scope.clone()).await {
-            Ok(Some(detail)) => response::artist_detail(fmt, &detail),
+            Ok(Some(mut detail)) => {
+                self.enrich_artist(principal, &mut detail.artist).await;
+                self.enrich_albums(principal, &mut detail.albums).await;
+                response::artist_detail(fmt, &detail)
+            }
             Ok(None) => response::error(fmt, 70, "Artist not found"),
             Err(e) => map_query_error(fmt, e),
         }
@@ -307,8 +519,9 @@ impl LibraryServer {
 
     async fn handle_album(
         &self,
+        principal: &Principal,
         scope: &LibraryScope,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         fmt: &WireFormat,
     ) -> RenderedReply {
         let Some(id) = param_non_empty(params, "id") else {
@@ -318,7 +531,11 @@ impl LibraryServer {
             return response::error(fmt, 70, "Album not found");
         };
         match query.get_album(id.to_string(), scope.clone()).await {
-            Ok(Some(detail)) => response::album_detail(fmt, &detail),
+            Ok(Some(mut detail)) => {
+                self.enrich_album(principal, &mut detail.album).await;
+                self.enrich_songs(principal, &mut detail.songs).await;
+                response::album_detail(fmt, &detail)
+            }
             Ok(None) => response::error(fmt, 70, "Album not found"),
             Err(e) => map_query_error(fmt, e),
         }
@@ -326,8 +543,9 @@ impl LibraryServer {
 
     async fn handle_song(
         &self,
+        principal: &Principal,
         scope: &LibraryScope,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         fmt: &WireFormat,
     ) -> RenderedReply {
         let Some(id) = param_non_empty(params, "id") else {
@@ -337,7 +555,10 @@ impl LibraryServer {
             return response::error(fmt, 70, "Song not found");
         };
         match query.get_song(id.to_string(), scope.clone()).await {
-            Ok(Some(song)) => response::song_detail(fmt, &song),
+            Ok(Some(mut song)) => {
+                self.enrich_song(principal, &mut song).await;
+                response::song_detail(fmt, &song)
+            }
             Ok(None) => response::error(fmt, 70, "Song not found"),
             Err(e) => map_query_error(fmt, e),
         }
@@ -345,8 +566,9 @@ impl LibraryServer {
 
     async fn handle_album_list(
         &self,
+        principal: &Principal,
         scope: &LibraryScope,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         v2: bool,
         fmt: &WireFormat,
     ) -> RenderedReply {
@@ -372,6 +594,39 @@ impl LibraryServer {
         let Some(query) = self.query_engine() else {
             return response::album_list(fmt, v2, &[]);
         };
+
+        // User-data backed album list sort modes (`starred`, `frequent`, `recent`, `highest`).
+        let user_sort_mode = match sort {
+            AlbumListSort::Starred => Some("starred"),
+            AlbumListSort::Frequent => Some("frequent"),
+            AlbumListSort::Recent => Some("recent"),
+            AlbumListSort::Highest => Some("highest"),
+            _ => None,
+        };
+        if let Some(mode) = user_sort_mode {
+            let Some(username) = principal.username() else {
+                return response::album_list(fmt, v2, &[]);
+            };
+            let ranked = match self.user_data.ranked_album_annotations(username, mode).await {
+                Ok(r) => r,
+                Err(e) => return map_user_data_error(fmt, e),
+            };
+            let ids: Vec<String> = ranked.iter().map(|a| a.item_id.clone()).collect();
+            let mut albums = match query.get_albums_by_ids(ids, scope.clone()).await {
+                Ok(a) => a,
+                Err(e) => return map_query_error(fmt, e),
+            };
+            let ann_by_id: HashMap<&str, &crate::services::user_data::UserAnnotation> =
+                ranked.iter().map(|a| (a.item_id.as_str(), a)).collect();
+            for album in &mut albums {
+                if let Some(ann) = ann_by_id.get(album.id.as_str()) {
+                    album.apply_annotation(ann);
+                }
+            }
+            let page: Vec<AlbumItem> = albums.into_iter().skip(offset).take(size).collect();
+            return response::album_list(fmt, v2, &page);
+        }
+
         let req = AlbumListQuery {
             sort,
             size,
@@ -381,15 +636,19 @@ impl LibraryServer {
             genre,
         };
         match query.get_album_list(req, scope.clone()).await {
-            Ok(albums) => response::album_list(fmt, v2, &albums),
+            Ok(mut albums) => {
+                self.enrich_albums(principal, &mut albums).await;
+                response::album_list(fmt, v2, &albums)
+            }
             Err(e) => map_query_error(fmt, e),
         }
     }
 
     async fn handle_random_songs(
         &self,
+        principal: &Principal,
         scope: &LibraryScope,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         fmt: &WireFormat,
     ) -> RenderedReply {
         let req = RandomSongsQuery {
@@ -402,15 +661,19 @@ impl LibraryServer {
             return response::song_list(fmt, "randomSongs", &[]);
         };
         match query.get_random_songs(req, scope.clone()).await {
-            Ok(songs) => response::song_list(fmt, "randomSongs", &songs),
+            Ok(mut songs) => {
+                self.enrich_songs(principal, &mut songs).await;
+                response::song_list(fmt, "randomSongs", &songs)
+            }
             Err(e) => map_query_error(fmt, e),
         }
     }
 
     async fn handle_songs_by_genre(
         &self,
+        principal: &Principal,
         scope: &LibraryScope,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         fmt: &WireFormat,
     ) -> RenderedReply {
         let Some(genre) = param_non_empty(params, "genre") else {
@@ -425,29 +688,32 @@ impl LibraryServer {
             .get_songs_by_genre(genre.to_string(), count, offset, scope.clone())
             .await
         {
-            Ok(songs) => response::song_list(fmt, "songsByGenre", &songs),
+            Ok(mut songs) => {
+                self.enrich_songs(principal, &mut songs).await;
+                response::song_list(fmt, "songsByGenre", &songs)
+            }
             Err(e) => map_query_error(fmt, e),
         }
     }
 
     async fn handle_search(
         &self,
+        principal: &Principal,
         scope: &LibraryScope,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         version: u8,
         fmt: &WireFormat,
     ) -> RenderedReply {
         let raw_query = if version == 1 {
-            params
-                .get("query")
-                .or_else(|| params.get("any"))
-                .or_else(|| params.get("title"))
-                .or_else(|| params.get("artist"))
-                .or_else(|| params.get("album"))
-                .cloned()
-                .unwrap_or_default()
+            param_non_empty(params, "query")
+                .or_else(|| param_non_empty(params, "any"))
+                .or_else(|| param_non_empty(params, "title"))
+                .or_else(|| param_non_empty(params, "artist"))
+                .or_else(|| param_non_empty(params, "album"))
+                .unwrap_or("")
+                .to_string()
         } else {
-            params.get("query").cloned().unwrap_or_default()
+            param_raw(params, "query").unwrap_or("").to_string()
         };
 
         let req = if version == 1 {
@@ -476,10 +742,1089 @@ impl LibraryServer {
             return response::search_results(fmt, version, &query::SearchResults::default());
         };
         match query.search(req, scope.clone()).await {
-            Ok(results) => response::search_results(fmt, version, &results),
+            Ok(mut results) => {
+                self.enrich_artists(principal, &mut results.artists).await;
+                self.enrich_albums(principal, &mut results.albums).await;
+                self.enrich_songs(principal, &mut results.songs).await;
+                response::search_results(fmt, version, &results)
+            }
             Err(e) => map_query_error(fmt, e),
         }
     }
+
+    // -------------------------------------------------------------------------
+    // User-state handlers: stars, ratings, scrobbles, Now Playing
+    // -------------------------------------------------------------------------
+
+    async fn handle_star(
+        &self,
+        principal: &Principal,
+        params: &[(String, String)],
+        starred: bool,
+        fmt: &WireFormat,
+    ) -> RenderedReply {
+        let Some(username) = principal.username() else {
+            return response::error(fmt, 50, "User is not authorized for the given operation");
+        };
+        let song_ids = param_id_list(params, "id");
+        let album_ids = param_id_list(params, "albumId");
+        let artist_ids = param_id_list(params, "artistId");
+        let query = self.query_engine();
+
+        let mut items: Vec<(ItemType, String)> = Vec::new();
+        for raw_id in song_ids {
+            let resolved = match &query {
+                Some(q) => q
+                    .resolve_entity_id(raw_id.clone(), Some(ItemType::Song))
+                    .await
+                    .ok()
+                    .flatten(),
+                None => None,
+            };
+            items.push(resolved.unwrap_or((ItemType::Song, raw_id)));
+        }
+        for raw_id in album_ids {
+            let resolved = match &query {
+                Some(q) => q
+                    .resolve_entity_id(raw_id.clone(), Some(ItemType::Album))
+                    .await
+                    .ok()
+                    .flatten(),
+                None => None,
+            };
+            items.push(resolved.unwrap_or((ItemType::Album, raw_id)));
+        }
+        for raw_id in artist_ids {
+            let resolved = match &query {
+                Some(q) => q
+                    .resolve_entity_id(raw_id.clone(), Some(ItemType::Artist))
+                    .await
+                    .ok()
+                    .flatten(),
+                None => None,
+            };
+            items.push(resolved.unwrap_or((ItemType::Artist, raw_id)));
+        }
+
+        match self.user_data.set_starred(username, &items, starred).await {
+            Ok(()) => response::ok_empty(fmt),
+            Err(e) => map_user_data_error(fmt, e),
+        }
+    }
+
+    async fn handle_set_rating(
+        &self,
+        principal: &Principal,
+        params: &[(String, String)],
+        fmt: &WireFormat,
+    ) -> RenderedReply {
+        let Some(username) = principal.username() else {
+            return response::error(fmt, 50, "User is not authorized for the given operation");
+        };
+        let Some(raw_id) = param_non_empty(params, "id") else {
+            return response::error(fmt, 10, "Required parameter 'id' is missing");
+        };
+        let Some(rating) = parse_i64(params, "rating").and_then(|v| i32::try_from(v).ok()) else {
+            return response::error(fmt, 10, "Required parameter 'rating' is missing or invalid");
+        };
+        if !(0..=5).contains(&rating) {
+            return response::error(fmt, 10, "Rating must be between 0 and 5");
+        }
+        let resolved = match self.query_engine() {
+            Some(q) => q.resolve_entity_id(raw_id.to_string(), None).await.ok().flatten(),
+            None => None,
+        };
+        let (kind, live_id) = resolved.unwrap_or_else(|| (ItemType::Song, raw_id.to_string()));
+        match self.user_data.set_rating(username, kind, &live_id, rating).await {
+            Ok(()) => response::ok_empty(fmt),
+            Err(e) => map_user_data_error(fmt, e),
+        }
+    }
+
+    async fn handle_get_starred(
+        &self,
+        principal: &Principal,
+        scope: &LibraryScope,
+        v2: bool,
+        fmt: &WireFormat,
+    ) -> RenderedReply {
+        let Some(username) = principal.username() else {
+            return response::starred(fmt, v2, &[], &[], &[]);
+        };
+        let Some(query) = self.query_engine() else {
+            return response::starred(fmt, v2, &[], &[], &[]);
+        };
+
+        let starred_artists = match self.user_data.starred_ids(username, ItemType::Artist).await {
+            Ok(v) => v,
+            Err(e) => return map_user_data_error(fmt, e),
+        };
+        let starred_albums = match self.user_data.starred_ids(username, ItemType::Album).await {
+            Ok(v) => v,
+            Err(e) => return map_user_data_error(fmt, e),
+        };
+        let starred_songs = match self.user_data.starred_ids(username, ItemType::Song).await {
+            Ok(v) => v,
+            Err(e) => return map_user_data_error(fmt, e),
+        };
+
+        let mut artists = match query
+            .get_artists_by_ids(
+                starred_artists.iter().map(|a| a.item_id.clone()).collect(),
+                scope.clone(),
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return map_query_error(fmt, e),
+        };
+        let mut albums = match query
+            .get_albums_by_ids(
+                starred_albums.iter().map(|a| a.item_id.clone()).collect(),
+                scope.clone(),
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return map_query_error(fmt, e),
+        };
+        let mut songs = match query
+            .get_songs_by_ids(
+                starred_songs.iter().map(|a| a.item_id.clone()).collect(),
+                scope.clone(),
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return map_query_error(fmt, e),
+        };
+
+        self.enrich_artists(principal, &mut artists).await;
+        self.enrich_albums(principal, &mut albums).await;
+        self.enrich_songs(principal, &mut songs).await;
+        response::starred(fmt, v2, &artists, &albums, &songs)
+    }
+
+    async fn handle_scrobble(
+        &self,
+        principal: &Principal,
+        scope: &LibraryScope,
+        params: &[(String, String)],
+        fmt: &WireFormat,
+    ) -> RenderedReply {
+        let Some(username) = principal.username() else {
+            return response::error(fmt, 50, "User is not authorized for the given operation");
+        };
+        let ids = param_values(params, "id");
+        if ids.is_empty() {
+            return response::error(fmt, 10, "Required parameter 'id' is missing");
+        }
+        let submissions = param_values(params, "submission");
+        let times = param_values(params, "time");
+        let player = param_non_empty(params, "c").unwrap_or("default");
+        let query = self.query_engine();
+
+        for (idx, raw_id) in ids.iter().enumerate() {
+            let is_submission = if submissions.len() == 1 {
+                parse_bool_str(&submissions[0]).unwrap_or(true)
+            } else if let Some(s) = submissions.get(idx) {
+                parse_bool_str(s).unwrap_or(true)
+            } else {
+                true
+            };
+
+            let song = match &query {
+                Some(q) => q.get_song(raw_id.clone(), scope.clone()).await.ok().flatten(),
+                None => None,
+            };
+            let canonical_id = song.as_ref().map(|s| s.id.as_str()).unwrap_or(raw_id.as_str());
+
+            if !is_submission {
+                self.user_data
+                    .now_playing()
+                    .set_playing(username, player, player, canonical_id);
+                continue;
+            }
+
+            let played_utc = times
+                .get(idx)
+                .and_then(|t| t.trim().parse::<i64>().ok())
+                .and_then(DateTime::<Utc>::from_timestamp_millis)
+                .map(format_utc);
+            let album_id = song.as_ref().map(|s| s.album_id.as_str());
+            let artist_id = song.as_ref().map(|s| s.artist_id.as_str());
+
+            if let Err(e) = self
+                .user_data
+                .record_scrobble(username, canonical_id, album_id, artist_id, played_utc.as_deref())
+                .await
+            {
+                return map_user_data_error(fmt, e);
+            }
+            self.user_data
+                .now_playing()
+                .clear_playing(username, player, Some(canonical_id));
+        }
+
+        response::ok_empty(fmt)
+    }
+
+    async fn handle_report_playback(
+        &self,
+        principal: &Principal,
+        scope: &LibraryScope,
+        params: &[(String, String)],
+        fmt: &WireFormat,
+    ) -> RenderedReply {
+        let Some(username) = principal.username() else {
+            return response::ok_empty(fmt);
+        };
+        let raw_id = param_non_empty(params, "mediaId").or_else(|| param_non_empty(params, "id"));
+        let player = param_non_empty(params, "c").unwrap_or("default");
+        let state = param_non_empty(params, "state").unwrap_or("playing");
+
+        if state.eq_ignore_ascii_case("stopped") || state.eq_ignore_ascii_case("paused") {
+            self.user_data
+                .now_playing()
+                .clear_playing(username, player, raw_id);
+            return response::ok_empty(fmt);
+        }
+
+        if let Some(id) = raw_id {
+            let canonical = match self.query_engine() {
+                Some(q) => q
+                    .get_song(id.to_string(), scope.clone())
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|s| s.id)
+                    .unwrap_or_else(|| id.to_string()),
+                None => id.to_string(),
+            };
+            self.user_data
+                .now_playing()
+                .set_playing(username, player, player, &canonical);
+        }
+        response::ok_empty(fmt)
+    }
+
+    async fn handle_get_now_playing(
+        &self,
+        principal: &Principal,
+        scope: &LibraryScope,
+        fmt: &WireFormat,
+    ) -> RenderedReply {
+        let active = self.user_data.now_playing().list_active();
+        if active.is_empty() {
+            return response::now_playing(fmt, &[]);
+        }
+        let Some(query) = self.query_engine() else {
+            return response::now_playing(fmt, &[]);
+        };
+        let ids: Vec<String> = active.iter().map(|s| s.song_id.clone()).collect();
+        let mut songs = match query.get_songs_by_ids(ids, scope.clone()).await {
+            Ok(s) => s,
+            Err(e) => return map_query_error(fmt, e),
+        };
+        self.enrich_songs(principal, &mut songs).await;
+        let by_id: HashMap<String, SongItem> = songs.into_iter().map(|s| (s.id.clone(), s)).collect();
+        let mut entries = Vec::new();
+        for snap in active {
+            if let Some(song) = by_id.get(&snap.song_id) {
+                entries.push((song.clone(), snap));
+            }
+        }
+        response::now_playing(fmt, &entries)
+    }
+
+    // -------------------------------------------------------------------------
+    // Playlists (manual & smart)
+    // -------------------------------------------------------------------------
+
+    async fn hydrate_playlist(
+        &self,
+        pl: &PlaylistRecord,
+        principal: &Principal,
+        scope: &LibraryScope,
+    ) -> Result<(PlaylistView, Vec<SongItem>), QueryError> {
+        let songs = match self.query_engine() {
+            Some(query) => {
+                if let Some(rules) = pl.parsed_rules() {
+                    let all_songs = query.list_all_songs(scope.clone()).await?;
+                    let ann_map = match principal.username() {
+                        Some(u) => self
+                            .user_data
+                            .annotations_map(u, ItemType::Song)
+                            .await
+                            .unwrap_or_default(),
+                        None => HashMap::new(),
+                    };
+                    evaluate_smart_playlist(&rules, &all_songs, &ann_map)
+                } else {
+                    let mut list = query.get_songs_by_ids(pl.song_ids.clone(), scope.clone()).await?;
+                    self.enrich_songs(principal, &mut list).await;
+                    list
+                }
+            }
+            None => Vec::new(),
+        };
+        let duration: i64 = songs.iter().map(|s| s.duration.max(0)).sum();
+        let cover_art = songs
+            .first()
+            .map(|s| s.cover_art.clone())
+            .unwrap_or_else(|| format!("pl-{}", pl.id));
+        let view = PlaylistView {
+            id: pl.id.clone(),
+            name: pl.name.clone(),
+            comment: pl.comment.clone(),
+            owner: pl.owner.clone(),
+            public: pl.public,
+            song_count: songs.len(),
+            duration,
+            created: pl.created_utc.clone(),
+            changed: pl.updated_utc.clone(),
+            cover_art,
+        };
+        Ok((view, songs))
+    }
+
+    async fn handle_get_playlists(
+        &self,
+        principal: &Principal,
+        scope: &LibraryScope,
+        params: &[(String, String)],
+        fmt: &WireFormat,
+    ) -> RenderedReply {
+        let Some(username) = principal.username() else {
+            return response::playlists(fmt, &[]);
+        };
+        let filter_owner = param_non_empty(params, "username").filter(|_| principal.is_admin());
+        let records = match self
+            .user_data
+            .list_visible_playlists(username, filter_owner)
+            .await
+        {
+            Ok(list) => list,
+            Err(e) => return map_user_data_error(fmt, e),
+        };
+        let mut views = Vec::with_capacity(records.len());
+        for pl in &records {
+            match self.hydrate_playlist(pl, principal, scope).await {
+                Ok((view, _)) => views.push(view),
+                Err(e) => return map_query_error(fmt, e),
+            }
+        }
+        response::playlists(fmt, &views)
+    }
+
+    async fn handle_get_playlist(
+        &self,
+        principal: &Principal,
+        scope: &LibraryScope,
+        params: &[(String, String)],
+        fmt: &WireFormat,
+    ) -> RenderedReply {
+        let Some(id) = param_non_empty(params, "id") else {
+            return response::error(fmt, 10, "Required parameter 'id' is missing");
+        };
+        let pl = match self.user_data.get_playlist(id).await {
+            Ok(Some(p)) => p,
+            Ok(None) => return response::error(fmt, 70, "Playlist not found"),
+            Err(e) => return map_user_data_error(fmt, e),
+        };
+        let allowed = pl.public
+            || principal.is_admin()
+            || principal
+                .username()
+                .is_some_and(|u| u.eq_ignore_ascii_case(&pl.owner));
+        if !allowed {
+            return response::error(fmt, 50, "User is not authorized for the given operation");
+        }
+        match self.hydrate_playlist(&pl, principal, scope).await {
+            Ok((view, songs)) => response::playlist_detail(fmt, &view, &songs),
+            Err(e) => map_query_error(fmt, e),
+        }
+    }
+
+    async fn handle_create_playlist(
+        &self,
+        principal: &Principal,
+        scope: &LibraryScope,
+        params: &[(String, String)],
+        fmt: &WireFormat,
+    ) -> RenderedReply {
+        let Some(username) = principal.username() else {
+            return response::error(fmt, 50, "User is not authorized for the given operation");
+        };
+        if let Principal::User(u) = principal
+            && !u.roles.playlist_role
+        {
+            return response::error(fmt, 50, "User is not authorized to manage playlists");
+        }
+        let raw_song_ids = param_values(params, "songId");
+        let mut song_ids = Vec::with_capacity(raw_song_ids.len());
+        let query = self.query_engine();
+        for sid in raw_song_ids {
+            let resolved = match &query {
+                Some(q) => q
+                    .resolve_entity_id(sid.clone(), Some(ItemType::Song))
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|(_, live)| live)
+                    .unwrap_or(sid),
+                None => sid,
+            };
+            song_ids.push(resolved);
+        }
+
+        let record = if let Some(playlist_id) = param_non_empty(params, "playlistId") {
+            let new_name = param_non_empty(params, "name").map(str::to_string);
+            match self
+                .user_data
+                .replace_manual_playlist_tracks(
+                    playlist_id,
+                    username,
+                    principal.is_admin(),
+                    new_name,
+                    song_ids,
+                )
+                .await
+            {
+                Ok(pl) => pl,
+                Err(e) => return map_user_data_error(fmt, e),
+            }
+        } else {
+            let Some(name) = param_non_empty(params, "name") else {
+                return response::error(fmt, 10, "Required parameter 'name' is missing");
+            };
+            let comment = param_non_empty(params, "comment").unwrap_or("");
+            let public = parse_bool(params, "public").unwrap_or(false);
+            match self
+                .user_data
+                .create_manual_playlist(username, name, comment, public, song_ids)
+                .await
+            {
+                Ok(pl) => pl,
+                Err(e) => return map_user_data_error(fmt, e),
+            }
+        };
+
+        match self.hydrate_playlist(&record, principal, scope).await {
+            Ok((view, songs)) => response::playlist_detail(fmt, &view, &songs),
+            Err(e) => map_query_error(fmt, e),
+        }
+    }
+
+    async fn handle_update_playlist(
+        &self,
+        principal: &Principal,
+        params: &[(String, String)],
+        fmt: &WireFormat,
+    ) -> RenderedReply {
+        let Some(username) = principal.username() else {
+            return response::error(fmt, 50, "User is not authorized for the given operation");
+        };
+        if let Principal::User(u) = principal
+            && !u.roles.playlist_role
+        {
+            return response::error(fmt, 50, "User is not authorized to manage playlists");
+        }
+        let Some(playlist_id) = param_non_empty(params, "playlistId") else {
+            return response::error(fmt, 10, "Required parameter 'playlistId' is missing");
+        };
+        let query = self.query_engine();
+        let raw_adds = param_values(params, "songIdToAdd");
+        let mut add_song_ids = Vec::with_capacity(raw_adds.len());
+        for sid in raw_adds {
+            let resolved = match &query {
+                Some(q) => q
+                    .resolve_entity_id(sid.clone(), Some(ItemType::Song))
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|(_, live)| live)
+                    .unwrap_or(sid),
+                None => sid,
+            };
+            add_song_ids.push(resolved);
+        }
+        let remove_indexes: Vec<usize> = param_values(params, "songIndexToRemove")
+            .into_iter()
+            .filter_map(|v| v.parse::<usize>().ok())
+            .collect();
+
+        let patch = UpdatePlaylistPatch {
+            name: param_non_empty(params, "name").map(str::to_string),
+            comment: param_raw(params, "comment").map(str::to_string),
+            public: parse_bool(params, "public"),
+            add_song_ids,
+            remove_indexes,
+        };
+        match self
+            .user_data
+            .update_playlist(playlist_id, username, principal.is_admin(), patch)
+            .await
+        {
+            Ok(_) => response::ok_empty(fmt),
+            Err(e) => map_user_data_error(fmt, e),
+        }
+    }
+
+    async fn handle_delete_playlist(
+        &self,
+        principal: &Principal,
+        params: &[(String, String)],
+        fmt: &WireFormat,
+    ) -> RenderedReply {
+        let Some(username) = principal.username() else {
+            return response::error(fmt, 50, "User is not authorized for the given operation");
+        };
+        let Some(id) = param_non_empty(params, "id") else {
+            return response::error(fmt, 10, "Required parameter 'id' is missing");
+        };
+        match self
+            .user_data
+            .delete_playlist(id, username, principal.is_admin())
+            .await
+        {
+            Ok(()) => response::ok_empty(fmt),
+            Err(e) => map_user_data_error(fmt, e),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Play queues
+    // -------------------------------------------------------------------------
+
+    async fn handle_get_play_queue(
+        &self,
+        principal: &Principal,
+        scope: &LibraryScope,
+        by_index: bool,
+        fmt: &WireFormat,
+    ) -> RenderedReply {
+        let Some(username) = principal.username() else {
+            return response::play_queue(fmt, by_index, None);
+        };
+        let rec = match self.user_data.get_play_queue(username).await {
+            Ok(Some(r)) => r,
+            Ok(None) => return response::play_queue(fmt, by_index, None),
+            Err(e) => return map_user_data_error(fmt, e),
+        };
+        let Some(query) = self.query_engine() else {
+            return response::play_queue(fmt, by_index, None);
+        };
+        let mut entries = match query.get_songs_by_ids(rec.song_ids.clone(), scope.clone()).await {
+            Ok(s) => s,
+            Err(e) => return map_query_error(fmt, e),
+        };
+        self.enrich_songs(principal, &mut entries).await;
+        let view = PlayQueueView {
+            current_id: rec.current_id,
+            current_index: rec.current_index,
+            position_ms: rec.position_ms,
+            username: rec.username,
+            changed: rec.changed_utc,
+            changed_by: rec.changed_by,
+            entries,
+        };
+        response::play_queue(fmt, by_index, Some(&view))
+    }
+
+    async fn handle_save_play_queue(
+        &self,
+        principal: &Principal,
+        params: &[(String, String)],
+        by_index: bool,
+        fmt: &WireFormat,
+    ) -> RenderedReply {
+        let Some(username) = principal.username() else {
+            return response::error(fmt, 50, "User is not authorized for the given operation");
+        };
+        let song_ids = param_values(params, "id");
+        let position_ms = parse_i64(params, "position").unwrap_or(0).max(0);
+        let changed_by = param_non_empty(params, "c").unwrap_or("Octo").to_string();
+        let changed_utc = self.user_data.now_utc_str();
+
+        let (current_id, current_index) = if by_index {
+            let idx = parse_i64(params, "currentIndex").filter(|&i| i >= 0);
+            let cid = idx
+                .and_then(|i| usize::try_from(i).ok())
+                .and_then(|i| song_ids.get(i).cloned());
+            (cid, idx)
+        } else {
+            let cid = param_non_empty(params, "current").map(str::to_string);
+            let idx = cid
+                .as_deref()
+                .and_then(|cur| song_ids.iter().position(|id| id == cur))
+                .map(|i| i as i64);
+            (cid, idx)
+        };
+
+        let record = PlayQueueRecord {
+            username: username.to_string(),
+            current_id,
+            current_index,
+            position_ms,
+            changed_by,
+            changed_utc,
+            song_ids,
+        };
+        match self.user_data.save_play_queue(record).await {
+            Ok(()) => response::ok_empty(fmt),
+            Err(e) => map_user_data_error(fmt, e),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Bookmarks
+    // -------------------------------------------------------------------------
+
+    async fn handle_get_bookmarks(
+        &self,
+        principal: &Principal,
+        scope: &LibraryScope,
+        fmt: &WireFormat,
+    ) -> RenderedReply {
+        let Some(username) = principal.username() else {
+            return response::bookmarks(fmt, &[]);
+        };
+        let list = match self.user_data.list_bookmarks(username).await {
+            Ok(v) => v,
+            Err(e) => return map_user_data_error(fmt, e),
+        };
+        if list.is_empty() {
+            return response::bookmarks(fmt, &[]);
+        }
+        let Some(query) = self.query_engine() else {
+            return response::bookmarks(fmt, &[]);
+        };
+        let ids: Vec<String> = list.iter().map(|b| b.song_id.clone()).collect();
+        let mut songs = match query.get_songs_by_ids(ids, scope.clone()).await {
+            Ok(s) => s,
+            Err(e) => return map_query_error(fmt, e),
+        };
+        self.enrich_songs(principal, &mut songs).await;
+        let by_id: HashMap<String, SongItem> = songs.into_iter().map(|s| (s.id.clone(), s)).collect();
+        let mut paired = Vec::new();
+        for bm in list {
+            if let Some(song) = by_id.get(&bm.song_id) {
+                paired.push((bm, song.clone()));
+            }
+        }
+        response::bookmarks(fmt, &paired)
+    }
+
+    async fn handle_create_bookmark(
+        &self,
+        principal: &Principal,
+        params: &[(String, String)],
+        fmt: &WireFormat,
+    ) -> RenderedReply {
+        let Some(username) = principal.username() else {
+            return response::error(fmt, 50, "User is not authorized for the given operation");
+        };
+        let Some(raw_id) = param_non_empty(params, "id") else {
+            return response::error(fmt, 10, "Required parameter 'id' is missing");
+        };
+        let Some(position) = parse_i64(params, "position") else {
+            return response::error(fmt, 10, "Required parameter 'position' is missing");
+        };
+        let comment = param_raw(params, "comment").unwrap_or("");
+        let canonical_id = match self.query_engine() {
+            Some(q) => q
+                .resolve_entity_id(raw_id.to_string(), Some(ItemType::Song))
+                .await
+                .ok()
+                .flatten()
+                .map(|(_, live)| live)
+                .unwrap_or_else(|| raw_id.to_string()),
+            None => raw_id.to_string(),
+        };
+        match self
+            .user_data
+            .upsert_bookmark(username, &canonical_id, position, comment)
+            .await
+        {
+            Ok(()) => response::ok_empty(fmt),
+            Err(e) => map_user_data_error(fmt, e),
+        }
+    }
+
+    async fn handle_delete_bookmark(
+        &self,
+        principal: &Principal,
+        params: &[(String, String)],
+        fmt: &WireFormat,
+    ) -> RenderedReply {
+        let Some(username) = principal.username() else {
+            return response::error(fmt, 50, "User is not authorized for the given operation");
+        };
+        let Some(raw_id) = param_non_empty(params, "id") else {
+            return response::error(fmt, 10, "Required parameter 'id' is missing");
+        };
+        let canonical_id = match self.query_engine() {
+            Some(q) => q
+                .resolve_entity_id(raw_id.to_string(), Some(ItemType::Song))
+                .await
+                .ok()
+                .flatten()
+                .map(|(_, live)| live)
+                .unwrap_or_else(|| raw_id.to_string()),
+            None => raw_id.to_string(),
+        };
+        if let Err(e) = self.user_data.delete_bookmark(username, &canonical_id).await {
+            return map_user_data_error(fmt, e);
+        }
+        if canonical_id != raw_id {
+            let _ = self.user_data.delete_bookmark(username, raw_id).await;
+        }
+        response::ok_empty(fmt)
+    }
+
+    // -------------------------------------------------------------------------
+    // Shares
+    // -------------------------------------------------------------------------
+
+    async fn hydrate_share_view(
+        &self,
+        share: &crate::services::user_data::ShareRecord,
+        principal: &Principal,
+        scope: &LibraryScope,
+        base_url: &str,
+    ) -> Result<ShareView, QueryError> {
+        let mut entries = match self.query_engine() {
+            Some(q) => q.get_songs_by_ids(share.entry_ids.clone(), scope.clone()).await?,
+            None => Vec::new(),
+        };
+        self.enrich_songs(principal, &mut entries).await;
+        Ok(ShareView {
+            id: share.id.clone(),
+            url: format!("{base_url}/share/{}", share.id),
+            description: share.description.clone(),
+            username: share.owner.clone(),
+            created: share.created_utc.clone(),
+            expires: share.expires_utc.clone(),
+            visit_count: share.visit_count,
+            entries,
+        })
+    }
+
+    async fn handle_get_shares(
+        &self,
+        principal: &Principal,
+        scope: &LibraryScope,
+        headers: &HeaderMap,
+        fmt: &WireFormat,
+    ) -> RenderedReply {
+        let Some(username) = principal.username() else {
+            return response::shares(fmt, &[]);
+        };
+        let records = match self.user_data.list_shares(username, principal.is_admin()).await {
+            Ok(v) => v,
+            Err(e) => return map_user_data_error(fmt, e),
+        };
+        let base_url = base_url_from_headers(headers);
+        let mut views = Vec::with_capacity(records.len());
+        for sh in &records {
+            match self.hydrate_share_view(sh, principal, scope, &base_url).await {
+                Ok(v) => views.push(v),
+                Err(e) => return map_query_error(fmt, e),
+            }
+        }
+        response::shares(fmt, &views)
+    }
+
+    async fn handle_create_share(
+        &self,
+        principal: &Principal,
+        scope: &LibraryScope,
+        params: &[(String, String)],
+        headers: &HeaderMap,
+        fmt: &WireFormat,
+    ) -> RenderedReply {
+        let Some(username) = principal.username() else {
+            return response::error(fmt, 50, "User is not authorized for the given operation");
+        };
+        if let Principal::User(u) = principal
+            && !u.roles.share_role
+        {
+            return response::error(fmt, 50, "User is not authorized to create shares");
+        }
+        let raw_ids = param_id_list(params, "id");
+        if raw_ids.is_empty() {
+            return response::error(fmt, 10, "Required parameter 'id' is missing");
+        }
+
+        let query = self.query_engine();
+        let mut song_ids: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for raw_id in raw_ids {
+            // Check playlist ID first (manual or smart).
+            if let Ok(Some(pl)) = self.user_data.get_playlist(&raw_id).await {
+                let allowed = pl.public || principal.is_admin() || pl.owner.eq_ignore_ascii_case(username);
+                if allowed && let Ok((_, songs)) = self.hydrate_playlist(&pl, principal, scope).await {
+                    for s in songs {
+                        if seen.insert(s.id.clone()) {
+                            song_ids.push(s.id);
+                        }
+                    }
+                    continue;
+                }
+            }
+            if let Some(q) = &query {
+                // Check album ID (expands to album's tracks).
+                if let Ok(album_songs) = q.get_album_song_ids(raw_id.clone(), scope.clone()).await
+                    && !album_songs.is_empty()
+                {
+                    for sid in album_songs {
+                        if seen.insert(sid.clone()) {
+                            song_ids.push(sid);
+                        }
+                    }
+                    continue;
+                }
+                // Check song ID (resolving aliases).
+                if let Ok(Some(song)) = q.get_song(raw_id.clone(), scope.clone()).await {
+                    if seen.insert(song.id.clone()) {
+                        song_ids.push(song.id);
+                    }
+                    continue;
+                }
+            }
+        }
+
+        if song_ids.is_empty() {
+            return response::error(fmt, 70, "Shared item not found");
+        }
+
+        let description = param_raw(params, "description").unwrap_or("");
+        let expires_utc = parse_i64(params, "expires")
+            .filter(|&ms| ms > 0)
+            .and_then(DateTime::<Utc>::from_timestamp_millis)
+            .map(format_utc);
+        let downloadable = parse_bool(params, "downloadable").unwrap_or(true);
+
+        let created = match self
+            .user_data
+            .create_share(username, description, song_ids, expires_utc, downloadable)
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => return map_user_data_error(fmt, e),
+        };
+        let base_url = base_url_from_headers(headers);
+        match self
+            .hydrate_share_view(&created, principal, scope, &base_url)
+            .await
+        {
+            Ok(view) => response::shares(fmt, &[view]),
+            Err(e) => map_query_error(fmt, e),
+        }
+    }
+
+    async fn handle_update_share(
+        &self,
+        principal: &Principal,
+        params: &[(String, String)],
+        fmt: &WireFormat,
+    ) -> RenderedReply {
+        let Some(username) = principal.username() else {
+            return response::error(fmt, 50, "User is not authorized for the given operation");
+        };
+        let Some(id) = param_non_empty(params, "id") else {
+            return response::error(fmt, 10, "Required parameter 'id' is missing");
+        };
+        let description = param_raw(params, "description").map(str::to_string);
+        let expires_utc = param_raw(params, "expires").map(|raw| {
+            raw.trim()
+                .parse::<i64>()
+                .ok()
+                .filter(|&ms| ms > 0)
+                .and_then(DateTime::<Utc>::from_timestamp_millis)
+                .map(format_utc)
+        });
+        match self
+            .user_data
+            .update_share(id, username, principal.is_admin(), description, expires_utc)
+            .await
+        {
+            Ok(_) => response::ok_empty(fmt),
+            Err(e) => map_user_data_error(fmt, e),
+        }
+    }
+
+    async fn handle_delete_share(
+        &self,
+        principal: &Principal,
+        params: &[(String, String)],
+        fmt: &WireFormat,
+    ) -> RenderedReply {
+        let Some(username) = principal.username() else {
+            return response::error(fmt, 50, "User is not authorized for the given operation");
+        };
+        let Some(id) = param_non_empty(params, "id") else {
+            return response::error(fmt, 10, "Required parameter 'id' is missing");
+        };
+        match self
+            .user_data
+            .delete_share(id, username, principal.is_admin())
+            .await
+        {
+            Ok(()) => response::ok_empty(fmt),
+            Err(e) => map_user_data_error(fmt, e),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Internet radio stations
+    // -------------------------------------------------------------------------
+
+    async fn handle_get_internet_radio_stations(&self, fmt: &WireFormat) -> RenderedReply {
+        match self.user_data.list_internet_radios().await {
+            Ok(stations) => response::internet_radio_stations(fmt, &stations),
+            Err(e) => map_user_data_error(fmt, e),
+        }
+    }
+
+    async fn handle_create_internet_radio_station(
+        &self,
+        principal: &Principal,
+        params: &[(String, String)],
+        fmt: &WireFormat,
+    ) -> RenderedReply {
+        if !principal.is_admin() {
+            return response::error(fmt, 50, "User is not authorized for the given operation");
+        }
+        let Some(stream_url) = param_non_empty(params, "streamUrl") else {
+            return response::error(fmt, 10, "Required parameter 'streamUrl' is missing");
+        };
+        let Some(name) = param_non_empty(params, "name") else {
+            return response::error(fmt, 10, "Required parameter 'name' is missing");
+        };
+        let homepage = param_non_empty(params, "homepageUrl")
+            .or_else(|| param_non_empty(params, "homePageUrl"))
+            .unwrap_or("");
+        match self
+            .user_data
+            .create_internet_radio(name, stream_url, homepage)
+            .await
+        {
+            Ok(_) => response::ok_empty(fmt),
+            Err(e) => map_user_data_error(fmt, e),
+        }
+    }
+
+    async fn handle_update_internet_radio_station(
+        &self,
+        principal: &Principal,
+        params: &[(String, String)],
+        fmt: &WireFormat,
+    ) -> RenderedReply {
+        if !principal.is_admin() {
+            return response::error(fmt, 50, "User is not authorized for the given operation");
+        }
+        let Some(id) = param_non_empty(params, "id") else {
+            return response::error(fmt, 10, "Required parameter 'id' is missing");
+        };
+        let Some(stream_url) = param_non_empty(params, "streamUrl") else {
+            return response::error(fmt, 10, "Required parameter 'streamUrl' is missing");
+        };
+        let Some(name) = param_non_empty(params, "name") else {
+            return response::error(fmt, 10, "Required parameter 'name' is missing");
+        };
+        let homepage = param_non_empty(params, "homepageUrl")
+            .or_else(|| param_non_empty(params, "homePageUrl"))
+            .unwrap_or("");
+        match self
+            .user_data
+            .update_internet_radio(id, name, stream_url, homepage)
+            .await
+        {
+            Ok(()) => response::ok_empty(fmt),
+            Err(e) => map_user_data_error(fmt, e),
+        }
+    }
+
+    async fn handle_delete_internet_radio_station(
+        &self,
+        principal: &Principal,
+        params: &[(String, String)],
+        fmt: &WireFormat,
+    ) -> RenderedReply {
+        if !principal.is_admin() {
+            return response::error(fmt, 50, "User is not authorized for the given operation");
+        }
+        let Some(id) = param_non_empty(params, "id") else {
+            return response::error(fmt, 10, "Required parameter 'id' is missing");
+        };
+        match self.user_data.delete_internet_radio(id).await {
+            Ok(()) => response::ok_empty(fmt),
+            Err(e) => map_user_data_error(fmt, e),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Transcoding decision
+    // -------------------------------------------------------------------------
+
+    async fn handle_transcode_decision(
+        &self,
+        principal: &Principal,
+        scope: &LibraryScope,
+        params: &[(String, String)],
+        body: Option<&Bytes>,
+        fmt: &WireFormat,
+    ) -> RenderedReply {
+        let Some(media_id) = param_non_empty(params, "mediaId").or_else(|| param_non_empty(params, "id"))
+        else {
+            return response::error(fmt, 10, "Required parameter 'mediaId' is missing");
+        };
+        let Some(query) = self.query_engine() else {
+            return response::error(fmt, 70, "Song not found");
+        };
+        let song = match query.get_song(media_id.to_string(), scope.clone()).await {
+            Ok(Some(s)) => s,
+            Ok(None) => return response::error(fmt, 70, "Song not found"),
+            Err(e) => return map_query_error(fmt, e),
+        };
+        let client_info: Option<TranscodeClientInfo> = body
+            .filter(|b| !b.is_empty())
+            .and_then(|b| serde_json::from_slice::<TranscodeClientInfo>(b).ok());
+
+        let user_max_bit_rate = principal.as_user().map_or(0, |u| u.roles.max_bit_rate);
+        let client_name = param_non_empty(params, "c")
+            .or_else(|| {
+                client_info
+                    .as_ref()
+                    .map(|c| c.name.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or("");
+        let player_cap = match principal.username() {
+            Some(u) if !client_name.is_empty() => {
+                self.user_data.get_player_cap(u, client_name).await.ok().flatten()
+            }
+            _ => None,
+        };
+        let req_format = param_non_empty(params, "format");
+        let req_max_bit_rate = parse_i64(params, "maxBitRate").and_then(|v| i32::try_from(v).ok());
+
+        let decision = transcode::build_transcode_decision(
+            &song,
+            client_info.as_ref(),
+            req_format,
+            req_max_bit_rate,
+            user_max_bit_rate,
+            player_cap.as_ref(),
+        );
+        response::transcode_decision(fmt, decision)
+    }
+
+    // -------------------------------------------------------------------------
+    // Scan, lyrics, and account handlers
+    // -------------------------------------------------------------------------
 
     async fn handle_scan_status(&self, scope: &LibraryScope, fmt: &WireFormat) -> RenderedReply {
         let state = self.own_library.state().get();
@@ -501,7 +1846,7 @@ impl LibraryServer {
         &self,
         principal: &Principal,
         scope: &LibraryScope,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         fmt: &WireFormat,
     ) -> RenderedReply {
         if !principal.is_admin() {
@@ -517,7 +1862,7 @@ impl LibraryServer {
     async fn handle_lyrics_by_song_id(
         &self,
         scope: &LibraryScope,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         fmt: &WireFormat,
     ) -> RenderedReply {
         let Some(id) = param_non_empty(params, "id") else {
@@ -541,7 +1886,7 @@ impl LibraryServer {
     async fn handle_legacy_lyrics(
         &self,
         scope: &LibraryScope,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         fmt: &WireFormat,
     ) -> RenderedReply {
         let artist = param_non_empty(params, "artist").unwrap_or("");
@@ -566,7 +1911,7 @@ impl LibraryServer {
         response::legacy_lyrics(fmt, found.as_ref(), &song_artist, &song_title)
     }
 
-    async fn handle_token_info(&self, params: &IndexMap<String, String>, fmt: &WireFormat) -> RenderedReply {
+    async fn handle_token_info(&self, params: &[(String, String)], fmt: &WireFormat) -> RenderedReply {
         let api_key = param_non_empty(params, "apiKey");
         let has_user = param_non_empty(params, "u").is_some();
         if api_key.is_some() && has_user {
@@ -584,7 +1929,7 @@ impl LibraryServer {
     async fn handle_get_user(
         &self,
         principal: &Principal,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         fmt: &WireFormat,
     ) -> RenderedReply {
         let target = param_non_empty(params, "username")
@@ -619,7 +1964,7 @@ impl LibraryServer {
     async fn handle_create_user(
         &self,
         principal: &Principal,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         fmt: &WireFormat,
     ) -> RenderedReply {
         if !principal.is_admin() {
@@ -657,7 +2002,7 @@ impl LibraryServer {
     async fn handle_update_user(
         &self,
         principal: &Principal,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         fmt: &WireFormat,
     ) -> RenderedReply {
         if !principal.is_admin() {
@@ -697,7 +2042,7 @@ impl LibraryServer {
     async fn handle_delete_user(
         &self,
         principal: &Principal,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         fmt: &WireFormat,
     ) -> RenderedReply {
         if !principal.is_admin() {
@@ -715,7 +2060,7 @@ impl LibraryServer {
     async fn handle_change_password(
         &self,
         principal: &Principal,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         fmt: &WireFormat,
     ) -> RenderedReply {
         let Some(username) = param_non_empty(params, "username") else {
@@ -743,9 +2088,13 @@ impl LibraryServer {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Cover art & media streaming / transcoding
+    // -------------------------------------------------------------------------
+
     async fn extract_cover_art(
         &self,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         headers: &HeaderMap,
         client_ip: Option<IpAddr>,
     ) -> Result<Option<cover::CoverArtBytes>, Box<RenderedReply>> {
@@ -772,7 +2121,7 @@ impl LibraryServer {
 
     async fn serve_media_endpoint(
         &self,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         headers: &HeaderMap,
         client_ip: Option<IpAddr>,
         is_head: bool,
@@ -807,6 +2156,58 @@ impl LibraryServer {
             Err(e) => return map_query_error(&fmt, e).into_response(),
         };
 
+        if !is_download {
+            let req_format = param_non_empty(params, "format");
+            let req_max_bit_rate = parse_i64(params, "maxBitRate").and_then(|v| i32::try_from(v).ok());
+            let time_offset = parse_i64(params, "timeOffset")
+                .filter(|&v| v > 0)
+                .map(|v| v as u64)
+                .unwrap_or(0);
+            let user_max_bit_rate = principal.as_user().map_or(0, |u| u.roles.max_bit_rate);
+            let client_name = param_non_empty(params, "c").unwrap_or("");
+            let player_cap = match principal.username() {
+                Some(u) if !client_name.is_empty() => {
+                    self.user_data.get_player_cap(u, client_name).await.ok().flatten()
+                }
+                _ => None,
+            };
+
+            if let StreamPlan::Transcode {
+                format,
+                bit_rate,
+                time_offset,
+            } = transcode::decide_stream_plan(
+                &resolved.song,
+                req_format,
+                req_max_bit_rate,
+                time_offset,
+                user_max_bit_rate,
+                player_cap.as_ref(),
+            ) {
+                return match transcode::stream_transcoded(
+                    &resolved.path,
+                    format,
+                    bit_rate,
+                    time_offset,
+                    is_head,
+                )
+                .await
+                {
+                    Ok(resp) => resp,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        response::error(&fmt, 70, "Media file or transcoder not found").into_response()
+                    }
+                    Err(e) => {
+                        warn!(
+                            "library_server transcode failed for '{}': {e}",
+                            resolved.path.display()
+                        );
+                        response::error(&fmt, 0, "Failed to transcode media file").into_response()
+                    }
+                };
+            }
+        }
+
         let download_name = if is_download {
             let fallback = format!("{}.{}", resolved.song.title, resolved.song.suffix);
             let name = resolved
@@ -834,6 +2235,85 @@ impl LibraryServer {
             }
         }
     }
+
+    async fn serve_transcode_stream_endpoint(
+        &self,
+        params: &[(String, String)],
+        headers: &HeaderMap,
+        client_ip: Option<IpAddr>,
+    ) -> Response {
+        let fmt = wire_format(params);
+        let principal = match self.authenticate(params, headers, client_ip, &fmt).await {
+            Ok(p) => p,
+            Err(reply) => return reply.into_response(),
+        };
+        if let Principal::User(user) = &principal
+            && !user.roles.stream_role
+        {
+            return response::error(&fmt, 50, "User is not authorized to stream media").into_response();
+        }
+        let Some(media_id) = param_non_empty(params, "mediaId").or_else(|| param_non_empty(params, "id"))
+        else {
+            return response::error(&fmt, 10, "Required parameter 'mediaId' is missing").into_response();
+        };
+        let Some(raw_tp) = param_non_empty(params, "transcodeParams") else {
+            return response::error(&fmt, 10, "Required parameter 'transcodeParams' is missing")
+                .into_response();
+        };
+        let Some(parsed) = transcode::parse_transcode_params(raw_tp) else {
+            return response::error(&fmt, 10, "Invalid transcodeParams").into_response();
+        };
+
+        let scope = LibraryScope::for_principal(&principal, None);
+        let Some(query) = self.query_engine() else {
+            return response::error(&fmt, 70, "Song not found").into_response();
+        };
+        let resolved = match query.resolve_song_file(media_id.to_string(), scope.clone()).await {
+            Ok(Some(r)) => r,
+            Ok(None) => return response::error(&fmt, 70, "Song not found").into_response(),
+            Err(e) => return map_query_error(&fmt, e).into_response(),
+        };
+
+        let user_max_bit_rate = principal.as_user().map_or(0, |u| u.roles.max_bit_rate);
+        let client_name = param_non_empty(params, "c").unwrap_or("");
+        let player_cap = match principal.username() {
+            Some(u) if !client_name.is_empty() => {
+                self.user_data.get_player_cap(u, client_name).await.ok().flatten()
+            }
+            _ => None,
+        };
+        let effective = transcode::effective_bit_rate_cap(
+            (parsed.max_bit_rate > 0).then_some(parsed.max_bit_rate),
+            user_max_bit_rate,
+            player_cap.as_ref(),
+        );
+        let bit_rate = if parsed.format == transcode::TranscodeFormat::Flac {
+            0
+        } else if effective > 0 {
+            effective.clamp(32, 320)
+        } else {
+            parsed.format.default_kbps()
+        };
+        let offset = parse_i64(params, "offset")
+            .or_else(|| parse_i64(params, "timeOffset"))
+            .filter(|&v| v > 0)
+            .map(|v| v as u64)
+            .unwrap_or(0);
+
+        match transcode::stream_transcoded(&resolved.path, parsed.format, bit_rate, offset, false).await {
+            Ok(resp) => resp,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                response::error(&fmt, 70, "Media file or transcoder not found").into_response()
+            }
+            Err(e) => {
+                warn!(
+                    "library_server getTranscodeStream failed for '{}': {e}",
+                    resolved.path.display()
+                );
+                response::error(&fmt, 0, "Failed to transcode media file").into_response()
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -841,7 +2321,7 @@ impl LocalUpstream for LibraryServer {
     async fn handle_rest(
         &self,
         endpoint: &str,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         headers: &HeaderMap,
         client_ip: Option<IpAddr>,
     ) -> Result<RelayResponse, RelayError> {
@@ -856,14 +2336,16 @@ impl LocalUpstream for LibraryServer {
                 Err(reply) => Ok(reply.into_relay_response()),
             };
         }
-        let reply = self.dispatch_rest(endpoint, params, headers, client_ip).await;
+        let reply = self
+            .dispatch_rest(endpoint, params, headers, None, client_ip)
+            .await;
         Ok(reply.into_relay_response())
     }
 
     async fn handle_dated_image(
         &self,
         endpoint: &str,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         headers: &HeaderMap,
         client_ip: Option<IpAddr>,
     ) -> Result<Option<Bytes>, RelayError> {
@@ -881,9 +2363,9 @@ impl LocalUpstream for LibraryServer {
         &self,
         endpoint: &str,
         _method: &Method,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         headers: &HeaderMap,
-        _body: Option<&Bytes>,
+        body: Option<&Bytes>,
         client_ip: Option<IpAddr>,
     ) -> Result<RawRelayResult, RelayError> {
         let action = normalize_endpoint(endpoint);
@@ -908,13 +2390,15 @@ impl LocalUpstream for LibraryServer {
                 Err(reply) => Ok(reply.into_raw_relay()),
             };
         }
-        let reply = self.dispatch_rest(endpoint, params, headers, client_ip).await;
+        let reply = self
+            .dispatch_rest(endpoint, params, headers, body, client_ip)
+            .await;
         Ok(reply.into_raw_relay())
     }
 
     async fn handle_stream(
         &self,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         headers: &HeaderMap,
         client_ip: Option<IpAddr>,
         is_head: bool,
@@ -924,9 +2408,19 @@ impl LocalUpstream for LibraryServer {
             .await
     }
 
+    async fn handle_transcode_stream(
+        &self,
+        params: &[(String, String)],
+        headers: &HeaderMap,
+        client_ip: Option<IpAddr>,
+    ) -> Response {
+        self.serve_transcode_stream_endpoint(params, headers, client_ip)
+            .await
+    }
+
     async fn handle_cover_art(
         &self,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         headers: &HeaderMap,
         client_ip: Option<IpAddr>,
     ) -> Option<Response> {
@@ -957,7 +2451,7 @@ impl LocalUpstream for LibraryServer {
 
     async fn open_audio_stream(
         &self,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         headers: &HeaderMap,
         client_ip: Option<IpAddr>,
     ) -> Result<Option<DirectStreamInfo>, RelayError> {
@@ -996,7 +2490,7 @@ impl LocalUpstream for LibraryServer {
     async fn handle_events(
         &self,
         _endpoint: &str,
-        _params: &IndexMap<String, String>,
+        _params: &[(String, String)],
         _headers: &HeaderMap,
         _client_ip: Option<IpAddr>,
     ) -> Response {
@@ -1036,53 +2530,81 @@ fn normalize_endpoint(endpoint: &str) -> &str {
     }
 }
 
-fn wire_format(params: &IndexMap<String, String>) -> WireFormat {
-    WireFormat::from_params(
-        params.get("f").map(String::as_str),
-        params.get("callback").map(String::as_str),
-    )
+fn pairs_to_map(params: &[(String, String)]) -> IndexMap<String, String> {
+    let mut map = IndexMap::with_capacity(params.len());
+    for (k, v) in params {
+        map.insert(k.clone(), v.clone());
+    }
+    map
 }
 
-fn param_non_empty<'a>(params: &'a IndexMap<String, String>, key: &str) -> Option<&'a str> {
+fn wire_format(params: &[(String, String)]) -> WireFormat {
+    WireFormat::from_params(param_non_empty(params, "f"), param_non_empty(params, "callback"))
+}
+
+fn param_raw<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> {
     params
-        .get(key)
-        .or_else(|| {
-            params
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(key))
-                .map(|(_, v)| v)
-        })
-        .map(|v| v.trim())
-        .filter(|v| !v.is_empty())
+        .iter()
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.as_str())
 }
 
-fn parse_i64(params: &IndexMap<String, String>, key: &str) -> Option<i64> {
+fn param_non_empty<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    param_raw(params, key).map(str::trim).filter(|v| !v.is_empty())
+}
+
+fn param_values(params: &[(String, String)], key: &str) -> Vec<String> {
+    params
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
+fn param_id_list(params: &[(String, String)], key: &str) -> Vec<String> {
+    params
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case(key))
+        .flat_map(|(_, v)| v.split(','))
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn parse_i64(params: &[(String, String)], key: &str) -> Option<i64> {
     param_non_empty(params, key)?.parse::<i64>().ok()
 }
 
-fn parse_usize(params: &IndexMap<String, String>, key: &str, default: usize, max: usize) -> usize {
+fn parse_usize(params: &[(String, String)], key: &str, default: usize, max: usize) -> usize {
     param_non_empty(params, key)
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(default)
         .min(max)
 }
 
-fn parse_bool(params: &IndexMap<String, String>, key: &str) -> Option<bool> {
-    let raw = param_non_empty(params, key)?;
-    if raw.eq_ignore_ascii_case("true") || raw == "1" {
+fn parse_bool_str(raw: &str) -> Option<bool> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("true") || trimmed == "1" {
         Some(true)
-    } else if raw.eq_ignore_ascii_case("false") || raw == "0" {
+    } else if trimmed.eq_ignore_ascii_case("false") || trimmed == "0" {
         Some(false)
     } else {
         None
     }
 }
 
-fn parse_library_ids(params: &IndexMap<String, String>) -> Option<Vec<i64>> {
-    let raw = param_non_empty(params, "musicFolderId")?;
+fn parse_bool(params: &[(String, String)], key: &str) -> Option<bool> {
+    parse_bool_str(param_non_empty(params, key)?)
+}
+
+fn parse_library_ids(params: &[(String, String)]) -> Option<Vec<i64>> {
+    let raw_list = param_id_list(params, "musicFolderId");
     let mut ids = Vec::new();
-    for part in raw.split(',') {
-        if let Ok(id) = part.trim().parse::<i64>()
+    for part in raw_list {
+        if let Ok(id) = part.parse::<i64>()
             && id > 0
         {
             ids.push(id);
@@ -1091,7 +2613,26 @@ fn parse_library_ids(params: &IndexMap<String, String>) -> Option<Vec<i64>> {
     (!ids.is_empty()).then_some(ids)
 }
 
-fn roles_from_params(params: &IndexMap<String, String>, mut roles: UserRoles) -> UserRoles {
+fn base_url_from_headers(headers: &HeaderMap) -> String {
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|s| s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("http"))
+        .unwrap_or("http");
+    let host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("localhost");
+    format!("{proto}://{host}")
+}
+
+fn roles_from_params(params: &[(String, String)], mut roles: UserRoles) -> UserRoles {
     if let Some(v) = parse_bool(params, "downloadRole") {
         roles.download_role = v;
     }
@@ -1136,4 +2677,12 @@ fn roles_from_params(params: &IndexMap<String, String>, mut roles: UserRoles) ->
 fn map_query_error(fmt: &WireFormat, err: QueryError) -> RenderedReply {
     warn!("library_server query error: {err}");
     response::error(fmt, 0, &err.to_string())
+}
+
+fn map_user_data_error(fmt: &WireFormat, err: UserDataError) -> RenderedReply {
+    let code = err.subsonic_code();
+    if code == 0 {
+        warn!("library_server user_data error: {err}");
+    }
+    response::error(fmt, code, &err.to_string())
 }

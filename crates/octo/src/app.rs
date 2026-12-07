@@ -194,6 +194,7 @@ use crate::services::subsonic::{
 };
 use crate::services::updates::ReleaseCheck;
 use crate::services::updates::UpdateHost;
+use crate::services::user_data::{USERDATA_DB, UserDataService};
 use crate::services::validation::{
     IStartupValidator, StartupValidationOrchestrator, SubsonicStartupValidator,
 };
@@ -400,6 +401,10 @@ pub struct AppInner {
     /// `AccountService`: independent Octo user accounts, sealed passwords (`accounts.key`),
     /// API keys, JWTs, and Subsonic/OpenSubsonic authentication (`accounts.db`).
     pub accounts: Arc<AccountService>,
+    /// `UserDataService`: per-user stars, ratings, play counts, playlists, smart playlists,
+    /// play queues, bookmarks, shares, internet radio stations, per-player caps (`userdata.db`),
+    /// and ephemeral Now Playing sessions.
+    pub user_data: Arc<UserDataService>,
     /// `PreviewCopies`: whole copies of outside songs' previews, `<config>/preview-copies`.
     pub preview_copies: Arc<PreviewCopies>,
     /// `ConvertedCopies`: songs found online made in the format a client asks for,
@@ -4671,9 +4676,11 @@ impl AppState {
             workers.register("OwnLibrary", move |stopping| own_library.clone().run(stopping));
         }
         let accounts = AccountService::new(&config_dir, Clock::system());
+        let user_data = UserDataService::new(&config_dir, Clock::system());
         let library_server = crate::services::library_server::LibraryServer::new(
             Arc::clone(&own_library),
             Arc::clone(&accounts),
+            Arc::clone(&user_data),
             Arc::clone(&settings),
         );
         navidrome.subsonic_proxy.set_local_upstream(library_server);
@@ -4702,6 +4709,18 @@ impl AppState {
                 },
             );
             backup_registry.register_file(ACCOUNTS_KEY_FILE);
+        }
+        {
+            let ud = user_data.clone();
+            let fallback_path = user_data.db_path();
+            backup_registry.register_store(
+                "userdata",
+                USERDATA_DB,
+                StoreSource::Live {
+                    get_store: Arc::new(move || ud.live_store()),
+                    fallback_path,
+                },
+            );
         }
         let backup = BackupService::new(
             config_dir.clone(),
@@ -4769,6 +4788,7 @@ impl AppState {
             own_library,
             backup,
             accounts,
+            user_data,
             keep_ready,
             directory_browser: stores.directory_browser,
             browse_sessions: stores.browse_sessions,
@@ -5387,9 +5407,11 @@ impl AppState {
             .local_library_impl
             .use_own_library(Arc::clone(&own_library));
         let accounts = AccountService::new(&config_dir, Clock::system());
+        let user_data = UserDataService::new(&config_dir, Clock::system());
         let library_server = crate::services::library_server::LibraryServer::new(
             Arc::clone(&own_library),
             Arc::clone(&accounts),
+            Arc::clone(&user_data),
             Arc::clone(&settings),
         );
         navidrome.subsonic_proxy.set_local_upstream(library_server);
@@ -5418,6 +5440,18 @@ impl AppState {
                 },
             );
             backup_registry.register_file(ACCOUNTS_KEY_FILE);
+        }
+        {
+            let ud = user_data.clone();
+            let fallback_path = user_data.db_path();
+            backup_registry.register_store(
+                "userdata",
+                USERDATA_DB,
+                StoreSource::Live {
+                    get_store: Arc::new(move || ud.live_store()),
+                    fallback_path,
+                },
+            );
         }
         #[cfg(test)]
         let backup_kdf = ScryptParams::FAST_TEST;
@@ -5483,6 +5517,7 @@ impl AppState {
             own_library,
             backup,
             accounts,
+            user_data,
             keep_ready,
             directory_browser: stores.directory_browser,
             browse_sessions: stores.browse_sessions,

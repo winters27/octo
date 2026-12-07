@@ -19,11 +19,52 @@ use serde_json::{Map, Value, json};
 use crate::controllers::subsonic::accounts::{OCTO_SUBSONIC_SERVER_VERSION, OCTO_SUBSONIC_TYPE};
 use crate::services::accounts::UserSummary;
 use crate::services::subsonic::subsonic_proxy_service::{RawRelayResult, RelayResponse};
+use crate::services::user_data::{BookmarkRecord, InternetRadioRecord, NowPlayingSnapshot};
 
 use super::query::{
     AlbumDetail, AlbumItem, ArtistDetail, ArtistItem, ArtistsResult, DirectoryChildFolder, DirectoryListing,
     GenreItem, IGNORED_ARTICLES, IndexesResult, MusicFolderItem, SearchResults, SongItem,
 };
+
+/// Summarized playlist metadata for `getPlaylists` / `getPlaylist`.
+#[derive(Debug, Clone)]
+pub struct PlaylistView {
+    pub id: String,
+    pub name: String,
+    pub comment: String,
+    pub owner: String,
+    pub public: bool,
+    pub song_count: usize,
+    pub duration: i64,
+    pub created: String,
+    pub changed: String,
+    pub cover_art: String,
+}
+
+/// Hydrated play queue for `getPlayQueue` / `getPlayQueueByIndex`.
+#[derive(Debug, Clone)]
+pub struct PlayQueueView {
+    pub current_id: Option<String>,
+    pub current_index: Option<i64>,
+    pub position_ms: i64,
+    pub username: String,
+    pub changed: String,
+    pub changed_by: String,
+    pub entries: Vec<SongItem>,
+}
+
+/// Hydrated share for `getShares` / `createShare`.
+#[derive(Debug, Clone)]
+pub struct ShareView {
+    pub id: String,
+    pub url: String,
+    pub description: String,
+    pub username: String,
+    pub created: String,
+    pub expires: Option<String>,
+    pub visit_count: i64,
+    pub entries: Vec<SongItem>,
+}
 
 /// Wire format requested by the client (`f=json`, `f=jsonp`, or XML default).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,6 +238,7 @@ pub fn open_subsonic_extensions(fmt: &WireFormat) -> RenderedReply {
         ("formPost", &[1]),
         ("indexBasedQueue", &[1]),
         ("songLyrics", &[1, 2]),
+        ("transcoding", &[1]),
     ];
     match fmt {
         WireFormat::Xml => {
@@ -853,6 +895,430 @@ pub fn users_list(fmt: &WireFormat, users: &[UserSummary]) -> RenderedReply {
     }
 }
 
+/// `getStarred` (v1) and `getStarred2` (v2).
+pub fn starred(
+    fmt: &WireFormat,
+    v2: bool,
+    artists: &[ArtistItem],
+    albums: &[AlbumItem],
+    songs: &[SongItem],
+) -> RenderedReply {
+    let wrap_key = if v2 { "starred2" } else { "starred" };
+    let legacy_child = !v2;
+    match fmt {
+        WireFormat::Xml => {
+            let mut wrap = ns_el(wrap_key);
+            for artist in artists {
+                wrap.push(artist_to_xml("artist", artist));
+            }
+            for album in albums {
+                wrap.push(album_to_xml("album", album, legacy_child));
+            }
+            for song in songs {
+                wrap.push(song_to_xml("song", song));
+            }
+            finish_xml(&xml_envelope("ok").child(wrap))
+        }
+        WireFormat::Json | WireFormat::Jsonp(_) => {
+            let mut obj = Map::new();
+            if !artists.is_empty() {
+                obj.insert(
+                    "artist".into(),
+                    Value::Array(artists.iter().map(artist_to_json).collect()),
+                );
+            }
+            if !albums.is_empty() {
+                obj.insert(
+                    "album".into(),
+                    Value::Array(albums.iter().map(|a| album_to_json(a, legacy_child)).collect()),
+                );
+            }
+            if !songs.is_empty() {
+                obj.insert(
+                    "song".into(),
+                    Value::Array(songs.iter().map(song_to_json).collect()),
+                );
+            }
+            let mut root = json_envelope("ok");
+            root.insert(wrap_key.into(), Value::Object(obj));
+            finish_json(fmt, root)
+        }
+    }
+}
+
+/// `getNowPlaying`
+pub fn now_playing(fmt: &WireFormat, entries: &[(SongItem, NowPlayingSnapshot)]) -> RenderedReply {
+    match fmt {
+        WireFormat::Xml => {
+            let mut wrap = ns_el("nowPlaying");
+            for (song, snap) in entries {
+                let mut el = song_to_xml("entry", song);
+                el.set_attr("username", snap.username.as_str());
+                el.set_attr("minutesAgo", snap.minutes_ago);
+                el.set_attr("playerId", snap.player_id.as_str());
+                el.set_attr("playerName", snap.player_name.as_str());
+                wrap.push(el);
+            }
+            finish_xml(&xml_envelope("ok").child(wrap))
+        }
+        WireFormat::Json | WireFormat::Jsonp(_) => {
+            let items: Vec<Value> = entries
+                .iter()
+                .map(|(song, snap)| {
+                    let mut obj = song_to_map(song);
+                    obj.insert("username".into(), snap.username.clone().into());
+                    obj.insert("minutesAgo".into(), snap.minutes_ago.into());
+                    obj.insert("playerId".into(), snap.player_id.clone().into());
+                    obj.insert("playerName".into(), snap.player_name.clone().into());
+                    Value::Object(obj)
+                })
+                .collect();
+            let mut obj = Map::new();
+            if !items.is_empty() {
+                obj.insert("entry".into(), Value::Array(items));
+            }
+            let mut root = json_envelope("ok");
+            root.insert("nowPlaying".into(), Value::Object(obj));
+            finish_json(fmt, root)
+        }
+    }
+}
+
+/// `getPlaylists`
+pub fn playlists(fmt: &WireFormat, items: &[PlaylistView]) -> RenderedReply {
+    match fmt {
+        WireFormat::Xml => {
+            let mut wrap = ns_el("playlists");
+            for pl in items {
+                wrap.push(playlist_to_xml(pl));
+            }
+            finish_xml(&xml_envelope("ok").child(wrap))
+        }
+        WireFormat::Json | WireFormat::Jsonp(_) => {
+            let list: Vec<Value> = items.iter().map(|p| Value::Object(playlist_to_map(p))).collect();
+            let mut obj = Map::new();
+            if !list.is_empty() {
+                obj.insert("playlist".into(), Value::Array(list));
+            }
+            let mut root = json_envelope("ok");
+            root.insert("playlists".into(), Value::Object(obj));
+            finish_json(fmt, root)
+        }
+    }
+}
+
+/// `getPlaylist` and `createPlaylist`
+pub fn playlist_detail(fmt: &WireFormat, item: &PlaylistView, entries: &[SongItem]) -> RenderedReply {
+    match fmt {
+        WireFormat::Xml => {
+            let mut el = playlist_to_xml(item);
+            for song in entries {
+                el.push(song_to_xml("entry", song));
+            }
+            finish_xml(&xml_envelope("ok").child(el))
+        }
+        WireFormat::Json | WireFormat::Jsonp(_) => {
+            let mut obj = playlist_to_map(item);
+            let songs: Vec<Value> = entries.iter().map(song_to_json).collect();
+            if !songs.is_empty() {
+                obj.insert("entry".into(), Value::Array(songs));
+            }
+            let mut root = json_envelope("ok");
+            root.insert("playlist".into(), Value::Object(obj));
+            finish_json(fmt, root)
+        }
+    }
+}
+
+/// `getPlayQueue` and `getPlayQueueByIndex`
+pub fn play_queue(fmt: &WireFormat, by_index: bool, queue: Option<&PlayQueueView>) -> RenderedReply {
+    let key = if by_index { "playQueueByIndex" } else { "playQueue" };
+    let Some(q) = queue else {
+        return ok_empty_element(fmt, key);
+    };
+    match fmt {
+        WireFormat::Xml => {
+            let mut el = ns_el(key)
+                .attr("position", q.position_ms)
+                .attr("username", q.username.as_str())
+                .attr("changed", q.changed.as_str())
+                .attr("changedBy", q.changed_by.as_str());
+            if by_index {
+                if let Some(idx) = q.current_index {
+                    el.set_attr("currentIndex", idx);
+                }
+            } else if let Some(cur) = q.current_id.as_deref() {
+                el.set_attr("current", cur);
+            }
+            for song in &q.entries {
+                el.push(song_to_xml("entry", song));
+            }
+            finish_xml(&xml_envelope("ok").child(el))
+        }
+        WireFormat::Json | WireFormat::Jsonp(_) => {
+            let mut obj = Map::new();
+            if by_index {
+                if let Some(idx) = q.current_index {
+                    obj.insert("currentIndex".into(), idx.into());
+                }
+            } else if let Some(cur) = q.current_id.as_deref() {
+                obj.insert("current".into(), cur.into());
+            }
+            obj.insert("position".into(), q.position_ms.into());
+            obj.insert("username".into(), q.username.clone().into());
+            obj.insert("changed".into(), q.changed.clone().into());
+            obj.insert("changedBy".into(), q.changed_by.clone().into());
+            if !q.entries.is_empty() {
+                obj.insert(
+                    "entry".into(),
+                    Value::Array(q.entries.iter().map(song_to_json).collect()),
+                );
+            }
+            let mut root = json_envelope("ok");
+            root.insert(key.into(), Value::Object(obj));
+            finish_json(fmt, root)
+        }
+    }
+}
+
+/// `getBookmarks`
+pub fn bookmarks(fmt: &WireFormat, items: &[(BookmarkRecord, SongItem)]) -> RenderedReply {
+    match fmt {
+        WireFormat::Xml => {
+            let mut wrap = ns_el("bookmarks");
+            for (bm, song) in items {
+                let mut el = ns_el("bookmark")
+                    .attr("position", bm.position_ms)
+                    .attr("username", bm.username.as_str())
+                    .attr("created", bm.created_utc.as_str())
+                    .attr("changed", bm.updated_utc.as_str());
+                if !bm.comment.is_empty() {
+                    el.set_attr("comment", bm.comment.as_str());
+                }
+                el.push(song_to_xml("entry", song));
+                wrap.push(el);
+            }
+            finish_xml(&xml_envelope("ok").child(wrap))
+        }
+        WireFormat::Json | WireFormat::Jsonp(_) => {
+            let list: Vec<Value> = items
+                .iter()
+                .map(|(bm, song)| {
+                    let mut obj = Map::new();
+                    obj.insert("position".into(), bm.position_ms.into());
+                    obj.insert("username".into(), bm.username.clone().into());
+                    if !bm.comment.is_empty() {
+                        obj.insert("comment".into(), bm.comment.clone().into());
+                    }
+                    obj.insert("created".into(), bm.created_utc.clone().into());
+                    obj.insert("changed".into(), bm.updated_utc.clone().into());
+                    obj.insert("entry".into(), song_to_json(song));
+                    Value::Object(obj)
+                })
+                .collect();
+            let mut obj = Map::new();
+            if !list.is_empty() {
+                obj.insert("bookmark".into(), Value::Array(list));
+            }
+            let mut root = json_envelope("ok");
+            root.insert("bookmarks".into(), Value::Object(obj));
+            finish_json(fmt, root)
+        }
+    }
+}
+
+/// `getShares` and `createShare`
+pub fn shares(fmt: &WireFormat, items: &[ShareView]) -> RenderedReply {
+    match fmt {
+        WireFormat::Xml => {
+            let mut wrap = ns_el("shares");
+            for sh in items {
+                let mut el = ns_el("share")
+                    .attr("id", sh.id.as_str())
+                    .attr("url", sh.url.as_str())
+                    .attr("username", sh.username.as_str())
+                    .attr("created", sh.created.as_str())
+                    .attr("visitCount", sh.visit_count);
+                if !sh.description.is_empty() {
+                    el.set_attr("description", sh.description.as_str());
+                }
+                if let Some(exp) = sh.expires.as_deref() {
+                    el.set_attr("expires", exp);
+                }
+                for song in &sh.entries {
+                    el.push(song_to_xml("entry", song));
+                }
+                wrap.push(el);
+            }
+            finish_xml(&xml_envelope("ok").child(wrap))
+        }
+        WireFormat::Json | WireFormat::Jsonp(_) => {
+            let list: Vec<Value> = items
+                .iter()
+                .map(|sh| {
+                    let mut obj = Map::new();
+                    obj.insert("id".into(), sh.id.clone().into());
+                    obj.insert("url".into(), sh.url.clone().into());
+                    if !sh.description.is_empty() {
+                        obj.insert("description".into(), sh.description.clone().into());
+                    }
+                    obj.insert("username".into(), sh.username.clone().into());
+                    obj.insert("created".into(), sh.created.clone().into());
+                    if let Some(exp) = sh.expires.as_deref() {
+                        obj.insert("expires".into(), exp.into());
+                    }
+                    obj.insert("visitCount".into(), sh.visit_count.into());
+                    if !sh.entries.is_empty() {
+                        obj.insert(
+                            "entry".into(),
+                            Value::Array(sh.entries.iter().map(song_to_json).collect()),
+                        );
+                    }
+                    Value::Object(obj)
+                })
+                .collect();
+            let mut obj = Map::new();
+            if !list.is_empty() {
+                obj.insert("share".into(), Value::Array(list));
+            }
+            let mut root = json_envelope("ok");
+            root.insert("shares".into(), Value::Object(obj));
+            finish_json(fmt, root)
+        }
+    }
+}
+
+/// `getInternetRadioStations`
+pub fn internet_radio_stations(fmt: &WireFormat, items: &[InternetRadioRecord]) -> RenderedReply {
+    match fmt {
+        WireFormat::Xml => {
+            let mut wrap = ns_el("internetRadioStations");
+            for st in items {
+                let mut el = ns_el("internetRadioStation")
+                    .attr("id", st.id.as_str())
+                    .attr("name", st.name.as_str())
+                    .attr("streamUrl", st.stream_url.as_str());
+                if !st.homepage_url.is_empty() {
+                    el.set_attr("homePageUrl", st.homepage_url.as_str());
+                }
+                wrap.push(el);
+            }
+            finish_xml(&xml_envelope("ok").child(wrap))
+        }
+        WireFormat::Json | WireFormat::Jsonp(_) => {
+            let list: Vec<Value> = items
+                .iter()
+                .map(|st| {
+                    let mut obj = Map::new();
+                    obj.insert("id".into(), st.id.clone().into());
+                    obj.insert("name".into(), st.name.clone().into());
+                    obj.insert("streamUrl".into(), st.stream_url.clone().into());
+                    if !st.homepage_url.is_empty() {
+                        obj.insert("homePageUrl".into(), st.homepage_url.clone().into());
+                    }
+                    Value::Object(obj)
+                })
+                .collect();
+            let mut obj = Map::new();
+            if !list.is_empty() {
+                obj.insert("internetRadioStation".into(), Value::Array(list));
+            }
+            let mut root = json_envelope("ok");
+            root.insert("internetRadioStations".into(), Value::Object(obj));
+            finish_json(fmt, root)
+        }
+    }
+}
+
+/// OpenSubsonic `getTranscodeDecision`
+pub fn transcode_decision(fmt: &WireFormat, decision: Value) -> RenderedReply {
+    match fmt {
+        WireFormat::Xml => {
+            let mut el = ns_el("transcodeDecision");
+            if let Some(obj) = decision.as_object() {
+                if let Some(v) = obj.get("canDirectPlay").and_then(Value::as_bool) {
+                    el.set_attr("canDirectPlay", bool_str(v));
+                }
+                if let Some(v) = obj.get("canTranscode").and_then(Value::as_bool) {
+                    el.set_attr("canTranscode", bool_str(v));
+                }
+                if let Some(v) = obj.get("transcodeParams").and_then(Value::as_str) {
+                    el.set_attr("transcodeParams", v);
+                }
+                if let Some(v) = obj.get("errorReason").and_then(Value::as_str) {
+                    el.set_attr("errorReason", v);
+                }
+                if let Some(reasons) = obj.get("transcodeReason").and_then(Value::as_array) {
+                    for r in reasons {
+                        if let Some(s) = r.as_str() {
+                            el.push(ns_el("transcodeReason").text(s));
+                        }
+                    }
+                }
+                if let Some(src) = obj.get("sourceStream").and_then(Value::as_object) {
+                    el.push(stream_details_xml("sourceStream", src));
+                }
+                if let Some(tr) = obj.get("transcodeStream").and_then(Value::as_object) {
+                    el.push(stream_details_xml("transcodeStream", tr));
+                }
+            }
+            finish_xml(&xml_envelope("ok").child(el))
+        }
+        WireFormat::Json | WireFormat::Jsonp(_) => {
+            let mut root = json_envelope("ok");
+            root.insert("transcodeDecision".into(), decision);
+            finish_json(fmt, root)
+        }
+    }
+}
+
+fn stream_details_xml(tag: &str, obj: &Map<String, Value>) -> XElement {
+    let mut el = ns_el(tag);
+    for (k, v) in obj {
+        match v {
+            Value::String(s) => el.set_attr(k.as_str(), s.as_str()),
+            Value::Number(n) => el.set_attr(k.as_str(), n.to_string()),
+            Value::Bool(b) => el.set_attr(k.as_str(), bool_str(*b)),
+            _ => {}
+        }
+    }
+    el
+}
+
+fn playlist_to_map(pl: &PlaylistView) -> Map<String, Value> {
+    let mut obj = Map::new();
+    obj.insert("id".into(), pl.id.clone().into());
+    obj.insert("name".into(), pl.name.clone().into());
+    if !pl.comment.is_empty() {
+        obj.insert("comment".into(), pl.comment.clone().into());
+    }
+    obj.insert("owner".into(), pl.owner.clone().into());
+    obj.insert("public".into(), pl.public.into());
+    obj.insert("songCount".into(), (pl.song_count as u64).into());
+    obj.insert("duration".into(), pl.duration.into());
+    obj.insert("created".into(), pl.created.clone().into());
+    obj.insert("changed".into(), pl.changed.clone().into());
+    obj.insert("coverArt".into(), pl.cover_art.clone().into());
+    obj
+}
+
+fn playlist_to_xml(pl: &PlaylistView) -> XElement {
+    let mut el = ns_el("playlist")
+        .attr("id", pl.id.as_str())
+        .attr("name", pl.name.as_str())
+        .attr("owner", pl.owner.as_str())
+        .attr("public", bool_str(pl.public))
+        .attr("songCount", pl.song_count)
+        .attr("duration", pl.duration)
+        .attr("created", pl.created.as_str())
+        .attr("changed", pl.changed.as_str())
+        .attr("coverArt", pl.cover_art.as_str());
+    if !pl.comment.is_empty() {
+        el.set_attr("comment", pl.comment.as_str());
+    }
+    el
+}
+
 fn dir_child_to_json(child: &DirectoryChildFolder) -> Value {
     let mut obj = Map::new();
     obj.insert("id".into(), child.id.clone().into());
@@ -908,6 +1374,18 @@ fn artist_to_map(artist: &ArtistItem) -> Map<String, Value> {
     if !artist.mbz_artist_id.is_empty() {
         obj.insert("musicBrainzId".into(), artist.mbz_artist_id.clone().into());
     }
+    if let Some(starred) = artist.starred.as_deref() {
+        obj.insert("starred".into(), starred.into());
+    }
+    if artist.user_rating > 0 {
+        obj.insert("userRating".into(), artist.user_rating.into());
+    }
+    if artist.play_count > 0 {
+        obj.insert("playCount".into(), artist.play_count.into());
+    }
+    if let Some(played) = artist.played.as_deref() {
+        obj.insert("played".into(), played.into());
+    }
     obj
 }
 
@@ -926,6 +1404,18 @@ fn artist_to_xml(tag: &str, artist: &ArtistItem) -> XElement {
     }
     if !artist.mbz_artist_id.is_empty() {
         el.set_attr("musicBrainzId", artist.mbz_artist_id.as_str());
+    }
+    if let Some(starred) = artist.starred.as_deref() {
+        el.set_attr("starred", starred);
+    }
+    if artist.user_rating > 0 {
+        el.set_attr("userRating", artist.user_rating);
+    }
+    if artist.play_count > 0 {
+        el.set_attr("playCount", artist.play_count);
+    }
+    if let Some(played) = artist.played.as_deref() {
+        el.set_attr("played", played);
     }
     el
 }
@@ -980,6 +1470,18 @@ fn album_to_map(album: &AlbumItem, legacy_child: bool) -> Map<String, Value> {
     if let Some(date) = parse_item_date(&album.original_date) {
         obj.insert("originalReleaseDate".into(), date);
     }
+    if let Some(starred) = album.starred.as_deref() {
+        obj.insert("starred".into(), starred.into());
+    }
+    if album.user_rating > 0 {
+        obj.insert("userRating".into(), album.user_rating.into());
+    }
+    if album.play_count > 0 {
+        obj.insert("playCount".into(), album.play_count.into());
+    }
+    if let Some(played) = album.played.as_deref() {
+        obj.insert("played".into(), played.into());
+    }
     obj
 }
 
@@ -1021,6 +1523,18 @@ fn album_to_xml(tag: &str, album: &AlbumItem, legacy_child: bool) -> XElement {
     if !album.sort_name.is_empty() {
         el.set_attr("sortName", album.sort_name.as_str());
     }
+    if let Some(starred) = album.starred.as_deref() {
+        el.set_attr("starred", starred);
+    }
+    if album.user_rating > 0 {
+        el.set_attr("userRating", album.user_rating);
+    }
+    if album.play_count > 0 {
+        el.set_attr("playCount", album.play_count);
+    }
+    if let Some(played) = album.played.as_deref() {
+        el.set_attr("played", played);
+    }
     for g in &album.genres {
         el.push(ns_el("genres").attr("name", g.as_str()));
     }
@@ -1040,7 +1554,7 @@ fn album_to_xml(tag: &str, album: &AlbumItem, legacy_child: bool) -> XElement {
     el
 }
 
-fn song_to_json(song: &SongItem) -> Value {
+fn song_to_map(song: &SongItem) -> Map<String, Value> {
     let mut obj = Map::new();
     obj.insert("id".into(), song.id.clone().into());
     if !song.parent.is_empty() {
@@ -1133,7 +1647,23 @@ fn song_to_json(song: &SongItem) -> Value {
             json!([{ "id": song.artist_id, "name": song.artist }]),
         );
     }
-    Value::Object(obj)
+    if let Some(starred) = song.starred.as_deref() {
+        obj.insert("starred".into(), starred.into());
+    }
+    if song.user_rating > 0 {
+        obj.insert("userRating".into(), song.user_rating.into());
+    }
+    if song.play_count > 0 {
+        obj.insert("playCount".into(), song.play_count.into());
+    }
+    if let Some(played) = song.played.as_deref() {
+        obj.insert("played".into(), played.into());
+    }
+    obj
+}
+
+fn song_to_json(song: &SongItem) -> Value {
+    Value::Object(song_to_map(song))
 }
 
 fn song_to_xml(tag: &str, song: &SongItem) -> XElement {
@@ -1199,6 +1729,18 @@ fn song_to_xml(tag: &str, song: &SongItem) -> XElement {
     }
     if !song.sort_name.is_empty() {
         el.set_attr("sortName", song.sort_name.as_str());
+    }
+    if let Some(starred) = song.starred.as_deref() {
+        el.set_attr("starred", starred);
+    }
+    if song.user_rating > 0 {
+        el.set_attr("userRating", song.user_rating);
+    }
+    if song.play_count > 0 {
+        el.set_attr("playCount", song.play_count);
+    }
+    if let Some(played) = song.played.as_deref() {
+        el.set_attr("played", played);
     }
     for g in &song.genres {
         el.push(ns_el("genres").attr("name", g.as_str()));

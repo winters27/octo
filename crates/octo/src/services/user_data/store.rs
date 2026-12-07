@@ -1,0 +1,1887 @@
+//! SQLite persistence for Octo user data (`userdata.db`): stars, ratings, play counts,
+//! scrobble history, manual and smart playlists, play queues, bookmarks, shares, internet
+//! radio stations, and per-player bitrate caps.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use octo_store::{Migration, Schema, Store, StoreError};
+use parking_lot::{Mutex, RwLock};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+use super::error::UserDataError;
+use super::smart::{SmartPlaylistRules, validate_rules};
+
+/// SQLite filename inside `<config_dir>`.
+pub const USERDATA_DB: &str = "userdata.db";
+
+const MIGRATIONS: &[Migration] = &[Migration {
+    to_version: 1,
+    sql: "
+        CREATE TABLE annotation (
+            username TEXT NOT NULL COLLATE NOCASE,
+            item_type TEXT NOT NULL CHECK (item_type IN ('song','album','artist')),
+            item_id TEXT NOT NULL,
+            starred INTEGER NOT NULL DEFAULT 0,
+            starred_utc TEXT,
+            rating INTEGER NOT NULL DEFAULT 0 CHECK (rating BETWEEN 0 AND 5),
+            play_count INTEGER NOT NULL DEFAULT 0,
+            last_played_utc TEXT,
+            PRIMARY KEY (username, item_type, item_id)
+        );
+        CREATE INDEX idx_annotation_user_type ON annotation(username, item_type);
+
+        CREATE TABLE scrobble_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL COLLATE NOCASE,
+            song_id TEXT NOT NULL,
+            played_utc TEXT NOT NULL
+        );
+        CREATE INDEX idx_scrobble_history_user ON scrobble_history(username, played_utc DESC);
+
+        CREATE TABLE playlist (
+            id TEXT PRIMARY KEY,
+            owner TEXT NOT NULL COLLATE NOCASE,
+            name TEXT NOT NULL,
+            comment TEXT NOT NULL DEFAULT '',
+            public INTEGER NOT NULL DEFAULT 0,
+            rules_json TEXT,
+            created_utc TEXT NOT NULL,
+            updated_utc TEXT NOT NULL
+        );
+        CREATE INDEX idx_playlist_owner ON playlist(owner);
+
+        CREATE TABLE playlist_track (
+            playlist_id TEXT NOT NULL REFERENCES playlist(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL,
+            song_id TEXT NOT NULL,
+            added_utc TEXT NOT NULL,
+            PRIMARY KEY (playlist_id, position)
+        );
+
+        CREATE TABLE play_queue (
+            username TEXT PRIMARY KEY COLLATE NOCASE,
+            current_id TEXT,
+            current_index INTEGER,
+            position_ms INTEGER NOT NULL DEFAULT 0,
+            changed_by TEXT NOT NULL DEFAULT '',
+            changed_utc TEXT NOT NULL,
+            song_ids_json TEXT NOT NULL
+        );
+
+        CREATE TABLE bookmark (
+            username TEXT NOT NULL COLLATE NOCASE,
+            song_id TEXT NOT NULL,
+            position_ms INTEGER NOT NULL DEFAULT 0,
+            comment TEXT NOT NULL DEFAULT '',
+            created_utc TEXT NOT NULL,
+            updated_utc TEXT NOT NULL,
+            PRIMARY KEY (username, song_id)
+        );
+
+        CREATE TABLE share (
+            id TEXT PRIMARY KEY,
+            owner TEXT NOT NULL COLLATE NOCASE,
+            description TEXT NOT NULL DEFAULT '',
+            entry_ids_json TEXT NOT NULL,
+            expires_utc TEXT,
+            visit_count INTEGER NOT NULL DEFAULT 0,
+            created_utc TEXT NOT NULL,
+            updated_utc TEXT NOT NULL,
+            downloadable INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE INDEX idx_share_owner ON share(owner);
+
+        CREATE TABLE internet_radio (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            stream_url TEXT NOT NULL,
+            homepage_url TEXT NOT NULL DEFAULT '',
+            created_utc TEXT NOT NULL,
+            updated_utc TEXT NOT NULL
+        );
+
+        CREATE TABLE player_cap (
+            username TEXT NOT NULL COLLATE NOCASE,
+            client_name TEXT NOT NULL COLLATE NOCASE,
+            max_bit_rate INTEGER NOT NULL DEFAULT 0,
+            format TEXT NOT NULL DEFAULT '',
+            updated_utc TEXT NOT NULL,
+            PRIMARY KEY (username, client_name)
+        );
+    ",
+}];
+
+pub const USERDATA_SCHEMA: Schema = Schema {
+    version: 1,
+    min_reader_version: 1,
+    migrations: MIGRATIONS,
+};
+
+/// Entity type for rows in the `annotation` table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ItemType {
+    Song,
+    Album,
+    Artist,
+}
+
+impl ItemType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ItemType::Song => "song",
+            ItemType::Album => "album",
+            ItemType::Artist => "artist",
+        }
+    }
+}
+
+/// Per-user star, rating, play count, and last played timestamp for one library entity.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserAnnotation {
+    pub item_id: String,
+    pub starred: bool,
+    pub starred_utc: Option<String>,
+    pub rating: i32,
+    pub play_count: i64,
+    pub last_played_utc: Option<String>,
+}
+
+/// Persisted manual or smart playlist row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaylistRecord {
+    pub id: String,
+    pub owner: String,
+    pub name: String,
+    pub comment: String,
+    pub public: bool,
+    pub rules_json: Option<String>,
+    pub created_utc: String,
+    pub updated_utc: String,
+    pub song_ids: Vec<String>,
+}
+
+impl PlaylistRecord {
+    pub fn is_smart(&self) -> bool {
+        self.rules_json.as_deref().is_some_and(|s| !s.trim().is_empty())
+    }
+
+    pub fn parsed_rules(&self) -> Option<SmartPlaylistRules> {
+        self.rules_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<SmartPlaylistRules>(raw).ok())
+    }
+}
+
+/// Persisted per-user play queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayQueueRecord {
+    pub username: String,
+    pub current_id: Option<String>,
+    pub current_index: Option<i64>,
+    pub position_ms: i64,
+    pub changed_by: String,
+    pub changed_utc: String,
+    pub song_ids: Vec<String>,
+}
+
+/// Persisted per-user bookmark.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookmarkRecord {
+    pub username: String,
+    pub song_id: String,
+    pub position_ms: i64,
+    pub comment: String,
+    pub created_utc: String,
+    pub updated_utc: String,
+}
+
+/// Persisted public share record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareRecord {
+    pub id: String,
+    pub owner: String,
+    pub description: String,
+    pub entry_ids: Vec<String>,
+    pub expires_utc: Option<String>,
+    pub visit_count: i64,
+    pub created_utc: String,
+    pub updated_utc: String,
+    pub downloadable: bool,
+}
+
+impl ShareRecord {
+    pub fn is_expired_at(&self, now: DateTime<Utc>) -> bool {
+        let Some(raw) = self.expires_utc.as_deref() else {
+            return false;
+        };
+        DateTime::parse_from_rfc3339(raw)
+            .map(|dt| dt.with_timezone(&Utc) <= now)
+            .unwrap_or(false)
+    }
+}
+
+/// Persisted internet radio station record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InternetRadioRecord {
+    pub id: String,
+    pub name: String,
+    pub stream_url: String,
+    pub homepage_url: String,
+    pub created_utc: String,
+    pub updated_utc: String,
+}
+
+/// Persisted per-player bitrate and format ceiling.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerCapRecord {
+    pub username: String,
+    pub client_name: String,
+    pub max_bit_rate: i32,
+    pub format: String,
+    pub updated_utc: String,
+}
+
+/// Patch fields for `updatePlaylist`.
+#[derive(Debug, Clone, Default)]
+pub struct UpdatePlaylistPatch {
+    pub name: Option<String>,
+    pub comment: Option<String>,
+    pub public: Option<bool>,
+    pub add_song_ids: Vec<String>,
+    pub remove_indexes: Vec<usize>,
+}
+
+/// Lazy `octo_store::Store` handle for `<config_dir>/userdata.db`.
+pub struct UserDataStore {
+    db_path: PathBuf,
+    live: RwLock<Option<Store>>,
+    open_lock: Mutex<()>,
+}
+
+impl UserDataStore {
+    /// Creates a handle pointing at `<config_dir>/userdata.db`. Does not touch disk until
+    /// [`Self::ensure_open`] or a write runs (zero extra files in clean Navidrome mode).
+    pub fn new(config_dir: &Path) -> Self {
+        Self {
+            db_path: config_dir.join(USERDATA_DB),
+            live: RwLock::new(None),
+            open_lock: Mutex::new(()),
+        }
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.db_path.clone()
+    }
+
+    /// Returns the live `octo_store::Store` if already opened (for `BackupRegistry`).
+    pub fn live_store(&self) -> Option<Store> {
+        self.live.read().clone()
+    }
+
+    /// Returns `true` if `userdata.db` is open in memory or already exists on disk.
+    pub fn exists_or_open(&self) -> bool {
+        self.live.read().is_some() || self.db_path.exists()
+    }
+
+    /// Opens `userdata.db` (creating parent directory and running migrations) and waits until
+    /// the store is ready.
+    pub async fn ensure_open(&self) -> Result<Store, UserDataError> {
+        let store = {
+            if let Some(existing) = self.live.read().clone() {
+                existing
+            } else {
+                let _guard = self.open_lock.lock();
+                if let Some(existing) = self.live.read().clone() {
+                    existing
+                } else {
+                    if let Some(parent) = self.db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    let opened = Store::open(&self.db_path, USERDATA_SCHEMA)?;
+                    *self.live.write() = Some(opened.clone());
+                    opened
+                }
+            }
+        };
+        store.opened().await?;
+        Ok(store)
+    }
+
+    /// Cleanly closes `userdata.db` if it was opened.
+    pub async fn close(&self) {
+        let store = self.live.write().take();
+        if let Some(store) = store {
+            store.close().await;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Annotations: stars, ratings, play counts, scrobbles
+    // -------------------------------------------------------------------------
+
+    /// Sets or clears `starred` on one or more `(ItemType, canonical_id)` pairs for `username`.
+    pub async fn set_starred(
+        &self,
+        username: &str,
+        items: &[(ItemType, String)],
+        starred: bool,
+        now_utc: &str,
+    ) -> Result<(), UserDataError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let store = self.ensure_open().await?;
+        let username = username.trim().to_string();
+        let items: Vec<(String, String)> = items
+            .iter()
+            .map(|(t, id)| (t.as_str().to_string(), id.clone()))
+            .collect();
+        let starred_flag: i64 = if starred { 1 } else { 0 };
+        let starred_ts = if starred { Some(now_utc.to_string()) } else { None };
+        store
+            .write(move |tx| {
+                for (item_type, item_id) in items {
+                    if starred_flag == 1 {
+                        tx.execute(
+                            "INSERT INTO annotation (username, item_type, item_id, starred, starred_utc)
+                             VALUES (?1, ?2, ?3, 1, ?4)
+                             ON CONFLICT(username, item_type, item_id) DO UPDATE SET
+                                 starred = 1,
+                                 starred_utc = COALESCE(annotation.starred_utc, excluded.starred_utc)",
+                            params![username, item_type, item_id, starred_ts],
+                        )?;
+                    } else {
+                        tx.execute(
+                            "UPDATE annotation
+                             SET starred = 0, starred_utc = NULL
+                             WHERE username = ?1 AND item_type = ?2 AND item_id = ?3",
+                            params![username, item_type, item_id],
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Sets rating (`0..=5`, where `0` clears rating) for one `(ItemType, canonical_id)`.
+    pub async fn set_rating(
+        &self,
+        username: &str,
+        item_type: ItemType,
+        item_id: &str,
+        rating: i32,
+    ) -> Result<(), UserDataError> {
+        if !(0..=5).contains(&rating) {
+            return Err(UserDataError::InvalidInput(
+                "Rating must be between 0 and 5.".to_string(),
+            ));
+        }
+        let store = self.ensure_open().await?;
+        let username = username.trim().to_string();
+        let item_type_str = item_type.as_str().to_string();
+        let item_id = item_id.to_string();
+        store
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO annotation (username, item_type, item_id, rating)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(username, item_type, item_id) DO UPDATE SET
+                         rating = excluded.rating",
+                    params![username, item_type_str, item_id, rating],
+                )?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Records a completed scrobble: increments `play_count` and sets `last_played_utc` on the
+    /// song, rolls up onto its album and artist (when non-empty), and appends `scrobble_history`.
+    pub async fn record_scrobble(
+        &self,
+        username: &str,
+        song_id: &str,
+        album_id: Option<&str>,
+        artist_id: Option<&str>,
+        played_utc: &str,
+    ) -> Result<(), UserDataError> {
+        let store = self.ensure_open().await?;
+        let username = username.trim().to_string();
+        let song_id = song_id.to_string();
+        let album_id = album_id.filter(|s| !s.is_empty()).map(str::to_string);
+        let artist_id = artist_id.filter(|s| !s.is_empty()).map(str::to_string);
+        let played_utc = played_utc.to_string();
+        store
+            .write(move |tx| {
+                bump_play_count(tx, &username, "song", &song_id, &played_utc)?;
+                if let Some(aid) = album_id.as_deref() {
+                    bump_play_count(tx, &username, "album", aid, &played_utc)?;
+                }
+                if let Some(rid) = artist_id.as_deref() {
+                    bump_play_count(tx, &username, "artist", rid, &played_utc)?;
+                }
+                tx.execute(
+                    "INSERT INTO scrobble_history (username, song_id, played_utc)
+                     VALUES (?1, ?2, ?3)",
+                    params![username, song_id, played_utc],
+                )?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Loads all annotations for `(username, item_type)` as a map keyed by `item_id`.
+    pub async fn annotations_map(
+        &self,
+        username: &str,
+        item_type: ItemType,
+    ) -> Result<HashMap<String, UserAnnotation>, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(HashMap::new());
+        }
+        let store = self.ensure_open().await?;
+        let username = username.trim().to_string();
+        let item_type_str = item_type.as_str().to_string();
+        let rows = store
+            .read(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT item_id, starred, starred_utc, rating, play_count, last_played_utc
+                     FROM annotation
+                     WHERE username = ?1 AND item_type = ?2",
+                )?;
+                let mut map = HashMap::new();
+                let mut q = stmt.query(params![username, item_type_str])?;
+                while let Some(row) = q.next()? {
+                    let ann = read_annotation_row(row)?;
+                    map.insert(ann.item_id.clone(), ann);
+                }
+                Ok(map)
+            })
+            .await?;
+        Ok(rows)
+    }
+
+    /// Loads one annotation for `(username, item_type, item_id)`.
+    pub async fn get_annotation(
+        &self,
+        username: &str,
+        item_type: ItemType,
+        item_id: &str,
+    ) -> Result<Option<UserAnnotation>, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(None);
+        }
+        let store = self.ensure_open().await?;
+        let username = username.trim().to_string();
+        let item_type_str = item_type.as_str().to_string();
+        let item_id = item_id.to_string();
+        let row = store
+            .read(move |conn| {
+                conn.query_row(
+                    "SELECT item_id, starred, starred_utc, rating, play_count, last_played_utc
+                     FROM annotation
+                     WHERE username = ?1 AND item_type = ?2 AND item_id = ?3",
+                    params![username, item_type_str, item_id],
+                    read_annotation_row,
+                )
+                .optional()
+            })
+            .await?;
+        Ok(row)
+    }
+
+    /// Returns starred item IDs for `(username, item_type)` ordered by most recently starred first.
+    pub async fn starred_ids(
+        &self,
+        username: &str,
+        item_type: ItemType,
+    ) -> Result<Vec<UserAnnotation>, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(Vec::new());
+        }
+        let store = self.ensure_open().await?;
+        let username = username.trim().to_string();
+        let item_type_str = item_type.as_str().to_string();
+        let rows = store
+            .read(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT item_id, starred, starred_utc, rating, play_count, last_played_utc
+                     FROM annotation
+                     WHERE username = ?1 AND item_type = ?2 AND starred = 1
+                     ORDER BY COALESCE(starred_utc, '') DESC, item_id ASC",
+                )?;
+                let list = stmt
+                    .query_map(params![username, item_type_str], read_annotation_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(list)
+            })
+            .await?;
+        Ok(rows)
+    }
+
+    /// Returns album annotations sorted for `getAlbumList` / `getAlbumList2` user sort modes:
+    /// `"starred"`, `"frequent"`, `"recent"`, or `"highest"`.
+    pub async fn ranked_album_annotations(
+        &self,
+        username: &str,
+        mode: &str,
+    ) -> Result<Vec<UserAnnotation>, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(Vec::new());
+        }
+        let store = self.ensure_open().await?;
+        let username = username.trim().to_string();
+        let sql = match mode {
+            "starred" => {
+                "SELECT item_id, starred, starred_utc, rating, play_count, last_played_utc
+                 FROM annotation
+                 WHERE username = ?1 AND item_type = 'album' AND starred = 1
+                 ORDER BY COALESCE(starred_utc, '') DESC, item_id ASC"
+            }
+            "frequent" => {
+                "SELECT item_id, starred, starred_utc, rating, play_count, last_played_utc
+                 FROM annotation
+                 WHERE username = ?1 AND item_type = 'album' AND play_count > 0
+                 ORDER BY play_count DESC, COALESCE(last_played_utc, '') DESC, item_id ASC"
+            }
+            "recent" => {
+                "SELECT item_id, starred, starred_utc, rating, play_count, last_played_utc
+                 FROM annotation
+                 WHERE username = ?1 AND item_type = 'album' AND last_played_utc IS NOT NULL
+                 ORDER BY last_played_utc DESC, item_id ASC"
+            }
+            "highest" => {
+                "SELECT item_id, starred, starred_utc, rating, play_count, last_played_utc
+                 FROM annotation
+                 WHERE username = ?1 AND item_type = 'album' AND rating > 0
+                 ORDER BY rating DESC, play_count DESC, item_id ASC"
+            }
+            _ => return Ok(Vec::new()),
+        };
+        let rows = store
+            .read(move |conn| {
+                let mut stmt = conn.prepare(sql)?;
+                let list = stmt
+                    .query_map(params![username], read_annotation_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(list)
+            })
+            .await?;
+        Ok(rows)
+    }
+
+    /// Carries over album annotations whenever `library.db` records an `album_moved(from_id, to_id)`.
+    /// Merges earlier `starred_utc`, higher `rating`, summed `play_count`, and later
+    /// `last_played_utc` onto `to_id`, then removes the superseded `from_id` row.
+    pub async fn carry_over_album_moved(&self, library_store: &Store) -> Result<usize, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(0);
+        }
+        let raw_moves: Vec<(String, String)> = library_store
+            .read(|conn| {
+                let mut stmt =
+                    conn.prepare("SELECT from_id, to_id FROM album_moved ORDER BY at_utc ASC, rowid ASC")?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await?;
+        if raw_moves.is_empty() {
+            return Ok(0);
+        }
+        let mut forward: HashMap<String, String> = HashMap::new();
+        for (from_id, to_id) in raw_moves {
+            if from_id != to_id {
+                forward.insert(from_id, to_id);
+            }
+        }
+        let mut resolved: Vec<(String, String)> = Vec::new();
+        for from_id in forward.keys() {
+            let mut cur = from_id.as_str();
+            let mut visited = HashSet::new();
+            visited.insert(cur);
+            while let Some(next) = forward.get(cur) {
+                if !visited.insert(next.as_str()) {
+                    break;
+                }
+                cur = next.as_str();
+            }
+            if cur != from_id.as_str() {
+                resolved.push((from_id.clone(), cur.to_string()));
+            }
+        }
+        if resolved.is_empty() {
+            return Ok(0);
+        }
+        let store = self.ensure_open().await?;
+        let merged = store
+            .write(move |tx| {
+                let mut count = 0usize;
+                for (from_id, to_id) in resolved {
+                    let mut stmt = tx.prepare(
+                        "SELECT username, starred, starred_utc, rating, play_count, last_played_utc
+                         FROM annotation
+                         WHERE item_type = 'album' AND item_id = ?1",
+                    )?;
+                    let rows: Vec<(String, i64, Option<String>, i32, i64, Option<String>)> = stmt
+                        .query_map([&from_id], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    drop(stmt);
+
+                    for (user, f_star, f_star_utc, f_rating, f_plays, f_played) in rows {
+                        let existing: Option<(i64, Option<String>, i32, i64, Option<String>)> = tx
+                            .query_row(
+                                "SELECT starred, starred_utc, rating, play_count, last_played_utc
+                                 FROM annotation
+                                 WHERE username = ?1 AND item_type = 'album' AND item_id = ?2",
+                                params![&user, &to_id],
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                            )
+                            .optional()?;
+
+                        match existing {
+                            Some((t_star, t_star_utc, t_rating, t_plays, t_played)) => {
+                                let starred = if f_star != 0 || t_star != 0 { 1i64 } else { 0i64 };
+                                let starred_utc = min_opt_ts(f_star_utc, t_star_utc);
+                                let rating = f_rating.max(t_rating);
+                                let play_count = f_plays.saturating_add(t_plays);
+                                let last_played_utc = max_opt_ts(f_played, t_played);
+                                tx.execute(
+                                    "UPDATE annotation
+                                     SET starred = ?1, starred_utc = ?2, rating = ?3,
+                                         play_count = ?4, last_played_utc = ?5
+                                     WHERE username = ?6 AND item_type = 'album' AND item_id = ?7",
+                                    params![
+                                        starred,
+                                        starred_utc,
+                                        rating,
+                                        play_count,
+                                        last_played_utc,
+                                        &user,
+                                        &to_id
+                                    ],
+                                )?;
+                            }
+                            None => {
+                                tx.execute(
+                                    "INSERT INTO annotation (
+                                        username, item_type, item_id, starred, starred_utc,
+                                        rating, play_count, last_played_utc
+                                     ) VALUES (?1, 'album', ?2, ?3, ?4, ?5, ?6, ?7)",
+                                    params![&user, &to_id, f_star, f_star_utc, f_rating, f_plays, f_played],
+                                )?;
+                            }
+                        }
+                        tx.execute(
+                            "DELETE FROM annotation
+                             WHERE username = ?1 AND item_type = 'album' AND item_id = ?2",
+                            params![&user, &from_id],
+                        )?;
+                        count += 1;
+                    }
+                }
+                Ok(count)
+            })
+            .await?;
+        Ok(merged)
+    }
+
+    // -------------------------------------------------------------------------
+    // Playlists (manual & smart)
+    // -------------------------------------------------------------------------
+
+    /// Lists playlists visible to `username` (own playlists + public playlists). If `is_admin`
+    /// and `target_username` is passed, filters to that owner (plus public).
+    pub async fn list_visible_playlists(
+        &self,
+        username: &str,
+        filter_owner: Option<&str>,
+    ) -> Result<Vec<PlaylistRecord>, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(Vec::new());
+        }
+        let store = self.ensure_open().await?;
+        let username = username.trim().to_string();
+        let filter_owner = filter_owner.map(|s| s.trim().to_string());
+        let list = store
+            .read(move |conn| {
+                let mut rows = Vec::new();
+                if let Some(owner) = filter_owner {
+                    let mut stmt = conn.prepare(
+                        "SELECT id, owner, name, comment, public, rules_json, created_utc, updated_utc
+                         FROM playlist
+                         WHERE owner = ?1 OR public = 1
+                         ORDER BY LOWER(name) ASC, id ASC",
+                    )?;
+                    let mut q = stmt.query(params![owner])?;
+                    while let Some(r) = q.next()? {
+                        rows.push(read_playlist_base(r)?);
+                    }
+                } else {
+                    let mut stmt = conn.prepare(
+                        "SELECT id, owner, name, comment, public, rules_json, created_utc, updated_utc
+                         FROM playlist
+                         WHERE owner = ?1 OR public = 1
+                         ORDER BY LOWER(name) ASC, id ASC",
+                    )?;
+                    let mut q = stmt.query(params![username])?;
+                    while let Some(r) = q.next()? {
+                        rows.push(read_playlist_base(r)?);
+                    }
+                }
+                for pl in &mut rows {
+                    if !pl.is_smart() {
+                        pl.song_ids = load_playlist_track_ids(conn, &pl.id)?;
+                    }
+                }
+                Ok(rows)
+            })
+            .await?;
+        Ok(list)
+    }
+
+    /// Lists all smart playlists (admin API).
+    pub async fn list_smart_playlists(&self) -> Result<Vec<PlaylistRecord>, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(Vec::new());
+        }
+        let store = self.ensure_open().await?;
+        let list = store
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT id, owner, name, comment, public, rules_json, created_utc, updated_utc
+                     FROM playlist
+                     WHERE rules_json IS NOT NULL AND TRIM(rules_json) != ''
+                     ORDER BY LOWER(name) ASC, id ASC",
+                )?;
+                let rows = stmt
+                    .query_map([], read_playlist_base)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await?;
+        Ok(list)
+    }
+
+    /// Loads one playlist by ID (with track IDs for manual playlists).
+    pub async fn get_playlist(&self, id: &str) -> Result<Option<PlaylistRecord>, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(None);
+        }
+        let store = self.ensure_open().await?;
+        let id = id.to_string();
+        let found = store
+            .read(move |conn| {
+                let pl = conn
+                    .query_row(
+                        "SELECT id, owner, name, comment, public, rules_json, created_utc, updated_utc
+                         FROM playlist WHERE id = ?1",
+                        [&id],
+                        read_playlist_base,
+                    )
+                    .optional()?;
+                match pl {
+                    Some(mut pl) => {
+                        if !pl.is_smart() {
+                            pl.song_ids = load_playlist_track_ids(conn, &pl.id)?;
+                        }
+                        Ok(Some(pl))
+                    }
+                    None => Ok(None),
+                }
+            })
+            .await?;
+        Ok(found)
+    }
+
+    /// Creates a new manual playlist with optional initial `song_ids`.
+    pub async fn create_manual_playlist(
+        &self,
+        owner: &str,
+        name: &str,
+        comment: &str,
+        public: bool,
+        song_ids: Vec<String>,
+        now_utc: &str,
+    ) -> Result<PlaylistRecord, UserDataError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(UserDataError::InvalidInput(
+                "Playlist name cannot be empty.".to_string(),
+            ));
+        }
+        let store = self.ensure_open().await?;
+        let id = generate_id("pl");
+        let owner = owner.trim().to_string();
+        let name = trimmed.to_string();
+        let comment = comment.to_string();
+        let now = now_utc.to_string();
+        let pub_flag: i64 = if public { 1 } else { 0 };
+        let rec = store
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO playlist (id, owner, name, comment, public, rules_json, created_utc, updated_utc)
+                     VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7)",
+                    params![id, owner, name, comment, pub_flag, now, now],
+                )?;
+                for (pos, sid) in song_ids.iter().enumerate() {
+                    tx.execute(
+                        "INSERT INTO playlist_track (playlist_id, position, song_id, added_utc)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![id, pos as i64, sid, now],
+                    )?;
+                }
+                Ok(PlaylistRecord {
+                    id,
+                    owner,
+                    name,
+                    comment,
+                    public,
+                    rules_json: None,
+                    created_utc: now.clone(),
+                    updated_utc: now,
+                    song_ids,
+                })
+            })
+            .await?;
+        Ok(rec)
+    }
+
+    /// Replaces the track list of an existing manual playlist (`createPlaylist?playlistId=...`).
+    pub async fn replace_manual_playlist_tracks(
+        &self,
+        id: &str,
+        caller: &str,
+        is_admin: bool,
+        new_name: Option<String>,
+        song_ids: Vec<String>,
+        now_utc: &str,
+    ) -> Result<PlaylistRecord, UserDataError> {
+        let store = self.ensure_open().await?;
+        let id = id.to_string();
+        let caller = caller.trim().to_string();
+        let now = now_utc.to_string();
+        let outcome = store
+            .write(move |tx| {
+                let Some(mut pl) = tx
+                    .query_row(
+                        "SELECT id, owner, name, comment, public, rules_json, created_utc, updated_utc
+                         FROM playlist WHERE id = ?1",
+                        [&id],
+                        read_playlist_base,
+                    )
+                    .optional()?
+                else {
+                    return Ok(Err(UserDataError::NotFound));
+                };
+                if !is_admin && !pl.owner.eq_ignore_ascii_case(&caller) {
+                    return Ok(Err(UserDataError::Forbidden));
+                }
+                if pl.is_smart() {
+                    return Ok(Err(UserDataError::SmartPlaylistImmutable));
+                }
+                if let Some(n) = new_name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                    pl.name = n;
+                }
+                tx.execute(
+                    "UPDATE playlist SET name = ?1, updated_utc = ?2 WHERE id = ?3",
+                    params![pl.name, now, id],
+                )?;
+                tx.execute("DELETE FROM playlist_track WHERE playlist_id = ?1", [&id])?;
+                for (pos, sid) in song_ids.iter().enumerate() {
+                    tx.execute(
+                        "INSERT INTO playlist_track (playlist_id, position, song_id, added_utc)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![id, pos as i64, sid, now],
+                    )?;
+                }
+                pl.updated_utc = now;
+                pl.song_ids = song_ids;
+                Ok(Ok(pl))
+            })
+            .await;
+        flatten_write_result(outcome)
+    }
+
+    /// Updates a manual playlist's metadata and/or tracks (`updatePlaylist`).
+    /// Refuses manual track mutation on smart playlists.
+    pub async fn update_playlist(
+        &self,
+        id: &str,
+        caller: &str,
+        is_admin: bool,
+        patch: UpdatePlaylistPatch,
+        now_utc: &str,
+    ) -> Result<PlaylistRecord, UserDataError> {
+        let store = self.ensure_open().await?;
+        let id = id.to_string();
+        let caller = caller.trim().to_string();
+        let now = now_utc.to_string();
+        let outcome = store
+            .write(move |tx| {
+                let Some(mut pl) = tx
+                    .query_row(
+                        "SELECT id, owner, name, comment, public, rules_json, created_utc, updated_utc
+                         FROM playlist WHERE id = ?1",
+                        [&id],
+                        read_playlist_base,
+                    )
+                    .optional()?
+                else {
+                    return Ok(Err(UserDataError::NotFound));
+                };
+                if !is_admin && !pl.owner.eq_ignore_ascii_case(&caller) {
+                    return Ok(Err(UserDataError::Forbidden));
+                }
+                let mutates_tracks = !patch.add_song_ids.is_empty() || !patch.remove_indexes.is_empty();
+                if pl.is_smart() && mutates_tracks {
+                    return Ok(Err(UserDataError::SmartPlaylistImmutable));
+                }
+                if let Some(name) = patch.name {
+                    let trimmed = name.trim();
+                    if !trimmed.is_empty() {
+                        pl.name = trimmed.to_string();
+                    }
+                }
+                if let Some(comment) = patch.comment {
+                    pl.comment = comment;
+                }
+                if let Some(public) = patch.public {
+                    pl.public = public;
+                }
+                tx.execute(
+                    "UPDATE playlist
+                     SET name = ?1, comment = ?2, public = ?3, updated_utc = ?4
+                     WHERE id = ?5",
+                    params![pl.name, pl.comment, if pl.public { 1i64 } else { 0i64 }, now, id],
+                )?;
+                if !pl.is_smart() {
+                    let mut tracks = load_playlist_track_ids(tx, &id)?;
+                    if !patch.remove_indexes.is_empty() {
+                        let remove_set: HashSet<usize> = patch.remove_indexes.into_iter().collect();
+                        let mut kept = Vec::with_capacity(tracks.len());
+                        for (idx, sid) in tracks.into_iter().enumerate() {
+                            if !remove_set.contains(&idx) {
+                                kept.push(sid);
+                            }
+                        }
+                        tracks = kept;
+                    }
+                    tracks.extend(patch.add_song_ids);
+                    if mutates_tracks {
+                        tx.execute("DELETE FROM playlist_track WHERE playlist_id = ?1", [&id])?;
+                        for (pos, sid) in tracks.iter().enumerate() {
+                            tx.execute(
+                                "INSERT INTO playlist_track (playlist_id, position, song_id, added_utc)
+                                 VALUES (?1, ?2, ?3, ?4)",
+                                params![id, pos as i64, sid, now],
+                            )?;
+                        }
+                    }
+                    pl.song_ids = tracks;
+                }
+                pl.updated_utc = now;
+                Ok(Ok(pl))
+            })
+            .await;
+        flatten_write_result(outcome)
+    }
+
+    /// Creates a new smart playlist backed by `rules`.
+    pub async fn create_smart_playlist(
+        &self,
+        owner: &str,
+        name: &str,
+        comment: &str,
+        public: bool,
+        rules: &SmartPlaylistRules,
+        now_utc: &str,
+    ) -> Result<PlaylistRecord, UserDataError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(UserDataError::InvalidInput(
+                "Smart playlist name cannot be empty.".to_string(),
+            ));
+        }
+        validate_rules(rules)?;
+        let rules_json = serde_json::to_string(rules)
+            .map_err(|e| UserDataError::InvalidInput(format!("Invalid rules JSON: {e}")))?;
+        let store = self.ensure_open().await?;
+        let id = generate_id("sp");
+        let owner = owner.trim().to_string();
+        let name = trimmed.to_string();
+        let comment = comment.to_string();
+        let now = now_utc.to_string();
+        let pub_flag: i64 = if public { 1 } else { 0 };
+        let rec = store
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO playlist (id, owner, name, comment, public, rules_json, created_utc, updated_utc)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![id, owner, name, comment, pub_flag, rules_json, now, now],
+                )?;
+                Ok(PlaylistRecord {
+                    id,
+                    owner,
+                    name,
+                    comment,
+                    public,
+                    rules_json: Some(rules_json),
+                    created_utc: now.clone(),
+                    updated_utc: now,
+                    song_ids: Vec::new(),
+                })
+            })
+            .await?;
+        Ok(rec)
+    }
+
+    /// Updates an existing smart playlist (metadata and/or rules).
+    pub async fn update_smart_playlist(
+        &self,
+        id: &str,
+        name: Option<String>,
+        comment: Option<String>,
+        public: Option<bool>,
+        rules: Option<SmartPlaylistRules>,
+        now_utc: &str,
+    ) -> Result<PlaylistRecord, UserDataError> {
+        let serialized_rules = match rules {
+            Some(ref r) => {
+                validate_rules(r)?;
+                Some(
+                    serde_json::to_string(r)
+                        .map_err(|e| UserDataError::InvalidInput(format!("Invalid rules JSON: {e}")))?,
+                )
+            }
+            None => None,
+        };
+        let store = self.ensure_open().await?;
+        let id = id.to_string();
+        let now = now_utc.to_string();
+        let outcome = store
+            .write(move |tx| {
+                let Some(mut pl) = tx
+                    .query_row(
+                        "SELECT id, owner, name, comment, public, rules_json, created_utc, updated_utc
+                         FROM playlist WHERE id = ?1",
+                        [&id],
+                        read_playlist_base,
+                    )
+                    .optional()?
+                else {
+                    return Ok(Err(UserDataError::NotFound));
+                };
+                if !pl.is_smart() {
+                    return Ok(Err(UserDataError::NotFound));
+                }
+                if let Some(n) = name {
+                    let trimmed = n.trim();
+                    if trimmed.is_empty() {
+                        return Ok(Err(UserDataError::InvalidInput(
+                            "Smart playlist name cannot be empty.".to_string(),
+                        )));
+                    }
+                    pl.name = trimmed.to_string();
+                }
+                if let Some(c) = comment {
+                    pl.comment = c;
+                }
+                if let Some(p) = public {
+                    pl.public = p;
+                }
+                if let Some(rj) = serialized_rules {
+                    pl.rules_json = Some(rj);
+                }
+                tx.execute(
+                    "UPDATE playlist
+                     SET name = ?1, comment = ?2, public = ?3, rules_json = ?4, updated_utc = ?5
+                     WHERE id = ?6",
+                    params![
+                        pl.name,
+                        pl.comment,
+                        if pl.public { 1i64 } else { 0i64 },
+                        pl.rules_json,
+                        now,
+                        id
+                    ],
+                )?;
+                pl.updated_utc = now;
+                Ok(Ok(pl))
+            })
+            .await;
+        flatten_write_result(outcome)
+    }
+
+    /// Deletes a playlist if caller is the owner or an admin (else `UserDataError::Forbidden`).
+    pub async fn delete_playlist(&self, id: &str, caller: &str, is_admin: bool) -> Result<(), UserDataError> {
+        let store = self.ensure_open().await?;
+        let id = id.to_string();
+        let caller = caller.trim().to_string();
+        let outcome = store
+            .write(move |tx| {
+                let owner: Option<String> = tx
+                    .query_row("SELECT owner FROM playlist WHERE id = ?1", [&id], |r| r.get(0))
+                    .optional()?;
+                let Some(owner) = owner else {
+                    return Ok(Err(UserDataError::NotFound));
+                };
+                if !is_admin && !owner.eq_ignore_ascii_case(&caller) {
+                    return Ok(Err(UserDataError::Forbidden));
+                }
+                tx.execute("DELETE FROM playlist WHERE id = ?1", [&id])?;
+                Ok(Ok(()))
+            })
+            .await;
+        flatten_write_result(outcome)
+    }
+
+    // -------------------------------------------------------------------------
+    // Play queues
+    // -------------------------------------------------------------------------
+
+    pub async fn get_play_queue(&self, username: &str) -> Result<Option<PlayQueueRecord>, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(None);
+        }
+        let store = self.ensure_open().await?;
+        let username = username.trim().to_string();
+        let found = store
+            .read(move |conn| {
+                conn.query_row(
+                    "SELECT username, current_id, current_index, position_ms, changed_by, changed_utc, song_ids_json
+                     FROM play_queue WHERE username = ?1",
+                    [&username],
+                    |r| {
+                        let ids_json: String = r.get(6)?;
+                        let song_ids: Vec<String> = serde_json::from_str(&ids_json).unwrap_or_default();
+                        Ok(PlayQueueRecord {
+                            username: r.get(0)?,
+                            current_id: r.get(1)?,
+                            current_index: r.get(2)?,
+                            position_ms: r.get(3)?,
+                            changed_by: r.get(4)?,
+                            changed_utc: r.get(5)?,
+                            song_ids,
+                        })
+                    },
+                )
+                .optional()
+            })
+            .await?;
+        Ok(found)
+    }
+
+    pub async fn save_play_queue(&self, record: PlayQueueRecord) -> Result<(), UserDataError> {
+        let store = self.ensure_open().await?;
+        let ids_json = serde_json::to_string(&record.song_ids).unwrap_or_else(|_| "[]".to_string());
+        store
+            .write(move |tx| {
+                if record.song_ids.is_empty() {
+                    tx.execute("DELETE FROM play_queue WHERE username = ?1", [&record.username])?;
+                } else {
+                    tx.execute(
+                        "INSERT INTO play_queue (
+                            username, current_id, current_index, position_ms,
+                            changed_by, changed_utc, song_ids_json
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                         ON CONFLICT(username) DO UPDATE SET
+                             current_id = excluded.current_id,
+                             current_index = excluded.current_index,
+                             position_ms = excluded.position_ms,
+                             changed_by = excluded.changed_by,
+                             changed_utc = excluded.changed_utc,
+                             song_ids_json = excluded.song_ids_json",
+                        params![
+                            record.username,
+                            record.current_id,
+                            record.current_index,
+                            record.position_ms,
+                            record.changed_by,
+                            record.changed_utc,
+                            ids_json
+                        ],
+                    )?;
+                }
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Bookmarks
+    // -------------------------------------------------------------------------
+
+    pub async fn list_bookmarks(&self, username: &str) -> Result<Vec<BookmarkRecord>, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(Vec::new());
+        }
+        let store = self.ensure_open().await?;
+        let username = username.trim().to_string();
+        let list = store
+            .read(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT username, song_id, position_ms, comment, created_utc, updated_utc
+                     FROM bookmark
+                     WHERE username = ?1
+                     ORDER BY updated_utc DESC, song_id ASC",
+                )?;
+                let rows = stmt
+                    .query_map([&username], |r| {
+                        Ok(BookmarkRecord {
+                            username: r.get(0)?,
+                            song_id: r.get(1)?,
+                            position_ms: r.get(2)?,
+                            comment: r.get(3)?,
+                            created_utc: r.get(4)?,
+                            updated_utc: r.get(5)?,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await?;
+        Ok(list)
+    }
+
+    pub async fn upsert_bookmark(
+        &self,
+        username: &str,
+        song_id: &str,
+        position_ms: i64,
+        comment: &str,
+        now_utc: &str,
+    ) -> Result<(), UserDataError> {
+        let store = self.ensure_open().await?;
+        let username = username.trim().to_string();
+        let song_id = song_id.to_string();
+        let comment = comment.to_string();
+        let now = now_utc.to_string();
+        store
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO bookmark (username, song_id, position_ms, comment, created_utc, updated_utc)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+                     ON CONFLICT(username, song_id) DO UPDATE SET
+                         position_ms = excluded.position_ms,
+                         comment = excluded.comment,
+                         updated_utc = excluded.updated_utc",
+                    params![username, song_id, position_ms.max(0), comment, now],
+                )?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_bookmark(&self, username: &str, song_id: &str) -> Result<(), UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(());
+        }
+        let store = self.ensure_open().await?;
+        let username = username.trim().to_string();
+        let song_id = song_id.to_string();
+        store
+            .write(move |tx| {
+                tx.execute(
+                    "DELETE FROM bookmark WHERE username = ?1 AND song_id = ?2",
+                    params![username, song_id],
+                )?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Shares
+    // -------------------------------------------------------------------------
+
+    pub async fn list_shares(
+        &self,
+        username: &str,
+        is_admin: bool,
+    ) -> Result<Vec<ShareRecord>, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(Vec::new());
+        }
+        let store = self.ensure_open().await?;
+        let username = username.trim().to_string();
+        let rows = store
+            .read(move |conn| {
+                if is_admin {
+                    let mut stmt = conn.prepare(
+                        "SELECT id, owner, description, entry_ids_json, expires_utc,
+                                visit_count, created_utc, updated_utc, downloadable
+                         FROM share
+                         ORDER BY created_utc DESC, id ASC",
+                    )?;
+                    let list = stmt
+                        .query_map([], read_share_row)?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    Ok(list)
+                } else {
+                    let mut stmt = conn.prepare(
+                        "SELECT id, owner, description, entry_ids_json, expires_utc,
+                                visit_count, created_utc, updated_utc, downloadable
+                         FROM share
+                         WHERE owner = ?1
+                         ORDER BY created_utc DESC, id ASC",
+                    )?;
+                    let list = stmt
+                        .query_map([&username], read_share_row)?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    Ok(list)
+                }
+            })
+            .await?;
+        Ok(rows)
+    }
+
+    pub async fn get_share(&self, id: &str) -> Result<Option<ShareRecord>, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(None);
+        }
+        let store = self.ensure_open().await?;
+        let id = id.to_string();
+        let found = store
+            .read(move |conn| {
+                conn.query_row(
+                    "SELECT id, owner, description, entry_ids_json, expires_utc,
+                            visit_count, created_utc, updated_utc, downloadable
+                     FROM share WHERE id = ?1",
+                    [&id],
+                    read_share_row,
+                )
+                .optional()
+            })
+            .await?;
+        Ok(found)
+    }
+
+    pub async fn create_share(
+        &self,
+        owner: &str,
+        description: &str,
+        entry_ids: Vec<String>,
+        expires_utc: Option<String>,
+        downloadable: bool,
+        now_utc: &str,
+    ) -> Result<ShareRecord, UserDataError> {
+        if entry_ids.is_empty() {
+            return Err(UserDataError::InvalidInput(
+                "A share must include at least one item.".to_string(),
+            ));
+        }
+        let store = self.ensure_open().await?;
+        let id = generate_share_id();
+        let owner = owner.trim().to_string();
+        let description = description.to_string();
+        let ids_json = serde_json::to_string(&entry_ids).unwrap_or_else(|_| "[]".to_string());
+        let now = now_utc.to_string();
+        let dl_flag: i64 = if downloadable { 1 } else { 0 };
+        let rec = store
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO share (
+                        id, owner, description, entry_ids_json, expires_utc,
+                        visit_count, created_utc, updated_utc, downloadable
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6, ?7)",
+                    params![id, owner, description, ids_json, expires_utc, now, dl_flag],
+                )?;
+                Ok(ShareRecord {
+                    id,
+                    owner,
+                    description,
+                    entry_ids,
+                    expires_utc,
+                    visit_count: 0,
+                    created_utc: now.clone(),
+                    updated_utc: now,
+                    downloadable,
+                })
+            })
+            .await?;
+        Ok(rec)
+    }
+
+    pub async fn update_share(
+        &self,
+        id: &str,
+        caller: &str,
+        is_admin: bool,
+        description: Option<String>,
+        expires_utc: Option<Option<String>>,
+        now_utc: &str,
+    ) -> Result<ShareRecord, UserDataError> {
+        let store = self.ensure_open().await?;
+        let id = id.to_string();
+        let caller = caller.trim().to_string();
+        let now = now_utc.to_string();
+        let outcome = store
+            .write(move |tx| {
+                let Some(mut rec) = tx
+                    .query_row(
+                        "SELECT id, owner, description, entry_ids_json, expires_utc,
+                                visit_count, created_utc, updated_utc, downloadable
+                         FROM share WHERE id = ?1",
+                        [&id],
+                        read_share_row,
+                    )
+                    .optional()?
+                else {
+                    return Ok(Err(UserDataError::NotFound));
+                };
+                if !is_admin && !rec.owner.eq_ignore_ascii_case(&caller) {
+                    return Ok(Err(UserDataError::Forbidden));
+                }
+                if let Some(desc) = description {
+                    rec.description = desc;
+                }
+                if let Some(exp) = expires_utc {
+                    rec.expires_utc = exp;
+                }
+                tx.execute(
+                    "UPDATE share SET description = ?1, expires_utc = ?2, updated_utc = ?3 WHERE id = ?4",
+                    params![rec.description, rec.expires_utc, now, id],
+                )?;
+                rec.updated_utc = now;
+                Ok(Ok(rec))
+            })
+            .await;
+        flatten_write_result(outcome)
+    }
+
+    pub async fn delete_share(&self, id: &str, caller: &str, is_admin: bool) -> Result<(), UserDataError> {
+        let store = self.ensure_open().await?;
+        let id = id.to_string();
+        let caller = caller.trim().to_string();
+        let outcome = store
+            .write(move |tx| {
+                let owner: Option<String> = tx
+                    .query_row("SELECT owner FROM share WHERE id = ?1", [&id], |r| r.get(0))
+                    .optional()?;
+                let Some(owner) = owner else {
+                    return Ok(Err(UserDataError::NotFound));
+                };
+                if !is_admin && !owner.eq_ignore_ascii_case(&caller) {
+                    return Ok(Err(UserDataError::Forbidden));
+                }
+                tx.execute("DELETE FROM share WHERE id = ?1", [&id])?;
+                Ok(Ok(()))
+            })
+            .await;
+        flatten_write_result(outcome)
+    }
+
+    pub async fn increment_share_visit(&self, id: &str) -> Result<(), UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(());
+        }
+        let store = self.ensure_open().await?;
+        let id = id.to_string();
+        store
+            .write(move |tx| {
+                tx.execute(
+                    "UPDATE share SET visit_count = visit_count + 1 WHERE id = ?1",
+                    [&id],
+                )?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Internet radio stations
+    // -------------------------------------------------------------------------
+
+    pub async fn list_internet_radios(&self) -> Result<Vec<InternetRadioRecord>, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(Vec::new());
+        }
+        let store = self.ensure_open().await?;
+        let rows = store
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT id, name, stream_url, homepage_url, created_utc, updated_utc
+                     FROM internet_radio
+                     ORDER BY LOWER(name) ASC, id ASC",
+                )?;
+                let list = stmt
+                    .query_map([], |r| {
+                        Ok(InternetRadioRecord {
+                            id: r.get(0)?,
+                            name: r.get(1)?,
+                            stream_url: r.get(2)?,
+                            homepage_url: r.get(3)?,
+                            created_utc: r.get(4)?,
+                            updated_utc: r.get(5)?,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(list)
+            })
+            .await?;
+        Ok(rows)
+    }
+
+    pub async fn create_internet_radio(
+        &self,
+        name: &str,
+        stream_url: &str,
+        homepage_url: &str,
+        now_utc: &str,
+    ) -> Result<InternetRadioRecord, UserDataError> {
+        let name = name.trim();
+        let stream_url = stream_url.trim();
+        if name.is_empty() || stream_url.is_empty() {
+            return Err(UserDataError::InvalidInput(
+                "Station name and streamUrl are required.".to_string(),
+            ));
+        }
+        let store = self.ensure_open().await?;
+        let id = generate_id("ir");
+        let name = name.to_string();
+        let stream_url = stream_url.to_string();
+        let homepage_url = homepage_url.trim().to_string();
+        let now = now_utc.to_string();
+        let rec = store
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO internet_radio (id, name, stream_url, homepage_url, created_utc, updated_utc)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                    params![id, name, stream_url, homepage_url, now],
+                )?;
+                Ok(InternetRadioRecord {
+                    id,
+                    name,
+                    stream_url,
+                    homepage_url,
+                    created_utc: now.clone(),
+                    updated_utc: now,
+                })
+            })
+            .await?;
+        Ok(rec)
+    }
+
+    pub async fn update_internet_radio(
+        &self,
+        id: &str,
+        name: &str,
+        stream_url: &str,
+        homepage_url: &str,
+        now_utc: &str,
+    ) -> Result<(), UserDataError> {
+        let name = name.trim();
+        let stream_url = stream_url.trim();
+        if name.is_empty() || stream_url.is_empty() {
+            return Err(UserDataError::InvalidInput(
+                "Station name and streamUrl are required.".to_string(),
+            ));
+        }
+        let store = self.ensure_open().await?;
+        let id = id.to_string();
+        let name = name.to_string();
+        let stream_url = stream_url.to_string();
+        let homepage_url = homepage_url.trim().to_string();
+        let now = now_utc.to_string();
+        let outcome = store
+            .write(move |tx| {
+                let changed = tx.execute(
+                    "UPDATE internet_radio
+                     SET name = ?1, stream_url = ?2, homepage_url = ?3, updated_utc = ?4
+                     WHERE id = ?5",
+                    params![name, stream_url, homepage_url, now, id],
+                )?;
+                if changed == 0 {
+                    return Ok(Err(UserDataError::NotFound));
+                }
+                Ok(Ok(()))
+            })
+            .await;
+        flatten_write_result(outcome)
+    }
+
+    pub async fn delete_internet_radio(&self, id: &str) -> Result<(), UserDataError> {
+        let store = self.ensure_open().await?;
+        let id = id.to_string();
+        let outcome = store
+            .write(move |tx| {
+                let changed = tx.execute("DELETE FROM internet_radio WHERE id = ?1", [&id])?;
+                if changed == 0 {
+                    return Ok(Err(UserDataError::NotFound));
+                }
+                Ok(Ok(()))
+            })
+            .await;
+        flatten_write_result(outcome)
+    }
+
+    // -------------------------------------------------------------------------
+    // Per-player bitrate / format caps
+    // -------------------------------------------------------------------------
+
+    pub async fn list_player_caps(&self) -> Result<Vec<PlayerCapRecord>, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(Vec::new());
+        }
+        let store = self.ensure_open().await?;
+        let rows = store
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT username, client_name, max_bit_rate, format, updated_utc
+                     FROM player_cap
+                     ORDER BY LOWER(username) ASC, LOWER(client_name) ASC",
+                )?;
+                let list = stmt
+                    .query_map([], |r| {
+                        Ok(PlayerCapRecord {
+                            username: r.get(0)?,
+                            client_name: r.get(1)?,
+                            max_bit_rate: r.get(2)?,
+                            format: r.get(3)?,
+                            updated_utc: r.get(4)?,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(list)
+            })
+            .await?;
+        Ok(rows)
+    }
+
+    pub async fn get_player_cap(
+        &self,
+        username: &str,
+        client_name: &str,
+    ) -> Result<Option<PlayerCapRecord>, UserDataError> {
+        if !self.exists_or_open() || username.trim().is_empty() || client_name.trim().is_empty() {
+            return Ok(None);
+        }
+        let store = self.ensure_open().await?;
+        let username = username.trim().to_string();
+        let client_name = client_name.trim().to_string();
+        let row = store
+            .read(move |conn| {
+                conn.query_row(
+                    "SELECT username, client_name, max_bit_rate, format, updated_utc
+                     FROM player_cap
+                     WHERE username = ?1 AND client_name = ?2",
+                    params![username, client_name],
+                    |r| {
+                        Ok(PlayerCapRecord {
+                            username: r.get(0)?,
+                            client_name: r.get(1)?,
+                            max_bit_rate: r.get(2)?,
+                            format: r.get(3)?,
+                            updated_utc: r.get(4)?,
+                        })
+                    },
+                )
+                .optional()
+            })
+            .await?;
+        Ok(row)
+    }
+
+    pub async fn upsert_player_cap(
+        &self,
+        username: &str,
+        client_name: &str,
+        max_bit_rate: i32,
+        format: &str,
+        now_utc: &str,
+    ) -> Result<PlayerCapRecord, UserDataError> {
+        let username = username.trim();
+        let client_name = client_name.trim();
+        if username.is_empty() || client_name.is_empty() {
+            return Err(UserDataError::InvalidInput(
+                "username and clientName are required.".to_string(),
+            ));
+        }
+        let store = self.ensure_open().await?;
+        let username = username.to_string();
+        let client_name = client_name.to_string();
+        let format = format.trim().to_ascii_lowercase();
+        let max_bit_rate = max_bit_rate.max(0);
+        let now = now_utc.to_string();
+        let rec = store
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO player_cap (username, client_name, max_bit_rate, format, updated_utc)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(username, client_name) DO UPDATE SET
+                         max_bit_rate = excluded.max_bit_rate,
+                         format = excluded.format,
+                         updated_utc = excluded.updated_utc",
+                    params![username, client_name, max_bit_rate, format, now],
+                )?;
+                Ok(PlayerCapRecord {
+                    username,
+                    client_name,
+                    max_bit_rate,
+                    format,
+                    updated_utc: now,
+                })
+            })
+            .await?;
+        Ok(rec)
+    }
+
+    pub async fn delete_player_cap(&self, username: &str, client_name: &str) -> Result<bool, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(false);
+        }
+        let store = self.ensure_open().await?;
+        let username = username.trim().to_string();
+        let client_name = client_name.trim().to_string();
+        let deleted = store
+            .write(move |tx| {
+                let n = tx.execute(
+                    "DELETE FROM player_cap WHERE username = ?1 AND client_name = ?2",
+                    params![username, client_name],
+                )?;
+                Ok(n > 0)
+            })
+            .await?;
+        Ok(deleted)
+    }
+}
+
+/// Formats a UTC timestamp in canonical RFC 3339 format (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_utc(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn generate_id(prefix: &str) -> String {
+    format!("{prefix}-{}", hex::encode(rand::random::<[u8; 8]>()))
+}
+
+fn generate_share_id() -> String {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let mut out = String::with_capacity(10);
+    for _ in 0..10 {
+        let idx = rand::random_range(0..ALPHABET.len());
+        out.push(char::from(ALPHABET[idx]));
+    }
+    out
+}
+
+fn bump_play_count(
+    tx: &Connection,
+    username: &str,
+    item_type: &str,
+    item_id: &str,
+    played_utc: &str,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO annotation (username, item_type, item_id, play_count, last_played_utc)
+         VALUES (?1, ?2, ?3, 1, ?4)
+         ON CONFLICT(username, item_type, item_id) DO UPDATE SET
+             play_count = annotation.play_count + 1,
+             last_played_utc = CASE
+                 WHEN annotation.last_played_utc IS NULL OR excluded.last_played_utc > annotation.last_played_utc
+                 THEN excluded.last_played_utc
+                 ELSE annotation.last_played_utc
+             END",
+        params![username, item_type, item_id, played_utc],
+    )?;
+    Ok(())
+}
+
+fn read_annotation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<UserAnnotation> {
+    Ok(UserAnnotation {
+        item_id: row.get(0)?,
+        starred: row.get::<_, i64>(1)? != 0,
+        starred_utc: row.get(2)?,
+        rating: row.get(3)?,
+        play_count: row.get(4)?,
+        last_played_utc: row.get(5)?,
+    })
+}
+
+fn read_playlist_base(row: &rusqlite::Row<'_>) -> rusqlite::Result<PlaylistRecord> {
+    Ok(PlaylistRecord {
+        id: row.get(0)?,
+        owner: row.get(1)?,
+        name: row.get(2)?,
+        comment: row.get(3)?,
+        public: row.get::<_, i64>(4)? != 0,
+        rules_json: row.get(5)?,
+        created_utc: row.get(6)?,
+        updated_utc: row.get(7)?,
+        song_ids: Vec::new(),
+    })
+}
+
+fn load_playlist_track_ids(conn: &Connection, playlist_id: &str) -> rusqlite::Result<Vec<String>> {
+    let mut stmt =
+        conn.prepare("SELECT song_id FROM playlist_track WHERE playlist_id = ?1 ORDER BY position ASC")?;
+    let ids = stmt
+        .query_map([playlist_id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(ids)
+}
+
+fn read_share_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ShareRecord> {
+    let ids_json: String = row.get(3)?;
+    let entry_ids: Vec<String> = serde_json::from_str(&ids_json).unwrap_or_default();
+    Ok(ShareRecord {
+        id: row.get(0)?,
+        owner: row.get(1)?,
+        description: row.get(2)?,
+        entry_ids,
+        expires_utc: row.get(4)?,
+        visit_count: row.get(5)?,
+        created_utc: row.get(6)?,
+        updated_utc: row.get(7)?,
+        downloadable: row.get::<_, i64>(8)? != 0,
+    })
+}
+
+fn min_opt_ts(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if x <= y { x } else { y }),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+fn max_opt_ts(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if x >= y { x } else { y }),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+fn flatten_write_result<T>(
+    outcome: Result<Result<T, UserDataError>, StoreError>,
+) -> Result<T, UserDataError> {
+    match outcome {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(e),
+        Err(e) => Err(UserDataError::from(e)),
+    }
+}

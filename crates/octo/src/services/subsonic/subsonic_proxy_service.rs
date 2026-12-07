@@ -318,7 +318,7 @@ pub trait LocalUpstream: Send + Sync {
     async fn handle_rest(
         &self,
         endpoint: &str,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         headers: &HeaderMap,
         client_ip: Option<IpAddr>,
     ) -> Result<RelayResponse, RelayError>;
@@ -326,7 +326,7 @@ pub trait LocalUpstream: Send + Sync {
     async fn handle_dated_image(
         &self,
         endpoint: &str,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         headers: &HeaderMap,
         client_ip: Option<IpAddr>,
     ) -> Result<Option<Bytes>, RelayError>;
@@ -335,7 +335,7 @@ pub trait LocalUpstream: Send + Sync {
         &self,
         endpoint: &str,
         method: &Method,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         headers: &HeaderMap,
         body: Option<&Bytes>,
         client_ip: Option<IpAddr>,
@@ -343,23 +343,30 @@ pub trait LocalUpstream: Send + Sync {
 
     async fn handle_stream(
         &self,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         headers: &HeaderMap,
         client_ip: Option<IpAddr>,
         is_head: bool,
         is_download: bool,
     ) -> Response;
 
+    async fn handle_transcode_stream(
+        &self,
+        params: &[(String, String)],
+        headers: &HeaderMap,
+        client_ip: Option<IpAddr>,
+    ) -> Response;
+
     async fn handle_cover_art(
         &self,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         headers: &HeaderMap,
         client_ip: Option<IpAddr>,
     ) -> Option<Response>;
 
     async fn open_audio_stream(
         &self,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         headers: &HeaderMap,
         client_ip: Option<IpAddr>,
     ) -> Result<Option<DirectStreamInfo>, RelayError>;
@@ -367,7 +374,7 @@ pub trait LocalUpstream: Send + Sync {
     async fn handle_events(
         &self,
         endpoint: &str,
-        params: &IndexMap<String, String>,
+        params: &[(String, String)],
         headers: &HeaderMap,
         client_ip: Option<IpAddr>,
     ) -> Response;
@@ -435,6 +442,22 @@ impl SubsonicProxyService {
             .unwrap_or_default()
     }
 
+    fn local_pairs<I, K, V>(&self, parameters: I) -> Vec<(String, String)>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        let incoming = self.incoming.as_deref();
+        let form = incoming.and_then(IncomingRequest::form);
+        restore_repeated_parameters(
+            parameters,
+            incoming.map(IncomingRequest::query_collection),
+            form.as_ref(),
+            false,
+        )
+    }
+
     /// The request-scoped proxy for one client request.
     pub fn with_request(&self, incoming: Arc<IncomingRequest>) -> Self {
         SubsonicProxyService {
@@ -489,7 +512,7 @@ impl SubsonicProxyService {
         V: AsRef<str>,
     {
         if let Some(local) = self.local_upstream() {
-            let params = collect_index_map(parameters);
+            let params = self.local_pairs(parameters);
             let headers = self.incoming_headers();
             let client_ip = self.client();
             return run_local_guarded(local.handle_rest(endpoint, &params, &headers, client_ip)).await;
@@ -537,7 +560,7 @@ impl SubsonicProxyService {
         V: AsRef<str>,
     {
         if let Some(local) = self.local_upstream() {
-            let params = collect_index_map(parameters);
+            let params = self.local_pairs(parameters);
             let headers = self.incoming_headers();
             let client_ip = self.client();
             return run_local_guarded(local.handle_dated_image(endpoint, &params, &headers, client_ip)).await;
@@ -579,7 +602,7 @@ impl SubsonicProxyService {
             let incoming = self.incoming.as_deref();
             let method = incoming.map_or(Method::GET, |r| r.method.clone());
             let raw_body = incoming.and_then(IncomingRequest::raw_body);
-            let params = collect_index_map(parameters);
+            let params = self.local_pairs(parameters);
             let headers = self.incoming_headers();
             let client_ip = self.client();
             return run_local_guarded(
@@ -690,7 +713,7 @@ impl SubsonicProxyService {
         V: AsRef<str>,
     {
         if let Some(local) = self.local_upstream() {
-            let params = collect_index_map(parameters);
+            let params = self.local_pairs(parameters);
             let headers = self.incoming_headers();
             let client_ip = self.client();
             return local
@@ -817,7 +840,7 @@ impl SubsonicProxyService {
         V: AsRef<str>,
     {
         let local = self.local_upstream()?;
-        let params = collect_index_map(parameters);
+        let params = self.local_pairs(parameters);
         let headers = self.incoming_headers();
         let client_ip = self.client();
         Some(
@@ -825,6 +848,20 @@ impl SubsonicProxyService {
                 .handle_stream(&params, &headers, client_ip, false, true)
                 .await,
         )
+    }
+
+    /// Streams an OpenSubsonic `rest/getTranscodeStream` in `ServerMode::Octo`.
+    pub async fn relay_transcode_stream<I, K, V>(&self, parameters: I) -> Option<Response>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        let local = self.local_upstream()?;
+        let params = self.local_pairs(parameters);
+        let headers = self.incoming_headers();
+        let client_ip = self.client();
+        Some(local.handle_transcode_stream(&params, &headers, client_ip).await)
     }
 
     /// Serves `HEAD rest/stream` or `HEAD rest/download` directly from disk in `ServerMode::Octo`.
@@ -835,7 +872,7 @@ impl SubsonicProxyService {
         V: AsRef<str>,
     {
         let local = self.local_upstream()?;
-        let params = collect_index_map(parameters);
+        let params = self.local_pairs(parameters);
         let headers = self.incoming_headers();
         let client_ip = self.client();
         Some(
@@ -854,7 +891,7 @@ impl SubsonicProxyService {
         V: AsRef<str>,
     {
         let local = self.local_upstream()?;
-        let params = collect_index_map(parameters);
+        let params = self.local_pairs(parameters);
         let headers = self.incoming_headers();
         let client_ip = self.client();
         local.handle_cover_art(&params, &headers, client_ip).await
@@ -869,7 +906,7 @@ impl SubsonicProxyService {
         V: AsRef<str>,
     {
         if let Some(local) = self.local_upstream() {
-            let params = collect_index_map(parameters);
+            let params = self.local_pairs(parameters);
             let headers = self.incoming_headers();
             let client_ip = self.client();
             return local.handle_events(endpoint, &params, &headers, client_ip).await;
@@ -931,9 +968,10 @@ impl SubsonicProxyService {
         parameters: &IndexMap<String, String>,
     ) -> Result<Option<DirectStreamInfo>, RelayError> {
         if let Some(local) = self.local_upstream() {
+            let params = self.local_pairs(parameters);
             let headers = self.incoming_headers();
             let client_ip = self.client();
-            return local.open_audio_stream(parameters, &headers, client_ip).await;
+            return local.open_audio_stream(&params, &headers, client_ip).await;
         }
         let Some(base) = self
             .url_setting()
@@ -986,19 +1024,6 @@ where
         .into_iter()
         .map(|(k, v)| (k.as_ref().to_string(), v.as_ref().to_string()))
         .collect()
-}
-
-fn collect_index_map<I, K, V>(parameters: I) -> IndexMap<String, String>
-where
-    I: IntoIterator<Item = (K, V)>,
-    K: AsRef<str>,
-    V: AsRef<str>,
-{
-    let mut out = IndexMap::new();
-    for (k, v) in parameters {
-        out.insert(k.as_ref().to_string(), v.as_ref().to_string());
-    }
-    out
 }
 
 async fn run_local_guarded<T, F>(fut: F) -> Result<T, RelayError>

@@ -1759,10 +1759,12 @@ async fn learn_from_scrobbles(
         } else {
             index >= submissions.len() || is_true(&submissions[index])
         };
-        // Last.fm hears about outside songs, and library songs too unless the admin left
-        // those to a Navidrome that scrobbles them itself (else they would count twice).
+        // Last.fm hears about outside songs, and library songs in Octo mode (or in Navidrome mode
+        // unless the admin left library plays to Navidrome so they do not double-count).
+        let is_octo_mode = state.settings.current().server.mode == octo_core::settings::ServerMode::Octo;
         let outside = state.local_library.parse_song_id(song_id).0;
-        let last_fm_takes = scrobbling && (outside || state.last_fm_scrobbles.takes_library_plays());
+        let last_fm_takes =
+            scrobbling && (outside || is_octo_mode || state.last_fm_scrobbles.takes_library_plays());
         // A start of play ends the play before it, which the listening log then writes down.
         if !completed && listening {
             let ended = state.listening.now_playing(&username, song_id, Utc::now());
@@ -1841,7 +1843,7 @@ async fn learn_from_scrobbles(
                 .last_fm_scrobbles
                 .scrobble(&username, track, played_at, true);
         }
-        if submitting && !song.is_local {
+        if submitting && (!song.is_local || is_octo_mode) {
             // The proof's ids only while what the listener really heard is the video the song
             // plays and the video that was proven.
             let proven = song

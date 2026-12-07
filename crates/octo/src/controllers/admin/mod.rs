@@ -42,6 +42,7 @@ pub mod raw_config;
 pub mod request_binding;
 pub mod secrets;
 pub mod settings;
+pub mod smart_playlists;
 pub mod song_versions;
 pub mod soulseek_sharing;
 pub mod spotiflac;
@@ -151,6 +152,7 @@ pub fn admin_controller_routes() -> RouteSet {
         )
         .merge(backup::routes())
         .merge(accounts::routes())
+        .merge(smart_playlists::routes())
 }
 
 /// Every admin route.

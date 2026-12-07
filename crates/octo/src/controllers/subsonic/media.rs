@@ -19,7 +19,7 @@ use octo_core::fingerprint::heart_gate::{
     AcquisitionOrigin, HeardRecord, HeardSource, NATIVE_CLIENT, PlayedMark,
 };
 use octo_core::models::radio::{LastFmRadioStation, LastFmRadioStationKind};
-use octo_core::settings::{AppSettings, HeartDownloadSource, NoticeKind};
+use octo_core::settings::{AppSettings, HeartDownloadSource, NoticeKind, ServerMode};
 use octo_core::soulseek::soulseek_metadata_service::{RoutingKind, SoulseekRouting};
 use octo_media::cover::{CoverGlyph, CoverSeed, ListCover, list_kinds};
 use octo_subsonic::SubsonicCredential;
@@ -2627,6 +2627,25 @@ pub async fn get_transcode_decision(State(state): State<AppState>, req: Request)
         return Ok(media_convert::transcode_decision(&state, &call, &media_id));
     }
 
+    if state.settings.current().server.mode == ServerMode::Octo {
+        return match call
+            .proxy
+            .relay_raw("rest/getTranscodeDecision.view", &call.parameters)
+            .await
+        {
+            Ok(raw) => Ok(catch_all::write_raw_relay(
+                raw,
+                &call.format(),
+                &state.subsonic_response_builder,
+            )),
+            Err(crate::services::subsonic::RelayError::Http(message)) => {
+                debug!("getTranscodeDecision octo relay failed ({message}); returning direct-play");
+                Ok(direct_play_response(&state))
+            }
+            Err(other) => Err(other.into()),
+        };
+    }
+
     match call
         .proxy
         .relay("rest/getTranscodeDecision.view", &call.parameters)
@@ -2678,6 +2697,11 @@ pub async fn get_transcode_stream(
     let media_id = call.param("mediaId").to_string();
     let req = Request::from_parts(parts, Body::from(body));
     if !state.local_library.parse_song_id(&media_id).0 {
+        if state.settings.current().server.mode == ServerMode::Octo
+            && let Some(resp) = call.proxy.relay_transcode_stream(&call.parameters).await
+        {
+            return Ok(resp);
+        }
         return Ok(catch_all::catch_all(State(state), req).await);
     }
     let Some(ask) = media_convert::ask_from_params(call.param("transcodeParams"), call.param("offset"))

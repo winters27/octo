@@ -11,6 +11,7 @@ pub mod ping;
 pub mod places;
 pub mod playlists;
 pub mod search;
+pub mod shares;
 pub mod similar_songs;
 pub mod stations;
 pub mod stream_versions;
@@ -187,4 +188,5 @@ pub fn routes() -> RouteSet {
         .merge(animated_art::routes())
         .merge(folders::routes())
         .merge(stream_versions::routes())
+        .merge(shares::routes())
 }

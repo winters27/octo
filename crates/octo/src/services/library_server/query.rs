@@ -16,6 +16,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use crate::controllers::subsonic::media::content_type_for_file;
 use crate::services::accounts::Principal;
 use crate::services::own_library::id_authority::{self, IdKind};
+use crate::services::user_data::{ItemType, UserAnnotation};
 
 /// Articles ignored when grouping artists and folders into alphabetical index buckets.
 pub const IGNORED_ARTICLES: &str = "The El La Los Las Le Les";
@@ -141,6 +142,23 @@ pub struct ArtistItem {
     pub sort_name: String,
     pub order_name: String,
     pub mbz_artist_id: String,
+    pub starred: Option<String>,
+    pub user_rating: i32,
+    pub play_count: i64,
+    pub played: Option<String>,
+}
+
+impl ArtistItem {
+    pub fn apply_annotation(&mut self, ann: &UserAnnotation) {
+        self.starred = if ann.starred {
+            ann.starred_utc.clone()
+        } else {
+            None
+        };
+        self.user_rating = ann.rating;
+        self.play_count = ann.play_count;
+        self.played = ann.last_played_utc.clone();
+    }
 }
 
 /// Full artist detail (`getArtist`).
@@ -170,6 +188,23 @@ pub struct AlbumItem {
     pub sort_name: String,
     pub release_date: String,
     pub original_date: String,
+    pub starred: Option<String>,
+    pub user_rating: i32,
+    pub play_count: i64,
+    pub played: Option<String>,
+}
+
+impl AlbumItem {
+    pub fn apply_annotation(&mut self, ann: &UserAnnotation) {
+        self.starred = if ann.starred {
+            ann.starred_utc.clone()
+        } else {
+            None
+        };
+        self.user_rating = ann.rating;
+        self.play_count = ann.play_count;
+        self.played = ann.last_played_utc.clone();
+    }
 }
 
 /// Full album detail (`getAlbum`).
@@ -231,6 +266,23 @@ pub struct SongItem {
     pub comment: String,
     pub sort_name: String,
     pub compilation: bool,
+    pub starred: Option<String>,
+    pub user_rating: i32,
+    pub play_count: i64,
+    pub played: Option<String>,
+}
+
+impl SongItem {
+    pub fn apply_annotation(&mut self, ann: &UserAnnotation) {
+        self.starred = if ann.starred {
+            ann.starred_utc.clone()
+        } else {
+            None
+        };
+        self.user_rating = ann.rating;
+        self.play_count = ann.play_count;
+        self.played = ann.last_played_utc.clone();
+    }
 }
 
 /// Resolved song on disk for streaming, downloading, cover extraction, and local lyrics.
@@ -792,6 +844,10 @@ impl LibraryQuery {
                             sort_name,
                             order_name,
                             mbz_artist_id,
+                            starred: None,
+                            user_rating: 0,
+                            play_count: 0,
+                            played: None,
                         })
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1390,6 +1446,180 @@ impl LibraryQuery {
             })
             .await?)
     }
+
+    /// Loads every present song in `scope` (used by the Smart Playlist rule engine).
+    pub async fn list_all_songs(&self, scope: LibraryScope) -> Result<Vec<SongItem>, QueryError> {
+        let Some(s_lib) = scope.sql_clause("s") else {
+            return Ok(Vec::new());
+        };
+        Ok(self
+            .store
+            .read(move |conn| {
+                let sql = format!(
+                    "SELECT {SONG_SELECT_COLS}
+                     {SONG_FROM_SQL}
+                     WHERE s.missing_since IS NULL AND s.outside_root = 0
+                       AND s.rel_path IS NOT NULL AND {s_lib}
+                     ORDER BY s.sk ASC"
+                );
+                query_songs(conn, &sql, [])
+            })
+            .await?)
+    }
+
+    /// Hydrates a list of song IDs (resolving both live IDs and aliases) in caller order.
+    pub async fn get_songs_by_ids(
+        &self,
+        ids: Vec<String>,
+        scope: LibraryScope,
+    ) -> Result<Vec<SongItem>, QueryError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(s_lib) = scope.sql_clause("s") else {
+            return Ok(Vec::new());
+        };
+        Ok(self
+            .store
+            .read(move |conn| {
+                let sql = format!(
+                    "SELECT {SONG_SELECT_COLS}
+                     {SONG_FROM_SQL}
+                     WHERE s.sk = ?1 AND s.missing_since IS NULL
+                       AND s.outside_root = 0 AND s.rel_path IS NOT NULL AND {s_lib}"
+                );
+                let mut out = Vec::with_capacity(ids.len());
+                for id in ids {
+                    let Some(resolved) = id_authority::resolve(conn, IdKind::Song, &id)? else {
+                        continue;
+                    };
+                    let mut rows = query_songs(conn, &sql, [resolved.key])?;
+                    if let Some(song) = rows.pop() {
+                        out.push(song);
+                    }
+                }
+                Ok(out)
+            })
+            .await?)
+    }
+
+    /// Hydrates a list of album IDs (resolving both live IDs and aliases) in caller order.
+    pub async fn get_albums_by_ids(
+        &self,
+        ids: Vec<String>,
+        scope: LibraryScope,
+    ) -> Result<Vec<AlbumItem>, QueryError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(a_lib) = scope.sql_clause("a") else {
+            return Ok(Vec::new());
+        };
+        Ok(self
+            .store
+            .read(move |conn| {
+                let sql = format!(
+                    "SELECT {ALBUM_SELECT_COLS}
+                     FROM album a
+                     WHERE a.ak = ?1 AND a.missing_since IS NULL AND {a_lib}"
+                );
+                let mut out = Vec::with_capacity(ids.len());
+                for id in ids {
+                    let Some(resolved) = id_authority::resolve(conn, IdKind::Album, &id)? else {
+                        continue;
+                    };
+                    let mut rows = query_albums(conn, &sql, [resolved.key])?;
+                    if let Some(album) = rows.pop() {
+                        out.push(album);
+                    }
+                }
+                Ok(out)
+            })
+            .await?)
+    }
+
+    /// Hydrates a list of artist IDs (resolving both live IDs and aliases) in caller order.
+    pub async fn get_artists_by_ids(
+        &self,
+        ids: Vec<String>,
+        scope: LibraryScope,
+    ) -> Result<Vec<ArtistItem>, QueryError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(a_lib) = scope.sql_clause("a") else {
+            return Ok(Vec::new());
+        };
+        let Some(s_lib) = scope.sql_clause("s") else {
+            return Ok(Vec::new());
+        };
+        Ok(self
+            .store
+            .read(move |conn| {
+                let mut out = Vec::with_capacity(ids.len());
+                for id in ids {
+                    if let Some(detail) = load_artist_detail(conn, &id, &a_lib, &s_lib)? {
+                        out.push(detail.artist);
+                    }
+                }
+                Ok(out)
+            })
+            .await?)
+    }
+
+    /// Resolves any live or historical alias ID to its canonical `(ItemType, live_id)` so stars,
+    /// ratings, and scrobbles always land on the current live entity ID.
+    pub async fn resolve_entity_id(
+        &self,
+        id: String,
+        kind_hint: Option<ItemType>,
+    ) -> Result<Option<(ItemType, String)>, QueryError> {
+        Ok(self
+            .store
+            .read(move |conn| {
+                let order: &[ItemType] = match kind_hint {
+                    Some(ItemType::Song) => &[ItemType::Song, ItemType::Album, ItemType::Artist],
+                    Some(ItemType::Album) => &[ItemType::Album, ItemType::Song, ItemType::Artist],
+                    Some(ItemType::Artist) => &[ItemType::Artist, ItemType::Album, ItemType::Song],
+                    None => &[ItemType::Song, ItemType::Album, ItemType::Artist],
+                };
+                for &kind in order {
+                    let id_kind = match kind {
+                        ItemType::Song => IdKind::Song,
+                        ItemType::Album => IdKind::Album,
+                        ItemType::Artist => IdKind::Artist,
+                    };
+                    if let Some(resolved) = id_authority::resolve(conn, id_kind, &id)? {
+                        return Ok(Some((kind, resolved.live_id)));
+                    }
+                }
+                Ok(None)
+            })
+            .await?)
+    }
+
+    /// Returns ordered canonical song IDs belonging to an album (live or alias ID).
+    pub async fn get_album_song_ids(
+        &self,
+        album_id: String,
+        scope: LibraryScope,
+    ) -> Result<Vec<String>, QueryError> {
+        let Some(a_lib) = scope.sql_clause("a") else {
+            return Ok(Vec::new());
+        };
+        let Some(s_lib) = scope.sql_clause("s") else {
+            return Ok(Vec::new());
+        };
+        Ok(self
+            .store
+            .read(move |conn| {
+                let Some(detail) = load_album_detail(conn, &album_id, &a_lib, &s_lib)? else {
+                    return Ok(Vec::new());
+                };
+                Ok(detail.songs.into_iter().map(|s| s.id).collect())
+            })
+            .await?)
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1508,6 +1738,10 @@ fn read_song_row(row: &Row<'_>) -> rusqlite::Result<(i64, SongItem)> {
             comment,
             sort_name,
             compilation: compilation != 0,
+            starred: None,
+            user_rating: 0,
+            play_count: 0,
+            played: None,
         },
     ))
 }
@@ -1578,6 +1812,10 @@ fn read_album_row(row: &Row<'_>) -> rusqlite::Result<(i64, AlbumItem)> {
             sort_name,
             release_date,
             original_date,
+            starred: None,
+            user_rating: 0,
+            play_count: 0,
+            played: None,
         },
     ))
 }
@@ -1633,6 +1871,10 @@ fn query_artists<P: rusqlite::Params>(
                 sort_name,
                 order_name,
                 mbz_artist_id,
+                starred: None,
+                user_rating: 0,
+                play_count: 0,
+                played: None,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1731,6 +1973,10 @@ fn load_artist_detail(
             sort_name,
             order_name,
             mbz_artist_id,
+            starred: None,
+            user_rating: 0,
+            play_count: 0,
+            played: None,
         },
         albums,
     }))

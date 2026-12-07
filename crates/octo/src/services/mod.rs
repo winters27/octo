@@ -40,6 +40,7 @@ pub mod spotiflac;
 pub mod state_file;
 pub mod subsonic;
 pub mod updates;
+pub mod user_data;
 pub mod validation;
 pub mod you_tube;
 

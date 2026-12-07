@@ -241,6 +241,10 @@ const ALLOWED_NON_ROOTED_MODULES: &[(&str, &str)] = &[
         "services/updates/update_host.rs",
         "self-update download and staging in update/temp dir",
     ),
+    (
+        "services/user_data/store.rs",
+        "userdata.db SQLite store directory creation under config dir",
+    ),
 ];
 
 /// Narrow reviewed function-level exceptions inside gated modules:

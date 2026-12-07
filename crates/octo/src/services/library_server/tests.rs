@@ -18,7 +18,7 @@ use image::{Rgb, RgbImage};
 use octo_core::settings::{AppSettings, ServerMode, ServerSettings, SubsonicSettings};
 use octo_media::cover::cover_image;
 use octo_media::tags::{TagFile, embed_cover};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
@@ -76,6 +76,44 @@ async fn send(app: &App, method: Method, uri: &str, headers: &[(&str, &str)]) ->
 
 async fn get(app: &App, uri: &str) -> TestReply {
     send(app, Method::GET, uri, &[]).await
+}
+
+async fn send_json(
+    app: &App,
+    method: Method,
+    uri: &str,
+    headers: &[(&str, &str)],
+    payload: &Value,
+) -> TestReply {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("Content-Type", "application/json");
+    for (k, v) in headers {
+        builder = builder.header(*k, *v);
+    }
+    let body = serde_json::to_vec(payload).expect("serialize json");
+    let req = builder.body(Body::from(body)).expect("build request");
+    let resp = app.clone().oneshot(req).await.expect("infallible app");
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = resp.into_body().collect().await.expect("read body").to_bytes();
+    let parsed = serde_json::from_slice(&bytes).ok();
+    TestReply {
+        status,
+        headers,
+        body: bytes,
+        parsed,
+    }
+}
+
+fn ffmpeg_available() -> bool {
+    std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 /// Writes 20 silent MPEG-1 Layer III frames (a real MP3 that `lofty` and `TagFile` open cleanly
@@ -284,6 +322,7 @@ impl OctoHarness {
             .close_after_drain(std::future::ready(()), Duration::from_secs(5))
             .await;
         self.state.accounts.close().await;
+        self.state.user_data.close().await;
     }
 }
 
@@ -794,6 +833,619 @@ async fn octo_mode_serves_full_opensubsonic_library_without_navidrome() {
         matches!(scan_auth, Some((ref u, ref t, ref s)) if u == "owner" && !t.is_empty() && !s.is_empty()),
         "expected owner scan auth, got {scan_auth:?}"
     );
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn octo_mode_serves_user_data_shares_smart_playlists_and_transcoding() {
+    let harness = OctoHarness::start().await;
+    let app = &harness.app;
+
+    // Resolve live artist, album, and song IDs from the indexed library.
+    let artists = get(app, &format!("/rest/getArtists?{OWNER_AUTH}&f=json")).await;
+    let mut midnight_artist_id = String::new();
+    let mut boc_artist_id = String::new();
+    for bucket in artists.envelope()["artists"]["index"].as_array().unwrap() {
+        for a in bucket["artist"].as_array().into_iter().flatten() {
+            match a["name"].as_str() {
+                Some("The Midnight") => midnight_artist_id = a["id"].as_str().unwrap().to_string(),
+                Some("Boards of Canada") => boc_artist_id = a["id"].as_str().unwrap().to_string(),
+                _ => {}
+            }
+        }
+    }
+    let midnight_detail = get(
+        app,
+        &format!("/rest/getArtist?{OWNER_AUTH}&f=json&id={midnight_artist_id}"),
+    )
+    .await;
+    let endless_album_id = midnight_detail.envelope()["artist"]["album"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let boc_detail = get(
+        app,
+        &format!("/rest/getArtist?{OWNER_AUTH}&f=json&id={boc_artist_id}"),
+    )
+    .await;
+    let geogaddi_album_id = boc_detail.envelope()["artist"]["album"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let endless_album = get(
+        app,
+        &format!("/rest/getAlbum?{OWNER_AUTH}&f=json&id={endless_album_id}"),
+    )
+    .await;
+    let endless_songs = endless_album.envelope()["album"]["song"].as_array().unwrap();
+    let sunset_id = endless_songs[0]["id"].as_str().unwrap().to_string();
+    let jason_id = endless_songs[1]["id"].as_str().unwrap().to_string();
+
+    let geogaddi_album = get(
+        app,
+        &format!("/rest/getAlbum?{OWNER_AUTH}&f=json&id={geogaddi_album_id}"),
+    )
+    .await;
+    let math_id = geogaddi_album.envelope()["album"]["song"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Insert a song alias to prove star/setRating resolve aliases to canonical live IDs.
+    let lib_store = harness.state.own_library.live_store().expect("library store");
+    let sunset_for_alias = sunset_id.clone();
+    lib_store
+        .write(move |tx| {
+            let sk: i64 = tx.query_row("SELECT sk FROM song WHERE id = ?1", [&sunset_for_alias], |r| {
+                r.get(0)
+            })?;
+            tx.execute(
+                "INSERT INTO song_alias (id, sk) VALUES ('sunset-song-alias', ?1)",
+                [sk],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("insert song alias");
+
+    // 1. Stars, unstar, ratings, getStarred2, live enrichment, and getAlbumList2 user sort modes.
+    let star_res = get(
+        app,
+        &format!(
+            "/rest/star?{OWNER_AUTH}&f=json&id=sunset-song-alias&albumId={endless_album_id}&artistId={midnight_artist_id}"
+        ),
+    )
+    .await;
+    assert_eq!(star_res.envelope()["status"], "ok");
+
+    let rate_song = get(
+        app,
+        &format!("/rest/setRating?{OWNER_AUTH}&f=json&id={sunset_id}&rating=5"),
+    )
+    .await;
+    assert_eq!(rate_song.envelope()["status"], "ok");
+    let rate_album = get(
+        app,
+        &format!("/rest/setRating?{OWNER_AUTH}&f=json&id={endless_album_id}&rating=4"),
+    )
+    .await;
+    assert_eq!(rate_album.envelope()["status"], "ok");
+    let rate_album2 = get(
+        app,
+        &format!("/rest/setRating?{OWNER_AUTH}&f=json&id={geogaddi_album_id}&rating=5"),
+    )
+    .await;
+    assert_eq!(rate_album2.envelope()["status"], "ok");
+
+    let starred2 = get(app, &format!("/rest/getStarred2?{OWNER_AUTH}&f=json")).await;
+    let st = &starred2.envelope()["starred2"];
+    assert_eq!(st["artist"][0]["id"], midnight_artist_id);
+    assert_eq!(st["album"][0]["id"], endless_album_id);
+    assert_eq!(st["song"][0]["id"], sunset_id);
+    assert!(st["song"][0]["starred"].is_string());
+    assert_eq!(st["song"][0]["userRating"], 5);
+
+    // Clear rating with 0 and verify unstar + re-star.
+    let clear_rate = get(
+        app,
+        &format!("/rest/setRating?{OWNER_AUTH}&f=json&id={sunset_id}&rating=0"),
+    )
+    .await;
+    assert_eq!(clear_rate.envelope()["status"], "ok");
+    let song_after_clear = get(app, &format!("/rest/getSong?{OWNER_AUTH}&f=json&id={sunset_id}")).await;
+    assert!(song_after_clear.envelope()["song"].get("userRating").is_none());
+    let unstar_res = get(
+        app,
+        &format!("/rest/unstar?{OWNER_AUTH}&f=json&id=sunset-song-alias"),
+    )
+    .await;
+    assert_eq!(unstar_res.envelope()["status"], "ok");
+    let song_unstarred = get(app, &format!("/rest/getSong?{OWNER_AUTH}&f=json&id={sunset_id}")).await;
+    assert!(song_unstarred.envelope()["song"].get("starred").is_none());
+    let _ = get(app, &format!("/rest/star?{OWNER_AUTH}&f=json&id={sunset_id}")).await;
+    let _ = get(
+        app,
+        &format!("/rest/setRating?{OWNER_AUTH}&f=json&id={sunset_id}&rating=5"),
+    )
+    .await;
+
+    // 2. Scrobble (submission=false -> Now Playing; submission=true -> playCount/played + clears Now Playing).
+    let np_scrobble = get(
+        app,
+        &format!("/rest/scrobble?{OWNER_AUTH}&f=json&id={sunset_id}&submission=false"),
+    )
+    .await;
+    assert_eq!(np_scrobble.envelope()["status"], "ok");
+
+    let now_playing = get(app, &format!("/rest/getNowPlaying?{OWNER_AUTH}&f=json")).await;
+    let np_entries = now_playing.envelope()["nowPlaying"]["entry"]
+        .as_array()
+        .expect("nowPlaying entry array");
+    assert_eq!(np_entries.len(), 1);
+    assert_eq!(np_entries[0]["id"], sunset_id);
+    assert_eq!(np_entries[0]["username"], "owner");
+    assert_eq!(np_entries[0]["playerName"], "test");
+
+    let submit_scrobble = get(
+        app,
+        &format!("/rest/scrobble?{OWNER_AUTH}&f=json&id={sunset_id}&submission=true"),
+    )
+    .await;
+    assert_eq!(submit_scrobble.envelope()["status"], "ok");
+
+    let np_after = get(app, &format!("/rest/getNowPlaying?{OWNER_AUTH}&f=json")).await;
+    assert!(np_after.envelope()["nowPlaying"].get("entry").is_none());
+
+    let song_enriched = get(app, &format!("/rest/getSong?{OWNER_AUTH}&f=json&id={sunset_id}")).await;
+    assert_eq!(song_enriched.envelope()["song"]["playCount"], 1);
+    assert!(song_enriched.envelope()["song"]["played"].is_string());
+    assert!(song_enriched.envelope()["song"]["starred"].is_string());
+    assert_eq!(song_enriched.envelope()["song"]["userRating"], 5);
+
+    let album_enriched = get(
+        app,
+        &format!("/rest/getAlbum?{OWNER_AUTH}&f=json&id={endless_album_id}"),
+    )
+    .await;
+    assert_eq!(album_enriched.envelope()["album"]["playCount"], 1);
+    assert!(album_enriched.envelope()["album"]["starred"].is_string());
+    assert_eq!(album_enriched.envelope()["album"]["userRating"], 4);
+
+    // getAlbumList2 user sort modes: starred, highest, frequent, recent.
+    let al_starred = get(
+        app,
+        &format!("/rest/getAlbumList2?{OWNER_AUTH}&f=json&type=starred"),
+    )
+    .await;
+    assert_eq!(
+        al_starred.envelope()["albumList2"]["album"][0]["id"],
+        endless_album_id
+    );
+
+    let al_highest = get(
+        app,
+        &format!("/rest/getAlbumList2?{OWNER_AUTH}&f=json&type=highest"),
+    )
+    .await;
+    let highest_list = al_highest.envelope()["albumList2"]["album"].as_array().unwrap();
+    assert_eq!(highest_list.len(), 2);
+    assert_eq!(highest_list[0]["id"], geogaddi_album_id); // rating 5 before rating 4
+
+    let al_frequent = get(
+        app,
+        &format!("/rest/getAlbumList2?{OWNER_AUTH}&f=json&type=frequent"),
+    )
+    .await;
+    assert_eq!(
+        al_frequent.envelope()["albumList2"]["album"][0]["id"],
+        endless_album_id
+    );
+
+    let al_recent = get(
+        app,
+        &format!("/rest/getAlbumList2?{OWNER_AUTH}&f=json&type=recent"),
+    )
+    .await;
+    assert_eq!(
+        al_recent.envelope()["albumList2"]["album"][0]["id"],
+        endless_album_id
+    );
+
+    // 3. Manual playlists: create, list, detail, update (add/remove/rename/public), non-owner error 50, delete.
+    let created_pl = get(
+        app,
+        &format!(
+            "/rest/createPlaylist?{OWNER_AUTH}&f=json&name=Night%20Drive&songId={sunset_id}&songId={jason_id}"
+        ),
+    )
+    .await;
+    assert_eq!(created_pl.envelope()["status"], "ok");
+    let pl_id = created_pl.envelope()["playlist"]["id"]
+        .as_str()
+        .expect("playlist id")
+        .to_string();
+    assert_eq!(created_pl.envelope()["playlist"]["songCount"], 2);
+
+    let upd_pl = get(
+        app,
+        &format!(
+            "/rest/updatePlaylist?{OWNER_AUTH}&f=json&playlistId={pl_id}&name=Night%20Drive%20v2&public=true&songIdToAdd={math_id}&songIndexToRemove=1"
+        ),
+    )
+    .await;
+    assert_eq!(upd_pl.envelope()["status"], "ok");
+
+    let fetched_pl = get(app, &format!("/rest/getPlaylist?{OWNER_AUTH}&f=json&id={pl_id}")).await;
+    assert_eq!(fetched_pl.envelope()["playlist"]["name"], "Night Drive v2");
+    assert_eq!(fetched_pl.envelope()["playlist"]["public"], true);
+    let pl_entries = fetched_pl.envelope()["playlist"]["entry"].as_array().unwrap();
+    assert_eq!(pl_entries.len(), 2);
+    assert_eq!(pl_entries[0]["id"], sunset_id);
+    assert_eq!(pl_entries[1]["id"], math_id);
+
+    // Non-owner cannot delete owner's playlist (error 50).
+    let del_forbidden = get(
+        app,
+        &format!("/rest/deletePlaylist?{LISTENER_AUTH}&f=json&id={pl_id}"),
+    )
+    .await;
+    assert_eq!(del_forbidden.envelope()["status"], "failed");
+    assert_eq!(del_forbidden.envelope()["error"]["code"], 50);
+
+    // 4. Smart playlists via Admin API + live evaluation over OpenSubsonic getPlaylists/getPlaylist.
+    let admin_hdr = &[("X-Octo-Admin", "1")];
+    let preview = send_json(
+        app,
+        Method::POST,
+        "/api/admin/smart-playlists/preview",
+        admin_hdr,
+        &json!({
+            "rules": {
+                "matchMode": "all",
+                "rules": [
+                    { "field": "genre", "op": "contains", "value": "Synthwave" },
+                    { "field": "year", "op": "gte", "value": 2010 }
+                ],
+                "sort": "title",
+                "order": "asc",
+                "limit": 50
+            }
+        }),
+    )
+    .await;
+    assert_eq!(preview.status, StatusCode::OK);
+    assert_eq!(preview.json()["total"], 2);
+
+    let create_sp = send_json(
+        app,
+        Method::POST,
+        "/api/admin/smart-playlists",
+        admin_hdr,
+        &json!({
+            "name": "Modern Synthwave",
+            "comment": "Auto-populated",
+            "public": true,
+            "rules": {
+                "matchMode": "all",
+                "rules": [
+                    { "field": "genre", "op": "contains", "value": "Synthwave" },
+                    { "field": "year", "op": "gte", "value": 2010 }
+                ],
+                "sort": "title",
+                "order": "asc",
+                "limit": 50
+            }
+        }),
+    )
+    .await;
+    assert_eq!(create_sp.status, StatusCode::OK);
+    let sp_id = create_sp.json()["playlist"]["id"]
+        .as_str()
+        .expect("smart playlist id")
+        .to_string();
+    assert_eq!(create_sp.json()["playlist"]["songCount"], 2);
+
+    let all_pls = get(app, &format!("/rest/getPlaylists?{OWNER_AUTH}&f=json")).await;
+    let pl_list = all_pls.envelope()["playlists"]["playlist"].as_array().unwrap();
+    assert!(pl_list.iter().any(|p| p["id"] == pl_id));
+    assert!(pl_list.iter().any(|p| p["id"] == sp_id && p["songCount"] == 2));
+
+    let sp_detail = get(app, &format!("/rest/getPlaylist?{OWNER_AUTH}&f=json&id={sp_id}")).await;
+    let sp_entries = sp_detail.envelope()["playlist"]["entry"].as_array().unwrap();
+    assert_eq!(sp_entries.len(), 2);
+    assert_eq!(sp_entries[0]["title"], "Jason");
+    assert_eq!(sp_entries[1]["title"], "Sunset");
+
+    // Manual track mutation on a smart playlist is refused.
+    let sp_mutate_refused = get(
+        app,
+        &format!("/rest/updatePlaylist?{OWNER_AUTH}&f=json&playlistId={sp_id}&songIdToAdd={math_id}"),
+    )
+    .await;
+    assert_eq!(sp_mutate_refused.envelope()["status"], "failed");
+
+    // 5. Play queues (savePlayQueue / getPlayQueue and savePlayQueueByIndex / getPlayQueueByIndex).
+    let save_pq = get(
+        app,
+        &format!(
+            "/rest/savePlayQueue?{OWNER_AUTH}&f=json&id={sunset_id}&id={jason_id}&current={jason_id}&position=42000"
+        ),
+    )
+    .await;
+    assert_eq!(save_pq.envelope()["status"], "ok");
+    let get_pq = get(app, &format!("/rest/getPlayQueue?{OWNER_AUTH}&f=json")).await;
+    assert_eq!(get_pq.envelope()["playQueue"]["current"], jason_id);
+    assert_eq!(get_pq.envelope()["playQueue"]["position"], 42000);
+    assert_eq!(
+        get_pq.envelope()["playQueue"]["entry"].as_array().unwrap().len(),
+        2
+    );
+
+    let save_pq_idx = get(
+        app,
+        &format!(
+            "/rest/savePlayQueueByIndex?{OWNER_AUTH}&f=json&id={sunset_id}&id={math_id}&currentIndex=1&position=15000"
+        ),
+    )
+    .await;
+    assert_eq!(save_pq_idx.envelope()["status"], "ok");
+    let get_pq_idx = get(app, &format!("/rest/getPlayQueueByIndex?{OWNER_AUTH}&f=json")).await;
+    assert_eq!(get_pq_idx.envelope()["playQueueByIndex"]["currentIndex"], 1);
+    assert_eq!(get_pq_idx.envelope()["playQueueByIndex"]["position"], 15000);
+
+    // 6. Bookmarks (createBookmark, getBookmarks, deleteBookmark).
+    let create_bm = get(
+        app,
+        &format!("/rest/createBookmark?{OWNER_AUTH}&f=json&id={sunset_id}&position=90000&comment=Solo"),
+    )
+    .await;
+    assert_eq!(create_bm.envelope()["status"], "ok");
+    let get_bms = get(app, &format!("/rest/getBookmarks?{OWNER_AUTH}&f=json")).await;
+    let bms = get_bms.envelope()["bookmarks"]["bookmark"].as_array().unwrap();
+    assert_eq!(bms.len(), 1);
+    assert_eq!(bms[0]["position"], 90000);
+    assert_eq!(bms[0]["comment"], "Solo");
+    assert_eq!(bms[0]["entry"]["id"], sunset_id);
+
+    let del_bm = get(
+        app,
+        &format!("/rest/deleteBookmark?{OWNER_AUTH}&f=json&id={sunset_id}"),
+    )
+    .await;
+    assert_eq!(del_bm.envelope()["status"], "ok");
+    let bms_after = get(app, &format!("/rest/getBookmarks?{OWNER_AUTH}&f=json")).await;
+    assert!(bms_after.envelope()["bookmarks"].get("bookmark").is_none());
+
+    // 7. Shares + public player page + scoped Range stream + out-of-share 404 + expired 410.
+    let create_share = get(
+        app,
+        &format!("/rest/createShare?{OWNER_AUTH}&f=json&id={sunset_id}&description=Road%20Trip"),
+    )
+    .await;
+    assert_eq!(create_share.envelope()["status"], "ok");
+    let share_obj = &create_share.envelope()["shares"]["share"][0];
+    let share_id = share_obj["id"].as_str().expect("share id").to_string();
+    assert!(
+        share_obj["url"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("/share/{share_id}"))
+    );
+
+    // Public share HTML page (no credentials required!).
+    let share_html = get(app, &format!("/share/{share_id}")).await;
+    assert_eq!(share_html.status, StatusCode::OK);
+    assert!(share_html.text().contains("Road Trip"));
+    assert!(share_html.text().contains("Sunset"));
+
+    // Public share stream 200 & 206 Range.
+    let disk_bytes = std::fs::read(&harness.embedded_song_path).expect("read mp3");
+    let share_stream_full = get(app, &format!("/share/{share_id}/stream/{sunset_id}")).await;
+    assert_eq!(share_stream_full.status, StatusCode::OK);
+    assert_eq!(share_stream_full.body.as_ref(), disk_bytes.as_slice());
+
+    let share_stream_range = send(
+        app,
+        Method::GET,
+        &format!("/share/{share_id}/stream/{sunset_id}"),
+        &[("Range", "bytes=0-31")],
+    )
+    .await;
+    assert_eq!(share_stream_range.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(share_stream_range.body.len(), 32);
+
+    // Out-of-share song ID strictly refused with 404!
+    let share_outside = get(app, &format!("/share/{share_id}/stream/{math_id}")).await;
+    assert_eq!(share_outside.status, StatusCode::NOT_FOUND);
+
+    // Expired share returns 410 Gone.
+    let past_ms = (chrono::Utc::now() - chrono::TimeDelta::hours(2)).timestamp_millis();
+    let exp_share_resp = get(
+        app,
+        &format!("/rest/createShare?{OWNER_AUTH}&f=json&id={sunset_id}&expires={past_ms}"),
+    )
+    .await;
+    let exp_share_id = exp_share_resp.envelope()["shares"]["share"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let exp_page = get(app, &format!("/share/{exp_share_id}")).await;
+    assert_eq!(exp_page.status, StatusCode::GONE);
+
+    let upd_share = get(
+        app,
+        &format!("/rest/updateShare?{OWNER_AUTH}&f=json&id={share_id}&description=Updated%20Trip"),
+    )
+    .await;
+    assert_eq!(upd_share.envelope()["status"], "ok");
+    let del_share = get(
+        app,
+        &format!("/rest/deleteShare?{OWNER_AUTH}&f=json&id={share_id}"),
+    )
+    .await;
+    assert_eq!(del_share.envelope()["status"], "ok");
+    assert_eq!(
+        get(app, &format!("/share/{share_id}")).await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    // 8. Internet radio stations (admin ok, listener error 50).
+    let radio_refused = get(
+        app,
+        &format!(
+            "/rest/createInternetRadioStation?{LISTENER_AUTH}&f=json&name=SomaFM&streamUrl=https://ice1.somafm.com/groovesalad-128-mp3"
+        ),
+    )
+    .await;
+    assert_eq!(radio_refused.envelope()["status"], "failed");
+    assert_eq!(radio_refused.envelope()["error"]["code"], 50);
+
+    let radio_create = get(
+        app,
+        &format!(
+            "/rest/createInternetRadioStation?{OWNER_AUTH}&f=json&name=SomaFM&streamUrl=https://ice1.somafm.com/groovesalad-128-mp3&homepageUrl=https://somafm.com"
+        ),
+    )
+    .await;
+    assert_eq!(radio_create.envelope()["status"], "ok");
+    let radios = get(
+        app,
+        &format!("/rest/getInternetRadioStations?{LISTENER_AUTH}&f=json"),
+    )
+    .await;
+    let station_list = radios.envelope()["internetRadioStations"]["internetRadioStation"]
+        .as_array()
+        .expect("radio stations array");
+    assert_eq!(station_list.len(), 1);
+    let station_id = station_list[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(station_list[0]["name"], "SomaFM");
+
+    let radio_upd = get(
+        app,
+        &format!(
+            "/rest/updateInternetRadioStation?{OWNER_AUTH}&f=json&id={station_id}&name=SomaFM%20HD&streamUrl=https://ice1.somafm.com/groovesalad-256-mp3"
+        ),
+    )
+    .await;
+    assert_eq!(radio_upd.envelope()["status"], "ok");
+    let radio_del = get(
+        app,
+        &format!("/rest/deleteInternetRadioStation?{OWNER_AUTH}&f=json&id={station_id}"),
+    )
+    .await;
+    assert_eq!(radio_del.envelope()["status"], "ok");
+
+    // 9. Transcoding extension, getTranscodeDecision, player caps, and live ffmpeg transcoding.
+    let exts = get(app, "/rest/getOpenSubsonicExtensions?f=json").await;
+    let ext_names: Vec<&str> = exts.envelope()["openSubsonicExtensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["name"].as_str())
+        .collect();
+    assert!(
+        ext_names.contains(&"transcoding"),
+        "Octo mode must advertise transcoding extension: {ext_names:?}"
+    );
+
+    // Configure per-player bitrate cap via Admin API for client "mobile".
+    let cap_put = send_json(
+        app,
+        Method::PUT,
+        "/api/admin/player-caps",
+        admin_hdr,
+        &json!({
+            "username": "owner",
+            "clientName": "mobile",
+            "maxBitRate": 96,
+            "format": "mp3"
+        }),
+    )
+    .await;
+    assert_eq!(cap_put.status, StatusCode::OK);
+    let cap_list = get(app, "/api/admin/player-caps").await;
+    assert_eq!(cap_list.json()["caps"].as_array().unwrap().len(), 1);
+
+    // getTranscodeDecision with POST JSON clientInfo forcing transcode (opus profile + mobile 96k cap).
+    let td_resp = send_json(
+        app,
+        Method::POST,
+        &format!("/rest/getTranscodeDecision?u=owner&p=OwnerPass123!&v=1.16.1&c=mobile&f=json&mediaId={sunset_id}"),
+        &[],
+        &json!({
+            "name": "mobile",
+            "maxAudioBitrate": 128000,
+            "directPlayProfiles": [{ "containers": ["flac"], "audioCodecs": ["flac"], "protocols": ["http"] }],
+            "transcodingProfiles": [{ "container": "mp3", "audioCodec": "mp3", "protocol": "http" }]
+        }),
+    )
+    .await;
+    assert_eq!(td_resp.status, StatusCode::OK);
+    let td = &td_resp.envelope()["transcodeDecision"];
+    assert_eq!(td["canDirectPlay"], false);
+    assert_eq!(td["canTranscode"], true);
+    let transcode_params = td["transcodeParams"]
+        .as_str()
+        .expect("transcodeParams")
+        .to_string();
+    assert!(
+        transcode_params.contains("maxBitRate=96"),
+        "expected per-player 96k cap in transcodeParams, got {transcode_params}"
+    );
+
+    let require_ffmpeg = std::env::var("OCTO_TESTS_NEED_FFMPEG").is_ok();
+    if require_ffmpeg || ffmpeg_available() {
+        let tc_stream = get(
+            app,
+            &format!(
+                "/rest/getTranscodeStream?{OWNER_AUTH}&mediaId={sunset_id}&transcodeParams={}",
+                url::form_urlencoded::byte_serialize(transcode_params.as_bytes()).collect::<String>()
+            ),
+        )
+        .await;
+        assert_eq!(tc_stream.status, StatusCode::OK);
+        assert_eq!(tc_stream.header("content-type"), Some("audio/mpeg"));
+        assert_eq!(tc_stream.header("accept-ranges"), Some("none"));
+        assert!(
+            !tc_stream.body.is_empty(),
+            "transcoded stream must return audio bytes"
+        );
+
+        let direct_tc = get(
+            app,
+            &format!("/rest/stream?{OWNER_AUTH}&id={sunset_id}&format=mp3&maxBitRate=128"),
+        )
+        .await;
+        assert_eq!(direct_tc.status, StatusCode::OK);
+        assert_eq!(direct_tc.header("content-type"), Some("audio/mpeg"));
+        assert_eq!(direct_tc.header("accept-ranges"), Some("none"));
+        assert!(!direct_tc.body.is_empty());
+    }
+
+    // Clean up player cap & playlists.
+    let cap_del = send(
+        app,
+        Method::DELETE,
+        "/api/admin/player-caps/owner/mobile",
+        admin_hdr,
+    )
+    .await;
+    assert_eq!(cap_del.status, StatusCode::OK);
+    let _ = send(
+        app,
+        Method::DELETE,
+        &format!("/api/admin/smart-playlists/{sp_id}"),
+        admin_hdr,
+    )
+    .await;
+    let del_pl = get(
+        app,
+        &format!("/rest/deletePlaylist?{OWNER_AUTH}&f=json&id={pl_id}"),
+    )
+    .await;
+    assert_eq!(del_pl.envelope()["status"], "ok");
 
     harness.shutdown().await;
 }

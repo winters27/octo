@@ -64,7 +64,8 @@ pub fn octo_base_extensions_reply(format: &str) -> SubsonicReply {
                 "openSubsonicExtensions": [
                     { "name": "apiKeyAuthentication", "versions": [1] },
                     { "name": "formPost", "versions": [1] },
-                    { "name": "indexBasedQueue", "versions": [1] }
+                    { "name": "indexBasedQueue", "versions": [1] },
+                    { "name": "transcoding", "versions": [1] }
                 ]
             }
         });
@@ -84,6 +85,11 @@ pub fn octo_base_extensions_reply(format: &str) -> SubsonicReply {
         .child(
             XElement::in_namespace(Some(SUBSONIC_NAMESPACE), "openSubsonicExtensions")
                 .attr("name", "indexBasedQueue")
+                .child(XElement::in_namespace(Some(SUBSONIC_NAMESPACE), "versions").text("1")),
+        )
+        .child(
+            XElement::in_namespace(Some(SUBSONIC_NAMESPACE), "openSubsonicExtensions")
+                .attr("name", "transcoding")
                 .child(XElement::in_namespace(Some(SUBSONIC_NAMESPACE), "versions").text("1")),
         );
     SubsonicReply::xml(&root)
