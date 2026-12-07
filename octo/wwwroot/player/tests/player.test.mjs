@@ -710,4 +710,6 @@ test('Afterglow visual polish invariants stay enforced across mobile, Daylight, 
   assert.match(playerCss, /text-rendering:\s*geometricPrecision/);
   assert.match(playerCss, /\.toast-art\s*\{/);
   assert.match(appSrc, /toast-art/);
+  assert.match(appSrc, /engine\.getSnapshot\?\.\(\)\?\.track/);
+  assert.match(appSrc, /host\.children\.length >= 2/);
 });

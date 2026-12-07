@@ -240,7 +240,25 @@ test('Admin HTML, CSS, and JS wire Launchpad cleanly with valid icons.svg symbol
   assert.match(adminCss, /\.sidebar-launchpad-slot/);
   assert.match(adminCss, /\.lp-hero-card/);
   assert.match(adminCss, /\.mobile-topbar\s*\{/);
+  assert.match(adminCss, /\.sidebar-nav\s*\{[^}]*mask-image:\s*linear-gradient\(to bottom/);
   assert.doesNotMatch(adminCss, /#toast\.(?:ok|error)\s*\{[^}]*inset 3px 0 0/);
   assert.doesNotMatch(launchpadSrc, /https?:\/\//);
   assert.doesNotMatch(launchpadSrc, /\u2014/);
+
+  // Compact sidebar count formatting prevents truncation for >= 10,000 tracks while hero keeps exact counts
+  const bigModel = L.normalizeBackend({
+    serverMode: 'Octo',
+    musicBackend: {
+      kind: 'octo',
+      connected: true,
+      configured: true,
+      webUrl: '/player/',
+      tracks: 14820,
+      albums: 1204,
+      artists: 312,
+    },
+  });
+  assert.equal(bigModel.quickLine, '14.8k · 1.2k albums');
+  assert.equal(bigModel.stats[0].value, '14,820');
+  assert.equal(bigModel.stats[1].value, '1,204');
 });

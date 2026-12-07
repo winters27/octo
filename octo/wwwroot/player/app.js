@@ -232,8 +232,22 @@
     function toast(message, kind = 'info', opts = {}) {
       const host = $('toast-host');
       if (!host) return;
+      const text = String(message || '');
+      const key = `${kind}:${text}`;
+      // Deduplicate identical active toasts and cap the stack to max 2 visible pills.
+      host.querySelectorAll('.toast').forEach(existing => {
+        if (existing.dataset?.toastKey === key) existing.remove();
+      });
+      while (host.children.length >= 2 && host.firstElementChild) {
+        host.firstElementChild.remove();
+      }
+      const fallbackTrack = (kind !== 'error' && opts.showArt !== false && typeof engine !== 'undefined')
+        ? (engine.getSnapshot?.()?.track || null)
+        : null;
+      const trackForArt = opts.track || fallbackTrack;
+      const artUrl = opts.artUrl || (trackForArt?.coverArt && client?.coverArtUrl ? client.coverArtUrl(trackForArt.coverArt, 96) : '');
       const el = doc.createElement('div');
-      const artUrl = opts.artUrl || (opts.track?.coverArt && client?.coverArtUrl ? client.coverArtUrl(opts.track.coverArt, 96) : '');
+      el.dataset.toastKey = key;
       el.className = `toast${kind === 'error' ? ' error' : ''}${artUrl ? ' has-art' : ''}`;
       if (artUrl) {
         const img = doc.createElement('img');
@@ -247,7 +261,7 @@
       }
       const span = doc.createElement('span');
       span.className = 'toast-msg';
-      span.textContent = message;
+      span.textContent = text;
       el.appendChild(span);
       if (opts.actionLabel && typeof opts.onAction === 'function') {
         const btn = doc.createElement('button');
@@ -296,20 +310,24 @@
       onError: msg => toast(msg, 'error'),
     });
 
-    function playTracksWithUndo(tracks, startIndex = 0) {
+    function playTracksWithUndo(tracks, startIndex = 0, opts = {}) {
       const prev = engine.captureQueueState();
       engine.playTracks(tracks, startIndex);
+      const activeTrack = tracks[startIndex] || tracks[0] || null;
       if (prev.queue.length > 1) {
         const prevKey = prev.queue.map(t => t.id).join(',');
         const nextKey = tracks.map(t => t.id).join(',');
         if (prevKey !== nextKey) {
           recordUndo('previous queue', () => engine.restoreQueueState(prev));
-          toast('Queue replaced.', 'info', {
+          toast(opts.toastMessage || 'Queue replaced.', 'info', {
+            track: activeTrack,
             actionLabel: 'Undo',
             onAction: () => runUndo(),
           });
+          return true;
         }
       }
+      return false;
     }
 
     function clearQueueWithUndo() {
@@ -2295,8 +2313,9 @@
       try {
         const songs = await client.getRandomSongs(50);
         if (!songs.length) { toast('No songs in your library yet.'); return; }
-        playTracksWithUndo(songs, 0);
-        toast(`Shuffling ${songs.length} tracks.`);
+        const msg = `Shuffling ${songs.length} tracks.`;
+        const toasted = playTracksWithUndo(songs, 0, { toastMessage: msg });
+        if (!toasted) toast(msg, 'info', { track: songs[0] });
       } catch (err) {
         toast(err.message, 'error');
       }

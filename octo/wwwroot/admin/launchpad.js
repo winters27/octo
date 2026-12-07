@@ -17,6 +17,15 @@
     return num.toLocaleString('en-US');
   }
 
+  function fmtCompact(n) {
+    const num = Number(n);
+    if (!Number.isFinite(num)) return '0';
+    if (num >= 1000000) return `${(num / 1000000).toFixed(1).replace(/\.0$/, '')}M`;
+    if (num >= 10000) return `${(num / 1000).toFixed(num >= 100000 ? 0 : 1).replace(/\.0$/, '')}k`;
+    if (num >= 1000) return `${(num / 1000).toFixed(1).replace(/\.0$/, '')}k`;
+    return fmtNum(num);
+  }
+
   function safeLaunchUrl(raw) {
     const trimmed = String(raw || '').trim();
     if (!trimmed) return null;
@@ -144,11 +153,17 @@
         quickLine = `${fmtNum(streamingTracks)} streaming ${streamingTracks === 1 ? 'track' : 'tracks'}`;
       } else if (tracks === 0) {
         quickLine = 'Ready to add music';
+      } else if (tracks >= 10000) {
+        quickLine = `${fmtCompact(tracks)} · ${fmtCompact(albums)} ${albums === 1 ? 'album' : 'albums'}`;
       } else {
         quickLine = `${fmtNum(tracks)} ${tracks === 1 ? 'track' : 'tracks'} · ${fmtNum(albums)} ${albums === 1 ? 'album' : 'albums'}`;
       }
     } else if (tracks !== null) {
-      quickLine = tracks === 0 ? 'Ready to add music' : `${fmtNum(tracks)} ${tracks === 1 ? 'track' : 'tracks'}`;
+      quickLine = tracks === 0
+        ? 'Ready to add music'
+        : tracks >= 10000
+          ? `${fmtCompact(tracks)} tracks`
+          : `${fmtNum(tracks)} ${tracks === 1 ? 'track' : 'tracks'}`;
     } else {
       quickLine = host || 'Open web library';
     }
