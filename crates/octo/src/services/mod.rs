@@ -4,6 +4,7 @@
 
 pub mod admin;
 pub mod apple;
+pub mod backup;
 pub mod charts;
 pub mod common;
 pub mod cover_art;

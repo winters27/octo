@@ -102,6 +102,10 @@ fn missing_from(document: &Value) -> Vec<String> {
         if section == "Gate" && document.get("Gate").is_none() {
             continue;
         }
+        // And Backup snapshot settings, once changed from defaults or saved.
+        if section == "Backup" && document.get("Backup").is_none() {
+            continue;
+        }
         for name in names {
             // The family notices are listed with the Family section.
             if name.starts_with("NotifyFamily") && document.get("Family").is_none() {
@@ -1315,7 +1319,7 @@ async fn config_sources_masks_secrets_and_lists_lists_as_empty() {
     // Subsonic:FolderStructure: Subsonic:FolderTemplate, :FolderTemplateSingles and
     // :FolderTemplateCompilations, Subsonic:DownloadOnPlayAfterSeconds beside
     // Subsonic:DownloadOnPlay, and Subsonic:YouTubeDownloadFormat beside Subsonic:DownloadSource.
-    assert_eq!(rows.len(), 227);
+    assert_eq!(rows.len(), 230);
     assert!(!rows.iter().any(|r| {
         r["Key"]
             .as_str()
@@ -1336,6 +1340,9 @@ async fn config_sources_masks_secrets_and_lists_lists_as_empty() {
         "Gate:JournalTickMs",
         "Gate:ConfigWatchdogMs",
         "Gate:PanicNoteWaitMs",
+        "Backup:SnapshotEnabled",
+        "Backup:SnapshotIntervalHours",
+        "Backup:KeepSnapshots",
     ] {
         assert_eq!(row(key)["IsSecret"], false, "{key}");
     }
@@ -1666,6 +1673,35 @@ async fn effective_document_keeps_own_library() {
         assert_eq!(document["OwnLibrary"]["ScanThreads"], 3, "{path}");
         assert_eq!(document["OwnLibrary"]["WatchdogMs"], 250, "{path}");
         assert_eq!(document["OwnLibrary"]["QuickScanMinutes"], 15, "{path}");
+        assert_eq!(missing_from(&document), Vec::<String>::new(), "{path}");
+    }
+}
+
+/// With Backup at its defaults neither document lists it; once changed or saved both list every
+/// Backup setting so a save never drops it.
+#[tokio::test]
+async fn effective_document_keeps_backup() {
+    let (_, defaults) = factory();
+    for path in ["/api/admin/settings", "/api/admin/raw-config"] {
+        let document = get(&defaults, path).await.json();
+        assert!(document.get("Backup").is_none(), "{path}");
+    }
+
+    let mut settings = factory_settings();
+    settings.backup.snapshot_enabled = false;
+    settings.backup.snapshot_interval_hours = 12;
+    settings.backup.keep_snapshots = 14;
+    let _guarded_state = AppState::for_tests(settings);
+    let on = app((*_guarded_state).clone());
+    for path in ["/api/admin/settings", "/api/admin/raw-config"] {
+        let document = get(&on, path).await.json();
+        assert_eq!(
+            document["Backup"]["SnapshotEnabled"],
+            Value::Bool(false),
+            "{path}"
+        );
+        assert_eq!(document["Backup"]["SnapshotIntervalHours"], 12, "{path}");
+        assert_eq!(document["Backup"]["KeepSnapshots"], 14, "{path}");
         assert_eq!(missing_from(&document), Vec::<String>::new(), "{path}");
     }
 }

@@ -14,8 +14,8 @@ use octo_core::common::dotnet::{is_blank, ordinal_ignore_case_key, utf16_len};
 use octo_core::common::layout::Layout;
 use octo_core::json::dom::Node;
 use octo_core::settings::{
-    AnimatedArtMode, FamilySettings, FolderStructure, GateSettings, GenreMatchMode, JsonObject,
-    LastFmUserSession, LibraryAction, LibraryActionSettings, ListeningSettings, LyricsSaveTo,
+    AnimatedArtMode, BackupSettings, FamilySettings, FolderStructure, GateSettings, GenreMatchMode,
+    JsonObject, LastFmUserSession, LibraryAction, LibraryActionSettings, ListeningSettings, LyricsSaveTo,
     OwnLibrarySettings, PrefetchScope, PrefetchSettings, SettingsWriteError, SpotiflacSettings,
     SubsonicSettings,
 };
@@ -767,6 +767,17 @@ pub fn effective_document(state: &AppState, raw_config: bool) -> JsonObject {
             ]),
         );
     }
+    let backup = &current.backup;
+    if *backup != BackupSettings::default() || file.keys().any(|key| key.eq_ignore_ascii_case("Backup")) {
+        doc.insert(
+            "Backup".into(),
+            n_obj([
+                ("SnapshotEnabled", Node::Bool(backup.snapshot_enabled)),
+                ("SnapshotIntervalHours", n_num(backup.snapshot_interval_hours)),
+                ("KeepSnapshots", n_num(backup.keep_snapshots)),
+            ]),
+        );
+    }
     doc
 }
 
@@ -1238,6 +1249,31 @@ pub fn validate_own_library(patch: &JsonObject) -> Result<Option<String>, AppErr
     Ok(None)
 }
 
+/// Checks `Backup` numeric bounds before saving, so out-of-range values fail loudly instead
+/// of being written to `settings.json` and silently clamped when read.
+pub fn validate_backup(patch: &JsonObject) -> Result<Option<String>, AppError> {
+    for (name, low, high) in [
+        (
+            "SnapshotIntervalHours",
+            BackupSettings::MIN_INTERVAL_HOURS,
+            BackupSettings::MAX_INTERVAL_HOURS,
+        ),
+        (
+            "KeepSnapshots",
+            BackupSettings::MIN_KEEP_SNAPSHOTS,
+            BackupSettings::MAX_KEEP_SNAPSHOTS,
+        ),
+    ] {
+        if let Some(key) = key_of(patch, name)
+            && let Some(value) = get_int(patch.get(&key))?
+            && !(low..=high).contains(&value)
+        {
+            return Ok(Some(format!("{name} must be from {low} to {high}.")));
+        }
+    }
+    Ok(None)
+}
+
 /// A path with its `.` and `..` parts worked out, without reading the disk.
 fn lexical(path: &std::path::Path) -> std::path::PathBuf {
     let mut out = std::path::PathBuf::new();
@@ -1383,6 +1419,11 @@ pub async fn save_settings(
     }
     if let Some(own_patch) = child(&patch, "OwnLibrary")
         && let Some(message) = validate_own_library(own_patch)?
+    {
+        return Ok(error_json(StatusCode::BAD_REQUEST, &message));
+    }
+    if let Some(backup_patch) = child(&patch, "Backup")
+        && let Some(message) = validate_backup(backup_patch)?
     {
         return Ok(error_json(StatusCode::BAD_REQUEST, &message));
     }
@@ -1716,6 +1757,36 @@ mod tests {
         ] {
             assert_eq!(
                 validate_own_library(&obj(bad)).unwrap().as_deref(),
+                Some(message),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_backup_rejects_out_of_range_values_and_accepts_bounds() {
+        assert_eq!(
+            validate_backup(&obj(r#"{"SnapshotIntervalHours":1,"KeepSnapshots":1}"#)).unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_backup(&obj(r#"{"SnapshotIntervalHours":168,"KeepSnapshots":90}"#)).unwrap(),
+            None
+        );
+        for (bad, message) in [
+            (
+                r#"{"SnapshotIntervalHours":0}"#,
+                "SnapshotIntervalHours must be from 1 to 168.",
+            ),
+            (
+                r#"{"SnapshotIntervalHours":169}"#,
+                "SnapshotIntervalHours must be from 1 to 168.",
+            ),
+            (r#"{"KeepSnapshots":0}"#, "KeepSnapshots must be from 1 to 90."),
+            (r#"{"KeepSnapshots":91}"#, "KeepSnapshots must be from 1 to 90."),
+        ] {
+            assert_eq!(
+                validate_backup(&obj(bad)).unwrap().as_deref(),
                 Some(message),
                 "{bad}"
             );

@@ -69,6 +69,22 @@ const ALLOWED_NON_ROOTED_MODULES: &[(&str, &str)] = &[
         "browse session state file in config dir",
     ),
     (
+        "services/backup/archive.rs",
+        "backup archive extraction and verification in config/temp dir",
+    ),
+    (
+        "services/backup/mod.rs",
+        "backup staging copy of allowlisted config files in config/temp dir",
+    ),
+    (
+        "services/backup/restore.rs",
+        "backup restore staging and startup swap inside config dir",
+    ),
+    (
+        "services/backup/snapshot.rs",
+        "on-box SQLite snapshot staging and retention under config/backups",
+    ),
+    (
         "services/charts/chart_country_store.rs",
         "chart country cache in config/cache dir",
     ),

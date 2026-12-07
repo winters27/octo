@@ -6,6 +6,7 @@
 //! methods clamp at read time.
 
 pub mod admin;
+pub mod backup;
 pub mod family;
 pub mod gate;
 pub mod generated_playlist;
@@ -37,6 +38,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{BindWarning, ConfigTree, bind};
 
 pub use admin::AdminSettings;
+pub use backup::BackupSettings;
 pub use family::FamilySettings;
 pub use gate::GateSettings;
 pub use generated_playlist::GeneratedPlaylistSettings;
@@ -96,11 +98,12 @@ pub struct AppSettings {
     pub listening: ListeningSettings,
     pub own_library: OwnLibrarySettings,
     pub gate: GateSettings,
+    pub backup: BackupSettings,
 }
 
 impl AppSettings {
     /// The configuration section names, in registration order.
-    pub const SECTIONS: [&'static str; 21] = [
+    pub const SECTIONS: [&'static str; 22] = [
         "Genre",
         "LibraryActions",
         "GeneratedPlaylists",
@@ -122,6 +125,7 @@ impl AppSettings {
         "Listening",
         "OwnLibrary",
         "Gate",
+        "Backup",
     ];
 
     /// Binds every section from the merged configuration. A value that does not convert
@@ -151,6 +155,7 @@ impl AppSettings {
             listening: bind_section(tree, "Listening", &mut warnings),
             own_library: bind_section(tree, "OwnLibrary", &mut warnings),
             gate: bind_section(tree, "Gate", &mut warnings),
+            backup: bind_section(tree, "Backup", &mut warnings),
         };
         // Navidrome's address is read without the spaces and trailing slashes it may have been
         // typed with, so every upstream URL Octo builds from it has one slash (a trailing slash

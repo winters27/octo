@@ -1173,6 +1173,7 @@ impl Keeper {
             status.owner_file = plan.owner_file();
             status.holder = Some(self.holder.describe());
             status.schema_version = opened.schema_version;
+            status.migrated_from = opened.migrated_from;
             status.generation = generation;
             status.last_error = None;
             status.note = self.note.take();

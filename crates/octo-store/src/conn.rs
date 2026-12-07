@@ -77,6 +77,7 @@ pub(crate) enum OpenFail {
 
 pub(crate) struct Opened {
     pub(crate) schema_version: u32,
+    pub(crate) migrated_from: Option<u32>,
     pub(crate) mode: String,
 }
 
@@ -131,12 +132,19 @@ pub(crate) fn open_writer(
     if !checked {
         check(&conn)?;
     }
-    let schema_version = migrate(&mut conn, before, schema)?;
+    let (schema_version, migrated_from) = migrate(&mut conn, before, schema)?;
     let locking: String = conn
         .query_row("PRAGMA locking_mode", [], |row| row.get(0))
         .map_err(fail)?;
     let mode = format!("{}, {}", journal.to_lowercase(), locking.to_lowercase());
-    Ok((conn, Opened { schema_version, mode }))
+    Ok((
+        conn,
+        Opened {
+            schema_version,
+            migrated_from,
+            mode,
+        },
+    ))
 }
 
 /// A reader: the same file, `query_only`, closed with no checkpoint (the readers close after the writer, and the
@@ -251,7 +259,9 @@ pub(crate) fn before_migration_path(db: &Path) -> PathBuf {
 }
 
 /// Brings the file up to `schema`, after a copy of it to `before` when it already holds an older version.
-fn migrate(conn: &mut Connection, before: &Path, schema: &Schema) -> Result<u32, OpenFail> {
+/// Returns `(schema_version, migrated_from)` where `migrated_from` is `Some(stored)` only when an
+/// existing database (`stored > 0`) was upgraded to a newer schema version.
+fn migrate(conn: &mut Connection, before: &Path, schema: &Schema) -> Result<(u32, Option<u32>), OpenFail> {
     conn.execute_batch(META_DDL).map_err(fail)?;
     let stored = meta_version(conn, "schema_version")?.unwrap_or(0);
     let min_reader = meta_version(conn, "min_reader_version")?.unwrap_or(stored);
@@ -262,10 +272,10 @@ fn migrate(conn: &mut Connection, before: &Path, schema: &Schema) -> Result<u32,
                 min_reader_version: min_reader,
             });
         }
-        return Ok(stored);
+        return Ok((stored, None));
     }
     if stored == schema.version {
-        return Ok(stored);
+        return Ok((stored, None));
     }
     if stored >= 1 {
         snapshot_to(conn, before).map_err(|e| {
@@ -288,7 +298,53 @@ fn migrate(conn: &mut Connection, before: &Path, schema: &Schema) -> Result<u32,
     set_meta(&tx, "schema_version", schema.version).map_err(fail)?;
     set_meta(&tx, "min_reader_version", schema.min_reader_version).map_err(fail)?;
     tx.commit().map_err(fail)?;
-    Ok(schema.version)
+    let migrated_from = (stored > 0).then_some(stored);
+    Ok((schema.version, migrated_from))
+}
+
+/// Copies an on-disk SQLite database at `source` to `dest` via SQLite's online Backup API without
+/// mutating or checkpointing `source`. Writes through `<dest>.tmp` and renames into place.
+pub fn snapshot_file(source: &Path, dest: &Path) -> Result<u64, StoreError> {
+    let name = dest
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| StoreError::Path(format!("{} names no file", dest.display())))?;
+    let tmp = dest.with_file_name(format!("{name}.tmp"));
+    match std::fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let src = open_copy_source(source, None, false)?;
+    let result = (|| -> Result<(), StoreError> {
+        let mut dst = open_copy_dest(&tmp, None)?;
+        let backup = rusqlite::backup::Backup::new(&src, &mut dst)?;
+        let mut busy_retries = 0u32;
+        loop {
+            match backup.step(256)? {
+                rusqlite::backup::StepResult::Done => break,
+                rusqlite::backup::StepResult::More => {
+                    busy_retries = 0;
+                }
+                _ => {
+                    busy_retries += 1;
+                    if busy_retries > 1000 {
+                        return Err(StoreError::Refused(
+                            "SQLite database stayed busy while taking snapshot".to_string(),
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    std::fs::rename(&tmp, dest)?;
+    Ok(std::fs::metadata(dest)?.len())
 }
 
 /// Writes a consistent copy of the database to `dest`: `VACUUM INTO` a `.tmp` beside it, then a rename over it.

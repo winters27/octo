@@ -16,6 +16,7 @@ pub mod acoustid;
 pub mod activity;
 pub mod ambient;
 pub mod animated_art;
+pub mod backup;
 pub mod browse;
 pub mod charts;
 pub mod cover_upgrade;
@@ -147,6 +148,7 @@ pub fn admin_controller_routes() -> RouteSet {
             "/api/admin/clear-metadata-cache",
             post(system::clear_metadata_cache),
         )
+        .merge(backup::routes())
 }
 
 /// Every admin route.
@@ -227,6 +229,10 @@ mod admin_secret_tests;
 #[cfg(test)]
 #[path = "admin_downloads_tests.rs"]
 mod admin_downloads_tests;
+
+#[cfg(test)]
+#[path = "backup_tests.rs"]
+mod backup_tests;
 
 #[cfg(test)]
 #[path = "own_library_tests.rs"]

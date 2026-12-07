@@ -83,6 +83,9 @@ struct Inner {
     /// Host keys, appsettings.json, appsettings.{Environment}.json and the environment: fixed
     /// for the life of the process.
     base: ConfigTree,
+    /// Only the process environment variables (`__` mapped to `:`), for reporting which settings
+    /// keys come from environment variables instead of `settings.json`.
+    env_layer: ConfigTree,
     /// Whether the snapshot is bound from the configuration. A test store's snapshot is only
     /// ever what `set` gave it, so reloading it does nothing.
     bound_from_config: bool,
@@ -132,6 +135,7 @@ impl SettingsStore {
                 && (v.eq_ignore_ascii_case("true") || v.trim() == "1")
         });
         let base = base_layers(&env);
+        let env_layer = ConfigTree::from_env_vars(env.iter().map(|(k, v)| (k.as_str(), v.clone())));
 
         // A settings.json that does not parse does not stop Octo: it keeps running on the
         // other layers, and picks the file up once it is fixed.
@@ -165,6 +169,7 @@ impl SettingsStore {
             inner: Arc::new(Inner {
                 settings_path,
                 base,
+                env_layer,
                 bound_from_config: true,
                 use_polling,
                 tree: ArcSwap::from_pointee(tree),
@@ -182,16 +187,17 @@ impl SettingsStore {
     /// A store holding exactly `settings`, with no configuration behind it, for tests: change
     /// it with [`SettingsStore::set`].
     pub fn for_tests(settings: AppSettings) -> SettingsStore {
-        Self::for_tests_over(settings, ConfigTree::new())
+        Self::for_tests_over(settings, ConfigTree::new(), ConfigTree::new())
     }
 
     /// [`SettingsStore::for_tests`] where the environment `env` (`KEY=value` pairs) is where its
     /// values are set ([`SettingsStore::set_outside_the_file`]). The snapshot is still `settings`.
     pub fn for_tests_in(settings: AppSettings, env: &[(String, String)]) -> SettingsStore {
-        Self::for_tests_over(settings, base_layers(env))
+        let env_layer = ConfigTree::from_env_vars(env.iter().map(|(k, v)| (k.as_str(), v.clone())));
+        Self::for_tests_over(settings, base_layers(env), env_layer)
     }
 
-    fn for_tests_over(settings: AppSettings, base: ConfigTree) -> SettingsStore {
+    fn for_tests_over(settings: AppSettings, base: ConfigTree, env_layer: ConfigTree) -> SettingsStore {
         let settings = Arc::new(settings);
         #[allow(clippy::disallowed_methods, reason = "a settings broadcast")]
         let (tx, _) = watch::channel(settings.clone());
@@ -199,6 +205,7 @@ impl SettingsStore {
             inner: Arc::new(Inner {
                 settings_path: None,
                 base,
+                env_layer,
                 bound_from_config: false,
                 use_polling: false,
                 tree: ArcSwap::from_pointee(ConfigTree::new()),
@@ -238,6 +245,38 @@ impl SettingsStore {
     /// settings.json's path; None for a test store.
     pub fn settings_path(&self) -> Option<&Path> {
         self.inner.settings_path.as_deref()
+    }
+
+    /// Octo settings keys (`Section:Key`) supplied via environment variables. Returns only key
+    /// names (never values) sorted deterministically, so backups can warn when a server relies on
+    /// `.env` or container environment overrides that are not stored in `settings.json`.
+    pub fn env_overridden_keys(&self) -> Vec<String> {
+        let mut keys = Vec::new();
+        for (path, value) in self.inner.env_layer.iter() {
+            let Some(value) = value else {
+                continue;
+            };
+            if value.trim().is_empty() {
+                continue;
+            }
+            let Some((section, rest)) = path.split_once(':') else {
+                continue;
+            };
+            if rest.is_empty() {
+                continue;
+            }
+            let canonical_section = AppSettings::SECTIONS
+                .iter()
+                .copied()
+                .chain(["Library", "YouTube"])
+                .find(|known| known.eq_ignore_ascii_case(section));
+            if let Some(canonical_section) = canonical_section {
+                keys.push(format!("{canonical_section}:{rest}"));
+            }
+        }
+        keys.sort_by_key(|k| k.to_ascii_lowercase());
+        keys.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        keys
     }
 
     /// Whether the value of `key` in use comes from outside settings.json: the environment (or

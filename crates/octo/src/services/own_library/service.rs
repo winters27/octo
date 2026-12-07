@@ -563,6 +563,16 @@ impl OwnLibraryService {
         self.scan.clone()
     }
 
+    /// The live SQLite store handle while Octo's own library is running.
+    pub fn live_store(&self) -> Option<Store> {
+        self.live.lock().store.clone()
+    }
+
+    /// Path of the own-library SQLite database file in the config folder.
+    pub fn db_path(&self) -> PathBuf {
+        self.config_dir.join(LIBRARY_DB)
+    }
+
     /// Placement gate parts handed to this service at construction.
     #[allow(dead_code)]
     pub(crate) fn gate_parts(&self) -> &GateParts {

@@ -55,6 +55,7 @@ use crate::services::cover_art::{
 use octo_media::cover::CoverArtService;
 
 use crate::services::apple::{AppleCatalog, ApplePace, PaceConfig, ServerStore};
+use crate::services::backup::{BackupRegistry, BackupSeams, BackupService, ScryptParams, StoreSource};
 use crate::services::charts::{AppleMusicPages, ChartCountryStore, ChartsWarmWorker, GenreNames};
 use crate::services::common::HeartGates;
 use crate::services::common::IAcquisitionActivity;
@@ -392,6 +393,9 @@ pub struct AppInner {
     /// `<config>/library.db` (`Store::path` names the live file); its loop is the "OwnLibrary" worker, and the host closes its
     /// store after the shutdown drain.
     pub own_library: Arc<OwnLibraryService>,
+    /// `BackupService`: on-box SQLite snapshots (`<config>/backups/`), encrypted backup downloads,
+    /// and staged startup restores (`<config>/pending-restore/`); its loop is the "BackupSnapshots" worker.
+    pub backup: Arc<BackupService>,
     /// `PreviewCopies`: whole copies of outside songs' previews, `<config>/preview-copies`.
     pub preview_copies: Arc<PreviewCopies>,
     /// `ConvertedCopies`: songs found online made in the format a client asks for,
@@ -3499,6 +3503,8 @@ pub struct TestServices {
     pub apple_catalog_base_url: Option<String>,
     /// The clock the crash report store reads (the system's when `None`), so a test moves time.
     pub crash_clock: Option<Clock>,
+    /// The clock the browse session store reads (the system's when `None`), so a test moves time.
+    pub browse_sessions_clock: Option<Clock>,
     /// The server's log file (a file beside the test's config folder when `None`).
     pub log_file: Option<crate::logging::LogFile>,
     /// The own library's seams (production's when `None`); a test that turns the library on
@@ -4636,6 +4642,31 @@ impl AppState {
             let own_library = own_library.clone();
             workers.register("OwnLibrary", move |stopping| own_library.clone().run(stopping));
         }
+        let backup_registry = Arc::new(BackupRegistry::with_defaults());
+        {
+            let lib = own_library.clone();
+            let fallback_path = own_library.db_path();
+            backup_registry.register_store(
+                "library",
+                crate::services::own_library::service::LIBRARY_DB,
+                StoreSource::Live {
+                    get_store: Arc::new(move || lib.live_store()),
+                    fallback_path,
+                },
+            );
+        }
+        let backup = BackupService::new(
+            config_dir.clone(),
+            settings.clone(),
+            backup_registry,
+            Clock::system(),
+        );
+        {
+            let backup = backup.clone();
+            workers.register("BackupSnapshots", move |stopping| {
+                backup.clone().run_snapshot_worker(stopping)
+            });
+        }
         acquisition.acquisition_tracker.use_stop(lifetime.clone());
         let inner = AppInner {
             settings_writer,
@@ -4688,6 +4719,7 @@ impl AppState {
             seek_runs: Default::default(),
             heard_samples: stores.heard_samples,
             own_library,
+            backup,
             keep_ready,
             directory_browser: stores.directory_browser,
             browse_sessions: stores.browse_sessions,
@@ -4917,6 +4949,12 @@ impl AppState {
                 .edit_written
                 .clone()
                 .unwrap_or_else(|| EditWritten::load(None)),
+            browse_sessions: match overrides.browse_sessions_clock.clone() {
+                Some(clock) => Arc::new(
+                    BrowseSessionStore::new(Some(config_dir.join("browse-sessions.json"))).with_clock(clock),
+                ),
+                None => stores.browse_sessions,
+            },
             ..stores
         };
         // The clients point at the real hosts but ask nothing until a test calls them, and
@@ -5285,6 +5323,31 @@ impl AppState {
                 .as_ref()
                 .map_or_else(Seams::real, |seams| seams()),
         ));
+        let backup_registry = Arc::new(BackupRegistry::with_defaults());
+        {
+            let lib = own_library.clone();
+            let fallback_path = own_library.db_path();
+            backup_registry.register_store(
+                "library",
+                crate::services::own_library::service::LIBRARY_DB,
+                StoreSource::Live {
+                    get_store: Arc::new(move || lib.live_store()),
+                    fallback_path,
+                },
+            );
+        }
+        #[cfg(test)]
+        let backup_kdf = ScryptParams::FAST_TEST;
+        #[cfg(not(test))]
+        let backup_kdf = ScryptParams::PRODUCTION;
+        let backup = BackupService::new_with(
+            config_dir.clone(),
+            settings.clone(),
+            backup_registry,
+            Clock::system(),
+            backup_kdf,
+            Arc::new(BackupSeams::default()),
+        );
         acquisition.acquisition_tracker.use_stop(lifetime.clone());
         let inner = AppInner {
             restart_tracker,
@@ -5335,6 +5398,7 @@ impl AppState {
             seek_runs: Default::default(),
             heard_samples: stores.heard_samples,
             own_library,
+            backup,
             keep_ready,
             directory_browser: stores.directory_browser,
             browse_sessions: stores.browse_sessions,

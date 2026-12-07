@@ -30,7 +30,7 @@ mod ticker;
 mod writer;
 
 pub use class::{FsClass, Mount, classify, mount_of, parse_mountinfo};
-pub use conn::{Migration, Schema};
+pub use conn::{Migration, Schema, snapshot_file};
 pub use fts::{fts5_external, fts5_rebuild};
 pub use holder::Holder;
 pub use host::{FileStamp, Identity, LockHandle, LockTry, RealHost, StoreHost};

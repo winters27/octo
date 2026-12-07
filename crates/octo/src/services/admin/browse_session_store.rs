@@ -16,6 +16,7 @@ use crate::services::state_file;
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Session {
     user: String,
+    created_at: DateTime<Utc>,
     expires: DateTime<Utc>,
     saved_expires: DateTime<Utc>,
     /// How far each use slides the expiry: 90 days, or an hour for the recovery code.
@@ -59,6 +60,13 @@ struct Saved {
     /// Left out for a dashboard session, so files written before kinds existed read the same.
     #[serde(skip_serializing_if = "SessionKind::is_admin")]
     kind: SessionKind,
+    /// When the session was first minted (used for recent sign-in checks); omitted on legacy files.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "datetime::utc_option"
+    )]
+    created_at: Option<DateTime<Utc>>,
 }
 
 impl Default for Saved {
@@ -68,6 +76,7 @@ impl Default for Saved {
             user: String::new(),
             expires: datetime::min_value(),
             kind: SessionKind::Admin,
+            created_at: None,
         }
     }
 }
@@ -139,6 +148,7 @@ impl BrowseSessionStore {
                                 saved.hash,
                                 Session {
                                     user: saved.user,
+                                    created_at: saved.created_at.unwrap_or_else(datetime::min_value),
                                     expires: saved.expires,
                                     saved_expires: saved.expires,
                                     lifetime: if saved.kind.is_admin() {
@@ -194,11 +204,13 @@ impl BrowseSessionStore {
     fn mint(&self, username: &str, lifetime: TimeDelta, persist: bool, kind: SessionKind) -> String {
         self.prune();
         let token = hex::encode_upper(rand::random::<[u8; 32]>());
-        let expires = self.clock.now() + lifetime;
+        let now = self.clock.now();
+        let expires = now + lifetime;
         self.sessions.lock().insert(
             Self::hash(&token),
             Session {
                 user: username.to_string(),
+                created_at: now,
                 expires,
                 saved_expires: expires,
                 lifetime,
@@ -260,6 +272,28 @@ impl BrowseSessionStore {
     /// and nothing else.
     pub fn navidrome_user_of(&self, token: Option<&str>) -> Option<String> {
         self.user_of(token).filter(|user| user != Self::RECOVERY_USER)
+    }
+
+    /// True when `token` names a valid, non-expired dashboard admin session (not a recovery-code
+    /// session) minted within `within` of the current clock time. Does not slide the expiry.
+    pub fn is_recent(&self, token: Option<&str>, within: TimeDelta) -> bool {
+        let Some(token) = token.filter(|t| !t.trim().is_empty()) else {
+            return false;
+        };
+        let key = Self::hash(token);
+        let now = self.clock.now();
+        let sessions = self.sessions.lock();
+        let Some(session) = sessions.get(&key) else {
+            return false;
+        };
+        if session.expires <= now || !session.kind.is_admin() || session.user == Self::RECOVERY_USER {
+            return false;
+        }
+        if session.created_at == datetime::min_value() {
+            return false;
+        }
+        let age = now - session.created_at;
+        age >= TimeDelta::zero() && age <= within
     }
 
     /// Forget a token: the browser's Sign out.
@@ -340,6 +374,7 @@ impl BrowseSessionStore {
                 user: s.user.clone(),
                 expires: s.expires,
                 kind: s.kind,
+                created_at: (s.created_at != datetime::min_value()).then_some(s.created_at),
             })
             .collect();
         if let Err(e) = state_file::save_atomic(path, &octo_core::json::to_string(&saved)) {
@@ -606,5 +641,47 @@ mod tests {
         assert_eq!(reloaded.revoke_family_user("winters"), 1);
         assert_eq!(reloaded.user_of(Some(&admin)).as_deref(), Some("winters"));
         assert!(reloaded.family_session_of(Some(&owner)).is_none());
+    }
+
+    #[test]
+    fn is_recent_enforces_window_and_rejects_recovery_and_legacy_sessions() {
+        let (_dir, path) = temp_file();
+        let start = Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
+        let now = Arc::new(Mutex::new(start));
+        let clock = {
+            let now = now.clone();
+            Clock::new(move || *now.lock())
+        };
+        let store = BrowseSessionStore::new(Some(&path)).with_clock(clock.clone());
+        let admin = store.create("admin");
+        let recovery = store.create_recovery();
+        let family = store.create_family("member", SessionKind::Member);
+        let window = TimeDelta::minutes(15);
+
+        assert!(store.is_recent(Some(&admin), window));
+        assert!(!store.is_recent(Some(&recovery), window));
+        assert!(!store.is_recent(Some(&family), window));
+        assert!(!store.is_recent(None, window));
+
+        *now.lock() = start + TimeDelta::minutes(14);
+        assert!(store.is_recent(Some(&admin), window));
+
+        *now.lock() = start + TimeDelta::minutes(15);
+        assert!(store.is_recent(Some(&admin), window));
+
+        *now.lock() = start + TimeDelta::minutes(15) + TimeDelta::seconds(1);
+        assert!(!store.is_recent(Some(&admin), window));
+
+        // Legacy sessions loaded without CreatedAt are never treated as recent.
+        let legacy_token = "LEGACYTOKEN";
+        let legacy_json = format!(
+            r#"[{{"Hash":"{}","User":"admin","Expires":"{}"}}]"#,
+            BrowseSessionStore::hash(legacy_token),
+            datetime::format_utc(&(Utc::now() + TimeDelta::days(30)))
+        );
+        std::fs::write(&path, legacy_json).expect("writes legacy file");
+        let reloaded = BrowseSessionStore::new(Some(&path)).with_clock(clock);
+        assert!(reloaded.validate(Some(legacy_token)));
+        assert!(!reloaded.is_recent(Some(legacy_token), window));
     }
 }

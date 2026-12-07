@@ -146,6 +146,8 @@ pub struct StoreStatus {
     pub fs_type: String,
     pub fs_class: Option<FsClass>,
     pub schema_version: u32,
+    /// When the current session upgraded an existing database (`stored > 0`), the prior schema version.
+    pub migrated_from: Option<u32>,
     /// The generation of the open file; 0 is the name the store was opened with.
     pub generation: u64,
     pub file_bytes: u64,
@@ -228,6 +230,7 @@ pub(crate) struct StatusFields {
     pub(crate) fs_type: String,
     pub(crate) fs_class: Option<FsClass>,
     pub(crate) schema_version: u32,
+    pub(crate) migrated_from: Option<u32>,
     pub(crate) generation: u64,
     pub(crate) file_bytes: u64,
     pub(crate) last_error: Option<String>,
@@ -555,6 +558,7 @@ impl Store {
             fs_type: fields.fs_type,
             fs_class: fields.fs_class,
             schema_version: fields.schema_version,
+            migrated_from: fields.migrated_from,
             generation: fields.generation,
             file_bytes: fields.file_bytes,
             last_error: fields.last_error,

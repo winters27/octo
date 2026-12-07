@@ -128,6 +128,25 @@ pub fn no_https_line(cause: &str) -> String {
 pub async fn run() -> anyhow::Result<()> {
     let log_file = logging::init();
     let settings_path = SettingsStore::default_settings_path();
+    if let Some(config_dir) = settings_path.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Some(result) = crate::services::backup::apply_pending_restore_if_ready(config_dir, None)
+    {
+        if result.ok {
+            info!(
+                target: "Program",
+                "Applied staged backup restore ({} databases, {} files); previous data kept in {}",
+                result.restored_databases,
+                result.restored_files,
+                result.before_restore_dir.as_deref().unwrap_or("before-restore")
+            );
+        } else {
+            error!(
+                target: "Program",
+                "Staged backup restore failed and was rolled back: {}",
+                result.error.as_deref().unwrap_or("unknown error")
+            );
+        }
+    }
     let store = SettingsStore::load(&settings_path);
     let gate = store.current().gate.clone();
     set_stop_drain_bound(gate.config_watchdog());

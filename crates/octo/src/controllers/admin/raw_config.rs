@@ -342,6 +342,9 @@ const CONFIG_SOURCE_KEYS: &[&str] = &[
     "Gate:JournalTickMs",
     "Gate:ConfigWatchdogMs",
     "Gate:PanicNoteWaitMs",
+    "Backup:SnapshotEnabled",
+    "Backup:SnapshotIntervalHours",
+    "Backup:KeepSnapshots",
 ];
 
 /// Whether a config-sources key names a secret: a password, an API key, a secret, a token
