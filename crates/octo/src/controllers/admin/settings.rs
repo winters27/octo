@@ -324,6 +324,10 @@ pub fn render(
                 "AcoustIdUserApiKey",
                 n_str(&mask_secret(Some(&soulseek.acoust_id_user_api_key))),
             ),
+            (
+                "PreferHigherResolution",
+                Node::Bool(soulseek.prefer_higher_resolution),
+            ),
         ]),
     );
     doc.insert(

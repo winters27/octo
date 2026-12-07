@@ -213,8 +213,8 @@ pub struct SoulseekDownloadService {
     slskd: SoulseekClient,
     rejected_peers: Arc<RejectedPeerRegistry>,
     verification: Arc<DownloadVerificationService>,
-    /// Deliberately captured at construction: the search ceilings, the preferred extension, the
-    /// minimum size and the per-peer timeout are restart-only settings.
+    /// Deliberately captured at construction: the search ceilings, the preferred extension,
+    /// prefer_higher_resolution, the minimum size and the per-peer timeout are restart-only settings.
     settings: SoulseekSettings,
     youtube: Arc<YouTubeResolver>,
     id_registry: Arc<ExternalIdRegistry>,
@@ -1500,7 +1500,8 @@ impl SoulseekDownloadService {
             &CandidateWant::new(title, expected_duration)
                 .strict(strict)
                 .album(album)
-                .artist(artist),
+                .artist(artist)
+                .prefer_higher_resolution(self.settings.prefer_higher_resolution),
             &self.settings.preferred_extension,
             self.settings.min_file_size_bytes,
             |h| candidate_allowed(h, Some(&self.rejected_peers), remembers, scope),
@@ -3763,14 +3764,21 @@ impl DownloadBackend for SoulseekDownloadService {
                 .map_err(client_error)?;
             let wanted_ext = normalize_extension(Some(&self.settings.preferred_extension), "");
             let remembers = self.verification.remembers_rejections();
-            let choice =
-                choose_album_folder(&hits, &wanted, tracks, &self.rejected_peers, remembers, |hit| {
+            let choice = choose_album_folder_with_quality(
+                &hits,
+                &wanted,
+                tracks,
+                &self.rejected_peers,
+                remembers,
+                self.settings.prefer_higher_resolution,
+                |hit| {
                     dotnet::eq_ignore_case(&hit.extension, &wanted_ext)
                     && hit.size >= self.settings.min_file_size_bytes
                     // A studio album is never taken from a live album's folder, nor from a remix or
                     // radio edit compilation's.
                     && !from_version_folder(&hit.filename, "", Some(&album.title), Some(&album.artist))
-                });
+                },
+            );
             let Some(choice) = choice else {
                 info!(
                     "Album '{}': no one folder covers enough of it; searching song by song",
@@ -3908,6 +3916,7 @@ pub fn candidate_allowed(
 /// The album folder to take. `usable` and a refusal for every song pass a file over for every
 /// track; a file refused for a track's own song never counts toward its folder for that track, so
 /// a folder is counted only by the files it can give.
+#[cfg(test)]
 pub(crate) fn choose_album_folder(
     hits: &[SoulseekFileHit],
     wanted: &[AlbumTrack],
@@ -3916,10 +3925,23 @@ pub(crate) fn choose_album_folder(
     remembers: bool,
     usable: impl Fn(&SoulseekFileHit) -> bool,
 ) -> Option<octo_core::soulseek::AlbumFolderChoice> {
+    choose_album_folder_with_quality(hits, wanted, tracks, rejected, remembers, false, usable)
+}
+
+pub(crate) fn choose_album_folder_with_quality(
+    hits: &[SoulseekFileHit],
+    wanted: &[AlbumTrack],
+    tracks: &[Song],
+    rejected: &RejectedPeerRegistry,
+    remembers: bool,
+    prefer_higher_resolution: bool,
+    usable: impl Fn(&SoulseekFileHit) -> bool,
+) -> Option<octo_core::soulseek::AlbumFolderChoice> {
     let scopes = track_scopes(tracks);
-    AlbumFolderPicker::choose_pairs(
+    AlbumFolderPicker::choose_pairs_with_quality(
         hits,
         wanted,
+        prefer_higher_resolution,
         |hit| candidate_allowed(hit, Some(rejected), remembers, None) && usable(hit),
         |track, hit| file_allowed(&scopes, rejected, remembers, track, hit),
     )

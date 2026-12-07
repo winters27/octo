@@ -695,3 +695,54 @@ fn the_artist_is_looked_for_in_the_name_and_two_folders_only() {
     assert!(!artist_missing(file, None));
     assert!(!artist_missing(file, Some("  ")));
 }
+
+#[test]
+fn prefer_higher_resolution_ranks_hi_res_above_unknown_and_cd_quality() {
+    let h24_192 = hit(Some(24), Some(192_000));
+    let h24_96 = hit(Some(24), Some(96_000));
+    let h24_44 = hit(Some(24), Some(44_100));
+    let unknown_96 = hit(None, Some(96_000));
+    let unknown = hit(None, None);
+    let cd_48 = hit(Some(16), Some(48_000));
+    let cd_44 = hit(Some(16), Some(44_100));
+
+    let order = [&h24_192, &h24_96, &h24_44, &unknown_96, &unknown, &cd_48, &cd_44];
+    for pair in order.windows(2) {
+        assert!(
+            quality_penalty_for(pair[0], true) < quality_penalty_for(pair[1], true),
+            "expected {:?}/{:?} < {:?}/{:?}",
+            pair[0].bit_depth,
+            pair[0].sample_rate,
+            pair[1].bit_depth,
+            pair[1].sample_rate,
+        );
+    }
+
+    assert!(
+        size_sort_key_for(40_000_000, Some("flac"), true) < size_sort_key_for(20_000_000, Some("flac"), true),
+        "with prefer_higher_resolution, larger lossless files win ties"
+    );
+    assert!(
+        size_sort_key_for(40_000_000, Some("flac"), false)
+            > size_sort_key_for(20_000_000, Some("flac"), false),
+        "default lossless tiebreak still favors smaller CD rips"
+    );
+
+    let mut hi_res = named(r"music\Queen\24-96\11 - Bohemian Rhapsody.flac", "flac", 5);
+    hi_res.bit_depth = Some(24);
+    hi_res.sample_rate = Some(96_000);
+    let mut cd = named(r"music\Rips\11 - Bohemian Rhapsody.flac", "flac", 0);
+    cd.bit_depth = Some(16);
+    cd.sample_rate = Some(44_100);
+    let hits = [cd.clone(), hi_res.clone()];
+    let picked = rank(
+        &hits,
+        &CandidateWant::new("Bohemian Rhapsody", Some(354))
+            .artist(Some("Queen"))
+            .prefer_higher_resolution(true),
+        "flac",
+        0,
+        |_| true,
+    );
+    assert_eq!(picked[0].filename, hi_res.filename);
+}

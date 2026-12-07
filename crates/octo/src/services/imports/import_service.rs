@@ -208,6 +208,12 @@ impl ImportService {
         self.trickle.clone()
     }
 
+    /// The persistent list store (tests).
+    #[cfg(test)]
+    pub(crate) fn store(&self) -> &Arc<ImportStore> {
+        &self.store
+    }
+
     fn now(&self) -> DateTime<Utc> {
         self.clock.lock().now()
     }
@@ -283,6 +289,43 @@ impl ImportService {
         })
     }
 
+    /// Re-read a public link list on the schedule even while neither keeping a Navidrome playlist
+    /// nor downloading missing songs.
+    pub fn set_auto_refresh(&self, user: &str, id: &str, on: bool) -> ImportActionResult {
+        let Some(list) = self.store.get(user, id) else {
+            return ImportActionResult::failed("There is no such list.");
+        };
+        if on && (!import_sources::can_refresh(&list.source) || list.source_ref.is_none()) {
+            return ImportActionResult::failed(
+                "Only lists imported from a public link can check for updates automatically.",
+            );
+        }
+        self.store.update(user, id, |l| l.auto_refresh = on);
+        let hours = self.settings.current().imports.refresh_hours;
+        if on {
+            if hours <= 0 {
+                return ImportActionResult::ok(
+                    "Automatic updates are on for this list, though scheduled checks are currently turned off in Import settings.",
+                );
+            }
+            return ImportActionResult::ok(format!(
+                "Octo will check this link for updates every {hours} {}.",
+                if hours == 1 { "hour" } else { "hours" }
+            ));
+        }
+        if list.keep_playlist || list.get_missing {
+            if hours <= 0 {
+                return ImportActionResult::ok(
+                    "Stopped the standalone update schedule; scheduled checks are currently turned off in Import settings.",
+                );
+            }
+            return ImportActionResult::ok(
+                "Stopped the standalone update schedule; Octo still checks this link while 'Keep as playlist' or 'Get missing songs' stays on.",
+            );
+        }
+        ImportActionResult::ok("Stopped checking this link automatically.")
+    }
+
     pub fn streaming_lists(&self, user: &str) -> Vec<ImportList> {
         if user.trim().is_empty() {
             return Vec::new();
@@ -344,6 +387,7 @@ impl ImportService {
             trickle: self.trickle_view(user, &jobs),
             library_problem: self.matcher.problem(),
             approval: self.approval_for(user),
+            refresh_hours: self.settings.current().imports.refresh_hours,
         }
     }
 
@@ -1198,7 +1242,7 @@ impl ImportService {
             .all()
             .into_iter()
             .filter(|list| {
-                (list.keep_playlist || list.get_missing)
+                (list.keep_playlist || list.get_missing || list.auto_refresh)
                     && !list.gone
                     && list.read_utc < stale
                     && list.source == import_sources::LINK
@@ -1284,6 +1328,7 @@ fn summary(list: &ImportList, jobs: &IndexMap<String, TrickleJob>) -> ListSummar
         },
         gone: list.gone,
         can_refresh: import_sources::can_refresh(&list.source),
+        auto_refresh: list.auto_refresh,
         read_utc: list.read_utc,
         matched_utc: list.matched_utc,
     }

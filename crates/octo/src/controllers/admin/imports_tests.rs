@@ -1179,3 +1179,79 @@ async fn the_import_card_says_the_pace_while_octos_own_key_checks_the_songs() {
         .json();
     assert!(page["overview"].get("acoustIdKey").is_none(), "{page}");
 }
+
+#[tokio::test]
+async fn auto_refresh_toggles_only_for_public_link_lists() {
+    let rig = rig().await;
+    let token = rig.sign_in("alice");
+    let auth = Rig::auth(&token);
+
+    let pasted = send(
+        &rig.app,
+        Method::POST,
+        "/api/admin/imports/text",
+        &auth,
+        Some(TWO_SONGS),
+    )
+    .await
+    .json();
+    let manual_id = pasted["listId"].as_str().unwrap();
+    let refused = send(
+        &rig.app,
+        Method::POST,
+        &format!("/api/admin/imports/lists/{manual_id}/auto-refresh"),
+        &auth,
+        Some(r#"{"on":true}"#),
+    )
+    .await
+    .json();
+    assert_eq!(refused["ok"], false);
+
+    rig.state
+        .imports
+        .store()
+        .save(crate::services::imports::ImportList {
+            id: "link-playlist-sp1".into(),
+            owner: "alice".into(),
+            name: "Daily Mix".into(),
+            source: crate::services::imports::import_models::import_sources::LINK.into(),
+            source_ref: Some("https://open.spotify.com/playlist/sp1".into()),
+            ..Default::default()
+        });
+    let on = send(
+        &rig.app,
+        Method::POST,
+        "/api/admin/imports/lists/link-playlist-sp1/auto-refresh",
+        &auth,
+        Some(r#"{"on":true}"#),
+    )
+    .await;
+    assert_eq!(on.status, StatusCode::OK, "{}", on.text());
+    assert_eq!(on.json()["ok"], true);
+    let detail = send(
+        &rig.app,
+        Method::GET,
+        "/api/admin/imports/lists/link-playlist-sp1",
+        &auth,
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(detail["list"]["autoRefresh"], true);
+
+    let off = get(
+        &rig.app,
+        "/rest/importAction.view?u=alice&t=good&s=salt&v=1.16.1&c=test&action=autoRefresh&id=link-playlist-sp1&on=false",
+    )
+    .await
+    .json();
+    assert_eq!(off["subsonic-response"]["importAction"]["ok"], true);
+    assert!(
+        !rig.state
+            .imports
+            .store()
+            .get("alice", "link-playlist-sp1")
+            .unwrap()
+            .auto_refresh
+    );
+}

@@ -1352,7 +1352,7 @@ async fn config_sources_masks_secrets_and_shows_lists() {
     // :FolderTemplateCompilations, Subsonic:DownloadOnPlayAfterSeconds beside
     // Subsonic:DownloadOnPlay, and Subsonic:YouTubeDownloadFormat beside Subsonic:DownloadSource,
     // then Metadata:LyricsBesideDownloads beside Metadata:FetchLyrics.
-    assert_eq!(rows.len(), 214);
+    assert_eq!(rows.len(), 215);
     assert!(!rows.iter().any(|r| {
         r["Key"]
             .as_str()
@@ -1387,6 +1387,8 @@ async fn config_sources_masks_secrets_and_shows_lists() {
     assert_eq!(rows[212]["Key"], "LibraryActions:ReviewSweepAutoReplacePreview");
     assert_eq!(rows[213]["Key"], "Notifications:NotifyMornyeCheck");
     assert_eq!(row("Notifications:NotifyMornyeCheck")["IsSecret"], false);
+    assert_eq!(rows[214]["Key"], "Soulseek:PreferHigherResolution");
+    assert_eq!(row("Soulseek:PreferHigherResolution")["IsSecret"], false);
     assert_eq!(row("Subsonic:FolderTemplate")["IsSecret"], false);
     assert_eq!(row("Subsonic:FolderTemplateSingles")["IsSecret"], false);
     assert_eq!(row("Subsonic:FolderTemplateCompilations")["IsSecret"], false);

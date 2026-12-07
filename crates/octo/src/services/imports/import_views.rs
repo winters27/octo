@@ -17,6 +17,8 @@ pub struct ImportOverview {
     /// Only for a family member whose missing songs wait for approval; absent for everyone else.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approval: Option<ApprovalView>,
+    /// Link refresh interval in hours (`Imports.RefreshHours`); 0 means scheduled link updates are off.
+    pub refresh_hours: i32,
 }
 
 /// A family member's lists fetch their missing songs only once `by` approves them.
@@ -56,6 +58,8 @@ pub struct ListSummary {
     pub partial: Option<String>,
     pub gone: bool,
     pub can_refresh: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_refresh: bool,
     #[serde(with = "datetime::utc")]
     pub read_utc: DateTime<Utc>,
     #[serde(with = "datetime::utc_option")]

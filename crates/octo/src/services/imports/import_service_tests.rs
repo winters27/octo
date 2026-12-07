@@ -1101,3 +1101,39 @@ async fn the_trickle_names_its_state_in_words() {
     assert_eq!(view["trickle"]["state"], "idle");
     assert_eq!(view["trickle"]["label"], "Nothing to fetch");
 }
+
+#[tokio::test]
+async fn a_streaming_snapshot_with_auto_refresh_updates_without_downloading_and_refuses_non_links() {
+    let rig = rig().await;
+    let added = rig
+        .service
+        .add_link("alice", &format!("https://open.spotify.com/playlist/{THEIRS}"))
+        .await
+        .unwrap();
+    let id = added.list_id.unwrap();
+    assert!(rig.service.set_streaming("alice", &id, true).ok);
+    let enabled = rig.service.set_auto_refresh("alice", &id, true);
+    assert!(enabled.ok, "{}", enabled.message);
+    assert!(rig.store.get("alice", &id).unwrap().auto_refresh);
+
+    let file = rig
+        .service
+        .add_text("alice", Some("Manual"), "Massive Attack - Teardrop")
+        .await;
+    let file_id = file.list_id.unwrap();
+    assert!(!rig.service.set_auto_refresh("alice", &file_id, true).ok);
+
+    let calls = rig.calls().await;
+    *rig.now.lock() += TimeDelta::days(7);
+    rig.service.loop_once().await.unwrap();
+    assert!(
+        rig.calls().await.len() > calls.len(),
+        "an opted-in streaming snapshot reads its link again on schedule"
+    );
+    let updated = rig.store.get("alice", &id).unwrap();
+    assert!(updated.auto_refresh, "re-reading keeps the auto-refresh choice");
+    assert!(updated.stream_without_downloading);
+    assert!(!updated.keep_playlist);
+    assert!(!updated.get_missing);
+    assert!(rig.queue.snapshot(None).is_empty());
+}

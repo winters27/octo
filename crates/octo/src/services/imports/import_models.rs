@@ -116,6 +116,10 @@ pub struct ImportList {
     /// other. Written only once it is true.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub family_approved: bool,
+    /// Re-read the source link on the schedule even when keeping a snapshot without downloading
+    /// missing songs or writing a Navidrome playlist.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_refresh: bool,
 }
 
 impl Default for ImportList {
@@ -141,6 +145,7 @@ impl Default for ImportList {
             get_missing: false,
             gone: false,
             family_approved: false,
+            auto_refresh: false,
         }
     }
 }

@@ -12423,15 +12423,54 @@ async function impFailure(response, fallback) {
   return refused;
 }
 
-// The three switches on each list row, by the name in their `data-imp-<kind>` attribute and in
-// the address they post to.
-const IMP_SWITCH_KINDS = ['stream', 'playlist', 'fetch'];
+// The switches on each list row, by the name in their `data-imp-<kind>` attribute and in the
+// address they post to. `auto-refresh` is drawn only on lists from a link.
+const IMP_SWITCH_KINDS = ['stream', 'playlist', 'fetch', 'auto-refresh'];
 
 // The cell of one list's switch as the lists are drawn now, or null.
 function impSwitchCell(id, kind) {
   const input = [...(impEl('imp-lists')?.querySelectorAll(`[data-imp-${kind}]`) ?? [])]
     .find(found => found.getAttribute(`data-imp-${kind}`) === id);
   return input?.closest('.imp-switch-cell') ?? null;
+}
+
+// The line under a list's Update automatically switch, or '' when the switch says it all. With
+// "Read lists again every" at 0 hours nothing is read on a schedule, so a list set to update (or
+// kept, which would update anyway) says so; otherwise a kept list says why it updates while off.
+// Written out, not only in a hover title, so touch screens see it too.
+function impAutoRefreshNote(list, on = Boolean(list.autoRefresh)) {
+  const kept = list.keepPlaylist || list.getMissing;
+  const hours = imp.view?.refreshHours;
+  if ((on || kept) && typeof hours === 'number' && hours <= 0) return 'Scheduled checks are off in Import settings';
+  if (on || !kept) return '';
+  return list.keepPlaylist ? 'Updates anyway while kept as a playlist' : 'Updates anyway while getting missing songs';
+}
+
+// Puts the note line of an Update automatically cell in step with `words`, after the switch.
+function impSetAutoRefreshNote(cell, words) {
+  let line = cell?.querySelector('.imp-switch-note');
+  if (!cell || (!line && !words)) return;
+  if (!words) { line.remove(); return; }
+  if (!line) {
+    line = document.createElement('span');
+    line.className = 'imp-switch-note';
+    cell.appendChild(line);
+  }
+  line.textContent = words;
+}
+
+// The Update automatically cell of one list row. Only a list from a link can be read again, so
+// a file, pasted or account list gets an empty cell instead of a switch that could only refuse.
+// A list kept as a playlist or getting its missing songs is read again anyway; its note says so.
+function impAutoRefreshCell(list) {
+  if (!list.canRefresh) return '<span class="imp-switch-cell imp-switch-none"></span>';
+  const on = Boolean(list.autoRefresh);
+  const anyway = !on && (list.keepPlaylist || list.getMissing);
+  const title = anyway ? 'Updates anyway while it is kept as a playlist or getting missing songs' : 'Update automatically';
+  const words = impAutoRefreshNote(list, on);
+  const note = words ? `<span class="imp-switch-note">${words}</span>` : '';
+  return `<span class="imp-switch-cell"><span class="imp-cell-label">Update automatically</span><label class="switch" title="${title}"><input type="checkbox" data-imp-auto-refresh="${esc(list.id)}" ${on ? 'checked' : ''}
+              aria-label="Update ${esc(list.name)} automatically when its link changes" /><span class="sw-track"></span><span class="sw-thumb"></span></label>${note}</span>`;
 }
 
 // Only TuneMyMusic's own https pages are opened from the guide.
@@ -12792,7 +12831,7 @@ function renderImportLists() {
   holder.innerHTML = `
     <div class="config-table">
       <div class="config-row config-row-head imp-row">
-        <span>List</span><span>In your library</span><span>Stream without downloading</span><span>Keep as playlist</span><span>Get missing songs</span><span></span>
+        <span>List</span><span>In your library</span><span>Stream without downloading</span><span>Keep as playlist</span><span>Get missing songs</span><span>Update automatically</span><span></span>
       </div>
       ${lists.map(list => {
         const total = list.total || list.have + list.missing + list.queued + list.downloading + list.done + list.notFound + list.skipped;
@@ -12820,6 +12859,7 @@ function renderImportLists() {
               aria-label="Keep ${esc(list.name)} as a Navidrome playlist" /><span class="sw-track"></span><span class="sw-thumb"></span></label></span>
             <span class="imp-switch-cell"><span class="imp-cell-label">Get missing songs</span><label class="switch" title="Get missing songs"><input type="checkbox" data-imp-fetch="${esc(list.id)}" ${list.getMissing ? 'checked' : ''}
               aria-label="Get the songs ${esc(list.name)} is missing" /><span class="sw-track"></span><span class="sw-thumb"></span></label></span>
+            ${impAutoRefreshCell(list)}
             <span class="imp-row-actions">
               ${list.canRefresh ? `<button type="button" class="btn btn-ghost" data-imp-refresh="${esc(list.id)}">Read again</button>` : ''}
               <button type="button" class="btn btn-ghost" data-imp-remove="${esc(list.id)}" aria-label="Remove ${esc(list.name)}">${icon('i-trash')}</button>
@@ -13058,17 +13098,18 @@ impEl('imp-lists')?.addEventListener('click', async event => {
   }
 });
 
-// A list's three switches each save on their own: the change is sent after a moment, the tick
-// or the reason shows beside that switch, and the lists are read again once it saved.
+// A list's switches each save on their own: the change is sent after a moment, the tick or the
+// reason shows beside that switch, and the lists are read again once it saved.
 impEl('imp-lists')?.addEventListener('change', event => {
-  const playlist = event.target.closest('[data-imp-playlist]');
-  const fetchSwitch = event.target.closest('[data-imp-fetch]');
-  const streamSwitch = event.target.closest('[data-imp-stream]');
-  const input = playlist ?? fetchSwitch ?? streamSwitch;
-  if (!input) return;
-  const id = input.dataset.impPlaylist ?? input.dataset.impFetch ?? input.dataset.impStream;
-  const kind = playlist ? 'playlist' : streamSwitch ? 'stream' : 'fetch';
+  const kind = IMP_SWITCH_KINDS.find(name => event.target.closest(`[data-imp-${name}]`));
+  if (!kind) return;
+  const input = event.target.closest(`[data-imp-${kind}]`);
+  const id = input.getAttribute(`data-imp-${kind}`);
   const cell = input.closest('.imp-switch-cell');
+  // Update automatically says at once when the schedule will not act on it, not only after saving.
+  const list = imp.view?.lists?.find(found => found.id === id) ?? {};
+  const noteFor = on => { if (kind === 'auto-refresh') impSetAutoRefreshNote(cell, impAutoRefreshNote(list, on)); };
+  noteFor(input.checked);
   saveInline(`import:${id}:${kind}`, {
     was: !input.checked,
     want: input.checked,
@@ -13080,13 +13121,13 @@ impEl('imp-lists')?.addEventListener('change', event => {
       });
       if (!response.ok) throw await impFailure(response, "Couldn't change that list. Try again in a moment.");
     },
-    restore: on => { input.checked = on; },
+    restore: on => { input.checked = on; noteFor(on); },
     row: cell,
     after: async () => {
       const mark = cell?.querySelector('.set-saved');
       await loadImports();
       const now = impSwitchCell(id, kind);
-      if (mark && now && now !== cell) now.insertBefore(mark, now.lastElementChild);
+      if (mark && now && now !== cell) now.insertBefore(mark, now.querySelector('.switch') ?? now.lastElementChild);
     },
   });
 });

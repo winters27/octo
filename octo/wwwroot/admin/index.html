@@ -2396,6 +2396,14 @@
               </div>
               <input class="set-input" id="f-slskd-ext" name="Soulseek.PreferredExtension" placeholder="flac" data-restart="true" data-restart-label="Soulseek preferred extension" />
             </div>
+            <div class="set-row">
+              <div class="set-info">
+                <label class="set-info-t" for="f-slskd-hires">Prefer higher-resolution audio</label>
+                <div class="set-info-d">Off favors CD quality (16-bit, 44.1 kHz): quicker downloads and smaller files. On favors 24-bit and higher sample rates.</div>
+                <div class="set-info-more">When a peer does not say what quality a file is, on picks the larger file. If no higher-resolution copy is out there, Octo takes CD quality as usual.</div>
+              </div>
+              <label class="switch"><input type="checkbox" id="f-slskd-hires" name="Soulseek.PreferHigherResolution" data-restart="true" data-restart-label="Prefer higher-resolution audio" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+            </div>
           </form>
         </details>
 
@@ -2821,6 +2829,7 @@
               <li><strong>Stream without downloading:</strong> a playlist in Octo, missing songs played from YouTube.</li>
               <li><strong>Keep as playlist:</strong> a Navidrome playlist of the songs you have.</li>
               <li><strong>Get missing songs:</strong> downloads the rest, a few an hour.</li>
+              <li><strong>Update automatically:</strong> lists from a link pick up songs added to them later.</li>
             </ul>
           </div>
           <div class="set-card imp-card imp-lists-card">
@@ -2868,7 +2877,7 @@
             <div class="set-row">
               <div class="set-info">
                 <div class="set-info-t">Read lists again every <span class="set-opt">hours</span></div>
-                <div class="set-info-d">Only lists from a link that are kept as a playlist or getting their missing songs, so new songs reach them. Streamed lists are not read again by themselves. 0 reads them only when you ask.</div>
+                <div class="set-info-d">Only lists from a link that update automatically, are kept as a playlist or are getting their missing songs, so new songs reach them. 0 reads them only when you ask.</div>
               </div>
               <input class="set-input imp-num" name="Imports.RefreshHours" type="number" min="0" max="168" step="1" />
             </div>

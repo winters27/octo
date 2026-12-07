@@ -19,7 +19,7 @@ pub struct RestartTracker {
 impl RestartTracker {
     /// Keys whose consumers capture the value when they are constructed. Keep in step with the
     /// dashboard's data-restart markers, which name the same settings as "Section.Key".
-    pub const KEYS: [&'static str; 16] = [
+    pub const KEYS: [&'static str; 17] = [
         "Library:DownloadPath", // BaseDownloadService, LocalLibraryService, PlaylistSyncService
         "YouTube:ShimUrl",      // YouTubeResolver
         "Subsonic:Url",         // live in most places; a restart is still the safe advice
@@ -33,6 +33,7 @@ impl RestartTracker {
         "Soulseek:DownloadTimeoutSeconds",
         "Soulseek:MinFileSizeBytes",
         "Soulseek:PreferredExtension",
+        "Soulseek:PreferHigherResolution",
         "LibraryActions:Enabled", // the playlist worker decides once, at start
         "LibraryActions:PlaylistsEnabled",
         "LibraryActions:PollIntervalSeconds",
