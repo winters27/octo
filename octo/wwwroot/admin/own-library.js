@@ -43,20 +43,23 @@
   function waitingDetailsHtml(waiting) {
     if (!waiting || !(waiting.total > 0)) return '';
     const rows = (waiting.targets || []).map(target => {
-      const parts = [
+      const status = [
         target.count > 0 ? `${target.count} waiting` : '',
         target.closedFor || '',
-        target.line || '',
-      ].filter(Boolean).join(', ');
-      return `<li><span class="own-library-path">${esc(target.label)}</span>`
-        + (parts ? `<span class="own-library-why">${esc(parts)}</span>` : '')
+      ].filter(Boolean).join(' · ');
+      return `<li><span class="own-library-waiting-summary-k">${esc(target.label)}</span>`
+        + `<span class="own-library-waiting-summary-v">${esc(status || 'Waiting')}</span>`
         + '</li>';
     });
-    for (const origin of waiting.origins || []) {
-      rows.push(`<li><span class="own-library-path">${esc(origin.count)} ${esc(origin.label)}</span></li>`);
+    if ((waiting.origins || []).length) {
+      const breakdown = waiting.origins.map(o => `${o.count} ${o.label}`).join(', ');
+      rows.push(
+        `<li><span class="own-library-waiting-summary-k">Queued work</span>`
+        + `<span class="own-library-waiting-summary-v">${esc(breakdown)}</span></li>`
+      );
     }
-    return `<ul class="own-library-report-list own-library-waiting-summary-list">${rows.join('')}</ul>`
-      + '<p class="own-library-report-more own-library-waiting-note">Octo retries automatically as soon as each folder answers.</p>';
+    return `<ul class="own-library-waiting-summary-list">${rows.join('')}</ul>`
+      + '<p class="own-library-waiting-note">Octo retries automatically as soon as each folder answers.</p>';
   }
 
   function waitingHtml(waiting, waitingOpen = false) {

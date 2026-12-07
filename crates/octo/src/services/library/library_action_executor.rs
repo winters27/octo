@@ -1505,10 +1505,13 @@ impl LibraryActionExecutor {
                 let answer = self.await_http_answer(unlocked, &mut live, remaining).await;
                 let waiting_target = match &answer {
                     ActionAnswer::Pending { action_id, .. } => {
-                        match self.journal.query(Query::Entry(action_id.clone())) {
+                        let recorded = match self.journal.query(Query::Entry(action_id.clone())) {
                             Answer::Entry(Some(entry)) => entry.waiting_for_folder.map(root_to_target),
                             _ => None,
-                        }
+                        };
+                        recorded.or_else(|| {
+                            (!self.settings.current().family.enabled).then_some(Target::MusicRoot)
+                        })
                     }
                     _ => None,
                 };
