@@ -657,10 +657,20 @@ test('subsonic avoids lossy-to-lossy transcoding and PWA manifest + SW obey zero
 });
 
 test('Afterglow visual polish invariants stay enforced across mobile, Daylight, OLED, EQ, and Signal Path', () => {
-  // Mobile dock uses theme tokens instead of hardcoded dark background
+  // Mobile dock uses theme tokens and inset progress pill strictly >= border-radius (18px)
   const mobileBlock = playerCss.slice(playerCss.indexOf('@media (max-width: 768px)'));
   assert.match(mobileBlock, /\.dock\s*\{[^}]*background:\s*var\(--dock-bg\)/);
-  assert.match(mobileBlock, /\.dock-mobile-progress\s*\{[^}]*background:\s*var\(--rim\)/);
+  assert.match(mobileBlock, /\.dock\s*\{[^}]*border-radius:\s*18px/);
+  assert.match(mobileBlock, /\.dock-mobile-progress\s*\{[^}]*left:\s*18px;[^}]*right:\s*18px;[^}]*bottom:\s*5px;[^}]*background:\s*var\(--rim\)/);
+
+  // Desktop chrome overhaul: clean brand mark without circle cage, symmetric two-tier sidebar footer, artwork-reactive dock wash
+  assert.doesNotMatch(playerCss, /\.brand-logo\s*\{[^}]*border-radius:\s*50%/);
+  assert.match(indexHtml, /class="sidebar-foot-actions"/);
+  assert.match(indexHtml, /class="sidebar-account"/);
+  assert.match(indexHtml, /id="sidebar-avatar"/);
+  assert.match(playerCss, /\.dock::before\s*\{[^}]*var\(--glow-1\)/);
+  assert.match(playerCss, /\.settings-shell\s*\{[^}]*grid-template-columns:\s*208px/);
+  assert.match(playerCss, /\.settings-select\s*\{[^}]*min-width:\s*228px/);
 
   // 10-band EQ sliders use absolute 50%/50% centering before -90deg rotation
   assert.match(playerCss, /\.eq-slider-slot\s*\{[^}]*position:\s*relative/);

@@ -2313,7 +2313,13 @@
       $('app-shell').hidden = false;
       $('player-dock').hidden = false;
       $('mobile-tabs').hidden = false;
-      $('sidebar-user').textContent = client.getSession()?.username || 'Listener';
+      const username = (client.getSession()?.username || 'Listener').trim() || 'Listener';
+      const userEl = $('sidebar-user');
+      if (userEl) userEl.textContent = username;
+      const avatarEl = $('sidebar-avatar');
+      if (avatarEl) avatarEl.textContent = username.charAt(0).toUpperCase();
+      const roleEl = $('sidebar-role');
+      if (roleEl) roleEl.textContent = 'Listener';
       renderPlayerChrome(engine.getSnapshot());
     }
 
@@ -2326,6 +2332,8 @@
       ui.userProfile = prof;
       const adminLink = $('sidebar-admin-link');
       if (adminLink) adminLink.hidden = prof.adminRole === false;
+      const roleEl = $('sidebar-role');
+      if (roleEl) roleEl.textContent = prof.adminRole === false ? 'Listener' : 'Owner';
       const immShare = $('imm-share');
       if (immShare) immShare.hidden = prof.shareRole === false;
     }

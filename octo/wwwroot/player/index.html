@@ -114,10 +114,7 @@
     <aside class="sidebar" aria-label="Library navigation">
       <div class="brand">
         <img src="/Assets/octo_logo.png" alt="" class="brand-logo" onerror="this.hidden=true" />
-        <div class="brand-text">
-          <div class="brand-name">Octo</div>
-          <div class="brand-sub" id="sidebar-user">Web Player</div>
-        </div>
+        <span class="brand-name">Octo</span>
       </div>
 
       <nav class="nav-list">
@@ -158,18 +155,28 @@
       </div>
 
       <div class="sidebar-foot">
-        <button type="button" class="foot-link" id="btn-open-settings" title="Settings (,)">
-          <svg class="ic" aria-hidden="true"><use href="#pi-gear"/></svg>
-          <span>Settings</span>
-        </button>
-        <a class="foot-link" id="sidebar-admin-link" href="/admin">
-          <svg class="ic" aria-hidden="true"><use href="#pi-sliders"/></svg>
-          <span>Admin</span>
-        </a>
-        <button type="button" class="foot-link" id="btn-sign-out" title="Sign out">
-          <svg class="ic" aria-hidden="true"><use href="#pi-signout"/></svg>
-          <span>Sign out</span>
-        </button>
+        <div class="sidebar-foot-actions" id="sidebar-foot-actions">
+          <button type="button" class="foot-link" id="btn-open-settings" title="Settings (,)">
+            <svg class="ic" aria-hidden="true"><use href="#pi-gear"/></svg>
+            <span>Settings</span>
+          </button>
+          <a class="foot-link" id="sidebar-admin-link" href="/admin">
+            <svg class="ic" aria-hidden="true"><use href="#pi-sliders"/></svg>
+            <span>Admin</span>
+          </a>
+        </div>
+        <div class="sidebar-account" id="sidebar-account">
+          <div class="sidebar-account-id">
+            <span class="sidebar-avatar" id="sidebar-avatar" aria-hidden="true">O</span>
+            <div class="sidebar-account-meta">
+              <div class="sidebar-account-name" id="sidebar-user">Listener</div>
+              <div class="sidebar-account-role" id="sidebar-role">Listener</div>
+            </div>
+          </div>
+          <button type="button" class="sidebar-signout" id="btn-sign-out" aria-label="Sign out" title="Sign out">
+            <svg class="ic" aria-hidden="true"><use href="#pi-signout"/></svg>
+          </button>
+        </div>
       </div>
     </aside>
 
@@ -260,6 +267,7 @@
         <span class="sp-dot" id="dock-signal-dot" hidden aria-hidden="true"></span>
         <span id="dock-quality-label">Original</span>
       </button>
+      <span class="dock-divider" aria-hidden="true"></span>
       <button type="button" class="icon-btn" id="dock-lyrics-btn" aria-label="Now Playing and Lyrics" title="Now Playing &amp; Lyrics (F)">
         <svg class="ic" aria-hidden="true"><use href="#pi-lyrics"/></svg>
       </button>
