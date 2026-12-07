@@ -122,13 +122,14 @@
 
   function renderKpiTiles(items) {
     return items
-      .map(
-        (item) => `<div class="mig-kpi">
+      .map((item) => {
+        const isZero = String(item.value ?? '').trim() === '0';
+        return `<div class="mig-kpi${isZero ? ' is-zero' : ''}">
           <div class="mig-kpi-label">${esc(item.label)}</div>
           <div class="mig-kpi-val">${esc(item.value)}</div>
           <div class="mig-kpi-sub">${esc(item.sub)}</div>
-        </div>`
-      )
+        </div>`;
+      })
       .join('');
   }
 
@@ -633,6 +634,7 @@
       uploadedFiles: [], // [{ name, size, contentBase64 }]
       preview: null,
       report: null,
+      hybridData: null,
       acquireMissing: false,
       hybridStream: true,
     };
@@ -641,6 +643,15 @@
       if (!errorEl) return;
       errorEl.textContent = msg || '';
       errorEl.hidden = !msg;
+    }
+
+    function syncHybridStripVisibility() {
+      if (!hybridStripEl) return;
+      const owned = Number(hState.hybridData?.ownedCount || 0);
+      const streaming = Number(hState.hybridData?.streamingCount || 0);
+      const total = owned + streaming;
+      // Hide the upgrade progress strip while Step 4 celebration is shown so the hero + Open Web Player CTA stay above the fold.
+      hybridStripEl.hidden = total <= 0 || hState.step === 4;
     }
 
     function setHubStep(n) {
@@ -655,9 +666,17 @@
         p.classList.toggle('is-active', stepNum === n);
         p.classList.toggle('is-done', stepNum < n);
       });
+      syncHybridStripVisibility();
+      if (n > 1 && typeof hubEl.getBoundingClientRect === 'function' && typeof hubEl.scrollIntoView === 'function') {
+        const rect = hubEl.getBoundingClientRect();
+        if (rect && rect.top < 120) {
+          hubEl.scrollIntoView({ block: 'start', behavior: 'smooth' });
+        }
+      }
     }
 
     function renderHybridStrip(hybrid) {
+      hState.hybridData = hybrid || null;
       if (!hybridStripEl) return;
       const owned = Number(hybrid?.ownedCount || 0);
       const streaming = Number(hybrid?.streamingCount || 0);
@@ -666,10 +685,10 @@
         hybridStripEl.hidden = true;
         return;
       }
-      hybridStripEl.hidden = false;
+      syncHybridStripVisibility();
       const ownedPct = Math.round((owned / total) * 100);
       if (hybridMetaEl) {
-        hybridMetaEl.textContent = `${fmtNum(owned)} / ${fmtNum(total)} Owned (${ownedPct}%) · ${fmtNum(streaming)} Streaming`;
+        hybridMetaEl.textContent = `${fmtNum(owned)} of ${fmtNum(total)} streaming tracks upgraded to local files · ${fmtNum(streaming)} still streaming`;
       }
       if (hybridOwnedBar) hybridOwnedBar.style.width = `${ownedPct}%`;
       if (hybridStreamBar) hybridStreamBar.style.width = `${100 - ownedPct}%`;
@@ -683,8 +702,8 @@
         { key: 'history', title: 'Listening history & playlist files' },
       ];
       groupsEl.innerHTML = groups.map((g) => {
-        const cards = hState.sources
-          .filter((s) => s.group === g.key)
+        const groupSources = hState.sources.filter((s) => s.group === g.key);
+        const cards = groupSources
           .map((s) => `
             <button type="button" class="mig-source-card" data-pick-source="${esc(s.kind)}" style="--brand-accent:${esc(s.brandAccent || 'var(--accent)')}">
               <div class="mig-source-top">
@@ -696,7 +715,7 @@
               </div>
             </button>`)
           .join('');
-        return `<div class="mig-group"><h4 class="mig-group-title">${esc(g.title)}</h4><div class="mig-source-grid">${cards}</div></div>`;
+        return `<div class="mig-group"><h4 class="mig-group-title">${esc(g.title)}</h4><div class="mig-source-grid" data-count="${groupSources.length}">${cards}</div></div>`;
       }).join('');
     }
 
@@ -772,7 +791,10 @@
               ${s.kind === 'plex' || s.kind === 'jellyfin' || s.kind === 'emby' ? `
                 <div class="mig-field">
                   <label class="mig-label" for="umig-api-token">${s.kind === 'plex' ? 'X-Plex-Token' : 'API Key'}</label>
-                  <input class="set-input" id="umig-api-token" type="password" autocomplete="off" placeholder="Paste your token or API key" />
+                  <div class="mig-secret-wrap">
+                    <input class="set-input" id="umig-api-token" type="password" autocomplete="off" placeholder="Paste your token or API key" />
+                    <button type="button" class="mig-secret-toggle" data-target="umig-api-token" aria-pressed="false">Show</button>
+                  </div>
                 </div>` : ''}
               ${s.kind === 'open-subsonic' || s.kind === 'listen-brainz' ? `
                 <div class="mig-field-grid">
@@ -783,7 +805,10 @@
                   ${s.kind === 'open-subsonic' ? `
                     <div class="mig-field">
                       <label class="mig-label" for="umig-password">Password</label>
-                      <input class="set-input" id="umig-password" type="password" autocomplete="off" placeholder="Password" />
+                      <div class="mig-secret-wrap">
+                        <input class="set-input" id="umig-password" type="password" autocomplete="off" placeholder="Password" />
+                        <button type="button" class="mig-secret-toggle" data-target="umig-password" aria-pressed="false">Show</button>
+                      </div>
                     </div>` : ''}
                 </div>` : ''}
               <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
@@ -800,6 +825,9 @@
             ${showFile ? `
               <label class="mig-dropzone" id="umig-dropzone">
                 <input type="file" id="umig-file-input" multiple hidden accept=".zip,.xml,.plist,.json,.jsonl,.csv,.m3u,.m3u8,.pls,.xspf,.txt" />
+                <span class="mig-dropzone-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                </span>
                 <div class="mig-dropzone-title">Drop exported files here or click to browse</div>
                 <div class="mig-dropzone-sub">Supports ZIP, Library.xml, TuneMyMusic / Soundiiz CSV, JSON, M3U8, PLS, XSPF, and TXT (up to 64 MB)</div>
               </label>
@@ -850,7 +878,7 @@
       const box = doc.getElementById('umig-file-chips');
       if (!box) return;
       box.innerHTML = hState.uploadedFiles
-        .map((f, i) => `<span class="mig-file-chip"><span>${esc(f.name)} (${esc(fmtBytes(f.size))})</span><button type="button" data-rm-file="${i}" aria-label="Remove file">&times;</button></span>`)
+        .map((f, i) => `<span class="mig-file-chip"><span class="mig-file-dot" aria-hidden="true"></span><span>${esc(f.name)} (${esc(fmtBytes(f.size))})</span><button type="button" data-rm-file="${i}" aria-label="Remove file">&times;</button></span>`)
         .join('');
     }
 
@@ -905,11 +933,19 @@
               <div class="mig-group-title">Zero-Wait Onboarding (0 local files needed)</div>
               <div class="mig-onboard-grid">
                 <button type="button" class="mig-onboard-card${!hState.acquireMissing ? ' is-selected' : ''}" data-onboard-choice="stream">
-                  <div class="mig-onboard-title">Stream Immediately (Instant, 0 disk space)</div>
+                  <span class="mig-onboard-radio" aria-hidden="true"></span>
+                  <div class="mig-onboard-head">
+                    <div class="mig-onboard-title">Stream Immediately</div>
+                    <span class="mig-onboard-tag">Instant · 0 disk</span>
+                  </div>
                   <div class="mig-onboard-desc">Every playlist and Liked Song plays right away via Octo's YouTube streaming layer. Nothing downloads until you heart a track.</div>
                 </button>
                 <button type="button" class="mig-onboard-card${hState.acquireMissing ? ' is-selected' : ''}" data-onboard-choice="hybrid-acquire">
-                  <div class="mig-onboard-title">Stream Now + Gradually Build My Owned Library</div>
+                  <span class="mig-onboard-radio" aria-hidden="true"></span>
+                  <div class="mig-onboard-head">
+                    <div class="mig-onboard-title">Stream Now + Gradually Build My Owned Library</div>
+                    <span class="mig-onboard-tag">Recommended</span>
+                  </div>
                   <div class="mig-onboard-desc" id="umig-onboard-acquire-desc">Play everything today via YouTube while Octo gently acquires all ${fmtNum(notOwnedCount)} tracks (~${estHours}h at ${p.tricklePerHour}/hr) and upgrades each entry to local FLAC in place.</div>
                 </button>
               </div>
@@ -976,6 +1012,11 @@
           </div>`
         : '';
 
+      const matchedCount = Number(ms.matchedTotal || 0);
+      const matchedBadgeHtml = p.onboardingMode === 'streaming_zero_local' && matchedCount === 0
+        ? `<span class="mig-badge" id="umig-matched-badge">Zero-Wait ready · ${fmtNum(ms.total)} tracks</span>`
+        : `<span class="mig-badge${matchedCount > 0 ? ' ok' : ''}" id="umig-matched-badge">Matched ${fmtNum(matchedCount)} / ${fmtNum(ms.total)} in ${fmtNum(ms.elapsedMs)} ms</span>`;
+
       step3El.innerHTML = `
         <div class="mig-review-head">
           <div style="display:flex;align-items:center;gap:12px">
@@ -983,7 +1024,7 @@
             <div>
               <div style="font-size:15px;font-weight:650;color:var(--ink)">${esc(p.sourceLabel)}</div>
               <div class="mig-review-badges" style="margin-top:4px">
-                <span class="mig-badge ok" id="umig-matched-badge">Matched ${fmtNum(ms.matchedTotal)} / ${fmtNum(ms.total)} in ${fmtNum(ms.elapsedMs)} ms</span>
+                ${matchedBadgeHtml}
                 ${notOwnedCount > 0 ? `<span class="mig-badge" id="umig-not-owned-badge">${fmtNum(notOwnedCount)} streaming / missing</span>` : ''}
               </div>
             </div>
@@ -1003,6 +1044,9 @@
           </div>
         </div>
 
+        ${onboardingHtml}
+        ${ambigReviewHtml}
+
         <div class="mig-kpi-grid">${renderKpiTiles(summarizeUniversalPreviewKpis(p))}</div>
 
         ${(p.warnings || []).length ? `
@@ -1010,9 +1054,6 @@
             <div class="mig-warn-head"><svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg><span>Notes before importing</span></div>
             <ul class="mig-bullet-list">${p.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>
           </div>` : ''}
-
-        ${onboardingHtml}
-        ${ambigReviewHtml}
 
         ${(p.playlists || []).length ? `
           <div class="mig-group">
@@ -1039,20 +1080,25 @@
             </select>
           </div>` : ''}
 
-        <div class="mig-switch-row">
-          <div class="mig-switch-text">
-            <div class="mig-switch-title">Merge into existing playlists</div>
-            <div class="mig-switch-desc">Appends newly matched tracks to same-name playlists instead of creating duplicates.</div>
+        <details class="mig-disclosure">
+          <summary>Merge &amp; safety options (defaults: merge playlists, keep highest plays)</summary>
+          <div class="mig-disclosure-body">
+            <div class="mig-switch-row">
+              <div class="mig-switch-text">
+                <div class="mig-switch-title">Merge into existing playlists</div>
+                <div class="mig-switch-desc">Appends newly matched tracks to same-name playlists instead of creating duplicates.</div>
+              </div>
+              <label class="switch"><input type="checkbox" id="umig-merge-pl" checked /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+            </div>
+            <div class="mig-switch-row">
+              <div class="mig-switch-text">
+                <div class="mig-switch-title">Keep highest play count &amp; preserve existing ratings</div>
+                <div class="mig-switch-desc">Safely merges listening history without overwriting ratings you already set in Octo.</div>
+              </div>
+              <label class="switch"><input type="checkbox" id="umig-keep-best" checked /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+            </div>
           </div>
-          <label class="switch"><input type="checkbox" id="umig-merge-pl" checked /><span class="sw-track"></span><span class="sw-thumb"></span></label>
-        </div>
-        <div class="mig-switch-row">
-          <div class="mig-switch-text">
-            <div class="mig-switch-title">Keep highest play count &amp; preserve existing ratings</div>
-            <div class="mig-switch-desc">Safely merges listening history without overwriting ratings you already set in Octo.</div>
-          </div>
-          <label class="switch"><input type="checkbox" id="umig-keep-best" checked /><span class="sw-track"></span><span class="sw-thumb"></span></label>
-        </div>
+        </details>
         ${switchModeHtml}
 
         <div class="mig-actions">
@@ -1077,7 +1123,9 @@
         <div class="mig-done-banner${hasErrors ? ' is-warn' : ''}">
           <div class="mig-done-head">
             <div class="mig-done-title">
-              <svg class="icon" aria-hidden="true"><use href="#${hasErrors ? 'i-warning' : 'i-check-circle'}"/></svg>
+              <span class="mig-done-medallion" aria-hidden="true">
+                <svg class="icon" aria-hidden="true"><use href="#${hasErrors ? 'i-warning' : 'i-check-circle'}"/></svg>
+              </span>
               <span>${esc(headline)}</span>
             </div>
             <div class="mig-review-badges">
@@ -1087,6 +1135,13 @@
             </div>
           </div>
           <p class="mig-done-text">Imported for account <strong>${esc(r.targetUsername)}</strong>. ${(r.notes || []).map((n) => esc(n)).join(' ')}</p>
+          <div class="mig-done-cta-row">
+            <div class="mig-actions-group">
+              <a class="btn btn-primary" href="/player/" target="_blank" rel="noopener">Open Web Player</a>
+              <button type="button" class="btn btn-ghost btn-sm" id="umig-import-another">Import another source</button>
+              ${r.unmatchedCount > 0 ? `<button type="button" class="btn btn-ghost btn-sm" id="umig-download-csv" data-umig-csv-job="${esc(r.jobId)}">Download unmatched.csv</button>` : ''}
+            </div>
+          </div>
         </div>
 
         <div class="mig-kpi-grid">${renderKpiTiles(summarizeUniversalReportKpis(r))}</div>
@@ -1095,17 +1150,7 @@
           <div class="mig-warn-box">
             <div class="mig-warn-head"><svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg><span>Skipped items</span></div>
             <ul class="mig-bullet-list">${(r.itemErrors || []).map((e) => `<li><strong>${esc(e.itemLabel)}</strong> (${esc(e.phase)}): ${esc(e.errorMessage)}</li>`).join('')}</ul>
-          </div>` : ''}
-
-        <div class="mig-actions">
-          <div class="mig-actions-group">
-            <button type="button" class="btn btn-ghost btn-sm" id="umig-import-another">Import another source</button>
-            ${r.unmatchedCount > 0 ? `<button type="button" class="btn btn-ghost btn-sm" id="umig-download-csv" data-umig-csv-job="${esc(r.jobId)}">Download unmatched.csv</button>` : ''}
-          </div>
-          <div class="mig-actions-group">
-            <a class="btn btn-primary" href="/player/" target="_blank" rel="noopener">Open Web Player</a>
-          </div>
-        </div>`;
+          </div>` : ''}`;
     }
 
     async function loadSourcesAndProgress() {
@@ -1278,6 +1323,17 @@
     }
 
     hubEl.addEventListener('click', (ev) => {
+      const secretToggle = ev.target.closest('.mig-secret-toggle[data-target]');
+      if (secretToggle) {
+        const target = doc.getElementById(secretToggle.getAttribute('data-target'));
+        if (target) {
+          const showing = target.type === 'text';
+          target.type = showing ? 'password' : 'text';
+          secretToggle.textContent = showing ? 'Show' : 'Hide';
+          secretToggle.setAttribute('aria-pressed', String(!showing));
+        }
+        return;
+      }
       const pick = ev.target.closest('[data-pick-source]');
       if (pick) {
         const src = hState.sources.find((s) => s.kind === pick.dataset.pickSource);
@@ -1384,7 +1440,10 @@
 
       const matchedBadge = doc.getElementById('umig-matched-badge');
       if (matchedBadge) {
-        matchedBadge.textContent = `Matched ${fmtNum(matched)} / ${fmtNum(ms.total)} in ${fmtNum(ms.elapsedMs)} ms`;
+        matchedBadge.classList?.toggle?.('ok', matched > 0);
+        matchedBadge.textContent = p.onboardingMode === 'streaming_zero_local' && matched === 0
+          ? `Zero-Wait ready · ${fmtNum(ms.total)} tracks`
+          : `Matched ${fmtNum(matched)} / ${fmtNum(ms.total)} in ${fmtNum(ms.elapsedMs)} ms`;
       }
       const notOwnedBadge = doc.getElementById('umig-not-owned-badge');
       if (notOwnedBadge) {

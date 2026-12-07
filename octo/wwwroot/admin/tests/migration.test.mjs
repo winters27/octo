@@ -347,6 +347,13 @@ test('Universal Move to Octo hub ships all 13 local SVG brand marks with zero ex
   assert.doesNotMatch(migrationSrc, /\u2014/);
   assert.doesNotMatch(migCss, /\u2014/);
   assert.match(migCss, /\.mig-done-banner\.is-warn\s+\.mig-done-title\s+\.icon\s*\{[^}]*color:\s*var\(--warn\)/);
+  assert.doesNotMatch(migCss, /var\(--surface-1\)/);
+  assert.match(migCss, /grid-template-columns:\s*repeat\(5,\s*minmax\(0,\s*1fr\)\)/);
+  assert.match(migCss, /@media\s*\(hover:\s*hover\)/);
+  assert.match(migCss, /#move-to-octo-hub\s+\.set-input::placeholder/);
+  assert.match(indexHtml, /Streaming-to-owned upgrade progress/);
+  const adminJsSrc = fs.readFileSync(path.join(__dirname, '..', 'admin.js'), 'utf8');
+  assert.doesNotMatch(adminJsSrc, /\nensureMigrationController\(\);\s*\n/);
 });
 
 test('Universal Hub passes targetUsername on inspect and updates diff counts on Match Review override', async () => {
@@ -647,6 +654,8 @@ test('Universal Hub 4-step workflow handles Mode 1 zero-local Spotify streaming 
   assert.match(groupsHtml, /Spotify/);
   assert.match(groupsHtml, /Plex/);
   assert.match(groupsHtml, /ListenBrainz/);
+  assert.match(groupsHtml, /data-count="5"/);
+  assert.match(groupsHtml, /data-count="3"/);
 
   const lastFm = M.DEFAULT_SOURCES.find((s) => s.kind === 'last-fm');
   assert.deepEqual([...lastFm.inputModes], ['file']);
@@ -654,18 +663,28 @@ test('Universal Hub 4-step workflow handles Mode 1 zero-local Spotify streaming 
   const spotify = M.DEFAULT_SOURCES.find((s) => s.kind === 'spotify');
   ctrl.hub.openSourceStep2(spotify);
   assert.equal(ctrl.hub.getHubState().step, 2);
-  assert.match(doc.elements.get('umig-step-2').innerHTML, /Spotify/);
+  const step2Html = doc.elements.get('umig-step-2').innerHTML;
+  assert.match(step2Html, /Spotify/);
+  assert.match(step2Html, /mig-dropzone-icon/);
 
   const preview = await ctrl.hub.runUniversalInspect();
   assert.ok(preview);
   assert.equal(ctrl.hub.getHubState().step, 3);
-  assert.match(doc.elements.get('umig-step-3').innerHTML, /Zero-Wait Onboarding \(0 local files needed\)/);
-  assert.match(doc.elements.get('umig-step-3').innerHTML, /Stream Now \+ Gradually Build My Owned Library/);
+  const step3Html = doc.elements.get('umig-step-3').innerHTML;
+  assert.match(step3Html, /Zero-Wait ready/);
+  assert.doesNotMatch(step3Html, /mig-badge ok" id="umig-matched-badge"/);
+  assert.match(step3Html, /Zero-Wait Onboarding \(0 local files needed\)/);
+  assert.match(step3Html, /Stream Now \+ Gradually Build My Owned Library/);
+  assert.match(step3Html, /mig-onboard-radio/);
+  assert.match(step3Html, /<details class="mig-disclosure">/);
 
   const report = await ctrl.hub.runUniversalCommit();
   assert.ok(report);
   assert.equal(ctrl.hub.getHubState().step, 4);
+  assert.equal(doc.elements.get('umig-hybrid-strip').hidden, true);
   const step4Html = doc.elements.get('umig-step-4').innerHTML;
+  assert.match(step4Html, /mig-done-medallion/);
+  assert.match(step4Html, /mig-done-cta-row/);
   assert.match(step4Html, /data-umig-csv-job="job-test-1"/);
   assert.doesNotMatch(step4Html, /<script>alert\(1\)<\/script>/);
   assert.match(step4Html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
