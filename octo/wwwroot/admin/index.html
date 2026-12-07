@@ -12,6 +12,7 @@
   <link rel="stylesheet" href="/admin/crashes.css" />
   <link rel="stylesheet" href="/admin/own-library.css" />
   <link rel="stylesheet" href="/admin/backup.css" />
+  <link rel="stylesheet" href="/admin/users.css" />
   <link rel="icon" type="image/png" href="/Assets/octo_logo.png" />
   <link rel="stylesheet" href="/fonts/inter.css" />
 </head>
@@ -58,6 +59,10 @@
           <button class="sidebar-nav-item" data-tab="library">
             <svg class="icon" aria-hidden="true"><use href="#i-folder-open"/></svg>
             <span>Library folder</span>
+          </button>
+          <button class="sidebar-nav-item" data-tab="users">
+            <svg class="icon" aria-hidden="true" viewBox="0 0 256 256"><path d="M230.92,212c-15.23-26.33-38.7-45.21-66.09-54.16a72,72,0,1,0-73.66,0C63.78,166.78,40.31,185.66,25.08,212a8,8,0,1,0,13.85,8c18.84-32.56,52.14-52,89.07-52s70.23,19.44,89.07,52a8,8,0,1,0,13.85-8ZM72,96a56,56,0,1,1,56,56A56.06,56.06,0,0,1,72,96Z"/></svg>
+            <span>Users</span>
           </button>
           <!-- Shown only when this server reports Octo Family in /api/admin/status. -->
           <button class="sidebar-nav-item" data-tab="family" id="family-nav" hidden>
@@ -234,6 +239,31 @@
               <button type="button" class="btn btn-danger" id="listening-clear">Clear history</button>
             </div>
           </div>
+        </div>
+      </section>
+
+      <!-- ─── USERS: wired by /admin/users.js ────────────────────── -->
+      <section data-pane="users">
+        <header class="page-header">
+          <div>
+            <h1>Users</h1>
+            <p>Manage Octo accounts, administrator access, Subsonic app permissions, and OpenSubsonic API keys.</p>
+          </div>
+          <div class="users-header-actions">
+            <button type="button" class="btn btn-primary btn-sm" id="users-add-btn">
+              <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>
+              <span>New user</span>
+            </button>
+            <button type="button" class="btn btn-ghost btn-icon" id="users-refresh" aria-label="Refresh users" title="Refresh">
+              <svg class="icon" aria-hidden="true"><use href="#i-arrows-clockwise"/></svg>
+            </button>
+          </div>
+        </header>
+
+        <div class="users-mode-banner" id="users-mode-banner" aria-live="polite" hidden></div>
+        <div class="users-stats" id="users-stats"></div>
+        <div class="set-card" id="users-list-root" aria-live="polite">
+          <div class="users-empty">Loading accounts…</div>
         </div>
       </section>
 
@@ -3807,8 +3837,15 @@
   <div class="signin-gate" id="signin-gate" hidden>
     <form class="signin-card" id="gate-form" aria-labelledby="gate-title" novalidate>
       <h1 class="signin-title" id="gate-title">Sign in to Octo</h1>
+      <div class="signin-fields" id="gate-bootstrap" hidden>
+        <p class="signin-desc">Create the first <strong>admin</strong> account for this Octo server. Passwords are stored sealed in your config folder.</p>
+        <input class="set-input" id="gate-boot-user" type="text" autocomplete="username" placeholder="Owner username (e.g. brandon)" aria-label="Owner username" />
+        <input class="set-input" id="gate-boot-name" type="text" autocomplete="name" placeholder="Display name (optional)" aria-label="Display name" />
+        <input class="set-input" id="gate-boot-pass" type="password" autocomplete="new-password" placeholder="Password (at least 8 characters)" aria-label="Password" />
+        <input class="set-input" id="gate-boot-confirm" type="password" autocomplete="new-password" placeholder="Confirm password" aria-label="Confirm password" />
+      </div>
       <div class="signin-fields" id="gate-navidrome">
-        <p class="signin-desc">Use a Navidrome <strong>admin</strong> account. Octo checks it with your Navidrome server and never keeps the password.</p>
+        <p class="signin-desc" id="gate-desc">Use a Navidrome <strong>admin</strong> account. Octo checks it with your Navidrome server and never keeps the password.</p>
         <input class="set-input" id="gate-user" type="text" autocomplete="username" placeholder="Username" aria-label="Username" />
         <input class="set-input" id="gate-pass" type="password" autocomplete="current-password" placeholder="Password" aria-label="Password" />
       </div>
@@ -3817,7 +3854,7 @@
         <input class="set-input" id="gate-code" type="text" autocomplete="one-time-code" spellcheck="false" placeholder="Recovery code" aria-label="Recovery code" />
       </div>
       <div class="modal-error" id="gate-error" role="alert"></div>
-      <button type="submit" class="btn btn-primary signin-submit">Sign in</button>
+      <button type="submit" class="btn btn-primary signin-submit" id="gate-submit">Sign in</button>
       <button type="button" class="link-btn" id="gate-use-code">Use the recovery code</button>
     </form>
   </div>
@@ -3868,10 +3905,146 @@
     </div>
   </div>
 
+  <!-- User account create/edit modal -->
+  <div class="modal-backdrop" id="user-editor-modal" hidden>
+    <form class="modal users-modal" id="ue-form" role="dialog" aria-modal="true" aria-labelledby="ue-title" novalidate>
+      <div class="modal-title" id="ue-title">Create user</div>
+      <div class="modal-fields">
+        <div class="users-form-grid">
+          <div class="users-field">
+            <label class="users-label" for="ue-username">Username</label>
+            <input class="set-input" id="ue-username" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. alex" />
+          </div>
+          <div class="users-field">
+            <label class="users-label" for="ue-display-name">Display name</label>
+            <input class="set-input" id="ue-display-name" type="text" autocomplete="off" placeholder="Optional" />
+          </div>
+          <div class="users-field full">
+            <label class="users-label" for="ue-email">Email</label>
+            <input class="set-input" id="ue-email" type="email" autocomplete="off" placeholder="Optional" />
+          </div>
+        </div>
+
+        <div id="ue-pass-section">
+          <div class="users-form-grid">
+            <div class="users-field">
+              <label class="users-label" for="ue-pass">Password</label>
+              <div class="users-secret-wrap">
+                <input class="set-input" id="ue-pass" type="password" autocomplete="new-password" placeholder="At least 8 characters" />
+                <button type="button" class="users-secret-toggle" id="ue-pass-toggle" aria-pressed="false">Show</button>
+              </div>
+            </div>
+            <div class="users-field">
+              <label class="users-label" for="ue-pass-confirm">Confirm password</label>
+              <div class="users-secret-wrap">
+                <input class="set-input" id="ue-pass-confirm" type="password" autocomplete="new-password" placeholder="Type it again" />
+                <button type="button" class="users-secret-toggle" id="ue-pass-confirm-toggle" aria-pressed="false">Show</button>
+              </div>
+            </div>
+          </div>
+          <div class="users-hint" id="ue-pass-hint">Use at least 8 characters.</div>
+        </div>
+
+        <div class="users-switch-card">
+          <div class="users-switch-row">
+            <div>
+              <div class="users-switch-title">Administrator</div>
+              <div class="users-switch-desc" id="ue-admin-note">Can sign in to this dashboard, manage users, and run library actions.</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="ue-is-admin" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+          </div>
+          <div class="users-switch-row" id="ue-disabled-row" hidden>
+            <div>
+              <div class="users-switch-title">Account disabled</div>
+              <div class="users-switch-desc">Blocks sign-ins and revokes active dashboard and app sessions.</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="ue-disabled" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+          </div>
+        </div>
+
+        <details class="users-disclosure">
+          <summary>Subsonic permissions &amp; playback cap</summary>
+          <div class="users-roles-grid">
+            <label class="users-role-check"><input type="checkbox" id="ue-role-stream" checked /><span>Stream audio</span></label>
+            <label class="users-role-check"><input type="checkbox" id="ue-role-download" checked /><span>Download files</span></label>
+            <label class="users-role-check"><input type="checkbox" id="ue-role-playlist" checked /><span>Manage playlists</span></label>
+            <label class="users-role-check"><input type="checkbox" id="ue-role-share" checked /><span>Create shares</span></label>
+            <label class="users-role-check"><input type="checkbox" id="ue-role-scrobble" checked /><span>Scrobbling</span></label>
+            <label class="users-role-check"><input type="checkbox" id="ue-role-cover" checked /><span>Cover art</span></label>
+            <label class="users-role-check"><input type="checkbox" id="ue-role-jukebox" /><span>Jukebox control</span></label>
+            <label class="users-role-check"><input type="checkbox" id="ue-role-podcast" /><span>Podcasts</span></label>
+            <label class="users-role-check"><input type="checkbox" id="ue-role-upload" /><span>Uploads</span></label>
+            <label class="users-role-check"><input type="checkbox" id="ue-role-comment" /><span>Comments</span></label>
+            <div class="users-bitrate-row">
+              <label class="users-label" for="ue-max-bitrate">Max bitrate (kbps, 0 = unlimited)</label>
+              <input class="set-input" id="ue-max-bitrate" type="number" min="0" step="32" value="0" />
+            </div>
+          </div>
+        </details>
+      </div>
+      <div class="modal-error" id="ue-error" role="alert"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" id="ue-cancel">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="ue-submit">Create user</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- User password reset modal -->
+  <div class="modal-backdrop" id="user-password-modal" hidden>
+    <form class="modal users-modal" id="up-form" role="dialog" aria-modal="true" aria-labelledby="up-title" novalidate>
+      <div class="modal-title" id="up-title">Reset password</div>
+      <div class="modal-desc">Sets a new password, signs this user out of the dashboard, and invalidates existing app tokens immediately.</div>
+      <div class="modal-fields">
+        <div class="users-field">
+          <label class="users-label" for="up-pass">New password</label>
+          <div class="users-secret-wrap">
+            <input class="set-input" id="up-pass" type="password" autocomplete="new-password" placeholder="At least 8 characters" />
+            <button type="button" class="users-secret-toggle" id="up-pass-toggle" aria-pressed="false">Show</button>
+          </div>
+        </div>
+        <div class="users-field">
+          <label class="users-label" for="up-confirm">Confirm new password</label>
+          <div class="users-secret-wrap">
+            <input class="set-input" id="up-confirm" type="password" autocomplete="new-password" placeholder="Type it again" />
+            <button type="button" class="users-secret-toggle" id="up-confirm-toggle" aria-pressed="false">Show</button>
+          </div>
+        </div>
+        <div class="users-hint" id="up-hint">Use at least 8 characters.</div>
+      </div>
+      <div class="modal-error" id="up-error" role="alert"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" id="up-cancel">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="up-submit" disabled>Update password</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- User API keys modal -->
+  <div class="modal-backdrop" id="user-keys-modal" hidden>
+    <div class="modal users-modal" role="dialog" aria-modal="true" aria-labelledby="uk-title">
+      <div class="modal-title" id="uk-title">API keys</div>
+      <div class="modal-desc">OpenSubsonic API keys let compatible apps sign in without a password. Revoking a key takes effect immediately.</div>
+      <div class="modal-fields">
+        <form class="users-key-create" id="uk-form" novalidate>
+          <input class="set-input" id="uk-label" type="text" autocomplete="off" placeholder="Key label (e.g. Symfonium on phone)" aria-label="API key label" />
+          <button type="submit" class="btn btn-primary btn-sm">Create key</button>
+        </form>
+        <div class="modal-error" id="uk-error" role="alert"></div>
+        <div class="users-key-reveal" id="uk-reveal" hidden></div>
+        <div id="uk-list" aria-live="polite"></div>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" id="uk-close">Done</button>
+      </div>
+    </div>
+  </div>
+
   <script src="/admin/listening.js"></script>
   <script src="/admin/crashes.js"></script>
   <script src="/admin/own-library.js"></script>
   <script src="/admin/backup.js"></script>
+  <script src="/admin/users.js"></script>
   <script src="/admin/admin.js"></script>
 </body>
 </html>

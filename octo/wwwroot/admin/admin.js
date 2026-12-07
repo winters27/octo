@@ -30,24 +30,64 @@ async function api(url, options = {}) {
 }
 
 // The sign-in screen. However many calls ask at once there is one screen, and they all wait on
-// the same promise. Navidrome admin by default; the recovery code for when Navidrome cannot vouch.
+// the same promise. Supports Navidrome admin, Octo admin, first-run owner bootstrap, and recovery code.
 let gatePromise = null;
-function signInGate() {
+let currentServerMode = 'navidrome';
+
+function syncServerModeCopy(mode) {
+  currentServerMode = mode === 'octo' ? 'octo' : 'navidrome';
+  const modalTitle = document.getElementById('signin-title');
+  const modalDesc = document.getElementById('signin-desc');
+  if (modalTitle) {
+    modalTitle.textContent = currentServerMode === 'octo' ? 'Sign in to Octo' : 'Sign in with Navidrome';
+  }
+  if (modalDesc) {
+    modalDesc.innerHTML = currentServerMode === 'octo'
+      ? 'Confirm your Octo <strong>admin</strong> account to continue.'
+      : 'This needs a Navidrome <strong>admin</strong> account, not the recovery code. Octo checks it with your Navidrome server and never stores it.';
+  }
+}
+
+function signInGate(opts = {}) {
   if (gatePromise) return gatePromise;
   gatePromise = new Promise(resolve => {
     const gate = document.getElementById('signin-gate');
     const app = document.querySelector('.app');
+    const title = document.getElementById('gate-title');
+    const desc = document.getElementById('gate-desc');
+    const submit = document.getElementById('gate-submit');
     const user = document.getElementById('gate-user');
     const pass = document.getElementById('gate-pass');
     const code = document.getElementById('gate-code');
+    const bootUser = document.getElementById('gate-boot-user');
+    const bootName = document.getElementById('gate-boot-name');
+    const bootPass = document.getElementById('gate-boot-pass');
+    const bootConfirm = document.getElementById('gate-boot-confirm');
     const err = document.getElementById('gate-error');
     const toggle = document.getElementById('gate-use-code');
+    const isOcto = (opts.serverMode || currentServerMode) === 'octo';
+    let bootstrapMode = Boolean(opts.needsBootstrap);
     let useCode = false;
+
     const show = () => {
-      document.getElementById('gate-navidrome').hidden = useCode;
-      document.getElementById('gate-recovery').hidden = !useCode;
-      toggle.textContent = useCode ? 'Sign in with Navidrome instead' : 'Use the recovery code';
-      (useCode ? code : user).focus();
+      const bootBox = document.getElementById('gate-bootstrap');
+      if (bootBox) bootBox.hidden = !bootstrapMode;
+      document.getElementById('gate-navidrome').hidden = bootstrapMode || useCode;
+      document.getElementById('gate-recovery').hidden = bootstrapMode || !useCode;
+      if (toggle) toggle.hidden = bootstrapMode;
+      if (title) title.textContent = bootstrapMode ? 'Create your Octo owner account' : 'Sign in to Octo';
+      if (submit) submit.textContent = bootstrapMode ? 'Create owner account' : 'Sign in';
+      if (desc) {
+        desc.innerHTML = isOcto
+          ? 'Use an Octo <strong>admin</strong> account.'
+          : 'Use a Navidrome <strong>admin</strong> account. Octo checks it with your Navidrome server and never keeps the password.';
+      }
+      if (toggle) {
+        toggle.textContent = useCode
+          ? (isOcto ? 'Sign in with Octo instead' : 'Sign in with Navidrome instead')
+          : 'Use the recovery code';
+      }
+      (bootstrapMode ? bootUser : useCode ? code : user)?.focus();
     };
     if (app) app.inert = true;
     gate.hidden = false;
@@ -57,12 +97,28 @@ function signInGate() {
     document.getElementById('gate-form').onsubmit = async event => {
       event.preventDefault();
       err.textContent = '';
-      const [path, payload] = useCode
-        ? ['/api/admin/auth/recovery', { code: code.value.trim() }]
-        : ['/api/admin/browse/auth', { username: user.value.trim(), password: pass.value }];
-      if (useCode ? !payload.code : !(payload.username && payload.password)) {
-        err.textContent = useCode ? 'Type the recovery code.' : 'Both a username and a password are required.';
-        return;
+      let path;
+      let payload;
+      if (bootstrapMode) {
+        const u = (bootUser?.value || '').trim();
+        const p = bootPass?.value || '';
+        const c = bootConfirm?.value || '';
+        if (!u || !p) { err.textContent = 'Username and password are required.'; return; }
+        if (p.length < 8) { err.textContent = 'Password must be at least 8 characters.'; return; }
+        if (p !== c) { err.textContent = 'Passwords do not match.'; return; }
+        path = '/api/admin/accounts/bootstrap';
+        payload = { username: u, displayName: (bootName?.value || '').trim() || null, password: p };
+      } else if (useCode) {
+        payload = { code: code.value.trim() };
+        if (!payload.code) { err.textContent = 'Type the recovery code.'; return; }
+        path = '/api/admin/auth/recovery';
+      } else {
+        payload = { username: user.value.trim(), password: pass.value };
+        if (!(payload.username && payload.password)) {
+          err.textContent = 'Both a username and a password are required.';
+          return;
+        }
+        path = '/api/admin/browse/auth';
       }
       const r = await fetch(path, {
         method: 'POST',
@@ -80,9 +136,12 @@ function signInGate() {
       }
       pass.value = '';
       code.value = '';
+      if (bootPass) bootPass.value = '';
+      if (bootConfirm) bootConfirm.value = '';
       gate.hidden = true;
       if (app) app.inert = false;
-      showSignedIn(data.user, data.recovery);
+      const signedName = typeof data.user === 'string' ? data.user : data.user?.username;
+      showSignedIn(signedName || kept.user, data.recovery);
       gatePromise = null;
       resolve();
     };
@@ -90,17 +149,18 @@ function signInGate() {
   return gatePromise;
 }
 
-// The Navidrome user this browser is signed in as; null with the recovery code, which is nobody's.
+// The admin user this browser is signed in as; null with the recovery code, which is nobody's.
 let signedInAs = null;
 
 // Asked once at load: already signed in, sign-in switched off, or the sign-in screen first.
 async function ensureSignedIn() {
   let body = {};
   try { body = await (await fetch('/api/admin/browse/session', { credentials: 'same-origin' })).json(); } catch { }
+  syncServerModeCopy(body.serverMode);
   document.getElementById('signin-off-banner').hidden = !body.signInOff;
   if (body.signedIn) { showSignedIn(body.user, body.recovery); return; }
   if (body.signInOff) return;
-  await signInGate();
+  await signInGate({ serverMode: body.serverMode, needsBootstrap: body.needsBootstrap });
 }
 const ready = ensureSignedIn();
 
@@ -178,6 +238,7 @@ function activateTab(name, { focus = false } = {}) {
   if (name === 'about' && typeof loadUpdate === 'function') loadUpdate();
   if (name === 'backup' && typeof loadBackup === 'function') loadBackup();
   else if (typeof backupController !== 'undefined') backupController?.syncGlobalBanner();
+  if (name === 'users' && typeof loadUsers === 'function') loadUsers();
   if (name === 'soulseek' && typeof loadSharing === 'function') loadSharing();
   if (name === 'family' && typeof loadFamily === 'function') loadFamily();
   if (name === 'downloads' && typeof loadPrefetch === 'function') loadPrefetch();
@@ -12255,6 +12316,23 @@ function ensureBackupController() {
 
 async function loadBackup() {
   return ensureBackupController()?.refresh();
+}
+
+let usersController = null;
+function ensureUsersController() {
+  if (usersController || !window.OctoUsers) return usersController;
+  usersController = window.OctoUsers.mount({
+    document,
+    api,
+    toast,
+    confirm: askConfirm,
+    copyText: text => navigator.clipboard.writeText(text),
+  });
+  return usersController;
+}
+
+async function loadUsers() {
+  return ensureUsersController()?.refresh();
 }
 
 // ── Animated art: what is known, the library sweep, and hiding a cover ──────────────────────
