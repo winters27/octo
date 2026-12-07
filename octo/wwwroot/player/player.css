@@ -1231,7 +1231,7 @@ a:hover { text-decoration: underline; }
   right: 0;
   bottom: 0;
   height: calc(var(--dock-h) + 34px);
-  z-index: calc(var(--z-dock) - 1);
+  z-index: calc(var(--z-sidebar) - 1);
   pointer-events: none;
   background: linear-gradient(to bottom, transparent 0%, rgba(8, 10, 13, 0.90) 48%, #080a0d 84%);
 }
@@ -1904,8 +1904,8 @@ body.queue-open .toast-host {
   .dock-mobile-progress {
     display: block;
     position: absolute;
-    left: 10px;
-    right: 10px;
+    left: 12px;
+    right: 12px;
     bottom: 0;
     height: 2.5px;
     border-radius: 999px;
@@ -2011,4 +2011,9 @@ body.queue-open .toast-host {
     right: 16px;
     bottom: calc(var(--mobile-tab-h) + 84px);
   }
+}
+
+.field input:focus-visible,
+.search-input:focus-visible {
+  outline: none;
 }
