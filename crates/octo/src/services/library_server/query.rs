@@ -5,7 +5,7 @@
 //! (`song_alias`, `album_alias`, `artist_alias`), filter strictly to present, in-root rows, and
 //! enforce per-user library grants (`LibraryScope`).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, SecondsFormat, Utc};
