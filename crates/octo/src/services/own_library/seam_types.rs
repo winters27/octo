@@ -69,6 +69,11 @@ pub trait RootFs: Send + Sync + 'static {
     /// Adds a non-recursive watch on one folder; the watcher owns how its events arrive.
     fn watch(&self, dir: &LibPath) -> io::Result<()>;
     fn mount_facts(&self) -> io::Result<MountFacts>;
+    /// Resolves a folder's canonical path on platforms/filesystems where `(dev, ino)` is `(0, 0)`
+    /// (such as Windows), used for symlink-loop detection without rejecting valid symlinks.
+    fn canonical_path(&self, _path: &LibPath) -> io::Result<Option<std::path::PathBuf>> {
+        Ok(None)
+    }
     /// True when filesystem calls target a real OS directory and gate checks must execute relative
     /// to an opened `RootDir` descriptor rather than joining paths from `/`.
     fn uses_root_dir(&self) -> bool {

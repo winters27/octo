@@ -188,7 +188,10 @@ impl StarOnArrival {
     }
 
     pub fn is_octo_app(client: Option<&str>) -> bool {
-        client.is_some_and(|c| eq_ignore_case(c.trim(), Self::OCTO_APP_CLIENT))
+        client.is_some_and(|c| {
+            let trimmed = c.trim();
+            eq_ignore_case(trimmed, Self::OCTO_APP_CLIENT) || eq_ignore_case(trimmed, "OctoWeb")
+        })
     }
 
     /// How many sign-ins are held.

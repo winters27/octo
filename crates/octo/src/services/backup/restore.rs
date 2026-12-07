@@ -18,8 +18,17 @@ use crate::services::state_file;
 pub const PENDING_RESTORE_DIR: &str = "pending-restore";
 /// Marker written inside `pending-restore/` once staging and verification complete.
 pub const READY_MARKER_FILE: &str = "ready.json";
+/// Durable journal written inside `pending-restore/` right before Phase A begins so a hard crash
+/// (`SIGKILL` / power loss) mid-Phase-A or mid-Phase-B resumes idempotently on next startup.
+pub const APPLYING_JOURNAL_FILE: &str = "applying.json";
 /// Outcome notice written under `<config_dir>` after startup applies or rolls back a restore.
 pub const RESTORE_RESULT_FILE: &str = "restore-result.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApplyingJournal {
+    before_restore_dir: String,
+}
 
 /// Read-only summary returned by `POST /api/admin/backup/restore/preview`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,10 +269,19 @@ pub fn apply_pending_restore_if_ready(
         }
     };
 
-    let before_name = unique_dir_name(
-        config_dir,
-        &format!("before-restore-{}", now.format("%Y-%m-%d-%H%M%S")),
-    );
+    let journal_path = pending_dir.join(APPLYING_JOURNAL_FILE);
+    let existing_before_name = std::fs::read_to_string(&journal_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ApplyingJournal>(&raw).ok())
+        .map(|j| j.before_restore_dir)
+        .filter(|name| !name.is_empty() && !name.contains('/') && !name.contains('\\'));
+
+    let before_name = existing_before_name.unwrap_or_else(|| {
+        unique_dir_name(
+            config_dir,
+            &format!("before-restore-{}", now.format("%Y-%m-%d-%H%M%S")),
+        )
+    });
     let before_dir = config_dir.join(&before_name);
     if let Err(err) = std::fs::create_dir_all(&before_dir) {
         let reason = format!("could not create pre-restore backup directory: {err}");
@@ -281,13 +299,42 @@ pub fn apply_pending_restore_if_ready(
         return Some(result);
     }
 
-    let mut moved_existing: Vec<(PathBuf, PathBuf)> = Vec::new();
+    // Persist the pre-restore directory name before Phase A moves any live files so a hard
+    // `SIGKILL` mid-Phase-A or mid-Phase-B resumes cleanly on the next startup without losing
+    // the original pre-restore backup or tearing `pending-restore/`.
+    if !journal_path.is_file() {
+        let journal = ApplyingJournal {
+            before_restore_dir: before_name.clone(),
+        };
+        if let Ok(json) = serde_json::to_string(&journal)
+            && let Err(err) = state_file::save_atomic(&journal_path, &json)
+        {
+            let reason = format!("could not persist restore journal: {err}");
+            let _ = std::fs::remove_dir_all(&before_dir);
+            quarantine_failed_pending(config_dir, &pending_dir, now);
+            let result = RestoreResult {
+                ok: false,
+                applied_utc: now,
+                before_restore_dir: None,
+                restored_databases: 0,
+                restored_files: 0,
+                env_overridden_keys: manifest.env_overridden_keys,
+                error: Some(reason),
+            };
+            persist_restore_result(config_dir, &result);
+            return Some(result);
+        }
+        sync_dir(&pending_dir);
+    }
+
     let mut placed_new: Vec<PathBuf> = Vec::new();
     let mut moves_done: usize = 0;
 
     let swap_outcome = (|| -> std::io::Result<()> {
-        // Phase A: move all existing target SQLite files (including WAL/SHM/locks/generations)
-        // and target config files into `before-restore-<ts>/`.
+        // Phase A (idempotent): move all existing target SQLite files (including WAL/SHM/locks/
+        // generations) and target config files into `before-restore-<ts>/`. If a previous boot
+        // crashed after saving an original into `before_dir`, never overwrite that saved original
+        // with a partially-placed file from the interrupted attempt.
         let mut db_sidecars = Vec::new();
         for db in &manifest.databases {
             for name in collect_db_and_sidecar_names(config_dir, &db.filename) {
@@ -300,8 +347,11 @@ pub fn apply_pending_restore_if_ready(
             let live_path = config_dir.join(&name);
             if live_path.exists() {
                 let backup_path = before_dir.join(&name);
-                std::fs::rename(&live_path, &backup_path)?;
-                moved_existing.push((live_path, backup_path));
+                if backup_path.exists() {
+                    std::fs::remove_file(&live_path)?;
+                } else {
+                    std::fs::rename(&live_path, &backup_path)?;
+                }
             }
         }
 
@@ -309,20 +359,27 @@ pub fn apply_pending_restore_if_ready(
             let live_path = config_dir.join(&entry.path);
             if live_path.exists() {
                 let backup_path = before_dir.join(&entry.path);
-                if let Some(parent) = backup_path.parent() {
-                    std::fs::create_dir_all(parent)?;
+                if backup_path.exists() {
+                    std::fs::remove_file(&live_path)?;
+                } else {
+                    if let Some(parent) = backup_path.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::rename(&live_path, &backup_path)?;
                 }
-                std::fs::rename(&live_path, &backup_path)?;
-                moved_existing.push((live_path, backup_path));
             }
         }
+        sync_dir(&before_dir);
+        sync_dir(config_dir);
 
-        // Phase B: move staged databases and files into `<config_dir>/`.
+        // Phase B (crash-safe & resumable): copy each staged database and file into a sibling temp
+        // file, fsync, and atomically rename into `<config_dir>/`. Keeping `pending-restore/`
+        // completely intact guarantees that a `SIGKILL` at any point can cleanly resume on next boot.
         for db in &manifest.databases {
             check_fault_seam(moves_done, seams)?;
             let src = pending_dir.join("databases").join(&db.filename);
             let dst = config_dir.join(&db.filename);
-            std::fs::rename(&src, &dst)?;
+            copy_sync_and_rename(&src, &dst, false)?;
             placed_new.push(dst);
             moves_done += 1;
         }
@@ -331,15 +388,9 @@ pub fn apply_pending_restore_if_ready(
             check_fault_seam(moves_done, seams)?;
             let src = pending_dir.join("files").join(&entry.path);
             let dst = config_dir.join(&entry.path);
-            if let Some(parent) = dst.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::rename(&src, &dst)?;
-            if entry.path.eq_ignore_ascii_case("family.key")
-                || entry.path.eq_ignore_ascii_case("accounts.key")
-            {
-                enforce_private_permissions(&dst)?;
-            }
+            let is_private_key = entry.path.eq_ignore_ascii_case("family.key")
+                || entry.path.eq_ignore_ascii_case("accounts.key");
+            copy_sync_and_rename(&src, &dst, is_private_key)?;
             placed_new.push(dst);
             moves_done += 1;
         }
@@ -348,22 +399,20 @@ pub fn apply_pending_restore_if_ready(
     })();
 
     if let Err(err) = swap_outcome {
-        // Automatic rollback: remove newly placed files and move every original file back.
+        // Automatic rollback: remove newly placed files (and any stray restore temps) and move
+        // every original file in `before_dir` back into `config_dir`.
         for placed in placed_new.iter().rev() {
             let _ = std::fs::remove_file(placed);
         }
-        for (live_path, backup_path) in moved_existing.iter().rev() {
-            if let Some(parent) = live_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Err(rollback_err) = std::fs::rename(backup_path, live_path) {
-                warn!(
-                    "restore rollback could not restore {} from {}: {rollback_err}",
-                    live_path.display(),
-                    backup_path.display()
-                );
-            }
+        for db in &manifest.databases {
+            let _ = std::fs::remove_file(config_dir.join(format!("{}.restore-tmp", db.filename)));
         }
+        for entry in &manifest.files {
+            let dst = config_dir.join(&entry.path);
+            let _ = std::fs::remove_file(&dst);
+            let _ = std::fs::remove_file(restore_temp_path(&dst));
+        }
+        restore_tree_from_before_dir(&before_dir, config_dir);
         let _ = std::fs::remove_dir_all(&before_dir);
         quarantine_failed_pending(config_dir, &pending_dir, now);
         sync_dir(config_dir);
@@ -381,14 +430,7 @@ pub fn apply_pending_restore_if_ready(
         return Some(result);
     }
 
-    if let Err(e) = std::fs::remove_dir_all(&pending_dir) {
-        warn!(
-            "could not remove applied pending-restore directory {}: {e}",
-            pending_dir.display()
-        );
-    }
     sync_dir(config_dir);
-
     let result = RestoreResult {
         ok: true,
         applied_utc: now,
@@ -399,7 +441,74 @@ pub fn apply_pending_restore_if_ready(
         error: None,
     };
     persist_restore_result(config_dir, &result);
+    if let Err(e) = std::fs::remove_dir_all(&pending_dir) {
+        warn!(
+            "could not remove applied pending-restore directory {}: {e}",
+            pending_dir.display()
+        );
+    }
+    sync_dir(config_dir);
     Some(result)
+}
+
+fn restore_temp_path(dst: &Path) -> PathBuf {
+    let mut name = dst.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(".restore-tmp");
+    dst.with_file_name(name)
+}
+
+fn copy_sync_and_rename(src: &Path, dst: &Path, private_permissions: bool) -> std::io::Result<()> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = restore_temp_path(dst);
+    let _ = std::fs::remove_file(&tmp);
+    {
+        let mut reader = File::open(src)?;
+        let mut writer = File::create(&tmp)?;
+        std::io::copy(&mut reader, &mut writer)?;
+        writer.sync_all()?;
+    }
+    if private_permissions {
+        enforce_private_permissions(&tmp)?;
+    }
+    std::fs::rename(&tmp, dst)?;
+    if let Some(parent) = dst.parent() {
+        sync_dir(parent);
+    }
+    Ok(())
+}
+
+fn restore_tree_from_before_dir(before_dir: &Path, config_dir: &Path) {
+    fn walk(base: &Path, current: &Path, config_dir: &Path) {
+        let Ok(entries) = std::fs::read_dir(current) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                walk(base, &path, config_dir);
+                continue;
+            }
+            if let Ok(rel) = path.strip_prefix(base) {
+                let target = config_dir.join(rel);
+                if let Some(parent) = target.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Err(rollback_err) = std::fs::rename(&path, &target) {
+                    warn!(
+                        "restore rollback could not restore {} from {}: {rollback_err}",
+                        target.display(),
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+    walk(before_dir, before_dir, config_dir);
 }
 
 fn check_fault_seam(moves_done: usize, seams: Option<&RestoreSeams>) -> std::io::Result<()> {

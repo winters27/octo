@@ -270,6 +270,7 @@ pub async fn stream_transcoded(
             HeaderValue::from_static(format.content_type()),
         );
         out.insert(header::ACCEPT_RANGES, HeaderValue::from_static("none"));
+        insert_transcode_telemetry_headers(out, format, bit_rate);
         return Ok(response);
     }
 
@@ -311,7 +312,31 @@ pub async fn stream_transcoded(
         header::CACHE_CONTROL,
         HeaderValue::from_static("no-store, no-transform"),
     );
+    insert_transcode_telemetry_headers(out, format, bit_rate);
     Ok(response)
+}
+
+fn insert_transcode_telemetry_headers(
+    out: &mut axum::http::HeaderMap,
+    format: TranscodeFormat,
+    bit_rate: i32,
+) {
+    out.insert(
+        axum::http::header::HeaderName::from_static("x-octo-stream-mode"),
+        HeaderValue::from_static("transcode"),
+    );
+    out.insert(
+        axum::http::header::HeaderName::from_static("x-octo-transcode-format"),
+        HeaderValue::from_static(format.codec()),
+    );
+    if bit_rate > 0
+        && let Ok(v) = HeaderValue::from_str(&bit_rate.to_string())
+    {
+        out.insert(
+            axum::http::header::HeaderName::from_static("x-octo-transcode-bitrate"),
+            v,
+        );
+    }
 }
 
 struct ChildStdoutStream {
@@ -446,7 +471,7 @@ pub fn build_transcode_decision(
     user_max_bit_rate: i32,
     player_cap: Option<&PlayerCapRecord>,
 ) -> Value {
-    let (src_container, src_codec) = source_container_and_codec(&source.suffix);
+    let (src_container, src_codec) = source_container_and_codec(source);
     let src_bps = (source.bit_rate > 0).then_some((source.bit_rate as u64) * 1000);
     let source_stream = stream_details_json(
         src_container,
@@ -495,7 +520,7 @@ pub fn build_transcode_decision(
                         format.container(),
                         format.codec(),
                         out_bps,
-                        source.channel_count.max(2),
+                        source.channel_count.clamp(1, 2),
                         source.sampling_rate,
                         None,
                     ),
@@ -610,20 +635,26 @@ pub fn build_transcode_decision(
             format.container(),
             format.codec(),
             out_bps,
-            source.channel_count.max(2),
+            source.channel_count.clamp(1, 2),
             source.sampling_rate,
             None,
         ),
     })
 }
 
-fn source_container_and_codec(suffix: &str) -> (&'static str, &'static str) {
-    match suffix.trim().to_ascii_lowercase().as_str() {
+fn source_container_and_codec(source: &SongItem) -> (&'static str, &'static str) {
+    let ct_lower = source.content_type.to_ascii_lowercase();
+    match source.suffix.trim().to_ascii_lowercase().as_str() {
         "mp3" => ("mp3", "mp3"),
         "flac" => ("flac", "flac"),
         "opus" => ("ogg", "opus"),
         "ogg" | "oga" => ("ogg", "vorbis"),
-        "m4a" | "mp4" => ("mp4", "aac"),
+        "m4a" | "mp4" => {
+            // Distinguish lossless ALAC inside an `.m4a` container from lossy AAC.
+            let is_alac = ct_lower.contains("alac")
+                || (source.bit_depth.is_some_and(|d| d >= 16) && source.bit_rate > 400);
+            if is_alac { ("mp4", "alac") } else { ("mp4", "aac") }
+        }
         "aac" => ("aac", "aac"),
         "wav" => ("wav", "pcm"),
         "webm" => ("webm", "opus"),
@@ -670,4 +701,71 @@ fn stream_details_json(
         obj.insert("audioBitDepth".into(), depth.into());
     }
     Value::Object(obj)
+}
+
+#[cfg(test)]
+mod pack1_tests {
+    use super::*;
+    use crate::services::library_server::query::ReplayGainItem;
+
+    fn sample_song(
+        suffix: &str,
+        content_type: &str,
+        bit_rate: i64,
+        bit_depth: Option<i64>,
+        channels: i64,
+    ) -> SongItem {
+        SongItem {
+            id: "s1".into(),
+            parent: "p1".into(),
+            title: "Track".into(),
+            album: "Album".into(),
+            artist: "Artist".into(),
+            album_artist: "Artist".into(),
+            track: 1,
+            disc_number: 1,
+            year: 2025,
+            genre: "Electronic".into(),
+            genres: vec!["Electronic".into()],
+            cover_art: "mf-s1".into(),
+            size: 1_000_000,
+            content_type: content_type.into(),
+            suffix: suffix.into(),
+            duration: 180,
+            bit_rate,
+            bit_depth,
+            sampling_rate: 44100,
+            channel_count: channels,
+            path: "a/b.m4a".into(),
+            created: "2026-01-01T00:00:00Z".into(),
+            album_id: "al1".into(),
+            artist_id: "ar1".into(),
+            explicit_status: String::new(),
+            mbz_recording_id: String::new(),
+            replay_gain: ReplayGainItem::default(),
+            bpm: None,
+            comment: String::new(),
+            sort_name: "track".into(),
+            compilation: false,
+            starred: None,
+            user_rating: 0,
+            play_count: 0,
+            played: None,
+        }
+    }
+
+    #[test]
+    fn m4a_distinguishes_alac_from_aac_and_clamps_channels() {
+        let alac = sample_song("m4a", "audio/mp4", 980, Some(24), 1);
+        assert_eq!(source_container_and_codec(&alac), ("mp4", "alac"));
+        let aac = sample_song("m4a", "audio/mp4", 256, None, 2);
+        assert_eq!(source_container_and_codec(&aac), ("mp4", "aac"));
+
+        let mono_decision = build_transcode_decision(&alac, None, Some("opus"), Some(128), 0, None);
+        assert_eq!(mono_decision["transcodeStream"]["audioChannelCount"], 1);
+
+        let surround = sample_song("flac", "audio/flac", 2400, Some(24), 6);
+        let surround_decision = build_transcode_decision(&surround, None, Some("opus"), Some(192), 0, None);
+        assert_eq!(surround_decision["transcodeStream"]["audioChannelCount"], 2);
+    }
 }

@@ -213,6 +213,10 @@ impl RootFs for DiskFs {
         })
     }
 
+    fn canonical_path(&self, path: &LibPath) -> io::Result<Option<PathBuf>> {
+        Ok(fs::canonicalize(self.abs(path)).ok())
+    }
+
     fn uses_root_dir(&self) -> bool {
         true
     }

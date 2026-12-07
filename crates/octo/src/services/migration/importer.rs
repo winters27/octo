@@ -236,7 +236,7 @@ pub async fn run_navidrome_migration(
 
         match state.accounts.get_user_by_username(&u.username).await {
             Ok(Some(existing)) => {
-                let _ = state
+                state
                     .accounts
                     .update_user_by_id(
                         &existing.id,
@@ -247,11 +247,17 @@ pub async fn run_navidrome_migration(
                             ..Default::default()
                         },
                     )
-                    .await;
+                    .await
+                    .map_err(|e| {
+                        MigrationError::Failed(format!(
+                            "Could not update existing account '{}': {e}",
+                            u.username
+                        ))
+                    })?;
                 users_updated += 1;
             }
             Ok(None) => {
-                if state
+                state
                     .accounts
                     .create_user(CreateUserInput {
                         username: u.username.clone(),
@@ -263,12 +269,17 @@ pub async fn run_navidrome_migration(
                         library_ids: grants,
                     })
                     .await
-                    .is_ok()
-                {
-                    users_created += 1;
-                }
+                    .map_err(|e| {
+                        MigrationError::Failed(format!("Could not create account '{}': {e}", u.username))
+                    })?;
+                users_created += 1;
             }
-            Err(_) => {}
+            Err(e) => {
+                return Err(MigrationError::Failed(format!(
+                    "Could not check existing account '{}': {e}",
+                    u.username
+                )));
+            }
         }
     }
 
@@ -383,22 +394,26 @@ pub async fn run_navidrome_migration(
             changed_utc: now_utc.clone(),
             song_ids: q.song_ids.clone(),
         };
-        if state.user_data.save_play_queue(record).await.is_ok() {
-            play_queues_imported += 1;
-        }
+        state.user_data.save_play_queue(record).await.map_err(|e| {
+            MigrationError::Failed(format!("Could not import play queue for '{}': {e}", q.username))
+        })?;
+        play_queues_imported += 1;
     }
 
     // 6. Bookmarks
     let mut bookmarks_imported = 0usize;
     for bm in &snap.bookmarks {
-        if state
+        state
             .user_data
             .upsert_bookmark(&bm.username, &bm.song_id, bm.position_ms, &bm.comment)
             .await
-            .is_ok()
-        {
-            bookmarks_imported += 1;
-        }
+            .map_err(|e| {
+                MigrationError::Failed(format!(
+                    "Could not import bookmark for '{}' ({}): {e}",
+                    bm.username, bm.song_id
+                ))
+            })?;
+        bookmarks_imported += 1;
     }
 
     // 7. Shares (idempotent by preserving Navidrome share ID)
@@ -438,7 +453,11 @@ pub async fn run_navidrome_migration(
 
     // 8. Internet radios (idempotent by matching stream_url)
     let mut internet_radios_imported = 0usize;
-    let existing_radios = state.user_data.list_internet_radios().await.unwrap_or_default();
+    let existing_radios = state
+        .user_data
+        .list_internet_radios()
+        .await
+        .map_err(|e| MigrationError::Failed(format!("Could not read existing internet radios: {e}")))?;
     for radio in &snap.radios {
         if existing_radios
             .iter()
@@ -446,20 +465,20 @@ pub async fn run_navidrome_migration(
         {
             continue;
         }
-        if state
+        state
             .user_data
             .create_internet_radio(&radio.name, &radio.stream_url, &radio.home_page_url)
             .await
-            .is_ok()
-        {
-            internet_radios_imported += 1;
-        }
+            .map_err(|e| {
+                MigrationError::Failed(format!("Could not import internet radio '{}': {e}", radio.name))
+            })?;
+        internet_radios_imported += 1;
     }
 
     // 9. Per-player bitrate caps
     let mut player_caps_imported = 0usize;
     for cap in &snap.player_caps {
-        if state
+        state
             .user_data
             .upsert_player_cap(
                 &cap.username,
@@ -468,10 +487,13 @@ pub async fn run_navidrome_migration(
                 &cap.transcoding_format,
             )
             .await
-            .is_ok()
-        {
-            player_caps_imported += 1;
-        }
+            .map_err(|e| {
+                MigrationError::Failed(format!(
+                    "Could not import player cap for '{}' ({}): {e}",
+                    cap.username, cap.client
+                ))
+            })?;
+        player_caps_imported += 1;
     }
 
     // 10. Scrobbler links: ListenBrainz tokens & Last.fm session keys (never overwrite existing Octo links!)

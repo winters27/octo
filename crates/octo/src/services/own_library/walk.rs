@@ -4,6 +4,7 @@
 //! the only loop guard, and every audio file stat'd.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -50,11 +51,35 @@ pub enum WalkStop {
     Cancelled,
 }
 
+/// Identity of an ancestor directory for symlink-loop detection.
+/// On Unix, `(dev, ino)` uniquely identifies each folder with zero extra syscalls.
+/// On Windows (where `dev == 0 && ino == 0`), we fall back to the resolved canonical path so
+/// valid symlinked folders are never falsely treated as loops.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FolderId {
+    DevIno(u64, u64),
+    Canonical(PathBuf),
+}
+
+async fn folder_id_for(seam: &RootSeam, path: &LibPath, stat: FsStat) -> Result<Option<FolderId>, WalkStop> {
+    if stat.dev != 0 || stat.ino != 0 {
+        return Ok(Some(FolderId::DevIno(stat.dev, stat.ino)));
+    }
+    match seam.canonical_path(SlotClass::Pass, path).await {
+        Ok(Some(canon)) => Ok(Some(FolderId::Canonical(canon))),
+        Ok(None) => Ok(None),
+        Err(error) => {
+            stop_for(error)?;
+            Ok(None)
+        }
+    }
+}
+
 struct Job {
     dir: LibPath,
     stack: Arc<IgnoreStack>,
-    /// (dev, ino) of the folders above, for the symlink loop guard.
-    chain: Arc<Vec<(u64, u64)>>,
+    /// Identities of the folders above, for the symlink loop guard.
+    chain: Arc<Vec<FolderId>>,
 }
 
 struct Folder {
@@ -139,7 +164,9 @@ async fn list_folder(seam: &RootSeam, rules: &SkipRules, job: Job) -> Result<Fol
     .map_err(WalkStop::Seam)?;
     let stack = stack.push(&lines);
     let mut chain_here = (*chain).clone();
-    chain_here.push((own.dev, own.ino));
+    if let Some(id) = folder_id_for(seam, &dir, own).await? {
+        chain_here.push(id);
+    }
     let chain_here = Arc::new(chain_here);
     let mut images = Vec::new();
     for entry in entries {
@@ -169,7 +196,9 @@ async fn list_folder(seam: &RootSeam, rules: &SkipRules, job: Job) -> Result<Fol
                     continue;
                 }
                 let target = stat.expect("a symlink was stat'd");
-                if chain_here.contains(&(target.dev, target.ino)) {
+                if let Some(target_id) = folder_id_for(seam, &rel, target).await?
+                    && chain_here.contains(&target_id)
+                {
                     tracing::warn!("own library: symlink loop at {}", rel.display());
                     continue;
                 }
@@ -265,4 +294,122 @@ pub async fn walk(
         }
     }
     Ok(listing)
+}
+
+#[cfg(test)]
+mod zero_inode_symlink_tests {
+    use super::*;
+    use std::io;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use octo_core::common::Clock;
+
+    use crate::services::own_library::seam::{RootSeam, SeamConfig};
+    use crate::services::own_library::seam_types::{FsEntry, FsFile, MountFacts, RootFs};
+    use crate::services::own_library::state::LibraryStateCell;
+
+    /// Simulates Windows where every stat reports `(dev: 0, ino: 0)` and canonical paths
+    /// distinguish valid symlinked folders from genuine ancestor loops.
+    struct WindowsLikeFs;
+
+    impl RootFs for WindowsLikeFs {
+        fn list(&self, dir: &LibPath) -> io::Result<Vec<FsEntry>> {
+            match dir.display().as_ref() {
+                "" => Ok(vec![
+                    FsEntry {
+                        name: LibPath::from_os(std::ffi::OsStr::new("linked_album")),
+                        kind: Some(FsKind::Symlink),
+                    },
+                    FsEntry {
+                        name: LibPath::from_os(std::ffi::OsStr::new("loop_to_root")),
+                        kind: Some(FsKind::Symlink),
+                    },
+                ]),
+                "linked_album" => Ok(vec![FsEntry {
+                    name: LibPath::from_os(std::ffi::OsStr::new("track.flac")),
+                    kind: Some(FsKind::File),
+                }]),
+                _ => Ok(Vec::new()),
+            }
+        }
+
+        fn stat(&self, path: &LibPath) -> io::Result<FsStat> {
+            let kind = match path.display().as_ref() {
+                "" | "linked_album" | "loop_to_root" => FsKind::Dir,
+                "linked_album/track.flac" => FsKind::File,
+                _ => return Err(io::Error::new(io::ErrorKind::NotFound, "missing")),
+            };
+            Ok(FsStat {
+                kind,
+                size: 1234,
+                mtime_ns: 1_000,
+                ctime_ns: 1_000,
+                birth_ns: None,
+                dev: 0,
+                ino: 0,
+            })
+        }
+
+        fn lstat(&self, path: &LibPath) -> io::Result<FsStat> {
+            self.stat(path)
+        }
+
+        fn open(&self, _path: &LibPath) -> io::Result<Box<dyn FsFile>> {
+            Err(io::Error::new(io::ErrorKind::NotFound, "unused"))
+        }
+
+        fn watch(&self, _dir: &LibPath) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn mount_facts(&self) -> io::Result<MountFacts> {
+            Ok(MountFacts {
+                fs_type: "ntfs".into(),
+                inodes_kept_across_renames: false,
+                birth_times: true,
+            })
+        }
+
+        fn canonical_path(&self, path: &LibPath) -> io::Result<Option<PathBuf>> {
+            let resolved = match path.display().as_ref() {
+                "" | "loop_to_root" => PathBuf::from("/music/root"),
+                "linked_album" => PathBuf::from("/music/other/album"),
+                other => PathBuf::from(format!("/music/root/{other}")),
+            };
+            Ok(Some(resolved))
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_inode_symlinks_follow_valid_targets_and_stop_canonical_loops() {
+        let seam = RootSeam::new(
+            Arc::new(WindowsLikeFs),
+            Clock::system(),
+            LibraryStateCell::new(),
+            SeamConfig::default(),
+        );
+        let rules = SkipRules {
+            follow_symlinks: true,
+            watch: false,
+            ..SkipRules::default()
+        };
+        let cancel = CancellationToken::new();
+        let listing = walk(&seam, &rules, &[LibPath::root()], 2, &cancel, &|_| {})
+            .await
+            .expect("walk completes");
+
+        assert!(
+            listing
+                .files
+                .keys()
+                .any(|p| p.display() == "linked_album/track.flac"),
+            "valid Windows symlinked folder must be walked, got: {:?}",
+            listing.files.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !listing.folders.keys().any(|p| p.display() == "loop_to_root"),
+            "canonical ancestor loop must be skipped"
+        );
+    }
 }

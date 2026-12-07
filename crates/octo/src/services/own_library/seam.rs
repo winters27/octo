@@ -353,6 +353,10 @@ impl CallCtx {
         self.call(CallKind::List, |fs| fs.watch(dir))
     }
 
+    pub fn canonical_path(&self, path: &LibPath) -> io::Result<Option<std::path::PathBuf>> {
+        self.call(CallKind::Stat, |fs| fs.canonical_path(path))
+    }
+
     /// Opens a file for reading in counted blocks; the open is one read call.
     pub fn open(&self, path: &LibPath) -> io::Result<CountedFile> {
         let (file, len) = self.call(CallKind::Read, |fs| {
@@ -786,6 +790,17 @@ impl RootSeam {
     pub async fn watch(&self, class: SlotClass, dir: &LibPath) -> Result<(), SeamError> {
         let dir = dir.clone();
         Ok(self.run(class, false, move |ctx| ctx.watch(&dir)).await??)
+    }
+
+    pub async fn canonical_path(
+        &self,
+        class: SlotClass,
+        path: &LibPath,
+    ) -> Result<Option<std::path::PathBuf>, SeamError> {
+        let path = path.clone();
+        Ok(self
+            .run(class, false, move |ctx| ctx.canonical_path(&path))
+            .await??)
     }
 
     /// The first `cap` bytes of a small file (a `.ndignore`), read in counted blocks.

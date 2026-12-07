@@ -15,7 +15,7 @@ use rusqlite::{Connection, OpenFlags};
 
 use super::archive::verify_sqlite_integrity;
 use super::crypto::{ScryptParams, decrypt, encrypt};
-use super::restore::{PENDING_RESTORE_DIR, READY_MARKER_FILE, RestoreSeams};
+use super::restore::{APPLYING_JOURNAL_FILE, PENDING_RESTORE_DIR, READY_MARKER_FILE, RestoreSeams};
 use super::*;
 
 const TEST_MIGRATIONS_V1: &[Migration] = &[Migration {
@@ -754,5 +754,104 @@ async fn tampered_staged_restore_and_incomplete_stage_leave_live_data_untouched(
     assert_eq!(
         std::fs::read_to_string(dir.path().join("settings.json")).expect("live settings untouched"),
         r#"{"Keep":"me"}"#
+    );
+}
+
+#[tokio::test]
+async fn mid_phase_b_hard_kill_resumes_cleanly_on_next_boot() {
+    let src_dir = tempfile::tempdir().expect("src dir");
+    let dst_dir = tempfile::tempdir().expect("dst dir");
+
+    std::fs::write(
+        src_dir.path().join("settings.json"),
+        r#"{"Subsonic":{"Url":"http://restored:4533"}}"#,
+    )
+    .expect("src settings");
+    let new_key = [0x42u8; 64];
+    std::fs::write(src_dir.path().join("family.key"), new_key).expect("src key");
+
+    let src_svc = BackupService::new_with(
+        src_dir.path().to_path_buf(),
+        Arc::new(SettingsStore::for_tests(AppSettings::default())),
+        Arc::new(BackupRegistry::with_defaults()),
+        Clock::system(),
+        ScryptParams::FAST_TEST,
+        Arc::new(BackupSeams::default()),
+    );
+    let (encrypted, _) = src_svc
+        .create_encrypted_backup("crash-recovery-pass")
+        .await
+        .expect("creates backup");
+
+    // Populate live destination files.
+    std::fs::write(
+        dst_dir.path().join("settings.json"),
+        r#"{"Subsonic":{"Url":"http://live-original:4533"}}"#,
+    )
+    .expect("dst settings");
+    let old_key = [0x11u8; 64];
+    std::fs::write(dst_dir.path().join("family.key"), old_key).expect("dst key");
+
+    let dst_svc = BackupService::new_with(
+        dst_dir.path().to_path_buf(),
+        Arc::new(SettingsStore::for_tests(AppSettings::default())),
+        Arc::new(BackupRegistry::with_defaults()),
+        Clock::system(),
+        ScryptParams::FAST_TEST,
+        Arc::new(BackupSeams::default()),
+    );
+    dst_svc
+        .stage_restore(encrypted, "crash-recovery-pass".into())
+        .await
+        .expect("stages restore");
+
+    // Simulate a hard SIGKILL mid-Phase-B: Phase A already saved original files into
+    // `before-restore-crash/`, wrote `pending-restore/applying.json`, and placed ONLY
+    // `settings.json` (leaving `family.key` missing in `dst_dir` while `pending-restore/` is intact).
+    let pending = dst_dir.path().join(PENDING_RESTORE_DIR);
+    let before_name = "before-restore-crash";
+    let before_dir = dst_dir.path().join(before_name);
+    std::fs::create_dir_all(&before_dir).expect("before dir");
+    std::fs::rename(
+        dst_dir.path().join("settings.json"),
+        before_dir.join("settings.json"),
+    )
+    .expect("move original settings");
+    std::fs::rename(dst_dir.path().join("family.key"), before_dir.join("family.key"))
+        .expect("move original key");
+    std::fs::write(
+        pending.join(APPLYING_JOURNAL_FILE),
+        format!(r#"{{"beforeRestoreDir":"{before_name}"}}"#),
+    )
+    .expect("write journal");
+    // Place partial Phase B file #1 only (leave file #2 absent).
+    std::fs::copy(
+        pending.join("files").join("settings.json"),
+        dst_dir.path().join("settings.json"),
+    )
+    .expect("partial place");
+    assert!(!dst_dir.path().join("family.key").exists());
+
+    // Next boot resumes cleanly from intact `pending-restore/` + `applying.json`!
+    let result = apply_pending_restore_if_ready(dst_dir.path(), None).expect("resumes restore");
+    assert!(result.ok, "resume should succeed: {:?}", result.error);
+    assert_eq!(result.before_restore_dir.as_deref(), Some(before_name));
+    assert!(!pending.exists());
+    assert_eq!(
+        std::fs::read_to_string(dst_dir.path().join("settings.json")).expect("restored settings"),
+        r#"{"Subsonic":{"Url":"http://restored:4533"}}"#
+    );
+    assert_eq!(
+        std::fs::read(dst_dir.path().join("family.key")).expect("restored key"),
+        new_key
+    );
+    // Original files in `before-restore-crash/` were NEVER overwritten by the partial file.
+    assert_eq!(
+        std::fs::read_to_string(before_dir.join("settings.json")).expect("saved original settings"),
+        r#"{"Subsonic":{"Url":"http://live-original:4533"}}"#
+    );
+    assert_eq!(
+        std::fs::read(before_dir.join("family.key")).expect("saved original key"),
+        old_key
     );
 }

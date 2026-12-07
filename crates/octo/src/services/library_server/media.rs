@@ -84,6 +84,10 @@ pub async fn serve_library_file(
         HeaderValue::from_str(content_type).unwrap_or(HeaderValue::from_static("application/octet-stream")),
     );
     out.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    out.insert(
+        header::HeaderName::from_static("x-octo-stream-mode"),
+        HeaderValue::from_static("direct"),
+    );
     if let Ok(val) = HeaderValue::from_str(&etag) {
         out.insert(header::ETAG, val);
     }
@@ -135,6 +139,10 @@ fn range_not_satisfiable(
     }
     out.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
     out.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    out.insert(
+        header::HeaderName::from_static("x-octo-stream-mode"),
+        HeaderValue::from_static("direct"),
+    );
     out.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_str(content_type).unwrap_or(HeaderValue::from_static("application/octet-stream")),
