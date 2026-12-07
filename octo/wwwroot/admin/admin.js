@@ -240,6 +240,7 @@ function activateTab(name, { focus = false } = {}) {
   else if (typeof backupController !== 'undefined') backupController?.syncGlobalBanner();
   if (name === 'users' && typeof loadUsers === 'function') loadUsers();
   if (name === 'smartplaylists' && typeof loadSmartPlaylists === 'function') loadSmartPlaylists();
+  if (name === 'subsonic' && typeof ensureMigrationController === 'function') ensureMigrationController();
   if (name === 'soulseek' && typeof loadSharing === 'function') loadSharing();
   if (name === 'family' && typeof loadFamily === 'function') loadFamily();
   if (name === 'downloads' && typeof loadPrefetch === 'function') loadPrefetch();
@@ -12366,6 +12367,27 @@ function syncServerModeSettings() {
   window.OctoServerMode?.applyMusicServerPane(document, mode);
 }
 document.getElementById('f-server-mode')?.addEventListener('change', syncServerModeSettings);
+
+let migrationController = null;
+function ensureMigrationController() {
+  if (migrationController || !window.OctoMigration) return migrationController;
+  migrationController = window.OctoMigration.mount({
+    document,
+    api,
+    toast,
+    onModeSwitched: (mode) => {
+      const select = document.getElementById('f-server-mode');
+      if (select) {
+        select.value = mode;
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      syncServerModeSettings();
+      if (typeof showRestart === 'function') showRestart();
+    },
+  });
+  return migrationController;
+}
+ensureMigrationController();
 
 // ── Animated art: what is known, the library sweep, and hiding a cover ──────────────────────
 
