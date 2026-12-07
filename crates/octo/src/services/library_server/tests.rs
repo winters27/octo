@@ -1415,7 +1415,7 @@ async fn octo_mode_serves_user_data_shares_smart_playlists_and_transcoding() {
 
         let direct_tc = get(
             app,
-            &format!("/rest/stream?{OWNER_AUTH}&id={sunset_id}&format=mp3&maxBitRate=128"),
+            &format!("/rest/stream?{OWNER_AUTH}&id={sunset_id}&format=mp3&maxBitRate=64"),
         )
         .await;
         assert_eq!(direct_tc.status, StatusCode::OK);
