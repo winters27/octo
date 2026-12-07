@@ -834,7 +834,7 @@ async fn a_family_copy_lands_only_for_the_members_whose_gate_did_not_pass_lidarr
         root: format!("{}/members/.pool", slashed(&dir.path().to_string_lossy())),
         placed: Mutex::new(Vec::new()),
     });
-    let rig = Rig::with_family_at(Some(pool.clone()), members_dir);
+    let rig = Rig::with_family_at(Some(pool.clone()), members_dir.clone());
     let pool_root = pool.root.clone();
     let held = rig.held_teardrop(&["alice", "bob"], Some(&pool_root)).await;
     assert!(
@@ -863,7 +863,7 @@ async fn a_family_copy_lands_only_for_the_members_whose_gate_did_not_pass_lidarr
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].heart.as_ref().expect("kept for her").users, ["alice"]);
 
-    let both = Rig::with_family(Some(pool.clone()));
+    let both = Rig::with_family_at(Some(pool.clone()), members_dir);
     let held = both.held_teardrop(&["alice", "bob"], Some(&pool_root)).await;
     let end = both
         .harness

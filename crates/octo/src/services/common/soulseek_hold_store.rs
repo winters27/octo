@@ -1310,12 +1310,8 @@ impl SoulseekHoldStore {
         };
         let marker_path = root.join(folder_token::MARKER_NAME);
         let licensed = match gated_fs::read_to_string(passes, &marker_path) {
-            Ok(text) => text
-                .lines()
-                .next()
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .is_some_and(|token| folder_token::owner_knows(self.owner, root, token)),
+            Ok(text) => folder_token::token_in(&text)
+                .is_some_and(|token| folder_token::owner_knows(self.owner, root, &token)),
             Err(err) if err.is_not_found() => false,
             Err(err) => return Err(err),
         };

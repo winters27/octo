@@ -128,8 +128,8 @@ pub(in crate::services::gate) async fn run_probe_loop(gate: Arc<PlacementGate>, 
                     return;
                 }
                 () = watch_fut => true,
-                () = wake_fut => false,
                 () = sleep_fut => true,
+                () = wake_fut => false,
             }
         };
 

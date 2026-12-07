@@ -82,8 +82,8 @@ pub(crate) struct BookState {
     /// The newest star of each pair, kept only while an unstar of the song is open.
     starred: HashMap<String, HashMap<String, u64>>,
     pub(crate) marks: HashMap<Pair, Mark>,
-    /// Per-pair take-back signals awaited by chains and gate waits.
-    mark_signals: HashMap<Pair, RootSend<bool>>,
+    /// Per-pair sticky take-back signals awaited by chains and gate waits.
+    mark_signals: HashMap<Pair, Vec<RootSend<bool>>>,
     /// Live heart runs: the song, the people each one lists, and any walk cancellation token.
     pub(crate) runs: HashMap<u64, RunEntry>,
     next_run: u64,
@@ -184,24 +184,34 @@ impl BookState {
         *star = (*star).max(n);
     }
 
-    /// Sets the pair's mark and wakes any subscriber watching it; an older mark's number is only
+    /// Sets the pair's mark and wakes every subscriber watching it; an older mark's number is only
     /// ever raised.
     pub(crate) fn set_mark(&mut self, pair: Pair, mut mark: Mark) {
         if let Some(known) = self.marks.get(&pair) {
             mark.n = mark.n.max(known.n);
         }
-        if let Some(signal) = self.mark_signals.get(&pair) {
-            signal.send(true);
+        if let Some(signals) = self.mark_signals.get_mut(&pair) {
+            signals.retain(|signal| {
+                if signal.receiver_count() == 0 {
+                    return false;
+                }
+                signal.send(true);
+                true
+            });
+            if signals.is_empty() {
+                self.mark_signals.remove(&pair);
+            }
         }
         self.marks.insert(pair, mark);
     }
 
-    /// Removes the pair's mark and clears any active take-back signal back to `false`.
+    /// Removes the pair's mark while leaving any already-subscribed signals latched at `true` so
+    /// a waiting chain or gate check cannot miss a take-back that cleanup already cleared.
     pub(crate) fn remove_mark(&mut self, pair: &Pair) -> Option<Mark> {
         let removed = self.marks.remove(pair);
-        if let Some(signal) = self.mark_signals.get(pair) {
-            signal.send(false);
-            if signal.receiver_count() == 0 {
+        if let Some(signals) = self.mark_signals.get_mut(pair) {
+            signals.retain(|signal| signal.receiver_count() > 0);
+            if signals.is_empty() {
                 self.mark_signals.remove(pair);
             }
         }
@@ -215,18 +225,18 @@ impl BookState {
         }
     }
 
-    /// Returns a [`RootSignal`] reflecting whether `pair` is currently marked taken back.
+    /// Returns a sticky [`RootSignal`] reflecting whether `pair` is already marked taken back or
+    /// receives a subsequent [`Self::set_mark`].
     pub(crate) fn subscribe_mark(&mut self, pair: Pair) -> RootSignal<bool> {
-        self.mark_signals.retain(|_, sender| sender.receiver_count() > 0);
+        self.mark_signals.retain(|_, signals| {
+            signals.retain(|sender| sender.receiver_count() > 0);
+            !signals.is_empty()
+        });
         let marked = self.marks.contains_key(&pair);
-        let sender = self
-            .mark_signals
-            .entry(pair)
-            .or_insert_with(|| RootSend::new(marked));
-        if *sender.borrow() != marked {
-            sender.send(marked);
-        }
-        sender.subscribe()
+        let sender = RootSend::new(marked);
+        let signal = sender.subscribe();
+        self.mark_signals.entry(pair).or_default().push(sender);
+        signal
     }
 }
 

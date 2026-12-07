@@ -1444,10 +1444,11 @@ async fn run_load_task(core: Arc<MappingsCore>, gated: Option<(GateParts, Unlock
     let published = result.map(|res| finish_load(&core, res, !is_initial));
     reload_guard.release();
     #[cfg(test)]
-    if let Some(state) = published
-        && let Some(hook) = core.seams.lock().on_reload_done.clone()
-    {
-        hook(state);
+    if let Some(state) = published {
+        let hook = core.seams.lock().on_reload_done.clone();
+        if let Some(hook) = hook {
+            hook(state);
+        }
     }
     #[cfg(not(test))]
     let _ = published;
@@ -1531,29 +1532,34 @@ fn read_and_parse_with_pass(
 
 fn read_text_with_pass(core: &MappingsCore, passes: &PassSet) -> Result<Option<String>, GatedFsError> {
     #[cfg(test)]
-    if let Some(hook) = core.seams.lock().read_hook.clone()
-        && let Some(injected) = hook(&core.mapping_file_path)
     {
-        return match injected {
-            Ok(opt) => Ok(opt),
-            Err(io_err) => {
-                if let RootMatch::Under { target, .. } = passes.roots().match_path(&core.mapping_file_path) {
-                    Err(GatedFsError::RootFile(RootFileError {
-                        target,
-                        errno: OsErrno::from_io_error(&io_err),
-                        op: "read_mappings",
-                        path: core.mapping_file_path.clone(),
-                        source: io_err,
-                    }))
-                } else {
-                    Err(GatedFsError::UnrootedIo {
-                        op: "read_mappings",
-                        path: core.mapping_file_path.clone(),
-                        source: io_err,
-                    })
+        let hook = core.seams.lock().read_hook.clone();
+        if let Some(hook) = hook
+            && let Some(injected) = hook(&core.mapping_file_path)
+        {
+            return match injected {
+                Ok(opt) => Ok(opt),
+                Err(io_err) => {
+                    if let RootMatch::Under { target, .. } =
+                        passes.roots().match_path(&core.mapping_file_path)
+                    {
+                        Err(GatedFsError::RootFile(RootFileError {
+                            target,
+                            errno: OsErrno::from_io_error(&io_err),
+                            op: "read_mappings",
+                            path: core.mapping_file_path.clone(),
+                            source: io_err,
+                        }))
+                    } else {
+                        Err(GatedFsError::UnrootedIo {
+                            op: "read_mappings",
+                            path: core.mapping_file_path.clone(),
+                            source: io_err,
+                        })
+                    }
                 }
-            }
-        };
+            };
+        }
     }
 
     match gated_fs::read_to_string(passes, &core.mapping_file_path) {

@@ -383,6 +383,12 @@ impl Completion {
         Arc::ptr_eq(&self.outcome, &other.outcome)
     }
 
+    /// Number of handles sharing this completion (the queued request plus every waiting caller).
+    #[cfg(test)]
+    pub(crate) fn clone_count(&self) -> usize {
+        Arc::strong_count(&self.outcome)
+    }
+
     /// Stores `HeartRun`s handed back when a request finishes so a waiting chain can reclaim its
     /// run before trying its next source. If the chain already ended and dropped its completion
     /// handle, the runs drop once the request itself drops outside all locks.
@@ -3883,11 +3889,7 @@ impl TrackAcquisitionQueue {
     /// pushes an already-parked request through the bounded channel.
     pub(crate) fn release_landed(&self, request: &Arc<AcquisitionRequest>, landed: Option<&str>) {
         request.set_running(false);
-        let left = request.left_persons.lock().clone();
-        let (left_runs, keep_runs): (Vec<_>, Vec<_>) = request
-            .take_all_heart_runs_named()
-            .into_iter()
-            .partition(|(who, _)| left.contains(who));
+        let returned_runs = request.take_all_heart_runs_named();
         let mut cleanups: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
         let mut wake_dispatcher = false;
         let next_to_send = {
@@ -3901,8 +3903,7 @@ impl TrackAcquisitionQueue {
                 for cleanup in cleanups {
                     cleanup();
                 }
-                request.completion.hand_back_runs(keep_runs);
-                drop(left_runs);
+                request.completion.hand_back_runs(returned_runs);
                 return;
             };
             if !Arc::ptr_eq(&song.running, request) {
@@ -3913,8 +3914,7 @@ impl TrackAcquisitionQueue {
                 for cleanup in cleanups {
                     cleanup();
                 }
-                request.completion.hand_back_runs(keep_runs);
-                drop(left_runs);
+                request.completion.hand_back_runs(returned_runs);
                 return;
             }
             if let Some(path) = landed.filter(|path| !path.trim().is_empty())
@@ -3955,8 +3955,7 @@ impl TrackAcquisitionQueue {
                 next.provider, next.external_id
             );
         }
-        request.completion.hand_back_runs(keep_runs);
-        drop(left_runs);
+        request.completion.hand_back_runs(returned_runs);
     }
 }
 

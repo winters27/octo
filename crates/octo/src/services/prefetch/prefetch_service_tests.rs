@@ -1184,6 +1184,8 @@ async fn rooted_prefetch_folder_gates_prepare_and_sweep_without_bare_mount_write
         Arc::new(move || folder_copy.clone()),
         clock.clone(),
     ));
+    let concurrency = Arc::new(DownloadConcurrency::new(w.state.settings.clone()));
+    concurrency.prove();
     let service = PrefetchService::new(PrefetchParts {
         settings: w.state.settings.clone(),
         store: Arc::clone(&store),
@@ -1193,7 +1195,7 @@ async fn rooted_prefetch_folder_gates_prepare_and_sweep_without_bare_mount_write
         radio_queues: w.state.radio_queues.clone(),
         write_gate: w.state.family_write_gate.clone(),
         library: w.state.local_library.clone(),
-        concurrency: Some(Arc::new(DownloadConcurrency::new(w.state.settings.clone()))),
+        concurrency: Some(concurrency),
         names: Some(w.state.external_id_registry.clone()),
         soulseek: None,
         spotiflac: None,

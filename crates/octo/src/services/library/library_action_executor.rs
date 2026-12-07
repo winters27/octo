@@ -4,7 +4,7 @@
 //! its end, and the workers stop between actions instead. When the mappings file cannot be saved
 //! after a delete, `apply` answers `Err`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -277,18 +277,30 @@ pub(crate) enum JoinMerge {
     Ended(JoinerSeat),
 }
 
+/// Maximum number of recently ended sealed action keys remembered so a paused joiner that wakes
+/// after the sealed driver exits still sees [`JoinMerge::Sealed`] instead of [`JoinMerge::Ended`].
+const MAX_SEALED_ENDED: usize = 256;
+
+#[derive(Default)]
+struct JoinerSeats {
+    active: HashMap<ActionKey, JoinerSeat>,
+    sealed_ended: VecDeque<ActionKey>,
+}
+
 /// Main-runtime table of seats keyed by [`ActionKey`]. Uses `parking_lot::Mutex` so a panic in
 /// one turn never poisons the table for later presses.
 #[derive(Default)]
 pub struct Joiners {
-    seats: Mutex<HashMap<ActionKey, JoinerSeat>>,
+    seats: Mutex<JoinerSeats>,
     inboxes: Mutex<HashMap<ActionKey, MailboxSend<DriverMsg>>>,
 }
 
 impl Joiners {
     /// Inserts a fresh seat under `id` before calling `journal.open`.
     pub fn insert_fresh(&self, id: ActionKey, seat: JoinerSeat) {
-        self.seats.lock().insert(id, seat);
+        let mut state = self.seats.lock();
+        state.sealed_ended.retain(|k| k != &id);
+        state.active.insert(id, seat);
     }
 
     /// Registers the driver inbox sender for `id` so the re-run desk can wire a follow-up worker.
@@ -303,7 +315,17 @@ impl Joiners {
 
     /// Removes and returns the seat for `id`, dropping any registered inbox sender outside locks.
     pub fn remove(&self, id: &ActionKey) -> Option<JoinerSeat> {
-        let seat = self.seats.lock().remove(id);
+        let seat = {
+            let mut state = self.seats.lock();
+            let seat = state.active.remove(id);
+            if seat.as_ref().is_some_and(|s| s.sealed) {
+                if state.sealed_ended.len() >= MAX_SEALED_ENDED {
+                    state.sealed_ended.pop_front();
+                }
+                state.sealed_ended.push_back(id.clone());
+            }
+            seat
+        };
         let inbox = self.inboxes.lock().remove(id);
         drop(inbox);
         seat
@@ -320,8 +342,12 @@ impl Joiners {
         asker: &str,
         #[cfg(test)] panic_in_gates: bool,
     ) -> Result<(), GateRefusal> {
-        let mut map = self.seats.lock();
-        let mut names = map.get(id).map(|seat| seat.names.clone()).unwrap_or_default();
+        let mut state = self.seats.lock();
+        let mut names = state
+            .active
+            .get(id)
+            .map(|seat| seat.names.clone())
+            .unwrap_or_default();
         if !asker.is_empty() && !names.iter().any(|existing| existing == asker) {
             names.push(asker.to_string());
         }
@@ -331,7 +357,7 @@ impl Joiners {
         }
         let result = press_gates(settings, action, &names);
         if result.is_err()
-            && let Some(seat) = map.get_mut(id)
+            && let Some(seat) = state.active.get_mut(id)
         {
             seat.sealed = true;
         }
@@ -340,15 +366,18 @@ impl Joiners {
 
     /// In one lock hold, removes `own_id`'s pre-open seat and merges it into `target_id`'s seat.
     pub(crate) fn merge_joiner(&self, own_id: &ActionKey, target_id: &ActionKey) -> JoinMerge {
-        let mut map = self.seats.lock();
-        let own = map.remove(own_id).unwrap_or(JoinerSeat {
+        let mut state = self.seats.lock();
+        let own = state.active.remove(own_id).unwrap_or(JoinerSeat {
             names: Vec::new(),
             credential: None,
             listeners: Vec::new(),
             queued: None,
             sealed: false,
         });
-        let Some(target) = map.get_mut(target_id) else {
+        let Some(target) = state.active.get_mut(target_id) else {
+            if state.sealed_ended.iter().any(|k| k == target_id) {
+                return JoinMerge::Sealed(own);
+            }
             return JoinMerge::Ended(own);
         };
         if target.sealed {
@@ -374,14 +403,18 @@ impl Joiners {
 
     /// Reads the winning credential stored in `id`'s seat, if any.
     pub fn credential(&self, id: &ActionKey) -> Option<SubsonicCredential> {
-        self.seats.lock().get(id).and_then(|seat| seat.credential.clone())
+        self.seats
+            .lock()
+            .active
+            .get(id)
+            .and_then(|seat| seat.credential.clone())
     }
 
     /// Records the queued replacement download on `id`'s seat and drains all waiting listeners
     /// so the caller can invoke them outside the lock.
     pub fn record_queued(&self, id: &ActionKey, queued: QueuedActionDownload) -> Vec<OnReplacementQueued> {
-        let mut map = self.seats.lock();
-        let Some(seat) = map.get_mut(id) else {
+        let mut state = self.seats.lock();
+        let Some(seat) = state.active.get_mut(id) else {
             return Vec::new();
         };
         seat.queued = Some(queued);
@@ -392,6 +425,7 @@ impl Joiners {
     pub fn names(&self, id: &ActionKey) -> Vec<String> {
         self.seats
             .lock()
+            .active
             .get(id)
             .map(|seat| seat.names.clone())
             .unwrap_or_default()
@@ -399,24 +433,24 @@ impl Joiners {
 
     /// Seals `id`'s seat so any later joiner waits for `id` to finish and opens a fresh action.
     pub fn seal(&self, id: &ActionKey) {
-        if let Some(seat) = self.seats.lock().get_mut(id) {
+        if let Some(seat) = self.seats.lock().active.get_mut(id) {
             seat.sealed = true;
         }
     }
 
     /// Reports whether a live seat exists for `id`.
     pub fn contains(&self, id: &ActionKey) -> bool {
-        self.seats.lock().contains_key(id)
+        self.seats.lock().active.contains_key(id)
     }
 
     /// Number of live seats currently registered.
     pub fn len(&self) -> usize {
-        self.seats.lock().len()
+        self.seats.lock().active.len()
     }
 
     /// Reports whether no live seats are registered.
     pub fn is_empty(&self) -> bool {
-        self.seats.lock().is_empty()
+        self.seats.lock().active.is_empty()
     }
 }
 
@@ -2402,12 +2436,17 @@ impl LibraryActionExecutor {
                     let action_id_for_fs = action_id.clone();
                     let child_for_fs = child.for_child();
                     let (qpath, revealed, source_present) = gated_fs::run_blocking(move || {
+                        let is_file_if_rooted = |path: &str| match gated_fs::is_file(&child_for_fs, path) {
+                            Ok(present) => Ok(present),
+                            Err(GatedFsError::UnrootedRefused { .. }) => Ok(false),
+                            Err(err) => Err(err),
+                        };
                         let mut found_q: Option<String> = None;
                         let mut manifest: Option<QuarantineManifest> = None;
 
                         if let Some(recorded) =
                             entry_for_fs.quarantine_path.as_deref().filter(|p| !p.is_empty())
-                            && gated_fs::is_file(&child_for_fs, recorded)?
+                            && is_file_if_rooted(recorded)?
                         {
                             found_q = Some(recorded.to_string());
                             manifest = quarantine
@@ -2432,14 +2471,14 @@ impl LibraryActionExecutor {
                         let revealed = if entry_for_fs.action != LibraryAction::Delete {
                             if let Some(recorded) =
                                 entry_for_fs.revealed_path.as_deref().filter(|p| !p.is_empty())
-                                && gated_fs::is_file(&child_for_fs, recorded)?
+                                && is_file_if_rooted(recorded)?
                             {
                                 Some(recorded.to_string())
                             } else if let Some(target) = manifest
                                 .as_ref()
                                 .and_then(|note| note.revealing_to.as_deref())
                                 .filter(|p| !p.is_empty())
-                                && gated_fs::is_file(&child_for_fs, target)?
+                                && is_file_if_rooted(target)?
                             {
                                 Some(target.to_string())
                             } else {
@@ -2451,7 +2490,7 @@ impl LibraryActionExecutor {
 
                         let source_present =
                             match entry_for_fs.source_path.as_deref().filter(|p| !p.is_empty()) {
-                                Some(source) => gated_fs::is_file(&child_for_fs, source)?,
+                                Some(source) => is_file_if_rooted(source)?,
                                 None => false,
                             };
 
@@ -4941,9 +4980,10 @@ impl LibraryActionExecutor {
             attempt = attempt.saturating_add(1);
             if deadline.remaining().is_zero() {
                 if deadline.is_expired() {
-                    return false;
-                }
-                if gate
+                    if attempt >= max_attempts {
+                        return false;
+                    }
+                } else if gate
                     .await_free(unlocked, TargetSet::music_root(), &GateCancel::none())
                     .await
                     .is_err()
@@ -5019,9 +5059,10 @@ impl LibraryActionExecutor {
             attempt = attempt.saturating_add(1);
             if deadline.remaining().is_zero() {
                 if deadline.is_expired() {
-                    return answered.then_some(false);
-                }
-                if gate
+                    if attempt >= max_attempts {
+                        return answered.then_some(false);
+                    }
+                } else if gate
                     .await_free(unlocked, TargetSet::music_root(), &GateCancel::none())
                     .await
                     .is_err()

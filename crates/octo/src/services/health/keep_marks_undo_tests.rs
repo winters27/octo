@@ -342,11 +342,12 @@ fn every_restore_route_calls_the_one_restore() {
             include_str!("../../controllers/admin/health_versions.rs"),
         ),
     ] {
+        let compact: String = source.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(
-            source.contains("edits.restore(") || source.contains("edits.restore_unlocked("),
+            compact.contains("edits.restore(") || compact.contains("edits.restore_unlocked("),
             "{route}"
         );
-        assert!(!source.contains("quarantine.restore("), "{route}");
+        assert!(!compact.contains("quarantine.restore("), "{route}");
     }
 }
 

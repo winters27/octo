@@ -86,18 +86,19 @@ impl Respond for ScriptedSlskd {
             );
         }
         if method == "POST" && path == "/api/v0/searches" {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("s1");
             return json_resp(
-                &json!({"id": "s1", "state": "Completed", "isComplete": true}),
+                &json!({
+                    "id": id,
+                    "state": "Completed",
+                    "isComplete": true,
+                    "endedAt": "2026-10-03T12:00:00Z"
+                }),
                 200,
             );
         }
-        if method == "GET" && path == "/api/v0/searches/s1" {
-            return json_resp(
-                &json!({"id": "s1", "state": "Completed", "isComplete": true, "responseCount": 2}),
-                200,
-            );
-        }
-        if method == "GET" && path == "/api/v0/searches/s1/responses" {
+        if method == "GET" && path.starts_with("/api/v0/searches/") && path.ends_with("/responses") {
             let size = self.payload.len() as i64;
             return json_resp(
                 &json!([
@@ -126,6 +127,19 @@ impl Respond for ScriptedSlskd {
                         }]
                     }
                 ]),
+                200,
+            );
+        }
+        if method == "GET" && path.starts_with("/api/v0/searches/") {
+            let id = path.strip_prefix("/api/v0/searches/").unwrap_or("s1");
+            return json_resp(
+                &json!({
+                    "id": id,
+                    "state": "Completed",
+                    "isComplete": true,
+                    "endedAt": "2026-10-03T12:00:00Z",
+                    "responseCount": 2
+                }),
                 200,
             );
         }

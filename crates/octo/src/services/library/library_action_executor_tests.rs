@@ -936,6 +936,7 @@ impl PressFixture {
             .await;
         Mock::given(any())
             .respond_with(ResponseTemplate::new(200).set_body_raw("[]", "application/json"))
+            .with_priority(u8::MAX)
             .mount(&navidrome)
             .await;
 
@@ -1056,6 +1057,7 @@ impl PressFixture {
                 ),
                 "application/json",
             ))
+            .with_priority(1)
             .mount(&self.navidrome)
             .await;
     }
@@ -2618,6 +2620,7 @@ impl PressFixture {
             .await;
         Mock::given(any())
             .respond_with(ResponseTemplate::new(200).set_body_raw("[]", "application/json"))
+            .with_priority(u8::MAX)
             .mount(&navidrome)
             .await;
 

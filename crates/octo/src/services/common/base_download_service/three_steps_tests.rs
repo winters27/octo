@@ -724,13 +724,67 @@ async fn three_steps_peer_misses_stay_inside_lock_with_zero_checks() {
 /// `TransferSlot` before parking so a queued transfer immediately takes the freed slot.
 #[tokio::test]
 async fn three_steps_wait_drops_transfer_slot_before_parking() {
+    struct PoolFamily {
+        pool_root: String,
+    }
+    #[async_trait]
+    impl FamilyPlacement for PoolFamily {
+        fn pool_root(&self) -> Option<String> {
+            Some(self.pool_root.clone())
+        }
+        async fn placement_ready(&self) -> bool {
+            true
+        }
+        fn is_pool_path(&self, path: &str) -> bool {
+            path.starts_with(&self.pool_root)
+        }
+        async fn find_song(
+            &self,
+            _provider: &str,
+            _external_id: &str,
+            _song: &Song,
+        ) -> Option<crate::services::family::PoolFile> {
+            None
+        }
+        fn made_from_lossy(&self, _path: &str) -> bool {
+            false
+        }
+        fn link_path_for(&self, _pool_path: &str, _user: &str) -> Option<String> {
+            None
+        }
+        async fn for_owner(&self, _path: &str) -> Option<String> {
+            None
+        }
+        async fn placed(
+            &self,
+            path: &str,
+            _song: &Song,
+            _provider: &str,
+            _external_id: &str,
+            _members: &[String],
+            _personal: bool,
+        ) -> Option<String> {
+            Some(path.to_string())
+        }
+        async fn settle(
+            &self,
+            path: &str,
+            _members: &[String],
+            _wants_shared: bool,
+            _outside_key: Option<&str>,
+        ) -> String {
+            path.to_string()
+        }
+    }
+
     struct DropSlotBackend {
         root: PathBuf,
+        pool: PathBuf,
         checker: Arc<ScriptedChecker>,
         a_entered: Arc<Notify>,
-        a_proceed: Arc<Notify>,
+        a_proceed: watch::Receiver<bool>,
         b_entered: Arc<Notify>,
-        b_release: Arc<Notify>,
+        b_release: watch::Receiver<bool>,
         c_entered: Arc<Notify>,
     }
     #[async_trait]
@@ -753,21 +807,21 @@ async fn three_steps_wait_drops_transfer_slot_before_parking() {
             match download.track_id.as_str() {
                 "a" => {
                     self.a_entered.notify_waiters();
-                    self.a_proceed.notified().await;
-                    self.checker.set_wait(Target::MusicRoot, "Disk offline.", false);
+                    let _ = self.a_proceed.clone().wait_for(|v| *v).await;
+                    self.checker.set_wait(Target::Pool, "Pool offline.", false);
                     download.set_pending_candidate(true);
                     Err(RootFileError {
-                        target: Target::MusicRoot,
+                        target: Target::Pool,
                         errno: OsErrno::Io,
                         op: "stat",
-                        path: self.root.join(".octo-incoming/a.flac"),
+                        path: self.pool.join("a.flac"),
                         source: std::io::Error::from_raw_os_error(5),
                     }
                     .into())
                 }
                 "b" => {
                     self.b_entered.notify_waiters();
-                    self.b_release.notified().await;
+                    let _ = self.b_release.clone().wait_for(|v| *v).await;
                     let passes = download.passes.as_ref().expect("child pass");
                     try_write_staged_file(passes, &self.root, "b.flac", b"fLaC")
                 }
@@ -785,14 +839,20 @@ async fn three_steps_wait_drops_transfer_slot_before_parking() {
     let harness = Arc::new(harness_with_ops(settings, None));
     let concurrency = Arc::new(DownloadConcurrency::new(Arc::clone(&harness.settings)));
     concurrency.prove();
+    let family = Arc::new(PoolFamily {
+        pool_root: harness.pool.path().to_string_lossy().into_owned(),
+    });
+    let (a_proceed_tx, a_proceed_rx) = watch::channel(false);
+    let (b_release_tx, b_release_rx) = watch::channel(false);
 
     let backend = Arc::new(DropSlotBackend {
         root: harness.music.path().to_path_buf(),
+        pool: harness.pool.path().to_path_buf(),
         checker: Arc::clone(&harness.checker),
         a_entered: Arc::new(Notify::new()),
-        a_proceed: Arc::new(Notify::new()),
+        a_proceed: a_proceed_rx,
         b_entered: Arc::new(Notify::new()),
-        b_release: Arc::new(Notify::new()),
+        b_release: b_release_rx,
         c_entered: Arc::new(Notify::new()),
     });
     let (base, _, _) = build_service(
@@ -804,16 +864,29 @@ async fn three_steps_wait_drops_transfer_slot_before_parking() {
         ],
         Arc::clone(&backend) as Arc<dyn DownloadBackend>,
         |s| {
+            s.family = Some(Arc::clone(&family) as Arc<dyn FamilyPlacement>);
             s.concurrency = Some(Arc::clone(&concurrency));
         },
     );
 
     let a_in = backend.a_entered.notified();
     let b_in = backend.b_entered.notified();
+    tokio::pin!(a_in);
+    tokio::pin!(b_in);
+    a_in.as_mut().enable();
+    b_in.as_mut().enable();
+
+    let a_opts = DownloadOptions {
+        place: AcquisitionPlace {
+            pool_members: Some(vec!["maya".to_string()]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
     let ta = {
         let h = Arc::clone(&harness);
         let b = Arc::clone(&base);
-        tokio::spawn(async move { run_one(&h, &b, "a", DownloadOptions::default()).await })
+        tokio::spawn(async move { run_one(&h, &b, "a", a_opts).await })
     };
     let tb = {
         let h = Arc::clone(&harness);
@@ -824,6 +897,8 @@ async fn three_steps_wait_drops_transfer_slot_before_parking() {
     b_in.await;
 
     let c_in = backend.c_entered.notified();
+    tokio::pin!(c_in);
+    c_in.as_mut().enable();
     let tc = {
         let h = Arc::clone(&harness);
         let b = Arc::clone(&base);
@@ -836,15 +911,15 @@ async fn three_steps_wait_drops_transfer_slot_before_parking() {
         tokio::task::yield_now().await;
     }
 
-    // Trigger A's candidate error while MusicRoot is closed: A drops its TransferSlot and parks,
-    // immediately unblocking C even though B is still holding the other slot!
-    backend.a_proceed.notify_waiters();
+    // Trigger A's candidate error while Pool is closed: A drops its TransferSlot and parks on
+    // Pool, immediately unblocking C on open MusicRoot even though B still holds the other slot.
+    let _ = a_proceed_tx.send(true);
     let a_err = ta.await.expect("join a").expect_err("a parked");
     assert!(a_err.downcast_ref::<DownloadGateClosed>().is_some());
     c_in.await;
 
-    harness.checker.set_pass(Target::MusicRoot);
-    backend.b_release.notify_waiters();
+    harness.checker.set_pass(Target::Pool);
+    let _ = b_release_tx.send(true);
     let _ = tb.await.expect("join b");
     let _ = tc.await.expect("join c");
 }

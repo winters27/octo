@@ -1348,7 +1348,7 @@ impl BaseDownloadService {
             {
                 return Ok(Placement::new(current_path, false));
             }
-            if self.is_same_song(taken, song).await {
+            if !self.is_pool_root(&layout_root) && self.is_same_song(taken, song).await {
                 info!("{taken} already holds this song; replacing it with the new download");
                 replacing = Some(taken.clone());
                 target = taken.clone();

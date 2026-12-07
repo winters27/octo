@@ -5262,7 +5262,15 @@ pub(super) fn create_dir_all_with_pass(passes: Option<&PassSet>, path: &str) -> 
 
 pub(super) fn remove_file_with_pass(passes: Option<&PassSet>, path: &str) -> Result<(), GatedFsError> {
     match passes {
-        Some(passes) => gated_fs::remove_file(passes, Path::new(path)),
+        Some(passes) => {
+            let p = Path::new(path);
+            if matches!(passes.roots().match_path(p), RootMatch::Outside { .. }) {
+                let scoped = passes.for_child().with_unrooted_paths([p.to_path_buf()]);
+                gated_fs::remove_file(&scoped, p)
+            } else {
+                gated_fs::remove_file(passes, p)
+            }
+        }
         None => {
             let _allow = UNROOTED.allow(Path::new(path));
             gated_fs::unrooted_remove_file(Path::new(path))

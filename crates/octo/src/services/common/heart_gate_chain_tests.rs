@@ -476,7 +476,8 @@ async fn same_person_dedups_and_shared_heart_runs_past_pool_park() {
         )
         .await
     });
-    yield_until(|| rig.store.all_records().len() == 1).await;
+    yield_until(|| parked_req.completion.clone_count() >= 3).await;
+    assert_eq!(rig.store.all_records().len(), 1);
     assert_eq!(rig.queue.parked_count(), 1);
     assert_eq!(parked_req.active_names(), vec!["maya".to_string()]);
 
@@ -643,7 +644,7 @@ async fn only_gate_list_chains_write_records_and_behind_armed_record_persists() 
         true,
         None,
         false,
-        Some("listener"),
+        None,
         false,
         None,
     );

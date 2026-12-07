@@ -1694,7 +1694,8 @@ async fn failed_load_returns_at_once_reloads_single_flight_and_recovers() {
         service.set_seams(MappingsSeams {
             read_hook: Some(Arc::new(move |_path| {
                 reads.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                if let Some(gate) = hold_gate.lock().clone() {
+                let gate = hold_gate.lock().clone();
+                if let Some(gate) = gate {
                     gate.enter_and_wait();
                 }
                 if fail_flag.load(std::sync::atomic::Ordering::Acquire) {

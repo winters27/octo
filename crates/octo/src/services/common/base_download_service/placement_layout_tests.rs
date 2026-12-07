@@ -643,7 +643,7 @@ async fn a_replace_cut_short_is_put_right_at_start() {
         std::fs::write(records.join(format!("{id}.json")), record.to_string()).expect("written");
     }
 
-    let _started = build(
+    let started = build(
         dir.path(),
         AppSettings {
             subsonic: preset(FolderStructure::Organized),
@@ -653,6 +653,7 @@ async fn a_replace_cut_short_is_put_right_at_start() {
         None,
         DownloadServices::default(),
     );
+    started.service.recover_replacements_at_start();
     for _ in 0..200 {
         if holds_no_record(&records) {
             break;
@@ -3428,8 +3429,10 @@ async fn leftover_cleanup_waits_for_write_job_then_runs_when_job_ends() {
     tg.gate.leftover(Target::MusicRoot, vec![made.full_path()]);
 
     tg.checker.set_pass(Target::MusicRoot);
-    let _ = tg.sleeper.as_ref().expect("sleeper").wait_next_sleep().await;
-    tg.sleeper.as_ref().expect("sleeper").release_one();
+    let sleeper = tg.sleeper.as_ref().expect("sleeper");
+    let _ = sleeper.wait_next_sleep().await;
+    sleeper.release_one();
+    let _ = sleeper.wait_next_sleep().await;
 
     // Release the job and confirm try_write is free and notifies the gate.
     drop(job);
