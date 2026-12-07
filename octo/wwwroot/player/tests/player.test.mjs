@@ -663,10 +663,11 @@ test('Afterglow visual polish invariants stay enforced across mobile, Daylight, 
   assert.match(mobileBlock, /\.dock\s*\{[^}]*border-radius:\s*18px/);
   assert.match(mobileBlock, /\.dock-mobile-progress\s*\{[^}]*left:\s*18px;[^}]*right:\s*18px;[^}]*bottom:\s*5px;[^}]*background:\s*var\(--rim\)/);
 
-  // Desktop chrome overhaul: clean brand mark without circle cage, symmetric two-tier sidebar footer, artwork-reactive dock wash
+  // Desktop chrome: no caged brand mark, the account trigger and its menu actions keep their
+  // hooks (the trigger now also carries the glaze material classes), artwork-reactive dock wash
   assert.doesNotMatch(playerCss, /\.brand-logo\s*\{[^}]*border-radius:\s*50%/);
   assert.match(indexHtml, /class="sidebar-foot-actions"/);
-  assert.match(indexHtml, /class="sidebar-account"/);
+  assert.match(indexHtml, /class="sidebar-account[ "]/);
   assert.match(indexHtml, /id="sidebar-avatar"/);
   assert.match(playerCss, /\.dock::before\s*\{[^}]*var\(--glow-1\)/);
   assert.match(playerCss, /\.settings-shell\s*\{[^}]*grid-template-columns:\s*208px/);
@@ -712,4 +713,71 @@ test('Afterglow visual polish invariants stay enforced across mobile, Daylight, 
   assert.match(appSrc, /toast-art/);
   assert.match(appSrc, /engine\.getSnapshot\?\.\(\)\?\.track/);
   assert.match(appSrc, /host\.children\.length >= 2/);
+});
+
+// 24x24 RGBA pixels of one color, the size sampleArtLight draws a cover at
+const flatCover = (r, g, b) => {
+  const px = new Uint8ClampedArray(24 * 24 * 4);
+  for (let i = 0; i < px.length; i += 4) { px[i] = r; px[i + 1] = g; px[i + 2] = b; px[i + 3] = 255; }
+  return px;
+};
+const rgbOf = s => s.split(' ').map(Number);
+
+test('artwork light is one normalized hue: orange stays light, grey stays neutral, black says nothing', () => {
+  // A burnt-orange cover must not brown the page: its light sits at the warm lightness, so
+  // every channel stays well clear of the muddy range, and red still leads
+  const orange = App.artLightFromPixels(flatCover(180, 90, 20));
+  assert.equal(orange.neutral, false);
+  assert.ok(orange.hue >= 40 && orange.hue <= 110, `orange hue ${orange.hue} reads as warm`);
+  const [or, og, ob] = rgbOf(orange.light);
+  assert.ok(or > og && og > ob, 'orange light keeps its hue order');
+  assert.ok((or + og + ob) / 3 > 150, `orange light ${orange.light} is light, not brown`);
+
+  // A grey cover gives the neutral light, not a tint pulled from noise
+  const grey = App.artLightFromPixels(flatCover(120, 122, 121));
+  assert.equal(grey.neutral, true);
+  assert.equal(grey.light, '196 204 208');
+
+  // An all-black cover has no hue to give
+  assert.equal(App.artLightFromPixels(flatCover(4, 4, 6)).neutral, true);
+
+  // A deep blue keeps its hue and gains the fixed lightness, and every value is a valid "r g b"
+  const blue = App.artLightFromPixels(flatCover(20, 40, 160));
+  const [br, bg, bb] = rgbOf(blue.light);
+  assert.ok(bb > br && bb > bg, 'blue light stays blue');
+  for (const key of ['light', 'glow', 'tint', 'ink']) {
+    assert.match(blue[key], /^\d{1,3} \d{1,3} \d{1,3}$/);
+    assert.ok(rgbOf(blue[key]).every(v => v >= 0 && v <= 255));
+  }
+  // Light is lighter than glow, glow lighter than ink
+  const lum = s => rgbOf(s).reduce((a, v) => a + v, 0);
+  assert.ok(lum(blue.tint) > lum(blue.light) && lum(blue.light) > lum(blue.glow) && lum(blue.glow) > lum(blue.ink));
+});
+
+test('Lens: one glass capsule, glaze containers with shaded controls, nothing blurred from a cover', () => {
+  // The desktop Lens is a capsule whose radius is half its height, the record concentric in it
+  assert.match(playerCss, /\.dock\s*\{[^}]*border-radius:\s*calc\(var\(--dock-h\) \/ 2\)/);
+  assert.match(playerCss, /\.dock-art\s*\{[^}]*border-radius:\s*50%/);
+  assert.match(indexHtml, /class="dock glaze frosted" id="player-dock"/);
+  // Play sits in a progress ring drawn with pathLength 100, fed by the tick
+  assert.match(indexHtml, /id="dock-ring-fill"[^>]*pathLength="100"/);
+  assert.match(appSrc, /ringFill\.style\.strokeDashoffset = \(100 - pct\)/);
+  // Glaze specular fades at both ends; selected nav and tabs are shaded, not a second pane
+  assert.match(playerCss, /\.glaze::after,\s*\.btn::after\s*\{[^}]*mask-image:\s*linear-gradient\(90deg, transparent, #000 50%, transparent\)/);
+  assert.match(playerCss, /\.nav-item\.active\s*\{[^}]*background:\s*var\(--shade\)/);
+  assert.match(playerCss, /\.mobile-tab\.active\s*\{[^}]*background:\s*var\(--shade\)/);
+  // Navigation is Home, Library, Favorites, Radio; Library owns albums, artists and playlists
+  for (const label of ['Home', 'Library', 'Favorites', 'Radio']) assert.match(indexHtml, new RegExp(`<span>${label}</span>`));
+  assert.equal((indexHtml.match(/data-group="library"/g) || []).length, 2);
+  assert.match(appSrc, /libraryTabs\('albums'\)/);
+  assert.match(appSrc, /libraryTabs\('artists'\)/);
+  assert.match(appSrc, /libraryTabs\('playlists'\)/);
+  // Phones: the slab is concentric with the mini player inside it (30 = 12 + 18)
+  const mobileBlock = playerCss.slice(playerCss.indexOf('@media (max-width: 768px)'));
+  assert.match(mobileBlock, /\.slab\s*\{[^}]*border-radius:\s*30px/);
+  // The light is a normalized color, never a blurred cover image
+  assert.doesNotMatch(appSrc, /ambientArt\.style\.backgroundImage|immBgArt\.style\.backgroundImage/);
+  assert.doesNotMatch(appSrc, /class="detail-hero-bg" style=/);
+  assert.doesNotMatch(playerCss, /\.imm-bg-art\s*\{[^}]*filter:\s*blur/);
+  assert.doesNotMatch(playerCss, /\.ambient-art\s*\{[^}]*filter:\s*blur/);
 });

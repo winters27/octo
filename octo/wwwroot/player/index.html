@@ -21,7 +21,6 @@
   <!-- Atmosphere: the playing cover's light pooling in from the top, veiled into the page -->
   <div class="ambient" aria-hidden="true">
     <div class="ambient-art" id="ambient-art"></div>
-    <div class="ambient-veil"></div>
   </div>
 
   <!-- Inline crisp Phosphor-inspired SVG icon sprite (zero external network loads) -->
@@ -110,68 +109,42 @@
 
   <!-- ══ MAIN APP SHELL ═════════════════════════════════════════════════ -->
   <div class="shell" id="app-shell" hidden>
-    <!-- Desktop sidebar -->
-    <aside class="sidebar" aria-label="Library navigation">
-      <div class="brand">
-        <img src="/Assets/octo_logo.png" alt="" class="brand-logo" onerror="this.hidden=true" />
-        <span class="brand-name">Octo</span>
-      </div>
-
-      <nav class="nav-list">
-        <button type="button" class="nav-item active" data-view="home">
-          <svg class="ic" aria-hidden="true"><use href="#pi-home"/></svg>
-          <span>Home</span>
-        </button>
-        <button type="button" class="nav-item" data-view="albums">
-          <svg class="ic" aria-hidden="true"><use href="#pi-disc"/></svg>
-          <span>Albums</span>
-        </button>
-        <button type="button" class="nav-item" data-view="artists">
-          <svg class="ic" aria-hidden="true"><use href="#pi-users"/></svg>
-          <span>Artists</span>
-        </button>
-        <button type="button" class="nav-item" data-view="playlists">
-          <svg class="ic" aria-hidden="true"><use href="#pi-playlist"/></svg>
-          <span>Playlists</span>
-        </button>
-        <button type="button" class="nav-item" data-view="favorites">
-          <svg class="ic" aria-hidden="true"><use href="#pi-heart"/></svg>
-          <span>Favorites</span>
-        </button>
-        <button type="button" class="nav-item" data-view="explore">
-          <svg class="ic" aria-hidden="true"><use href="#pi-radio"/></svg>
-          <span>Genres &amp; Radio</span>
-        </button>
-      </nav>
-
-      <div class="sidebar-playlists">
-        <div class="sidebar-section-head">
-          <span>Playlists</span>
-          <button type="button" class="icon-btn-sm" id="sidebar-new-playlist" aria-label="New playlist" title="New playlist">
-            <svg class="ic" aria-hidden="true"><use href="#pi-plus"/></svg>
+    <!-- The top row floats over the canvas: navigation on the left, search and the listener on the right -->
+    <header class="topbar">
+      <aside class="sidebar" aria-label="Library navigation">
+        <nav class="nav-list glaze frosted">
+          <button type="button" class="nav-item active" data-view="home">
+            <svg class="ic" aria-hidden="true"><use href="#pi-home"/></svg>
+            <span>Home</span>
           </button>
+          <button type="button" class="nav-item" data-view="albums" data-group="library">
+            <svg class="ic" aria-hidden="true"><use href="#pi-disc"/></svg>
+            <span>Library</span>
+          </button>
+          <button type="button" class="nav-item" data-view="favorites">
+            <svg class="ic" aria-hidden="true"><use href="#pi-heart"/></svg>
+            <span>Favorites</span>
+          </button>
+          <button type="button" class="nav-item" data-view="explore">
+            <svg class="ic" aria-hidden="true"><use href="#pi-radio"/></svg>
+            <span>Radio</span>
+          </button>
+        </nav>
+
+        <!-- Playlists live under Library; this list stays wired for the playlist pickers -->
+        <div class="sidebar-playlists" hidden>
+          <div class="sidebar-section-head">
+            <span>Playlists</span>
+            <button type="button" class="icon-btn-sm" id="sidebar-new-playlist" aria-label="New playlist" title="New playlist">
+              <svg class="ic" aria-hidden="true"><use href="#pi-plus"/></svg>
+            </button>
+          </div>
+          <div class="sidebar-playlist-list" id="sidebar-playlist-list"></div>
         </div>
-        <div class="sidebar-playlist-list" id="sidebar-playlist-list"></div>
-      </div>
+      </aside>
 
-      <div class="sidebar-foot">
-        <button type="button" class="sidebar-account" id="sidebar-account" aria-haspopup="menu" aria-expanded="false" aria-controls="account-menu">
-          <span class="sidebar-account-id">
-            <span class="sidebar-avatar" id="sidebar-avatar" aria-hidden="true">O</span>
-            <span class="sidebar-account-meta">
-              <span class="sidebar-account-name" id="sidebar-user">Listener</span>
-              <span class="sidebar-account-role" id="sidebar-role">Listener</span>
-            </span>
-          </span>
-          <svg class="ic sidebar-account-caret" aria-hidden="true"><use href="#pi-chev-up"/></svg>
-        </button>
-      </div>
-    </aside>
-
-    <!-- Main column -->
-    <div class="workspace">
-      <header class="topbar">
-        <div class="search-wrap">
+      <div class="topbar-right">
+        <div class="search-wrap glaze frosted">
           <svg class="ic search-ic" aria-hidden="true"><use href="#pi-search"/></svg>
           <input
             type="search"
@@ -188,22 +161,44 @@
         </div>
 
         <div class="topbar-actions">
-          <button type="button" class="btn btn-ghost btn-sm" id="btn-quick-shuffle" title="Shuffle random tracks from your library">
+          <button type="button" class="btn btn-round" id="btn-quick-shuffle" aria-label="Shuffle library" title="Shuffle random tracks from your library">
             <svg class="ic" aria-hidden="true"><use href="#pi-shuffle"/></svg>
-            <span class="hide-mobile">Shuffle library</span>
+            <span class="sr-only">Shuffle library</span>
           </button>
-          <button type="button" class="icon-btn show-mobile-only" id="btn-mobile-more" aria-label="Library menu and settings" title="Menu">
+          <button type="button" class="icon-btn" id="btn-mobile-more" aria-label="Library menu and settings" title="Menu" hidden>
             <svg class="ic" aria-hidden="true"><use href="#pi-dots"/></svg>
           </button>
         </div>
-      </header>
 
+        <div class="sidebar-foot">
+          <button type="button" class="sidebar-account glaze frosted" id="sidebar-account" aria-haspopup="menu" aria-expanded="false" aria-controls="account-menu" title="Account">
+            <span class="sidebar-account-id">
+              <span class="sidebar-avatar" id="sidebar-avatar" aria-hidden="true">O</span>
+              <span class="sidebar-account-meta sr-only">
+                <span class="sidebar-account-name" id="sidebar-user">Listener</span>
+                <span class="sidebar-account-role" id="sidebar-role">Listener</span>
+              </span>
+            </span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <div class="workspace">
       <main class="stage" id="main-stage" tabindex="-1"></main>
     </div>
   </div>
 
   <!-- Account menu: a top-level floating sheet so no sidebar stacking context can clip it -->
   <div class="menu" id="account-menu" role="menu" aria-label="Account" hidden>
+    <div class="menu-head" aria-hidden="true">
+      <span class="menu-avatar" id="account-menu-avatar">O</span>
+      <span class="menu-head-text">
+        <span class="menu-head-name" id="account-menu-name">Listener</span>
+        <span class="menu-head-sub" id="account-menu-role">Listener</span>
+      </span>
+    </div>
+    <div class="menu-sep" role="separator"></div>
     <div class="sidebar-foot-actions" id="sidebar-foot-actions">
       <button type="button" class="menu-item foot-link" id="btn-open-settings" role="menuitem" title="Settings (,)">
         <svg class="ic" aria-hidden="true"><use href="#pi-gear"/></svg>
@@ -227,11 +222,12 @@
     </button>
   </div>
 
-  <!-- Bottom scrim behind the floating dock -->
+  <!-- The playing cover's light pooling under the dock, and the fade that keeps the canvas off it -->
   <div class="bottom-scrim" id="bottom-scrim" aria-hidden="true"></div>
 
-  <!-- ══ PERSISTENT FLOATING PLAYER DOCK ════════════════════════════════ -->
-  <footer class="dock" id="player-dock" hidden aria-label="Audio player">
+  <!-- ══ THE LENS: one glass capsule for playback; on phones a slab with the tabs ══ -->
+  <div class="slab" id="player-slab">
+  <footer class="dock glaze frosted" id="player-dock" hidden aria-label="Audio player">
     <div class="dock-art" id="dock-art" role="button" tabindex="0" aria-label="Open Now Playing" title="Now Playing (F)">
       <svg class="ic" aria-hidden="true"><use href="#pi-note"/></svg>
     </div>
@@ -255,9 +251,15 @@
         <button type="button" class="icon-btn" id="dock-prev" aria-label="Previous track" title="Previous">
           <svg class="ic" aria-hidden="true"><use href="#pi-prev"/></svg>
         </button>
-        <button type="button" class="play-pill" id="dock-play" aria-label="Play" title="Play / Pause (Space)">
-          <svg class="ic" aria-hidden="true"><use href="#pi-play"/></svg>
-        </button>
+        <span class="play-ring">
+          <svg class="play-ring-svg" viewBox="0 0 48 48" aria-hidden="true">
+            <circle class="play-ring-track" cx="24" cy="24" r="22.5" pathLength="100" />
+            <circle class="play-ring-fill" id="dock-ring-fill" cx="24" cy="24" r="22.5" pathLength="100" />
+          </svg>
+          <button type="button" class="play-pill" id="dock-play" aria-label="Play" title="Play / Pause (Space)">
+            <svg class="ic" aria-hidden="true"><use href="#pi-play"/></svg>
+          </button>
+        </span>
         <button type="button" class="icon-btn" id="dock-next" aria-label="Next track" title="Next">
           <svg class="ic" aria-hidden="true"><use href="#pi-next"/></svg>
         </button>
@@ -278,7 +280,6 @@
         <span class="sp-dot" id="dock-signal-dot" hidden aria-hidden="true"></span>
         <span id="dock-quality-label">Original</span>
       </button>
-      <span class="dock-divider" aria-hidden="true"></span>
       <button type="button" class="icon-btn" id="dock-lyrics-btn" aria-label="Now Playing and Lyrics" title="Now Playing &amp; Lyrics (F)">
         <svg class="ic" aria-hidden="true"><use href="#pi-lyrics"/></svg>
       </button>
@@ -311,29 +312,26 @@
     </div>
   </footer>
 
-  <!-- Mobile native bottom tab bar -->
+  <!-- Phone tabs: the lower half of the slab -->
   <nav class="mobile-tabs" id="mobile-tabs" hidden aria-label="Mobile navigation">
     <button type="button" class="mobile-tab active" data-view="home">
       <svg class="ic" aria-hidden="true"><use href="#pi-home"/></svg>
       <span>Home</span>
     </button>
-    <button type="button" class="mobile-tab" data-view="albums">
+    <button type="button" class="mobile-tab" data-view="albums" data-group="library">
       <svg class="ic" aria-hidden="true"><use href="#pi-disc"/></svg>
-      <span>Albums</span>
-    </button>
-    <button type="button" class="mobile-tab" data-view="playlists">
-      <svg class="ic" aria-hidden="true"><use href="#pi-playlist"/></svg>
-      <span>Playlists</span>
+      <span>Library</span>
     </button>
     <button type="button" class="mobile-tab" data-view="favorites">
       <svg class="ic" aria-hidden="true"><use href="#pi-heart"/></svg>
-      <span>Loved</span>
+      <span>Favorites</span>
     </button>
     <button type="button" class="mobile-tab" data-view="explore">
       <svg class="ic" aria-hidden="true"><use href="#pi-radio"/></svg>
       <span>Radio</span>
     </button>
   </nav>
+  </div>
 
   <!-- ══ SLIDE-OVER QUEUE DRAWER (--z-drawer) ═══════════════════════════ -->
   <div class="drawer-backdrop" id="queue-drawer-backdrop" hidden>
@@ -380,11 +378,12 @@
     <div class="imm-bg-art" id="imm-bg-art" aria-hidden="true"></div>
     <div class="imm-bg-glow" aria-hidden="true"></div>
     <header class="imm-top">
-      <button type="button" class="icon-btn" id="imm-close" aria-label="Close Now Playing" title="Close (Esc)">
+      <span class="imm-grabber" aria-hidden="true"></span>
+      <button type="button" class="icon-btn glaze" id="imm-close" aria-label="Close Now Playing" title="Close (Esc)">
         <svg class="ic" aria-hidden="true"><use href="#pi-chev-down"/></svg>
       </button>
-      <button type="button" class="imm-quality-badge" id="imm-codec-badge" hidden title="Inspect audio signal path (I)"></button>
-      <div class="imm-tabs" role="tablist">
+      <button type="button" class="imm-quality-badge glaze" id="imm-codec-badge" hidden title="Inspect audio signal path (I)"></button>
+      <div class="imm-tabs glaze frosted" role="tablist">
         <button type="button" class="imm-tab active" data-imm-tab="lyrics" role="tab" aria-selected="true">Lyrics</button>
         <button type="button" class="imm-tab" data-imm-tab="queue" role="tab" aria-selected="false">Up Next</button>
       </div>
@@ -400,7 +399,7 @@
             <h2 class="imm-title" id="imm-title">Nothing playing</h2>
             <p class="imm-artist" id="imm-artist"></p>
           </div>
-          <button type="button" class="icon-btn" id="imm-heart" aria-label="Love track" aria-pressed="false">
+          <button type="button" class="icon-btn glaze" id="imm-heart" aria-label="Love track" aria-pressed="false">
             <svg class="ic" aria-hidden="true"><use href="#pi-heart"/></svg>
           </button>
         </div>
@@ -414,14 +413,14 @@
         <div class="imm-transport">
           <button type="button" class="icon-btn" id="imm-shuffle" aria-label="Shuffle" aria-pressed="false"><svg class="ic"><use href="#pi-shuffle"/></svg></button>
           <button type="button" class="icon-btn" id="imm-prev" aria-label="Previous"><svg class="ic"><use href="#pi-prev"/></svg></button>
-          <button type="button" class="play-pill play-pill-lg" id="imm-play" aria-label="Play"><svg class="ic"><use href="#pi-play"/></svg></button>
+          <button type="button" class="play-pill play-pill-lg glaze frosted lit" id="imm-play" aria-label="Play"><svg class="ic"><use href="#pi-play"/></svg></button>
           <button type="button" class="icon-btn" id="imm-next" aria-label="Next"><svg class="ic"><use href="#pi-next"/></svg></button>
           <button type="button" class="icon-btn" id="imm-repeat" aria-label="Repeat">
             <svg class="ic"><use href="#pi-repeat"/></svg>
             <span class="repeat-one-dot" id="imm-repeat-one" hidden>1</span>
           </button>
         </div>
-        <div class="imm-actions-bar">
+        <div class="imm-actions-bar glaze frosted">
           <div class="star-rating" id="imm-rating" role="group" aria-label="Track rating"></div>
           <button type="button" class="icon-btn" id="imm-share" aria-label="Share track" title="Share link">
             <svg class="ic" aria-hidden="true"><use href="#pi-share"/></svg>

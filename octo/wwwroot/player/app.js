@@ -68,40 +68,125 @@
     return code === 40 || code === 41 || code === 42 || code === 44;
   }
 
-  // Samples warm/vivid ambient tint colors from an artwork URL (best-effort, zero hard failure).
-  function applyAmbientFromImage(doc, url) {
+  // ── Artwork light ─────────────────────────────────────────────────────
+  // A cover lends the page one hue of light. The hue is averaged in OKLab, weighted toward the
+  // vivid pixels, then set to a fixed lightness and a capped chroma, so a dark or muddy cover
+  // never browns the canvas. Warm hues sit lighter and quieter; a grey cover gives neutral light.
+  // Colors come back as "r g b" so each use picks its own strength.
+  const NEUTRAL_LIGHT = Object.freeze({ light: '196 204 208', glow: '150 160 166', tint: '226 230 232', ink: '28 31 33', neutral: true });
+
+  function srgbToLinear(v) {
+    const c = v / 255;
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  }
+
+  function linearToSrgb8(v) {
+    const c = v <= 0.0031308 ? 12.92 * v : 1.055 * (v ** (1 / 2.4)) - 0.055;
+    return Math.round(Math.min(1, Math.max(0, c)) * 255);
+  }
+
+  function rgbToOklab(r8, g8, b8) {
+    const r = srgbToLinear(r8); const g = srgbToLinear(g8); const b = srgbToLinear(b8);
+    const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+    const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+    const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+    return [
+      0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+      1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+      0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+    ];
+  }
+
+  function oklabToLinearRgb(L, a, b) {
+    const l = (L + 0.3963377774 * a + 0.2158037573 * b) ** 3;
+    const m = (L - 0.1055613458 * a - 0.0638541728 * b) ** 3;
+    const s = (L - 0.0894841775 * a - 1.2914855480 * b) ** 3;
+    return [
+      4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+      -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+      -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s,
+    ];
+  }
+
+  // Lightness and hue stay put; chroma steps down until the color fits sRGB
+  function oklchToRgbString(L, C, h) {
+    let c = C;
+    for (let i = 0; i < 30; i += 1) {
+      const rgb = oklabToLinearRgb(L, c * Math.cos(h), c * Math.sin(h));
+      if (rgb.every(v => v >= -0.0005 && v <= 1.0005)) return rgb.map(linearToSrgb8).join(' ');
+      c *= 0.88;
+    }
+    return oklabToLinearRgb(L, 0, 0).map(linearToSrgb8).join(' ');
+  }
+
+  function artLightFromPixels(data) {
+    let wa = 0; let wb = 0; let wsum = 0;
+    for (let i = 0; i + 3 < data.length; i += 4) {
+      if (data[i + 3] < 128) continue;
+      const [L, a, b] = rgbToOklab(data[i], data[i + 1], data[i + 2]);
+      if (L < 0.12 || L > 0.97) continue; // near black and near white say nothing about hue
+      const w = 0.02 + Math.hypot(a, b);
+      wa += a * w; wb += b * w; wsum += w;
+    }
+    if (!wsum) return { ...NEUTRAL_LIGHT };
+    const a = wa / wsum; const b = wb / wsum;
+    const chroma = Math.hypot(a, b);
+    if (chroma < 0.03) return { ...NEUTRAL_LIGHT };
+    const h = Math.atan2(b, a);
+    const hue = ((h * 180) / Math.PI + 360) % 360;
+    const warm = hue >= 40 && hue <= 110;
+    const C = Math.min(chroma, warm ? 0.06 : 0.085);
+    return {
+      light: oklchToRgbString(warm ? 0.72 : 0.66, C, h),
+      glow: oklchToRgbString(0.58, C, h),
+      tint: oklchToRgbString(0.9, C * 0.45, h),
+      ink: oklchToRgbString(0.22, C * 0.6, h),
+      neutral: false,
+      hue: Math.round(hue),
+    };
+  }
+
+  function sampleArtLight(doc, url, onLight) {
     if (!url || typeof Image === 'undefined') return;
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => {
       try {
         const canvas = doc.createElement('canvas');
-        canvas.width = 16;
-        canvas.height = 16;
-        const ctx = canvas.getContext('2d');
-        ctx.drawImage(img, 0, 0, 16, 16);
-        const data = ctx.getImageData(0, 0, 16, 16).data;
-        let r1 = 0; let g1 = 0; let b1 = 0; let c1 = 0;
-        let r2 = 0; let g2 = 0; let b2 = 0; let c2 = 0;
-        for (let i = 0; i < data.length; i += 4) {
-          const r = data[i]; const g = data[i + 1]; const b = data[i + 2];
-          const max = Math.max(r, g, b); const min = Math.min(r, g, b);
-          if (max < 35) continue;
-          if (max - min > 35) {
-            r1 += r; g1 += g; b1 += b; c1 += 1;
-          } else {
-            r2 += r; g2 += g; b2 += b; c2 += 1;
-          }
-        }
-        if (c1 > 0) {
-          doc.documentElement.style.setProperty('--glow-1', `rgba(${Math.round(r1 / c1)}, ${Math.round(g1 / c1)}, ${Math.round(b1 / c1)}, 0.28)`);
-        }
-        if (c2 > 0) {
-          doc.documentElement.style.setProperty('--glow-2', `rgba(${Math.round(r2 / c2)}, ${Math.round(g2 / c2)}, ${Math.round(b2 / c2)}, 0.22)`);
-        }
-      } catch { /* canvas tainted or unavailable */ }
+        canvas.width = 24;
+        canvas.height = 24;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(img, 0, 0, 24, 24);
+        onLight(artLightFromPixels(ctx.getImageData(0, 0, 24, 24).data));
+      } catch { /* canvas tainted or unavailable: the light stays as it was */ }
     };
     img.src = url;
+  }
+
+  // The playing cover lights the canvas, the dock and Now Playing
+  let nowPlayingLightSeq = 0;
+  function applyNowPlayingLight(doc, url) {
+    const seq = ++nowPlayingLightSeq;
+    sampleArtLight(doc, url, light => {
+      if (seq !== nowPlayingLightSeq) return;
+      const s = doc.documentElement.style;
+      s.setProperty('--np-light', light.light);
+      s.setProperty('--np-glow', light.glow);
+      s.setProperty('--np-tint', light.tint);
+      s.setProperty('--np-ink', light.ink);
+      s.setProperty('--glow-1', `rgb(${light.glow} / 0.34)`);
+      s.setProperty('--glow-2', `rgb(${light.light} / 0.16)`);
+    });
+  }
+
+  // A detail page's own cover lights only that page, never the player
+  let pageLightSeq = 0;
+  function applyPageLight(doc, url) {
+    const seq = ++pageLightSeq;
+    doc.documentElement.style.setProperty('--pg-light', NEUTRAL_LIGHT.light);
+    sampleArtLight(doc, url, light => {
+      if (seq === pageLightSeq) doc.documentElement.style.setProperty('--pg-light', light.light);
+    });
   }
 
   function parseRouteHash(rawHash) {
@@ -508,6 +593,9 @@
       ui.lastTickDuration = dur;
       const mobileProg = $('dock-mobile-progress-fill');
       if (mobileProg && !ui.isSeekingDock) mobileProg.style.width = pctStr;
+      // The ring around play: the song's progress at a glance (pathLength is 100)
+      const ringFill = $('dock-ring-fill');
+      if (ringFill) ringFill.style.strokeDashoffset = (100 - pct).toFixed(2);
 
       const immSeek = $('imm-seek');
       if (immSeek) {
@@ -563,16 +651,15 @@
           : `Now playing: ${track.title}${track.artist ? ` by ${track.artist}` : ''}`);
       }
 
-      // Update full-bleed ambient art backdrop & color glow when cover art changes
+      // The playing cover's light: sampled once per cover, normalized, then pooled by CSS
+      doc.body.classList.toggle('has-track', Boolean(track || radio));
       if (artId && artId !== ui.lastArtId) {
         ui.lastArtId = artId;
-        const ambientUrl = client.coverArtUrl(artId, 240);
-        const ambientArt = $('ambient-art');
-        if (ambientArt && ambientUrl) {
-          ambientArt.style.backgroundImage = `url("${ambientUrl.replace(/"/g, '%22')}")`;
-          ambientArt.classList.add('has-art');
+        const lightUrl = client.coverArtUrl(artId, 160);
+        if (lightUrl) {
+          $('ambient-art')?.classList.add('has-art');
+          applyNowPlayingLight(doc, lightUrl);
         }
-        applyAmbientFromImage(doc, ambientUrl);
       }
 
       // Dock track info
@@ -693,14 +780,15 @@
       const immArt = $('imm-art');
       const immBgArt = $('imm-bg-art');
       const bigArtUrl = artId ? client.coverArtUrl(artId, 600) : '';
+      // Now Playing's backdrop is the cover's normalized light (CSS), never the blurred cover
       if (bigArtUrl && immArt.dataset.artUrl !== bigArtUrl) {
         immArt.dataset.artUrl = bigArtUrl;
         immArt.innerHTML = `<img src="${esc(bigArtUrl)}" alt="" onerror="this.remove()" />`;
-        if (immBgArt) immBgArt.style.backgroundImage = `url("${bigArtUrl.replace(/"/g, '%22')}")`;
+        if (immBgArt) immBgArt.classList.add('has-art');
       } else if (!bigArtUrl && immArt.dataset.artUrl) {
         immArt.dataset.artUrl = '';
         immArt.innerHTML = '<svg class="ic"><use href="#pi-note"/></svg>';
-        if (immBgArt) immBgArt.style.backgroundImage = '';
+        if (immBgArt) immBgArt.classList.remove('has-art');
       }
 
       // Only rebuild immersive heart & star rating DOM when track or rating actually changed
@@ -888,13 +976,16 @@
         </article>`;
     }
 
-    function trackRowHtml(song, idx, { showThumb = false, showNumber = true, hideAlbum = false, useListIndex = false } = {}) {
+    function trackRowHtml(song, idx, { showThumb = false, showNumber = true, hideAlbum = false, useListIndex = false, albumArtist = '' } = {}) {
       const snap = engine.getSnapshot();
       const playingId = snap.track?.id;
       const isPlaying = playingId === song.id;
       const loved = Boolean(song.starred);
+      // On an album page the album artist already heads the page, so a row
+      // names its artist only when the song is by someone else (a feature).
+      const sameArtist = albumArtist && String(song.artist || '').trim().toLowerCase() === String(albumArtist).trim().toLowerCase();
       const sub = hideAlbum
-        ? (song.artist || '')
+        ? (sameArtist ? '' : (song.artist || ''))
         : [song.artist, song.album].filter(Boolean).join(' · ');
       const rawNum = useListIndex ? String(idx + 1) : String(song.track || (idx + 1));
       const numCell = isPlaying
@@ -924,6 +1015,7 @@
         </div>`;
     }
 
+    const LIBRARY_VIEWS = ['albums', 'artists', 'playlists'];
     function setNavActive(viewName) {
       doc.querySelectorAll('.sidebar-pl-btn.active').forEach(b => b.classList.remove('active'));
       if (viewName === 'search') {
@@ -932,9 +1024,21 @@
       }
       const topLevel = ['home', 'albums', 'artists', 'playlists', 'favorites', 'explore'].includes(viewName)
         ? viewName : ui.view;
+      // Albums, artists and playlists are one place: Library, with its own tabs
+      const inLibrary = LIBRARY_VIEWS.includes(topLevel);
       doc.querySelectorAll('.nav-item, .mobile-tab').forEach(btn => {
-        btn.classList.toggle('active', btn.dataset.view === topLevel);
+        const on = btn.dataset.view === topLevel || (inLibrary && btn.dataset.group === 'library');
+        btn.classList.toggle('active', on);
+        if (on) btn.setAttribute('aria-current', 'page');
+        else btn.removeAttribute('aria-current');
       });
+    }
+
+    function libraryTabs(active) {
+      const tabs = [['albums', 'Albums'], ['artists', 'Artists'], ['playlists', 'Playlists']];
+      return `<nav class="lib-tabs" aria-label="Library">${tabs.map(([key, label]) => (
+        `<button type="button" class="lib-tab${key === active ? ' active' : ''}" data-lib-view="${key}"${key === active ? ' aria-current="page"' : ''}>${label}</button>`
+      )).join('')}</nav>`;
     }
 
     // Empty and error states always carry a mark, a plain heading and the next step
@@ -1136,10 +1240,11 @@
         const count = ui.albumsLoaded.length;
         $('main-stage').innerHTML = `
           <header class="page-head">
-            <h1>Albums</h1>
+            <h1>Library</h1>
+            ${libraryTabs('albums')}
             <div class="page-controls">
               <div class="pill-bar is-sort" role="group" aria-label="Sort albums">${pills}</div>
-              <select class="sort-select" data-album-sort-select aria-label="Sort albums">${options}</select>
+              <label class="sort-wrap"><span class="sr-only">Sort albums</span><select class="sort-select" data-album-sort-select>${options}</select></label>
               <span class="spacer"></span>
               ${count ? `<span class="page-count">${count}${hasMore ? '+' : ''} ${count === 1 ? 'album' : 'albums'}</span>` : ''}
             </div>
@@ -1174,7 +1279,7 @@
         const totalDur = songs.reduce((acc, s) => acc + (Number(s.duration) || 0), 0);
         const firstCodec = formatCodecBadge(songs[0]);
         const artId = album.coverArt || album.id;
-        applyAmbientFromImage(doc, client.coverArtUrl(artId, 160));
+        applyPageLight(doc, client.coverArtUrl(artId, 160));
 
         // Group by disc number if multi-disc
         const discs = new Set(songs.map(s => Number(s.discNumber) || 1));
@@ -1187,41 +1292,46 @@
             lastDisc = d;
             prefix = `<div class="disc-header">Disc ${d}</div>`;
           }
-          return prefix + trackRowHtml(s, idx, { showThumb: false, showNumber: true, hideAlbum: true, useListIndex: false });
+          return prefix + trackRowHtml(s, idx, { showThumb: false, showNumber: true, hideAlbum: true, useListIndex: false, albumArtist: album.artist || '' });
         }).join('');
 
-        const heroArtUrl = client.coverArtUrl(artId, 500);
-        const heroBg = heroArtUrl ? `<div class="detail-hero-bg" style="background-image:url('${esc(heroArtUrl)}')" aria-hidden="true"></div>` : '';
         const discCount = discs.size;
+        const songCount = `${songs.length} ${songs.length === 1 ? 'song' : 'songs'}`;
+        // The colophon: the record's facts under its cover, each one only when it is known
+        const colophon = [
+          album.year ? ['Released', String(album.year)] : null,
+          ['Length', totalDur > 0 ? `${songCount}, ${fmtTotalDuration(totalDur)}` : songCount],
+          multiDisc ? ['Discs', String(discCount)] : null,
+          firstCodec ? ['Format', firstCodec, 'badge-format'] : null,
+        ].filter(Boolean);
+        const eyebrow = [album.genre, album.year ? String(album.year) : ''].filter(Boolean).join(' · ') || 'Album';
         $('main-stage').innerHTML = `
+          <div class="detail-hero-bg" aria-hidden="true"></div>
           <button type="button" class="back-btn" data-go-back="albums"><svg class="ic"><use href="#pi-back"/></svg>Back</button>
-          <section class="detail-hero">
-            ${heroBg}
-            <div class="detail-art">${artImgTag(artId, 500)}</div>
-            <div class="detail-info">
-              <div class="detail-eyebrow">${esc(['Album', album.year ? String(album.year) : ''].filter(Boolean).join(' · '))}</div>
-              <h1>${esc(album.name || album.title || 'Untitled Album')}</h1>
-              <div class="detail-byline">
-                ${album.artistId
-                  ? `<button type="button" class="detail-artist-link" data-open-artist="${esc(album.artistId)}">${esc(album.artist || 'Unknown artist')}</button>`
-                  : `<strong>${esc(album.artist || 'Unknown artist')}</strong>`}
-              </div>
-              <div class="detail-meta">
-                ${album.genre ? `<span class="meta-chip">${esc(album.genre)}</span>` : ''}
-                <span class="meta-chip">${songs.length} ${songs.length === 1 ? 'song' : 'songs'}</span>
-                ${multiDisc ? `<span class="meta-chip">${discCount} discs</span>` : ''}
-                ${totalDur > 0 ? `<span class="meta-chip">${esc(fmtTotalDuration(totalDur))}</span>` : ''}
-                ${firstCodec ? `<span class="meta-chip badge-format">${esc(firstCodec)}</span>` : ''}
-              </div>
-              <div class="detail-actions">
-                <button type="button" class="btn btn-primary" data-play-detail="0"><svg class="ic"><use href="#pi-play"/></svg>Play</button>
-                <button type="button" class="btn" data-shuffle-detail="1"><svg class="ic"><use href="#pi-shuffle"/></svg>Shuffle</button>
-                <button type="button" class="btn btn-icon-sm" data-enqueue-detail="1" aria-label="Add to queue" title="Add to queue"><svg class="ic"><use href="#pi-queue"/></svg><span class="btn-label">Add to queue</span></button>
-                ${ui.userProfile?.shareRole !== false ? `<button type="button" class="btn btn-icon-sm" data-share-detail="${esc(album.name || 'Shared Album')}" aria-label="Share" title="Share"><svg class="ic"><use href="#pi-share"/></svg><span class="btn-label">Share</span></button>` : ''}
-              </div>
+          <section class="album-layout">
+            <aside class="album-side">
+              <div class="detail-art">${artImgTag(artId, 600)}</div>
+              <dl class="colophon">${colophon.map(([k, v, cls]) => `<div${cls ? ` class="${cls}"` : ''}><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>
+            </aside>
+            <div class="album-main">
+              <header class="detail-info">
+                <div class="detail-eyebrow">${esc(eyebrow)}</div>
+                <h1>${esc(album.name || album.title || 'Untitled Album')}</h1>
+                <div class="detail-byline">
+                  ${album.artistId
+                    ? `<button type="button" class="detail-artist-link" data-open-artist="${esc(album.artistId)}">${esc(album.artist || 'Unknown artist')}</button>`
+                    : `<strong>${esc(album.artist || 'Unknown artist')}</strong>`}
+                </div>
+                <div class="detail-actions">
+                  <button type="button" class="btn btn-primary" data-play-detail="0"><svg class="ic"><use href="#pi-play"/></svg>Play</button>
+                  <button type="button" class="btn" data-shuffle-detail="1"><svg class="ic"><use href="#pi-shuffle"/></svg>Shuffle</button>
+                  <button type="button" class="btn btn-icon-sm" data-enqueue-detail="1" aria-label="Add to queue" title="Add to queue"><svg class="ic"><use href="#pi-queue"/></svg><span class="btn-label">Add to queue</span></button>
+                  ${ui.userProfile?.shareRole !== false ? `<button type="button" class="btn btn-icon-sm" data-share-detail="${esc(album.name || 'Shared Album')}" aria-label="Share" title="Share"><svg class="ic"><use href="#pi-share"/></svg><span class="btn-label">Share</span></button>` : ''}
+                </div>
+              </header>
+              <section class="track-table">${rows || stateCard('This album has no songs', 'Its files may have moved. A fresh library scan picks them up again.', { icon: 'pi-disc' })}</section>
             </div>
-          </section>
-          <section class="track-table">${rows || stateCard('This album has no songs', 'Its files may have moved. A fresh library scan picks them up again.', { icon: 'pi-disc' })}</section>`;
+          </section>`;
       } catch (err) {
         if (nonce !== ui.viewNonce) return;
         setError(err.message, () => showAlbumDetail(albumId, { updateHash: false }));
@@ -1239,7 +1349,8 @@
         if (nonce !== ui.viewNonce) return;
         $('main-stage').innerHTML = `
           <header class="page-head">
-            <h1>Artists</h1>
+            <h1>Library</h1>
+            ${libraryTabs('artists')}
             ${artists.length ? `<div class="page-controls"><span class="page-count">${artists.length} ${artists.length === 1 ? 'artist' : 'artists'}</span></div>` : ''}
           </header>
           ${artists.length
@@ -1261,8 +1372,8 @@
         if (nonce !== ui.viewNonce) return;
         if (!artist) { setError('Artist not found.'); return; }
         const albums = artist.album || [];
-        const artistArtUrl = artist.coverArt ? client.coverArtUrl(artist.coverArt, 400) : '';
-        const artistHeroBg = artistArtUrl ? `<div class="detail-hero-bg" style="background-image:url('${esc(artistArtUrl)}')" aria-hidden="true"></div>` : '';
+        applyPageLight(doc, artist.coverArt ? client.coverArtUrl(artist.coverArt, 160) : '');
+        const artistHeroBg = '<div class="detail-hero-bg" aria-hidden="true"></div>';
         $('main-stage').innerHTML = `
           <button type="button" class="back-btn" data-go-back="artists"><svg class="ic"><use href="#pi-back"/></svg>Back</button>
           <section class="detail-hero">
@@ -1298,7 +1409,8 @@
         const list = ui.playlists;
         $('main-stage').innerHTML = `
           <header class="page-head">
-            <h1>Playlists</h1>
+            <h1>Library</h1>
+            ${libraryTabs('playlists')}
             <div class="page-controls">
               <button type="button" class="btn btn-primary" id="btn-create-playlist"><svg class="ic"><use href="#pi-plus"/></svg>New playlist</button>
               <span class="spacer"></span>
@@ -1335,8 +1447,8 @@
         const songs = pl.entry || [];
         ui.detailSongs = songs;
         const rows = songs.map((s, idx) => trackRowHtml(s, idx, { showThumb: true, showNumber: true, useListIndex: true })).join('');
-        const plArtUrl = pl.coverArt ? client.coverArtUrl(pl.coverArt, 400) : '';
-        const plHeroBg = plArtUrl ? `<div class="detail-hero-bg" style="background-image:url('${esc(plArtUrl)}')" aria-hidden="true"></div>` : '';
+        applyPageLight(doc, pl.coverArt ? client.coverArtUrl(pl.coverArt, 160) : '');
+        const plHeroBg = '<div class="detail-hero-bg" aria-hidden="true"></div>';
         $('main-stage').innerHTML = `
           <button type="button" class="back-btn" data-go-back="playlists"><svg class="ic"><use href="#pi-back"/></svg>Back</button>
           <section class="detail-hero">
@@ -2560,7 +2672,8 @@
       }
     });
 
-    // Account menu: opens above the account button, closes on Escape, outside click or a pick
+    // Account menu: drops from the avatar at the top right, its right edge on the avatar's;
+    // closes on Escape, outside click or a pick
     function setAccountMenuOpen(open) {
       const menu = $('account-menu');
       const trigger = $('sidebar-account');
@@ -2568,10 +2681,18 @@
       menu.hidden = !open;
       trigger.setAttribute('aria-expanded', String(open));
       if (open) {
+        const nameEl = $('account-menu-name');
+        if (nameEl) nameEl.textContent = $('sidebar-user')?.textContent || 'Listener';
+        const roleEl = $('account-menu-role');
+        if (roleEl) roleEl.textContent = $('sidebar-role')?.textContent || 'Listener';
+        const avEl = $('account-menu-avatar');
+        if (avEl) avEl.textContent = $('sidebar-avatar')?.textContent || '';
         const r = trigger.getBoundingClientRect();
-        menu.style.left = `${Math.round(r.left)}px`;
-        menu.style.width = `${Math.round(r.width)}px`;
-        menu.style.bottom = `${Math.round(window.innerHeight - r.top + 8)}px`;
+        menu.style.left = '';
+        menu.style.bottom = '';
+        menu.style.width = '';
+        menu.style.top = `${Math.round(r.bottom + 10)}px`;
+        menu.style.right = `${Math.max(8, Math.round(window.innerWidth - r.right))}px`;
         const first = menu.querySelector('.menu-item:not([hidden])');
         if (first) first.focus();
       }
@@ -2662,6 +2783,14 @@
 
     // Stage click delegation
     $('main-stage')?.addEventListener('click', async ev => {
+      const libTab = ev.target.closest('[data-lib-view]');
+      if (libTab) {
+        const v = libTab.dataset.libView;
+        if (v === 'albums') showAlbums();
+        else if (v === 'artists') showArtists();
+        else if (v === 'playlists') showPlaylists();
+        return;
+      }
       const carBtn = ev.target.closest('[data-carousel-dir]');
       if (carBtn) {
         const track = carBtn.closest('.carousel-wrap')?.querySelector('.carousel-track');
@@ -3171,6 +3300,7 @@
     initials,
     isSubsonicAuthError,
     parseRouteHash,
+    artLightFromPixels,
     boot,
   };
 
