@@ -606,6 +606,7 @@ async function refreshStatus() {
       syncServerModeCopy(data.serverMode);
       window.OctoServerMode?.applyStatusMode(document, data.serverMode);
     }
+    window.OctoLaunchpad?.apply(document, data, currentSettings, { onOpenTab: showTab });
     updateStatusBadge(data, lastOwnLibraryStatus);
     if (statusLastChecked) {
       statusLastChecked.textContent = new Date().toLocaleTimeString();
@@ -12366,6 +12367,9 @@ function syncServerModeSettings() {
   const select = document.getElementById('f-server-mode');
   const mode = select?.value || currentSettings?.Server?.Mode || currentServerMode || 'Navidrome';
   window.OctoServerMode?.applyMusicServerPane(document, mode);
+  if (lastStatus) {
+    window.OctoLaunchpad?.apply(document, lastStatus, currentSettings, { onOpenTab: showTab });
+  }
 }
 document.getElementById('f-server-mode')?.addEventListener('change', syncServerModeSettings);
 

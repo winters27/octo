@@ -656,20 +656,47 @@ pub async fn get_status(State(state): State<AppState>, caller: Caller) -> Respon
     });
     if mode == octo_core::settings::ServerMode::Octo {
         let lib_state = state.own_library.state().get();
-        let albums = match state.own_library.live_store() {
+        let (albums, artists) = match state.own_library.live_store() {
             Some(store) => crate::services::library_server::query::LibraryQuery::new(store)
-                .library_counts(crate::services::library_server::query::LibraryScope::All)
+                .album_and_artist_counts()
                 .await
-                .map(|(_, albums)| albums)
-                .unwrap_or(0),
-            None => 0,
+                .unwrap_or((0, 0)),
+            None => (0, 0),
         };
+        let streaming_tracks = state
+            .user_data
+            .hybrid_progress()
+            .await
+            .ok()
+            .map(|p| p.streaming_count)
+            .filter(|&n| n > 0);
+        let detail = services
+            .get("navidrome")
+            .and_then(|v| v.get("detail"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("Octo built-in library");
         body["library"] = json!({
             "songs": lib_state.counts.present,
             "albums": albums,
+            "artists": artists,
             "scanning": lib_state.pass.is_some(),
         });
+        body["musicBackend"] = json!({
+            "kind": "octo",
+            "name": "Octo Web Player",
+            "connected": true,
+            "configured": true,
+            "scanning": lib_state.pass.is_some(),
+            "webUrl": "/player/",
+            "tracks": lib_state.counts.present,
+            "albums": albums,
+            "artists": artists,
+            "streamingTracks": streaming_tracks,
+            "detail": detail,
+        });
         body["rescanAuthenticated"] = json!(true);
+    } else {
+        body["musicBackend"] = external_music_backend_json(&state, services.get("navidrome")).await;
     }
     // How many crash groups are new, for the dashboard's badge; left out when the store cannot
     // answer, so a broken store never takes the status page down.
@@ -677,6 +704,130 @@ pub async fn get_status(State(state): State<AppState>, caller: Caller) -> Respon
         body["crashes"] = crashes;
     }
     json_ok(&body)
+}
+
+const EXTERNAL_META_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Builds honest launchpad metadata for an external Navidrome or OpenSubsonic server without
+/// ever fabricating zero counts when the remote server does not expose them.
+async fn external_music_backend_json(
+    state: &AppState,
+    nav_probe: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    let settings = state.settings.current();
+    let raw_url = settings.subsonic.url.as_deref().unwrap_or("").trim();
+    let configured = !is_blank(raw_url);
+    let safe_web_url = if configured {
+        url::Url::parse(raw_url)
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .map(|_| raw_url.trim_end_matches('/').to_string())
+    } else {
+        None
+    };
+    let connected = configured
+        && nav_probe
+            .and_then(|v| v.get("ok"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+    let detail = nav_probe
+        .and_then(|v| v.get("detail"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(if configured {
+            ""
+        } else {
+            "Not set up yet. Enter your server under Music server."
+        });
+
+    let mut kind = "navidrome";
+    let mut name = "Navidrome".to_string();
+    let mut tracks: Option<u64> = None;
+    let mut scanning = false;
+
+    if connected && let Some(base) = safe_web_url.as_deref() {
+        let admin_user = settings
+            .subsonic
+            .admin_username
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let admin_pass = settings
+            .subsonic
+            .admin_password
+            .as_deref()
+            .filter(|s| !s.is_empty());
+
+        let resp_opt = if let (Some(u), Some(p)) = (admin_user, admin_pass) {
+            let salt_full = uuid::Uuid::new_v4().simple().to_string();
+            let salt = &salt_full[..12];
+            let token = {
+                use md5::Digest as _;
+                format!("{:x}", md5::Md5::digest(format!("{p}{salt}").as_bytes()))
+            };
+            state
+                .http
+                .get(format!("{base}/rest/getScanStatus"))
+                .query(&[
+                    ("u", u),
+                    ("t", token.as_str()),
+                    ("s", salt),
+                    ("v", "1.16.1"),
+                    ("c", "octo"),
+                    ("f", "json"),
+                ])
+                .timeout(EXTERNAL_META_TIMEOUT)
+                .send()
+                .await
+                .ok()
+        } else {
+            state
+                .http
+                .get(format!("{base}/rest/ping"))
+                .query(&[
+                    ("u", "probe"),
+                    ("p", "probe"),
+                    ("v", "1.16.1"),
+                    ("c", "octo"),
+                    ("f", "json"),
+                ])
+                .timeout(EXTERNAL_META_TIMEOUT)
+                .send()
+                .await
+                .ok()
+        };
+
+        if let Some(resp) = resp_opt
+            && resp.status().is_success()
+            && let Ok(val) = resp.json::<serde_json::Value>().await
+            && let Some(sr) = val.get("subsonic-response")
+        {
+            if let Some(server_type) = sr.get("type").and_then(|v| v.as_str()).map(str::trim)
+                && !server_type.is_empty()
+                && !server_type.to_ascii_lowercase().contains("navidrome")
+            {
+                kind = "subsonic";
+                name = server_type.to_string();
+            }
+            if let Some(scan) = sr.get("scanStatus") {
+                tracks = scan.get("count").and_then(|v| v.as_u64());
+                scanning = scan.get("scanning").and_then(|v| v.as_bool()).unwrap_or(false);
+            }
+        }
+    }
+
+    json!({
+        "kind": kind,
+        "name": name,
+        "connected": connected,
+        "configured": configured,
+        "scanning": scanning,
+        "webUrl": safe_web_url,
+        "tracks": tracks,
+        "albums": serde_json::Value::Null,
+        "artists": serde_json::Value::Null,
+        "streamingTracks": serde_json::Value::Null,
+        "detail": detail,
+    })
 }
 
 /// The big caches' sizes and the process's resident memory, for an admin. `processRssBytes` is

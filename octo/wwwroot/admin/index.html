@@ -34,6 +34,9 @@
         </div>
       </div>
 
+      <!-- Prioritized Web Player / Music Library Launchpad (hydrated post-auth by launchpad.js) -->
+      <div class="sidebar-launchpad-slot" id="sidebar-player-launchpad" hidden></div>
+
       <nav class="sidebar-nav" aria-label="Sections">
         <div class="sidebar-nav-section">
           <div class="sidebar-nav-label">Overview</div>
@@ -526,6 +529,9 @@
             <svg class="icon" aria-hidden="true"><use href="#i-arrows-clockwise"/></svg>
           </button>
         </header>
+
+        <!-- Prioritized Web Player / Music Library Hero Launchpad -->
+        <section class="lp-hero" id="status-player-hero" aria-label="Web player and music library" hidden></section>
 
         <section class="now-card" id="latest-fetched" aria-labelledby="latest-title" hidden>
           <img class="now-art" id="latest-art" alt="" hidden />
@@ -4482,6 +4488,7 @@
   <script src="/admin/users.js"></script>
   <script src="/admin/smart-playlists.js"></script>
   <script src="/admin/server-mode.js"></script>
+  <script src="/admin/launchpad.js"></script>
   <script src="/admin/migration.js"></script>
   <script src="/admin/admin.js"></script>
 </body>

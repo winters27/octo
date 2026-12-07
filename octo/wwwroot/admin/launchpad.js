@@ -1,0 +1,321 @@
+// Dynamic Web Player & Music Library Launchpad for Octo Admin (Sidebar card + Status hero).
+(function (root) {
+  'use strict';
+
+  function esc(value) {
+    return String(value ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function fmtNum(n) {
+    const num = Number(n);
+    if (!Number.isFinite(num)) return '0';
+    return num.toLocaleString('en-US');
+  }
+
+  function safeLaunchUrl(raw) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return null;
+    if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+      return trimmed;
+    }
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return trimmed.replace(/\/+$/, '');
+      }
+    } catch (_) {
+      return null;
+    }
+    return null;
+  }
+
+  function hostLabelOf(url) {
+    if (!url || url.startsWith('/')) return '';
+    try {
+      const parsed = new URL(url);
+      return parsed.host || '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function numOrNull(v) {
+    if (v === null || v === undefined || v === '') return null;
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  }
+
+  function normalizeBackend(statusData, currentSettings) {
+    const mb = statusData && typeof statusData === 'object' ? statusData.musicBackend : null;
+    const rawMode = String(
+      (mb && mb.kind) ||
+      statusData?.serverMode ||
+      currentSettings?.Server?.Mode ||
+      'octo'
+    ).trim().toLowerCase();
+
+    const kind = rawMode === 'octo' ? 'octo' : rawMode === 'subsonic' ? 'subsonic' : 'navidrome';
+    const isOcto = kind === 'octo';
+    const navProbe = statusData?.services?.navidrome || null;
+
+    const configured = mb && typeof mb.configured === 'boolean'
+      ? mb.configured
+      : (isOcto ? true : Boolean(String(currentSettings?.Subsonic?.Url || '').trim()));
+
+    const connected = mb && typeof mb.connected === 'boolean'
+      ? mb.connected
+      : (isOcto ? true : Boolean(configured && navProbe?.ok));
+
+    const scanning = Boolean(mb ? mb.scanning : (isOcto && statusData?.library?.scanning));
+
+    const rawWebUrl = mb && 'webUrl' in mb
+      ? mb.webUrl
+      : (isOcto ? '/player/' : (currentSettings?.Subsonic?.Url || null));
+    const webUrl = safeLaunchUrl(rawWebUrl);
+
+    const tracks = numOrNull(mb && 'tracks' in mb ? mb.tracks : (isOcto ? statusData?.library?.songs : null));
+    const albums = numOrNull(mb && 'albums' in mb ? mb.albums : (isOcto ? statusData?.library?.albums : null));
+    const artists = numOrNull(mb && 'artists' in mb ? mb.artists : (isOcto ? statusData?.library?.artists : null));
+    const streamingTracks = numOrNull(mb && 'streamingTracks' in mb ? mb.streamingTracks : null);
+
+    const rawName = String(mb?.name || '').trim();
+    const sidebarTitle = isOcto
+      ? 'Octo Player'
+      : kind === 'navidrome'
+        ? 'Navidrome'
+        : (rawName || 'Music Server');
+    const heroTitle = isOcto
+      ? 'Octo Web Player'
+      : kind === 'navidrome'
+        ? 'Navidrome Music Server'
+        : (rawName ? `${rawName} Music Server` : 'Subsonic Music Server');
+
+    let statusKind = 'ok';
+    let statusLabel = isOcto ? 'Online' : 'Connected';
+    if (!configured) {
+      statusKind = 'off';
+      statusLabel = 'Not configured';
+    } else if (!connected) {
+      statusKind = 'bad';
+      statusLabel = 'Offline';
+    } else if (scanning) {
+      statusKind = 'scanning';
+      statusLabel = 'Scanning';
+    }
+
+    const host = hostLabelOf(webUrl);
+    const subtitle = isOcto
+      ? 'Built-in library, web player & streaming catalog'
+      : !configured
+        ? 'Connect your external Navidrome or OpenSubsonic server to browse and listen.'
+        : !connected
+          ? (mb?.detail || navProbe?.detail || (host ? `Cannot reach ${host} right now.` : 'Server did not answer the connection check.'))
+          : host
+            ? `External ${kind === 'navidrome' ? 'Navidrome' : (rawName || 'OpenSubsonic')} server · ${host}`
+            : `External ${kind === 'navidrome' ? 'Navidrome' : (rawName || 'OpenSubsonic')} server`;
+
+    const canLaunch = Boolean(webUrl) && (isOcto || connected);
+    const ctaLabel = !configured
+      ? 'Set up music server'
+      : !canLaunch
+        ? 'Check music server'
+        : isOcto
+          ? 'Open Octo Player'
+          : kind === 'navidrome'
+            ? 'Open Navidrome'
+            : `Open ${rawName || 'Music Server'}`;
+
+    let quickLine = '';
+    if (!configured) {
+      quickLine = 'Set up your music server';
+    } else if (!connected) {
+      quickLine = 'Check server connection';
+    } else if (scanning && tracks !== null) {
+      quickLine = `Scanning · ${fmtNum(tracks)} ${tracks === 1 ? 'track' : 'tracks'}`;
+    } else if (tracks !== null && albums !== null) {
+      if (tracks === 0 && streamingTracks && streamingTracks > 0) {
+        quickLine = `${fmtNum(streamingTracks)} streaming ${streamingTracks === 1 ? 'track' : 'tracks'}`;
+      } else if (tracks === 0) {
+        quickLine = 'Ready to add music';
+      } else {
+        quickLine = `${fmtNum(tracks)} ${tracks === 1 ? 'track' : 'tracks'} · ${fmtNum(albums)} ${albums === 1 ? 'album' : 'albums'}`;
+      }
+    } else if (tracks !== null) {
+      quickLine = tracks === 0 ? 'Ready to add music' : `${fmtNum(tracks)} ${tracks === 1 ? 'track' : 'tracks'}`;
+    } else {
+      quickLine = host || 'Open web library';
+    }
+
+    const stats = [];
+    if (tracks !== null) stats.push({ label: 'Tracks', value: fmtNum(tracks) });
+    if (albums !== null) stats.push({ label: 'Albums', value: fmtNum(albums) });
+    if (artists !== null) stats.push({ label: 'Artists', value: fmtNum(artists) });
+    if (streamingTracks !== null && streamingTracks > 0) {
+      stats.push({ label: 'Streaming', value: fmtNum(streamingTracks), accent: true });
+    }
+
+    return {
+      kind,
+      isOcto,
+      configured,
+      connected,
+      scanning,
+      statusKind,
+      statusLabel,
+      sidebarTitle,
+      heroTitle,
+      subtitle,
+      webUrl,
+      canLaunch,
+      externalTarget: !isOcto && canLaunch,
+      ctaLabel,
+      quickLine,
+      stats,
+      showMoveShortcut: isOcto && tracks === 0,
+    };
+  }
+
+  function renderEmblem(kind, sizeClass) {
+    if (kind === 'octo') {
+      return `<span class="lp-emblem ${sizeClass} is-octo" aria-hidden="true"><img src="/Assets/octo_logo.png" alt="" class="lp-emblem-img" /></span>`;
+    }
+    const symbolId = kind === 'navidrome' ? 'b-navidrome' : 'b-mig-subsonic';
+    return `<span class="lp-emblem ${sizeClass} is-${esc(kind)}" aria-hidden="true"><svg class="lp-emblem-svg"><use href="#${symbolId}"/></svg></span>`;
+  }
+
+  function renderArrowIcon(isExternal) {
+    if (isExternal) {
+      return '<svg class="lp-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>';
+    }
+    return '<svg class="lp-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>';
+  }
+
+  function renderSidebarMarkup(model) {
+    const tag = model.canLaunch ? 'a' : 'button';
+    const attrs = model.canLaunch
+      ? `href="${esc(model.webUrl)}"${model.externalTarget ? ' target="_blank" rel="noopener noreferrer"' : ''}`
+      : 'type="button" data-lp-open-tab="subsonic"';
+    const ariaLabel = `${model.sidebarTitle} (${model.statusLabel}) - ${model.quickLine}`;
+
+    return `
+      <${tag} class="lp-side-card is-${esc(model.kind)} is-state-${esc(model.statusKind)}" ${attrs} aria-label="${esc(ariaLabel)}" title="${esc(ariaLabel)}">
+        <div class="lp-side-top">
+          ${renderEmblem(model.kind, 'lp-emblem-sm')}
+          <div class="lp-side-head">
+            <div class="lp-side-title-row">
+              <span class="lp-side-title">${esc(model.sidebarTitle)}</span>
+              <span class="lp-dot is-${esc(model.statusKind)}" aria-hidden="true"></span>
+            </div>
+            <div class="lp-side-meta">${esc(model.quickLine)}</div>
+          </div>
+          <span class="lp-side-launch" aria-hidden="true">${renderArrowIcon(model.externalTarget)}</span>
+        </div>
+      </${tag}>`;
+  }
+
+  function renderHeroMarkup(model) {
+    const statsHtml = model.stats.length
+      ? `<div class="lp-hero-stats">
+          ${model.stats.map((st) => `
+            <div class="lp-stat${st.accent ? ' is-accent' : ''}">
+              <span class="lp-stat-val">${esc(st.value)}</span>
+              <span class="lp-stat-label">${esc(st.label)}</span>
+            </div>`).join('')}
+        </div>`
+      : '';
+
+    const primaryCta = model.canLaunch
+      ? `<a class="btn btn-primary lp-hero-cta" id="status-player-launch-btn" href="${esc(model.webUrl)}"${model.externalTarget ? ' target="_blank" rel="noopener noreferrer"' : ''}>
+          ${renderArrowIcon(model.externalTarget)}
+          <span>${esc(model.ctaLabel)}</span>
+        </a>`
+      : `<button type="button" class="btn btn-primary lp-hero-cta" id="status-player-launch-btn" data-lp-open-tab="subsonic">
+          <span>${esc(model.ctaLabel)}</span>
+        </button>`;
+
+    const moveShortcut = model.showMoveShortcut
+      ? '<button type="button" class="btn btn-ghost btn-sm" data-lp-open-tab="subsonic" data-lp-focus="move-to-octo-hub">Move music here</button>'
+      : '';
+
+    return `
+      <div class="lp-hero-card is-${esc(model.kind)} is-state-${esc(model.statusKind)}" data-backend="${esc(model.kind)}">
+        <div class="lp-hero-main">
+          ${renderEmblem(model.kind, 'lp-emblem-lg')}
+          <div class="lp-hero-copy">
+            <div class="lp-hero-kicker-row">
+              <span class="lp-status-pill is-${esc(model.statusKind)}">
+                <span class="lp-dot is-${esc(model.statusKind)}" aria-hidden="true"></span>
+                <span>${esc(model.statusLabel)}</span>
+              </span>
+              <span class="lp-hero-mode">${model.isOcto ? 'Built-in Web Player' : 'External Music Server'}</span>
+            </div>
+            <h2 class="lp-hero-title">${esc(model.heroTitle)}</h2>
+            <p class="lp-hero-sub">${esc(model.subtitle)}</p>
+          </div>
+        </div>
+        <div class="lp-hero-right">
+          ${statsHtml}
+          <div class="lp-hero-actions">
+            ${primaryCta}
+            ${moveShortcut}
+            <button type="button" class="btn btn-ghost btn-sm" data-lp-open-tab="subsonic">Music server</button>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  function wireOpenTabDelegation(el, onOpenTab, doc) {
+    if (!el || el.dataset?.lpDelegated === '1') return;
+    if (el.dataset) el.dataset.lpDelegated = '1';
+    el.addEventListener('click', (ev) => {
+      const btn = ev.target?.closest?.('[data-lp-open-tab]');
+      if (!btn) return;
+      const tab = btn.getAttribute('data-lp-open-tab');
+      const focusId = btn.getAttribute('data-lp-focus');
+      if (typeof onOpenTab === 'function' && tab) {
+        onOpenTab(tab);
+        if (focusId && doc) {
+          const target = doc.getElementById(focusId);
+          if (target && typeof target.scrollIntoView === 'function') {
+            setTimeout(() => target.scrollIntoView({ behavior: 'smooth', block: 'start' }), 60);
+          }
+        }
+      }
+    });
+  }
+
+  function apply(doc, statusData, currentSettings, opts) {
+    if (!doc) return null;
+    const model = normalizeBackend(statusData, currentSettings);
+    const onOpenTab = opts?.onOpenTab;
+
+    const sideSlot = doc.getElementById('sidebar-player-launchpad');
+    if (sideSlot) {
+      sideSlot.innerHTML = renderSidebarMarkup(model);
+      sideSlot.hidden = false;
+      wireOpenTabDelegation(sideSlot, onOpenTab, doc);
+    }
+
+    const heroSlot = doc.getElementById('status-player-hero');
+    if (heroSlot) {
+      heroSlot.innerHTML = renderHeroMarkup(model);
+      heroSlot.hidden = false;
+      wireOpenTabDelegation(heroSlot, onOpenTab, doc);
+    }
+
+    return model;
+  }
+
+  root.OctoLaunchpad = {
+    normalizeBackend,
+    safeLaunchUrl,
+    renderSidebarMarkup,
+    renderHeroMarkup,
+    apply,
+  };
+})(typeof window !== 'undefined' ? window : globalThis);

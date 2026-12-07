@@ -1,0 +1,205 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const launchpadSrc = fs.readFileSync(path.join(__dirname, '..', 'launchpad.js'), 'utf8');
+const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
+const adminCss = fs.readFileSync(path.join(__dirname, '..', 'admin.css'), 'utf8');
+const adminJs = fs.readFileSync(path.join(__dirname, '..', 'admin.js'), 'utf8');
+
+function loadLaunchpad() {
+  const ctx = { window: {}, URL };
+  ctx.globalThis = ctx;
+  vm.runInNewContext(launchpadSrc, ctx);
+  return ctx.window.OctoLaunchpad;
+}
+
+function makeSlot(id) {
+  const listeners = new Map();
+  return {
+    id,
+    innerHTML: '',
+    hidden: true,
+    dataset: {},
+    addEventListener(type, fn) {
+      listeners.set(type, fn);
+    },
+    clickWith(btn) {
+      const fn = listeners.get('click');
+      if (fn) fn({ target: { closest: () => btn } });
+    },
+  };
+}
+
+test('Octo mode renders built-in Octo Player emblem, real library counts, streaming badge, and /player/ link', () => {
+  const L = loadLaunchpad();
+  const sideSlot = makeSlot('sidebar-player-launchpad');
+  const heroSlot = makeSlot('status-player-hero');
+  const doc = {
+    getElementById: (id) => (id === 'sidebar-player-launchpad' ? sideSlot : id === 'status-player-hero' ? heroSlot : null),
+  };
+
+  const model = L.apply(doc, {
+    serverMode: 'Octo',
+    musicBackend: {
+      kind: 'octo',
+      name: 'Octo Web Player',
+      connected: true,
+      configured: true,
+      scanning: false,
+      webUrl: '/player/',
+      tracks: 1248,
+      albums: 84,
+      artists: 31,
+      streamingTracks: 12,
+      detail: 'Octo built-in library',
+    },
+  });
+
+  assert.equal(model.kind, 'octo');
+  assert.equal(model.canLaunch, true);
+  assert.equal(model.externalTarget, false);
+  assert.equal(sideSlot.hidden, false);
+  assert.equal(heroSlot.hidden, false);
+  assert.match(sideSlot.innerHTML, /href="\/player\/"/);
+  assert.match(sideSlot.innerHTML, /octo_logo\.png/);
+  assert.match(sideSlot.innerHTML, /1,248 tracks · 84 albums/);
+  assert.match(heroSlot.innerHTML, /Octo Web Player/);
+  assert.match(heroSlot.innerHTML, /Open Octo Player/);
+  assert.match(heroSlot.innerHTML, /1,248/);
+  assert.match(heroSlot.innerHTML, /84/);
+  assert.match(heroSlot.innerHTML, /31/);
+  assert.match(heroSlot.innerHTML, /Streaming/);
+  assert.doesNotMatch(heroSlot.innerHTML, /target="_blank"/);
+});
+
+test('Octo mode with 0 tracks offers honest Ready to add music copy and Move music here shortcut', () => {
+  const L = loadLaunchpad();
+  const sideSlot = makeSlot('sidebar-player-launchpad');
+  const heroSlot = makeSlot('status-player-hero');
+  const doc = {
+    getElementById: (id) => (id === 'sidebar-player-launchpad' ? sideSlot : id === 'status-player-hero' ? heroSlot : null),
+  };
+
+  const model = L.apply(doc, {
+    serverMode: 'Octo',
+    musicBackend: {
+      kind: 'octo',
+      name: 'Octo Web Player',
+      connected: true,
+      configured: true,
+      scanning: false,
+      webUrl: '/player/',
+      tracks: 0,
+      albums: 0,
+      artists: 0,
+      streamingTracks: null,
+    },
+  });
+
+  assert.equal(model.showMoveShortcut, true);
+  assert.match(sideSlot.innerHTML, /Ready to add music/);
+  assert.match(heroSlot.innerHTML, /Move music here/);
+});
+
+test('External Navidrome mode shows Navidrome emblem, real track count without fake zero albums/artists, and opens in new tab', () => {
+  const L = loadLaunchpad();
+  const sideSlot = makeSlot('sidebar-player-launchpad');
+  const heroSlot = makeSlot('status-player-hero');
+  const doc = {
+    getElementById: (id) => (id === 'sidebar-player-launchpad' ? sideSlot : id === 'status-player-hero' ? heroSlot : null),
+  };
+
+  const model = L.apply(doc, {
+    serverMode: 'Navidrome',
+    services: { navidrome: { ok: true, detail: 'HTTP 200 from http://music.lan:4533' } },
+    musicBackend: {
+      kind: 'navidrome',
+      name: 'Navidrome',
+      connected: true,
+      configured: true,
+      scanning: false,
+      webUrl: 'http://music.lan:4533',
+      tracks: 4320,
+      albums: null,
+      artists: null,
+      streamingTracks: null,
+      detail: 'HTTP 200 from http://music.lan:4533',
+    },
+  });
+
+  assert.equal(model.kind, 'navidrome');
+  assert.equal(model.canLaunch, true);
+  assert.equal(model.externalTarget, true);
+  assert.match(sideSlot.innerHTML, /#b-navidrome/);
+  assert.match(sideSlot.innerHTML, /href="http:\/\/music\.lan:4533"/);
+  assert.match(sideSlot.innerHTML, /target="_blank" rel="noopener noreferrer"/);
+  assert.match(sideSlot.innerHTML, /4,320 tracks/);
+  assert.match(heroSlot.innerHTML, /Navidrome Music Server/);
+  assert.match(heroSlot.innerHTML, /Open Navidrome/);
+  assert.match(heroSlot.innerHTML, /music\.lan:4533/);
+  // Must NOT fake 0 albums or 0 artists when external server returned null
+  assert.doesNotMatch(heroSlot.innerHTML, /Albums/);
+  assert.doesNotMatch(heroSlot.innerHTML, /Artists/);
+});
+
+test('Offline or unconfigured external server falls back honestly to Music server setup tab and blocks unsafe URLs', () => {
+  const L = loadLaunchpad();
+  assert.equal(L.safeLaunchUrl('javascript:alert(1)'), null);
+  assert.equal(L.safeLaunchUrl('//evil.example/x'), null);
+  assert.equal(L.safeLaunchUrl('/player/'), '/player/');
+  assert.equal(L.safeLaunchUrl('https://music.example.com/'), 'https://music.example.com');
+
+  const sideSlot = makeSlot('sidebar-player-launchpad');
+  const heroSlot = makeSlot('status-player-hero');
+  const opened = [];
+  const doc = {
+    getElementById: (id) => (id === 'sidebar-player-launchpad' ? sideSlot : id === 'status-player-hero' ? heroSlot : null),
+  };
+
+  const model = L.apply(
+    doc,
+    {
+      serverMode: 'Navidrome',
+      musicBackend: {
+        kind: 'navidrome',
+        name: 'Navidrome',
+        connected: false,
+        configured: false,
+        scanning: false,
+        webUrl: null,
+        tracks: null,
+        albums: null,
+        artists: null,
+      },
+    },
+    null,
+    { onOpenTab: (t) => opened.push(t) },
+  );
+
+  assert.equal(model.canLaunch, false);
+  assert.equal(model.statusLabel, 'Not configured');
+  assert.match(sideSlot.innerHTML, /data-lp-open-tab="subsonic"/);
+  assert.match(heroSlot.innerHTML, /Set up music server/);
+  assert.doesNotMatch(heroSlot.innerHTML, /<a\b[^>]*href=/);
+
+  sideSlot.clickWith({
+    getAttribute: (k) => (k === 'data-lp-open-tab' ? 'subsonic' : null),
+  });
+  assert.deepEqual(opened, ['subsonic']);
+});
+
+test('Admin HTML, CSS, and JS wire Launchpad cleanly with zero external URLs and zero em dashes', () => {
+  assert.match(indexHtml, /id="sidebar-player-launchpad"/);
+  assert.match(indexHtml, /id="status-player-hero"/);
+  assert.match(indexHtml, /src="\/admin\/launchpad\.js"/);
+  assert.match(adminJs, /window\.OctoLaunchpad\?\.apply/);
+  assert.match(adminCss, /\.sidebar-launchpad-slot/);
+  assert.match(adminCss, /\.lp-hero-card/);
+  assert.doesNotMatch(launchpadSrc, /https?:\/\//);
+  assert.doesNotMatch(launchpadSrc, /\u2014/);
+});

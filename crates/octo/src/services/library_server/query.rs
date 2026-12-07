@@ -536,6 +536,26 @@ impl LibraryQuery {
             .await?)
     }
 
+    /// Total non-missing album and artist counts across the built-in Octo library for dashboard telemetry.
+    pub async fn album_and_artist_counts(&self) -> Result<(i64, i64), QueryError> {
+        Ok(self
+            .store
+            .read(|conn| {
+                let albums: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM album WHERE missing_since IS NULL",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let artists: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM artist WHERE missing_since IS NULL",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((albums, artists))
+            })
+            .await?)
+    }
+
     /// `getIndexes`
     pub async fn get_indexes(&self, scope: LibraryScope) -> Result<IndexesResult, QueryError> {
         let Some(f_lib) = scope.sql_clause("f") else {
