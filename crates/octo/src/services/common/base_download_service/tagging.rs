@@ -1080,6 +1080,11 @@ impl AlbumSiblingFile {
         }
     }
 
+    /// The values the library server groups the file's album by, when it carries any.
+    pub(super) fn grouping(&self) -> Option<&AlbumGrouping> {
+        self.grouping.as_ref()
+    }
+
     /// The release id the file carries as its album id, when it has one.
     pub(super) fn album_id(&self) -> Option<&str> {
         self.grouping
