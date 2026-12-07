@@ -2328,7 +2328,7 @@ impl SoulseekDownloadService {
                     Err(gated_err) => {
                         if enqueued_here {
                             self.slskd
-                                .cancel_transfer(&hit.username, &hit.filename, transfer_id.as_deref())
+                                .remove_transfer(&hit.username, &hit.filename, transfer_id.as_deref())
                                 .await;
                         }
                         let is_root_file = matches!(gated_err, GatedFsError::RootFile(_));
@@ -2361,7 +2361,7 @@ impl SoulseekDownloadService {
                         Err(gated_err) => {
                             if enqueued_here {
                                 self.slskd
-                                    .cancel_transfer(&hit.username, &hit.filename, transfer_id.as_deref())
+                                    .remove_transfer(&hit.username, &hit.filename, transfer_id.as_deref())
                                     .await;
                             }
                             let is_root_file = matches!(gated_err, GatedFsError::RootFile(_));

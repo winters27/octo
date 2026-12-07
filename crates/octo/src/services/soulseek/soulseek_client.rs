@@ -1177,6 +1177,54 @@ impl SoulseekClient {
             }
         }
     }
+
+    /// Cancels and removes a download in slskd unconditionally (even if slskd already marked it
+    /// completed), used when Octo could not access the landed file on disk and will retry this
+    /// peer fresh once the folder returns.
+    pub async fn remove_transfer(&self, username: &str, filename: &str, transfer: Option<&str>) {
+        let user = dotnet::escape_data_string(username);
+        let attempt = async {
+            let id = if let Some(known) = transfer.filter(|id| !id.is_empty()) {
+                known.to_string()
+            } else {
+                let Some(json) = self
+                    .get_text(&format!("{}/api/v0/transfers/downloads/{user}", self.inner.base))
+                    .await?
+                else {
+                    return anyhow::Ok(());
+                };
+                let doc: Value = serde_json::from_str(&json)?;
+                let Some(file) = wire::find_transfer(&doc, filename, transfer)? else {
+                    return Ok(());
+                };
+                let Some(id) = wire::transfer_id(file)? else {
+                    return Ok(());
+                };
+                id
+            };
+            let cancel = self
+                .send(
+                    Method::DELETE,
+                    &format!(
+                        "{}/api/v0/transfers/downloads/{user}/{}?remove=true",
+                        self.inner.base,
+                        dotnet::escape_data_string(&id)
+                    ),
+                    None,
+                )
+                .await?;
+            if !cancel.status().is_success() {
+                warn!(
+                    "slskd refused to remove {filename}: HTTP {}",
+                    cancel.status().as_u16()
+                );
+            }
+            Ok(())
+        };
+        if let Err(e) = attempt.await {
+            warn!("Could not remove slskd transfer {filename}: {}", message(&e));
+        }
+    }
 }
 
 fn seconds_since(began: DateTime<Utc>, now: DateTime<Utc>) -> f64 {
