@@ -1080,10 +1080,11 @@ async fn member_rest(
     };
     let (mut response, outcome) = peek_outcome(next.clone().run(first).await).await;
     if outcome == Outcome::Refused {
+        let hooks = state.family.hooks(state);
         match state
             .family_bridge
             .after_refusal(
-                &state.navidrome_admin,
+                hooks.accounts.as_ref(),
                 &state.family_store,
                 &state.family_vault,
                 &user,
@@ -1501,16 +1502,19 @@ async fn web_sign_in(state: AppState, req: Request, next: Next, at: Whereabouts)
         return native_refusal(StatusCode::BAD_GATEWAY, "Navidrome is not answering.");
     };
     if answer.0 == 401
-        && let Some(retry) = state
-            .family_bridge
-            .after_refusal(
-                &state.navidrome_admin,
-                &state.family_store,
-                &state.family_vault,
-                &user,
-                &hidden,
-            )
-            .await
+        && let Some(retry) = {
+            let hooks = state.family.hooks(&state);
+            state
+                .family_bridge
+                .after_refusal(
+                    hooks.accounts.as_ref(),
+                    &state.family_store,
+                    &state.family_vault,
+                    &user,
+                    &hidden,
+                )
+                .await
+        }
         && let Some(again) = navidrome_login(&state, &parts.headers, at.peer, &user, &retry).await
     {
         answer = again;

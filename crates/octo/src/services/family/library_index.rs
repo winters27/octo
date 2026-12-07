@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use octo_core::common::dotnet::eq_ignore_case;
-use octo_core::settings::SettingsStore;
+use octo_core::settings::{ServerMode, SettingsStore};
 use parking_lot::{Mutex, RwLock};
 use serde_json::Value;
 #[allow(
@@ -29,6 +29,7 @@ use crate::services::common::MusicFolder;
 use crate::services::library::navidrome_song_list::{combine, each_song, full_path};
 use crate::services::library::navidrome_song_walk::{READER_RETRY_AFTER_DEEP, WalkStep};
 use crate::services::local::ILocalLibraryService;
+use crate::services::own_library::OwnLibraryService;
 use crate::services::subsonic::NavidromeIdentityService;
 
 /// One song as the index keeps it (about 80 bytes plus its strings).
@@ -115,6 +116,8 @@ pub struct LibraryIndex {
     timing: IndexTiming,
     /// Whether to keep reading while Family is off (members still have libraries of their own).
     keep_reading: RwLock<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
+    /// Octo's own library store, used directly in Octo mode instead of Navidrome HTTP walks.
+    own_library: RwLock<Option<Arc<OwnLibraryService>>>,
 }
 
 /// One song's JSON from `/api/song`, as the index keeps it.
@@ -221,7 +224,13 @@ impl LibraryIndex {
             scan_notice,
             timing: IndexTiming::default(),
             keep_reading: RwLock::new(None),
+            own_library: RwLock::new(None),
         }
+    }
+
+    /// Attaches Octo's own library store so Octo mode reads `library.db` directly.
+    pub fn attach_own_library(&self, own: Arc<OwnLibraryService>) {
+        *self.own_library.write() = Some(own);
     }
 
     /// Uses the app's shared music folder instead of the one constructed in [`Self::new`].
@@ -257,10 +266,13 @@ impl LibraryIndex {
         Arc::clone(&self.scan_notice)
     }
 
-    /// Reads every song from Navidrome now (one read at a time; a second caller waits for the
-    /// first and reads again). Answers how many songs the index holds.
+    /// Reads every song from the active library backend now (one read at a time; a second caller
+    /// waits for the first and reads again). Answers how many songs the index holds.
     pub async fn refresh(&self) -> anyhow::Result<usize> {
         let _reading = self.reading.lock().await;
+        if self.settings.current().server.mode == ServerMode::Octo {
+            return self.refresh_from_own_library().await;
+        }
         let base = self.settings.current().subsonic.url.clone().unwrap_or_default();
         if base.trim().is_empty() {
             anyhow::bail!("Navidrome's address is not set");
@@ -292,6 +304,124 @@ impl LibraryIndex {
                 *self.deep_failed.lock() = deep.then(Instant::now);
                 anyhow::bail!("{} ({failure})", failure.words());
             }
+        }
+        *self.deep_failed.lock() = None;
+        let count = songs.by_id.len();
+        self.placed
+            .lock()
+            .retain(|placed| !songs.by_path.contains_key(&placed.path));
+        *self.songs.write() = Arc::new(songs);
+        *self.refreshed.lock() = Some(Utc::now());
+        Ok(count)
+    }
+
+    async fn refresh_from_own_library(&self) -> anyhow::Result<usize> {
+        *self.tried.lock() = Some(Utc::now());
+        let own = self.own_library.read().clone();
+        let Some(store) = own.and_then(|o| o.live_store()) else {
+            anyhow::bail!("Octo's library store is not open yet");
+        };
+        let rows = store
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT s.id, s.album_id, s.artist_id, s.album_artist_id, s.lib,
+                            s.explicit_status, l.root, COALESCE(s.rel_path, s.last_rel_path),
+                            s.size, s.genre, s.duration
+                     FROM song s
+                     JOIN library l ON l.lib = s.lib
+                     WHERE s.missing_since IS NULL",
+                )?;
+                let list = stmt
+                    .query_map([], |row| {
+                        let id: String = row.get(0)?;
+                        let album_id: String = row.get(1)?;
+                        let artist_id: String = row.get(2)?;
+                        let album_artist_id: String = row.get(3)?;
+                        let lib: i64 = row.get(4)?;
+                        let explicit_status: String = row.get(5)?;
+                        let root: Vec<u8> = row.get(6)?;
+                        let rel: Vec<u8> = row.get(7)?;
+                        let size: i64 = row.get(8)?;
+                        let genre: String = row.get(9)?;
+                        let duration: f64 = row.get(10)?;
+                        Ok((
+                            id,
+                            album_id,
+                            artist_id,
+                            album_artist_id,
+                            lib,
+                            explicit_status,
+                            String::from_utf8_lossy(&root).into_owned(),
+                            String::from_utf8_lossy(&rel).into_owned(),
+                            size,
+                            genre,
+                            duration,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(list)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("Could not read library.db for Family index: {e}"))?;
+
+        let mut songs = Songs::default();
+        for (
+            id,
+            album_id,
+            artist_id,
+            album_artist_id,
+            lib,
+            explicit_status,
+            root_str,
+            rel_str,
+            size,
+            genre,
+            duration,
+        ) in rows
+        {
+            if id.is_empty() {
+                continue;
+            }
+            let relative = rel_str
+                .replace('\\', "/")
+                .trim_start_matches('/')
+                .split('/')
+                .filter(|seg| !seg.is_empty())
+                .collect::<Vec<_>>()
+                .join("/");
+            let full = if !root_str.is_empty() {
+                full_path(&combine(&root_str, &relative))
+            } else {
+                relative
+            };
+            let mut artist_ids = Vec::new();
+            for aid in [artist_id, album_artist_id] {
+                if !aid.is_empty() && !artist_ids.contains(&aid) {
+                    artist_ids.push(aid);
+                }
+            }
+            let genres = if genre.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![genre.trim().to_string()]
+            };
+            let song = Arc::new(IndexedSong {
+                id,
+                album_id,
+                artist_ids,
+                library_id: Some(lib),
+                explicit_status,
+                path: full,
+                size: u64::try_from(size.max(0)).unwrap_or(0),
+                genres,
+                duration: if duration.is_finite() && duration > 0.0 {
+                    duration.round().min(f64::from(u32::MAX)) as u32
+                } else {
+                    0
+                },
+            });
+            songs.by_path.insert(song.path.clone(), Arc::clone(&song));
+            songs.by_id.insert(song.id.clone(), song);
         }
         *self.deep_failed.lock() = None;
         let count = songs.by_id.len();

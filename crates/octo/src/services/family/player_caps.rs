@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use octo_core::settings::SettingsStore;
+use octo_core::settings::{ServerMode, SettingsStore};
 use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -18,6 +18,7 @@ use tracing::{info, warn};
 use super::device_registry::DeviceRegistry;
 use super::family_store::{FamilyStore, Member};
 use super::navidrome_admin::NavidromeAdmin;
+use crate::services::accounts::{AccountService, UpdateUserInput};
 
 /// How often every member's players are checked.
 const EVERY: Duration = Duration::from_secs(30 * 60);
@@ -40,6 +41,7 @@ pub struct PlayerCaps {
     settings: Arc<SettingsStore>,
     store: Arc<FamilyStore>,
     admin: Arc<NavidromeAdmin>,
+    accounts: Option<Arc<AccountService>>,
     devices: Arc<DeviceRegistry>,
     timing: (Duration, Duration),
 }
@@ -55,9 +57,16 @@ impl PlayerCaps {
             settings,
             store,
             admin,
+            accounts: None,
             devices,
             timing: (EVERY, AFTER_NEW_DEVICE),
         }
+    }
+
+    /// Attaches Octo's own account store so Octo mode enforces stream caps directly in `accounts.db`.
+    pub fn with_accounts(mut self, accounts: Arc<AccountService>) -> Self {
+        self.accounts = Some(accounts);
+        self
     }
 
     /// The same checks on other timings (tests).
@@ -73,6 +82,44 @@ impl PlayerCaps {
         };
         if member.navidrome_user_id.trim().is_empty() {
             return 0;
+        }
+        if self.settings.current().server.mode == ServerMode::Octo {
+            let Some(accounts) = &self.accounts else {
+                return 0;
+            };
+            let Ok(Some(user)) = accounts.get_user_by_id(&member.navidrome_user_id).await else {
+                return 0;
+            };
+            if !must_lower(i64::from(user.roles.max_bit_rate), cap) {
+                return 0;
+            }
+            let mut roles = user.roles.clone();
+            roles.max_bit_rate = i32::try_from(cap).unwrap_or(i32::MAX);
+            return match accounts
+                .update_user_by_id(
+                    &member.navidrome_user_id,
+                    UpdateUserInput {
+                        roles: Some(roles),
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
+                Ok(_) => {
+                    info!(
+                        "FAMILY lowered {}'s Octo account stream cap to {cap} kbps",
+                        member.username
+                    );
+                    1
+                }
+                Err(e) => {
+                    warn!(
+                        "FAMILY could not lower {}'s Octo account cap: {e}",
+                        member.username
+                    );
+                    0
+                }
+            };
         }
         let players = match self.admin.list_players(&member.navidrome_user_id).await {
             Ok(players) => players,

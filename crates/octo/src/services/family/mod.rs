@@ -24,6 +24,7 @@ pub mod member_bridge;
 pub mod member_credentials;
 pub mod members_place;
 pub mod navidrome_admin;
+pub mod octo_accounts;
 pub mod owner_privacy;
 pub mod passwords;
 pub mod personal_library;

@@ -402,7 +402,7 @@
           el('div', { class: 'sidebar-brand-text' }, el('div', { class: 'sidebar-brand-name' }, 'Octo Family'), el('div', { class: 'sidebar-brand-tag' }, location.host))),
         el('section', { class: 'info-card fam-card' },
           el('h1', { class: 'fam-solo-title' }, 'Sign in'),
-          el('p', { class: 'fam-card-desc' }, 'Family members use the password they set from their invite link. The owner uses their Navidrome sign-in.'),
+          el('p', { class: 'fam-card-desc' }, 'Family members use the password they set from their invite link. The owner uses their server admin sign-in.'),
           form,
           el('p', { class: 'fam-help fam-gap' }, 'Forgot your password? Ask whoever runs this server for a new sign-in link.')))));
     user.focus();
@@ -1341,7 +1341,9 @@
         start();
       } }, 'Turn on Family');
       parts.push(card('Turn it on', null, null,
-        el('p', null, 'Octo makes a folder for each member at ', el('code', null, session.membersPath), '. Navidrome needs to see that folder at the same path.'),
+        el('p', null, 'Octo makes a folder for each member at ', el('code', null, session.membersPath), session.serverMode === 'octo'
+          ? ' and indexes it directly in Octo\'s library.'
+          : '. Navidrome needs to see that folder at the same path.'),
         el('div', { class: 'fam-actions' }, button),
         report));
     } else {

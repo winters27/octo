@@ -3864,12 +3864,15 @@ impl AppInner {
             tracing::warn!("FAMILY family.key could not be made: {e}");
         }
         self.start_library_index();
-        let caps = Arc::new(PlayerCaps::new(
-            self.settings.clone(),
-            self.family_store.clone(),
-            self.navidrome_admin.clone(),
-            self.family_devices.clone(),
-        ));
+        let caps = Arc::new(
+            PlayerCaps::new(
+                self.settings.clone(),
+                self.family_store.clone(),
+                self.navidrome_admin.clone(),
+                self.family_devices.clone(),
+            )
+            .with_accounts(self.accounts.clone()),
+        );
         self.workers
             .register("FamilyPlayerCaps", move |token| caps.clone().run(token));
         let store = self.family_store.clone();
@@ -4671,6 +4674,9 @@ impl AppState {
         navidrome
             .local_library_impl
             .use_own_library(Arc::clone(&own_library));
+        navidrome
+            .library_index
+            .attach_own_library(Arc::clone(&own_library));
         {
             let own_library = own_library.clone();
             workers.register("OwnLibrary", move |stopping| own_library.clone().run(stopping));
@@ -5406,6 +5412,9 @@ impl AppState {
         navidrome
             .local_library_impl
             .use_own_library(Arc::clone(&own_library));
+        navidrome
+            .library_index
+            .attach_own_library(Arc::clone(&own_library));
         let accounts = AccountService::new(&config_dir, Clock::system());
         let user_data = UserDataService::new(&config_dir, Clock::system());
         let library_server = crate::services::library_server::LibraryServer::new(

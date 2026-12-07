@@ -9,6 +9,7 @@ use axum::response::Response;
 use octo_core::common::dotnet::{eq_ignore_case, is_blank};
 use octo_core::family::abilities::{RequestQuality, Role};
 use octo_core::family::quality::{DeviceQualityMode, QualityPreference, StreamQuality};
+use octo_core::settings::ServerMode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{info, warn};
@@ -181,6 +182,46 @@ pub async fn sign_in(State(state): State<AppState>, web: Web, body: Bytes) -> Re
             &json!({ "username": member.username, "role": Role::from(member.preset) }),
         );
     }
+    if state.settings.current().server.mode == ServerMode::Octo {
+        if let Some(wait) = throttle.attempt_all(keys) {
+            return throttled(wait);
+        }
+        return match state.accounts.verify_password(&username, &request.password).await {
+            crate::services::accounts::AccountAuthOutcome::Authenticated(user) => {
+                throttle.forgive_all(keys);
+                throttle.succeeded(&keys[0].0);
+                known(&user.username);
+                if user.is_admin {
+                    let owner = state.family_store.owner();
+                    let role = if owner.is_empty() || eq_ignore_case(&owner, &user.username) {
+                        Role::Owner
+                    } else {
+                        Role::Unmanaged
+                    };
+                    let token = state
+                        .browse_sessions
+                        .create_family(&user.username, SessionKind::FamilyNavidrome);
+                    info!("FAMILY page sign-in for {} (Octo admin)", user.username);
+                    signed_in_answer(&web, &token, &json!({ "username": user.username, "role": role }))
+                } else if !enabled {
+                    refusal(StatusCode::NOT_FOUND, "Family is off on this server.")
+                } else {
+                    let token = state
+                        .browse_sessions
+                        .create_family(&user.username, SessionKind::FamilyGuest);
+                    signed_in_answer(
+                        &web,
+                        &token,
+                        &json!({ "username": user.username, "role": Role::Unmanaged }),
+                    )
+                }
+            }
+            _ => {
+                throttle.failed_all(keys);
+                refusal(StatusCode::UNAUTHORIZED, "Wrong username or password.")
+            }
+        };
+    }
     match navidrome_sign_in(&state, web.peer, &username, &request.password).await {
         NavidromeSignIn::Unreachable(why) => {
             warn!("FAMILY page sign-in could not reach Navidrome: {why}");
@@ -252,6 +293,7 @@ pub async fn session(State(state): State<AppState>, web: Web) -> Response {
         .filter(|_| manager || signed.actor.is_owner())
         .map(|proxy| settings.family.untrusted_proxy_fix(proxy));
     ok(&json!({
+        "serverMode": if settings.server.mode == ServerMode::Octo { "octo" } else { "navidrome" },
         "username": member.as_ref().map_or(signed.user().to_string(), |m| m.username.clone()),
         "role": signed.actor.role,
         "displayName": member.as_ref().map_or(signed.user().to_string(), |m| m.shown_name().to_string()),
