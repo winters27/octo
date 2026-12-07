@@ -787,7 +787,7 @@ async fn external_music_backend_json(
             let salt = &salt_full[..12];
             let token = {
                 use md5::Digest as _;
-                format!("{:x}", md5::Md5::digest(format!("{p}{salt}").as_bytes()))
+                hex::encode(md5::Md5::digest(format!("{p}{salt}").as_bytes()))
             };
             if let Ok(resp) = state
                 .http
