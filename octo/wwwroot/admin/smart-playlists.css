@@ -27,7 +27,8 @@ section[data-pane="smartplaylists"] .page-header > div {
 .sp-stat {
   display: flex;
   flex-direction: column;
-  gap: var(--s-2xs);
+  justify-content: space-between;
+  gap: var(--s-s);
   padding: var(--s-l) var(--s-xl);
   border-radius: var(--r-panel);
   background: var(--glass);
@@ -224,11 +225,40 @@ section[data-pane="smartplaylists"] .page-header > div {
   color: var(--bad);
 }
 
+/* Normalize custom-chevron selects so native browser triangles never double up */
+section[data-pane="smartplaylists"] select.set-input,
+#smart-playlist-modal select.set-input {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 34px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+section[data-pane="smartplaylists"] select.set-input::picker-icon,
+#smart-playlist-modal select.set-input::picker-icon {
+  display: none;
+}
+
 /* Modal editor */
 .sp-modal {
   width: min(700px, calc(100vw - 32px));
-  max-height: calc(100vh - 48px);
+  max-height: min(86vh, 760px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.sp-modal .modal-fields {
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
+  padding-right: 4px;
+}
+.sp-modal .modal-actions {
+  flex-shrink: 0;
+  margin-top: var(--s-l);
+  padding-top: var(--s-l);
+  border-top: 1px solid var(--hairline);
 }
 .sp-form-grid {
   display: grid;

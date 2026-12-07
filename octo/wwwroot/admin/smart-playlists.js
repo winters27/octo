@@ -10,7 +10,7 @@
   const MAX_LIMIT = 2000;
 
   const FIELD_DEFS = [
-    { key: 'loved', label: 'Loved (Starred)', type: 'bool', defaultOp: 'is', defaultValue: true },
+    { key: 'loved', label: 'Loved', type: 'bool', defaultOp: 'is', defaultValue: true },
     { key: 'rating', label: 'Rating (0-5)', type: 'number', defaultOp: 'gte', defaultValue: 4, min: 0, max: 5, placeholder: '0 to 5' },
     { key: 'genre', label: 'Genre', type: 'text', defaultOp: 'contains', defaultValue: '', placeholder: 'e.g. Electronic' },
     { key: 'artist', label: 'Artist', type: 'text', defaultOp: 'contains', defaultValue: '', placeholder: 'e.g. Radiohead' },
@@ -19,7 +19,7 @@
     { key: 'year', label: 'Year', type: 'number', defaultOp: 'gte', defaultValue: 2020, min: 1900, max: 2100, placeholder: 'e.g. 2020' },
     { key: 'playCount', label: 'Play count', type: 'number', defaultOp: 'gte', defaultValue: 1, min: 0, max: 100000, placeholder: 'e.g. 5' },
     { key: 'bitRate', label: 'Bitrate (kbps)', type: 'number', defaultOp: 'gte', defaultValue: 320, min: 0, max: 10000, placeholder: 'e.g. 320' },
-    { key: 'suffix', label: 'Format (ext)', type: 'text', defaultOp: 'is', defaultValue: 'flac', placeholder: 'e.g. flac, mp3' },
+    { key: 'suffix', label: 'Format', type: 'text', defaultOp: 'is', defaultValue: 'flac', placeholder: 'e.g. flac, mp3' },
     { key: 'compilation', label: 'Compilation', type: 'bool', defaultOp: 'is', defaultValue: true },
   ];
 

@@ -505,6 +505,8 @@ function load(index, autoplay) {{
   const t = TRACKS[current];
   audio.src = t.streamUrl;
   nowTitle.textContent = t.title + (t.artist ? ' - ' + t.artist : '');
+  nowTime.textContent = '0:00 / ' + fmt(t.duration);
+  seekBar.value = '0';
   coverImg.style.display = 'block';
   artFallback.style.display = 'none';
   coverImg.src = t.coverUrl;
