@@ -144,6 +144,7 @@ const CONFIG_SOURCE_KEYS: &[&str] = &[
     "Subsonic:PlaylistsDirectory",
     "Library:DownloadPath",
     "Server:PublicUrl",
+    "Server:Mode",
     "Updates:Check",
     "Updates:Repo",
     "Soulseek:Enabled",

@@ -3,11 +3,13 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use octo_core::common::SingleFlight;
+use octo_core::settings::{ServerMode, SettingsStore};
 use octo_subsonic::SubsonicCredential;
 use tracing::warn;
 
 use super::expiring_cache::ExpiringCache;
 use super::subsonic_proxy_service::{RelayError, SubsonicProxyService};
+use crate::services::accounts::{AccountAuthOutcome, AccountService};
 use crate::services::family::MemberCredentials;
 
 /// What Navidrome said of a sign-in.
@@ -39,6 +41,9 @@ pub struct CredentialCheck {
     /// under a key that stays the same until that password changes, so one ping answers for
     /// all of them.
     members: OnceLock<Arc<MemberCredentials>>,
+    /// Independent Octo accounts + settings for live verification in `ServerMode::Octo`.
+    accounts: OnceLock<Arc<AccountService>>,
+    settings: OnceLock<Arc<SettingsStore>>,
 }
 
 struct Inner {
@@ -75,12 +80,26 @@ impl CredentialCheck {
             }),
             asking: SingleFlight::new(),
             members: OnceLock::new(),
+            accounts: OnceLock::new(),
+            settings: OnceLock::new(),
         }
     }
 
     /// Files members' sign-ins by their current hidden password.
     pub fn use_member_credentials(&self, members: Arc<MemberCredentials>) {
         let _ = self.members.set(members);
+    }
+
+    /// Connects Octo's independent account service for live, uncached checks in `ServerMode::Octo`.
+    pub fn use_accounts(&self, accounts: Arc<AccountService>, settings: Arc<SettingsStore>) {
+        let _ = self.accounts.set(accounts);
+        let _ = self.settings.set(settings);
+    }
+
+    fn is_octo_mode(&self) -> bool {
+        self.settings
+            .get()
+            .is_some_and(|s| s.current().server.mode == ServerMode::Octo)
     }
 
     pub fn check_timeout(&self) -> Duration {
@@ -97,6 +116,9 @@ impl CredentialCheck {
 
     /// Whether Navidrome took this sign-in lately (a kept yes). Asks nothing.
     pub fn has_accepted(&self, credential: &SubsonicCredential) -> bool {
+        if self.is_octo_mode() {
+            return false;
+        }
         self.inner.verdicts.get(&self.slot_of(credential)) == Some(CredentialVerdict::Accepted)
     }
 
@@ -113,6 +135,14 @@ impl CredentialCheck {
         let Some(credential) = credential else {
             return Ok(CredentialVerdict::Refused);
         };
+        if self.is_octo_mode()
+            && let Some(accounts) = self.accounts.get()
+        {
+            return Ok(match accounts.verify_subsonic_credential(credential).await {
+                AccountAuthOutcome::Accepted(_) => CredentialVerdict::Accepted,
+                _ => CredentialVerdict::Refused,
+            });
+        }
         let slot = self.slot_of(credential);
         if let Some(known) = self.inner.verdicts.get(&slot) {
             return Ok(known);

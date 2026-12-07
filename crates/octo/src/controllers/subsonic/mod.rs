@@ -1,6 +1,7 @@
 //! The Subsonic API Octo answers itself, split by area. Every action is registered at
 //! `rest/{name}` and `rest/{name}.view` for GET and POST; any other method, and every path no
 //! action claims, reaches the catch-all (`http::catch_all`).
+pub mod accounts;
 pub mod action_helpers;
 pub mod animated_art;
 pub mod info;
@@ -171,6 +172,7 @@ pub fn routes() -> RouteSet {
             get(info::get_artist_info).post(info::get_artist_info),
         )
         .merge(browsing::routes())
+        .merge(accounts::routes())
         .merge(media::routes())
         .merge(stars::routes())
         .merge(extensions::routes())

@@ -174,8 +174,39 @@ pub(crate) fn is_successful_subsonic_response(body: &[u8], format: &str) -> bool
     XElement::parse(&text).is_ok_and(|root| root.attribute("status") == Some("ok"))
 }
 
-/// `None` when Navidrome accepts the caller's credentials, or the error to send (always JSON).
+/// `None` when the caller's credentials are accepted, or the error to send (always JSON).
 pub(crate) async fn check_caller(state: &AppState, call: &SubsonicCall) -> Option<Response> {
+    if state.settings.current().server.mode == octo_core::settings::ServerMode::Octo {
+        let bearer = crate::services::accounts::extract_bearer_header(call.headers());
+        let ip = call
+            .address
+            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        return match state
+            .accounts
+            .authenticate_params(&call.parameters, bearer.as_deref(), ip)
+            .await
+        {
+            crate::services::accounts::AccountAuthOutcome::Accepted(_) => None,
+            crate::services::accounts::AccountAuthOutcome::MultipleAuthMechanisms => Some(
+                state
+                    .subsonic_response_builder
+                    .create_error("json", 43, "Multiple authentication mechanisms provided")
+                    .into_response(),
+            ),
+            crate::services::accounts::AccountAuthOutcome::RateLimited(_) => Some(
+                state
+                    .subsonic_response_builder
+                    .create_error("json", 0, "Too many sign-in attempts. Try again later.")
+                    .into_response(),
+            ),
+            _ => Some(
+                state
+                    .subsonic_response_builder
+                    .create_error("json", 40, "Wrong username or password")
+                    .into_response(),
+            ),
+        };
+    }
     let mut auth = call.parameters.clone();
     auth.insert("f".into(), "json".into());
     let Some(check) = call.proxy.relay_safe("rest/ping", &auth).await else {

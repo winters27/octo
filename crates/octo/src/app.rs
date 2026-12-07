@@ -36,6 +36,7 @@ use octo_media::tags::TagWriterExtras;
 use octo_subsonic::SubsonicResponseBuilder;
 use tokio_util::sync::CancellationToken;
 
+use crate::services::accounts::{ACCOUNTS_DB, ACCOUNTS_KEY_FILE, AccountService};
 use crate::services::admin::{
     AdminRecoveryCode, AdminRoleCheck, BrowseSessionStore, DirectoryBrowser, SignInThrottle,
 };
@@ -396,6 +397,9 @@ pub struct AppInner {
     /// `BackupService`: on-box SQLite snapshots (`<config>/backups/`), encrypted backup downloads,
     /// and staged startup restores (`<config>/pending-restore/`); its loop is the "BackupSnapshots" worker.
     pub backup: Arc<BackupService>,
+    /// `AccountService`: independent Octo user accounts, sealed passwords (`accounts.key`),
+    /// API keys, JWTs, and Subsonic/OpenSubsonic authentication (`accounts.db`).
+    pub accounts: Arc<AccountService>,
     /// `PreviewCopies`: whole copies of outside songs' previews, `<config>/preview-copies`.
     pub preview_copies: Arc<PreviewCopies>,
     /// `ConvertedCopies`: songs found online made in the format a client asks for,
@@ -3818,6 +3822,11 @@ impl AppInner {
         self.listen_brainz.use_member_credentials(Arc::clone(credentials));
         self.last_fm_radio_streams
             .use_audio_gate(Arc::clone(&self.family_audio));
+        self.admin_role_check.use_accounts(Arc::clone(&self.accounts));
+        self.credential_check
+            .use_accounts(Arc::clone(&self.accounts), Arc::clone(&self.settings));
+        self.request_identity
+            .use_accounts(Arc::clone(&self.accounts), Arc::clone(&self.settings));
     }
 
     /// Begins a graceful shutdown.
@@ -4642,6 +4651,7 @@ impl AppState {
             let own_library = own_library.clone();
             workers.register("OwnLibrary", move |stopping| own_library.clone().run(stopping));
         }
+        let accounts = AccountService::new(&config_dir, Clock::system());
         let backup_registry = Arc::new(BackupRegistry::with_defaults());
         {
             let lib = own_library.clone();
@@ -4654,6 +4664,19 @@ impl AppState {
                     fallback_path,
                 },
             );
+        }
+        {
+            let accts = accounts.clone();
+            let fallback_path = accounts.db_path();
+            backup_registry.register_store(
+                "accounts",
+                ACCOUNTS_DB,
+                StoreSource::Live {
+                    get_store: Arc::new(move || accts.live_store()),
+                    fallback_path,
+                },
+            );
+            backup_registry.register_file(ACCOUNTS_KEY_FILE);
         }
         let backup = BackupService::new(
             config_dir.clone(),
@@ -4720,6 +4743,7 @@ impl AppState {
             heard_samples: stores.heard_samples,
             own_library,
             backup,
+            accounts,
             keep_ready,
             directory_browser: stores.directory_browser,
             browse_sessions: stores.browse_sessions,
@@ -5323,6 +5347,7 @@ impl AppState {
                 .as_ref()
                 .map_or_else(Seams::real, |seams| seams()),
         ));
+        let accounts = AccountService::new(&config_dir, Clock::system());
         let backup_registry = Arc::new(BackupRegistry::with_defaults());
         {
             let lib = own_library.clone();
@@ -5335,6 +5360,19 @@ impl AppState {
                     fallback_path,
                 },
             );
+        }
+        {
+            let accts = accounts.clone();
+            let fallback_path = accounts.db_path();
+            backup_registry.register_store(
+                "accounts",
+                ACCOUNTS_DB,
+                StoreSource::Live {
+                    get_store: Arc::new(move || accts.live_store()),
+                    fallback_path,
+                },
+            );
+            backup_registry.register_file(ACCOUNTS_KEY_FILE);
         }
         #[cfg(test)]
         let backup_kdf = ScryptParams::FAST_TEST;
@@ -5399,6 +5437,7 @@ impl AppState {
             heard_samples: stores.heard_samples,
             own_library,
             backup,
+            accounts,
             keep_ready,
             directory_browser: stores.directory_browser,
             browse_sessions: stores.browse_sessions,

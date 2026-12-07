@@ -16,7 +16,7 @@ use octo_core::json::dom::Node;
 use octo_core::settings::{
     AnimatedArtMode, BackupSettings, FamilySettings, FolderStructure, GateSettings, GenreMatchMode,
     JsonObject, LastFmUserSession, LibraryAction, LibraryActionSettings, ListeningSettings, LyricsSaveTo,
-    OwnLibrarySettings, PrefetchScope, PrefetchSettings, SettingsWriteError, SpotiflacSettings,
+    OwnLibrarySettings, PrefetchScope, PrefetchSettings, ServerMode, SettingsWriteError, SpotiflacSettings,
     SubsonicSettings,
 };
 use std::collections::HashSet;
@@ -240,10 +240,16 @@ pub fn effective_document(state: &AppState, raw_config: bool) -> JsonObject {
     );
     // Must be listed even though nothing reads it back: PUT raw-config writes this document
     // wholesale, so a section missing from the GET is a section the next plain Save deletes.
-    doc.insert(
-        "Server".into(),
-        n_obj([("PublicUrl", n_str(&current.server.public_url))]),
-    );
+    let mut server_fields = vec![("PublicUrl", n_str(&current.server.public_url))];
+    let mode_in_file = file
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("Server"))
+        .and_then(|(_, v)| v.get_ignore_case("Mode"))
+        .is_some();
+    if current.server.mode != ServerMode::Navidrome || mode_in_file {
+        server_fields.push(("Mode", name(current.server.mode)));
+    }
+    doc.insert("Server".into(), n_obj(server_fields));
     // The Updates section as configured now; read when asked, so a save shows at once.
     doc.insert(
         "Updates".into(),

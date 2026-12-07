@@ -3,6 +3,7 @@
 use axum::extract::{Request, State};
 use axum::response::{IntoResponse, Response};
 use octo_core::common::dotnet;
+use octo_core::settings::ServerMode;
 use octo_subsonic::SubsonicReply;
 
 use octo_subsonic::SubsonicCredential;
@@ -27,6 +28,9 @@ pub async fn ping(State(state): State<AppState>, req: Request) -> Response {
         Ok(call) => call,
         Err(response) => return response,
     };
+    if state.settings.current().server.mode == ServerMode::Octo {
+        return super::accounts::handle_octo_ping(&state, &call).await;
+    }
     let url = state.settings.current().subsonic.url.clone().unwrap_or_default();
 
     if dotnet::is_blank(&url) || !is_absolute_uri(&url) {

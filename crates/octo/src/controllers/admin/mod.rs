@@ -12,6 +12,7 @@
 //! from its few open endpoints. The endpoints that read files also need a Navidrome admin's own
 //! sign-in, never the recovery code ([`plumbing::BrowseUser`]).
 
+pub mod accounts;
 pub mod acoustid;
 pub mod activity;
 pub mod ambient;
@@ -149,6 +150,7 @@ pub fn admin_controller_routes() -> RouteSet {
             post(system::clear_metadata_cache),
         )
         .merge(backup::routes())
+        .merge(accounts::routes())
 }
 
 /// Every admin route.
@@ -229,6 +231,10 @@ mod admin_secret_tests;
 #[cfg(test)]
 #[path = "admin_downloads_tests.rs"]
 mod admin_downloads_tests;
+
+#[cfg(test)]
+#[path = "accounts_tests.rs"]
+mod accounts_tests;
 
 #[cfg(test)]
 #[path = "backup_tests.rs"]

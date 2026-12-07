@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use indexmap::IndexMap;
 use octo_core::common::dotnet::{self, is_blank};
-use octo_core::settings::LibraryAction;
+use octo_core::settings::{LibraryAction, ServerMode};
 use octo_subsonic::subsonic_response_builder::{
     CHECK_VERSION_ACTION, COVER_ACTION, COVER_SWAP_ACTION, EDIT_ACTIONS, JOIN_ALBUM_ACTION, LOOKUP_ACTION,
     LYRICS_ACTION, LibraryActionsFacts, REMOVE_ACTION, RETAG_ACTION, UNDO_ACTION, UPGRADE_ACTION,
@@ -123,17 +123,27 @@ pub async fn get_open_subsonic_extensions(State(state): State<AppState>, req: Re
         Err(response) => return response,
     };
     let format = call.format();
-    let relay = call
-        .proxy
-        .relay_safe("rest/getOpenSubsonicExtensions", &call.parameters)
-        .await;
     let settings = state.settings.current();
+    let (upstream_body, upstream_ct): (Option<Vec<u8>>, Option<String>) =
+        if settings.server.mode == ServerMode::Octo {
+            let base = super::accounts::octo_base_extensions_reply(&format);
+            (Some(base.body), Some(base.content_type))
+        } else {
+            let relay = call
+                .proxy
+                .relay_safe("rest/getOpenSubsonicExtensions", &call.parameters)
+                .await;
+            (
+                relay.as_ref().map(|r| r.body.to_vec()),
+                relay.and_then(|r| r.content_type),
+            )
+        };
     let mut reply = state
         .subsonic_response_builder
         .merge_open_subsonic_extensions_with(
             &format,
-            relay.as_ref().map(|r| r.body.as_ref()),
-            relay.as_ref().and_then(|r| r.content_type.as_deref()),
+            upstream_body.as_deref(),
+            upstream_ct.as_deref(),
             settings.metadata.fetch_lyrics,
             settings.library_actions.enabled,
             settings.subsonic.enable_search_discovery,

@@ -1,18 +1,19 @@
 //! The hourly check that each signed-in dashboard user is still a Navidrome admin.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use octo_core::common::Clock;
 use octo_core::common::dotnet::{eq_ignore_case, ordinal_ignore_case_key};
-use octo_core::settings::SettingsStore;
+use octo_core::settings::{ServerMode, SettingsStore};
 use parking_lot::Mutex;
 use serde_json::Value;
 use tracing::warn;
 
 use super::BrowseSessionStore;
+use crate::services::accounts::AccountService;
 use crate::services::subsonic::navidrome_identity_service::NavidromeIdentityService;
 
 /// What Navidrome said of one person.
@@ -43,6 +44,7 @@ pub struct AdminRoleCheck {
     /// When each person (case-folded) is next asked about.
     next_ask: Mutex<HashMap<String, DateTime<Utc>>>,
     clock: Mutex<Clock>,
+    accounts: OnceLock<Arc<AccountService>>,
 }
 
 impl AdminRoleCheck {
@@ -63,7 +65,13 @@ impl AdminRoleCheck {
             settings,
             next_ask: Mutex::new(HashMap::new()),
             clock: Mutex::new(Clock::system()),
+            accounts: OnceLock::new(),
         }
+    }
+
+    /// Connects the independent Octo account service for live admin checks in `ServerMode::Octo`.
+    pub fn use_accounts(&self, accounts: Arc<AccountService>) {
+        let _ = self.accounts.set(accounts);
     }
 
     /// Reads the time from `clock` from now on; a test sets it on the running instance.
@@ -74,6 +82,18 @@ impl AdminRoleCheck {
     /// False only when Navidrome said the person is gone or not an admin; their sessions are
     /// then ended.
     pub async fn still_admin(&self, user: &str) -> bool {
+        if self.settings.current().server.mode == ServerMode::Octo
+            && let Some(accounts) = self.accounts.get()
+        {
+            if accounts.is_active_admin(user).await {
+                return true;
+            }
+            let ended = self.sessions.revoke_user(user);
+            warn!(
+                "{user} is no longer an active Octo admin, so {ended} dashboard sign-ins of theirs were ended."
+            );
+            return false;
+        }
         let now = self.clock.lock().now();
         let key = ordinal_ignore_case_key(user);
         if self.next_ask.lock().get(&key).is_some_and(|next| now < *next) {

@@ -335,6 +335,7 @@ async fn only_the_marked_endpoints_answer_without_a_sign_in() {
     assert_eq!(
         open,
         [
+            "/api/admin/accounts/bootstrap",
             "/api/admin/auth/recovery",
             "/api/admin/browse/auth",
             "/api/admin/browse/session",

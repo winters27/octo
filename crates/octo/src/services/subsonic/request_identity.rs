@@ -1,13 +1,15 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use indexmap::IndexMap;
 use octo_core::common::SingleFlight;
+use octo_core::settings::{ServerMode, SettingsStore};
 use sha2::{Digest, Sha256};
 use tracing::debug;
 
 use super::expiring_cache::ExpiringCache;
 use super::subsonic_proxy_service::{RelayError, SubsonicProxyService};
+use crate::services::accounts::AccountService;
 
 /// How long a key's username is kept. A key can be revoked, so not for long.
 pub(crate) const LIFETIME: Duration = Duration::from_secs(5 * 60);
@@ -33,6 +35,8 @@ pub struct RequestIdentity {
     inner: Arc<Inner>,
     /// tokenInfo calls still out, by key hash, for the requests that arrive meanwhile.
     asking: SingleFlight<String, Option<String>>,
+    accounts: OnceLock<Arc<AccountService>>,
+    settings: OnceLock<Arc<SettingsStore>>,
 }
 
 struct Inner {
@@ -61,7 +65,22 @@ impl RequestIdentity {
                 unnamed_lifetime,
             }),
             asking: SingleFlight::new(),
+            accounts: OnceLock::new(),
+            settings: OnceLock::new(),
         }
+    }
+
+    /// Connects Octo's independent account service for live, uncached identity resolution in
+    /// `ServerMode::Octo`.
+    pub fn use_accounts(&self, accounts: Arc<AccountService>, settings: Arc<SettingsStore>) {
+        let _ = self.accounts.set(accounts);
+        let _ = self.settings.set(settings);
+    }
+
+    fn is_octo_mode(&self) -> bool {
+        self.settings
+            .get()
+            .is_some_and(|s| s.current().server.mode == ServerMode::Octo)
     }
 
     /// The request's username: `u` when it has one, else the owner of its API key as
@@ -81,6 +100,17 @@ impl RequestIdentity {
             if !username.is_empty() {
                 return Ok(Some(username.to_string()));
             }
+        }
+        if self.is_octo_mode()
+            && let Some(accounts) = self.accounts.get()
+        {
+            if let Some(api_key) = parameters.get("apiKey").filter(|k| !k.is_empty()) {
+                return Ok(accounts.resolve_api_key_username(api_key).await);
+            }
+            if let Some(jwt) = parameters.get("jwt").filter(|t| !t.is_empty()) {
+                return Ok(accounts.resolve_jwt_username(jwt).await);
+            }
+            return Ok(None);
         }
         let Some(api_key) = parameters.get("apiKey").filter(|k| !k.is_empty()) else {
             return Ok(None);

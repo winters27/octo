@@ -60,7 +60,7 @@ pub use own_library::OwnLibrarySettings;
 pub use prefetch::{PrefetchScope, PrefetchSettings};
 pub use radio_source::RadioSourceSettings;
 pub use restart_tracker::RestartTracker;
-pub use server::ServerSettings;
+pub use server::{ServerMode, ServerSettings};
 pub use soulseek::SoulseekSettings;
 pub use spotiflac::{SpotiflacPlacement, SpotiflacSettings};
 pub use store::{RawConfig, SettingsStore};

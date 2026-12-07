@@ -2,6 +2,7 @@
 //! halves are in `octo_core` under the same module paths, and `framework` holds the general
 //! building blocks they share.
 
+pub mod accounts;
 pub mod admin;
 pub mod apple;
 pub mod backup;

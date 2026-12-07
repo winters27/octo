@@ -19,14 +19,15 @@ pub struct RestartTracker {
 impl RestartTracker {
     /// Keys whose consumers capture the value when they are constructed. Keep in step with the
     /// dashboard's data-restart markers, which name the same settings as "Section.Key".
-    pub const KEYS: [&'static str; 16] = [
-        "Library:DownloadPath", // BaseDownloadService, LocalLibraryService, PlaylistSyncService
-        "YouTube:ShimUrl",      // YouTubeResolver
-        "Subsonic:Url",         // live in most places; a restart is still the safe advice
-        "Subsonic:LibraryPath", //
+    pub const KEYS: [&'static str; 17] = [
+        "Server:Mode",                    // Operating mode (Navidrome vs Octo) is decided at startup
+        "Library:DownloadPath",           // BaseDownloadService, LocalLibraryService, PlaylistSyncService
+        "YouTube:ShimUrl",                // YouTubeResolver
+        "Subsonic:Url",                   // live in most places; a restart is still the safe advice
+        "Subsonic:LibraryPath",           //
         "Subsonic:WaitForLosslessOnPlay", // SubsonicResponseBuilder, deliberately
-        "Soulseek:Enabled",     // SoulseekClient and the Soulseek link read it at startup
-        "Soulseek:BaseUrl",     // SoulseekClient and SoulseekDownloadService read it at startup
+        "Soulseek:Enabled",               // SoulseekClient and the Soulseek link read it at startup
+        "Soulseek:BaseUrl",               // SoulseekClient and SoulseekDownloadService read it at startup
         "Soulseek:Username",
         "Soulseek:Password",
         "Soulseek:SearchWaitSeconds",

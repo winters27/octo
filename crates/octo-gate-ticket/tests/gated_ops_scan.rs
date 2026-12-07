@@ -61,6 +61,14 @@ const ALLOWED_NON_ROOTED_MODULES: &[(&str, &str)] = &[
         "the portable gated filesystem backend",
     ),
     (
+        "services/accounts/store.rs",
+        "accounts.db SQLite store directory creation under config dir",
+    ),
+    (
+        "services/accounts/vault.rs",
+        "accounts.key vault file under config dir",
+    ),
+    (
         "services/admin/admin_recovery_code.rs",
         "admin recovery code file in config dir",
     ),

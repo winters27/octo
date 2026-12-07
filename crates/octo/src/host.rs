@@ -167,6 +167,11 @@ pub async fn run() -> anyhow::Result<()> {
     // change anything.
     let state = AppState::build(store);
     state.set_log_file(log_file);
+    if state.settings.current().server.mode == octo_core::settings::ServerMode::Octo
+        && let Err(e) = state.accounts.open_store().await
+    {
+        warn!("Could not open accounts.db at startup: {e}");
+    }
     let _ = ingest_pending(&state, IngestMode::Startup).await;
 
     let roots = StaticRoots::from_env();
@@ -297,6 +302,7 @@ pub async fn run() -> anyhow::Result<()> {
         state.workers.shutdown_until(deadline),
         library_closed
     );
+    state.accounts.close().await;
     if !report.abandoned.is_empty() {
         warn!(
             "Abandoned background workers at shutdown: {}",

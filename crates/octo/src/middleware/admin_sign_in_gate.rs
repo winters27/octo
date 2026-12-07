@@ -40,6 +40,7 @@ use crate::services::subsonic::{CredentialVerdict, IncomingRequest, navidrome_ad
 /// The admin endpoints that answer without a sign-in: signing in and out, who is signed in, and a
 /// bare status for `install.sh` and the app's Octo check.
 pub const OPEN_ENDPOINTS: &[(Method, &str)] = &[
+    (Method::POST, "/api/admin/accounts/bootstrap"),
     (Method::POST, "/api/admin/auth/recovery"),
     (Method::POST, "/api/admin/browse/auth"),
     (Method::GET, "/api/admin/browse/session"),
@@ -342,7 +343,13 @@ pub async fn admin_sign_in_gate(State(gate): State<GateState>, mut req: Request,
             if verdict == CredentialVerdict::Accepted
                 && let Ok(Some(name)) = state.request_identity.username(&parameters, &relay).await
             {
-                if navidrome_admin_role::is_admin(&credential, &name, &relay).await {
+                let is_admin =
+                    if state.settings.current().server.mode == octo_core::settings::ServerMode::Octo {
+                        state.accounts.is_active_admin(&name).await
+                    } else {
+                        navidrome_admin_role::is_admin(&credential, &name, &relay).await
+                    };
+                if is_admin {
                     req.extensions_mut()
                         .insert(AdminCaller::new(Some(name), AdminCallerKind::NavidromeAdmin));
                     return next.run(req).await;

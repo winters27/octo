@@ -10,6 +10,7 @@ use axum::extract::{RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use octo_core::common::dotnet::is_blank;
+use octo_core::settings::ServerMode;
 use serde::Deserialize;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -24,6 +25,7 @@ use super::plumbing::{
 use crate::app::AppState;
 use crate::middleware::client_address::ClientAddress;
 use crate::middleware::forwarded::RequestScheme;
+use crate::services::accounts::AccountAuthOutcome;
 use crate::services::admin::{BrowseSessionStore, SignInThrottle};
 use crate::services::family::member_bridge::throttle_address;
 use crate::services::gate::Unlocked;
@@ -91,6 +93,10 @@ pub async fn browse_auth(
         Ok(request) => request,
         Err(res) => return res,
     };
+    let mode = state.settings.current().server.mode;
+    if mode == ServerMode::Octo {
+        return browse_auth_octo(&state, scheme.as_deref(), &client, request).await;
+    }
     let url = state
         .settings
         .current()
@@ -217,6 +223,67 @@ pub async fn browse_auth(
     }
 }
 
+/// Octo-mode dashboard sign-in: verifies `(username, password)` directly against `accounts.db`
+/// with `SignInThrottle`, requiring an active administrator account.
+async fn browse_auth_octo(
+    state: &AppState,
+    scheme: Option<&RequestScheme>,
+    client: &Client,
+    request: BrowseAuthRequest,
+) -> Response {
+    let username = request.username.unwrap_or_default();
+    let password = request.password.unwrap_or_default();
+    if is_blank(&username) || is_blank(&password) {
+        return error_json(StatusCode::UNAUTHORIZED, "Username and password are required.");
+    }
+
+    let throttle = &state.sign_in_throttle;
+    let address = client_ip(client);
+    let keys = state
+        .family_bridge
+        .try_keys(&address, &address, &username, SignInThrottle::MAX_FAILURES);
+    let keys = keys.address_and_peer();
+    if let Some(wait) = throttle.attempt_all(keys) {
+        return too_many(wait, "Too many wrong sign-ins.");
+    }
+
+    match state
+        .accounts
+        .verify_password(&username, &password, address)
+        .await
+    {
+        AccountAuthOutcome::Accepted(user) => {
+            if !user.is_admin {
+                throttle.forgive_all(keys);
+                return error_json(StatusCode::UNAUTHORIZED, "That account is not an administrator.");
+            }
+            throttle.forgive_all(keys);
+            throttle.succeeded(&keys[0].0);
+            state.family_bridge.known.signed_in(&address, &user.username);
+            info!("Browse session opened for Octo admin {}", user.username);
+            let token = state.browse_sessions.create(&user.username);
+            let mut res = ok(&json!({ "ok": true, "user": user.username }));
+            res.headers_mut()
+                .append(header::SET_COOKIE, browse_cookie(&token, is_https(scheme)));
+            res
+        }
+        AccountAuthOutcome::Disabled => {
+            throttle.forgive_all(keys);
+            error_json(StatusCode::UNAUTHORIZED, "That account is disabled.")
+        }
+        AccountAuthOutcome::RateLimited(wait) => {
+            throttle.forgive_all(keys);
+            let wait = chrono::TimeDelta::from_std(wait).unwrap_or(SignInThrottle::WINDOW);
+            too_many(wait, "Too many wrong sign-ins.")
+        }
+        AccountAuthOutcome::InvalidCredentials
+        | AccountAuthOutcome::MissingCredentials
+        | AccountAuthOutcome::MultipleAuthMechanisms => {
+            error_json(StatusCode::UNAUTHORIZED, "Invalid username or password.")
+        }
+    }
+}
+
 /// `GET /api/admin/browse?path=`: lists directories so the download folder can be picked
 /// rather than typed. Requires a browse session; a 401 discloses nothing about the filesystem,
 /// not even whether a path exists.
@@ -323,12 +390,21 @@ pub async fn browse_session(
     let cookie = request_cookie(&headers, BROWSE_COOKIE_NAME);
     let user = state.browse_sessions.user_of(cookie.as_deref());
     let recovery = user.as_deref() == Some(BrowseSessionStore::RECOVERY_USER);
-    let off = state.settings.current().admin.sign_in_off();
+    let snapshot = state.settings.current();
+    let off = snapshot.admin.sign_in_off();
+    let mode = snapshot.server.mode;
+    let needs_bootstrap = if mode == ServerMode::Octo {
+        state.accounts.user_count().await.unwrap_or(0) == 0
+    } else {
+        false
+    };
     let mut res = ok(&json!({
         "signedIn": user.is_some(),
         "user": user,
         "recovery": recovery,
         "signInOff": off,
+        "serverMode": mode.as_str(),
+        "needsBootstrap": needs_bootstrap,
     }));
     if user.is_some()
         && let Some(cookie) = cookie

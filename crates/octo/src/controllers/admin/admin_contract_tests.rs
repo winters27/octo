@@ -111,6 +111,13 @@ fn missing_from(document: &Value) -> Vec<String> {
             if name.starts_with("NotifyFamily") && document.get("Family").is_none() {
                 continue;
             }
+            // Server.Mode is listed once changed from its default (Navidrome) or saved.
+            if section == "Server"
+                && name == "Mode"
+                && document.get("Server").and_then(|s| s.get("Mode")).is_none()
+            {
+                continue;
+            }
             if document.get(&section).and_then(|s| s.get(&name)).is_none() {
                 missing.push(format!("{section}.{name}"));
             }
@@ -1006,7 +1013,7 @@ async fn browse_auth_signs_an_admin_in_with_a_cookie_and_refuses_everyone_else()
     .await;
     assert_eq!(
         reply.text(),
-        r#"{"signedIn":true,"user":"admin","recovery":false,"signInOff":true}"#
+        r#"{"signedIn":true,"user":"admin","recovery":false,"signInOff":true,"serverMode":"navidrome","needsBootstrap":false}"#
     );
     assert_eq!(cookie_of(&reply), token);
     let reply = send(
@@ -1019,7 +1026,7 @@ async fn browse_auth_signs_an_admin_in_with_a_cookie_and_refuses_everyone_else()
     .await;
     assert_eq!(
         reply.text(),
-        r#"{"signedIn":false,"user":null,"recovery":false,"signInOff":true}"#
+        r#"{"signedIn":false,"user":null,"recovery":false,"signInOff":true,"serverMode":"navidrome","needsBootstrap":false}"#
     );
     assert!(reply.header("set-cookie").is_none());
 
@@ -1072,8 +1079,38 @@ async fn browse_auth_signs_an_admin_in_with_a_cookie_and_refuses_everyone_else()
     .await;
     assert_eq!(
         reply.text(),
-        r#"{"signedIn":false,"user":null,"recovery":false,"signInOff":true}"#
+        r#"{"signedIn":false,"user":null,"recovery":false,"signInOff":true,"serverMode":"navidrome","needsBootstrap":false}"#
     );
+}
+
+#[tokio::test]
+async fn effective_document_keeps_server_mode() {
+    let (_, nav) = factory();
+    for path in ["/api/admin/settings", "/api/admin/raw-config"] {
+        let document = get(&nav, path).await.json();
+        assert!(document["Server"].get("Mode").is_none(), "{path}");
+    }
+
+    let mut settings = factory_settings();
+    settings.server.mode = octo_core::settings::ServerMode::Octo;
+    let _guarded_state = AppState::for_tests(settings);
+    let octo = app((*_guarded_state).clone());
+    for path in ["/api/admin/settings", "/api/admin/raw-config"] {
+        let document = get(&octo, path).await.json();
+        assert_eq!(document["Server"]["Mode"], "Octo", "{path}");
+        assert_eq!(missing_from(&document), Vec::<String>::new(), "{path}");
+    }
+
+    let (state, saved) = factory();
+    let mut file = octo_core::settings::JsonObject::new();
+    file.insert(
+        "Server".into(),
+        super::plumbing::n_obj([("Mode", octo_core::json::dom::Node::String("Navidrome".into()))]),
+    );
+    state.settings_writer.replace(&file).expect("writes");
+    let document = get(&saved, "/api/admin/raw-config").await.json();
+    assert_eq!(document["Server"]["Mode"], "Navidrome");
+    assert_eq!(missing_from(&document), Vec::<String>::new());
 }
 
 #[tokio::test]

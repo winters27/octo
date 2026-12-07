@@ -335,7 +335,9 @@ pub fn apply_pending_restore_if_ready(
                 std::fs::create_dir_all(parent)?;
             }
             std::fs::rename(&src, &dst)?;
-            if entry.path.eq_ignore_ascii_case("family.key") {
+            if entry.path.eq_ignore_ascii_case("family.key")
+                || entry.path.eq_ignore_ascii_case("accounts.key")
+            {
                 enforce_private_permissions(&dst)?;
             }
             placed_new.push(dst);
