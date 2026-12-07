@@ -135,17 +135,26 @@
       onError: msg => toast(msg, 'error'),
     });
 
+    function syncOverlayScrollLock() {
+      const locked = !$('modal-backdrop').hidden
+        || !$('immersive-view').hidden
+        || !$('queue-drawer-backdrop').hidden;
+      doc.body.classList.toggle('overlay-open', locked);
+    }
+
     // ── Modal helper (--z-modal) ──────────────────────────────────────
     function openModal(title, html, onMount) {
       $('modal-title').textContent = title;
       $('modal-body').innerHTML = html;
       $('modal-backdrop').hidden = false;
+      syncOverlayScrollLock();
       if (typeof onMount === 'function') onMount($('modal-body'));
     }
 
     function closeModal() {
       $('modal-backdrop').hidden = true;
       $('modal-body').innerHTML = '';
+      syncOverlayScrollLock();
     }
 
     // ── Art helpers ───────────────────────────────────────────────────
@@ -1220,6 +1229,7 @@
       const bd = $('queue-drawer-backdrop');
       const open = forceState !== undefined ? forceState : bd.hidden;
       bd.hidden = !open;
+      syncOverlayScrollLock();
       if (open) renderQueueList($('queue-drawer-list'), engine.getSnapshot());
     }
     $('dock-queue-btn')?.addEventListener('click', () => toggleQueueDrawer());
@@ -1243,6 +1253,7 @@
     // Immersive Now Playing
     function setImmersiveOpen(open) {
       $('immersive-view').hidden = !open;
+      syncOverlayScrollLock();
       if (open) {
         renderPlayerChrome(engine.getSnapshot());
         if (ui.immTab === 'queue') renderQueueList($('imm-queue-panel'), engine.getSnapshot());
