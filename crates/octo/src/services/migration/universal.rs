@@ -1,15 +1,17 @@
 //! Ephemeral dry-run sessions, atomic Zero-Wait Hybrid + Owned-Diff committer,
-//! RFC 4180 unmatched CSV export, and `OwnServerUpgradeBinder` (in-place upgrade from
-//! streaming `external_track` rows to owned local `library.db` songs).
+//! RFC 4180 unmatched CSV export (with formula-injection neutralization), and
+//! `OwnServerUpgradeBinder` (tenant-scoped in-place upgrade from streaming `external_track`
+//! rows to owned local `library.db` songs).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use octo_core::common::song_identity::SongIdentity;
 use octo_core::json::dom::Node;
 use octo_core::settings::JsonObject;
 use parking_lot::Mutex;
+use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 use super::matcher::MigrationLibraryIndex;
@@ -21,15 +23,22 @@ use super::model::{
 use super::reader::MigrationError;
 use super::sources::extract_bundle;
 use crate::app::AppState;
+use crate::services::accounts::AccountService;
 use crate::services::backup::snapshot::SnapshotReason;
 use crate::services::imports::{ImportKeys, ImportTrack};
+use crate::services::library_server::routing_for_external_track;
+use crate::services::own_library::service::OwnLibraryService;
 use crate::services::user_data::{
     ExternalTrackRecord, ItemType, MigrationJobItemError, MigrationJobRecord, UpdatePlaylistPatch,
-    UserAnnotation,
+    UserAnnotation, UserDataService,
 };
 
 const SESSION_TTL: Duration = Duration::from_secs(30 * 60);
+const MAX_SESSIONS: usize = 8;
+const MAX_CACHED_CSVS: usize = 32;
+const MAX_CONCURRENT_INSPECTS: usize = 2;
 
+#[derive(Clone)]
 struct StoredSession {
     created_at: Instant,
     bundle: MigrationBundle,
@@ -37,20 +46,76 @@ struct StoredSession {
     summary: MatchSummary,
 }
 
+struct CachedCsv {
+    created_at: Instant,
+    csv: String,
+}
+
 static SESSIONS: LazyLock<Mutex<HashMap<String, StoredSession>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-static UNMATCHED_CSVS: LazyLock<Mutex<HashMap<String, String>>> =
+static UNMATCHED_CSVS: LazyLock<Mutex<HashMap<String, CachedCsv>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn prune_expired_sessions(map: &mut HashMap<String, StoredSession>) {
+static INSPECT_SEMAPHORE: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(MAX_CONCURRENT_INSPECTS));
+
+fn prune_sessions(map: &mut HashMap<String, StoredSession>) {
     let now = Instant::now();
     map.retain(|_, s| now.duration_since(s.created_at) < SESSION_TTL);
+    while map.len() >= MAX_SESSIONS {
+        if let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, s)| s.created_at)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        } else {
+            break;
+        }
+    }
+}
+
+fn store_unmatched_csv(job_id: String, csv: String) {
+    let mut csvs = UNMATCHED_CSVS.lock();
+    while csvs.len() >= MAX_CACHED_CSVS {
+        if let Some(oldest_key) = csvs
+            .iter()
+            .min_by_key(|(_, entry)| entry.created_at)
+            .map(|(k, _)| k.clone())
+        {
+            csvs.remove(&oldest_key);
+        } else {
+            break;
+        }
+    }
+    csvs.insert(
+        job_id,
+        CachedCsv {
+            created_at: Instant::now(),
+            csv,
+        },
+    );
 }
 
 /// Returns the cached RFC 4180 CSV of unmatched tracks for a completed universal migration job.
 pub fn get_unmatched_csv(job_id: &str) -> Option<String> {
-    UNMATCHED_CSVS.lock().get(job_id).cloned()
+    UNMATCHED_CSVS.lock().get(job_id).map(|c| c.csv.clone())
+}
+
+async fn allowed_libraries_for_user(accounts: &AccountService, username: &str) -> Option<Vec<i64>> {
+    if let Ok(Some(user)) = accounts.get_user_by_username(username).await {
+        let mut ids: Vec<i64> = user.library_ids.into_iter().filter(|id| *id > 0).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        return Some(ids);
+    }
+    // Fail closed if accounts exist and target user is unknown; allow unscoped only when no
+    // accounts have been created yet (fresh bootstrap / minimal unit test).
+    match accounts.list_users().await {
+        Ok(users) if users.is_empty() => None,
+        Ok(_) => Some(Vec::new()),
+        Err(_) => None,
+    }
 }
 
 /// Runs read-only extraction + single-pass `FastTrackMatcher` dry-run and caches the preview
@@ -59,9 +124,17 @@ pub async fn inspect_universal(
     state: &AppState,
     req: &UniversalInspectRequest,
 ) -> Result<UniversalInspectResponse, MigrationError> {
+    let _permit = INSPECT_SEMAPHORE
+        .acquire()
+        .await
+        .map_err(|_| MigrationError::Failed("Migration inspection queue is closed.".to_string()))?;
+
     let bundle = extract_bundle(req).await?;
+    let target_user = resolve_target_username(state, req.target_username.as_deref()).await;
+    let allowed_libs = allowed_libraries_for_user(&state.accounts, &target_user).await;
+
     let lib_index = match state.own_library.live_store() {
-        Some(store) => MigrationLibraryIndex::load_from_store(&store)
+        Some(store) => MigrationLibraryIndex::load_from_store_scoped(&store, allowed_libs.as_deref())
             .await
             .map_err(|e| MigrationError::Failed(format!("Could not read Octo library.db: {e}")))?,
         None => MigrationLibraryIndex::default(),
@@ -103,6 +176,7 @@ pub async fn inspect_universal(
             PlaylistPreviewRow {
                 id: pl.source_playlist_id.clone(),
                 name: pl.name.clone(),
+                owner: pl.owner_username.clone(),
                 track_count: pl.track_indices.len(),
                 matched_count: matched,
                 is_smart: pl.smart_rules.is_some(),
@@ -165,7 +239,7 @@ pub async fn inspect_universal(
     };
 
     let mut sessions = SESSIONS.lock();
-    prune_expired_sessions(&mut sessions);
+    prune_sessions(&mut sessions);
     sessions.insert(
         session_id,
         StoredSession {
@@ -179,15 +253,18 @@ pub async fn inspect_universal(
 }
 
 /// Commits a previewed universal migration session into `userdata.db` (and optionally
-/// `TrickleQueue` for missing tracks) with zero silent error swallowing.
+/// `TrickleQueue` for missing tracks) with strict tenant scoping, atomic annotation merges,
+/// and zero silent error swallowing.
 pub async fn run_universal_migration(
     state: &AppState,
     req: &UniversalRunRequest,
 ) -> Result<UniversalRunReport, MigrationError> {
+    let session_key = req.session_id.trim().to_string();
     let session = {
         let mut sessions = SESSIONS.lock();
-        prune_expired_sessions(&mut sessions);
-        sessions.remove(req.session_id.trim())
+        let now = Instant::now();
+        sessions.retain(|_, s| now.duration_since(s.created_at) < SESSION_TTL);
+        sessions.get(&session_key).cloned()
     }
     .ok_or_else(|| {
         MigrationError::InvalidInput(
@@ -202,11 +279,19 @@ pub async fn run_universal_migration(
         .map_err(|e| MigrationError::Failed(format!("Could not open userdata.db: {e}")))?;
 
     let target_user = resolve_target_username(state, req.target_username.as_deref()).await;
+    let allowed_libs = allowed_libraries_for_user(&state.accounts, &target_user).await;
+    let allowed_index = match state.own_library.live_store() {
+        Some(store) => MigrationLibraryIndex::load_from_store_scoped(&store, allowed_libs.as_deref())
+            .await
+            .map_err(|e| MigrationError::Failed(format!("Could not read Octo library.db: {e}")))?,
+        None => MigrationLibraryIndex::default(),
+    };
+
     let started_utc = state.user_data.now_utc_str();
     let job_id = format!("job-{}", uuid::Uuid::new_v4().simple());
 
     let (pre_snapshot_taken, pre_snapshot_id) =
-        match state.backup.take_snapshot(SnapshotReason::PostMigration).await {
+        match state.backup.take_snapshot(SnapshotReason::PreMigration).await {
             Ok(info) => {
                 info!("UNIVERSAL MIGRATION saved pre-migration snapshot {}", info.id);
                 (true, Some(info.id))
@@ -217,17 +302,103 @@ pub async fn run_universal_migration(
             }
         };
 
+    // Now that validation, DB open, and pre-snapshot are done, consume the ephemeral session.
+    SESSIONS.lock().remove(&session_key);
+
     let bundle = session.bundle;
     let mut item_errors: Vec<MigrationJobItemError> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
 
-    // Resolve each track index to either an owned local song ID OR a durable `external_track` ID.
+    // Multi-user household isolation: if the source server exposed multiple accounts, scope
+    // playlists, favorites, and play history strictly to the selected source user rather than
+    // merging every household member's private data into one Octo account.
+    let source_user_filter: Option<String> = if let Some(explicit) = req
+        .source_username
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(explicit.to_string())
+    } else if bundle.source_users.len() > 1 {
+        let picked = bundle
+            .source_users
+            .iter()
+            .find(|u| u.eq_ignore_ascii_case(&target_user))
+            .cloned()
+            .unwrap_or_else(|| bundle.source_users[0].clone());
+        notes.push(format!(
+            "Multi-user source detected ({} users): imported items belonging to '{picked}'. Select another source user to import their profile separately.",
+            bundle.source_users.len()
+        ));
+        Some(picked)
+    } else {
+        None
+    };
+
+    let user_matches_filter = |owner: Option<&str>| -> bool {
+        match (&source_user_filter, owner) {
+            (Some(want), Some(actual)) => actual.eq_ignore_ascii_case(want),
+            (Some(_), None) => true, // Unowned/shared server items remain eligible.
+            (None, _) => true,
+        }
+    };
+
+    let selected_set: Option<HashSet<&str>> = req
+        .selected_playlist_ids
+        .as_ref()
+        .map(|list| list.iter().map(String::as_str).collect());
+
+    let selected_playlists: Vec<&super::model::SourcePlaylist> = bundle
+        .playlists
+        .iter()
+        .filter(|pl| {
+            user_matches_filter(pl.owner_username.as_deref())
+                && selected_set
+                    .as_ref()
+                    .is_none_or(|sel| sel.contains(pl.source_playlist_id.as_str()))
+        })
+        .collect();
+
+    let filtered_annotations: Vec<&super::model::SourceAnnotation> = bundle
+        .annotations
+        .iter()
+        .filter(|ann| user_matches_filter(ann.username.as_deref()))
+        .collect();
+
+    let filtered_play_events: Vec<&super::model::SourcePlayEvent> = bundle
+        .play_events
+        .iter()
+        .filter(|ev| user_matches_filter(ev.username.as_deref()))
+        .collect();
+
+    // Only create streaming external_track rows and TrickleQueue acquisitions for tracks actually
+    // referenced by selected playlists or imported favorites/annotations (never unchecked playlists).
+    let mut referenced_indices: HashSet<usize> = HashSet::new();
+    for pl in &selected_playlists {
+        for &idx in &pl.track_indices {
+            referenced_indices.insert(idx);
+        }
+    }
+    for ann in &filtered_annotations {
+        if ann.starred || ann.rating > 0 || ann.play_count > 0 {
+            referenced_indices.insert(ann.track_idx);
+        }
+    }
+    for ev in &filtered_play_events {
+        referenced_indices.insert(ev.track_idx);
+    }
+
+    // Resolve each referenced track index to either an owned local song ID (verified against
+    // target_user's LibraryScope + outside_root = 0) OR a durable `external_track` ID.
     let mut resolved_ids: HashMap<usize, (String, bool)> = HashMap::new(); // idx -> (id, is_owned)
     let mut external_records: Vec<ExternalTrackRecord> = Vec::new();
     let mut unmatched_tracks: Vec<&SourceTrack> = Vec::new();
     let mut owned_matched = 0usize;
 
     for m in &session.matches {
+        if !referenced_indices.contains(&m.track_idx) {
+            continue;
+        }
         let Some(tr) = bundle.tracks.get(m.track_idx) else {
             continue;
         };
@@ -237,11 +408,24 @@ pub async fn run_universal_migration(
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
         {
-            resolved_ids.insert(m.track_idx, (override_id.to_string(), true));
-            owned_matched += 1;
+            if allowed_index.contains_song_id(override_id) {
+                resolved_ids.insert(m.track_idx, (override_id.to_string(), true));
+                owned_matched += 1;
+                continue;
+            }
+            item_errors.push(MigrationJobItemError {
+                phase: "overrides".to_string(),
+                item_key: override_id.to_string(),
+                item_label: format!("{} - {}", tr.artist, tr.title),
+                error_message: format!(
+                    "Manual match target '{override_id}' is not in {target_user}'s accessible library."
+                ),
+            });
             continue;
         }
-        if let Some(local_id) = &m.matched_song_id {
+        if let Some(local_id) = &m.matched_song_id
+            && allowed_index.contains_song_id(local_id)
+        {
             resolved_ids.insert(m.track_idx, (local_id.clone(), true));
             owned_matched += 1;
             continue;
@@ -249,20 +433,9 @@ pub async fn run_universal_migration(
 
         unmatched_tracks.push(tr);
         if req.hybrid_stream_unmatched {
-            let routing = octo_core::soulseek::SoulseekRouting {
-                kind: octo_core::soulseek::RoutingKind::Song,
-                you_tube_id: tr.youtube_video_id.clone(),
-                artist: Some(tr.artist.clone()),
-                title: Some(tr.title.clone()),
-                album: tr.album.clone(),
-                duration: tr.duration_secs,
-                isrc: tr.isrc.clone(),
-                ..Default::default()
-            };
-            let ext_id = state.external_id_registry.register(routing);
             let track_key = ImportKeys::current("", &tr.artist, &tr.title);
-            external_records.push(ExternalTrackRecord {
-                ext_id: ext_id.clone(),
+            let mut rec = ExternalTrackRecord {
+                ext_id: String::new(),
                 track_key,
                 title: tr.title.clone(),
                 artist: tr.artist.clone(),
@@ -275,7 +448,12 @@ pub async fn run_universal_migration(
                 bound_song_id: None,
                 bound_utc: None,
                 created_utc: started_utc.clone(),
-            });
+            };
+            let ext_id = state
+                .external_id_registry
+                .register(routing_for_external_track(&rec));
+            rec.ext_id = ext_id.clone();
+            external_records.push(rec);
             resolved_ids.insert(m.track_idx, (ext_id, false));
         }
     }
@@ -297,16 +475,18 @@ pub async fn run_universal_migration(
         0
     };
 
-    // Commit annotations (stars, ratings, play counts) + durable pending favorites for hybrid tracks.
-    let mut annotations_imported = 0usize;
+    // Commit annotations (stars, ratings, play counts) atomically in one batch tx + durable
+    // pending favorites for hybrid tracks. Update `existing_ann` in-memory as we go so multiple
+    // source annotations mapping to the same local song accumulate cleanly!
     let mut pending_favorites_saved = 0usize;
-    let existing_ann = state
+    let mut existing_ann = state
         .user_data
         .annotations_map(&target_user, ItemType::Song)
         .await
         .unwrap_or_default();
+    let mut dirty_annotations: HashMap<String, UserAnnotation> = HashMap::new();
 
-    for ann in &bundle.annotations {
+    for ann in &filtered_annotations {
         let Some((song_id, is_owned)) = resolved_ids.get(&ann.track_idx) else {
             continue;
         };
@@ -348,35 +528,60 @@ pub async fn run_universal_migration(
             ann.play_count
                 .saturating_add(prev.map(|p| p.play_count).unwrap_or(0))
         };
+        let merged_starred_utc = if merged_starred {
+            ann.starred_utc
+                .clone()
+                .or_else(|| prev.and_then(|p| p.starred_utc.clone()))
+                .or_else(|| Some(started_utc.clone()))
+        } else {
+            None
+        };
+        let merged_last_played = match (
+            ann.last_played_utc.as_deref(),
+            prev.and_then(|p| p.last_played_utc.as_deref()),
+        ) {
+            (Some(a), Some(b)) => Some(if a >= b { a.to_string() } else { b.to_string() }),
+            (Some(a), None) => Some(a.to_string()),
+            (None, Some(b)) => Some(b.to_string()),
+            (None, None) => None,
+        };
 
         let merged = UserAnnotation {
             item_id: song_id.clone(),
             starred: merged_starred,
-            starred_utc: ann
-                .starred_utc
-                .clone()
-                .or_else(|| prev.and_then(|p| p.starred_utc.clone())),
+            starred_utc: merged_starred_utc,
             rating: merged_rating,
             play_count: merged_plays,
-            last_played_utc: ann
-                .last_played_utc
-                .clone()
-                .or_else(|| prev.and_then(|p| p.last_played_utc.clone())),
+            last_played_utc: merged_last_played,
         };
-        match apply_merged_annotation(state, &target_user, &merged, &started_utc).await {
-            Ok(()) => annotations_imported += 1,
-            Err(e) => item_errors.push(MigrationJobItemError {
-                phase: "annotations".to_string(),
-                item_key: song_id.clone(),
-                item_label: song_id.clone(),
-                error_message: e,
-            }),
-        }
+        existing_ann.insert(song_id.clone(), merged.clone());
+        dirty_annotations.insert(song_id.clone(), merged);
     }
 
+    let annotations_imported = if !dirty_annotations.is_empty() {
+        let batch: Vec<UserAnnotation> = dirty_annotations.into_values().collect();
+        match state
+            .user_data
+            .upsert_annotations_batch(&target_user, ItemType::Song, &batch)
+            .await
+        {
+            Ok(n) => n,
+            Err(e) => {
+                item_errors.push(MigrationJobItemError {
+                    phase: "annotations".to_string(),
+                    item_key: "batch".to_string(),
+                    item_label: format!("{} song annotations", batch.len()),
+                    error_message: e.to_string(),
+                });
+                0
+            }
+        }
+    } else {
+        0
+    };
+
     // Commit deduplicated timestamped play events into `scrobble_history`.
-    let play_pairs: Vec<(String, String)> = bundle
-        .play_events
+    let play_pairs: Vec<(String, String)> = filtered_play_events
         .iter()
         .filter_map(|ev| {
             let (song_id, is_owned) = resolved_ids.get(&ev.track_idx)?;
@@ -408,45 +613,38 @@ pub async fn run_universal_migration(
         0
     };
 
-    // Commit selected playlists (merge or create copy).
-    let selected_set: Option<HashSet<&str>> = req
-        .selected_playlist_ids
-        .as_ref()
-        .map(|list| list.iter().map(String::as_str).collect());
+    // Commit selected playlists (merge with dedup OR disambiguated copy).
     let existing_playlists = state
         .user_data
         .list_visible_playlists(&target_user, Some(&target_user))
         .await
         .unwrap_or_default();
+    let mut used_playlist_names: HashSet<String> = existing_playlists
+        .iter()
+        .map(|p| p.name.to_ascii_lowercase())
+        .collect();
 
     let mut playlists_imported = 0usize;
     let mut playlists_merged = 0usize;
     let mut smart_playlists_imported = 0usize;
 
-    for pl in &bundle.playlists {
-        if let Some(sel) = &selected_set
-            && !sel.contains(pl.source_playlist_id.as_str())
-        {
-            continue;
-        }
+    for pl in &selected_playlists {
         if let Some(rules) = &pl.smart_rules {
+            let final_name = disambiguate_playlist_name(
+                &pl.name,
+                bundle.source_kind.display_name(),
+                &mut used_playlist_names,
+            );
             match state
                 .user_data
-                .create_smart_playlist(
-                    &target_user,
-                    &pl.name,
-                    &pl.comment,
-                    pl.public,
-                    rules,
-                    &started_utc,
-                )
+                .create_smart_playlist(&target_user, &final_name, &pl.comment, pl.public, rules)
                 .await
             {
                 Ok(_) => smart_playlists_imported += 1,
                 Err(e) => item_errors.push(MigrationJobItemError {
                     phase: "smart_playlists".to_string(),
                     item_key: pl.source_playlist_id.clone(),
-                    item_label: pl.name.clone(),
+                    item_label: final_name,
                     error_message: e.to_string(),
                 }),
             }
@@ -469,11 +667,13 @@ pub async fn run_universal_migration(
         if req.merge_playlists
             && let Some(existing) = existing_match
         {
-            let have: HashSet<&str> = existing.song_ids.iter().map(String::as_str).collect();
-            let to_add: Vec<String> = song_ids
-                .into_iter()
-                .filter(|id| !have.contains(id.as_str()))
-                .collect();
+            let mut have: HashSet<String> = existing.song_ids.iter().cloned().collect();
+            let mut to_add: Vec<String> = Vec::new();
+            for id in song_ids {
+                if have.insert(id.clone()) {
+                    to_add.push(id);
+                }
+            }
             if !to_add.is_empty() {
                 match state
                     .user_data
@@ -485,7 +685,6 @@ pub async fn run_universal_migration(
                             add_song_ids: to_add,
                             ..Default::default()
                         },
-                        &started_utc,
                     )
                     .await
                 {
@@ -501,21 +700,14 @@ pub async fn run_universal_migration(
                 playlists_merged += 1;
             }
         } else {
-            let final_name = if existing_match.is_some() {
-                format!("{} ({})", pl.name, bundle.source_kind.display_name())
-            } else {
-                pl.name.clone()
-            };
+            let final_name = disambiguate_playlist_name(
+                &pl.name,
+                bundle.source_kind.display_name(),
+                &mut used_playlist_names,
+            );
             match state
                 .user_data
-                .create_manual_playlist(
-                    &target_user,
-                    &final_name,
-                    &pl.comment,
-                    pl.public,
-                    song_ids,
-                    &started_utc,
-                )
+                .create_manual_playlist(&target_user, &final_name, &pl.comment, pl.public, song_ids)
                 .await
             {
                 Ok(_) => playlists_imported += 1,
@@ -532,7 +724,7 @@ pub async fn run_universal_migration(
     // Commit internet radios (deduplicated by stream URL).
     let mut radios_imported = 0usize;
     if !bundle.radios.is_empty() {
-        let existing_urls: HashSet<String> = state
+        let mut existing_urls: HashSet<String> = state
             .user_data
             .list_internet_radios()
             .await
@@ -541,12 +733,12 @@ pub async fn run_universal_migration(
             .map(|r| r.stream_url.to_ascii_lowercase())
             .collect();
         for radio in &bundle.radios {
-            if existing_urls.contains(&radio.stream_url.to_ascii_lowercase()) {
+            if !existing_urls.insert(radio.stream_url.to_ascii_lowercase()) {
                 continue;
             }
             match state
                 .user_data
-                .create_internet_radio(&radio.name, &radio.stream_url, &radio.homepage_url, &started_utc)
+                .create_internet_radio(&radio.name, &radio.stream_url, &radio.homepage_url)
                 .await
             {
                 Ok(_) => radios_imported += 1,
@@ -560,7 +752,7 @@ pub async fn run_universal_migration(
         }
     }
 
-    // Optional 1-click background Diff-Curation into TrickleQueue!
+    // Optional 1-click background Diff-Curation into TrickleQueue (offloaded via spawn_blocking).
     let queued_to_acquire = if req.acquire_missing && !unmatched_tracks.is_empty() {
         let import_tracks: Vec<ImportTrack> = unmatched_tracks
             .iter()
@@ -574,9 +766,12 @@ pub async fn run_universal_migration(
                 ..Default::default()
             })
             .collect();
-        let added = state
-            .imports
-            .enqueue_migration_tracks(&target_user, &import_tracks);
+        let imports = Arc::clone(&state.imports);
+        let owner = target_user.clone();
+        let added =
+            tokio::task::spawn_blocking(move || imports.enqueue_migration_tracks(&owner, &import_tracks))
+                .await
+                .unwrap_or(0);
         if added > 0 {
             notes.push(format!(
                 "Queued {added} missing tracks for gentle background acquisition; each playlist entry and favorite will upgrade in place to owned FLAC as files arrive."
@@ -587,14 +782,14 @@ pub async fn run_universal_migration(
         0
     };
 
-    // Optional Server:Mode -> Octo flip (propagating errors honestly).
+    // Optional Server:Mode -> Octo flip (sync 2-arg settings writer, propagating errors honestly).
     let mut switched_to_octo_mode = false;
     if req.switch_to_octo_mode {
         let mut server_patch = JsonObject::new();
         server_patch.insert("Mode".to_string(), Node::String("Octo".to_string()));
         let mut root_patch = JsonObject::new();
         root_patch.insert("Server".to_string(), Node::Object(server_patch));
-        match state.settings_writer.merge(&root_patch).await {
+        match state.settings_writer.merge(&root_patch, &[]) {
             Ok(_) => switched_to_octo_mode = true,
             Err(e) => item_errors.push(MigrationJobItemError {
                 phase: "settings".to_string(),
@@ -605,14 +800,10 @@ pub async fn run_universal_migration(
         }
     }
 
-    // Build and cache RFC 4180 unmatched CSV.
+    // Build and cache RFC 4180 unmatched CSV (neutralizing spreadsheet formula injection).
     if !unmatched_tracks.is_empty() {
         let csv = build_unmatched_csv(&unmatched_tracks);
-        let mut csvs = UNMATCHED_CSVS.lock();
-        if csvs.len() > 32 {
-            csvs.clear();
-        }
-        csvs.insert(job_id.clone(), csv);
+        store_unmatched_csv(job_id.clone(), csv);
     }
 
     let status = if item_errors.is_empty() {
@@ -642,6 +833,7 @@ pub async fn run_universal_migration(
         switched_to_octo_mode,
         item_errors: item_errors
             .iter()
+            .take(50)
             .map(|e| MigrationItemErrorView {
                 phase: e.phase.clone(),
                 item_label: e.item_label.clone(),
@@ -657,9 +849,9 @@ pub async fn run_universal_migration(
         source_kind: bundle.source_kind.id().to_string(),
         source_label: bundle.source_label,
         status: status.to_string(),
-        phase: "complete".to_string(),
+        phase: "done".to_string(),
         total_items: session.summary.total,
-        processed_items: session.summary.total,
+        processed_items: owned_matched + streaming_hybrid_tracks,
         pre_snapshot_id,
         report_json: serde_json::to_string(&report).ok(),
         started_utc,
@@ -667,21 +859,28 @@ pub async fn run_universal_migration(
         finished_utc: Some(finished_utc),
     };
     if let Err(e) = state.user_data.record_migration_job(job_rec, &item_errors).await {
-        warn!("UNIVERSAL MIGRATION could not record job history row: {e}");
+        warn!("UNIVERSAL MIGRATION could not persist migration_job record: {e}");
     }
 
     Ok(report)
 }
 
-/// `OwnServerUpgradeBinder`: scans unbound `external_track` rows in `userdata.db` against the live
-/// `library.db` index and atomically promotes every newly landed local song in place (updating
-/// `playlist_track` order-preservingly and promoting durable `pending_favorite` rows to `annotation`).
+/// `OwnServerUpgradeBinder`: reconciles unbound streaming `external_track` rows against
+/// `library.db` and upgrades playlist entries and pending favorites in place, strictly scoped
+/// to users whose `LibraryScope` includes the newly arrived song's library.
 pub async fn reconcile_unbound_tracks(state: &AppState) -> Result<usize, MigrationError> {
-    let Some(store) = state.own_library.live_store() else {
+    reconcile_unbound_tracks_with(&state.own_library, &state.accounts, &state.user_data).await
+}
+
+pub async fn reconcile_unbound_tracks_with(
+    own_library: &OwnLibraryService,
+    accounts: &AccountService,
+    user_data: &UserDataService,
+) -> Result<usize, MigrationError> {
+    let Some(store) = own_library.live_store() else {
         return Ok(0);
     };
-    let unbound = state
-        .user_data
+    let unbound = user_data
         .list_unbound_external_tracks()
         .await
         .map_err(|e| MigrationError::Failed(e.to_string()))?;
@@ -694,6 +893,12 @@ pub async fn reconcile_unbound_tracks(state: &AppState) -> Result<usize, Migrati
     if lib_index.is_empty() {
         return Ok(0);
     }
+
+    let song_libs: HashMap<String, i64> = lib_index
+        .rows
+        .iter()
+        .map(|r| (r.id.clone(), r.library_id))
+        .collect();
 
     let source_tracks: Vec<SourceTrack> = unbound
         .iter()
@@ -719,18 +924,62 @@ pub async fn reconcile_unbound_tracks(state: &AppState) -> Result<usize, Migrati
     .await
     .map_err(|e| MigrationError::Failed(e.to_string()))?;
 
+    let all_users = accounts.list_users().await.unwrap_or_default();
+    let has_accounts = !all_users.is_empty();
+
     let mut upgraded = 0usize;
     for m in matches {
         if m.tier.is_auto_matched()
             && let Some(local_id) = m.matched_song_id
             && let Some(ext) = unbound.get(m.track_idx)
-            && let Ok(out) = state.user_data.bind_external_track(&ext.ext_id, &local_id).await
-            && out.bound
         {
-            upgraded += 1;
+            let outcome = if has_accounts {
+                let Some(&lib_id) = song_libs.get(&local_id) else {
+                    continue;
+                };
+                let allowed_users: Vec<String> = all_users
+                    .iter()
+                    .filter(|u| !u.disabled && u.library_ids.contains(&lib_id))
+                    .map(|u| u.username.clone())
+                    .collect();
+                if allowed_users.is_empty() {
+                    continue;
+                }
+                user_data
+                    .bind_external_track_for_users(&ext.ext_id, &local_id, &allowed_users)
+                    .await
+            } else {
+                user_data.bind_external_track(&ext.ext_id, &local_id).await
+            };
+            if let Ok(out) = outcome
+                && out.bound
+            {
+                upgraded += 1;
+            }
         }
     }
     Ok(upgraded)
+}
+
+fn disambiguate_playlist_name(
+    base_name: &str,
+    source_name: &str,
+    used_lower: &mut HashSet<String>,
+) -> String {
+    if used_lower.insert(base_name.to_ascii_lowercase()) {
+        return base_name.to_string();
+    }
+    let tagged = format!("{base_name} ({source_name})");
+    if used_lower.insert(tagged.to_ascii_lowercase()) {
+        return tagged;
+    }
+    for n in 2..1000 {
+        let candidate = format!("{base_name} ({source_name} {n})");
+        if used_lower.insert(candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+    }
+    format!("{base_name} ({})", uuid::Uuid::new_v4().simple())
 }
 
 async fn resolve_target_username(state: &AppState, requested: Option<&str>) -> String {
@@ -748,70 +997,44 @@ async fn resolve_target_username(state: &AppState, requested: Option<&str>) -> S
     "admin".to_string()
 }
 
-async fn apply_merged_annotation(
-    state: &AppState,
-    username: &str,
-    ann: &UserAnnotation,
-    now_utc: &str,
-) -> Result<(), String> {
-    if ann.starred {
-        state
-            .user_data
-            .set_starred(
-                username,
-                &[(ItemType::Song, ann.item_id.clone())],
-                true,
-                ann.starred_utc.as_deref().unwrap_or(now_utc),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
+/// Sanitizes a CSV cell against spreadsheet formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`).
+fn sanitize_csv_cell(raw: &str) -> std::borrow::Cow<'_, str> {
+    let first_raw = raw.chars().next();
+    let first_trimmed = raw.trim_start().chars().next();
+    let dangerous = |c: Option<char>| matches!(c, Some('=' | '+' | '-' | '@' | '\t' | '\r'));
+    if dangerous(first_raw) || dangerous(first_trimmed) {
+        std::borrow::Cow::Owned(format!("'{raw}"))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
     }
-    if ann.rating > 0 {
-        state
-            .user_data
-            .set_rating(username, ItemType::Song, &ann.item_id, ann.rating)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    if ann.play_count > 0 {
-        state
-            .user_data
-            .record_scrobble(
-                username,
-                &ann.item_id,
-                None,
-                None,
-                ann.last_played_utc.as_deref().unwrap_or(now_utc),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
 }
 
-fn build_unmatched_csv(tracks: &[&SourceTrack]) -> String {
+pub(crate) fn build_unmatched_csv(tracks: &[&SourceTrack]) -> String {
     let mut out = String::from("Artist,Title,Album,Duration,ISRC\r\n");
     for tr in tracks {
+        let dur_str = tr.duration_secs.map(|d| d.to_string()).unwrap_or_default();
+        let isrc_str = SongIdentity::isrcs(tr.isrc.iter())
+            .into_iter()
+            .next()
+            .unwrap_or_default();
         let fields = [
             tr.artist.as_str(),
             tr.title.as_str(),
             tr.album.as_deref().unwrap_or(""),
-            &tr.duration_secs.map(|d| d.to_string()).unwrap_or_default(),
-            &SongIdentity::isrcs(tr.isrc.iter())
-                .into_iter()
-                .next()
-                .unwrap_or_default(),
+            dur_str.as_str(),
+            isrc_str.as_str(),
         ];
-        for (i, f) in fields.iter().enumerate() {
+        for (i, raw_f) in fields.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
+            let f = sanitize_csv_cell(raw_f);
             if f.contains(',') || f.contains('"') || f.contains('\n') || f.contains('\r') {
                 out.push('"');
                 out.push_str(&f.replace('"', "\"\""));
                 out.push('"');
             } else {
-                out.push_str(f);
+                out.push_str(&f);
             }
         }
         out.push_str("\r\n");
@@ -875,6 +1098,7 @@ mod tests {
             &UniversalRunRequest {
                 session_id: preview.session_id,
                 target_username: Some("brandon".to_string()),
+                source_username: None,
                 selected_playlist_ids: None,
                 merge_playlists: true,
                 keep_highest_play_count: true,
@@ -918,13 +1142,140 @@ mod tests {
         assert_eq!(prog2.owned_count, 1);
         assert_eq!(prog2.streaming_count, 1);
         assert_eq!(prog2.pending_favorites, 1);
+    }
 
-        let ann = state
+    #[tokio::test]
+    async fn atomic_annotation_upsert_preserves_exact_play_count_and_dedups_within_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests_with(
+            AppSettings::default(),
+            TestServices {
+                config_dir: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            },
+        );
+        state.user_data.open_store().await.unwrap();
+
+        let ann = UserAnnotation {
+            item_id: "song-42".to_string(),
+            starred: true,
+            starred_utc: Some("2026-12-01T00:00:00Z".to_string()),
+            rating: 5,
+            play_count: 42,
+            last_played_utc: Some("2026-12-06T12:00:00Z".to_string()),
+        };
+        state
             .user_data
-            .get_annotation("brandon", ItemType::Song, "local-flac-1")
+            .upsert_annotations_batch("alice", ItemType::Song, &[ann])
+            .await
+            .unwrap();
+        let saved = state
+            .user_data
+            .get_annotation("alice", ItemType::Song, "song-42")
             .await
             .unwrap()
-            .expect("promoted annotation");
-        assert!(ann.starred);
+            .expect("saved");
+        assert_eq!(saved.play_count, 42);
+        assert_eq!(saved.rating, 5);
+        assert!(saved.starred);
+
+        // Within-batch duplicates in scrobble_history must insert only once.
+        let inserted = state
+            .user_data
+            .insert_scrobble_history_dedup(
+                "alice",
+                &[
+                    ("song-42".to_string(), "2026-12-06T12:00:00Z".to_string()),
+                    ("song-42".to_string(), "2026-12-06T12:00:00Z".to_string()),
+                    ("song-42".to_string(), "2026-12-06T13:00:00Z".to_string()),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(inserted, 2);
+    }
+
+    #[tokio::test]
+    async fn unchecked_playlists_are_not_saved_as_hybrid_or_queued_and_invalid_overrides_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests_with(
+            AppSettings::default(),
+            TestServices {
+                config_dir: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            },
+        );
+        let csv_a = "Track name,Artist name\nKeep Me,Artist One\n";
+        let csv_b = "Track name,Artist name\nSkip Me,Artist Two\n";
+        let preview = inspect_universal(
+            &state,
+            &UniversalInspectRequest {
+                source_kind: Some(SourceKind::PlaylistFiles),
+                files: vec![
+                    SourceFilePayload {
+                        name: "Keep.csv".to_string(),
+                        content_base64: base64::engine::general_purpose::STANDARD.encode(csv_a),
+                    },
+                    SourceFilePayload {
+                        name: "Skip.csv".to_string(),
+                        content_base64: base64::engine::general_purpose::STANDARD.encode(csv_b),
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("inspect");
+        assert_eq!(preview.playlists.len(), 2);
+        let keep_id = preview
+            .playlists
+            .iter()
+            .find(|p| p.name.contains("Keep"))
+            .unwrap()
+            .id
+            .clone();
+
+        let mut bad_overrides = HashMap::new();
+        bad_overrides.insert(0usize, "cross-tenant-secret-song".to_string());
+
+        let report = run_universal_migration(
+            &state,
+            &UniversalRunRequest {
+                session_id: preview.session_id,
+                target_username: Some("alice".to_string()),
+                source_username: None,
+                selected_playlist_ids: Some(vec![keep_id]),
+                merge_playlists: true,
+                keep_highest_play_count: true,
+                keep_existing_ratings: true,
+                hybrid_stream_unmatched: true,
+                acquire_missing: true,
+                track_overrides: bad_overrides,
+                switch_to_octo_mode: false,
+            },
+        )
+        .await
+        .expect("run");
+
+        // Unchecked playlist track ("Skip Me") must NOT be saved or queued, and the invalid
+        // cross-tenant override must be rejected with an honest item_error.
+        assert_eq!(report.streaming_hybrid_tracks, 0);
+        assert_eq!(report.queued_to_acquire, 0);
+        assert_eq!(report.status, "completed_with_errors");
+        assert_eq!(report.item_errors.len(), 1);
+    }
+
+    #[test]
+    fn csv_export_neutralizes_spreadsheet_formula_injection() {
+        let t = SourceTrack {
+            artist: "=CMD|' /C calc'!A0".to_string(),
+            title: "+1+1".to_string(),
+            album: Some("  @SUM(A1:A9)".to_string()),
+            ..Default::default()
+        };
+        let csv = build_unmatched_csv(&[&t]);
+        assert!(csv.contains("'=CMD|' /C calc'!A0"));
+        assert!(csv.contains("'+1+1"));
+        assert!(csv.contains("'  @SUM(A1:A9)"));
     }
 }

@@ -145,12 +145,11 @@ impl TrickleQueue {
         let now = self.now();
         let mut state = self.state.lock();
         let mut added = 0;
-        let mut seen: Vec<&str> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
         for track in tracks {
-            if seen.contains(&track.key.as_str()) {
+            if !seen.insert(track.key.as_str()) {
                 continue;
             }
-            seen.push(&track.key);
             if track.key.trim().is_empty() {
                 continue;
             }

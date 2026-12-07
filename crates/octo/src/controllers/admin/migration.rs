@@ -4,9 +4,11 @@
 //!
 //! Protected by `admin_sign_in_gate` and `admin_guard` (deny-by-default).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use axum::Extension;
 use axum::body::Bytes;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -17,13 +19,47 @@ use tracing::info;
 use super::plumbing::{error_json, ok};
 use crate::app::AppState;
 use crate::http::routes::RouteSet;
-use crate::services::admin::AdminCaller;
+use crate::services::admin::{AdminCaller, AdminCallerKind};
 use crate::services::migration::{
     ConnectionProbeRequest, MigrationError, MigrationOptions, SourceKind, SourcesCatalogResponse,
     UniversalInspectRequest, UniversalRunRequest, detect_local_sources, get_unmatched_csv,
     inspect_navidrome_db, inspect_universal, probe_connection, reconcile_unbound_tracks,
     run_navidrome_migration, run_universal_migration,
 };
+
+const MAX_INSPECT_BODY_BYTES: usize = 90 * 1024 * 1024;
+
+static MIGRATION_RUNNING: AtomicBool = AtomicBool::new(false);
+
+struct MigrationBusyGuard;
+impl Drop for MigrationBusyGuard {
+    fn drop(&mut self) {
+        MIGRATION_RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
+fn acquire_migration_guard() -> Result<MigrationBusyGuard, Response> {
+    if MIGRATION_RUNNING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err(error_json(
+            StatusCode::CONFLICT,
+            "A migration is already in progress. Wait for it to finish before starting another.",
+        ));
+    }
+    Ok(MigrationBusyGuard)
+}
+
+fn refuse_recovery(caller: Option<&Extension<AdminCaller>>) -> Option<Response> {
+    if caller.is_some_and(|Extension(c)| c.kind == AdminCallerKind::Recovery) {
+        return Some(error_json(
+            StatusCode::UNAUTHORIZED,
+            "Sign in with an administrator account to run migrations.",
+        ));
+    }
+    None
+}
 
 pub fn routes() -> RouteSet {
     RouteSet::new()
@@ -33,7 +69,7 @@ pub fn routes() -> RouteSet {
         .route("/api/admin/migration/test-connection", post(test_connection))
         .route(
             "/api/admin/migration/universal/inspect",
-            post(inspect_universal_route),
+            post(inspect_universal_route).layer(DefaultBodyLimit::max(MAX_INSPECT_BODY_BYTES)),
         )
         .route("/api/admin/migration/universal/run", post(run_universal_route))
         .route("/api/admin/migration/progress", get(migration_progress))
@@ -54,7 +90,10 @@ fn migration_error(err: &MigrationError) -> Response {
     error_json(status, &err.to_string())
 }
 
-async fn inspect_migration(body: Bytes) -> Response {
+async fn inspect_migration(caller: Option<Extension<AdminCaller>>, body: Bytes) -> Response {
+    if let Some(resp) = refuse_recovery(caller.as_ref()) {
+        return resp;
+    }
     let opts: MigrationOptions = match serde_json::from_slice(&body) {
         Ok(opts) => opts,
         Err(_) => {
@@ -80,26 +119,13 @@ async fn run_migration(
     caller: Option<Extension<AdminCaller>>,
     body: Bytes,
 ) -> Response {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    static MIGRATION_RUNNING: AtomicBool = AtomicBool::new(false);
-    struct MigrationBusyGuard;
-    impl Drop for MigrationBusyGuard {
-        fn drop(&mut self) {
-            MIGRATION_RUNNING.store(false, Ordering::SeqCst);
-        }
+    if let Some(resp) = refuse_recovery(caller.as_ref()) {
+        return resp;
     }
-
-    if MIGRATION_RUNNING
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return error_json(
-            StatusCode::CONFLICT,
-            "A Navidrome migration is already in progress. Wait for it to finish before starting another.",
-        );
-    }
-    let _guard = MigrationBusyGuard;
+    let _guard = match acquire_migration_guard() {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
 
     let opts: MigrationOptions = match serde_json::from_slice(&body) {
         Ok(opts) => opts,
@@ -127,16 +153,21 @@ async fn run_migration(
     }
 }
 
-async fn list_sources(State(state): State<AppState>) -> Response {
+async fn list_sources(State(state): State<AppState>, caller: Option<Extension<AdminCaller>>) -> Response {
+    if let Some(resp) = refuse_recovery(caller.as_ref()) {
+        return resp;
+    }
     let detected_paths = tokio::task::spawn_blocking(detect_local_sources)
         .await
         .unwrap_or_default();
     let library_song_count = match state.own_library.live_store() {
         Some(store) => store
             .read(|conn| {
-                conn.query_row("SELECT COUNT(*) FROM song WHERE rel_path IS NOT NULL", [], |r| {
-                    r.get::<_, i64>(0)
-                })
+                conn.query_row(
+                    "SELECT COUNT(*) FROM song WHERE rel_path IS NOT NULL AND outside_root = 0",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
             })
             .await
             .unwrap_or(0)
@@ -164,7 +195,10 @@ async fn list_sources(State(state): State<AppState>) -> Response {
     ok(&resp)
 }
 
-async fn test_connection(body: Bytes) -> Response {
+async fn test_connection(caller: Option<Extension<AdminCaller>>, body: Bytes) -> Response {
+    if let Some(resp) = refuse_recovery(caller.as_ref()) {
+        return resp;
+    }
     let req: ConnectionProbeRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(_) => {
@@ -178,7 +212,14 @@ async fn test_connection(body: Bytes) -> Response {
     ok(&resp)
 }
 
-async fn inspect_universal_route(State(state): State<AppState>, body: Bytes) -> Response {
+async fn inspect_universal_route(
+    State(state): State<AppState>,
+    caller: Option<Extension<AdminCaller>>,
+    body: Bytes,
+) -> Response {
+    if let Some(resp) = refuse_recovery(caller.as_ref()) {
+        return resp;
+    }
     let req: UniversalInspectRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(_) => {
@@ -199,6 +240,13 @@ async fn run_universal_route(
     caller: Option<Extension<AdminCaller>>,
     body: Bytes,
 ) -> Response {
+    if let Some(resp) = refuse_recovery(caller.as_ref()) {
+        return resp;
+    }
+    let _guard = match acquire_migration_guard() {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
     let req: UniversalRunRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(_) => {
@@ -232,7 +280,13 @@ struct MigrationProgressPayload {
     jobs: Vec<crate::services::user_data::MigrationJobRecord>,
 }
 
-async fn migration_progress(State(state): State<AppState>) -> Response {
+async fn migration_progress(
+    State(state): State<AppState>,
+    caller: Option<Extension<AdminCaller>>,
+) -> Response {
+    if let Some(resp) = refuse_recovery(caller.as_ref()) {
+        return resp;
+    }
     let hybrid = state.user_data.hybrid_progress().await.unwrap_or_default();
     let jobs = state.user_data.list_migration_jobs(10).await.unwrap_or_default();
     ok(&MigrationProgressPayload { hybrid, jobs })
@@ -245,7 +299,10 @@ struct ReconcilePayload {
     hybrid: crate::services::user_data::HybridProgress,
 }
 
-async fn reconcile_hybrid(State(state): State<AppState>) -> Response {
+async fn reconcile_hybrid(State(state): State<AppState>, caller: Option<Extension<AdminCaller>>) -> Response {
+    if let Some(resp) = refuse_recovery(caller.as_ref()) {
+        return resp;
+    }
     match reconcile_unbound_tracks(&state).await {
         Ok(upgraded) => {
             let hybrid = state.user_data.hybrid_progress().await.unwrap_or_default();
@@ -255,7 +312,13 @@ async fn reconcile_hybrid(State(state): State<AppState>) -> Response {
     }
 }
 
-async fn download_unmatched_csv(AxumPath(job_id): AxumPath<String>) -> Response {
+async fn download_unmatched_csv(
+    caller: Option<Extension<AdminCaller>>,
+    AxumPath(job_id): AxumPath<String>,
+) -> Response {
+    if let Some(resp) = refuse_recovery(caller.as_ref()) {
+        return resp;
+    }
     let Some(csv) = get_unmatched_csv(&job_id) else {
         return error_json(
             StatusCode::NOT_FOUND,

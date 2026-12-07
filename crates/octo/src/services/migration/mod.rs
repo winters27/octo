@@ -24,7 +24,8 @@ pub use reader::{
 };
 pub use sources::{detect_local_sources, probe_connection};
 pub use universal::{
-    get_unmatched_csv, inspect_universal, reconcile_unbound_tracks, run_universal_migration,
+    get_unmatched_csv, inspect_universal, reconcile_unbound_tracks, reconcile_unbound_tracks_with,
+    run_universal_migration,
 };
 
 #[cfg(test)]

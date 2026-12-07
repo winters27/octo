@@ -507,7 +507,8 @@ test('Universal Hub 4-step workflow handles Mode 1 zero-local Spotify streaming 
           unmatchedCount: 25,
           switchedToOctoMode: false,
           errors: [],
-          notes: ['Queued 25 missing tracks for gentle background acquisition.'],
+          itemErrors: [],
+          notes: ['Queued 25 missing tracks <script>alert(1)</script> for gentle acquisition.'],
         }),
       };
     }
@@ -521,6 +522,9 @@ test('Universal Hub 4-step workflow handles Mode 1 zero-local Spotify streaming 
   assert.match(groupsHtml, /Spotify/);
   assert.match(groupsHtml, /Plex/);
   assert.match(groupsHtml, /ListenBrainz/);
+
+  const lastFm = M.DEFAULT_SOURCES.find((s) => s.kind === 'last-fm');
+  assert.deepEqual([...lastFm.inputModes], ['file']);
 
   const spotify = M.DEFAULT_SOURCES.find((s) => s.kind === 'spotify');
   ctrl.hub.openSourceStep2(spotify);
@@ -536,6 +540,9 @@ test('Universal Hub 4-step workflow handles Mode 1 zero-local Spotify streaming 
   const report = await ctrl.hub.runUniversalCommit();
   assert.ok(report);
   assert.equal(ctrl.hub.getHubState().step, 4);
-  assert.match(doc.elements.get('umig-step-4').innerHTML, /\/api\/admin\/migration\/jobs\/job-test-1\/unmatched\.csv/);
+  const step4Html = doc.elements.get('umig-step-4').innerHTML;
+  assert.match(step4Html, /data-umig-csv-job="job-test-1"/);
+  assert.doesNotMatch(step4Html, /<script>alert\(1\)<\/script>/);
+  assert.match(step4Html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
   assert.equal(toasts.length, 1);
 });

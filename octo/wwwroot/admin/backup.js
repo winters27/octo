@@ -55,6 +55,7 @@
   function reasonLabel(reason) {
     switch (reason) {
       case 'manual': return 'Manual';
+      case 'pre-migration': return 'Before migration';
       case 'post-migration': return 'Before upgrade';
       case 'scheduled':
       default:

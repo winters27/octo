@@ -908,9 +908,70 @@
   flex-shrink: 0;
 }
 
+.mig-pl-owner {
+  font-size: 11.5px;
+  color: var(--ink-2);
+  font-weight: 400;
+}
+
+.mig-review-disclosure {
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+  background: var(--inset);
+  overflow: hidden;
+}
+
+.mig-review-disclosure > summary {
+  padding: 11px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.mig-ambig-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 14px 14px;
+}
+
+.mig-ambig-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(220px, 1fr);
+  gap: 10px;
+  align-items: center;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: var(--surface-1);
+  border: 1px solid var(--hairline);
+}
+
+.mig-ambig-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.mig-ambig-artist {
+  font-size: 11.5px;
+  color: var(--ink-2);
+}
+
+.mig-ambig-select {
+  width: 100%;
+  font-size: 12px;
+}
+
+.mig-done-banner.is-warn {
+  border-color: color-mix(in srgb, var(--warn) 42%, transparent);
+  background: color-mix(in srgb, var(--warn) 10%, var(--inset));
+}
+
 @media (max-width: 860px) {
   .mig-connect-grid,
-  .mig-onboard-grid {
+  .mig-onboard-grid,
+  .mig-ambig-row {
     grid-template-columns: 1fr;
   }
 }

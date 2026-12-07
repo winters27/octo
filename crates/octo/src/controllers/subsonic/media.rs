@@ -136,7 +136,20 @@ async fn serve_stream(
         ));
     }
 
-    let (is_external, provider, external_id) = state.local_library.parse_song_id(&id);
+    let (mut is_external, mut provider, mut external_id) = state.local_library.parse_song_id(&id);
+    if !is_external
+        && state.external_id_registry.lookup(&id).is_none()
+        && let Ok(Some(ext)) = state.user_data.get_external_track(&id).await
+        && ext.bound_song_id.is_none()
+    {
+        let _ = state
+            .external_id_registry
+            .register(crate::services::library_server::routing_for_external_track(&ext));
+        let reparsed = state.local_library.parse_song_id(&id);
+        is_external = reparsed.0;
+        provider = reparsed.1;
+        external_id = reparsed.2;
+    }
 
     // Verbose entry log: every stream call gets a single line tagged with
     // the client + id + isExternal + Range + UA + key headers. Diagnostics
@@ -1973,6 +1986,14 @@ pub async fn get_cover_art(State(state): State<AppState>, req: Request) -> AppRe
     let plain = draws_its_own_marks(&call);
     let unbadged = plain || !state.settings.current().subsonic.cover_badge;
     let badged_key = state.cover_art_service.badged_key(&id);
+    if state.external_id_registry.lookup(&id).is_none()
+        && let Ok(Some(ext)) = state.user_data.get_external_track(&id).await
+        && ext.bound_song_id.is_none()
+    {
+        let _ = state
+            .external_id_registry
+            .register(crate::services::library_server::routing_for_external_track(&ext));
+    }
     if let Some(routing) = state.external_id_registry.lookup(&id) {
         if !unbadged && let Some(kept) = state.cover_art_service.kept_badged(&badged_key) {
             return Ok(file(kept, "image/jpeg"));

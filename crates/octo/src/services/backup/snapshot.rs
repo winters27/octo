@@ -21,6 +21,7 @@ pub const BACKUPS_DIR_NAME: &str = "backups";
 #[serde(rename_all = "kebab-case")]
 pub enum SnapshotReason {
     Scheduled,
+    PreMigration,
     PostMigration,
     Manual,
 }

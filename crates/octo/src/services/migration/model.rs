@@ -176,8 +176,8 @@ impl SourceKind {
                 "b-lastfm",
                 "#D51007",
                 "#F03A31",
-                vec!["Play history", "Loved tracks", "Offline CSV"],
-                vec!["api", "file"],
+                vec!["Play history", "Loved tracks", "Offline CSV / JSON"],
+                vec!["file"],
             ),
             SourceKind::ListenBrainz => (
                 "history",
@@ -262,6 +262,7 @@ pub struct SourceFilePayload {
 #[serde(rename_all = "camelCase")]
 pub struct UniversalInspectRequest {
     pub source_kind: Option<SourceKind>,
+    pub target_username: Option<String>,
     pub db_path: Option<String>,
     pub server_url: Option<String>,
     pub api_token: Option<String>,
@@ -426,6 +427,7 @@ pub struct MatchSummary {
 pub struct PlaylistPreviewRow {
     pub id: String,
     pub name: String,
+    pub owner: Option<String>,
     pub track_count: usize,
     pub matched_count: usize,
     pub is_smart: bool,
@@ -466,6 +468,9 @@ pub struct UniversalInspectResponse {
 pub struct UniversalRunRequest {
     pub session_id: String,
     pub target_username: Option<String>,
+    /// Optional source server user filter when migrating from multi-user Plex/Jellyfin/Emby.
+    #[serde(default)]
+    pub source_username: Option<String>,
     #[serde(default)]
     pub selected_playlist_ids: Option<Vec<String>>,
     #[serde(default = "default_true")]

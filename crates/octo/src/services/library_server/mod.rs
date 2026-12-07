@@ -54,6 +54,26 @@ use self::query::{
 use self::response::{PlayQueueView, PlaylistView, RenderedReply, ShareView, WireFormat};
 use self::transcode::{StreamPlan, TranscodeClientInfo};
 
+/// Canonical `SoulseekRouting` builder for durable migrated `external_track` rows so
+/// registration during migration, playlist hydration, and post-restart stream recovery
+/// always produces the exact same `ExternalIdRegistry` short ID.
+pub fn routing_for_external_track(ext: &ExternalTrackRecord) -> octo_core::soulseek::SoulseekRouting {
+    octo_core::soulseek::SoulseekRouting {
+        kind: octo_core::soulseek::RoutingKind::Song,
+        you_tube_id: ext.youtube_video_id.clone(),
+        artist: Some(ext.artist.clone()),
+        title: Some(ext.title.clone()),
+        album: if ext.album.is_empty() {
+            None
+        } else {
+            Some(ext.album.clone())
+        },
+        duration: ext.duration_secs,
+        isrc: ext.isrc.clone(),
+        ..Default::default()
+    }
+}
+
 /// In-process OpenSubsonic server over Octo's own `library.db`, `accounts.db`, and `userdata.db`.
 pub struct LibraryServer {
     own_library: Arc<OwnLibraryService>,
@@ -103,25 +123,13 @@ impl LibraryServer {
         starred: Option<String>,
         rating: i32,
     ) -> SongItem {
-        if let Some(reg) = &self.external_ids {
-            let routing = octo_core::soulseek::SoulseekRouting {
-                kind: octo_core::soulseek::RoutingKind::Song,
-                you_tube_id: ext.youtube_video_id.clone(),
-                artist: Some(ext.artist.clone()),
-                title: Some(ext.title.clone()),
-                album: if ext.album.is_empty() {
-                    None
-                } else {
-                    Some(ext.album.clone())
-                },
-                duration: ext.duration_secs,
-                isrc: ext.isrc.clone(),
-                ..Default::default()
-            };
-            let _ = reg.register(routing);
-        }
+        let live_id = if let Some(reg) = &self.external_ids {
+            reg.register(routing_for_external_track(ext))
+        } else {
+            ext.ext_id.clone()
+        };
         SongItem {
-            id: ext.ext_id.clone(),
+            id: live_id.clone(),
             parent: String::new(),
             title: ext.title.clone(),
             album: ext.album.clone(),
@@ -132,7 +140,7 @@ impl LibraryServer {
             year: 0,
             genre: String::new(),
             genres: Vec::new(),
-            cover_art: ext.ext_id.clone(),
+            cover_art: live_id,
             size: 0,
             content_type: "audio/ogg".to_string(),
             suffix: "opus".to_string(),
@@ -856,6 +864,22 @@ impl LibraryServer {
 
         let mut items: Vec<(ItemType, String)> = Vec::new();
         for raw_id in song_ids {
+            if let Ok(Some(ext)) = self.user_data.get_external_track(&raw_id).await {
+                if let Some(bound_id) = ext.bound_song_id {
+                    items.push((ItemType::Song, bound_id));
+                } else if starred {
+                    if let Err(e) = self
+                        .user_data
+                        .upsert_pending_favorite(username, &raw_id, 0, None)
+                        .await
+                    {
+                        return map_user_data_error(fmt, e);
+                    }
+                } else if let Err(e) = self.user_data.delete_pending_favorite(username, &raw_id).await {
+                    return map_user_data_error(fmt, e);
+                }
+                continue;
+            }
             let resolved = match &query {
                 Some(q) => q
                     .resolve_entity_id(raw_id.clone(), Some(ItemType::Song))
@@ -913,6 +937,26 @@ impl LibraryServer {
         if !(0..=5).contains(&rating) {
             return response::error(fmt, 10, "Rating must be between 0 and 5");
         }
+        if let Ok(Some(ext)) = self.user_data.get_external_track(raw_id).await {
+            if let Some(bound_id) = ext.bound_song_id {
+                return match self
+                    .user_data
+                    .set_rating(username, ItemType::Song, &bound_id, rating)
+                    .await
+                {
+                    Ok(()) => response::ok_empty(fmt),
+                    Err(e) => map_user_data_error(fmt, e),
+                };
+            }
+            return match self
+                .user_data
+                .set_pending_favorite_rating(username, raw_id, rating)
+                .await
+            {
+                Ok(()) => response::ok_empty(fmt),
+                Err(e) => map_user_data_error(fmt, e),
+            };
+        }
         let resolved = match self.query_engine() {
             Some(q) => q.resolve_entity_id(raw_id.to_string(), None).await.ok().flatten(),
             None => None,
@@ -934,57 +978,59 @@ impl LibraryServer {
         let Some(username) = principal.username() else {
             return response::starred(fmt, v2, &[], &[], &[]);
         };
-        let Some(query) = self.query_engine() else {
-            return response::starred(fmt, v2, &[], &[], &[]);
-        };
+        let mut artists = Vec::new();
+        let mut albums = Vec::new();
+        let mut songs = Vec::new();
 
-        let starred_artists = match self.user_data.starred_ids(username, ItemType::Artist).await {
-            Ok(v) => v,
-            Err(e) => return map_user_data_error(fmt, e),
-        };
-        let starred_albums = match self.user_data.starred_ids(username, ItemType::Album).await {
-            Ok(v) => v,
-            Err(e) => return map_user_data_error(fmt, e),
-        };
-        let starred_songs = match self.user_data.starred_ids(username, ItemType::Song).await {
-            Ok(v) => v,
-            Err(e) => return map_user_data_error(fmt, e),
-        };
+        if let Some(query) = self.query_engine() {
+            let starred_artists = match self.user_data.starred_ids(username, ItemType::Artist).await {
+                Ok(v) => v,
+                Err(e) => return map_user_data_error(fmt, e),
+            };
+            let starred_albums = match self.user_data.starred_ids(username, ItemType::Album).await {
+                Ok(v) => v,
+                Err(e) => return map_user_data_error(fmt, e),
+            };
+            let starred_songs = match self.user_data.starred_ids(username, ItemType::Song).await {
+                Ok(v) => v,
+                Err(e) => return map_user_data_error(fmt, e),
+            };
 
-        let mut artists = match query
-            .get_artists_by_ids(
-                starred_artists.iter().map(|a| a.item_id.clone()).collect(),
-                scope.clone(),
-            )
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => return map_query_error(fmt, e),
-        };
-        let mut albums = match query
-            .get_albums_by_ids(
-                starred_albums.iter().map(|a| a.item_id.clone()).collect(),
-                scope.clone(),
-            )
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => return map_query_error(fmt, e),
-        };
-        let mut songs = match query
-            .get_songs_by_ids(
-                starred_songs.iter().map(|a| a.item_id.clone()).collect(),
-                scope.clone(),
-            )
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => return map_query_error(fmt, e),
-        };
+            artists = match query
+                .get_artists_by_ids(
+                    starred_artists.iter().map(|a| a.item_id.clone()).collect(),
+                    scope.clone(),
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => return map_query_error(fmt, e),
+            };
+            albums = match query
+                .get_albums_by_ids(
+                    starred_albums.iter().map(|a| a.item_id.clone()).collect(),
+                    scope.clone(),
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => return map_query_error(fmt, e),
+            };
+            songs = match query
+                .get_songs_by_ids(
+                    starred_songs.iter().map(|a| a.item_id.clone()).collect(),
+                    scope.clone(),
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => return map_query_error(fmt, e),
+            };
 
-        self.enrich_artists(principal, &mut artists).await;
-        self.enrich_albums(principal, &mut albums).await;
-        self.enrich_songs(principal, &mut songs).await;
+            self.enrich_artists(principal, &mut artists).await;
+            self.enrich_albums(principal, &mut albums).await;
+            self.enrich_songs(principal, &mut songs).await;
+        }
         // Include durable pending favorites on migrated streaming tracks so Streaming Refugees
         // with 0 local files see 100% of their Liked Songs in Favorites on Day 1.
         if let Ok(pending) = self.user_data.list_pending_favorites(username).await {
@@ -1228,7 +1274,7 @@ impl LibraryServer {
             }
             None => {
                 // Even if library.db is empty/not scanned yet (0 local files), still serve
-                // migrated streaming tracks in playlists immediately!
+                // migrated streaming tracks in playlists immediately with their star/rating badges!
                 if pl.parsed_rules().is_some() {
                     Vec::new()
                 } else {
@@ -1237,10 +1283,25 @@ impl LibraryServer {
                         .get_external_tracks_by_ids(&pl.song_ids)
                         .await
                         .unwrap_or_default();
+                    let pending_map: HashMap<String, (String, i32)> = match principal.username() {
+                        Some(u) => self
+                            .user_data
+                            .list_pending_favorites(u)
+                            .await
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|p| (p.track.ext_id, (p.starred_utc, p.rating)))
+                            .collect(),
+                        None => HashMap::new(),
+                    };
                     let mut ordered = Vec::new();
                     for raw_id in &pl.song_ids {
                         if let Some(ext) = ext_map.get(raw_id) {
-                            ordered.push(self.external_track_to_song_item(ext, None, 0));
+                            let (starred, rating) = pending_map
+                                .get(&ext.ext_id)
+                                .map(|(ts, r)| (Some(ts.clone()), *r))
+                                .unwrap_or((None, 0));
+                            ordered.push(self.external_track_to_song_item(ext, starred, rating));
                         }
                     }
                     ordered

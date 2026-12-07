@@ -501,6 +501,54 @@ impl UserDataStore {
         Ok(())
     }
 
+    /// Atomically upserts one or more song annotations (`starred`, `starred_utc`, `rating`,
+    /// `play_count`, `last_played_utc`) in a single SQLite transaction without touching
+    /// `scrobble_history` or resetting `play_count`.
+    pub async fn upsert_annotations_batch(
+        &self,
+        username: &str,
+        item_type: ItemType,
+        annotations: &[UserAnnotation],
+    ) -> Result<usize, UserDataError> {
+        if annotations.is_empty() {
+            return Ok(0);
+        }
+        let store = self.ensure_open().await?;
+        let username = username.trim().to_string();
+        let item_type_str = item_type.as_str().to_string();
+        let batch = annotations.to_vec();
+        let written = store
+            .write(move |tx| {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO annotation (
+                         username, item_type, item_id, starred, starred_utc,
+                         rating, play_count, last_played_utc
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(username, item_type, item_id) DO UPDATE SET
+                         starred = excluded.starred,
+                         starred_utc = excluded.starred_utc,
+                         rating = excluded.rating,
+                         play_count = excluded.play_count,
+                         last_played_utc = excluded.last_played_utc",
+                )?;
+                for ann in &batch {
+                    stmt.execute(params![
+                        username,
+                        item_type_str,
+                        ann.item_id,
+                        if ann.starred { 1i64 } else { 0i64 },
+                        ann.starred_utc,
+                        ann.rating.clamp(0, 5),
+                        ann.play_count.max(0),
+                        ann.last_played_utc,
+                    ])?;
+                }
+                Ok(batch.len())
+            })
+            .await?;
+        Ok(written)
+    }
+
     /// Loads all annotations for `(username, item_type)` as a map keyed by `item_id`.
     pub async fn annotations_map(
         &self,
@@ -1945,6 +1993,31 @@ impl UserDataStore {
         Ok(rows)
     }
 
+    pub async fn get_external_track(
+        &self,
+        ext_id: &str,
+    ) -> Result<Option<ExternalTrackRecord>, UserDataError> {
+        if !self.exists_or_open() || ext_id.trim().is_empty() {
+            return Ok(None);
+        }
+        let store = self.ensure_open().await?;
+        let ext_id = ext_id.trim().to_string();
+        let row = store
+            .read(move |conn| {
+                conn.query_row(
+                    "SELECT ext_id, track_key, title, artist, album, duration_secs,
+                            isrc, spotify_uri, youtube_video_id, source_kind,
+                            bound_song_id, bound_utc, created_utc
+                     FROM external_track WHERE ext_id = ?1",
+                    [&ext_id],
+                    read_external_track_row,
+                )
+                .optional()
+            })
+            .await?;
+        Ok(row)
+    }
+
     pub async fn list_unbound_external_tracks(&self) -> Result<Vec<ExternalTrackRecord>, UserDataError> {
         if !self.exists_or_open() {
             return Ok(Vec::new());
@@ -1997,6 +2070,57 @@ impl UserDataStore {
         Ok(())
     }
 
+    pub async fn delete_pending_favorite(&self, username: &str, ext_id: &str) -> Result<bool, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(false);
+        }
+        let store = self.ensure_open().await?;
+        let username = username.trim().to_string();
+        let ext_id = ext_id.trim().to_string();
+        let deleted = store
+            .write(move |tx| {
+                let n = tx.execute(
+                    "DELETE FROM pending_favorite WHERE username = ?1 AND ext_id = ?2",
+                    params![username, ext_id],
+                )?;
+                Ok(n > 0)
+            })
+            .await?;
+        Ok(deleted)
+    }
+
+    pub async fn set_pending_favorite_rating(
+        &self,
+        username: &str,
+        ext_id: &str,
+        rating: i32,
+        now_utc: &str,
+    ) -> Result<(), UserDataError> {
+        let store = self.ensure_open().await?;
+        let username = username.trim().to_string();
+        let ext_id = ext_id.trim().to_string();
+        let rating = rating.clamp(0, 5);
+        let ts = now_utc.to_string();
+        store
+            .write(move |tx| {
+                let updated = tx.execute(
+                    "UPDATE pending_favorite SET rating = ?1 WHERE username = ?2 AND ext_id = ?3",
+                    params![rating, username, ext_id],
+                )?;
+                if updated == 0 && rating > 0 {
+                    tx.execute(
+                        "INSERT INTO pending_favorite (username, ext_id, starred, rating, starred_utc)
+                         VALUES (?1, ?2, 0, ?3, ?4)
+                         ON CONFLICT(username, ext_id) DO UPDATE SET rating = excluded.rating",
+                        params![username, ext_id, rating, ts],
+                    )?;
+                }
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
     pub async fn list_pending_favorites(
         &self,
         username: &str,
@@ -2034,13 +2158,18 @@ impl UserDataStore {
     }
 
     /// Atomically promotes an unbound `external_track` to an owned `library.db` `song.id`:
-    /// updates `external_track`, upgrades every `playlist_track` row in place (preserving
-    /// exact playlist order), bumps `playlist.updated_utc`, and promotes every durable
-    /// `pending_favorite` row into `annotation` before removing it.
-    pub async fn bind_external_track(
+    /// upgrades matching `playlist_track` rows in place (deduplicating any playlist that
+    /// already holds `song_id`), bumps `playlist.updated_utc`, and promotes matching
+    /// `pending_favorite` rows into `annotation` before removing them.
+    ///
+    /// When `allowed_users` is `Some(users)`, only playlists owned by those users and
+    /// `pending_favorite` rows for those users are upgraded, and `external_track.bound_song_id`
+    /// is only marked globally bound once no other users still reference `ext_id`.
+    pub async fn bind_external_track_scoped(
         &self,
         ext_id: &str,
         song_id: &str,
+        allowed_users: Option<&[String]>,
         bound_utc: &str,
     ) -> Result<BindExternalOutcome, UserDataError> {
         if !self.exists_or_open() {
@@ -2050,8 +2179,165 @@ impl UserDataStore {
         let ext_id = ext_id.trim().to_string();
         let song_id = song_id.trim().to_string();
         let now = bound_utc.to_string();
+        let scoped_users: Option<Vec<String>> = allowed_users.map(|u| u.to_vec());
         let out = store
             .write(move |tx| {
+                let is_unbound: bool = tx
+                    .query_row(
+                        "SELECT bound_song_id IS NULL FROM external_track WHERE ext_id = ?1",
+                        [&ext_id],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+                if !is_unbound {
+                    return Ok(BindExternalOutcome::default());
+                }
+
+                let mut playlists_touched = 0usize;
+                let mut playlist_entries_upgraded = 0usize;
+                let mut favorites_promoted = 0usize;
+
+                if let Some(users) = &scoped_users {
+                    if users.is_empty() {
+                        return Ok(BindExternalOutcome::default());
+                    }
+                    let ph_from_3 = (0..users.len())
+                        .map(|i| format!("?{}", i + 3))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let ph_from_2 = (0..users.len())
+                        .map(|i| format!("?{}", i + 2))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+
+                    // Remove duplicate ext_id entries in playlists owned by allowed_users
+                    // that already contain `song_id`.
+                    let dedup_sql = format!(
+                        "DELETE FROM playlist_track
+                         WHERE song_id = ?1
+                           AND playlist_id IN (
+                               SELECT id FROM playlist WHERE owner IN ({ph_from_3})
+                           )
+                           AND playlist_id IN (
+                               SELECT playlist_id FROM playlist_track WHERE song_id = ?2
+                           )"
+                    );
+                    let mut dedup_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(users.len() + 2);
+                    dedup_params.push(&ext_id);
+                    dedup_params.push(&song_id);
+                    for u in users {
+                        dedup_params.push(u);
+                    }
+                    tx.execute(&dedup_sql, rusqlite::params_from_iter(dedup_params))?;
+
+                    let touch_sql = format!(
+                        "UPDATE playlist
+                         SET updated_utc = ?1
+                         WHERE owner IN ({ph_from_3})
+                           AND id IN (SELECT DISTINCT playlist_id FROM playlist_track WHERE song_id = ?2)"
+                    );
+                    let mut touch_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(users.len() + 2);
+                    touch_params.push(&now);
+                    touch_params.push(&ext_id);
+                    for u in users {
+                        touch_params.push(u);
+                    }
+                    playlists_touched =
+                        tx.execute(&touch_sql, rusqlite::params_from_iter(touch_params))?;
+
+                    let upgrade_sql = format!(
+                        "UPDATE playlist_track
+                         SET song_id = ?1
+                         WHERE song_id = ?2
+                           AND playlist_id IN (SELECT id FROM playlist WHERE owner IN ({ph_from_3}))"
+                    );
+                    let mut up_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(users.len() + 2);
+                    up_params.push(&song_id);
+                    up_params.push(&ext_id);
+                    for u in users {
+                        up_params.push(u);
+                    }
+                    playlist_entries_upgraded =
+                        tx.execute(&upgrade_sql, rusqlite::params_from_iter(up_params))?;
+
+                    let pend_sql = format!(
+                        "SELECT username, starred, rating, starred_utc
+                         FROM pending_favorite
+                         WHERE ext_id = ?1 AND username IN ({ph_from_2})"
+                    );
+                    let mut pend_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(users.len() + 1);
+                    pend_params.push(&ext_id);
+                    for u in users {
+                        pend_params.push(u);
+                    }
+                    let pending_rows: Vec<(String, bool, i32, String)> = {
+                        let mut stmt = tx.prepare(&pend_sql)?;
+                        let mapped = stmt.query_map(rusqlite::params_from_iter(pend_params), |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, i64>(1)? != 0,
+                                r.get::<_, i32>(2)?,
+                                r.get::<_, String>(3)?,
+                            ))
+                        })?;
+                        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+                    };
+                    for (user, starred, rating, starred_utc) in &pending_rows {
+                        tx.execute(
+                            "INSERT INTO annotation (username, item_type, item_id, starred, starred_utc, rating, play_count)
+                             VALUES (?1, 'song', ?2, ?3, ?4, ?5, 0)
+                             ON CONFLICT(username, item_type, item_id) DO UPDATE SET
+                                 starred = MAX(annotation.starred, excluded.starred),
+                                 starred_utc = COALESCE(annotation.starred_utc, excluded.starred_utc),
+                                 rating = CASE WHEN annotation.rating > 0 THEN annotation.rating ELSE excluded.rating END",
+                            params![
+                                user,
+                                song_id,
+                                if *starred { 1i64 } else { 0i64 },
+                                if *starred { Some(starred_utc.as_str()) } else { None },
+                                rating,
+                            ],
+                        )?;
+                        favorites_promoted += 1;
+                    }
+                    let del_pend_sql = format!(
+                        "DELETE FROM pending_favorite WHERE ext_id = ?1 AND username IN ({ph_from_2})"
+                    );
+                    let mut del_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(users.len() + 1);
+                    del_params.push(&ext_id);
+                    for u in users {
+                        del_params.push(u);
+                    }
+                    tx.execute(&del_pend_sql, rusqlite::params_from_iter(del_params))?;
+
+                    let remaining_refs: i64 = tx.query_row(
+                        "SELECT
+                            (SELECT COUNT(*) FROM playlist_track WHERE song_id = ?1)
+                            + (SELECT COUNT(*) FROM pending_favorite WHERE ext_id = ?1)",
+                        [&ext_id],
+                        |r| r.get(0),
+                    )?;
+                    if remaining_refs == 0 {
+                        tx.execute(
+                            "UPDATE external_track
+                             SET bound_song_id = ?1, bound_utc = ?2
+                             WHERE ext_id = ?3 AND bound_song_id IS NULL",
+                            params![song_id, now, ext_id],
+                        )?;
+                    }
+                    let did_work = remaining_refs == 0
+                        || playlist_entries_upgraded > 0
+                        || favorites_promoted > 0;
+                    return Ok(BindExternalOutcome {
+                        bound: did_work,
+                        playlist_entries_upgraded,
+                        playlists_touched,
+                        favorites_promoted,
+                    });
+                }
+
+                // Unscoped global bind (all users / single-tenant).
                 let updated_ext = tx.execute(
                     "UPDATE external_track
                      SET bound_song_id = ?1, bound_utc = ?2
@@ -2061,39 +2347,51 @@ impl UserDataStore {
                 if updated_ext == 0 {
                     return Ok(BindExternalOutcome::default());
                 }
-                let playlists_touched = tx.execute(
+                tx.execute(
+                    "DELETE FROM playlist_track
+                     WHERE song_id = ?1
+                       AND playlist_id IN (SELECT playlist_id FROM playlist_track WHERE song_id = ?2)",
+                    params![ext_id, song_id],
+                )?;
+                playlists_touched = tx.execute(
                     "UPDATE playlist
                      SET updated_utc = ?1
                      WHERE id IN (SELECT DISTINCT playlist_id FROM playlist_track WHERE song_id = ?2)",
                     params![now, ext_id],
                 )?;
-                let playlist_entries_upgraded = tx.execute(
+                playlist_entries_upgraded = tx.execute(
                     "UPDATE playlist_track SET song_id = ?1 WHERE song_id = ?2",
                     params![song_id, ext_id],
                 )?;
-                let pending_rows: Vec<(String, i32, String)> = {
+                let pending_rows: Vec<(String, bool, i32, String)> = {
                     let mut stmt = tx.prepare(
-                        "SELECT username, rating, starred_utc FROM pending_favorite WHERE ext_id = ?1",
+                        "SELECT username, starred, rating, starred_utc FROM pending_favorite WHERE ext_id = ?1",
                     )?;
                     let mapped = stmt.query_map([&ext_id], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
-                            r.get::<_, i32>(1)?,
-                            r.get::<_, String>(2)?,
+                            r.get::<_, i64>(1)? != 0,
+                            r.get::<_, i32>(2)?,
+                            r.get::<_, String>(3)?,
                         ))
                     })?;
                     mapped.collect::<rusqlite::Result<Vec<_>>>()?
                 };
-                let mut favorites_promoted = 0usize;
-                for (user, rating, starred_utc) in pending_rows {
+                for (user, starred, rating, starred_utc) in pending_rows {
                     tx.execute(
                         "INSERT INTO annotation (username, item_type, item_id, starred, starred_utc, rating, play_count)
-                         VALUES (?1, 'song', ?2, 1, ?3, ?4, 0)
+                         VALUES (?1, 'song', ?2, ?3, ?4, ?5, 0)
                          ON CONFLICT(username, item_type, item_id) DO UPDATE SET
-                             starred = 1,
+                             starred = MAX(annotation.starred, excluded.starred),
                              starred_utc = COALESCE(annotation.starred_utc, excluded.starred_utc),
                              rating = CASE WHEN annotation.rating > 0 THEN annotation.rating ELSE excluded.rating END",
-                        params![user, song_id, starred_utc, rating],
+                        params![
+                            user,
+                            song_id,
+                            if starred { 1i64 } else { 0i64 },
+                            if starred { Some(starred_utc.as_str()) } else { None },
+                            rating,
+                        ],
                     )?;
                     favorites_promoted += 1;
                 }
@@ -2107,6 +2405,16 @@ impl UserDataStore {
             })
             .await?;
         Ok(out)
+    }
+
+    pub async fn bind_external_track(
+        &self,
+        ext_id: &str,
+        song_id: &str,
+        bound_utc: &str,
+    ) -> Result<BindExternalOutcome, UserDataError> {
+        self.bind_external_track_scoped(ext_id, song_id, None, bound_utc)
+            .await
     }
 
     pub async fn hybrid_progress(&self) -> Result<HybridProgress, UserDataError> {
@@ -2254,7 +2562,7 @@ impl UserDataStore {
         let batch = events.to_vec();
         let inserted = store
             .write(move |tx| {
-                let existing: HashSet<(String, String)> = {
+                let mut existing: HashSet<(String, String)> = {
                     let mut stmt =
                         tx.prepare("SELECT song_id, played_utc FROM scrobble_history WHERE username = ?1")?;
                     let mapped = stmt.query_map([&username], |r| {
@@ -2267,7 +2575,7 @@ impl UserDataStore {
                 )?;
                 let mut count = 0usize;
                 for (song_id, played_utc) in &batch {
-                    if !existing.contains(&(song_id.clone(), played_utc.clone())) {
+                    if existing.insert((song_id.clone(), played_utc.clone())) {
                         stmt.execute(params![username, song_id, played_utc])?;
                         count += 1;
                     }

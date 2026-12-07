@@ -24,6 +24,7 @@ const ARTIST_TOKEN_CAP: usize = 2_000;
 #[derive(Debug, Clone)]
 pub struct IndexedSong {
     pub id: String,
+    pub library_id: i64,
     pub rel_path: String,
     pub rel_path_norm: String,
     pub title: String,
@@ -55,6 +56,7 @@ impl IndexedSong {
 #[derive(Debug, Default)]
 pub struct MigrationLibraryIndex {
     pub rows: Vec<IndexedSong>,
+    by_id: HashMap<String, u32>,
     by_rel_path: HashMap<String, Vec<u32>>,
     by_basename: HashMap<String, Vec<u32>>,
     by_isrc: HashMap<String, Vec<u32>>,
@@ -65,36 +67,54 @@ pub struct MigrationLibraryIndex {
 }
 
 impl MigrationLibraryIndex {
-    /// Builds the RAM index in one sequential read over `library.db`.
+    /// Builds the RAM index in one sequential read over `library.db` (all libraries, excluding
+    /// `outside_root = 1` files).
     pub async fn load_from_store(store: &Store) -> Result<Self, String> {
+        Self::load_from_store_scoped(store, None).await
+    }
+
+    /// Builds the RAM index restricted to `allowed_libraries` (when `Some`), always excluding
+    /// missing (`rel_path IS NULL`) and `outside_root != 0` files.
+    pub async fn load_from_store_scoped(
+        store: &Store,
+        allowed_libraries: Option<&[i64]>,
+    ) -> Result<Self, String> {
+        let allowed_set: Option<HashSet<i64>> = allowed_libraries.map(|libs| libs.iter().copied().collect());
+        if let Some(ref set) = allowed_set
+            && set.is_empty()
+        {
+            return Ok(Self::default());
+        }
         let rows = store
-            .read(|conn| {
+            .read(move |conn| {
                 let mut stmt = conn.prepare(
-                    "SELECT s.id, COALESCE(s.rel_path, s.last_rel_path),
+                    "SELECT s.id, s.lib, COALESCE(s.rel_path, s.last_rel_path),
                             s.title, s.artist, s.album, s.suffix, s.bit_rate,
                             CAST(ROUND(s.duration) AS INTEGER),
                             s.tags, s.mbz_recording_id, s.mbz_release_track_id
                      FROM song s
-                     WHERE s.rel_path IS NOT NULL",
+                     WHERE s.rel_path IS NOT NULL AND s.outside_root = 0",
                 )?;
                 let mapped = stmt.query_map([], |r| {
-                    let rel_path = match r.get_ref(1)? {
+                    let lib_id: i64 = r.get(1)?;
+                    let rel_path = match r.get_ref(2)? {
                         rusqlite::types::ValueRef::Blob(b) => String::from_utf8_lossy(b).into_owned(),
                         rusqlite::types::ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(),
                         _ => String::new(),
                     };
-                    let title: String = r.get(2)?;
-                    let artist: String = r.get(3)?;
-                    let album: String = r.get(4)?;
-                    let suffix: String = r.get(5)?;
-                    let bit_rate: i32 = r.get(6)?;
-                    let duration_secs: i32 = r.get::<_, Option<i32>>(7)?.unwrap_or(0).max(0);
-                    let tags_json: String = r.get(8)?;
-                    let mbz_recording_id: Option<String> = r.get(9)?;
-                    let mbz_release_track_id: Option<String> = r.get(10)?;
+                    let title: String = r.get(3)?;
+                    let artist: String = r.get(4)?;
+                    let album: String = r.get(5)?;
+                    let suffix: String = r.get(6)?;
+                    let bit_rate: i32 = r.get(7)?;
+                    let duration_secs: i32 = r.get::<_, Option<i32>>(8)?.unwrap_or(0).max(0);
+                    let tags_json: String = r.get(9)?;
+                    let mbz_recording_id: Option<String> = r.get(10)?;
+                    let mbz_release_track_id: Option<String> = r.get(11)?;
                     let isrcs = extract_isrcs_from_tags_json(&tags_json);
                     Ok(IndexedSong {
                         id: r.get(0)?,
+                        library_id: lib_id,
                         rel_path_norm: normalize_file_path(&rel_path),
                         rel_path,
                         title_clean: clean_streaming_title(&title),
@@ -109,11 +129,32 @@ impl MigrationLibraryIndex {
                         mbz_release_track_id: mbz_release_track_id.filter(|s| !s.trim().is_empty()),
                     })
                 })?;
-                mapped.collect::<rusqlite::Result<Vec<_>>>()
+                let mut out = Vec::new();
+                for item in mapped {
+                    let song = item?;
+                    if allowed_set
+                        .as_ref()
+                        .is_none_or(|set| set.contains(&song.library_id))
+                    {
+                        out.push(song);
+                    }
+                }
+                Ok(out)
             })
             .await
             .map_err(|e| e.to_string())?;
         Ok(Self::from_rows(rows))
+    }
+
+    pub fn contains_song_id(&self, song_id: &str) -> bool {
+        self.by_id.contains_key(song_id)
+    }
+
+    pub fn library_id_of(&self, song_id: &str) -> Option<i64> {
+        self.by_id
+            .get(song_id)
+            .and_then(|&slot| self.rows.get(slot as usize))
+            .map(|r| r.library_id)
     }
 
     /// Builds the RAM index directly from preloaded rows (fast in tests and callers).
@@ -124,6 +165,7 @@ impl MigrationLibraryIndex {
         };
         for (i, row) in idx.rows.iter().enumerate() {
             let slot = i as u32;
+            idx.by_id.insert(row.id.clone(), slot);
             if !row.rel_path_norm.is_empty() {
                 idx.by_rel_path
                     .entry(row.rel_path_norm.clone())
@@ -135,7 +177,9 @@ impl MigrationLibraryIndex {
                 }
             }
             for isrc in SongIdentity::isrcs(&row.isrcs) {
-                idx.by_isrc.entry(isrc).or_default().push(slot);
+                if is_valid_isrc(&isrc) {
+                    idx.by_isrc.entry(isrc).or_default().push(slot);
+                }
             }
             if let Some(mbz) = &row.mbz_recording_id {
                 idx.by_mbz_id
@@ -249,16 +293,26 @@ impl MigrationLibraryIndex {
     }
 
     fn learn_common_prefix(&self, tracks: &[SourceTrack]) -> Option<String> {
+        let with_paths: Vec<&str> = tracks
+            .iter()
+            .filter_map(|t| t.file_path.as_deref().filter(|s| !s.trim().is_empty()))
+            .collect();
+        if with_paths.is_empty() {
+            return None;
+        }
+        let step = (with_paths.len() / 200).max(1);
         let mut prefix_votes: HashMap<String, usize> = HashMap::new();
-        for tr in tracks.iter().filter(|t| t.file_path.is_some()).take(60) {
-            let norm = normalize_file_path(tr.file_path.as_deref().unwrap_or(""));
+        for raw_path in with_paths.iter().step_by(step).take(200) {
+            let norm = normalize_file_path(raw_path);
             let base = path_basename(&norm);
             if let Some(slots) = self.by_basename.get(base) {
                 for &slot in slots {
                     let row = &self.rows[slot as usize];
                     if norm.ends_with(&row.rel_path_norm) && norm.len() > row.rel_path_norm.len() {
                         let pfx = &norm[..norm.len() - row.rel_path_norm.len()];
-                        *prefix_votes.entry(pfx.to_string()).or_insert(0) += 1;
+                        if pfx.ends_with('/') {
+                            *prefix_votes.entry(pfx.to_string()).or_insert(0) += 1;
+                        }
                     }
                 }
             }
@@ -290,13 +344,7 @@ impl MigrationLibraryIndex {
 
         // Pass 1: Exact Path / Suffix Path / Basename + Duration (+/- 2s)
         if let Some(raw_path) = tr.file_path.as_deref().filter(|s| !s.trim().is_empty()) {
-            if let Some(slot) = self.pass1_file(
-                raw_path,
-                tr.duration_secs,
-                norm_roots,
-                learned_prefix,
-                prefix_override,
-            ) {
+            if let Some(slot) = self.pass1_file(raw_path, tr, norm_roots, learned_prefix, prefix_override) {
                 return TrackMatch {
                     track_idx: tr.local_idx,
                     tier: MatchTier::ExactFile,
@@ -338,19 +386,23 @@ impl MigrationLibraryIndex {
     fn pass1_file(
         &self,
         raw_path: &str,
-        duration_secs: Option<i32>,
+        tr: &SourceTrack,
         norm_roots: &[String],
         learned_prefix: Option<&str>,
         prefix_override: Option<(&str, &str)>,
     ) -> Option<u32> {
+        let duration_secs = tr.duration_secs;
         let mut norm = normalize_file_path(raw_path);
         if let Some((from, to)) = prefix_override {
             let nf = normalize_file_path(from);
             let nt = normalize_file_path(to);
             if !nf.is_empty() && norm.starts_with(&nf) {
-                norm = format!("{}{}", nt.trim_end_matches('/'), &norm[nf.len()..])
-                    .trim_start_matches('/')
-                    .to_string();
+                let tail = &norm[nf.len()..];
+                if tail.is_empty() || tail.starts_with('/') || nf.ends_with('/') {
+                    norm = format!("{}{}", nt.trim_end_matches('/'), tail)
+                        .trim_start_matches('/')
+                        .to_string();
+                }
             }
         }
         if let Some(slots) = self.by_rel_path.get(&norm) {
@@ -371,8 +423,10 @@ impl MigrationLibraryIndex {
         }
         let base = path_basename(&norm);
         if let Some(slots) = self.by_basename.get(base) {
-            // Require duration within +/- 2s OR matching parent folder segment when basename collides.
+            // Require duration within +/- 2s AND either matching parent folder OR metadata agreement.
             let parent = norm.rsplit('/').nth(1);
+            let want_artist = tr.artist.trim().to_lowercase();
+            let want_title = clean_streaming_title(&tr.title).to_lowercase();
             let filtered: Vec<u32> = slots
                 .iter()
                 .copied()
@@ -382,9 +436,19 @@ impl MigrationLibraryIndex {
                         Some(d) if d > 0 && row.duration_secs > 0 => (row.duration_secs - d).abs() <= 2,
                         _ => false,
                     };
+                    if !dur_ok {
+                        return false;
+                    }
                     let folder_ok = parent
                         .is_some_and(|p| !p.is_empty() && row.rel_path_norm.rsplit('/').nth(1) == Some(p));
-                    dur_ok || folder_ok || slots.len() == 1
+                    if folder_ok {
+                        return true;
+                    }
+                    let artist_ok = !want_artist.is_empty()
+                        && blended_similarity(&want_artist, &row.artist.to_lowercase()) >= 0.70;
+                    let title_ok = !want_title.is_empty()
+                        && blended_similarity(&want_title, &row.title_clean.to_lowercase()) >= 0.70;
+                    artist_ok && title_ok
                 })
                 .collect();
             if !filtered.is_empty() {
@@ -397,7 +461,9 @@ impl MigrationLibraryIndex {
     fn pass2_ids(&self, tr: &SourceTrack, clean_title: &str) -> Option<u32> {
         let mut slots = Vec::new();
         for isrc in SongIdentity::isrcs(tr.isrc.iter()) {
-            if let Some(hit) = self.by_isrc.get(&isrc) {
+            if is_valid_isrc(&isrc)
+                && let Some(hit) = self.by_isrc.get(&isrc)
+            {
                 slots.extend_from_slice(hit);
             }
         }
@@ -409,12 +475,26 @@ impl MigrationLibraryIndex {
         if slots.is_empty() {
             return None;
         }
+        let want_title = clean_title.to_lowercase();
+        let want_artist = tr.artist.trim().to_lowercase();
         let valid: Vec<u32> = slots
             .into_iter()
             .filter(|&slot| {
                 let row = &self.rows[slot as usize];
-                clean_title.is_empty()
-                    || !version_gap::other_version(clean_title, &row.title_clean, Against::Title)
+                if !clean_title.is_empty()
+                    && version_gap::other_version(clean_title, &row.title_clean, Against::Title)
+                {
+                    return false;
+                }
+                // Guard against recycled/corrupt ISRCs pointing at a completely unrelated recording.
+                if !want_title.is_empty() && !want_artist.is_empty() {
+                    let t_sim = unicode_or_rom_sim(&want_title, &row.title_clean.to_lowercase());
+                    let a_sim = unicode_or_rom_sim(&want_artist, &row.artist.to_lowercase());
+                    if t_sim < 0.35 && a_sim < 0.35 {
+                        return false;
+                    }
+                }
+                true
             })
             .collect();
         best_slot(&self.rows, &valid, tr.duration_secs)
@@ -494,9 +574,9 @@ impl MigrationLibraryIndex {
             };
         }
 
-        let want_title = clean_title.to_ascii_lowercase();
-        let want_artist = tr.artist.trim().to_ascii_lowercase();
-        let want_album = tr.album.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+        let want_title = clean_title.to_lowercase();
+        let want_artist = tr.artist.trim().to_lowercase();
+        let want_album = tr.album.as_deref().unwrap_or("").trim().to_lowercase();
 
         let mut scored: Vec<(u32, f32)> = Vec::new();
         for slot in pool {
@@ -504,14 +584,14 @@ impl MigrationLibraryIndex {
             if version_gap::other_version(clean_title, &row.title_clean, Against::Title) {
                 continue;
             }
-            let title_sim = blended_similarity(&want_title, &row.title_clean.to_ascii_lowercase());
+            let title_sim = unicode_or_rom_sim(&want_title, &row.title_clean.to_lowercase());
             if title_sim < 0.55 {
                 continue;
             }
             let artist_sim = if want_artist.is_empty() {
                 0.5
             } else {
-                blended_similarity(&want_artist, &row.artist.to_ascii_lowercase())
+                unicode_or_rom_sim(&want_artist, &row.artist.to_lowercase())
             };
             if artist_sim < 0.45 {
                 continue;
@@ -534,7 +614,7 @@ impl MigrationLibraryIndex {
             let album_sim = if want_album.is_empty() || row.album.is_empty() {
                 0.7
             } else {
-                blended_similarity(&want_album, &row.album.to_ascii_lowercase())
+                unicode_or_rom_sim(&want_album, &row.album.to_lowercase())
             };
             let score = 0.45 * title_sim + 0.35 * artist_sim + 0.12 * dur_sim + 0.08 * album_sim;
             if score >= 0.76 {
@@ -718,6 +798,36 @@ fn jaro_winkler(a: &str, b: &str) -> f32 {
     (jaro + prefix * 0.1 * (1.0 - jaro)).min(1.0)
 }
 
+fn is_valid_isrc(isrc: &str) -> bool {
+    let b = isrc.as_bytes();
+    if b.len() != 12 {
+        return false;
+    }
+    if !b[0].is_ascii_alphabetic() || !b[1].is_ascii_alphabetic() {
+        return false;
+    }
+    if !b[2..5].iter().all(|c| c.is_ascii_alphanumeric()) || !b[5..12].iter().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    // Reject placeholder/all-zero serial numbers like XX0000000000 or US0000000000.
+    let tail = &isrc[5..12];
+    if tail == "0000000" || tail.bytes().all(|c| c == tail.as_bytes()[0]) {
+        return false;
+    }
+    true
+}
+
+fn unicode_or_rom_sim(a: &str, b: &str) -> f32 {
+    let raw = blended_similarity(a, b);
+    let ra = romanized_key(a);
+    let rb = romanized_key(b);
+    if !ra.is_empty() && !rb.is_empty() {
+        raw.max(blended_similarity(&ra, &rb))
+    } else {
+        raw
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -726,6 +836,7 @@ mod tests {
         MigrationLibraryIndex::from_rows(vec![
             IndexedSong {
                 id: "s-flac".to_string(),
+                library_id: 1,
                 rel_path: "Radiohead/Kid A/01 Everything In Its Right Place.flac".to_string(),
                 rel_path_norm: "radiohead/kid a/01 everything in its right place.flac".to_string(),
                 title: "Everything In Its Right Place".to_string(),
@@ -741,6 +852,7 @@ mod tests {
             },
             IndexedSong {
                 id: "s-daft".to_string(),
+                library_id: 1,
                 rel_path: "Daft Punk/Discovery/09 Something About Us.flac".to_string(),
                 rel_path_norm: "daft punk/discovery/09 something about us.flac".to_string(),
                 title: "Something About Us".to_string(),
@@ -814,5 +926,56 @@ mod tests {
         assert_eq!(matches[3].tier, MatchTier::Unmatched);
         assert_eq!(summary.matched_total, 3);
         assert_eq!(summary.unmatched, 1);
+    }
+
+    #[test]
+    fn matcher_rejects_false_basename_collisions_and_placeholder_isrcs() {
+        let lib = MigrationLibraryIndex::from_rows(vec![IndexedSong {
+            id: "s-intro".to_string(),
+            library_id: 1,
+            rel_path: "Artist A/Album A/01 Intro.flac".to_string(),
+            rel_path_norm: "artist a/album a/01 intro.flac".to_string(),
+            title: "Intro".to_string(),
+            title_clean: "Intro".to_string(),
+            artist: "Artist A".to_string(),
+            album: "Album A".to_string(),
+            suffix: "flac".to_string(),
+            bit_rate: 900,
+            duration_secs: 60,
+            isrcs: vec!["XX0000000000".to_string(), "GBAYE0000816".to_string()],
+            mbz_recording_id: None,
+            mbz_release_track_id: None,
+        }]);
+        let tracks = vec![
+            // Different folder + different duration must NOT false-match single basename slot.
+            SourceTrack {
+                local_idx: 0,
+                file_path: Some("/other/Artist B/Album B/01 Intro.flac".to_string()),
+                title: "Different Track".to_string(),
+                artist: "Artist B".to_string(),
+                duration_secs: Some(185),
+                ..Default::default()
+            },
+            // Placeholder all-zero ISRC must be rejected.
+            SourceTrack {
+                local_idx: 1,
+                isrc: Some("XX0000000000".to_string()),
+                title: "Completely Other".to_string(),
+                artist: "Nobody".to_string(),
+                ..Default::default()
+            },
+            // Unrelated title + artist sharing a corrupted ISRC must be rejected.
+            SourceTrack {
+                local_idx: 2,
+                isrc: Some("GBAYE0000816".to_string()),
+                title: "Quantum Symphony".to_string(),
+                artist: "Zebra Orchestra".to_string(),
+                ..Default::default()
+            },
+        ];
+        let (matches, _) = lib.match_all(&tracks, SourceKind::PlaylistFiles, &[], None);
+        assert_eq!(matches[0].tier, MatchTier::Unmatched);
+        assert_eq!(matches[1].tier, MatchTier::Unmatched);
+        assert_eq!(matches[2].tier, MatchTier::Unmatched);
     }
 }

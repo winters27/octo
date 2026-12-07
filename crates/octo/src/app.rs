@@ -4686,6 +4686,62 @@ impl AppState {
         imports
             .service
             .attach_own_library(Arc::clone(&own_library), Arc::clone(&settings));
+        {
+            #[allow(
+                clippy::disallowed_types,
+                reason = "background auto-reconcile trigger on trickle landing"
+            )]
+            let trickle_reconcile = Arc::new(tokio::sync::Notify::new());
+            let notify_on_trickle = Arc::clone(&trickle_reconcile);
+            imports.trickle.on_finished(Arc::new(move |job| {
+                if job.state == crate::services::imports::import_models::import_track_states::FETCHED {
+                    notify_on_trickle.notify_one();
+                }
+            }));
+            let rec_own = Arc::clone(&own_library);
+            let rec_accounts = Arc::clone(&accounts);
+            let rec_user_data = Arc::clone(&user_data);
+            workers.register("MigrationAutoReconciler", move |stopping| {
+                let rec_own = Arc::clone(&rec_own);
+                let rec_accounts = Arc::clone(&rec_accounts);
+                let rec_user_data = Arc::clone(&rec_user_data);
+                let trickle_reconcile = Arc::clone(&trickle_reconcile);
+                async move {
+                    let mut scan_rx = rec_own.scan_notice().subscribe();
+                    loop {
+                        tokio::select! {
+                            () = stopping.cancelled() => break,
+                            res = scan_rx.changed() => {
+                                if res.is_err() {
+                                    break;
+                                }
+                            }
+                            () = trickle_reconcile.notified() => {}
+                        }
+                        tokio::select! {
+                            () = stopping.cancelled() => break,
+                            () = tokio::time::sleep(Duration::from_millis(1200)) => {}
+                        }
+                        match crate::services::migration::reconcile_unbound_tracks_with(
+                            &rec_own,
+                            &rec_accounts,
+                            &rec_user_data,
+                        )
+                        .await
+                        {
+                            Ok(n) if n > 0 => {
+                                info!("MIGRATION AUTO-RECONCILE upgraded {n} streaming tracks to owned local files");
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                warn!("MIGRATION AUTO-RECONCILE skipped: {e}");
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+            });
+        }
         let library_server = crate::services::library_server::LibraryServer::new_with_external_ids(
             Arc::clone(&own_library),
             Arc::clone(&accounts),

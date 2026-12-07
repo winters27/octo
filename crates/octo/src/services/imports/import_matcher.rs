@@ -168,7 +168,7 @@ impl ImportMatcher {
                                     s.lib
                              FROM song s
                              JOIN library l ON l.lib = s.lib
-                             WHERE s.rel_path IS NOT NULL",
+                             WHERE s.rel_path IS NOT NULL AND s.outside_root = 0",
                         )?;
                         let mapped = stmt.query_map([], |r| {
                             let blob_or_text = |col: usize| -> rusqlite::Result<String> {

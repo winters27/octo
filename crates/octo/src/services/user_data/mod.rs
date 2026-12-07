@@ -399,6 +399,36 @@ impl UserDataService {
         self.store.get_external_tracks_by_ids(ids).await
     }
 
+    pub async fn upsert_annotations_batch(
+        &self,
+        username: &str,
+        item_type: ItemType,
+        annotations: &[UserAnnotation],
+    ) -> Result<usize, UserDataError> {
+        self.store
+            .upsert_annotations_batch(username, item_type, annotations)
+            .await
+    }
+
+    pub async fn upsert_annotation(
+        &self,
+        username: &str,
+        item_type: ItemType,
+        annotation: &UserAnnotation,
+    ) -> Result<(), UserDataError> {
+        self.store
+            .upsert_annotations_batch(username, item_type, std::slice::from_ref(annotation))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get_external_track(
+        &self,
+        ext_id: &str,
+    ) -> Result<Option<ExternalTrackRecord>, UserDataError> {
+        self.store.get_external_track(ext_id).await
+    }
+
     pub async fn list_unbound_external_tracks(&self) -> Result<Vec<ExternalTrackRecord>, UserDataError> {
         self.store.list_unbound_external_tracks().await
     }
@@ -418,6 +448,22 @@ impl UserDataService {
             .await
     }
 
+    pub async fn delete_pending_favorite(&self, username: &str, ext_id: &str) -> Result<bool, UserDataError> {
+        self.store.delete_pending_favorite(username, ext_id).await
+    }
+
+    pub async fn set_pending_favorite_rating(
+        &self,
+        username: &str,
+        ext_id: &str,
+        rating: i32,
+    ) -> Result<(), UserDataError> {
+        let now = self.now_utc_str();
+        self.store
+            .set_pending_favorite_rating(username, ext_id, rating, &now)
+            .await
+    }
+
     pub async fn list_pending_favorites(
         &self,
         username: &str,
@@ -432,6 +478,18 @@ impl UserDataService {
     ) -> Result<BindExternalOutcome, UserDataError> {
         let now = self.now_utc_str();
         self.store.bind_external_track(ext_id, song_id, &now).await
+    }
+
+    pub async fn bind_external_track_for_users(
+        &self,
+        ext_id: &str,
+        song_id: &str,
+        allowed_users: &[String],
+    ) -> Result<BindExternalOutcome, UserDataError> {
+        let now = self.now_utc_str();
+        self.store
+            .bind_external_track_scoped(ext_id, song_id, Some(allowed_users), &now)
+            .await
     }
 
     pub async fn hybrid_progress(&self) -> Result<HybridProgress, UserDataError> {
