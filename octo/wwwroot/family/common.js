@@ -140,14 +140,31 @@
   // ── Toast ────────────────────────────────────────────────────────────────────────────
   // The dashboard's toast: news that is not beside a button.
   var toastTimer = null;
+  function hideToastPopover(toast) {
+    if (toast && typeof toast.hidePopover === 'function') {
+      try { toast.hidePopover(); } catch (ignored) { /* already closed */ }
+    }
+  }
+  function showToastPopover(toast) {
+    if (toast && typeof toast.showPopover === 'function') {
+      // Re-opening places #toast at the top of the browser Top Layer, above any open <dialog>.
+      hideToastPopover(toast);
+      try { toast.showPopover(); } catch (ignored) { /* unsupported or detached */ }
+    }
+  }
   F.toast = function (message, bad) {
     var toast = document.getElementById('toast');
     if (!toast) return;
     toast.textContent = message;
     toast.className = 'show ' + (bad ? 'error' : 'ok');
+    showToastPopover(toast);
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(function () { toast.className = ''; }, bad ? 8000 : 3500);
-    toast.onclick = function () { toast.className = ''; };
+    var close = function () {
+      toast.className = '';
+      hideToastPopover(toast);
+    };
+    toastTimer = setTimeout(close, bad ? 8000 : 3500);
+    toast.onclick = close;
   };
 
   // ── Sheets and dialogs ───────────────────────────────────────────────────────────────
@@ -479,12 +496,14 @@
     }
   };
 
-  // The steps for each app, behind its name. On Android, Octo's steps also offer to open the
-  // app with the server and username filled in.
+  // The steps for each app, behind its name. On Android, iPhone and desktop, Octo's steps also
+  // offer to open the app directly with the server and username filled in.
   F.appList = function (login) {
     var apps = F.el('div', { class: 'fam-applist' });
-    var open = login && F.platform() === 'android'
-      ? F.el('a', { class: 'btn btn-sm btn-primary', href: F.signInLink(F.loginServer(login), login.username, login.servers.home) }, 'Open in Octo')
+    var platform = F.platform();
+    var canOpenOcto = platform === 'android' || platform === 'ios' || platform === 'desktop';
+    var open = login && canOpenOcto
+      ? F.el('a', { class: 'btn btn-sm btn-primary', href: F.signInLink(F.loginServer(login), login.username, login.servers && login.servers.home) }, 'Open in Octo')
       : null;
     F.APPS.forEach(function (app) {
       var steps = F.el('ol', { class: 'fam-steps' });
@@ -576,12 +595,11 @@
       F.el('h3', { class: 'fam-get-title' }, 'Octo for Windows, macOS and Linux'),
       F.el('p', { class: 'fam-help' }, 'Download the installer for your computer, open it, then come back to this page.'),
       F.el('div', null, F.el('a', { class: 'btn btn-primary fam-big', href: F.RELEASES, target: '_blank', rel: 'noopener' }, F.icon('tray'), 'Download Octo')));
+    var ios = F.el('div', { class: 'fam-get' },
+      F.el('h3', { class: 'fam-get-title' }, 'Octo for iPhone and iPad'),
+      F.el('p', { class: 'fam-help' }, 'Already have Octo installed? Use Open in Octo above to sign in right away. Otherwise ask whoever runs this server for the TestFlight link, or use Amperfy or Substreamer with your login below.'));
     if (platform === 'android') return F.el('div', { class: 'fam-stack' }, android, desktop);
-    if (platform === 'ios') {
-      return F.el('div', { class: 'fam-stack' },
-        F.el('p', { class: 'fam-help' }, 'Octo has no iPhone download yet, so use another app on this phone. Amperfy and Substreamer both work.'),
-        desktop, android);
-    }
-    return F.el('div', { class: 'fam-stack' }, desktop, android);
+    if (platform === 'ios') return F.el('div', { class: 'fam-stack' }, ios, desktop, android);
+    return F.el('div', { class: 'fam-stack' }, desktop, android, ios);
   };
 })();

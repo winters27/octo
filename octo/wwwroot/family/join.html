@@ -21,11 +21,18 @@
         <div class="sidebar-brand-tag" id="host"></div>
       </div>
     </header>
-    <main id="join" aria-live="polite"><p class="state">Loading</p></main>
+    <main id="join" aria-live="polite" aria-busy="true">
+      <section class="fam-page-skel" aria-label="Loading">
+        <span class="visually-hidden">Loading</span>
+        <span class="fam-skel fam-skel-title"></span>
+        <span class="fam-skel fam-skel-sub"></span>
+        <span class="fam-skel fam-skel-card"></span>
+      </section>
+    </main>
   </div>
   <dialog class="fam-sheet" id="sheet" aria-labelledby="sheet-title"></dialog>
   <div class="activity" role="region" aria-label="Messages">
-    <div id="toast" role="status" aria-live="polite"></div>
+    <div id="toast" popover="manual" role="status" aria-live="polite"></div>
   </div>
   <noscript><p class="state">This page needs JavaScript.</p></noscript>
   <script src="/family/qr.js" defer></script>

@@ -56,8 +56,7 @@
       var fallback = location.origin + '/family/signin#' + handOverQuery() + '&back=1';
       return F.intentLink('handover', handOverQuery(), fallback);
     }
-    if (platform === 'desktop') return 'octo://handover?' + handOverQuery();
-    return null;
+    return 'octo://handover?' + handOverQuery();
   }
 
   function otherApp() {
@@ -78,6 +77,7 @@
   }
 
   function render() {
+    if (root) root.removeAttribute('aria-busy');
     if (!token || !key) {
       F.clear(root);
       F.append(root, [
@@ -89,10 +89,8 @@
     var link = openLink();
     var octo = card(
       el('h2', { class: 'info-card-title' }, 'With the Octo app'),
-      el('p', { class: 'fam-card-desc' }, link
-        ? 'Press Open in Octo, then allow it on your other device. If nothing happens, Octo is not installed yet: see Get Octo below.'
-        : 'Octo has no app for this device yet, so use another app below.'),
-      link ? el('div', { class: 'fam-actions' }, el('a', { class: 'btn btn-primary fam-big', href: link }, 'Open in Octo')) : null,
+      el('p', { class: 'fam-card-desc' }, 'Press Open in Octo, then allow it on your other device. If nothing happens, Octo is not installed yet: see Get Octo below.'),
+      el('div', { class: 'fam-actions' }, el('a', { class: 'btn btn-primary fam-big', href: link }, 'Open in Octo')),
       back ? el('p', { class: 'inline-note info' }, F.icon('info'), 'Octo did not open, so it may not be installed on this phone.') : null,
       el('ol', { class: 'fam-steps fam-signin-steps' },
         el('li', null, 'Octo opens and asks your other device.'),

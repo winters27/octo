@@ -89,7 +89,14 @@
 
   // ── Step 2: your login ───────────────────────────────────────────────────────────────
   async function renderLogin(name) {
-    show([progress(2), heading('Your login', 'Loading')]);
+    show([
+      progress(2),
+      heading('Your login', 'Preparing your sign-in details...'),
+      el('section', { class: 'fam-page-skel', 'aria-busy': 'true', 'aria-label': 'Loading' },
+        el('span', { class: 'fam-skel fam-skel-title' }),
+        el('span', { class: 'fam-skel fam-skel-line' }),
+        el('span', { class: 'fam-skel fam-skel-card' }))
+    ]);
     var reply = await F.api('GET', '/me/login');
     if (!reply.ok) {
       show([
