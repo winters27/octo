@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use octo::services::accounts::ACCOUNTS_DB;
-use octo::services::backup::crypto::{ScryptParams, encrypt};
+use octo::services::backup::crypto::encrypt;
 use octo::services::backup::restore::{
     APPLYING_JOURNAL_FILE, PENDING_RESTORE_DIR, READY_MARKER_FILE, preview_encrypted_backup,
     stage_encrypted_backup,
@@ -23,6 +23,7 @@ use rusqlite::{Connection, params};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+use super::cluster::FAST_SCRYPT;
 use super::rng::{SplitMix64, TraceLog};
 
 /// Runs a seeded corruption, truncation, wrong-passphrase, and tampered-ZIP battery against
@@ -204,8 +205,7 @@ fn build_tampered_zip_archive(
         zip.write_all(file_bytes).unwrap();
         zip.finish().unwrap();
     }
-    let encrypted =
-        encrypt(&cursor.into_inner(), passphrase, ScryptParams::FAST_TEST).expect("encrypt tampered zip");
+    let encrypted = encrypt(&cursor.into_inner(), passphrase, FAST_SCRYPT).expect("encrypt tampered zip");
     (label, encrypted)
 }
 

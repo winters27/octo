@@ -94,7 +94,7 @@ async fn seed_initial_cluster(
     model.users.insert(
         "owner".to_string(),
         ModelUser {
-            id: updated_owner.user.id,
+            id: updated_owner.summary.id,
             username: "owner".to_string(),
             password: owner_pw,
             is_admin: true,
@@ -393,14 +393,14 @@ pub async fn run_multi_db_crash_and_scope(seed: u64, steps: usize) {
                             .await
                             .unwrap_or_else(|e| trace.fail(format!("create_api_key: {e}")));
                         model.users.get_mut(&ukey).unwrap().api_keys.insert(
-                            created.info.id.clone(),
+                            created.id.clone(),
                             ModelApiKey {
-                                key_id: created.info.id.clone(),
-                                raw_key: created.api_key,
+                                key_id: created.id.clone(),
+                                raw_key: created.raw_key,
                                 revoked: false,
                             },
                         );
-                        trace.record(format!("step {step}: create_api_key {}", created.info.id));
+                        trace.record(format!("step {step}: create_api_key {}", created.id));
                     }
                 }
             }
@@ -843,10 +843,10 @@ pub async fn run_backup_corrupt_wipe_restore(seed: u64) {
         .expect("create alice key");
     let mut alice_keys = BTreeMap::new();
     alice_keys.insert(
-        key.info.id.clone(),
+        key.id.clone(),
         ModelApiKey {
-            key_id: key.info.id,
-            raw_key: key.api_key,
+            key_id: key.id,
+            raw_key: key.raw_key,
             revoked: false,
         },
     );
@@ -1193,16 +1193,6 @@ pub async fn run_navidrome_migration_crash_and_idempotency(seed: u64) {
     lib_store.close().await;
 
     // Preview read-only first -> must see WAL frames and report valid counts!
-    let preview = inspect_navidrome_db(&fx.db_path, fx.password_key.as_deref())
-        .unwrap_or_else(|e| trace.fail(format!("inspect_navidrome_db failed: {e}")));
-    if preview.counts.users != 2 || preview.counts.songs != 3 || preview.counts.playlists != 3 {
-        trace.fail(format!(
-            "unexpected migration preview counts: {:?}",
-            preview.counts
-        ));
-    }
-
-    // Run migration #1.
     let opts = MigrationOptions {
         db_path: fx.db_path.to_string_lossy().to_string(),
         password_key: fx.password_key.clone(),
@@ -1212,6 +1202,16 @@ pub async fn run_navidrome_migration_crash_and_idempotency(seed: u64) {
         last_fm_secret: Some("lf-sec-dst".to_string()),
         switch_to_octo_mode: true,
     };
+    let preview = inspect_navidrome_db(&opts)
+        .unwrap_or_else(|e| trace.fail(format!("inspect_navidrome_db failed: {e}")));
+    if preview.counts.users != 2 || preview.counts.songs != 3 || preview.counts.playlists != 3 {
+        trace.fail(format!(
+            "unexpected migration preview counts: {:?}",
+            preview.counts
+        ));
+    }
+
+    // Run migration #1.
     let rep1 = run_navidrome_migration(state, &opts)
         .await
         .unwrap_or_else(|e| trace.fail(format!("run_navidrome_migration #1 failed: {e}")));
@@ -1422,7 +1422,7 @@ pub async fn run_concurrent_busy_storm_and_live_backup(seed: u64) {
                 .await
                 .expect("storm create_api_key");
             assert_eq!(
-                accts_b.resolve_api_key_username(&key.api_key).await.as_deref(),
+                accts_b.resolve_api_key_username(&key.raw_key).await.as_deref(),
                 Some(uname.as_str())
             );
             assert!(matches!(

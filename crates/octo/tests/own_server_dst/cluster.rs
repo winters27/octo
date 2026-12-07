@@ -20,6 +20,13 @@ use octo_store::Store;
 use parking_lot::Mutex;
 use rusqlite::{Connection, params};
 
+/// Fast scrypt work factors for DST (`N = 1024, r = 8, p = 1`, matching `ScryptParams::FAST_TEST`).
+pub const FAST_SCRYPT: ScryptParams = ScryptParams {
+    log_n: 10,
+    r: 8,
+    p: 1,
+};
+
 /// Deterministic controllable UTC clock shared across `AccountService`, `UserDataService`,
 /// and `BackupService`.
 #[derive(Clone)]
@@ -408,7 +415,7 @@ fn build_backup_service(
         Arc::clone(settings),
         registry,
         clock.to_clock(),
-        ScryptParams::FAST_TEST,
+        FAST_SCRYPT,
         seams,
     )
 }
