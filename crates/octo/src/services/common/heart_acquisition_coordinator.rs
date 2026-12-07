@@ -7827,8 +7827,18 @@ impl HeartAcquisitionCoordinator {
                     .await
                 {
                     ChainWait::Outcome(outcome) => outcome,
-                    ChainWait::TakenBack => return Ok(TrackOutcome::TakenBack),
-                    ChainWait::Cancelled => return Err(anyhow::Error::new(GateCancelled::new())),
+                    ChainWait::TakenBack => {
+                        if heart_run.is_none() && !person_name.is_empty() {
+                            completion.release_waiter_run(person_name);
+                        }
+                        return Ok(TrackOutcome::TakenBack);
+                    }
+                    ChainWait::Cancelled => {
+                        if heart_run.is_none() && !person_name.is_empty() {
+                            completion.release_waiter_run(person_name);
+                        }
+                        return Err(anyhow::Error::new(GateCancelled::new()));
+                    }
                 };
                 // Reclaim the HeartRun handed back by the finished request before deciding whether
                 // to move to the next source.

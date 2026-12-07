@@ -251,13 +251,20 @@ impl ChainRig {
 }
 
 async fn yield_until(cond: impl Fn() -> bool) {
-    for _ in 0..500 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    for step in 0usize.. {
         if cond() {
             return;
         }
-        tokio::task::yield_now().await;
+        if tokio::time::Instant::now() >= deadline {
+            panic!("condition did not hold within 5s");
+        }
+        if step < 50 {
+            tokio::task::yield_now().await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
     }
-    panic!("condition did not hold within 500 yields");
 }
 
 async fn open_target_and_release(tg: &TestGate, sleeper: &ManualProbeSleeper, target: Target) {

@@ -1243,6 +1243,7 @@ async fn rooted_prefetch_folder_gates_prepare_and_sweep_without_bare_mount_write
     side_file
         .set_modified(std::time::SystemTime::from(old))
         .expect("old mtime");
+    store.adopt(&audio);
 
     checker.set_wait(Target::MusicRoot, "Music folder offline", false);
     assert_eq!(store.sweep_gated(7, 0).await, 0);

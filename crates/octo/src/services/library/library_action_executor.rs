@@ -1919,7 +1919,20 @@ impl LibraryActionExecutor {
 
         let (inbox_tx, inbox_rx) = root_mailbox();
         self.joiners.set_inbox(action_id.clone(), inbox_tx.clone());
-        let to_worker = RootSend::new(WorkerInput::default());
+        let initial_rerun = driver_guard.is_some()
+            && match self.journal.query(Query::Entry(action_id.clone())) {
+                Answer::Entry(Some(ledger_entry)) => {
+                    !ledger_entry.refused
+                        && (ledger_entry.promised
+                            || ledger_entry.waiting_for_folder.is_some()
+                            || adopted.asks_rx.current().joined > 0)
+                }
+                _ => false,
+            };
+        let to_worker = RootSend::new(WorkerInput {
+            rerun: initial_rerun,
+            ..WorkerInput::default()
+        });
         let worker_input = to_worker.subscribe();
         let (report_tx, mut report_rx) = root_mailbox();
 
@@ -2436,10 +2449,18 @@ impl LibraryActionExecutor {
                     let action_id_for_fs = action_id.clone();
                     let child_for_fs = child.for_child();
                     let (qpath, revealed, source_present) = gated_fs::run_blocking(move || {
-                        let is_file_if_rooted = |path: &str| match gated_fs::is_file(&child_for_fs, path) {
-                            Ok(present) => Ok(present),
-                            Err(GatedFsError::UnrootedRefused { .. }) => Ok(false),
-                            Err(err) => Err(err),
+                        let is_file_if_rooted = |path: &str| {
+                            if matches!(
+                                child_for_fs.roots().match_path(Path::new(path)),
+                                crate::services::gate::gated_fs::RootMatch::Outside { .. }
+                            ) {
+                                return Ok(false);
+                            }
+                            match gated_fs::is_file(&child_for_fs, path) {
+                                Ok(present) => Ok(present),
+                                Err(GatedFsError::UnrootedRefused { .. }) => Ok(false),
+                                Err(err) => Err(err),
+                            }
                         };
                         let mut found_q: Option<String> = None;
                         let mut manifest: Option<QuarantineManifest> = None;

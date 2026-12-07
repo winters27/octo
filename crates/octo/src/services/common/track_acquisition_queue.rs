@@ -344,6 +344,12 @@ pub enum CompletionLevel {
     Parked { target: Target },
 }
 
+#[derive(Default)]
+struct ReturnedRuns {
+    runs: Vec<(String, HeartRun)>,
+    exited: Vec<String>,
+}
+
 /// A one-shot completion: completed once, by the worker or by a drop, and awaited by everyone
 /// who joined the request. Waiters are woken as tasks of their own, so completing this never
 /// runs a waiting request's continuation (response headers, body writes, the client's whole
@@ -354,7 +360,7 @@ pub struct Completion {
     level: Arc<RootSend<CompletionLevel>>,
     parked: Arc<RootSend<Option<Target>>>,
     ledger: GateLedger,
-    returned_runs: Arc<Mutex<Vec<(String, HeartRun)>>>,
+    returned_runs: Arc<Mutex<ReturnedRuns>>,
 }
 
 impl Default for Completion {
@@ -367,7 +373,7 @@ impl Default for Completion {
             level: Arc::new(level),
             parked: Arc::new(parked),
             ledger: GateLedger::default(),
-            returned_runs: Arc::new(Mutex::new(Vec::new())),
+            returned_runs: Arc::new(Mutex::new(ReturnedRuns::default())),
         }
     }
 }
@@ -390,22 +396,52 @@ impl Completion {
     }
 
     /// Stores `HeartRun`s handed back when a request finishes so a waiting chain can reclaim its
-    /// run before trying its next source. If the chain already ended and dropped its completion
-    /// handle, the runs drop once the request itself drops outside all locks.
+    /// run before trying its next source. Any run belonging to a chain that already exited its
+    /// wait (taken back or cancelled) drops immediately outside locks; if no caller still holds
+    /// this completion, all runs drop immediately.
     pub(crate) fn hand_back_runs(&self, runs: Vec<(String, HeartRun)>) {
         if runs.is_empty() || Arc::strong_count(&self.outcome) <= 1 {
             drop(runs);
             return;
         }
-        self.returned_runs.lock().extend(runs);
+        let mut to_drop = Vec::new();
+        {
+            let mut state = self.returned_runs.lock();
+            for (who, run) in runs {
+                if let Some(pos) = state.exited.iter().position(|name| *name == who) {
+                    state.exited.remove(pos);
+                    to_drop.push(run);
+                } else {
+                    state.runs.push((who, run));
+                }
+            }
+        }
+        drop(to_drop);
     }
 
     /// Reclaims one returned [`HeartRun`] for `person` after this completion finishes.
     pub(crate) fn take_returned_run(&self, person: &str) -> Option<HeartRun> {
         let lower = to_lower_invariant(person.trim());
-        let mut runs = self.returned_runs.lock();
-        let pos = runs.iter().position(|(who, _)| *who == lower)?;
-        Some(runs.remove(pos).1)
+        let mut state = self.returned_runs.lock();
+        let pos = state.runs.iter().position(|(who, _)| *who == lower)?;
+        Some(state.runs.remove(pos).1)
+    }
+
+    /// Releases `person`'s returned [`HeartRun`] immediately when their chain leaves the wait
+    /// early (taken back or cancelled), or records the early exit so a later `hand_back_runs`
+    /// drops that run outside locks even if the request handle is still alive.
+    pub(crate) fn release_waiter_run(&self, person: &str) {
+        let lower = to_lower_invariant(person.trim());
+        let dropped = {
+            let mut state = self.returned_runs.lock();
+            if let Some(pos) = state.runs.iter().position(|(who, _)| *who == lower) {
+                Some(state.runs.remove(pos).1)
+            } else {
+                state.exited.push(lower);
+                None
+            }
+        };
+        drop(dropped);
     }
 
     /// Current live scheduling level (`Running` or `Parked { target }`).

@@ -2649,10 +2649,10 @@ mod tests {
         let pool = tempfile::tempdir().expect("pool temp dir");
         let config = tempfile::tempdir().expect("config temp dir");
         let hold_root = held_root(dir.path());
-        std::fs::create_dir_all(hold_root.join("track_orphan")).expect("orphan dir");
-        let orphan = hold_root.join("track_orphan/stray.flac");
+        std::fs::create_dir_all(hold_root.join("Track_orphan")).expect("orphan dir");
+        let orphan = hold_root.join("Track_orphan/stray.flac");
         std::fs::write(&orphan, b"orphan").expect("write orphan");
-        let kept_dir = hold_root.join("track_kept");
+        let kept_dir = hold_root.join("Track_kept");
         std::fs::create_dir_all(&kept_dir).expect("kept dir");
         let kept_file = kept_dir.join("kept.flac");
         std::fs::write(&kept_file, b"kept").expect("write kept");

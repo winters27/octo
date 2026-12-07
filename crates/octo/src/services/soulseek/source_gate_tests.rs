@@ -74,7 +74,7 @@ impl Respond for ScriptedSlskd {
         let path = req.url.path().to_string();
         let method = req.method.as_str();
         if path == "/api/v0/session" {
-            return json_resp(&json!({"token": "t"}), 200);
+            return json_resp(&json!({"token": "t", "expires": 4102444800i64}), 200);
         }
         if path == "/api/v0/application" {
             return json_resp(&json!({"version": "0.22.0"}), 200);
