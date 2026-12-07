@@ -3,13 +3,21 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <meta name="color-scheme" content="dark" />
+  <meta name="color-scheme" content="dark light" />
+  <meta name="theme-color" content="#080a0d" id="meta-theme-color" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Octo" />
   <title>Octo</title>
   <link rel="icon" type="image/png" href="/Assets/octo_logo.png" />
+  <link rel="apple-touch-icon" href="/Assets/octo_logo.png" />
+  <link rel="manifest" href="/player/manifest.webmanifest" />
   <link rel="stylesheet" href="/fonts/inter.css" />
   <link rel="stylesheet" href="/player/player.css" />
 </head>
 <body>
+  <a class="skip-link" href="#main-stage">Skip to content</a>
+  <div id="sr-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
   <!-- Cadence-inspired obsidian atmosphere: blurred album art wash + masked teal aurora -->
   <div class="ambient" aria-hidden="true">
     <div class="ambient-art" id="ambient-art"></div>
@@ -47,6 +55,12 @@
     <symbol id="pi-chev-right" viewBox="0 0 256 256"><path d="M181.66,133.66l-80,80a8,8,0,0,1-11.32-11.32L164.69,128,90.34,53.66a8,8,0,0,1,11.32-11.32l80,80A8,8,0,0,1,181.66,133.66Z"/></symbol>
     <symbol id="pi-sliders" viewBox="0 0 256 256"><path d="M40,88H73a32,32,0,0,0,62,0h81a8,8,0,0,0,0-16H135a32,32,0,0,0-62,0H40a8,8,0,0,0,0,16Zm64-24A16,16,0,1,1,88,80,16,16,0,0,1,104,64ZM216,168H199a32,32,0,0,0-62,0H40a8,8,0,0,0,0,16h97a32,32,0,0,0,62,0h17a8,8,0,0,0,0-16Zm-48,24a16,16,0,1,1,16-16A16,16,0,0,1,168,192Z"/></symbol>
     <symbol id="pi-dots" viewBox="0 0 256 256"><path d="M140,128a12,12,0,1,1-12-12A12,12,0,0,1,140,128ZM128,72a12,12,0,1,0-12-12A12,12,0,0,0,128,72Zm0,112a12,12,0,1,0,12,12A12,12,0,0,0,128,184Z"/></symbol>
+    <symbol id="pi-gear" viewBox="0 0 256 256"><path d="M128,80a48,48,0,1,0,48,48A48.05,48.05,0,0,0,128,80Zm0,80a32,32,0,1,1,32-32A32,32,0,0,1,128,160Zm88-29.84q.06-2.16,0-4.32l14.92-18.64a8,8,0,0,0,1.48-7.06,107.21,107.21,0,0,0-10.88-26.25,8,8,0,0,0-6-3.93l-23.72-2.64q-1.48-1.56-3-3L186,40.54a8,8,0,0,0-3.94-6,107.71,107.71,0,0,0-26.25-10.87,8,8,0,0,0-7.06,1.49L130.16,40Q128,40,125.84,40L107.2,25.11a8,8,0,0,0-7.06-1.48A107.6,107.6,0,0,0,73.89,34.51a8,8,0,0,0-3.93,6L67.32,64.27q-1.56,1.49-3,3L40.54,70a8,8,0,0,0-6,3.94,107.71,107.71,0,0,0-10.87,26.25,8,8,0,0,0,1.49,7.06L40,125.84Q40,128,40,130.16L25.11,148.8a8,8,0,0,0-1.48,7.06,107.21,107.21,0,0,0,10.88,26.25,8,8,0,0,0,6,3.93l23.72,2.64q1.49,1.56,3,3L70,215.46a8,8,0,0,0,3.94,6,107.71,107.71,0,0,0,26.25,10.87,8,8,0,0,0,7.06-1.49L125.84,216q2.16.06,4.32,0l18.64,14.92a8,8,0,0,0,7.06,1.48,107.21,107.21,0,0,0,26.25-10.88,8,8,0,0,0,3.93-6l2.64-23.72q1.56-1.48,3-3L215.46,186a8,8,0,0,0,6-3.94,107.71,107.71,0,0,0,10.87-26.25,8,8,0,0,0-1.49-7.06Zm-16.1-6.5a73.93,73.93,0,0,1,0,8.68,8,8,0,0,0,1.74,5.48l14.19,17.73a91.57,91.57,0,0,1-6.23,15L187,173.11a8,8,0,0,0-5.1,2.64,74.11,74.11,0,0,1-6.14,6.14,8,8,0,0,0-2.64,5.1l-2.51,22.58a91.32,91.32,0,0,1-15,6.23l-17.74-14.19a8,8,0,0,0-5-1.75h-.48a73.93,73.93,0,0,1-8.68,0,8,8,0,0,0-5.48,1.74L100.45,215.8a91.57,91.57,0,0,1-15-6.23L82.89,187a8,8,0,0,0-2.64-5.1,74.11,74.11,0,0,1-6.14-6.14,8,8,0,0,0-5.1-2.64L46.43,170.6a91.32,91.32,0,0,1-6.23-15l14.19-17.74a8,8,0,0,0,1.74-5.48,73.93,73.93,0,0,1,0-8.68,8,8,0,0,0-1.74-5.48L40.2,100.45a91.57,91.57,0,0,1,6.23-15L69,82.89a8,8,0,0,0,5.1-2.64,74.11,74.11,0,0,1,6.14-6.14A8,8,0,0,0,82.89,69L85.4,46.43a91.32,91.32,0,0,1,15-6.23l17.74,14.19a8,8,0,0,0,5.48,1.74,73.93,73.93,0,0,1,8.68,0,8,8,0,0,0,5.48-1.74L155.55,40.2a91.57,91.57,0,0,1,15,6.23L173.11,69a8,8,0,0,0,2.64,5.1,74.11,74.11,0,0,1,6.14,6.14,8,8,0,0,0,5.1,2.64l22.58,2.51a91.32,91.32,0,0,1,6.23,15l-14.19,17.74A8,8,0,0,0,199.87,123.66Z"/></symbol>
+    <symbol id="pi-moon" viewBox="0 0 256 256"><path d="M233.54,142.23a8,8,0,0,0-8-2,88.08,88.08,0,0,1-109.8-109.8,8,8,0,0,0-10-10,104.84,104.84,0,0,0-52.91,37A104,104,0,0,0,136,224a103.09,103.09,0,0,0,62.52-20.88,104.84,104.84,0,0,0,37-52.91A8,8,0,0,0,233.54,142.23ZM188.9,190.34A88,88,0,0,1,65.66,67.11a89,89,0,0,1,31.4-26A106,106,0,0,0,96,56,104.11,104.11,0,0,0,200,160a106,106,0,0,0,14.92-1.06A89,89,0,0,1,188.9,190.34Z"/></symbol>
+    <symbol id="pi-signal" viewBox="0 0 256 256"><path d="M240,128a15.79,15.79,0,0,1-10.5,15l-63.44,23.07L143,229.5a16,16,0,0,1-30,0L89.93,166.06,26.5,143a16,16,0,0,1,0-30L89.94,89.93,113,26.5a16,16,0,0,1,30,0l23.07,63.44L229.5,113A15.79,15.79,0,0,1,240,128Z"/></symbol>
+    <symbol id="pi-chev-up" viewBox="0 0 256 256"><path d="M213.66,165.66a8,8,0,0,1-11.32,0L128,91.31,53.66,165.66a8,8,0,0,1-11.32-11.32l80-80a8,8,0,0,1,11.32,0l80,80A8,8,0,0,1,213.66,165.66Z"/></symbol>
+    <symbol id="pi-chev-down" viewBox="0 0 256 256"><path d="M213.66,101.66l-80,80a8,8,0,0,1-11.32,0l-80-80A8,8,0,0,1,53.66,90.34L128,164.69l74.34-74.35a8,8,0,0,1,11.32,11.32Z"/></symbol>
+    <symbol id="pi-keyboard" viewBox="0 0 256 256"><path d="M224,48H32A16,16,0,0,0,16,64V192a16,16,0,0,0,16,16H224a16,16,0,0,0,16-16V64A16,16,0,0,0,224,48Zm0,144H32V64H224ZM56,104a8,8,0,0,1,8-8H80a8,8,0,0,1,0,16H64A8,8,0,0,1,56,104Zm48,0a8,8,0,0,1,8-8h32a8,8,0,0,1,0,16H112A8,8,0,0,1,104,104Zm64,0a8,8,0,0,1,8-8h16a8,8,0,0,1,0,16H176A8,8,0,0,1,168,104ZM56,152a8,8,0,0,1,8-8h16a8,8,0,0,1,0,16H64A8,8,0,0,1,56,152Zm48,0a8,8,0,0,1,8-8h32a8,8,0,0,1,0,16H112A8,8,0,0,1,104,152Zm64,0a8,8,0,0,1,8-8h16a8,8,0,0,1,0,16H176A8,8,0,0,1,168,152Z"/></symbol>
   </svg>
 
   <!-- ══ SIGN-IN OVERLAY (Top-layer modal) ══════════════════════════════ -->
@@ -144,11 +158,15 @@
       </div>
 
       <div class="sidebar-foot">
-        <a class="foot-link" href="/admin">
+        <button type="button" class="foot-link" id="btn-open-settings" title="Settings (,)">
+          <svg class="ic" aria-hidden="true"><use href="#pi-gear"/></svg>
+          <span>Settings</span>
+        </button>
+        <a class="foot-link" id="sidebar-admin-link" href="/admin">
           <svg class="ic" aria-hidden="true"><use href="#pi-sliders"/></svg>
           <span>Admin</span>
         </a>
-        <button type="button" class="foot-link" id="btn-sign-out">
+        <button type="button" class="foot-link" id="btn-sign-out" title="Sign out">
           <svg class="ic" aria-hidden="true"><use href="#pi-signout"/></svg>
           <span>Sign out</span>
         </button>
@@ -233,7 +251,15 @@
     </div>
 
     <div class="dock-right hide-mobile">
-      <button type="button" class="quality-pill" id="dock-quality" title="Streaming quality">Original</button>
+      <button type="button" class="dock-status-pill" id="dock-sleep-pill" hidden title="Sleep timer active">
+        <svg class="ic" aria-hidden="true"><use href="#pi-moon"/></svg>
+        <span id="dock-sleep-text"></span>
+      </button>
+      <button type="button" class="dock-status-pill" id="dock-speed-pill" hidden title="Playback speed">1.25x</button>
+      <button type="button" class="quality-pill" id="dock-quality" title="Signal path and streaming quality (I)">
+        <span class="sp-dot" id="dock-signal-dot" hidden aria-hidden="true"></span>
+        <span id="dock-quality-label">Original</span>
+      </button>
       <button type="button" class="icon-btn" id="dock-lyrics-btn" aria-label="Now Playing and Lyrics" title="Now Playing &amp; Lyrics (F)">
         <svg class="ic" aria-hidden="true"><use href="#pi-lyrics"/></svg>
       </button>
@@ -295,13 +321,28 @@
           </div>
         </div>
         <div class="drawer-head-actions">
+          <button type="button" class="btn btn-ghost btn-sm" id="queue-save-btn" title="Save queue as playlist">Save</button>
           <button type="button" class="btn btn-ghost btn-sm" id="queue-clear-btn">Clear</button>
           <button type="button" class="icon-btn" id="queue-close-btn" aria-label="Close queue">
             <svg class="ic" aria-hidden="true"><use href="#pi-close"/></svg>
           </button>
         </div>
       </header>
+      <div class="queue-tabs" role="tablist" aria-label="Queue view">
+        <button type="button" class="queue-tab active" data-queue-tab="upnext" role="tab" aria-selected="true">Up Next</button>
+        <button type="button" class="queue-tab" data-queue-tab="history" role="tab" aria-selected="false">History</button>
+      </div>
       <div class="drawer-body" id="queue-drawer-list"></div>
+      <footer class="queue-footer">
+        <div class="queue-footer-copy">
+          <div class="queue-footer-title">Endless Auto-Radio</div>
+          <div class="queue-footer-sub">Keep playing similar tracks when your queue ends</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="queue-autoradio-toggle" />
+          <span class="switch-track"></span>
+        </label>
+      </footer>
     </aside>
   </div>
 
@@ -314,7 +355,7 @@
         <svg class="ic" aria-hidden="true"><use href="#pi-close"/></svg>
         <span>Close</span>
       </button>
-      <div class="imm-quality-badge" id="imm-codec-badge" hidden></div>
+      <button type="button" class="imm-quality-badge" id="imm-codec-badge" hidden title="Inspect audio signal path (I)"></button>
       <div class="imm-tabs" role="tablist">
         <button type="button" class="imm-tab active" data-imm-tab="lyrics" role="tab" aria-selected="true">Lyrics</button>
         <button type="button" class="imm-tab" data-imm-tab="queue" role="tab" aria-selected="false">Up Next</button>
@@ -385,8 +426,12 @@
   <!-- ══ TOAST STACK (--z-toast) ════════════════════════════════════════ -->
   <div class="toast-host" id="toast-host" aria-live="polite"></div>
 
-  <audio id="audio-el" preload="metadata"></audio>
+  <audio id="audio-el" crossorigin="anonymous" preload="metadata"></audio>
+  <audio id="audio-deck-b" crossorigin="anonymous" preload="auto"></audio>
+  <audio id="audio-radio" preload="none"></audio>
 
+  <script src="/player/prefs.js"></script>
+  <script src="/player/dsp.js"></script>
   <script src="/player/subsonic.js"></script>
   <script src="/player/engine.js"></script>
   <script src="/player/app.js"></script>

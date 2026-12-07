@@ -1,0 +1,72 @@
+// Octo Afterglow Service Worker: stale-while-revalidate for static player shell & fonts.
+// Strict network-only bypass for all audio streams, API calls, radio, and share routes.
+const CACHE_NAME = 'octo-afterglow-shell-v1';
+
+const SHELL_ASSETS = [
+  '/player/',
+  '/player/index.html',
+  '/player/player.css',
+  '/player/prefs.js',
+  '/player/dsp.js',
+  '/player/subsonic.js',
+  '/player/engine.js',
+  '/player/app.js',
+  '/player/manifest.webmanifest',
+  '/fonts/inter.css',
+  '/Assets/octo_logo.png',
+];
+
+function isCacheableShellRequest(url) {
+  const path = url.pathname || '';
+  if (
+    path.startsWith('/rest/')
+    || path.startsWith('/api/')
+    || path.startsWith('/radio/')
+    || path.startsWith('/share/')
+  ) {
+    return false;
+  }
+  return (
+    path === '/player'
+    || path.startsWith('/player/')
+    || path.startsWith('/fonts/')
+    || path === '/Assets/octo_logo.png'
+  );
+}
+
+self.addEventListener('install', event => {
+  event.waitUntil(
+    caches.open(CACHE_NAME)
+      .then(cache => cache.addAll(SHELL_ASSETS).catch(() => {}))
+      .then(() => self.skipWaiting()),
+  );
+});
+
+self.addEventListener('activate', event => {
+  event.waitUntil(
+    caches.keys()
+      .then(keys => Promise.all(keys.filter(k => k !== CACHE_NAME).map(k => caches.delete(k))))
+      .then(() => self.clients.claim()),
+  );
+});
+
+self.addEventListener('fetch', event => {
+  const req = event.request;
+  if (!req || req.method !== 'GET') return;
+
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
+  if (!isCacheableShellRequest(url)) return;
+
+  event.respondWith(
+    caches.open(CACHE_NAME).then(cache => cache.match(req).then(cached => {
+      const networkFetch = fetch(req).then(res => {
+        if (res && res.ok && res.type === 'basic') {
+          cache.put(req, res.clone()).catch(() => {});
+        }
+        return res;
+      }).catch(() => cached);
+      return cached || networkFetch;
+    })),
+  );
+});

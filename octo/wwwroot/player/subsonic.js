@@ -52,6 +52,19 @@
     }
 
     if (q.format && q.format !== 'raw') {
+      // Avoid unnecessary lossy-to-lossy generation loss when source is already browser-playable
+      // at or below the requested bitrate cap.
+      const srcBitRate = Number(track?.bitRate) || 0;
+      const lossyPlayable = Boolean(suffix) && (
+        (suffix === 'mp3' && c.mp3)
+        || ((suffix === 'aac' || suffix === 'm4a') && c.aac)
+        || ((suffix === 'opus' || suffix === 'oga') && c.opus)
+        || (suffix === 'ogg' && c.ogg)
+      );
+      if (lossyPlayable && q.maxBitRate > 0 && srcBitRate > 0 && srcBitRate <= q.maxBitRate) {
+        return { format: 'raw', maxBitRate: 0, isTranscoded: false, label: 'Direct (Lossy)' };
+      }
+
       let fmt = q.format;
       // Safari/iOS cannot decode Ogg/Opus containers; negotiate AAC/MP3 transparently.
       if (fmt === 'opus' && !c.opus) {
@@ -337,6 +350,11 @@
       return buildRestUrl(baseOrigin, 'stream', session, params);
     }
 
+    function downloadUrl(id) {
+      if (!id || !session) return '';
+      return buildRestUrl(baseOrigin, 'download', session, { id });
+    }
+
     return {
       getSession: () => session,
       isSignedIn: () => Boolean(session),
@@ -347,11 +365,15 @@
       call,
       coverArtUrl,
       streamUrl,
+      downloadUrl,
       resolveStream,
       getCodecCaps: () => ({ ...caps }),
 
       ping: () => call('ping'),
       tokenInfo: () => call('tokenInfo').then(e => e.tokenInfo || null),
+      getUser: username => call('getUser', username ? { username } : {}).then(e => e.user || null),
+      getOpenSubsonicExtensions: () =>
+        call('getOpenSubsonicExtensions').then(e => e.openSubsonicExtensions || []),
       getAlbumList2: (type = 'newest', size = 24, offset = 0) =>
         call('getAlbumList2', { type, size, offset }).then(e => e.albumList2?.album || []),
       getArtists: () =>
@@ -389,22 +411,32 @@
         call('getSongsByGenre', { genre, count, offset }).then(e => e.songsByGenre?.song || []),
       getRandomSongs: (size = 40) =>
         call('getRandomSongs', { size }).then(e => e.randomSongs?.song || []),
+      getSimilarSongs2: (id, count = 20) =>
+        call('getSimilarSongs2', { id, count, octoMix: 'client' }).then(e => e.similarSongs2?.song || []),
       getLyricsBySongId: id =>
         call('getLyricsBySongId', { id, enhanced: 'true' }).then(e => e.lyricsList?.structuredLyrics || []),
       scrobble: (id, submission = true) =>
         call('scrobble', { id, submission: submission ? 'true' : 'false', time: Date.now() }),
       getPlayQueue: () => call('getPlayQueue').then(e => e.playQueue || null),
+      getPlayQueueByIndex: () => call('getPlayQueueByIndex').then(e => e.playQueueByIndex || null),
       savePlayQueue: (ids, currentId, positionMs = 0) =>
         call('savePlayQueue', {
           id: ids,
           current: currentId || '',
           position: Math.max(0, Math.floor(positionMs || 0)),
         }),
-      createShare: (ids, description = '', expiresMs = null) =>
+      savePlayQueueByIndex: (ids, currentIndex = 0, positionMs = 0) =>
+        call('savePlayQueueByIndex', {
+          id: ids,
+          currentIndex: Math.max(0, Math.floor(currentIndex || 0)),
+          position: Math.max(0, Math.floor(positionMs || 0)),
+        }),
+      createShare: (ids, description = '', expiresMs = null, downloadable = null) =>
         call('createShare', {
           id: ids,
           description,
           expires: expiresMs || undefined,
+          downloadable: typeof downloadable === 'boolean' ? (downloadable ? 'true' : 'false') : undefined,
         }).then(e => (e.shares?.share || [])[0] || null),
       getInternetRadioStations: () =>
         call('getInternetRadioStations').then(e => e.internetRadioStations?.internetRadioStation || []),

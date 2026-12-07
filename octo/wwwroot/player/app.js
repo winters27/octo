@@ -135,6 +135,20 @@
       baseOrigin: '',
     });
 
+    const prefs = root.OctoPlayerPrefs
+      ? root.OctoPlayerPrefs.createPrefsStore({
+          storage: window.localStorage,
+          username: client.getSession()?.username || 'guest',
+        })
+      : null;
+
+    const dsp = root.OctoPlayerDsp
+      ? root.OctoPlayerDsp.createDspChain({
+          deckA: $('audio-el'),
+          deckB: $('audio-deck-b'),
+        })
+      : null;
+
     const ui = {
       view: 'home', // home | albums | album | artists | artist | playlists | playlist | favorites | explore | genre | search
       albumSort: 'newest',
@@ -142,11 +156,15 @@
       albumsLoaded: [],
       favTab: 'songs',
       immTab: 'lyrics',
+      queueTab: 'upnext',
       playlists: [],
       detailSongs: [],
+      radioStations: new Map(),
+      userProfile: null,
       searchTimer: null,
       searchQuery: '',
       lastArtId: '',
+      lastAnnouncedTrackId: '',
       lyricsSongId: '',
       lyrics: { synced: false, lines: [] },
       activeLyricIdx: -1,
@@ -162,6 +180,54 @@
       lastModalTrigger: null,
       lastUndo: null,
     };
+
+    function announce(message) {
+      const el = $('sr-announcer');
+      if (!el || !message) return;
+      el.textContent = '';
+      setTimeout(() => { el.textContent = message; }, 20);
+    }
+
+    function applyAppearancePrefs(devicePrefs) {
+      const d = devicePrefs || prefs?.getDevice?.() || {};
+      const html = doc.documentElement;
+      const prefersLight = typeof window !== 'undefined'
+        && typeof window.matchMedia === 'function'
+        && window.matchMedia('(prefers-color-scheme: light)').matches;
+      const resolvedTheme = d.theme === 'system'
+        ? (prefersLight ? 'daylight' : 'dark')
+        : (d.theme || 'dark');
+      html.dataset.theme = resolvedTheme;
+      html.dataset.glow = d.dynamicGlow === false ? 'off' : 'on';
+      html.dataset.badges = d.showFormatBadges === false ? 'off' : 'on';
+      html.dataset.density = d.density || 'comfortable';
+      html.dataset.motion = d.motionMode || 'system';
+      html.dataset.lyricsSize = d.lyricsSize || 'm';
+      const themeMeta = $('meta-theme-color');
+      if (themeMeta) {
+        themeMeta.setAttribute(
+          'content',
+          resolvedTheme === 'daylight' ? '#f5f3ef' : (resolvedTheme === 'oled' ? '#000000' : '#080a0d'),
+        );
+      }
+    }
+
+    applyAppearancePrefs();
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      const mq = window.matchMedia('(prefers-color-scheme: light)');
+      if (typeof mq.addEventListener === 'function') {
+        mq.addEventListener('change', () => {
+          if (prefs?.getDevice?.().theme === 'system') applyAppearancePrefs();
+        });
+      }
+    }
+    if (prefs?.subscribe) {
+      prefs.subscribe(({ device, user, scope }) => {
+        if (scope === 'device') applyAppearancePrefs(device);
+        const autoRadioBox = $('queue-autoradio-toggle');
+        if (autoRadioBox) autoRadioBox.checked = user.autoRadio !== false;
+      });
+    }
 
     function toast(message, kind = 'info', opts = {}) {
       const host = $('toast-host');
@@ -206,10 +272,15 @@
 
     const engine = root.OctoPlayerEngine.createEngine({
       audio: $('audio-el'),
+      audioB: $('audio-deck-b'),
+      radioAudio: $('audio-radio'),
       client,
       storage: window.localStorage,
       navigatorObj: window.navigator,
+      dsp,
+      prefs,
       onChange: renderPlayerChrome,
+      onTick: renderPlaybackTick,
       onError: msg => toast(msg, 'error'),
     });
 
@@ -257,10 +328,11 @@
       )).filter(el => el.offsetParent !== null || el === doc.activeElement);
     }
 
-    function openModal(title, html, onMount) {
+    function openModal(title, html, onMount, { wide = false } = {}) {
       if ($('modal-backdrop').hidden) {
         ui.lastModalTrigger = doc.activeElement;
       }
+      $('modal-card')?.classList.toggle('modal-wide', Boolean(wide));
       $('modal-title').textContent = title;
       $('modal-body').innerHTML = html;
       $('modal-backdrop').hidden = false;
@@ -274,6 +346,7 @@
 
     function closeModal() {
       $('modal-backdrop').hidden = true;
+      $('modal-card')?.classList.remove('modal-wide');
       $('modal-body').innerHTML = '';
       syncOverlayScrollLock();
       if (ui.lastModalTrigger && typeof ui.lastModalTrigger.focus === 'function') {
@@ -366,12 +439,90 @@
       });
     }
 
+    function formatSleepBadge(snap) {
+      if (!snap || snap.sleepMode === 'off') return '';
+      if (snap.sleepMode === 'endOfTrack') return 'End of track';
+      if (snap.sleepMode === 'endOfAlbum') return 'End of album';
+      const sec = Math.max(0, Number(snap.sleepRemainingSec) || 0);
+      return fmtTime(sec);
+    }
+
+    // Fast-path ~4 Hz tick updater: touches ONLY seek bars, timers, and lyric highlight (zero DOM rebuilds)
+    function renderPlaybackTick(snap) {
+      const track = snap.track;
+      const radio = snap.activeRadio;
+      const hasMedia = Boolean(track || radio);
+      const dur = radio ? 0 : Math.max(0, Number(snap.duration) || 0);
+      const cur = radio ? 0 : Math.max(0, Number(snap.currentTime) || 0);
+      const pct = dur > 0 ? Math.min(100, (cur / dur) * 100) : 0;
+      const pctStr = `${pct.toFixed(2)}%`;
+
+      const dockSeek = $('dock-seek');
+      if (dockSeek) {
+        dockSeek.disabled = !hasMedia || Boolean(radio);
+        if (!ui.isSeekingDock) {
+          dockSeek.value = String(pct);
+          dockSeek.style.setProperty('--range-pct', pctStr);
+          if ($('dock-elapsed')) $('dock-elapsed').textContent = radio ? 'LIVE' : fmtTime(cur);
+        }
+      }
+      if ($('dock-duration')) $('dock-duration').textContent = radio ? '' : fmtTime(dur);
+      const mobileProg = $('dock-mobile-progress-fill');
+      if (mobileProg && !ui.isSeekingDock) mobileProg.style.width = pctStr;
+
+      const immSeek = $('imm-seek');
+      if (immSeek) {
+        immSeek.disabled = !hasMedia || Boolean(radio);
+        if (!ui.isSeekingImm) {
+          immSeek.value = String(pct);
+          immSeek.style.setProperty('--range-pct', pctStr);
+          if ($('imm-elapsed')) $('imm-elapsed').textContent = radio ? 'LIVE' : fmtTime(cur);
+        }
+      }
+      if ($('imm-duration')) $('imm-duration').textContent = radio ? '' : fmtTime(dur);
+
+      const sleepPill = $('dock-sleep-pill');
+      const sleepText = $('dock-sleep-text');
+      const sleepLabel = formatSleepBadge(snap);
+      if (sleepPill && sleepText) {
+        sleepPill.hidden = !sleepLabel;
+        if (sleepLabel) sleepText.textContent = sleepLabel;
+      }
+
+      if (ui.lyrics.synced && !radio) {
+        const nextIdx = root.OctoPlayerEngine.findActiveLyricIndex(ui.lyrics.lines, cur);
+        if (nextIdx !== ui.activeLyricIdx) {
+          ui.activeLyricIdx = nextIdx;
+          highlightActiveLyric(nextIdx);
+        }
+        highlightActiveWords(nextIdx, cur);
+      }
+    }
+
     // ── Player Dock, Queue Drawer & Immersive Now Playing ─────────────
     function renderPlayerChrome(snap) {
       const track = snap.track;
       const radio = snap.activeRadio;
-      const hasMedia = Boolean(track || radio);
       const artId = track ? (track.coverArt || track.albumId || track.id) : '';
+
+      // Dynamic browser tab title
+      if (radio) {
+        doc.title = `${snap.playing ? '▶ ' : ''}${radio.name} | Octo`;
+      } else if (track) {
+        const label = [track.title, track.artist].filter(Boolean).join(' · ');
+        doc.title = `${snap.playing ? '▶ ' : ''}${label} | Octo`;
+      } else {
+        doc.title = 'Octo';
+      }
+
+      // Announce track change for screen readers
+      const announcedId = radio ? `radio:${radio.streamUrl}` : (track ? track.id : '');
+      if (announcedId && announcedId !== ui.lastAnnouncedTrackId) {
+        ui.lastAnnouncedTrackId = announcedId;
+        announce(radio
+          ? `Now playing radio: ${radio.name}`
+          : `Now playing: ${track.title}${track.artist ? ` by ${track.artist}` : ''}`);
+      }
 
       // Update full-bleed ambient art backdrop & color glow when cover art changes
       if (artId && artId !== ui.lastArtId) {
@@ -441,33 +592,18 @@
       const immRepeatOne = $('imm-repeat-one');
       if (immRepeatOne) immRepeatOne.hidden = snap.repeat !== 'one';
 
-      // Progress & sleek custom range fill (never fight active thumb drag)
-      const dur = radio ? 0 : Math.max(0, Number(snap.duration) || 0);
-      const cur = radio ? 0 : Math.max(0, Number(snap.currentTime) || 0);
-      const pct = dur > 0 ? Math.min(100, (cur / dur) * 100) : 0;
-      const pctStr = `${pct.toFixed(2)}%`;
+      // Progress, sleep pill & active lyrics
+      renderPlaybackTick(snap);
 
-      const dockSeek = $('dock-seek');
-      dockSeek.disabled = !hasMedia || Boolean(radio);
-      if (!ui.isSeekingDock) {
-        dockSeek.value = String(pct);
-        dockSeek.style.setProperty('--range-pct', pctStr);
-        $('dock-elapsed').textContent = radio ? 'LIVE' : fmtTime(cur);
+      // Playback speed pill
+      const speedPill = $('dock-speed-pill');
+      const rate = Number(snap.playbackRate) || 1;
+      if (speedPill) {
+        speedPill.hidden = Math.abs(rate - 1) < 0.01;
+        if (!speedPill.hidden) speedPill.textContent = `${rate.toFixed(2).replace(/\.?0+$/, '')}x`;
       }
-      $('dock-duration').textContent = radio ? '' : fmtTime(dur);
-      const mobileProg = $('dock-mobile-progress-fill');
-      if (mobileProg && !ui.isSeekingDock) mobileProg.style.width = pctStr;
 
-      const immSeek = $('imm-seek');
-      immSeek.disabled = !hasMedia || Boolean(radio);
-      if (!ui.isSeekingImm) {
-        immSeek.value = String(pct);
-        immSeek.style.setProperty('--range-pct', pctStr);
-        $('imm-elapsed').textContent = radio ? 'LIVE' : fmtTime(cur);
-      }
-      $('imm-duration').textContent = radio ? '' : fmtTime(dur);
-
-      // Volume & quality & queue count
+      // Volume, quality, Signal Path status dot & queue count
       const volVal = snap.muted ? 0 : snap.volume;
       const dockVol = $('dock-volume');
       dockVol.value = String(volVal);
@@ -479,9 +615,18 @@
         dockMute.innerHTML = `<svg class="ic"><use href="#${volIconName}"/></svg>`;
       }
       const qLabel = snap.quality?.shortLabel || 'Original';
-      $('dock-quality').textContent = qLabel;
+      const dockQualityLabel = $('dock-quality-label');
+      if (dockQualityLabel) dockQualityLabel.textContent = qLabel;
+      else $('dock-quality').textContent = qLabel;
       const immQuality = $('imm-quality');
       if (immQuality) immQuality.textContent = qLabel;
+
+      const spDot = $('dock-signal-dot');
+      const showSpDot = Boolean(prefs?.getDevice?.().showSignalPath !== false && track && snap.signalPath?.status && snap.signalPath.status !== 'idle');
+      if (spDot) {
+        spDot.hidden = !showSpDot;
+        spDot.className = `sp-dot${showSpDot ? ` is-${snap.signalPath.status}` : ''}`;
+      }
 
       const qBadge = $('dock-queue-count');
       qBadge.hidden = snap.queue.length === 0;
@@ -498,8 +643,9 @@
       $('imm-title').textContent = radio ? radio.name : (track ? track.title : 'Nothing playing');
       $('imm-artist').textContent = radio ? 'Live Internet Radio' : (track ? [track.artist, track.album].filter(Boolean).join(' · ') : '');
       const codec = formatCodecBadge(track, snap.streamSpec);
-      $('imm-codec-badge').hidden = !codec;
-      $('imm-codec-badge').textContent = codec;
+      const immCodec = $('imm-codec-badge');
+      immCodec.hidden = !codec;
+      immCodec.textContent = codec ? `${snap.signalPath?.statusLabel ? `${snap.signalPath.statusLabel} · ` : ''}${codec}` : '';
 
       const immArt = $('imm-art');
       const immBgArt = $('imm-bg-art');
@@ -529,28 +675,21 @@
         }
       }
 
-      // Sync lyrics fetch + active highlight when track changes or progresses
+      // Sync lyrics fetch when track changes
       if (track && track.id !== ui.lyricsSongId) {
         loadLyricsForTrack(track.id);
       } else if (!track && ui.lyricsSongId) {
         ui.lyricsSongId = '';
         ui.lyrics = { synced: false, lines: [] };
         renderLyricsPanel();
-      } else if (ui.lyrics.synced) {
-        const nextIdx = root.OctoPlayerEngine.findActiveLyricIndex(ui.lyrics.lines, cur);
-        if (nextIdx !== ui.activeLyricIdx) {
-          ui.activeLyricIdx = nextIdx;
-          highlightActiveLyric(nextIdx);
-        }
-        highlightActiveWords(nextIdx, cur);
       }
 
-      // Rebuild queue lists ONLY when queue structure or current index changes (never on 4 Hz timeupdate)
-      const queueSig = `${snap.index}:${snap.queue.length}:${snap.queue.map(t => t.id).join(',')}`;
+      // Rebuild queue lists ONLY when queue structure, history, or current index changes
+      const queueSig = `${ui.queueTab}:${snap.index}:${snap.queue.length}:${snap.history?.length || 0}:${snap.queue.map(t => t.id).join(',')}`;
       if (queueSig !== ui.lastQueueSig) {
         ui.lastQueueSig = queueSig;
         if (!$('queue-drawer-backdrop').hidden) renderQueueList($('queue-drawer-list'), snap);
-        if (!$('immersive-view').hidden && ui.immTab === 'queue') renderQueueList($('imm-queue-panel'), snap);
+        if (!$('immersive-view').hidden && ui.immTab === 'queue') renderQueueList($('imm-queue-panel'), snap, true);
       }
     }
 
@@ -587,6 +726,7 @@
       const active = panel.querySelector(`.lyric-line[data-lyric-idx="${idx}"]`);
       if (!active) return;
       active.classList.add('is-active');
+      if (prefs?.getUser?.().lyricsAutoScroll === false) return;
       // Scroll ONLY inside .imm-right so mobile's outer .immersive container never pushes #imm-close off-screen.
       if ($('immersive-view').hidden || ui.immTab !== 'lyrics') return;
       const scroller = panel.closest('.imm-right') || panel;
@@ -608,8 +748,35 @@
       });
     }
 
-    function renderQueueList(container, snap) {
-      $('queue-drawer-sub').textContent = `${snap.queue.length} ${snap.queue.length === 1 ? 'track' : 'tracks'} in queue`;
+    function renderQueueList(container, snap, forceUpNext = false) {
+      const showHistory = !forceUpNext && ui.queueTab === 'history';
+      if (!forceUpNext) {
+        const subText = showHistory
+          ? `${(snap.history || []).length} recently played`
+          : `${snap.queue.length} ${snap.queue.length === 1 ? 'track' : 'tracks'} in queue`;
+        $('queue-drawer-sub').textContent = subText;
+        const autoRadioBox = $('queue-autoradio-toggle');
+        if (autoRadioBox) autoRadioBox.checked = prefs?.getUser?.().autoRadio !== false;
+      }
+
+      if (showHistory) {
+        const hist = snap.history || [];
+        if (!hist.length) {
+          container.innerHTML = '<div class="state-card"><h3>No session history yet</h3><p>Tracks you finish or skip appear here for quick replay.</p></div>';
+          return;
+        }
+        container.innerHTML = hist.map((t, i) => `
+          <div class="q-item" data-h-play="${i}" tabindex="0" role="button">
+            <div class="track-thumb">${artImgTag(t.coverArt || t.albumId || t.id, 96)}</div>
+            <div class="q-item-meta">
+              <div class="q-item-title">${esc(t.title)}</div>
+              <div class="q-item-sub">${esc([t.artist, t.album].filter(Boolean).join(' · '))}</div>
+            </div>
+            <span class="time-label">${esc(fmtTime(t.duration))}</span>
+          </div>`).join('');
+        return;
+      }
+
       if (!snap.queue.length) {
         container.innerHTML = '<div class="state-card"><h3>Queue is empty</h3><p>Start an album, playlist, or press Shuffle library.</p></div>';
         return;
@@ -618,10 +785,18 @@
         <div class="q-item${i === snap.index ? ' is-current' : ''}" data-q-jump="${i}" tabindex="0" role="button">
           <div class="track-thumb">${artImgTag(t.coverArt || t.albumId || t.id, 96)}</div>
           <div class="q-item-meta">
-            <div class="q-item-title">${esc(t.title)}</div>
+            <div class="q-item-title">${esc(t.title)}${t.autoRadio ? '<span class="q-autoradio-tag">Radio</span>' : ''}</div>
             <div class="q-item-sub">${esc([t.artist, t.album].filter(Boolean).join(' · '))}</div>
           </div>
           <span class="time-label">${esc(fmtTime(t.duration))}</span>
+          <div class="q-reorder-btns">
+            <button type="button" class="icon-btn-sm" data-q-up="${i}" ${i === 0 ? 'disabled' : ''} aria-label="Move up" title="Move up (Alt+Up)">
+              <svg class="ic"><use href="#pi-chev-up"/></svg>
+            </button>
+            <button type="button" class="icon-btn-sm" data-q-down="${i}" ${i === snap.queue.length - 1 ? 'disabled' : ''} aria-label="Move down" title="Move down (Alt+Down)">
+              <svg class="ic"><use href="#pi-chev-down"/></svg>
+            </button>
+          </div>
           <button type="button" class="icon-btn-sm" data-q-remove="${i}" aria-label="Remove from queue" title="Remove">
             <svg class="ic"><use href="#pi-close"/></svg>
           </button>
@@ -901,13 +1076,13 @@
                 ${album.year ? `<span class="meta-chip">${esc(album.year)}</span>` : ''}
                 ${album.genre ? `<span class="meta-chip">${esc(album.genre)}</span>` : ''}
                 <span class="meta-chip">${songs.length} ${songs.length === 1 ? 'track' : 'tracks'} · ${esc(fmtTotalDuration(totalDur))}</span>
-                ${firstCodec ? `<span class="meta-chip">${esc(firstCodec)}</span>` : ''}
+                ${firstCodec ? `<span class="meta-chip badge-format">${esc(firstCodec)}</span>` : ''}
               </div>
               <div class="detail-actions">
                 <button type="button" class="btn btn-primary" data-play-detail="0"><svg class="ic"><use href="#pi-play"/></svg>Play</button>
                 <button type="button" class="btn btn-ghost" data-shuffle-detail="1"><svg class="ic"><use href="#pi-shuffle"/></svg>Shuffle</button>
                 <button type="button" class="btn btn-ghost" data-enqueue-detail="1"><svg class="ic"><use href="#pi-queue"/></svg>Queue</button>
-                <button type="button" class="btn btn-ghost" data-share-detail="${esc(album.name || 'Shared Album')}"><svg class="ic"><use href="#pi-share"/></svg>Share</button>
+                ${ui.userProfile?.shareRole !== false ? `<button type="button" class="btn btn-ghost" data-share-detail="${esc(album.name || 'Shared Album')}"><svg class="ic"><use href="#pi-share"/></svg>Share</button>` : ''}
               </div>
             </div>
           </section>
@@ -1032,7 +1207,7 @@
               <div class="detail-actions">
                 <button type="button" class="btn btn-primary" data-play-detail="0"><svg class="ic"><use href="#pi-play"/></svg>Play</button>
                 <button type="button" class="btn btn-ghost" data-shuffle-detail="1"><svg class="ic"><use href="#pi-shuffle"/></svg>Shuffle</button>
-                <button type="button" class="btn btn-ghost" data-share-detail="${esc(pl.name)}"><svg class="ic"><use href="#pi-share"/></svg>Share</button>
+                ${ui.userProfile?.shareRole !== false ? `<button type="button" class="btn btn-ghost" data-share-detail="${esc(pl.name)}"><svg class="ic"><use href="#pi-share"/></svg>Share</button>` : ''}
                 <button type="button" class="btn btn-danger" data-delete-playlist="${esc(pl.id)}" data-delete-playlist-name="${esc(pl.name)}">Delete</button>
               </div>
             </div>
@@ -1102,6 +1277,11 @@
         ]);
         if (nonce !== ui.viewNonce) return;
         const liveUrl = engine.getSnapshot().activeRadio?.streamUrl;
+        ui.radioStations.clear();
+        stations.forEach((st, idx) => {
+          const key = String(st.id || `radio-${idx}`);
+          ui.radioStations.set(key, st);
+        });
         $('main-stage').innerHTML = `
           <header class="page-head">
             <div><h1>Genres &amp; Radio</h1><p>Explore your library by genre or tune in to saved internet radio streams.</p></div>
@@ -1109,14 +1289,17 @@
           <section class="shelf">
             <div class="shelf-head"><h2>Internet Radio</h2></div>
             ${stations.length
-              ? `<div class="radio-grid">${stations.map(st => `
+              ? `<div class="radio-grid">${stations.map((st, idx) => {
+                  const key = String(st.id || `radio-${idx}`);
+                  return `
                   <div class="radio-card${liveUrl === st.streamUrl ? ' is-live' : ''}">
                     <div class="radio-info">
                       <div class="radio-name">${esc(st.name)}</div>
                       <div class="radio-sub">${esc(st.homePageUrl || st.streamUrl)}</div>
                     </div>
-                    <button type="button" class="btn btn-primary btn-sm" data-play-radio="${esc(JSON.stringify(st))}">Listen</button>
-                  </div>`).join('')}</div>`
+                    <button type="button" class="btn btn-primary btn-sm" data-play-radio-id="${esc(key)}">Listen</button>
+                  </div>`;
+                }).join('')}</div>`
               : '<div class="state-card"><h3>No radio stations saved</h3><p>Add internet radio streams from any OpenSubsonic app to listen here.</p></div>'}
           </section>
           <section class="shelf">
@@ -1268,65 +1451,769 @@
       });
     }
 
-    async function openShareModal(songIds, description) {
+    async function openShareModal(songIds, defaultDesc) {
       if (!songIds.length) return;
-      openModal('Share music', '<p style="margin:0;color:var(--ink-2)">Creating public share link…</p>');
-      try {
-        const share = await client.createShare(songIds, description);
-        const sharePath = share?.url || (share?.id ? `/share/${share.id}` : '');
-        const fullUrl = sharePath.startsWith('http') ? sharePath : `${window.location.origin}${sharePath}`;
-        openModal('Share link ready', `
-          <p style="margin:0;color:var(--ink-1)">Anyone with this link can listen in their browser with no account required.</p>
-          <div class="share-url-box">
-            <input type="text" id="share-url-input" readonly value="${esc(fullUrl)}" />
-            <button type="button" class="btn btn-primary btn-sm" id="share-copy-btn">Copy</button>
-          </div>`, body => {
-          body.querySelector('#share-copy-btn')?.addEventListener('click', async () => {
-            try {
-              await navigator.clipboard.writeText(fullUrl);
-              toast('Share link copied.');
-            } catch {
-              body.querySelector('#share-url-input')?.select();
-              toast('Select and copy the link.');
-            }
-          });
-        });
-      } catch (err) {
-        openModal('Could not create share', `<p style="margin:0;color:#fecaca">${esc(err.message)}</p>`);
+      if (ui.userProfile?.shareRole === false) {
+        toast('Your account does not have permission to create shares.', 'error');
+        return;
       }
-    }
-
-    function openQualityModal() {
-      const current = client.getQuality().key;
-      const items = root.OctoSubsonic.QUALITY_PRESETS.map(q => `
-        <button type="button" class="modal-option${q.key === current ? ' active' : ''}" data-pick-quality="${esc(q.key)}">
-          <span>${esc(q.label)}</span>
-          <span>${q.key === current ? 'Active' : ''}</span>
-        </button>`).join('');
-      openModal('Streaming quality', `
-        <p style="margin:0;color:var(--ink-2)">Original plays files directly from your server. Transcoding options use ffmpeg on the fly.</p>
-        <div class="modal-list">${items}</div>`, body => {
-        body.addEventListener('click', ev => {
-          const btn = ev.target.closest('[data-pick-quality]');
-          if (!btn) return;
-          engine.setQuality(btn.dataset.pickQuality);
-          closeModal();
-          toast(`Quality set to ${client.getQuality().shortLabel}.`);
+      const canDownload = ui.userProfile?.downloadRole !== false;
+      openModal('Share music', `
+        <form id="modal-share-form" style="display:flex;flex-direction:column;gap:14px">
+          <p style="margin:0;color:var(--ink-2)">Create a public listening link for ${songIds.length} ${songIds.length === 1 ? 'track' : 'tracks'} with no account required.</p>
+          <label class="field">
+            <span>Description</span>
+            <input type="text" id="share-desc-input" value="${esc(defaultDesc || '')}" placeholder="e.g. Weekend album recommendation" />
+          </label>
+          <div class="settings-card">
+            <div class="settings-row">
+              <div class="settings-label-wrap">
+                <div class="settings-label">Link expires</div>
+                <div class="settings-note">Automatically stop working after this window</div>
+              </div>
+              <select class="settings-select" id="share-expiry-select">
+                <option value="24h">24 hours</option>
+                <option value="7d" selected>7 days</option>
+                <option value="30d">30 days</option>
+                <option value="never">Never</option>
+              </select>
+            </div>
+            <div class="settings-row">
+              <div class="settings-label-wrap">
+                <div class="settings-label">Allow downloads</div>
+                <div class="settings-note">${canDownload ? 'Let recipients download original audio files' : 'Download role is disabled on your account'}</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="share-download-toggle" ${canDownload ? '' : 'disabled'} />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+          </div>
+          <div style="display:flex;justify-content:flex-end;gap:8px">
+            <button type="button" class="btn btn-ghost" data-close-modal="1">Cancel</button>
+            <button type="submit" class="btn btn-primary" id="share-create-btn">Create share link</button>
+          </div>
+        </form>`, body => {
+        body.querySelector('#share-desc-input')?.focus();
+        body.querySelector('#modal-share-form')?.addEventListener('submit', async ev => {
+          ev.preventDefault();
+          const btn = body.querySelector('#share-create-btn');
+          if (btn) { btn.disabled = true; btn.textContent = 'Creating…'; }
+          const desc = (body.querySelector('#share-desc-input')?.value || '').trim() || defaultDesc || '';
+          const expKey = body.querySelector('#share-expiry-select')?.value || '7d';
+          const downloadable = Boolean(canDownload && body.querySelector('#share-download-toggle')?.checked);
+          const nowMs = Date.now();
+          let expiresMs = null;
+          if (expKey === '24h') expiresMs = nowMs + (24 * 3600 * 1000);
+          else if (expKey === '7d') expiresMs = nowMs + (7 * 24 * 3600 * 1000);
+          else if (expKey === '30d') expiresMs = nowMs + (30 * 24 * 3600 * 1000);
+          try {
+            const share = await client.createShare(songIds, desc, expiresMs, downloadable);
+            const sharePath = share?.url || (share?.id ? `/share/${share.id}` : '');
+            const fullUrl = sharePath.startsWith('http') ? sharePath : `${window.location.origin}${sharePath}`;
+            openModal('Share link ready', `
+              <p style="margin:0;color:var(--ink-1)">Anyone with this link can listen in their browser with no account required.</p>
+              <div class="share-url-box">
+                <input type="text" id="share-url-input" readonly value="${esc(fullUrl)}" />
+                <button type="button" class="btn btn-primary btn-sm" id="share-copy-btn">Copy</button>
+              </div>`, readyBody => {
+              readyBody.querySelector('#share-copy-btn')?.addEventListener('click', async () => {
+                try {
+                  await navigator.clipboard.writeText(fullUrl);
+                  toast('Share link copied.');
+                } catch {
+                  readyBody.querySelector('#share-url-input')?.select();
+                  toast('Select and copy the link.');
+                }
+              });
+            });
+          } catch (err) {
+            openModal('Could not create share', `<p style="margin:0;color:#fecaca">${esc(err.message)}</p>`);
+          }
         });
       });
+    }
+
+    function openSignalPathModal() {
+      const snap = engine.getSnapshot();
+      const sp = snap.signalPath || engine.getSignalPath();
+      const u = prefs?.getUser?.() || {};
+      const currentQ = client.getQuality().key;
+      const capKbps = Number(ui.userProfile?.maxBitRate || 0);
+
+      const statusHtml = sp && sp.status !== 'idle'
+        ? `
+          <div class="signal-path-head">
+            <div class="signal-path-status">
+              <span class="sp-dot is-${esc(sp.status)}"></span>
+              <span>${esc(sp.statusLabel)} Signal Path</span>
+            </div>
+            <span class="meta-chip">${esc(snap.quality?.shortLabel || 'Original')}</span>
+          </div>
+          <div class="signal-nodes">
+            ${sp.nodes.map(n => `
+              <div class="signal-node">
+                <div class="signal-node-stage">${esc(n.stage)}</div>
+                <div class="signal-node-title">${esc(n.title)}</div>
+                <div class="signal-node-detail">${esc(n.detail)}</div>
+              </div>`).join('')}
+          </div>`
+        : '<div class="state-card" style="padding:26px 18px"><h3>Nothing playing yet</h3><p>Start a track to inspect its live source, transport, DSP, and output pipeline.</p></div>';
+
+      const capHtml = capKbps > 0
+        ? `<div class="settings-note" style="padding:8px 12px;border-radius:10px;background:var(--card-bg);border:1px solid var(--rim)">Your account has a server bitrate cap of <strong>${esc(capKbps)} kbps</strong>.</div>`
+        : '';
+
+      const presetPills = root.OctoSubsonic.QUALITY_PRESETS.map(q => `
+        <button type="button" class="pill${q.key === currentQ ? ' active' : ''}" data-sp-quality="${esc(q.key)}">${esc(q.shortLabel)}</button>
+      `).join('');
+
+      openModal('Audio Signal Path', `
+        ${statusHtml}
+        ${capHtml}
+        <div class="settings-group">
+          <div class="settings-group-title">Streaming Quality</div>
+          <div class="pill-bar" style="margin:0">${presetPills}</div>
+        </div>
+        <div class="settings-group">
+          <div class="settings-group-title">Quick Sound Controls</div>
+          <div class="signal-actions">
+            <button type="button" class="btn btn-ghost btn-sm" id="sp-toggle-rg">
+              ReplayGain: ${esc(u.replayGainMode && u.replayGainMode !== 'off' ? u.replayGainMode.toUpperCase() : 'Off')}
+            </button>
+            <button type="button" class="btn btn-ghost btn-sm" id="sp-toggle-eq">
+              10-Band EQ: ${u.eqEnabled ? esc(u.eqPreset || 'On') : 'Off'}
+            </button>
+            <button type="button" class="btn btn-primary btn-sm" id="sp-open-settings">All Audio Settings</button>
+          </div>
+        </div>`, body => {
+        body.addEventListener('click', ev => {
+          const qBtn = ev.target.closest('[data-sp-quality]');
+          if (qBtn) {
+            engine.setQuality(qBtn.dataset.spQuality);
+            toast(`Quality set to ${client.getQuality().shortLabel}.`);
+            openSignalPathModal();
+            return;
+          }
+          if (ev.target.closest('#sp-toggle-rg') && prefs) {
+            const cur = prefs.getUser().replayGainMode;
+            const nextMode = cur === 'off' ? 'smart' : 'off';
+            prefs.setUser({ replayGainMode: nextMode });
+            toast(`ReplayGain ${nextMode === 'off' ? 'turned off' : 'set to Smart'}.`);
+            openSignalPathModal();
+            return;
+          }
+          if (ev.target.closest('#sp-toggle-eq') && prefs) {
+            const nextEq = !prefs.getUser().eqEnabled;
+            prefs.setUser({ eqEnabled: nextEq });
+            toast(`Equalizer ${nextEq ? 'enabled' : 'disabled'}.`);
+            openSignalPathModal();
+            return;
+          }
+          if (ev.target.closest('#sp-open-settings')) {
+            openSettingsModal('playback');
+          }
+        });
+      });
+    }
+
+    function openShortcutsModal() {
+      const shortcuts = [
+        ['Space / K', 'Play or pause'],
+        ['Left / Right', 'Seek backward / forward 10s'],
+        ['Shift + Left / Right', 'Previous / next track'],
+        ['N / P', 'Next / previous track'],
+        ['S', 'Toggle shuffle'],
+        ['R', 'Cycle repeat mode'],
+        ['M', 'Mute or unmute'],
+        ['L', 'Love current track'],
+        ['Q', 'Open or close queue'],
+        ['F', 'Full-screen Now Playing'],
+        ['I', 'Inspect Signal Path'],
+        ['/', 'Focus search'],
+        [',', 'Open Settings'],
+        ['?', 'Show keyboard shortcuts'],
+        ['Alt + Up / Down', 'Reorder focused queue track'],
+        ['Ctrl / Cmd + Z', 'Undo queue change or reset'],
+      ];
+      const enabled = prefs?.getDevice?.().singleKeyShortcuts !== false;
+      openModal('Keyboard Shortcuts', `
+        <p style="margin:0;color:var(--ink-2)">Single-key shortcuts are currently <strong>${enabled ? 'enabled' : 'disabled'}</strong>. You can toggle them in Settings &rarr; Shortcuts &amp; Account.</p>
+        <div class="shortcut-grid">
+          ${shortcuts.map(([k, desc]) => `
+            <div class="shortcut-row">
+              <span>${esc(desc)}</span>
+              <span class="kbd-chip">${esc(k)}</span>
+            </div>`).join('')}
+        </div>`, null, { wide: true });
+    }
+
+    function openSettingsModal(initialTab = 'playback') {
+      if (!prefs) {
+        openSignalPathModal();
+        return;
+      }
+      let activeTab = initialTab;
+      const tabs = [
+        { key: 'playback', label: 'Playback & Audio' },
+        { key: 'eq', label: 'Equalizer & Sound' },
+        { key: 'appearance', label: 'Appearance' },
+        { key: 'lyrics', label: 'Lyrics & Stage' },
+        { key: 'shortcuts', label: 'Shortcuts & Account' },
+      ];
+
+      function renderTabContent(tabKey) {
+        const u = prefs.getUser();
+        const d = prefs.getDevice();
+        const snap = engine.getSnapshot();
+        const curQ = client.getQuality().key;
+        const canSink = Boolean($('audio-el') && typeof $('audio-el').setSinkId === 'function' && navigator.mediaDevices?.enumerateDevices);
+
+        if (tabKey === 'playback') {
+          const capKbps = Number(ui.userProfile?.maxBitRate || 0);
+          return `
+            <div class="settings-group">
+              <div class="settings-group-title">Streaming &amp; Queue</div>
+              <div class="settings-card">
+                <div class="settings-row">
+                  <div class="settings-label-wrap">
+                    <div class="settings-label">Streaming quality</div>
+                    <div class="settings-note">${capKbps > 0 ? `Server account cap: ${esc(capKbps)} kbps` : 'Original streams unmodified files when your browser supports them'}</div>
+                  </div>
+                  <select class="settings-select" data-set-quality="1">
+                    ${root.OctoSubsonic.QUALITY_PRESETS.map(q => `<option value="${esc(q.key)}"${q.key === curQ ? ' selected' : ''}>${esc(q.label)}</option>`).join('')}
+                  </select>
+                </div>
+                <div class="settings-row">
+                  <div class="settings-label-wrap">
+                    <div class="settings-label">When clicking a track</div>
+                    <div class="settings-note">Choose how clicking a row in an album or playlist updates your queue</div>
+                  </div>
+                  <select class="settings-select" data-user-select="defaultTrackClick">
+                    <option value="playQueue"${u.defaultTrackClick === 'playQueue' ? ' selected' : ''}>Play &amp; queue list</option>
+                    <option value="playKeep"${u.defaultTrackClick === 'playKeep' ? ' selected' : ''}>Play now, keep queue</option>
+                    <option value="playNext"${u.defaultTrackClick === 'playNext' ? ' selected' : ''}>Play next</option>
+                    <option value="enqueue"${u.defaultTrackClick === 'enqueue' ? ' selected' : ''}>Add to end</option>
+                  </select>
+                </div>
+                <div class="settings-row">
+                  <div class="settings-label-wrap">
+                    <div class="settings-label">Endless Auto-Radio</div>
+                    <div class="settings-note">Automatically queue similar library tracks when you reach the end</div>
+                  </div>
+                  <label class="switch"><input type="checkbox" data-user-toggle="autoRadio"${u.autoRadio ? ' checked' : ''} /><span class="switch-track"></span></label>
+                </div>
+                <div class="settings-row">
+                  <div class="settings-label-wrap">
+                    <div class="settings-label">Resume queue on reload</div>
+                    <div class="settings-note">Restore your last synced OpenSubsonic queue and position on startup</div>
+                  </div>
+                  <label class="switch"><input type="checkbox" data-user-toggle="resumeOnReload"${u.resumeOnReload ? ' checked' : ''} /><span class="switch-track"></span></label>
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-group">
+              <div class="settings-group-title">Transitions &amp; Loudness</div>
+              <div class="settings-card">
+                <div class="settings-row">
+                  <div class="settings-label-wrap">
+                    <div class="settings-label">Gapless playback</div>
+                    <div class="settings-note">Pre-buffer the next track on a second deck for seamless transitions</div>
+                  </div>
+                  <label class="switch"><input type="checkbox" data-user-toggle="gapless"${u.gapless ? ' checked' : ''} /><span class="switch-track"></span></label>
+                </div>
+                <div class="settings-row settings-row-stack">
+                  <div class="settings-label-wrap">
+                    <div class="settings-label">Equal-power crossfade</div>
+                    <div class="settings-note">Smoothly blend between tracks using a constant-power cosine/sine curve</div>
+                  </div>
+                  <div class="settings-slider-row">
+                    <input type="range" class="range-bar" min="0" max="12" step="1" value="${esc(u.crossfadeSec)}" data-user-range="crossfadeSec" style="--range-pct:${(u.crossfadeSec / 12) * 100}%" />
+                    <span class="settings-slider-val" data-val-for="crossfadeSec">${u.crossfadeSec > 0 ? `${u.crossfadeSec}s` : 'Off'}</span>
+                  </div>
+                </div>
+                <div class="settings-row">
+                  <div class="settings-label-wrap">
+                    <div class="settings-label">Smart Album Gapless</div>
+                    <div class="settings-note">Automatically bypass crossfade between consecutive tracks of the same album</div>
+                  </div>
+                  <label class="switch"><input type="checkbox" data-user-toggle="albumGapless"${u.albumGapless ? ' checked' : ''} /><span class="switch-track"></span></label>
+                </div>
+                <div class="settings-row">
+                  <div class="settings-label-wrap">
+                    <div class="settings-label">ReplayGain loudness normalization</div>
+                    <div class="settings-note">Smart uses Album Gain for consecutive album tracks and Track Gain for playlists</div>
+                  </div>
+                  <select class="settings-select" data-user-select="replayGainMode">
+                    <option value="off"${u.replayGainMode === 'off' ? ' selected' : ''}>Off (Bit-Perfect)</option>
+                    <option value="smart"${u.replayGainMode === 'smart' ? ' selected' : ''}>Smart (Auto)</option>
+                    <option value="track"${u.replayGainMode === 'track' ? ' selected' : ''}>Track</option>
+                    <option value="album"${u.replayGainMode === 'album' ? ' selected' : ''}>Album</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-group">
+              <div class="settings-group-title">Sleep Timer, Speed &amp; Scrobbling</div>
+              <div class="settings-card">
+                <div class="settings-row">
+                  <div class="settings-label-wrap">
+                    <div class="settings-label">Sleep timer</div>
+                    <div class="settings-note">Gently fades audio out over 10 seconds before pausing</div>
+                  </div>
+                  <select class="settings-select" data-sleep-select="1">
+                    <option value="off"${snap.sleepMode === 'off' ? ' selected' : ''}>Off</option>
+                    <option value="15m"${snap.sleepMode === '15m' ? ' selected' : ''}>15 minutes</option>
+                    <option value="30m"${snap.sleepMode === '30m' ? ' selected' : ''}>30 minutes</option>
+                    <option value="45m"${snap.sleepMode === '45m' ? ' selected' : ''}>45 minutes</option>
+                    <option value="60m"${snap.sleepMode === '60m' ? ' selected' : ''}>60 minutes</option>
+                    <option value="endOfTrack"${snap.sleepMode === 'endOfTrack' ? ' selected' : ''}>End of track</option>
+                    <option value="endOfAlbum"${snap.sleepMode === 'endOfAlbum' ? ' selected' : ''}>End of album</option>
+                  </select>
+                </div>
+                <div class="settings-row">
+                  <div class="settings-label-wrap">
+                    <div class="settings-label">Playback speed</div>
+                    <div class="settings-note">Preserves musical pitch across all speeds</div>
+                  </div>
+                  <select class="settings-select" data-rate-select="1">
+                    ${[0.75, 1, 1.25, 1.5, 1.75, 2].map(r => `<option value="${r}"${Math.abs((u.playbackRate || 1) - r) < 0.01 ? ' selected' : ''}>${r}x</option>`).join('')}
+                  </select>
+                </div>
+                <div class="settings-row">
+                  <div class="settings-label-wrap">
+                    <div class="settings-label">Scrobble plays</div>
+                    <div class="settings-note">Report Now Playing and completed listens (after 50% or 4 min) to your server</div>
+                  </div>
+                  <label class="switch"><input type="checkbox" data-user-toggle="scrobbleEnabled"${u.scrobbleEnabled ? ' checked' : ''} /><span class="switch-track"></span></label>
+                </div>
+              </div>
+            </div>
+
+            <details class="settings-disclosure">
+              <summary>Advanced ReplayGain &amp; Output Device</summary>
+              <div class="settings-row settings-row-stack">
+                <div class="settings-label-wrap">
+                  <div class="settings-label">ReplayGain preamp (tagged tracks)</div>
+                  <div class="settings-note">Extra gain offset applied to tracks with ReplayGain tags</div>
+                </div>
+                <div class="settings-slider-row">
+                  <input type="range" class="range-bar" min="-6" max="6" step="0.5" value="${esc(u.rgTaggedPreampDb)}" data-user-range="rgTaggedPreampDb" style="--range-pct:${((u.rgTaggedPreampDb + 6) / 12) * 100}%" />
+                  <span class="settings-slider-val" data-val-for="rgTaggedPreampDb">${u.rgTaggedPreampDb > 0 ? '+' : ''}${u.rgTaggedPreampDb} dB</span>
+                </div>
+              </div>
+              <div class="settings-row settings-row-stack">
+                <div class="settings-label-wrap">
+                  <div class="settings-label">Fallback gain (untagged tracks)</div>
+                  <div class="settings-note">Keeps loud untagged files from jumping above ReplayGain tracks</div>
+                </div>
+                <div class="settings-slider-row">
+                  <input type="range" class="range-bar" min="-12" max="0" step="0.5" value="${esc(u.rgUntaggedPreampDb)}" data-user-range="rgUntaggedPreampDb" style="--range-pct:${((u.rgUntaggedPreampDb + 12) / 12) * 100}%" />
+                  <span class="settings-slider-val" data-val-for="rgUntaggedPreampDb">${u.rgUntaggedPreampDb} dB</span>
+                </div>
+              </div>
+              <div class="settings-row">
+                <div class="settings-label-wrap">
+                  <div class="settings-label">Prevent peak clipping</div>
+                  <div class="settings-note">Cap positive ReplayGain boosts using each track's peak tag</div>
+                </div>
+                <label class="switch"><input type="checkbox" data-user-toggle="rgPreventClipping"${u.rgPreventClipping ? ' checked' : ''} /><span class="switch-track"></span></label>
+              </div>
+              ${canSink ? `
+                <div class="settings-row">
+                  <div class="settings-label-wrap">
+                    <div class="settings-label">Audio output device</div>
+                    <div class="settings-note">Route Afterglow playback to a specific speaker or DAC</div>
+                  </div>
+                  <select class="settings-select" id="settings-sink-select">
+                    <option value="default">System Default</option>
+                  </select>
+                </div>` : ''}
+            </details>`;
+        }
+
+        if (tabKey === 'eq') {
+          const bands = root.OctoPlayerDsp?.EQ_BANDS || [];
+          const presetNames = Object.keys(root.OctoPlayerDsp?.EQ_PRESETS || { Flat: [] });
+          const bal = Number(u.balance) || 0;
+          const balLabel = Math.abs(bal) < 0.02 ? 'Center' : `${bal > 0 ? 'R' : 'L'} ${Math.round(Math.abs(bal) * 100)}%`;
+          return `
+            <div class="settings-group">
+              <div class="settings-group-title">10-Band ISO Equalizer</div>
+              <div class="settings-card">
+                <div class="settings-row">
+                  <div class="settings-label-wrap">
+                    <div class="settings-label">Enable Equalizer</div>
+                    <div class="settings-note">Applies automatic headroom compensation and a -0.5 dBFS peak limiter</div>
+                  </div>
+                  <label class="switch"><input type="checkbox" data-user-toggle="eqEnabled"${u.eqEnabled ? ' checked' : ''} /><span class="switch-track"></span></label>
+                </div>
+                <div class="eq-presets">
+                  ${presetNames.map(name => `<button type="button" class="pill${u.eqPreset === name ? ' active' : ''}" data-eq-preset="${esc(name)}">${esc(name)}</button>`).join('')}
+                  <button type="button" class="pill" data-eq-reset="1">Reset Flat</button>
+                </div>
+                <div class="eq-grid${u.eqEnabled ? '' : ' is-disabled'}" id="settings-eq-grid">
+                  ${bands.map((b, i) => {
+                    const val = Number(u.eqBands?.[i]) || 0;
+                    return `
+                      <div class="eq-col">
+                        <span class="eq-val" data-eq-val="${i}">${val > 0 ? `+${val}` : val}</span>
+                        <div class="eq-slider-slot">
+                          <input type="range" class="eq-slider" min="-12" max="12" step="0.5" value="${val}" data-eq-band="${i}" aria-label="${esc(b.label)} Hz band" />
+                        </div>
+                        <span class="eq-freq">${esc(b.label)}</span>
+                      </div>`;
+                  }).join('')}
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-group">
+              <div class="settings-group-title">Channel Routing</div>
+              <div class="settings-card">
+                <div class="settings-row">
+                  <div class="settings-label-wrap">
+                    <div class="settings-label">Mono downmix</div>
+                    <div class="settings-note">Combine left and right channels for single-earbud listening</div>
+                  </div>
+                  <label class="switch"><input type="checkbox" data-user-toggle="mono"${u.mono ? ' checked' : ''} /><span class="switch-track"></span></label>
+                </div>
+                <div class="settings-row settings-row-stack">
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+                    <div class="settings-label">Stereo balance</div>
+                    <button type="button" class="shelf-link" data-reset-balance="1">Center</button>
+                  </div>
+                  <div class="settings-slider-row">
+                    <input type="range" class="range-bar" min="-1" max="1" step="0.05" value="${bal}" data-user-range="balance" style="--range-pct:${((bal + 1) / 2) * 100}%" />
+                    <span class="settings-slider-val" data-val-for="balance">${esc(balLabel)}</span>
+                  </div>
+                </div>
+              </div>
+            </div>`;
+        }
+
+        if (tabKey === 'appearance') {
+          const themes = [
+            { key: 'dark', label: 'Obsidian', sw: 'sw-dark' },
+            { key: 'oled', label: 'OLED Black', sw: 'sw-oled' },
+            { key: 'daylight', label: 'Daylight', sw: 'sw-daylight' },
+            { key: 'system', label: 'System', sw: 'sw-system' },
+          ];
+          return `
+            <div class="settings-group">
+              <div class="settings-group-title">Theme</div>
+              <div class="settings-card">
+                <div class="theme-grid">
+                  ${themes.map(t => `
+                    <button type="button" class="theme-tile${d.theme === t.key ? ' active' : ''}" data-device-theme="${esc(t.key)}">
+                      <span class="theme-swatch ${t.sw}" aria-hidden="true"></span>
+                      <span>${esc(t.label)}</span>
+                    </button>`).join('')}
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-group">
+              <div class="settings-group-title">Surface &amp; Density</div>
+              <div class="settings-card">
+                <div class="settings-row">
+                  <div class="settings-label-wrap">
+                    <div class="settings-label">Dynamic artwork glow</div>
+                    <div class="settings-note">Blend subtle ambient colors from the active album cover behind the stage</div>
+                  </div>
+                  <label class="switch"><input type="checkbox" data-device-toggle="dynamicGlow"${d.dynamicGlow ? ' checked' : ''} /><span class="switch-track"></span></label>
+                </div>
+                <div class="settings-row">
+                  <div class="settings-label-wrap">
+                    <div class="settings-label">Layout density</div>
+                    <div class="settings-note">Compact fits more albums and tracks on screen at once</div>
+                  </div>
+                  <select class="settings-select" data-device-select="density">
+                    <option value="comfortable"${d.density === 'comfortable' ? ' selected' : ''}>Comfortable</option>
+                    <option value="compact"${d.density === 'compact' ? ' selected' : ''}>Compact</option>
+                  </select>
+                </div>
+                <div class="settings-row">
+                  <div class="settings-label-wrap">
+                    <div class="settings-label">Show audio format badges</div>
+                    <div class="settings-note">Display codec, bit depth, and sample rate chips on album headers</div>
+                  </div>
+                  <label class="switch"><input type="checkbox" data-device-toggle="showFormatBadges"${d.showFormatBadges ? ' checked' : ''} /><span class="switch-track"></span></label>
+                </div>
+                <div class="settings-row">
+                  <div class="settings-label-wrap">
+                    <div class="settings-label">Motion &amp; transitions</div>
+                    <div class="settings-note">Respect your OS preference or disable animations explicitly</div>
+                  </div>
+                  <select class="settings-select" data-device-select="motionMode">
+                    <option value="system"${d.motionMode === 'system' ? ' selected' : ''}>Follow OS</option>
+                    <option value="reduced"${d.motionMode === 'reduced' ? ' selected' : ''}>Reduced</option>
+                    <option value="full"${d.motionMode === 'full' ? ' selected' : ''}>Full</option>
+                  </select>
+                </div>
+              </div>
+            </div>`;
+        }
+
+        if (tabKey === 'lyrics') {
+          return `
+            <div class="settings-group">
+              <div class="settings-group-title">Full-Screen Stage &amp; Lyrics</div>
+              <div class="settings-card">
+                <div class="settings-row">
+                  <div class="settings-label-wrap">
+                    <div class="settings-label">Auto-scroll synced lyrics</div>
+                    <div class="settings-note">Keep the current lyric line centered as the track progresses</div>
+                  </div>
+                  <label class="switch"><input type="checkbox" data-user-toggle="lyricsAutoScroll"${u.lyricsAutoScroll ? ' checked' : ''} /><span class="switch-track"></span></label>
+                </div>
+                <div class="settings-row">
+                  <div class="settings-label-wrap">
+                    <div class="settings-label">Click lyric line to seek</div>
+                    <div class="settings-note">Jump playback directly to any timestamped lyric line</div>
+                  </div>
+                  <label class="switch"><input type="checkbox" data-user-toggle="lyricsClickToSeek"${u.lyricsClickToSeek ? ' checked' : ''} /><span class="switch-track"></span></label>
+                </div>
+                <div class="settings-row">
+                  <div class="settings-label-wrap">
+                    <div class="settings-label">Lyrics text size</div>
+                    <div class="settings-note">Adjust readability for desktop or couch viewing</div>
+                  </div>
+                  <select class="settings-select" data-device-select="lyricsSize">
+                    <option value="s"${d.lyricsSize === 's' ? ' selected' : ''}>Small</option>
+                    <option value="m"${d.lyricsSize === 'm' ? ' selected' : ''}>Medium</option>
+                    <option value="l"${d.lyricsSize === 'l' ? ' selected' : ''}>Large</option>
+                  </select>
+                </div>
+                <div class="settings-row">
+                  <div class="settings-label-wrap">
+                    <div class="settings-label">Signal Path indicator dot</div>
+                    <div class="settings-note">Show live Lossless, Enhanced, or Transcode status beside the quality pill</div>
+                  </div>
+                  <label class="switch"><input type="checkbox" data-device-toggle="showSignalPath"${d.showSignalPath ? ' checked' : ''} /><span class="switch-track"></span></label>
+                </div>
+              </div>
+            </div>`;
+        }
+
+        // shortcuts & account
+        const userName = client.getSession()?.username || 'Listener';
+        const prof = ui.userProfile;
+        const chips = [];
+        if (prof) {
+          chips.push(`<span class="role-chip${prof.adminRole ? '' : ' muted'}">${prof.adminRole ? 'Admin' : 'Listener'}</span>`);
+          chips.push(`<span class="role-chip${prof.shareRole !== false ? '' : ' muted'}">${prof.shareRole !== false ? 'Can Share' : 'No Shares'}</span>`);
+          chips.push(`<span class="role-chip${prof.downloadRole !== false ? '' : ' muted'}">${prof.downloadRole !== false ? 'Can Download' : 'Stream Only'}</span>`);
+          if (Number(prof.maxBitRate) > 0) {
+            chips.push(`<span class="role-chip muted">Cap ${esc(prof.maxBitRate)} kbps</span>`);
+          }
+        }
+        return `
+          <div class="settings-group">
+            <div class="settings-group-title">Input &amp; Hardware Controls</div>
+            <div class="settings-card">
+              <div class="settings-row">
+                <div class="settings-label-wrap">
+                  <div class="settings-label">Single-key keyboard shortcuts</div>
+                  <div class="settings-note">Disable if you use voice dictation or screen-reader navigation</div>
+                </div>
+                <label class="switch"><input type="checkbox" data-device-toggle="singleKeyShortcuts"${d.singleKeyShortcuts ? ' checked' : ''} /><span class="switch-track"></span></label>
+              </div>
+              <div class="settings-row">
+                <div class="settings-label-wrap">
+                  <div class="settings-label">OS media keys &amp; lock-screen controls</div>
+                  <div class="settings-note">Publish track title, cover art, and transport actions to your device</div>
+                </div>
+                <label class="switch"><input type="checkbox" data-device-toggle="mediaSessionEnabled"${d.mediaSessionEnabled ? ' checked' : ''} /><span class="switch-track"></span></label>
+              </div>
+              <div class="settings-row">
+                <div class="settings-label-wrap">
+                  <div class="settings-label">Keyboard cheat sheet</div>
+                  <div class="settings-note">View every playback, queue, and navigation shortcut</div>
+                </div>
+                <button type="button" class="btn btn-ghost btn-sm" id="settings-open-shortcuts">View shortcuts (?)</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="settings-group">
+            <div class="settings-group-title">Signed-in Account</div>
+            <div class="settings-card">
+              <div class="settings-row">
+                <div class="settings-label-wrap">
+                  <div class="settings-label">${esc(userName)}</div>
+                  <div class="settings-note">Listening preferences are stored per account; theme and output stay per device.</div>
+                  ${chips.length ? `<div class="role-chips">${chips.join('')}</div>` : ''}
+                </div>
+                <button type="button" class="btn btn-ghost btn-sm" id="settings-reset-device">Reset device</button>
+              </div>
+            </div>
+          </div>`;
+      }
+
+      async function hydrateOutputDevices(paneEl) {
+        const sel = paneEl?.querySelector('#settings-sink-select');
+        if (!sel || !navigator.mediaDevices?.enumerateDevices) return;
+        try {
+          const devices = await navigator.mediaDevices.enumerateDevices();
+          const outputs = devices.filter(dev => dev.kind === 'audiooutput');
+          const curSink = prefs.getDevice().sinkId || 'default';
+          if (!outputs.length) return;
+          sel.innerHTML = outputs.map((dev, idx) => {
+            const id = dev.deviceId || 'default';
+            const label = dev.label || (id === 'default' ? 'System Default' : `Audio Output ${idx + 1}`);
+            return `<option value="${esc(id)}"${id === curSink ? ' selected' : ''}>${esc(label)}</option>`;
+          }).join('');
+        } catch { /* permission or unsupported */ }
+      }
+
+      function mountSettings() {
+        const html = `
+          <div class="settings-shell">
+            <nav class="settings-rail" role="tablist" aria-label="Settings categories">
+              ${tabs.map(t => `<button type="button" class="settings-tab${t.key === activeTab ? ' active' : ''}" data-settings-tab="${t.key}" role="tab" aria-selected="${t.key === activeTab}">${esc(t.label)}</button>`).join('')}
+            </nav>
+            <div class="settings-pane" id="settings-pane">${renderTabContent(activeTab)}</div>
+          </div>`;
+        openModal('Settings', html, body => {
+          const pane = body.querySelector('#settings-pane');
+          if (activeTab === 'playback') hydrateOutputDevices(pane);
+
+          body.addEventListener('click', ev => {
+            const tabBtn = ev.target.closest('[data-settings-tab]');
+            if (tabBtn) {
+              activeTab = tabBtn.dataset.settingsTab;
+              body.querySelectorAll('[data-settings-tab]').forEach(b => {
+                const on = b === tabBtn;
+                b.classList.toggle('active', on);
+                b.setAttribute('aria-selected', String(on));
+              });
+              pane.innerHTML = renderTabContent(activeTab);
+              if (activeTab === 'playback') hydrateOutputDevices(pane);
+              return;
+            }
+            const themeBtn = ev.target.closest('[data-device-theme]');
+            if (themeBtn) {
+              prefs.setDevice({ theme: themeBtn.dataset.deviceTheme });
+              body.querySelectorAll('[data-device-theme]').forEach(b => b.classList.toggle('active', b === themeBtn));
+              return;
+            }
+            const presetBtn = ev.target.closest('[data-eq-preset]');
+            if (presetBtn && root.OctoPlayerDsp) {
+              const name = presetBtn.dataset.eqPreset;
+              const bands = root.OctoPlayerDsp.EQ_PRESETS[name];
+              if (bands) {
+                prefs.setUser({ eqEnabled: true, eqPreset: name, eqBands: bands.slice() });
+                pane.innerHTML = renderTabContent('eq');
+              }
+              return;
+            }
+            if (ev.target.closest('[data-eq-reset]') && root.OctoPlayerDsp) {
+              prefs.setUser({ eqPreset: 'Flat', eqBands: root.OctoPlayerDsp.EQ_PRESETS.Flat.slice() });
+              pane.innerHTML = renderTabContent('eq');
+              return;
+            }
+            if (ev.target.closest('[data-reset-balance]')) {
+              prefs.setUser({ balance: 0 });
+              pane.innerHTML = renderTabContent('eq');
+              return;
+            }
+            if (ev.target.closest('#settings-open-shortcuts')) {
+              openShortcutsModal();
+              return;
+            }
+            if (ev.target.closest('#settings-reset-device')) {
+              const prev = prefs.resetDevice();
+              recordUndo('device settings', () => prefs.restoreDevice(prev));
+              toast('Device settings reset to defaults.', 'info', {
+                actionLabel: 'Undo',
+                onAction: () => runUndo(),
+              });
+              pane.innerHTML = renderTabContent(activeTab);
+            }
+          });
+
+          body.addEventListener('change', ev => {
+            const el = ev.target;
+            if (el.matches('[data-set-quality]')) {
+              engine.setQuality(el.value);
+              toast(`Quality set to ${client.getQuality().shortLabel}.`);
+            } else if (el.matches('[data-sleep-select]')) {
+              engine.setSleepTimer(el.value);
+              const label = el.options[el.selectedIndex]?.text || el.value;
+              toast(el.value === 'off' ? 'Sleep timer cancelled.' : `Sleep timer set: ${label}.`);
+              announce(el.value === 'off' ? 'Sleep timer off' : `Sleep timer set to ${label}`);
+            } else if (el.matches('[data-rate-select]')) {
+              engine.setPlaybackRate(Number(el.value));
+            } else if (el.matches('[data-user-toggle]')) {
+              const key = el.dataset.userToggle;
+              prefs.setUser({ [key]: el.checked });
+              if (key === 'eqEnabled') {
+                body.querySelector('#settings-eq-grid')?.classList.toggle('is-disabled', !el.checked);
+              }
+            } else if (el.matches('[data-user-select]')) {
+              prefs.setUser({ [el.dataset.userSelect]: el.value });
+            } else if (el.matches('[data-device-toggle]')) {
+              prefs.setDevice({ [el.dataset.deviceToggle]: el.checked });
+            } else if (el.matches('[data-device-select]')) {
+              prefs.setDevice({ [el.dataset.deviceSelect]: el.value });
+            } else if (el.id === 'settings-sink-select') {
+              const label = el.options[el.selectedIndex]?.text || 'System Default';
+              engine.setOutputDevice(el.value, label);
+              toast(`Audio output switched to ${label}.`);
+            }
+          });
+
+          body.addEventListener('input', ev => {
+            const el = ev.target;
+            if (el.matches('[data-user-range]')) {
+              const key = el.dataset.userRange;
+              const val = Number(el.value);
+              const min = Number(el.min);
+              const max = Number(el.max);
+              el.style.setProperty('--range-pct', `${((val - min) / (max - min)) * 100}%`);
+              prefs.setUser({ [key]: val });
+              const out = body.querySelector(`[data-val-for="${key}"]`);
+              if (out) {
+                if (key === 'crossfadeSec') out.textContent = val > 0 ? `${val}s` : 'Off';
+                else if (key === 'balance') out.textContent = Math.abs(val) < 0.02 ? 'Center' : `${val > 0 ? 'R' : 'L'} ${Math.round(Math.abs(val) * 100)}%`;
+                else out.textContent = `${val > 0 ? '+' : ''}${val} dB`;
+              }
+            } else if (el.matches('[data-eq-band]')) {
+              const idx = Number(el.dataset.eqBand);
+              const val = Number(el.value);
+              const bands = prefs.getUser().eqBands.slice();
+              bands[idx] = val;
+              prefs.setUser({ eqEnabled: true, eqPreset: 'Custom', eqBands: bands });
+              const out = body.querySelector(`[data-eq-val="${idx}"]`);
+              if (out) out.textContent = val > 0 ? `+${val}` : String(val);
+              body.querySelector('#settings-eq-grid')?.classList.remove('is-disabled');
+              const eqToggle = body.querySelector('[data-user-toggle="eqEnabled"]');
+              if (eqToggle) eqToggle.checked = true;
+              body.querySelectorAll('[data-eq-preset]').forEach(b => b.classList.remove('active'));
+            }
+          });
+        }, { wide: true });
+      }
+
+      mountSettings();
     }
 
     function openMobileMoreModal() {
       const user = client.getSession()?.username || 'Listener';
       const qLabel = client.getQuality().shortLabel;
       const qCount = engine.getSnapshot().queue.length;
+      const isAdmin = ui.userProfile?.adminRole !== false;
       openModal(user, `
         <div class="modal-list">
           <button type="button" class="modal-option" data-mob-action="artists"><span>Artists</span><span>Browse</span></button>
           <button type="button" class="modal-option" data-mob-action="queue"><span>Up next queue</span><span>${qCount}</span></button>
-          <button type="button" class="modal-option" data-mob-action="quality"><span>Streaming quality</span><span>${esc(qLabel)}</span></button>
+          <button type="button" class="modal-option" data-mob-action="signal"><span>Signal Path &amp; Quality</span><span>${esc(qLabel)}</span></button>
+          <button type="button" class="modal-option" data-mob-action="settings"><span>Settings &amp; Equalizer</span><span>Audio &amp; Theme</span></button>
           <button type="button" class="modal-option" data-mob-action="shuffle"><span>Shuffle library</span><span>50 tracks</span></button>
-          <a class="modal-option" href="/admin" style="text-decoration:none"><span>Admin Dashboard</span><span>Server</span></a>
+          ${isAdmin ? '<a class="modal-option" href="/admin" style="text-decoration:none"><span>Admin Dashboard</span><span>Server</span></a>' : ''}
           <button type="button" class="modal-option" data-mob-action="signout" style="color:#fecaca"><span>Sign out</span><span>Account</span></button>
         </div>`, body => {
         body.addEventListener('click', ev => {
@@ -1336,7 +2223,8 @@
           closeModal();
           if (act === 'artists') showArtists();
           else if (act === 'queue') toggleQueueDrawer(true);
-          else if (act === 'quality') openQualityModal();
+          else if (act === 'signal') openSignalPathModal();
+          else if (act === 'settings') openSettingsModal('playback');
           else if (act === 'shuffle') triggerQuickShuffle();
           else if (act === 'signout') signOutUser();
         });
@@ -1419,8 +2307,22 @@
       renderPlayerChrome(engine.getSnapshot());
     }
 
+    async function hydrateUserProfile() {
+      const username = client.getSession()?.username || '';
+      if (username && prefs) prefs.setActiveUser(username);
+      if (typeof client.getUser !== 'function' || !username) return;
+      const prof = await client.getUser(username).catch(() => null);
+      if (!prof) return;
+      ui.userProfile = prof;
+      const adminLink = $('sidebar-admin-link');
+      if (adminLink) adminLink.hidden = prof.adminRole === false;
+      const immShare = $('imm-share');
+      if (immShare) immShare.hidden = prof.shareRole === false;
+    }
+
     async function enterApp() {
       showShell();
+      await hydrateUserProfile();
       const initialRoute = parseRouteHash(window.location.hash);
       await Promise.all([
         refreshSidebarPlaylists(),
@@ -1479,6 +2381,7 @@
       }
     });
 
+    $('btn-open-settings')?.addEventListener('click', () => openSettingsModal('playback'));
     $('btn-sign-out')?.addEventListener('click', signOutUser);
     $('btn-mobile-more')?.addEventListener('click', openMobileMoreModal);
 
@@ -1602,9 +2505,10 @@
         return;
       }
 
-      const playRadio = ev.target.closest('[data-play-radio]');
+      const playRadio = ev.target.closest('[data-play-radio-id]');
       if (playRadio) {
-        try { engine.playRadio(JSON.parse(playRadio.dataset.playRadio)); } catch { /* ignore */ }
+        const station = ui.radioStations.get(playRadio.dataset.playRadioId);
+        if (station) engine.playRadio(station);
         return;
       }
 
@@ -1636,7 +2540,25 @@
 
       const row = ev.target.closest('.track-row[data-song-idx]');
       if (row && ui.detailSongs.length) {
-        playTracksWithUndo(ui.detailSongs, Number(row.dataset.songIdx) || 0);
+        const idx = Number(row.dataset.songIdx) || 0;
+        const song = ui.detailSongs[idx];
+        const clickMode = prefs?.getUser?.().defaultTrackClick || 'playQueue';
+        if (clickMode === 'playNext' && song) {
+          engine.playNext(song);
+          toast(`Playing "${song.title}" next.`);
+        } else if (clickMode === 'enqueue' && song) {
+          engine.enqueue([song]);
+          toast(`Added "${song.title}" to queue.`);
+        } else if (clickMode === 'playKeep' && song) {
+          const snap = engine.getSnapshot();
+          if (!snap.queue.length) engine.playTracks([song], 0);
+          else {
+            engine.playNext(song);
+            engine.next(false);
+          }
+        } else {
+          playTracksWithUndo(ui.detailSongs, idx);
+        }
       }
     });
 
@@ -1685,7 +2607,9 @@
       const t = engine.getSnapshot().track;
       if (t) toggleStarSong(t.id, Boolean(t.starred));
     });
-    $('dock-quality')?.addEventListener('click', () => openQualityModal());
+    $('dock-quality')?.addEventListener('click', () => openSignalPathModal());
+    $('dock-sleep-pill')?.addEventListener('click', () => openSettingsModal('playback'));
+    $('dock-speed-pill')?.addEventListener('click', () => openSettingsModal('playback'));
 
     // Queue drawer
     function toggleQueueDrawer(forceState) {
@@ -1699,20 +2623,74 @@
     $('dock-queue-btn')?.addEventListener('click', () => toggleQueueDrawer());
     $('queue-close-btn')?.addEventListener('click', () => toggleQueueDrawer(false));
     $('queue-clear-btn')?.addEventListener('click', clearQueueWithUndo);
+    $('queue-save-btn')?.addEventListener('click', () => {
+      const ids = engine.getSnapshot().queue.map(t => t.id).filter(Boolean);
+      if (!ids.length) { toast('Queue is empty.'); return; }
+      openCreatePlaylistModal(ids);
+    });
+    $('queue-autoradio-toggle')?.addEventListener('change', ev => {
+      prefs?.setUser?.({ autoRadio: ev.target.checked });
+      toast(`Endless Auto-Radio ${ev.target.checked ? 'enabled' : 'paused'}.`);
+    });
+    doc.querySelectorAll('.queue-tab').forEach(tabBtn => {
+      tabBtn.addEventListener('click', () => {
+        ui.queueTab = tabBtn.dataset.queueTab || 'upnext';
+        doc.querySelectorAll('.queue-tab').forEach(b => {
+          const active = b === tabBtn;
+          b.classList.toggle('active', active);
+          b.setAttribute('aria-selected', String(active));
+        });
+        renderQueueList($('queue-drawer-list'), engine.getSnapshot());
+      });
+    });
     $('queue-drawer-backdrop')?.addEventListener('click', ev => {
       if (ev.target === $('queue-drawer-backdrop')) toggleQueueDrawer(false);
     });
 
     function bindQueueListClicks(el) {
       el?.addEventListener('click', ev => {
+        const up = ev.target.closest('[data-q-up]');
+        if (up) {
+          ev.stopPropagation();
+          const idx = Number(up.dataset.qUp);
+          engine.moveTrack(idx, idx - 1);
+          return;
+        }
+        const down = ev.target.closest('[data-q-down]');
+        if (down) {
+          ev.stopPropagation();
+          const idx = Number(down.dataset.qDown);
+          engine.moveTrack(idx, idx + 1);
+          return;
+        }
         const rm = ev.target.closest('[data-q-remove]');
         if (rm) { ev.stopPropagation(); engine.removeAt(Number(rm.dataset.qRemove)); return; }
+        const hPlay = ev.target.closest('[data-h-play]');
+        if (hPlay) {
+          const track = engine.getSnapshot().history?.[Number(hPlay.dataset.hPlay)];
+          if (track) engine.playTracks([track], 0);
+          return;
+        }
         const jump = ev.target.closest('[data-q-jump]');
         if (jump) engine.jumpTo(Number(jump.dataset.qJump));
       });
       el?.addEventListener('keydown', ev => {
-        if ((ev.key !== 'Enter' && ev.key !== ' ') || ev.target.closest('button')) return;
         const jump = ev.target.closest('[data-q-jump]');
+        if (jump && ev.altKey && (ev.key === 'ArrowUp' || ev.key === 'ArrowDown')) {
+          ev.preventDefault();
+          const idx = Number(jump.dataset.qJump);
+          const nextIdx = ev.key === 'ArrowUp' ? idx - 1 : idx + 1;
+          engine.moveTrack(idx, nextIdx);
+          return;
+        }
+        if ((ev.key !== 'Enter' && ev.key !== ' ') || ev.target.closest('button')) return;
+        const hPlay = ev.target.closest('[data-h-play]');
+        if (hPlay) {
+          ev.preventDefault();
+          const track = engine.getSnapshot().history?.[Number(hPlay.dataset.hPlay)];
+          if (track) engine.playTracks([track], 0);
+          return;
+        }
         if (jump) { ev.preventDefault(); engine.jumpTo(Number(jump.dataset.qJump)); }
       });
     }
@@ -1740,7 +2718,8 @@
     $('imm-next')?.addEventListener('click', () => engine.next());
     $('imm-shuffle')?.addEventListener('click', () => engine.toggleShuffle());
     $('imm-repeat')?.addEventListener('click', () => engine.cycleRepeat());
-    $('imm-quality')?.addEventListener('click', () => openQualityModal());
+    $('imm-quality')?.addEventListener('click', () => openSignalPathModal());
+    $('imm-codec-badge')?.addEventListener('click', () => openSignalPathModal());
     bindSeekSlider($('imm-seek'), $('imm-elapsed'), 'isSeekingImm');
     $('imm-heart')?.addEventListener('click', () => {
       const t = engine.getSnapshot().track;
@@ -1759,6 +2738,7 @@
       if (t) openAddToPlaylistModal(t.id);
     });
     $('imm-lyrics-panel')?.addEventListener('click', ev => {
+      if (prefs?.getUser?.().lyricsClickToSeek === false) return;
       const line = ev.target.closest('.lyric-line[data-lyric-time]');
       if (line) engine.seek(Number(line.dataset.lyricTime));
     });
@@ -1820,19 +2800,40 @@
 
       if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
 
+      // WCAG 2.1.4: allow listeners to disable single-key shortcuts cleanly
+      if (prefs?.getDevice?.().singleKeyShortcuts === false) return;
+
       if (ev.key === ' ') {
         if (ev.target?.closest?.('button, a, [role="button"]')) return;
         ev.preventDefault();
         engine.togglePlay();
+      } else if (ev.key === 'k' || ev.key === 'K') {
+        engine.togglePlay();
       } else if (ev.key === '/') {
         ev.preventDefault();
         $('global-search')?.focus();
+      } else if (ev.key === '?') {
+        ev.preventDefault();
+        openShortcutsModal();
+      } else if (ev.key === ',') {
+        ev.preventDefault();
+        openSettingsModal('playback');
+      } else if (ev.key === 'i' || ev.key === 'I') {
+        openSignalPathModal();
       } else if (ev.key === 'q' || ev.key === 'Q') {
         toggleQueueDrawer();
       } else if (ev.key === 'f' || ev.key === 'F') {
         setImmersiveOpen($('immersive-view').hidden);
       } else if (ev.key === 'm' || ev.key === 'M') {
         engine.toggleMute();
+      } else if (ev.key === 's' || ev.key === 'S') {
+        engine.toggleShuffle();
+      } else if (ev.key === 'r' || ev.key === 'R') {
+        engine.cycleRepeat();
+      } else if (ev.key === 'n' || ev.key === 'N') {
+        engine.next();
+      } else if (ev.key === 'p' || ev.key === 'P') {
+        engine.prev();
       } else if (ev.key === 'l' || ev.key === 'L') {
         const t = engine.getSnapshot().track;
         if (t) toggleStarSong(t.id, Boolean(t.starred));
@@ -1866,6 +2867,11 @@
           () => bootSession(),
         );
       }
+    }
+
+    // Register PWA Service Worker (shell cache only, strict bypass for /rest/* and /api/*)
+    if (typeof navigator !== 'undefined' && navigator.serviceWorker && typeof navigator.serviceWorker.register === 'function') {
+      navigator.serviceWorker.register('/player/sw.js', { scope: '/player' }).catch(() => {});
     }
 
     bootSession();

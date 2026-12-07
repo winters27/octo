@@ -8,24 +8,35 @@ import vm from 'node:vm';
 
 const here = rel => new URL(rel, import.meta.url);
 const read = rel => readFileSync(here(rel), 'utf8');
+const prefsSrc = read('../prefs.js');
+const dspSrc = read('../dsp.js');
 const subsonicSrc = read('../subsonic.js');
 const engineSrc = read('../engine.js');
 const appSrc = read('../app.js');
 const indexHtml = read('../index.html');
 const playerCss = read('../player.css');
+const manifestSrc = read('../manifest.webmanifest');
+const swSrc = read('../sw.js');
 
 const sandbox = {
   window: {},
   TextEncoder,
   URLSearchParams,
+  Float32Array,
   setTimeout,
   clearTimeout,
+  setInterval,
+  clearInterval,
 };
 vm.createContext(sandbox);
+vm.runInContext(prefsSrc, sandbox);
+vm.runInContext(dspSrc, sandbox);
 vm.runInContext(subsonicSrc, sandbox);
 vm.runInContext(engineSrc, sandbox);
 vm.runInContext(appSrc, sandbox);
 
+const Prefs = sandbox.window.OctoPlayerPrefs;
+const Dsp = sandbox.window.OctoPlayerDsp;
 const Sub = sandbox.window.OctoSubsonic;
 const Eng = sandbox.window.OctoPlayerEngine;
 const App = sandbox.window.OctoWebPlayer;
@@ -387,4 +398,260 @@ test('engine handles transcoded timeOffset seeking, playNonce race, non-destruct
   assert.equal(eng.getSnapshot().queue.length, 0);
   eng.restoreQueueState(snapBeforeClear);
   assert.equal(eng.getSnapshot().queue.length, 3);
+});
+
+test('layered prefs store isolates device vs per-user settings, clamps ranges, and supports reset/restore', () => {
+  const map = new Map();
+  const storage = {
+    getItem: k => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, v),
+    removeItem: k => map.delete(k),
+  };
+  const events = [];
+  const store = Prefs.createPrefsStore({ storage, username: 'alice' });
+  store.subscribe(ev => events.push(ev.scope));
+
+  store.setDevice({ theme: 'oled', density: 'compact', singleKeyShortcuts: false });
+  store.setUser({ crossfadeSec: 99, replayGainMode: 'smart', playbackRate: 5, eqBands: [20, -20, 0, 0, 0, 0, 0, 0, 0, 0] });
+
+  assert.equal(store.getDevice().theme, 'oled');
+  assert.equal(store.getDevice().singleKeyShortcuts, false);
+  assert.equal(store.getUser().crossfadeSec, 12);
+  assert.equal(store.getUser().playbackRate, 2.0);
+  assert.equal(store.getUser().eqBands[0], 12);
+  assert.equal(store.getUser().eqBands[1], -12);
+
+  // Switching to bob keeps device theme/density, but isolates bob's user prefs
+  store.setActiveUser('bob');
+  assert.equal(store.getDevice().theme, 'oled');
+  assert.equal(store.getUser().crossfadeSec, 0);
+  assert.equal(store.getUser().replayGainMode, 'off');
+
+  // Switching back to alice restores her saved user prefs
+  store.setActiveUser('alice');
+  assert.equal(store.getUser().crossfadeSec, 12);
+  assert.equal(store.getUser().replayGainMode, 'smart');
+
+  // Reset + restore device settings cleanly
+  const prev = store.resetDevice();
+  assert.equal(store.getDevice().theme, 'dark');
+  store.restoreDevice(prev);
+  assert.equal(store.getDevice().theme, 'oled');
+  assert.ok(events.includes('device') && events.includes('user'));
+});
+
+test('DSP math covers native bypass, ReplayGain peak guard, equal-power crossfade, Album Gapless, and Signal Path', () => {
+  assert.equal(Dsp.isDspNeeded(Prefs.DEFAULT_USER, Prefs.DEFAULT_DEVICE), false);
+  assert.equal(Dsp.isDspNeeded({ ...Prefs.DEFAULT_USER, eqEnabled: true }, Prefs.DEFAULT_DEVICE), true);
+  assert.equal(Dsp.isDspNeeded({ ...Prefs.DEFAULT_USER, replayGainMode: 'smart' }, Prefs.DEFAULT_DEVICE), true);
+
+  // ReplayGain Smart chooses albumGain for sequential album playback and trackGain otherwise
+  const flacTrack = {
+    id: 't1',
+    title: 'Opening',
+    suffix: 'flac',
+    bitDepth: 24,
+    samplingRate: 96000,
+    channelCount: 2,
+    bitRate: 2800,
+    size: 42 * 1024 * 1024,
+    replayGain: { trackGain: -6.0, albumGain: -3.0, trackPeak: 0.9, albumPeak: 0.95 },
+  };
+  const rgAlbum = Dsp.computeReplayGain(flacTrack, 'smart', { isSequentialAlbum: true });
+  assert.equal(rgAlbum.source, 'album');
+  assert.ok(Math.abs(rgAlbum.appliedDb - (-3.0)) < 0.05);
+
+  const rgTrack = Dsp.computeReplayGain(flacTrack, 'smart', { isSequentialAlbum: false });
+  assert.equal(rgTrack.source, 'track');
+  assert.ok(Math.abs(rgTrack.appliedDb - (-6.0)) < 0.05);
+
+  // Positive gain with peak guard prevents clipping (> 0.99)
+  const quietTrack = { replayGain: { trackGain: 8.0, trackPeak: 0.85 } };
+  const rgGuarded = Dsp.computeReplayGain(quietTrack, 'track', {}, { rgPreventClipping: true });
+  assert.equal(rgGuarded.clipped, true);
+  assert.ok(rgGuarded.linear * 0.85 <= 0.9901);
+
+  // Untagged track falls back to rgUntaggedPreampDb (-4 dB default)
+  const untagged = Dsp.computeReplayGain({ id: 'u1' }, 'smart', {});
+  assert.equal(untagged.source, 'untagged');
+  assert.ok(Math.abs(untagged.appliedDb - (-4.0)) < 0.05);
+
+  // EQ auto-headroom attenuates positive boosts by 0.7x peak band
+  assert.equal(Dsp.computeEqHeadroomDb([0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), 0);
+  assert.ok(Math.abs(Dsp.computeEqHeadroomDb([6, 2, 0, -4, 0, 0, 0, 0, 0, 0]) - (-4.2)) < 0.001);
+
+  // Equal-power crossfade maintains constant power sin^2 + cos^2 == 1
+  const fadeIn = Dsp.computeEqualPowerCurve(64, true);
+  const fadeOut = Dsp.computeEqualPowerCurve(64, false);
+  for (let i = 0; i < 64; i += 1) {
+    assert.ok(Math.abs((fadeIn[i] ** 2) + (fadeOut[i] ** 2) - 1.0) < 1e-5);
+  }
+
+  // Smart Album Gapless detects consecutive album tracks and respects shuffle
+  const tr1 = { albumId: 'a1', discNumber: 1, track: 3 };
+  const tr2 = { albumId: 'a1', discNumber: 1, track: 4 };
+  const trOther = { albumId: 'a2', discNumber: 1, track: 4 };
+  assert.equal(Dsp.isConsecutiveAlbumTrack(tr1, tr2, { shuffle: false, albumGapless: true }), true);
+  assert.equal(Dsp.isConsecutiveAlbumTrack(tr1, tr2, { shuffle: true, albumGapless: true }), false);
+  assert.equal(Dsp.isConsecutiveAlbumTrack(tr1, trOther, { shuffle: false, albumGapless: true }), false);
+
+  // Signal Path reports Lossless when direct FLAC + no DSP, Enhanced when DSP active
+  const spLossless = Dsp.buildSignalPath({
+    track: flacTrack,
+    streamSpec: { isTranscoded: false, format: 'raw' },
+    quality: { key: 'original', shortLabel: 'Original' },
+    dspActive: false,
+    outputSampleRate: 48000,
+  });
+  assert.equal(spLossless.status, 'lossless');
+  assert.equal(spLossless.nodes.length, 4);
+  assert.match(spLossless.nodes[3].detail, /resampled from 96 kHz/);
+
+  const spEnhanced = Dsp.buildSignalPath({
+    track: flacTrack,
+    streamSpec: { isTranscoded: false, format: 'raw' },
+    quality: { key: 'original', shortLabel: 'Original' },
+    dspActive: true,
+    replayGain: rgAlbum,
+    userPrefs: { eqEnabled: true, eqPreset: 'Vocal' },
+  });
+  assert.equal(spEnhanced.status, 'enhanced');
+  assert.match(spEnhanced.nodes[2].detail, /10-Band EQ \(Vocal\)/);
+});
+
+test('dual-deck engine supports moveTrack, playbackRate, sleep timer, Auto-Radio, detached radio, and split onTick', async () => {
+  const makeAudio = () => {
+    const map = new Map();
+    return {
+      src: '', paused: true, volume: 1, muted: false, currentTime: 0, duration: 200, playbackRate: 1,
+      addEventListener(type, fn) { if (!map.has(type)) map.set(type, []); map.get(type).push(fn); },
+      removeEventListener() {},
+      removeAttribute(a) { if (a === 'src') this.src = ''; },
+      emit(type) { for (const fn of [...(map.get(type) || [])]) fn(); },
+      load() {},
+      play() { this.paused = false; this.emit('play'); return Promise.resolve(); },
+      pause() { this.paused = true; this.emit('pause'); },
+    };
+  };
+
+  const deckA = makeAudio();
+  const deckB = makeAudio();
+  const radioAudio = makeAudio();
+  const prefs = Prefs.createPrefsStore();
+  let changeCount = 0;
+  let tickCount = 0;
+
+  const client = {
+    isSignedIn: () => true,
+    getQuality: () => ({ key: 'original', shortLabel: 'Original', format: 'raw', maxBitRate: 0 }),
+    streamUrl: id => `/rest/stream?id=${id}`,
+    coverArtUrl: id => `/rest/getCoverArt?id=${id}`,
+    getSimilarSongs2: async () => [{ id: 'sim-1', title: 'Similar Song', duration: 190 }],
+    savePlayQueueByIndex: () => Promise.resolve(),
+    scrobble: () => Promise.resolve(),
+  };
+
+  const eng = Eng.createEngine({
+    audio: deckA,
+    audioB: deckB,
+    radioAudio,
+    client,
+    prefs,
+    onChange: () => { changeCount += 1; },
+    onTick: () => { tickCount += 1; },
+  });
+
+  eng.playTracks([
+    { id: 't1', title: 'One', duration: 200, albumId: 'alb1', track: 1 },
+    { id: 't2', title: 'Two', duration: 200, albumId: 'alb1', track: 2 },
+    { id: 't3', title: 'Three', duration: 200, albumId: 'alb1', track: 3 },
+  ], 0);
+
+  // Reorder tracks and keep current index accurate
+  eng.moveTrack(0, 2);
+  assert.deepEqual([...eng.getSnapshot().queue.map(t => t.id)], ['t2', 't3', 't1']);
+  assert.equal(eng.getSnapshot().index, 2);
+
+  // Playback speed keeps pitch and applies to decks
+  eng.setPlaybackRate(1.5);
+  assert.equal(eng.getSnapshot().playbackRate, 1.5);
+  assert.equal(deckA.playbackRate, 1.5);
+  assert.equal(deckA.preservesPitch, true);
+
+  // timeupdate fires fast-path onTick without triggering structural onChange
+  const changesBeforeTick = changeCount;
+  deckA.currentTime = 12;
+  deckA.emit('timeupdate');
+  assert.equal(tickCount, 1);
+  assert.equal(changeCount, changesBeforeTick);
+
+  // Sleep timer End of Track stops playback cleanly at ended instead of advancing
+  eng.setSleepTimer('endOfTrack');
+  assert.equal(eng.getSnapshot().sleepMode, 'endOfTrack');
+  deckA.emit('ended');
+  assert.equal(eng.getSnapshot().sleepMode, 'off');
+  assert.equal(deckA.paused, true);
+
+  // Detached radio uses radioAudio, leaving deckA clean
+  eng.playRadio({ id: 'r1', name: 'Jazz FM', streamUrl: '/radio/jazz' });
+  assert.equal(radioAudio.src, '/radio/jazz');
+  assert.equal(deckA.src, '');
+  assert.equal(eng.getSnapshot().activeRadio.name, 'Jazz FM');
+
+  // Auto-Radio appends similar songs when reaching the last track
+  eng.playTracks([{ id: 'seed-1', title: 'Seed', duration: 180 }], 0);
+  await new Promise(r => setTimeout(r, 15));
+  assert.ok(eng.getSnapshot().queue.some(t => t.id === 'sim-1' && t.autoRadio === true));
+});
+
+test('subsonic avoids lossy-to-lossy transcoding and PWA manifest + SW obey zero-external-URL policy', () => {
+  const client = Sub.createClient({
+    codecCaps: { opus: true, ogg: true, flac: true, aac: true, mp3: true, wav: true },
+  });
+  client.setQuality('opus-192');
+
+  // A 128 kbps MP3 is already playable and <= 192 kbps: serve direct without double-lossy transcoding
+  const directMp3 = client.resolveStream({ id: 'm1', suffix: 'mp3', bitRate: 128 });
+  assert.equal(directMp3.isTranscoded, false);
+
+  // A 320 kbps MP3 exceeds 192 kbps preset: transcode to Opus 192k
+  const transcodedMp3 = client.resolveStream({ id: 'm2', suffix: 'mp3', bitRate: 320 });
+  assert.equal(transcodedMp3.isTranscoded, true);
+  assert.equal(transcodedMp3.format, 'opus');
+
+  // Manifest JSON & SW rules
+  const manifest = JSON.parse(manifestSrc);
+  assert.equal(manifest.start_url, '/player/');
+  assert.equal(manifest.scope, '/player');
+  assert.equal(manifest.display, 'standalone');
+  assert.match(swSrc, /\/rest\//);
+  assert.match(swSrc, /\/api\//);
+  assert.match(swSrc, /\/radio\//);
+  assert.match(swSrc, /\/share\//);
+
+  // HTML wires all 5 scripts, dual-deck + radio audio elements, PWA manifest, skip-link, sr-announcer
+  assert.match(indexHtml, /href="\/player\/manifest\.webmanifest"/);
+  assert.match(indexHtml, /id="audio-el"[^>]*crossorigin="anonymous"/);
+  assert.match(indexHtml, /id="audio-deck-b"[^>]*crossorigin="anonymous"/);
+  assert.match(indexHtml, /id="audio-radio"/);
+  assert.match(indexHtml, /src="\/player\/prefs\.js"/);
+  assert.match(indexHtml, /src="\/player\/dsp\.js"/);
+  assert.match(indexHtml, /class="skip-link"/);
+  assert.match(indexHtml, /id="sr-announcer"/);
+  assert.match(indexHtml, /id="btn-open-settings"/);
+
+  // Zero external HTTP(S) URLs anywhere in player assets
+  for (const [name, src] of [
+    ['index.html', indexHtml],
+    ['player.css', playerCss],
+    ['prefs.js', prefsSrc],
+    ['dsp.js', dspSrc],
+    ['subsonic.js', subsonicSrc],
+    ['engine.js', engineSrc],
+    ['app.js', appSrc],
+    ['manifest.webmanifest', manifestSrc],
+    ['sw.js', swSrc],
+  ]) {
+    assert.doesNotMatch(src, /https?:\/\//, `${name} must not contain external URLs`);
+  }
 });

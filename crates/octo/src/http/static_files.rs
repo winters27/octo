@@ -717,6 +717,12 @@ pub fn serve(asset: &StaticAsset, method: &Method, headers: &HeaderMap) -> Respo
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(asset.content_type));
     h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    if asset.url_path == "/player/sw.js" {
+        h.insert(
+            header::HeaderName::from_static("service-worker-allowed"),
+            HeaderValue::from_static("/player"),
+        );
+    }
     if let Some(e) = encoding {
         h.insert(header::CONTENT_ENCODING, HeaderValue::from_static(e.name()));
     }
