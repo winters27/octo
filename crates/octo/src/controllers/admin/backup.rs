@@ -55,13 +55,13 @@ fn require_recent_admin_sign_in(
     state: &AppState,
     headers: &HeaderMap,
     caller: Option<&AdminCaller>,
-) -> Result<(), Response> {
+) -> Result<(), Box<Response>> {
     match caller.map(|c| c.kind) {
         Some(AdminCallerKind::SignInOff) => Ok(()),
-        Some(AdminCallerKind::Recovery) => Err(error_json(
+        Some(AdminCallerKind::Recovery) => Err(Box::new(error_json(
             StatusCode::FORBIDDEN,
             "Sign in with your admin account to download or restore backups.",
-        )),
+        ))),
         Some(AdminCallerKind::Dashboard) => {
             let token = request_cookie(headers, BROWSE_COOKIE_NAME)
                 .filter(|c| !c.is_empty())
@@ -72,19 +72,19 @@ fn require_recent_admin_sign_in(
             {
                 Ok(())
             } else {
-                Err(object_result(
+                Err(Box::new(object_result(
                     StatusCode::FORBIDDEN,
                     &json!({
                         "code": "reauth_required",
                         "error": "Please sign in again before downloading or restoring a backup (sign-in must be within the last 15 minutes).",
                     }),
-                ))
+                )))
             }
         }
-        _ => Err(error_json(
+        _ => Err(Box::new(error_json(
             StatusCode::FORBIDDEN,
             "Sign in with your admin account to download or restore backups.",
-        )),
+        ))),
     }
 }
 
@@ -124,7 +124,7 @@ async fn download(
 ) -> Response {
     let caller_ref = caller.as_ref().map(|Extension(c)| c);
     if let Err(refused) = require_recent_admin_sign_in(&state, &headers, caller_ref) {
-        return refused;
+        return *refused;
     }
     let req: DownloadRequest = match serde_json::from_slice(&body) {
         Ok(req) => req,
@@ -165,7 +165,7 @@ async fn download(
 async fn read_backup_multipart(
     state: &AppState,
     request: Request,
-) -> Result<(Vec<u8>, String, Option<AdminCaller>), Response> {
+) -> Result<(Vec<u8>, String, Option<AdminCaller>), Box<Response>> {
     let caller = request.extensions().get::<AdminCaller>().cloned();
     require_recent_admin_sign_in(state, request.headers(), caller.as_ref())?;
 
@@ -176,19 +176,19 @@ async fn read_backup_multipart(
         .and_then(|v| v.split(';').next())
         .is_some_and(|media| media.trim().eq_ignore_ascii_case("multipart/form-data"));
     if !is_multipart {
-        return Err(error_json(
+        return Err(Box::new(error_json(
             StatusCode::BAD_REQUEST,
             "Send a multipart form with 'file' and 'passphrase' fields.",
-        ));
+        )));
     }
 
     let mut form = match axum::extract::Multipart::from_request(request, state).await {
         Ok(form) => form,
         Err(_) => {
-            return Err(error_json(
+            return Err(Box::new(error_json(
                 StatusCode::BAD_REQUEST,
                 "Could not read the uploaded backup form.",
-            ));
+            )));
         }
     };
 
@@ -200,10 +200,10 @@ async fn read_backup_multipart(
             Ok(Some(field)) => field,
             Ok(None) => break,
             Err(_) => {
-                return Err(error_json(
+                return Err(Box::new(error_json(
                     StatusCode::BAD_REQUEST,
                     "Could not read the uploaded backup form.",
-                ));
+                )));
             }
         };
         let Some(name) = field.name() else {
@@ -213,10 +213,10 @@ async fn read_backup_multipart(
             let bytes = match field.bytes().await {
                 Ok(b) => b.to_vec(),
                 Err(_) => {
-                    return Err(error_json(
+                    return Err(Box::new(error_json(
                         StatusCode::BAD_REQUEST,
                         "Could not read the uploaded backup file.",
-                    ));
+                    )));
                 }
             };
             file_bytes = Some(bytes);
@@ -224,10 +224,10 @@ async fn read_backup_multipart(
             let text = match field.text().await {
                 Ok(t) => t,
                 Err(_) => {
-                    return Err(error_json(
+                    return Err(Box::new(error_json(
                         StatusCode::BAD_REQUEST,
                         "Could not read the backup passphrase.",
-                    ));
+                    )));
                 }
             };
             passphrase = Some(text);
@@ -235,13 +235,16 @@ async fn read_backup_multipart(
     }
 
     let Some(bytes) = file_bytes.filter(|b| !b.is_empty()) else {
-        return Err(error_json(StatusCode::BAD_REQUEST, "Choose a backup file first."));
+        return Err(Box::new(error_json(
+            StatusCode::BAD_REQUEST,
+            "Choose a backup file first.",
+        )));
     };
     let Some(passphrase) = passphrase.filter(|p| !p.is_empty()) else {
-        return Err(error_json(
+        return Err(Box::new(error_json(
             StatusCode::BAD_REQUEST,
             "Enter the backup passphrase.",
-        ));
+        )));
     };
 
     Ok((bytes, passphrase, caller))
@@ -252,7 +255,7 @@ async fn read_backup_multipart(
 async fn restore_preview(State(state): State<AppState>, request: Request) -> Response {
     let (bytes, passphrase, _caller) = match read_backup_multipart(&state, request).await {
         Ok(parsed) => parsed,
-        Err(refused) => return refused,
+        Err(refused) => return *refused,
     };
     match state.backup.preview_restore(bytes, passphrase).await {
         Ok(preview) => ok(&preview),
@@ -265,7 +268,7 @@ async fn restore_preview(State(state): State<AppState>, request: Request) -> Res
 async fn restore_stage(State(state): State<AppState>, request: Request) -> Response {
     let (bytes, passphrase, caller) = match read_backup_multipart(&state, request).await {
         Ok(parsed) => parsed,
-        Err(refused) => return refused,
+        Err(refused) => return *refused,
     };
     match state.backup.stage_restore(bytes, passphrase).await {
         Ok(staged) => {

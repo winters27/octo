@@ -428,8 +428,8 @@ fn scrypt_block_mix(b: &[u32], out: &mut [u32], r: usize) {
 fn scrypt_romix(b_bytes: &mut [u8], n: usize, r: usize) {
     let words_per_block = 32 * r;
     let mut x = vec![0u32; words_per_block];
-    for (word, bytes) in x.iter_mut().zip(b_bytes.chunks_exact(4)) {
-        *word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    for (word, bytes) in x.iter_mut().zip(b_bytes.as_chunks::<4>().0) {
+        *word = u32::from_le_bytes(*bytes);
     }
 
     let mut v = vec![0u32; n * words_per_block];
@@ -454,8 +454,8 @@ fn scrypt_romix(b_bytes: &mut [u8], n: usize, r: usize) {
         std::mem::swap(&mut x, &mut y);
     }
 
-    for (word, bytes) in x.iter().zip(b_bytes.chunks_exact_mut(4)) {
-        bytes.copy_from_slice(&word.to_le_bytes());
+    for (word, bytes) in x.iter().zip(b_bytes.as_chunks_mut::<4>().0) {
+        *bytes = word.to_le_bytes();
     }
 }
 
