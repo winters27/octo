@@ -2075,45 +2075,45 @@ fn extract_youtube_files(files: &[(String, Vec<u8>)]) -> Result<MigrationBundle,
                     }
                 }
             }
-        } else if lower.ends_with(".csv") || lower.ends_with(".txt") || lower.ends_with(".json") {
-            if let Ok(lists) = ImportFileReader::read(name, bytes) {
-                let is_likes = lower.contains("library-songs") || lower.contains("liked");
-                for list in lists {
-                    let mut indices = Vec::with_capacity(list.tracks.len());
-                    for t in list.tracks {
-                        let (artist, title) = clean_youtube_track(&t.title, &t.artist);
-                        let idx = b.intern_track(SourceTrack {
-                            title,
-                            artist,
-                            album: t.album,
-                            duration_secs: t.seconds,
-                            isrc: t.isrc,
-                            ..Default::default()
-                        });
-                        if is_likes {
-                            b.bundle.annotations.push(SourceAnnotation {
-                                username: None,
-                                track_idx: idx,
-                                starred: true,
-                                starred_utc: None,
-                                rating: 0,
-                                play_count: 0,
-                                last_played_utc: None,
-                            });
-                        }
-                        indices.push(idx);
-                    }
-                    if !indices.is_empty() {
-                        b.bundle.playlists.push(SourcePlaylist {
-                            source_playlist_id: format!("ytfile-{}", b.bundle.playlists.len()),
-                            owner_username: None,
-                            name: list.name,
-                            comment: "Imported from YouTube Music export".to_string(),
-                            public: false,
-                            smart_rules: None,
-                            track_indices: indices,
+        } else if (lower.ends_with(".csv") || lower.ends_with(".txt") || lower.ends_with(".json"))
+            && let Ok(lists) = ImportFileReader::read(name, bytes)
+        {
+            let is_likes = lower.contains("library-songs") || lower.contains("liked");
+            for list in lists {
+                let mut indices = Vec::with_capacity(list.tracks.len());
+                for t in list.tracks {
+                    let (artist, title) = clean_youtube_track(&t.title, &t.artist);
+                    let idx = b.intern_track(SourceTrack {
+                        title,
+                        artist,
+                        album: t.album,
+                        duration_secs: t.seconds,
+                        isrc: t.isrc,
+                        ..Default::default()
+                    });
+                    if is_likes {
+                        b.bundle.annotations.push(SourceAnnotation {
+                            username: None,
+                            track_idx: idx,
+                            starred: true,
+                            starred_utc: None,
+                            rating: 0,
+                            play_count: 0,
+                            last_played_utc: None,
                         });
                     }
+                    indices.push(idx);
+                }
+                if !indices.is_empty() {
+                    b.bundle.playlists.push(SourcePlaylist {
+                        source_playlist_id: format!("ytfile-{}", b.bundle.playlists.len()),
+                        owner_username: None,
+                        name: list.name,
+                        comment: "Imported from YouTube Music export".to_string(),
+                        public: false,
+                        smart_rules: None,
+                        track_indices: indices,
+                    });
                 }
             }
         }
@@ -2140,32 +2140,32 @@ fn extract_apple_files(files: &[(String, Vec<u8>)]) -> Result<MigrationBundle, M
         if lower.ends_with(".xml") || lower.ends_with(".plist") {
             let text = String::from_utf8_lossy(bytes);
             parse_itunes_library_xml(&text, &mut b);
-        } else if lower.ends_with(".csv") || lower.ends_with(".txt") || lower.ends_with(".json") {
-            if let Ok(lists) = ImportFileReader::read(name, bytes) {
-                for list in lists {
-                    let mut indices = Vec::with_capacity(list.tracks.len());
-                    for t in list.tracks {
-                        let idx = b.intern_track(SourceTrack {
-                            title: clean_streaming_title(&t.title),
-                            artist: t.artist,
-                            album: t.album,
-                            duration_secs: t.seconds,
-                            isrc: t.isrc,
-                            ..Default::default()
-                        });
-                        indices.push(idx);
-                    }
-                    if !indices.is_empty() {
-                        b.bundle.playlists.push(SourcePlaylist {
-                            source_playlist_id: format!("am-{}", b.bundle.playlists.len()),
-                            owner_username: None,
-                            name: list.name,
-                            comment: "Imported from Apple Music".to_string(),
-                            public: false,
-                            smart_rules: None,
-                            track_indices: indices,
-                        });
-                    }
+        } else if (lower.ends_with(".csv") || lower.ends_with(".txt") || lower.ends_with(".json"))
+            && let Ok(lists) = ImportFileReader::read(name, bytes)
+        {
+            for list in lists {
+                let mut indices = Vec::with_capacity(list.tracks.len());
+                for t in list.tracks {
+                    let idx = b.intern_track(SourceTrack {
+                        title: clean_streaming_title(&t.title),
+                        artist: t.artist,
+                        album: t.album,
+                        duration_secs: t.seconds,
+                        isrc: t.isrc,
+                        ..Default::default()
+                    });
+                    indices.push(idx);
+                }
+                if !indices.is_empty() {
+                    b.bundle.playlists.push(SourcePlaylist {
+                        source_playlist_id: format!("am-{}", b.bundle.playlists.len()),
+                        owner_username: None,
+                        name: list.name,
+                        comment: "Imported from Apple Music".to_string(),
+                        public: false,
+                        smart_rules: None,
+                        track_indices: indices,
+                    });
                 }
             }
         }
@@ -2180,7 +2180,7 @@ fn extract_apple_files(files: &[(String, Vec<u8>)]) -> Result<MigrationBundle, M
 }
 
 /// Fast, zero-dependency parser for Apple Music / iTunes `Library.xml` plist files.
-pub fn parse_itunes_library_xml(xml: &str, b: &mut BundleBuilder) {
+fn parse_itunes_library_xml(xml: &str, b: &mut BundleBuilder) {
     let mut track_id_map: HashMap<String, usize> = HashMap::new();
 
     // Parse <key>Tracks</key><dict> ... </dict> by tracking nested <dict> / </dict> depth so

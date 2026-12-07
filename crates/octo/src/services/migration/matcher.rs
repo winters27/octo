@@ -343,16 +343,16 @@ impl MigrationLibraryIndex {
         }
 
         // Pass 1: Exact Path / Suffix Path / Basename + Duration (+/- 2s)
-        if let Some(raw_path) = tr.file_path.as_deref().filter(|s| !s.trim().is_empty()) {
-            if let Some(slot) = self.pass1_file(raw_path, tr, norm_roots, learned_prefix, prefix_override) {
-                return TrackMatch {
-                    track_idx: tr.local_idx,
-                    tier: MatchTier::ExactFile,
-                    matched_song_id: Some(self.rows[slot as usize].id.clone()),
-                    score: 1.0,
-                    candidates: Vec::new(),
-                };
-            }
+        if let Some(raw_path) = tr.file_path.as_deref().filter(|s| !s.trim().is_empty())
+            && let Some(slot) = self.pass1_file(raw_path, tr, norm_roots, learned_prefix, prefix_override)
+        {
+            return TrackMatch {
+                track_idx: tr.local_idx,
+                tier: MatchTier::ExactFile,
+                matched_song_id: Some(self.rows[slot as usize].id.clone()),
+                score: 1.0,
+                candidates: Vec::new(),
+            };
         }
 
         let clean_title = clean_streaming_title(&tr.title);

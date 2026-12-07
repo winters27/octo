@@ -56,13 +56,13 @@ pub fn clean_youtube_track(raw_title: &str, raw_artist: &str) -> (String, String
     if let Some((left, right)) = split_dash_pair(&title_clean) {
         let left_trim = left.trim();
         let right_trim = right.trim();
-        if !left_trim.is_empty() && !right_trim.is_empty() {
-            if artist_clean.is_empty()
+        if !left_trim.is_empty()
+            && !right_trim.is_empty()
+            && (artist_clean.is_empty()
                 || left_trim.eq_ignore_ascii_case(&artist_clean)
-                || looks_like_label_or_fan_channel(&artist_clean)
-            {
-                return (left_trim.to_string(), clean_streaming_title(right_trim));
-            }
+                || looks_like_label_or_fan_channel(&artist_clean))
+        {
+            return (left_trim.to_string(), clean_streaming_title(right_trim));
         }
     }
     (artist_clean, title_clean)

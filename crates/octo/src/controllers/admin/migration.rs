@@ -38,15 +38,15 @@ impl Drop for MigrationBusyGuard {
     }
 }
 
-fn acquire_migration_guard() -> Result<MigrationBusyGuard, Response> {
+fn acquire_migration_guard() -> Result<MigrationBusyGuard, Box<Response>> {
     if MIGRATION_RUNNING
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
-        return Err(error_json(
+        return Err(Box::new(error_json(
             StatusCode::CONFLICT,
             "A migration is already in progress. Wait for it to finish before starting another.",
-        ));
+        )));
     }
     Ok(MigrationBusyGuard)
 }
@@ -124,7 +124,7 @@ async fn run_migration(
     }
     let _guard = match acquire_migration_guard() {
         Ok(g) => g,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
 
     let opts: MigrationOptions = match serde_json::from_slice(&body) {
@@ -245,7 +245,7 @@ async fn run_universal_route(
     }
     let _guard = match acquire_migration_guard() {
         Ok(g) => g,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let req: UniversalRunRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,

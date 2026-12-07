@@ -475,6 +475,13 @@ impl UserDataService {
         self.store.list_pending_favorites(username).await
     }
 
+    pub async fn list_pending_favorite_states(
+        &self,
+        username: &str,
+    ) -> Result<HashMap<String, (Option<String>, i32)>, UserDataError> {
+        self.store.list_pending_favorite_states(username).await
+    }
+
     pub async fn bind_external_track(
         &self,
         ext_id: &str,

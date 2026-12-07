@@ -2183,6 +2183,41 @@ impl UserDataStore {
         Ok(rows)
     }
 
+    /// Returns all pending favorite/rating states for `username` keyed by `ext_id`, including
+    /// unstarred entries that still carry a 1-5 rating, so `getSong` and `getPlaylist` reflect
+    /// `userRating` immediately while `getStarred` continues to show only starred rows.
+    pub async fn list_pending_favorite_states(
+        &self,
+        username: &str,
+    ) -> Result<HashMap<String, (Option<String>, i32)>, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(HashMap::new());
+        }
+        let store = self.ensure_open().await?;
+        let username = username.trim().to_string();
+        let map = store
+            .read(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT ext_id, starred, rating, starred_utc
+                     FROM pending_favorite
+                     WHERE username = ?1",
+                )?;
+                let mut out = HashMap::new();
+                let mut rows = stmt.query([&username])?;
+                while let Some(r) = rows.next()? {
+                    let ext_id: String = r.get(0)?;
+                    let starred: i32 = r.get(1)?;
+                    let rating: i32 = r.get(2)?;
+                    let starred_utc: String = r.get(3)?;
+                    let starred_opt = if starred != 0 { Some(starred_utc) } else { None };
+                    out.insert(ext_id, (starred_opt, rating));
+                }
+                Ok(out)
+            })
+            .await?;
+        Ok(map)
+    }
+
     /// Atomically promotes an unbound `external_track` to an owned `library.db` `song.id`:
     /// upgrades matching `playlist_track` rows in place (deduplicating any playlist that
     /// already holds `song_id`), bumps `playlist.updated_utc`, and promotes matching

@@ -665,12 +665,10 @@ impl LibraryServer {
             let (starred, rating) = match principal.username() {
                 Some(u) => self
                     .user_data
-                    .list_pending_favorites(u)
+                    .list_pending_favorite_states(u)
                     .await
                     .unwrap_or_default()
-                    .into_iter()
-                    .find(|p| p.track.ext_id == ext.ext_id)
-                    .map(|p| (Some(p.starred_utc), p.rating))
+                    .remove(&ext.ext_id)
                     .unwrap_or((None, 0)),
                 None => (None, 0),
             };
@@ -1264,15 +1262,12 @@ impl LibraryServer {
                     let local_by_id: HashMap<String, SongItem> =
                         local_songs.into_iter().map(|s| (s.id.clone(), s)).collect();
 
-                    let pending_map: HashMap<String, (String, i32)> = match principal.username() {
+                    let pending_map: HashMap<String, (Option<String>, i32)> = match principal.username() {
                         Some(u) => self
                             .user_data
-                            .list_pending_favorites(u)
+                            .list_pending_favorite_states(u)
                             .await
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|p| (p.track.ext_id, (p.starred_utc, p.rating)))
-                            .collect(),
+                            .unwrap_or_default(),
                         None => HashMap::new(),
                     };
 
@@ -1285,10 +1280,8 @@ impl LibraryServer {
                                 ordered.push(local.clone());
                                 continue;
                             }
-                            let (starred, rating) = pending_map
-                                .get(&ext.ext_id)
-                                .map(|(ts, r)| (Some(ts.clone()), *r))
-                                .unwrap_or((None, 0));
+                            let (starred, rating) =
+                                pending_map.get(&ext.ext_id).cloned().unwrap_or((None, 0));
                             ordered.push(self.external_track_to_song_item(ext, starred, rating));
                         } else if let Some(local) = local_by_id.get(raw_id) {
                             ordered.push(local.clone());
@@ -1308,24 +1301,19 @@ impl LibraryServer {
                         .get_external_tracks_by_ids(&pl.song_ids)
                         .await
                         .unwrap_or_default();
-                    let pending_map: HashMap<String, (String, i32)> = match principal.username() {
+                    let pending_map: HashMap<String, (Option<String>, i32)> = match principal.username() {
                         Some(u) => self
                             .user_data
-                            .list_pending_favorites(u)
+                            .list_pending_favorite_states(u)
                             .await
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|p| (p.track.ext_id, (p.starred_utc, p.rating)))
-                            .collect(),
+                            .unwrap_or_default(),
                         None => HashMap::new(),
                     };
                     let mut ordered = Vec::new();
                     for raw_id in &pl.song_ids {
                         if let Some(ext) = ext_map.get(raw_id) {
-                            let (starred, rating) = pending_map
-                                .get(&ext.ext_id)
-                                .map(|(ts, r)| (Some(ts.clone()), *r))
-                                .unwrap_or((None, 0));
+                            let (starred, rating) =
+                                pending_map.get(&ext.ext_id).cloned().unwrap_or((None, 0));
                             ordered.push(self.external_track_to_song_item(ext, starred, rating));
                         }
                     }

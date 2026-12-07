@@ -4709,14 +4709,24 @@ impl AppState {
                 async move {
                     let mut scan_rx = rec_own.scan_notice().subscribe();
                     loop {
+                        #[allow(
+                            clippy::disallowed_methods,
+                            reason = "background migration reconciler wake does not cross a write-gate root"
+                        )]
+                        let scan_changed = scan_rx.changed();
+                        #[allow(
+                            clippy::disallowed_methods,
+                            reason = "background migration reconciler wake does not cross a write-gate root"
+                        )]
+                        let trickle_ready = trickle_reconcile.notified();
                         tokio::select! {
                             () = stopping.cancelled() => break,
-                            res = scan_rx.changed() => {
+                            res = scan_changed => {
                                 if res.is_err() {
                                     break;
                                 }
                             }
-                            () = trickle_reconcile.notified() => {}
+                            () = trickle_ready => {}
                         }
                         tokio::select! {
                             () = stopping.cancelled() => break,
