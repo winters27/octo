@@ -270,8 +270,10 @@ pub async fn run_multi_db_crash_and_scope(seed: u64, steps: usize) {
                         granted.push(1);
                     }
                     let cap = if rng.gen_bool(1, 3) { 128 } else { 0 };
-                    let mut roles = UserRoles::default();
-                    roles.max_bit_rate = cap;
+                    let roles = UserRoles {
+                        max_bit_rate: cap,
+                        ..Default::default()
+                    };
                     let created = cluster
                         .accounts
                         .create_user(CreateUserInput {
@@ -317,8 +319,10 @@ pub async fn run_multi_db_crash_and_scope(seed: u64, steps: usize) {
                     if new_libs.is_empty() && rng.gen_bool(3, 4) {
                         new_libs.push(1);
                     }
-                    let mut roles = UserRoles::default();
-                    roles.max_bit_rate = new_cap;
+                    let roles = UserRoles {
+                        max_bit_rate: new_cap,
+                        ..Default::default()
+                    };
                     cluster
                         .accounts
                         .update_user_by_id(
