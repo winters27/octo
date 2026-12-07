@@ -506,3 +506,92 @@ async fn accounts_db_and_key_round_trip_through_encrypted_backup_and_restore() {
     ));
     reopened.close().await;
 }
+
+#[tokio::test]
+async fn empty_library_grants_fail_closed_and_deleting_sole_library_never_grants_library_one() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let svc = AccountService::new(dir.path(), Clock::system());
+    svc.bootstrap_owner("owner", "OwnerPass123", None, None)
+        .await
+        .expect("bootstrap");
+
+    // 1. Creating a restricted account with empty library_ids must persist [] (never default to [1]).
+    let kid = svc
+        .create_user(CreateUserInput {
+            username: "kid".to_string(),
+            password: "KidPassword1".to_string(),
+            display_name: "Kid".to_string(),
+            email: String::new(),
+            is_admin: false,
+            roles: UserRoles::default(),
+            library_ids: Vec::new(),
+        })
+        .await
+        .expect("create kid");
+    assert!(
+        kid.library_ids.is_empty(),
+        "empty create must fail closed: {:?}",
+        kid.library_ids
+    );
+
+    // 2. Grant only personal library 2 (explicitly excluding shared library 1).
+    let granted = svc
+        .update_user_by_id(
+            &kid.id,
+            UpdateUserInput {
+                library_ids: Some(vec![2]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("grant lib 2");
+    assert_eq!(granted.summary.library_ids, vec![2]);
+
+    // 3. Explicit revocation to Some(vec![]) must persist [] (never silently grant library 1).
+    let revoked = svc
+        .update_user_by_id(
+            &kid.id,
+            UpdateUserInput {
+                library_ids: Some(vec![]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("revoke all libs");
+    assert!(
+        revoked.summary.library_ids.is_empty(),
+        "explicit revocation must fail closed: {:?}",
+        revoked.summary.library_ids
+    );
+    let reloaded = svc
+        .get_user_by_id(&kid.id)
+        .await
+        .expect("reload")
+        .expect("exists");
+    assert!(reloaded.library_ids.is_empty());
+
+    // 4. Grant library 2 again, then delete library 2 globally: kid must fail closed with []!
+    svc.update_user_by_id(
+        &kid.id,
+        UpdateUserInput {
+            library_ids: Some(vec![2]),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("re-grant lib 2");
+    svc.remove_library_grant_from_all_users(2)
+        .await
+        .expect("remove lib 2 globally");
+    let after_del = svc
+        .get_user_by_id(&kid.id)
+        .await
+        .expect("reload after lib delete")
+        .expect("exists");
+    assert!(
+        after_del.library_ids.is_empty(),
+        "deleting sole library must never escalate user into library 1: {:?}",
+        after_del.library_ids
+    );
+    svc.close().await;
+}

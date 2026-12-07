@@ -737,9 +737,6 @@ fn normalize_library_ids(ids: &[i64]) -> Vec<i64> {
     let mut out: Vec<i64> = ids.iter().copied().filter(|id| *id > 0).collect();
     out.sort_unstable();
     out.dedup();
-    if out.is_empty() {
-        out.push(1);
-    }
     out
 }
 
@@ -815,7 +812,9 @@ fn hydrate_user_relations(conn: &Connection, user: &mut UserRecord) -> rusqlite:
     let libs: Vec<i64> = stmt
         .query_map(params![user.uk], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    user.library_ids = if libs.is_empty() { vec![1] } else { libs };
+    // Preserve empty library_ids verbatim (fail-closed) so revoking or deleting a restricted
+    // user's sole library never silently escalates them into shared library 1.
+    user.library_ids = libs;
 
     let key_count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM api_key WHERE uk = ?1 AND revoked_utc IS NULL",

@@ -161,7 +161,7 @@ async fn seed_initial_cluster(
 /// linearizability oracle.
 pub async fn run_multi_db_crash_and_scope(seed: u64, steps: usize) {
     let mut rng = SplitMix64::new(seed ^ 0x1111_2222_3333_4444);
-    let mut trace = TraceLog::new("multi", seed);
+    let mut trace = TraceLog::new("multi", seed).with_steps(steps);
     let tmp = make_temp_dir("multi", seed);
     let clock = DstClock::new(base_time());
     let mut cluster =

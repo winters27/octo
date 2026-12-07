@@ -85,6 +85,7 @@ impl SplitMix64 {
 pub struct TraceLog {
     scenario: &'static str,
     seed: u64,
+    steps_hint: Option<usize>,
     steps: Vec<String>,
 }
 
@@ -93,8 +94,14 @@ impl TraceLog {
         Self {
             scenario,
             seed,
+            steps_hint: None,
             steps: Vec::with_capacity(64),
         }
+    }
+
+    pub fn with_steps(mut self, steps: usize) -> Self {
+        self.steps_hint = Some(steps);
+        self
     }
 
     pub fn record(&mut self, msg: impl Into<String>) {
@@ -109,17 +116,22 @@ impl TraceLog {
         for (i, line) in self.steps.iter().enumerate() {
             history.push_str(&format!("  [{i:03}] {line}\n"));
         }
+        let steps_env = self
+            .steps_hint
+            .map(|n| format!("OCTO_DST_STEPS={n} "))
+            .unwrap_or_default();
         panic!(
             "\n=== OWN-SERVER DST INVARIANT VIOLATION ===\n\
              Scenario : {}\n\
              Seed     : {}\n\
              Reason   : {}\n\
-             Repro    : OCTO_DST_SEED={} OCTO_DST_SCENARIO={} cargo nextest run --test own_server_dst own_server_dst_marathon -- --ignored --nocapture\n\
+             Repro    : {}OCTO_DST_SEED={} OCTO_DST_SCENARIO={} cargo nextest run --test own_server_dst own_server_dst_marathon -- --ignored --nocapture\n\
              Trace:\n{}\
              ==========================================\n",
             self.scenario,
             self.seed,
             reason.as_ref(),
+            steps_env,
             self.seed,
             self.scenario,
             history
