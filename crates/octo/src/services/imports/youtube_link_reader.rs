@@ -688,7 +688,7 @@ mod tests {
         assert!(lm.to_string().contains("private"), "{lm}");
 
         assert!(
-            YouTubeLinkReader::parse_link("https://www.youtube.com/playlist?list=-PLleadingdash").is_none(),
+            YouTubeLinkReader::parse(Some("https://www.youtube.com/playlist?list=-PLleadingdash")).is_none(),
             "playlist ids starting with '-' must be rejected"
         );
 

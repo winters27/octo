@@ -396,7 +396,9 @@ fn an_imported_playlist_pin_survives_restore_resists_octo_auto_pick_and_yields_t
         Some("dQw4w9WgXcQ")
     );
 
-    // An explicit person choice ("Try another version") DOES override the imported pin.
+    // An explicit person choice ("Try another version") DOES override the imported pin, and a
+    // subsequent Play -> "Let Octo pick" -> playlist re-open keeps Octo's pick instead of snapping
+    // back to the imported video.
     registry
         .choose_stream_video(&id, choice("picked00001", 203))
         .expect("person choice stored");
@@ -404,6 +406,28 @@ fn an_imported_playlist_pin_survives_restore_resists_octo_auto_pick_and_yields_t
         registry.pick_for(&routing_of(&registry, &id)),
         PickState::Person(_)
     ));
+    start(&registry, &id);
+    assert_eq!(
+        routing_of(&registry, &id).you_tube_id.as_deref(),
+        Some("picked00001")
+    );
+    registry
+        .undo_stream_choice(&id, octo("octoAfterPerson"))
+        .expect("undo after person choice succeeds");
+    start(&registry, &id);
+    assert_eq!(
+        routing_of(&registry, &id).you_tube_id.as_deref(),
+        Some("octoAfterPerson")
+    );
+    let mut reopen_imported = song("Overdue", 203);
+    reopen_imported.you_tube_id = Some("dQw4w9WgXcQ".into());
+    reopen_imported.video_pick = SoulseekRouting::VIDEO_IMPORTED;
+    registry.register(reopen_imported);
+    assert_eq!(
+        routing_of(&registry, &id).you_tube_id.as_deref(),
+        Some("octoAfterPerson"),
+        "re-opening the playlist after Imported -> Person -> Let Octo pick must not revert"
+    );
 
     // Undoing ("Let Octo pick") directly on an imported pin switches song_video, next_video, and
     // apply_choice_at_start to Octo's pick, and stays undone even if the playlist re-registers

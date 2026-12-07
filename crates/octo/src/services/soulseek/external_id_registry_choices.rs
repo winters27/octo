@@ -297,15 +297,36 @@ impl ExternalIdRegistry {
         found
     }
 
+    /// True when `id` currently carries `VIDEO_IMPORTED` or its existing choice record already
+    /// carries `overrides_imported` (so `Imported -> Person -> Play -> Let Octo pick` preserves
+    /// the user's intent to stay off the imported playlist pin on future re-opens).
+    fn routing_overrides_imported(&self, id: &str) -> bool {
+        let Some((_, routing)) = self.registered(id) else {
+            return false;
+        };
+        let (is_imported, key) = {
+            let r = routing.lock();
+            (
+                r.video_pick == SoulseekRouting::VIDEO_IMPORTED,
+                StreamChoices::key_of(&r),
+            )
+        };
+        is_imported
+            || key
+                .and_then(|k| self.choices.record_for_key(&k))
+                .is_some_and(|rec| rec.overrides_imported)
+    }
+
     /// Stores `choice` as a person's choice of the song `id` names, for every id of the song.
     /// Answers the ids it reaches. The song's catalog length is kept on it: this routing's, else
     /// the one every routing of the song agrees on.
     pub fn choose_stream_video(&self, id: &str, choice: StreamChoice) -> Result<Vec<String>, ChooseError> {
+        let overrides_imported = self.routing_overrides_imported(id);
         self.store_choice(
             id,
             StreamChoice {
                 auto: false,
-                overrides_imported: false,
+                overrides_imported,
                 ..choice
             },
         )
@@ -315,9 +336,7 @@ impl ExternalIdRegistry {
     /// `octo` (Octo's own pick, found now) becomes its record. Routings still marked chosen take
     /// it at their next play's start.
     pub fn undo_stream_choice(&self, id: &str, octo: StreamChoice) -> Result<Vec<String>, ChooseError> {
-        let was_imported = self
-            .registered(id)
-            .is_some_and(|(_, routing)| routing.lock().video_pick == SoulseekRouting::VIDEO_IMPORTED);
+        let was_imported = self.routing_overrides_imported(id);
         let ids = self.store_choice(
             id,
             StreamChoice {
