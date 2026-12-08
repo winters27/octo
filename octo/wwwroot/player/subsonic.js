@@ -221,9 +221,11 @@
       if (Array.isArray(value)) {
         for (const item of value) {
           if (item !== undefined && item !== null && item !== '') {
-            search.append(key, String(item));
+            search.append(key, typeof item === 'object' ? JSON.stringify(item) : String(item));
           }
         }
+      } else if (typeof value === 'object') {
+        search.set(key, JSON.stringify(value));
       } else {
         search.set(key, String(value));
       }
@@ -232,8 +234,36 @@
     return `${prefix}/rest/${endpoint}?${search.toString()}`;
   }
 
-  function createClient({ fetchImpl, storage, baseOrigin = '', codecCaps = null } = {}) {
+  // Request bodies keep "" (it clears a field) and send objects as one JSON field each.
+  // Sign-in values never ride in a body: they stay in the signed query string.
+  const BODY_SKIP_KEYS = new Set(['u', 'p', 't', 's', 'apiKey', 'v', 'c', 'f']);
+  function encodeFormBody(params = {}) {
+    const out = new URLSearchParams();
+    for (const [key, value] of Object.entries(params || {})) {
+      if (value === undefined || value === null || BODY_SKIP_KEYS.has(key)) continue;
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          if (item === undefined || item === null) continue;
+          out.append(key, typeof item === 'object' ? JSON.stringify(item) : String(item));
+        }
+      } else if (typeof value === 'object') {
+        out.append(key, JSON.stringify(value));
+      } else {
+        out.append(key, String(value));
+      }
+    }
+    return out.toString();
+  }
+
+  // Lists and smart playlist previews move from GET to POST once their encoded rules pass this.
+  const RULES_GET_LIMIT = 2048;
+  const UPLOAD_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
+  const UPLOAD_TYPE_WORDS = "Octo can't read HEIC pictures. Choose a JPEG, PNG or WebP.";
+
+  function createClient({ fetchImpl, storage, baseOrigin = '', codecCaps = null, timers = null } = {}) {
     const doFetch = fetchImpl || (typeof fetch !== 'undefined' ? fetch.bind(globalThis) : null);
+    const startTimer = timers?.setTimeout || ((fn, ms) => setTimeout(fn, ms));
+    const stopTimer = timers?.clearTimeout || (id => clearTimeout(id));
     const caps = codecCaps || detectBrowserCodecs();
     let session = null;
     let qualityKey = 'original';
@@ -271,29 +301,151 @@
       return qualityByKey(qualityKey);
     }
 
-    async function call(endpoint, params = {}, customSession = null) {
+    // One request: the signed query always carries sign-in; a caller's signal and an optional
+    // timeout both end the fetch. A timeout throws `timedOut`, a caller's abort throws `aborted`.
+    async function send(endpoint, {
+      query = {},
+      body = null,
+      contentType = '',
+      method = 'GET',
+      customSession = null,
+      signal = null,
+      timeoutMs = 0,
+    } = {}) {
       const active = customSession || session;
       if (!active) {
         const err = new Error('Sign in to access your library.');
         err.code = 40;
         throw err;
       }
-      const url = buildRestUrl(baseOrigin, endpoint, active, params);
-      const res = await doFetch(url, { credentials: 'same-origin' });
+      const url = buildRestUrl(baseOrigin, endpoint, active, query);
+      const init = { credentials: 'same-origin' };
+      if (method !== 'GET') init.method = method;
+      if (body !== null) init.body = body;
+      if (contentType) init.headers = { 'Content-Type': contentType };
+      const Controller = typeof AbortController !== 'undefined' ? AbortController : null;
+      let controller = null;
+      let timer = null;
+      let timedOut = false;
+      let unlink = null;
+      if (Controller && (signal || timeoutMs > 0)) {
+        controller = new Controller();
+        if (signal) {
+          if (signal.aborted) controller.abort();
+          else {
+            const onAbort = () => controller.abort();
+            signal.addEventListener('abort', onAbort, { once: true });
+            unlink = () => signal.removeEventListener('abort', onAbort);
+          }
+        }
+        if (timeoutMs > 0) {
+          timer = startTimer(() => {
+            timedOut = true;
+            controller.abort();
+          }, timeoutMs);
+        }
+        init.signal = controller.signal;
+      }
+      let res;
+      let parsed;
+      try {
+        res = await doFetch(url, init);
+        parsed = res.ok ? await res.json().catch(err => {
+          if (controller?.signal.aborted) throw err;
+          return null;
+        }) : null;
+      } catch (cause) {
+        if (timedOut) {
+          const err = new Error('Octo took too long to answer.');
+          err.code = 0;
+          err.timedOut = true;
+          throw err;
+        }
+        if (signal?.aborted || controller?.signal.aborted) {
+          const err = new Error('Request cancelled.');
+          err.name = 'AbortError';
+          err.aborted = true;
+          throw err;
+        }
+        throw cause;
+      } finally {
+        if (timer !== null) stopTimer(timer);
+        if (unlink) unlink();
+      }
       if (!res.ok) {
         throw new Error(`Server returned HTTP ${res.status} for ${endpoint}.`);
       }
-      const body = await res.json().catch(() => null);
-      const env = body?.['subsonic-response'];
+      const env = parsed?.['subsonic-response'];
       if (!env) {
         throw new Error('Unexpected response from server.');
       }
       if (env.status !== 'ok') {
         const err = new Error(env.error?.message || 'Request failed.');
         err.code = env.error?.code || 0;
+        // Octo's own errors name what went wrong in octoCode; callers key on it, never on the words
+        err.octoCode = typeof env.error?.octoCode === 'string' ? env.error.octoCode : '';
+        err.octoPart = Number(env.error?.octoPart) || 0;
         throw err;
       }
       return env;
+    }
+
+    function call(endpoint, params = {}, customSession = null, opts = {}) {
+      return send(endpoint, {
+        query: params,
+        customSession,
+        signal: opts.signal || null,
+        timeoutMs: opts.timeoutMs || 0,
+      });
+    }
+
+    function post(endpoint, params = {}, opts = {}) {
+      return send(endpoint, {
+        method: 'POST',
+        body: encodeFormBody(params),
+        contentType: 'application/x-www-form-urlencoded;charset=UTF-8',
+        signal: opts.signal || null,
+        timeoutMs: opts.timeoutMs || 0,
+      });
+    }
+
+    // GET while the rules are short, POST once they would make a long address
+    function callRules(endpoint, params = {}, opts = {}) {
+      const rules = params.rules === undefined || params.rules === null ? '' : JSON.stringify(params.rules);
+      if (encodeURIComponent(rules).length > RULES_GET_LIMIT) return post(endpoint, params, opts);
+      return call(endpoint, params, null, opts);
+    }
+
+    // A picture goes as the raw body with its own image type and the signature in the query.
+    // With no picture (choosing a suggested cover) the body is empty and carries no type.
+    function upload(endpoint, params = {}, blob = null, opts = {}) {
+      if (blob) {
+        const type = String(blob.type || '').toLowerCase();
+        if (!UPLOAD_TYPES.includes(type)) {
+          const err = new Error(UPLOAD_TYPE_WORDS);
+          err.code = 10;
+          return Promise.reject(err);
+        }
+        return send(endpoint, {
+          method: 'POST',
+          query: params,
+          body: blob,
+          contentType: type,
+          signal: opts.signal || null,
+          timeoutMs: opts.timeoutMs || 0,
+        });
+      }
+      return send(endpoint, {
+        method: 'POST',
+        query: params,
+        signal: opts.signal || null,
+        timeoutMs: opts.timeoutMs || 0,
+      });
+    }
+
+    function restUrl(endpoint, params = {}) {
+      if (!session) return '';
+      return buildRestUrl(baseOrigin, endpoint, session, params);
     }
 
     async function signIn(creds) {
@@ -363,6 +515,10 @@
       signIn,
       signOut,
       call,
+      post,
+      callRules,
+      upload,
+      restUrl,
       coverArtUrl,
       streamUrl,
       downloadUrl,
@@ -371,9 +527,10 @@
 
       ping: () => call('ping'),
       tokenInfo: () => call('tokenInfo').then(e => e.tokenInfo || null),
-      getUser: username => call('getUser', username ? { username } : {}).then(e => e.user || null),
-      getOpenSubsonicExtensions: () =>
-        call('getOpenSubsonicExtensions').then(e => e.openSubsonicExtensions || []),
+      getUser: (username, opts = {}) =>
+        call('getUser', username ? { username } : {}, null, opts).then(e => e.user || null),
+      getOpenSubsonicExtensions: (opts = {}) =>
+        call('getOpenSubsonicExtensions', {}, null, opts).then(e => e.openSubsonicExtensions || []),
       getAlbumList2: (type = 'newest', size = 24, offset = 0) =>
         call('getAlbumList2', { type, size, offset }).then(e => e.albumList2?.album || []),
       getArtists: () =>
@@ -451,6 +608,9 @@
     randomSalt,
     buildAuthSession,
     buildRestUrl,
+    encodeFormBody,
+    RULES_GET_LIMIT,
+    UPLOAD_TYPES,
     qualityByKey,
     detectBrowserCodecs,
     resolveStreamSpec,
