@@ -214,3 +214,241 @@ fn schema_song(conn: &rusqlite::Connection, lib: i64, id: &str, path: &str, miss
     .unwrap();
     conn.last_insert_rowid()
 }
+
+#[tokio::test]
+async fn a_listed_folder_records_its_lyrics_and_a_cleared_record_is_filled_again() {
+    let kit = Kit::new().await;
+    kit.fs.write("A/1.flac", &song("One", "Al", "Ar", 1), 10);
+    kit.fs.write("A/1.lrc", "[00:01.00]One", 10);
+    kit.fs.write("B/2.flac", &song("Two", "Bl", "Ar", 1), 10);
+    kit.whole_pass().await;
+    let lyrics_of = |dir: &'static [u8]| {
+        kit.query_with(
+            "SELECT lyrics FROM folder WHERE rel_path = ?1",
+            dir.to_vec(),
+            |row| row.get::<_, Option<String>>(0),
+        )
+    };
+    assert_eq!(lyrics_of(b"A").await.as_deref(), Some(r#"["1"]"#));
+    assert_eq!(
+        lyrics_of(b"B").await.as_deref(),
+        Some("[]"),
+        "listed with none: known empty"
+    );
+    kit.store
+        .write(|tx| {
+            tx.execute("UPDATE folder SET lyrics = NULL", [])?;
+            Ok(())
+        })
+        .await
+        .expect("cleared");
+    kit.whole_pass().await;
+    assert_eq!(
+        lyrics_of(b"A").await.as_deref(),
+        Some(r#"["1"]"#),
+        "a NULL record is filled by the next listing though nothing on disk changed"
+    );
+    kit.close().await;
+}
+
+#[tokio::test]
+async fn a_songs_cover_version_follows_its_picture_and_not_its_tags() {
+    let kit = Kit::new().await;
+    let body = |title: &str, picture: &str| format!("{};pic={picture}", song(title, "Al", "Ar", 1));
+    let cover = || {
+        kit.query_with(
+            "SELECT cover_v FROM song WHERE rel_path = ?1",
+            b"A/1.flac".to_vec(),
+            |row| row.get::<_, Option<String>>(0),
+        )
+    };
+    kit.fs.write("A/1.flac", &body("One", "front-1"), 10);
+    kit.whole_pass().await;
+    let first = cover().await;
+    assert_eq!(
+        first,
+        cover_v::embedded(&[cover_v::PictureMark::of(b"front-1")]),
+        "its one picture's marks"
+    );
+    kit.fs.write("A/1.flac", &body("One (Live)", "front-1"), 20);
+    kit.whole_pass().await;
+    assert_eq!(cover().await, first, "a title edit keeps the version");
+    kit.fs.write("A/1.flac", &body("One (Live)", "front-2"), 30);
+    kit.whole_pass().await;
+    let second = cover().await;
+    assert!(second.is_some());
+    assert_ne!(second, first, "a new picture, a new version");
+    kit.fs.write("A/1.flac", &body("One (Live)", "unmarked"), 40);
+    kit.whole_pass().await;
+    let (size, mtime_ns): (i64, i64) = kit
+        .query_with(
+            "SELECT size, mtime_ns FROM song WHERE rel_path = ?1",
+            b"A/1.flac".to_vec(),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .await;
+    assert_eq!(
+        cover().await,
+        Some(cover_v::whole_file(
+            u64::try_from(size).expect("a size"),
+            mtime_ns
+        )),
+        "a picture the reader did not mark: the file's own size and time"
+    );
+    kit.fs.write("A/1.flac", &song("One (Live)", "Al", "Ar", 1), 50);
+    kit.whole_pass().await;
+    assert_eq!(cover().await, None, "no picture and no folder image: no version");
+    kit.close().await;
+}
+
+#[tokio::test]
+async fn an_album_version_follows_its_sidecar_and_its_pictures_but_not_their_tags() {
+    let kit = Kit::new().await;
+    kit.fs.write("A/1.flac", &song("One", "Al", "Ar", 1), 10);
+    kit.fs.write("A/2.flac", &song("Two", "Al", "Ar", 2), 10);
+    kit.fs.write("A/cover.jpg", "jpeg-a", 10);
+    kit.fs.write(
+        "B/1.flac",
+        &format!("{};pic=front-b", song("Uno", "Bl", "Ar", 1)),
+        10,
+    );
+    kit.whole_pass().await;
+    let folder_of = |dir: &'static [u8]| {
+        kit.query_with(
+            "SELECT cover_v FROM folder WHERE rel_path = ?1",
+            dir.to_vec(),
+            |row| row.get::<_, Option<String>>(0),
+        )
+    };
+    let song_of = |path: &'static [u8]| {
+        kit.query_with(
+            "SELECT cover_v FROM song WHERE rel_path = ?1",
+            path.to_vec(),
+            |row| row.get::<_, Option<String>>(0),
+        )
+    };
+    let album_of = |path: &'static [u8]| {
+        kit.query_with(
+            "SELECT a.cover_v FROM album a JOIN song s ON s.album_fk = a.ak WHERE s.rel_path = ?1",
+            path.to_vec(),
+            |row| row.get::<_, Option<String>>(0),
+        )
+    };
+    let a = folder_of(b"A")
+        .await
+        .expect("a folder with an image has a version");
+    assert_eq!(
+        song_of(b"A/1.flac").await.as_deref(),
+        Some(a.as_str()),
+        "a song without a picture shows its folder's"
+    );
+    assert_eq!(folder_of(b"B").await, None, "no image, no sidecar version");
+    let album_a = album_of(b"A/1.flac")
+        .await
+        .expect("an album with a sidecar has a version");
+    assert_eq!(Some(album_a.clone()), cover_v::album([a.as_str()]));
+    let embedded_b = cover_v::embedded(&[cover_v::PictureMark::of(b"front-b")]).expect("a picture");
+    let album_b = album_of(b"B/1.flac")
+        .await
+        .expect("an album of embedded pictures has a version");
+    assert_eq!(Some(album_b.clone()), cover_v::album([embedded_b.as_str()]));
+
+    let reads = kit.extractor.reads();
+    kit.fs.write("A/folder.jpg", "jpeg-other", 20);
+    kit.whole_pass().await;
+    assert_eq!(
+        folder_of(b"A").await.as_deref(),
+        Some(a.as_str()),
+        "cover.jpg still ranks first"
+    );
+    kit.fs.write("A/cover.jpg", "jpeg-a2", 30);
+    kit.whole_pass().await;
+    let a2 = folder_of(b"A").await.expect("still an image");
+    assert_ne!(a2, a, "a new cover.jpg, a new sidecar version");
+    assert_eq!(song_of(b"A/2.flac").await.as_deref(), Some(a2.as_str()));
+    assert_eq!(album_of(b"A/1.flac").await, cover_v::album([a2.as_str()]));
+    assert_eq!(kit.extractor.reads(), reads, "a sidecar change reads no song");
+
+    kit.fs.write(
+        "B/1.flac",
+        &format!("{};pic=front-b", song("Uno (Live)", "Bl", "Ar", 1)),
+        40,
+    );
+    kit.whole_pass().await;
+    assert_eq!(
+        album_of(b"B/1.flac").await.as_deref(),
+        Some(album_b.as_str()),
+        "a title edit keeps it"
+    );
+    kit.fs.write(
+        "B/1.flac",
+        &format!("{};pic=front-b2", song("Uno (Live)", "Bl", "Ar", 1)),
+        50,
+    );
+    kit.whole_pass().await;
+    assert_ne!(
+        album_of(b"B/1.flac").await.as_deref(),
+        Some(album_b.as_str()),
+        "a new picture changes it"
+    );
+    kit.close().await;
+}
+
+#[tokio::test]
+async fn versions_an_older_store_left_empty_are_filled_by_the_next_pass_without_a_read() {
+    let kit = Kit::new().await;
+    kit.fs.write(
+        "A/1.flac",
+        &format!("{};pic=front-1", song("One", "Al", "Ar", 1)),
+        10,
+    );
+    kit.fs.write("A/2.flac", &song("Two", "Al", "Ar", 2), 10);
+    kit.fs.write("A/cover.jpg", "jpeg-a", 10);
+    kit.whole_pass().await;
+    let version_of = |sql: &'static str, key: &'static [u8]| {
+        kit.query_with(sql, key.to_vec(), |row| row.get::<_, Option<String>>(0))
+    };
+    let song_sql = "SELECT cover_v FROM song WHERE rel_path = ?1";
+    let sidecar = version_of("SELECT cover_v FROM folder WHERE rel_path = ?1", b"A")
+        .await
+        .expect("a sidecar version");
+    kit.store
+        .write(|tx| {
+            tx.execute_batch(
+                "UPDATE song SET cover_v = NULL; UPDATE album SET cover_v = NULL; UPDATE folder SET cover_v = NULL;",
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("emptied as a store from before the column");
+    let reads = kit.extractor.reads();
+    kit.whole_pass().await;
+    assert_eq!(kit.extractor.reads(), reads, "no file is read again");
+    assert_eq!(
+        version_of(song_sql, b"A/2.flac").await.as_deref(),
+        Some(sidecar.as_str())
+    );
+    let (size, mtime_ns): (i64, i64) = kit
+        .query_with(
+            "SELECT size, mtime_ns FROM song WHERE rel_path = ?1",
+            b"A/1.flac".to_vec(),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .await;
+    let whole = cover_v::whole_file(u64::try_from(size).expect("a size"), mtime_ns);
+    assert_eq!(
+        version_of(song_sql, b"A/1.flac").await.as_deref(),
+        Some(whole.as_str()),
+        "a song with a picture is versioned from its stored stat until its file is read again"
+    );
+    assert_eq!(
+        version_of(
+            "SELECT a.cover_v FROM album a JOIN song s ON s.album_fk = a.ak WHERE s.rel_path = ?1",
+            b"A/1.flac",
+        )
+        .await,
+        cover_v::album([sidecar.as_str(), whole.as_str()]),
+        "the album is versioned again from its filled parts"
+    );
+    kit.close().await;
+}

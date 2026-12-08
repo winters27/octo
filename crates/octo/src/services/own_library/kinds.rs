@@ -159,6 +159,15 @@ named! {
 }
 
 named! {
+    /// Why a song is missing: its file went from the music folder, or Octo moved it to the trash.
+    /// A missing song with neither (`NULL`) went before the store recorded why.
+    MissingKind {
+        Gone = "gone",
+        Trashed = "trashed",
+    }
+}
+
+named! {
     /// The reports the store keeps, the last 50 of each.
     ReportKind {
         Parity = "parity",

@@ -14,17 +14,19 @@ use octo_library::read::{AlbumSong, DeriveInput, ErrorClass, RawRead, ReadError}
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
+use super::cover_v;
 use super::error::LibraryError;
 use super::facts_sql::{
     ALBUM_FACT_COLUMNS, SONG_FACT_COLUMNS, album_fact_values, assignments_sql, columns_sql, placeholders_sql,
     song_fact_values, song_facts_from_row,
 };
 use super::id_authority::{self, IdKind};
-use super::kinds::{CreatedSource, IdOrigin, ReadErrorKind, Taint};
+use super::id_moves;
+use super::kinds::{CreatedSource, IdOrigin, MissingKind, ReadErrorKind, Taint};
 use super::meta::{self, LibraryRow};
 use super::scanner::{AlbumDates, ReadFile, ReaderSet};
 use super::seam_types::{FsStat, to_stored};
-use super::walk::FolderSeen;
+use super::walk::{FolderSeen, SidecarSeen};
 
 /// What a write does to a row's taint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +68,7 @@ const FILE_COLUMNS: &[&str] = &[
     "read_error",
     "read_error_kind",
     "missing_since",
+    "missing_kind",
     "claim_released",
     "updated_utc",
 ];
@@ -96,6 +99,7 @@ fn file_values(file: &ReadFile, folder_fk: i64) -> Vec<Value> {
         Value::Text(file.stored.raw.clone()),
         Value::Integer(i64::from(file.stored.raw_cut)),
         file.stored.raw_lyrics.clone().map_or(Value::Null, Value::Text),
+        Value::Null,
         Value::Null,
         Value::Null,
         Value::Null,
@@ -158,7 +162,7 @@ fn folder_of(conn: &Connection, library: &LibraryRow, path: &LibPath) -> Result<
     ensure_folder(conn, library, &path.parent().unwrap_or_else(LibPath::root))
 }
 
-/// A listed folder's time and images.
+/// A listed folder's time, images and sidecar lyric stems.
 pub fn update_folder(
     conn: &Connection,
     library: &LibraryRow,
@@ -167,11 +171,101 @@ pub fn update_folder(
 ) -> Result<(), LibraryError> {
     let fk = ensure_folder(conn, library, dir)?;
     let images = serde_json::to_string(&seen.images).expect("names serialize");
+    let lyrics = serde_json::to_string(&seen.lyrics).expect("names serialize");
     conn.execute(
-        "UPDATE folder SET mtime_ns = ?1, images = ?2 WHERE fk = ?3
-           AND (mtime_ns != ?1 OR images != ?2)",
-        params![seen.mtime_ns, images, fk],
+        "UPDATE folder SET mtime_ns = ?1, images = ?2, lyrics = ?4 WHERE fk = ?3
+           AND (mtime_ns != ?1 OR images != ?2 OR lyrics IS NOT ?4)",
+        params![seen.mtime_ns, images, fk, lyrics],
     )?;
+    set_folder_cover(conn, fk, &seen.sidecar)?;
+    Ok(())
+}
+
+/// A folder's stored sidecar version.
+fn folder_cover(conn: &Connection, fk: i64) -> Result<Option<String>, LibraryError> {
+    Ok(conn
+        .prepare_cached("SELECT cover_v FROM folder WHERE fk = ?1")?
+        .query_row([fk], |row| row.get::<_, Option<String>>(0))
+        .optional()?
+        .flatten())
+}
+
+/// A song's version from a fresh read: its embedded pictures' when it has any, else its folder's
+/// sidecar version. A read taken from the store carries no picture marks, so a song with pictures
+/// keeps the version it holds.
+fn write_song_cover(conn: &Connection, sk: i64, file: &ReadFile, folder_fk: i64) -> Result<(), LibraryError> {
+    let version = if file.raw.has_picture {
+        if file.reused {
+            return Ok(());
+        }
+        cover_v::of_read(&file.raw, file.stat.size, file.stat.mtime_ns)
+    } else {
+        folder_cover(conn, folder_fk)?
+    };
+    conn.prepare_cached("UPDATE song SET cover_v = ?1 WHERE sk = ?2 AND cover_v IS NOT ?1")?
+        .execute(params![version, sk])?;
+    Ok(())
+}
+
+/// The folder takes its sidecar version as the listing read it; its present songs without
+/// pictures follow it, its present songs with pictures and no version are versioned by their
+/// stored stat, and the albums of those songs are versioned again.
+fn set_folder_cover(conn: &Connection, fk: i64, sidecar: &SidecarSeen) -> Result<(), LibraryError> {
+    let mut changed = 0;
+    if let SidecarSeen::Read(version) = sidecar {
+        changed += conn
+            .prepare_cached("UPDATE folder SET cover_v = ?1 WHERE fk = ?2 AND cover_v IS NOT ?1")?
+            .execute(params![version, fk])?;
+    }
+    let version = folder_cover(conn, fk)?;
+    changed += conn
+        .prepare_cached(
+            "UPDATE song SET cover_v = ?1 WHERE folder_fk = ?2 AND rel_path IS NOT NULL
+               AND has_cover_art IS NOT 1 AND cover_v IS NOT ?1",
+        )?
+        .execute(params![version, fk])?;
+    let unversioned: Vec<(i64, i64, i64)> = conn
+        .prepare_cached(
+            "SELECT sk, size, mtime_ns FROM song WHERE folder_fk = ?1 AND rel_path IS NOT NULL
+               AND has_cover_art = 1 AND cover_v IS NULL",
+        )?
+        .query_map([fk], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (sk, size, mtime_ns) in &unversioned {
+        let version = cover_v::whole_file(u64::try_from(*size).unwrap_or(0), *mtime_ns);
+        conn.prepare_cached("UPDATE song SET cover_v = ?1 WHERE sk = ?2")?
+            .execute(params![version, sk])?;
+    }
+    if changed + unversioned.len() == 0 {
+        return Ok(());
+    }
+    let albums: Vec<i64> = conn
+        .prepare_cached(
+            "SELECT DISTINCT album_fk FROM song WHERE folder_fk = ?1 AND rel_path IS NOT NULL
+               AND album_fk IS NOT NULL",
+        )?
+        .query_map([fk], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for ak in albums {
+        set_album_cover(conn, ak)?;
+    }
+    Ok(())
+}
+
+/// The album's version over the distinct versions of its present songs and of their folders.
+fn set_album_cover(conn: &Connection, ak: i64) -> Result<(), LibraryError> {
+    let parts: Vec<Option<String>> = conn
+        .prepare_cached(
+            "SELECT cover_v FROM song WHERE album_fk = ?1 AND rel_path IS NOT NULL
+             UNION
+             SELECT f.cover_v FROM folder f JOIN song s ON s.folder_fk = f.fk
+              WHERE s.album_fk = ?1 AND s.rel_path IS NOT NULL",
+        )?
+        .query_map([ak], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let version = cover_v::album(parts.iter().flatten().map(String::as_str));
+    conn.prepare_cached("UPDATE album SET cover_v = ?1 WHERE ak = ?2 AND cover_v IS NOT ?1")?
+        .execute(params![version, ak])?;
     Ok(())
 }
 
@@ -250,6 +344,7 @@ pub fn insert_song(
     );
     conn.execute(&sql, params_from_iter(values))?;
     let sk = conn.last_insert_rowid();
+    write_song_cover(conn, sk, file, folder_fk)?;
     write_links(conn, sk, &file.facts, new.now_ms)?;
     Ok(sk)
 }
@@ -285,6 +380,7 @@ pub fn take_file(
     if conn.execute(&sql, params_from_iter(values))? == 0 {
         return Err(LibraryError::Changed);
     }
+    write_song_cover(conn, sk, file, folder_fk)?;
     write_links(conn, sk, &file.facts, now_ms)
 }
 
@@ -312,7 +408,8 @@ pub fn move_row(
     let folder_fk = folder_of(conn, &library, to)?;
     conn.execute(
         "UPDATE song SET rel_path = ?1, last_rel_path = ?1, folder_fk = ?2, dev = ?3, ino = ?4,
-             size = ?5, mtime_ns = ?6, ctime_ns = ?7, missing_since = NULL, claim_released = 0
+             size = ?5, mtime_ns = ?6, ctime_ns = ?7, missing_since = NULL, missing_kind = NULL,
+             claim_released = 0
          WHERE sk = ?8",
         params![
             to.as_bytes(),
@@ -368,8 +465,30 @@ pub fn move_row(
 /// row's library, path, stat, read, facts, taint and links and keeps its id, birth and creation;
 /// the young row goes and its id becomes an alias of the old one.
 pub fn merge_young(conn: &Connection, young: i64, old: i64, now_ms: i64) -> Result<(), LibraryError> {
+    merge_young_inner(conn, young, old, None, now_ms)
+}
+
+/// `merge_young`, and the merge is also queued in `id_merge` under `origin` so user data
+/// recorded against the young id follows it.
+pub fn merge_young_with(
+    conn: &Connection,
+    young: i64,
+    old: i64,
+    origin: &str,
+    now_ms: i64,
+) -> Result<(), LibraryError> {
+    merge_young_inner(conn, young, old, Some(origin), now_ms)
+}
+
+fn merge_young_inner(
+    conn: &Connection,
+    young: i64,
+    old: i64,
+    origin: Option<&str>,
+    now_ms: i64,
+) -> Result<(), LibraryError> {
     let (facts, _, _, _) = song_with_links(conn, young)?;
-    let mut columns: Vec<&str> = vec!["lib", "album_fk", "taint", "taint_pass"];
+    let mut columns: Vec<&str> = vec!["lib", "album_fk", "taint", "taint_pass", "cover_v"];
     columns.extend_from_slice(FILE_COLUMNS);
     columns.extend_from_slice(SONG_FACT_COLUMNS);
     let list = columns_sql(&columns);
@@ -383,7 +502,12 @@ pub fn merge_young(conn: &Connection, young: i64, old: i64, now_ms: i64) -> Resu
         [young],
     )?;
     // The young row goes first, which frees its path for the old row.
-    id_authority::merge_into(conn, IdKind::Song, young, old)?;
+    match origin {
+        Some(origin) => id_moves::merge_song(conn, young, old, origin, now_ms)?,
+        None => {
+            id_authority::merge_into(conn, IdKind::Song, young, old)?;
+        }
+    }
     let changed = conn.execute(
         &format!("UPDATE song SET ({list}) = (SELECT {list} FROM temp.young_copy) WHERE sk = ?1"),
         [old],
@@ -421,7 +545,7 @@ pub fn record_read_error(
     let changed = conn.execute(
         "UPDATE song SET rel_path = ?1, last_rel_path = ?1, folder_fk = ?2, dev = ?3, ino = ?4,
              size = ?5, mtime_ns = ?6, ctime_ns = ?7, read_at = ?8, read_error = ?9,
-             read_error_kind = ?10, missing_since = NULL, claim_released = 0
+             read_error_kind = ?10, missing_since = NULL, missing_kind = NULL, claim_released = 0
          WHERE sk = ?11",
         params![
             path.as_bytes(),
@@ -453,12 +577,23 @@ pub fn note_transient(conn: &Connection, sk: i64, error: &ReadError) -> Result<(
     Ok(())
 }
 
-/// The row goes missing; it keeps its path in `last_rel_path` and its claim on it.
+/// The row goes missing because its file went; it keeps its path in `last_rel_path` and its
+/// claim on it.
 pub fn mark_missing(conn: &Connection, sk: i64, now_ms: i64) -> Result<(), LibraryError> {
+    mark_missing_as(conn, sk, now_ms, MissingKind::Gone)
+}
+
+/// The row goes missing for `kind`; it keeps its path in `last_rel_path` and its claim on it.
+pub fn mark_missing_as(
+    conn: &Connection,
+    sk: i64,
+    now_ms: i64,
+    kind: MissingKind,
+) -> Result<(), LibraryError> {
     conn.execute(
-        "UPDATE song SET rel_path = NULL, missing_since = ?1, claim_released = 0
-         WHERE sk = ?2 AND rel_path IS NOT NULL",
-        params![now_ms, sk],
+        "UPDATE song SET rel_path = NULL, missing_since = ?1, missing_kind = ?2, claim_released = 0
+         WHERE sk = ?3 AND rel_path IS NOT NULL",
+        params![now_ms, kind, sk],
     )?;
     Ok(())
 }
@@ -606,9 +741,17 @@ pub fn write_links(conn: &Connection, sk: i64, facts: &SongFacts, now_ms: i64) -
     Ok(())
 }
 
-/// The artist row of a credit, by its id (an alias names its row); facts kept current.
+/// The artist row a credit names.
+struct Found {
+    key: i64,
+}
+
+/// The artist row holding a credit's id as its live id, facts kept current; with none, a new row
+/// (whose insert drops an alias of the same id). An alias never names the row here: an artist
+/// merged away is filed under its own id again, never under the row it merged into.
 pub fn ensure_artist(conn: &Connection, credit: &ArtistCredit, now_ms: i64) -> Result<i64, LibraryError> {
-    if let Some(found) = id_authority::resolve(conn, IdKind::Artist, &credit.artist_id)? {
+    if let Some(key) = id_authority::live_key(conn, IdKind::Artist, &credit.artist_id)? {
+        let found = Found { key };
         conn.execute(
             "UPDATE artist SET name = ?1, name_key = ?2, sort_artist_name = ?3,
                  order_artist_name = ?4, mbz_artist_id = ?5, updated_utc = ?6
@@ -753,7 +896,14 @@ pub fn refresh_albums_without_artist_prune(
             conn.prepare_cached("UPDATE song SET album_fk = ?1 WHERE sk = ?2")?
                 .execute(params![ak, sk])?;
             if let Some(old) = old {
-                touched.insert(old);
+                // An old album in another library is refreshed by that library, under its own rules.
+                let old_lib: Option<i64> = conn
+                    .prepare_cached("SELECT lib FROM album WHERE ak = ?1")?
+                    .query_row([old], |row| row.get(0))
+                    .optional()?;
+                if old_lib.is_none_or(|old_lib| old_lib == lib) {
+                    touched.insert(old);
+                }
                 if let Some(from) = created.get_mut(&ak) {
                     from.get_or_insert(old);
                 }
@@ -785,6 +935,30 @@ pub fn prune_missing_artists(conn: &Connection, now_ms: i64) -> Result<(), Libra
              WHERE sa.rk = artist.rk AND s.rel_path IS NOT NULL)",
         [],
     )?;
+    Ok(())
+}
+
+/// [`prune_missing_artists`] for the named artists only: a door commit re-checks the artists its
+/// songs credited before and after, not every artist.
+pub fn prune_missing_artists_for(
+    conn: &Connection,
+    rks: &BTreeSet<i64>,
+    now_ms: i64,
+) -> Result<(), LibraryError> {
+    let mut lose = conn.prepare_cached(
+        "UPDATE artist SET missing_since = ?1 WHERE rk = ?2 AND missing_since IS NULL AND NOT EXISTS (
+             SELECT 1 FROM song_artist sa JOIN song s ON s.sk = sa.sk
+             WHERE sa.rk = artist.rk AND s.rel_path IS NOT NULL)",
+    )?;
+    let mut keep = conn.prepare_cached(
+        "UPDATE artist SET missing_since = NULL WHERE rk = ?1 AND missing_since IS NOT NULL AND EXISTS (
+             SELECT 1 FROM song_artist sa JOIN song s ON s.sk = sa.sk
+             WHERE sa.rk = artist.rk AND s.rel_path IS NOT NULL)",
+    )?;
+    for rk in rks {
+        lose.execute(params![now_ms, rk])?;
+        keep.execute([rk])?;
+    }
     Ok(())
 }
 
@@ -906,7 +1080,7 @@ fn refresh_album(
     for credit in &facts.credits {
         ensure_artist(conn, credit, now_ms)?;
     }
-    Ok(())
+    set_album_cover(conn, ak)
 }
 
 /// The album keys a set of songs links to now (taken before a write that may move them).

@@ -17,6 +17,7 @@ mod gate_hooks_tests;
 #[cfg(test)]
 mod golden_tests;
 pub mod id_authority;
+pub mod id_moves;
 pub mod ingest;
 pub mod kinds;
 #[cfg(test)]
