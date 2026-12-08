@@ -546,7 +546,8 @@ impl ListenBrainzService {
                     .max(self.min_interval)
                     .min(Self::MAX_RETRY_WAIT);
                 warn!(
-                    "ListenBrainz returned HTTP {code} for {} listen(s) for {username}; retrying in {:?}",
+                    status = code,
+                    "ListenBrainz temporarily refused {} listen(s) for {username}; retrying in {:?}",
                     batch.len(),
                     wait
                 );
@@ -566,8 +567,8 @@ impl ListenBrainzService {
                 };
                 self.record_trouble(username, Some(code), "listen", message);
                 warn!(
-                    "ListenBrainz rejected a listen batch for {username} with HTTP {}: {}",
-                    code,
+                    status = code,
+                    "ListenBrainz rejected a listen batch for {username}: {}",
                     answer.text().trim()
                 );
                 BatchOutcome::Done(self.min_interval)
