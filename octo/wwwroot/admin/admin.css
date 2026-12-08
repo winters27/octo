@@ -21,6 +21,10 @@
  * `display: flex` was enough to keep a row Octo had marked hidden on screen. */
 [hidden] { display: none !important; }
 
+/* A pane part whose list lives in the web player in Octo mode (server-mode.js applyManagePanes).
+ * An attribute of its own, so a renderer that toggles `hidden` on the same element cannot show it. */
+[data-manage-hidden] { display: none !important; }
+
 :root {
   color-scheme: dark;
 

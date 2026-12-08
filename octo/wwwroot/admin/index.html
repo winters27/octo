@@ -290,6 +290,8 @@
         <div class="set-card" id="users-list-root" aria-live="polite">
           <div class="users-empty">Loading accounts…</div>
         </div>
+
+        <div id="users-caps-slot"></div>
       </section>
 
       <!-- ─── SMART PLAYLISTS: wired by /admin/smart-playlists.js ─ -->
@@ -312,7 +314,16 @@
 
         <div class="sp-stats" id="sp-stats"></div>
 
-        <div class="set-section">
+        <div class="set-section" id="sp-manage-card" hidden>
+          <div class="set-card">
+            <div class="set-row">
+              <div class="set-info"><div class="set-info-t">Smart playlists live in the web player</div><div class="set-info-d">Build one from rules and watch the songs it matches change as you set them. It plays in every app, like any playlist.</div></div>
+              <a class="btn btn-primary" data-manage-open="#/smart/new" href="/player/#/smart/new" target="_blank" rel="noopener">Open the builder</a>
+            </div>
+          </div>
+        </div>
+
+        <div class="set-section" id="sp-list-section">
           <div class="set-head">
             <h3 class="set-title">Playlists</h3>
             <p class="set-desc">Evaluated live against each listener's stars, ratings, and play counts when opened in any Subsonic app.</p>
@@ -322,7 +333,8 @@
           </div>
         </div>
 
-        <div class="set-section">
+        <div id="sp-caps-home">
+        <div class="set-section" id="sp-caps-section">
           <div class="set-head">
             <h3 class="set-title">Per-player bitrate caps</h3>
             <p class="set-desc">Limit streaming bitrate or force a transcoding format for specific player apps (combined with each user's max bitrate).</p>
@@ -359,6 +371,7 @@
               <div class="sp-cap-form-err" id="sp-cap-error" role="alert" hidden></div>
             </form>
           </div>
+        </div>
         </div>
       </section>
 
@@ -3326,16 +3339,26 @@
         <header class="page-header">
           <div>
             <h1>Better quality</h1>
-            <p>Songs in your library that are not lossless. Pick some, and Octo looks for a higher quality copy of each, several at a time.</p>
+            <p id="lossy-overview">Songs in your library that are not lossless. Pick some, and Octo looks for a higher quality copy of each, several at a time.</p>
+            <p id="lossy-overview-octo" hidden>Songs Octo is fetching a better copy of, and the ones it finished. Choose songs to upgrade in the web player, under Needs attention.</p>
           </div>
         </header>
 
         <div class="notice notice-warn" id="lossy-gate" hidden></div>
 
+        <div class="set-section" id="lossy-manage-card" hidden>
+          <div class="set-card">
+            <div class="set-row">
+              <div class="set-info"><div class="set-info-t">Better copies</div><div class="set-info-d">Needs attention lists the songs with a better copy found, with Get a better copy beside each. The jobs show below as they run.</div></div>
+              <a class="btn btn-primary" data-manage-open="#/attention/better-copy" href="/player/#/attention/better-copy" target="_blank" rel="noopener">Open better copies</a>
+            </div>
+          </div>
+        </div>
+
         <div class="set-section">
           <div class="set-card lossy-tool">
             <p class="set-info-d" id="lossy-status">Reading your library.</p>
-            <div class="lossy-filters">
+            <div class="lossy-filters" id="lossy-filters">
               <input class="set-input" id="lossy-q" type="search" placeholder="Title, artist or album" aria-label="Filter songs" />
               <select class="set-input" id="lossy-format" aria-label="Format"><option value="">Every format</option></select>
               <select class="set-input" id="lossy-bitrate" aria-label="Bitrate">
@@ -3381,7 +3404,7 @@
               <button class="btn btn-ghost" type="button" id="lossy-clear">Clear finished</button>
               <button class="btn btn-primary" type="button" id="lossy-go" disabled>Find higher quality</button>
             </div>
-            <details class="cover-how">
+            <details class="cover-how" id="lossy-how">
               <summary>How it works</summary>
               <p>Each song goes through Better quality, exactly as the action playlist does it: a lossless copy is looked for, checked to be the same recording and really lossless, and put in the original's place, so the song keeps its plays, favorites and playlist places. The original waits in quarantine until its replacement passes. A song with no lossless copy on any of them stays as it is and is not looked for again by the weekly upgrade for 4 weeks. Copies come from the sources named above, Soulseek first and then Lidarr; while every one of them is out, songs wait.</p>
               <p>Narrow the list with the filters, then Select picks the first songs it shows, up to 2,000 a press; Find higher quality queues them and they run as many at a time as Parallel downloads allows. Press Select again for the next ones. An unsure AcoustID match is a song whose download Octo could not confirm as the recording asked for, or one the library tag check could not pin down. From any other app, add songs to the Better quality action playlist or give them its rating (4 stars unless you changed it).</p>
@@ -3396,6 +3419,7 @@
           <div>
             <h1>Library health</h1>
             <p id="health-overview">Second copies, albums split apart, missing tags and tags that disagree with the audio. Every fix shows what it changes before anything is written.</p>
+            <p id="health-overview-octo" hidden>Checks and fixes for Octo's own library are in the web player, under Needs attention. How a song was fetched, and the rule for rated copies, stay here.</p>
           </div>
           <button class="btn btn-ghost btn-icon" type="button" id="health-refresh" aria-label="Check again" title="Check again">
             <svg class="icon" aria-hidden="true"><use href="#i-arrows-clockwise"/></svg>
@@ -3414,11 +3438,26 @@
           <div class="acq-list" id="health-run" aria-live="polite"></div>
         </div>
 
+        <div class="set-section" id="health-manage-card" hidden>
+          <div class="set-card">
+            <div class="set-row">
+              <div class="set-info"><div class="set-info-t">Needs attention</div><div class="set-info-d">Missing and unreadable songs, second copies, split albums, missing tags, covers and lyrics, each with its fix beside it. Copies a fix removes wait in the web player's Trash, where they can be put back.</div></div>
+              <a class="btn btn-primary" data-manage-open="#/attention" href="/player/#/attention" target="_blank" rel="noopener">Open Needs attention</a>
+            </div>
+          </div>
+          <form data-section="library-actions-keep-rated" class="set-card" id="health-keep-rated-form">
+            <div class="set-row">
+              <div class="set-info"><div class="set-info-t" id="health-keep-rated-octo-label">Keep every rated copy</div><div class="set-info-d" id="health-keep-rated-octo-meaning">When on, a copy anyone starred or rated is never removed: only copies nobody starred or rated go to the trash.</div></div>
+              <label class="switch"><input type="checkbox" name="LibraryActions.KeepRatedCopies" aria-labelledby="health-keep-rated-octo-label" aria-describedby="health-keep-rated-octo-meaning" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
+            </div>
+          </form>
+        </div>
+
         <div id="health-body">
           <div class="state state-loading"><svg class="icon" aria-hidden="true"><use href="#i-circle-notch"/></svg><span>Checking your library…</span></div>
         </div>
 
-        <p class="set-desc health-foot">Copies a fix removes wait in the server's trash, where they can be put back from <button type="button" class="link-button" id="health-trash-link">Recently removed</button> under Library actions.</p>
+        <p class="set-desc health-foot" id="health-foot">Copies a fix removes wait in the server's trash, where they can be put back from <button type="button" class="link-button" id="health-trash-link">Recently removed</button> under Library actions.</p>
 
         <div class="set-section health-fetched">
           <div class="set-head">
@@ -3446,7 +3485,7 @@
         </header>
 
         <div class="notice notice-warn">
-          <strong>This removes files.</strong> A removed file moves to a quarantine folder inside your music folder, and is only deleted once it is older than the retention window. It acts on files Octo did not download too, from one tap in a music app with no confirmation. Keep rehearsal mode on until you have read a run.
+          <strong>This removes files.</strong> <span id="library-actions-warn-nd">A removed file moves to a quarantine folder inside your music folder, and is only deleted once it is older than the retention window.</span><span id="library-actions-warn-octo" hidden>A removed file moves to the trash inside your music folder, and is only deleted when you empty the trash.</span> It acts on files Octo did not download too, from one tap in a music app with no confirmation. Keep rehearsal mode on until you have read a run.
         </div>
 
         <div class="set-section">
@@ -3456,7 +3495,7 @@
           </div>
           <form data-section="library-actions" class="set-card" id="library-actions-form">
             <div class="set-row">
-              <div class="set-info"><div class="set-info-t">Enable library actions</div><div class="set-info-d">Off to begin with. Needs a Navidrome admin sign-in under Music server.</div><div class="set-info-more">Finding the file behind a song is an admin-only lookup. <strong>Star ratings act as soon as you save.</strong> Action playlists are watched from the next restart.</div></div>
+              <div class="set-info"><div class="set-info-t">Enable library actions</div><div class="set-info-d"><span id="library-actions-nd-note">Off to begin with. Needs a Navidrome admin sign-in under Music server.</span><span id="library-actions-octo-note" hidden>Off to begin with. Admins can always change the library from the web player.</span></div><div class="set-info-more">Finding the file behind a song is an admin-only lookup. <strong>Star ratings act as soon as you save.</strong> Action playlists are watched from the next restart.</div></div>
               <label class="switch"><input type="checkbox" name="LibraryActions.Enabled" data-restart="true" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
             <div class="set-row">
@@ -3642,12 +3681,15 @@
               <div class="set-info"><div class="set-info-t">Quarantine folder</div><div class="set-info-d">Inside your music folder. The leading dot keeps it out of Navidrome's scan.</div></div>
               <input class="set-input" name="LibraryActions.QuarantineDirectory" maxlength="60" />
             </div>
-            <div class="set-row">
+            <div class="set-row" id="library-actions-retention-row">
               <div class="set-info"><div class="set-info-t">Keep removed files for <span class="set-opt">days</span></div><div class="set-info-d">The only step that really deletes. <strong>0 keeps them forever.</strong></div></div>
               <input class="set-input" name="LibraryActions.QuarantineRetentionDays" type="number" min="0" max="3650" />
             </div>
+            <div class="set-row" id="library-actions-retention-octo" hidden>
+              <div class="set-info"><div class="set-info-t">Removed files</div><div class="set-info-d">Nothing in the trash is deleted on its own. Empty it from Trash in the web player.</div></div>
+            </div>
             <div class="set-row">
-              <div class="set-info"><div class="set-info-t">Keep the original after a replacement</div><div class="set-info-d">Off, the retention window is the only safety net for a replaced file.</div></div>
+              <div class="set-info"><div class="set-info-t">Keep the original after a replacement</div><div class="set-info-d"><span id="library-actions-replaced-nd">Off, the retention window is the only safety net for a replaced file.</span><span id="library-actions-replaced-octo" hidden>Off, the replaced file waits in the trash until you empty it.</span></div></div>
               <label class="switch"><input type="checkbox" name="LibraryActions.KeepReplacedOriginals" /><span class="sw-track"></span><span class="sw-thumb"></span></label>
             </div>
             <div class="set-row stack">
@@ -3679,7 +3721,7 @@
             <h3 class="set-title">Recently removed</h3>
             <p class="set-desc">Songs taken out of the library that still wait in the trash. Put one back, with its lyrics, before the sweep deletes it for good.</p>
           </div>
-          <div class="set-card">
+          <div class="set-card" id="trash-card">
             <div class="set-row">
               <div class="set-info"><div class="set-info-t">In the trash</div><div class="set-info-d" id="trash-summary">Needs your Navidrome admin sign-in, and you on the allowed list above.</div></div>
               <div class="set-ctrl">
@@ -3689,6 +3731,12 @@
               </div>
             </div>
             <div id="trash-list" class="trash-list"></div>
+          </div>
+          <div class="set-card" id="trash-manage-card" hidden>
+            <div class="set-row">
+              <div class="set-info"><div class="set-info-t">Trash</div><div class="set-info-d">Every removed song, who removed it and the days it has left, with Put back and Allow downloading again.</div></div>
+              <a class="btn btn-primary" data-manage-open="#/trash" href="/player/#/trash" target="_blank" rel="noopener">Open Trash</a>
+            </div>
           </div>
         </div>
 
@@ -4234,7 +4282,7 @@
       <button type="submit" class="btn btn-primary signin-submit" id="gate-submit">Sign in</button>
       <button type="button" class="link-btn signin-alt" id="gate-use-code">Use the recovery code</button>
     </form>
-    <p class="signin-foot">Here to listen? <a href="/player/">Open the web player</a></p>
+    <p class="signin-foot">Here to listen? <a href="/player/" data-manage-open="#/">Open the web player</a></p>
     </div>
   </div>
 
@@ -4494,6 +4542,7 @@
           <div id="sp-preview-list" aria-live="polite"></div>
         </div>
       </div>
+      <p class="sp-kept-note" id="sp-kept-note" hidden>Parts of this playlist were set in the web player. They are kept exactly as they are when you save here; change them in the web player.</p>
       <div class="modal-error" id="sp-error" role="alert"></div>
       <div class="modal-actions">
         <button type="button" class="btn btn-ghost" id="sp-cancel">Cancel</button>
