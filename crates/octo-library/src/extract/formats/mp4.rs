@@ -539,6 +539,7 @@ fn parse_covr_stream(s: &mut Stream<'_>, body_offset: i64, body_len: i64) -> Res
         if &hdr[4..8] != b"data" {
             break;
         }
+        s.mark_picture(body_offset + pos as i64 + 8, length as u64 - 8)?;
         count += 1;
         pos = pos.saturating_add(length as u64);
     }

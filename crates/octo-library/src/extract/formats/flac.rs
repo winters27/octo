@@ -236,6 +236,7 @@ fn scan(s: &mut Stream<'_>, from: i64) -> Res<Option<Scan>> {
         } else if block_type == PICTURE {
             // Validate PICTURE metadata lengths by seeking without downloading megabytes of art.
             if picture_parses_stream(s, body_start, block_length)? {
+                s.mark_picture(body_start, u64::from(block_length))?;
                 found.pictures += 1;
             }
         }

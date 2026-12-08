@@ -7,6 +7,7 @@ use super::flac;
 use super::property_map::PropertyMap;
 use super::tag::Tag;
 use super::tstring::{Enc, TStr, join};
+use crate::read::PictureMark;
 
 /// `MAX_XIPH_COMMENT_FIELD_COUNT`.
 const MAX_FIELD_COUNT: u32 = 50000;
@@ -17,6 +18,8 @@ const MAX_FIELD_COUNT: u32 = 50000;
 pub(crate) struct XiphComment {
     fields: PropertyMap,
     pictures: usize,
+    /// The marks of the pictures counted, in comment order.
+    marks: Vec<PictureMark>,
 }
 
 /// `XiphComment::checkKey`: at least one unit, each in 0x20..=0x7D and not `=`.
@@ -77,6 +80,11 @@ impl XiphComment {
         XiphComment::default()
     }
 
+    /// The marks of the pictures the comment holds, in comment order.
+    pub(crate) fn picture_marks(&self) -> &[PictureMark] {
+        &self.marks
+    }
+
     /// `XiphComment(data)`: the vendor string, the field count, then `KEY=value` fields, each
     /// after its 32-bit little-endian length. A field without `=` past its first byte, with a
     /// bad key or with an empty value is dropped; a field running past the data ends the parse.
@@ -133,9 +141,11 @@ impl XiphComment {
                 if key.0[0] == u16::from(b'M') {
                     if flac::picture_parses(&picture, text.len()) {
                         comment.pictures += 1;
+                        comment.marks.push(PictureMark::of(&picture));
                     }
                 } else {
                     comment.pictures += 1;
+                    comment.marks.push(PictureMark::of(&picture));
                 }
             } else {
                 comment.add_field(&key, TStr::from_bytes(&entry[sep + 1..], Enc::Utf8));

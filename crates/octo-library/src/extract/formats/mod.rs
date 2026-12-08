@@ -187,6 +187,7 @@ pub(crate) fn read_taglib(s: &mut Stream<'_>, name: &[u8]) -> Res<Option<TaglibR
     {
         return Ok(Some(opened.into_read()));
     }
+    s.clear_marks();
     Ok(by_content(s)?.map(Opened::into_read))
 }
 
@@ -263,12 +264,19 @@ impl Extractor for RustExtractor {
         if is_module_name(name.as_bytes()) {
             return Err(ReadError::permanent("not a file Navidrome reads"));
         }
-        let read = {
+        let (read, marks) = {
             let mut stream = Stream::new(file, size, budget, Some(&self.stopped));
-            read_taglib(&mut stream, name.as_bytes())
+            let read = read_taglib(&mut stream, name.as_bytes());
+            (read, stream.take_marks())
         };
         match read {
-            Ok(Some(read)) => Ok(read.into_raw_read()),
+            Ok(Some(read)) => {
+                // The marks stand for the pictures only when there is one per picture counted.
+                let counted = read.properties.images;
+                let mut raw = read.into_raw_read();
+                raw.picture_marks = (marks.len() == counted).then_some(marks);
+                Ok(raw)
+            }
             Ok(None) => match &self.ffprobe {
                 Some(ffprobe) => ffprobe.read(file, name, budget, &self.stopped, &self.children),
                 None => Err(ReadError::permanent("TagLib cannot open this file")),
@@ -280,6 +288,9 @@ impl Extractor for RustExtractor {
 
 #[cfg(test)]
 mod corpus;
+#[cfg(test)]
+#[path = "picture_marks_tests.rs"]
+mod picture_marks_tests;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;

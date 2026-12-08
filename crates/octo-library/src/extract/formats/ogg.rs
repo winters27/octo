@@ -335,8 +335,11 @@ fn empty_audio() -> Audio {
     }
 }
 
-fn opened(format: TaglibFormat, comment: &XiphComment, mut audio: Audio) -> Opened {
+fn opened(s: &mut Stream<'_>, format: TaglibFormat, comment: &XiphComment, mut audio: Audio) -> Opened {
     audio.pictures = comment.pictures();
+    for mark in comment.picture_marks() {
+        s.push_mark(*mark);
+    }
     Opened {
         format,
         tags: comment.properties().rows(),
@@ -378,7 +381,7 @@ pub(crate) fn open_vorbis(s: &mut Stream<'_>) -> Res<Option<Opened>> {
     }
     let comment = XiphComment::parse(bytes::mid(&comment_header, 7, usize::MAX));
     let audio = vorbis_audio(&mut file, s)?;
-    Ok(Some(opened(TaglibFormat::OggVorbis, &comment, audio)))
+    Ok(Some(opened(s, TaglibFormat::OggVorbis, &comment, audio)))
 }
 
 /// `Vorbis::Properties`: the identification header, then the length from the granule
@@ -436,7 +439,7 @@ pub(crate) fn open_opus(s: &mut Stream<'_>) -> Res<Option<Opened>> {
             (audio.length_ms, audio.bitrate) = length_and_bitrate(&mut file, s, frame_count, 48000.0, 2)?;
         }
     }
-    Ok(Some(opened(TaglibFormat::OggOpus, &comment, audio)))
+    Ok(Some(opened(s, TaglibFormat::OggOpus, &comment, audio)))
 }
 
 /// `Speex::File`: packet 0 starts with `Speex   `; packet 1 is the comment as it is.
@@ -469,7 +472,7 @@ pub(crate) fn open_speex(s: &mut Stream<'_>) -> Res<Option<Opened>> {
             audio.bitrate = (f64::from(bitrate_nominal) / 1000.0 + 0.5) as i32;
         }
     }
-    Ok(Some(opened(TaglibFormat::OggSpeex, &comment, audio)))
+    Ok(Some(opened(s, TaglibFormat::OggSpeex, &comment, audio)))
 }
 
 /// `MAX_OGG_FLAC_METADATA_BLOCK_COUNT`.
@@ -568,5 +571,5 @@ pub(crate) fn open_flac(s: &mut Stream<'_>) -> Res<Option<Opened>> {
         None => XiphComment::new(),
     };
     let audio = flac::stream_info_audio(&found.stream_info, s.length() - found.overhead);
-    Ok(Some(opened(TaglibFormat::OggFlac, &comment, audio)))
+    Ok(Some(opened(s, TaglibFormat::OggFlac, &comment, audio)))
 }

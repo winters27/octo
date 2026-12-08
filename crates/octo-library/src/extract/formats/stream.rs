@@ -7,7 +7,7 @@ use std::io::{self, ErrorKind, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::bytes;
-use crate::read::{ParseBudget, ReadSeek};
+use crate::read::{PICTURE_EDGE_BYTES, ParseBudget, PictureMark, ReadSeek};
 
 /// Why a parse stopped before it ended.
 #[derive(Debug)]
@@ -42,6 +42,8 @@ pub(crate) struct Stream<'a> {
     shutdown: Option<&'a AtomicBool>,
     length: i64,
     position: i64,
+    /// Marks of the embedded pictures read so far, in file order.
+    marks: Vec<PictureMark>,
 }
 
 impl<'a> Stream<'a> {
@@ -57,6 +59,7 @@ impl<'a> Stream<'a> {
             shutdown,
             length: i64::try_from(length).unwrap_or(i64::MAX),
             position: 0,
+            marks: Vec::new(),
         }
     }
 
@@ -88,6 +91,36 @@ impl<'a> Stream<'a> {
             From::End => self.length.saturating_add(offset),
         };
         self.position = target.clamp(0, self.length);
+    }
+
+    /// Marks the picture held in the `len` bytes from `start` by reading its two ends only; the
+    /// position is kept. A range past the end of the file is marked as far as the file goes.
+    pub(crate) fn mark_picture(&mut self, start: i64, len: u64) -> Res<()> {
+        let back = self.position;
+        let edge = len.min(PICTURE_EDGE_BYTES as u64);
+        let edge_len = usize::try_from(edge).unwrap_or(PICTURE_EDGE_BYTES);
+        self.seek_to(start);
+        let head = self.read_block(edge_len)?;
+        self.seek_to(start.saturating_add(i64::try_from(len - edge).unwrap_or(i64::MAX)));
+        let tail = self.read_block(edge_len)?;
+        self.position = back;
+        self.marks.push(PictureMark::from_edges(len, &head, &tail));
+        Ok(())
+    }
+
+    /// Records the mark of a picture whose bytes the reader holds.
+    pub(crate) fn push_mark(&mut self, mark: PictureMark) {
+        self.marks.push(mark);
+    }
+
+    /// Forgets the marks left by a reader that did not open the file.
+    pub(crate) fn clear_marks(&mut self) {
+        self.marks.clear();
+    }
+
+    /// The marks gathered, in file order.
+    pub(crate) fn take_marks(&mut self) -> Vec<PictureMark> {
+        std::mem::take(&mut self.marks)
     }
 
     pub(crate) fn seek_to(&mut self, offset: i64) {

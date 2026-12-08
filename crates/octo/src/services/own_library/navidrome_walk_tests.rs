@@ -60,6 +60,7 @@ fn raw_with_album(album: &str) -> String {
         audio: AudioProperties::default(),
         has_picture: false,
         lyrics: BTreeMap::new(),
+        picture_marks: None,
     }
     .stored()
     .raw

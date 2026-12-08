@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::facts::{AlbumFacts, SongFacts};
 use crate::path::LibPath;
@@ -177,6 +178,42 @@ pub struct AudioProperties {
     pub codec: String,
 }
 
+/// Bytes hashed at each end of an embedded picture.
+pub const PICTURE_EDGE_BYTES: usize = 4096;
+
+/// One embedded picture as cover versions see it: its byte length and a hash of its first and
+/// last [`PICTURE_EDGE_BYTES`]. A reader that seeks past the picture and reads its two ends marks
+/// it the same as a reader that holds it whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PictureMark {
+    pub len: u64,
+    pub edges: u64,
+}
+
+impl PictureMark {
+    /// The mark of a picture of `len` bytes whose two ends were read.
+    pub fn from_edges(len: u64, head: &[u8], tail: &[u8]) -> PictureMark {
+        let mut hasher = Sha256::new();
+        hasher.update((head.len() as u64).to_be_bytes());
+        hasher.update(head);
+        hasher.update(tail);
+        let digest = hasher.finalize();
+        let mut first = [0u8; 8];
+        first.copy_from_slice(&digest[..8]);
+        PictureMark {
+            len,
+            edges: u64::from_be_bytes(first),
+        }
+    }
+
+    /// The mark of a picture held whole.
+    pub fn of(bytes: &[u8]) -> PictureMark {
+        let head = &bytes[..bytes.len().min(PICTURE_EDGE_BYTES)];
+        let tail = &bytes[bytes.len().saturating_sub(PICTURE_EDGE_BYTES)..];
+        PictureMark::from_edges(bytes.len() as u64, head, tail)
+    }
+}
+
 /// What the extractor read from one file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RawRead {
@@ -190,6 +227,10 @@ pub struct RawRead {
     /// Lyrics tags, kept apart from `tags` and stored in their own column.
     #[serde(skip)]
     pub lyrics: BTreeMap<String, Vec<String>>,
+    /// The marks of the embedded pictures, in file order; `None` when the reader did not mark
+    /// every picture it counted. Never stored: a read taken back from the store has none.
+    #[serde(skip)]
+    pub picture_marks: Option<Vec<PictureMark>>,
 }
 
 /// A read as the store keeps it.

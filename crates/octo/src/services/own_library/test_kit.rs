@@ -22,7 +22,8 @@ use octo_library::derive::NavidromeDeriver;
 use octo_library::extract::container_for_name;
 use octo_library::ids::OsRandom;
 use octo_library::read::{
-    AudioProperties, Container, ExtractSource, Extractor, ParseBudget, RawRead, ReadError, ReadSeek,
+    AudioProperties, Container, ExtractSource, Extractor, ParseBudget, PictureMark, RawRead, ReadError,
+    ReadSeek,
 };
 use octo_library::rules::{LibraryRules, NavidromeSettings, NavidromeVersion, RULE_TABLES, table_for};
 use octo_store::{Store, StoreError};
@@ -192,14 +193,23 @@ impl Extractor for ScriptedExtractor {
             }
             _ => {}
         }
-        let (tags, audio) = ScriptedExtractor::parse(&text, name)?;
+        let (mut tags, audio) = ScriptedExtractor::parse(&text, name)?;
+        // `pic=<text>`: one embedded picture of those bytes; `pic=unmarked`: a picture the
+        // reader counted but did not mark.
+        let picture = tags.remove("pic").and_then(|values| values.into_iter().next());
+        let picture_marks = match picture.as_deref() {
+            None => Some(Vec::new()),
+            Some("unmarked") => None,
+            Some(bytes) => Some(vec![PictureMark::of(bytes.as_bytes())]),
+        };
         Ok(RawRead {
             container: container_for_name(name),
             source: ExtractSource::Rust,
             tags,
             audio,
-            has_picture: false,
+            has_picture: picture.is_some(),
             lyrics: BTreeMap::new(),
+            picture_marks,
         })
     }
 }

@@ -19,12 +19,18 @@ use super::stream::{Res, Stream};
 use super::tag::Tag;
 use super::tagutils::{ID3V2_ID, Id3v2Header, synch_to_u32};
 use super::tstring::{Enc, TStr, join};
+use crate::read::PictureMark;
 
 /// `MAX_ID3V2_FRAME_COUNT`.
 const MAX_FRAME_COUNT: u32 = 50_000;
 
 /// The size of an ID3v2 header and of its footer.
 const HEADER_SIZE: u32 = 10;
+
+/// An APIC frame that is a picture (2.2 PIC frames are read as APIC).
+fn is_picture(frame: &frame::Frame) -> bool {
+    frame.frame_id() == b"APIC" && matches!(frame.body, Body::Picture { .. })
+}
 
 /// An ID3v2 tag as TagLib reads it.
 #[derive(Clone, Debug)]
@@ -72,7 +78,7 @@ impl Id3v2Tag {
     /// `ID3v2::Tag::parse`: frames from after the extended header until padding (a 0 byte), the
     /// last 10 bytes, the frame limit, or data that holds no frame (which also skips the
     /// rebuild of aggregate frames). Frames of size 0 are dropped.
-    fn parse(&mut self, s: &Stream<'_>, orig: &[u8]) -> Res<()> {
+    fn parse(&mut self, s: &mut Stream<'_>, orig: &[u8]) -> Res<()> {
         let data: Cow<'_, [u8]> = if self.header.unsynchronisation && self.header.major_version <= 3 {
             Cow::Owned(synch_decode(orig))
         } else {
@@ -110,6 +116,10 @@ impl Id3v2Tag {
                 .wrapping_add(original.frame_size)
                 .wrapping_add(original.size());
             if frame.header.frame_size > 0 {
+                if is_picture(&frame) {
+                    let body = bytes::mid(rest, original.size() as usize, original.frame_size as usize);
+                    s.push_mark(PictureMark::of(body));
+                }
                 self.frames.push(frame);
             }
         }
@@ -191,10 +201,14 @@ impl Id3v2Tag {
                 && !original.data_length_indicator;
 
             if is_fast_picture {
-                s.seek_to(body_start + i64::from(position) + i64::from(hdr_len));
+                let frame_body = body_start + i64::from(position) + i64::from(hdr_len);
+                s.seek_to(frame_body);
                 let prefix = s.read_block(2048)?;
                 let frame = create_picture_frame_from_prefix(original.clone(), &prefix);
                 if frame.header.frame_size > 0 {
+                    if is_picture(&frame) {
+                        s.mark_picture(frame_body, u64::from(original.frame_size))?;
+                    }
                     self.frames.push(frame);
                 }
             } else {
@@ -209,6 +223,9 @@ impl Id3v2Tag {
                     return Ok(());
                 };
                 if frame.header.frame_size > 0 {
+                    if is_picture(&frame) {
+                        s.push_mark(PictureMark::of(&raw[hdr_bytes.len()..]));
+                    }
                     self.frames.push(frame);
                 }
             }
@@ -490,9 +507,6 @@ impl Tag for Id3v2Tag {
 
     /// The APIC frames that are pictures (2.2 PIC frames included).
     fn pictures(&self) -> usize {
-        self.frames
-            .iter()
-            .filter(|f| f.frame_id() == b"APIC" && matches!(f.body, Body::Picture { .. }))
-            .count()
+        self.frames.iter().filter(|f| is_picture(f)).count()
     }
 }

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::corpus::mutants;
 use super::*;
 use crate::extract::oracle::{oracle, read_fixture};
-use crate::read::{ErrorClass, ExtractSource};
+use crate::read::{ErrorClass, ExtractSource, PICTURE_EDGE_BYTES};
 
 /// The test file folders under `testdata`, with how many files each holds.
 const SETS: [(&str, usize); 4] = [
@@ -379,7 +379,12 @@ fn a_read_through_the_extractor_is_stored_as_the_oracles_read_is() {
             &ParseBudget::new(),
         );
         match expected {
-            Some(expected) => assert_eq!(read.expect("the extractor reads it"), expected, "{name}"),
+            Some(expected) => {
+                let mut read = read.expect("the extractor reads it");
+                // TagLib reads no picture marks; `picture_marks_tests` checks them.
+                read.picture_marks = None;
+                assert_eq!(read, expected, "{name}");
+            }
             None => {
                 let error = read.expect_err("TagLib cannot open it");
                 assert_eq!(error.class, ErrorClass::Permanent, "{name}");
@@ -442,8 +447,8 @@ fn a_large_flac_picture_block_is_validated_by_seeking_without_reading_payload() 
         .extract(&mut file, &LibPath::from_text("big-art.flac"), len, &budget)
         .expect("large picture block parses via header seek");
     assert!(
-        file.read < 4096,
-        "expected header-only picture validation (<4 KB read), read {} bytes",
+        file.read < 4096 + 2 * PICTURE_EDGE_BYTES as u64,
+        "expected header-only picture validation and the picture's two marked ends, read {} bytes",
         file.read
     );
 }

@@ -182,6 +182,7 @@ impl TaglibRead {
             },
             has_picture: props.images > 0,
             lyrics,
+            picture_marks: None,
         }
     }
 }

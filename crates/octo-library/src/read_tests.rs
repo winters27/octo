@@ -18,6 +18,7 @@ fn read_with(tags: &[(&str, String)]) -> RawRead {
         },
         has_picture: true,
         lyrics: BTreeMap::from([("lyrics".to_owned(), vec!["la la".to_owned()])]),
+        picture_marks: None,
     }
 }
 
@@ -60,4 +61,16 @@ fn an_expired_budget_stops_the_parse() {
     assert_eq!(error.class, ErrorClass::Permanent);
     assert_eq!(extract_key(Container::Mp4, 3), "mp4:3");
     assert_eq!(Container::ALL.len(), 12);
+}
+
+#[test]
+fn picture_marks_are_never_stored() {
+    let mut read = read_with(&[("title", "One".to_owned())]);
+    let plain = read.stored();
+    read.picture_marks = Some(vec![PictureMark::of(b"front")]);
+    let marked = read.stored();
+    assert_eq!(marked, plain, "the stored read is the same with or without marks");
+    assert!(!marked.raw.contains("picture_marks"));
+    let back = RawRead::from_stored(&marked.raw, marked.raw_lyrics.as_deref()).expect("it reads back");
+    assert_eq!(back.picture_marks, None, "a read from the store carries no marks");
 }

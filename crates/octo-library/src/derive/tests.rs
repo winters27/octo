@@ -52,6 +52,7 @@ fn read_of(container: Container, entries: &[(&str, &[&str])]) -> RawRead {
         },
         has_picture: false,
         lyrics: BTreeMap::new(),
+        picture_marks: None,
     }
 }
 
