@@ -198,9 +198,16 @@
     });
     const params = new URLSearchParams(queryPart);
     const head = segs[0] || 'home';
-    if (head === 'albums') return { name: 'albums', sort: params.get('sort') || '' };
+    // A library list's filters, sort and view ride in ?s= only when they differ from the defaults
+    const withState = route => (params.get('s') ? { ...route, state: params.get('s') } : route);
+    if (head === 'albums') return withState({ name: 'albums', sort: params.get('sort') || '' });
     if (head === 'album' && segs[1]) return { name: 'album', id: segs[1] };
-    if (head === 'artists') return { name: 'artists' };
+    if (head === 'artists') return withState({ name: 'artists' });
+    if (head === 'songs') return withState({ name: 'songs' });
+    if (head === 'wanted') return withState({ name: 'wanted' });
+    if (head === 'attention') return withState(segs[1] ? { name: 'attention', kind: segs[1] } : { name: 'attention' });
+    if (head === 'trash') return withState({ name: 'trash' });
+    if (head === 'smart' && segs[1]) return { name: 'smart', id: segs[1] };
     if (head === 'artist' && segs[1]) return { name: 'artist', id: segs[1] };
     if (head === 'playlists') return { name: 'playlists' };
     if (head === 'playlist' && segs[1]) return { name: 'playlist', id: segs[1] };
@@ -263,12 +270,19 @@
       lastQueueSig: '',
       lastRowPlayingSig: '',
       lastModalTrigger: null,
+      modalOnClose: null,
+      profilePromise: null,
       lastUndo: null,
       showRemaining: (() => {
         try { return window.localStorage?.getItem('octo.player.timeLeft') === '1'; } catch { return false; }
       })(),
       lastTickDuration: 0,
     };
+
+    // Library tools for this sign-in, and what the server offers; both start in enterApp and
+    // end in signOutUser
+    let manage = null;
+    let capabilities = null;
 
     function announce(message) {
       const el = $('sr-announcer');
@@ -323,12 +337,13 @@
       if (!host) return;
       const text = String(message || '');
       const key = `${kind}:${text}`;
-      // Deduplicate identical active toasts and cap the stack to max 2 visible pills.
+      // Deduplicate identical active toasts and cap the stack to max 2 visible pills. A pinned
+      // toast (a library change still running) is never pushed out by a newer message.
       host.querySelectorAll('.toast').forEach(existing => {
         if (existing.dataset?.toastKey === key) existing.remove();
       });
-      while (host.children.length >= 2 && host.firstElementChild) {
-        host.firstElementChild.remove();
+      while (host.children.length >= 2 && host.querySelector('.toast:not([data-pinned])')) {
+        host.querySelector('.toast:not([data-pinned])').remove();
       }
       const fallbackTrack = (kind !== 'error' && opts.showArt !== false && typeof engine !== 'undefined')
         ? (engine.getSnapshot?.()?.track || null)
@@ -435,7 +450,8 @@
     function syncOverlayScrollLock() {
       const locked = !$('modal-backdrop').hidden
         || !$('immersive-view').hidden
-        || !$('queue-drawer-backdrop').hidden;
+        || !$('queue-drawer-backdrop').hidden
+        || Boolean(manage?.isSheetOpen());
       doc.body.classList.toggle('overlay-open', locked);
     }
 
@@ -447,10 +463,15 @@
       )).filter(el => el.offsetParent !== null || el === doc.activeElement);
     }
 
-    function openModal(title, html, onMount, { wide = false } = {}) {
+    // onClose runs once when this modal goes away, however it closes (a button, Escape, the
+    // backdrop, or another modal taking its place)
+    function openModal(title, html, onMount, { wide = false, onClose = null } = {}) {
       if ($('modal-backdrop').hidden) {
         ui.lastModalTrigger = doc.activeElement;
       }
+      const replaced = ui.modalOnClose;
+      ui.modalOnClose = typeof onClose === 'function' ? onClose : null;
+      if (replaced) replaced();
       $('modal-card')?.classList.toggle('modal-wide', Boolean(wide));
       $('modal-title').textContent = title;
       $('modal-body').innerHTML = html;
@@ -472,6 +493,9 @@
         try { ui.lastModalTrigger.focus(); } catch { /* ignore */ }
       }
       ui.lastModalTrigger = null;
+      const onClose = ui.modalOnClose;
+      ui.modalOnClose = null;
+      if (onClose) onClose();
     }
 
     // ── Route hash synchronization ────────────────────────────────────
@@ -488,27 +512,51 @@
       setTimeout(() => { ui.suppressHashChange = false; }, 0);
     }
 
+    // Every page change a person starts (the nav, Library's tabs, a card, search, Back) goes
+    // through here. Unsaved tags or rules ask first, and opening the route lets the library
+    // tools drop what the old page held: the selection bar, a mounted view and its requests.
+    // opts.hash, when given, is the exact address to show.
+    function navigateRoute(route, opts = { updateHash: true }) {
+      const r = route || { name: 'home' };
+      const go = () => {
+        if (opts.hash) {
+          pushHash(opts.hash);
+          openRoute(r, { updateHash: false });
+        } else {
+          openRoute(r, { updateHash: opts.updateHash !== false });
+        }
+      };
+      if (manage && manage.holdsRoute(r, window.location.href, go)) return;
+      go();
+    }
+
     function navigateBack(fallbackTarget) {
-      if (ui.historyStack.length > 0) {
-        const prevHash = ui.historyStack.pop();
+      const prevHash = ui.historyStack[ui.historyStack.length - 1];
+      if (!prevHash) {
+        const known = ['albums', 'artists', 'playlists', 'explore'];
+        navigateRoute({ name: known.includes(fallbackTarget) ? fallbackTarget : 'home' });
+        return;
+      }
+      const route = parseRouteHash(prevHash);
+      const go = () => {
+        if (ui.historyStack[ui.historyStack.length - 1] === prevHash) ui.historyStack.pop();
         ui.suppressHashChange = true;
         window.location.hash = prevHash;
         setTimeout(() => { ui.suppressHashChange = false; }, 0);
-        openRoute(parseRouteHash(prevHash), { updateHash: false });
-        return;
-      }
-      if (fallbackTarget === 'albums') showAlbums();
-      else if (fallbackTarget === 'artists') showArtists();
-      else if (fallbackTarget === 'playlists') showPlaylists();
-      else if (fallbackTarget === 'explore') showExplore();
-      else showHome();
+        openRoute(route, { updateHash: false });
+      };
+      if (manage && manage.holdsRoute(route, window.location.href, go)) return;
+      go();
     }
 
     function openRoute(route, opts = { updateHash: false }) {
       const r = route || { name: 'home' };
-      if (r.name === 'albums') return showAlbums(r.sort || ui.albumSort, opts);
+      if (manage) manage.routeChanged(r);
+      if (r.name === 'albums') return showAlbums(r.sort || ui.albumSort, { ...opts, route: r });
       if (r.name === 'album' && r.id) return showAlbumDetail(r.id, opts);
-      if (r.name === 'artists') return showArtists(opts);
+      if (r.name === 'artists') return showArtists({ ...opts, route: r });
+      if (MANAGE_ONLY.has(r.name)) return showManaged(r, opts);
+      if (r.name === 'smart' && r.id) return showSmart(r, opts);
       if (r.name === 'artist' && r.id) return showArtistDetail(r.id, opts);
       if (r.name === 'playlists') return showPlaylists(opts);
       if (r.name === 'playlist' && r.id) return showPlaylistDetail(r.id, opts);
@@ -516,7 +564,8 @@
       if (r.name === 'explore') return showExplore(opts);
       if (r.name === 'genre' && r.genre) return showGenreDetail(r.genre, opts);
       if (r.name === 'search' && r.q) {
-        if ($('global-search')) $('global-search').value = r.q;
+        // Typing reaches here too: the box keeps what is typed (a space before the next word)
+        if ($('global-search') && $('global-search').value.trim() !== r.q) $('global-search').value = r.q;
         if ($('search-clear')) $('search-clear').hidden = false;
         return showSearch(r.q, opts);
       }
@@ -1015,14 +1064,15 @@
         </div>`;
     }
 
-    const LIBRARY_VIEWS = ['albums', 'artists', 'playlists'];
+    const LIBRARY_VIEWS = ['songs', 'albums', 'artists', 'playlists', 'wanted', 'attention', 'trash', 'smart'];
+    const MANAGE_ONLY = new Set(['songs', 'wanted', 'attention', 'trash']);
     function setNavActive(viewName) {
       doc.querySelectorAll('.sidebar-pl-btn.active').forEach(b => b.classList.remove('active'));
       if (viewName === 'search') {
         doc.querySelectorAll('.nav-item, .mobile-tab').forEach(btn => btn.classList.remove('active'));
         return;
       }
-      const topLevel = ['home', 'albums', 'artists', 'playlists', 'favorites', 'explore'].includes(viewName)
+      const topLevel = ['home', ...LIBRARY_VIEWS, 'favorites', 'explore'].includes(viewName)
         ? viewName : ui.view;
       // Albums, artists and playlists are one place: Library, with its own tabs
       const inLibrary = LIBRARY_VIEWS.includes(topLevel);
@@ -1034,11 +1084,237 @@
       });
     }
 
+    // Library's tabs. With an Octo server Songs leads. Wanted joins for everyone signed in once
+    // its view is in this player, in both modes (getting music works with Navidrome too); Needs
+    // attention joins for admins in Octo mode once its view is. On phones a long row turns into
+    // one select.
     function libraryTabs(active) {
-      const tabs = [['albums', 'Albums'], ['artists', 'Artists'], ['playlists', 'Playlists']];
-      return `<nav class="lib-tabs" aria-label="Library">${tabs.map(([key, label]) => (
-        `<button type="button" class="lib-tab${key === active ? ' active' : ''}" data-lib-view="${key}"${key === active ? ' aria-current="page"' : ''}>${label}</button>`
-      )).join('')}</nav>`;
+      const caps = manage && capabilities ? capabilities.current() : null;
+      const octo = Boolean(caps?.octoMode);
+      const tabs = [];
+      if (octo) tabs.push(['songs', 'Songs']);
+      tabs.push(['albums', 'Albums'], ['artists', 'Artists'], ['playlists', 'Playlists']);
+      if (wantedOffered(caps)) tabs.push(['wanted', 'Wanted']);
+      if (octo && caps.canManage && manage.hasView('attention')) tabs.push(['attention', 'Needs attention']);
+      const on = active === 'trash' ? 'attention' : active;
+      const count = key => {
+        if (key !== 'attention') return '';
+        const n = manage.tabCount('attention');
+        return ` <span class="lib-tab-count">${n ? esc(n.toLocaleString('en-US')) : ''}</span>`;
+      };
+      const many = tabs.length > 4;
+      const select = many
+        ? `<label class="lib-tab-select"><span class="sr-only">Library</span><select class="sort-select" data-lib-select>${tabs.map(([key, label]) => (
+          `<option value="${key}"${key === on ? ' selected' : ''}>${label}</option>`
+        )).join('')}</select></label>`
+        : '';
+      return `<nav class="lib-tabs${many ? ' has-select' : ''}" aria-label="Library">${tabs.map(([key, label]) => (
+        `<button type="button" class="lib-tab${key === on ? ' active' : ''}" data-lib-view="${key}"${key === on ? ' aria-current="page"' : ''}>${label}${count(key)}</button>`
+      )).join('')}${select}</nav>`;
+    }
+
+    // Wanted shows when the server offers it (octoWanted, in both modes) and its view is in
+    // this player. Songs, Needs attention and Trash stay Octo mode only.
+    function wantedOffered(caps) {
+      if (!manage || !caps || caps.state !== 'ok' || !manage.hasView('wanted')) return false;
+      return caps.hasWanted === true;
+    }
+
+    // Redraws the tabs already on the page once the server's answer arrives
+    function refreshLibraryTabs() {
+      doc.querySelectorAll('.lib-tabs').forEach(nav => {
+        const active = nav.querySelector('.lib-tab.active')?.dataset.libView || '';
+        nav.outerHTML = libraryTabs(active);
+      });
+    }
+
+    // ── Library tools (Octo mode) ─────────────────────────────────────
+    function routeHash(route) {
+      const base = route.name === 'attention' && route.kind
+        ? `#/attention/${encodeURIComponent(route.kind)}`
+        : `#/${route.name}`;
+      return route.state ? `${base}?s=${route.state}` : base;
+    }
+
+    function showToolsCard(route, updateHash, title, body, action = '') {
+      ++ui.viewNonce;
+      ui.view = route.name;
+      if (updateHash) pushHash(routeHash(route));
+      setNavActive(route.name);
+      $('main-stage').innerHTML = `
+        <header class="page-head">
+          <h1>Library</h1>
+          ${libraryTabs(route.name)}
+        </header>
+        ${stateCard(title, body, { icon: 'pi-sliders', action })}`;
+    }
+
+    // Decides whether the library tools draw this route. Albums and Artists keep the classic
+    // pages with Navidrome; Songs, Wanted, Needs attention and Trash say why they can't open.
+    function manageTakesRoute(route, { updateHash = true } = {}) {
+      const core = root.OctoManageCore;
+      if (!manage || !capabilities || !core) {
+        if (!MANAGE_ONLY.has(route.name)) return false;
+        showToolsCard(route, updateHash, "Library tools didn't load", 'Reload the page to try again.');
+        return true;
+      }
+      if (capabilities.status() === 'loading') {
+        const nonce = ++ui.viewNonce;
+        ui.view = route.name;
+        if (updateHash) pushHash(routeHash(route));
+        setNavActive(route.name);
+        setLoading('Loading library…');
+        capabilities.ready().then(() => {
+          if (nonce === ui.viewNonce) openRoute(route, { updateHash: false });
+        });
+        return true;
+      }
+      const caps = capabilities.current();
+      if (caps.state === 'none') return false;
+      if (caps.state === 'unknown') {
+        showToolsCard(route, updateHash, core.WORDS.capsTitle, core.WORDS.capsBody,
+          '<button type="button" class="btn btn-primary" data-caps-retry>Try again</button>');
+        return true;
+      }
+      // Wanted opens in either mode once the server offers it; until then it says so
+      if (route.name === 'wanted' && !wantedOffered(caps)) {
+        showToolsCard(route, updateHash, 'This part of the library is on its way', 'It opens here in a coming update.');
+        return true;
+      }
+      // Navidrome mode keeps the classic pages; Songs, Needs attention and Trash say why they
+      // can't open
+      if (!caps.octoMode && route.name !== 'wanted') {
+        if (!MANAGE_ONLY.has(route.name)) return false;
+        showToolsCard(route, updateHash, 'Library tools', core.WORDS.navidromeLine);
+        return true;
+      }
+      if ((route.name === 'attention' || route.name === 'trash') && !caps.canManage) {
+        const name = client.getSession()?.username || '';
+        showToolsCard(route, updateHash, 'Library tools', core.listenerLine(name),
+          '<button type="button" class="btn" data-caps-switch>Switch account</button>');
+        return true;
+      }
+      ++ui.viewNonce;
+      ui.view = route.name;
+      if (updateHash) pushHash(routeHash(route));
+      setNavActive(route.name);
+      if (!manage.renderRoute(route)) return false;
+      return true;
+    }
+
+    function showManaged(route, { updateHash = true } = {}) {
+      if (!manageTakesRoute(route, { updateHash })) showAlbums(ui.albumSort, { updateHash });
+    }
+
+    // The smart playlist builder opens over the Playlists page
+    function showSmart(route, { updateHash = true } = {}) {
+      if (updateHash) pushHash(`#/smart/${encodeURIComponent(route.id)}`);
+      if (ui.view !== 'playlists') showPlaylists({ updateHash: false });
+      const core = root.OctoManageCore;
+      if (!manage || !capabilities || !core) {
+        toast("Library tools didn't load. Reload the page to try again.", 'error');
+        return;
+      }
+      const mine = manage;
+      capabilities.ready().then(caps => {
+        if (manage !== mine || window.location.hash.indexOf('#/smart/') !== 0) return;
+        if (!caps.octoMode) {
+          toast(caps.state === 'unknown' ? core.WORDS.unreachable : core.WORDS.navidromeLine, 'error');
+          window.history.replaceState(window.history.state, '', '#/playlists');
+          return;
+        }
+        manage.renderRoute(route);
+      });
+    }
+
+    // Plays whole albums or artists picked in the library tools, in the order shown
+    async function playManagedItems(kind, items) {
+      try {
+        const songs = [];
+        for (const item of items) {
+          if (kind === 'album') {
+            songs.push(...((await client.getAlbum(item.id))?.song || []));
+          } else if (kind === 'artist') {
+            const artist = await client.getArtist(item.id);
+            for (const album of artist?.album || []) {
+              songs.push(...((await client.getAlbum(album.id))?.song || []));
+              if (songs.length >= 1000) break;
+            }
+          }
+          if (songs.length >= 1000) break;
+        }
+        if (songs.length) playTracksWithUndo(songs.slice(0, 1000), 0);
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    }
+
+    function startLibraryTools() {
+      const Manage = root.OctoManage;
+      const core = root.OctoManageCore;
+      if (manage) manage.destroy();
+      manage = null;
+      if (!Manage?.createManage || !core?.createCapabilityGate) return;
+      if (!capabilities) {
+        capabilities = core.createCapabilityGate(async () => {
+          const [extensions, profile] = await Promise.all([
+            client.getOpenSubsonicExtensions({ timeoutMs: core.CAPS_TIMEOUT_MS }),
+            ui.profilePromise,
+          ]);
+          return { extensions, profile };
+        });
+      }
+      manage = Manage.createManage({
+        doc,
+        win: window,
+        client,
+        hosts: {
+          bar: $('manage-bar-host'),
+          inspector: $('manage-inspector-host'),
+          sheet: $('manage-sheet-host'),
+          pop: $('manage-pop-host'),
+          slab: $('player-slab'),
+          toast: $('toast-host'),
+        },
+        esc,
+        fmtTime,
+        toast,
+        announce,
+        openModal,
+        closeModal,
+        libraryTabs,
+        stageEl: () => $('main-stage'),
+        playTracks: (tracks, startIndex) => playTracksWithUndo(tracks, startIndex),
+        playItems: playManagedItems,
+        openAlbum: id => navigateRoute({ name: 'album', id }),
+        openArtist: id => navigateRoute({ name: 'artist', id }),
+        openRoute: route => openRoute(route, { updateHash: false }),
+        // ctx.navigate(hash) for the views mounted in Library: the exact address, asked
+        // through the same path as every click
+        navigate: hash => navigateRoute(parseRouteHash(hash), { hash }),
+        showPlaylists: opts => showPlaylists(opts),
+        coverArtUrl: (id, size) => client.coverArtUrl(id, size),
+        playlists: () => ui.playlists,
+        refreshPlaylists: () => refreshSidebarPlaylists(),
+        username: () => client.getSession()?.username || '',
+        onOverlayChange: syncOverlayScrollLock,
+      });
+      loadCapabilities();
+    }
+
+    // refreshProfile reads the signed-in profile again first. Try again and a page back from
+    // the browser's cache ask for it: a profile that timed out once must not keep the answer
+    // at "Couldn't reach Octo" until a reload.
+    function loadCapabilities(refreshProfile = false) {
+      if (!manage || !capabilities) return;
+      if (refreshProfile) ui.profilePromise = hydrateUserProfile();
+      const mine = manage;
+      capabilities.start().then(caps => {
+        if (!caps || manage !== mine) return;
+        manage.setCapabilities(caps);
+        refreshLibraryTabs();
+        if (ui.view === 'playlists' && caps.octoMode) showPlaylists({ updateHash: false });
+      });
     }
 
     // Empty and error states always carry a mark, a plain heading and the next step
@@ -1206,7 +1482,8 @@
       }
     }
 
-    async function showAlbums(sort = ui.albumSort, { updateHash = true, append = false } = {}) {
+    async function showAlbums(sort = ui.albumSort, { updateHash = true, append = false, route = null } = {}) {
+      if (!append && manageTakesRoute(route || { name: 'albums' }, { updateHash })) return;
       const nonce = append ? ui.viewNonce : ++ui.viewNonce;
       ui.view = 'albums';
       ui.albumSort = sort || 'newest';
@@ -1338,7 +1615,8 @@
       }
     }
 
-    async function showArtists({ updateHash = true } = {}) {
+    async function showArtists({ updateHash = true, route = null } = {}) {
+      if (manageTakesRoute(route || { name: 'artists' }, { updateHash })) return;
       const nonce = ++ui.viewNonce;
       ui.view = 'artists';
       if (updateHash) pushHash('#/artists');
@@ -1413,6 +1691,7 @@
             ${libraryTabs('playlists')}
             <div class="page-controls">
               <button type="button" class="btn btn-primary" id="btn-create-playlist"><svg class="ic"><use href="#pi-plus"/></svg>New playlist</button>
+              ${manage && capabilities?.current().octoMode ? '<a class="btn" href="#/smart/new"><svg class="ic"><use href="#pi-sliders"/></svg>New smart playlist</a>' : ''}
               <span class="spacer"></span>
               ${list.length ? `<span class="page-count">${list.length} ${list.length === 1 ? 'playlist' : 'playlists'}</span>` : ''}
             </div>
@@ -1472,6 +1751,15 @@
           </section>
           <section class="track-table">${rows || stateCard('This playlist is empty', 'Use the plus button on any song to add it here.', { icon: 'pi-plus' })}</section>`;
         doc.querySelectorAll('.sidebar-pl-btn').forEach(b => b.classList.toggle('active', b.dataset.openPlaylist === String(playlistId)));
+        // A cold load of a smart playlist's page can arrive before the server's answer, so
+        // Edit rules waits for it (loadCapabilities hands the answer to the tools first)
+        if (manage && capabilities) {
+          const mine = manage;
+          capabilities.ready().then(() => {
+            if (manage !== mine || nonce !== ui.viewNonce) return;
+            mine.decoratePlaylistDetail(playlistId, $('main-stage'), () => nonce === ui.viewNonce, pl);
+          });
+        }
       } catch (err) {
         if (nonce !== ui.viewNonce) return;
         setError(err.message, () => showPlaylistDetail(playlistId, { updateHash: false }));
@@ -1689,7 +1977,7 @@
             closeModal();
             toast('Playlist deleted.');
             await refreshSidebarPlaylists();
-            showPlaylists();
+            navigateRoute({ name: 'playlists' });
           } catch (err) {
             toast(err.message, 'error');
           }
@@ -1698,7 +1986,8 @@
     }
 
     function openAddToPlaylistModal(songId) {
-      const opts = ui.playlists.map(pl => `
+      // A smart playlist fills itself from its rules, so songs can't be added to it by hand
+      const opts = ui.playlists.filter(pl => pl.octoSmart !== true).map(pl => `
         <button type="button" class="modal-option" data-pick-pl="${esc(pl.id)}">
           <span>${esc(pl.name)}</span>
           <span style="font-size:12px;color:var(--ink-2)">${esc(pl.songCount || 0)} tracks</span>
@@ -2503,7 +2792,7 @@
           if (!btn) return;
           const act = btn.dataset.mobAction;
           closeModal();
-          if (act === 'artists') showArtists();
+          if (act === 'artists') navigateRoute({ name: 'artists' });
           else if (act === 'queue') toggleQueueDrawer(true);
           else if (act === 'signal') openSignalPathModal();
           else if (act === 'settings') openSettingsModal('playback');
@@ -2564,6 +2853,11 @@
     }
 
     function signOutUser() {
+      if (manage) manage.destroy();
+      manage = null;
+      if (capabilities) capabilities.reset();
+      ui.userProfile = null;
+      ui.profilePromise = null;
       engine.clearQueue();
       client.signOut();
       showAuthScreen();
@@ -2596,12 +2890,14 @@
       renderPlayerChrome(engine.getSnapshot());
     }
 
+    // Resolves to the signed-in profile, or null when it couldn't be read within 10 seconds
     async function hydrateUserProfile() {
       const username = client.getSession()?.username || '';
       if (username && prefs) prefs.setActiveUser(username);
-      if (typeof client.getUser !== 'function' || !username) return;
-      const prof = await client.getUser(username).catch(() => null);
-      if (!prof) return;
+      if (typeof client.getUser !== 'function' || !username) return null;
+      const prof = await client.getUser(username, { timeoutMs: 10000 }).catch(() => null);
+      // A sign-out or another sign-in while this was on its way drops the answer
+      if (!prof || (client.getSession()?.username || '') !== username) return null;
       ui.userProfile = prof;
       const adminLink = $('sidebar-admin-link');
       if (adminLink) adminLink.hidden = prof.adminRole === false;
@@ -2609,11 +2905,16 @@
       if (roleEl) roleEl.textContent = prof.adminRole === false ? 'Listener' : 'Owner';
       const immShare = $('imm-share');
       if (immShare) immShare.hidden = prof.shareRole === false;
+      return prof;
     }
 
     async function enterApp() {
       showShell();
-      await hydrateUserProfile();
+      ui.profilePromise = hydrateUserProfile();
+      // The server's library tools load beside the profile; routes that need them wait on
+      // their own, so the rest of the app never waits for them
+      startLibraryTools();
+      await ui.profilePromise;
       const initialRoute = parseRouteHash(window.location.hash);
       await Promise.all([
         refreshSidebarPlaylists(),
@@ -2623,9 +2924,17 @@
     }
 
     // ── Event Wiring ──────────────────────────────────────────────────
-    window.addEventListener('hashchange', () => {
+    window.addEventListener('hashchange', ev => {
       if (ui.suppressHashChange || !client.isSignedIn()) return;
-      openRoute(parseRouteHash(window.location.hash), { updateHash: false });
+      const route = parseRouteHash(window.location.hash);
+      // Unsaved tags or rules ask before the page changes
+      if (manage && manage.holdsRoute(route, ev?.oldURL)) return;
+      openRoute(route, { updateHash: false });
+    });
+
+    // A page restored from the browser's back cache asks the server again what it offers
+    window.addEventListener('pageshow', ev => {
+      if (ev.persisted && client.isSignedIn()) loadCapabilities(true);
     });
 
     $('auth-mode-pass')?.addEventListener('click', () => {
@@ -2746,19 +3055,14 @@
     doc.querySelectorAll('.nav-item, .mobile-tab').forEach(btn => {
       btn.addEventListener('click', () => {
         const v = btn.dataset.view;
-        if (v === 'home') showHome();
-        else if (v === 'albums') showAlbums();
-        else if (v === 'artists') showArtists();
-        else if (v === 'playlists') showPlaylists();
-        else if (v === 'favorites') showFavorites();
-        else if (v === 'explore') showExplore();
+        if (['home', 'albums', 'artists', 'playlists', 'favorites', 'explore'].includes(v)) navigateRoute({ name: v });
       });
     });
 
     $('sidebar-new-playlist')?.addEventListener('click', () => openCreatePlaylistModal());
     $('sidebar-playlist-list')?.addEventListener('click', ev => {
       const btn = ev.target.closest('[data-open-playlist]');
-      if (btn) showPlaylistDetail(btn.dataset.openPlaylist);
+      if (btn) navigateRoute({ name: 'playlist', id: btn.dataset.openPlaylist });
     });
 
     // Global search
@@ -2767,28 +3071,45 @@
       $('search-clear').hidden = !q;
       if (ui.searchTimer) clearTimeout(ui.searchTimer);
       if (!q) {
-        if (ui.view === 'search') showHome();
+        if (ui.view === 'search') navigateRoute({ name: 'home' });
         return;
       }
-      ui.searchTimer = setTimeout(() => showSearch(q), 220);
+      ui.searchTimer = setTimeout(() => navigateRoute({ name: 'search', q }), 220);
     });
     $('search-clear')?.addEventListener('click', () => {
       $('global-search').value = '';
       $('search-clear').hidden = true;
-      if (ui.view === 'search') showHome();
+      if (ui.view === 'search') navigateRoute({ name: 'home' });
     });
 
     // Quick shuffle library
     $('btn-quick-shuffle')?.addEventListener('click', triggerQuickShuffle);
+
+    // Library's tab select on phones
+    $('main-stage')?.addEventListener('change', ev => {
+      const select = ev.target.closest?.('[data-lib-select]');
+      if (!select) return;
+      const v = select.value;
+      if (v === 'albums' || v === 'artists' || v === 'playlists' || MANAGE_ONLY.has(v)) navigateRoute({ name: v });
+    });
 
     // Stage click delegation
     $('main-stage')?.addEventListener('click', async ev => {
       const libTab = ev.target.closest('[data-lib-view]');
       if (libTab) {
         const v = libTab.dataset.libView;
-        if (v === 'albums') showAlbums();
-        else if (v === 'artists') showArtists();
-        else if (v === 'playlists') showPlaylists();
+        if (v === 'albums' || v === 'artists' || v === 'playlists' || MANAGE_ONLY.has(v)) navigateRoute({ name: v });
+        return;
+      }
+      // Try again reads the profile again too: a profile that timed out is never reused
+      if (ev.target.closest('[data-caps-retry]')) {
+        const route = parseRouteHash(window.location.hash);
+        loadCapabilities(true);
+        openRoute(route, { updateHash: false });
+        return;
+      }
+      if (ev.target.closest('[data-caps-switch]')) {
+        signOutUser();
         return;
       }
       const carBtn = ev.target.closest('[data-carousel-dir]');
@@ -2816,25 +3137,25 @@
         return;
       }
       const openAlbum = ev.target.closest('[data-open-album]');
-      if (openAlbum) { showAlbumDetail(openAlbum.dataset.openAlbum); return; }
+      if (openAlbum) { navigateRoute({ name: 'album', id: openAlbum.dataset.openAlbum }); return; }
 
       const openArtist = ev.target.closest('[data-open-artist]');
-      if (openArtist) { showArtistDetail(openArtist.dataset.openArtist); return; }
+      if (openArtist) { navigateRoute({ name: 'artist', id: openArtist.dataset.openArtist }); return; }
 
       const openPl = ev.target.closest('[data-open-playlist]');
-      if (openPl) { showPlaylistDetail(openPl.dataset.openPlaylist); return; }
+      if (openPl) { navigateRoute({ name: 'playlist', id: openPl.dataset.openPlaylist }); return; }
 
       const openGenre = ev.target.closest('[data-open-genre]');
-      if (openGenre) { showGenreDetail(openGenre.dataset.openGenre); return; }
+      if (openGenre) { navigateRoute({ name: 'genre', genre: openGenre.dataset.openGenre }); return; }
 
       const openAlbumsSort = ev.target.closest('[data-open-albums-sort]');
-      if (openAlbumsSort) { showAlbums(openAlbumsSort.dataset.openAlbumsSort); return; }
+      if (openAlbumsSort) { navigateRoute({ name: 'albums', sort: openAlbumsSort.dataset.openAlbumsSort }); return; }
 
       const albumSort = ev.target.closest('[data-album-sort]');
-      if (albumSort) { showAlbums(albumSort.dataset.albumSort); return; }
+      if (albumSort) { navigateRoute({ name: 'albums', sort: albumSort.dataset.albumSort }); return; }
 
       const favTab = ev.target.closest('[data-fav-tab]');
-      if (favTab) { showFavorites(favTab.dataset.favTab); return; }
+      if (favTab) { navigateRoute({ name: 'favorites', tab: favTab.dataset.favTab }); return; }
 
       const goBack = ev.target.closest('[data-go-back]');
       if (goBack) {
@@ -2929,7 +3250,7 @@
 
     $('main-stage')?.addEventListener('change', ev => {
       const sel = ev.target.closest('[data-album-sort-select]');
-      if (sel) showAlbums(sel.value);
+      if (sel) navigateRoute({ name: 'albums', sort: sel.value });
     });
 
     // Keyboard activation for focusable cards and rows
@@ -3202,16 +3523,25 @@
         if (!$('modal-backdrop').hidden) closeModal();
         else if (!$('immersive-view').hidden) setImmersiveOpen(false);
         else if (!$('queue-drawer-backdrop').hidden) toggleQueueDrawer(false);
+        else if (manage && manage.handleEscape(ev)) ev.preventDefault();
         return;
       }
 
       if (typing) return;
 
-      // Cmd/Ctrl+Z triggers queue Undo when available
+      // Cmd/Ctrl+Z puts back this tab's last library change from the library tools, else
+      // triggers queue Undo when available
       if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && (ev.key === 'z' || ev.key === 'Z')) {
+        if (manage && manage.handleUndoKey(ev)) {
+          ev.preventDefault();
+          return;
+        }
         if (runUndo()) ev.preventDefault();
         return;
       }
+
+      // The library list, the inspector, the sheets and the bar keep their own keys
+      if (manage && manage.ownsKeys(ev.target)) return;
 
       if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
 

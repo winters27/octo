@@ -1,0 +1,555 @@
+// Library tools wiring in the player shell (app.js, index.html, sw.js, player.css, manage.css):
+//   node --test octo/wwwroot/player/tests/manage-shell.test.mjs
+
+import assert from 'node:assert/strict';
+import { readFileSync, readdirSync } from 'node:fs';
+import { test } from 'node:test';
+import vm from 'node:vm';
+
+const dir = new URL('../', import.meta.url);
+const read = name => readFileSync(new URL(name, dir), 'utf8');
+const appSrc = read('app.js');
+const indexHtml = read('index.html');
+const swSrc = read('sw.js');
+const playerCss = read('player.css');
+const manageCss = read('manage.css');
+const manageFiles = ['manage-core.js', 'manage.js', 'manage-inspector.js', 'manage-smart.js'];
+
+function loadApp() {
+  const sandbox = { window: {}, URLSearchParams, setTimeout, clearTimeout };
+  vm.createContext(sandbox);
+  vm.runInContext(appSrc, sandbox, { filename: 'app.js' });
+  return sandbox.window.OctoWebPlayer;
+}
+
+const plain = v => JSON.parse(JSON.stringify(v));
+
+test('every library route parses, and a list keeps its state only when ?s= is there', () => {
+  const App = loadApp();
+  assert.deepEqual(plain(App.parseRouteHash('#/songs')), { name: 'songs' });
+  assert.deepEqual(plain(App.parseRouteHash('#/songs?s=eyJ2Ijoi')), { name: 'songs', state: 'eyJ2Ijoi' });
+  assert.deepEqual(plain(App.parseRouteHash('#/albums')), { name: 'albums', sort: '' });
+  assert.deepEqual(plain(App.parseRouteHash('#/albums?s=abc_-')), { name: 'albums', sort: '', state: 'abc_-' });
+  assert.deepEqual(plain(App.parseRouteHash('#/artists?s=xyz')), { name: 'artists', state: 'xyz' });
+  assert.deepEqual(plain(App.parseRouteHash('#/wanted')), { name: 'wanted' });
+  assert.deepEqual(plain(App.parseRouteHash('#/attention')), { name: 'attention' });
+  assert.deepEqual(plain(App.parseRouteHash('#/attention/covers')), { name: 'attention', kind: 'covers' });
+  // The dashboard's links into the player
+  assert.deepEqual(plain(App.parseRouteHash('#/attention/better-copy')), { name: 'attention', kind: 'better-copy' });
+  assert.deepEqual(plain(App.parseRouteHash('#/trash')), { name: 'trash' });
+  assert.deepEqual(plain(App.parseRouteHash('#/smart/new')), { name: 'smart', id: 'new' });
+  assert.deepEqual(plain(App.parseRouteHash('#/smart/pl%2F7')), { name: 'smart', id: 'pl/7' });
+  assert.deepEqual(plain(App.parseRouteHash('#/smart')), { name: 'home' });
+});
+
+test('the library hosts sit directly under body, outside the shell, before the toasts', () => {
+  const start = indexHtml.indexOf('id="app-shell"');
+  assert.ok(start > 0);
+  // Walk the div nesting from the shell's own tag to find where it closes
+  const open = indexHtml.lastIndexOf('<div', start);
+  const tags = /<div\b|<\/div>/g;
+  tags.lastIndex = open;
+  let depth = 0;
+  let end = -1;
+  for (let m = tags.exec(indexHtml); m; m = tags.exec(indexHtml)) {
+    depth += m[0] === '</div>' ? -1 : 1;
+    if (depth === 0) {
+      end = m.index;
+      break;
+    }
+  }
+  assert.ok(end > open, 'the shell closes');
+  const toastAt = indexHtml.indexOf('id="toast-host"');
+  for (const id of ['manage-bar-host', 'manage-inspector-host', 'manage-sheet-host', 'manage-pop-host']) {
+    const at = indexHtml.indexOf(`id="${id}"`);
+    assert.ok(at > end, `${id} is outside the shell`);
+    assert.ok(at < toastAt, `${id} comes before the toast stack`);
+  }
+  assert.match(indexHtml, /href="\/player\/manage\.css"/);
+});
+
+test('one layer scale: the panel layer sits between the Lens and the drawer', () => {
+  const z = name => Number((playerCss.match(new RegExp(`--z-${name}:\\s*(\\d+)`)) || [])[1]);
+  assert.equal(z('panel'), 35);
+  assert.ok(z('dock') < z('panel') && z('panel') < z('drawer'));
+  assert.match(manageCss, /\.m-bar-host\s*\{[^}]*z-index:\s*var\(--z-panel\)/);
+  assert.match(manageCss, /\.m-inspector\.is-docked\s*\{[^}]*z-index:\s*var\(--z-panel\)/);
+  assert.match(manageCss, /\.m-inspector\.is-sheet\s*\{[^}]*z-index:\s*var\(--z-drawer\)/);
+  assert.match(manageCss, /\.m-sheet-backdrop\s*\{[^}]*z-index:\s*var\(--z-drawer\)/);
+  assert.match(manageCss, /\.m-pop\s*\{[^}]*z-index:\s*var\(--z-menu\)/);
+  // Only small local stacking numbers; every real layer comes from the scale
+  for (const m of manageCss.matchAll(/z-index:\s*(-?\d+)/g)) assert.ok(Math.abs(Number(m[1])) <= 2, m[0]);
+  assert.match(playerCss, /\.dock\s*\{[^}]*container:\s*dock \/ inline-size/);
+  assert.match(playerCss, /body\.inspector-open \.dock\s*\{/);
+  assert.match(manageCss, /body\.is-selecting \.mobile-tabs\s*\{\s*display:\s*none/);
+});
+
+test('library tools never reuse the classic rows or their click hooks', () => {
+  for (const name of manageFiles) {
+    const src = read(name);
+    for (const banned of ['track-row', 'album-card', 'artist-card', 'data-play-album', 'data-play-next', 'data-toggle-star', 'data-add-to-pl']) {
+      assert.equal(src.includes(banned), false, `${name} uses ${banned}`);
+    }
+  }
+});
+
+test('brand guards hold in every player script and the library stylesheet', () => {
+  const scripts = readdirSync(dir).filter(f => f.endsWith('.js'));
+  assert.ok(manageFiles.every(f => scripts.includes(f)));
+  for (const name of [...scripts, 'manage.css', 'index.html']) {
+    const src = read(name);
+    assert.equal(src.includes(String.fromCharCode(0x2014)), false, `${name} has an em dash`);
+    assert.doesNotMatch(src, /https?:\/\//, `${name} loads from outside`);
+    assert.doesNotMatch(src, /\bteal\b|#14b8a6|#2dd4bf/i, `${name} uses teal`);
+  }
+  // The word guard covers the library tools' own files only (manage*.js and manage.css); the
+  // older player files keep their own wording rules
+  const libraryOwn = [...scripts.filter(f => /^manage.*\.js$/.test(f)), 'manage.css'];
+  assert.ok(manageFiles.every(f => libraryOwn.includes(f)));
+  for (const name of libraryOwn) {
+    assert.doesNotMatch(read(name), /lossless/i, `${name} says lossless`);
+  }
+});
+
+test('list rows grow with a wrapped title; no title is clamped, clipped or cut with an ellipsis', () => {
+  const rule = sel => (manageCss.match(new RegExp(`(?:^|\\n)${sel.replace(/[.]/g, '\\.')}\\s*\\{([^}]*)\\}`)) || [])[1] || '';
+  const row = rule('.m-row');
+  assert.ok(row, 'the .m-row rule is there');
+  assert.match(row, /min-height:\s*var\(--m-row-h\)/);
+  assert.doesNotMatch(row, /(^|[^-])height:/, 'a row has no fixed height');
+  assert.match(rule('.m-gridrow'), /padding-bottom:\s*26px/, 'the space under a card row is part of its measured height');
+  for (const sel of ['.m-row .m-c-title', '.m-two-title', '.m-card-title', '.m-insp-title']) {
+    const body = rule(sel);
+    assert.ok(body, `${sel} has a rule`);
+    assert.doesNotMatch(body, /white-space:\s*nowrap|line-clamp|text-overflow|max-height/, `${sel} can cut a title short`);
+  }
+  assert.doesNotMatch(manageCss, /line-clamp|text-overflow:\s*ellipsis/);
+});
+
+test('the shell cache holds every library file and moved to a new name', () => {
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v2';/);
+  for (const f of [...manageFiles, 'manage.css']) assert.match(swSrc, new RegExp(`'/player/${f.replace('.', '\\.')}'`));
+  for (const m of indexHtml.matchAll(/<script src="([^"]+)"/g)) assert.ok(swSrc.includes(`'${m[1]}'`), `${m[1]} is cached`);
+  const order = ['subsonic.js', 'manage-core.js', 'manage-inspector.js', 'manage-smart.js', 'manage.js', 'app.js']
+    .map(f => indexHtml.indexOf(`src="/player/${f}"`));
+  assert.ok(order.every(i => i > 0));
+  assert.deepEqual(order, [...order].sort((a, b) => a - b), 'scripts load core first and app last');
+});
+
+test('every icon the library tools draw is in the sprite', () => {
+  const have = new Set([...indexHtml.matchAll(/<symbol id="(pi-[a-z-]+)"/g)].map(m => m[1]));
+  const used = new Set();
+  for (const name of manageFiles) {
+    for (const m of read(name).matchAll(/['"#](pi-[a-z][a-z-]*[a-z])['"]/g)) used.add(m[1]);
+  }
+  assert.ok(used.size > 10);
+  for (const id of used) assert.ok(have.has(id), `${id} is missing from the sprite`);
+});
+
+test('the app starts without the library tools and never waits on them to open a page', () => {
+  assert.match(appSrc, /if \(!Manage\?\.createManage \|\| !core\?\.createCapabilityGate\) return;/);
+  const enter = appSrc.slice(appSrc.indexOf('async function enterApp()'), appSrc.indexOf('// ── Event Wiring'));
+  assert.ok(enter.indexOf('startLibraryTools();') > 0);
+  assert.ok(enter.indexOf('startLibraryTools();') < enter.indexOf('await ui.profilePromise'));
+  assert.doesNotMatch(enter, /await\s+(capabilities|startLibraryTools|loadCapabilities)/);
+  const signOut = appSrc.slice(appSrc.indexOf('function signOutUser()'), appSrc.indexOf('// ── Auth & Session Lifecycle'));
+  assert.match(signOut, /manage\.destroy\(\)/);
+  assert.match(signOut, /capabilities\.reset\(\)/);
+  assert.ok(signOut.indexOf('manage.destroy()') < signOut.indexOf('client.signOut()'));
+});
+
+test('list filters replace the address; they never add history or set the hash', () => {
+  const src = read('manage.js');
+  assert.match(src, /history\.replaceState\(/);
+  assert.doesNotMatch(src, /pushState\(|location\.hash\s*=[^=]|pushHash\(/);
+});
+
+// ── app.js functions run on their own ───────────────────────────────
+// Takes one `function name(...) {...}` out of app.js by matching its braces, so a test can run
+// the real code with stand-ins for what it calls
+function appFunction(name) {
+  const start = appSrc.indexOf(`function ${name}(`);
+  assert.ok(start >= 0, `app.js has ${name}`);
+  let i = appSrc.indexOf('(', start);
+  let depth = 0;
+  for (; i < appSrc.length; i += 1) {
+    if (appSrc[i] === '(') depth += 1;
+    else if (appSrc[i] === ')' && --depth === 0) break;
+  }
+  i = appSrc.indexOf('{', i);
+  depth = 0;
+  for (let j = i; j < appSrc.length; j += 1) {
+    if (appSrc[j] === '{') depth += 1;
+    else if (appSrc[j] === '}' && --depth === 0) return appSrc.slice(start, j + 1);
+  }
+  throw new Error(`${name} does not close`);
+}
+
+// Runs the named app.js functions in one context with the given stand-ins
+function runApp(names, scope) {
+  const context = vm.createContext({ ...scope });
+  vm.runInContext(`${names.map(appFunction).join('\n')}\nthis.fns = { ${names.join(', ')} };`, context);
+  return context.fns;
+}
+
+// A small page for the real library tools (manage-core.js and manage.js)
+function fakeEl(tag = 'div') {
+  const set = new Set();
+  const listeners = new Map();
+  const el = {
+    tagName: tag.toUpperCase(),
+    children: [],
+    parentNode: null,
+    dataset: {},
+    style: { setProperty() {} },
+    attrs: {},
+    innerHTML: '',
+    classes: set,
+    listeners,
+    classList: {
+      add: (...c) => c.forEach(x => set.add(x)),
+      remove: (...c) => c.forEach(x => set.delete(x)),
+      toggle: (c, on) => {
+        const want = on === undefined ? !set.has(c) : Boolean(on);
+        if (want) set.add(c);
+        else set.delete(c);
+        return want;
+      },
+      contains: c => set.has(c),
+    },
+    appendChild(child) {
+      if (child.parentNode) child.remove();
+      child.parentNode = el;
+      el.children.push(child);
+      return child;
+    },
+    remove() {
+      if (!el.parentNode) return;
+      el.parentNode.children = el.parentNode.children.filter(c => c !== el);
+      el.parentNode = null;
+    },
+    replaceChildren() { for (const c of el.children.slice()) c.remove(); },
+    setAttribute(k, v) { el.attrs[k] = String(v); },
+    removeAttribute(k) { delete el.attrs[k]; },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+    getBoundingClientRect: () => ({ top: 200, height: 0 }),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    contains: () => false,
+    closest: () => null,
+    focus() {},
+  };
+  return el;
+}
+
+function libraryTools({ answers = {}, inspector = null } = {}) {
+  const sandbox = { window: {}, console, AbortController, setTimeout, clearTimeout, TextEncoder, TextDecoder };
+  vm.createContext(sandbox);
+  for (const file of ['manage-core.js', 'manage.js']) vm.runInContext(read(file), sandbox, { filename: file });
+  const win = sandbox.window;
+  if (inspector) win.OctoManageInspector = { createInspector: () => inspector };
+  const body = fakeEl('body');
+  const doc = fakeEl('document');
+  doc.body = body;
+  doc.createElement = tag => fakeEl(tag);
+  const page = fakeEl('window');
+  Object.assign(page, { innerHeight: 800, innerWidth: 1280, scrollY: 0, location: { hash: '#/songs', href: 'http://octo/player/#/songs' }, history: { state: null, replaceState() {} } });
+  const hosts = { bar: fakeEl(), inspector: fakeEl(), sheet: fakeEl(), pop: fakeEl(), slab: fakeEl(), toast: fakeEl() };
+  const stage = fakeEl('main');
+  const parts = {};
+  for (const sel of ['[data-m-list]', '[data-m-grid]', '[data-m-headrow]', '[data-m-spacer]', '[data-m-status]', '[data-m-empty]', '[data-m-controls]', '[data-m-mount]']) parts[sel] = fakeEl();
+  stage.querySelector = sel => parts[sel] || null;
+  const reply = (endpoint, params) => {
+    const a = answers[endpoint];
+    return typeof a === 'function' ? a(params) : Promise.resolve(a || {});
+  };
+  const client = { call: reply, post: reply, callRules: reply, upload: reply, restUrl: e => `/rest/${e}` };
+  const manage = win.OctoManage.createManage({
+    doc,
+    win: page,
+    client,
+    hosts,
+    esc: s => String(s ?? ''),
+    fmtTime: s => String(s),
+    toast: () => {},
+    announce: () => {},
+    openModal: () => {},
+    closeModal: () => {},
+    libraryTabs: () => '',
+    stageEl: () => stage,
+    playTracks: () => {},
+    playItems: () => {},
+    openAlbum: () => {},
+    openArtist: () => {},
+    openRoute: () => {},
+    navigate: () => {},
+    coverArtUrl: () => '',
+    playlists: () => [],
+    username: () => 'sam',
+  });
+  return { win, manage, body, hosts, page, parts, core: win.OctoManageCore };
+}
+
+async function settle() {
+  for (let i = 0; i < 5; i += 1) await new Promise(resolve => setImmediate(resolve));
+}
+
+// The real navigateRoute and openRoute over the real library tools; each page opener records
+// what opened
+function shell(tools) {
+  const opened = [];
+  const opener = name => (...args) => opened.push([name, ...JSON.parse(JSON.stringify(args))]);
+  const scope = {
+    manage: tools.manage,
+    window: tools.page,
+    MANAGE_ONLY: new Set(['songs', 'wanted', 'attention', 'trash']),
+    ui: { albumSort: 'newest', favTab: 'songs', historyStack: [] },
+    $: () => null,
+    pushHash: hash => opened.push(['pushHash', hash]),
+  };
+  for (const name of ['showAlbums', 'showAlbumDetail', 'showArtists', 'showManaged', 'showSmart', 'showArtistDetail', 'showPlaylists', 'showPlaylistDetail', 'showFavorites', 'showExplore', 'showGenreDetail', 'showSearch', 'showHome']) {
+    scope[name] = opener(name);
+  }
+  return { ...runApp(['navigateRoute', 'openRoute'], scope), opened };
+}
+
+test('a click away from the library tools drops the selection bar, ends a mounted view and asks about unsaved tags', async () => {
+  // 1. A selection in the Songs list: the bar is up and the phone tabs are hidden
+  const items = Array.from({ length: 20 }, (_, i) => ({ id: `s${i}`, title: `Song ${i}`, stamp: `v${i}` }));
+  let answer = 'keep';
+  const asked = [];
+  let unsaved = false;
+  const inspector = {
+    open: () => { unsaved = true; },
+    isOpen: () => unsaved,
+    hasUnsaved: () => unsaved,
+    isSheetOpen: () => false,
+    ask: () => {
+      asked.push(answer);
+      return Promise.resolve(answer);
+    },
+    save: () => Promise.resolve(true),
+    discard: () => { unsaved = false; },
+    close: () => { unsaved = false; },
+    refresh() {},
+    follow() {},
+    destroy() {},
+    handleEscape: () => false,
+  };
+  const tools = libraryTools({
+    answers: { getLibraryList: { libraryList: { total: 20, items, next: null } } },
+    inspector,
+  });
+  const app = shell(tools);
+  tools.manage.renderRoute({ name: 'songs' });
+  await settle();
+  const grid = tools.parts['[data-m-grid]'];
+  const key = { key: 'a', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, target: grid, preventDefault() {}, stopPropagation() {} };
+  for (const fn of grid.listeners.get('keydown')) fn(key);
+  assert.equal(tools.manage.selectionCount(), 20);
+  assert.equal(tools.body.classes.has('is-selecting'), true);
+  assert.equal(tools.hosts.bar.children.length, 1);
+
+  // The nav's Home button
+  app.navigateRoute({ name: 'home' });
+  assert.deepEqual(app.opened.pop(), ['showHome', { updateHash: true }]);
+  assert.equal(tools.body.classes.has('is-selecting'), false, 'the phone tabs come back');
+  assert.equal(tools.hosts.bar.children.length, 0, 'the selection bar is gone');
+  assert.equal(tools.manage.selectionCount(), 0);
+
+  // 2. A mounted view with unsaved tags in the inspector
+  let ctx = null;
+  tools.win.OctoManage.registerView('attention', {
+    render(c) {
+      ctx = c;
+      return () => {};
+    },
+  });
+  tools.manage.renderRoute({ name: 'attention' });
+  ctx.openInspector({ kind: 'song', ids: ['s1'], count: 1 });
+  assert.equal(tools.manage.hasUnsaved(), true);
+
+  // An album card: Keep editing stays on the page and keeps the view
+  app.opened.length = 0;
+  answer = 'keep';
+  app.navigateRoute({ name: 'album', id: 'a1' });
+  await settle();
+  assert.deepEqual(asked, ['keep'], 'the person is asked first');
+  assert.deepEqual(app.opened, [], 'nothing opened');
+  assert.equal(ctx.signal.aborted, false, 'the view is still there');
+
+  // Discard goes on to the album, and the view's requests stop
+  answer = 'discard';
+  app.navigateRoute({ name: 'album', id: 'a1' });
+  await settle();
+  assert.deepEqual(app.opened, [['showAlbumDetail', 'a1', { updateHash: true }]]);
+  assert.equal(ctx.signal.aborted, true, "the view's requests were stopped");
+  assert.equal(unsaved, false);
+  tools.manage.destroy();
+});
+
+test('ctx.navigate opens the exact address through the same path as a click', async () => {
+  const tools = libraryTools();
+  const app = shell(tools);
+  app.navigateRoute({ name: 'attention', kind: 'better-copy' }, { hash: '#/attention/better-copy' });
+  assert.deepEqual(app.opened, [
+    ['pushHash', '#/attention/better-copy'],
+    ['showManaged', { name: 'attention', kind: 'better-copy' }, { updateHash: false }],
+  ]);
+  const deps = appSrc.slice(appSrc.indexOf('manage = Manage.createManage({'), appSrc.indexOf('loadCapabilities();', appSrc.indexOf('manage = Manage.createManage({')));
+  assert.match(deps, /navigate: hash => navigateRoute\(parseRouteHash\(hash\), \{ hash \}\)/);
+  assert.match(deps, /openAlbum: id => navigateRoute\(\{ name: 'album', id \}\)/);
+  assert.match(deps, /openArtist: id => navigateRoute\(\{ name: 'artist', id \}\)/);
+  tools.manage.destroy();
+});
+
+test('every page change a person starts goes through navigateRoute; Back asks first too', () => {
+  const wiring = appSrc.slice(appSrc.indexOf('// ── Event Wiring'));
+  const direct = /\bshow(Home|Albums|Artists|Playlists|PlaylistDetail|AlbumDetail|ArtistDetail|Favorites|Explore|Search|GenreDetail|Managed|Smart)\(([^)]*)\)/g;
+  const left = [...wiring.matchAll(direct)].map(m => m[0])
+    // Load more adds to the page already open
+    .filter(call => call !== 'showAlbums(ui.albumSort, { updateHash: false, append: true })');
+  assert.deepEqual(left, [], 'click handlers open pages only through navigateRoute');
+  const back = appFunction('navigateBack');
+  assert.match(back, /manage\.holdsRoute\(route, window\.location\.href, go\)/);
+  assert.doesNotMatch(back, /\bshow[A-Z]\w*\(/);
+  const mobileMenu = appSrc.slice(appSrc.indexOf("data-mob-action"), appSrc.indexOf('// ── Star & Rating Mutations'));
+  assert.match(mobileMenu, /if \(act === 'artists'\) navigateRoute\(\{ name: 'artists' \}\);/);
+  const del = appFunction('openDeletePlaylistModal');
+  assert.match(del, /navigateRoute\(\{ name: 'playlists' \}\);/);
+});
+
+// The tab and route pieces of app.js over stand-in capabilities
+function tabsAndRoutes(tools, caps) {
+  const pushed = [];
+  const stage = { innerHTML: '' };
+  const scope = {
+    manage: tools.manage,
+    capabilities: { current: () => caps, status: () => 'ready', ready: () => Promise.resolve(caps) },
+    root: { OctoManageCore: tools.core },
+    MANAGE_ONLY: new Set(['songs', 'wanted', 'attention', 'trash']),
+    ui: { viewNonce: 0, view: '' },
+    esc: s => String(s ?? ''),
+    pushHash: hash => pushed.push(hash),
+    setNavActive: () => {},
+    setLoading: () => {},
+    $: id => (id === 'main-stage' ? stage : null),
+    client: { getSession: () => ({ username: 'sam' }) },
+    openRoute: () => {},
+  };
+  const fns = runApp(['libraryTabs', 'wantedOffered', 'routeHash', 'stateCard', 'showToolsCard', 'manageTakesRoute'], scope);
+  return { ...fns, stage, pushed };
+}
+
+test('Wanted shows and opens in Navidrome mode; Songs, Needs attention and Trash stay Octo only', () => {
+  const tools = libraryTools();
+  let mounted = 0;
+  tools.win.OctoManage.registerView('wanted', {
+    render() {
+      mounted += 1;
+      return () => {};
+    },
+  });
+  tools.win.OctoManage.registerView('attention', { render: () => () => {} });
+  const navidrome = { state: 'ok', octoMode: false, canManage: false, hasWanted: true, isAdmin: false };
+  tools.manage.setCapabilities(navidrome);
+  const app = tabsAndRoutes(tools, navidrome);
+  const tabs = app.libraryTabs('albums');
+  assert.match(tabs, /data-lib-view="wanted"/, 'the Wanted tab is there for a signed-in listener');
+  assert.doesNotMatch(tabs, /data-lib-view="songs"|data-lib-view="attention"/);
+
+  assert.equal(app.manageTakesRoute({ name: 'wanted' }), true);
+  assert.equal(mounted, 1, '#/wanted mounts the Wanted view');
+  assert.deepEqual(app.pushed, ['#/wanted']);
+
+  assert.equal(app.manageTakesRoute({ name: 'songs' }), true);
+  assert.match(app.stage.innerHTML, new RegExp(tools.core.WORDS.navidromeLine.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.equal(app.manageTakesRoute({ name: 'albums' }), false, 'Albums keeps its classic page');
+
+  // A server that doesn't offer Wanted: no tab, and the address says so
+  const octoNoWanted = { state: 'ok', octoMode: true, canManage: true, hasWanted: false, isAdmin: true };
+  tools.manage.setCapabilities(octoNoWanted);
+  const octo = tabsAndRoutes(tools, octoNoWanted);
+  const octoTabs = octo.libraryTabs('songs');
+  assert.match(octoTabs, /data-lib-view="songs"/);
+  assert.match(octoTabs, /data-lib-view="attention"/);
+  assert.doesNotMatch(octoTabs, /data-lib-view="wanted"/);
+  assert.equal(octo.manageTakesRoute({ name: 'wanted' }), true);
+  assert.equal(mounted, 1, 'not mounted');
+  assert.match(octo.stage.innerHTML, /This part of the library is on its way/);
+  tools.manage.destroy();
+});
+
+test('Try again and a page back from the cache read the profile again', async () => {
+  const started = [];
+  let reads = 0;
+  const ui = { view: 'albums', profilePromise: Promise.resolve(null) };
+  const stale = ui.profilePromise;
+  const scope = {
+    manage: { setCapabilities() {} },
+    capabilities: { start: () => { started.push(ui.profilePromise); return Promise.resolve(null); } },
+    ui,
+    hydrateUserProfile: () => {
+      reads += 1;
+      return Promise.resolve({ adminRole: true });
+    },
+    refreshLibraryTabs: () => {},
+    showPlaylists: () => {},
+  };
+  const { loadCapabilities } = runApp(['loadCapabilities'], scope);
+  loadCapabilities();
+  assert.equal(reads, 0, 'the first load uses the profile enterApp already asked for');
+  loadCapabilities(true);
+  assert.equal(reads, 1);
+  assert.notEqual(started[1], stale, 'a profile that timed out is not reused');
+  assert.match(appSrc, /if \(ev\.target\.closest\('\[data-caps-retry\]'\)\) \{\n\s+const route = parseRouteHash\(window\.location\.hash\);\n\s+loadCapabilities\(true\);/);
+  assert.match(appSrc, /if \(ev\.persisted && client\.isSignedIn\(\)\) loadCapabilities\(true\);/);
+});
+
+test("a smart playlist's page adds Edit rules once the server's answer is in, and Add to playlist leaves smart ones out", () => {
+  const detail = appFunction('showPlaylistDetail');
+  assert.match(detail, /capabilities\.ready\(\)\.then\(\(\) => \{\n\s+if \(manage !== mine \|\| nonce !== ui\.viewNonce\) return;\n\s+mine\.decoratePlaylistDetail\(/);
+
+  let html = '';
+  const scope = {
+    ui: { playlists: [{ id: 'p1', name: 'Road trip', songCount: 3 }, { id: 'p2', name: 'Recent loves', songCount: 40, octoSmart: true }] },
+    esc: s => String(s ?? ''),
+    openModal: (title, body) => { html = body; },
+    client: {},
+    closeModal: () => {},
+    toast: () => {},
+  };
+  runApp(['openAddToPlaylistModal'], scope).openAddToPlaylistModal('s1');
+  assert.match(html, /data-pick-pl="p1"/);
+  assert.doesNotMatch(html, /data-pick-pl="p2"/, 'a smart playlist fills itself from its rules');
+});
+
+test('inspector fields draw one box each, the Comment box included, and a sheet dims with a real backdrop', () => {
+  assert.doesNotMatch(manageCss, /\.m-field input/, 'a descendant rule would box the input inside a multi-value field');
+  assert.match(manageCss, /\.m-field > input:not\(\[type="checkbox"\]\),\n\.m-field > select,\n\.m-field > textarea,/);
+  assert.match(manageCss, /\.m-field > textarea \{[^}]*min-height:\s*84px[^}]*resize:\s*vertical/);
+  assert.match(manageCss, /\.m-tokens input \{[^}]*background:\s*transparent[^}]*box-shadow:\s*none/);
+  assert.match(manageCss, /\.m-inspector-host\.is-sheet-open \{[^}]*position:\s*fixed[^}]*inset:\s*0[^}]*z-index:\s*var\(--z-drawer\)[^}]*background:/);
+  assert.doesNotMatch(manageCss, /100vmax/, 'no painted dim that clicks pass through');
+});
+
+test('the toast cap keeps two and never pushes out a running change', () => {
+  assert.match(appSrc, /host\.children\.length >= 2/);
+  assert.match(appSrc, /while \(host\.children\.length >= 2 && host\.querySelector\('\.toast:not\(\[data-pinned\]\)'\)\)/);
+  assert.match(read('manage.js'), /el\.dataset\.pinned = 'true';/);
+});
+
+test('Escape closes the top layer first and the library tools last', () => {
+  const block = appSrc.slice(appSrc.indexOf("if (ev.key === 'Escape') {"), appSrc.indexOf('if (typing) return;'));
+  const order = ["$('account-menu').hidden", "$('modal-backdrop').hidden", "$('immersive-view').hidden", "$('queue-drawer-backdrop').hidden", 'manage.handleEscape(ev)']
+    .map(s => block.indexOf(s));
+  assert.ok(order.every(i => i >= 0), JSON.stringify(order));
+  assert.deepEqual(order, [...order].sort((a, b) => a - b));
+  const keys = appSrc.slice(appSrc.indexOf('if (typing) return;'), appSrc.indexOf('if (ev.ctrlKey || ev.metaKey || ev.altKey) return;'));
+  assert.ok(keys.indexOf('manage.handleUndoKey(ev)') < keys.indexOf('runUndo()'));
+  assert.match(keys, /manage\.ownsKeys\(ev\.target\)/);
+});
