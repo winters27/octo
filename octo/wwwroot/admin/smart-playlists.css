@@ -227,6 +227,7 @@ section[data-pane="smartplaylists"] .page-header > div {
 
 /* Normalize custom-chevron selects so native browser triangles never double up */
 section[data-pane="smartplaylists"] select.set-input,
+#sp-caps-section select.set-input,
 #smart-playlist-modal select.set-input {
   appearance: none;
   -webkit-appearance: none;
@@ -236,6 +237,7 @@ section[data-pane="smartplaylists"] select.set-input,
   text-overflow: ellipsis;
 }
 section[data-pane="smartplaylists"] select.set-input::picker-icon,
+#sp-caps-section select.set-input::picker-icon,
 #smart-playlist-modal select.set-input::picker-icon {
   display: none;
 }
@@ -358,6 +360,27 @@ section[data-pane="smartplaylists"] select.set-input::picker-icon,
   text-align: center;
   font-size: var(--t-meta);
   color: var(--ink-2);
+}
+
+/* A rule set in the web player: shown in words, kept as it is */
+.sp-rule-kept .sp-kept-label {
+  font-size: var(--t-label);
+  color: var(--ink-2);
+}
+.sp-rule-kept .sp-kept-text {
+  grid-column: span 2;
+  font-size: var(--t-meta);
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.sp-rule-chip-kept {
+  color: var(--ink-2);
+}
+.sp-kept-note {
+  margin: var(--s-m) 0 0;
+  font-size: var(--t-meta);
+  color: var(--ink-2);
+  line-height: 1.45;
 }
 
 /* Sort and limit strip */
@@ -491,5 +514,8 @@ section[data-pane="smartplaylists"] select.set-input::picker-icon,
     grid-template-columns: 1fr;
     gap: var(--s-s);
     padding: var(--s-l);
+  }
+  .sp-rule-kept .sp-kept-text {
+    grid-column: auto;
   }
 }

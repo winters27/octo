@@ -266,3 +266,96 @@ test('index.html, admin.js, and smart-playlists.css are wired cleanly', () => {
   assert.match(adminJs, /window\.OctoSmartPlaylists\.mount/);
   assert.match(css, /@media \(max-width: 720px\)/);
 });
+
+test('widened rules, an unknown sort and a nested group save unchanged', async () => {
+  const widened = {
+    matchMode: 'any',
+    rules: [
+      { field: 'loved', op: 'is', value: true },
+      { field: 'bpm', op: 'between', value: [120, 130] },
+      { matchMode: 'all', rules: [{ field: 'tag:mood', op: 'is', value: 'happy' }, { field: 'year', op: 'gte', value: 1990 }] },
+      { field: 'genre', op: 'endswith', value: 'wave' },
+    ],
+    sort: [{ field: 'year', order: 'desc' }, { field: 'title', order: 'asc' }],
+    limitPercent: 10,
+  };
+
+  // Editable rules normalize; the rest goes back exactly as it came.
+  const roundTrip = JSON.parse(JSON.stringify(SP.serializeRulesForApi(SP.normalizeRulesPayload(widened))));
+  assert.deepEqual(roundTrip, widened);
+  assert.equal(SP.isEditableRule(widened.rules[0]), true);
+  assert.equal(SP.isEditableRule(widened.rules[1]), false);
+  assert.equal(SP.isEditableRule(widened.rules[2]), false);
+  assert.equal(SP.isEditableRule(widened.rules[3]), false);
+  assert.equal(SP.isEditableRule({ field: 'rating', op: 'gte', value: '4' }), true);
+  assert.equal(SP.describeKeptRule(widened.rules[1]), 'bpm between 120 and 130');
+  assert.equal(SP.describeKeptRule(widened.rules[2]), 'A group: all of 2 rules');
+
+  const doc = makeMockDoc();
+  doc.map.set('sp-kept-note', makeEl('sp-kept-note', { hidden: true }));
+  const calls = [];
+  const playlist = { id: 'sp_w', owner: 'brandon', name: 'Mixed', comment: '', public: false, songCount: 3, duration: 600, rules: widened };
+  const api = async (url, opts = {}) => {
+    calls.push({ url, method: opts.method || 'GET', body: opts.body ? JSON.parse(opts.body) : null });
+    if (url === '/api/admin/smart-playlists' && !opts.method) return jsonResp({ playlists: [playlist] });
+    if (url === '/api/admin/player-caps' && !opts.method) return jsonResp({ caps: [] });
+    if (url === '/api/admin/smart-playlists/sp_w' && opts.method === 'PUT') return jsonResp({ playlist });
+    return jsonResp({ ok: true });
+  };
+  const ctrl = SP.mount({ document: doc, api, toast: () => {}, confirm: async () => true });
+  await ctrl.refresh();
+  const listHtml = doc.map.get('sp-list-root').innerHTML;
+  assert.match(listHtml, /sp-rule-chip sp-rule-chip-kept/);
+  assert.match(listHtml, /bpm between 120 and 130/);
+  assert.match(listHtml, /Sort set in the web player/);
+  assert.match(listHtml, /Limit set in the web player/);
+
+  ctrl.openEditor(playlist, true);
+  assert.equal(doc.map.get('sp-kept-note').hidden, false);
+  assert.equal(doc.map.get('sp-sort').disabled, true);
+  assert.equal(doc.map.get('sp-order').disabled, true);
+  assert.equal(doc.map.get('sp-limit').disabled, true);
+  const rows = doc.map.get('sp-rules-rows').innerHTML;
+  assert.equal((rows.match(/sp-rule-row sp-rule-kept/g) || []).length, 3);
+  assert.match(rows, /bpm between 120 and 130/);
+
+  doc.map.get('sp-form').dispatch('submit', { preventDefault() {} });
+  const started = performance.now();
+  while (!calls.some(c => c.method === 'PUT') && performance.now() - started < 2000) {
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  const put = calls.find(c => c.method === 'PUT');
+  assert.ok(put, 'the save went out');
+  assert.deepEqual(put.body.rules, widened);
+
+  // A new playlist starts with nothing locked and no note.
+  ctrl.openEditor(null, false);
+  assert.equal(doc.map.get('sp-kept-note').hidden, true);
+  assert.equal(doc.map.get('sp-sort').disabled, false);
+  assert.equal(doc.map.get('sp-limit').disabled, false);
+});
+
+test('the caps load on their own for the Users page', async () => {
+  const doc = makeMockDoc();
+  const urls = [];
+  let capsOk = true;
+  const api = async url => {
+    urls.push(url);
+    if (url === '/api/admin/player-caps') {
+      return capsOk
+        ? jsonResp({ caps: [{ username: 'brandon', clientName: 'Symfonium', maxBitRate: 192, format: 'opus' }] })
+        : jsonResp({ error: 'Octo is restarting.' }, 503);
+    }
+    return jsonResp({ playlists: [] });
+  };
+  const ctrl = SP.mount({ document: doc, api });
+  const caps = await ctrl.refreshCaps();
+  assert.deepEqual([...urls], ['/api/admin/player-caps']);
+  assert.equal(caps.length, 1);
+  assert.match(doc.map.get('sp-caps-list').innerHTML, /Symfonium/);
+  assert.match(doc.map.get('sp-stats').innerHTML, /Player bitrate caps/);
+
+  capsOk = false;
+  await ctrl.refreshCaps();
+  assert.match(doc.map.get('sp-caps-list').innerHTML, /Player caps could not be read\. Octo is restarting\./);
+});

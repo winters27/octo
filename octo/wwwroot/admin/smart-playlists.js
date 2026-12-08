@@ -182,22 +182,112 @@
     return { field: def.key, op: matchedOp.key, value };
   }
 
+  // Top-level keys the editor reads; every other key is kept and sent back as it came.
+  const TOP_LEVEL_KEYS = ['matchMode', 'rules', 'sort', 'order', 'limit', 'kept'];
+
+  function cloneJson(value) {
+    return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+  }
+
+  function isPlainObject(value) {
+    return value !== null && typeof value === 'object' && !Array.isArray(value);
+  }
+
+  function knownField(key) {
+    const lower = String(key ?? '').trim().toLowerCase();
+    return FIELD_DEFS.find(f => f.key.toLowerCase() === lower) || null;
+  }
+
+  // A rule this editor can show and save without changing what it matches: a known field, one of
+  // that field's operators and a single value (a group, a range or an unknown field is not).
+  function isEditableRule(raw) {
+    if (!isPlainObject(raw) || Array.isArray(raw.rules)) return false;
+    const def = knownField(raw.field);
+    if (!def) return false;
+    const opLower = String(raw.op ?? '').trim().toLowerCase();
+    if (!OPS_BY_TYPE[def.type].some(o => o.key.toLowerCase() === opLower)) return false;
+    const value = raw.value;
+    if (value !== null && typeof value === 'object') return false;
+    if (def.type === 'number' && typeof value === 'string' && value.trim() !== '' && !Number.isFinite(Number(value))) {
+      return false;
+    }
+    return true;
+  }
+
+  function normalizeEntry(raw) {
+    if (isPlainObject(raw) && Object.keys(raw).length === 1 && raw.kept !== undefined) {
+      return { kept: cloneJson(raw.kept) };
+    }
+    if (isEditableRule(raw)) return normalizeRule(raw);
+    return { kept: cloneJson(raw) };
+  }
+
+  // Plain words for a rule or group the editor keeps as it is.
+  function describeKeptRule(entry) {
+    if (!isPlainObject(entry)) return 'A rule set in the web player';
+    if (Array.isArray(entry.rules)) {
+      const any = String(entry.matchMode || 'all').trim().toLowerCase() === 'any';
+      return `A group: ${any ? 'any' : 'all'} of ${plural(entry.rules.length, 'rule')}`;
+    }
+    const valueText = value => (isPlainObject(value) ? JSON.stringify(value) : String(value ?? ''));
+    const value = Array.isArray(entry.value) ? entry.value.map(valueText).join(' and ') : valueText(entry.value);
+    const text = [entry.field, entry.op, value].map(part => String(part ?? '').trim()).filter(Boolean).join(' ');
+    return text || 'A rule set in the web player';
+  }
+
+  function hasKeptParts(rules) {
+    return Array.isArray(rules) && rules.some(r => r && r.kept !== undefined);
+  }
+
+  function isForeignSort(sort) {
+    if (Array.isArray(sort)) return sort.length > 0;
+    if (sort === undefined || sort === null || sort === '') return false;
+    if (typeof sort !== 'string') return true;
+    const lower = sort.trim().toLowerCase();
+    return !SORT_FIELDS.some(s => s.key.toLowerCase() === lower);
+  }
+
+  function isForeignLimit(raw) {
+    const noLimit = raw?.limit === undefined || raw?.limit === null;
+    return noLimit && raw?.limitPercent !== undefined && raw?.limitPercent !== null;
+  }
+
+  function extraKeys(raw) {
+    if (!isPlainObject(raw)) return {};
+    return Object.fromEntries(
+      Object.entries(raw)
+        .filter(([key]) => !TOP_LEVEL_KEYS.includes(key))
+        .map(([key, value]) => [key, cloneJson(value)]),
+    );
+  }
+
   function normalizeRulesPayload(raw) {
     const mode = String(raw?.matchMode || 'all').trim().toLowerCase() === 'any' ? 'any' : 'all';
-    const list = Array.isArray(raw?.rules) ? raw.rules.map(normalizeRule) : [];
-    const sortLower = String(raw?.sort || 'title').trim().toLowerCase();
+    const list = Array.isArray(raw?.rules) ? raw.rules.map(normalizeEntry) : [];
+    const keptIn = isPlainObject(raw?.kept) ? raw.kept : null;
+    const sortKept = keptIn ? Boolean(keptIn.sortKept) : isForeignSort(raw?.sort);
+    const limitKept = keptIn ? Boolean(keptIn.limitKept) : isForeignLimit(raw);
+    const kept = {
+      sortKept,
+      sort: sortKept ? cloneJson(keptIn ? keptIn.sort : raw.sort) : undefined,
+      order: sortKept ? cloneJson(keptIn ? keptIn.order : raw?.order) : undefined,
+      limitKept,
+      extra: keptIn ? cloneJson(keptIn.extra || {}) : extraKeys(raw),
+    };
+    const sortLower = typeof raw?.sort === 'string' ? raw.sort.trim().toLowerCase() : 'title';
     const sortMatch = SORT_FIELDS.find(s => s.key.toLowerCase() === sortLower) || SORT_FIELDS[0];
     const order = String(raw?.order || 'asc').trim().toLowerCase() === 'desc' ? 'desc' : 'asc';
     const parsedLimit = Number(raw?.limit);
-    const limit = Number.isFinite(parsedLimit) && parsedLimit >= 1
+    const limit = !limitKept && Number.isFinite(parsedLimit) && parsedLimit >= 1
       ? Math.min(MAX_LIMIT, Math.trunc(parsedLimit))
       : DEFAULT_LIMIT;
     return {
       matchMode: mode,
       rules: list,
-      sort: sortMatch.key,
-      order,
+      sort: sortKept ? SORT_FIELDS[0].key : sortMatch.key,
+      order: sortKept ? 'asc' : order,
       limit,
+      kept,
     };
   }
 
@@ -213,6 +303,7 @@
     const list = Array.isArray(rules?.rules) ? rules.rules : [];
     for (let i = 0; i < list.length; i += 1) {
       const r = list[i];
+      if (r && r.kept !== undefined) continue;
       const def = fieldDef(r.field);
       if (def.type === 'number') {
         if (r.value === '' || r.value === null || r.value === undefined || !Number.isFinite(Number(r.value))) {
@@ -221,7 +312,7 @@
       }
     }
     const limit = Number(rules?.limit);
-    if (!Number.isFinite(limit) || limit < 1 || limit > MAX_LIMIT) {
+    if (!rules?.kept?.limitKept && (!Number.isFinite(limit) || limit < 1 || limit > MAX_LIMIT)) {
       return { ok: false, error: `Max tracks must be between 1 and ${MAX_LIMIT}.` };
     }
     return { ok: true, error: '' };
@@ -229,18 +320,23 @@
 
   function serializeRulesForApi(rules) {
     const norm = normalizeRulesPayload(rules);
-    return {
-      matchMode: norm.matchMode,
-      rules: norm.rules.map(r => {
-        const def = fieldDef(r.field);
-        if (def.type === 'number') return { field: def.key, op: r.op, value: Math.trunc(Number(r.value)) };
-        if (def.type === 'bool') return { field: def.key, op: r.op, value: Boolean(r.value) };
-        return { field: def.key, op: r.op, value: String(r.value ?? '') };
-      }),
-      sort: norm.sort,
-      order: norm.order,
-      limit: norm.limit,
-    };
+    const out = { ...norm.kept.extra, matchMode: norm.matchMode };
+    out.rules = norm.rules.map(r => {
+      if (r.kept !== undefined) return cloneJson(r.kept);
+      const def = fieldDef(r.field);
+      if (def.type === 'number') return { field: def.key, op: r.op, value: Math.trunc(Number(r.value)) };
+      if (def.type === 'bool') return { field: def.key, op: r.op, value: Boolean(r.value) };
+      return { field: def.key, op: r.op, value: String(r.value ?? '') };
+    });
+    if (norm.kept.sortKept) {
+      out.sort = cloneJson(norm.kept.sort);
+      if (norm.kept.order !== undefined) out.order = cloneJson(norm.kept.order);
+    } else {
+      out.sort = norm.sort;
+      out.order = norm.order;
+    }
+    if (!norm.kept.limitKept) out.limit = norm.limit;
+    return out;
   }
 
   function summarizeRuleChip(rule) {
@@ -315,11 +411,16 @@
       const items = state.playlists.map(pl => {
         const rulesObj = normalizeRulesPayload(pl.rules);
         const matchTag = rulesObj.matchMode === 'any' ? 'Any rule' : 'All rules';
-        const sortTag = rulesObj.sort === 'random'
-          ? 'Random order'
-          : `Sorted by ${sortLabel(rulesObj.sort)} (${rulesObj.order})`;
+        const sortTag = rulesObj.kept.sortKept
+          ? 'Sort set in the web player'
+          : rulesObj.sort === 'random'
+            ? 'Random order'
+            : `Sorted by ${sortLabel(rulesObj.sort)} (${rulesObj.order})`;
         const chips = rulesObj.rules.length
           ? rulesObj.rules.map(r => {
+              if (r.kept !== undefined) {
+                return `<span class="sp-rule-chip sp-rule-chip-kept">${esc(describeKeptRule(r.kept))}</span>`;
+              }
               const def = fieldDef(r.field);
               const op = opLabel(def.key, r.op);
               const val = def.type === 'bool' ? (r.value ? 'Yes' : 'No') : String(r.value ?? '');
@@ -341,7 +442,7 @@
                 <span>${esc(plural(Number(pl.songCount) || 0, 'track'))}</span>
                 <span>${esc(formatDuration(pl.duration))}</span>
                 <span>${esc(sortTag)}</span>
-                <span>Limit ${esc(rulesObj.limit)}</span>
+                <span>${rulesObj.kept.limitKept ? 'Limit set in the web player' : `Limit ${esc(rulesObj.limit)}`}</span>
                 ${pl.owner ? `<span>Owner: ${esc(pl.owner)}</span>` : ''}
               </div>
             </div>
@@ -385,6 +486,14 @@
         return;
       }
       container.innerHTML = rules.map((r, idx) => {
+        if (r.kept !== undefined) {
+          return `
+          <div class="sp-rule-row sp-rule-kept" data-rule-row="${idx}">
+            <span class="sp-kept-label">Web player rule</span>
+            <span class="sp-kept-text">${esc(describeKeptRule(r.kept))}</span>
+            <button type="button" class="btn btn-ghost btn-sm" data-rule-remove="${idx}" aria-label="Remove rule ${idx + 1}" title="Remove rule">Remove</button>
+          </div>`;
+        }
         const def = fieldDef(r.field);
         const fieldOpts = FIELD_DEFS.map(f => (
           `<option value="${esc(f.key)}"${f.key === def.key ? ' selected' : ''}>${esc(f.label)}</option>`
@@ -470,7 +579,7 @@
       const sortEl = $('sp-sort');
       const orderEl = $('sp-order');
       if (sortEl && orderEl) {
-        orderEl.disabled = sortEl.value === 'random';
+        orderEl.disabled = sortEl.value === 'random' || Boolean(sortEl.disabled);
       }
     }
 
@@ -511,6 +620,19 @@
       $('sp-order').value = state.draft.rules.order;
       $('sp-limit').value = String(state.draft.rules.limit);
       $('sp-error').textContent = '';
+      const kept = state.draft.rules.kept;
+      const sortEl = $('sp-sort');
+      if (sortEl) sortEl.disabled = kept.sortKept;
+      const limitEl = $('sp-limit');
+      if (limitEl) {
+        limitEl.disabled = kept.limitKept;
+        if (kept.limitKept) limitEl.value = '';
+      }
+      const keptNote = $('sp-kept-note');
+      if (keptNote) {
+        keptNote.hidden = !(kept.sortKept || kept.limitKept
+          || hasKeptParts(state.draft.rules.rules) || Object.keys(kept.extra).length > 0);
+      }
 
       syncSortOrderControl();
       renderRuleRows();
@@ -534,9 +656,12 @@
       state.draft.comment = $('sp-comment')?.value || '';
       state.draft.public = Boolean($('sp-public')?.checked);
       state.draft.rules.matchMode = $('sp-match-mode')?.value === 'any' ? 'any' : 'all';
-      state.draft.rules.sort = $('sp-sort')?.value || 'title';
-      state.draft.rules.order = $('sp-order')?.value === 'desc' ? 'desc' : 'asc';
-      state.draft.rules.limit = Number($('sp-limit')?.value);
+      const kept = state.draft.rules.kept;
+      if (!kept?.sortKept) {
+        state.draft.rules.sort = $('sp-sort')?.value || 'title';
+        state.draft.rules.order = $('sp-order')?.value === 'desc' ? 'desc' : 'asc';
+      }
+      if (!kept?.limitKept) state.draft.rules.limit = Number($('sp-limit')?.value);
       return state.draft;
     }
 
@@ -666,7 +791,7 @@
 
       if ($('sp-cap-client')) $('sp-cap-client').value = '';
       toast(`Saved cap for ${clientName}.`);
-      await refresh();
+      await refreshCaps();
     }
 
     async function removeCap(username, clientName) {
@@ -679,7 +804,22 @@
         return;
       }
       toast(`Removed cap for ${clientName}.`);
-      await refresh();
+      await refreshCaps();
+    }
+
+    // The caps alone, for the Users pane in Octo mode and after a cap changes.
+    async function refreshCaps() {
+      const capsResp = await api(CAPS_API).catch(() => null);
+      if (capsResp?.ok) {
+        const body = await capsResp.json().catch(() => ({}));
+        state.caps = Array.isArray(body.caps) ? body.caps : [];
+        renderStats();
+        renderCaps();
+      } else {
+        const listEl = $('sp-caps-list');
+        if (listEl) listEl.innerHTML = `<div class="sp-caps-empty">Player caps could not be read. ${esc(await readError(capsResp))}</div>`;
+      }
+      return state.caps;
     }
 
     async function refresh() {
@@ -750,7 +890,7 @@
       if (!state.draft || el.dataset.ruleIdx === undefined) return;
       const idx = Number(el.dataset.ruleIdx);
       const rule = state.draft.rules.rules[idx];
-      if (!rule) return;
+      if (!rule || rule.kept !== undefined) return;
       const part = el.dataset.rulePart;
       if (part === 'field') {
         const nextDef = fieldDef(el.value);
@@ -773,7 +913,7 @@
       if (!state.draft || el.dataset.ruleIdx === undefined || el.dataset.rulePart !== 'value') return;
       const idx = Number(el.dataset.ruleIdx);
       const rule = state.draft.rules.rules[idx];
-      if (!rule) return;
+      if (!rule || rule.kept !== undefined) return;
       const def = fieldDef(rule.field);
       if (def.type === 'number') rule.value = el.value === '' ? '' : Number(el.value);
       else if (def.type === 'text') rule.value = el.value;
@@ -797,6 +937,7 @@
 
     return {
       refresh,
+      refreshCaps,
       openEditor,
       closeEditor,
       runPreview,
@@ -816,6 +957,8 @@
     formatDuration,
     normalizeRule,
     normalizeRulesPayload,
+    isEditableRule,
+    describeKeptRule,
     validateDraft,
     serializeRulesForApi,
     summarizeRuleChip,
