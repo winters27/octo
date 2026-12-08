@@ -15,6 +15,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::controllers::subsonic::media::content_type_for_file;
 use crate::services::accounts::Principal;
+use crate::services::own_library::cover_v;
 use crate::services::own_library::id_authority::{self, IdKind};
 use crate::services::user_data::{ItemType, UserAnnotation};
 
@@ -1676,7 +1677,7 @@ const SONG_SELECT_COLS: &str = "\
     s.size, s.suffix, s.duration, s.bit_rate, s.bit_depth, s.sample_rate, s.channels, \
     s.rel_path, s.created_utc, s.explicit_status, s.mbz_recording_id, \
     s.rg_track_gain, s.rg_track_peak, s.rg_album_gain, s.rg_album_peak, \
-    s.bpm, s.comment, s.sort_title, s.compilation";
+    s.bpm, s.comment, s.sort_title, s.compilation, s.cover_v";
 
 const SONG_FROM_SQL: &str = "\
     FROM song s \
@@ -1687,7 +1688,7 @@ const ALBUM_SELECT_COLS: &str = "\
     a.ak, a.id, a.name, a.album_artist, a.album_artist_id, \
     a.song_count, a.duration, a.created_utc, a.max_year, a.genre, \
     a.compilation, a.explicit_status, a.mbz_album_id, a.sort_album_name, \
-    a.release_date, a.original_date";
+    a.release_date, a.original_date, a.cover_v";
 
 fn read_song_row(row: &Row<'_>) -> rusqlite::Result<(i64, SongItem)> {
     let sk: i64 = row.get(0)?;
@@ -1724,6 +1725,7 @@ fn read_song_row(row: &Row<'_>) -> rusqlite::Result<(i64, SongItem)> {
     let comment: String = row.get(29)?;
     let sort_name: String = row.get(30)?;
     let compilation: i64 = row.get(31)?;
+    let cover_v: Option<String> = row.get(32)?;
 
     let path = rel_bytes
         .map(|b| LibPath::from_bytes(b).display().into_owned())
@@ -1747,7 +1749,7 @@ fn read_song_row(row: &Row<'_>) -> rusqlite::Result<(i64, SongItem)> {
     Ok((
         sk,
         SongItem {
-            cover_art: format!("mf-{id}"),
+            cover_art: cover_v::versioned("mf", &id, cover_v.as_deref()),
             id,
             parent,
             title,
@@ -1855,10 +1857,11 @@ fn read_album_row(row: &Row<'_>) -> rusqlite::Result<(i64, AlbumItem)> {
     let sort_name: String = row.get(13)?;
     let release_date: String = row.get(14)?;
     let original_date: String = row.get(15)?;
+    let cover_v: Option<String> = row.get(16)?;
     Ok((
         ak,
         AlbumItem {
-            cover_art: format!("al-{id}"),
+            cover_art: cover_v::versioned("al", &id, cover_v.as_deref()),
             id,
             name,
             artist,
@@ -2303,3 +2306,7 @@ fn cover_for_folder(conn: &Connection, id: &str, f_lib: &str) -> rusqlite::Resul
         prefer_embedded: false,
     }))
 }
+
+#[cfg(test)]
+#[path = "query_cover_v_tests.rs"]
+mod cover_v_tests;

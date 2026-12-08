@@ -11,6 +11,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use octo_library::LibPath;
 use tokio_util::sync::CancellationToken;
 
+use super::cover_v;
 use super::seam::{RootSeam, is_not_found};
 use super::seam_types::{FsKind, FsStat, SeamError, SlotClass};
 use super::skips::{IgnoreStack, NDIGNORE, NOMEDIA, SkipRules, folder_lines, stack_for};
@@ -21,6 +22,53 @@ pub struct FolderSeen {
     pub mtime_ns: i64,
     /// Image file names in the folder, sorted.
     pub images: Vec<String>,
+    /// Names of the sidecar lyric files in the folder without their extension, sorted, once each.
+    pub lyrics: Vec<String>,
+    /// The version of the image `cover.rs` shows for the folder.
+    pub sidecar: SidecarSeen,
+}
+
+/// A folder's sidecar cover as a listing saw it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SidecarSeen {
+    /// Not looked at: the stored version stays.
+    #[default]
+    Unread,
+    /// Looked at: the version of the image `cover.rs` ranks first, or none with no image.
+    Read(Option<String>),
+}
+
+/// The image `cover.rs` ranks first among those a listing offers, with the stat the listing gave.
+#[derive(Debug, Default)]
+pub(crate) struct TopImage {
+    best: Option<((usize, String), String, LibPath, Option<FsStat>)>,
+}
+
+impl TopImage {
+    /// Offers a listed image; of two with the same rank the earlier stays first, as `cover.rs`'s
+    /// stable sort of the sorted names keeps it.
+    pub(crate) fn offer(&mut self, name: &str, rel: &LibPath, stat: Option<FsStat>) {
+        let rank = cover_v::sidecar_rank(name);
+        if self.best.as_ref().is_none_or(|(best, ..)| rank < *best) {
+            self.best = Some((rank, name.to_owned(), rel.clone(), stat));
+        }
+    }
+
+    /// The version of the first-ranked image, stat'd when the listing gave no stat for it.
+    pub(crate) async fn seen(self, seam: &RootSeam, class: SlotClass) -> Result<SidecarSeen, SeamError> {
+        let Some((_, name, rel, stat)) = self.best else {
+            return Ok(SidecarSeen::Read(None));
+        };
+        let stat = match stat {
+            Some(stat) => stat,
+            None => seam.stat(class, &rel).await?,
+        };
+        Ok(SidecarSeen::Read(Some(cover_v::sidecar(
+            &name,
+            stat.size,
+            stat.mtime_ns,
+        ))))
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -179,6 +227,8 @@ async fn list_folder(seam: &RootSeam, rules: &SkipRules, job: Job) -> Result<Fol
     }
     let chain_here = Arc::new(chain_here);
     let mut images = Vec::new();
+    let mut lyrics = Vec::new();
+    let mut top_image = TopImage::default();
     for entry in entries {
         let rel = dir.join(&entry.name);
         let mut stat = entry.stat;
@@ -237,14 +287,37 @@ async fn list_folder(seam: &RootSeam, rules: &SkipRules, job: Job) -> Result<Fol
             };
             folder.files.push((rel, stat));
         } else if rules.is_image(&rel) {
-            images.push(entry.name.display().into_owned());
+            let name = entry.name.display().into_owned();
+            top_image.offer(&name, &rel, stat);
+            images.push(name);
+        } else if rules.is_lyrics(&rel) {
+            lyrics.push(stem_of(&entry.name.display()));
         }
     }
+    lyrics.sort();
+    lyrics.dedup();
+    let sidecar = match top_image.seen(seam, SlotClass::Pass).await {
+        Ok(seen) => seen,
+        Err(error) => {
+            stop_for(error)?;
+            SidecarSeen::Unread
+        }
+    };
     folder.seen = Some(FolderSeen {
         mtime_ns: own.mtime_ns,
         images,
+        lyrics,
+        sidecar,
     });
     Ok(folder)
+}
+
+/// A file name without its last extension; a name with no dot past its first byte stays whole.
+pub(crate) fn stem_of(name: &str) -> String {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => name[..dot].to_string(),
+        _ => name.to_string(),
+    }
 }
 
 /// Lists the root (`starts` = the root) or the targets, `threads` folders at a time.

@@ -259,3 +259,29 @@ async fn is_indexed_reads_the_folders_ignore_files_through_the_seam() {
             .unwrap()
     );
 }
+
+#[tokio::test]
+async fn a_listing_records_each_folders_lyric_stems() {
+    let fs = MemFs::new();
+    fs.put("A/1 One.flac", "x");
+    fs.put("A/1 One.lrc", "[00:01.00]One");
+    fs.put("A/1 One.txt", "One");
+    fs.put("A/notes.txt", "liner notes");
+    fs.put("A/cover.jpg", "x");
+    fs.put("B/2.flac", "x");
+    let seam = seam(&fs);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let listing =
+        crate::services::own_library::walk::walk(&seam, &rules(), &[LibPath::root()], 2, &cancel, &|_| {})
+            .await
+            .expect("the walk");
+    let a = listing.folders.get(&p("A")).expect("A was listed");
+    assert_eq!(a.lyrics, vec!["1 One".to_string(), "notes".to_string()]);
+    assert_eq!(a.images, vec!["cover.jpg".to_string()]);
+    let b = listing.folders.get(&p("B")).expect("B was listed");
+    assert!(b.lyrics.is_empty(), "a listed folder with none records none");
+    assert!(
+        !listing.files.contains_key(&p("A/1 One.lrc")),
+        "a lyric file is not a song"
+    );
+}

@@ -50,6 +50,9 @@ pub const IMAGES: &[&str] = &[
 
 pub const PLAYLISTS: &[&str] = &["m3u", "m3u8", "nsp"];
 
+/// Sidecar lyric files beside a song, read before its tags.
+pub const LYRICS: &[&str] = &["lrc", "txt"];
+
 /// The audio table of a Navidrome version: the table of the rule set that version uses (below
 /// the floor, the oldest).
 pub fn audio_table(version: Option<NavidromeVersion>) -> &'static [&'static str] {
@@ -126,6 +129,10 @@ impl SkipRules {
 
     pub fn is_playlist(&self, name: &LibPath) -> bool {
         has_ext(name, PLAYLISTS)
+    }
+
+    pub fn is_lyrics(&self, name: &LibPath) -> bool {
+        has_ext(name, LYRICS)
     }
 
     fn is_octo_folder(&self, rel: &LibPath, name: &[u8]) -> bool {

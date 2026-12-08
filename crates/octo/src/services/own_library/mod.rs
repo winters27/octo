@@ -5,6 +5,7 @@ pub mod adoption;
 pub mod album_rule;
 pub mod card;
 pub mod clock;
+pub mod cover_v;
 pub mod disk_fs;
 pub mod drain;
 pub mod error;
