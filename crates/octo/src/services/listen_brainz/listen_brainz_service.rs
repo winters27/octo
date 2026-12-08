@@ -107,8 +107,8 @@ pub struct ListenBrainzService {
     /// Per-listener listen queues, keyed by lowercased username.
     queues: Mutex<HashMap<String, ListenerQueue>>,
     /// The latest submission trouble per listener (keyed by lowercased username), so Admin and
-    /// Family pages can show a plain warning when a token is rejected or rate-limited.
-    troubles: Mutex<HashMap<String, (String, SubmissionTrouble)>>,
+    /// Family pages can show a plain warning when a token is rejected, rate-limited, or plays were lost.
+    troubles: Mutex<HashMap<String, (String, DateTime<Utc>, SubmissionTrouble)>>,
 }
 
 impl ListenBrainzService {
@@ -131,8 +131,10 @@ impl ListenBrainzService {
     const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
     /// Earliest timestamp ListenBrainz accepts (`2002-10-01T00:00:00Z`).
     const MIN_LISTENED_AT_SECS: i64 = 1_033_430_400;
-    /// Furthest in the future a listen timestamp is allowed to be clamped (`now + 1 h`).
+    /// Furthest in the future a listen timestamp is allowed before falling back to `now` (`now + 1 h`).
     const MAX_FUTURE_LISTEN_SECS: i64 = 3600;
+    /// How long a `"lost"` plays notice remains visible before expiring automatically.
+    const LOST_TROUBLE_TTL: chrono::TimeDelta = chrono::TimeDelta::days(7);
 
     pub fn new(settings: Arc<SettingsStore>) -> Self {
         let http = client_builder()
@@ -174,42 +176,76 @@ impl ListenBrainzService {
             .all(|entry| !entry.draining && entry.pending.is_empty())
     }
 
+    fn is_expired_lost(recorded_at: DateTime<Utc>, trouble: &SubmissionTrouble, now: DateTime<Utc>) -> bool {
+        trouble.kind == "lost" && now.signed_duration_since(recorded_at) >= Self::LOST_TROUBLE_TTL
+    }
+
     /// Last submission trouble recorded for `username`, if any.
     pub fn trouble_for(&self, username: &str) -> Option<SubmissionTrouble> {
-        self.troubles
-            .lock()
-            .get(&username.trim().to_lowercase())
-            .map(|(_, trouble)| trouble.clone())
+        let key = username.trim().to_lowercase();
+        let now = Utc::now();
+        let mut troubles = self.troubles.lock();
+        if let Some((_, recorded_at, trouble)) = troubles.get(&key) {
+            if Self::is_expired_lost(*recorded_at, trouble, now) {
+                troubles.remove(&key);
+                return None;
+            }
+            return Some(trouble.clone());
+        }
+        None
     }
 
     /// Every listener that currently has a recorded submission trouble, keyed by their username.
     pub fn all_troubles(&self) -> HashMap<String, SubmissionTrouble> {
-        self.troubles
-            .lock()
+        let now = Utc::now();
+        let mut troubles = self.troubles.lock();
+        troubles.retain(|_, (_, recorded_at, trouble)| !Self::is_expired_lost(*recorded_at, trouble, now));
+        troubles
             .values()
-            .map(|(user, trouble)| (user.clone(), trouble.clone()))
+            .map(|(user, _, trouble)| (user.clone(), trouble.clone()))
             .collect()
     }
 
-    /// Clears any recorded submission trouble for `username` (e.g. after a successful submission,
-    /// token validation, or token update/removal).
+    /// Clears any recorded submission trouble for `username` (e.g. after a token validation,
+    /// token save, or disconnect).
     pub fn clear_trouble(&self, username: &str) {
         self.troubles.lock().remove(&username.trim().to_lowercase());
     }
 
+    /// Clears recorded submission trouble for every listener (e.g. after an admin ListenBrainz
+    /// token save on the dashboard).
+    pub fn clear_all_troubles(&self) {
+        self.troubles.lock().clear();
+    }
+
     /// Clears recorded submission trouble for `username` only when `kind` is allowed to replace it.
-    /// A successful `playing_now` never clears a failed completed `listen` trouble, because a
-    /// song-start update succeeding seconds later must not hide a lost play.
+    /// A successful `playing_now` never clears a failed completed `listen` trouble, and a later
+    /// successful submission never clears a `"lost"` notice (which clears only on token save,
+    /// disconnect, or after 7 days).
     fn clear_trouble_for_kind(&self, username: &str, kind: &str) {
         let key = username.trim().to_lowercase();
+        let now = Utc::now();
         let mut troubles = self.troubles.lock();
-        if let Some((_, existing)) = troubles.get(&key)
-            && kind == "playing_now"
-            && existing.kind == "listen"
-        {
-            return;
+        if let Some((_, recorded_at, existing)) = troubles.get(&key) {
+            if existing.kind == "lost" {
+                if Self::is_expired_lost(*recorded_at, existing, now) {
+                    troubles.remove(&key);
+                }
+                return;
+            }
+            if kind == "playing_now" && existing.kind == "listen" {
+                return;
+            }
         }
         troubles.remove(&key);
+    }
+
+    #[cfg(test)]
+    fn age_trouble_for_test(&self, username: &str, age: chrono::TimeDelta) {
+        let key = username.trim().to_lowercase();
+        if let Some((_, recorded_at, _)) = self.troubles.lock().get_mut(&key) {
+            *recorded_at -= age;
+        }
     }
 
     fn record_trouble(&self, username: &str, status: Option<u16>, kind: &str, message: String) {
@@ -222,15 +258,17 @@ impl ListenBrainzService {
         if troubles.len() >= 256 && !troubles.contains_key(&key) {
             return;
         }
+        let now = Utc::now();
         troubles.insert(
             key,
             (
                 user.to_string(),
+                now,
                 SubmissionTrouble {
                     status,
                     kind: kind.to_string(),
                     message,
-                    at_utc: octo_core::json::datetime::format_utc(&Utc::now()),
+                    at_utc: octo_core::json::datetime::format_utc(&now),
                 },
             ),
         );
@@ -372,7 +410,7 @@ impl ListenBrainzService {
             self.record_trouble(
                 username,
                 None,
-                "listen",
+                "lost",
                 "Some plays waited too long and were not sent to ListenBrainz.".to_string(),
             );
         }
@@ -515,7 +553,7 @@ impl ListenBrainzService {
                                     .to_string()
                             }
                         };
-                        self.record_trouble(&username, status, "listen", message);
+                        self.record_trouble(&username, status, "lost", message);
                         warn!(
                             "ListenBrainz dropped {dropped} listen(s) for {username} after {} tries",
                             Self::MAX_ATTEMPTS
@@ -635,13 +673,25 @@ impl ListenBrainzService {
             }
             Ok(answer) => {
                 let code = answer.status.as_u16();
-                let message = match answer.status {
-                    reqwest::StatusCode::UNAUTHORIZED => {
-                        "ListenBrainz rejected this token. Check or regenerate it.".to_string()
-                    }
-                    _ => "ListenBrainz could not accept recent submissions. Try again later.".to_string(),
+                let (kind, message) = match answer.status {
+                    reqwest::StatusCode::UNAUTHORIZED => (
+                        "listen",
+                        "ListenBrainz rejected this token. Check or regenerate it.".to_string(),
+                    ),
+                    reqwest::StatusCode::BAD_REQUEST => (
+                        "lost",
+                        format!(
+                            "ListenBrainz refused a play ({} - {}), so it was not saved there.",
+                            first.artist.trim(),
+                            first.title.trim()
+                        ),
+                    ),
+                    _ => (
+                        "listen",
+                        "ListenBrainz could not accept recent submissions. Try again later.".to_string(),
+                    ),
                 };
-                self.record_trouble(username, Some(code), "listen", message);
+                self.record_trouble(username, Some(code), kind, message);
                 warn!(
                     status = code,
                     "ListenBrainz rejected a listen batch for {username}: {}",
@@ -913,13 +963,15 @@ impl Drop for ListenBrainzService {
 }
 
 fn clamp_listened_at(at: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
+    let ts = at.timestamp();
     let max_secs = now
         .timestamp()
         .saturating_add(ListenBrainzService::MAX_FUTURE_LISTEN_SECS);
-    let clamped = at
-        .timestamp()
-        .clamp(ListenBrainzService::MIN_LISTENED_AT_SECS, max_secs);
-    DateTime::from_timestamp(clamped, 0).unwrap_or(now)
+    if ts < ListenBrainzService::MIN_LISTENED_AT_SECS || ts > max_secs {
+        now
+    } else {
+        at
+    }
 }
 
 /// Parses a positive duration in seconds from a ListenBrainz rate-limit header, clamped to
@@ -1558,7 +1610,7 @@ mod tests {
     #[tokio::test]
     async fn bad_request_on_import_batch_splits_to_single_and_clamps_bad_timestamps() {
         struct RejectPoisonTrack {
-            accepted: Arc<Mutex<Vec<String>>>,
+            accepted: Arc<Mutex<Vec<(String, i64)>>>,
         }
         impl wiremock::Respond for RejectPoisonTrack {
             fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
@@ -1573,13 +1625,9 @@ mod tests {
                 let mut acc = self.accepted.lock();
                 for item in &items {
                     if let Some(name) = item["track_metadata"]["track_name"].as_str() {
-                        acc.push(name.to_string());
+                        let ts = item["listened_at"].as_i64().unwrap_or(0);
+                        acc.push((name.to_string(), ts));
                     }
-                    let ts = item["listened_at"].as_i64().unwrap_or(0);
-                    assert!(
-                        ts >= ListenBrainzService::MIN_LISTENED_AT_SECS,
-                        "timestamp {ts} was not clamped above 2002-10-01"
-                    );
                 }
                 ResponseTemplate::new(200).set_body_string(r#"{"status":"ok"}"#)
             }
@@ -1596,21 +1644,50 @@ mod tests {
             .await;
 
         let service = Arc::new(service(&server, tokens()).with_pacing(Duration::from_millis(15)));
+        let before = Utc::now().timestamp();
         let ancient = DateTime::from_timestamp(100, 0).expect("ancient");
         let future = Utc::now() + chrono::TimeDelta::days(30);
-        // First track triggers drain; next three batch into one `import` where "Poison" causes HTTP 400.
+        let valid_past = Utc::now() - chrono::TimeDelta::minutes(10);
+        // First track triggers drain; next three batch into one `import` where "Poison" causes 400.
         service.enqueue_listen("alice", "Artist", "Lead", None, Some(180), ancient, None);
         service.enqueue_listen("alice", "Artist", "Good 1", None, Some(180), future, None);
         service.enqueue_listen("alice", "Artist", "Poison", None, Some(180), Utc::now(), None);
-        service.enqueue_listen("alice", "Artist", "Good 2", None, Some(180), Utc::now(), None);
+        service.enqueue_listen("alice", "Artist", "Good 2", None, Some(180), valid_past, None);
 
         let deadline = Instant::now() + Duration::from_secs(3);
         while !service.is_idle() {
             assert!(Instant::now() < deadline, "ListenBrainz queue did not drain");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        let after = Utc::now().timestamp();
         let got = accepted.lock().clone();
-        assert_eq!(got, vec!["Lead", "Good 1", "Good 2"]);
+        let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["Lead", "Good 1", "Good 2"]);
+        // Out-of-range timestamps (< 2002-10-01 and > now + 1 h) are replaced with `now`.
+        assert!(
+            (before - 2..=after + 2).contains(&got[0].1),
+            "1970 timestamp should be replaced with now, got {}",
+            got[0].1
+        );
+        assert!(
+            (before - 2..=after + 2).contains(&got[1].1),
+            "far-future timestamp should be replaced with now, got {}",
+            got[1].1
+        );
+        // Valid timestamp in range is preserved unchanged.
+        assert_eq!(got[2].1, valid_past.timestamp());
+
+        // Lone 400 refusal records a persistent `"lost"` notice naming the play, and the
+        // following successful `"Good 2"` submission does NOT wipe it.
+        let trouble = service
+            .trouble_for("alice")
+            .expect("lone 400 lost trouble retained");
+        assert_eq!(trouble.kind, "lost");
+        assert_eq!(trouble.status, Some(400));
+        assert_eq!(
+            trouble.message,
+            "ListenBrainz refused a play (Artist - Poison), so it was not saved there."
+        );
     }
 
     #[tokio::test]
@@ -1619,6 +1696,12 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/1/submit-listens"))
             .respond_with(ResponseTemplate::new(503).set_body_string("down"))
+            .up_to_n_times(ListenBrainzService::MAX_ATTEMPTS as u64)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/1/submit-listens"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"status":"ok"}"#))
             .mount(&server)
             .await;
 
@@ -1631,7 +1714,7 @@ mod tests {
         assert_eq!(prod_svc.transient_backoff(5), Duration::from_secs(60));
         assert_eq!(prod_svc.transient_backoff(6), Duration::from_secs(60));
 
-        // Exhausting 8 retries on a 503 outage records the honest outage message.
+        // Exhausting 8 retries on a 503 outage records a `"lost"` notice.
         let fast = Arc::new(service(&server, tokens()).with_pacing(Duration::from_millis(1)));
         fast.enqueue_listen(
             "alice",
@@ -1648,12 +1731,40 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let trouble = fast.trouble_for("alice").expect("outage trouble recorded");
+        assert_eq!(trouble.kind, "lost");
         assert_eq!(
             trouble.message,
             "ListenBrainz was unavailable, so plays from that time were not saved there."
         );
 
-        // Overflowing MAX_QUEUED_PER_USER records the honest eviction message.
+        // A later successful submission must NOT wipe a `"lost"` notice.
+        fast.enqueue_listen(
+            "alice",
+            "Artist",
+            "Recovered Song",
+            None,
+            Some(180),
+            Utc::now(),
+            None,
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !fast.is_idle() {
+            assert!(Instant::now() < deadline, "recovered listen did not drain");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let still = fast
+            .trouble_for("alice")
+            .expect("lost notice must survive a later successful listen");
+        assert_eq!(still.kind, "lost");
+
+        // After 7 days the `"lost"` notice expires automatically.
+        fast.age_trouble_for_test("alice", chrono::TimeDelta::days(7));
+        assert!(
+            fast.trouble_for("alice").is_none(),
+            "lost notice expires after 7 days"
+        );
+
+        // Overflowing MAX_QUEUED_PER_USER records a `"lost"` eviction notice that clears on token save.
         let slow_server = MockServer::builder().start().await;
         Mock::given(method("POST"))
             .and(path("/1/submit-listens"))
@@ -1678,9 +1789,12 @@ mod tests {
             );
         }
         let evicted_trouble = full.trouble_for("alice").expect("eviction trouble recorded");
+        assert_eq!(evicted_trouble.kind, "lost");
         assert_eq!(
             evicted_trouble.message,
             "Some plays waited too long and were not sent to ListenBrainz."
         );
+        full.clear_trouble("alice");
+        assert!(full.trouble_for("alice").is_none());
     }
 }

@@ -1526,6 +1526,9 @@ pub async fn save_settings(
             // here means whatever comes after the answer sees the save. A file that does not read
             // back keeps the last good settings, and the reader logs why.
             let _ = state.settings.reload_now();
+            if saving_lb_token {
+                state.listen_brainz.clear_all_troubles();
+            }
             let keys: Vec<&str> = patch.keys().map(String::as_str).collect();
             info!(
                 "{} saved settings: {}",

@@ -150,9 +150,16 @@ impl SettingsStore {
         // library plays to Navidrome. Gated on a marker beside settings.json written on the first
         // load whether or not anything changed, so fresh installs never migrate on later restarts.
         let env_sets_library_plays = base.get("ListenBrainz:SubmitLibraryPlays").is_some();
-        let lb_migrated = settings_path
-            .as_deref()
-            .is_some_and(|path| migrate_listen_brainz_library_plays(path, env_sets_library_plays));
+        let env_has_lb_token = base
+            .get("ListenBrainz:Token")
+            .is_some_and(|s| !s.trim().is_empty())
+            || base.iter().any(|(k, v)| {
+                let lower = k.to_ascii_lowercase();
+                lower.starts_with("listenbrainz:usertokens:") && v.is_some_and(|s| !s.trim().is_empty())
+            });
+        let lb_migrated = settings_path.as_deref().is_some_and(|path| {
+            migrate_listen_brainz_library_plays(path, env_sets_library_plays, env_has_lb_token)
+        });
 
         // A settings.json that does not parse does not stop Octo: it keeps running on the
         // other layers, and picks the file up once it is fixed.
@@ -581,10 +588,15 @@ fn listen_brainz_migration_marker_path(settings_path: &Path) -> PathBuf {
     settings_path.with_file_name(LISTEN_BRAINZ_LIBRARY_PLAYS_MIGRATION_FILE)
 }
 
+fn marker_parent_dir(marker: &Path) -> &Path {
+    match marker.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    }
+}
+
 fn write_migration_marker(marker: &Path) {
-    let Some(dir) = marker.parent().filter(|d| !d.as_os_str().is_empty()) else {
-        return;
-    };
+    let dir = marker_parent_dir(marker);
     if !dir.is_dir() {
         return;
     }
@@ -598,12 +610,17 @@ fn write_migration_marker(marker: &Path) {
 ///
 /// Existing installs configured before `ListenBrainz.SubmitLibraryPlays` existed were told to
 /// link ListenBrainz in Navidrome for library plays. On the first load by this version (when the
-/// marker file beside `settings.json` is absent), if `settings.json` already has a ListenBrainz
-/// token or per-user token without an explicit `SubmitLibraryPlays` key (and no env/base layer
-/// sets it), write `SubmitLibraryPlays: false` once and write the marker. Fresh/empty installs
-/// write the marker without changing `settings.json` so linking ListenBrainz later never triggers
-/// this migration on restart.
-fn migrate_listen_brainz_library_plays(path: &Path, env_sets_library_plays: bool) -> bool {
+/// marker file beside `settings.json` is absent), if `settings.json` already exists and either
+/// `settings.json` or the environment holds a ListenBrainz token or per-user token without an
+/// explicit `SubmitLibraryPlays` key (and no env/base layer sets it), write
+/// `SubmitLibraryPlays: false` into `settings.json` once and write the marker. Fresh/empty
+/// installs leave `settings.json` untouched and write the marker so linking ListenBrainz later
+/// never triggers this migration on restart.
+fn migrate_listen_brainz_library_plays(
+    path: &Path,
+    env_sets_library_plays: bool,
+    env_has_token: bool,
+) -> bool {
     let marker = listen_brainz_migration_marker_path(path);
     if marker.exists() {
         return false;
@@ -615,11 +632,19 @@ fn migrate_listen_brainz_library_plays(path: &Path, env_sets_library_plays: bool
     let writer = crate::settings::SettingsFileWriter::new(path);
     let mut needed = false;
     let updated = writer.update(|root| {
-        let Some(Node::Object(section)) = root
-            .iter_mut()
-            .find(|(k, _)| super::text::eq_ignore_case(k, "ListenBrainz"))
-            .map(|(_, v)| v)
-        else {
+        let section_key = root
+            .keys()
+            .find(|k| super::text::eq_ignore_case(k, "ListenBrainz"))
+            .cloned();
+        let section_key = match section_key {
+            Some(key) => key,
+            None if env_has_token => {
+                root.insert("ListenBrainz".into(), Node::object());
+                "ListenBrainz".to_string()
+            }
+            None => return false,
+        };
+        let Some(Node::Object(section)) = root.get_mut(&section_key) else {
             return false;
         };
         if section
@@ -641,7 +666,7 @@ fn migrate_listen_brainz_library_plays(path: &Path, env_sets_library_plays: bool
                 map.values()
                     .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
             });
-        if !has_token && !has_user_token {
+        if !has_token && !has_user_token && !env_has_token {
             return false;
         }
         needed = true;

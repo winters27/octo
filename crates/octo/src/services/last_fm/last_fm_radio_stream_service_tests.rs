@@ -615,6 +615,103 @@ async fn the_radio_listen_carries_proven_ids_only_for_the_proven_video() {
     }
 }
 
+/// Continuous Radio routes external listens through ListenBrainz's paced queue (`enqueue_listen`),
+/// so an HTTP 429 on the first attempt is retained and retried instead of dropped.
+#[tokio::test]
+async fn radio_listen_routes_through_listen_brainz_paced_queue() {
+    let fixture = fixture(-16).await;
+    let listen_brainz = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("X-RateLimit-Reset-In", "0.05")
+                .set_body_string("rate limited"),
+        )
+        .up_to_n_times(1)
+        .mount(&listen_brainz)
+        .await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"status":"ok"}"#))
+        .mount(&listen_brainz)
+        .await;
+
+    let settings = fixture.service.shared.settings.clone();
+    let mut tokened = settings.current().as_ref().clone();
+    tokened.listen_brainz.token = "lb-token".into();
+    settings.set(tokened);
+    let metadata = Arc::new(FakeMetadata::default());
+    for (index, title) in TITLES.iter().enumerate() {
+        metadata.hits.lock().insert(
+            (format!("Artist {index}"), title.to_string()),
+            Song {
+                id: format!("ext-soulseek-song-{title}"),
+                artist: format!("Artist {index}"),
+                title: title.to_string(),
+                ..Default::default()
+            },
+        );
+    }
+    let lb_service = Arc::new(
+        crate::services::listen_brainz::ListenBrainzService::with_parts(
+            reqwest::Client::new(),
+            &listen_brainz.uri(),
+            settings.clone(),
+        )
+        .with_pacing(std::time::Duration::from_millis(50)),
+    );
+    let shared = Shared_ {
+        metadata: metadata.clone(),
+        listen_brainz: Some(Arc::clone(&lb_service)),
+        ..clone_shared(&fixture.service.shared)
+    };
+    let service = LastFmRadioStreamService {
+        resolver: LastFmRadioTrackResolver::new(
+            fixture.service.proxy.clone(),
+            metadata,
+            shared.registry.clone(),
+        ),
+        shared: Arc::new(shared),
+        ..fixture.service.clone()
+    };
+    let session = session(&fixture);
+    let hang_up = CancellationToken::new();
+    let mut client = Client {
+        received: Arc::default(),
+        limit: usize::MAX,
+        hang_up: hang_up.clone(),
+    };
+
+    // Wait until the queue has both hit the initial 429 and retried "One" cleanly (2 POSTs).
+    let retried = async {
+        let mut saw_busy = false;
+        loop {
+            if !lb_service.is_idle() {
+                saw_busy = true;
+            }
+            let hits: Vec<String> = listen_bodies(&listen_brainz)
+                .await
+                .into_iter()
+                .filter(|body| body.contains(r#""track_name":"One""#))
+                .collect();
+            if hits.len() >= 2 {
+                hang_up.cancel();
+                return (saw_busy, hits.len());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    let (_, (saw_busy, attempts)) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        tokio::join!(service.stream(&session, &mut client, &hang_up, false), retried)
+    })
+    .await
+    .expect("radio listen retried through ListenBrainz queue");
+    assert!(saw_busy, "radio listen should enter the ListenBrainz queue");
+    assert!(
+        attempts >= 2,
+        "expected 429 retry through queue, got {attempts} attempt(s)"
+    );
+}
+
 fn clone_shared(shared: &Shared_) -> Shared_ {
     Shared_ {
         state: shared.state.clone(),

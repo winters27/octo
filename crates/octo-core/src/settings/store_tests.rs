@@ -933,4 +933,28 @@ fn existing_listen_brainz_token_migrates_submit_library_plays_to_false_while_fre
             .exists(),
         "missing settings.json load must also write the one-time marker"
     );
+
+    // Existing settings.json with ListenBrainz token configured only in the environment migrates
+    // SubmitLibraryPlays to false and persists it; a fresh install without settings.json keeps true.
+    let env_existing = settings_file(Some(r#"{"Admin": {"Port": 5031}}"#));
+    let store_env_existing = SettingsStore::from_env(
+        env(&[("LISTENBRAINZ__TOKEN", "lb-env-token")]),
+        Some(env_existing.path.clone()),
+    );
+    assert!(!store_env_existing.current().listen_brainz.submit_library_plays);
+    let saved_env = std::fs::read_to_string(&env_existing.path).expect("migrated env settings.json");
+    assert!(
+        saved_env.contains(r#""SubmitLibraryPlays": false"#),
+        "env-only token on existing install must persist SubmitLibraryPlays = false: {saved_env}"
+    );
+    let env_fresh = settings_file(None);
+    let store_env_fresh = SettingsStore::from_env(
+        env(&[("LISTENBRAINZ__TOKEN", "lb-env-token")]),
+        Some(env_fresh.path.clone()),
+    );
+    assert!(store_env_fresh.current().listen_brainz.submit_library_plays);
+
+    // Relative settings.json paths (empty parent) resolve their marker directory to ".".
+    let rel_marker = super::listen_brainz_migration_marker_path(Path::new("settings.json"));
+    assert_eq!(super::marker_parent_dir(&rel_marker), Path::new("."));
 }
