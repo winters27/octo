@@ -30,6 +30,7 @@ static TRANSCODE_SEMAPHORE: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
     Arc::new(Semaphore::new(permits))
 });
 
+use crate::services::gate::file_lock::{FileKey, FileReadGuard, StreamGuard, file_locks, streams};
 use crate::services::user_data::PlayerCapRecord;
 
 use super::query::SongItem;
@@ -301,7 +302,7 @@ pub async fn stream_transcoded(
     is_head: bool,
 ) -> std::io::Result<Response> {
     // Verify source file exists before spawning ffmpeg so missing files return a clean NotFound.
-    let _ = tokio::fs::metadata(path).await?;
+    let key = FileKey::of_path(path, &tokio::fs::metadata(path).await?);
 
     if is_head {
         let mut response = Response::new(Body::empty());
@@ -356,6 +357,10 @@ pub async fn stream_transcoded(
     cmd.args(format.ffmpeg_output_args(bit_rate));
     cmd.arg("pipe:1");
 
+    // ffmpeg opens the file by its path and reads it for as long as it runs: the shared side is
+    // taken before it starts and held by the body until the stream ends.
+    let counted = streams().begin(key);
+    let header = file_locks().shared(key).await;
     let mut child = cmd.spawn()?;
     let stdout = child
         .stdout
@@ -366,6 +371,8 @@ pub async fn stream_transcoded(
         reader: ReaderStream::with_capacity(stdout, TRANSCODE_STREAM_BUFFER_BYTES),
         _child: child,
         _permit: permit,
+        _header: header,
+        _counted: counted,
     };
 
     let mut response = Response::new(Body::from_stream(stream));
@@ -421,6 +428,11 @@ struct ChildStdoutStream {
     reader: ReaderStream<ChildStdout>,
     _child: Child,
     _permit: OwnedSemaphorePermit,
+    /// The file's shared lock for as long as the stream lives: ffmpeg reads the file by its path
+    /// until it ends, and the child is killed when this drops. Declared after `_child`, so the
+    /// kill is sent before the lock is let go.
+    _header: FileReadGuard,
+    _counted: StreamGuard,
 }
 
 impl Stream for ChildStdoutStream {

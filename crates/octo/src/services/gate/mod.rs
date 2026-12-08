@@ -2,6 +2,7 @@
 //! handle-rooted filesystem layer.
 
 pub mod check;
+pub mod file_lock;
 pub mod gated_fs;
 pub mod locks;
 pub mod outer_loop;
@@ -13,6 +14,8 @@ pub mod test_kit;
 
 #[cfg(test)]
 mod check_tests;
+#[cfg(test)]
+mod file_lock_tests;
 #[cfg(test)]
 mod gated_fs_tests;
 #[cfg(test)]

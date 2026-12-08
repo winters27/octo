@@ -1,8 +1,10 @@
 //! Direct disk media streaming (`rest/stream`, `HEAD`, `rest/download`) and in-process audio
 //! stream opening (`open_audio_stream`) for Octo's own library.
 //!
-//! Every byte streams directly from `tokio::fs::File` through `ReaderStream` with `AsyncReadExt::take`
-//! for bounded ranges, never loading a whole audio file into RAM.
+//! The tag bytes at the head of a range (and an MP3's ID3v1 tail) are read at once under the
+//! file's shared lock; the audio between streams from `tokio::fs::File` through `ReaderStream`
+//! with no lock held, never loading a whole audio file into RAM. Every body counts as a stream
+//! of its file until it is dropped.
 
 use std::io::SeekFrom;
 use std::path::Path;
@@ -11,12 +13,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
+use std::io::{Read, Seek};
+
+use bytes::Bytes;
+use futures::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
 use crate::controllers::subsonic::media::content_type_for_file;
 use crate::http::static_files::{RangeOutcome, parse_range};
-use crate::services::i_download_service::DirectStreamInfo;
+use crate::services::gate::file_lock::{
+    FileKey, FileLocks, GuardedStream, StreamGuard, file_locks, header_span, streams,
+};
+use crate::services::i_download_service::{AudioStream, DirectStreamInfo};
 
 use super::query::ResolvedSongFile;
 
@@ -33,8 +42,17 @@ pub async fn serve_library_file(
     is_head: bool,
     download_filename: Option<&str>,
 ) -> std::io::Result<Response> {
-    let mut file = tokio::fs::File::open(path).await?;
-    let meta = file.metadata().await?;
+    let file = tokio::fs::File::open(path).await?;
+    let key = FileKey::of_path(path, &file.metadata().await?);
+    // Counted before the length is read and before the tag bytes are locked, so a writer that
+    // rewrites the whole file in place either sees this stream or has finished.
+    let stream = (!is_head).then(|| streams().begin(key));
+    // The length is read under the shared side: a write that resizes the file in place and took
+    // the lock before this stream was counted finishes first.
+    let meta = {
+        let _held = file_locks().shared(key).await;
+        file.metadata().await?
+    };
     let length = meta.len();
     let modified = meta.modified().ok();
     let content_type = content_type_for_file(&path.to_string_lossy());
@@ -70,16 +88,11 @@ pub async fn serve_library_file(
         }
     };
 
-    let body = if is_head {
-        Body::empty()
-    } else {
-        if from > 0 {
-            file.seek(SeekFrom::Start(from)).await?;
-        }
-        Body::from_stream(ReaderStream::with_capacity(
-            file.take(count),
-            DIRECT_STREAM_BUFFER_BYTES,
-        ))
+    let body = match stream {
+        Some(stream) => Body::from_stream(
+            guarded_range(file, key, stream, from, from + count, length, suffix_of(path)).await?,
+        ),
+        None => Body::empty(),
     };
 
     let mut response = Response::new(body);
@@ -116,11 +129,10 @@ pub async fn serve_library_file(
 
 /// Opens a direct local disk audio stream for in-process consumers such as Continuous Radio.
 pub async fn open_library_audio_stream(resolved: &ResolvedSongFile) -> std::io::Result<DirectStreamInfo> {
-    let file = tokio::fs::File::open(&resolved.path).await?;
-    let length = file.metadata().await?.len();
+    let (audio_stream, length) = open_guarded_stream(&resolved.path).await?;
     let content_type = content_type_for_file(&resolved.path.to_string_lossy()).to_string();
     Ok(DirectStreamInfo {
-        audio_stream: Box::pin(ReaderStream::with_capacity(file, DIRECT_STREAM_BUFFER_BYTES)),
+        audio_stream,
         content_type,
         content_length: Some(length),
         quality: Some("octo-library-raw".to_string()),
@@ -130,6 +142,103 @@ pub async fn open_library_audio_stream(resolved: &ResolvedSongFile) -> std::io::
         itag: None,
         seconds: (resolved.song.duration > 0).then_some(resolved.song.duration as i32),
     })
+}
+
+/// A whole library file as one stream, counted as a stream of the file; and its length.
+pub(crate) async fn open_guarded_stream(path: &Path) -> std::io::Result<(AudioStream, u64)> {
+    let file = tokio::fs::File::open(path).await?;
+    let key = FileKey::of_path(path, &file.metadata().await?);
+    let stream = streams().begin(key);
+    // Read under the shared side, after the stream is counted, as `serve_library_file` does.
+    let length = {
+        let _held = file_locks().shared(key).await;
+        file.metadata().await?.len()
+    };
+    let body = guarded_range(file, key, stream, 0, length, length, suffix_of(path)).await?;
+    Ok((body, length))
+}
+
+fn suffix_of(path: &Path) -> String {
+    path.extension()
+        .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// Bytes `[from, end)` of an open file: the tag bytes read at once under the shared lock, the
+/// audio between streamed from disk with no lock held.
+async fn guarded_range(
+    file: tokio::fs::File,
+    key: FileKey,
+    stream: StreamGuard,
+    from: u64,
+    end: u64,
+    total: u64,
+    suffix: String,
+) -> std::io::Result<AudioStream> {
+    let std_file = file.into_std().await;
+    let (std_file, parts) = tokio::task::spawn_blocking(move || {
+        let mut file = std_file;
+        let parts = locked_parts(&file_locks(), &mut file, key, from, end, total, &suffix)?;
+        Ok::<_, std::io::Error>((file, parts))
+    })
+    .await
+    .map_err(std::io::Error::other)??;
+    let mut file = tokio::fs::File::from_std(std_file);
+    file.seek(SeekFrom::Start(parts.middle_from)).await?;
+    let middle = ReaderStream::with_capacity(
+        file.take(parts.middle_to - parts.middle_from),
+        DIRECT_STREAM_BUFFER_BYTES,
+    );
+    let head =
+        futures::stream::iter((!parts.head.is_empty()).then_some(Ok::<Bytes, std::io::Error>(parts.head)));
+    let tail =
+        futures::stream::iter((!parts.tail.is_empty()).then_some(Ok::<Bytes, std::io::Error>(parts.tail)));
+    Ok(Box::pin(GuardedStream::new(
+        head.chain(middle).chain(tail),
+        stream,
+    )))
+}
+
+/// The head and tail bytes of a range, read under the file's shared lock, and the part between.
+struct Parts {
+    head: Bytes,
+    middle_from: u64,
+    middle_to: u64,
+    tail: Bytes,
+}
+
+fn locked_parts(
+    locks: &FileLocks,
+    file: &mut std::fs::File,
+    key: FileKey,
+    from: u64,
+    end: u64,
+    total: u64,
+    suffix: &str,
+) -> std::io::Result<Parts> {
+    let _held = locks.shared_blocking(key);
+    let span = header_span(file, total, suffix)?;
+    let middle_from = span.head_end.clamp(from, end);
+    let middle_to = span.tail_from.unwrap_or(end).clamp(middle_from, end);
+    let head = read_span(file, from, middle_from)?;
+    let tail = read_span(file, middle_to, end)?;
+    Ok(Parts {
+        head,
+        middle_from,
+        middle_to,
+        tail,
+    })
+}
+
+fn read_span(file: &mut std::fs::File, from: u64, to: u64) -> std::io::Result<Bytes> {
+    if to <= from {
+        return Ok(Bytes::new());
+    }
+    file.seek(SeekFrom::Start(from))?;
+    let len = usize::try_from(to - from).map_err(std::io::Error::other)?;
+    let mut bytes = vec![0u8; len];
+    file.read_exact(&mut bytes)?;
+    Ok(Bytes::from(bytes))
 }
 
 fn range_not_satisfiable(
