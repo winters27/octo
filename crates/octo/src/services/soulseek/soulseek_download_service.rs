@@ -3626,7 +3626,7 @@ impl DownloadBackend for SoulseekDownloadService {
             DownloadSource::SoulseekThenYouTube if !lossless => DownloadSource::YouTube,
             DownloadSource::SoulseekThenYouTube
                 if matches!(
-                    self.id_registry.pick_for(&routing.snapshot()),
+                    self.id_registry.pick_for(&checked_snapshot(&routing, download)),
                     PickState::Imported
                 ) && is_fan_edit_title(&download.song.title) =>
             {
