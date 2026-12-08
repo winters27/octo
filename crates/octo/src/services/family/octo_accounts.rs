@@ -2,6 +2,7 @@
 //! and `library.db` (`OwnLibraryService`), plus a mode-dispatched wrapper that switches cleanly
 //! between Navidrome and Octo based on `Server:Mode`.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -16,6 +17,28 @@ use crate::services::accounts::{AccountError, AccountService, CreateUserInput, U
 use crate::services::common::MusicFolder;
 use crate::services::own_library::service::OwnLibraryService;
 use crate::services::user_data::UserDataService;
+use octo_store::Store;
+
+/// The library each open intent touching library `id` settles in (where its new path is), oldest
+/// first.
+async fn open_intents(store: &Store, id: i64) -> Result<Vec<i64>, AdminError> {
+    store
+        .read(move |conn| {
+            let mut statement = conn.prepare(
+                "SELECT COALESCE(to_lib, lib) FROM pending_move
+                  WHERE lib = ?1 OR to_lib = ?1 OR EXISTS (
+                      SELECT 1 FROM json_each(pending_move.sources) WHERE json_extract(value, '$.lib') = ?1
+                  )
+                  ORDER BY pk",
+            )?;
+            let libs = statement
+                .query_map(params![id], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<i64>>>()?;
+            Ok(libs)
+        })
+        .await
+        .map_err(|error| AdminError::Http(format!("Could not read library {id}'s open changes: {error}")))
+}
 
 /// Manages Family member accounts and personal libraries directly in Octo's own `accounts.db`
 /// and `library.db` with zero Navidrome dependency.
@@ -47,6 +70,37 @@ impl OctoMemberAccounts {
     pub fn with_user_data(mut self, user_data: Arc<UserDataService>) -> Self {
         self.user_data = Some(user_data);
         self
+    }
+
+    /// Settles, before library `id` is deleted, every open move or replacement that touches it
+    /// (its old or new path is there, or one of the songs it replaces is): the door of the
+    /// library the new path is in settles it from the disk, forward when the file is there and
+    /// back when it is not. An intent whose library is not running is left for the delete, which
+    /// drops it. A move or replacement Octo is making right now refuses the delete.
+    async fn settle_open_intents(&self, store: &Store, id: i64) -> Result<(), AdminError> {
+        let doors: BTreeSet<i64> = open_intents(store, id).await?.into_iter().collect();
+        for lib in doors {
+            let Some(door) = self.own_library.ingest_of(lib) else {
+                continue;
+            };
+            door.finish_pending().await.map_err(|error| AdminError::Status {
+                status: 409,
+                body: format!(
+                    "Octo could not finish its own changes in library {lib} before the delete: {error}"
+                ),
+            })?;
+        }
+        let busy = open_intents(store, id)
+            .await?
+            .into_iter()
+            .any(|lib| self.own_library.ingest_of(lib).is_some());
+        if busy {
+            return Err(AdminError::Status {
+                status: 409,
+                body: "A file is being placed in this library right now. Try again in a moment.".to_string(),
+            });
+        }
+        Ok(())
     }
 
     fn map_account_err(err: AccountError) -> AdminError {
@@ -249,12 +303,20 @@ impl MemberAccounts for OctoMemberAccounts {
                 "Octo's library store is not open yet.".to_string(),
             ));
         };
+        self.settle_open_intents(&store, id).await?;
         store
             .write(move |tx| {
                 // Break self-referential folder links and clear all child tables referencing
                 // `library(lib)` before deleting the library row (`PRAGMA foreign_keys = ON`).
                 tx.execute("UPDATE folder SET parent_fk = NULL WHERE lib = ?1", params![id])?;
-                tx.execute("DELETE FROM pending_move WHERE lib = ?1", params![id])?;
+                // What `settle_open_intents` left names only libraries that are not running:
+                // dropped, as a proven whole pass drops an intent nothing holds.
+                tx.execute(
+                    "DELETE FROM pending_move WHERE lib = ?1 OR to_lib = ?1 OR EXISTS (
+                         SELECT 1 FROM json_each(pending_move.sources) WHERE json_extract(value, '$.lib') = ?1
+                     )",
+                    params![id],
+                )?;
                 tx.execute("DELETE FROM pairing WHERE lib = ?1", params![id])?;
                 tx.execute("DELETE FROM octo_written WHERE lib = ?1", params![id])?;
                 tx.execute("DELETE FROM pass_open WHERE lib = ?1", params![id])?;
@@ -383,6 +445,10 @@ impl MemberAccounts for ModeMemberAccounts {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "octo_accounts_delete_tests.rs"]
+mod delete_tests;
 
 #[cfg(test)]
 mod tests {
