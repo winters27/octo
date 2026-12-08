@@ -100,7 +100,7 @@ async fn token_info(State(state): State<AppState>, req: Request) -> Response {
         Ok(call) => call,
         Err(response) => return response,
     };
-    if state.settings.current().server.mode != ServerMode::Octo {
+    if state.settings.startup_mode().mode() != ServerMode::Octo {
         return relay_passthrough(&state, &call).await;
     }
 
@@ -134,7 +134,7 @@ async fn get_user(State(state): State<AppState>, req: Request) -> Response {
         Ok(call) => call,
         Err(response) => return response,
     };
-    if state.settings.current().server.mode != ServerMode::Octo {
+    if state.settings.startup_mode().mode() != ServerMode::Octo {
         return relay_passthrough(&state, &call).await;
     }
 
@@ -176,7 +176,7 @@ async fn get_users(State(state): State<AppState>, req: Request) -> Response {
         Ok(call) => call,
         Err(response) => return response,
     };
-    if state.settings.current().server.mode != ServerMode::Octo {
+    if state.settings.startup_mode().mode() != ServerMode::Octo {
         return relay_passthrough(&state, &call).await;
     }
 
@@ -210,7 +210,7 @@ async fn create_user(State(state): State<AppState>, req: Request) -> Response {
         Ok(call) => call,
         Err(response) => return response,
     };
-    if state.settings.current().server.mode != ServerMode::Octo {
+    if state.settings.startup_mode().mode() != ServerMode::Octo {
         return relay_passthrough(&state, &call).await;
     }
 
@@ -258,7 +258,7 @@ async fn update_user(State(state): State<AppState>, req: Request) -> Response {
         Ok(call) => call,
         Err(response) => return response,
     };
-    if state.settings.current().server.mode != ServerMode::Octo {
+    if state.settings.startup_mode().mode() != ServerMode::Octo {
         return relay_passthrough(&state, &call).await;
     }
 
@@ -318,7 +318,7 @@ async fn delete_user(State(state): State<AppState>, req: Request) -> Response {
         Ok(call) => call,
         Err(response) => return response,
     };
-    if state.settings.current().server.mode != ServerMode::Octo {
+    if state.settings.startup_mode().mode() != ServerMode::Octo {
         return relay_passthrough(&state, &call).await;
     }
 
@@ -349,7 +349,7 @@ async fn change_password(State(state): State<AppState>, req: Request) -> Respons
         Ok(call) => call,
         Err(response) => return response,
     };
-    if state.settings.current().server.mode != ServerMode::Octo {
+    if state.settings.startup_mode().mode() != ServerMode::Octo {
         return relay_passthrough(&state, &call).await;
     }
 

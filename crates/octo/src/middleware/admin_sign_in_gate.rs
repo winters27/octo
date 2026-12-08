@@ -239,7 +239,7 @@ pub async fn admin_sign_in_gate(State(gate): State<GateState>, mut req: Request,
 
     let endpoint = endpoint_of(&gate.canon, &path);
     let bootstrap_blocked_in_navidrome = endpoint.eq_ignore_ascii_case("/api/admin/accounts/bootstrap")
-        && state.settings.current().server.mode != octo_core::settings::ServerMode::Octo;
+        && state.settings.startup_mode().mode() != octo_core::settings::ServerMode::Octo;
     let open = is_open(req.method(), &endpoint) && !bootstrap_blocked_in_navidrome;
     let app_call = app_call(req.method(), &endpoint);
 
@@ -348,7 +348,7 @@ pub async fn admin_sign_in_gate(State(gate): State<GateState>, mut req: Request,
                 && let Ok(Some(name)) = state.request_identity.username(&parameters, &relay).await
             {
                 let is_admin =
-                    if state.settings.current().server.mode == octo_core::settings::ServerMode::Octo {
+                    if state.settings.startup_mode().mode() == octo_core::settings::ServerMode::Octo {
                         state.accounts.is_active_admin(&name).await
                     } else {
                         navidrome_admin_role::is_admin(&credential, &name, &relay).await

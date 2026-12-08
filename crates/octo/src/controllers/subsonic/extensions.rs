@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use indexmap::IndexMap;
 use octo_core::common::dotnet::{self, is_blank};
-use octo_core::settings::{LibraryAction, ServerMode};
+use octo_core::settings::LibraryAction;
 use octo_subsonic::subsonic_response_builder::{
     CHECK_VERSION_ACTION, COVER_ACTION, COVER_SWAP_ACTION, EDIT_ACTIONS, JOIN_ALBUM_ACTION, LOOKUP_ACTION,
     LYRICS_ACTION, LibraryActionsFacts, REMOVE_ACTION, RETAG_ACTION, UNDO_ACTION, UPGRADE_ACTION,
@@ -125,7 +125,7 @@ pub async fn get_open_subsonic_extensions(State(state): State<AppState>, req: Re
     let format = call.format();
     let settings = state.settings.current();
     let (upstream_body, upstream_ct): (Option<Vec<u8>>, Option<String>) =
-        if settings.server.mode == ServerMode::Octo {
+        if state.settings.startup_mode().is_octo() {
             let base = super::accounts::octo_base_extensions_reply(&format);
             (Some(base.body), Some(base.content_type))
         } else {

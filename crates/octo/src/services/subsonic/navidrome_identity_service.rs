@@ -219,7 +219,7 @@ impl NavidromeIdentityService {
     /// Subsonic auth triplet (u/t/s) for authenticated Subsonic calls such as startScan, or
     /// `None` if no admin identity has been captured/configured yet.
     pub fn get_scan_auth(&self) -> Option<(String, String, String)> {
-        if self.inner.settings.current().server.mode == ServerMode::Octo {
+        if self.inner.settings.startup_mode().mode() == ServerMode::Octo {
             return self
                 .inner
                 .accounts
@@ -237,7 +237,7 @@ impl NavidromeIdentityService {
 
     /// The user name of the admin identity, once an admin sign-in has been captured.
     pub fn admin_user_name(&self) -> Option<String> {
-        if self.inner.settings.current().server.mode == ServerMode::Octo {
+        if self.inner.settings.startup_mode().mode() == ServerMode::Octo {
             return self
                 .inner
                 .accounts
@@ -526,7 +526,7 @@ impl NavidromeIdentityService {
     /// action.
     pub fn has_admin_identity(&self) -> bool {
         let settings = self.inner.settings.current();
-        if settings.server.mode == ServerMode::Octo {
+        if self.inner.settings.startup_mode().is_octo() {
             return self
                 .inner
                 .accounts

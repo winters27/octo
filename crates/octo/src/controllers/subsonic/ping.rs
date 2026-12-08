@@ -28,7 +28,7 @@ pub async fn ping(State(state): State<AppState>, req: Request) -> Response {
         Ok(call) => call,
         Err(response) => return response,
     };
-    if state.settings.current().server.mode == ServerMode::Octo {
+    if state.settings.startup_mode().mode() == ServerMode::Octo {
         return super::accounts::handle_octo_ping(&state, &call).await;
     }
     let url = state.settings.current().subsonic.url.clone().unwrap_or_default();

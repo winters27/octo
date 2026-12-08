@@ -21,6 +21,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use indexmap::IndexMap;
 use octo_core::common::Clock;
 use octo_core::family::codes::{constant_time_eq, subsonic_token};
+use octo_core::settings::SettingsStore;
 use octo_store::Store;
 use octo_subsonic::SubsonicCredential;
 
@@ -71,6 +72,8 @@ pub struct AccountService {
     vault: AccountVault,
     throttle: AccountThrottle,
     clock: Clock,
+    /// The settings store the keeper's name is reported to (Octo mode), set once at start.
+    keeper_settings: std::sync::OnceLock<Arc<SettingsStore>>,
 }
 
 impl AccountService {
@@ -82,6 +85,7 @@ impl AccountService {
             vault: AccountVault::open(config_dir),
             throttle: AccountThrottle::new(clock.clone()),
             clock,
+            keeper_settings: std::sync::OnceLock::new(),
         })
     }
 
@@ -114,6 +118,38 @@ impl AccountService {
     /// Ensures `accounts.db` is open (called eagerly when running in Octo mode).
     pub async fn open_store(&self) -> Result<(), AccountError> {
         self.store.ensure_open().await.map(|_| ())
+    }
+
+    /// The keeper (see [`AccountStore::keeper`]); None when there is no active admin or the
+    /// database cannot be read.
+    pub async fn keeper(&self, preferred: Option<&str>) -> Option<String> {
+        match self.store.keeper(preferred.map(str::to_string)).await {
+            Ok(keeper) => keeper,
+            Err(e) => {
+                tracing::warn!("Could not choose the keeper: {e}");
+                None
+            }
+        }
+    }
+
+    /// Reports the keeper to `settings` now and after every account change from here on, so
+    /// `SettingsStore::marks_admin` follows the active admins without a restart. Does nothing
+    /// outside Octo mode.
+    pub async fn keep_keeper_in(&self, settings: Arc<SettingsStore>) {
+        let _ = self.keeper_settings.set(settings);
+        self.refresh_keeper().await;
+    }
+
+    async fn refresh_keeper(&self) {
+        let Some(settings) = self.keeper_settings.get() else {
+            return;
+        };
+        if !settings.startup_mode().is_octo() {
+            return;
+        }
+        let retained = settings.current().subsonic.admin_username.clone();
+        let keeper = self.keeper(retained.as_deref()).await;
+        settings.set_keeper_name(keeper);
     }
 
     /// Cleanly closes `accounts.db` during server shutdown.
@@ -157,7 +193,11 @@ impl AccountService {
             library_ids: vec![1],
             now_utc,
         };
-        self.store.bootstrap_owner(row).await
+        let made = self.store.bootstrap_owner(row).await;
+        if made.is_ok() {
+            self.refresh_keeper().await;
+        }
+        made
     }
 
     pub async fn list_users(&self) -> Result<Vec<UserSummary>, AccountError> {
@@ -207,7 +247,11 @@ impl AccountService {
             library_ids: input.library_ids,
             now_utc,
         };
-        self.store.create_user(row).await
+        let made = self.store.create_user(row).await;
+        if made.is_ok() {
+            self.refresh_keeper().await;
+        }
+        made
     }
 
     pub async fn update_user_by_id(
@@ -217,7 +261,11 @@ impl AccountService {
     ) -> Result<UpdatedUserOutcome, AccountError> {
         let patch = self.prepare_update_patch(input)?;
         let now_utc = format_utc(self.clock.now());
-        self.store.update_user_by_id(id, patch, now_utc).await
+        let updated = self.store.update_user_by_id(id, patch, now_utc).await;
+        if updated.is_ok() {
+            self.refresh_keeper().await;
+        }
+        updated
     }
 
     pub async fn update_user_by_username(
@@ -227,7 +275,11 @@ impl AccountService {
     ) -> Result<UpdatedUserOutcome, AccountError> {
         let patch = self.prepare_update_patch(input)?;
         let now_utc = format_utc(self.clock.now());
-        self.store.update_user_by_username(username, patch, now_utc).await
+        let updated = self.store.update_user_by_username(username, patch, now_utc).await;
+        if updated.is_ok() {
+            self.refresh_keeper().await;
+        }
+        updated
     }
 
     fn prepare_update_patch(&self, input: UpdateUserInput) -> Result<UpdateUserPatch, AccountError> {
@@ -288,11 +340,19 @@ impl AccountService {
     }
 
     pub async fn delete_user_by_id(&self, id: &str) -> Result<String, AccountError> {
-        self.store.delete_user_by_id(id).await
+        let deleted = self.store.delete_user_by_id(id).await;
+        if deleted.is_ok() {
+            self.refresh_keeper().await;
+        }
+        deleted
     }
 
     pub async fn delete_user_by_username(&self, username: &str) -> Result<String, AccountError> {
-        self.store.delete_user_by_username(username).await
+        let deleted = self.store.delete_user_by_username(username).await;
+        if deleted.is_ok() {
+            self.refresh_keeper().await;
+        }
+        deleted
     }
 
     pub async fn list_api_keys(&self, user_id: &str) -> Result<Vec<ApiKeyInfo>, AccountError> {

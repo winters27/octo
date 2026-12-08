@@ -313,7 +313,7 @@ impl ModeMemberAccounts {
     }
 
     fn is_octo(&self) -> bool {
-        self.settings.current().server.mode == ServerMode::Octo
+        self.settings.startup_mode().mode() == ServerMode::Octo
     }
 }
 

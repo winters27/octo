@@ -165,15 +165,20 @@ pub async fn run() -> anyhow::Result<()> {
     }
     // RestartTracker is snapshotted here, before the dashboard or first-run automation can
     // change anything.
+    let startup = store.fix_startup_mode();
     let state = AppState::build(store);
     state.set_log_file(log_file);
-    if state.settings.current().server.mode == octo_core::settings::ServerMode::Octo {
+    if startup.is_octo() {
         if let Err(e) = state.accounts.open_store().await {
             warn!("Could not open accounts.db at startup: {e}");
         }
-        if let Err(e) = state.user_data.open_store().await {
-            warn!("Could not open userdata.db at startup: {e}");
-        }
+        // Chosen now, and again after every account change (E7a), so the first admin made on a
+        // new install becomes the keeper without a restart.
+        state.accounts.keep_keeper_in(state.settings.clone()).await;
+    }
+    // Wanted keeps its rows here in both modes.
+    if let Err(e) = state.user_data.open_store().await {
+        warn!("Could not open userdata.db at startup: {e}");
     }
     let _ = ingest_pending(&state, IngestMode::Startup).await;
 
@@ -413,7 +418,7 @@ fn announce_sign_in(state: &AppState, admin_port: u16) {
 /// ambiguous (several servers, none found) is left for the dashboard so we never silently point
 /// at the wrong server.
 pub async fn first_run(state: AppState) {
-    if state.settings.current().server.mode == octo_core::settings::ServerMode::Octo {
+    if state.settings.startup_mode().is_octo() {
         state.own_library.music_folder_known();
         return;
     }

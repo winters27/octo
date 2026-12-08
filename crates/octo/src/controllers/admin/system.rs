@@ -87,7 +87,7 @@ pub async fn discover_servers(State(state): State<AppState>) -> Response {
 /// in effect) so "my downloads went nowhere" is answerable from the UI instead of the logs.
 pub async fn library_status(State(state): State<AppState>, mut unlocked: Unlocked) -> Response {
     let settings = state.settings.current();
-    let mode = settings.server.mode;
+    let mode = state.settings.startup_mode().mode();
     let subsonic = settings.subsonic.clone();
     let configured = state.settings.raw("Library:DownloadPath").unwrap_or_default();
     let identity = &state.navidrome_identity;
@@ -331,7 +331,7 @@ async fn probe_get(state: &AppState, url: &str) -> Result<reqwest::StatusCode, S
 }
 
 async fn probe_navidrome(state: &AppState) -> ServiceProbe {
-    if state.settings.current().server.mode == octo_core::settings::ServerMode::Octo {
+    if state.settings.startup_mode().mode() == octo_core::settings::ServerMode::Octo {
         let lib_state = state.own_library.state().get();
         let songs = lib_state.counts.present;
         let albums = match state.own_library.live_store() {

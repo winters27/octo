@@ -30,7 +30,7 @@ pub fn routes() -> RouteSet {
 }
 
 async fn share_page(State(state): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
-    if state.settings.current().server.mode != ServerMode::Octo {
+    if state.settings.startup_mode().mode() != ServerMode::Octo {
         return catch_all::catch_all(State(state), req).await;
     }
 
@@ -96,7 +96,7 @@ async fn share_stream(
     Path((id, song_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    if state.settings.current().server.mode != ServerMode::Octo {
+    if state.settings.startup_mode().mode() != ServerMode::Octo {
         return catch_all::catch_all(State(state), req).await;
     }
 
@@ -196,7 +196,7 @@ async fn share_cover(
     Path((id, song_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    if state.settings.current().server.mode != ServerMode::Octo {
+    if state.settings.startup_mode().mode() != ServerMode::Octo {
         return catch_all::catch_all(State(state), req).await;
     }
 

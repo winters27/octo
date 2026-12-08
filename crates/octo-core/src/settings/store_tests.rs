@@ -707,3 +707,40 @@ fn asking_about_unsaved_layout_caps_tries_the_write_again() {
         Some("[67, 83]")
     );
 }
+
+#[test]
+fn startup_mode_holds_while_the_saved_mode_changes() {
+    use crate::settings::{AppSettings, ServerMode, SettingsStore};
+    let mut settings = AppSettings::default();
+    settings.server.mode = ServerMode::Octo;
+    let store = SettingsStore::for_tests(settings.clone());
+    assert_eq!(store.pending_mode(), None);
+    let fixed = store.fix_startup_mode();
+    assert!(fixed.is_octo());
+    settings.server.mode = ServerMode::Navidrome;
+    store.set(settings);
+    assert_eq!(store.startup_mode(), fixed);
+    assert_eq!(
+        store.current().server.mode,
+        ServerMode::Navidrome,
+        "the saved choice reads live"
+    );
+    assert_eq!(store.pending_mode(), Some(ServerMode::Navidrome));
+    assert_eq!(store.fix_startup_mode(), fixed, "fixed once");
+}
+
+#[test]
+fn startup_marks_admin_is_the_keeper_in_octo_mode() {
+    use crate::settings::{AppSettings, ServerMode, SettingsStore};
+    let mut settings = AppSettings::default();
+    settings.subsonic.admin_username = Some("navi".to_string());
+    let navidrome = SettingsStore::for_tests(settings.clone());
+    navidrome.fix_startup_mode();
+    assert_eq!(navidrome.marks_admin().as_deref(), Some("navi"));
+    settings.server.mode = ServerMode::Octo;
+    let octo = SettingsStore::for_tests(settings);
+    octo.fix_startup_mode();
+    assert_eq!(octo.marks_admin(), None);
+    octo.set_keeper_name(Some("amy".to_string()));
+    assert_eq!(octo.marks_admin().as_deref(), Some("amy"));
+}

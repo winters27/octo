@@ -80,7 +80,7 @@ impl RequestIdentity {
     fn is_octo_mode(&self) -> bool {
         self.settings
             .get()
-            .is_some_and(|s| s.current().server.mode == ServerMode::Octo)
+            .is_some_and(|s| s.startup_mode().mode() == ServerMode::Octo)
     }
 
     /// The request's username: `u` when it has one, else the owner of its API key as

@@ -31,6 +31,27 @@ impl ServerMode {
     }
 }
 
+/// The mode this process runs in, decided once at start. A mode saved later applies at the next
+/// restart; every runtime decision reads this, never the saved setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartupMode {
+    mode: ServerMode,
+}
+
+impl StartupMode {
+    pub fn new(mode: ServerMode) -> StartupMode {
+        StartupMode { mode }
+    }
+
+    pub fn mode(self) -> ServerMode {
+        self.mode
+    }
+
+    pub fn is_octo(self) -> bool {
+        self.mode == ServerMode::Octo
+    }
+}
+
 /// Settings about Octo's own address and operating mode, as opposed to the upstream servers it
 /// talks to.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]

@@ -93,7 +93,7 @@ pub async fn browse_auth(
         Ok(request) => request,
         Err(res) => return res,
     };
-    let mode = state.settings.current().server.mode;
+    let mode = state.settings.startup_mode().mode();
     if mode == ServerMode::Octo {
         return browse_auth_octo(&state, scheme.as_deref(), &client, request).await;
     }

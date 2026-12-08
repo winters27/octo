@@ -618,7 +618,7 @@ impl TidyWorker {
     /// Whether an apply may run against the Navidrome in front of Octo. Remembered a minute,
     /// so a polling dashboard does not ping on every refresh.
     pub async fn check_navidrome(&self, fresh: bool) -> TidyGate {
-        if self.settings.current().server.mode == octo_core::settings::ServerMode::Octo {
+        if self.settings.startup_mode().mode() == octo_core::settings::ServerMode::Octo {
             return TidyGate {
                 apply_allowed: true,
                 version: Some("octo".to_string()),

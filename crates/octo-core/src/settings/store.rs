@@ -19,6 +19,7 @@ use tokio::sync::watch;
 use tracing::{error, info, warn};
 
 use super::AppSettings;
+use super::server::{ServerMode, StartupMode};
 use super::text::lower_invariant;
 use crate::common::layout::caps_to_remember;
 use crate::config::{ConfigNode, ConfigTree};
@@ -105,6 +106,10 @@ struct Inner {
     layout_caps: Mutex<RememberedCaps>,
     /// The file watcher, kept alive for as long as the store is.
     watcher: Mutex<Option<Box<dyn notify::Watcher + Send>>>,
+    /// The mode this process runs in, once fixed at start.
+    startup: std::sync::OnceLock<ServerMode>,
+    /// The keeper's account name, set at start in Octo mode.
+    keeper: Mutex<Option<String>>,
 }
 
 impl SettingsStore {
@@ -172,6 +177,8 @@ impl SettingsStore {
                 env_layer,
                 bound_from_config: true,
                 use_polling,
+                startup: std::sync::OnceLock::new(),
+                keeper: Mutex::new(None),
                 tree: ArcSwap::from_pointee(tree),
                 current: ArcSwap::new(settings),
                 tx,
@@ -208,6 +215,8 @@ impl SettingsStore {
                 env_layer,
                 bound_from_config: false,
                 use_polling: false,
+                startup: std::sync::OnceLock::new(),
+                keeper: Mutex::new(None),
                 tree: ArcSwap::from_pointee(ConfigTree::new()),
                 current: ArcSwap::new(settings),
                 tx,
@@ -217,6 +226,46 @@ impl SettingsStore {
                 layout_caps: Mutex::new(RememberedCaps::default()),
                 watcher: Mutex::new(None),
             }),
+        }
+    }
+
+    /// Fixes the mode this process runs in to the one saved now; later calls keep the first.
+    pub fn fix_startup_mode(&self) -> StartupMode {
+        StartupMode::new(*self.inner.startup.get_or_init(|| self.current().server.mode))
+    }
+
+    /// The mode this process runs in: fixed at start by [`Self::fix_startup_mode`]; until then
+    /// (a test store) the saved mode.
+    pub fn startup_mode(&self) -> StartupMode {
+        StartupMode::new(
+            self.inner
+                .startup
+                .get()
+                .copied()
+                .unwrap_or_else(|| self.current().server.mode),
+        )
+    }
+
+    /// The saved mode when it differs from the one this process runs in: it applies at the
+    /// next restart.
+    pub fn pending_mode(&self) -> Option<ServerMode> {
+        let started = *self.inner.startup.get()?;
+        let saved = self.current().server.mode;
+        (saved != started).then_some(saved)
+    }
+
+    /// Records the keeper's account name (Octo mode).
+    pub fn set_keeper_name(&self, keeper: Option<String>) {
+        *self.inner.keeper.lock() = keeper;
+    }
+
+    /// Whose marks Octo's library workers read and keep: the keeper in Octo mode, the Navidrome
+    /// admin named in the settings otherwise.
+    pub fn marks_admin(&self) -> Option<String> {
+        if self.startup_mode().is_octo() {
+            self.inner.keeper.lock().clone()
+        } else {
+            self.current().subsonic.admin_username.clone()
         }
     }
 

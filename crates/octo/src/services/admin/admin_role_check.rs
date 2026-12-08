@@ -82,7 +82,7 @@ impl AdminRoleCheck {
     /// False only when Navidrome said the person is gone or not an admin; their sessions are
     /// then ended.
     pub async fn still_admin(&self, user: &str) -> bool {
-        if self.settings.current().server.mode == ServerMode::Octo
+        if self.settings.startup_mode().mode() == ServerMode::Octo
             && let Some(accounts) = self.accounts.get()
         {
             if accounts.is_active_admin(user).await {

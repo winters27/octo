@@ -14,9 +14,10 @@ use super::error::AccountError;
 /// SQLite filename inside `<config_dir>`.
 pub const ACCOUNTS_DB: &str = "accounts.db";
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    to_version: 1,
-    sql: "
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        to_version: 1,
+        sql: "
         CREATE TABLE user (
             uk INTEGER PRIMARY KEY AUTOINCREMENT,
             id TEXT NOT NULL UNIQUE,
@@ -49,10 +50,20 @@ const MIGRATIONS: &[Migration] = &[Migration {
         );
         CREATE INDEX idx_api_key_uk ON api_key(uk);
     ",
-}];
+    },
+    Migration {
+        to_version: 2,
+        sql: "
+        CREATE TABLE setting (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        ) STRICT;
+    ",
+    },
+];
 
 pub const ACCOUNTS_SCHEMA: Schema = Schema {
-    version: 1,
+    version: 2,
     min_reader_version: 1,
     migrations: MIGRATIONS,
 };
@@ -313,6 +324,55 @@ impl AccountStore {
         if let Some(store) = store {
             store.close().await;
         }
+    }
+
+    /// The keeper: the account whose marks Octo's library workers read and keep. Chosen once (the
+    /// active admin named `preferred`, else the active admin with the lowest key) and kept in
+    /// `setting`, so it stays the same across restarts for as long as it is an active admin.
+    pub async fn keeper(&self, preferred: Option<String>) -> Result<Option<String>, AccountError> {
+        let store = self.ensure_open().await?;
+        let chosen = store
+            .write(move |tx| {
+                let active = |name: &str| -> rusqlite::Result<Option<String>> {
+                    tx.query_row(
+                        "SELECT username FROM user WHERE username = ?1 AND is_admin = 1 AND disabled = 0",
+                        [name],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                };
+                let kept: Option<String> = tx
+                    .query_row("SELECT value FROM setting WHERE key = 'keeper'", [], |row| row.get(0))
+                    .optional()?;
+                if let Some(kept) = kept.as_deref()
+                    && let Some(name) = active(kept)?
+                {
+                    return Ok(Some(name));
+                }
+                let mut chosen = match preferred.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
+                    Some(name) => active(name)?,
+                    None => None,
+                };
+                if chosen.is_none() {
+                    chosen = tx
+                        .query_row(
+                            "SELECT username FROM user WHERE is_admin = 1 AND disabled = 0 ORDER BY uk LIMIT 1",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                }
+                if let Some(name) = &chosen {
+                    tx.execute(
+                        "INSERT INTO setting (key, value) VALUES ('keeper', ?1)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        [name],
+                    )?;
+                }
+                Ok(chosen)
+            })
+            .await?;
+        Ok(chosen)
     }
 
     pub async fn user_count(&self) -> Result<usize, AccountError> {

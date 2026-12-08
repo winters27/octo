@@ -89,7 +89,7 @@ impl PlayerCaps {
             return 0;
         }
         let desired_cap = player_cap(member);
-        if self.settings.current().server.mode == ServerMode::Octo {
+        if self.settings.startup_mode().mode() == ServerMode::Octo {
             let Some(accounts) = &self.accounts else {
                 return 0;
             };

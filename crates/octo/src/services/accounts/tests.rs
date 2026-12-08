@@ -595,3 +595,128 @@ async fn empty_library_grants_fail_closed_and_deleting_sole_library_never_grants
     );
     svc.close().await;
 }
+
+#[tokio::test]
+async fn keeper_is_chosen_once_and_stays_across_restarts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let admin = |name: &str| CreateUserInput {
+        username: name.to_string(),
+        password: "KeeperPass1".to_string(),
+        display_name: name.to_string(),
+        email: format!("{name}@example.com"),
+        is_admin: true,
+        roles: UserRoles::default(),
+        library_ids: vec![1],
+    };
+    let svc = AccountService::new(dir.path(), Clock::system());
+    svc.create_user(admin("zed")).await.expect("zed");
+    let amy = svc.create_user(admin("amy")).await.expect("amy");
+    assert_eq!(svc.keeper(Some("amy")).await.as_deref(), Some("amy"));
+    assert_eq!(
+        svc.keeper(None).await.as_deref(),
+        Some("amy"),
+        "kept, not chosen again"
+    );
+    assert_eq!(
+        svc.keeper(Some("zed")).await.as_deref(),
+        Some("amy"),
+        "a later name does not swap it"
+    );
+    svc.close().await;
+    let again = AccountService::new(dir.path(), Clock::system());
+    assert_eq!(
+        again.keeper(None).await.as_deref(),
+        Some("amy"),
+        "stable across a restart"
+    );
+    again
+        .update_user_by_id(
+            &amy.id,
+            UpdateUserInput {
+                disabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("amy disabled");
+    assert_eq!(
+        again.keeper(None).await.as_deref(),
+        Some("zed"),
+        "the lowest key among active admins"
+    );
+}
+
+#[tokio::test]
+async fn keeper_without_a_name_is_the_first_admin_made() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let svc = AccountService::new(dir.path(), Clock::system());
+    for name in ["bea", "cal"] {
+        svc.create_user(CreateUserInput {
+            username: name.to_string(),
+            password: "KeeperPass1".to_string(),
+            display_name: name.to_string(),
+            email: format!("{name}@example.com"),
+            is_admin: true,
+            roles: UserRoles::default(),
+            library_ids: vec![1],
+        })
+        .await
+        .expect("an admin");
+    }
+    assert_eq!(svc.keeper(Some("nobody")).await.as_deref(), Some("bea"));
+}
+
+#[tokio::test]
+async fn keeper_follows_the_first_admin_made_and_a_keeper_disabled_without_a_restart() {
+    use octo_core::settings::ServerMode;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut settings = AppSettings::default();
+    settings.server.mode = ServerMode::Octo;
+    let settings = Arc::new(SettingsStore::for_tests(settings));
+    settings.fix_startup_mode();
+    let svc = AccountService::new(dir.path(), Clock::system());
+    svc.keep_keeper_in(Arc::clone(&settings)).await;
+    assert_eq!(settings.marks_admin(), None, "a new install has no admin yet");
+
+    let owner = svc
+        .bootstrap_owner("amy", "KeeperPass1", Some("Amy"), None)
+        .await
+        .expect("the owner");
+    assert_eq!(
+        settings.marks_admin().as_deref(),
+        Some("amy"),
+        "the first admin, no restart"
+    );
+
+    svc.create_user(CreateUserInput {
+        username: "zed".to_string(),
+        password: "KeeperPass1".to_string(),
+        display_name: "Zed".to_string(),
+        email: "zed@example.com".to_string(),
+        is_admin: true,
+        roles: UserRoles::default(),
+        library_ids: vec![1],
+    })
+    .await
+    .expect("zed");
+    assert_eq!(
+        settings.marks_admin().as_deref(),
+        Some("amy"),
+        "kept while active"
+    );
+
+    svc.update_user_by_id(
+        &owner.id,
+        UpdateUserInput {
+            disabled: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("amy disabled");
+    assert_eq!(
+        settings.marks_admin().as_deref(),
+        Some("zed"),
+        "handed over at once"
+    );
+}

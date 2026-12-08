@@ -270,7 +270,7 @@ impl LibraryIndex {
     /// waits for the first and reads again). Answers how many songs the index holds.
     pub async fn refresh(&self) -> anyhow::Result<usize> {
         let _reading = self.reading.lock().await;
-        if self.settings.current().server.mode == ServerMode::Octo {
+        if self.settings.startup_mode().mode() == ServerMode::Octo {
             return self.refresh_from_own_library().await;
         }
         let base = self.settings.current().subsonic.url.clone().unwrap_or_default();

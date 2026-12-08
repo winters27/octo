@@ -182,7 +182,7 @@ pub async fn sign_in(State(state): State<AppState>, web: Web, body: Bytes) -> Re
             &json!({ "username": member.username, "role": Role::from(member.preset) }),
         );
     }
-    if state.settings.current().server.mode == ServerMode::Octo {
+    if state.settings.startup_mode().mode() == ServerMode::Octo {
         if let Some(wait) = throttle.attempt_all(keys) {
             return throttled(wait);
         }
