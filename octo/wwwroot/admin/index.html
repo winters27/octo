@@ -4206,7 +4206,13 @@
   <!-- The dashboard's sign-in. Everything waits behind it until someone signs in, unless
        ADMIN_SIGN_IN is off. -->
   <div class="signin-gate" id="signin-gate" hidden>
+    <div class="signin-light" aria-hidden="true"></div>
+    <div class="signin-stack">
     <form class="signin-card" id="gate-form" aria-labelledby="gate-title" novalidate>
+      <div class="signin-brand">
+        <img src="/Assets/octo_logo.png" alt="" class="signin-logo" />
+        <span class="signin-kicker">Server admin</span>
+      </div>
       <h1 class="signin-title" id="gate-title">Sign in to Octo</h1>
       <div class="signin-fields" id="gate-bootstrap" hidden>
         <p class="signin-desc">Create the first <strong>admin</strong> account for this Octo server. Passwords are stored sealed in your config folder.</p>
@@ -4226,8 +4232,10 @@
       </div>
       <div class="modal-error" id="gate-error" role="alert"></div>
       <button type="submit" class="btn btn-primary signin-submit" id="gate-submit">Sign in</button>
-      <button type="button" class="link-btn" id="gate-use-code">Use the recovery code</button>
+      <button type="button" class="link-btn signin-alt" id="gate-use-code">Use the recovery code</button>
     </form>
+    <p class="signin-foot">Here to listen? <a href="/player/">Open the web player</a></p>
+    </div>
   </div>
 
   <!-- Sign-in modal for the folder browser. Hidden until needed; the browser

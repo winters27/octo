@@ -3763,14 +3763,110 @@ body:has(section[data-pane="about"].active) #update-banner { display: none; }
 .page-header a.btn-ghost:hover { color: var(--ink); text-decoration: none; }
 
 /* The dashboard's sign-in screen, over everything until someone signs in. */
-.signin-gate { position: fixed; inset: 0; z-index: 1000; display: grid; place-items: center; padding: 16px; background: var(--page); }
+/* The sign-in: Octo's mark over one raised glass card, lit softly from above by the same
+ * blue-grey lights the dashboard sits on, so the first screen already feels like the place. */
+.signin-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: grid;
+  place-items: center;
+  padding: 24px 16px;
+  overflow-y: auto;
+  background: var(--page);
+  isolation: isolate;
+}
 .signin-gate[hidden] { display: none; }
-.signin-card { width: min(380px, 100%); display: flex; flex-direction: column; gap: 12px; }
+.signin-light {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    radial-gradient(42% 38% at 50% 18%, rgb(63 106 120 / 0.42), transparent 72%),
+    radial-gradient(34% 30% at 28% 30%, rgb(61 79 143 / 0.26), transparent 70%),
+    radial-gradient(34% 30% at 74% 32%, rgb(93 74 134 / 0.22), transparent 70%);
+  filter: blur(24px);
+}
+.signin-stack {
+  width: min(400px, 100%);
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 18px;
+}
+.signin-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 30px 28px 22px;
+  border-radius: var(--r-panel);
+  background: var(--glass-sheen), rgba(23, 22, 29, 0.72);
+  backdrop-filter: blur(40px) saturate(150%);
+  -webkit-backdrop-filter: blur(40px) saturate(150%);
+  box-shadow: var(--glass-rim), 0 0 0 0.5px rgba(0, 0, 0, 0.5), 0 30px 70px -20px rgba(0, 0, 0, 0.65), 0 2px 8px rgba(0, 0, 0, 0.3);
+}
+.signin-brand {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 2px;
+}
+.signin-logo {
+  width: 52px;
+  height: 52px;
+  object-fit: contain;
+  filter: drop-shadow(0 6px 14px rgba(0, 0, 0, 0.45));
+}
+.signin-kicker {
+  font-size: var(--t-label);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+.signin-title {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.2;
+  text-align: center;
+}
 .signin-fields { display: flex; flex-direction: column; gap: 10px; }
 .signin-fields[hidden] { display: none; }
-.signin-title { margin: 0; font-size: 22px; }
-.signin-desc { margin: 0; color: var(--text-muted); line-height: 1.5; }
-.signin-submit { width: 100%; }
+.signin-desc {
+  margin: 0 0 4px;
+  color: var(--text-muted);
+  font-size: 14px;
+  line-height: 1.5;
+  text-align: center;
+  text-wrap: pretty;
+}
+.signin-desc strong { color: var(--ink); font-weight: 600; }
+.signin-card .set-input { height: 44px; width: 100%; font-size: 15px; }
+.signin-card .modal-error:empty { display: none; }
+.signin-submit { width: 100%; min-height: 44px; margin-top: 4px; font-size: 15px; }
+.signin-alt {
+  align-self: center;
+  padding: 6px 10px;
+  border-radius: var(--r-row);
+  color: var(--text-muted);
+  font-size: var(--t-meta);
+}
+.signin-alt:hover { color: var(--ink); background: var(--hover); }
+.signin-foot {
+  margin: 0;
+  text-align: center;
+  font-size: var(--t-meta);
+  color: var(--text-muted);
+}
+.signin-foot a { color: var(--accent); font-weight: 600; text-decoration: none; }
+.signin-foot a:hover { color: var(--accent-hover); text-decoration: underline; text-underline-offset: 3px; }
+@media (max-width: 480px) {
+  .signin-card { padding: 26px 20px 18px; }
+}
 
 /* ────────────────────────────────────────────────────────────── */
 /*  Latest fetched (Status): the song the page is lit by          */
