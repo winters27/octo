@@ -3,7 +3,7 @@
 
 use octo_store::{Migration, Schema};
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 pub const MIN_READER_VERSION: u32 = 1;
 
 /// Version 1. Times are milliseconds since the Unix epoch, file times nanoseconds, paths the raw
@@ -435,15 +435,91 @@ CREATE TRIGGER report_keeps_fifty AFTER INSERT ON report BEGIN
 END;
 "#;
 
+/// Version 2: id moves and merges, purges, sort indexes, the cover version, the sidecar lyrics a
+/// folder holds, why a song is missing, and where a pending move lands. The FTS update trigger
+/// runs only when one of its four text columns changes.
+pub const SCHEMA_V2: &str = r#"
+CREATE TABLE id_leaving (
+    kind TEXT NOT NULL CHECK (kind IN ('album', 'artist')),
+    from_key INTEGER NOT NULL,
+    to_key INTEGER NOT NULL,
+    n INTEGER NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (kind, from_key, to_key)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX id_leaving_to ON id_leaving(kind, to_key);
+
+CREATE TABLE id_merge (
+    seq INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('album', 'artist', 'song', 'undo_carry')),
+    old_id TEXT NOT NULL,
+    new_id TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    carried INTEGER NOT NULL DEFAULT 0 CHECK (carried IN (0, 1)),
+    target_seq INTEGER
+) STRICT;
+CREATE INDEX id_merge_open ON id_merge(seq) WHERE carried = 0;
+
+CREATE TABLE purge_log (
+    seq INTEGER PRIMARY KEY,
+    song_id TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    cleaned INTEGER NOT NULL DEFAULT 0 CHECK (cleaned IN (0, 1))
+) STRICT;
+CREATE INDEX purge_log_open ON purge_log(seq) WHERE cleaned = 0;
+
+ALTER TABLE pending_move ADD COLUMN to_lib INTEGER REFERENCES library(lib);
+ALTER TABLE pending_move ADD COLUMN sources TEXT;
+ALTER TABLE song ADD COLUMN missing_kind TEXT CHECK (missing_kind IN ('gone', 'trashed'));
+ALTER TABLE song ADD COLUMN cover_v TEXT;
+ALTER TABLE album ADD COLUMN cover_v TEXT;
+ALTER TABLE folder ADD COLUMN lyrics TEXT;
+ALTER TABLE folder ADD COLUMN cover_v TEXT;
+
+CREATE INDEX song_title_lower ON song(lower(title), id);
+CREATE INDEX song_album_lower ON song(lower(album), id);
+CREATE INDEX song_artist_lower ON song(lower(artist), id);
+CREATE INDEX song_albumartist_lower ON song(lower(album_artist), id);
+CREATE INDEX song_year ON song(year, id);
+CREATE INDEX song_created ON song(created_utc, id);
+CREATE INDEX song_duration ON song(duration, id);
+CREATE INDEX album_name_lower ON album(lower(name), id);
+CREATE INDEX album_artist_lower ON album(lower(album_artist), id);
+CREATE INDEX album_year ON album(max_year, id);
+CREATE INDEX album_created ON album(created_utc, id);
+CREATE INDEX album_duration ON album(duration, id);
+CREATE INDEX artist_name_lower ON artist(lower(name), id);
+CREATE INDEX artist_created ON artist(created_utc, id);
+CREATE INDEX song_inode ON song(dev, ino) WHERE rel_path IS NOT NULL;
+
+DROP TRIGGER song_fts_update;
+CREATE TRIGGER song_fts_update AFTER UPDATE OF title, album, artist, album_artist ON song
+WHEN OLD.title IS NOT NEW.title OR OLD.album IS NOT NEW.album
+    OR OLD.artist IS NOT NEW.artist OR OLD.album_artist IS NOT NEW.album_artist
+BEGIN
+    INSERT INTO song_fts(song_fts, rowid, title, album, artist, album_artist)
+    VALUES ('delete', OLD.sk, OLD.title, OLD.album, OLD.artist, OLD.album_artist);
+    INSERT INTO song_fts(rowid, title, album, artist, album_artist)
+    VALUES (NEW.sk, NEW.title, NEW.album, NEW.artist, NEW.album_artist);
+END;
+"#;
+
 /// The schema the store opens the library database with.
 pub fn schema() -> Schema {
     Schema {
         version: SCHEMA_VERSION,
         min_reader_version: MIN_READER_VERSION,
-        migrations: &[Migration {
-            to_version: 1,
-            sql: SCHEMA_V1,
-        }],
+        migrations: &[
+            Migration {
+                to_version: 1,
+                sql: SCHEMA_V1,
+            },
+            Migration {
+                to_version: 2,
+                sql: SCHEMA_V2,
+            },
+        ],
     }
 }
 
@@ -455,18 +531,18 @@ pub(crate) mod test_db {
     use octo_library::LibPath;
     use rusqlite::{Connection, params};
 
-    use super::SCHEMA_V1;
+    use super::{SCHEMA_V1, SCHEMA_V2};
     use crate::services::own_library::meta;
 
     /// The table the store creates before any migration.
     pub const META_DDL: &str =
         "CREATE TABLE meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL) STRICT;";
 
-    /// Foreign keys on, then the store's table and version 1 in one transaction.
+    /// Foreign keys on, then the store's table and every version in one transaction.
     pub fn apply(conn: &Connection) {
         conn.pragma_update(None, "foreign_keys", true)
             .expect("foreign keys on");
-        conn.execute_batch(&format!("BEGIN;\n{META_DDL}\n{SCHEMA_V1}\nCOMMIT;"))
+        conn.execute_batch(&format!("BEGIN;\n{META_DDL}\n{SCHEMA_V1}\n{SCHEMA_V2}\nCOMMIT;"))
             .expect("the schema applies");
     }
 

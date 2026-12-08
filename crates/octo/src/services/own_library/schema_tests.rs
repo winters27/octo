@@ -224,7 +224,7 @@ fn the_schema_applies_in_one_transaction_and_reopens_clean() {
     );
     conn.close().map_err(|(_, error)| error).expect("closes");
     assert_eq!(schema().version, SCHEMA_VERSION);
-    assert_eq!(schema().migrations.len(), 1);
+    assert_eq!(schema().migrations.len(), 2);
 }
 
 #[test]
@@ -570,4 +570,235 @@ fn pairing_rows_stay_bounded_when_nothing_reads_them() {
     meta::set_pairing_followed(&conn, true).expect("turns on");
     assert!(meta::pairing_followed(&conn).expect("reads"));
     assert_eq!(meta::get(&conn, keys::PAIRING_OFF).expect("reads"), None);
+}
+
+fn index_count(conn: &Connection, name: &str) -> i64 {
+    conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+        [name],
+        |row| row.get(0),
+    )
+    .expect("counts")
+}
+
+fn column_names(conn: &Connection, table: &str) -> Vec<String> {
+    let mut stmt = conn
+        .prepare("SELECT name FROM pragma_table_info(?1)")
+        .expect("prepares");
+    stmt.query_map([table], |row| row.get::<_, String>(0))
+        .expect("reads")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("names")
+}
+
+fn query_plan(conn: &Connection, sql: &str) -> String {
+    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).expect("plans");
+    stmt.query_map([], |row| row.get::<_, String>(3))
+        .expect("reads")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("details")
+        .join("\n")
+}
+
+#[test]
+fn v2_adds_its_tables_columns_and_indexes() {
+    let conn = test_db::conn();
+    for (table, column) in [
+        ("pending_move", "to_lib"),
+        ("pending_move", "sources"),
+        ("song", "missing_kind"),
+        ("song", "cover_v"),
+        ("album", "cover_v"),
+        ("folder", "lyrics"),
+        ("folder", "cover_v"),
+        ("id_leaving", "n"),
+        ("id_merge", "target_seq"),
+        ("id_merge", "carried"),
+        ("purge_log", "cleaned"),
+    ] {
+        assert!(
+            column_names(&conn, table).iter().any(|name| name == column),
+            "{table}.{column} is missing"
+        );
+    }
+    for index in [
+        "id_leaving_to",
+        "id_merge_open",
+        "purge_log_open",
+        "song_title_lower",
+        "song_album_lower",
+        "song_artist_lower",
+        "song_albumartist_lower",
+        "song_year",
+        "song_created",
+        "song_duration",
+        "album_name_lower",
+        "album_artist_lower",
+        "album_year",
+        "album_created",
+        "album_duration",
+        "artist_name_lower",
+        "artist_created",
+        "song_inode",
+    ] {
+        assert_eq!(index_count(&conn, index), 1, "{index} is missing");
+    }
+    assert_eq!(schema().version, 2);
+    assert_eq!(schema().migrations.len(), 2);
+}
+
+#[test]
+fn v2_sorted_pages_read_their_index_and_never_sort_in_memory() {
+    let conn = test_db::conn();
+    for (sql, index) in [
+        (
+            "SELECT id FROM song ORDER BY lower(title), id LIMIT 50",
+            "song_title_lower",
+        ),
+        (
+            "SELECT id FROM song ORDER BY lower(album), id LIMIT 50",
+            "song_album_lower",
+        ),
+        (
+            "SELECT id FROM song ORDER BY lower(artist), id LIMIT 50",
+            "song_artist_lower",
+        ),
+        (
+            "SELECT id FROM song ORDER BY lower(album_artist), id LIMIT 50",
+            "song_albumartist_lower",
+        ),
+        ("SELECT id FROM song ORDER BY year, id LIMIT 50", "song_year"),
+        (
+            "SELECT id FROM song ORDER BY created_utc, id LIMIT 50",
+            "song_created",
+        ),
+        (
+            "SELECT id FROM song ORDER BY duration, id LIMIT 50",
+            "song_duration",
+        ),
+        (
+            "SELECT id FROM album ORDER BY lower(name), id LIMIT 50",
+            "album_name_lower",
+        ),
+        (
+            "SELECT id FROM album ORDER BY lower(album_artist), id LIMIT 50",
+            "album_artist_lower",
+        ),
+        (
+            "SELECT id FROM album ORDER BY max_year, id LIMIT 50",
+            "album_year",
+        ),
+        (
+            "SELECT id FROM album ORDER BY created_utc, id LIMIT 50",
+            "album_created",
+        ),
+        (
+            "SELECT id FROM album ORDER BY duration, id LIMIT 50",
+            "album_duration",
+        ),
+        (
+            "SELECT id FROM artist ORDER BY lower(name), id LIMIT 50",
+            "artist_name_lower",
+        ),
+        (
+            "SELECT id FROM artist ORDER BY created_utc, id LIMIT 50",
+            "artist_created",
+        ),
+    ] {
+        let found = query_plan(&conn, sql);
+        assert!(found.contains(index), "{sql} does not read {index}: {found}");
+        assert!(!found.contains("TEMP B-TREE"), "{sql} sorts in memory: {found}");
+    }
+}
+
+#[test]
+fn v2_present_rows_with_one_file_id_are_found_by_the_inode_index() {
+    let conn = test_db::conn();
+    let found = query_plan(
+        &conn,
+        "SELECT lib, rel_path FROM song WHERE dev = 7 AND ino = 9 AND rel_path IS NOT NULL",
+    );
+    assert!(
+        found.contains("song_inode"),
+        "the file id lookup does not read song_inode: {found}"
+    );
+    assert!(
+        found.contains("SEARCH"),
+        "the file id lookup scans the table: {found}"
+    );
+}
+
+#[test]
+fn v2_fts_update_runs_only_when_its_text_changes_and_still_indexes_new_text() {
+    let conn = test_db::conn();
+    let sql: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'song_fts_update'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("the trigger");
+    assert!(sql.contains("WHEN OLD.title IS NOT NEW.title"), "{sql}");
+    assert!(sql.contains("OLD.album_artist IS NOT NEW.album_artist"), "{sql}");
+    let lib = test_db::add_library(&conn);
+    let sk = test_db::add_song(&conn, lib, &id(1), "a/one.flac");
+    conn.execute("UPDATE song SET title = 'Blue Moon' WHERE sk = ?1", [sk])
+        .expect("titled");
+    conn.execute(
+        "UPDATE song SET title = 'Blue Moon', size = 10 WHERE sk = ?1",
+        [sk],
+    )
+    .expect("same title, new size");
+    conn.execute("UPDATE song SET title = 'Red Sun' WHERE sk = ?1", [sk])
+        .expect("renamed");
+    let hits = |term: &str| {
+        conn.query_row(
+            "SELECT count(*) FROM song_fts WHERE song_fts MATCH ?1",
+            [term],
+            |row| row.get::<_, i64>(0),
+        )
+        .expect("searches")
+    };
+    assert_eq!(hits("red"), 1);
+    assert_eq!(hits("blue"), 0);
+}
+
+#[test]
+fn v2_upgrades_a_v1_library_and_keeps_its_rows() {
+    let conn = Connection::open_in_memory().expect("opens");
+    conn.pragma_update(None, "foreign_keys", true)
+        .expect("foreign keys on");
+    conn.execute_batch(&format!("BEGIN;\n{}\n{SCHEMA_V1}\nCOMMIT;", test_db::META_DDL))
+        .expect("v1 applies");
+    let lib = test_db::add_library(&conn);
+    test_db::add_song(&conn, lib, &id(1), "a/one.flac");
+    test_db::add_folder(&conn, lib, &id(2), "a");
+    conn.execute(
+        "INSERT INTO pending_move (lib, sks, from_path, to_path, kind, pass_mark, at_utc)
+         VALUES (?1, '[1]', x'61', x'62', 'move', 1, 1)",
+        [lib],
+    )
+    .expect("an intent");
+    conn.execute_batch(&format!("BEGIN;\n{SCHEMA_V2}\nCOMMIT;"))
+        .expect("v2 applies over v1");
+    assert_eq!(
+        test_db::count(
+            &conn,
+            "SELECT count(*) FROM song WHERE missing_kind IS NULL AND cover_v IS NULL"
+        ),
+        1
+    );
+    assert_eq!(
+        test_db::count(&conn, "SELECT count(*) FROM folder WHERE lyrics IS NULL"),
+        1
+    );
+    assert_eq!(
+        test_db::count(
+            &conn,
+            "SELECT count(*) FROM pending_move WHERE to_lib IS NULL AND sources IS NULL"
+        ),
+        1
+    );
+    let refused = conn.execute("UPDATE song SET missing_kind = 'lost' WHERE lib = ?1", [lib]);
+    assert!(refused.is_err(), "missing_kind takes only gone or trashed");
 }
