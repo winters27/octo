@@ -4,6 +4,7 @@
 pub mod adoption;
 pub mod album_rule;
 pub mod card;
+pub mod carry;
 pub mod clock;
 pub mod cover_v;
 pub mod disk_fs;
