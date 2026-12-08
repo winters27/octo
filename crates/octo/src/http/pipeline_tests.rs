@@ -630,6 +630,29 @@ async fn the_real_admin_ui_is_served_with_content_hash_etags() {
     assert_eq!(r.header("content-encoding"), Some("br"));
 }
 
+#[tokio::test]
+async fn the_web_ui_tests_are_never_served() {
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../octo");
+    for file in [
+        "wwwroot/admin/tests/launchpad.test.mjs",
+        "wwwroot/player/tests/player.test.mjs",
+    ] {
+        assert!(repo.join(file).is_file(), "{file} is in the repo");
+    }
+    let assets = StaticAssets::load(&StaticRoots::resolve(None, None, None, Some(&repo)));
+    let state = AppState::for_tests(AppSettings::default());
+    let app = build((*state).clone(), &assets, 0);
+    for url in ["/admin/tests/launchpad.test.mjs", "/player/tests/player.test.mjs"] {
+        assert!(assets.get(url).is_none(), "{url} is loaded");
+        let r = send_to(&app, Method::GET, url, &[]).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{url}");
+    }
+    for url in ["/admin/index.html", "/admin/admin.js", "/player/index.html"] {
+        let r = send_to(&app, Method::GET, url, &[]).await;
+        assert_eq!(r.status, StatusCode::OK, "{url}");
+    }
+}
+
 /// Every place in a web file that pulls in a stylesheet, a font or a script from another host:
 /// a `<link>` or `<script>` tag's `href` or `src`, a CSS `url(...)` or `@import` (in a
 /// stylesheet, a page's own style or a script that sets one), and a JavaScript `import`.
@@ -726,6 +749,11 @@ fn the_web_pages_load_nothing_from_another_host() {
                 .unwrap_or("")
                 .to_ascii_lowercase();
             if !["html", "htm", "css", "js", "mjs"].contains(&ext.as_str()) {
+                continue;
+            }
+            // Only what the server serves; its tests are never served.
+            let rel = path.strip_prefix(&root).expect("under the web root");
+            if crate::http::static_files::is_web_test_file(rel) {
                 continue;
             }
             let text = std::fs::read_to_string(&path).expect("a web file reads as text");

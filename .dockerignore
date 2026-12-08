@@ -8,3 +8,6 @@ target
 # Parity recordings are for the harness on the host, not an image.
 parity/recordings
 parity/.run
+# Web UI tests run from the repo with node; the server never serves them.
+octo/wwwroot/**/tests
+octo/wwwroot/**/*.test.mjs

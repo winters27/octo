@@ -239,6 +239,10 @@ impl StaticAssets {
         files.sort();
         for path in files {
             let Ok(rel) = path.strip_prefix(dir) else { continue };
+            if is_web_test_file(rel) {
+                debug!("Not serving {}: it is a test file", path.display());
+                continue;
+            }
             let segments: Vec<String> = rel
                 .components()
                 .map(|c| c.as_os_str().to_string_lossy().into_owned())
@@ -395,6 +399,19 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
             out.push(path);
         }
     }
+}
+
+/// A web UI test, never served: any file under a `tests` folder, or any `*.test.mjs` file.
+/// `rel` is the path below the static root.
+pub(crate) fn is_web_test_file(rel: &Path) -> bool {
+    let mut parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    let Some(file) = parts.pop() else {
+        return false;
+    };
+    file.ends_with(".test.mjs") || parts.iter().any(|dir| dir == "tests")
 }
 
 /// A file or directory name that can be a route literal as it stands.
