@@ -1,0 +1,554 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const playerDir = path.resolve(here, '..');
+
+function load() {
+  const sandbox = { window: {}, console, AbortController, setTimeout, clearTimeout };
+  vm.createContext(sandbox);
+  for (const file of ['manage-core.js', 'manage.js']) {
+    vm.runInContext(readFileSync(path.join(playerDir, file), 'utf8'), sandbox, { filename: file });
+  }
+  return sandbox.window;
+}
+
+function fakeElement(tag = 'div') {
+  const el = {
+    tagName: tag.toUpperCase(),
+    children: [],
+    parentNode: null,
+    dataset: {},
+    style: {},
+    hidden: false,
+    className: '',
+    innerHTML: '',
+    listeners: new Map(),
+    classes: new Set(),
+    attrs: {},
+    replaced: 0,
+    get classList() {
+      const set = el.classes;
+      return {
+        add: (...c) => c.forEach(x => set.add(x)),
+        remove: (...c) => c.forEach(x => set.delete(x)),
+        toggle: (c, on) => {
+          const want = on === undefined ? !set.has(c) : Boolean(on);
+          if (want) set.add(c);
+          else set.delete(c);
+          return want;
+        },
+        contains: c => set.has(c),
+      };
+    },
+    appendChild(child) {
+      if (child.parentNode) child.remove();
+      child.parentNode = el;
+      el.children.push(child);
+      return child;
+    },
+    remove() {
+      const p = el.parentNode;
+      if (!p) return;
+      p.children = p.children.filter(c => c !== el);
+      el.parentNode = null;
+    },
+    replaceChildren() {
+      el.replaced += 1;
+      for (const c of el.children.slice()) c.remove();
+    },
+    setAttribute(k, v) { el.attrs[k] = String(v); },
+    removeAttribute(k) { delete el.attrs[k]; },
+    addEventListener(type, fn) {
+      if (!el.listeners.has(type)) el.listeners.set(type, new Set());
+      el.listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { el.listeners.get(type)?.delete(fn); },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    contains: () => false,
+    closest: () => null,
+    focus() {},
+  };
+  return el;
+}
+
+function listenerCount(target) {
+  let n = 0;
+  for (const set of target.listeners.values()) n += set.size;
+  return n;
+}
+
+function fakeTimers() {
+  let seq = 0;
+  const pending = new Map();
+  return {
+    pending,
+    setTimeout(fn, ms) {
+      seq += 1;
+      pending.set(seq, { fn, ms });
+      return seq;
+    },
+    clearTimeout(id) { pending.delete(id); },
+    async runAll() {
+      const due = [...pending.entries()];
+      pending.clear();
+      for (const [, t] of due) t.fn();
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    },
+  };
+}
+
+function setup({ answers = {}, deps = {} } = {}) {
+  const win = load();
+  const timers = fakeTimers();
+  const body = fakeElement('body');
+  const doc = fakeElement('document');
+  doc.body = body;
+  doc.createElement = tag => fakeElement(tag);
+  const winTarget = fakeElement('window');
+  Object.assign(winTarget, { innerHeight: 800, innerWidth: 1280, scrollY: 0, location: { hash: '#/albums' }, history: { state: null, replaceState() {} } });
+  const hosts = { bar: fakeElement(), inspector: fakeElement(), sheet: fakeElement(), pop: fakeElement(), slab: fakeElement(), toast: fakeElement() };
+  const calls = [];
+  const reply = (endpoint, params) => {
+    calls.push({ endpoint, params });
+    const a = answers[endpoint];
+    return typeof a === 'function' ? a(params) : Promise.resolve(a || {});
+  };
+  const client = {
+    call: (endpoint, params) => reply(endpoint, params),
+    post: (endpoint, params) => reply(endpoint, params),
+    callRules: (endpoint, params) => reply(endpoint, params),
+    upload: (endpoint, params) => reply(endpoint, params),
+    restUrl: endpoint => `/rest/${endpoint}`,
+  };
+  const stage = fakeElement('main');
+  const announced = [];
+  const manage = win.OctoManage.createManage({
+    doc,
+    win: winTarget,
+    client,
+    hosts,
+    esc: s => String(s ?? ''),
+    fmtTime: s => String(s),
+    toast: () => {},
+    announce: text => announced.push(text),
+    openModal: () => {},
+    closeModal: () => {},
+    libraryTabs: () => '',
+    stageEl: () => stage,
+    playTracks: () => {},
+    playItems: () => {},
+    openAlbum: () => {},
+    openArtist: () => {},
+    openRoute: () => {},
+    navigate: () => {},
+    coverArtUrl: () => '',
+    playlists: () => [],
+    username: () => 'sam',
+    timers,
+    ...deps,
+  });
+  return { win, manage, timers, hosts, body, doc, winTarget, calls, stage, announced };
+}
+
+// Lets answered requests and the work after them finish; no clock is involved
+async function flush() {
+  for (let i = 0; i < 5; i += 1) await new Promise(resolve => setImmediate(resolve));
+}
+
+const translateOf = el => Number(/translateY\(([-\d.]+)px\)/.exec(el.style.transform)[1]);
+
+// A list view on a fake page. The view draws its rows into the spacer as HTML; the fake turns
+// each row into an element whose height comes from its content, the way a browser lays out a
+// row whose title wraps. The spacer starts 200 px below the top of the page.
+function listPage({ list, rowHeight, deps = {}, answers = {} }) {
+  const t = setup({ answers: { ...answers, getLibraryList: list }, deps });
+  const make = () => {
+    const el = fakeElement('div');
+    el.style.setProperty = (k, v) => { el.style[k] = v; };
+    return el;
+  };
+  const parts = {};
+  for (const sel of ['[data-m-list]', '[data-m-grid]', '[data-m-headrow]', '[data-m-spacer]', '[data-m-status]', '[data-m-empty]', '[data-m-controls]']) parts[sel] = make();
+  const spacer = parts['[data-m-spacer]'];
+  const paints = [];
+  let html = '';
+  Object.defineProperty(spacer, 'innerHTML', {
+    get: () => html,
+    set(value) {
+      html = String(value);
+      const starts = [...html.matchAll(/<div class="m-row(?: [^"]*)?"[^>]*>/g)];
+      const rows = starts.map((m, k) => {
+        const chunk = html.slice(m.index, k + 1 < starts.length ? starts[k + 1].index : html.length);
+        const found = /data-m-index="(\d+)"/.exec(m[0]);
+        const index = found ? Number(found[1]) : -1;
+        const measured = /\sdata-m-measure[\s>]/.test(m[0]);
+        const height = measured ? rowHeight(index, chunk) : 44;
+        const top = Number(/translateY\(([-\d.]+)px\)/.exec(m[0])[1]);
+        return {
+          index,
+          top,
+          chunk,
+          style: { transform: `translateY(${top}px)` },
+          hasAttribute: name => name === 'data-m-measure' && measured,
+          getBoundingClientRect: () => ({ top: 0, height }),
+        };
+      });
+      spacer.children = rows;
+      paints.push(rows);
+    },
+  });
+  spacer.getBoundingClientRect = () => ({ top: 200 - t.winTarget.scrollY, height: parseFloat(spacer.style.height) || 0 });
+  t.stage.querySelector = sel => parts[sel] || null;
+  t.winTarget.scrollBy = (x, y) => { t.winTarget.scrollY += y; };
+  t.winTarget.scrollTo = (x, y) => { t.winTarget.scrollY = y; };
+  return { ...t, parts, spacer, paints };
+}
+
+function songPages(total, { title = i => `Song ${i}` } = {}) {
+  return params => {
+    const from = Number(params.cursor || 0);
+    const items = [];
+    for (let i = from; i < Math.min(total, from + 500); i += 1) items.push({ id: `s${i}`, title: title(i), artist: 'Band' });
+    return Promise.resolve({ libraryList: { total, items, next: from + 500 < total ? String(from + 500) : null } });
+  };
+}
+
+test('destroy stops polling, removes run toasts and listeners, and empties every host', async () => {
+  const t = setup({ answers: { getManageRun: { manageRun: { state: 'running', total: 3, done: 1 } } } });
+  t.manage.startRun('r1', { total: 3, noun: 'songs' });
+  assert.equal(t.hosts.toast.children.length, 1);
+  assert.equal(t.hosts.toast.children[0].dataset.pinned, 'true');
+  await t.timers.runAll();
+  assert.equal(t.calls.filter(c => c.endpoint === 'getManageRun').length, 1);
+  assert.equal(t.timers.pending.size, 1, 'a running change polls again');
+  assert.ok(listenerCount(t.hosts.toast) > 0);
+  assert.ok(listenerCount(t.doc) > 0);
+  t.body.classList.add('is-selecting');
+
+  t.manage.destroy();
+
+  assert.equal(t.timers.pending.size, 0);
+  assert.equal(t.hosts.toast.children.length, 0);
+  assert.equal(listenerCount(t.hosts.toast), 0);
+  assert.equal(listenerCount(t.doc), 0);
+  assert.equal(listenerCount(t.winTarget), 0);
+  for (const name of ['bar', 'inspector', 'sheet', 'pop']) assert.equal(t.hosts[name].replaced, 1, name);
+  assert.equal(t.body.classList.contains('is-selecting'), false);
+  assert.equal(t.manage.runCount(), 0);
+});
+
+test('an answer that lands after sign-out adds nothing', async () => {
+  let release;
+  const t = setup({ answers: { getManageRun: () => new Promise(r => { release = r; }) } });
+  t.manage.startRun('r1', { total: 3 });
+  await t.timers.runAll();
+  t.manage.destroy();
+  release({ manageRun: { state: 'done', total: 3, done: 3, changed: 3, undoable: true } });
+  for (let i = 0; i < 10; i += 1) await Promise.resolve();
+  assert.equal(t.hosts.toast.children.length, 0);
+  assert.equal(t.timers.pending.size, 0);
+});
+
+test('the end message shows once and Ctrl+Z puts back only a change this tab started', async () => {
+  const polls = new Map();
+  const t = setup({
+    answers: {
+      // Each change answers running once, then done
+      getManageRun: ({ runId }) => {
+        const n = (polls.get(runId) || 0) + 1;
+        polls.set(runId, n);
+        return Promise.resolve({
+          manageRun: n === 1
+            ? { state: 'running', total: 3, done: 1 }
+            : { state: 'done', total: 3, done: 3, changed: 3, undoable: true },
+        });
+      },
+      manageUndo: { manageRun: { runId: 'u1' } },
+    },
+  });
+  t.manage.startRun('other', { total: 3, mine: false });
+  await t.timers.runAll();
+  await t.timers.runAll();
+  const key = { ctrlKey: true, key: 'z', target: { tagName: 'DIV', closest: () => ({}) } };
+  assert.equal(t.manage.handleUndoKey(key), false, "another tab's change is never put back by the key");
+
+  const before = t.announced.length;
+  t.manage.startRun('r1', { total: 3 });
+  await t.timers.runAll();
+  await t.timers.runAll();
+  const toastEl = t.hosts.toast.children.find(c => c.dataset.mRun === 'r1');
+  assert.match(toastEl.innerHTML, /Changed 3 songs\./);
+  assert.match(toastEl.innerHTML, /data-m-run-act="undo"/);
+  assert.equal(t.timers.pending.size, 1, 'a finished change stops polling; only its close timer is left');
+  assert.deepEqual(t.announced.slice(before), ['Changed 3 songs.'], 'the end of a change is said once');
+
+  const typing = { ctrlKey: true, key: 'z', target: { tagName: 'INPUT', type: 'text', closest: () => ({}) } };
+  assert.equal(t.manage.handleUndoKey(typing), false, 'text fields keep their own undo');
+  assert.equal(t.manage.handleUndoKey(key), true);
+  await Promise.resolve();
+  assert.deepEqual(t.calls.filter(c => c.endpoint === 'manageUndo').map(c => c.params.runId), ['r1']);
+  t.manage.destroy();
+});
+
+test('a registered view mounts in the Library page and its cleanup runs when the route moves on', () => {
+  const t = setup();
+  const box = fakeElement('div');
+  t.stage.querySelector = sel => (sel === '[data-m-mount]' ? box : null);
+  let ctx = null;
+  let cleaned = 0;
+  t.win.OctoManage.registerView('attention', {
+    render(c) {
+      ctx = c;
+      return () => { cleaned += 1; };
+    },
+  });
+  assert.equal(t.manage.hasView('attention'), true);
+  assert.equal(t.manage.hasView('wanted'), false);
+  assert.equal(t.manage.renderRoute({ name: 'attention' }), true);
+  assert.equal(ctx.el, box);
+  assert.equal(typeof ctx.setTabCount, 'function');
+  assert.equal(typeof ctx.startRun, 'function');
+  assert.equal(ctx.signal.aborted, false);
+  ctx.setTabCount('attention', 12);
+  assert.equal(t.manage.tabCount('attention'), 12);
+
+  t.manage.routeChanged({ name: 'playlists' });
+  assert.equal(cleaned, 1);
+  assert.equal(ctx.signal.aborted, true);
+
+  assert.equal(t.manage.renderRoute({ name: 'trash' }), true, 'Trash opens through the attention view');
+  t.manage.destroy();
+  assert.equal(cleaned, 2);
+});
+
+test('a 300-character title shows whole and its row is as tall as the wrapped text', async () => {
+  const long = 'A very long title that keeps going '.repeat(9).slice(0, 300);
+  assert.equal(long.length, 300);
+  const page = listPage({
+    list: songPages(30, { title: i => (i === 2 ? long : `Song ${i}`) }),
+    rowHeight: (i, chunk) => (chunk.includes(long) ? 120 : 48),
+  });
+  assert.equal(page.manage.renderRoute({ name: 'songs' }), true);
+  await flush();
+  const rows = page.spacer.children;
+  const row = i => rows.find(r => r.index === i);
+  assert.ok(row(2).chunk.includes(`>${long}<`), 'the title cell holds the whole title');
+  assert.ok(!row(2).chunk.includes('…'), 'nothing is cut short with an ellipsis');
+  assert.equal(translateOf(row(2)), 96);
+  assert.equal(translateOf(row(3)), 96 + 120, 'the next row starts below the whole title');
+  assert.equal(translateOf(row(4)), 96 + 120 + 48);
+  assert.match(page.parts['[data-m-status]'].innerHTML, /30 songs/);
+  page.manage.destroy();
+});
+
+test('scrolling 10,000 rows of different heights keeps the row at the top of the view within 1 px', async () => {
+  const TOTAL = 10000;
+  const page = listPage({ list: songPages(TOTAL), rowHeight: i => (i % 7 === 3 ? 72 : 48) });
+  const win = page.winTarget;
+  page.manage.renderRoute({ name: 'songs' });
+  await flush();
+
+  // Scrolls to y and lets the frame paint and any page arrive. The row at the top of the view
+  // in the first drawing after the scroll must be at the same place on screen afterward.
+  let corrected = 0;
+  async function scrollTo(y) {
+    page.paints.length = 0;
+    win.scrollY = y;
+    for (const fn of win.listeners.get('scroll') || []) fn();
+    await page.timers.runAll();
+    await flush();
+    const viewTop = y - 200;
+    const above = (page.paints[0] || []).filter(r => r.index >= 0 && r.top <= viewTop);
+    if (!above.length) return false;
+    const a = above[above.length - 1];
+    const now = page.spacer.children.find(r => r.index === a.index);
+    assert.ok(now, `row ${a.index} is still drawn`);
+    const before = a.top - viewTop;
+    const after = translateOf(now) - (win.scrollY - 200);
+    assert.ok(Math.abs(after - before) <= 1, `row ${a.index} moved ${after - before} px on screen`);
+    if (win.scrollY !== y) corrected += 1;
+    return true;
+  }
+
+  let steps = 0;
+  for (; steps < 100; steps += 1) {
+    await scrollTo(Math.max(0, parseFloat(page.spacer.style.height) + 200 - 800));
+    const last = page.spacer.children[page.spacer.children.length - 1];
+    if (last && last.index === TOTAL - 1) break;
+  }
+  assert.ok(steps < 100, 'the list reached its last row');
+  assert.match(page.parts['[data-m-status]'].innerHTML, /10,000 songs/);
+  assert.ok(corrected >= 10, 'rows measured on the way down moved the scroll with them');
+
+  // A long jump back into rows that were loaded but never drawn
+  const before = corrected;
+  assert.ok(await scrollTo(Math.round(parseFloat(page.spacer.style.height) * 0.83)), 'rows are drawn after the jump');
+  assert.ok(corrected > before, 'the rows there were measured and the view kept its place');
+  page.manage.destroy();
+});
+
+test('Play with every match selected queues the first 2,000 of 2,500 and says so', async () => {
+  const played = [];
+  const toasts = [];
+  const page = listPage({
+    list: songPages(2500),
+    rowHeight: () => 48,
+    deps: {
+      playTracks: (tracks, at) => played.push({ tracks, at }),
+      toast: (text, level) => toasts.push({ text, level }),
+    },
+  });
+  page.manage.renderRoute({ name: 'songs' });
+  await flush();
+  const grid = page.parts['[data-m-grid]'];
+  const key = () => ({ key: 'a', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, target: grid, preventDefault() {}, stopPropagation() {} });
+  for (const fn of grid.listeners.get('keydown')) fn(key());
+  for (const fn of grid.listeners.get('keydown')) fn(key());
+  assert.equal(page.manage.selectionCount(), 2500, 'Ctrl+A twice selects every match, loaded or not');
+  const bar = page.hosts.bar.children[0];
+  const before = page.calls.filter(c => c.endpoint === 'getLibraryList').length;
+  const play = { target: { closest: s => (s === '[data-m-bar]' ? { dataset: { mBar: 'play' } } : null) } };
+  for (const fn of bar.listeners.get('click')) fn(play);
+  await flush();
+  assert.equal(played.length, 1);
+  assert.equal(played[0].tracks.length, 2000);
+  assert.equal(played[0].tracks[0].id, 's0');
+  assert.equal(played[0].tracks[1999].id, 's1999');
+  assert.equal(page.calls.filter(c => c.endpoint === 'getLibraryList').length - before, 4, 'four pages of 500 are read for the queue');
+  assert.deepEqual(toasts.map(x => x.text), ['Playing the first 2,000 of 2,500 songs.']);
+  page.manage.destroy();
+});
+
+// Scrolls the fake page to y and lets the frame paint and any answer land
+async function scrollPage(page, y) {
+  page.winTarget.scrollY = y;
+  for (const fn of page.winTarget.listeners.get('scroll') || []) fn();
+  await page.timers.runAll();
+  await flush();
+}
+
+test('a far page that fails to come back is asked for once, then again only on the next scroll', async () => {
+  const TOTAL = 10000;
+  const pages = songPages(TOTAL);
+  let failing = false;
+  let failed = 0;
+  // A failing server answers on a later turn, the way a network error does
+  const list = params => {
+    if (!failing) return pages(params);
+    failed += 1;
+    return new Promise((resolve, reject) => setImmediate(() => reject(new Error('Server returned HTTP 503'))));
+  };
+  const page = listPage({ list, rowHeight: () => 48 });
+  // destroy in finally: without the fix the reads would go on after a failed assertion
+  try {
+    page.manage.renderRoute({ name: 'songs' });
+    await flush();
+    // Down to the last row, so the first pages are given back
+    let steps = 0;
+    for (; steps < 100; steps += 1) {
+      await scrollPage(page, Math.max(0, parseFloat(page.spacer.style.height) + 200 - 800));
+      const last = page.spacer.children[page.spacer.children.length - 1];
+      if (last && last.index === TOTAL - 1) break;
+    }
+    assert.ok(steps < 100, 'the list reached its last row');
+
+    failing = true;
+    await scrollPage(page, 1000);
+    for (let i = 0; i < 10; i += 1) await flush();
+    assert.equal(failed, 1, 'one failed read, and no tight loop of reads after it');
+    assert.ok(page.spacer.children.some(r => r.chunk.includes('is-skeleton')), 'the rows wait as placeholders');
+
+    await scrollPage(page, 1400);
+    for (let i = 0; i < 3; i += 1) await flush();
+    assert.equal(failed, 2, 'the next scroll asks once more');
+  } finally {
+    page.manage.destroy();
+  }
+});
+
+test('the list lays its rows out again when its own width changes, and stops watching when it leaves', async () => {
+  const watches = [];
+  class FakeResizeObserver {
+    constructor(fn) {
+      this.fn = fn;
+      this.targets = [];
+      this.off = false;
+      watches.push(this);
+    }
+    observe(el) { this.targets.push(el); }
+    disconnect() { this.off = true; }
+  }
+  const page = listPage({ list: songPages(30), rowHeight: () => 48 });
+  page.winTarget.ResizeObserver = FakeResizeObserver;
+  page.manage.renderRoute({ name: 'songs' });
+  await flush();
+  assert.equal(watches.length, 1);
+  const grid = page.parts['[data-m-grid]'];
+  assert.equal(watches[0].targets[0], grid, 'the list watches its own box, not the window');
+
+  const before = page.paints.length;
+  watches[0].fn([{ contentRect: { width: 1200 } }]);
+  assert.equal(page.paints.length, before, 'the first report is the width the list opened at');
+  // The inspector docks beside the list: no window resize, only the list narrows
+  grid.clientWidth = 840;
+  watches[0].fn([{ contentRect: { width: 840 } }]);
+  assert.equal(page.paints.length, before + 1, 'a narrower list draws its rows again');
+  watches[0].fn([{ contentRect: { width: 840 } }]);
+  assert.equal(page.paints.length, before + 1, 'the same width draws nothing');
+
+  page.manage.routeChanged({ name: 'home' });
+  assert.equal(watches[0].off, true, 'leaving the list lets go of the watch');
+  page.manage.destroy();
+});
+
+test('after a change ends, the selection sends the stamps of the rows read again', async () => {
+  let edition = 1;
+  const list = params => {
+    const from = Number(params.cursor || 0);
+    const items = [];
+    for (let i = from; i < Math.min(60, from + 500); i += 1) items.push({ id: `s${i}`, title: `Song ${i}`, stamp: `v${edition}-${i}` });
+    return Promise.resolve({ libraryList: { total: 60, items, next: null } });
+  };
+  const sent = [];
+  const page = listPage({
+    list,
+    rowHeight: () => 48,
+    answers: {
+      getManageRun: { manageRun: { state: 'done', total: 60, done: 60, changed: 60, undoable: true } },
+      libraryBulk: params => {
+        sent.push(params);
+        return Promise.resolve({ libraryBulk: { done: 60, failed: [] } });
+      },
+    },
+  });
+  page.manage.renderRoute({ name: 'songs' });
+  await flush();
+  const grid = page.parts['[data-m-grid]'];
+  const key = { key: 'a', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, target: grid, preventDefault() {}, stopPropagation() {} };
+  for (const fn of grid.listeners.get('keydown')) fn(key);
+  assert.equal(page.manage.selectionCount(), 60);
+
+  // A change to these songs ends: their files now carry new stamps
+  edition = 2;
+  page.manage.startRun('r1', { total: 60 });
+  await page.timers.runAll();
+  await flush();
+  assert.equal(page.manage.selectionCount(), 60, 'the selection stays');
+
+  const bar = page.hosts.bar.children[0];
+  const heart = { target: { closest: s => (s === '[data-m-bar]' ? { dataset: { mBar: 'heart' } } : null) } };
+  for (const fn of bar.listeners.get('click')) fn(heart);
+  await flush();
+  assert.equal(sent.length, 1);
+  const stamps = JSON.parse(JSON.stringify(sent[0].stamps));
+  assert.equal(stamps.s0, 'v2-0');
+  assert.equal(stamps.s59, 'v2-59', 'past the first 50 too');
+  assert.ok(Object.values(stamps).every(v => v.startsWith('v2-')), 'no stamp from before the change is sent');
+  page.manage.destroy();
+});
