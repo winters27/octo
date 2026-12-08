@@ -28,6 +28,7 @@ use super::converted_copies::{
     source_key_file, source_key_video,
 };
 use super::preview_copies::CopyFeed;
+use crate::services::gate::file_lock::{FileKey, file_locks, streams};
 use crate::services::test_audio::audio_or_skip;
 
 const MP3_128: Plan = Plan::Convert(Target {
@@ -791,4 +792,169 @@ async fn real_builds_hold_what_they_are_labeled_and_are_the_same_every_time() {
         );
     }
     assert_eq!(&real_build(&webm, "webm", Plan::CopyOgg).await, &copied);
+}
+
+async fn until_reader_waits<T>(key: FileKey, task: &tokio::task::JoinHandle<T>) {
+    while file_locks().readers_waiting(key) == 0 {
+        assert!(
+            !task.is_finished(),
+            "the read finished while the writer held the lock"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn a_build_from_a_file_waits_for_an_in_place_write_and_counts_as_a_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = input(dir.path(), "song.flac");
+    let BuildInput::File(path) = &source else {
+        panic!("a file input");
+    };
+    let file = FileKey::of_path(path, &std::fs::metadata(path).unwrap());
+    // Taken without waiting: a blocking wait never runs on this test's runtime thread.
+    let writer = file_locks()
+        .try_exclusive(file)
+        .expect("nobody holds the file yet");
+    let runner = FakeRunner::new(Mode::Writes, output(), false);
+    let (clock, _) = clock();
+    let copies = store(dir.path(), runner.clone(), 1, timings(), clock);
+    let rx = copies.join_or_start(&key("song"), source, MP3_128, true);
+    wait_until(|| file_locks().readers_waiting(file) == 1).await;
+    assert_eq!(
+        runner.runs(),
+        0,
+        "ffmpeg started while the tags were being written"
+    );
+    assert_eq!(
+        streams().active(file),
+        1,
+        "the build counts as a stream of its file"
+    );
+    drop(writer);
+    assert!(ended(rx).await.is_ok());
+    assert_eq!(runner.runs(), 1);
+    assert_eq!(streams().active(file), 0, "the build's count ended with it");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_source_reads_its_tags_under_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    // Outside the store's own folder, which its sweep empties of files it did not make.
+    let path = dir.path().join("song.mp3");
+    std::fs::write(&path, vec![7u8; 4096]).unwrap();
+    let file = FileKey::of_path(&path, &std::fs::metadata(&path).unwrap());
+    let writer = file_locks()
+        .try_exclusive(file)
+        .expect("nobody holds the file yet");
+    let (clock, _) = clock();
+    let copies = store(
+        dir.path(),
+        FakeRunner::new(Mode::Writes, output(), false),
+        1,
+        timings(),
+        clock,
+    );
+    let reading = path.clone();
+    let task = tokio::spawn(async move { copies.file_source(&reading).await });
+    until_reader_waits(file, &task).await;
+    drop(writer);
+    assert!(task.await.unwrap().is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ffprobe_starts_only_when_no_write_holds_the_file() {
+    if !crate::services::test_support::ffmpeg_available() {
+        eprintln!("skipped: ffmpeg is not on the PATH");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tone.mp3");
+    let made = std::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=440:d=2",
+            "-b:a",
+            "128k",
+        ])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let file = FileKey::of_path(&path, &std::fs::metadata(&path).unwrap());
+    let writer = file_locks()
+        .try_exclusive(file)
+        .expect("nobody holds the file yet");
+    let probing = path.clone();
+    let task = tokio::spawn(async move { super::converted_copies::probe_rate(&probing).await });
+    until_reader_waits(file, &task).await;
+    drop(writer);
+    assert!(task.await.unwrap().is_some_and(|kbps| kbps > 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_source_is_read_by_lofty_under_the_lock_and_a_tier_four_write_waits() {
+    use crate::services::gate::reader_lock_tests::{Stop, a_tier_four_write_waits};
+    let dir = tempfile::tempdir().unwrap();
+    // Outside the store's own folder, which its sweep empties of files it did not make.
+    let path = dir.path().join("held.mp3");
+    std::fs::write(&path, vec![7u8; 4096]).unwrap();
+    let stop = Stop::on(FileKey::of_path(&path, &std::fs::metadata(&path).unwrap()));
+    let (clock, _) = clock();
+    let copies = store(
+        dir.path(),
+        FakeRunner::new(Mode::Writes, output(), false),
+        1,
+        timings(),
+        clock,
+    );
+    let reading = path.clone();
+    let reader = tokio::spawn(async move { copies.file_source(&reading).await });
+    stop.reader_holds(&reader).await;
+    let writer = a_tier_four_write_waits(&stop).await;
+    stop.release();
+    assert!(reader.await.unwrap().is_some());
+    writer.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_build_holds_the_lock_and_a_tier_four_write_waits_until_it_ends() {
+    use crate::services::gate::reader_lock_tests::Stop;
+    let dir = tempfile::tempdir().unwrap();
+    let source = input(dir.path(), "built.flac");
+    let BuildInput::File(path) = &source else {
+        panic!("a file input");
+    };
+    let file = FileKey::of_path(path, &std::fs::metadata(path).unwrap());
+    let stop = Stop::on(file);
+    let runner = FakeRunner::new(Mode::Writes, output(), false);
+    let (clock, _) = clock();
+    let copies = store(dir.path(), runner.clone(), 1, timings(), clock);
+    let rx = copies.join_or_start(&key("built"), source, MP3_128, true);
+    let build = tokio::spawn(ended(rx));
+    stop.reader_holds(&build).await;
+    let tier_four = |limit: std::time::Duration| {
+        tokio::task::spawn_blocking(move || {
+            let cancel = tokio_util::sync::CancellationToken::new();
+            file_locks()
+                .exclusive_when_idle(&streams(), file.dev, file.ino, limit, &cancel)
+                .map(drop)
+        })
+    };
+    assert!(
+        tier_four(std::time::Duration::ZERO).await.unwrap().is_err(),
+        "a tier 4 write went ahead while the build held the file"
+    );
+    stop.release();
+    assert!(build.await.unwrap().is_ok());
+    assert_eq!(runner.runs(), 1);
+    assert!(
+        tier_four(std::time::Duration::ZERO).await.unwrap().is_ok(),
+        "the build let go of the file when it ended"
+    );
 }

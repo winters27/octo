@@ -17,6 +17,8 @@ mod check_tests;
 #[cfg(test)]
 mod file_lock_tests;
 #[cfg(test)]
+pub(crate) mod reader_lock_tests;
+#[cfg(test)]
 mod gated_fs_tests;
 #[cfg(test)]
 mod lint_canary;

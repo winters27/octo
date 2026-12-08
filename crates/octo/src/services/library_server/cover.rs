@@ -18,6 +18,8 @@ use lofty::picture::PictureType;
 use octo_media::cover::cover_image;
 use octo_media::tags::{TagFile, front_cover};
 
+use crate::services::gate::file_lock::with_header_lock;
+
 use super::query::CoverTarget;
 
 /// Allowed bounds for the Subsonic `size` cover parameter (pixels on the longer side).
@@ -112,6 +114,10 @@ fn read_embedded_from_target(target: &CoverTarget) -> Option<(Vec<u8>, PathBuf)>
 }
 
 fn read_embedded_picture(path: &Path) -> Option<Vec<u8>> {
+    with_header_lock(path, || read_embedded_picture_unlocked(path))
+}
+
+fn read_embedded_picture_unlocked(path: &Path) -> Option<Vec<u8>> {
     // Fast path: 64 KB buffered reader + `read_properties(false)` skips audio-frame decoding and
     // unbuffered syscalls when extracting only embedded artwork.
     if let Ok(file) = std::fs::File::open(path) {
@@ -208,4 +214,9 @@ fn cache_headers_for(path: &Path, byte_len: usize, size: Option<u32>) -> (String
     let size_tag = size.unwrap_or(0);
     let etag = format!("\"{byte_len:x}-{nanos:x}-{size_tag}\"");
     (last_modified, etag)
+}
+
+#[cfg(test)]
+pub(crate) fn embedded_picture_for_tests(path: &Path) -> Option<Vec<u8>> {
+    read_embedded_picture(path)
 }

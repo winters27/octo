@@ -35,6 +35,7 @@ use super::convert_rules::{
 };
 use super::preview_copies::CopyFeed;
 use super::store::free_bytes;
+use crate::services::gate::file_lock::{FileKey, file_locks, streams};
 use crate::services::gate::{UNROOTED, UnrootedGuard, gated_fs};
 
 /// The folder of converted copies, inside the copies' own folder.
@@ -559,9 +560,13 @@ impl ConvertedCopies {
             return Some((key, known));
         }
         let owned = path.to_path_buf();
-        let mut source = tokio::task::spawn_blocking(move || describe_file(&owned))
-            .await
-            .ok()?;
+        let lock_key = FileKey::of_path(path, &meta);
+        let mut source = tokio::task::spawn_blocking(move || {
+            let _header = file_locks().shared_blocking(lock_key);
+            describe_file(&owned)
+        })
+        .await
+        .ok()?;
         if source.kbps.is_none() && !matches!(source.codec, SourceCodec::Lossless | SourceCodec::Unknown) {
             source.kbps = probe_rate(path).await;
         }
@@ -804,8 +809,15 @@ impl ConvertedCopies {
         // A copy still filling is read from its feed and needs no permit: its pace is the
         // download's. A complete copy (held by its feed for the build) and a file are read by
         // path, under a permit.
+        let mut read_from: Option<FileKey> = None;
         let (input_arg, feed, _kept) = match input {
-            BuildInput::File(path) => (path.to_string_lossy().into_owned(), None, None),
+            BuildInput::File(path) => {
+                read_from = tokio::fs::metadata(&path)
+                    .await
+                    .ok()
+                    .map(|meta| FileKey::of_path(&path, &meta));
+                (path.to_string_lossy().into_owned(), None, None)
+            }
             BuildInput::Copy(feed) => match feed.complete_path.clone() {
                 Some(path) => (path.to_string_lossy().into_owned(), None, Some(feed)),
                 None => ("pipe:0".to_string(), Some(feed), None),
@@ -820,6 +832,14 @@ impl ConvertedCopies {
         if args.is_empty() {
             return Err("nothing to build".to_string());
         }
+        // A build from a file counts as a stream of it until the build ends, and ffmpeg opens the
+        // file by its path and reads it until it exits, so the shared side is held until this
+        // function returns: after ffmpeg was waited on, or after `give_up` killed it.
+        let _counted = read_from.map(|file| streams().begin(file));
+        let _header = match read_from {
+            Some(file) => Some(file_locks().shared(file).await),
+            None => None,
+        };
         let job = self
             .runner
             .spawn(args)
@@ -1084,7 +1104,10 @@ async fn read_chunk(stdout: &mut Box<dyn AsyncRead + Send + Unpin>) -> std::io::
 }
 
 /// A file's average bit rate in kbps by ffprobe, for a file whose headers lofty cannot read.
-async fn probe_rate(path: &Path) -> Option<u32> {
+/// ffprobe opens the file by its path, so the file's shared lock is held until it exits.
+pub(crate) async fn probe_rate(path: &Path) -> Option<u32> {
+    let lock_key = FileKey::of_path(path, &tokio::fs::metadata(path).await.ok()?);
+    let _header = file_locks().shared(lock_key).await;
     let output = tokio::process::Command::new("ffprobe")
         .args([
             "-v",
