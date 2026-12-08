@@ -33,6 +33,9 @@ unicode-normalization.workspace = true
 unicode-script.workspace = true
 unicode-segmentation.workspace = true
 
+[features]
+fixtures = []
+
 [dev-dependencies]
 sha2.workspace = true
 tempfile.workspace = true

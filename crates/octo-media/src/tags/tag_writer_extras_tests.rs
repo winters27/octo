@@ -42,7 +42,7 @@ fn write_the_set(path: &Path) {
     extras::set_multi(&mut file, TagFields::ARTIST_ID, &strings(&["a-ma", "a-ef"]));
     extras::set_text(&mut file, TagFields::FINGERPRINT_ID, Some("acoustid-1"));
     extras::set_replay_gain(&mut file, Some(-6.52), Some(0.891251), None, None);
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
 }
 
 fn txxx(id3: &Id3Tag, description: &str) -> Option<String> {
@@ -130,13 +130,13 @@ fn mp3_existing_version3_tag_keeps_its_version_and_gets_tory() {
         let mut file = open(&path);
         file.id3v2.as_mut().expect("an MP3 has an ID3v2 tag").version = 3;
         file.set_title(Some("From a peer"));
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     {
         let mut file = open(&path);
         extras::set_original_date(&mut file, Some("1998-04-20"));
         extras::set_text(&mut file, TagFields::LABEL, Some("Virgin"));
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
 
     let reopened = open(&path);
@@ -159,14 +159,14 @@ fn set_text_empty_value_writes_nothing() {
     {
         let mut file = open(&path);
         extras::set_text(&mut file, TagFields::LABEL, Some("Peer's Label"));
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     {
         let mut file = open(&path);
         extras::set_text(&mut file, TagFields::LABEL, Some(""));
         extras::set_text(&mut file, TagFields::BARCODE, None);
         extras::set_replay_gain(&mut file, None, None, None, None);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     let reopened = open(&path);
     assert_eq!(
@@ -214,7 +214,7 @@ fn read_facts_round_trips_what_was_written() {
             extras::set_text(&mut file, TagFields::BARCODE, Some("724384559922"));
             extras::set_recording_id(&mut file, "rec-teardrop");
             extras::set_compilation(&mut file, true);
-            file.save().expect("saved");
+            file.save_fixture().expect("saved");
         }
 
         let facts = extras::read_facts(path.to_str().expect("a UTF-8 path"), true);
@@ -248,7 +248,7 @@ fn read_facts_tags_not_evidence_reads_only_length_and_format() {
         let mut file = open(&path);
         file.set_title(Some("Some Channel - Song"));
         file.set_album(Some("Some Channel"));
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
 
     let facts = extras::read_facts(path.to_str().expect("a UTF-8 path"), false);
@@ -311,7 +311,7 @@ fn set_recording_id_mp3_writes_the_music_brainz_org_ufid() {
     let path = new_mp3(dir.path());
     let mut file = open(&path);
     extras::set_recording_id(&mut file, "rec-1");
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
 
     let mut read = open(&path);
     let id3 = read.id3v2.as_ref().expect("an ID3v2 tag");
@@ -325,7 +325,7 @@ fn set_recording_id_flac_writes_musicbrainz_trackid() {
     let path = new_flac(dir.path());
     let mut file = open(&path);
     extras::set_recording_id(&mut file, "rec-1");
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
 
     let read = open(&path);
     let xiph = read.xiph.as_ref().expect("a Vorbis comment");
@@ -343,7 +343,7 @@ fn set_multi_value_writes_one_value_per_artist() {
         };
         let mut file = open(&path);
         extras::set_multi_value(&mut file, "ARTISTS", &strings(&["Bizarrap", "Rauw Alejandro"]));
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
 
         let read = open(&path);
         let values = if name.ends_with(".mp3") {
@@ -380,13 +380,13 @@ fn clearing_an_isrc_takes_it_off_the_file() {
         {
             let mut file = open(&path);
             extras::set_text(&mut file, TagFields::ISRC, Some("GBAAA9800001"));
-            file.save().expect("saved");
+            file.save_fixture().expect("saved");
         }
         {
             let mut file = open(&path);
             extras::set_text(&mut file, TagFields::ISRC, None);
             extras::set_text(&mut file, TagFields::ISRC, Some("  "));
-            file.save().expect("saved");
+            file.save_fixture().expect("saved");
         }
         assert_eq!(
             extras::read_text(&open(&path), TagFields::ISRC).as_deref(),
@@ -396,7 +396,7 @@ fn clearing_an_isrc_takes_it_off_the_file() {
         {
             let mut file = open(&path);
             extras::set_or_clear_text(&mut file, TagFields::ISRC, Some(" GBAAA9800002 "));
-            file.save().expect("saved");
+            file.save_fixture().expect("saved");
         }
         assert_eq!(
             extras::read_text(&open(&path), TagFields::ISRC).as_deref(),
@@ -406,7 +406,7 @@ fn clearing_an_isrc_takes_it_off_the_file() {
         {
             let mut file = open(&path);
             extras::set_or_clear_text(&mut file, TagFields::ISRC, Some(""));
-            file.save().expect("saved");
+            file.save_fixture().expect("saved");
         }
         let file = open(&path);
         assert_eq!(extras::read_text(&file, TagFields::ISRC), None, "{path:?}");
@@ -429,12 +429,12 @@ fn clearing_a_txxx_field_leaves_the_rest() {
         extras::id3_for(&mut file)
             .expect("an ID3v2 tag")
             .set_user_text("barcode", &strings(&["0000"]), true);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     {
         let mut file = open(&path);
         extras::set_or_clear_text(&mut file, TagFields::BARCODE, None);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     let file = open(&path);
     assert_eq!(extras::read_text(&file, TagFields::BARCODE), None);
@@ -459,7 +459,7 @@ fn artists_and_artist_ids_read_back_from_mp3_and_flac() {
             TagFields::ARTIST_ID,
             &strings(&["11111111-2222-3333-4444-555555555555/AAAAAAAA-2222-3333-4444-555555555555"]),
         );
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
 
         let file = open(&path);
         assert_eq!(
@@ -476,7 +476,7 @@ fn artists_and_artist_ids_read_back_from_mp3_and_flac() {
 
         let mut file = open(&path);
         extras::set_or_clear_text(&mut file, TagFields::ARTISTS, None);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
         assert!(extras::read_values(&open(&path), TagFields::ARTISTS).is_empty());
     }
 }
@@ -487,7 +487,7 @@ fn an_id3v23_artist_frame_with_a_slash_is_seen() {
     let path = new_mp3(dir.path());
     let mut file = open(&path);
     file.set_performers(&strings(&["AC/DC"]));
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
 
     let file = open(&path);
     assert_eq!(file.performers(), ["AC", "DC"]);
@@ -495,6 +495,6 @@ fn an_id3v23_artist_frame_with_a_slash_is_seen() {
     let flac = new_flac(dir.path());
     let mut file = open(&flac);
     file.set_performers(&strings(&["AC/DC"]));
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
     assert!(!extras::artist_frame_splits_on_slash(&open(&flac)));
 }
