@@ -24,10 +24,9 @@ use tracing::{error, info, warn};
 use super::library_action_executor::{
     JournalName, LibraryActionCodes, LibraryActionExecutor, LibraryActionRequest,
 };
+use super::library_api::LibraryApi;
 use super::quality_upgrade_worker::{QualityUpgradeAttempt, QualityUpgradeStore};
-use super::{
-    LibraryActionOutcome, LibraryActionState, NavidromeSongPathResolver, ResolvedSongFile, UpgradeSources,
-};
+use super::{LibraryActionOutcome, LibraryActionState, ResolvedSongFile, UpgradeSources};
 use crate::services::common::acquisition_tracker::{Attempt, acquisition_event_kinds, acquisition_kinds};
 use crate::services::common::download_picks::{DownloadPicks, PickedCopy};
 use crate::services::common::shown_names::shown_one;
@@ -746,7 +745,7 @@ pub type ApplyFn = Arc<
     dyn Fn(LibraryActionRequest) -> BoxFuture<'static, anyhow::Result<LibraryActionOutcome>> + Send + Sync,
 >;
 
-/// Describes a song from Navidrome (`NavidromeSongPathResolver::resolve`).
+/// Describes a song from the library (`LibraryApi::resolve`).
 pub type DescribeFn = Arc<dyn Fn(String) -> BoxFuture<'static, Option<ResolvedSongFile>> + Send + Sync>;
 
 /// Whether every source is out because Soulseek is.
@@ -821,7 +820,7 @@ pub(crate) fn mornye_hold_over_with(sources: Option<Arc<UpgradeSources>>) -> Hol
 /// What the worker is built from besides the queue, the optional services as `Option`.
 pub struct UpgradeWorkerParts {
     pub executor: Arc<LibraryActionExecutor>,
-    pub resolver: Arc<NavidromeSongPathResolver>,
+    pub resolver: Arc<dyn LibraryApi>,
     pub concurrency: Option<Arc<DownloadConcurrency>>,
     pub soulseek: Option<Arc<dyn ISoulseekLink>>,
     pub tracker: Option<Arc<AcquisitionTracker>>,

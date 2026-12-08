@@ -629,7 +629,7 @@ impl LibraryYoutubeCheck {
         if self.store.read(|s| s.paused) {
             return self.hold("Paused", Some("Paused from the dashboard."), Self::IDLE_CHECK);
         }
-        let admin = current.subsonic.admin_username.clone();
+        let admin = self.settings.marks_admin();
         let Some(keeper) = LibraryReviewSweepWorker::keeper(&actions, admin.as_deref()) else {
             return self.hold(
                 "Paused",
@@ -968,7 +968,7 @@ impl LibraryYoutubeCheck {
             no_copy: s.no_copy,
             known: s.known,
             open: self.notices.open_count(NoticeOrigin::LibrarySweep),
-            keeper: LibraryReviewSweepWorker::keeper(actions, current.subsonic.admin_username.as_deref()),
+            keeper: LibraryReviewSweepWorker::keeper(actions, self.settings.marks_admin().as_deref()),
             per_hour: actions.effective_youtube_check_per_hour(),
             started_utc: s.started_utc,
             finished_utc: s.finished_utc,

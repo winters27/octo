@@ -91,7 +91,7 @@ fn miki_peer(dir: &Path, format: &str) -> PathBuf {
     }
     plant(&mut file, "ALBUMARTISTSORT", &["Miki"]);
     plant(&mut file, "ALBUMARTISTSSORT", &["Miki"]);
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
     path
 }
 
@@ -108,7 +108,7 @@ fn octo_song(artist: &str, album_artist: &str) -> Song {
 fn tag(path: &Path, song: &Song) {
     let mut file = open(path);
     write_song(&mut file, song, &GenreWrite::Keep, false);
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
 }
 
 // ---- the download's tag body --------------------------------------------------------------
@@ -180,7 +180,7 @@ fn a_sort_name_stays_under_one_name_while_the_album_artist_is_the_same() {
         file.set_album_artists(&strings(&["The Beatles"]));
         plant(&mut file, "ALBUMARTISTSORT", &["Beatles, The"]);
         plant(&mut file, "WM/ALBUMARTISTSORTORDER", &["Beatles"]);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     tag(&path, &octo_song("The Beatles", "The Beatles"));
     let file = open(&path);
@@ -201,7 +201,7 @@ fn a_sort_name_of_another_album_artist_goes_with_it() {
         id3.set_text_frame("TSO2", &["West, Kanye"]);
         id3.set_text_frame("TSOP", &["West, Kanye"]);
         id3.set_user_text("ALBUMARTISTSORT", &strings(&["West, Kanye"]), true);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     tag(&path, &octo_song("Ye", "Ye"));
     let file = open(&path);
@@ -227,7 +227,7 @@ fn the_artists_stay_only_as_the_artist_split_into_its_names() {
         let mut file = open(&picard);
         plant(&mut file, "ARTISTS", &["Massive Attack", "Elizabeth Fraser"]);
         plant(&mut file, "AUTHOR", &["Robert Del Naja"]);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     tag(
         &picard,
@@ -248,7 +248,7 @@ fn the_artists_stay_only_as_the_artist_split_into_its_names() {
         plant(&mut file, "ARTISTS", &["Miki"]);
         plant(&mut file, "WM/ARTISTS", &["Miki"]);
         plant(&mut file, "ARTISTSSORT", &["Miki"]);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     tag(&other, &octo_song("miki", "miki"));
     assert_eq!(
@@ -265,7 +265,7 @@ fn a_list_octo_writes_is_the_only_one() {
     {
         let mut file = open(&path);
         plant(&mut file, "WM/ARTISTS", &["Somebody"]);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     let song = Song {
         artists: strings(&["Bizarrap", "Rauw Alejandro"]),
@@ -307,13 +307,13 @@ fn stray_album_artists_that_only_repeat_the_album_artist_are_copies() {
         // Taken off, the file reads as the album artist alone; put back, as it arrived.
         let mut file = open(&path);
         remove_fields(&mut file, &stray.fields);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
         assert_eq!(read_as_server(&path, &ALBUM_ARTIST_KEYS), ["miki"], "{format}");
         assert_eq!(StrayAlbumArtists::of(&open(&path)), None, "{format}");
         let kept = from_text(&to_text(&stray.fields)).expect("reads back");
         let mut file = open(&path);
         restore_fields(&mut file, &kept);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
         let back = StrayAlbumArtists::of(&open(&path)).expect("strays again");
         let sorted = |mut names: Vec<String>| {
             names.sort();

@@ -23,6 +23,11 @@ pub type ParsedExternalId = (bool, Option<String>, Option<String>, Option<String
 /// Interface for local music library management
 #[async_trait]
 pub trait ILocalLibraryService: Send + Sync {
+    /// The open `library.db` store while Octo serves its own library; None otherwise.
+    fn own_store(&self) -> Option<octo_store::Store> {
+        None
+    }
+
     /// Checks if an external song already exists locally
     async fn get_local_path_for_external_song(
         &self,

@@ -10,8 +10,8 @@
 
 use std::fs::{File, OpenOptions};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use octo_core::common::Clock;
@@ -170,6 +170,15 @@ pub fn time_of_ticks(ticks: i64) -> chrono::DateTime<chrono::Utc> {
 /// A permission refusal is said once a run.
 static REFUSAL_SAID: AtomicBool = AtomicBool::new(false);
 
+/// Whether this process runs Octo's own library, fixed once at start.
+static PROCESS_OCTO: OnceLock<bool> = OnceLock::new();
+
+/// Fixes whether this process runs Octo's own library. Every stamper made after this reads it;
+/// the first call wins.
+pub fn fix_process_mode(octo: bool) {
+    let _ = PROCESS_OCTO.set(octo);
+}
+
 /// Sets a time on an open file (tests replace it).
 pub type SetTime = Arc<dyn Fn(&File, SystemTime) -> std::io::Result<()> + Send + Sync>;
 
@@ -179,6 +188,8 @@ pub struct Stamper {
     clock: Clock,
     set: Option<SetTime>,
     bump: Option<Bump>,
+    /// Octo's own library learns of a write through the door, so nothing is stamped.
+    octo: bool,
 }
 
 impl Default for Stamper {
@@ -193,7 +204,14 @@ impl Stamper {
             clock,
             set: None,
             bump: None,
+            octo: PROCESS_OCTO.get().copied().unwrap_or(false),
         }
+    }
+
+    /// This stamper with Octo's own library on or off, whatever the process value says.
+    pub fn in_octo_mode(mut self, octo: bool) -> Self {
+        self.octo = octo;
+        self
     }
 
     /// This stamper with the time set by `set` instead of the file system (tests).
@@ -205,6 +223,10 @@ impl Stamper {
     /// Sets the file's time to `max(now, before + 1 s)` in whole seconds, then reads it back.
     /// `before` is the time the file at this path had before the write, None when there was none.
     pub fn stamp(&self, target: StampTarget<'_>, path: &Path, before: Option<SystemTime>) -> Stamped {
+        if self.octo {
+            // The file's time stays as the write left it.
+            return unstamped_now(path);
+        }
         let now = floor_second(SystemTime::from(self.clock.now()));
         let after_before = before.map(|before| floor_second(before) + Duration::from_secs(1));
         let time = after_before.map_or(now, |after| after.max(now));
@@ -315,6 +337,9 @@ impl Stamper {
         path: &Path,
         before: Option<SystemTime>,
     ) -> Result<Stamped, GatedFsError> {
+        if self.octo {
+            return unstamped_with_pass(passes, path);
+        }
         let now = floor_second(SystemTime::from(self.clock.now()));
         let after_before = before.map(|before| floor_second(before) + Duration::from_secs(1));
         let time = after_before.map_or(now, |after| after.max(now));
@@ -412,6 +437,31 @@ impl Stamper {
             Err(_) => Ok(()),
         }
     }
+}
+
+/// The file as the write left it, unstamped.
+fn unstamped_now(path: &Path) -> Stamped {
+    match std::fs::metadata(path).ok().filter(|metadata| metadata.is_file()) {
+        Some(metadata) => Stamped::Unstamped {
+            size: metadata.len() as i64,
+            ticks: metadata.modified().map(ticks_of).unwrap_or(0),
+        },
+        None => Stamped::Unstamped { size: 0, ticks: 0 },
+    }
+}
+
+/// [`unstamped_now`] read through `passes`.
+fn unstamped_with_pass(passes: &PassSet, path: &Path) -> Result<Stamped, GatedFsError> {
+    let stat = match gated_fs::stat(passes, path) {
+        Ok(stat) if stat.is_file() => stat,
+        Ok(_) => return Ok(Stamped::Unstamped { size: 0, ticks: 0 }),
+        Err(err) if err.is_not_found() => return Ok(Stamped::Unstamped { size: 0, ticks: 0 }),
+        Err(err) => return Err(err),
+    };
+    Ok(Stamped::Unstamped {
+        size: stat.len() as i64,
+        ticks: stat.modified_system_time().map_or(0, ticks_of),
+    })
 }
 
 fn is_gate_or_lost_disk(err: &GatedFsError) -> bool {

@@ -17,9 +17,9 @@ use tracing::{debug, error, info, warn};
 use super::duplicate_fixer::duplicates_comment;
 use super::library_action_playlist_worker::PlaylistRow;
 use super::notice_queue::{NamedEnum, NoticeEntry, NoticeOrigin, NoticeQueue, NoticeState};
-use super::{NavidromePlaylistApi, NavidromeSongPathResolver};
 use crate::services::fingerprint::acoust_id_client::SubmitEnd;
 use crate::services::fingerprint::{AcoustIdClient, MusicBrainzClient};
+use crate::services::library::library_api::LibraryApi;
 use crate::services::subsonic::NavidromeIdentityService;
 
 /// What one sweep does to one person's notice playlist.
@@ -161,8 +161,8 @@ impl NoticeReconcile {
 /// tracks, as the admin.
 pub struct NoticePlaylistWorker {
     queue: Arc<NoticeQueue>,
-    api: Arc<NavidromePlaylistApi>,
-    resolver: Arc<NavidromeSongPathResolver>,
+    api: Arc<dyn LibraryApi>,
+    resolver: Arc<dyn LibraryApi>,
     identity: NavidromeIdentityService,
     acoust_id: Arc<AcoustIdClient>,
     music_brainz: Arc<MusicBrainzClient>,
@@ -178,8 +178,8 @@ impl NoticePlaylistWorker {
 
     pub fn new(
         queue: Arc<NoticeQueue>,
-        api: Arc<NavidromePlaylistApi>,
-        resolver: Arc<NavidromeSongPathResolver>,
+        api: Arc<dyn LibraryApi>,
+        resolver: Arc<dyn LibraryApi>,
         identity: NavidromeIdentityService,
         acoust_id: Arc<AcoustIdClient>,
         music_brainz: Arc<MusicBrainzClient>,

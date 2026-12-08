@@ -60,11 +60,15 @@ fn settings(genre: GenreSettings, music: Option<&Path>) -> Arc<SettingsStore> {
     Arc::new(store)
 }
 
-fn worker(store: &Arc<GenreBackfillStore>, journal: &Arc<GenreBackfillJournal>) -> Arc<GenreBackfillWorker> {
+fn worker(
+    music: Option<&Path>,
+    store: &Arc<GenreBackfillStore>,
+    journal: &Arc<GenreBackfillJournal>,
+) -> Arc<GenreBackfillWorker> {
     Arc::new(GenreBackfillWorker::new(
         store.clone(),
         journal.clone(),
-        settings(GenreSettings::default(), None),
+        settings(GenreSettings::default(), music),
         None,
     ))
 }
@@ -113,7 +117,7 @@ async fn undo_keeps_entries_it_could_not_restore() {
     journal.append(&entry(&missing, "Rock", "Metal", 1));
     journal.append(&entry(&unreadable, "Jazz", "Blues", 2));
 
-    let worker = worker(&store, &journal);
+    let worker = worker(Some(&dir.root), &store, &journal);
     run_until_idle(&worker, &store, undo()).await;
 
     assert_eq!(store.current().status, GenreBackfillStatus::Completed);
@@ -142,7 +146,7 @@ async fn undo_restores_a_writable_file_and_drops_its_entry() {
     {
         let mut file = TagFile::open(&song).expect("opens");
         file.set_genres(&["Metal".to_string()]);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
 
     let store = Arc::new(GenreBackfillStore::new(Some(dir.root.join("state.json"))));
@@ -156,7 +160,7 @@ async fn undo_restores_a_writable_file_and_drops_its_entry() {
         .open(&song)
         .and_then(|file| file.set_modified(fraction))
         .expect("touched");
-    let worker = worker(&store, &journal);
+    let worker = worker(Some(&dir.root), &store, &journal);
     run_until_idle(&worker, &store, undo()).await;
 
     assert!(!journal.exists());
@@ -184,7 +188,7 @@ async fn a_compacted_journal_still_undoes_to_the_first_genre() {
     {
         let mut file = TagFile::open(&song).expect("opens");
         file.set_genres(&["Jazz".to_string()]);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     let store = Arc::new(GenreBackfillStore::new(Some(dir.root.join("state.json"))));
     let journal = Arc::new(GenreBackfillJournal::new(Some(dir.root.join("journal.jsonl"))));
@@ -202,7 +206,7 @@ async fn a_compacted_journal_still_undoes_to_the_first_genre() {
         (&["Rock".to_string()][..], &["Jazz".to_string()][..])
     );
 
-    let worker = worker(&store, &journal);
+    let worker = worker(Some(&dir.root), &store, &journal);
     run_until_idle(&worker, &store, undo()).await;
 
     assert_eq!(TagFile::open(&song).expect("opens").genres(), ["Rock"]);
@@ -220,7 +224,7 @@ async fn the_worker_compacts_its_journal_when_it_starts() {
     let stopping = CancellationToken::new();
     stopping.cancel();
 
-    worker(&store, &journal)
+    worker(None, &store, &journal)
         .run(stopping)
         .await
         .expect("the worker ends cleanly");
@@ -235,7 +239,7 @@ async fn the_worker_compacts_its_journal_when_it_starts() {
 #[test]
 fn try_enqueue_refuses_while_a_request_is_waiting() {
     let store = Arc::new(GenreBackfillStore::new(None));
-    let worker = worker(&store, &Arc::new(GenreBackfillJournal::new(None)));
+    let worker = worker(None, &store, &Arc::new(GenreBackfillJournal::new(None)));
 
     assert!(worker.try_enqueue(GenreBackfillRequest::new(GenreBackfillScope::OctoDownloads, true)));
     assert!(!worker.try_enqueue(GenreBackfillRequest::new(
@@ -384,7 +388,7 @@ fn library(dir: &Dir, bytes: &[u8], songs: &[(&str, &[&str])]) -> PathBuf {
         std::fs::write(&path, bytes).expect("written");
         let mut file = TagFile::open(&path).expect("opens");
         file.set_genres(&genres.iter().map(|genre| genre.to_string()).collect::<Vec<_>>());
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     music
 }
@@ -937,4 +941,72 @@ async fn apply_awaits_mappings_loaded_and_checks_music_root_before_write_gate() 
     assert!(lib.awaited.load(Ordering::Acquire));
     assert_eq!(store.current().status, GenreBackfillStatus::Completed);
     assert_eq!(genres_of(&music.join("track.mp3")), ["Rock"]);
+}
+
+/// A wired apply and its undo write inside their own library job: each save takes the job's
+/// passes, never a second hold on the write lock the job already has, so both finish.
+#[tokio::test]
+async fn a_wired_apply_and_undo_write_under_their_own_job() {
+    let bytes = audio_or_skip!("mp3");
+    let dir = Dir::new();
+    let music = library(&dir, &bytes, &[("b.mp3", &["UK Garage"])]);
+    let pool = dir.root.join("pool");
+    std::fs::create_dir_all(&pool).expect("pool");
+    let test_gate = crate::services::gate::TestGate::new(&music, &pool);
+    let write_gate = crate::services::library::library_write_gate::LibraryWriteGate::new();
+    write_gate.set_gate_parts(test_gate.parts());
+    let (worker, store, journal) = walk_worker(&dir, garage(), &music, None);
+    let worker = Arc::new(
+        Arc::try_unwrap(worker)
+            .ok()
+            .expect("only this test holds the worker")
+            .with_write_gate(write_gate),
+    );
+
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        run_until_idle(
+            &worker,
+            &store,
+            GenreBackfillRequest::new(GenreBackfillScope::WholeLibrary, false),
+        ),
+    )
+    .await
+    .expect("the apply finishes under its own job");
+    assert_eq!(store.current().status, GenreBackfillStatus::Completed);
+    assert_eq!(genres_of(&music.join("b.mp3")), ["Rock"]);
+    assert!(journal.exists());
+
+    tokio::time::timeout(Duration::from_secs(20), run_until_idle(&worker, &store, undo()))
+        .await
+        .expect("the undo finishes under its own job");
+    assert_eq!(store.current().status, GenreBackfillStatus::Completed);
+    assert_eq!(genres_of(&music.join("b.mp3")), ["UK Garage"]);
+}
+
+/// A write the gate refused is the one kind a fresh check retries; a file's own error and a
+/// format the funnel does not write keep today's handling.
+#[test]
+fn only_a_write_the_gate_refused_is_retried() {
+    use crate::services::gate::Target;
+
+    let stale = || CommitError::Gate(GatedFsError::Stale(Target::MusicRoot));
+    assert!(is_gate_lost(&Err(stale())));
+    assert!(matches!(
+        commit_outcome("a.mp3", stale()),
+        FileOutcome::GateLost(_)
+    ));
+    assert!(!is_gate_lost(&Err(CommitError::Playing)));
+    assert!(matches!(
+        commit_outcome("a.mp3", CommitError::Playing),
+        FileOutcome::Failed(_)
+    ));
+    assert!(matches!(
+        commit_outcome("a.mp3", CommitError::Unsupported),
+        FileOutcome::Skipped
+    ));
+    assert!(matches!(
+        commit_outcome("a.mp3", CommitError::Tags(TagError::Io(io::Error::other("gone")))),
+        FileOutcome::Failed(_)
+    ));
 }

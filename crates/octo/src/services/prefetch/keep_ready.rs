@@ -27,7 +27,7 @@ use crate::services::family::{FamilyPlaylistStore, FamilyStore};
 use crate::services::gate::{GatedFsError, UNROOTED, UnrootedGuard, gated_fs};
 use crate::services::i_music_metadata_service::IMusicMetadataService;
 use crate::services::imports::{ImportService, import_streaming};
-use crate::services::library::NavidromePlaylistApi;
+use crate::services::library::library_api::LibraryApi;
 use crate::services::library::{ChartPlaylistService, GeneratedPlaylistService};
 use crate::services::listening::ListeningLog;
 use crate::services::local::ILocalLibraryService;
@@ -619,7 +619,7 @@ pub struct AppKeepReadySources {
     /// The playlists that hold songs found online, once they have started.
     pub held: HeldSlot,
     /// Navidrome's playlists as the admin, for the held playlists' names.
-    pub playlists: Arc<NavidromePlaylistApi>,
+    pub playlists: Arc<dyn LibraryApi>,
 }
 
 #[async_trait]

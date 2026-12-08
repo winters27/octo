@@ -333,7 +333,8 @@ async fn tags_cover_and_lyrics_are_written_into_every_youtube_format() {
         );
         embed_cover(&mut file, cover.clone(), "image/jpeg");
         file.set_lyrics(Some(lyrics));
-        file.save().unwrap_or_else(|e| panic!("{path} saves: {e}"));
+        file.save_fixture()
+            .unwrap_or_else(|e| panic!("{path} saves: {e}"));
 
         let read = TagFile::open(&path).expect("reopens");
         assert_eq!(

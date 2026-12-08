@@ -38,10 +38,11 @@ use crate::services::gate::{
     self, Exit, GateCancel, GateParts, Locks, RootSpawner, TargetSet, UNROOTED, Unlocked, gated_fs,
     is_gate_cancelled,
 };
+use crate::services::library::UpgradeSources;
 use crate::services::library::library_action_executor::LibraryActionExecutor;
 use crate::services::library::library_action_journal::LibraryActionJournal;
+use crate::services::library::library_api::LibraryApi;
 use crate::services::library::upgrade_queue::{AudioSummary, UpgradeAsk, UpgradeQueue};
-use crate::services::library::{NavidromeSongPathResolver, UpgradeSources};
 use crate::services::lidarr::{LidarrArtistMusic, LidarrClient, LidarrTrackFetcher};
 use crate::services::local::ILocalLibraryService;
 use crate::services::soulseek::rejected_peer_registry::{RejectedPeerRegistry, SongScope};
@@ -326,7 +327,7 @@ pub struct SongFinderServices {
     pub picks: Option<Arc<DownloadPicks>>,
     pub local_library: Option<Arc<dyn ILocalLibraryService>>,
     pub id_registry: Option<Arc<ExternalIdRegistry>>,
-    pub resolver: Option<Arc<NavidromeSongPathResolver>>,
+    pub resolver: Option<Arc<dyn LibraryApi>>,
     pub soulseek: Option<Arc<SoulseekDownloadService>>,
     pub soulseek_link: Option<Arc<dyn ISoulseekLink>>,
     pub lidarr_fetcher: Option<Arc<LidarrTrackFetcher>>,
@@ -1818,7 +1819,7 @@ async fn resolve(services: &SongFinderServices, id: &str, ct: &CancellationToken
         Some(registry) => registry.resolve_song(&raw, false).map(|shared| shared.snapshot()),
         None => SoulseekMetadataService::try_decode_external_id(Some(&raw)),
     };
-    let resolver = services.resolver.as_ref();
+    let resolver = services.resolver.as_deref();
     if let Some(routing) = routing.filter(|r| r.kind == RoutingKind::Song && r.has_artist_title()) {
         let artist = routing.artist.clone().unwrap_or_default();
         let title = routing.title.clone().unwrap_or_default();
@@ -1846,11 +1847,7 @@ async fn resolve(services: &SongFinderServices, id: &str, ct: &CancellationToken
     library_song(resolver?, &raw, ct).await
 }
 
-async fn library_song(
-    resolver: &NavidromeSongPathResolver,
-    id: &str,
-    _ct: &CancellationToken,
-) -> Option<FindTarget> {
+async fn library_song(resolver: &dyn LibraryApi, id: &str, _ct: &CancellationToken) -> Option<FindTarget> {
     let song = resolver.resolve(id).await?;
     let (quality, _) = AudioSummary::describe(Some(&song.absolute_path));
     Some(FindTarget {

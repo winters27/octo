@@ -306,7 +306,7 @@ impl Rig {
             let values: Vec<String> = artists.iter().map(|v| v.to_string()).collect();
             extras::set_multi_value(&mut file, "ARTISTS", &values);
         }
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
         age(&path);
         path
     }
@@ -843,7 +843,7 @@ async fn files_tagged_from_musicbrainz_are_untouched() {
             TagFields::ARTIST_ID,
             &["9fff2f8a-21e6-47de-a2b8-7f449929d43f".to_string()],
         );
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
         age(&tagged);
     }
     let bytes = std::fs::read(&tagged).expect("read");
@@ -1339,7 +1339,7 @@ async fn undo_leaves_tags_someone_edited_since() {
         "ARTISTS",
         &["Adele".to_string(), "Someone".to_string()],
     );
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
 
     rig.undo(false).await;
 
@@ -1422,7 +1422,7 @@ impl Rig {
         if year > 0 {
             file.set_year(year);
         }
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
         age(&path);
         path
     }
@@ -1987,7 +1987,7 @@ impl Rig {
             let mut file = TagFile::open(&path).expect("opens");
             file.set_disc(disc);
             file.set_disc_count(2);
-            file.save().expect("saved");
+            file.save_fixture().expect("saved");
             age(&path);
             self.navidrome.own(&path);
             path
@@ -2151,7 +2151,7 @@ async fn a_pool_move_is_checked_in_each_member_library() {
         file.set_album(Some("Album"));
         file.set_title(Some("Song"));
         file.set_track(1);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     age(&old);
     world.pool.link(&old, "alex").await.expect("linked");
@@ -2261,7 +2261,7 @@ async fn pool_moves_wait_for_a_busy_file_and_never_move_under_a_share() {
         file.set_album(Some("Album"));
         file.set_title(Some(title));
         file.set_track(track);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
         age(&old);
         olds.push(old);
     }

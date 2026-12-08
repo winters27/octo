@@ -10,7 +10,11 @@ use parking_lot::Mutex;
 use reqwest::StatusCode;
 use tracing::warn;
 
+use octo_core::settings::SettingsStore;
+use octo_store::Store;
+
 use super::navidrome_song_walk::{PageFailure, WalkEnd, WalkFailure, WalkStep, read_page, walk};
+use crate::services::family::audio_gate::ExplicitMark;
 use crate::services::subsonic::NavidromeIdentityService;
 
 /// One song as Navidrome's native song list has it, by the full path of its file.
@@ -169,6 +173,129 @@ pub async fn list(
     }
 }
 
+/// [`list`] for the mode Octo runs in. Octo mode reads the song list from `library.db` (`own`, the
+/// open store) and never asks the Navidrome address the settings may still hold: with no store open
+/// the list is not asked. Navidrome mode asks Navidrome as before.
+pub async fn list_for(
+    settings: &SettingsStore,
+    own: Option<Store>,
+    identity: Option<&NavidromeIdentityService>,
+    http: Option<&reqwest::Client>,
+    root: &str,
+) -> SongList {
+    if settings.startup_mode().is_octo() {
+        return match own {
+            Some(store) => list_from_library(&store).await,
+            None => SongList::not_asked(),
+        };
+    }
+    let base_url = settings.current().subsonic.url.clone();
+    list(identity, http, base_url.as_deref(), root).await
+}
+
+/// One present song of `library.db`, as the song list reads it.
+struct LibraryRow {
+    id: String,
+    album_id: String,
+    artist: String,
+    title: String,
+    album: String,
+    lyrics: String,
+    duration: f64,
+    explicit_status: String,
+    root: Vec<u8>,
+    rel_path: Vec<u8>,
+}
+
+/// Every present song of `library.db`, keyed by the full path of its file. A read that fails is
+/// logged and answers an empty list that is not whole.
+pub async fn list_from_library(store: &Store) -> SongList {
+    let read = store
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT s.id, s.album_id, s.artist, s.title, s.album, s.lyrics, s.duration,
+                        s.explicit_status, l.root, s.rel_path
+                 FROM song s
+                 JOIN library l ON l.lib = s.lib
+                 WHERE s.missing_since IS NULL
+                   AND s.outside_root = 0
+                   AND s.rel_path IS NOT NULL",
+            )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(LibraryRow {
+                        id: row.get(0)?,
+                        album_id: row.get(1)?,
+                        artist: row.get(2)?,
+                        title: row.get(3)?,
+                        album: row.get(4)?,
+                        lyrics: row.get(5)?,
+                        duration: row.get(6)?,
+                        explicit_status: row.get(7)?,
+                        root: row.get(8)?,
+                        rel_path: row.get(9)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await;
+    let rows = match read {
+        Ok(rows) => rows,
+        Err(failure) => {
+            warn!(
+                "Could not list Octo's songs from library.db, so each file is read instead where the whole list is needed: {failure}"
+            );
+            return SongList {
+                songs: HashMap::new(),
+                whole: false,
+                asked: true,
+            };
+        }
+    };
+    let some = |text: String| Some(text).filter(|text| !text.is_empty());
+    let mut songs = HashMap::with_capacity(rows.len());
+    for row in rows {
+        if row.id.is_empty() {
+            continue;
+        }
+        let relative = String::from_utf8_lossy(&row.rel_path)
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .collect::<Vec<_>>()
+            .join("/");
+        let root = String::from_utf8_lossy(&row.root).into_owned();
+        let full = if root.is_empty() {
+            full_path(&relative)
+        } else {
+            full_path(&combine(&root, &relative))
+        };
+        let explicit = match ExplicitMark::normalize_status(&row.explicit_status) {
+            "explicit" => "e",
+            "clean" => "c",
+            _ => "",
+        };
+        songs.insert(
+            full.clone(),
+            NavidromeSongEntry {
+                full_path: full,
+                album_id: some(row.album_id),
+                artist: some(row.artist),
+                title: some(row.title),
+                album: some(row.album),
+                lyrics: some(row.lyrics),
+                id: Some(row.id),
+                duration: Some(row.duration),
+                explicit_status: Some(explicit.to_string()),
+                missing: false,
+            },
+        );
+    }
+    SongList::whole(songs)
+}
+
 /// Walks Navidrome's native song list (`GET /api/song`, 1000 a page, as the admin; see
 /// `navidrome_song_walk`), handing each page's song JSON to `visit` and a `Restart` before
 /// every pass after a failed one. One admin token serves the whole walk; a page Navidrome
@@ -260,3 +387,11 @@ pub(crate) fn full_path(path: &str) -> String {
     }
     full
 }
+
+#[cfg(test)]
+#[path = "octo_fixture.rs"]
+pub(crate) mod octo_fixture;
+
+#[cfg(test)]
+#[path = "navidrome_song_list_tests.rs"]
+mod tests;

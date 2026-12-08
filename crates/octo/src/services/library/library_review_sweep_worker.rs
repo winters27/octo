@@ -31,12 +31,11 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use super::NavidromeSongPathResolver;
 use super::library_action_executor::{
     LibraryActionCodes, LibraryActionExecutor, LibraryActionOutcome, LibraryActionRequest,
 };
 use super::library_action_journal::LibraryActionState;
-use super::navidrome_playlist_api::{NavidromePlaylistApi, SongMarks};
+use super::navidrome_playlist_api::SongMarks;
 use super::navidrome_song_path_resolver::get_full_path;
 use super::notice_queue::{NoticeOrigin, NoticeQueue, set_aside};
 use super::quality_upgrade_worker::compare_ordinal;
@@ -49,6 +48,7 @@ use crate::services::fingerprint::preview_check::{Heard, PreviewOutcome, Preview
 use crate::services::framework::DotnetDictionary;
 use crate::services::gate::{GateParts, Locks, PlacementGate};
 use crate::services::health::keep_marks::MemberMarks;
+use crate::services::library::library_api::LibraryApi;
 use crate::services::library::library_walk;
 use crate::services::local::ILocalLibraryService;
 use crate::services::soulseek::ExternalIdRegistry;
@@ -246,6 +246,41 @@ pub trait OtherListeners: Send + Sync {
     async fn names(&self) -> Option<Vec<String>>;
 }
 
+/// Counts the other listeners as every active account other than the keeper (Octo's own library).
+pub struct OwnOtherListeners {
+    accounts: Arc<crate::services::accounts::AccountService>,
+    settings: Arc<SettingsStore>,
+}
+
+impl OwnOtherListeners {
+    pub fn new(
+        accounts: Arc<crate::services::accounts::AccountService>,
+        settings: Arc<SettingsStore>,
+    ) -> Self {
+        OwnOtherListeners { accounts, settings }
+    }
+}
+
+#[async_trait]
+impl OtherListeners for OwnOtherListeners {
+    async fn names(&self) -> Option<Vec<String>> {
+        let users = match self.accounts.list_users().await {
+            Ok(users) => users,
+            Err(e) => {
+                warn!("Library review sweep could not list the accounts: {e}");
+                return None;
+            }
+        };
+        let keeper = self.settings.marks_admin()?;
+        let active: Vec<String> = users
+            .into_iter()
+            .filter(|user| !user.disabled)
+            .map(|user| user.username)
+            .collect();
+        Some(NavidromeOtherListeners::others_besides(&keeper, &active, &[]))
+    }
+}
+
 /// Counts the other listeners as Navidrome's users other than Octo's admin identity, together
 /// with every Family member, each name once.
 pub struct NavidromeOtherListeners {
@@ -321,10 +356,10 @@ pub fn marked_verdict(
 /// The real replacement: the resolver finds the song's id, Navidrome's song page says whether it
 /// is starred or rated, and the executor runs Wrong song.
 pub struct ExecutorSweepReplacer {
-    resolver: Arc<NavidromeSongPathResolver>,
+    resolver: Arc<dyn LibraryApi>,
     executor: Arc<LibraryActionExecutor>,
     /// The admin's view of a song's marks.
-    marks: Arc<NavidromePlaylistApi>,
+    marks: Arc<dyn LibraryApi>,
     /// The marks other listeners left, each read with their own sign-in, when they can be read.
     members: Option<Arc<dyn MemberMarks>>,
     /// Who else could have marked a song.
@@ -333,9 +368,9 @@ pub struct ExecutorSweepReplacer {
 
 impl ExecutorSweepReplacer {
     pub fn new(
-        resolver: Arc<NavidromeSongPathResolver>,
+        resolver: Arc<dyn LibraryApi>,
         executor: Arc<LibraryActionExecutor>,
-        marks: Arc<NavidromePlaylistApi>,
+        marks: Arc<dyn LibraryApi>,
         members: Option<Arc<dyn MemberMarks>>,
         others: Arc<dyn OtherListeners>,
     ) -> Self {
@@ -1071,7 +1106,7 @@ impl LibraryReviewSweepWorker {
                 Self::IDLE_CHECK,
             );
         }
-        let admin = current.subsonic.admin_username.clone();
+        let admin = self.settings.marks_admin();
         let Some(keeper) = Self::keeper(&settings, admin.as_deref()) else {
             return self.hold(
                 "Paused",
@@ -2313,10 +2348,7 @@ impl LibraryReviewSweepWorker {
         let files = self.files.lock().clone();
         let recheck_files = self.recheck_files.lock().clone();
         let (state, reason) = self.hold.lock().clone();
-        let keeper = Self::keeper(
-            &settings.library_actions,
-            settings.subsonic.admin_username.as_deref(),
-        );
+        let keeper = Self::keeper(&settings.library_actions, self.settings.marks_admin().as_deref());
         let now = self.clock.now();
         let threshold = settings.soulseek.effective_min_match_score();
         let default_threshold = SoulseekSettings::default().effective_min_match_score();

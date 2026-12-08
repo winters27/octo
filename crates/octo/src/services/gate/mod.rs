@@ -8,6 +8,8 @@ pub mod locks;
 pub mod outer_loop;
 pub mod probe;
 pub mod spawner;
+pub mod tag_commit;
+pub mod tag_journal;
 
 #[cfg(test)]
 pub mod test_kit;
@@ -17,19 +19,23 @@ mod check_tests;
 #[cfg(test)]
 mod file_lock_tests;
 #[cfg(test)]
-pub(crate) mod reader_lock_tests;
-#[cfg(test)]
 mod gated_fs_tests;
 #[cfg(test)]
 mod lint_canary;
 #[cfg(test)]
 mod locks_tests;
 #[cfg(test)]
+mod music_file_tests;
+#[cfg(test)]
 mod outer_loop_tests;
 #[cfg(test)]
 mod probe_tests;
 #[cfg(test)]
+pub(crate) mod reader_lock_tests;
+#[cfg(test)]
 mod spawner_tests;
+#[cfg(test)]
+mod tag_commit_tests;
 #[cfg(test)]
 mod test_kit_tests;
 

@@ -39,6 +39,7 @@ use crate::services::gate::gated_fs::{
 };
 use crate::services::gate::locks::{LocksRef, Unlocked};
 use crate::services::gate::outer_loop::{Exit, LoopOutcome};
+use crate::services::gate::tag_commit::StagedCommitter;
 use crate::services::i_download_service::HeldEnd;
 use crate::services::library::navidrome_song_path_resolver::get_full_path;
 use crate::services::library::replacement_handoff::ArrivedTags;
@@ -1767,8 +1768,7 @@ impl BaseDownloadService {
                         Err(err) if is_gate_or_lost_disk(&err) => return Err(err),
                         Err(_) => None,
                     };
-                    let mut handle = gated_fs::open_read_write(&child, &staged_path)?;
-                    let applied = KeptIdentityTags::apply_handle(&staged_path, &mut handle, &identity);
+                    let applied = KeptIdentityTags::apply(&StagedCommitter(&child), &staged_path, &identity);
                     Ok((arrived, applied))
                 })
                 .await

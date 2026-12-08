@@ -28,7 +28,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::gated_fs::{
     FileOps, GatePass, HandleTracker, PassSet, RealFileOps, RootDir, Roots, Target, ViolationSink,
-    normalize_lexical, set_live_roots,
+    WriteHooks, normalize_lexical, set_live_roots,
 };
 use super::locks::{GateKey, Locks, Park, Unlocked, WakeTicket};
 #[cfg(test)]
@@ -1043,6 +1043,7 @@ pub struct PlacementGate {
     file_ops: Arc<dyn FileOps>,
     handle_tracker: Option<Arc<HandleTracker>>,
     violations: Option<ViolationLog>,
+    write_hooks: RwLock<Option<Arc<WriteHooks>>>,
     #[cfg(test)]
     before_loop_end_hook: Mutex<Option<AsyncHook>>,
     #[cfg(test)]
@@ -1129,11 +1130,21 @@ impl PlacementGate {
             file_ops,
             handle_tracker: options.handle_tracker,
             violations: options.violations,
+            write_hooks: RwLock::new(None),
             #[cfg(test)]
             before_loop_end_hook: Mutex::new(None),
             #[cfg(test)]
             before_release_hook: Mutex::new(None),
         })
+    }
+
+    /// Sets where music writes through this gate's passes report, and the tag funnel's setup.
+    pub fn set_write_hooks(&self, hooks: WriteHooks) {
+        *self.write_hooks.write() = Some(Arc::new(hooks));
+    }
+
+    pub(in crate::services::gate) fn write_hooks(&self) -> Option<Arc<WriteHooks>> {
+        self.write_hooks.read().clone()
     }
 
     /// Replaces the target checker (used by tests installing a scripted checker).
@@ -1637,6 +1648,7 @@ impl PlacementGate {
         let pass_set = PassSet::new(passes, self.live_roots())
             .with_file_ops(Arc::clone(&self.file_ops))
             .with_violations(self.violation_sink())
+            .with_write_hooks(self.write_hooks())
             .with_declared(targets.iter());
         Ok(Ok(pass_set))
     }
@@ -1735,6 +1747,7 @@ impl PlacementGate {
                 return Ok(PassSet::new(passes, self.live_roots())
                     .with_file_ops(Arc::clone(&self.file_ops))
                     .with_violations(self.violation_sink())
+                    .with_write_hooks(self.write_hooks())
                     .with_declared(targets.iter()));
             }
 

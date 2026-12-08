@@ -3538,7 +3538,7 @@ impl BaseDownloadService {
         let writing = std::time::Instant::now();
         let replacing = options.replacement.as_ref().map(|r| r.original_path.clone());
         let cover = self
-            .write_metadata_replacing(&local_path, song, replacing.as_deref())
+            .write_metadata_replacing(Some(finish_passes), &local_path, song, replacing.as_deref())
             .await;
         if let Some(mut values) = song.layout_values.take() {
             let written = octo_media::tags::TagFile::open(&local_path)
@@ -4029,7 +4029,7 @@ impl BaseDownloadService {
     pub async fn finish_held_album(&self, album: &Album, hold: u64) {
         let context = self.take_held_album(hold);
         if let Some(context) = context
-            && self.settle_album_tags(&context, &album.title) > 0
+            && self.settle_album_tags(&context, &album.title).await > 0
         {
             self.local_library.trigger_library_scan(true).await;
         }
@@ -4607,11 +4607,11 @@ impl BaseDownloadService {
 
         info!("Completed background download for album '{}'", album.title);
 
-        if self.settle_album_tags(&album_context, &album.title) > 0 {
+        if self.settle_album_tags(&album_context, &album.title).await > 0 {
             self.local_library.trigger_library_scan(true).await;
         }
         if self.settings.current().metadata.replay_gain {
-            self.write_album_gain(&album_context, &album.title);
+            self.write_album_gain(&album_context, &album.title).await;
         }
 
         let failed = counters.failed.load(Ordering::SeqCst);

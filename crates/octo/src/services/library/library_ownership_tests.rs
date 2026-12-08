@@ -9,6 +9,8 @@ use wiremock::matchers::{path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::*;
+use crate::services::library::NavidromeSongPathResolver;
+use crate::services::library::library_api::NavidromeLibraryApi;
 use crate::services::local::LocalSongMapping;
 use crate::services::local::test_support::FakeLocalLibrary;
 
@@ -292,12 +294,12 @@ fn navidrome_ownership(url: &str, admin: bool) -> LibraryOwnership {
         );
     }
     let local: Arc<dyn ILocalLibraryService> = Arc::new(FakeLocalLibrary::default());
-    let resolver = Arc::new(NavidromeSongPathResolver::new(
+    let resolver = NavidromeLibraryApi::resolver_only(Arc::new(NavidromeSongPathResolver::new(
         identity.clone(),
         local.clone(),
         http.clone(),
         settings.clone(),
-    ));
+    )));
     LibraryOwnership::new(
         settings,
         Some(OwnershipNavidrome {

@@ -217,7 +217,7 @@ fn mp3_titled(path: &Path, title: &str, album: &str) {
     file.set_title(Some(title));
     file.set_album(Some(album));
     file.set_album_artists(&["Massive Attack".to_string()]);
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
 }
 
 fn title_of(path: &Path) -> Option<String> {

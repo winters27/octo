@@ -670,7 +670,7 @@ async fn a_file_that_calls_itself_another_version_is_refused() {
     std::fs::write(&tagged, flac(277)).expect("written");
     let mut file = TagFile::open(&tagged).expect("a FLAC");
     file.set_title(Some("Take Care (Jamie xx Remix)"));
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
     setup.fake.file = Some((
         "Drake - Take Care.flac".into(),
         std::fs::read(&tagged).expect("read"),

@@ -154,7 +154,7 @@ fn write_flac(path: &Path, tags: &Tagged<'_>) {
     if let Some(id) = tags.artist_id {
         extras::set_text(&mut file, TagFields::ARTIST_ID, Some(id));
     }
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
 }
 
 fn tag(path: &Path, name: &str) -> Option<String> {
@@ -194,7 +194,7 @@ fn the_marked_copys_identity_goes_onto_the_best_audio_and_its_other_tags_stay() 
     write_flac(&marked, &MARKED);
     write_flac(&best, &BEST);
 
-    carry_identity(&marked, &best, None).expect("carried");
+    carry_identity(&octo_media::tags::FixtureCommitter, &marked, &best, None).expect("carried");
 
     assert_eq!(tag(&best, "title").as_deref(), Some("Teardrop"));
     assert_eq!(tag(&best, "artist").as_deref(), Some("Massive Attack"));

@@ -253,79 +253,113 @@ const ALLOWED_NON_ROOTED_MODULES: &[(&str, &str)] = &[
         "services/migration/sources.rs",
         "read-only external SQLite DB + WAL/SHM/journal temp snapshot for migration inspection outside the music folder",
     ),
+    (
+        "services/gate/tag_journal.rs",
+        "tag-write intents and their backups under the data folder",
+    ),
 ];
 
 /// Narrow reviewed function-level exceptions inside gated modules:
 /// - startup directory creation that is skipped whenever `own_library.enabled` is true;
 /// - non-pass test/compat helpers retained on `LibraryActionQuarantine` and hold stores where
 ///   every production caller routes through the `*_with_pass` entry.
-const ALLOWED_SCOPED_FUNCTIONS: &[(&str, &str)] = &[
+const ALLOWED_SCOPED_FUNCTIONS: &[(&str, &str, Reach)] = &[
     (
         "services/local/local_library_service.rs",
         "LocalLibraryService::create_download_directory",
+        Reach::NotMusicRoot,
     ),
     (
         "services/common/base_download_service/mod.rs",
         "BaseDownloadService::new",
+        Reach::NotMusicRoot,
     ),
-    ("services/common/folder_token.rs", "place_marker_now"),
-    ("services/common/folder_token.rs", "remove_unplaced_markers_now"),
-    ("services/common/folder_token.rs", "settle_now"),
+    (
+        "services/common/folder_token.rs",
+        "place_marker_now",
+        Reach::NotMusicRoot,
+    ),
+    (
+        "services/common/folder_token.rs",
+        "remove_unplaced_markers_now",
+        Reach::NotMusicRoot,
+    ),
+    (
+        "services/common/folder_token.rs",
+        "settle_now",
+        Reach::NotMusicRoot,
+    ),
     (
         "services/common/soulseek_hold_store.rs",
         "SoulseekHoldStore::sweep_unnamed",
+        Reach::NotMusicRoot,
     ),
     (
         "services/common/soulseek_hold_store.rs",
         "SoulseekHoldStore::delete_unnamed_files",
-    ),
-    (
-        "services/library/library_action_quarantine.rs",
-        "LibraryActionQuarantine::restore",
-    ),
-    (
-        "services/library/library_action_quarantine.rs",
-        "LibraryActionQuarantine::try_move",
-    ),
-    (
-        "services/library/library_action_quarantine.rs",
-        "LibraryActionQuarantine::move_new",
+        Reach::NotMusicRoot,
     ),
     (
         "services/library/library_action_quarantine.rs",
         "LibraryActionQuarantine::sweep_folder",
+        Reach::MusicTrash,
     ),
     (
         "services/library/library_action_quarantine.rs",
         "LibraryActionQuarantine::write_note_at",
+        Reach::MusicTrash,
     ),
     (
         "services/library/library_action_quarantine.rs",
         "LibraryActionQuarantine::rename_to_restored",
-    ),
-    ("services/library/library_action_quarantine.rs", "remove_if_there"),
-    ("services/library/library_action_quarantine.rs", "rename_new"),
-    ("services/library/library_action_quarantine.rs", "copy_new"),
-    ("services/library/library_action_quarantine.rs", "try_delete"),
-    (
-        "services/lyrics/lyrics_sidecar_writer.rs",
-        "LyricsSidecarWriter::restore",
+        Reach::MusicTrash,
     ),
     (
-        "services/lyrics/lyrics_sidecar_writer.rs",
-        "LyricsSidecarWriter::write_file",
+        "services/library/library_action_quarantine.rs",
+        "remove_if_there",
+        Reach::MusicTrash,
+    ),
+    (
+        "services/library/library_action_quarantine.rs",
+        "try_delete",
+        Reach::MusicTrash,
     ),
     // Bootstraps standalone members folder writability before pool marker is written.
     (
         "services/family/members_place.rs",
         "check_writable_standalone_pool",
+        Reach::NotMusicRoot,
     ),
-    ("services/own_library/service.rs", "open_music_root_dir"),
+    (
+        "services/own_library/service.rs",
+        "open_music_root_dir",
+        Reach::NotMusicRoot,
+    ),
     (
         "services/own_library/service.rs",
         "OwnLibraryService::check_music_root",
+        Reach::NotMusicRoot,
+    ),
+    (
+        "services/library/stamp_written.rs",
+        "Stamper::bump_on",
+        Reach::NavidromeOnly,
     ),
 ];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reach {
+    /// Writes only outside every music, member and pool root.
+    NotMusicRoot,
+    /// Writes a music root, and only in Navidrome mode: Octo mode returns before the write.
+    NavidromeOnly,
+    /// Writes Octo's trash folder inside the music root. Listed for the follow-up that moves
+    /// these onto pass sets.
+    MusicTrash,
+}
+
+/// The only product files that save tags straight through a handle: the funnel itself.
+const TAG_FUNNEL_FILES: &[&str] = &["services/gate/tag_commit.rs"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FsViolation {
@@ -363,6 +397,8 @@ fn is_test_only_file(rel: &str) -> bool {
         || file_name == "test_audio.rs"
         || file_name == "race_rig.rs"
         || file_name == "fake_lidarr.rs"
+        || file_name == "known_fake.rs"
+        || file_name == "octo_fixture.rs"
         || rel.contains("/route_tests/")
         || rel.ends_with("lint_canary.rs")
 }
@@ -628,6 +664,10 @@ impl FsScanVisitor<'_> {
     fn current_unrooted_bound(&self) -> Option<&BTreeSet<String>> {
         self.unrooted_bound_vars.last()
     }
+
+    fn allows_raw_save(&self) -> bool {
+        TAG_FUNNEL_FILES.contains(&self.file)
+    }
 }
 
 impl<'ast> Visit<'ast> for FsScanVisitor<'_> {
@@ -790,7 +830,14 @@ impl<'ast> Visit<'ast> for FsScanVisitor<'_> {
             }
             return;
         }
-        if matches!(method.as_str(), "create" | "create_new")
+        if matches!(method.as_str(), "save_to_handle" | "save_fixture") && !self.allows_raw_save() {
+            self.violations.push(FsViolation {
+                file: self.file.to_string(),
+                enclosing_fn: self.current_fn(),
+                detail: format!("TagFile::{method} outside the tag funnel"),
+            });
+        }
+        if matches!(method.as_str(), "create" | "create_new" | "write" | "append")
             && node.args.first().is_some_and(is_true_lit)
             && is_open_options_root(&node.receiver, &self.imports)
             && !self.inside_bound_open_options
@@ -821,7 +868,7 @@ fn scan_product_source_with_matches(
     }
     let allowed_fns: BTreeSet<(String, String)> = ALLOWED_SCOPED_FUNCTIONS
         .iter()
-        .map(|(f, func)| ((*f).to_string(), (*func).to_string()))
+        .map(|(f, func, _)| ((*f).to_string(), (*func).to_string()))
         .collect();
     let mut visitor = FsScanVisitor {
         file: rel_path,
@@ -919,8 +966,8 @@ fn octo_product_code_has_no_ungated_filesystem_mutations() {
 
     let stale_scoped: Vec<String> = ALLOWED_SCOPED_FUNCTIONS
         .iter()
-        .filter(|(file, func)| !matched_scoped_fns.contains(&((*file).to_string(), (*func).to_string())))
-        .map(|(file, func)| format!("  {file}: {func}"))
+        .filter(|(file, func, _)| !matched_scoped_fns.contains(&((*file).to_string(), (*func).to_string())))
+        .map(|(file, func, _)| format!("  {file}: {func}"))
         .collect();
     assert!(
         stale_scoped.is_empty(),
@@ -1081,5 +1128,104 @@ fn gated_ops_scan_rejects_raw_spotiflac_calls_and_non_staging_removes() {
     assert!(
         !scan_product_source("services/common/fixture_module.rs", unrooted_smuggled_arg).is_empty(),
         "raw fs op smuggled inside unrooted path argument must fail"
+    );
+}
+
+#[test]
+fn gated_ops_scan_rejects_write_and_append_opens_and_raw_saves() {
+    for (name, src) in [
+        (
+            "write_true",
+            "use std::fs::OpenOptions;\nfn f() { let _ = OpenOptions::new().write(true).open(\"a\"); }",
+        ),
+        (
+            "append_true",
+            "fn f() { let _ = std::fs::OpenOptions::new().append(true).open(\"a\"); }",
+        ),
+        (
+            "raw_save",
+            "fn f(t: &mut TagFile, h: &mut Handle) { let _ = t.save_to_handle(h); }",
+        ),
+        (
+            "fixture_save",
+            "fn f(t: &mut TagFile) { let _ = t.save_fixture(); }",
+        ),
+    ] {
+        assert!(
+            !scan_product_source("services/common/fixture_module.rs", src).is_empty(),
+            "{name} passed the scan"
+        );
+    }
+    let funnel = "fn f(t: &mut TagFile, h: &mut Staged) { let _ = t.save_to_handle(h); }";
+    assert!(scan_product_source("services/gate/tag_commit.rs", funnel).is_empty());
+}
+
+#[test]
+fn the_scoped_allowlist_names_no_music_root_writer_in_octo_mode() {
+    // Navidrome-only writers return before writing in Octo mode, and trash writers are the
+    // listed follow-up; nothing else on the list may reach a music root.
+    let navidrome_only: Vec<&str> = ALLOWED_SCOPED_FUNCTIONS
+        .iter()
+        .filter(|(_, _, reach)| *reach == Reach::NavidromeOnly)
+        .map(|(_, func, _)| *func)
+        .collect();
+    assert_eq!(navidrome_only, ["Stamper::bump_on"]);
+    for removed in [
+        "LibraryActionQuarantine::try_move",
+        "LibraryActionQuarantine::restore",
+        "rename_new",
+        "copy_new",
+        "LyricsSidecarWriter::restore",
+        "LyricsSidecarWriter::write_file",
+    ] {
+        assert!(
+            !ALLOWED_SCOPED_FUNCTIONS
+                .iter()
+                .any(|(_, func, _)| *func == removed),
+            "{removed} is back on the allowlist"
+        );
+    }
+    let octo_source = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../octo/src/services/library/stamp_written.rs"),
+    )
+    .expect("stamp_written.rs");
+    assert_eq!(
+        octo_source.matches("if self.octo {").count(),
+        2,
+        "Stamper::stamp and Stamper::stamp_with_pass must return before writing in Octo mode"
+    );
+}
+
+#[test]
+fn no_file_that_holds_a_library_job_waits_for_music_passes() {
+    // `begin_job` holds the library write gate exclusive and `on_music_passes` takes a write
+    // share of the same lock, so a save routed through it inside a job never starts. A file that
+    // holds a job takes its passes before `begin_job` instead.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../octo/src");
+    let mut folders = vec![root.clone()];
+    let mut both = Vec::new();
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).expect("a source folder") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            if !name.ends_with(".rs") || name.ends_with("_tests.rs") || name == "tests.rs" {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).expect("a source file");
+            if source.contains(".begin_job(") && source.contains("on_music_passes(") {
+                both.push(path.strip_prefix(&root).unwrap_or(&path).display().to_string());
+            }
+        }
+    }
+    assert!(
+        both.is_empty(),
+        "these files hold a library job and call on_music_passes: {both:?}"
     );
 }

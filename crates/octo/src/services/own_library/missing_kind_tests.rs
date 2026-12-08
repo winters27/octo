@@ -114,3 +114,34 @@ async fn the_start_reads_the_trash_notes_once_per_store() {
     );
     kit.stop().await;
 }
+
+/// The real reader over a trash holding one removal's note answers that note's song id.
+#[tokio::test]
+async fn the_real_reader_answers_the_song_id_of_each_trash_note() {
+    use octo_core::settings::{AppSettings, SettingsStore};
+
+    use crate::services::library::{LibraryActionJournal, LibraryActionQuarantine};
+
+    let music = tempfile::tempdir().expect("a music folder");
+    let root = music.path().to_string_lossy().into_owned();
+    let quarantine = Arc::new(LibraryActionQuarantine::new(Arc::new(SettingsStore::for_tests(
+        AppSettings::default(),
+    ))));
+    let day = format!(
+        "{}/{}",
+        quarantine.root_for(&root),
+        chrono::Utc::now().format("%Y-%m-%d")
+    );
+    std::fs::create_dir_all(&day).expect("a day folder");
+    let trashed = format!("{day}/Teardrop.flac");
+    std::fs::write(&trashed, b"audio").expect("the trashed song");
+    std::fs::write(
+        format!("{trashed}{}", LibraryActionQuarantine::MANIFEST_SUFFIX),
+        r#"{"OriginalPath":"/music/Teardrop.flac","NavidromeId":"nd-teardrop","Action":"Delete"}"#,
+    )
+    .expect("its note");
+
+    let notes = missing_kind::trash_notes(quarantine, Arc::new(LibraryActionJournal::new()));
+
+    assert_eq!(notes(root).await, Some(vec!["nd-teardrop".to_string()]));
+}

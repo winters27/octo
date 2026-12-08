@@ -166,6 +166,7 @@ pub async fn run() -> anyhow::Result<()> {
     // RestartTracker is snapshotted here, before the dashboard or first-run automation can
     // change anything.
     let startup = store.fix_startup_mode();
+    crate::services::library::stamp_written::fix_process_mode(startup.is_octo());
     let state = AppState::build(store);
     state.set_log_file(log_file);
     if startup.is_octo() {

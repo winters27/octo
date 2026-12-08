@@ -1068,7 +1068,7 @@ fn tagged_flac(path: &str, artist: &str, album: &str, title: &str) {
     file.set_performers(&[artist.to_string()]);
     file.set_album(Some(album));
     file.set_title(Some(title));
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
 }
 
 /// The names in `folder`, sorted.
@@ -1154,7 +1154,7 @@ async fn promote_joins_the_album_folder_by_another_name() {
     tagged_flac(&pooled, "Artist", "Album", "Song");
     let mut numbered = octo_media::tags::TagFile::open(Path::new(&pooled)).expect("opens");
     numbered.set_track(1);
-    numbered.save().expect("saved");
+    numbered.save_fixture().expect("saved");
     world.pool.link(&pooled, "alex").await.expect("linked");
 
     let shared = world.pool.promote(&pooled).await.expect("moved");
@@ -1243,7 +1243,7 @@ fn wall_flac(path: &str, title: &str, track: u32, disc: u32) {
     file.set_track(track);
     file.set_disc(disc);
     file.set_disc_count(2);
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
 }
 
 /// A pool song of disc 2 promoted into a shared album whose disc 1 lies loose and is the
@@ -1457,7 +1457,7 @@ async fn promote_names_an_octo_song_from_its_saved_values_while_its_tags_hold() 
         let mut file = octo_media::tags::TagFile::open(Path::new(&pooled)).expect("opens");
         file.set_track(track);
         file.set_year(0);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
         let saved = LayoutValues {
             artist: "Fleetwood Mac".into(),
             track_artist: "Fleetwood Mac".into(),

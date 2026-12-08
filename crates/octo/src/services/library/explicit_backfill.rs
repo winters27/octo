@@ -51,8 +51,9 @@ use super::library_write_gate::{LibraryJob, LibraryWriteGate};
 use super::navidrome_song_list::{self, NavidromeSongEntry};
 use super::stamp_written::{StampTarget, Stamper, same_second, time_of};
 use crate::services::common::MusicFolder;
+use crate::services::gate::tag_commit::GatedTagCommitter;
 use crate::services::gate::{
-    GateCancel, GateParts, Locks, Park, PlacementGate, PointOneOutcome, TargetSet, Unlocked,
+    GateCancel, GateParts, Locks, Park, PassSet, PlacementGate, PointOneOutcome, TargetSet, Unlocked,
 };
 use crate::services::local::ILocalLibraryService;
 use crate::services::subsonic::NavidromeIdentityService;
@@ -427,9 +428,9 @@ impl ExplicitBackfill {
         gate: &Arc<PlacementGate>,
         cancel: &GateCancel,
         stopping: &CancellationToken,
-    ) -> Result<(), Failure> {
+    ) -> Result<PassSet, Failure> {
         match gate.point_one(unlocked, TargetSet::music_root(), cancel).await {
-            PointOneOutcome::Pass(_) => Ok(()),
+            PointOneOutcome::Pass(pass) => Ok(pass.into_passes()),
             PointOneOutcome::Closed(wait) => {
                 self.store.update(|run| run.reason = Some(wait.line.clone()));
                 let park = Park::new(wait.target, wait.ticket);
@@ -443,7 +444,7 @@ impl ExplicitBackfill {
                     });
                 }
                 match gate.await_free(unlocked, TargetSet::music_root(), cancel).await {
-                    Ok(_) => Ok(()),
+                    Ok(passes) => Ok(passes),
                     Err(_) => Err(if stopping.is_cancelled() {
                         Failure::Stopped
                     } else {
@@ -451,6 +452,34 @@ impl ExplicitBackfill {
                     }),
                 }
             }
+            PointOneOutcome::Cancelled | PointOneOutcome::TakenBack => Err(if stopping.is_cancelled() {
+                Failure::Stopped
+            } else {
+                Failure::Cancelled
+            }),
+        }
+    }
+
+    /// The music root's passes for a run that writes, taken before the job holds the write gate.
+    /// A wired gate waits while the root is closed; an unwired one answers None then, and each
+    /// write says the folder is not available.
+    async fn music_root_passes(
+        &self,
+        unlocked: &mut Unlocked,
+        gate: &Arc<PlacementGate>,
+        wired: bool,
+        cancel: &GateCancel,
+        stopping: &CancellationToken,
+    ) -> Result<Option<PassSet>, Failure> {
+        if wired {
+            return self
+                .wait_for_music_root(unlocked, gate, cancel, stopping)
+                .await
+                .map(Some);
+        }
+        match gate.point_one(unlocked, TargetSet::music_root(), cancel).await {
+            PointOneOutcome::Pass(pass) => Ok(Some(pass.into_passes())),
+            PointOneOutcome::Closed(_) => Ok(None),
             PointOneOutcome::Cancelled | PointOneOutcome::TakenBack => Err(if stopping.is_cancelled() {
                 Failure::Stopped
             } else {
@@ -468,6 +497,7 @@ impl ExplicitBackfill {
         &self,
         job: &mut LibraryJob<'_>,
         gate: &Arc<PlacementGate>,
+        passes: &mut Option<PassSet>,
         cancel: &GateCancel,
         stopping: &CancellationToken,
     ) -> Result<bool, Failure> {
@@ -476,7 +506,8 @@ impl ExplicitBackfill {
             .point_one(paused.unlocked(), TargetSet::music_root(), cancel)
             .await
         {
-            PointOneOutcome::Pass(_) => {
+            PointOneOutcome::Pass(pass) => {
+                *passes = Some(pass.into_passes());
                 paused.resume().await;
                 Ok(false)
             }
@@ -496,7 +527,8 @@ impl ExplicitBackfill {
                     .await_free(paused.unlocked(), TargetSet::music_root(), cancel)
                     .await
                 {
-                    Ok(_) => {
+                    Ok(fresh) => {
+                        *passes = Some(fresh);
                         paused.resume().await;
                         self.store.update(|run| run.reason = None);
                         Ok(true)
@@ -575,12 +607,13 @@ impl ExplicitBackfill {
         let cancel_ref = &cancel;
         gate_for_root
             .run_root(|mut unlocked| async move {
-                if wired && request.mode != ExplicitBackfillMode::Preview {
+                let mut passes = None;
+                if request.mode != ExplicitBackfillMode::Preview {
                     match self
-                        .wait_for_music_root(&mut unlocked, gate_for_body, cancel_ref, stopping)
+                        .music_root_passes(&mut unlocked, gate_for_body, wired, cancel_ref, stopping)
                         .await
                     {
-                        Ok(()) => {}
+                        Ok(found) => passes = found,
                         Err(Failure::Stopped) => return Err(Stopped),
                         Err(Failure::Cancelled) => {
                             self.store.update(|run| {
@@ -609,11 +642,19 @@ impl ExplicitBackfill {
                 let outcome = match request.mode {
                     ExplicitBackfillMode::Preview => self.preview(stopping).await,
                     ExplicitBackfillMode::Apply => {
-                        self.apply(&request.username, stopping, job.as_mut(), wired_gate, cancel_ref)
-                            .await
+                        self.apply(
+                            &request.username,
+                            stopping,
+                            job.as_mut(),
+                            wired_gate,
+                            &mut passes,
+                            cancel_ref,
+                        )
+                        .await
                     }
                     ExplicitBackfillMode::Undo => {
-                        self.undo(stopping, job.as_mut(), wired_gate, cancel_ref).await
+                        self.undo(stopping, job.as_mut(), wired_gate, &mut passes, cancel_ref)
+                            .await
                     }
                 };
                 match outcome {
@@ -802,12 +843,12 @@ impl ExplicitBackfill {
             return Ok(list().await);
         }
         let root = self.music_path();
-        let base_url = self.settings.current().subsonic.url.clone();
         let listed = tokio::select! {
-            listed = navidrome_song_list::list(
+            listed = navidrome_song_list::list_for(
+                &self.settings,
+                self.services.library.as_ref().and_then(|library| library.own_store()),
                 self.services.identity.as_deref(),
                 self.services.http.as_ref(),
-                base_url.as_deref(),
                 &root,
             ) => listed,
             () = stopping.cancelled() => return Err(Failure::Stopped),
@@ -861,6 +902,7 @@ impl ExplicitBackfill {
         stopping: &CancellationToken,
         mut job: Option<&mut LibraryJob<'_>>,
         wired_gate: Option<&Arc<PlacementGate>>,
+        passes: &mut Option<PassSet>,
         cancel: &GateCancel,
     ) -> Result<(), Failure> {
         let preview = self.store.current();
@@ -899,15 +941,23 @@ impl ExplicitBackfill {
                 let (written_row, user, run_id) = (row.clone(), username.to_string(), apply_id.clone());
                 let journal = self.journal.clone();
                 let noted = self.edit_written.get().cloned();
+                let child = passes.as_ref().map(PassSet::for_child);
                 let attempt = tokio::task::spawn_blocking(move || {
-                    write_one(&written_row, &user, &run_id, &journal, noted.as_deref())
+                    write_one(
+                        child.as_ref(),
+                        &written_row,
+                        &user,
+                        &run_id,
+                        &journal,
+                        noted.as_deref(),
+                    )
                 })
                 .await
                 .map_err(|panic| Failure::Error(anyhow::anyhow!(panic.to_string())))?;
                 if attempt.as_deref().is_some_and(|why| !why.is_empty())
                     && let (Some(job_ref), Some(gate)) = (job.as_deref_mut(), wired_gate)
                     && self
-                        .check_after_write_error(job_ref, gate, cancel, stopping)
+                        .check_after_write_error(job_ref, gate, passes, cancel, stopping)
                         .await?
                 {
                     continue;
@@ -981,6 +1031,7 @@ impl ExplicitBackfill {
         stopping: &CancellationToken,
         mut job: Option<&mut LibraryJob<'_>>,
         wired_gate: Option<&Arc<PlacementGate>>,
+        passes: &mut Option<PassSet>,
         cancel: &GateCancel,
     ) -> Result<(), Failure> {
         let Some(applied) = self.store.read(|run| run.applied_run_id.clone()) else {
@@ -1006,13 +1057,15 @@ impl ExplicitBackfill {
             }
             let (left_alone, problem, now) = loop {
                 let (target, journal) = (entry.clone(), self.journal.clone());
-                let attempt = tokio::task::spawn_blocking(move || undo_one(&target, &journal))
-                    .await
-                    .map_err(|panic| Failure::Error(anyhow::anyhow!(panic.to_string())))?;
+                let child = passes.as_ref().map(PassSet::for_child);
+                let attempt =
+                    tokio::task::spawn_blocking(move || undo_one(child.as_ref(), &target, &journal))
+                        .await
+                        .map_err(|panic| Failure::Error(anyhow::anyhow!(panic.to_string())))?;
                 if attempt.1.is_some()
                     && let (Some(job_ref), Some(gate)) = (job.as_deref_mut(), wired_gate)
                     && self
-                        .check_after_write_error(job_ref, gate, cancel, stopping)
+                        .check_after_write_error(job_ref, gate, passes, cancel, stopping)
                         .await?
                 {
                     continue;
@@ -1184,6 +1237,7 @@ fn read_facts(path: &str) -> Result<Option<(LibrarySongFacts, i64, i64)>, String
 /// None when written; "" when the file changed since the preview (left alone); otherwise why it
 /// could not be written.
 fn write_one(
+    passes: Option<&PassSet>,
     row: &ExplicitBackfillRow,
     username: &str,
     run_id: &str,
@@ -1201,9 +1255,12 @@ fn write_one(
     } else {
         explicit_advisory::EXPLICIT
     };
+    let Some(passes) = passes else {
+        return Some("The music folder is not available.".to_string());
+    };
     let at = Path::new(&row.path);
     let before = time_of(at);
-    let result = library_tag_edits::set_advisory(at, Some(advisory));
+    let result = library_tag_edits::set_advisory(&GatedTagCommitter::new(passes), at, Some(advisory));
     if let Some(error) = result.error {
         return Some(error);
     }
@@ -1240,7 +1297,11 @@ fn write_one(
 
 /// Takes one journaled mark out: whether the file was left alone (changed since or missing),
 /// what went wrong, and the file's size and last write after.
-fn undo_one(entry: &TagEditEntry, journal: &TagEditJournal) -> (bool, Option<String>, (i64, i64)) {
+fn undo_one(
+    passes: Option<&PassSet>,
+    entry: &TagEditEntry,
+    journal: &TagEditJournal,
+) -> (bool, Option<String>, (i64, i64)) {
     let as_left = file_state(&entry.path)
         .is_some_and(|(size, ticks)| size == entry.size_after && same_second(ticks, entry.write_ticks_after))
         && library_tag_edits::reads_back(&entry.kind, Path::new(&entry.path), entry.read_back.as_ref());
@@ -1253,9 +1314,16 @@ fn undo_one(entry: &TagEditEntry, journal: &TagEditJournal) -> (bool, Option<Str
         .cloned()
         .flatten()
         .and_then(|was| was.trim().parse::<i32>().ok());
+    let Some(passes) = passes else {
+        return (
+            false,
+            Some("The music folder is not available.".to_string()),
+            file_state(&entry.path).unwrap_or_default(),
+        );
+    };
     let at = Path::new(&entry.path);
     let was = time_of(at);
-    let result = library_tag_edits::set_advisory(at, before);
+    let result = library_tag_edits::set_advisory(&GatedTagCommitter::new(passes), at, before);
     if result.error.is_none() {
         journal.mark_undone(&entry.id, false);
     }

@@ -199,7 +199,7 @@ impl Check {
         let mut file = TagFile::open(&path).expect("opens");
         file.set_performers(&["Massive Attack".to_string()]);
         file.set_title(Some("Teardrop"));
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
         path.to_string_lossy().into_owned()
     }
 
@@ -1440,7 +1440,7 @@ async fn the_checker_is_handed_the_isrc_the_file_is_tagged_with() {
     let path = check.tagged("a.flac");
     let mut file = TagFile::open(&path).expect("opens");
     tag_writer_extras::set_text(&mut file, TagFields::ISRC, Some("GBAAA9800001"));
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
     let checker = FakeChecker::answering(vec![Compared::NoCopy]);
     let (worker, _notices) = check.simple(checker.clone());
 

@@ -158,7 +158,7 @@ impl Fixture {
                     data: front.to_vec(),
                 }]);
             }
-            file.save().expect("saved");
+            file.save_fixture().expect("saved");
         }
         let size = std::fs::metadata(&original).expect("there").len();
 

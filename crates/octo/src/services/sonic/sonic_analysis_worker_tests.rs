@@ -1745,7 +1745,7 @@ async fn an_outside_song_takes_its_tempo_and_isrc_from_its_own_tags() {
             file.set_bpm(bpm);
         }
         octo_media::tags::tag_writer_extras::set_text(&mut file, octo_media::tags::TagFields::ISRC, isrc);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
         path.to_string_lossy().into_owned()
     };
     let with_tag = tagged("tagged.flac", Some(96), Some("GBAAA9800001"));

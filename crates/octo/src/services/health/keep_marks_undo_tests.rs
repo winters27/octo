@@ -2564,14 +2564,16 @@ async fn a_routed_carry_restore_does_the_plain_restores_steps() {
         .into_iter()
         .find(|row| row.navidrome_id == "B" && row.action == LibraryAction::Delete)
         .expect("the removal's entry");
-    let asked = f.state.library_rescan.asked();
+    let rescan = &f.state.library_rescan;
+    let (asked, scheduled) = (rescan.asked(), rescan.scheduled());
 
     let answer = f.state.library_edits.restore("B", "alice").await;
 
     assert_eq!(answer.state, "applied", "{answer:?}");
     assert!(maps(&f.state, "teardrop-b", &f.path(B_FLAC)).await);
     assert_eq!(row(&f.state, &removal.key).state, StoredActionState::Restored);
-    assert_eq!(f.state.library_rescan.asked(), asked + 1);
+    assert_eq!(rescan.scheduled(), scheduled + 1, "one scan for the put back");
+    assert!(rescan.asked() > asked, "the put back asked for a scan");
     until("the carry came off", || carry_undone(&f)).await;
 }
 
@@ -2587,7 +2589,8 @@ async fn a_routed_put_back_does_both_halves_steps_and_asks_for_a_scan() {
             .library_action_quarantine
             .record_mappings(&best, &[outside("teardrop-a")]);
         let record = note_at(&f.state, &best).kept_move.expect("the move");
-        let asked = f.state.library_rescan.asked();
+        let rescan = &f.state.library_rescan;
+        let (asked, scheduled) = (rescan.asked(), rescan.scheduled());
 
         let answer = f.state.library_edits.restore(id, "alice").await;
 
@@ -2603,7 +2606,12 @@ async fn a_routed_put_back_does_both_halves_steps_and_asks_for_a_scan() {
             "{id}"
         );
         assert!(maps(&f.state, "teardrop-a", &f.path(A_BEST)).await, "{id}");
-        assert_eq!(f.state.library_rescan.asked(), asked + 1, "{id}");
+        assert_eq!(
+            rescan.scheduled(),
+            scheduled + 1,
+            "{id}: one scan for the put back"
+        );
+        assert!(rescan.asked() > asked, "{id}: the put back asked for a scan");
     }
 }
 

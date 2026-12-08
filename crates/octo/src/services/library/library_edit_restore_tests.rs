@@ -13,6 +13,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use super::*;
 use crate::services::library::kept_notes::{KeptAside, KeptCarry, KeptMove, NoteReader};
 use crate::services::library::library_action_test_support::{slash_root, store};
+use crate::services::library::library_api::NavidromeLibraryApi;
+use crate::services::library::navidrome_song_path_resolver::NavidromeSongPathResolver;
 use crate::services::local::test_support::FakeLocalLibrary;
 use crate::services::subsonic::NavidromeIdentityService;
 use crate::services::test_support::{flac, mp3};
@@ -57,12 +59,12 @@ impl Rig {
         });
         settings.set_raw("Library:DownloadPath", Some(&music));
         let http = crate::services::http_client_factory::default_client();
-        let resolver = Arc::new(NavidromeSongPathResolver::new(
+        let resolver = NavidromeLibraryApi::resolver_only(Arc::new(NavidromeSongPathResolver::new(
             NavidromeIdentityService::new(Arc::clone(&settings), http.clone()),
             Arc::new(FakeLocalLibrary::default()),
             http,
             Arc::clone(&settings),
-        ));
+        )));
         let quarantine = Arc::new(LibraryActionQuarantine::new(Arc::clone(&settings)));
         let actions = Arc::new(LibraryActionJournal::new());
         let tags = Arc::new(TagEditJournal::new(None));

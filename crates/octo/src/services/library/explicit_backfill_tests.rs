@@ -69,7 +69,7 @@ impl Root {
         if advisory.is_some() {
             tag_writer_extras::set_advisory(&mut file, advisory);
         }
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
         path.to_string_lossy().into_owned()
     }
 
@@ -121,7 +121,11 @@ impl Root {
             Arc::new(ExplicitBackfillStore::new(None)),
             journal.clone(),
             catalog.clone(),
-            Arc::new(SettingsStore::for_tests(AppSettings::default())),
+            {
+                let settings = Arc::new(SettingsStore::for_tests(AppSettings::default()));
+                settings.set_raw("Library:DownloadPath", Some(&self.dir.path().to_string_lossy()));
+                settings
+            },
             ExplicitBackfillServices::default(),
         )
         .for_tests(Arc::new(move || {
@@ -134,6 +138,52 @@ impl Root {
 
 fn advisory_of(path: &str) -> Option<i32> {
     tag_writer_extras::read_advisory(&TagFile::open(path).expect("opens"))
+}
+
+#[tokio::test]
+async fn octo_mode_the_songs_come_from_library_db_and_ask_no_navidrome() {
+    let rig = crate::services::library::navidrome_song_list::octo_fixture::OctoRig::new().await;
+    let file = rig.file("Logic/America.flac");
+    rig.row(
+        "s-america",
+        "Logic/America.flac",
+        "America",
+        "Logic",
+        "Album",
+        "",
+        "e",
+    )
+    .await;
+    let library: Arc<dyn ILocalLibraryService> = rig.local();
+    let worker = ExplicitBackfill::new(
+        Arc::new(ExplicitBackfillStore::new(None)),
+        Arc::new(TagEditJournal::new(Some(rig.dir.path().join("tag-edits.json")))),
+        Arc::new(FakeCatalog::default()),
+        rig.settings.clone(),
+        ExplicitBackfillServices {
+            identity: Some(Arc::new(NavidromeIdentityService::new(
+                rig.settings.clone(),
+                reqwest::Client::new(),
+            ))),
+            http: Some(reqwest::Client::new()),
+            library: Some(library),
+        },
+    );
+
+    let songs = worker
+        .songs(&CancellationToken::new())
+        .await
+        .ok()
+        .expect("listed");
+
+    assert_eq!(songs.len(), 1);
+    assert_eq!(
+        songs[0].0.path,
+        navidrome_song_list::full_path(&file.to_string_lossy())
+    );
+    assert_eq!(songs[0].0.navidrome_id.as_deref(), Some("s-america"));
+    assert_eq!(songs[0].1.as_deref(), Some("e"));
+    assert_eq!(rig.requests().await, 0, "Navidrome was not asked");
 }
 
 #[tokio::test]
@@ -191,7 +241,7 @@ async fn apply_writes_explicit_and_clean_in_place_journals_each_and_undo_takes_t
     {
         let mut file = TagFile::open(&changed).expect("opens");
         file.set_title(Some("America (edited by hand)"));
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
         std::fs::File::options()
             .write(true)
@@ -293,7 +343,7 @@ async fn undo_leaves_alone_a_mark_someone_changed_within_the_same_second_at_the_
     {
         let mut file = TagFile::open(&america).expect("opens");
         octo_media::tags::tag_writer_extras::set_advisory(&mut file, Some(2));
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     std::fs::File::options()
         .write(true)

@@ -80,7 +80,7 @@ fn open(path: &Path) -> TagFile {
 
 fn save(mut file: TagFile) {
     let path = file.path().to_path_buf();
-    file.save()
+    file.save_fixture()
         .unwrap_or_else(|e| panic!("{} saves: {e}", path.display()));
 }
 
@@ -152,7 +152,8 @@ fn run_scenarios(dir: &Path) -> Vec<PathBuf> {
         kept_source_scenario(&kept_source, format);
         let kept = copy(&full, &dir.join(format!("kept.{format}")));
         let identity = KeptIdentityTags::read(&kept_source, None).expect("the original reads");
-        KeptIdentityTags::apply(&kept, &identity).expect("the identity is written");
+        KeptIdentityTags::apply(&crate::tags::FixtureCommitter, &kept, &identity)
+            .expect("the identity is written");
 
         let exact = copy(&full, &dir.join(format!("exact.{format}")));
         let mut file = open(&exact);
@@ -267,6 +268,7 @@ fn kept_source_scenario(path: &Path, format: &str) {
 ///   METADATA_BLOCK_PICTURE stood among the fields is lost: the picture fields go last.
 /// - lofty writes no comment block for a FLAC comment with no fields left, so the vendor
 ///   string goes with it: an empty comment's vendor is not compared.
+/// - TagLib# names a Vorbis comment's tempo TEMPO, where Octo writes BPM: TEMPO reads as BPM.
 fn normalize(dump: &str, flac: bool) -> String {
     let lines: Vec<&str> = dump.lines().collect();
     let mut out: Vec<String> = Vec::new();
@@ -311,6 +313,14 @@ fn normalize(dump: &str, flac: bool) -> String {
             && (line.starts_with("  METADATA_BLOCK_PICTURE ") || line.starts_with("  COVERART "))
         {
             pictures.push(line.to_string());
+            continue;
+        }
+        // TagLib# writes a Vorbis comment's tempo as TEMPO; Octo writes BPM, the name other
+        // players read.
+        if section == "xiph"
+            && let Some(rest) = line.strip_prefix("  TEMPO [")
+        {
+            out.push(format!("  BPM [{rest}"));
             continue;
         }
         out.push(line.to_string());

@@ -125,6 +125,120 @@ impl MemberMarks for NavidromeMemberMarks {
     }
 }
 
+/// [`MemberMarks`] in Octo's own library: every active account other than the keeper, read and
+/// written in `annotation`. No request leaves the server.
+pub struct OwnMemberMarks {
+    settings: Arc<SettingsStore>,
+    accounts: Arc<crate::services::accounts::AccountService>,
+    user_data: Arc<crate::services::user_data::UserDataService>,
+}
+
+impl OwnMemberMarks {
+    pub fn new(
+        settings: Arc<SettingsStore>,
+        accounts: Arc<crate::services::accounts::AccountService>,
+        user_data: Arc<crate::services::user_data::UserDataService>,
+    ) -> Self {
+        OwnMemberMarks {
+            settings,
+            accounts,
+            user_data,
+        }
+    }
+}
+
+impl MemberMarks for OwnMemberMarks {
+    fn marks_of<'a>(&'a self, song_id: &'a str) -> BoxFuture<'a, Vec<(String, Option<SongMarks>)>> {
+        Box::pin(async move {
+            let keeper = self.settings.marks_admin().unwrap_or_default().to_lowercase();
+            let Ok(users) = self.accounts.list_users().await else {
+                return Vec::new();
+            };
+            let others: Vec<String> = users
+                .into_iter()
+                .filter(|user| !user.disabled && user.username.to_lowercase() != keeper)
+                .map(|user| user.username)
+                .collect();
+            join_all(others.iter().map(|user| async move {
+                let found = self
+                    .user_data
+                    .get_annotation(user, crate::services::user_data::ItemType::Song, song_id)
+                    .await;
+                let marks = found.ok().map(|row| {
+                    row.map_or_else(SongMarks::default, |a| SongMarks {
+                        starred: a.starred,
+                        rating: a.rating,
+                        plays: a.play_count,
+                    })
+                });
+                (user.clone(), marks)
+            }))
+            .await
+        })
+    }
+
+    fn set_rating<'a>(&'a self, member: &'a str, song_id: &'a str, rating: i32) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            self.user_data
+                .set_rating(
+                    member,
+                    crate::services::user_data::ItemType::Song,
+                    song_id,
+                    rating.clamp(0, 5),
+                )
+                .await
+                .is_ok()
+        })
+    }
+
+    fn set_starred<'a>(&'a self, member: &'a str, song_id: &'a str, starred: bool) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            self.user_data
+                .set_starred(
+                    member,
+                    &[(crate::services::user_data::ItemType::Song, song_id.to_string())],
+                    starred,
+                )
+                .await
+                .is_ok()
+        })
+    }
+}
+
+/// [`MemberStars`] in Octo's own library: the member's own `annotation` rows.
+pub struct OwnMemberStars {
+    user_data: Arc<crate::services::user_data::UserDataService>,
+}
+
+impl OwnMemberStars {
+    pub fn new(user_data: Arc<crate::services::user_data::UserDataService>) -> Self {
+        OwnMemberStars { user_data }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::services::family::pool::MemberStars for OwnMemberStars {
+    async fn is_starred(&self, user: &str, song_id: &str) -> bool {
+        matches!(
+            self.user_data
+                .get_annotation(user, crate::services::user_data::ItemType::Song, song_id)
+                .await,
+            Ok(Some(row)) if row.starred
+        )
+    }
+
+    async fn star(&self, user: &str, song_id: &str) -> bool {
+        self.user_data
+            .set_starred(
+                user,
+                &[(crate::services::user_data::ItemType::Song, song_id.to_string())],
+                true,
+            )
+            .await
+            .is_ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,5 +270,87 @@ mod tests {
         assert_eq!(member_marks_from(&refused), None);
         let ok = json!({"status": "ok", "song": {"id": "A", "userRating": 2}});
         assert_eq!(member_marks_from(&ok).map(|marks| marks.rating), Some(2));
+    }
+}
+
+#[cfg(test)]
+mod own_tests {
+    use std::sync::Arc;
+
+    use octo_core::common::Clock;
+    use octo_core::settings::{AppSettings, SettingsStore};
+
+    use super::*;
+    use crate::services::accounts::{AccountService, CreateUserInput, UserRoles};
+    use crate::services::family::pool::MemberStars;
+    use crate::services::user_data::{ItemType, UserDataService};
+
+    async fn people(
+        dir: &std::path::Path,
+    ) -> (Arc<SettingsStore>, Arc<AccountService>, Arc<UserDataService>) {
+        let accounts = AccountService::new(dir, Clock::system());
+        for (name, admin) in [("amy", true), ("lee", false), ("off", false)] {
+            accounts
+                .create_user(CreateUserInput {
+                    username: name.to_string(),
+                    password: "MarksPass1".to_string(),
+                    display_name: name.to_string(),
+                    email: format!("{name}@example.com"),
+                    is_admin: admin,
+                    roles: UserRoles::default(),
+                    library_ids: vec![1],
+                })
+                .await
+                .expect("an account");
+        }
+        let off = accounts
+            .get_user_by_username("off")
+            .await
+            .expect("read")
+            .expect("off");
+        accounts
+            .update_user_by_id(
+                &off.id,
+                crate::services::accounts::UpdateUserInput {
+                    disabled: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("disabled");
+        let mut settings = AppSettings::default();
+        settings.server.mode = octo_core::settings::ServerMode::Octo;
+        let settings = Arc::new(SettingsStore::for_tests(settings));
+        settings.fix_startup_mode();
+        settings.set_keeper_name(Some("amy".to_string()));
+        let user_data = UserDataService::new(dir, Clock::system());
+        user_data.open_store().await.expect("userdata.db");
+        (settings, accounts, user_data)
+    }
+
+    #[tokio::test]
+    async fn own_member_marks_read_every_other_active_account() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (settings, accounts, user_data) = people(dir.path()).await;
+        user_data
+            .set_rating("lee", ItemType::Song, "s1", 3)
+            .await
+            .expect("rated");
+        let marks = OwnMemberMarks::new(settings, accounts, Arc::clone(&user_data));
+        let read = marks.marks_of("s1").await;
+        assert_eq!(read.len(), 1, "the keeper and the disabled account are left out");
+        assert_eq!(read[0].0, "lee");
+        assert_eq!(read[0].1.map(|m| m.rating), Some(3));
+        assert!(marks.set_starred("lee", "s1", true).await);
+        assert!(OwnMemberStars::new(user_data).is_starred("lee", "s1").await);
+    }
+
+    #[tokio::test]
+    async fn own_other_listeners_are_the_active_accounts_besides_the_keeper() {
+        use crate::services::library::library_review_sweep_worker::{OtherListeners, OwnOtherListeners};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (settings, accounts, _) = people(dir.path()).await;
+        let names = OwnOtherListeners::new(accounts, settings).names().await;
+        assert_eq!(names, Some(vec!["lee".to_string()]));
     }
 }

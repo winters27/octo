@@ -136,7 +136,7 @@ fn landed_flac(root: &Path, folder: &str, tag: impl FnOnce(&mut TagFile)) -> Str
     file.set_title(Some("Teardrop"));
     file.set_performers(&["Massive Attack".to_string()]);
     tag(&mut file);
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
     path.to_string_lossy().into_owned()
 }
 
@@ -432,7 +432,7 @@ async fn staged_upload_ignores_its_own_tags_as_evidence() {
         file.set_title(Some("Some Channel - Song"));
         file.set_album(Some("Some Channel"));
         file.set_performers(&["Some Channel".to_string()]);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
         path.to_string_lossy().into_owned()
     });
 
@@ -953,7 +953,7 @@ async fn joining_an_album_folder_carries_the_albums_own_grouping_values() {
         file.set_album_artists(&["Massive Attack".to_string()]);
         set_vorbis(&mut file, "MUSICBRAINZ_ALBUMID", THEIRS);
         set_vorbis(&mut file, "RELEASEDATE", "2006-03-27");
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     let root = tagging.root().to_path_buf();
     tagging.harness.backend.land(move |song, _| {
@@ -1000,7 +1000,7 @@ fn sibling_in(root: &Path, relative: &str, album: &str, discs: Option<(u32, u32)
         "99999999-8888-4777-8666-555555555555",
     );
     set_vorbis(&mut file, "RELEASEDATE", "2006-03-27");
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
     path.to_string_lossy().into_owned()
 }
 
@@ -1444,7 +1444,7 @@ async fn write_album_gain_writes_the_album_values_into_every_measured_file() {
     context.set_loudness(&a, Some(la));
     context.set_loudness(&b, Some(lb));
 
-    harness.service.write_album_gain(&context, "Mezzanine");
+    harness.service.write_album_gain(&context, "Mezzanine").await;
 
     let expected = ReplayGainTags::for_album(&[Some(la), Some(lb)]).expect("an album gain");
     assert_eq!(vorbis(&a, "REPLAYGAIN_ALBUM_GAIN"), Some(expected.gain_text()));

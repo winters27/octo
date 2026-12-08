@@ -24,12 +24,12 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
-use super::NavidromeSongPathResolver;
 use super::notice_queue::NoticeQueue;
 use super::quality_upgrade_worker::compare_ordinal;
 use crate::services::framework::http::{HttpAnswer, parse_json};
 use crate::services::health::IHealthFields;
 use crate::services::health::library_health;
+use crate::services::library::library_api::LibraryApi;
 use crate::services::subsonic::NavidromeIdentityService;
 
 /// One library row, as much of it as telling copies apart needs.
@@ -237,7 +237,7 @@ pub struct DuplicateScanWorker {
     http: reqwest::Client,
     /// The Subsonic, library action and Soulseek settings, read at use.
     settings: Arc<SettingsStore>,
-    resolver: Option<Arc<NavidromeSongPathResolver>>,
+    resolver: Option<Arc<dyn LibraryApi>>,
     spectrum: Option<Arc<SpectrumAnalyzer>>,
     /// One stored request, a second absorbed.
     #[allow(
@@ -279,7 +279,7 @@ impl DuplicateScanWorker {
         identity: NavidromeIdentityService,
         http: reqwest::Client,
         settings: Arc<SettingsStore>,
-        resolver: Option<Arc<NavidromeSongPathResolver>>,
+        resolver: Option<Arc<dyn LibraryApi>>,
         spectrum: Option<Arc<SpectrumAnalyzer>>,
     ) -> Self {
         DuplicateScanWorker {

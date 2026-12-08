@@ -34,7 +34,7 @@ fn song(dir: &std::path::Path, name: &str, cover: Option<&[u8]>) -> String {
     if let Some(cover) = cover {
         let mut file = TagFile::open(&path).expect("opens");
         file.set_pictures(&[TagPicture::front_cover(cover.to_vec(), "image/jpeg")]);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     path
 }
@@ -194,7 +194,7 @@ async fn a_changed_file_is_read_again() {
 
     let mut file = TagFile::open(&path).expect("opens");
     file.set_pictures(&[TagPicture::front_cover(cover_at(80), "image/jpeg")]);
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
     std::fs::File::options()
         .write(true)
         .open(&path)

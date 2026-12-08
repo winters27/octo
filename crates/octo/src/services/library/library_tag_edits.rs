@@ -16,12 +16,13 @@ use octo_media::tags::credit_names::{self, NamedField, StrayAlbumArtists};
 use octo_media::tags::field_names::{self, FieldName};
 use octo_media::tags::kept_identity::{KeptIdentity, KeptIdentityTags};
 use octo_media::tags::tag_writer_extras::{self as extras, TagFields};
-use octo_media::tags::{FRONT_COVER, TagError, TagFile, TagPicture};
+use octo_media::tags::{FRONT_COVER, TagCommitter, TagError, TagFile, TagPicture};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use tracing::warn;
 
+use crate::services::gate::tag_commit::GatedTagCommitter;
 use crate::services::gate::{GatedFsError, PassSet, RootFileError, gated_fs};
 use crate::services::state_file::{self, null_as_default};
 
@@ -378,13 +379,20 @@ fn apply_changes(file: &mut TagFile, changes: &IndexMap<String, Option<String>>)
 }
 
 /// Writes the changes that differ from what the file holds. Check them with [`invalid`] first.
-pub fn write(path: &Path, changes: &IndexMap<String, Option<String>>) -> TagEditResult {
+pub fn write(
+    tags: &dyn TagCommitter,
+    path: &Path,
+    changes: &IndexMap<String, Option<String>>,
+) -> TagEditResult {
     let run = || -> Result<TagEditResult, TagError> {
         let mut file = TagFile::open(path)?;
         match apply_changes(&mut file, changes) {
             AppliedChanges::Same(before) => Ok(TagEditResult::same(before)),
             AppliedChanges::Changed { before, after } => {
-                file.save()?;
+                tags.commit(path, &mut |file| {
+                    apply_changes(file, changes);
+                    Ok(())
+                })?;
                 Ok(TagEditResult::done(before, after))
             }
         }
@@ -400,7 +408,7 @@ pub fn write_with_pass(
     path: &Path,
     changes: &IndexMap<String, Option<String>>,
 ) -> Result<TagEditResult, GatedFsError> {
-    let mut handle = match gated_fs::open_read_write(passes, path) {
+    let mut handle = match gated_fs::open_read(passes, path) {
         Ok(handle) => handle,
         Err(err)
             if err.is_stale()
@@ -423,13 +431,18 @@ pub fn write_with_pass(
     };
     match apply_changes(&mut file, changes) {
         AppliedChanges::Same(before) => Ok(TagEditResult::same(before)),
-        AppliedChanges::Changed { before, after } => match file.save_to_handle(&mut handle) {
-            Ok(()) => Ok(TagEditResult::done(before, after)),
-            Err(error) => {
-                warn!("Could not change the tags of {}: {error}", path.display());
-                Ok(TagEditResult::failed(error.to_string()))
+        AppliedChanges::Changed { before, after } => {
+            match GatedTagCommitter::new(passes).commit(path, &mut |file| {
+                apply_changes(file, changes);
+                Ok(())
+            }) {
+                Ok(()) => Ok(TagEditResult::done(before, after)),
+                Err(error) => {
+                    warn!("Could not change the tags of {}: {error}", path.display());
+                    Ok(TagEditResult::failed(error.to_string()))
+                }
             }
-        },
+        }
     }
 }
 
@@ -513,6 +526,7 @@ pub fn read_identity(file: &mut TagFile, field: &str) -> Option<String> {
 /// target keeps its own title, track and disc. `lead_album_artist` is the album artist Navidrome
 /// shows for the lead, used only when its file names none, so the target hashes to the same album.
 pub fn join_album(
+    tags: &dyn TagCommitter,
     target_path: &Path,
     lead_path: &Path,
     lead_album_artist: Option<&str>,
@@ -562,24 +576,30 @@ pub fn join_album(
         if same_album && same_year {
             return Ok(TagEditResult::same(before));
         }
-        if !same_album {
-            KeptIdentityTags::apply(target_path, &joined)?;
-        }
-        if !same_year {
-            let mut file = TagFile::open(target_path)?;
-            file.set_year(lead_year);
-            file.save()?;
-        }
+        tags.commit(target_path, &mut |file| {
+            if !same_album {
+                KeptIdentityTags::apply_to_file(file, &joined);
+            }
+            if !same_year {
+                file.set_year(lead_year);
+            }
+            Ok(())
+        })?;
         Ok(TagEditResult::done(before, read(target_path)?))
     };
     run().unwrap_or_else(|error| TagEditResult::failed(why(&error)))
 }
 
 /// Puts back an album identity read before a [`join_album`], and its year.
-pub fn restore_album(path: &Path, identity: &KeptIdentity, year: Option<&str>) -> TagEditResult {
+pub fn restore_album(
+    tags: &dyn TagCommitter,
+    path: &Path,
+    identity: &KeptIdentity,
+    year: Option<&str>,
+) -> TagEditResult {
     let run = || -> Result<TagEditResult, String> {
         let before = read(path).map_err(|error| why(&error))?;
-        KeptIdentityTags::apply(path, identity).map_err(|error| why(&error))?;
+        KeptIdentityTags::apply(tags, path, identity).map_err(|error| why(&error))?;
         // A year that is not a whole number fails the edit.
         let year = match year {
             None => 0,
@@ -587,9 +607,11 @@ pub fn restore_album(path: &Path, identity: &KeptIdentity, year: Option<&str>) -
                 .parse::<u32>()
                 .map_err(|_| format!("The input string '{text}' was not in a correct format."))?,
         };
-        let mut file = TagFile::open(path).map_err(|error| why(&error))?;
-        file.set_year(year);
-        file.save().map_err(|error| why(&error))?;
+        tags.commit(path, &mut |file| {
+            file.set_year(year);
+            Ok(())
+        })
+        .map_err(|error| why(&error))?;
         let after = read(path).map_err(|error| why(&error))?;
         Ok(TagEditResult::done(before, after))
     };
@@ -667,19 +689,21 @@ pub fn reads_back(kind: &str, path: &Path, expected: Option<&TagValues>) -> bool
 
 /// Writes the explicit advisory (1 explicit, 2 clean, 0 neither), or takes it out when
 /// `advisory` is None. In place, like every edit here.
-pub fn set_advisory(path: &Path, advisory: Option<i32>) -> TagEditResult {
+pub fn set_advisory(tags: &dyn TagCommitter, path: &Path, advisory: Option<i32>) -> TagEditResult {
     let run = || -> Result<TagEditResult, TagError> {
-        let mut file = TagFile::open(path)?;
+        let file = TagFile::open(path)?;
         let was = read_advisory(&file);
         let now = advisory.map(|advisory| advisory.to_string());
         if was == now {
             return Ok(TagEditResult::same(advisory_only(was)));
         }
-        match advisory {
-            None => extras::clear_advisory(&mut file),
-            Some(_) => extras::set_advisory(&mut file, advisory),
-        }
-        file.save()?;
+        tags.commit(path, &mut |file| {
+            match advisory {
+                None => extras::clear_advisory(file),
+                Some(_) => extras::set_advisory(file, advisory),
+            }
+            Ok(())
+        })?;
         Ok(TagEditResult::done(advisory_only(was), advisory_only(now)))
     };
     run().unwrap_or_else(|error| TagEditResult::failed(why(&error)))
@@ -699,33 +723,37 @@ pub fn has_picture(path: &Path) -> bool {
 
 /// Puts a front cover inside a file that has no picture. A file that has one is left alone: this
 /// fills a gap, it never replaces what someone chose.
-pub fn add_cover(path: &Path, cover: &[u8]) -> TagEditResult {
+pub fn add_cover(tags: &dyn TagCommitter, path: &Path, cover: &[u8]) -> TagEditResult {
     let run = || -> Result<TagEditResult, TagError> {
-        let mut file = TagFile::open(path)?;
+        let file = TagFile::open(path)?;
         let before = read_file(&file);
         if !file.pictures().is_empty() {
             return Ok(TagEditResult::same(before));
         }
-        file.set_pictures(&[TagPicture::front_cover(
-            cover.to_vec(),
-            cover_image::mime_type(cover),
-        )]);
-        file.save()?;
+        tags.commit(path, &mut |file| {
+            file.set_pictures(&[TagPicture::front_cover(
+                cover.to_vec(),
+                cover_image::mime_type(cover),
+            )]);
+            Ok(())
+        })?;
         Ok(TagEditResult::done(before.clone(), before))
     };
     run().unwrap_or_else(|error| TagEditResult::failed(why(&error)))
 }
 
 /// Takes every picture out of a file, to undo [`add_cover`].
-pub fn remove_cover(path: &Path) -> TagEditResult {
+pub fn remove_cover(tags: &dyn TagCommitter, path: &Path) -> TagEditResult {
     let run = || -> Result<TagEditResult, TagError> {
-        let mut file = TagFile::open(path)?;
+        let file = TagFile::open(path)?;
         let before = read_file(&file);
         if file.pictures().is_empty() {
             return Ok(TagEditResult::same(before));
         }
-        file.set_pictures(&[]);
-        file.save()?;
+        tags.commit(path, &mut |file| {
+            file.set_pictures(&[]);
+            Ok(())
+        })?;
         Ok(TagEditResult::done(before.clone(), before))
     };
     run().unwrap_or_else(|error| TagEditResult::failed(why(&error)))

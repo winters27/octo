@@ -8,7 +8,7 @@ use tracing::{info, warn};
 
 use super::ImportList;
 use super::import_models::import_sources;
-use crate::services::library::NavidromePlaylistApi;
+use crate::services::library::library_api::LibraryApi;
 use crate::services::playlists::held_playlists::HeldSlot;
 use crate::services::subsonic::NavidromeIdentityService;
 
@@ -56,7 +56,7 @@ pub trait PlaylistNavidrome: Send + Sync {
 
 /// The real one: Navidrome's native API as the admin.
 pub struct NavidromePlaylists {
-    pub api: Arc<NavidromePlaylistApi>,
+    pub api: Arc<dyn LibraryApi>,
     pub identity: NavidromeIdentityService,
 }
 

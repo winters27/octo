@@ -141,7 +141,7 @@ async fn a_kept_held_file_lands_as_it_is_kept_by_you_with_no_recording_id_or_isr
         let mut tags = octo_media::tags::TagFile::open(&file).expect("the held file opens");
         octo_media::tags::tag_writer_extras::set_recording_id(&mut tags, "rec-started");
         tags.set_title(Some("Started (Its Peer's Name)"));
-        tags.save().expect("tagged as its peer tagged it");
+        tags.save_fixture().expect("tagged as its peer tagged it");
     }
     let second = held.path().join("second.flac");
     std::fs::write(&second, flac_of(180, "other", "other", "other", None)).expect("written");

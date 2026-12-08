@@ -151,7 +151,7 @@ fn track(path: &str, artist: &str, album: &str, title: &str, number: u32) {
     file.set_performers(&[artist.to_string()]);
     file.set_album_artists(&[artist.to_string()]);
     file.set_track(number);
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
     std::fs::File::options()
         .write(true)
         .open(path)

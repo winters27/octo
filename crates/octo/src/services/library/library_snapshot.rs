@@ -11,13 +11,13 @@ use tracing::{debug, warn};
 
 use super::album_ownership::LibraryAlbumIndex;
 use super::album_rule::AlbumLevel;
-use super::navidrome_playlist_api::NavidromePlaylistApi;
 use super::navidrome_song_walk::{
     PageSink, READER_RETRY_AFTER_DEEP, ReadAll, WalkStep, read_all_over, read_all_over_pages,
 };
 use super::quality_upgrade_worker::LibrarySongRow;
 use crate::services::family::library_index::row_full_path;
 use crate::services::family::{LibraryScope, ScopeResolver, ScopeView};
+use crate::services::library::library_api::LibraryApi;
 
 /// One page of the library, with how many rows Navidrome's page held; None when Navidrome could
 /// not be read. Tests answer from a list.
@@ -156,7 +156,7 @@ impl LibrarySnapshot {
     pub const RETRY_AFTER_DEEP: TimeDelta = READER_RETRY_AFTER_DEEP;
 
     /// The library read through Navidrome's native song list, as the admin.
-    pub fn new(navidrome: Arc<NavidromePlaylistApi>) -> Self {
+    pub fn new(navidrome: Arc<dyn LibraryApi>) -> Self {
         Self::with_reader(read_all_over(navidrome), Clock::system())
     }
 

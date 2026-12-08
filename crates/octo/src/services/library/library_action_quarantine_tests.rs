@@ -944,7 +944,7 @@ fn mp3_titled(path: &Path, title: &str, album: &str) {
     let mut file = TagFile::open(path).expect("an MP3");
     file.set_title(Some(title));
     file.set_album(Some(album));
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
 }
 
 /// A trashed MP3 and a note written the way builds before the song's words were kept wrote it.

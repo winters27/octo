@@ -449,6 +449,68 @@ impl FileStat {
     }
 }
 
+impl FileStat {
+    /// A stat from `std` metadata; a missing one reads as an absent file of size zero.
+    pub fn from_metadata(meta: Option<&fs::Metadata>) -> FileStat {
+        let Some(meta) = meta else {
+            return FileStat {
+                kind: EntryKind::Other,
+                size: 0,
+                mtime_ns: 0,
+                ctime_ns: 0,
+                mode: 0,
+                id: None,
+            };
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            FileStat {
+                kind: if meta.is_dir() {
+                    EntryKind::Dir
+                } else if meta.is_symlink() {
+                    EntryKind::Symlink
+                } else {
+                    EntryKind::File
+                },
+                size: meta.len(),
+                mtime_ns: meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
+                ctime_ns: meta.ctime() * 1_000_000_000 + meta.ctime_nsec(),
+                mode: meta.mode(),
+                id: Some(FileId {
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                }),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos() as i64);
+            FileStat {
+                kind: if meta.is_dir() {
+                    EntryKind::Dir
+                } else {
+                    EntryKind::File
+                },
+                size: meta.len(),
+                mtime_ns,
+                ctime_ns: mtime_ns,
+                mode: 0,
+                id: None,
+            }
+        }
+    }
+
+    /// `found` when there is one, else this stat.
+    pub fn with_stat_from(self, found: Option<FileStat>) -> FileStat {
+        found.unwrap_or(self)
+    }
+}
+
 /// One entry returned by `read_dir`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirEntryInfo {
@@ -463,6 +525,8 @@ pub enum OpenMode {
     ReadWrite,
     CreateTrunc,
     CreateNew,
+    /// `O_CREAT | O_EXCL` opened read-write.
+    CreateNewReadWrite,
 }
 
 /// A resolved path handed to `FileOps`: either relative to a proven `RootDir` handle, or an
@@ -1337,6 +1401,7 @@ pub struct CommittedPass {
     ops: Arc<dyn FileOps>,
     violations: Option<ViolationSink>,
     extra_unrooted: Vec<PathBuf>,
+    hooks: Option<Arc<WriteHooks>>,
 }
 
 impl fmt::Debug for CommittedPass {
@@ -1371,6 +1436,7 @@ pub struct PassSet {
     extra_unrooted: Vec<PathBuf>,
     ops: Arc<dyn FileOps>,
     violations: Option<ViolationSink>,
+    hooks: Option<Arc<WriteHooks>>,
 }
 
 impl fmt::Debug for PassSet {
@@ -1404,7 +1470,14 @@ impl PassSet {
             extra_unrooted: Vec::new(),
             ops: Arc::new(RealFileOps),
             violations: None,
+            hooks: None,
         }
+    }
+
+    /// Attaches the music write hooks every operation through this pass set reports to.
+    pub(in crate::services::gate) fn with_write_hooks(mut self, hooks: Option<Arc<WriteHooks>>) -> Self {
+        self.hooks = hooks;
+        self
     }
 
     /// Builds an empty `PassSet` knowing `roots`. Private to `services::gate`.
@@ -1481,6 +1554,7 @@ impl PassSet {
             extra_unrooted: self.extra_unrooted.clone(),
             ops: Arc::clone(&self.ops),
             violations: self.violations.clone(),
+            hooks: self.hooks.clone(),
         }
     }
 
@@ -1505,6 +1579,7 @@ impl PassSet {
             extra_unrooted: self.extra_unrooted.clone(),
             ops: Arc::clone(&self.ops),
             violations: self.violations.clone(),
+            hooks: self.hooks.clone(),
         }
     }
 
@@ -1593,6 +1668,81 @@ pub trait GateAccess: private::Sealed {
     fn is_target_declared(&self, target: Target) -> bool;
     #[doc(hidden)]
     fn extra_unrooted_prefixes(&self) -> &[PathBuf];
+    /// Where music writes are reported, and the tag funnel's setup. None outside a pass set.
+    #[doc(hidden)]
+    fn write_hooks(&self) -> Option<&Arc<WriteHooks>> {
+        None
+    }
+}
+
+/// One change to a file or folder on a music, member or pool root, with the absolute path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MusicEvent {
+    /// A handle opened to write was closed; `stat` is the file as it was closed.
+    Wrote {
+        path: PathBuf,
+        stat: FileStat,
+    },
+    /// A file or folder was made.
+    Created {
+        path: PathBuf,
+        stat: Option<FileStat>,
+    },
+    Moved {
+        from: PathBuf,
+        to: PathBuf,
+        stat: Option<FileStat>,
+    },
+    Linked {
+        path: PathBuf,
+    },
+    Removed {
+        path: PathBuf,
+        dir: bool,
+    },
+    /// Only the modification time changed.
+    Touched {
+        path: PathBuf,
+    },
+}
+
+/// Takes the reports of music writes. Implementations return at once and never fail.
+pub trait MusicReports: Send + Sync {
+    fn report(&self, event: MusicEvent);
+}
+
+pub type MusicSink = Arc<dyn MusicReports>;
+
+/// What a pass set carries for music writes: the sink, and the tag funnel's setup.
+pub struct WriteHooks {
+    pub sink: MusicSink,
+    pub tags: Option<Arc<crate::services::gate::tag_commit::TagCommitEnv>>,
+}
+
+impl fmt::Debug for WriteHooks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WriteHooks")
+            .field("tags", &self.tags.is_some())
+            .finish()
+    }
+}
+
+fn report_at<A: GateAccess + ?Sized>(access: &A, event: impl FnOnce() -> Option<MusicEvent>) {
+    if let Some(hooks) = access.write_hooks()
+        && let Some(event) = event()
+    {
+        hooks.sink.report(event);
+    }
+}
+
+impl MadeLocation {
+    /// The absolute path of a location inside a gated root; None for unrooted paths.
+    fn rooted_abs(&self) -> Option<PathBuf> {
+        match self {
+            MadeLocation::Rooted { root, rel, .. } => Some(root.join(rel)),
+            MadeLocation::Unrooted { .. } => None,
+        }
+    }
 }
 
 /// Sealed marker trait implemented only by `GatePass` and `PassSet` (never `CommittedPass`) for
@@ -1685,6 +1835,10 @@ impl GateAccess for PassSet {
     fn extra_unrooted_prefixes(&self) -> &[PathBuf] {
         &self.extra_unrooted
     }
+
+    fn write_hooks(&self) -> Option<&Arc<WriteHooks>> {
+        self.hooks.as_ref()
+    }
 }
 
 impl CreateAccess for PassSet {}
@@ -1727,6 +1881,10 @@ impl GateAccess for CommittedPass {
 
     fn extra_unrooted_prefixes(&self) -> &[PathBuf] {
         &self.extra_unrooted
+    }
+
+    fn write_hooks(&self) -> Option<&Arc<WriteHooks>> {
+        self.hooks.as_ref()
     }
 }
 
@@ -1987,12 +2145,275 @@ fn build_committed_pass<A: CreateAccess + ?Sized>(
             ops: Arc::clone(access.file_ops()),
             violations: access.violation_sink().cloned(),
             extra_unrooted: access.extra_unrooted_prefixes().to_vec(),
+            hooks: access.write_hooks().cloned(),
         }),
         MadeLocation::Unrooted { path } => Err(GatedFsError::UnrootedRefused {
             path: path.clone(),
             reason: "commit move destination must lie inside a gated root",
         }),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Music file handles
+// ---------------------------------------------------------------------------
+
+/// An open file on a gated root (or an allowlisted unrooted path). A handle opened to write
+/// reports its final stat to the pass set's sink when it is dropped or closed.
+pub struct MusicFile {
+    file: fs::File,
+    report: Option<(MusicSink, PathBuf)>,
+    staged: bool,
+}
+
+impl fmt::Debug for MusicFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MusicFile")
+            .field("file", &self.file)
+            .field("reports_to", &self.report.as_ref().map(|(_, path)| path))
+            .field("staged", &self.staged)
+            .finish()
+    }
+}
+
+impl MusicFile {
+    fn new<A: GateAccess + ?Sized>(access: &A, loc: &MadeLocation, file: fs::File, writes: bool) -> Self {
+        let report = if writes {
+            access
+                .write_hooks()
+                .zip(loc.rooted_abs())
+                .map(|(hooks, abs)| (Arc::clone(&hooks.sink), abs))
+        } else {
+            None
+        };
+        let staged = loc.rooted_abs().is_some_and(|abs| is_octo_staged(&abs));
+        Self { file, report, staged }
+    }
+
+    /// Syncs data and metadata and answers the file's stat as it is now.
+    pub fn sync_and_stat(&self) -> io::Result<FileStat> {
+        self.file.sync_all()?;
+        Ok(stat_of_handle(&self.file))
+    }
+
+    /// Closes the handle, reporting its final stat, and answers that stat.
+    pub fn close(mut self) -> io::Result<FileStat> {
+        let stat = stat_of_handle(&self.file);
+        if let Some((sink, path)) = self.report.take() {
+            sink.report(MusicEvent::Wrote { path, stat });
+        }
+        Ok(stat)
+    }
+
+    /// The plain file, for a caller that hands it to an API taking `std::fs::File`. The write
+    /// report is sent now, with the stat as it is now.
+    pub fn into_std(mut self) -> fs::File {
+        if let Some((sink, path)) = self.report.take() {
+            sink.report(MusicEvent::Wrote {
+                path,
+                stat: stat_of_handle(&self.file),
+            });
+        }
+        let file = self.file.try_clone().expect("duplicate a handle Octo holds open");
+        drop(self);
+        file
+    }
+
+    /// This handle as a target tag saves may write through, when its path is one of Octo's own
+    /// staged copies (a name or folder starting with `.octo-`).
+    pub fn into_staged(self) -> Result<StagedCopy, Self> {
+        if self.staged {
+            Ok(StagedCopy(self))
+        } else {
+            Err(self)
+        }
+    }
+}
+
+impl Drop for MusicFile {
+    fn drop(&mut self) {
+        if let Some((sink, path)) = self.report.take() {
+            sink.report(MusicEvent::Wrote {
+                path,
+                stat: stat_of_handle(&self.file),
+            });
+        }
+    }
+}
+
+impl std::ops::Deref for MusicFile {
+    type Target = fs::File;
+    fn deref(&self) -> &fs::File {
+        &self.file
+    }
+}
+
+impl io::Read for MusicFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.file.read(buf)
+    }
+}
+
+impl io::Write for MusicFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.file.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl io::Seek for MusicFile {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        self.file.seek(pos)
+    }
+}
+
+impl octo_media::tags::Truncate for MusicFile {
+    fn truncate(&mut self, new_len: u64) -> io::Result<()> {
+        self.file.set_len(new_len)
+    }
+}
+
+impl octo_media::tags::Length for MusicFile {
+    fn len(&self) -> io::Result<u64> {
+        self.file.metadata().map(|m| m.len())
+    }
+}
+
+/// One of Octo's own staged copies, open read-write: the only kind of music handle a tag save
+/// may write through.
+#[derive(Debug)]
+pub struct StagedCopy(MusicFile);
+
+impl StagedCopy {
+    pub fn into_music_file(self) -> MusicFile {
+        self.0
+    }
+    pub fn file(&self) -> &MusicFile {
+        &self.0
+    }
+}
+
+impl io::Read for StagedCopy {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+impl io::Write for StagedCopy {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+impl io::Seek for StagedCopy {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        self.0.seek(pos)
+    }
+}
+impl octo_media::tags::Truncate for StagedCopy {
+    fn truncate(&mut self, new_len: u64) -> io::Result<()> {
+        octo_media::tags::Truncate::truncate(&mut self.0, new_len)
+    }
+}
+impl octo_media::tags::Length for StagedCopy {
+    fn len(&self) -> io::Result<u64> {
+        octo_media::tags::Length::len(&self.0)
+    }
+}
+impl octo_media::tags::SaveTarget for StagedCopy {}
+
+/// Whether `abs` names one of Octo's own staged files: its name or a folder above it starts with
+/// `.octo-`.
+pub fn is_octo_staged(abs: &Path) -> bool {
+    abs.components().any(|part| match part {
+        Component::Normal(name) => name.to_string_lossy().starts_with(".octo-"),
+        _ => false,
+    })
+}
+
+fn stat_of_handle(file: &fs::File) -> FileStat {
+    let meta = file.metadata().ok();
+    FileStat::from_metadata(meta.as_ref())
+}
+
+/// How [`copy_for_edit`] made its copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyKind {
+    /// The filesystem shares the blocks (`FICLONE`).
+    Reflink,
+    /// The bytes were streamed in 64 KiB pieces.
+    Streamed,
+}
+
+/// Copies `from` to the new staged file `to` (its name starts with `.octo-edit-`), by reflink
+/// where the filesystem has it and otherwise by a 64 KiB streaming copy, and answers the copy
+/// open read-write.
+pub fn copy_for_edit<A: GateAccess + ?Sized>(
+    access: &A,
+    from: impl AsRef<Path>,
+    to: impl AsRef<Path>,
+) -> Result<(StagedCopy, CopyKind), GatedFsError> {
+    let from_loc = resolve_location(access, from.as_ref())?;
+    let to_loc = resolve_location(access, to.as_ref())?;
+    let ops = access.file_ops();
+    let mut reader = ops
+        .open_at(from_loc.as_op_path(), OpenMode::Read)
+        .map_err(|err| from_loc.map_err("edit_copy_open_src", err))?;
+    let writer = ops
+        .open_at(to_loc.as_op_path(), OpenMode::CreateNewReadWrite)
+        .map_err(|err| to_loc.map_err("edit_copy_open_dst", err))?;
+    #[cfg(unix)]
+    let cloned = unix::reflink(&reader, &writer);
+    #[cfg(not(unix))]
+    let cloned = portable::reflink(&reader, &writer);
+    let kind = if cloned {
+        CopyKind::Reflink
+    } else {
+        let mut writer_ref = &writer;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = match io::Read::read(&mut reader, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    let _ = ops.unlink_at(to_loc.as_op_path());
+                    return Err(to_loc.map_err("edit_copy", OpError::from_io(e)));
+                }
+            };
+            if let Err(e) = io::Write::write_all(&mut writer_ref, &buf[..n]) {
+                let _ = ops.unlink_at(to_loc.as_op_path());
+                return Err(to_loc.map_err("edit_copy", OpError::from_io(e)));
+            }
+        }
+        CopyKind::Streamed
+    };
+    let file = MusicFile::new(access, &to_loc, writer, false);
+    match file.into_staged() {
+        Ok(staged) => Ok((staged, kind)),
+        Err(_) => {
+            let _ = ops.unlink_at(to_loc.as_op_path());
+            Err(GatedFsError::UnrootedRefused {
+                path: to.as_ref().to_path_buf(),
+                reason: "an edit copy must be one of Octo's staged names",
+            })
+        }
+    }
+}
+
+/// Opens one of Octo's own staged files read-write as a save target. Refused for any other path.
+pub fn open_staged<A: GateAccess + ?Sized>(
+    access: &A,
+    path: impl AsRef<Path>,
+) -> Result<StagedCopy, GatedFsError> {
+    let file = open_read_write(access, path.as_ref())?;
+    file.into_staged().map_err(|_| GatedFsError::UnrootedRefused {
+        path: path.as_ref().to_path_buf(),
+        reason: "only Octo's staged copies are saved through directly",
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2014,6 +2435,7 @@ pub fn rename<A: GateAccess + ?Sized>(
         .unwrap_or(false);
     ops.rename_at(from_loc.as_op_path(), to_loc.as_op_path())
         .map_err(|err| map_two_path_err("rename", &from_loc, &to_loc, err))?;
+    report_moved(access, &from_loc, &to_loc);
     let from_rel = match &from_loc {
         MadeLocation::Rooted { rel, .. } => rel.clone(),
         MadeLocation::Unrooted { path } => path.clone(),
@@ -2024,6 +2446,23 @@ pub fn rename<A: GateAccess + ?Sized>(
         MadeKind::Moved { from_rel, is_dir },
         ops,
     ))
+}
+
+fn report_moved<A: GateAccess + ?Sized>(access: &A, from: &MadeLocation, to: &MadeLocation) {
+    report_at(access, || {
+        let to_abs = to.rooted_abs();
+        let from_abs = from.rooted_abs();
+        let stat = access.file_ops().lstat_at(to.as_op_path()).ok();
+        match (from_abs, to_abs) {
+            (Some(from), Some(to)) => Some(MusicEvent::Moved { from, to, stat }),
+            (None, Some(to)) => Some(MusicEvent::Created { path: to, stat }),
+            (Some(from), None) => Some(MusicEvent::Removed {
+                path: from,
+                dir: false,
+            }),
+            (None, None) => None,
+        }
+    });
 }
 
 /// Performs a placement or reveal commit rename and returns both the receipt and a
@@ -2043,6 +2482,7 @@ pub fn commit_rename<A: CreateAccess + ?Sized>(
         .unwrap_or(false);
     ops.rename_at(from_loc.as_op_path(), to_loc.as_op_path())
         .map_err(|err| map_two_path_err("commit_rename", &from_loc, &to_loc, err))?;
+    report_moved(access, &from_loc, &to_loc);
     let from_rel = match &from_loc {
         MadeLocation::Rooted { rel, .. } => rel.clone(),
         MadeLocation::Unrooted { path } => path.clone(),
@@ -2062,6 +2502,9 @@ pub fn hard_link<A: GateAccess + ?Sized>(
     let ops = access.file_ops();
     ops.link_at(from_loc.as_op_path(), to_loc.as_op_path())
         .map_err(|err| map_two_path_err("hard_link", &from_loc, &to_loc, err))?;
+    report_at(access, || {
+        to_loc.rooted_abs().map(|path| MusicEvent::Linked { path })
+    });
     Ok(make_receipt(to_loc, None, MadeKind::Link, ops))
 }
 
@@ -2077,6 +2520,9 @@ pub fn commit_hard_link<A: CreateAccess + ?Sized>(
     let ops = access.file_ops();
     ops.link_at(from_loc.as_op_path(), to_loc.as_op_path())
         .map_err(|err| map_two_path_err("commit_hard_link", &from_loc, &to_loc, err))?;
+    report_at(access, || {
+        to_loc.rooted_abs().map(|path| MusicEvent::Linked { path })
+    });
     let made = make_receipt(to_loc, None, MadeKind::Link, ops);
     Ok((made, committed))
 }
@@ -2112,6 +2558,12 @@ pub fn copy<A: GateAccess + ?Sized>(
         .map_err(|err| to_loc.map_err("copy_open_dst", err))?;
     match io::copy(&mut reader, &mut writer) {
         Ok(bytes) => {
+            report_at(access, || {
+                to_loc.rooted_abs().map(|path| MusicEvent::Wrote {
+                    path,
+                    stat: FileStat::from_metadata(writer.metadata().ok().as_ref()),
+                })
+            });
             let made = make_receipt(to_loc, None, MadeKind::File, ops);
             Ok((bytes, made))
         }
@@ -2248,7 +2700,11 @@ pub fn set_modified<A: GateAccess + ?Sized>(
     access
         .file_ops()
         .set_modified_at(loc.as_op_path(), time)
-        .map_err(|err| loc.map_err("set_modified", err))
+        .map_err(|err| loc.map_err("set_modified", err))?;
+    report_at(access, || {
+        loc.rooted_abs().map(|path| MusicEvent::Touched { path })
+    });
+    Ok(())
 }
 
 /// Creates or truncates a file through its pass's handle and returns the open file plus its
@@ -2256,12 +2712,13 @@ pub fn set_modified<A: GateAccess + ?Sized>(
 pub fn create<A: GateAccess + ?Sized>(
     access: &A,
     path: impl AsRef<Path>,
-) -> Result<(fs::File, Made), GatedFsError> {
+) -> Result<(MusicFile, Made), GatedFsError> {
     let loc = resolve_location(access, path.as_ref())?;
     let ops = access.file_ops();
     let file = ops
         .open_at(loc.as_op_path(), OpenMode::CreateTrunc)
         .map_err(|err| loc.map_err("create", err))?;
+    let file = MusicFile::new(access, &loc, file, true);
     Ok((file, make_receipt(loc, None, MadeKind::File, ops)))
 }
 
@@ -2269,12 +2726,13 @@ pub fn create<A: GateAccess + ?Sized>(
 pub fn create_new<A: GateAccess + ?Sized>(
     access: &A,
     path: impl AsRef<Path>,
-) -> Result<(fs::File, Made), GatedFsError> {
+) -> Result<(MusicFile, Made), GatedFsError> {
     let loc = resolve_location(access, path.as_ref())?;
     let ops = access.file_ops();
     let file = ops
         .open_at(loc.as_op_path(), OpenMode::CreateNew)
         .map_err(|err| loc.map_err("create_new", err))?;
+    let file = MusicFile::new(access, &loc, file, true);
     Ok((file, make_receipt(loc, None, MadeKind::File, ops)))
 }
 
@@ -2292,6 +2750,12 @@ pub fn write<A: GateAccess + ?Sized>(
     if let Err(io_err) = file.write_all(contents) {
         return Err(loc.map_err("write", OpError::from_io(io_err)));
     }
+    report_at(access, || {
+        loc.rooted_abs().map(|path| MusicEvent::Wrote {
+            path,
+            stat: FileStat::from_metadata(file.metadata().ok().as_ref()),
+        })
+    });
     Ok(make_receipt(loc, None, MadeKind::File, ops))
 }
 
@@ -2341,6 +2805,12 @@ pub fn write_atomic<A: GateAccess + ?Sized>(
 
     ops.rename_at(tmp_loc.as_op_path(), dst_loc.as_op_path())
         .map_err(|err| map_two_path_err("write_atomic_rename", &tmp_loc, &dst_loc, err))?;
+    report_at(access, || {
+        dst_loc.rooted_abs().map(|path| MusicEvent::Wrote {
+            path,
+            stat: FileStat::from_metadata(None).with_stat_from(ops.stat_at(dst_loc.as_op_path()).ok()),
+        })
+    });
 
     if let Some(parent) = target_path.parent()
         && !parent.as_os_str().is_empty()
@@ -2369,7 +2839,12 @@ pub fn remove_file<A: GateAccess + ?Sized>(access: &A, path: impl AsRef<Path>) -
     access
         .file_ops()
         .unlink_at(loc.as_op_path())
-        .map_err(|err| loc.map_err("remove_file", err))
+        .map_err(|err| loc.map_err("remove_file", err))?;
+    report_at(access, || {
+        loc.rooted_abs()
+            .map(|path| MusicEvent::Removed { path, dir: false })
+    });
+    Ok(())
 }
 
 /// Removes an empty directory through its pass's handle.
@@ -2378,7 +2853,12 @@ pub fn remove_dir<A: GateAccess + ?Sized>(access: &A, path: impl AsRef<Path>) ->
     access
         .file_ops()
         .rmdir_at(loc.as_op_path())
-        .map_err(|err| loc.map_err("remove_dir", err))
+        .map_err(|err| loc.map_err("remove_dir", err))?;
+    report_at(access, || {
+        loc.rooted_abs()
+            .map(|path| MusicEvent::Removed { path, dir: true })
+    });
+    Ok(())
 }
 
 /// Recursively removes a directory tree through its pass's handle (without following symlinks).
@@ -2390,7 +2870,12 @@ pub fn remove_dir_all<A: GateAccess + ?Sized>(
     access
         .file_ops()
         .remove_dir_all_at(loc.as_op_path())
-        .map_err(|err| loc.map_err("remove_dir_all", err))
+        .map_err(|err| loc.map_err("remove_dir_all", err))?;
+    report_at(access, || {
+        loc.rooted_abs()
+            .map(|path| MusicEvent::Removed { path, dir: true })
+    });
+    Ok(())
 }
 
 /// Flushes directory entries at `path` to disk through its pass's handle.
@@ -2405,6 +2890,28 @@ pub fn sync_dir<A: GateAccess + ?Sized>(access: &A, path: impl AsRef<Path>) -> R
 // ---------------------------------------------------------------------------
 // Handle-based reads
 // ---------------------------------------------------------------------------
+
+/// How many names the file at `path` has.
+pub fn link_count<A: GateAccess + ?Sized>(access: &A, path: impl AsRef<Path>) -> Result<u64, GatedFsError> {
+    let loc = resolve_location(access, path.as_ref())?;
+    let file = access
+        .file_ops()
+        .open_at(loc.as_op_path(), OpenMode::Read)
+        .map_err(|err| loc.map_err("link_count_open", err))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file
+            .metadata()
+            .map_err(|err| loc.map_err("link_count", OpError::from_io(err)))?;
+        Ok(meta.nlink())
+    }
+    #[cfg(not(unix))]
+    {
+        drop(file);
+        Ok(1)
+    }
+}
 
 /// Opens `path` read-only through its pass's handle.
 pub fn open_read<A: GateAccess + ?Sized>(
@@ -2422,12 +2929,13 @@ pub fn open_read<A: GateAccess + ?Sized>(
 pub fn open_read_write<A: GateAccess + ?Sized>(
     access: &A,
     path: impl AsRef<Path>,
-) -> Result<fs::File, GatedFsError> {
+) -> Result<MusicFile, GatedFsError> {
     let loc = resolve_location(access, path.as_ref())?;
-    access
+    let file = access
         .file_ops()
         .open_at(loc.as_op_path(), OpenMode::ReadWrite)
-        .map_err(|err| loc.map_err("open_read_write", err))
+        .map_err(|err| loc.map_err("open_read_write", err))?;
+    Ok(MusicFile::new(access, &loc, file, true))
 }
 
 /// Reads the full bytes of `path` through its pass's handle.

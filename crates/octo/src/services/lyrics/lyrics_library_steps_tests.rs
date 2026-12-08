@@ -110,6 +110,8 @@ impl Library {
             },
             ..AppSettings::default()
         }));
+        // The gate's music root is this library, so Undo's gated restores find it open.
+        settings.set_raw("Library:DownloadPath", Some(&self.music.to_string_lossy()));
         let lyrics = Arc::new(LyricsService::new(
             vec![source.clone() as Arc<dyn ILyricsSource>],
             settings.clone(),
@@ -168,6 +170,76 @@ fn lrc(path: &Path) -> PathBuf {
 
 fn read(path: &Path) -> String {
     std::fs::read_to_string(path).expect("the file is there")
+}
+
+/// The worker of [`Library::worker_with`], in Octo mode: the song list is library.db's, and the
+/// Navidrome sign-in it still holds is never used.
+fn octo_worker(
+    library: &Library,
+    rig: &crate::services::library::navidrome_song_list::octo_fixture::OctoRig,
+) -> (Arc<LyricsLibraryWorker>, Arc<LyricsLibraryStore>) {
+    let source = AskingSource::new("kugou", |_| LyricsLookup::miss());
+    let lyrics = Arc::new(LyricsService::new(
+        vec![source as Arc<dyn ILyricsSource>],
+        rig.settings.clone(),
+    ));
+    let writer = Arc::new(LyricsSidecarWriter::with_tags(
+        lyrics,
+        rig.settings.clone(),
+        library.tags.clone(),
+    ));
+    let store = Arc::new(LyricsLibraryStore::new(None));
+    let music = library.music.to_string_lossy().into_owned();
+    let local: Arc<dyn crate::services::local::ILocalLibraryService> = rig.local();
+    let worker = LyricsLibraryWorker::new(
+        store.clone(),
+        writer,
+        rig.settings.clone(),
+        local,
+        move || music.clone(),
+        Arc::new(LyricsUndoJournal::new(None)),
+    )
+    .with_gap(Duration::ZERO)
+    .with_navidrome(
+        Arc::new(NavidromeIdentityService::new(
+            rig.settings.clone(),
+            reqwest::Client::new(),
+        )),
+        reqwest::Client::new(),
+    );
+    (Arc::new(worker), store)
+}
+
+#[tokio::test]
+async fn octo_mode_scan_reads_the_song_list_from_library_db_and_asks_no_navidrome() {
+    let library = Library::new();
+    // No tags the writer can read: only library.db knows who this song is.
+    library.song("01 Nameless.mp3", None, "Nameless", None);
+    let rig =
+        crate::services::library::navidrome_song_list::octo_fixture::OctoRig::at(Some(&library.music)).await;
+    rig.row(
+        "s-1",
+        "01 Nameless.mp3",
+        "Real Title",
+        "Real Artist",
+        "Real Album",
+        "",
+        "",
+    )
+    .await;
+    let (worker, store) = octo_worker(&library, &rig);
+
+    step(&worker, LyricsLibraryMode::Scan, None).await;
+
+    let run = store.current();
+    assert_eq!(run.status, LyricsLibraryStatus::Completed);
+    let rows: Vec<(&str, &str, &str)> = run
+        .rows
+        .iter()
+        .map(|row| (row.artist.as_str(), row.title.as_str(), row.has.as_str()))
+        .collect();
+    assert_eq!(rows, [("Real Artist", "Real Title", "none")]);
+    assert_eq!(rig.requests().await, 0, "Navidrome was not asked");
 }
 
 #[tokio::test]

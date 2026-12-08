@@ -37,13 +37,15 @@ fn fixture_path(name: &str) -> PathBuf {
 fn stored_read(name: &str) -> RawRead {
     let mut file = File::open(fixture_path(name)).expect("the fixture opens");
     let size = file.metadata().expect("the fixture stats").len();
-    let raw = RustExtractor::new(None)
+    let mut raw = RustExtractor::new(None)
         .extract(&mut file, &LibPath::from_text(name), size, &ParseBudget::new())
         .unwrap_or_else(|error| panic!("{name}: {error}"));
     let stored = raw.stored();
     assert!(!stored.raw_cut, "{name} fits the cap");
     let back =
         RawRead::from_stored(&stored.raw, stored.raw_lyrics.as_deref()).expect("a stored read reads back");
+    // Picture marks are never stored (`read_tests` checks that); the rest comes back whole.
+    raw.picture_marks = None;
     assert_eq!(back, raw, "{name} keeps its read through the store");
     back
 }

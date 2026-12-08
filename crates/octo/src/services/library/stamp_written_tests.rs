@@ -250,3 +250,62 @@ async fn stamp_with_pass_sets_time_through_pass_and_refuses_stale_pass() {
         .expect_err("stale pass refused");
     assert!(err.is_stale(), "{err:?}");
 }
+
+#[test]
+fn a_stamper_in_octo_mode_leaves_the_time_the_write_left() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = file(dir.path(), "a.flac", b"one");
+    let before = shown(&path);
+    let stamped =
+        Stamper::new(clock_at(40, 0))
+            .in_octo_mode(true)
+            .stamp(StampTarget::Path, &path, Some(moment(39, 0)));
+    assert!(
+        matches!(stamped, Stamped::Unstamped { size: 3, .. }),
+        "{stamped:?}"
+    );
+    assert_eq!(shown(&path), before, "the time is as the write left it");
+    let stamped = Stamper::new(clock_at(40, 0)).in_octo_mode(false).stamp(
+        StampTarget::Path,
+        &path,
+        Some(moment(39, 0)),
+    );
+    assert!(matches!(stamped, Stamped::At(_)), "{stamped:?}");
+}
+
+#[tokio::test]
+async fn stamp_with_pass_in_octo_mode_reads_the_file_through_the_pass_and_sets_nothing() {
+    use crate::services::gate::{TargetSet, TestGate};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let music = dir.path().join("music");
+    let pool = dir.path().join("pool");
+    std::fs::create_dir_all(&music).expect("music");
+    std::fs::create_dir_all(&pool).expect("pool");
+    let song = music.join("track.flac");
+    std::fs::write(&song, b"four").expect("write");
+    let gate = TestGate::new(&music, &pool);
+    let mut unlocked = gate.mint_unlocked();
+    let pass = match gate
+        .gate
+        .point_one(
+            &mut unlocked,
+            TargetSet::music_root(),
+            &crate::services::gate::GateCancel::none(),
+        )
+        .await
+    {
+        crate::services::gate::PointOneOutcome::Pass(p) => p.into_passes(),
+        other => panic!("expected fresh pass, got {other:?}"),
+    };
+    let before = time_of_with_pass(&pass, &song).expect("time_of");
+    let stamped = Stamper::new(clock_at(1_700_000_025, 0))
+        .in_octo_mode(true)
+        .stamp_with_pass(&pass, StampTarget::Path, &song, Some(moment(1_700_000_020, 0)))
+        .expect("read");
+    assert!(
+        matches!(stamped, Stamped::Unstamped { size: 4, .. }),
+        "{stamped:?}"
+    );
+    assert_eq!(time_of_with_pass(&pass, &song).expect("reread"), before);
+}

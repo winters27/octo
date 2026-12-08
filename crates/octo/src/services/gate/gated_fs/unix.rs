@@ -291,6 +291,10 @@ pub(super) fn open_at(path: OpPath<'_>, mode: OpenMode) -> Result<fs::File, OpEr
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | nofollow_mut,
             Mode::from_raw_mode(0o666),
         ),
+        OpenMode::CreateNewReadWrite => (
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | nofollow_mut,
+            Mode::from_raw_mode(0o666),
+        ),
     };
     let owned = openat(fd, rel, oflags, create_mode).map_err(map_err)?;
     Ok(fs::File::from(owned))
@@ -528,4 +532,17 @@ pub(super) fn sync_dir_at(path: OpPath<'_>) -> Result<(), OpError> {
     .map_err(map_err)?;
     let file = fs::File::from(dir_fd);
     file.sync_all().map_err(OpError::from_io)
+}
+
+/// Shares `src`'s blocks with the empty `dst` (`FICLONE`). False where the filesystem cannot.
+pub(super) fn reflink(src: &fs::File, dst: &fs::File) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        rustix::fs::ioctl_ficlone(dst, src).is_ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (src, dst);
+        false
+    }
 }

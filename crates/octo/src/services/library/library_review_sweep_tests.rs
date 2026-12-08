@@ -17,9 +17,11 @@ use crate::services::fingerprint::preview_check::{Comparison, PreviewFacts};
 use crate::services::library::library_action_executor::{LibraryActionOutcome, LibraryActionRequest};
 use crate::services::library::library_action_journal::LibraryActionState;
 use crate::services::library::library_action_test_support::slash_root;
+use crate::services::library::library_api::NavidromeLibraryApi;
 use crate::services::library::navidrome_song_path_resolver::get_full_path;
 use crate::services::library::notice_playlist_worker::NoticePlaylistWorker;
 use crate::services::library::notice_queue::{NoticeEntry, NoticeState};
+use crate::services::library::{NavidromePlaylistApi, NavidromeSongPathResolver};
 use crate::services::local::{LocalSongMapping, ParsedExternalId, ParsedSongId};
 
 type Answer = Box<dyn Fn() -> VerificationResult + Send + Sync>;
@@ -324,7 +326,7 @@ impl Sweep {
         if let Some(isrc) = isrc {
             tag_writer_extras::set_text(&mut file, TagFields::ISRC, Some(isrc));
         }
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
         slash_root(&path)
     }
 
@@ -2557,18 +2559,18 @@ mod other_listeners {
             Arc::new(MemberCredentials::new(family.clone(), vault, settings.clone())),
         );
         let replacer = ExecutorSweepReplacer::new(
-            Arc::new(NavidromeSongPathResolver::new(
+            NavidromeLibraryApi::resolver_only(Arc::new(NavidromeSongPathResolver::new(
                 identity.clone(),
                 Arc::new(crate::services::local::test_support::FakeLocalLibrary::default()),
                 http.clone(),
                 settings.clone(),
-            )),
+            ))),
             executor(&settings, Extras::default()),
-            Arc::new(NavidromePlaylistApi::new(
+            NavidromeLibraryApi::playlists_only(Arc::new(NavidromePlaylistApi::new(
                 http.clone(),
                 identity.clone(),
                 settings.clone(),
-            )),
+            ))),
             Some(Arc::new(member_marks)),
             Arc::new(NavidromeOtherListeners::new(
                 Arc::new(NavidromeAdmin::new(identity, http, settings)),
@@ -2710,18 +2712,18 @@ mod other_listeners {
         let http = crate::services::http_client_factory::default_client();
         let identity = NavidromeIdentityService::new(settings.clone(), http.clone());
         ExecutorSweepReplacer::new(
-            Arc::new(NavidromeSongPathResolver::new(
+            NavidromeLibraryApi::resolver_only(Arc::new(NavidromeSongPathResolver::new(
                 identity.clone(),
                 Arc::new(crate::services::local::test_support::FakeLocalLibrary::default()),
                 http.clone(),
                 settings.clone(),
-            )),
+            ))),
             executor(&settings, extras),
-            Arc::new(NavidromePlaylistApi::new(
+            NavidromeLibraryApi::playlists_only(Arc::new(NavidromePlaylistApi::new(
                 http.clone(),
                 identity.clone(),
                 settings.clone(),
-            )),
+            ))),
             None,
             Arc::new(NavidromeOtherListeners::new(
                 Arc::new(NavidromeAdmin::new(identity, http, settings)),

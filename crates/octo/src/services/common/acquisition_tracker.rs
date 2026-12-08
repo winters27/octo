@@ -24,7 +24,7 @@ use tracing::{debug, info};
 
 use super::SoulseekHoldStore;
 use crate::services::framework::DotnetDictionary;
-use crate::services::library::NavidromeSongPathResolver;
+use crate::services::library::library_api::LibraryApi;
 use crate::services::local::ILocalLibraryService;
 use crate::services::subsonic::NavidromeIdentityService;
 
@@ -270,7 +270,7 @@ pub type LoggedAfterEndListener = Arc<dyn Fn(&str) + Send + Sync>;
 #[derive(Clone)]
 pub struct TrackerServices {
     pub identity: NavidromeIdentityService,
-    pub resolver: Arc<NavidromeSongPathResolver>,
+    pub resolver: Arc<dyn LibraryApi>,
     pub library: Arc<dyn ILocalLibraryService>,
 }
 

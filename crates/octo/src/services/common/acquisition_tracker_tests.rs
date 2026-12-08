@@ -809,7 +809,7 @@ fn tagged_flac(artist: &str, title: &str) -> (tempfile::TempDir, String) {
     let mut file = TagFile::open(&path).expect("opens");
     file.set_performers(&[artist.to_string()]);
     file.set_title(Some(title));
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
     (dir, path.to_string_lossy().into_owned())
 }
 

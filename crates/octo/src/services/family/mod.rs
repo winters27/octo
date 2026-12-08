@@ -27,6 +27,7 @@ pub mod navidrome_admin;
 pub mod octo_accounts;
 pub mod owner_privacy;
 pub mod passwords;
+pub mod people;
 pub mod personal_library;
 pub mod personal_marks;
 pub mod player_caps;

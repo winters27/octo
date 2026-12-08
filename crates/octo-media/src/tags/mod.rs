@@ -13,10 +13,12 @@ mod net_dictionary;
 mod xiph;
 
 pub mod audio_container;
+pub mod committer;
 pub mod credit_names;
 pub mod field_names;
 pub mod kept_identity;
 pub mod release_fact_tags;
+pub mod save_target;
 pub mod song_tags;
 pub mod tag_file;
 pub mod tag_writer_extras;
@@ -28,11 +30,19 @@ mod fixture_tests;
 #[cfg(test)]
 mod kept_identity_tests;
 #[cfg(test)]
+mod save_target_tests;
+#[cfg(test)]
 mod tag_writer_extras_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
 
+#[cfg(any(test, feature = "fixtures"))]
+pub use committer::FixtureCommitter;
+pub use committer::TagCommitter;
 pub use kept_identity::{KeptIdentity, KeptIdentityTags};
+#[cfg(any(test, feature = "fixtures"))]
+pub use save_target::FixtureTarget;
+pub use save_target::{Length, SaveTarget, Truncate};
 pub use song_tags::{
     GenreWrite, embed_cover, front_cover, read_lyrics, write_album_facts, write_album_gain, write_lyrics,
     write_song,

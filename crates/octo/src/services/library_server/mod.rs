@@ -8,12 +8,15 @@
 //! external Navidrome URL.
 
 pub mod cover;
+pub mod in_process;
 pub mod lyrics;
 pub mod media;
 pub mod query;
 pub mod response;
 pub mod transcode;
 
+#[cfg(test)]
+mod in_process_tests;
 #[cfg(test)]
 mod tests;
 

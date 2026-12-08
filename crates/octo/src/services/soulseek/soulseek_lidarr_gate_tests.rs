@@ -55,7 +55,7 @@ fn tagged_by_lidarr(master: &str, answer: &str, recording: &str) -> Vec<u8> {
     std::fs::write(&path, named_flac("started", master, answer, None)).expect("written");
     let mut file = octo_media::tags::TagFile::open(&path).expect("the FLAC opens");
     octo_media::tags::tag_writer_extras::set_recording_id(&mut file, recording);
-    file.save().expect("the tag is saved");
+    file.save_fixture().expect("the tag is saved");
     std::fs::read(&path).expect("the tagged file")
 }
 

@@ -111,7 +111,7 @@ fn compilation_peer(dir: &Path, format: &str) -> PathBuf {
         plant(&mut file, name, &[value]);
     }
     extras::set_compilation(&mut file, true);
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
     path
 }
 
@@ -132,7 +132,7 @@ fn future_nostalgia() -> Song {
 fn tag(path: &Path, song: &Song) {
     let mut file = open(path);
     write_song(&mut file, song, &GenreWrite::Keep, false);
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
 }
 
 // ---- the download's tag body --------------------------------------------------------------
@@ -194,7 +194,7 @@ fn a_song_of_a_compilation_keeps_its_flag_and_one_by_various_artists_is_left_as_
         {
             let mut file = open(&path);
             extras::set_compilation(&mut file, true);
-            file.save().expect("saved");
+            file.save_fixture().expect("saved");
         }
         let song = Song {
             title: "Don't Start Now".into(),
@@ -220,7 +220,7 @@ fn a_field_octo_did_not_write_keeps_its_other_names() {
         let mut file = open(&path);
         plant(&mut file, "TRACK", &["3"]);
         plant(&mut file, "DISC", &["1"]);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     let song = Song {
         title: "T".into(),
@@ -252,7 +252,7 @@ fn other_names_of_every_written_field_go_from_each_container() {
             ] {
                 plant(&mut file, name, &[value]);
             }
-            file.save().expect("saved");
+            file.save_fixture().expect("saved");
         }
         let song = Song {
             title: "Don't Start Now".into(),
@@ -304,7 +304,7 @@ fn flac_with(dir: &Path, fields: &[(&str, &str)]) -> PathBuf {
     for (name, value) in fields {
         plant(&mut file, name, &[value]);
     }
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
     path
 }
 
@@ -361,7 +361,7 @@ fn strays_are_read_in_the_container_the_library_server_reads() {
             let mut file = open(&path);
             file.set_track(2);
             plant(&mut file, "TRACK", &["3"]);
-            file.save().expect("saved");
+            file.save_fixture().expect("saved");
         }
         let found = strays(&open(&path));
         assert_eq!(found.len(), 1, "{format}: {found:?}");
@@ -376,7 +376,7 @@ fn only_other_names_are_put_back() {
     let mut file = open(&path);
     let gone = drop_other_names(&mut file, &[&TRACK]);
     assert_eq!(gone.len(), 1);
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
     assert!(!names(&path).contains(&"track".to_string()));
 
     let mut file = open(&path);
@@ -389,7 +389,7 @@ fn only_other_names_are_put_back() {
         });
     }
     restore_fields(&mut file, &back);
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
     let file = open(&path);
     let xiph = file.xiph.as_ref().expect("a Vorbis comment");
     assert_eq!(xiph.field("TRACK"), ["3"]);
@@ -411,7 +411,7 @@ fn a_compilations_sort_name_credit_and_id_beside_another_album_artist_are_strays
             "MUSICBRAINZ_ALBUMARTISTID",
             &[credit_names::VARIOUS_ARTISTS_ID],
         );
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     let stray = StrayAlbumArtists::of(&open(&path)).expect("strays");
     assert!(!stray.copies);
@@ -427,11 +427,11 @@ fn a_compilations_sort_name_credit_and_id_beside_another_album_artist_are_strays
     // Taken off and put back, they are the same fields again.
     let mut file = open(&path);
     credit_names::remove_fields(&mut file, &stray.fields);
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
     assert!(StrayAlbumArtists::of(&open(&path)).is_none());
     let mut file = open(&path);
     credit_names::restore_fields(&mut file, &stray.fields);
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
     assert_eq!(StrayAlbumArtists::of(&open(&path)), Some(stray));
 }
 
@@ -444,7 +444,7 @@ fn the_album_artists_own_sort_name_is_no_stray() {
         file.set_album_artists(&strings(&["Dua Lipa"]));
         plant(&mut file, "ALBUMARTISTSORT", &["Lipa, Dua"]);
         plant(&mut file, "ALBUMARTIST_CREDIT", &["Dua Lipa"]);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     assert!(StrayAlbumArtists::of(&open(&path)).is_none());
 }

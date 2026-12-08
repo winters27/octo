@@ -984,6 +984,66 @@ async fn worker_with_people(
     .with_people(admin)
 }
 
+#[tokio::test]
+async fn octo_mode_prunes_chart_choices_by_accounts_and_asks_navidrome_nothing() {
+    let lists = Lists::new("").await;
+    let mut changed = (*lists.settings.current()).clone();
+    changed.generated_playlists.popular_now = false;
+    changed.server.mode = octo_core::settings::ServerMode::Octo;
+    lists.settings.set(changed);
+    lists.settings.fix_startup_mode();
+    lists.choose("bob", "br", &[]);
+    lists.choose("amy", "jp", &[]);
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let accounts = crate::services::accounts::AccountService::new(dir.path(), Clock::system());
+    accounts
+        .create_user(crate::services::accounts::CreateUserInput {
+            username: "amy".to_string(),
+            password: "ChartPass123".to_string(),
+            display_name: "Amy".to_string(),
+            email: "amy@example.com".to_string(),
+            is_admin: true,
+            roles: crate::services::accounts::UserRoles::default(),
+            library_ids: vec![1],
+        })
+        .await
+        .expect("an account");
+    let (admin, _, _) = crate::services::family::navidrome_admin::tests::admin_for(&lists.navidrome.uri());
+    let asked = lists
+        .navidrome
+        .received_requests()
+        .await
+        .map_or(0, |all| all.len());
+    let worker = crate::services::charts::ChartsWarmWorker::new(
+        lists.top_songs.clone(),
+        lists.service.clone(),
+        Clock::system(),
+    )
+    .with_people(admin)
+    .with_settings(lists.settings.clone());
+    worker.attach_accounts(accounts.clone());
+
+    assert_eq!(worker.warm_once().await, 0);
+
+    assert_eq!(
+        lists.listeners.get("bob"),
+        ListenerCharts::default(),
+        "no account: dropped"
+    );
+    assert_eq!(lists.listeners.get("amy").country, "jp");
+    let amy = accounts.list_users().await.expect("accounts").remove(0);
+    assert_eq!(lists.listeners.get("amy").navidrome_id, amy.id);
+    assert_eq!(
+        lists
+            .navidrome
+            .received_requests()
+            .await
+            .map_or(0, |all| all.len()),
+        asked,
+        "Navidrome was not asked"
+    );
+}
+
 fn only_the_admin() -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_json(json!([
         {"id": "u1", "userName": "admin", "isAdmin": true}

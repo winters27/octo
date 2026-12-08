@@ -15,6 +15,8 @@ use wiremock::matchers::{any, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use super::*;
+use crate::services::library::library_api::{LibraryApi, NavidromeLibraryApi};
+use crate::services::library::navidrome_playlist_api::NavidromePlaylistApi;
 use crate::services::library::navidrome_song_list;
 use crate::services::subsonic::NavidromeIdentityService;
 use crate::services::test_support::LogCapture;
@@ -698,7 +700,7 @@ impl Respond for Navidrome {
     }
 }
 
-fn api_at(url: &str) -> NavidromePlaylistApi {
+fn api_at(url: &str) -> Arc<dyn LibraryApi> {
     let settings = Arc::new(SettingsStore::for_tests(AppSettings {
         subsonic: SubsonicSettings {
             url: Some(url.to_string()),
@@ -711,10 +713,10 @@ fn api_at(url: &str) -> NavidromePlaylistApi {
     }));
     let http = crate::services::http_client_factory::default_client();
     let identity = NavidromeIdentityService::new(Arc::clone(&settings), http.clone());
-    NavidromePlaylistApi::new(http, identity, settings)
+    NavidromeLibraryApi::playlists_only(Arc::new(NavidromePlaylistApi::new(http, identity, settings)))
 }
 
-async fn navidrome_api(fake: Navidrome) -> (MockServer, NavidromePlaylistApi) {
+async fn navidrome_api(fake: Navidrome) -> (MockServer, Arc<dyn LibraryApi>) {
     let server = MockServer::builder().start().await;
     Mock::given(any()).respond_with(fake).mount(&server).await;
     let api = api_at(&server.uri());

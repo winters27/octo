@@ -146,7 +146,7 @@ impl Library {
             });
         }
         file.set_pictures(&pictures);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
         path.to_string_lossy().into_owned()
     }
 
@@ -793,7 +793,7 @@ async fn a_songs_own_barcode_tag_is_read() {
     {
         let mut file = TagFile::open(&path).expect("opens");
         tag_writer_extras::set_text(&mut file, TagFields::BARCODE, Some("0724384960650"));
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
 
     let read = TagFile::open(&path).expect("opens");
@@ -1864,8 +1864,8 @@ async fn put_album_cover_rewrites_folder_cover_through_gated_fs_and_waits_for_jo
     assert!(replaced.folder_cover);
     assert_eq!(
         ops.renames.load(Ordering::Acquire),
-        1,
-        "folder cover rewrite routed through gated_fs"
+        2,
+        "the song's picture commit and the folder cover rewrite both route through gated_fs"
     );
     assert!(folder_cover.is_file());
 }

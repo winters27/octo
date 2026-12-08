@@ -20,7 +20,9 @@ use parking_lot::Mutex;
 use super::*;
 use crate::services::common::{AcquisitionActivity, AcquisitionWorker, TrackAcquisitionQueue};
 use crate::services::i_download_service::{AudioStream, DirectStreamInfo, IDownloadService};
+use crate::services::library::NavidromePlaylistApi;
 use crate::services::library::ReplacementHandoff;
+use crate::services::library::library_api::NavidromeLibraryApi;
 use crate::services::notifications::NotificationService;
 use crate::services::soulseek::ExternalIdRegistry;
 
@@ -616,11 +618,11 @@ fn weekly_run_as_octo_builds_it(
         store.clone(),
         crate::services::library::library_action_test_support::executor(&settings, Default::default()),
         Arc::new(AcquisitionActivity::new(Arc::new(TrackAcquisitionQueue::new()))),
-        Arc::new(NavidromePlaylistApi::new(
+        NavidromeLibraryApi::playlists_only(Arc::new(NavidromePlaylistApi::new(
             http,
             identity.clone(),
             settings.clone(),
-        )),
+        ))),
         identity,
         settings.clone(),
         None,

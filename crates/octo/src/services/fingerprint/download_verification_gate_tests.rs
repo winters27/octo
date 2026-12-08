@@ -563,7 +563,7 @@ async fn an_explicit_hearts_flac_of_the_version_octo_plays_is_kept() {
     {
         let mut tagged = octo_media::tags::TagFile::open(&clean).expect("the FLAC opens");
         octo_media::tags::tag_writer_extras::set_advisory(&mut tagged, Some(2));
-        tagged.save().expect("the advisory is saved");
+        tagged.save_fixture().expect("the advisory is saved");
     }
     let check = rig
         .service

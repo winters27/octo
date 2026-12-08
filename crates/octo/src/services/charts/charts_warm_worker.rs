@@ -11,9 +11,12 @@ use std::time::Duration;
 use chrono::{DateTime, TimeDelta, Utc};
 use octo_core::common::Clock;
 use octo_core::library::generated_playlist_service::period_index;
+use octo_core::settings::SettingsStore;
+use parking_lot::RwLock;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
+use crate::services::accounts::AccountService;
 use crate::services::common::TopSongsService;
 use crate::services::family::NavidromeAdmin;
 use crate::services::library::ChartPlaylistService;
@@ -30,6 +33,9 @@ pub struct ChartsWarmWorker {
     clock: Clock,
     /// Navidrome's people, to drop the chart choices of those it no longer has.
     people: Option<NavidromeAdmin>,
+    /// Read for the mode: in Octo mode the people are `accounts.db`'s, never Navidrome's.
+    settings: Option<Arc<SettingsStore>>,
+    accounts: RwLock<Option<Arc<AccountService>>>,
 }
 
 impl ChartsWarmWorker {
@@ -39,6 +45,8 @@ impl ChartsWarmWorker {
             playlists,
             clock,
             people: None,
+            settings: None,
+            accounts: RwLock::new(None),
         }
     }
 
@@ -46,6 +54,38 @@ impl ChartsWarmWorker {
     pub fn with_people(mut self, admin: NavidromeAdmin) -> Self {
         self.people = Some(admin);
         self
+    }
+
+    /// The settings that say which mode Octo runs in.
+    pub fn with_settings(mut self, settings: Arc<SettingsStore>) -> Self {
+        self.settings = Some(settings);
+        self
+    }
+
+    /// The accounts Octo mode reads its people from.
+    pub fn attach_accounts(&self, accounts: Arc<AccountService>) {
+        *self.accounts.write() = Some(accounts);
+    }
+
+    /// Everyone who is a person here as (id, user name), only when the list can be trusted as the whole
+    /// one. Octo mode reads every account of `accounts.db` (a disabled person keeps their choices) and
+    /// trusts a list that holds an admin; it never asks Navidrome. Navidrome mode asks Navidrome.
+    async fn verified_people(&self, admin: &NavidromeAdmin) -> Option<Vec<(String, String)>> {
+        if self.settings.as_ref().is_some_and(|s| s.startup_mode().is_octo()) {
+            let accounts = self.accounts.read().clone()?;
+            let users = accounts.list_users().await.ok()?;
+            if !users.iter().any(|user| user.is_admin) {
+                return None;
+            }
+            return Some(users.into_iter().map(|user| (user.id, user.username)).collect());
+        }
+        let users = admin.verified_users().await?;
+        Some(
+            users
+                .iter()
+                .map(|user| (user.id().to_string(), user.user_name().to_string()))
+                .collect(),
+        )
     }
 
     /// Drops the chart choices and kept lists of people Navidrome no longer has, and moves a
@@ -57,14 +97,10 @@ impl ChartsWarmWorker {
         };
         let store = self.top_songs.listeners();
         let seen = store.revisions();
-        let Some(users) = admin.verified_users().await else {
-            debug!("Chart countries: Navidrome's people could not be read, dropping no one");
+        let Some(people) = self.verified_people(admin).await else {
+            debug!("Chart countries: the people could not be read, dropping no one");
             return;
         };
-        let people: Vec<(String, String)> = users
-            .iter()
-            .map(|user| (user.id().to_string(), user.user_name().to_string()))
-            .collect();
         let done = store.reconcile(&people, &seen);
         for (old, new) in &done.renamed {
             info!("Chart countries: {old} is now {new}");

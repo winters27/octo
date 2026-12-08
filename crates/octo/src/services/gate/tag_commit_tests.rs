@@ -1,0 +1,1448 @@
+use std::io::SeekFrom;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use octo_media::tags::{FixtureCommitter, TagCommitter, TagFile};
+use parking_lot::Mutex;
+use tempfile::tempdir;
+use tokio_util::sync::CancellationToken;
+
+use super::file_lock::{FileKey, FileLocks, StreamRegistry};
+use super::gated_fs::{self, FileId, FileStat, GateAccess, PassSet, WriteHooks};
+use super::music_file_tests::{Recorder, music_only_passes, passes_with};
+use super::tag_commit::{
+    CommitError, Committed, CopyCheck, FreeSpace, GatedTagCommitter, ReadSeek, Recovered, RetagDoor,
+    TagCommitEnv, commit_tags, file_id, recover, words,
+};
+use super::tag_journal::{FileTagJournal, Step, TagJournal, Tier};
+
+/// A file's stat and the key its lock and intent use, the same way the commit computes it, so the
+/// tests read the right key on every platform (a non-Unix stat carries no device and inode).
+fn stat_and_id(passes: &PassSet, path: &Path) -> (FileStat, FileId) {
+    let mut stat = gated_fs::stat(passes, path).expect("stat");
+    let id = file_id(&mut stat, path).expect("id");
+    (stat, id)
+}
+
+fn mp3_bytes(frames: usize, v1: bool) -> Vec<u8> {
+    let mut bytes = vec![0u8; 417 * frames];
+    for f in 0..frames {
+        bytes[f * 417..f * 417 + 4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x64]);
+    }
+    if v1 {
+        let mut tag = [0u8; 128];
+        tag[..3].copy_from_slice(b"TAG");
+        tag[127] = 255;
+        bytes.extend_from_slice(&tag);
+    }
+    bytes
+}
+
+fn flac_bytes(padding: usize, audio: usize) -> Vec<u8> {
+    let mut bytes = b"fLaC".to_vec();
+    bytes.extend_from_slice(&[0x00, 0x00, 0x00, 0x22, 0x10, 0x00, 0x10, 0x00, 0, 0, 0, 0, 0, 0]);
+    let packed = (44100u64 << 44) | (1u64 << 41) | (15u64 << 36) | 88200u64;
+    bytes.extend_from_slice(&packed.to_be_bytes());
+    bytes.extend_from_slice(&[0u8; 16]);
+    bytes.push(0x81);
+    bytes.extend_from_slice(&(padding as u32).to_be_bytes()[1..]);
+    bytes.resize(bytes.len() + padding, 0);
+    bytes.extend(std::iter::repeat_n(0x55u8, audio));
+    bytes
+}
+
+struct Space(AtomicU64);
+impl FreeSpace for Space {
+    fn available(&self, _dir: &Path) -> std::io::Result<u64> {
+        Ok(self.0.load(Ordering::SeqCst))
+    }
+}
+
+struct SameLength;
+impl CopyCheck for SameLength {
+    fn same_audio(&self, a: &mut dyn ReadSeek, b: &mut dyn ReadSeek, _p: &Path) -> Result<(), String> {
+        let la = a.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+        let lb = b.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+        if la.abs_diff(lb) > 1 << 20 {
+            Err("lengths differ".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[derive(Default)]
+struct Door {
+    links: Mutex<Vec<PathBuf>>,
+    marks: Mutex<Vec<(PathBuf, FileStat)>>,
+    retagged: Mutex<Vec<Vec<PathBuf>>>,
+    /// The run each commit start-up recovery filed was made for.
+    runs: Mutex<Vec<String>>,
+}
+impl RetagDoor for Door {
+    fn links_of(&self, _path: &Path, _dev: u64, _ino: u64) -> Vec<PathBuf> {
+        self.links.lock().clone()
+    }
+    fn mark(&self, path: &Path, stat: &FileStat) {
+        self.marks.lock().push((path.to_path_buf(), *stat));
+    }
+    fn retagged(&self, paths: &[PathBuf], _before: &FileStat) -> Result<(), String> {
+        self.retagged.lock().push(paths.to_vec());
+        Ok(())
+    }
+    fn retagged_for_run(&self, run: &str, paths: &[PathBuf], before: &FileStat) -> Result<(), String> {
+        self.runs.lock().push(run.to_string());
+        self.retagged(paths, before)
+    }
+}
+
+struct Rig {
+    _tmp: tempfile::TempDir,
+    music: PathBuf,
+    data: PathBuf,
+    passes: PassSet,
+    space: Arc<Space>,
+    door: Arc<Door>,
+    journal: Arc<FileTagJournal>,
+    sink: Arc<Recorder>,
+}
+
+fn rig() -> Rig {
+    // A bound, not a sleep: every lock in these tests is free, so no wait reaches it.
+    rig_with(Duration::from_secs(10))
+}
+
+/// No edit copy (`.octo-edit-*`) is left in `dir`.
+fn no_edit_copies(dir: &Path) -> bool {
+    std::fs::read_dir(dir).expect("list").all(|entry| {
+        !entry
+            .expect("entry")
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".octo-edit-")
+    })
+}
+
+fn rig_with(stream_wait: Duration) -> Rig {
+    let tmp = tempdir().expect("tmp");
+    let (music, pool, data) = (
+        tmp.path().join("music"),
+        tmp.path().join("pool"),
+        tmp.path().join("data"),
+    );
+    for d in [&music, &pool, &data] {
+        std::fs::create_dir_all(d).expect("dir");
+    }
+    let sink = Arc::new(Recorder::default());
+    let space = Arc::new(Space(AtomicU64::new(u64::MAX)));
+    let door = Arc::new(Door::default());
+    let journal = Arc::new(FileTagJournal::open(&data).expect("journal"));
+    let env = Arc::new(TagCommitEnv {
+        journal: journal.clone(),
+        locks: Arc::new(FileLocks::default()),
+        streams: Arc::new(StreamRegistry::default()),
+        check: Arc::new(SameLength),
+        space: space.clone(),
+        door: Some(door.clone()),
+        stream_wait,
+        cancel: CancellationToken::new(),
+    });
+    let passes = passes_with(&music, &pool, Arc::clone(&sink)).with_write_hooks(Some(Arc::new(WriteHooks {
+        sink: sink.clone(),
+        tags: Some(env),
+    })));
+    Rig {
+        _tmp: tmp,
+        music,
+        data,
+        passes,
+        space,
+        door,
+        journal,
+        sink,
+    }
+}
+
+fn title(r: &Rig, path: &Path, text: &str) -> Result<Committed, CommitError> {
+    let text = text.to_string();
+    commit_tags(&r.passes, "run1", path, &mut |f: &mut TagFile| {
+        f.set_title(Some(&text));
+        Ok(())
+    })
+}
+
+#[test]
+fn tier_region_writes_only_the_region_for_flac_and_mp3() {
+    let r = rig();
+    let flac = r.music.join("a.flac");
+    std::fs::write(&flac, flac_bytes(4096, 300_000)).expect("seed");
+    let ino_before = std::fs::metadata(&flac).map(|m| m.len()).expect("len");
+    assert_eq!(
+        title(&r, &flac, "Region").expect("commit"),
+        Committed::Written(Tier::Region)
+    );
+    assert_eq!(
+        std::fs::metadata(&flac).expect("len").len(),
+        ino_before,
+        "length kept"
+    );
+    let bytes = std::fs::read(&flac).expect("read");
+    assert!(
+        bytes[bytes.len() - 300_000..].iter().all(|b| *b == 0x55),
+        "audio untouched"
+    );
+    assert_eq!(
+        TagFile::open(&flac).expect("open").title().as_deref(),
+        Some("Region")
+    );
+
+    let mp3 = r.music.join("a.mp3");
+    std::fs::write(&mp3, mp3_bytes(40, true)).expect("seed");
+    FixtureCommitter
+        .commit(&mp3, &mut |f| {
+            f.set_title(Some("Padded first"));
+            Ok(())
+        })
+        .expect("give it an ID3v2 tag with padding");
+    assert_eq!(
+        title(&r, &mp3, "Region mp3").expect("commit"),
+        Committed::Written(Tier::Region)
+    );
+    assert!(
+        r.journal.open_intents().expect("intents").is_empty(),
+        "intent removed when done"
+    );
+}
+
+#[test]
+fn tier_choice_falls_to_rename_when_the_region_cannot_hold_the_edit() {
+    let r = rig();
+    let flac = r.music.join("b.flac");
+    std::fs::write(&flac, flac_bytes(0, 5000)).expect("seed");
+    let long = "x".repeat(10_000);
+    assert_eq!(
+        title(&r, &flac, &long).expect("commit"),
+        Committed::Written(Tier::Rename)
+    );
+    assert_eq!(
+        TagFile::open(&flac).expect("open").title().as_deref(),
+        Some(long.as_str())
+    );
+    assert!(
+        no_edit_copies(&r.music),
+        "the edit copy was renamed onto the file"
+    );
+}
+
+#[test]
+fn a_stop_mid_staged_save_recovers_to_the_whole_old_file() {
+    let r = rig();
+    let flac = r.music.join("stop.flac");
+    let original = flac_bytes(0, 5000);
+    std::fs::write(&flac, &original).expect("seed");
+    let long = "x".repeat(10_000);
+    let music = r.music.clone();
+    // The edit outgrows the region, so it goes to a staged copy; the process stops once that
+    // copy exists, before its save.
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        commit_tags(&r.passes, "stop", &flac, &mut |file: &mut TagFile| {
+            file.set_title(Some(&long));
+            if !no_edit_copies(&music) {
+                panic!("the process stops mid-save");
+            }
+            Ok(())
+        })
+    }));
+    assert!(stopped.is_err(), "the commit stopped");
+    assert!(!no_edit_copies(&r.music), "the stop left its copy");
+    let env = r.passes.write_hooks().and_then(|h| h.tags.clone()).expect("env");
+    assert_eq!(recover(&r.passes, &env).expect("recover").settled, 1);
+    assert_eq!(
+        std::fs::read(&flac).expect("read"),
+        original,
+        "the old file, byte for byte"
+    );
+    assert!(no_edit_copies(&r.music), "recovery removed the copy");
+    assert!(r.journal.open_intents().expect("intents").is_empty());
+}
+
+#[test]
+fn a_region_edit_begins_no_copy_intent() {
+    let r = rig();
+    let flac = r.music.join("fits.flac");
+    std::fs::write(&flac, flac_bytes(4096, 1000)).expect("seed");
+    let (stat, id) = stat_and_id(&r.passes, &flac);
+    // Journal keys count up by one per intent begun.
+    let next_key = || {
+        let key = r
+            .journal
+            .begin(&super::tag_journal::TagIntent {
+                tier: Tier::Region,
+                run: "count".into(),
+                path: flac.clone(),
+                dev: id.dev,
+                ino: id.ino,
+                size: stat.size,
+                temp: None,
+                links: vec![],
+                runs: vec![],
+                step: Step::Begun,
+                temp_dev: None,
+                temp_ino: None,
+            })
+            .expect("begin");
+        r.journal.done(key).expect("done");
+        key
+    };
+    let first = next_key();
+    assert_eq!(
+        title(&r, &flac, "Fits").expect("commit"),
+        Committed::Written(Tier::Region)
+    );
+    assert_eq!(next_key(), first + 2, "one intent: the Region write's own");
+    let grown = r.music.join("grows.flac");
+    std::fs::write(&grown, flac_bytes(0, 1000)).expect("seed");
+    let before = next_key();
+    assert_eq!(
+        title(&r, &grown, &"x".repeat(10_000)).expect("commit"),
+        Committed::Written(Tier::Rename)
+    );
+    assert_eq!(next_key(), before + 3, "the copy's intent and the Rename's");
+}
+
+#[test]
+fn recovery_removes_only_its_own_edit_copies() {
+    let r = rig();
+    let song = r.music.join("h.flac");
+    std::fs::write(&song, flac_bytes(0, 100)).expect("seed");
+    let other = r.music.join("other.flac");
+    std::fs::write(&other, b"music").expect("other");
+    let sub = r.music.join("sub");
+    std::fs::create_dir_all(&sub).expect("dir");
+    let elsewhere = sub.join(".octo-edit-z-1");
+    std::fs::write(&elsewhere, b"copy").expect("elsewhere");
+    let own = r.music.join(".octo-edit-z-2");
+    std::fs::write(&own, b"copy").expect("own");
+    let (stat, id) = stat_and_id(&r.passes, &song);
+    for temp in [&other, &elsewhere, &own] {
+        r.journal
+            .begin(&super::tag_journal::TagIntent {
+                tier: Tier::Rename,
+                run: "z".into(),
+                path: song.clone(),
+                dev: id.dev,
+                ino: id.ino,
+                size: stat.size,
+                temp: Some(temp.clone()),
+                links: vec![],
+                runs: vec![],
+                step: Step::Begun,
+                temp_dev: None,
+                temp_ino: None,
+            })
+            .expect("begin");
+    }
+    let env = r.passes.write_hooks().and_then(|h| h.tags.clone()).expect("env");
+    assert_eq!(recover(&r.passes, &env).expect("recover").settled, 3);
+    assert!(other.exists(), "a music file a row names is never removed");
+    assert!(
+        elsewhere.exists(),
+        "an edit copy in another folder is not this row's"
+    );
+    assert!(!own.exists(), "its own copy is removed");
+    assert!(song.exists());
+}
+
+#[test]
+fn a_copy_that_cannot_be_removed_keeps_its_intent() {
+    let r = rig();
+    let song = r.music.join("k.flac");
+    std::fs::write(&song, flac_bytes(0, 100)).expect("seed");
+    // A folder under the copy's name: removing a file there fails, for root too.
+    let stuck = r.music.join(".octo-edit-k-1");
+    std::fs::create_dir_all(stuck.join("inside")).expect("blocker");
+    let (stat, id) = stat_and_id(&r.passes, &song);
+    r.journal
+        .begin(&super::tag_journal::TagIntent {
+            tier: Tier::Rename,
+            run: "k".into(),
+            path: song.clone(),
+            dev: id.dev,
+            ino: id.ino,
+            size: stat.size,
+            temp: Some(stuck.clone()),
+            links: vec![],
+            runs: vec![],
+            step: Step::Begun,
+            temp_dev: None,
+            temp_ino: None,
+        })
+        .expect("begin");
+    let env = r.passes.write_hooks().and_then(|h| h.tags.clone()).expect("env");
+    assert_eq!(
+        recover(&r.passes, &env).expect("recover"),
+        Recovered {
+            settled: 0,
+            left: vec![song.clone()]
+        },
+        "the copy could not be removed, so its path is left open"
+    );
+    assert_eq!(
+        r.journal.open_intents().expect("intents").len(),
+        1,
+        "its intent stays open"
+    );
+    std::fs::remove_dir_all(&stuck).expect("unblock");
+    std::fs::write(&stuck, b"copy").expect("the copy");
+    assert_eq!(
+        recover(&r.passes, &env).expect("recover"),
+        Recovered {
+            settled: 1,
+            left: vec![]
+        }
+    );
+    assert!(!stuck.exists(), "the next recovery removes it");
+    assert!(r.journal.open_intents().expect("intents").is_empty());
+}
+
+#[test]
+fn a_stuck_path_keeps_its_order_and_other_paths_go_on() {
+    let r = rig();
+    let a = r.music.join("a-stuck.flac");
+    let b = r.music.join("b-free.flac");
+    for song in [&a, &b] {
+        std::fs::write(song, flac_bytes(0, 100)).expect("seed");
+    }
+    let b_copy = r.music.join(".octo-edit-b-1");
+    std::fs::write(&b_copy, b"copy").expect("b's copy");
+    let begin = |path: &Path, tier: Tier, step: Step, temp: Option<PathBuf>| {
+        let (stat, id) = stat_and_id(&r.passes, path);
+        r.journal
+            .begin(&super::tag_journal::TagIntent {
+                tier,
+                run: "order".into(),
+                path: path.to_path_buf(),
+                dev: id.dev,
+                ino: id.ino,
+                size: stat.size,
+                temp,
+                links: vec![],
+                runs: vec![(0, 10)],
+                step,
+                temp_dev: None,
+                temp_ino: None,
+            })
+            .expect("begin")
+    };
+    // A's first intent cannot be settled: a backed-up Region write whose backup is missing.
+    let a_first = begin(a.as_path(), Tier::Region, Step::BackedUp, None);
+    let a_second = begin(a.as_path(), Tier::Rename, Step::Begun, None);
+    begin(b.as_path(), Tier::Rename, Step::Begun, Some(b_copy.clone()));
+    let env = r.passes.write_hooks().and_then(|h| h.tags.clone()).expect("env");
+    assert_eq!(
+        recover(&r.passes, &env).expect("one stuck path does not stop the pass"),
+        Recovered {
+            settled: 1,
+            left: vec![a.clone()]
+        }
+    );
+    assert!(!b_copy.exists(), "the other path is settled in the same pass");
+    let open: Vec<u64> = r
+        .journal
+        .open_intents()
+        .expect("intents")
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
+    assert_eq!(
+        open,
+        vec![a_first, a_second],
+        "both of A's intents stay open, in their order"
+    );
+}
+
+#[test]
+fn a_stuck_copy_does_not_hold_back_the_restore_behind_it() {
+    let r = rig();
+    let song = r.music.join("c-copy.flac");
+    std::fs::write(&song, flac_bytes(4096, 1000)).expect("seed");
+    // The copy's own intent comes first, and its copy cannot be removed.
+    let stuck = r.music.join(".octo-edit-c-1");
+    std::fs::create_dir_all(stuck.join("inside")).expect("blocker");
+    let (stat, id) = stat_and_id(&r.passes, &song);
+    let copy = r
+        .journal
+        .begin(&super::tag_journal::TagIntent {
+            tier: Tier::Rename,
+            run: "copy-first".into(),
+            path: song.clone(),
+            dev: id.dev,
+            ino: id.ino,
+            size: stat.size,
+            temp: Some(stuck.clone()),
+            links: vec![],
+            runs: vec![],
+            step: Step::Begun,
+            temp_dev: None,
+            temp_ino: None,
+        })
+        .expect("begin");
+    // Then the same file's own write, torn after its backup.
+    let original = torn_region_write(&r, &song, "copy-first");
+    let env = r.passes.write_hooks().and_then(|h| h.tags.clone()).expect("env");
+    assert_eq!(
+        recover(&r.passes, &env).expect("recover"),
+        Recovered {
+            settled: 1,
+            left: vec![song.clone()]
+        }
+    );
+    assert_eq!(
+        std::fs::read(&song).expect("read"),
+        original,
+        "the torn write is put back"
+    );
+    let open: Vec<u64> = r
+        .journal
+        .open_intents()
+        .expect("intents")
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
+    assert_eq!(open, vec![copy], "only the copy's intent is still open");
+}
+
+#[test]
+fn unchanged_edits_write_nothing() {
+    let r = rig();
+    let flac = r.music.join("c.flac");
+    std::fs::write(&flac, flac_bytes(4096, 1000)).expect("seed");
+    title(&r, &flac, "Same").expect("first");
+    let before = std::fs::read(&flac).expect("read");
+    r.door.retagged.lock().clear();
+    assert_eq!(title(&r, &flac, "Same").expect("second"), Committed::Unchanged);
+    assert_eq!(std::fs::read(&flac).expect("read"), before);
+    assert!(r.door.retagged.lock().is_empty());
+}
+
+#[test]
+fn backup_space_and_free_space_refuse_before_any_change() {
+    let r = rig();
+    let flac = r.music.join("d.flac");
+    std::fs::write(&flac, flac_bytes(4096, 1000)).expect("seed");
+    let before = std::fs::read(&flac).expect("read");
+    r.space.0.store(1024, Ordering::SeqCst);
+    let err = title(&r, &flac, "No room").expect_err("refused");
+    assert_eq!(err.to_string(), words::NO_DATA_SPACE);
+    assert_eq!(std::fs::read(&flac).expect("read"), before);
+    let small = r.music.join("e.flac");
+    std::fs::write(&small, flac_bytes(0, 1000)).expect("seed");
+    let err = title(&r, &small, &"y".repeat(10_000)).expect_err("refused");
+    assert_eq!(err.to_string(), words::NO_MUSIC_SPACE);
+}
+
+#[test]
+fn durable_intent_and_fsync_order_recover_after_a_crash_mid_region_write() {
+    let r = rig();
+    let flac = r.music.join("f.flac");
+    let original = flac_bytes(4096, 1000);
+    std::fs::write(&flac, &original).expect("seed");
+    let (stat, id) = stat_and_id(&r.passes, &flac);
+    let runs = vec![(0u64, 4u64 + 38 + 4 + 4096)];
+    let key = r
+        .journal
+        .begin(&super::tag_journal::TagIntent {
+            tier: Tier::Region,
+            run: "crash".into(),
+            path: flac.clone(),
+            dev: id.dev,
+            ino: id.ino,
+            size: stat.size,
+            temp: None,
+            links: vec![],
+            runs: runs.clone(),
+            step: Step::Begun,
+            temp_dev: None,
+            temp_ino: None,
+        })
+        .expect("begin");
+    r.journal
+        .write_backup(key, "region", &mut &original[..runs[0].1 as usize])
+        .expect("backup");
+    r.journal.step(key, Step::BackedUp).expect("step");
+    // The crash: half the region overwritten.
+    let mut torn = original.clone();
+    torn[10..200].fill(0xEE);
+    std::fs::write(&flac, &torn).expect("torn");
+    let env = r.passes.write_hooks().and_then(|h| h.tags.clone()).expect("env");
+    assert_eq!(recover(&r.passes, &env).expect("recover").settled, 1);
+    assert_eq!(std::fs::read(&flac).expect("read"), original);
+    assert!(r.journal.open_intents().expect("intents").is_empty());
+    assert!(
+        !r.data.join("edit-runs/crash").exists(),
+        "backups removed at done"
+    );
+}
+
+#[test]
+fn rename_recovery_after_the_rename_finishes_forward_and_before_it_drops_the_copy() {
+    let r = rig();
+    let a = r.music.join("g.flac");
+    std::fs::write(&a, flac_bytes(0, 100)).expect("seed");
+    let link = r.music.join("g-link.flac");
+    std::fs::hard_link(&a, &link).expect("link");
+    let (stat, id) = stat_and_id(&r.passes, &a);
+    let temp = r.music.join(".octo-edit-x-1");
+    std::fs::write(&temp, b"new bytes").expect("temp");
+    let key = r
+        .journal
+        .begin(&super::tag_journal::TagIntent {
+            tier: Tier::Rename,
+            run: "x".into(),
+            path: a.clone(),
+            dev: id.dev,
+            ino: id.ino,
+            size: stat.size,
+            temp: Some(temp.clone()),
+            links: vec![link.clone()],
+            runs: vec![],
+            step: Step::Begun,
+            temp_dev: None,
+            temp_ino: None,
+        })
+        .expect("begin");
+    std::fs::rename(&temp, &a).expect("the rename happened");
+    r.journal.step(key, Step::Renamed).expect("step");
+    let env = r.passes.write_hooks().and_then(|h| h.tags.clone()).expect("env");
+    recover(&r.passes, &env).expect("recover");
+    assert_eq!(
+        std::fs::read(&link).expect("link"),
+        b"new bytes",
+        "the other link points at the new file"
+    );
+    assert_eq!(r.door.retagged.lock().len(), 1);
+}
+
+/// A Rename intent for `a` (hard-linked at `link`) with its staged copy's id recorded. Answers
+/// the journal key and the staged copy's path. Unix only: elsewhere a file's id is a hash of its
+/// path, so the staged copy's id and the id read back at `a` after the rename never match.
+#[cfg(unix)]
+fn rename_intent_with_new_id(r: &Rig, a: &Path, link: &Path) -> (u64, PathBuf) {
+    let (stat, id) = stat_and_id(&r.passes, a);
+    let temp = r.music.join(".octo-edit-y-1");
+    std::fs::write(&temp, b"new bytes").expect("temp");
+    let (_, new) = stat_and_id(&r.passes, &temp);
+    let key = r
+        .journal
+        .begin(&super::tag_journal::TagIntent {
+            tier: Tier::Rename,
+            run: "y".into(),
+            path: a.to_path_buf(),
+            dev: id.dev,
+            ino: id.ino,
+            size: stat.size,
+            temp: Some(temp.clone()),
+            links: vec![link.to_path_buf()],
+            runs: vec![],
+            step: Step::Begun,
+            temp_dev: Some(new.dev),
+            temp_ino: Some(new.ino),
+        })
+        .expect("begin");
+    (key, temp)
+}
+
+#[cfg(unix)]
+#[test]
+fn tier_three_recovery_leaves_a_path_that_no_longer_holds_the_new_file() {
+    let r = rig();
+    let a = r.music.join("j.flac");
+    std::fs::write(&a, flac_bytes(0, 100)).expect("seed");
+    let link = r.music.join("j-link.flac");
+    std::fs::hard_link(&a, &link).expect("link");
+    let old = std::fs::read(&a).expect("old bytes");
+    let (key, temp) = rename_intent_with_new_id(&r, &a, &link);
+    std::fs::rename(&temp, &a).expect("the rename happened");
+    r.journal.step(key, Step::Renamed).expect("step");
+    // Before recovery runs, something else takes the edited path.
+    let other = r.music.join("other.flac");
+    std::fs::write(&other, b"someone else's file").expect("other");
+    std::fs::rename(&other, &a).expect("replaced");
+    let env = r.passes.write_hooks().and_then(|h| h.tags.clone()).expect("env");
+    recover(&r.passes, &env).expect("recover");
+    assert_eq!(
+        std::fs::read(&a).expect("a"),
+        b"someone else's file",
+        "the path is left as it is"
+    );
+    assert_eq!(
+        std::fs::read(&link).expect("link"),
+        old,
+        "the link is not pointed at the other file"
+    );
+    assert!(r.door.retagged.lock().is_empty());
+    assert!(r.journal.open_intents().expect("intents").is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn tier_three_recovery_finishes_a_rename_that_landed_before_its_step() {
+    let r = rig();
+    let a = r.music.join("k.flac");
+    std::fs::write(&a, flac_bytes(0, 100)).expect("seed");
+    let link = r.music.join("k-link.flac");
+    std::fs::hard_link(&a, &link).expect("link");
+    let (_, temp) = rename_intent_with_new_id(&r, &a, &link);
+    // The crash: the rename landed, its step was never recorded.
+    std::fs::rename(&temp, &a).expect("the rename happened");
+    let env = r.passes.write_hooks().and_then(|h| h.tags.clone()).expect("env");
+    recover(&r.passes, &env).expect("recover");
+    assert_eq!(
+        std::fs::read(&link).expect("link"),
+        b"new bytes",
+        "the link follows the new file"
+    );
+    assert_eq!(r.door.retagged.lock().len(), 1);
+    assert!(r.journal.open_intents().expect("intents").is_empty());
+}
+
+#[test]
+fn start_up_recovery_settles_a_pool_file_write() {
+    let r = rig();
+    let pool = r.music.parent().expect("the test folder").join("pool");
+    let song = pool.join(".pool/p.flac");
+    std::fs::create_dir_all(song.parent().expect("a folder")).expect("folders");
+    let original = flac_bytes(4096, 1000);
+    std::fs::write(&song, &original).expect("seed");
+    let (stat, id) = stat_and_id(&r.passes, &song);
+    let runs = vec![(0u64, 4u64 + 38 + 4 + 4096)];
+    let key = r
+        .journal
+        .begin(&super::tag_journal::TagIntent {
+            tier: Tier::Region,
+            run: "pool-crash".into(),
+            path: song.clone(),
+            dev: id.dev,
+            ino: id.ino,
+            size: stat.size,
+            temp: None,
+            links: vec![],
+            runs: runs.clone(),
+            step: Step::Begun,
+            temp_dev: None,
+            temp_ino: None,
+        })
+        .expect("begin");
+    r.journal
+        .write_backup(key, "region", &mut &original[..runs[0].1 as usize])
+        .expect("backup");
+    r.journal.step(key, Step::BackedUp).expect("step");
+    let mut torn = original.clone();
+    torn[10..200].fill(0xEE);
+    std::fs::write(&song, &torn).expect("torn");
+    let env = r.passes.write_hooks().and_then(|h| h.tags.clone()).expect("env");
+    let music_only = music_only_passes(&r.music, &pool, Arc::clone(&r.sink));
+    assert_eq!(
+        recover(&music_only, &env).expect("recover").settled,
+        0,
+        "the music passes leave a pool file's intent open"
+    );
+    assert_eq!(r.journal.open_intents().expect("intents").len(), 1);
+    assert_eq!(
+        recover(&r.passes, &env).expect("recover").settled,
+        1,
+        "passes over both roots settle it"
+    );
+    assert_eq!(std::fs::read(&song).expect("read"), original);
+    assert!(r.journal.open_intents().expect("intents").is_empty());
+}
+
+/// A Region write of `song` torn by a stop after its backup, recorded for `run`. Answers the
+/// song's bytes before the write.
+fn torn_region_write(r: &Rig, song: &Path, run: &str) -> Vec<u8> {
+    std::fs::create_dir_all(song.parent().expect("a folder")).expect("folders");
+    let original = flac_bytes(4096, 1000);
+    std::fs::write(song, &original).expect("seed");
+    let (stat, id) = stat_and_id(&r.passes, song);
+    let runs = vec![(0u64, 4u64 + 38 + 4 + 4096)];
+    let key = r
+        .journal
+        .begin(&super::tag_journal::TagIntent {
+            tier: Tier::Region,
+            run: run.into(),
+            path: song.to_path_buf(),
+            dev: id.dev,
+            ino: id.ino,
+            size: stat.size,
+            temp: None,
+            links: vec![],
+            runs: runs.clone(),
+            step: Step::Begun,
+            temp_dev: None,
+            temp_ino: None,
+        })
+        .expect("begin");
+    r.journal
+        .write_backup(key, "region", &mut &original[..runs[0].1 as usize])
+        .expect("backup");
+    r.journal.step(key, Step::BackedUp).expect("step");
+    let mut torn = original.clone();
+    torn[10..200].fill(0xEE);
+    std::fs::write(song, &torn).expect("torn");
+    original
+}
+
+/// A Region write of a pool file torn by a stop after its backup, with the pool beside the music
+/// folder. Answers the pool folder, the song and its bytes before the write.
+fn torn_pool_write(r: &Rig) -> (PathBuf, PathBuf, Vec<u8>) {
+    let pool = r.music.parent().expect("the test folder").join("pool");
+    let song = pool.join(".pool/q.flac");
+    let original = torn_region_write(r, &song, "pool-stop");
+    (pool, song, original)
+}
+
+/// The Family pool where the default member folder puts it: inside the music folder.
+fn nested_pool(r: &Rig) -> PathBuf {
+    let pool = r.music.join(".octo-family");
+    std::fs::create_dir_all(&pool).expect("pool");
+    pool
+}
+
+/// The music folder's start-up pass as `recover_tag_writes` makes it: what it settled and
+/// whether an open intent left after it needs the pool.
+fn music_pass(
+    r: &Rig,
+    pool: &Path,
+    env: &Arc<TagCommitEnv>,
+) -> anyhow::Result<Option<(Result<Recovered, CommitError>, bool)>> {
+    let music_only = music_only_passes(&r.music, pool, Arc::clone(&r.sink));
+    let handled = recover(&music_only, env);
+    let pool_left = r
+        .journal
+        .open_intents()
+        .expect("intents")
+        .iter()
+        .any(|(_, intent)| super::tag_commit::needs_pool(&music_only, intent));
+    Ok(Some((handled, pool_left)))
+}
+
+#[test]
+fn with_family_off_a_leftover_pool_intent_never_holds_up_start_up() {
+    let r = rig();
+    // The default layout: the member folder, and so the pool root, is always set inside the
+    // music folder, Family on or off.
+    let pool = nested_pool(&r);
+    let song = pool.join(".pool/n.flac");
+    let original = torn_region_write(&r, &song, "pool-stop");
+    let env = r.passes.write_hooks().and_then(|h| h.tags.clone()).expect("env");
+    let asked = std::sync::atomic::AtomicBool::new(false);
+    let music = music_pass(&r, &pool, &env);
+    assert!(
+        matches!(music, Ok(Some((Ok(Recovered { settled: 0, .. }), true)))),
+        "the music pass leaves the pool intent open and says so"
+    );
+    let (first, rest) =
+        futures::executor::block_on(super::tag_commit::recover_in_order(music, false, || {
+            asked.store(true, Ordering::SeqCst);
+            std::future::ready::<super::tag_commit::RecoveryPass>(Ok(Some(recover(&r.passes, &env))))
+        }));
+    assert_eq!(
+        first
+            .expect("runs")
+            .expect("not cancelled")
+            .expect("recovers")
+            .settled,
+        0
+    );
+    assert!(rest.is_none(), "no second pass");
+    assert!(
+        !asked.load(Ordering::SeqCst),
+        "the both-folders pass, which would wait for the pool, never starts"
+    );
+    assert_eq!(
+        r.journal.open_intents().expect("intents").len(),
+        1,
+        "the pool intent waits for a start with Family on"
+    );
+    assert_ne!(std::fs::read(&song).expect("read"), original);
+}
+
+#[test]
+fn with_family_on_start_up_recovery_settles_a_pool_intent() {
+    let r = rig();
+    let pool = nested_pool(&r);
+    let song = pool.join(".pool/o.flac");
+    let original = torn_region_write(&r, &song, "pool-stop");
+    let env = r.passes.write_hooks().and_then(|h| h.tags.clone()).expect("env");
+    let both = passes_with(&r.music, &pool, Arc::clone(&r.sink));
+    let asked = std::sync::atomic::AtomicBool::new(false);
+    let (first, rest) = futures::executor::block_on(super::tag_commit::recover_in_order(
+        music_pass(&r, &pool, &env),
+        true,
+        || {
+            asked.store(true, Ordering::SeqCst);
+            std::future::ready::<super::tag_commit::RecoveryPass>(Ok(Some(recover(&both, &env))))
+        },
+    ));
+    assert_eq!(
+        first
+            .expect("runs")
+            .expect("not cancelled")
+            .expect("recovers")
+            .settled,
+        0
+    );
+    assert!(asked.load(Ordering::SeqCst), "the both-folders pass runs");
+    let rest = rest
+        .expect("a second pass")
+        .expect("runs")
+        .expect("not cancelled")
+        .expect("recovers");
+    assert_eq!(rest.settled, 1, "the pool file's write is settled");
+    assert_eq!(std::fs::read(&song).expect("read"), original);
+    assert!(r.journal.open_intents().expect("intents").is_empty());
+}
+
+#[test]
+fn a_music_pass_that_stops_on_an_error_still_goes_on_to_the_family_pass() {
+    let r = rig();
+    let (_pool, song, original) = torn_pool_write(&r);
+    let env = r.passes.write_hooks().and_then(|h| h.tags.clone()).expect("env");
+    let asked = std::sync::atomic::AtomicBool::new(false);
+    // The music pass stopped on a music file it could not settle; the pool intent is still open.
+    let music = Ok(Some((
+        Err(CommitError::NotSafe("a music file could not be put back".into())),
+        true,
+    )));
+    let (first, rest) = futures::executor::block_on(super::tag_commit::recover_in_order(music, true, || {
+        asked.store(true, Ordering::SeqCst);
+        std::future::ready::<super::tag_commit::RecoveryPass>(Ok(Some(recover(&r.passes, &env))))
+    }));
+    assert!(
+        first.expect("runs").expect("not cancelled").is_err(),
+        "the music pass's error is answered"
+    );
+    assert!(asked.load(Ordering::SeqCst), "the both-folders pass still runs");
+    let rest = rest
+        .expect("a second pass")
+        .expect("runs")
+        .expect("not cancelled")
+        .expect("recovers");
+    assert_eq!(rest.settled, 1, "the pool file's write is settled");
+    assert_eq!(std::fs::read(&song).expect("read"), original);
+}
+
+#[test]
+fn needs_pool_reads_each_path_by_its_longest_root() {
+    let r = rig();
+    let pool = nested_pool(&r);
+    let music_only = music_only_passes(&r.music, &pool, Arc::clone(&r.sink));
+    let intent = |path: PathBuf, links: Vec<PathBuf>| super::tag_journal::TagIntent {
+        tier: Tier::Region,
+        run: "n".into(),
+        path,
+        dev: 1,
+        ino: 1,
+        size: 1,
+        temp: None,
+        links,
+        runs: vec![],
+        step: Step::BackedUp,
+        temp_dev: None,
+        temp_ino: None,
+    };
+    let music_file = intent(r.music.join("a.flac"), vec![]);
+    let pool_file = intent(pool.join(".pool/a.flac"), vec![]);
+    let pool_link = intent(r.music.join("b.flac"), vec![pool.join("member/b.flac")]);
+    assert!(
+        !super::tag_commit::needs_pool(&music_only, &music_file),
+        "a music file needs only the music pass"
+    );
+    assert!(
+        super::tag_commit::needs_pool(&music_only, &pool_file),
+        "a file inside the nested pool needs the pool"
+    );
+    assert!(
+        super::tag_commit::needs_pool(&music_only, &pool_link),
+        "a link inside the nested pool needs the pool"
+    );
+}
+
+#[test]
+fn with_the_pool_inside_the_music_folder_music_passes_leave_pool_files_to_both() {
+    let r = rig();
+    let pool = nested_pool(&r);
+    let song = pool.join(".pool/m.flac");
+    let original = torn_region_write(&r, &song, "nested");
+    let env = r.passes.write_hooks().and_then(|h| h.tags.clone()).expect("env");
+    let music_only = music_only_passes(&r.music, &pool, Arc::clone(&r.sink));
+    assert_eq!(
+        recover(&music_only, &env)
+            .expect("the music pass skips the pool file instead of failing on it")
+            .settled,
+        0
+    );
+    assert_eq!(
+        r.journal.open_intents().expect("intents").len(),
+        1,
+        "the pool file's intent stays open"
+    );
+    let both = passes_with(&r.music, &pool, Arc::clone(&r.sink));
+    assert_eq!(
+        recover(&both, &env).expect("recover").settled,
+        1,
+        "passes over both roots settle it"
+    );
+    assert_eq!(std::fs::read(&song).expect("read"), original);
+    assert!(r.journal.open_intents().expect("intents").is_empty());
+}
+
+#[test]
+fn recovery_leaves_a_file_written_again_since_the_stop() {
+    let r = rig();
+    let song = r.music.join("again.flac");
+    torn_region_write(&r, &song, "again");
+    // After the stop, something else writes the file again with a different length.
+    std::fs::write(&song, b"a newer file").expect("newer");
+    let env = r.passes.write_hooks().and_then(|h| h.tags.clone()).expect("env");
+    assert_eq!(recover(&r.passes, &env).expect("recover").settled, 1);
+    assert_eq!(
+        std::fs::read(&song).expect("read"),
+        b"a newer file",
+        "the old region is not put over the newer write"
+    );
+    assert!(
+        r.journal.open_intents().expect("intents").is_empty(),
+        "the intent is closed"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn in_place_recovery_leaves_a_path_that_holds_another_file() {
+    let r = rig();
+    let song = r.music.join("whole.flac");
+    let original = flac_bytes(0, 2000);
+    std::fs::write(&song, &original).expect("seed");
+    let (stat, id) = stat_and_id(&r.passes, &song);
+    let key = r
+        .journal
+        .begin(&super::tag_journal::TagIntent {
+            tier: Tier::InPlace,
+            run: "whole".into(),
+            path: song.clone(),
+            dev: id.dev,
+            ino: id.ino,
+            size: stat.size,
+            temp: None,
+            links: vec![],
+            runs: vec![],
+            step: Step::Begun,
+            temp_dev: None,
+            temp_ino: None,
+        })
+        .expect("begin");
+    r.journal
+        .write_backup(key, "orig", &mut &original[..])
+        .expect("backup");
+    r.journal.step(key, Step::BackedUp).expect("step");
+    // After the stop, another file is renamed onto the path.
+    let other = r.music.join("other-whole.flac");
+    std::fs::write(&other, b"someone else's file").expect("other");
+    std::fs::rename(&other, &song).expect("replaced");
+    let env = r.passes.write_hooks().and_then(|h| h.tags.clone()).expect("env");
+    assert_eq!(recover(&r.passes, &env).expect("recover").settled, 1);
+    assert_eq!(
+        std::fs::read(&song).expect("read"),
+        b"someone else's file",
+        "the other file is left as it is"
+    );
+    assert!(r.journal.open_intents().expect("intents").is_empty());
+}
+
+#[test]
+fn a_recovered_rename_is_filed_under_its_run() {
+    let r = rig();
+    let a = r.music.join("filed.flac");
+    std::fs::write(&a, flac_bytes(0, 100)).expect("seed");
+    let (stat, id) = stat_and_id(&r.passes, &a);
+    let temp = r.music.join(".octo-edit-filed-1");
+    std::fs::write(&temp, b"new bytes").expect("temp");
+    let key = r
+        .journal
+        .begin(&super::tag_journal::TagIntent {
+            tier: Tier::Rename,
+            run: "run-7".into(),
+            path: a.clone(),
+            dev: id.dev,
+            ino: id.ino,
+            size: stat.size,
+            temp: Some(temp.clone()),
+            links: vec![],
+            runs: vec![],
+            step: Step::Begun,
+            temp_dev: None,
+            temp_ino: None,
+        })
+        .expect("begin");
+    std::fs::rename(&temp, &a).expect("the rename happened");
+    r.journal.step(key, Step::Renamed).expect("step");
+    let env = r.passes.write_hooks().and_then(|h| h.tags.clone()).expect("env");
+    recover(&r.passes, &env).expect("recover");
+    assert_eq!(
+        *r.door.runs.lock(),
+        ["run-7"],
+        "the door commit is filed under the intent's run"
+    );
+    assert_eq!(r.door.retagged.lock().len(), 1);
+}
+
+#[test]
+fn hard_links_inside_the_libraries_are_repointed_and_outside_ones_go_in_place() {
+    let r = rig();
+    let a = r.music.join("h.flac");
+    std::fs::write(&a, flac_bytes(0, 2000)).expect("seed");
+    let inside = r.music.join("h2.flac");
+    std::fs::hard_link(&a, &inside).expect("link");
+    r.door.links.lock().push(inside.clone());
+    title(&r, &a, &"z".repeat(9000)).expect("rename tier");
+    assert_eq!(
+        std::fs::read(&a).expect("a"),
+        std::fs::read(&inside).expect("inside")
+    );
+
+    let b = r.music.join("i.flac");
+    std::fs::write(&b, flac_bytes(0, 2000)).expect("seed");
+    let outside = r.data.join("elsewhere.flac");
+    std::fs::hard_link(&b, &outside).expect("link outside");
+    r.door.links.lock().clear();
+    assert_eq!(
+        title(&r, &b, &"w".repeat(9000)).expect("in place"),
+        Committed::Written(Tier::InPlace)
+    );
+    assert_eq!(
+        std::fs::read(&b).expect("b"),
+        std::fs::read(&outside).expect("outside"),
+        "same inode kept"
+    );
+}
+
+#[test]
+fn pool_symlinks_are_kept_and_the_target_is_edited() {
+    let r = rig();
+    let pool_file = r.music.parent().expect("parent").join("pool/p.flac");
+    std::fs::write(&pool_file, flac_bytes(4096, 100)).expect("seed");
+    let member = r.music.join("p.flac");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&pool_file, &member).expect("symlink");
+    #[cfg(unix)]
+    {
+        title(&r, &member, "Through the link").expect("commit");
+        assert!(
+            std::fs::symlink_metadata(&member)
+                .expect("lstat")
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            TagFile::open(&pool_file).expect("open").title().as_deref(),
+            Some("Through the link")
+        );
+    }
+}
+
+#[test]
+fn refusals_say_what_happened() {
+    let r = rig();
+    let wv = r.music.join("a.wv");
+    std::fs::write(&wv, b"wvpk").expect("seed");
+    let err = title(&r, &wv, "x").expect_err("refused");
+    assert!(matches!(err, CommitError::Unsupported | CommitError::Tags(_)));
+    let committer = GatedTagCommitter::new(&r.passes);
+    let flac = r.music.join("j.flac");
+    std::fs::write(&flac, flac_bytes(4096, 100)).expect("seed");
+    committer
+        .commit(&flac, &mut |f| {
+            f.set_title(Some("ok"));
+            Ok(())
+        })
+        .expect("commit through the trait");
+    assert_eq!(r.door.marks.lock().len(), 1, "one door mark per write");
+    let _ = &r.sink;
+}
+
+#[test]
+fn bytes_read_for_a_region_write_stay_near_the_region() {
+    let r = rig();
+    let flac = r.music.join("k.flac");
+    std::fs::write(&flac, flac_bytes(4096, 8 * 1024 * 1024)).expect("seed");
+    title(&r, &flac, "Small").expect("commit");
+    // The full-copy tiers would leave an edit copy or read the file twice; the region tier
+    // leaves the audio bytes as they were and makes no copy.
+    assert!(no_edit_copies(&r.music));
+    let bytes = std::fs::read(&flac).expect("read");
+    assert!(bytes[bytes.len() - 1000..].iter().all(|b| *b == 0x55));
+}
+
+fn until(what: &str, mut ready: impl FnMut() -> bool) {
+    let started = std::time::Instant::now();
+    while !ready() {
+        assert!(started.elapsed() < Duration::from_secs(10), "{what}");
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn an_in_place_write_waits_for_a_stream_that_opened_while_it_queued_for_the_lock() {
+    let r = rig_with(Duration::from_secs(60));
+    let b = r.music.join("s.flac");
+    std::fs::write(&b, flac_bytes(0, 2000)).expect("seed");
+    let outside = r.data.join("s-elsewhere.flac");
+    std::fs::hard_link(&b, &outside).expect("link outside");
+    let (_, id) = stat_and_id(&r.passes, &b);
+    let key = FileKey {
+        dev: id.dev,
+        ino: id.ino,
+    };
+    let env = r.passes.write_hooks().and_then(|h| h.tags.clone()).expect("env");
+    let before = std::fs::read(&b).expect("read");
+    let reader = env.locks.shared_blocking(key);
+    std::thread::scope(|scope| {
+        let commit = scope.spawn(|| title(&r, &b, &"q".repeat(9000)));
+        until("the commit queues for the exclusive side", || {
+            env.locks.writers_waiting(key) == 1
+        });
+        let stream = env.streams.begin(key);
+        drop(reader);
+        until(
+            "the commit lets go of the lock it took while the stream was open",
+            || env.locks.try_exclusive(key).is_some(),
+        );
+        assert_eq!(
+            std::fs::read(&b).expect("read"),
+            before,
+            "no byte written while a stream is open"
+        );
+        assert!(!commit.is_finished(), "the commit waits for the stream");
+        drop(stream);
+        let committed = commit.join().expect("join").expect("commit");
+        assert_eq!(committed, Committed::Written(Tier::InPlace));
+    });
+    assert_eq!(
+        TagFile::open(&b).expect("open").title().as_deref(),
+        Some("q".repeat(9000).as_str())
+    );
+}
+
+#[test]
+fn a_region_write_queued_behind_a_reader_gives_up_on_the_apps_stop() {
+    let r = rig_with(Duration::from_secs(60));
+    let flac = r.music.join("u.flac");
+    std::fs::write(&flac, flac_bytes(4096, 2000)).expect("seed");
+    let (_, id) = stat_and_id(&r.passes, &flac);
+    let key = FileKey {
+        dev: id.dev,
+        ino: id.ino,
+    };
+    let env = r.passes.write_hooks().and_then(|h| h.tags.clone()).expect("env");
+    let before = std::fs::read(&flac).expect("read");
+    let reader = env.locks.shared_blocking(key);
+    std::thread::scope(|scope| {
+        let commit = scope.spawn(|| title(&r, &flac, "Never written"));
+        until("the region write queues for the exclusive side", || {
+            env.locks.writers_waiting(key) == 1
+        });
+        env.cancel.cancel();
+        let started = std::time::Instant::now();
+        while !commit.is_finished() && started.elapsed() < Duration::from_secs(10) {
+            std::thread::yield_now();
+        }
+        let ended = commit.is_finished();
+        // Let go before any assert, so a failing run ends instead of waiting on the scope.
+        drop(reader);
+        assert!(
+            ended,
+            "the stop ends the wait while the reader still holds the file"
+        );
+        let err = commit.join().expect("join").expect_err("the stop ends the wait");
+        assert!(matches!(err, CommitError::NotSafe(_)), "{err:?}");
+        assert_eq!(err.to_string(), words::NOT_SAFE);
+    });
+    assert_eq!(std::fs::read(&flac).expect("read"), before, "no byte written");
+    assert!(
+        r.journal.open_intents().expect("intents").is_empty(),
+        "the intent was dropped"
+    );
+}
+
+#[test]
+fn recovery_restores_a_region_only_under_the_exclusive_side() {
+    let r = rig_with(Duration::from_secs(60));
+    let flac = r.music.join("v.flac");
+    let original = flac_bytes(4096, 1000);
+    std::fs::write(&flac, &original).expect("seed");
+    let (stat, id) = stat_and_id(&r.passes, &flac);
+    let key = FileKey {
+        dev: id.dev,
+        ino: id.ino,
+    };
+    let runs = vec![(0u64, 4u64 + 38 + 4 + 4096)];
+    let intent = r
+        .journal
+        .begin(&super::tag_journal::TagIntent {
+            tier: Tier::Region,
+            run: "held".into(),
+            path: flac.clone(),
+            dev: id.dev,
+            ino: id.ino,
+            size: stat.size,
+            temp: None,
+            links: vec![],
+            runs: runs.clone(),
+            step: Step::Begun,
+            temp_dev: None,
+            temp_ino: None,
+        })
+        .expect("begin");
+    r.journal
+        .write_backup(intent, "region", &mut &original[..runs[0].1 as usize])
+        .expect("backup");
+    r.journal.step(intent, Step::BackedUp).expect("step");
+    let mut torn = original.clone();
+    torn[10..200].fill(0xEE);
+    std::fs::write(&flac, &torn).expect("torn");
+    let env = r.passes.write_hooks().and_then(|h| h.tags.clone()).expect("env");
+    let reader = env.locks.shared_blocking(key);
+    std::thread::scope(|scope| {
+        let recovering = scope.spawn(|| recover(&r.passes, &env));
+        let queued = {
+            let started = std::time::Instant::now();
+            while env.locks.writers_waiting(key) != 1 && started.elapsed() < Duration::from_secs(10) {
+                std::thread::yield_now();
+            }
+            env.locks.writers_waiting(key) == 1
+        };
+        let while_held = std::fs::read(&flac).expect("read");
+        // Let go before any assert, so a failing run ends instead of waiting on the scope.
+        drop(reader);
+        assert!(queued, "the recovery queues for the exclusive side");
+        assert_eq!(while_held, torn, "nothing restored while a reader holds the file");
+        assert_eq!(recovering.join().expect("join").expect("recover").settled, 1);
+    });
+    assert_eq!(std::fs::read(&flac).expect("read"), original);
+    assert!(r.journal.open_intents().expect("intents").is_empty());
+}
+
+#[test]
+fn a_commit_settles_an_open_intent_on_its_file_before_it_writes() {
+    let r = rig();
+    let flac = r.music.join("t.flac");
+    let original = flac_bytes(4096, 1000);
+    std::fs::write(&flac, &original).expect("seed");
+    let (stat, id) = stat_and_id(&r.passes, &flac);
+    let runs = vec![(0u64, 4u64 + 38 + 4 + 4096)];
+    let key = r
+        .journal
+        .begin(&super::tag_journal::TagIntent {
+            tier: Tier::Region,
+            run: "torn".into(),
+            path: flac.clone(),
+            dev: id.dev,
+            ino: id.ino,
+            size: stat.size,
+            temp: None,
+            links: vec![],
+            runs: runs.clone(),
+            step: Step::Begun,
+            temp_dev: None,
+            temp_ino: None,
+        })
+        .expect("begin");
+    r.journal
+        .write_backup(key, "region", &mut &original[..runs[0].1 as usize])
+        .expect("backup");
+    r.journal.step(key, Step::BackedUp).expect("step");
+    let mut torn = original.clone();
+    torn[10..200].fill(0xEE);
+    std::fs::write(&flac, &torn).expect("torn");
+    assert_eq!(
+        title(&r, &flac, "After the crash").expect("commit"),
+        Committed::Written(Tier::Region)
+    );
+    assert!(
+        r.journal.open_intents().expect("intents").is_empty(),
+        "the old intent was settled"
+    );
+    assert!(
+        !r.data.join("edit-runs/torn").exists(),
+        "its backups went with it"
+    );
+    assert_eq!(
+        TagFile::open(&flac).expect("open").title().as_deref(),
+        Some("After the crash")
+    );
+    let bytes = std::fs::read(&flac).expect("read");
+    assert_eq!(
+        &bytes[bytes.len() - 1000..],
+        &original[original.len() - 1000..],
+        "audio as it was"
+    );
+}
+
+#[test]
+fn a_pass_set_without_the_funnels_setup_is_refused_outside_tests() {
+    let refused = super::tag_commit::setup_or_refuse(None).err().expect("refused");
+    assert!(matches!(refused, CommitError::NotSafe(_)), "{refused:?}");
+    assert_eq!(refused.to_string(), words::NOT_SAFE);
+}
+
+#[test]
+fn a_test_gate_without_hooks_commits_through_the_test_setup() {
+    let tmp = tempdir().expect("tmp");
+    let (music, pool) = (tmp.path().join("music"), tmp.path().join("pool"));
+    std::fs::create_dir_all(&music).expect("music");
+    std::fs::create_dir_all(&pool).expect("pool");
+    let passes = passes_with(&music, &pool, Arc::new(Recorder::default()));
+    let flac = music.join("w.flac");
+    std::fs::write(&flac, flac_bytes(4096, 2000)).expect("seed");
+    GatedTagCommitter::new(&passes)
+        .commit(&flac, &mut |f: &mut TagFile| {
+            f.set_title(Some("From a worker test"));
+            Ok(())
+        })
+        .expect("a test pass set with no tag setup still commits");
+    assert_eq!(
+        TagFile::open(&flac).expect("open").title().as_deref(),
+        Some("From a worker test")
+    );
+}
+
+#[test]
+fn the_test_env_keeps_its_journal_in_the_folder_it_is_given() {
+    let tmp = tempdir().expect("tmp");
+    let (music, pool, data) = (
+        tmp.path().join("music"),
+        tmp.path().join("pool"),
+        tmp.path().join("data"),
+    );
+    std::fs::create_dir_all(&music).expect("music");
+    std::fs::create_dir_all(&pool).expect("pool");
+    let env = super::tag_commit::test_env(&data);
+    assert!(env.door.is_none(), "no library door");
+    let passes = passes_with(&music, &pool, Arc::new(Recorder::default()))
+        .with_write_hooks(Some(Arc::new(super::tag_commit::test_hooks(&data))));
+    let flac = music.join("j.flac");
+    std::fs::write(&flac, flac_bytes(4096, 2000)).expect("seed");
+    commit_tags(&passes, "jr", &flac, &mut |f: &mut TagFile| {
+        f.set_title(Some("Journaled"));
+        Ok(())
+    })
+    .expect("commit");
+    assert!(data.exists(), "the journal folder was made where the test asked");
+    assert_eq!(
+        TagFile::open(&flac).expect("open").title().as_deref(),
+        Some("Journaled")
+    );
+}

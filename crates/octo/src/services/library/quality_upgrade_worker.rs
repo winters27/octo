@@ -27,9 +27,10 @@ use super::navidrome_song_walk::{WORKER_RETRY_AFTER_DEEP, WalkFailure};
 use super::upgrade_queue::{
     ApplyFn, HoldOverFn, MornyeHold, OfflineFn, apply_with, mornye_hold_over_with, soulseek_offline_with,
 };
-use super::{LibraryActionOutcome, LibraryActionState, NavidromePlaylistApi, UpgradeQueue, UpgradeSources};
+use super::{LibraryActionOutcome, LibraryActionState, UpgradeQueue, UpgradeSources};
 use crate::services::common::IAcquisitionActivity;
 use crate::services::framework::DotnetDictionary;
+use crate::services::library::library_api::LibraryApi;
 use crate::services::soulseek::ISoulseekLink;
 use crate::services::state_file;
 use crate::services::subsonic::NavidromeIdentityService;
@@ -360,7 +361,7 @@ impl QualityUpgradeWorker {
         store: Arc<QualityUpgradeStore>,
         executor: Arc<LibraryActionExecutor>,
         activity: Arc<dyn IAcquisitionActivity>,
-        navidrome: Arc<NavidromePlaylistApi>,
+        navidrome: Arc<dyn LibraryApi>,
         identity: NavidromeIdentityService,
         settings: Arc<SettingsStore>,
         soulseek: Option<Arc<dyn ISoulseekLink>>,
@@ -375,7 +376,7 @@ impl QualityUpgradeWorker {
             apply: apply_with(executor),
             list_songs: Arc::new(move || {
                 let navidrome = navidrome.clone();
-                async move { Self::walk(&navidrome).await }.boxed()
+                async move { Self::walk(navidrome.as_ref()).await }.boxed()
             }),
             // Out only when every source is: a Soulseek outage leaves Lidarr when it is set up.
             soulseek_offline: soulseek_offline_with(sources.clone(), soulseek),
@@ -840,7 +841,7 @@ impl QualityUpgradeWorker {
     }
 
     /// One walk of the whole list: every song, or none and why (never a partial list).
-    async fn walk(api: &NavidromePlaylistApi) -> SongsWalked {
+    async fn walk(api: &dyn LibraryApi) -> SongsWalked {
         match api.list_all_songs().await {
             Ok(songs) => SongsWalked::of(songs, true),
             Err(failure) => SongsWalked {

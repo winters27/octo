@@ -173,8 +173,8 @@ pub struct LyricsLibraryWorker {
     pub(super) store: Arc<LyricsLibraryStore>,
     pub(super) writer: Arc<LyricsSidecarWriter>,
     pub(super) settings: Arc<SettingsStore>,
-    /// Only asked for Octo's downloads.
-    library: Arc<dyn ILocalLibraryService>,
+    /// Asked for Octo's downloads, and for Octo's own song list in Octo mode.
+    pub(super) library: Arc<dyn ILocalLibraryService>,
     pub(super) music_root: Box<dyn Fn() -> String + Send + Sync>,
     /// For Navidrome's song list, which a scan reads instead of every file; None (the tests)
     /// reads each file.

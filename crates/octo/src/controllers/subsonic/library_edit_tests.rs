@@ -241,7 +241,7 @@ impl Factory {
             if let Some(genre) = genre {
                 file.set_genres(&[genre.to_string()]);
             }
-            file.save().expect("saved");
+            file.save_fixture().expect("saved");
         }
         self.navidrome.songs.lock().insert(
             id.to_string(),
@@ -380,7 +380,7 @@ fn peer_with_a_stray_release(f: &Factory) -> (PathBuf, PathBuf) {
     );
     extras::set_text(&mut file, TagFields::RELEASE_DATE, Some("2020-03-06"));
     extras::set_exact(&mut file, TagFields::ALBUM_VERSION, &["Deluxe".to_string()]);
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
     f.rescanned("stray", size(&stray));
     (lead, stray)
 }
@@ -422,10 +422,13 @@ async fn remove_goes_to_the_trash_asks_for_a_scan_is_listed_and_can_be_put_back_
         "Mezzanine",
     );
     let bytes = std::fs::read(&path).expect("there");
+    let rescan = &f.state.library_rescan;
+    let (asked, scheduled) = (rescan.asked(), rescan.scheduled());
 
     assert_eq!(state(&f.call("id=s1&action=remove").await), "applied");
     assert!(!path.exists());
-    assert_eq!(f.state.library_rescan.asked(), 1);
+    assert_eq!(rescan.scheduled(), scheduled + 1, "one scan for the removal");
+    assert!(rescan.asked() > asked, "the removal asked for a scan");
 
     let doc = f.get(&format!("/rest/getLibraryTrash.view?{AUTH}")).await;
     let trash = &doc["subsonic-response"]["libraryTrash"];
@@ -437,13 +440,15 @@ async fn remove_goes_to_the_trash_asks_for_a_scan_is_listed_and_can_be_put_back_
     assert_eq!(songs[0]["removedBy"], "alice");
     assert!(songs[0]["goneAt"].is_string());
 
+    let (asked, scheduled) = (rescan.asked(), rescan.scheduled());
     let restored = f.call("id=s1&action=restore").await;
     assert_eq!(state(&restored), "applied", "{restored}");
     assert_eq!(std::fs::read(&path).expect("back"), bytes);
     let removals = f.removals();
     assert_eq!(removals.len(), 1);
     assert_eq!(removals[0].state, StoredActionState::Restored);
-    assert_eq!(f.state.library_rescan.asked(), 2);
+    assert_eq!(rescan.scheduled(), scheduled + 1, "one scan for the put back");
+    assert!(rescan.asked() > asked, "the put back asked for a scan");
     // Put back, so no longer a song the person said they never want again.
     assert!(
         !f.state
@@ -678,6 +683,8 @@ async fn retag_writes_only_what_was_sent_and_answers_before_and_after() {
         1998,
         None,
     );
+    let rescan = &f.state.library_rescan;
+    let (asked, scheduled) = (rescan.asked(), rescan.scheduled());
 
     let action = f.call("id=s1&action=retag&genre=Trip%20Hop&track=3").await;
 
@@ -689,8 +696,66 @@ async fn retag_writes_only_what_was_sent_and_answers_before_and_after() {
     assert_eq!(tag(&path, "track").as_deref(), Some("3"));
     assert_eq!(tag(&path, "year").as_deref(), Some("1998"));
     assert_eq!(tag(&path, "title").as_deref(), Some("Teardrop"));
-    assert_eq!(f.state.library_rescan.asked(), 1);
+    assert_eq!(rescan.scheduled(), scheduled + 1, "one scan for the retag");
+    assert!(rescan.asked() > asked, "the retag asked for a scan");
     assert_eq!(f.state.tag_edit_journal.recent(200).len(), 1);
+}
+
+/// A retag still running past the scan delay asks for one scan, at its end: the tag write's own
+/// ask and the edit's ask fold into it, and nothing is scheduled while the retag runs. The retag
+/// is stopped at its stamp, after its tag write, until the test lets it go. Fails if the edit runs
+/// outside the scan hold: one scan mid-edit and a second at its end.
+#[tokio::test]
+async fn a_retag_that_outlasts_the_scan_delay_still_asks_for_one_scan() {
+    let f = Factory::new().await;
+    let path = f.song_with(
+        "s1",
+        "Massive Attack/Mezzanine/Teardrop.flac",
+        "Teardrop",
+        "Massive Attack",
+        "Mezzanine",
+        None,
+        1998,
+        None,
+    );
+    let rescan = &f.state.library_rescan;
+    // With no delay, any wait inside the retag outlasts it.
+    rescan.set_delay(Duration::ZERO);
+    let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let reached = Mutex::new(reached_tx);
+    let release = Mutex::new(release_rx);
+    f.state.library_edits.use_stamper(
+        crate::services::library::stamp_written::Stamper::default().setting_with(Arc::new(
+            move |file: &std::fs::File, time| {
+                let _ = reached.lock().send(());
+                // Once the test has let go, the sender is gone and this returns at once.
+                let _ = release.lock().recv();
+                file.set_modified(time)
+            },
+        )),
+    );
+    let (asked, scheduled) = (rescan.asked(), rescan.scheduled());
+
+    let (action, mid_edit) = tokio::join!(f.call("id=s1&action=retag&genre=Trip%20Hop"), async move {
+        tokio::task::spawn_blocking(move || reached_rx.recv())
+            .await
+            .expect("the wait ran")
+            .expect("the retag reached its stamp");
+        let mid_edit = rescan.scheduled();
+        release_tx.send(()).expect("the retag waits");
+        drop(release_tx);
+        mid_edit
+    });
+
+    assert_eq!(state(&action), "applied", "{action}");
+    assert_eq!(rescan.scheduled(), scheduled + 1, "one scan for the whole retag");
+    assert_eq!(mid_edit, scheduled, "nothing is scheduled while the retag runs");
+    assert!(
+        rescan.asked() >= asked + 2,
+        "the tag write and the edit both asked"
+    );
+    assert_eq!(tag(&path, "genre").as_deref(), Some("Trip Hop"));
 }
 
 #[tokio::test]
@@ -720,7 +785,7 @@ async fn undo_a_left_alone_file_changed_since_is_left_alone() {
     {
         let mut file = TagFile::open(&path).expect("opens");
         file.set_genres(&["someone else was here".to_string()]);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     std::fs::OpenOptions::new()
         .write(true)
@@ -980,7 +1045,7 @@ async fn join_album_keeps_a_peers_stray_album_id_and_takes_the_albums_release_da
         );
         extras::set_text(&mut file, TagFields::RELEASE_DATE, Some("2020-03-06"));
         extras::set_exact(&mut file, TagFields::ALBUM_VERSION, &["Deluxe".to_string()]);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     f.rescanned("stray", size(&stray));
 
@@ -1045,7 +1110,7 @@ async fn a_join_onto_a_lead_with_a_release_id_the_song_lacks_says_they_do_not_ha
         );
         // A release date the song lacks, so the join has a tag to write.
         extras::set_text(&mut file, TagFields::RELEASE_DATE, Some("2020-03-06"));
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     f.rescanned("lead", size(&lead));
 
@@ -1761,7 +1826,7 @@ fn edited_alike(path: &Path, change: impl FnOnce(&mut TagFile)) {
     let (size_before, time) = (size(path), modified(path));
     let mut file = TagFile::open(path).expect("opens");
     change(&mut file);
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
     set_time(path, time);
     assert_eq!(size(path), size_before, "the same size, so only the values tell");
 }
@@ -1861,7 +1926,7 @@ fn song_of_kind(f: &Factory, id: &str, relative: &str, kind: &str) -> PathBuf {
             };
             extras::set_text(&mut file, date, Some("1999-05-01"));
         }
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     if kind != "m4a" {
         assert_eq!(
@@ -1911,7 +1976,7 @@ async fn every_untouched_write_undoes_in_every_format_whatever_form_the_tag_libr
         let mut identity = kept(&lead);
         identity.compilation = true;
         identity.release_date = Some("2004-05-06".into());
-        KeptIdentityTags::apply(&lead, &identity).expect("written");
+        KeptIdentityTags::apply(&octo_media::tags::FixtureCommitter, &lead, &identity).expect("written");
     }
     f.rescanned("lead", size(&lead));
     for kind in ["flac", "mp3", "mp3v23", "m4a", "ogg"] {

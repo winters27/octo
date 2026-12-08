@@ -16,7 +16,7 @@ use octo_core::common::SongIdentity;
 use octo_core::common::dotnet::{eq_ignore_case, escape_data_string, is_blank, is_null_or_white_space};
 use octo_core::settings::{MetadataSettings, SettingsStore};
 use octo_media::cover::{cover_files, cover_image};
-use octo_media::tags::{FRONT_COVER, TagFile, TagPicture};
+use octo_media::tags::{FRONT_COVER, TagCommitter, TagFile, TagPicture};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
@@ -28,6 +28,7 @@ use tracing::{debug, error, info, warn};
 use super::album_cover_finder::{AlbumCoverQuery, IAlbumCoverFinder, RejectedCovers};
 use crate::services::common::MusicFolder;
 use crate::services::framework::HttpAnswer;
+use crate::services::gate::tag_commit::GatedTagCommitter;
 use crate::services::gate::{
     Exit, GateCancel, GateParts, GatedFsError, Locks, LoopOutcome, Park, PassSet, PlacementGate,
     PointOneOutcome, RootFileError, Target, TargetSet, UNROOTED, Unlocked, UnrootedGuard, gated_fs,
@@ -40,6 +41,7 @@ use crate::services::library::library_walk;
 use crate::services::library::library_write_gate::{LibraryJob, LibraryWriteGate};
 use crate::services::library::navidrome_song_list::{self, full_path};
 use crate::services::library::stamp_written::{StampTarget, Stamper, time_of};
+use crate::services::library_server::in_process::InProcessLibrary;
 use crate::services::local::ILocalLibraryService;
 use crate::services::state_file::{self, null_as_default};
 use crate::services::subsonic::NavidromeIdentityService;
@@ -1944,7 +1946,10 @@ impl CoverUpgradeWorker {
                     if stopping.is_cancelled() {
                         break;
                     }
-                    if self.write_embedded(&song.path, embed.clone(), &run.run_id).await {
+                    if self
+                        .write_embedded(passes, &song.path, embed.clone(), &run.run_id)
+                        .await
+                    {
                         written += 1;
                     }
                 }
@@ -2009,24 +2014,35 @@ impl CoverUpgradeWorker {
 
 impl CoverUpgradeWorker {
     /// Replaces the front cover and nothing else, after keeping the old one.
-    async fn write_embedded(&self, path: &str, cover: Arc<Vec<u8>>, run_id: &str) -> bool {
-        let written = self.try_write_embedded(path, cover, run_id).await;
+    async fn write_embedded(
+        &self,
+        passes: Option<&PassSet>,
+        path: &str,
+        cover: Arc<Vec<u8>>,
+        run_id: &str,
+    ) -> bool {
+        let written = self.try_write_embedded(passes, path, cover, run_id).await;
         self.recorded(path, written)
     }
 
-    /// The same write, its failure told to the caller rather than put on the run.
+    /// The same write, its failure told to the caller rather than put on the run. It saves through
+    /// the music folder's passes the caller holds.
     async fn try_write_embedded(
         &self,
+        passes: Option<&PassSet>,
         path: &str,
         cover: Arc<Vec<u8>>,
         run_id: &str,
     ) -> Result<bool, String> {
+        let Some(passes) = passes.map(PassSet::for_child) else {
+            return Err("The music folder is not available.".to_string());
+        };
         let (journal, target, run_id) = (self.journal.clone(), path.to_string(), run_id.to_string());
         let written = self.edit_written.get().cloned();
         tokio::task::spawn_blocking(move || -> Result<bool, String> {
             let size_before = std::fs::metadata(&target).map_or(0, |metadata| metadata.len());
             let time_before = time_of(Path::new(&target));
-            let mut file = TagFile::open(&target).map_err(|failure| failure.to_string())?;
+            let file = TagFile::open(&target).map_err(|failure| failure.to_string())?;
             let pictures = file.pictures();
             let front = front_index(&pictures);
             let before = front.map(|at| pictures[at].data.as_slice());
@@ -2044,8 +2060,13 @@ impl CoverUpgradeWorker {
                     .filter(|(at, _)| Some(*at) != front)
                     .map(|(_, picture)| picture.clone()),
             );
-            file.set_pictures(&replaced);
-            file.save().map_err(|failure| failure.to_string())?;
+            drop(file);
+            GatedTagCommitter::new(&passes)
+                .commit(Path::new(&target), &mut |file| {
+                    file.set_pictures(&replaced);
+                    Ok(())
+                })
+                .map_err(|failure| failure.to_string())?;
             // The tag library has closed the file: its time is set before anything else.
             let stamped = Stamper::default().stamp(StampTarget::Path, Path::new(&target), time_before);
             if let (Some(written), Some(stamp)) = (&written, stamped.stamp()) {
@@ -2284,7 +2305,12 @@ impl CoverUpgradeWorker {
                                     };
                                     match state
                                         .worker
-                                        .try_write_embedded(path, Arc::clone(&state.embed), state.run_id)
+                                        .try_write_embedded(
+                                            Some(passes),
+                                            path,
+                                            Arc::clone(&state.embed),
+                                            state.run_id,
+                                        )
                                         .await
                                     {
                                         Ok(true) => state.files += 1,
@@ -2418,6 +2444,19 @@ impl CoverUpgradeWorker {
                 .find(|row| row.id == id)
                 .and_then(|row| row.navidrome_album_id.clone())
         })?;
+        self.album_cover(&album).await
+    }
+
+    /// One album's cover at the size the apps ask for. Octo mode reads it from `library.db` and the
+    /// album's folder in this process and never asks the Navidrome address the settings still hold.
+    async fn album_cover(&self, album: &str) -> Option<(Vec<u8>, String)> {
+        if self.settings.startup_mode().is_octo() {
+            let store = self.services.library.as_ref()?.own_store()?;
+            let art = InProcessLibrary::new(store)
+                .cover(&format!("al-{album}"), Some(300))
+                .await?;
+            return Some((art.bytes.to_vec(), art.content_type));
+        }
         let (user, token, salt) = self.services.identity.as_ref()?.get_scan_auth()?;
         let base_url = self
             .settings
@@ -2460,11 +2499,14 @@ impl CoverUpgradeWorker {
     /// out. Keyed by full path. Empty when Navidrome cannot be asked; the scan then goes folder
     /// by folder as before.
     async fn navidrome_albums(&self, root: &str) -> HashMap<String, String> {
-        let base_url = self.settings.current().subsonic.url.clone();
-        navidrome_song_list::list(
+        navidrome_song_list::list_for(
+            &self.settings,
+            self.services
+                .library
+                .as_ref()
+                .and_then(|library| library.own_store()),
             self.services.identity.as_deref(),
             self.services.http.as_ref(),
-            base_url.as_deref(),
             root,
         )
         .await
@@ -2712,8 +2754,7 @@ fn restore_with_pass(
         write_beside_with_pass(passes, &entry.path, &before).map_err(FolderWriteError::Gated)?;
         return Ok(true);
     }
-    let mut file =
-        TagFile::open(&entry.path).map_err(|failure| FolderWriteError::Other(failure.to_string()))?;
+    let file = TagFile::open(&entry.path).map_err(|failure| FolderWriteError::Other(failure.to_string()))?;
     let pictures = file.pictures();
     let front = front_index(&pictures);
     let rest = pictures
@@ -2731,8 +2772,17 @@ fn restore_with_pass(
         }
     };
     let time_before = time_of(Path::new(&entry.path));
-    file.set_pictures(&restored);
-    file.save()
+    drop(file);
+    let Some(passes) = passes else {
+        return Err(FolderWriteError::Other(
+            "The music folder is not available.".to_string(),
+        ));
+    };
+    GatedTagCommitter::new(passes)
+        .commit(Path::new(&entry.path), &mut |file| {
+            file.set_pictures(&restored);
+            Ok(())
+        })
         .map_err(|failure| FolderWriteError::Other(failure.to_string()))?;
     // The tag library has closed the file: its time is set before anything else.
     Stamper::default().stamp(StampTarget::Path, Path::new(&entry.path), time_before);
@@ -3128,3 +3178,7 @@ fn compare_ordinal(a: &str, b: &str) -> CmpOrdering {
 #[cfg(test)]
 #[path = "cover_upgrade_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "cover_upgrade_octo_tests.rs"]
+mod octo_tests;

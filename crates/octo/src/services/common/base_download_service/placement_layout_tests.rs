@@ -79,7 +79,7 @@ fn tagged(path: &Path, tags: &Tags) -> PathBuf {
     file.set_disc(tags.disc);
     file.set_disc_count(tags.disc_count);
     file.set_music_brainz_release_group_id(tags.release_group);
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
     path.to_path_buf()
 }
 
@@ -441,7 +441,7 @@ async fn a_new_track_joins_the_old_named_album_folder() {
             octo_media::tags::TagFields::RELEASE_DATE,
             Some("2002-04-01"),
         );
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     let mut song = track("Pearl Jam", "Are You Ready?", "Thumbing My Way", 2);
     let requested = asked(&song);

@@ -19,8 +19,6 @@ const OLD_PICTURE_FIELD: &str = "COVERART";
 pub(crate) struct XiphComment {
     pub(crate) vendor: String,
     pub(crate) fields: NetDictionary<Vec<String>>,
-    /// `SaveBeatsPerMinuteAsTempo`: false once BPM was read from a BPM field.
-    tempo_field: bool,
     /// Pictures set and not yet stored in the picture fields (`picture_fields_dirty`).
     pending_pictures: Option<Vec<Picture>>,
 }
@@ -30,7 +28,6 @@ impl XiphComment {
         Self {
             vendor: String::new(),
             fields: NetDictionary::default(),
-            tempo_field: true,
             pending_pictures: None,
         }
     }
@@ -200,15 +197,11 @@ impl XiphComment {
             .unwrap_or(0)
     }
 
-    /// `BeatsPerMinute` (get): TEMPO, else BPM, rounded; reading BPM makes the setter write BPM.
+    /// `BeatsPerMinute` (get): TEMPO, else BPM, rounded.
     pub(crate) fn bpm(&mut self) -> u32 {
-        self.tempo_field = true;
         let mut text = self.first_field("TEMPO").filter(|text| !text.is_empty());
         if text.is_none() {
             text = self.first_field("BPM").filter(|text| !text.is_empty());
-            if text.is_some() {
-                self.tempo_field = false;
-            }
         }
         match text.and_then(|text| parse_decimal_point_double(&text)) {
             Some(value) if value > 0.0 => value.round_ties_even() as u32,
@@ -216,9 +209,10 @@ impl XiphComment {
         }
     }
 
+    /// Writes BPM, the name other players read, and drops a TEMPO left from older writers.
     pub(crate) fn set_bpm(&mut self, value: u32) {
-        let key = if self.tempo_field { "TEMPO" } else { "BPM" };
-        self.set_number_field(key, value, 1);
+        self.remove_field("TEMPO");
+        self.set_number_field("BPM", value, 1);
     }
 
     /// `AlbumArtists` (get): ALBUMARTIST, else "ALBUM ARTIST", else ENSEMBLE.

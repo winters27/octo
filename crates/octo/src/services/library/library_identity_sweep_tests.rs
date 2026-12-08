@@ -231,7 +231,7 @@ impl IdentitySweepEdits for FakeEdits {
         if expected_stamp.is_some() && stamp_of(&path.to_string_lossy()) != expected_stamp {
             return LibraryEditOutcome::new("skipped", "changed since");
         }
-        let written = library_tag_edits::write(&path, &changes);
+        let written = library_tag_edits::write(&octo_media::tags::FixtureCommitter, &path, &changes);
         LibraryEditOutcome::new(if written.changed { "applied" } else { "skipped" }, "")
     }
 }
@@ -286,7 +286,7 @@ impl Setup {
                 _ => unreachable!(),
             }
         }
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
         self.library.songs.lock().push(SweepSong {
             id: id.to_string(),
             artist: "My Chemical Romance".into(),
@@ -603,7 +603,7 @@ async fn a_file_changed_since_leaves_its_finding_and_is_checked_again_first() {
     let path = setup.dir.path().join("a.mp3");
     let mut changes = IndexMap::new();
     changes.insert("album".to_string(), Some("A Muse In Her Feelings".to_string()));
-    assert!(library_tag_edits::write(&path, &changes).changed);
+    assert!(library_tag_edits::write(&octo_media::tags::FixtureCommitter, &path, &changes).changed);
     assert!(sweep.findings().is_empty());
 
     sweep.tick().await;
@@ -954,7 +954,7 @@ fn spell_album_artist(path: &Path, own: &str, others: &[(&str, &str)]) {
     for (name, value) in others {
         extras::set_multi_value(&mut file, name, &[value.to_string()]);
     }
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
 }
 
 fn album_artist_keys(path: &Path) -> Vec<(String, Vec<String>)> {
@@ -1014,7 +1014,7 @@ async fn another_album_artist_under_another_name_waits_for_a_person() {
     assert_eq!(found[0].changes.get("albumArtistNames"), Some(&None));
 
     // The fix Library health sends keeps the file's own album artist.
-    assert!(library_tag_edits::write(&path, &found[0].changes).changed);
+    assert!(library_tag_edits::write(&octo_media::tags::FixtureCommitter, &path, &found[0].changes).changed);
     assert_eq!(
         album_artist_keys(&path),
         [("albumartist".to_string(), vec!["Ye".to_string()])]
@@ -1233,7 +1233,7 @@ fn number_track(path: &Path, own: u32, others: &[(&str, &str)]) {
     for (name, value) in others {
         extras::set_multi_value(&mut file, name, &[value.to_string()]);
     }
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
 }
 
 fn track_keys(path: &Path) -> Vec<(String, Vec<String>)> {
@@ -1278,7 +1278,7 @@ async fn another_track_number_under_another_name_waits_for_a_person() {
     assert!(!found[0].sure);
     assert_eq!(found[0].changes.get("otherNames"), Some(&None));
 
-    assert!(library_tag_edits::write(&path, &found[0].changes).changed);
+    assert!(library_tag_edits::write(&octo_media::tags::FixtureCommitter, &path, &found[0].changes).changed);
     assert!(track_keys(&path).is_empty());
     assert_eq!(TagFile::open(&path).expect("opens").track(), 2);
 }

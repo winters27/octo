@@ -127,6 +127,9 @@ fn open_path(path: &Path, mode: OpenMode) -> Result<fs::File, OpError> {
         OpenMode::CreateNew => {
             opts.write(true).create_new(true);
         }
+        OpenMode::CreateNewReadWrite => {
+            opts.read(true).write(true).create_new(true);
+        }
     }
     opts.open(path).map_err(OpError::from_io)
 }
@@ -272,4 +275,9 @@ pub(super) fn symlink_at(link_target: &Path, link_path: super::OpPath<'_>) -> Re
 pub(super) fn sync_dir_at(path: super::OpPath<'_>) -> Result<(), OpError> {
     let _ = resolve_portable(path, true)?;
     Ok(())
+}
+
+#[cfg(not(unix))]
+pub(super) fn reflink(_src: &fs::File, _dst: &fs::File) -> bool {
+    false
 }

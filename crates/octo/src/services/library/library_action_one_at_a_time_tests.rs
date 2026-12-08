@@ -18,7 +18,7 @@ use super::*;
 use crate::services::common::test_fakes::{OfflineLink, until};
 use crate::services::common::track_acquisition_queue::AcquisitionRequest;
 use crate::services::library::library_action_test_support::{
-    Extras, RecordingLibrary, executor, slash_root, store,
+    Extras, RecordingLibrary, admit_staged, executor, slash_root, store,
 };
 use crate::services::library::navidrome_song_path_resolver::get_full_path;
 use crate::services::library::replacement_handoff::ArrivedTags;
@@ -72,7 +72,7 @@ impl Fixture {
             file.set_title(Some("Teardrop"));
             file.set_album(Some("Mezzanine"));
             file.set_album_artists(&["Massive Attack".to_string()]);
-            file.save().expect("saved");
+            file.save_fixture().expect("saved");
         }
         let original_size = std::fs::metadata(&original).expect("there").len() as i64;
 
@@ -268,7 +268,7 @@ impl Fixture {
 /// What `BaseDownloadService::reveal_replacement` does with the handoff.
 async fn reveal(download: &AcquisitionRequest, staged: &str) -> Result<String, ReplacementRejectedException> {
     let handoff = download.replacement.clone().expect("a handoff");
-    if let Some(problem) = (handoff.before_reveal)(staged.to_string()).await {
+    if let Some(problem) = admit_staged(&handoff, staged).await {
         std::fs::remove_file(staged).expect("deleted");
         return Err(ReplacementRejectedException::new(problem));
     }
@@ -1001,7 +1001,7 @@ async fn another_take_replaced_anyway_takes_the_plain_songs_names_once_its_place
         let mut file = TagFile::open(&staged).expect("an MP3");
         file.set_title(Some("Teardrop (Live)"));
         file.set_album(Some("Live in Bristol"));
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     let placed = reveal(&download, &staged).await.expect("admitted");
     f.finish(&download, &placed);
@@ -1058,7 +1058,7 @@ async fn a_same_quality_copy_replaced_anyway_keeps_the_old_names() {
     {
         let mut file = TagFile::open(&staged).expect("an MP3");
         file.set_album(Some("Mezzanine"));
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     let placed = reveal(&download, &staged).await.expect("admitted");
     f.finish(&download, &placed);

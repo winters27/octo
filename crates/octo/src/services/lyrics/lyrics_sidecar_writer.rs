@@ -23,6 +23,7 @@ use octo_gate_ticket::Park;
 
 use crate::services::common::acquisition_tracker::acquisition_event_kinds;
 use crate::services::common::{AcquisitionTracker, MusicFolder};
+use crate::services::gate::tag_commit::{GatedTagCommitter, on_music_passes};
 use crate::services::gate::{
     Exit, GateCancel, GateParts, GatedFsError, Locks, LocksRef, LoopOutcome, PassSet, PlacementGate,
     RootFileError, TargetSet, Unlocked, gated_fs,
@@ -176,9 +177,8 @@ impl LyricsTagAccess for TagLibLyricsTags {
         song_lyrics::read_tag_lyrics(path)
     }
 
-    fn write_lyrics(&self, path: &Path, lyrics: Option<&str>) -> anyhow::Result<()> {
-        octo_media::tags::write_lyrics(path, lyrics)?;
-        Ok(())
+    fn write_lyrics(&self, _path: &Path, _lyrics: Option<&str>) -> anyhow::Result<()> {
+        anyhow::bail!("{}", crate::services::gate::tag_commit::words::NOT_SAFE)
     }
 
     fn duration_seconds(&self, path: &Path) -> Option<i32> {
@@ -207,17 +207,8 @@ impl LyricsTagAccess for TagLibLyricsTags {
         path: &Path,
         lyrics: Option<&str>,
     ) -> Result<anyhow::Result<()>, GatedFsError> {
-        let mut handle = match gated_fs::open_read_write(passes, path) {
-            Ok(handle) => handle,
-            Err(err) if is_gate_or_lost_disk(&err) => return Err(err),
-            Err(err) => return Ok(Err(err.into_anyhow())),
-        };
-        let mut file = match octo_media::tags::TagFile::open_handle(path, &mut handle) {
-            Ok(file) => file,
-            Err(err) => return Ok(Err(anyhow::Error::from(err))),
-        };
-        file.set_lyrics(lyrics);
-        Ok(file.save_to_handle(&mut handle).map_err(anyhow::Error::from))
+        let tags = GatedTagCommitter::new(passes);
+        Ok(octo_media::tags::write_lyrics(&tags, path, lyrics).map_err(anyhow::Error::from))
     }
 
     fn duration_seconds_with_pass(&self, passes: &PassSet, path: &Path) -> Result<Option<i32>, GatedFsError> {
@@ -592,7 +583,7 @@ impl LyricsSidecarWriter {
                     let Some(Queued { mut job, mut age }) = queued else {
                         break;
                     };
-                    let written: anyhow::Result<Option<LyricsWrite>> = if wired {
+                    let written: anyhow::Result<Option<LyricsWrite>> = if wired || cfg!(not(test)) {
                         let cancel = GateCancel::none().with_run(stopping.clone());
                         let mut state = (job.clone(), age);
                         loop {
@@ -811,7 +802,7 @@ impl LyricsSidecarWriter {
             else {
                 return Ok(LyricsWrite::new(LyricsWriteOutcome::AlreadyThere, None));
             };
-            if !self.save(&job.audio_path, &better, None).await? {
+            if !self.save(&job.audio_path, &better, None, ct).await? {
                 return Ok(LyricsWrite::new(LyricsWriteOutcome::AlreadyThere, None));
             }
             info!(
@@ -837,7 +828,7 @@ impl LyricsSidecarWriter {
                 ))
             }
             Some(found) if !found.is_songs_own() && (found.has_synced() || found.has_plain()) => {
-                if !self.save(&job.audio_path, &found, None).await? {
+                if !self.save(&job.audio_path, &found, None, ct).await? {
                     return Ok(LyricsWrite::new(LyricsWriteOutcome::AlreadyThere, None));
                 }
                 info!(
@@ -1016,7 +1007,9 @@ impl LyricsSidecarWriter {
             return Ok(false);
         }
         let (gate_parts, wired) = self.gate_parts();
-        if !wired {
+        // Outside tests a writer with no gate of its own takes the same loop over its stand-in
+        // gate, so no write nests a second share of the write lock inside this one.
+        if !wired && cfg!(test) {
             if !audio_path.exists() {
                 return Ok(false);
             }
@@ -1030,13 +1023,13 @@ impl LyricsSidecarWriter {
                 return Ok(false);
             }
             let Some(journal) = self.undo.get() else {
-                return self.save(audio_path, chosen, None).await;
+                return self.save(audio_path, chosen, None, ct).await;
             };
             let run_id = super::lyrics_library_job::new_run_id();
             let record = |path: &Path, kind: &str, before: Option<&str>| -> anyhow::Result<()> {
                 Ok(journal.record(&path.to_string_lossy(), kind, before, &run_id)?)
             };
-            return self.save(audio_path, chosen, Some(&record)).await;
+            return self.save(audio_path, chosen, Some(&record), ct).await;
         }
         let cancel = GateCancel::none().with_run(ct.clone());
         let mut state = self;
@@ -1227,15 +1220,83 @@ impl LyricsSidecarWriter {
         audio_path: &Path,
         found: &LyricsResult,
         record: UndoRecord<'_>,
-        _ct: &CancellationToken,
+        ct: &CancellationToken,
     ) -> anyhow::Result<bool> {
-        self.save(audio_path, found, Some(record)).await
+        self.save(audio_path, found, Some(record), ct).await
     }
 
     /// Save lyrics where LYRICS_SAVE_TO says, replacing only Octo's own. Where that is not
     /// allowed (inside a song whose tags hold someone else's lyrics), they go beside it
     /// instead, which takes nothing away. False when there was nowhere to put them.
     async fn save(
+        &self,
+        audio_path: &Path,
+        found: &LyricsResult,
+        record: Option<UndoRecord<'_>>,
+        ct: &CancellationToken,
+    ) -> anyhow::Result<bool> {
+        let (parts, wired) = self.gate_parts();
+        #[cfg(test)]
+        if !wired {
+            return self.save_raw(audio_path, found, record).await;
+        }
+        #[cfg(not(test))]
+        let _ = wired;
+        let stem = song_lyrics::stem(audio_path);
+        let save_to = self.save_to();
+        let inside = save_to != LyricsSaveTo::BESIDE && self.may_write_inside(audio_path);
+        let beside = save_to != LyricsSaveTo::INSIDE || !inside;
+        let mut saved = false;
+        if inside {
+            if let Some(record) = record {
+                record(
+                    audio_path,
+                    LyricsUndoJournal::INSIDE,
+                    self.tag_lyrics(audio_path).as_deref(),
+                )?;
+            }
+            let tags = Arc::clone(&self.tags);
+            let (path, chosen) = (audio_path.to_path_buf(), found.clone());
+            let wrote = on_music_passes(&parts, ct, move |passes| {
+                write_inside_for_tags_with_pass(tags.as_ref(), passes, &path, &chosen)
+            })
+            .await;
+            match wrote {
+                Ok(Some(true)) => {
+                    saved = true;
+                    self.scan_soon();
+                }
+                Ok(_) => {}
+                Err(error) => warn!("Could not write lyrics inside {}: {error}", audio_path.display()),
+            }
+        }
+        if beside && song_lyrics::may_write_beside(&stem, found.has_synced()) {
+            let target = with_suffix(&stem, if found.has_synced() { ".lrc" } else { ".txt" });
+            if let Some(record) = record {
+                let before = if target.exists() {
+                    Some(tokio::fs::read(&target).await.map(|bytes| utf8_text(&bytes))?)
+                } else {
+                    None
+                };
+                record(&target, LyricsUndoJournal::BESIDE, before.as_deref())?;
+            }
+            let chosen = found.clone();
+            if on_music_passes(&parts, ct, move |passes| {
+                Self::write_file_sync(passes, &stem, &chosen)
+            })
+            .await?
+            .is_none()
+            {
+                return Ok(saved);
+            }
+            saved = true;
+        }
+        Ok(saved)
+    }
+
+    /// [`Self::save`] for a writer with no gate of its own: only test writers.
+    #[cfg(test)]
+    async fn save_raw(
         &self,
         audio_path: &Path,
         found: &LyricsResult,
@@ -1278,6 +1339,21 @@ impl LyricsSidecarWriter {
     /// Put back what one Save replaced. A file Octo added is removed, and only while it is
     /// still Octo's; lyrics in a song's tags go back only while the tags hold Octo's. False when
     /// the file has changed since, and was left alone.
+    pub async fn restore_gated(self: &Arc<Self>, entry: &LyricsUndoEntry, ct: &CancellationToken) -> bool {
+        let (parts, _) = self.gate_parts();
+        let this = Arc::clone(self);
+        let entry = entry.clone();
+        match on_music_passes(&parts, ct, move |passes| this.restore_with_pass(passes, &entry)).await {
+            Ok(Some(restored)) => restored,
+            Ok(None) => false,
+            Err(error) => {
+                warn!("Could not put back lyrics: {error}");
+                false
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub fn restore(&self, entry: &LyricsUndoEntry) -> bool {
         let path = Path::new(&entry.path);
         let restored = (|| -> anyhow::Result<bool> {
@@ -1396,6 +1472,12 @@ impl LyricsSidecarWriter {
         stem: &Path,
         found: &LyricsResult,
     ) -> Result<(), GatedFsError> {
+        let (child, stem, found) = (passes.for_child(), stem.to_path_buf(), found.clone());
+        gated_fs::run_blocking(move || Self::write_file_sync(&child, &stem, &found)).await
+    }
+
+    /// The .lrc (synced) or .txt (plain) beside the song, through `passes`, on the calling thread.
+    fn write_file_sync(passes: &PassSet, stem: &Path, found: &LyricsResult) -> Result<(), GatedFsError> {
         let (target, content) = if found.has_synced() {
             let text = found.synced.as_deref().unwrap_or("").replace("\r\n", "\n");
             (
@@ -1406,8 +1488,7 @@ impl LyricsSidecarWriter {
             let text = found.plain.as_deref().unwrap_or("").replace("\r\n", "\n");
             (with_suffix(stem, ".txt"), format!("{}\n", text.trim()))
         };
-        let child = passes.for_child();
-        gated_fs::run_blocking(move || gated_fs::write(&child, &target, content.as_bytes()).map(|_| ())).await
+        gated_fs::write(passes, &target, content.as_bytes()).map(|_| ())
     }
 
     /// Whether Octo may write inside the song: the tags hold no lyrics, or Octo's.
@@ -1429,6 +1510,7 @@ impl LyricsSidecarWriter {
     }
 
     /// UTF-8 without a byte order mark; not written atomically.
+    #[cfg(test)]
     async fn write_file(stem: &Path, found: &LyricsResult) -> io::Result<()> {
         if found.has_synced() {
             let text = found.synced.as_deref().unwrap_or("").replace("\r\n", "\n");
@@ -1445,6 +1527,7 @@ impl LyricsSidecarWriter {
 
     /// The lyrics in the song's own tags, marked as Octo's. False when the file could not be
     /// written.
+    #[cfg(test)]
     fn write_inside(&self, audio_path: &Path, found: &LyricsResult) -> bool {
         let text = if found.has_synced() {
             found.synced.as_deref()

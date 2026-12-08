@@ -43,10 +43,9 @@ use super::sonic_client::{ISonicClient, SonicAnswer, SonicParts};
 use super::sonic_store::{SonicFailure, SonicSong, SonicStore};
 use super::transition_store::{FIRST_REVISION, RevisionProgress, TransitionEntry, TransitionStore};
 use crate::services::common::{AcquisitionTracker, DownloadArrivals, IAcquisitionActivity};
-use crate::services::library::navidrome_song_path_resolver::{Candidate, PathSource};
+use crate::services::library::library_api::LibraryApi;
 use crate::services::library::navidrome_song_walk::{WORKER_RETRY_AFTER_DEEP, WalkFailure};
 use crate::services::library::quality_upgrade_worker::LibrarySongRow;
-use crate::services::library::{NavidromePlaylistApi, NavidromeSongPathResolver};
 
 /// A local file of a library song, as the analysis stamps it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,12 +104,12 @@ pub fn file_tempo_tags(path: &str) -> (Option<i32>, Vec<String>) {
 
 /// The library as Navidrome lists it, with each file checked where Octo can read it.
 pub struct NavidromeSonicLibrary {
-    api: Arc<NavidromePlaylistApi>,
-    resolver: Arc<NavidromeSongPathResolver>,
+    api: Arc<dyn LibraryApi>,
+    resolver: Arc<dyn LibraryApi>,
 }
 
 impl NavidromeSonicLibrary {
-    pub fn new(api: Arc<NavidromePlaylistApi>, resolver: Arc<NavidromeSongPathResolver>) -> Self {
+    pub fn new(api: Arc<dyn LibraryApi>, resolver: Arc<dyn LibraryApi>) -> Self {
         NavidromeSonicLibrary { api, resolver }
     }
 }
@@ -149,24 +148,7 @@ impl ISonicLibrary for NavidromeSonicLibrary {
     /// The verified local file of a song from Navidrome's song list; None when Octo cannot read
     /// it here (Sounds alike sends only files it can name to octo-sonic).
     fn local_file(&self, row: &LibrarySongRow) -> Option<SonicFile> {
-        let candidate = Candidate {
-            id: row.id.clone(),
-            raw_path: Some(row.path.clone()),
-            library_path: row.library_path.clone(),
-            size: row.size,
-            title: row.title.clone(),
-            artist: row.artist.clone(),
-            album: row.album.clone().unwrap_or_default(),
-            suffix: row.suffix.clone(),
-            duration: row.duration,
-            source: PathSource::NativeApi,
-            missing: false,
-            album_artist: row.album_artist.clone(),
-            library_id: row.library_id,
-        };
-        let resolved = self
-            .resolver
-            .verify(&candidate, &self.resolver.music_root(), true)?;
+        let resolved = self.resolver.verify_row(row)?;
         SonicFile::stat(&resolved.absolute_path)
     }
 }

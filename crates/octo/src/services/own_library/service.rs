@@ -11,7 +11,7 @@
 
 use std::collections::BTreeSet;
 use std::future::Future;
-use std::io;
+use std::io::{self, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -25,7 +25,7 @@ use octo_library::LibPath;
 use octo_library::derive::NavidromeDeriver;
 use octo_library::extract::RustExtractor;
 use octo_library::ids::{IdSource, OsRandom};
-use octo_library::read::Extractor;
+use octo_library::read::{AudioProperties, Extractor, ParseBudget, ReadSeek};
 use octo_store::{Store, StoreError, StoreState as StoreLife, StoreStatus, WriteOptions};
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -48,6 +48,7 @@ use super::pass_reports;
 use super::pending_move;
 use super::placement::{self, AdminList, LibraryList, NavLibrary, Target, Verified};
 use super::proof;
+use super::report::{NavidromeSink, OctoSink, OwnDoors};
 use super::reports::{self, StoredReport};
 use super::root_change::{self, Judged, MAIN_LIBRARY, PARKED_LIBRARIES, RebaseInput, Relation};
 use super::rows;
@@ -71,9 +72,15 @@ use crate::services::common::MusicFolder;
 use crate::services::common::folder_token;
 use crate::services::family::NavidromeAdmin;
 use crate::services::gate::check::{CheckReport, CheckVerdict, MusicRootChecker};
-use crate::services::gate::gated_fs::{HandleTracker, RootDir, Target as GateTarget, normalize_lexical};
+use crate::services::gate::file_lock::{FileLocks, StreamRegistry};
+use crate::services::gate::gated_fs::{
+    HandleTracker, MusicSink, RootDir, Target as GateTarget, WriteHooks, normalize_lexical,
+};
+use crate::services::gate::tag_commit::{self, CopyCheck, RealFreeSpace, RetagDoor, TagCommitEnv};
+use crate::services::gate::tag_journal::TagJournal;
 use crate::services::gate::{GateParts, PlacementGate};
 use crate::services::library::NavidromePlaylistApi;
+use crate::services::library::library_edit_service::LibraryRescan;
 use crate::services::subsonic::NavidromeIdentityService;
 
 /// The library's file, beside `settings.json`.
@@ -190,7 +197,8 @@ pub struct NavidromeParts {
 pub struct ServiceParts {
     pub settings: Arc<SettingsStore>,
     pub config_dir: PathBuf,
-    pub navidrome: NavidromeParts,
+    /// `None` in Octo mode: nothing here talks to Navidrome.
+    pub navidrome: Option<NavidromeParts>,
     /// Ids held outside the store (`ExternalIdRegistry::peek`).
     pub reserved: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     /// Told whenever Octo starts a Navidrome scan.
@@ -353,6 +361,98 @@ pub trait KnownReplacements: Send + Sync {
     async fn begin(&self, olds: &[PathBuf], new: &Path) -> Option<KnownReplace>;
 }
 
+/// What the music write funnel shares with the rest of the server.
+pub struct WriteParts {
+    pub journal: Arc<dyn TagJournal>,
+    pub locks: Arc<FileLocks>,
+    pub streams: Arc<StreamRegistry>,
+    /// How long a write in place waits for streams of the file to end.
+    pub stream_wait: Duration,
+    /// The app's stop.
+    pub cancel: CancellationToken,
+    /// Asks Navidrome to rescan, for Navidrome mode.
+    pub rescan: Arc<LibraryRescan>,
+    pub runtime: tokio::runtime::Handle,
+}
+
+/// What [`OwnLibraryService::install_write_hooks`] set up: the Octo-mode sink, whose worker the
+/// caller runs, and the tag funnel's setup, for start-up recovery.
+pub struct WritesInstalled {
+    pub sink: Option<Arc<OctoSink>>,
+    pub env: Arc<TagCommitEnv>,
+}
+
+/// Two lengths closer than this are the same.
+const SAME_LENGTH_MS: i64 = 100;
+
+/// The copy check over Octo's own extractor: both files read, the same codec, and lengths within
+/// a tenth of a second.
+struct ServiceCopyCheck {
+    service: Weak<OwnLibraryService>,
+    /// An extractor without `ffprobe`, for when the library is not running.
+    spare: OnceLock<Arc<dyn Extractor>>,
+}
+
+impl ServiceCopyCheck {
+    fn extractor(&self) -> Arc<dyn Extractor> {
+        let running = self.service.upgrade().and_then(|service| {
+            let live = service.live.lock();
+            live.root
+                .as_ref()
+                .map(|root| Arc::clone(&root.scanner.readers().extractor))
+        });
+        match running {
+            Some(extractor) => extractor,
+            None => Arc::clone(
+                self.spare
+                    .get_or_init(|| RustExtractor::new(None) as Arc<dyn Extractor>),
+            ),
+        }
+    }
+}
+
+fn audio_of(
+    extractor: &dyn Extractor,
+    file: &mut dyn ReadSeek,
+    name: &LibPath,
+) -> Result<AudioProperties, String> {
+    let size = file.seek(SeekFrom::End(0)).map_err(|error| error.to_string())?;
+    file.seek(SeekFrom::Start(0)).map_err(|error| error.to_string())?;
+    extractor
+        .extract(file, name, size, &ParseBudget::new())
+        .map(|read| read.audio)
+        .map_err(|error| error.to_string())
+}
+
+impl CopyCheck for ServiceCopyCheck {
+    fn same_audio(
+        &self,
+        original: &mut dyn ReadSeek,
+        copy: &mut dyn ReadSeek,
+        path: &Path,
+    ) -> Result<(), String> {
+        let extractor = self.extractor();
+        let name = LibPath::from_os(path.file_name().unwrap_or_default());
+        let was = audio_of(&*extractor, original, &name)
+            .map_err(|error| format!("the file could not be read: {error}"))?;
+        let now = audio_of(&*extractor, copy, &name)
+            .map_err(|error| format!("the copy could not be read: {error}"))?;
+        if now.codec != was.codec {
+            return Err(format!(
+                "the copy reads as {} where the file was {}",
+                now.codec, was.codec
+            ));
+        }
+        if (now.duration_ms - was.duration_ms).abs() > SAME_LENGTH_MS {
+            return Err(format!(
+                "the copy is {} ms long where the file was {} ms",
+                now.duration_ms, was.duration_ms
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// What the routes and the download path reach while the library is on.
 #[derive(Clone, Default)]
 struct Live {
@@ -410,7 +510,7 @@ enum Stop {
 pub struct OwnLibraryService {
     settings: Arc<SettingsStore>,
     config_dir: PathBuf,
-    navidrome: NavidromeParts,
+    navidrome: Option<NavidromeParts>,
     reserved: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     kick: Arc<Notify>,
     seams: Seams,
@@ -596,9 +696,11 @@ impl OwnLibraryService {
             .unwrap_or_else(|| real_music_root(parts.music_folder));
         let libraries = match parts.seams.mode {
             Mode::Octo => None,
-            Mode::Navidrome => Some(parts.seams.libraries.clone().unwrap_or_else(|| {
-                Arc::new(AdminList::new(Arc::clone(&parts.navidrome.admin))) as Arc<dyn LibraryList>
-            })),
+            Mode::Navidrome => parts.seams.libraries.clone().or_else(|| {
+                parts.navidrome.as_ref().map(|navidrome| {
+                    Arc::new(AdminList::new(Arc::clone(&navidrome.admin))) as Arc<dyn LibraryList>
+                })
+            }),
         };
         let own = parts.settings.current().own_library.clone();
         let witness_tracker = WitnessTracker::new(parts.config_dir.clone(), Arc::new(RealWitnessCopyOps));
@@ -1600,21 +1702,26 @@ impl OwnLibraryService {
             root_cancel.clone(),
         );
         let follow = match (&self.libraries, library) {
-            (Some(list), Some(library)) => {
+            (Some(list), Some(library)) => 'follow: {
                 let follow = match &self.seams.follow {
                     Some(make) => make(),
-                    None => Arc::new(SyncFollow(NavidromeSync::new(SyncParts {
-                        lib,
-                        store: store.clone(),
-                        source: Arc::new(LiveNavidrome::new(
-                            (*self.navidrome.admin).clone(),
-                            Arc::clone(&self.navidrome.api),
-                        )),
-                        deriver: Arc::clone(&readers.deriver),
-                        state: self.state.clone(),
-                        scan: self.scan.clone(),
-                        clock: Arc::clone(&clock),
-                    }))) as Arc<dyn NavidromeFollow>,
+                    None => {
+                        let Some(navidrome) = self.navidrome.as_ref() else {
+                            break 'follow None;
+                        };
+                        Arc::new(SyncFollow(NavidromeSync::new(SyncParts {
+                            lib,
+                            store: store.clone(),
+                            source: Arc::new(LiveNavidrome::new(
+                                (*navidrome.admin).clone(),
+                                Arc::clone(&navidrome.api),
+                            )),
+                            deriver: Arc::clone(&readers.deriver),
+                            state: self.state.clone(),
+                            scan: self.scan.clone(),
+                            clock: Arc::clone(&clock),
+                        }))) as Arc<dyn NavidromeFollow>
+                    }
                 };
                 let hooks = Arc::new(FollowSide {
                     service: Arc::downgrade(self),
@@ -1921,6 +2028,12 @@ impl OwnLibraryService {
         let _ = self.trash_notes.set(notes);
     }
 
+    /// Whether the one-time `missing_kind` fill has trash notes to read.
+    #[cfg(test)]
+    pub fn has_trash_notes(&self) -> bool {
+        self.trash_notes.get().is_some()
+    }
+
     /// Rings the carry worker after a committed write, once its wake is set.
     fn carry_hook(&self) -> Arc<dyn Fn() + Send + Sync> {
         let wake = Arc::clone(&self.carry_wake);
@@ -2056,6 +2169,106 @@ impl OwnLibraryService {
     /// the restart).
     fn octo_mode(&self) -> bool {
         self.seams.mode == Mode::Octo || self.settings.startup_mode().is_octo()
+    }
+
+    /// The copy check over the library's own extractor.
+    pub fn copy_check(self: &Arc<Self>) -> Arc<dyn CopyCheck> {
+        Arc::new(ServiceCopyCheck {
+            service: Arc::downgrade(self),
+            spare: OnceLock::new(),
+        })
+    }
+
+    /// Sets where music writes report and the tag funnel's setup on the placement gate. In Octo
+    /// mode reports become library changes through an [`OctoSink`], which is also the funnel's
+    /// door; otherwise any music write asks Navidrome to rescan. The caller runs the sink's
+    /// worker and the start-up recovery.
+    pub fn install_write_hooks(self: &Arc<Self>, parts: WriteParts) -> WritesInstalled {
+        let sink = self
+            .octo_mode()
+            .then(|| OctoSink::new(Arc::new(OwnDoors::new(self)), parts.runtime.clone()));
+        let env = Arc::new(TagCommitEnv {
+            journal: parts.journal,
+            locks: parts.locks,
+            streams: parts.streams,
+            check: self.copy_check(),
+            space: Arc::new(RealFreeSpace),
+            door: sink.clone().map(|sink| sink as Arc<dyn RetagDoor>),
+            stream_wait: parts.stream_wait,
+            cancel: parts.cancel,
+        });
+        let reports: MusicSink = match &sink {
+            Some(sink) => Arc::clone(sink) as MusicSink,
+            None => NavidromeSink::new(parts.rescan) as MusicSink,
+        };
+        self.gate.gate.set_write_hooks(WriteHooks {
+            sink: reports,
+            tags: Some(Arc::clone(&env)),
+        });
+        WritesInstalled { sink, env }
+    }
+
+    /// Finishes or undoes every tag write a stop interrupted, once: those under the music folder
+    /// first, then, when an open one names a Family pool file and Family is on with a pool folder
+    /// set, under both folders, which waits for the pool folder to be reachable. With Family off
+    /// nothing waits (the default member folder inside the music folder is always set, so the
+    /// folder alone says nothing); a pool intent left then is settled at a start with Family on.
+    pub async fn recover_tag_writes(&self, env: Arc<TagCommitEnv>, cancel: &CancellationToken) {
+        let music_env = Arc::clone(&env);
+        let first = tag_commit::on_music_passes(&self.gate, cancel, move |passes| {
+            let handled = tag_commit::recover(passes, &music_env);
+            let pool_left = music_env
+                .journal
+                .open_intents()
+                .map(|open| {
+                    open.iter()
+                        .any(|(_, intent)| tag_commit::needs_pool(passes, intent))
+                })
+                .unwrap_or(false);
+            Ok((handled, pool_left))
+        })
+        .await;
+        let family_on = self.settings.current().family.enabled
+            && crate::services::gate::gated_fs::live_roots_snapshot()
+                .path_for(crate::services::gate::gated_fs::Target::Pool)
+                .is_some();
+        let (first, rest) = tag_commit::recover_in_order(first, family_on, || {
+            tag_commit::on_passes(
+                &self.gate,
+                crate::services::gate::TargetSet::both(),
+                cancel,
+                move |passes| Ok(tag_commit::recover(passes, &env)),
+            )
+        })
+        .await;
+        Self::report_recovered(first);
+        if let Some(rest) = rest {
+            Self::report_recovered(rest);
+        }
+    }
+
+    fn report_recovered(recovered: tag_commit::RecoveryPass) {
+        match recovered {
+            Ok(None) => {}
+            Ok(Some(Ok(done))) => {
+                if done.settled > 0 {
+                    info!(
+                        "Octo finished or undid {} tag writes a stop interrupted",
+                        done.settled
+                    );
+                }
+                for path in &done.left {
+                    warn!(
+                        "Octo left an interrupted tag write of {} open; it tries again at the next start or the next edit of that file",
+                        path.display()
+                    );
+                }
+            }
+            Ok(Some(Err(error))) => warn!("Octo could not finish the tag writes a stop interrupted: {error}"),
+            Err(error) => {
+                warn!("Octo could not reach the music folder to finish interrupted tag writes: {error}")
+            }
+        }
     }
 
     /// How a door's known-replacement settle finds the reader set another running library uses
@@ -2938,3 +3151,7 @@ mod missing_kind_tests;
 #[cfg(test)]
 #[path = "service_start_tests.rs"]
 mod service_start_tests;
+
+#[cfg(test)]
+#[path = "write_doors_tests.rs"]
+mod write_doors_tests;

@@ -73,6 +73,7 @@ rustix.workspace = true
 image.workspace = true
 insta.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+octo-media = { workspace = true, features = ["fixtures"] }
 wiremock.workspace = true
 
 [lints]

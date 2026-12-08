@@ -164,7 +164,7 @@ fn write_tagged_mp3(
     if let Some(jpeg) = embedded_jpeg {
         embed_cover(&mut file, jpeg, "image/jpeg");
     }
-    file.save().expect("save mp3 tags");
+    file.save_fixture().expect("save mp3 tags");
 }
 
 struct OctoHarness {

@@ -37,7 +37,7 @@ fn mp3(path: &Path, tags: &Tags) -> PathBuf {
     file.set_year(tags.year);
     file.set_disc(tags.disc);
     file.set_music_brainz_release_group_id(tags.release_group);
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
     path.to_path_buf()
 }
 
@@ -302,7 +302,7 @@ fn an_edited_file_is_read_again() {
     );
     let mut file = TagFile::open(&path).expect("open");
     file.set_album(Some("After, longer"));
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
     std::fs::File::options()
         .write(true)
         .open(&path)

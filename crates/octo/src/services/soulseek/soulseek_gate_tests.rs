@@ -567,7 +567,7 @@ fn credited_mp3(path: &std::path::Path, artists: &[&str], album_artists: &[&str]
             .map(|name| name.to_string())
             .collect::<Vec<_>>(),
     );
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
 }
 
 /// A romanized request, "Yuki Chiba - Odoritakunaru", AcoustID naming "千葉雄喜 - 踊りたくなる" at

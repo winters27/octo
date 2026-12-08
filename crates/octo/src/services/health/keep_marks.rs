@@ -25,9 +25,9 @@ use indexmap::IndexMap;
 use octo_core::common::dotnet::{eq_ignore_case, is_blank};
 use octo_core::library::generated_playlist_service::dotnet_ticks;
 use octo_core::settings::{LibraryAction, SettingsStore};
-use octo_media::tags::TagFile;
-use octo_media::tags::kept_identity::{ARTISTS_KEYS, KeptIdentityTags, NavidromeView};
+use octo_media::tags::kept_identity::{ARTISTS_KEYS, KeptIdentity, KeptIdentityTags, NavidromeView};
 use octo_media::tags::tag_writer_extras::{self as extras, TagField, TagFields};
+use octo_media::tags::{TagCommitter, TagError, TagFile};
 use parking_lot::Mutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -37,6 +37,7 @@ use super::health_fixes::{self as fixes, DuplicateFix, FixAnswer};
 use super::library_health::{DuplicateSet, IHealthFields};
 use super::library_health_service::Row;
 use crate::services::family::store_file;
+use crate::services::gate::tag_commit::GatedTagCommitter;
 use crate::services::gate::{
     EntryKind, Exit, GateCancel, GateParts, GatedFsError, LoopOutcome, Made, PassSet, TargetSet, gated_fs,
 };
@@ -46,6 +47,7 @@ use crate::services::library::kept_notes::{
     NoteReaderMarks,
 };
 use crate::services::library::library_action_journal::KEEP_MARKS_MARK;
+use crate::services::library::library_api::LibraryApi;
 use crate::services::library::library_edit_service::{KeptClaim, KeptUndo};
 use crate::services::library::library_tag_edits::{self as tag_edits, song_tag_fields};
 use crate::services::library::library_write_gate::LibraryWriteGate;
@@ -53,8 +55,8 @@ use crate::services::library::navidrome_playlist_api::{PlaylistKind, SongMarks};
 use crate::services::library::stamp_written::{StampTarget, Stamper, time_of_with_pass};
 use crate::services::library::{
     FileState, KeptWalk, LibraryActionEntry, LibraryActionExecutor, LibraryActionJournal,
-    LibraryActionQuarantine, LibraryActionRequest, LibraryEditOutcome, NavidromePlaylistApi,
-    NavidromeSongPathResolver, PathSource, QuarantineManifest, ResolvedSongFile, StoredActionState,
+    LibraryActionQuarantine, LibraryActionRequest, LibraryEditOutcome, PathSource, QuarantineManifest,
+    ResolvedSongFile, StoredActionState,
 };
 use crate::services::local::{ILocalLibraryService, LocalSongMapping};
 use crate::services::playlists::held_playlists::HeldPlaylists;
@@ -395,7 +397,12 @@ fn view_values(view: &NavidromeView, keys: &[&str]) -> Vec<String> {
 /// MusicBrainz ids, and the track and disc numbers, everything Navidrome files the song by. The
 /// audio and every other tag of `onto` stay. `album_artist` is the album artist Navidrome stored
 /// for `from`, used only when its file names none.
-pub fn carry_identity(from: &Path, onto: &Path, album_artist: Option<&str>) -> Result<(), String> {
+pub fn carry_identity(
+    tags: &dyn TagCommitter,
+    from: &Path,
+    onto: &Path,
+    album_artist: Option<&str>,
+) -> Result<(), String> {
     let identity =
         KeptIdentityTags::read(from, album_artist).ok_or("the marked copy's tags could not be read")?;
     let mut source = TagFile::open(from).map_err(|e| tag_edits::why(&e))?;
@@ -404,15 +411,38 @@ pub fn carry_identity(from: &Path, onto: &Path, album_artist: Option<&str>) -> R
     let artists = view_values(&view, &ARTISTS_KEYS);
     let artist_ids = view_values(&view, &ARTIST_ID_KEYS);
     let recording = extras::read_recording_id(&mut source);
-    KeptIdentityTags::apply(onto, &identity).map_err(|e| tag_edits::why(&e))?;
-    let mut file = TagFile::open(onto).map_err(|e| tag_edits::why(&e))?;
-    file.set_performers(&performers);
-    extras::set_exact(&mut file, ARTISTS, &artists);
-    extras::set_exact(&mut file, TagFields::ARTIST_ID, &artist_ids);
-    if let Some(recording) = recording {
-        extras::set_recording_id(&mut file, &recording);
-    }
-    file.save().map_err(|e| tag_edits::why(&e))
+    stage_onto(
+        tags,
+        onto,
+        &identity,
+        &performers,
+        &artists,
+        &artist_ids,
+        recording.as_deref(),
+    )
+    .map_err(|e| tag_edits::why(&e))
+}
+
+/// The kept identity and the source's artists, written onto `onto` in one commit.
+fn stage_onto(
+    tags: &dyn TagCommitter,
+    onto: &Path,
+    identity: &KeptIdentity,
+    performers: &[String],
+    artists: &[String],
+    artist_ids: &[String],
+    recording: Option<&str>,
+) -> Result<(), TagError> {
+    tags.commit(onto, &mut |file| {
+        KeptIdentityTags::apply_to_file(file, identity);
+        file.set_performers(performers);
+        extras::set_exact(file, ARTISTS, artists);
+        extras::set_exact(file, TagFields::ARTIST_ID, artist_ids);
+        if let Some(recording) = recording {
+            extras::set_recording_id(file, recording);
+        }
+        Ok(())
+    })
 }
 
 enum StageError {
@@ -442,22 +472,17 @@ fn carry_identity_with_pass(
     let artist_ids = view_values(&view, &ARTIST_ID_KEYS);
     let recording = extras::read_recording_id(&mut source);
 
-    let mut onto_handle = gated_fs::open_read_write(passes, onto).map_err(StageError::Gate)?;
-    KeptIdentityTags::apply_handle(onto, &mut onto_handle, &identity)
-        .map_err(|e| StageError::Message(tag_edits::why(&e)))?;
-    onto_handle
-        .seek(SeekFrom::Start(0))
-        .map_err(|e| StageError::Message(e.to_string()))?;
-    let mut file =
-        TagFile::open_handle(onto, &mut onto_handle).map_err(|e| StageError::Message(tag_edits::why(&e)))?;
-    file.set_performers(&performers);
-    extras::set_exact(&mut file, ARTISTS, &artists);
-    extras::set_exact(&mut file, TagFields::ARTIST_ID, &artist_ids);
-    if let Some(recording) = recording {
-        extras::set_recording_id(&mut file, &recording);
-    }
-    file.save_to_handle(&mut onto_handle)
-        .map_err(|e| StageError::Message(tag_edits::why(&e)))
+    let tags = GatedTagCommitter::new(passes);
+    stage_onto(
+        &tags,
+        onto,
+        &identity,
+        &performers,
+        &artists,
+        &artist_ids,
+        recording.as_deref(),
+    )
+    .map_err(|e| StageError::Message(tag_edits::why(&e)))
 }
 
 fn file_stamp_with_pass(passes: &PassSet, path: &str) -> Result<FileStamp, GatedFsError> {
@@ -859,8 +884,8 @@ pub fn kept_because(marks: &[ReaderMarks]) -> Option<&'static str> {
 /// Fixing duplicates by keeping the best sound in the copy people marked, and carrying the marks
 /// of every copy that goes onto the one that stays.
 pub struct KeepMarks {
-    api: Arc<NavidromePlaylistApi>,
-    resolver: Arc<NavidromeSongPathResolver>,
+    api: Arc<dyn LibraryApi>,
+    resolver: Arc<dyn LibraryApi>,
     quarantine: Arc<LibraryActionQuarantine>,
     journal: Arc<LibraryActionJournal>,
     library: Arc<dyn ILocalLibraryService>,
@@ -931,8 +956,8 @@ pub(crate) struct Held {
 
 /// What [`KeepMarks`] is built from.
 pub struct KeepMarksParts {
-    pub api: Arc<NavidromePlaylistApi>,
-    pub resolver: Arc<NavidromeSongPathResolver>,
+    pub api: Arc<dyn LibraryApi>,
+    pub resolver: Arc<dyn LibraryApi>,
     pub quarantine: Arc<LibraryActionQuarantine>,
     pub journal: Arc<LibraryActionJournal>,
     pub library: Arc<dyn ILocalLibraryService>,

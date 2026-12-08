@@ -20,6 +20,7 @@ use super::*;
 use crate::app::{AppState, TestServices};
 use crate::services::health::health_fixes::{TagChange, fix_actions};
 use crate::services::library::library_action_test_support::{slash_root, store};
+use crate::services::library::library_api::NavidromeLibraryApi;
 use crate::services::library::library_edit_service::LibraryEditServices;
 use crate::services::library::library_snapshot::ReadPage;
 use crate::services::library::library_tag_edits::{TagEditEntry, TagEditJournal, tag_edit_kinds};
@@ -342,12 +343,12 @@ impl Edits {
         });
         settings.set_raw("Library:DownloadPath", Some(&music));
         let http = crate::services::http_client_factory::default_client();
-        let resolver = Arc::new(NavidromeSongPathResolver::new(
+        let resolver = NavidromeLibraryApi::resolver_only(Arc::new(NavidromeSongPathResolver::new(
             NavidromeIdentityService::new(Arc::clone(&settings), http.clone()),
             Arc::new(FakeLocalLibrary::default()),
             http,
             Arc::clone(&settings),
-        ));
+        )));
         let quarantine = Arc::new(LibraryActionQuarantine::new(Arc::clone(&settings)));
         let actions = Arc::new(LibraryActionJournal::new());
         let tags = Arc::new(TagEditJournal::new(None));
@@ -583,8 +584,8 @@ async fn a_runs_tag_edits_carry_the_runs_id() {
     assert!(rig.edits.has_undo("nd-1", &run.id));
 }
 
-#[test]
-fn tidy_and_library_actions_share_one_quarantine() {
+#[tokio::test]
+async fn tidy_and_library_actions_share_one_quarantine() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let state = AppState::build(SettingsStore::from_env(
         Vec::new(),
@@ -612,8 +613,8 @@ fn tidy_and_library_actions_share_one_quarantine() {
     ));
 }
 
-#[test]
-fn a_server_reads_its_saved_offer() {
+#[tokio::test]
+async fn a_server_reads_its_saved_offer() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let steps = vec![FixStep::new(fix_actions::RESTORE, "copy", "Copy")];
     save_offer(&dir.path().join(UNDO_FILE), Some(&offer("run-a", steps))).expect("saved");
@@ -657,8 +658,8 @@ async fn a_test_state_never_reads_or_writes_the_saved_offer() {
     assert_eq!(std::fs::read(&file).expect("still there"), before);
 }
 
-#[test]
-fn the_start_pass_runs_in_the_staging_sweep_worker_after_the_sweep_with_its_stop_token() {
+#[tokio::test]
+async fn the_start_pass_runs_in_the_staging_sweep_worker_after_the_sweep_with_its_stop_token() {
     let source = include_str!("../../app.rs").replace("\r\n", "\n");
     let at = source
         .find("workers.register(\"KeepMarksStagingSweep\", move |stopping| {")

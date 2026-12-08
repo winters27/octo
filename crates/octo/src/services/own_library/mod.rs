@@ -32,6 +32,9 @@ pub mod pending_move;
 pub mod placement;
 pub mod proof;
 pub mod reconcile;
+pub mod report;
+#[cfg(test)]
+mod report_tests;
 pub mod reports;
 pub mod root_change;
 pub mod rows;

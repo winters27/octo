@@ -355,6 +355,9 @@ fn int_of(element: &Value, name: &str) -> Option<i32> {
 
 /// A Subsonic call as Octo's admin account, or None without one (or when it fails).
 async fn admin_subsonic(state: &AppState, endpoint: &str, query: &str) -> Option<Value> {
+    if state.settings.startup_mode().is_octo() {
+        return None;
+    }
     let base_url = state.settings.current().subsonic.url.clone();
     if is_null_or_white_space(base_url.as_deref()) {
         return None;
@@ -389,6 +392,57 @@ async fn admin_subsonic(state: &AppState, endpoint: &str, query: &str) -> Option
     }
 }
 
+/// One library song as the lyrics page reads it.
+fn song_json(song: &crate::services::library_server::query::SongItem) -> Value {
+    json!({
+        "id": song.id,
+        "title": song.title,
+        "artist": song.artist,
+        "album": song.album,
+        "duration": song.duration,
+    })
+}
+
+/// Library songs matching `text`, as Octo's admin sees them. Octo mode searches `library.db` in this
+/// process; otherwise Navidrome's `search3`. None when the library could not be asked.
+async fn admin_songs(state: &AppState, text: &str) -> Option<Vec<Value>> {
+    if state.settings.startup_mode().is_octo() {
+        let store = state.own_library.live_store()?;
+        let songs = crate::services::library_server::in_process::InProcessLibrary::new(store)
+            .search_songs(text, 25)
+            .await
+            .ok()?;
+        return Some(songs.iter().map(song_json).collect());
+    }
+    let query = format!(
+        "query={}&songCount=25&albumCount=0&artistCount=0",
+        escape_data_string(text)
+    );
+    let doc = admin_subsonic(state, "search3", &query).await?;
+    Some(
+        doc.get("subsonic-response")
+            .and_then(|e| e.get("searchResult3"))
+            .and_then(|r| r.get("song"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+    )
+}
+
+/// One library song by id, as Octo's admin sees it, shaped as a Subsonic answer gives it.
+async fn admin_song(state: &AppState, id: &str) -> Option<Value> {
+    if state.settings.startup_mode().is_octo() {
+        let store = state.own_library.live_store()?;
+        let song = crate::services::library_server::in_process::InProcessLibrary::new(store)
+            .song(id)
+            .await
+            .ok()??;
+        return Some(song_json(&song));
+    }
+    let doc = admin_subsonic(state, "getSong", &format!("id={}", escape_data_string(id))).await?;
+    doc.get("subsonic-response")?.get("song").cloned()
+}
+
 /// Library songs by name, as Octo's admin account sees them, each with its current choice, for
 /// picking one to fix.
 async fn search_songs(State(state): State<AppState>, request: Request) -> Response {
@@ -399,45 +453,37 @@ async fn search_songs(State(state): State<AppState>, request: Request) -> Respon
     let Some(q) = query(&parts.uri, "q").filter(|q| !q.trim().is_empty()) else {
         return ok(&json!({ "songs": [] }));
     };
-    let query = format!(
-        "query={}&songCount=25&albumCount=0&artistCount=0",
-        escape_data_string(q.trim())
-    );
-    let Some(doc) = admin_subsonic(&state, "search3", &query).await else {
+    let Some(list) = admin_songs(&state, q.trim()).await else {
         return error(
             StatusCode::BAD_REQUEST,
-            "Octo needs a Navidrome admin sign-in to search the library.",
+            if state.settings.startup_mode().is_octo() {
+                crate::services::library::library_api::NOT_OPEN
+            } else {
+                "Octo needs a Navidrome admin sign-in to search the library."
+            },
         );
     };
-    let list = doc
-        .get("subsonic-response")
-        .and_then(|e| e.get("searchResult3"))
-        .and_then(|r| r.get("song"))
-        .and_then(Value::as_array);
     let songs: Vec<Value> = list
-        .map(|list| {
-            list.iter()
-                .map(|song| {
-                    let id = str_of(song, "id");
-                    let artist = str_of(song, "artist");
-                    let title = str_of(song, "title");
-                    let choice = state.lyrics_choice_service.choice_for_song(
-                        id.as_deref().unwrap_or(""),
-                        artist.as_deref(),
-                        title.as_deref(),
-                    );
-                    json!({
-                        "id": id,
-                        "title": title,
-                        "artist": artist,
-                        "album": str_of(song, "album"),
-                        "duration": int_of(song, "duration"),
-                        "choice": choice,
-                    })
-                })
-                .collect()
+        .iter()
+        .map(|song| {
+            let id = str_of(song, "id");
+            let artist = str_of(song, "artist");
+            let title = str_of(song, "title");
+            let choice = state.lyrics_choice_service.choice_for_song(
+                id.as_deref().unwrap_or(""),
+                artist.as_deref(),
+                title.as_deref(),
+            );
+            json!({
+                "id": id,
+                "title": title,
+                "artist": artist,
+                "album": str_of(song, "album"),
+                "duration": int_of(song, "duration"),
+                "choice": choice,
+            })
         })
-        .unwrap_or_default();
+        .collect();
     ok(&json!({ "songs": songs }))
 }
 
@@ -504,8 +550,8 @@ async fn song_ref(state: &AppState, id: Option<&str>, path: Option<&str>) -> Opt
         });
     }
 
-    let doc = admin_subsonic(state, "getSong", &format!("id={}", escape_data_string(id))).await?;
-    let song = doc.get("subsonic-response")?.get("song")?;
+    let found = admin_song(state, id).await?;
+    let song = &found;
     let artist = str_of(song, "artist").filter(|a| !a.trim().is_empty())?;
     let title = str_of(song, "title").filter(|t| !t.trim().is_empty())?;
     Some(SongRef {
@@ -755,3 +801,7 @@ async fn choices(State(state): State<AppState>, request: Request) -> Response {
         .collect();
     ok(&json!({ "choices": choices }))
 }
+
+#[cfg(test)]
+#[path = "lyrics_admin_octo_tests.rs"]
+mod octo_tests;

@@ -119,6 +119,10 @@ impl NavidromeAdmin {
     }
 
     fn base(&self) -> Result<String, AdminError> {
+        // Octo's own library answers in Octo mode; the address left from Navidrome is never called.
+        if self.settings.startup_mode().is_octo() {
+            return Err(AdminError::NoServer);
+        }
         self.settings
             .current()
             .subsonic
@@ -552,6 +556,32 @@ pub(crate) mod tests {
             answer["subsonic-response"]["scanStatus"]["lastScan"],
             "2026-11-22T04:06:26.69425059Z"
         );
+    }
+
+    #[tokio::test]
+    async fn octo_mode_sends_navidrome_admin_nothing() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let mut settings = AppSettings::default();
+        settings.server.mode = octo_core::settings::ServerMode::Octo;
+        settings.subsonic.url = Some(server.uri());
+        settings.subsonic.admin_username = Some("admin".into());
+        settings.subsonic.admin_password = Some("pw".into());
+        let settings = Arc::new(SettingsStore::for_tests(settings));
+        settings.fix_startup_mode();
+        let http = crate::services::http_client_factory::default_client();
+        let admin = NavidromeAdmin::new(
+            NavidromeIdentityService::new(Arc::clone(&settings), http.clone()),
+            http,
+            settings,
+        );
+        assert!(matches!(admin.list_users().await, Err(AdminError::NoServer)));
+        assert!(matches!(admin.list_libraries().await, Err(AdminError::NoServer)));
+        server.verify().await;
     }
 
     #[tokio::test]

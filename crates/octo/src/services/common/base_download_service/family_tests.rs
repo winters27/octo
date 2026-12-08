@@ -1055,7 +1055,7 @@ fn wall_track(path: &str, title: &str, disc: u32) {
     file.set_track(1);
     file.set_disc(disc);
     file.set_disc_count(2);
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
 }
 
 /// A member's download of disc 2 of an album whose disc 1 lies loose in the pool lands loose

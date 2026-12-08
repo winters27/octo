@@ -22,7 +22,7 @@ use octo_core::fingerprint::verification::marks_octo_plays;
 use octo_core::json::{self, datetime};
 use octo_core::models::domain::Song;
 use octo_core::models::subsonic::ScanStatus;
-use octo_core::settings::{ServerMode, SettingsStore};
+use octo_core::settings::SettingsStore;
 use parking_lot::Mutex;
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
@@ -725,7 +725,7 @@ impl LocalLibraryService {
     /// enabled (when gated, the root must never be created over an unmounted mount point).
     pub fn create_download_directory(&self) {
         let settings = self.settings.current();
-        if settings.own_library.enabled || settings.server.mode == ServerMode::Octo {
+        if settings.own_library.enabled || self.settings.startup_mode().is_octo() {
             return;
         }
         if let Err(e) = std::fs::create_dir_all(&self.download_directory) {
@@ -1873,7 +1873,7 @@ impl LocalLibraryService {
             *last = Some(now);
         }
 
-        if self.settings.current().server.mode == ServerMode::Octo {
+        if self.settings.startup_mode().is_octo() {
             let Some(own) = self.own_library.get() else {
                 warn!("Octo own library is not wired yet; cannot trigger scan");
                 return false;
@@ -1968,6 +1968,10 @@ fn file_exists(path: &str) -> bool {
 
 #[async_trait]
 impl ILocalLibraryService for LocalLibraryService {
+    fn own_store(&self) -> Option<octo_store::Store> {
+        self.own_library.get().and_then(|own| own.live_store())
+    }
+
     async fn get_local_path_for_external_song(
         &self,
         external_provider: &str,
@@ -2196,7 +2200,7 @@ impl ILocalLibraryService for LocalLibraryService {
             debug!("Scan of library {library_id} held back while the library tidy moves files");
             return true;
         }
-        if self.settings.current().server.mode == ServerMode::Octo {
+        if self.settings.startup_mode().is_octo() {
             return self.send_scan(false).await;
         }
         let now = tokio::time::Instant::now();
@@ -2238,7 +2242,7 @@ impl ILocalLibraryService for LocalLibraryService {
     }
 
     async fn get_scan_status(&self) -> Option<ScanStatus> {
-        if self.settings.current().server.mode == ServerMode::Octo {
+        if self.settings.startup_mode().is_octo() {
             let own = self.own_library.get()?;
             let state = own.state().get();
             let last_scan = state
@@ -2280,7 +2284,7 @@ impl ILocalLibraryService for LocalLibraryService {
     }
 
     async fn get_server_info(&self) -> Option<ServerInfo> {
-        if self.settings.current().server.mode == ServerMode::Octo {
+        if self.settings.startup_mode().is_octo() {
             return Some(ServerInfo::new(Some("octo"), Some(env!("CARGO_PKG_VERSION"))));
         }
         let result: anyhow::Result<Option<ServerInfo>> = async {

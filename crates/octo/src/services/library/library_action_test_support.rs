@@ -13,6 +13,7 @@ use octo_core::settings::{AppSettings, SettingsStore};
 use parking_lot::Mutex;
 
 use super::library_action_executor::{LibraryActionExecutor, LibraryActionExecutorParts};
+use super::library_api::NavidromeLibraryApi;
 use super::{
     LibraryActionJournal, LibraryActionQuarantine, NavidromeSongPathResolver, NoticeQueue, UpgradeSources,
 };
@@ -176,12 +177,12 @@ pub(crate) fn executor(settings: &Arc<SettingsStore>, extras: Extras) -> Arc<Lib
     let http = crate::services::http_client_factory::default_client();
     let library: Arc<dyn ILocalLibraryService> = extras.library.unwrap_or_default();
     Arc::new(LibraryActionExecutor::new(LibraryActionExecutorParts {
-        resolver: Arc::new(NavidromeSongPathResolver::new(
+        resolver: NavidromeLibraryApi::resolver_only(Arc::new(NavidromeSongPathResolver::new(
             NavidromeIdentityService::new(settings.clone(), http.clone()),
             library.clone(),
             http,
             settings.clone(),
-        )),
+        ))),
         quarantine: Arc::new(LibraryActionQuarantine::new(settings.clone())),
         journal: extras.journal.unwrap_or_default(),
         library,
@@ -198,4 +199,35 @@ pub(crate) fn executor(settings: &Arc<SettingsStore>, extras: Extras) -> Arc<Lib
         sources: extras.sources,
         answers: extras.answers,
     }))
+}
+
+/// The download service's check as `placement.rs` runs it: the gated admission, under passes over
+/// the music folder: the nearest folder that holds both the handoff's original and `staged`, so a
+/// file held deeper in the incoming folder, or in an incoming folder on a share inside the music
+/// folder, is admitted under the same root the download service uses.
+pub(crate) async fn admit_staged(
+    handoff: &super::replacement_handoff::ReplacementHandoff,
+    staged: &str,
+) -> Option<String> {
+    use crate::services::gate::{GateCancel, PointOneOutcome, TargetSet, TestGate};
+
+    let root = Path::new(&handoff.original_path)
+        .ancestors()
+        .skip(1)
+        .find(|folder| Path::new(staged).starts_with(folder))
+        .expect("the original and the staged file share a music folder");
+    let gate = TestGate::new(root, root.join(".unused-pool"));
+    let mut unlocked = gate.mint_unlocked();
+    let passes = match gate
+        .gate
+        .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+        .await
+    {
+        PointOneOutcome::Pass(pass) => pass.into_passes(),
+        other => panic!("expected a pass over the music folder, got {other:?}"),
+    };
+    match handoff.admit_with_pass(&passes, staged).await {
+        Ok(problem) => problem,
+        Err(_) => panic!("the gate stopped the admission"),
+    }
 }

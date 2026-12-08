@@ -41,9 +41,7 @@ use super::library_tag_edits::{
     tag_edit_kinds,
 };
 use super::library_write_gate::LibraryWriteGate;
-use super::navidrome_song_path_resolver::{
-    NavidromeSongPathResolver, PathSource, ResolvedSongFile, get_full_path, is_inside,
-};
+use super::navidrome_song_path_resolver::{PathSource, ResolvedSongFile, get_full_path, is_inside};
 use super::quality_upgrade_worker::LibrarySongRow;
 use super::stamp_written::{Stamp, StampTarget, Stamper, same_second, time_of};
 use super::upgrade_queue::AudioSummary;
@@ -52,11 +50,13 @@ use crate::services::common::base_download_service::BaseDownloadService;
 use crate::services::cover_art::{AlbumCoverQuery, FoundCover, IAlbumCoverFinder};
 use crate::services::family::store_file;
 use crate::services::fingerprint::DownloadVerificationService;
+use crate::services::gate::tag_commit::GatedTagCommitter;
 use crate::services::gate::{
     DeadlineEnd, Exit, GateCancel, GateParts, GatedFsError, Locks, LoopOutcome, PassSet, PlacementGate,
     RootFileError, Target, TargetSet, Unlocked, gated_fs,
 };
 use crate::services::health::health_words::{CROSS_LIBRARY_LINE, OLD_APP_LINE, join_detail};
+use crate::services::library::library_api::LibraryApi;
 use crate::services::local::ILocalLibraryService;
 use crate::services::soulseek::RejectedPeerRegistry;
 
@@ -195,7 +195,7 @@ struct Written {
 /// one the resolver proved, or one this service itself wrote a moment ago (Navidrome reports a
 /// file's old size until it scans, and a second edit should not have to wait for that).
 pub struct LibraryEditService {
-    resolver: Arc<NavidromeSongPathResolver>,
+    resolver: Arc<dyn LibraryApi>,
     quarantine: Arc<LibraryActionQuarantine>,
     actions: Arc<LibraryActionJournal>,
     journal: Arc<TagEditJournal>,
@@ -331,7 +331,7 @@ impl LibraryEditService {
     const STALE_EVERY: Duration = Duration::from_secs(60);
 
     pub fn new(
-        resolver: Arc<NavidromeSongPathResolver>,
+        resolver: Arc<dyn LibraryApi>,
         quarantine: Arc<LibraryActionQuarantine>,
         actions: Arc<LibraryActionJournal>,
         journal: Arc<TagEditJournal>,
@@ -514,7 +514,7 @@ impl LibraryEditService {
         }
         let username = username.to_string();
         let expected_stamp = expected_stamp.map(str::to_string);
-        self.locked(&file, move |this, file| {
+        self.locked(&file, move |this, file, passes| {
             // Checked inside the lock, so no other edit lands between the check and the write.
             if let Some(expected) = expected_stamp
                 && stamp_of(&file.absolute_path).is_none_or(|stamp| !same_stamp(&stamp, &expected))
@@ -522,7 +522,11 @@ impl LibraryEditService {
                 return LibraryEditOutcome::new("skipped", CHANGED_SINCE_TEXT);
             }
             let before = time_of(Path::new(&file.absolute_path));
-            let result = tag_edits::write(Path::new(&file.absolute_path), &changes);
+            let result = tag_edits::write(
+                &GatedTagCommitter::new(passes),
+                Path::new(&file.absolute_path),
+                &changes,
+            );
             let changed_text = format!("Changed the {}.", field_words(changed(&result)));
             this.finish(
                 file,
@@ -592,8 +596,8 @@ impl LibraryEditService {
             None => (LibraryRule::Unknown, RuleSource::None),
         };
         let username = username.to_string();
-        self.locked(&file, move |this, file| {
-            this.join_locked(file, &lead, &username, marker, &rule, source, run_id)
+        self.locked(&file, move |this, file, passes| {
+            this.join_locked(file, passes, &lead, &username, marker, &rule, source, run_id)
         })
         .await
     }
@@ -603,6 +607,7 @@ impl LibraryEditService {
     fn join_locked(
         &self,
         file: &ResolvedSongFile,
+        passes: &PassSet,
         lead: &ResolvedSongFile,
         username: &str,
         marker: bool,
@@ -632,6 +637,7 @@ impl LibraryEditService {
             KeptIdentityTags::read(Path::new(&file.absolute_path), file.album_artist.as_deref());
         let before = time_of(Path::new(&file.absolute_path));
         let result = tag_edits::join_album(
+            &GatedTagCommitter::new(passes),
             Path::new(&file.absolute_path),
             Path::new(&lead.absolute_path),
             lead.album_artist.as_deref(),
@@ -845,9 +851,13 @@ impl LibraryEditService {
         }
         let cover = cover_image::fit_within(&found.bytes, MetadataSettings::EMBEDDED_COVER_SIDE as u32);
         let username = username.to_string();
-        self.locked(&file, move |this, file| {
+        self.locked(&file, move |this, file, passes| {
             let before = time_of(Path::new(&file.absolute_path));
-            let result = tag_edits::add_cover(Path::new(&file.absolute_path), &cover);
+            let result = tag_edits::add_cover(
+                &GatedTagCommitter::new(passes),
+                Path::new(&file.absolute_path),
+                &cover,
+            );
             this.finish(
                 file,
                 &username,
@@ -906,12 +916,14 @@ impl LibraryEditService {
             library_id: None,
         });
         let username = username.to_string();
-        self.locked(&target, move |this, target| {
+        self.locked(&target, move |this, target, passes| {
             let at = Path::new(&path);
             let before = time_of(at);
+            let tags = GatedTagCommitter::new(passes);
             let result = match entry.kind.as_str() {
-                tag_edit_kinds::COVER => tag_edits::remove_cover(at),
+                tag_edit_kinds::COVER => tag_edits::remove_cover(&tags, at),
                 tag_edit_kinds::ADVISORY => tag_edits::set_advisory(
+                    &tags,
                     at,
                     entry
                         .before
@@ -921,6 +933,7 @@ impl LibraryEditService {
                         .and_then(|advisory| advisory.trim().parse::<i32>().ok()),
                 ),
                 tag_edit_kinds::JOIN_ALBUM if entry.album_before.is_some() => tag_edits::restore_album(
+                    &tags,
                     at,
                     entry.album_before.as_ref().expect("checked just above"),
                     entry.before.get(fields::YEAR).cloned().flatten().as_deref(),
@@ -932,7 +945,7 @@ impl LibraryEditService {
                         .filter(|(key, value)| entry.after.get(*key).cloned().flatten() != **value)
                         .map(|(key, value)| (key.clone(), value.clone()))
                         .collect();
-                    tag_edits::write(at, &back)
+                    tag_edits::write(&tags, at, &back)
                 }
             };
             if let Some(error) = &result.error {
@@ -974,7 +987,11 @@ impl LibraryEditService {
         username: &str,
     ) -> LibraryEditOutcome {
         let held = self.held_restore().await;
+        // The put back's writes and its own ask fold into one scan at its end. A follow-up the put
+        // back spawns asks for its own scan later.
+        let scan_hold = self.rescan.hold();
         let outcome = self.restore_now(unlocked, id, username).await;
+        drop(scan_hold);
         held.finished(&outcome);
         outcome
     }
@@ -2087,10 +2104,10 @@ impl LibraryEditService {
         }
     }
 
-    /// One change to one file at a time; the file work runs off the async threads.
+    /// One change to one file at a time; the file work runs off the async threads, under the music-root pass it is handed.
     async fn locked<F>(self: &Arc<Self>, file: &ResolvedSongFile, work: F) -> LibraryEditOutcome
     where
-        F: FnOnce(&LibraryEditService, &ResolvedSongFile) -> LibraryEditOutcome + Send + 'static,
+        F: FnOnce(&LibraryEditService, &ResolvedSongFile, &PassSet) -> LibraryEditOutcome + Send + 'static,
     {
         struct BusyClaim<'a> {
             busy: &'a Mutex<HashSet<String>>,
@@ -2103,6 +2120,9 @@ impl LibraryEditService {
             }
         }
 
+        // Every write of the change and the edit's own ask fold into one scan at its end, however
+        // long the change takes.
+        let _scan_hold = self.rescan.hold();
         let key = get_full_path(&file.absolute_path);
         let gate = self.gate_parts().gate;
         let gate_inner = Arc::clone(&gate);
@@ -2115,7 +2135,8 @@ impl LibraryEditService {
                         TargetSet::music_root(),
                         &GateCancel::none(),
                         &mut state,
-                        |locks, _passes, state| {
+                        |locks, passes, state| {
+                            let child = passes.for_child();
                             Box::pin(async move {
                                 let (this, file, key, work_slot) = state;
                                 if !this.busy.lock().insert(key.clone()) {
@@ -2133,7 +2154,8 @@ impl LibraryEditService {
                                 let work = work_slot.take().expect("locked edit runs once");
                                 let service = Arc::clone(this);
                                 let file = file.clone();
-                                let done = tokio::task::spawn_blocking(move || work(&service, &file)).await;
+                                let done =
+                                    tokio::task::spawn_blocking(move || work(&service, &file, &child)).await;
                                 Ok(done.unwrap_or_else(|e| {
                                     LibraryEditOutcome::new(
                                         "failed",
@@ -2402,18 +2424,7 @@ fn apply_identity_with_pass(
     path: &Path,
     identity: &KeptIdentity,
 ) -> Result<Result<(), String>, GatedFsError> {
-    let mut handle = match gated_fs::open_read_write(passes, path) {
-        Ok(handle) => handle,
-        Err(err)
-            if err.is_stale()
-                || err.is_needs_gate()
-                || err.as_root_file().is_some_and(RootFileError::is_lost_disk) =>
-        {
-            return Err(err);
-        }
-        Err(err) => return Ok(Err(err.to_string())),
-    };
-    Ok(KeptIdentityTags::apply_handle(path, &mut handle, identity).map_err(|e| e.to_string()))
+    Ok(KeptIdentityTags::apply(&GatedTagCommitter::new(passes), path, identity).map_err(|e| e.to_string()))
 }
 
 /// The file's last write time in 100 ns ticks since 0001-01-01, or the ticks of 1601-01-01 for a

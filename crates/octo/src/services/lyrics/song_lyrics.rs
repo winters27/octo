@@ -234,14 +234,24 @@ mod tests {
         let audio = readable_song(dir.path());
         assert_eq!(of(&audio), SongLyrics::NOTHING);
 
-        octo_media::tags::write_lyrics(&audio, Some("[re:Octo]\n[00:01.00]line")).expect("written");
+        octo_media::tags::write_lyrics(
+            &octo_media::tags::FixtureCommitter,
+            &audio,
+            Some("[re:Octo]\n[00:01.00]line"),
+        )
+        .expect("written");
         assert!(may_write_inside(&audio));
         assert_eq!(
             of(&audio),
             SongLyrics::new(SongLyricsPlace::Inside, LyricsTiming::Line, true, false)
         );
 
-        octo_media::tags::write_lyrics(&audio, Some("the owner's words")).expect("written");
+        octo_media::tags::write_lyrics(
+            &octo_media::tags::FixtureCommitter,
+            &audio,
+            Some("the owner's words"),
+        )
+        .expect("written");
         assert!(!may_write_inside(&audio));
         assert_eq!(
             of(&audio),

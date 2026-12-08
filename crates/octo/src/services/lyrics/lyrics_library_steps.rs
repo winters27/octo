@@ -61,7 +61,7 @@ impl LyricsLibraryWorker {
                 self.compact_journal().await;
                 saved
             }
-            LyricsLibraryMode::Undo => self.undo(),
+            LyricsLibraryMode::Undo => self.undo(stopping).await,
             LyricsLibraryMode::Walk => Ok(()),
         }
     }
@@ -181,13 +181,13 @@ impl LyricsLibraryWorker {
             .store
             .read(|run| (run.queue.clone(), run.cursor.max(0) as usize));
         let root = (self.music_root)();
-        let base_url = self.settings.current().subsonic.url.clone();
         // The songs as far as they were read: a song the list does not name is read from its
         // file, so a list read in part only costs more file reads. The cursor is untouched.
-        let known = navidrome_song_list::list(
+        let known = navidrome_song_list::list_for(
+            &self.settings,
+            self.library.own_store(),
             self.identity.as_deref(),
             self.http.as_ref(),
-            base_url.as_deref(),
             &root,
         )
         .await
@@ -456,12 +456,12 @@ impl LyricsLibraryWorker {
 
     // ---- Undo ---------------------------------------------------------------------------------
 
-    fn undo(&self) -> anyhow::Result<()> {
+    async fn undo(&self, stopping: &CancellationToken) -> anyhow::Result<()> {
         let entries = self.journal.read_all()?;
         let mut restored = 0;
         let mut left = 0;
         for entry in entries.iter().rev() {
-            if self.writer.restore(entry) {
+            if self.writer.restore_gated(entry, stopping).await {
                 restored += 1;
             } else {
                 left += 1;

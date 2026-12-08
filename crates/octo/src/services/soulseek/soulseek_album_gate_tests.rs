@@ -65,7 +65,7 @@ fn titled_flac(seconds: u64, print: &str, title: &str, isrc: Option<&str>) -> Ve
     sound_flac(&path, seconds, &sound, isrc);
     let mut file = octo_media::tags::TagFile::open(&path).expect("the FLAC opens");
     file.set_title(Some(title));
-    file.save().expect("the title is saved");
+    file.save_fixture().expect("the title is saved");
     std::fs::read(&path).expect("the titled file")
 }
 

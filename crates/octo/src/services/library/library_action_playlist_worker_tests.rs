@@ -13,6 +13,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::*;
 use crate::services::library::library_action_test_support::{Extras, executor, store};
+use crate::services::library::library_api::NavidromeLibraryApi;
+use crate::services::library::navidrome_playlist_api::NavidromePlaylistApi;
 
 #[test]
 fn parse_playlists_reads_id_name_and_owner() {
@@ -200,7 +202,11 @@ async fn sweep_fixture(enabled: bool) -> Sweep {
         journal.clone(),
         Arc::new(LibraryActionQuarantine::new(settings.clone())),
         identity.clone(),
-        Arc::new(NavidromePlaylistApi::new(http, identity, settings.clone())),
+        NavidromeLibraryApi::playlists_only(Arc::new(NavidromePlaylistApi::new(
+            http,
+            identity,
+            settings.clone(),
+        ))),
         settings,
     ));
     Sweep {

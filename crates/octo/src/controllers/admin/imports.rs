@@ -66,6 +66,15 @@ fn sign_in() -> Response {
     )
 }
 
+/// Who has an account here: Octo's accounts in Octo mode, Navidrome's users otherwise.
+fn people_of(state: &AppState) -> crate::services::family::people::People {
+    crate::services::family::people::People::new(
+        state.settings.clone(),
+        state.navidrome_admin.clone(),
+        state.accounts.clone(),
+    )
+}
+
 /// The person a request acts for: the Navidrome user its `for` names, spelled the way Navidrome
 /// spells them, or the signed-in person when `for` is absent or names them. A name Navidrome
 /// has no user for is answered 400.
@@ -80,7 +89,7 @@ async fn acting_for(state: &AppState, uri: &Uri, signed_in: String) -> Result<St
     if eq_ignore_case(&wanted, &signed_in) {
         return Ok(signed_in);
     }
-    let users = state.navidrome_admin.list_users().await.map_err(|e| {
+    let users = people_of(state).users().await.map_err(|e| {
         error_json(
             StatusCode::BAD_GATEWAY,
             &format!("Octo could not read the users on this server: {e}"),
@@ -275,7 +284,7 @@ async fn people(State(state): State<AppState>, headers: HeaderMap) -> Response {
     };
     let family_on = state.settings.current().family.enabled;
     let member = |name: &str| family_on && state.family_store.member(name).is_some();
-    let (mut users, problem) = match state.navidrome_admin.list_users().await {
+    let (mut users, problem) = match people_of(&state).users().await {
         Ok(users) => (users, None),
         Err(e) => (
             Vec::new(),

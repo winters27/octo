@@ -16,11 +16,15 @@ use crate::services::common::test_fakes::until;
 use crate::services::fingerprint::preview_check::{Comparison, PreviewFacts};
 use crate::services::library::library_action_journal::LibraryActionJournal;
 use crate::services::library::library_action_test_support::{
-    Extras, RecordingLibrary, executor, slash_root, store,
+    Extras, RecordingLibrary, admit_staged, executor, slash_root, store,
 };
+use crate::services::library::library_api::NavidromeLibraryApi;
 use crate::services::library::library_edit_service::LibraryEditServices;
 use crate::services::library::library_tag_edits::TagEditJournal;
-use crate::services::library::{LibraryActionQuarantine, LibraryEditService, LibraryRescan, NoticeState};
+use crate::services::library::{
+    LibraryActionQuarantine, LibraryEditService, LibraryRescan, NavidromePlaylistApi,
+    NavidromeSongPathResolver, NoticeState,
+};
 use crate::services::local::LocalSongMapping;
 use crate::services::subsonic::NavidromeIdentityService;
 
@@ -38,7 +42,7 @@ fn teardrop_mp3(path: &Path, frames: usize) {
     file.set_album(Some("Mezzanine"));
     file.set_performers(&["Massive Attack".to_string()]);
     file.set_album_artists(&["Massive Attack".to_string()]);
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
 }
 
 /// AcoustID has never heard the file, and its YouTube preview, a YouTube Music row from the
@@ -215,20 +219,20 @@ async fn the_sweep_replaces_a_song_its_preview_says_is_another_and_put_back_rest
     });
     let http = crate::services::http_client_factory::default_client();
     let identity = NavidromeIdentityService::new(settings.clone(), http.clone());
-    let resolver = Arc::new(NavidromeSongPathResolver::new(
+    let resolver = NavidromeLibraryApi::resolver_only(Arc::new(NavidromeSongPathResolver::new(
         identity.clone(),
         library.clone(),
         http.clone(),
         settings.clone(),
-    ));
+    )));
     let replacer = ExecutorSweepReplacer::new(
         resolver.clone(),
         actions,
-        Arc::new(NavidromePlaylistApi::new(
+        NavidromeLibraryApi::playlists_only(Arc::new(NavidromePlaylistApi::new(
             http.clone(),
             identity.clone(),
             settings.clone(),
-        )),
+        ))),
         None,
         Arc::new(NavidromeOtherListeners::new(
             Arc::new(NavidromeAdmin::new(identity, http, settings.clone())),
@@ -289,7 +293,7 @@ async fn the_sweep_replaces_a_song_its_preview_says_is_another_and_put_back_rest
     assert_ne!(right_bytes, original_bytes);
     let staged = slash_root(&staged);
     let handoff = download.replacement.clone().expect("a handoff");
-    assert_eq!((handoff.before_reveal)(staged.clone()).await, None);
+    assert_eq!(admit_staged(&handoff, &staged).await, None);
     let target = handoff.target_for(".mp3").expect("a free name");
     std::fs::rename(&staged, &target).expect("moved in");
     handoff.set_revealed_path(target.clone());
@@ -521,12 +525,12 @@ async fn replaced_then_put_back(
     });
     let http = crate::services::http_client_factory::default_client();
     let identity = NavidromeIdentityService::new(settings.clone(), http.clone());
-    let resolver = Arc::new(NavidromeSongPathResolver::new(
+    let resolver = NavidromeLibraryApi::resolver_only(Arc::new(NavidromeSongPathResolver::new(
         identity,
         library.clone(),
         http,
         settings.clone(),
-    ));
+    )));
     assert!(resolver.resolve("nd-1").await.is_some());
 
     let mut request = LibraryActionRequest::new(action, "nd-1", "admin");
@@ -551,7 +555,7 @@ async fn replaced_then_put_back(
     teardrop_mp3(&staged, 30);
     let staged = slash_root(&staged);
     let handoff = download.replacement.clone().expect("a handoff");
-    assert_eq!((handoff.before_reveal)(staged.clone()).await, None);
+    assert_eq!(admit_staged(&handoff, &staged).await, None);
     let target = handoff.target_for(".mp3").expect("a free name");
     std::fs::rename(&staged, &target).expect("moved in");
     handoff.set_revealed_path(target.clone());
@@ -1004,7 +1008,7 @@ async fn wrong_rig(answer: &str, audio: Option<&str>) -> Option<WrongRig> {
             file.set_album(Some("Mezzanine"));
             file.set_performers(&["Massive Attack".to_string()]);
             file.set_album_artists(&["Massive Attack".to_string()]);
-            file.save().expect("saved");
+            file.save_fixture().expect("saved");
         }
     }
     let original_bytes = std::fs::read(&song).expect("the original");
@@ -1148,7 +1152,7 @@ impl WrongRig {
     ) -> Option<String> {
         let staged = slash_root(&staged);
         let handoff = download.replacement.clone().expect("a handoff");
-        let refused = (handoff.before_reveal)(staged.clone()).await;
+        let refused = admit_staged(&handoff, &staged).await;
         self.queue.release(download);
         match &refused {
             Some(problem) => {

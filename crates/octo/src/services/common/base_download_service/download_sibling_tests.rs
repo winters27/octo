@@ -83,7 +83,7 @@ fn tagged(path: &Path, title: &str, track: u32, tags: &Tags) {
             set_or_clear_text(&mut file, field, value);
         }
     }
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
 }
 
 fn preset(structure: FolderStructure) -> SubsonicSettings {

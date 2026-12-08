@@ -60,8 +60,8 @@ use crate::services::common::acquisition_tracker::{AcquisitionEnd, AcquisitionTr
 use crate::services::family::family_playlist_store::FamilyPlaylistStore;
 use crate::services::family::library_index::ScopeResolver;
 use crate::services::i_music_metadata_service::IMusicMetadataService;
+use crate::services::library::library_api::LibraryApi;
 use crate::services::library::navidrome_playlist_api::{PlaylistInfo, SongFacts, TrackFacts};
-use crate::services::library::{NavidromePlaylistApi, NavidromeSongPathResolver};
 use crate::services::local::{DownloadHistoryService, ILocalLibraryService, ParsedExternalId};
 use crate::services::soulseek::ExternalIdRegistry;
 
@@ -232,7 +232,7 @@ pub trait HeldNavidrome: Send + Sync {
 
 /// Navidrome's native API as the admin.
 pub struct AdminNavidrome {
-    pub api: Arc<NavidromePlaylistApi>,
+    pub api: Arc<dyn LibraryApi>,
 }
 
 #[async_trait]
@@ -329,7 +329,7 @@ pub trait HeldLibrary: Send + Sync {
 /// The real library seam.
 pub struct AppHeldLibrary {
     pub local: Arc<dyn ILocalLibraryService>,
-    pub resolver: Arc<NavidromeSongPathResolver>,
+    pub resolver: Arc<dyn LibraryApi>,
     pub scope: ScopeResolver,
     pub metadata: Arc<dyn IMusicMetadataService>,
     pub history: Arc<DownloadHistoryService>,

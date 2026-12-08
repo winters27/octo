@@ -20,8 +20,8 @@ use super::text_list::{Orientation, TextLine, choose_orientation};
 use crate::services::family::library_index::row_full_path;
 use crate::services::family::{LibraryScope, ScopeResolver};
 use crate::services::fingerprint::IsrcLookup;
-use crate::services::library::NavidromePlaylistApi;
 use crate::services::library::duplicate_scan_worker::is_lossless_file;
+use crate::services::library::library_api::LibraryApi;
 use crate::services::library::library_ownership::LibraryOwnership;
 use crate::services::library::navidrome_song_walk::{
     PageSink, ReadAll, WalkFailure, WalkStep, read_all_over, read_all_over_pages,
@@ -133,7 +133,7 @@ impl ImportMatcher {
         "Octo could not read your Navidrome library, so it cannot tell which songs you have.";
 
     /// Over Navidrome's song list.
-    pub fn new(navidrome: Arc<NavidromePlaylistApi>) -> Self {
+    pub fn new(navidrome: Arc<dyn LibraryApi>) -> Self {
         Self::with_reader(read_all_over(navidrome))
     }
 
@@ -150,7 +150,7 @@ impl ImportMatcher {
             let settings = Arc::clone(&settings);
             let fallback = Arc::clone(&fallback);
             Box::pin(async move {
-                if settings.current().server.mode != octo_core::settings::ServerMode::Octo {
+                if !settings.startup_mode().is_octo() {
                     return fallback(sink).await;
                 }
                 let Some(store) = own.live_store() else {

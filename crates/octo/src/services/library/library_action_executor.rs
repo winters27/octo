@@ -49,6 +49,8 @@ use super::library_action_journal::{
 use super::library_action_quarantine::{
     LibraryActionQuarantine, QuarantineManifest, QuarantineResult, combine, get_relative_path,
 };
+use super::library_api::LibraryApi;
+use super::library_edit_service::LibraryRescan;
 use super::navidrome_song_path_resolver::{get_full_path, is_inside};
 use super::notice_queue::NoticeQueue;
 use super::rejections::RejectionStore;
@@ -59,7 +61,7 @@ use super::replacement_handoff::{
 use super::stamp_written::{StampTarget, Stamper, same_second, time_of_with_pass};
 use super::upgrade_queue::{KEPT_BUSY, KeptFor, KeptRechecks, MornyeHold, OriginalSound};
 use super::upgrade_sources::{SourcesOut, UpgradeSources};
-use super::{EditWritten, NavidromeSongPathResolver, ResolvedSongFile};
+use super::{EditWritten, ResolvedSongFile};
 use crate::services::common::MusicFolder;
 use crate::services::common::download_picks::AnywaySong;
 use crate::services::common::{SoundDeny, StarOnArrival, TrackAcquisitionQueue};
@@ -74,6 +76,7 @@ use crate::services::library::library_tag_edits::{self, song_tag_fields};
 use crate::services::library::replacement_handoff::ArrivedTags;
 use crate::services::local::{ILocalLibraryService, LocalSongMapping};
 use crate::services::lyrics::{LyricsChoiceService, LyricsService, LyricsSidecarWriter};
+use crate::services::own_library::service::{KnownReplace, KnownReplacements};
 use crate::services::soulseek::soulseek_link::{OFFLINE_TEXT, SoulseekLinkState};
 use crate::services::soulseek::{
     ExternalIdRegistry, ISoulseekLink, RejectedPeerRegistry, SoulseekMetadataService,
@@ -809,7 +812,7 @@ pub struct SongAnswers {
 
 /// What the executor is built from, the optional services last.
 pub struct LibraryActionExecutorParts {
-    pub resolver: Arc<NavidromeSongPathResolver>,
+    pub resolver: Arc<dyn LibraryApi>,
     pub quarantine: Arc<LibraryActionQuarantine>,
     pub journal: Arc<LibraryActionJournal>,
     pub library: Arc<dyn ILocalLibraryService>,
@@ -858,7 +861,7 @@ impl Replaced {
 /// supplies the proof, the quarantine makes a wrong answer recoverable, and the journal makes
 /// a half-finished action reconcilable rather than repeatable.
 pub struct LibraryActionExecutor {
-    resolver: Arc<NavidromeSongPathResolver>,
+    resolver: Arc<dyn LibraryApi>,
     quarantine: Arc<LibraryActionQuarantine>,
     journal: Arc<LibraryActionJournal>,
     library: Arc<dyn ILocalLibraryService>,
@@ -888,6 +891,9 @@ pub struct LibraryActionExecutor {
     desk_handle: Mutex<Option<RootHandle<()>>>,
     /// Placement gate, locks, and root spawner wired by `AppState` (or standalone fallback).
     gate_parts: OnceLock<GateParts>,
+    /// The library's known replacements, wired by `AppState`: a replacement with another name
+    /// keeps its song's id.
+    known: OnceLock<Arc<dyn KnownReplacements>>,
     /// Dedicated action-driver OS thread wired by `AppState` (or standalone fallback).
     action_drivers: OnceLock<Arc<ActionDrivers>>,
     /// Sender handed to every action driver so adopted actions can request a re-run.
@@ -910,6 +916,8 @@ pub struct LibraryActionExecutor {
     identities: OnceLock<Arc<dyn ReplacementIdentity>>,
     /// Told of each file whose title is written in place.
     edit_written: OnceLock<Arc<EditWritten>>,
+    /// The library's scan asks: a removal's writes fold into one scan at its end.
+    rescan: OnceLock<Arc<LibraryRescan>>,
     /// What the last Check version requests found, newest first.
     version_checks: Mutex<std::collections::VecDeque<String>>,
 }
@@ -980,16 +988,8 @@ fn extension(path: &str) -> String {
 
 const MISSING_TICKS: i64 = 504_911_232_000_000_000;
 
-/// The file's last write time in 100 ns ticks: 1601-01-01 for a file that is not there.
-fn last_write_ticks(path: &str) -> i64 {
-    std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .map(|modified| dotnet_ticks(chrono::DateTime::<Utc>::from(modified)))
-        .unwrap_or(MISSING_TICKS)
-}
-
-/// Pass-gated [`last_write_ticks`]: reads modified time through `gated_fs::stat`, propagating
-/// stale passes, missing target passes, and lost-disk errors.
+/// The file's last write time in 100 ns ticks, 1601-01-01 for a file that is not there, read
+/// through `gated_fs::stat`, propagating stale passes, missing target passes, and lost-disk errors.
 fn last_write_ticks_with_pass(passes: &PassSet, path: &str) -> Result<i64, GatedFsError> {
     match gated_fs::stat(passes, path) {
         Ok(stat) => Ok(stat
@@ -1026,10 +1026,6 @@ fn is_gate_or_lost_disk_anyhow(err: &anyhow::Error) -> bool {
     }) || err
         .downcast_ref::<RootFileError>()
         .is_some_and(RootFileError::is_lost_disk)
-}
-
-fn file_exists(path: &str) -> bool {
-    std::fs::metadata(path).is_ok_and(|m| m.is_file())
 }
 
 fn describe(action: LibraryAction) -> &'static str {
@@ -1196,6 +1192,7 @@ impl LibraryActionExecutor {
             start_handle: Mutex::new(None),
             desk_handle: Mutex::new(None),
             gate_parts: OnceLock::new(),
+            known: OnceLock::new(),
             action_drivers: OnceLock::new(),
             rerun_tx,
             rerun_rx: Mutex::new(Some(rerun_rx)),
@@ -1206,6 +1203,7 @@ impl LibraryActionExecutor {
             version_checker: OnceLock::new(),
             identities: OnceLock::new(),
             edit_written: OnceLock::new(),
+            rescan: OnceLock::new(),
             version_checks: Mutex::new(std::collections::VecDeque::new()),
             seams: Mutex::new(ExecutorSeams::default()),
         }
@@ -1276,6 +1274,11 @@ impl LibraryActionExecutor {
     /// Wires the shared `ActionDrivers` OS thread.
     pub fn set_action_drivers(&self, drivers: Arc<ActionDrivers>) {
         let _ = self.action_drivers.set(drivers);
+    }
+
+    /// Wires the library's known replacements. Only the first call counts.
+    pub fn set_known_replacements(&self, known: Arc<dyn KnownReplacements>) {
+        let _ = self.known.set(known);
     }
 
     /// Returns the wired `ActionDrivers` OS thread, lazily starting one for isolated tests.
@@ -1357,6 +1360,12 @@ impl LibraryActionExecutor {
     /// Notes every file whose title is written in place in `written`. Once only.
     pub fn use_edit_written(&self, written: Arc<EditWritten>) {
         let _ = self.edit_written.set(written);
+    }
+
+    /// Holds `rescan`'s scans while a removal moves its file, so its writes ask for one scan.
+    /// Once only.
+    pub fn use_rescan(&self, rescan: Arc<LibraryRescan>) {
+        let _ = self.rescan.set(rescan);
     }
 
     /// Judges every Better quality of a file a heart kept by that heart's own gate, and reads what
@@ -3075,6 +3084,7 @@ impl LibraryActionExecutor {
         let quarantine_path: Option<String>;
 
         if request.action == LibraryAction::Delete {
+            let _scan_hold = self.rescan.get().map(LibraryRescan::hold);
             match self
                 .execute_delete_move(
                     unlocked,
@@ -3548,6 +3558,7 @@ impl LibraryActionExecutor {
         Ok((outcome, quarantine_path))
     }
 
+    #[cfg(test)]
     fn restore_quarantined_file(&self, quarantine_path: &str) -> QuarantineResult {
         #[cfg(test)]
         if let Some(hook) = self.seams.lock().on_restore.clone() {
@@ -4270,6 +4281,7 @@ impl LibraryActionExecutor {
             any_quality: request.anyway.is_some(),
             forgotten: Mutex::new(Vec::new()),
             picked: request.picked,
+            known: KnownSwap::default(),
         });
         // What each source tried before the last one said, for the words when all of them miss.
         let mut misses: Vec<String> = Vec::new();
@@ -4503,6 +4515,10 @@ impl LibraryActionExecutor {
         }
         .await;
 
+        admission
+            .known
+            .settle(handoff.as_ref().and_then(|h| h.revealed_path()).as_deref())
+            .await;
         let quarantine_path = || admission.quarantine_path.lock().clone();
         let replacement = match attempt {
             Ok(replacement) => replacement.unwrap_or_default(),
@@ -5231,41 +5247,6 @@ impl LibraryActionExecutor {
 
     /// Why a replacement is not good enough to keep, or None when it is. With `any_quality`, a
     /// replacement the person said to take whatever its quality only has to have arrived.
-    fn unacceptable(
-        action: LibraryAction,
-        path: &str,
-        original: &ResolvedSongFile,
-        any_quality: bool,
-    ) -> Option<String> {
-        if path.is_empty() || !file_exists(path) {
-            return Some("never arrived".into());
-        }
-
-        let length = std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0);
-        if length == 0 {
-            return Some("was empty".into());
-        }
-
-        if action != LibraryAction::BetterQuality || any_quality {
-            return None;
-        }
-
-        // Better quality has to actually be better, or the action quietly downgrades a library.
-        const LOSSLESS: [&str; 6] = [".flac", ".wav", ".aiff", ".aif", ".alac", ".ape"];
-        let ext = extension(path);
-        if !LOSSLESS
-            .iter()
-            .any(|l| octo_core::common::dotnet::eq_ignore_case(l, &ext))
-        {
-            return Some("is not lossless".into());
-        }
-        if length <= original.size_bytes {
-            return Some("is no larger than the original".into());
-        }
-
-        None
-    }
-
     fn unacceptable_with_pass(
         passes: &PassSet,
         action: LibraryAction,
@@ -5351,18 +5332,6 @@ impl LibraryActionExecutor {
 
     /// Whether `candidate` is the very master of the library file `original`, window by window,
     /// both ways. False when it cannot be told.
-    async fn is_original_master(&self, candidate: &str, original: &str) -> bool {
-        let Some(master) = self.master.get() else {
-            return false;
-        };
-        matches!(
-            master
-                .check_once(HeardAudio::File(PathBuf::from(original)), Path::new(candidate))
-                .await,
-            HeardMaster::Same
-        )
-    }
-
     async fn is_original_master_with_pass(
         &self,
         passes: &PassSet,
@@ -5929,6 +5898,75 @@ fn find_quarantine_by_action_id_with_pass(
     Ok(None)
 }
 
+/// The extension of `path` with its dot (".flac"), or empty when it has none.
+fn extension_of(path: &str) -> String {
+    Path::new(path)
+        .extension()
+        .map(|extension| format!(".{}", extension.to_string_lossy()))
+        .unwrap_or_default()
+}
+
+/// The known replacement an action records before its replacement moves in, so the song keeps
+/// its id when the replacement has another name.
+#[derive(Default)]
+struct KnownSwap {
+    begun: Mutex<Option<(String, KnownReplace)>>,
+}
+
+impl KnownSwap {
+    /// Where the replacement lands when it takes the original's name with its own extension, or
+    /// `None` when that is the original's own path or another file holds it.
+    async fn target_with_pass(
+        handoff: &ReplacementHandoff,
+        passes: &PassSet,
+        candidate: &str,
+    ) -> Option<String> {
+        handoff
+            .target_for_with_pass_async(passes, &extension_of(candidate))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Records `original` replaced by the file about to land at `target`. Nothing without a
+    /// library, without a target, or when the target is the original's own path. A record made
+    /// earlier for this action is settled from the disk first.
+    async fn begin(
+        &self,
+        known: Option<&Arc<dyn KnownReplacements>>,
+        original: &str,
+        target: Option<String>,
+    ) {
+        let (Some(known), Some(target)) = (known, target) else {
+            return;
+        };
+        if target == original {
+            return;
+        }
+        let Some(begun) = known.begin(&[PathBuf::from(original)], Path::new(&target)).await else {
+            return;
+        };
+        let earlier = self.begun.lock().replace((target, begun));
+        if let Some((_, earlier)) = earlier {
+            earlier.failed().await;
+        }
+    }
+
+    /// Settles the record: kept when the replacement moved in at its target, else settled from
+    /// what is on disk.
+    async fn settle(&self, revealed: Option<&str>) {
+        let taken = self.begun.lock().take();
+        let Some((target, begun)) = taken else {
+            return;
+        };
+        if revealed == Some(target.as_str()) {
+            begun.landed().await;
+        } else {
+            begun.failed().await;
+        }
+    }
+}
+
 /// What the admission check and the reveal note share: one replacement's original, where it
 /// started, and where it went once it was moved out.
 struct Admission {
@@ -5950,23 +5988,17 @@ struct Admission {
     forgotten: Mutex<Vec<LocalSongMapping>>,
     /// A copy picked for a Wrong version: refused when it is the original's very master.
     picked: bool,
+    /// The known replacement recorded before the swap.
+    known: KnownSwap,
 }
 
 impl Admission {
     /// The handoff over this admission's check and note.
     fn handoff(self: Arc<Self>, identity: KeptIdentity) -> ReplacementHandoff {
-        let admitting = self.clone();
-        let admit: BeforeReveal = Arc::new(move |candidate: String| {
-            let admission = admitting.clone();
-            async move {
-                // The download cannot be told of a failure here, so it is logged and the swap
-                // goes ahead: the original is already out.
-                admission.admit(&candidate).await.unwrap_or_else(|e| {
-                    warn!("Library action: the original's mapping could not be forgotten: {e}");
-                    None
-                })
-            }
-            .boxed()
+        // Every handoff carries the gated admission below; a download that reaches this one has
+        // no pass, so it is refused and the original stays where it is.
+        let admit: BeforeReveal = Arc::new(move |_candidate: String| {
+            async move { Some(crate::services::gate::tag_commit::words::NOT_SAFE.to_string()) }.boxed()
         });
         let admitting_gated = self.clone();
         let admit_gated: BeforeRevealWithPass = Arc::new(move |passes: PassSet, candidate: String| {
@@ -5984,8 +6016,10 @@ impl Admission {
             .with_mark_revealing(mark_revealing)
     }
 
-    /// Pass-gated [`Self::admit`]: runs directly on the replacement download's active `passes`
-    /// without invoking `PlacementGate::outer_loop` under the download permit.
+    /// Judges the new file and, only when it passes, moves the original out, just before the
+    /// replacement moves in, so a scan never sees the song missing for the length of a download.
+    /// Runs directly on the replacement download's active `passes` without invoking
+    /// `PlacementGate::outer_loop` under the download permit.
     async fn admit_with_pass(&self, passes: &PassSet, candidate: &str) -> Result<Option<String>, Exit> {
         let executor = &self.executor;
         let mut problem = LibraryActionExecutor::unacceptable_with_pass(
@@ -6032,6 +6066,12 @@ impl Admission {
         };
         if changed {
             return Ok(Some("found the original changed while it was downloading".into()));
+        }
+        if let Some(handoff) = self.handoff.get().and_then(Weak::upgrade) {
+            let target = KnownSwap::target_with_pass(&handoff, passes, candidate).await;
+            self.known
+                .begin(executor.known.get(), &self.original.absolute_path, target)
+                .await;
         }
         let moved = {
             let quarantine = Arc::clone(&executor.quarantine);
@@ -6147,96 +6187,6 @@ impl Admission {
             .await
     }
 
-    /// Judges the new file and, only when it passes, moves the original out. Called by the
-    /// download just before the replacement moves in, or by the executor for one that ran
-    /// without the handoff, so a scan never sees the song missing for the length of a download.
-    async fn admit(&self, candidate: &str) -> anyhow::Result<Option<String>> {
-        let executor = &self.executor;
-        let mut problem =
-            LibraryActionExecutor::unacceptable(self.action, candidate, &self.original, self.any_quality);
-        if problem.is_none() && self.action == LibraryAction::BetterQuality && !self.any_quality {
-            problem = LibraryActionExecutor::not_really_lossless(&executor.spectrum_of(candidate).await);
-        }
-        if problem.is_some() {
-            return Ok(problem);
-        }
-        // The person said the original is the wrong version: their pick must not be its master.
-        if self.picked
-            && executor
-                .is_original_master(candidate, &self.original.absolute_path)
-                .await
-        {
-            return Ok(Some(LibraryActionExecutor::SAME_AS_REJECTED.to_string()));
-        }
-        let now = std::fs::metadata(&self.original.absolute_path)
-            .ok()
-            .filter(|m| m.is_file());
-        let changed = match now {
-            None => true,
-            Some(now) => {
-                now.len() as i64 != self.original.size_bytes
-                    || !same_second(
-                        last_write_ticks(&self.original.absolute_path),
-                        self.started_last_write,
-                    )
-            }
-        };
-        if changed {
-            return Ok(Some("found the original changed while it was downloading".into()));
-        }
-        let moved =
-            executor
-                .quarantine
-                .move_file(&self.original, &self.music_root, self.action, &self.username);
-        if !moved.moved {
-            return Ok(Some(format!(
-                "could not take the original's place ({})",
-                moved.error.unwrap_or_default()
-            )));
-        }
-        *self.quarantine_path.lock() = moved.quarantine_path.clone();
-        if let Some(handoff) = self.handoff.get().and_then(Weak::upgrade) {
-            handoff.set_quarantine_path(moved.quarantine_path.clone());
-        }
-        // Persisted through the action driver before the replacement moves in: if the journal
-        // cannot be saved within the watchdog window, put the original back and refuse the swap.
-        if let Some(trashed) = moved.quarantine_path.as_deref() {
-            let (event, ack_wait) = ActionEvent::with_ack(RecordEdit::Quarantined(trashed.to_string()));
-            executor.send_driver_event(&self.driver_inbox, self.worker_id, event);
-            if ack_wait.wait().await == AckAnswer::NotSaved {
-                let put_back = executor.restore_quarantined_file(trashed);
-                if put_back.moved {
-                    *self.quarantine_path.lock() = None;
-                    if let Some(handoff) = self.handoff.get().and_then(Weak::upgrade) {
-                        handoff.clear_quarantine_path();
-                    }
-                    return Ok(Some(
-                        "Could not write the action journal, so the original was put back.".into(),
-                    ));
-                }
-                return Ok(Some(format!(
-                    "Could not write the action journal, and could not put the original back ({}).",
-                    put_back.error.unwrap_or_default()
-                )));
-            }
-        }
-        // Only now that the original is out: a refused replacement leaves it with its
-        // mapping, and so with the record of who sent it.
-        let mut forgotten = std::mem::take(&mut *self.forgotten.lock());
-        forgotten.extend(
-            executor
-                .library
-                .forget_mapping(&self.original.absolute_path)
-                .await?,
-        );
-        // Saved with the original, so Put back gives it its outside songs again, a kept-as-heard
-        // file's heart with them.
-        if let Some(trashed) = moved.quarantine_path.as_deref() {
-            executor.quarantine.record_mappings(trashed, &forgotten);
-        }
-        Ok(None)
-    }
-
     /// Recorded asynchronously the moment the replacement is in the original's place, never
     /// blocking the placement callback.
     fn revealed(&self, path: &str) {
@@ -6262,3 +6212,7 @@ mod one_at_a_time_tests;
 #[cfg(test)]
 #[path = "library_action_answer_tests.rs"]
 mod answer_tests;
+
+#[cfg(test)]
+#[path = "library_action_known_tests.rs"]
+mod known_tests;

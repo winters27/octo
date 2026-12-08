@@ -118,8 +118,9 @@ async fn write_whole_with_pass(
         let _allow = UNROOTED.allow(part);
         return Ok(write_whole(whole, part, stall).await);
     };
-    let (std_file, made) = gated_fs::create(passes, part)?;
-    let mut file = tokio::fs::File::from_std(std_file);
+    let (music_file, made) = gated_fs::create(passes, part)?;
+    // The part file is a `.octo-` staging name, so its write report is dropped by the sink.
+    let mut file = tokio::fs::File::from_std(music_file.into_std());
     let mut body = whole.body;
     let mut written = 0u64;
     let map_io = |op: &'static str, io_err: std::io::Error| -> GatedFsError {

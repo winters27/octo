@@ -404,7 +404,7 @@ async fn a_fetch_that_names_no_recording_is_never_pinned_to_the_originals() {
         octo_media::tags::TagFields::RELEASE_GROUP_ID,
         Some("rg-mezzanine-2"),
     );
-    tags.save().expect("the tag is saved");
+    tags.save_fixture().expect("the tag is saved");
     let asked = Arc::new(Mutex::new(0));
     let counted = asked.clone();
     fetcher.use_original_sound(Arc::new(

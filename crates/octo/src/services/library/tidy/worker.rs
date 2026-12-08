@@ -27,8 +27,8 @@ use octo_core::common::layout::{AUDIO_EXTENSION_NAMES as AUDIO_EXTENSIONS, is_au
 use octo_core::common::path_helper::{PATH_BUDGET, POOL_BUDGET, fold_name};
 use octo_core::common::{Layout, LayoutValues, PathHelper};
 use octo_core::settings::SettingsStore;
-use octo_media::tags::TagFile;
 use octo_media::tags::tag_writer_extras::{self as extras, TagFields};
+use octo_media::tags::{TagCommitter, TagFile};
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -51,6 +51,7 @@ use crate::services::cover_art::CoverUpgradeJournal;
 use crate::services::family::members_place;
 use crate::services::family::pool::{FamilyPool, PoolFilesHeld, RelayoutOutcome};
 use crate::services::fingerprint::music_brainz_client::MusicBrainzClient;
+use crate::services::gate::tag_commit::GatedTagCommitter;
 use crate::services::gate::{
     Exit, GateCancel, GateParts, GatedFsError, Locks, Made, MadeKind, Park, PassSet, PlacementGate,
     PointOneOutcome, Target, TargetSet, Unlocked, gated_fs,
@@ -1096,8 +1097,10 @@ impl TidyWorker {
                 work.run_id.clone(),
                 self.stamper(),
             );
+            let passes_for_tags = job_gate.passes.for_child();
             let outcome = tokio::task::spawn_blocking(move || {
-                retag_file(&retag_for_write, &run_id, &journal, &stamper)
+                let tags = GatedTagCommitter::for_run(&passes_for_tags, run_id.clone());
+                retag_file(&tags, &retag_for_write, &run_id, &journal, &stamper)
             })
             .await
             .unwrap_or_else(|panic| Outcome::Failed(panic.to_string()));
@@ -1829,8 +1832,14 @@ fn write_tags(file: &mut TagFile, from: &TidyTags, to: &TidyTags) {
     }
 }
 
-fn retag_file(retag: &TidyRetag, run_id: &str, journal: &TidyJournal, stamper: &Stamper) -> Outcome {
-    let mut file = match TagFile::open(&retag.path) {
+fn retag_file(
+    tags: &dyn TagCommitter,
+    retag: &TidyRetag,
+    run_id: &str,
+    journal: &TidyJournal,
+    stamper: &Stamper,
+) -> Outcome {
+    let file = match TagFile::open(&retag.path) {
         Ok(file) => file,
         Err(failure) => {
             return if Path::new(&retag.path).exists() {
@@ -1858,8 +1867,11 @@ fn retag_file(retag: &TidyRetag, run_id: &str, journal: &TidyJournal, stamper: &
         return Outcome::JournalFailed(failure.to_string());
     }
     let time_before = time_of(Path::new(&retag.path));
-    write_tags(&mut file, &retag.before, &retag.after);
-    if let Err(failure) = file.save() {
+    drop(file);
+    if let Err(failure) = tags.commit(Path::new(&retag.path), &mut |file| {
+        write_tags(file, &retag.before, &retag.after);
+        Ok(())
+    }) {
         return Outcome::Failed(failure.to_string());
     }
     // The tag library has closed the file: its time is set before anything else, and the
@@ -4585,9 +4597,18 @@ impl TidyWorker {
             };
             let shown = path.clone();
             let stamper = self.stamper();
-            let outcome = tokio::task::spawn_blocking(move || restore_tags(&path, &before, &after, &stamper))
-                .await
-                .unwrap_or_else(|panic| Outcome::Failed(panic.to_string()));
+            let passes_for_tags = job_gate.passes.for_child();
+            let outcome = tokio::task::spawn_blocking(move || {
+                restore_tags(
+                    &GatedTagCommitter::new(&passes_for_tags),
+                    &path,
+                    &before,
+                    &after,
+                    &stamper,
+                )
+            })
+            .await
+            .unwrap_or_else(|panic| Outcome::Failed(panic.to_string()));
             match outcome {
                 Outcome::Done => {
                     done.insert(at);
@@ -4782,8 +4803,14 @@ fn stem_of(path: &str) -> String {
 
 /// Puts a file's artist tags back, only while they are still the ones the tidy wrote: a
 /// different file now at that path, or tags someone edited since, are never overwritten.
-fn restore_tags(path: &str, before: &TidyTags, after: &TidyTags, stamper: &Stamper) -> Outcome {
-    let mut file = match TagFile::open(path) {
+fn restore_tags(
+    tags: &dyn TagCommitter,
+    path: &str,
+    before: &TidyTags,
+    after: &TidyTags,
+    stamper: &Stamper,
+) -> Outcome {
+    let file = match TagFile::open(path) {
         Ok(file) => file,
         Err(_) if !Path::new(path).exists() => {
             return Outcome::Held("It is not at the path it was re-tagged at.".to_string());
@@ -4800,8 +4827,11 @@ fn restore_tags(path: &str, before: &TidyTags, after: &TidyTags, stamper: &Stamp
         );
     }
     let time_before = time_of(Path::new(path));
-    write_tags(&mut file, after, before);
-    match file.save() {
+    drop(file);
+    match tags.commit(Path::new(path), &mut |file| {
+        write_tags(file, after, before);
+        Ok(())
+    }) {
         Ok(()) => {
             stamper.stamp(StampTarget::Path, Path::new(path), time_before);
             Outcome::Done

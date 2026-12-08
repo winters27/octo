@@ -964,8 +964,8 @@ async fn the_stop_worker_runs_its_work_once_when_the_supervisor_stops() {
     );
 }
 
-#[test]
-fn app_state_build_registers_the_stop_worker() {
+#[tokio::test]
+async fn app_state_build_registers_the_stop_worker() {
     let state = crate::app::AppState::build(SettingsStore::from_env(Vec::new(), None));
     assert!(
         state

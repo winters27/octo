@@ -1036,7 +1036,7 @@ async fn a_held_file_joins_a_folder_that_appeared() {
         file.set_album(Some("Mezzanine"));
         file.set_performers(&["Massive Attack".to_string()]);
         file.set_album_artists(&["Massive Attack".to_string()]);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     assert!(rig.pending.request_end("rg-mezzanine", FollowEnd::Done));
     let free = rig.pending.release("rg-mezzanine");

@@ -391,7 +391,7 @@ fn tagged_with_recording(path: &Path, recording: &str) {
     std::fs::write(path, mp3()).expect("written");
     let mut file = TagFile::open(path).expect("opens");
     tag_writer_extras::set_recording_id(&mut file, recording);
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
 }
 
 #[tokio::test]
@@ -914,7 +914,7 @@ async fn enrich_files_own_album_beats_the_title() {
         let mut file = TagFile::open(&path).expect("opens");
         file.set_album(Some("Peer Album"));
         file.set_album_artists(&["Peer Artist".to_string()]);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
 
     let mut song = song("A", "T");
@@ -933,7 +933,7 @@ async fn enrich_compilation_flag_on_the_file_keeps_the_title_out_of_the_album() 
     {
         let mut file = TagFile::open(&path).expect("opens");
         tag_writer_extras::set_compilation(&mut file, true);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
 
     let mut song = song("A", "T");
@@ -973,7 +973,7 @@ fn replacement(root: &Root) -> Replacement {
     {
         let mut file = TagFile::open(&original).expect("opens");
         file.set_title(Some("Teardrop"));
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     let staged = harness
         .service
@@ -1250,7 +1250,7 @@ mod cover_keep {
         if let Some(cover) = cover {
             let mut file = TagFile::open(&path).expect("opens");
             file.set_pictures(&[TagPicture::front_cover(cover.to_vec(), "image/jpeg")]);
-            file.save().expect("saved");
+            file.save_fixture().expect("saved");
         }
         path
     }
@@ -1340,7 +1340,7 @@ mod cover_keep {
 
         harness
             .service
-            .write_metadata_replacing(&staged, &mut cover_song(&server), Some(&original))
+            .write_metadata_replacing(None, &staged, &mut cover_song(&server), Some(&original))
             .await;
 
         assert_eq!(cover_of(&staged), Some(old_cover));

@@ -17,8 +17,9 @@ use tracing::{debug, error, info, warn};
 use super::duplicate_fixer::fix_playlist_comment;
 use super::library_action_executor::{LibraryActionExecutor, LibraryActionRequest};
 use super::library_action_journal::{LibraryActionState, action_name};
-use super::{LibraryActionJournal, LibraryActionQuarantine, NavidromePlaylistApi};
+use super::{LibraryActionJournal, LibraryActionQuarantine};
 use crate::services::gate::Unlocked;
+use crate::services::library::library_api::LibraryApi;
 use crate::services::subsonic::NavidromeIdentityService;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,7 +45,7 @@ pub struct LibraryActionPlaylistWorker {
     #[allow(dead_code)]
     quarantine: Arc<LibraryActionQuarantine>,
     identity: NavidromeIdentityService,
-    api: Arc<NavidromePlaylistApi>,
+    api: Arc<dyn LibraryApi>,
     /// The library action settings. `Enabled`, `PlaylistsEnabled` and the poll interval are
     /// decided once, when the worker starts; the sweep reads the rest live.
     settings: Arc<SettingsStore>,
@@ -58,7 +59,7 @@ impl LibraryActionPlaylistWorker {
         journal: Arc<LibraryActionJournal>,
         quarantine: Arc<LibraryActionQuarantine>,
         identity: NavidromeIdentityService,
-        api: Arc<NavidromePlaylistApi>,
+        api: Arc<dyn LibraryApi>,
         settings: Arc<SettingsStore>,
     ) -> Self {
         LibraryActionPlaylistWorker {

@@ -37,15 +37,15 @@ use tracing::{error, info, warn};
 use super::library_edit_service::{LibraryEditOutcome, LibraryEditService};
 use super::library_review_sweep_worker::{IReviewSweepVerifier, LibraryReviewSweepWorker, not_ready_line};
 use super::library_snapshot::LibrarySnapshot;
-use super::navidrome_song_path_resolver::{Candidate, NavidromeSongPathResolver, PathSource};
 use super::notice_queue::set_aside;
-use super::quality_upgrade_worker::compare_ordinal;
+use super::quality_upgrade_worker::{LibrarySongRow, compare_ordinal};
 use super::stamp_written::same_second;
 use super::version_check::{self, KeptCover, KeptVersion, VersionInput, VersionSources};
 use crate::services::common::IAcquisitionActivity;
 use crate::services::family::library_index::row_full_path;
 use crate::services::family::{LibraryScope, ScopeResolver};
 use crate::services::fingerprint::MusicBrainzClient;
+use crate::services::library::library_api::LibraryApi;
 use crate::services::state_file;
 
 // ---- what the check needs, behind seams so tests need no Navidrome, fpcalc or MusicBrainz ----
@@ -115,7 +115,7 @@ pub trait RecordingFactsLookup: Send + Sync {
 /// proves it. With Family on, only the shared library.
 pub struct SnapshotSweepLibrary {
     pub snapshot: Arc<LibrarySnapshot>,
-    pub resolver: Arc<NavidromeSongPathResolver>,
+    pub resolver: Arc<dyn LibraryApi>,
     pub scope: Option<ScopeResolver>,
 }
 
@@ -161,24 +161,18 @@ impl IdentitySweepLibrary for SnapshotSweepLibrary {
     }
 
     fn locate(&self, song: &SweepSong) -> Option<String> {
-        let candidate = Candidate {
+        let row = LibrarySongRow {
             id: song.id.clone(),
-            raw_path: Some(song.path.clone()),
+            path: song.path.clone(),
             library_path: song.library_path.clone(),
             size: song.size,
             title: song.title.clone(),
             artist: song.artist.clone(),
-            album: song.album.clone(),
+            album: Some(song.album.clone()),
             suffix: song.suffix.clone(),
-            duration: None,
-            source: PathSource::NativeApi,
-            missing: false,
-            album_artist: None,
-            library_id: None,
+            ..LibrarySongRow::default()
         };
-        self.resolver
-            .verify(&candidate, &self.resolver.music_root(), true)
-            .map(|file| file.absolute_path)
+        self.resolver.verify_row(&row).map(|file| file.absolute_path)
     }
 }
 
@@ -1440,7 +1434,7 @@ impl LibraryIdentitySweep {
         }
         let user = LibraryReviewSweepWorker::keeper(
             &settings.library_actions,
-            settings.subsonic.admin_username.as_deref(),
+            self.settings.marks_admin().as_deref(),
         )?;
         if edits.refusal(&user).is_some() {
             return None;

@@ -2,7 +2,7 @@
 //! album folder's facts, the loudness, the genre and the cover, the tags themselves, and the
 //! album gain at the end of a walk. The tag body itself is `octo_media::tags::write_song`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -23,8 +23,8 @@ use octo_core::tagging::{
 use octo_media::audio::{ILoudnessMeter, Loudness, ReplayGainTags};
 use octo_media::cover::cover_image;
 use octo_media::tags::{
-    GenreWrite, KeptIdentityTags, TagFile, embed_cover, front_cover, release_fact_tags, tag_writer_extras,
-    write_album_facts, write_album_gain, write_song,
+    GenreWrite, KeptIdentityTags, TagCommitter, TagError, TagFile, embed_cover, front_cover,
+    release_fact_tags, tag_writer_extras, write_album_facts, write_album_gain, write_song,
 };
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -36,6 +36,8 @@ use crate::services::common::acquisition_tracker::acquisition_event_kinds;
 use crate::services::common::album_identity::{LayoutTags, artist_key, read_layout_tags, without_featured};
 use crate::services::cover_art::CoversOnHand;
 use crate::services::fingerprint::music_brainz_client::{HeartQuestions, Lane};
+use crate::services::gate::gated_fs::{self, GatedFsError, PassSet};
+use crate::services::gate::tag_commit::{GatedTagCommitter, on_music_passes};
 use crate::services::library::navidrome_song_path_resolver::get_full_path;
 use crate::services::metadata::DeezerMetadataService;
 use crate::services::soulseek::soulseek_download_service::INCOMING_FOLDER_NAME;
@@ -731,8 +733,9 @@ impl BaseDownloadService {
     ///
     /// What the genre and cover lookups need is read first, and the file opened again to write,
     /// so no file is held across a wait.
+    #[cfg(test)]
     pub async fn write_metadata(&self, file_path: &str, song: &mut Song) -> Option<Vec<u8>> {
-        self.write_metadata_replacing(file_path, song, None).await
+        self.write_metadata_replacing(None, file_path, song, None).await
     }
 
     /// [`Self::write_metadata`] for a download that replaces the library file at
@@ -740,6 +743,7 @@ impl BaseDownloadService {
     /// shows now.
     pub async fn write_metadata_replacing(
         &self,
+        passes: Option<&PassSet>,
         file_path: &str,
         song: &mut Song,
         replacing_path: Option<&str>,
@@ -940,27 +944,51 @@ impl BaseDownloadService {
             chosen_cover = Some(cover.bytes);
         }
 
-        let written = (|| {
-            let mut file = TagFile::open(file_path)?;
-            release_fact_tags::tidy(&mut file, filed_elsewhere, song.joins_album.as_ref());
-            if stray_recording_id(&mut file, song).is_some() {
-                tag_writer_extras::clear_recording_id(&mut file);
+        // The commit runs on a blocking thread under a pass: the download's own when it has one,
+        // else (tests) a music-folder pass of its own.
+        let work = {
+            let song = song.clone();
+            let path = PathBuf::from(file_path);
+            move |passes: &PassSet| -> Result<Result<(), TagError>, GatedFsError> {
+                Ok(GatedTagCommitter::new(passes).commit(&path, &mut |file| {
+                    release_fact_tags::tidy(file, filed_elsewhere, song.joins_album.as_ref());
+                    if stray_recording_id(file, &song).is_some() {
+                        tag_writer_extras::clear_recording_id(file);
+                    }
+                    // A file whose sound proved no recording keeps no ISRC its source tagged it with.
+                    if song
+                        .verification
+                        .as_deref()
+                        .is_some_and(|verification| !verification.proof.allows_recording_tags())
+                    {
+                        tag_writer_extras::set_or_clear_text(file, octo_media::tags::TagFields::ISRC, None);
+                    }
+                    write_song(file, &song, &genres, filed_elsewhere);
+                    if let Some(bytes) = &embed {
+                        embed_cover(file, bytes.clone(), cover_image::mime_type(bytes));
+                    }
+                    Ok(())
+                }))
             }
-            // A file whose sound proved no recording keeps no ISRC its source tagged it with.
-            if song
-                .verification
-                .as_deref()
-                .is_some_and(|verification| !verification.proof.allows_recording_tags())
-            {
-                tag_writer_extras::set_or_clear_text(&mut file, octo_media::tags::TagFields::ISRC, None);
+        };
+        let reached: Result<Result<(), TagError>, String> = match passes {
+            Some(passes) => {
+                let child = passes.for_child();
+                gated_fs::run_blocking(move || work(&child))
+                    .await
+                    .map_err(|error| error.to_string())
             }
-            write_song(&mut file, song, &genres, filed_elsewhere);
-            if let Some(bytes) = embed {
-                let mime = cover_image::mime_type(&bytes);
-                embed_cover(&mut file, bytes, mime);
-            }
-            file.save()
-        })();
+            None => match on_music_passes(self.gate_parts(), &CancellationToken::new(), work).await {
+                Ok(Some(done)) => Ok(done),
+                Ok(None) => Err("the music folder is not available".to_string()),
+                Err(error) => Err(error.to_string()),
+            },
+        };
+        let written: Result<(), String> = match reached {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(error) => Err(error),
+        };
         match written {
             Ok(()) => {
                 info!("Metadata written successfully to: {file_path}");
@@ -1010,23 +1038,42 @@ impl BaseDownloadService {
     /// rewritten in place: a track tagged before the walk matched the album's own release was
     /// written without its facts, and two tracks that differ on one of them are two albums to
     /// the library server. Answers how many files were rewritten.
-    pub fn settle_album_tags(&self, context: &AlbumTagContext<Loudness>, album_title: &str) -> usize {
+    pub async fn settle_album_tags(&self, context: &AlbumTagContext<Loudness>, album_title: &str) -> usize {
         if self.settings.current().metadata.tag_rehearsal {
             return 0;
         }
-        let mut rewritten = 0;
-        for (path, song) in context.unsettled() {
-            if !super::file_exists(&path) {
-                continue;
-            }
-            match write_album_facts(Path::new(&path), &song) {
-                Ok(()) => {
-                    rewritten += 1;
-                    debug!("{path} rewritten to the album tags of '{album_title}'");
+        let unsettled = context.unsettled();
+        let title = album_title.to_string();
+        let done = on_music_passes(
+            self.gate_parts(),
+            self.gate_parts().gate.app_token(),
+            move |passes| {
+                let tags = GatedTagCommitter::new(passes);
+                let mut rewritten = 0usize;
+                for (path, song) in &unsettled {
+                    if !super::file_exists(path) {
+                        continue;
+                    }
+                    match write_album_facts(&tags, Path::new(path), song) {
+                        Ok(()) => {
+                            rewritten += 1;
+                            debug!("{path} rewritten to the album tags of '{title}'");
+                        }
+                        Err(e) => warn!("Could not write the album's tags to {path}: {e}"),
+                    }
                 }
-                Err(e) => warn!("Could not write the album's tags to {path}: {e}"),
+                Ok(rewritten)
+            },
+        )
+        .await;
+        let rewritten = match done {
+            Ok(Some(rewritten)) => rewritten,
+            Ok(None) => 0,
+            Err(e) => {
+                warn!("Could not reach the music folder to write the album tags of '{album_title}': {e}");
+                0
             }
-        }
+        };
         if rewritten > 0 {
             info!("Album '{album_title}': {rewritten} track(s) rewritten to the album's own tags");
         }
@@ -1036,7 +1083,7 @@ impl BaseDownloadService {
     /// The album gain and peak, written into every file the walk measured, once the walk ends.
     /// Only when every track was measured: an album gain for half an album is worse than none.
     /// A rewrite in place, so the library server keeps each file's id.
-    pub fn write_album_gain(&self, context: &AlbumTagContext<Loudness>, album_title: &str) {
+    pub async fn write_album_gain(&self, context: &AlbumTagContext<Loudness>, album_title: &str) {
         let measured = context.loudness();
         if measured.is_empty() {
             return;
@@ -1046,13 +1093,27 @@ impl BaseDownloadService {
             info!("No album gain for '{album_title}': not every track could be measured");
             return;
         };
-        for (path, _) in &measured {
-            if !super::file_exists(path) {
-                continue;
-            }
-            if let Err(e) = write_album_gain(Path::new(path), album.gain_db, album.peak) {
-                warn!("Could not write the album gain to {path}: {e}");
-            }
+        let paths: Vec<String> = measured.iter().map(|(path, _)| path.clone()).collect();
+        let (gain_db, peak) = (album.gain_db, album.peak);
+        let done = on_music_passes(
+            self.gate_parts(),
+            self.gate_parts().gate.app_token(),
+            move |passes| {
+                let tags = GatedTagCommitter::new(passes);
+                for path in &paths {
+                    if !super::file_exists(path) {
+                        continue;
+                    }
+                    if let Err(e) = write_album_gain(&tags, Path::new(path), gain_db, peak) {
+                        warn!("Could not write the album gain to {path}: {e}");
+                    }
+                }
+                Ok(())
+            },
+        )
+        .await;
+        if let Err(e) = done {
+            warn!("Could not reach the music folder to write the album gain of '{album_title}': {e}");
         }
         info!(
             "Album gain {} (peak {}) written to {} tracks of '{album_title}'",

@@ -409,7 +409,7 @@ async fn start_youtube_check(State(state): State<AppState>) -> Response {
     let settings = &current.library_actions;
     let keeper = crate::services::library::LibraryReviewSweepWorker::keeper(
         settings,
-        current.subsonic.admin_username.as_deref(),
+        state.settings.marks_admin().as_deref(),
     );
     if !settings.enabled
         || !settings.review_enabled

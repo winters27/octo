@@ -13,9 +13,11 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use tracing::debug;
 
-use super::NavidromeSongPathResolver;
 use super::duplicate_scan_worker::is_lossless_file;
+use super::library_api::LibraryApi;
 use crate::services::family::{LibraryScope, ScopeResolver, ScopeView};
+use crate::services::library_server::in_process::InProcessLibrary;
+use crate::services::library_server::query::SongItem;
 use crate::services::local::ILocalLibraryService;
 use crate::services::subsonic::NavidromeIdentityService;
 
@@ -75,7 +77,7 @@ pub type ResolveFn = Arc<dyn Fn(String) -> BoxFuture<'static, anyhow::Result<Opt
 pub struct OwnershipNavidrome {
     pub identity: NavidromeIdentityService,
     pub http: reqwest::Client,
-    pub resolver: Arc<NavidromeSongPathResolver>,
+    pub resolver: Arc<dyn LibraryApi>,
 }
 
 /// Whether a song is already in the library, so a heart, an album walk or a play never adds a
@@ -586,7 +588,23 @@ impl LibraryOwnership {
         })
     }
 
+    /// Octo mode: the library server's search run in this process, over every library, present songs
+    /// only. `None` while `library.db` is not open. Never asks the old Navidrome address.
+    async fn search_own(&self, query: &str, count: u32) -> anyhow::Result<Option<Vec<Candidate>>> {
+        let Some(store) = self.library.own_store() else {
+            return Ok(None);
+        };
+        let songs = InProcessLibrary::new(store)
+            .search_songs(query, usize::try_from(count).unwrap_or(usize::MAX))
+            .await
+            .map_err(|failure| anyhow::anyhow!("{failure}"))?;
+        Ok(Some(songs.into_iter().map(candidate_of).collect()))
+    }
+
     async fn search_navidrome(&self, query: &str, count: u32) -> anyhow::Result<Option<Vec<Candidate>>> {
+        if self.settings.startup_mode().is_octo() {
+            return self.search_own(query, count).await;
+        }
         let Some(navidrome) = &self.navidrome else {
             return Ok(None);
         };
@@ -610,6 +628,21 @@ impl LibraryOwnership {
         let body = response.bytes().await?;
         let doc: Value = serde_json::from_slice(&body)?;
         Ok(Some(read_search(&doc)?))
+    }
+}
+
+/// A song of the in-process search as the ownership check reads a candidate.
+fn candidate_of(song: SongItem) -> Candidate {
+    Candidate {
+        id: song.id,
+        artist: song.artist,
+        title: song.title,
+        album: Some(song.album).filter(|album| !album.is_empty()),
+        duration: i32::try_from(song.duration).ok(),
+        suffix: song.suffix,
+        bit_rate: i32::try_from(song.bit_rate).unwrap_or(0),
+        isrcs: Vec::new(),
+        musicbrainz_id: Some(song.mbz_recording_id).filter(|id| !id.trim().is_empty()),
     }
 }
 
@@ -695,3 +728,7 @@ pub(crate) fn search_from(library: Option<Vec<Candidate>>) -> SearchFn {
 #[cfg(test)]
 #[path = "library_ownership_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "library_ownership_octo_tests.rs"]
+mod octo_tests;

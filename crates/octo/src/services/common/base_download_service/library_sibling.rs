@@ -24,8 +24,9 @@ use crate::services::common::album_identity::{
 use crate::services::common::recent_placements::{Placed, PlacedScope};
 use crate::services::library::album_ownership::{LibraryAlbum, LibraryAlbumIndex};
 use crate::services::library::edit_written::EditWritten;
+use crate::services::library::library_api::LibraryApi;
 use crate::services::library::library_snapshot::LibrarySnapshot;
-use crate::services::library::navidrome_song_path_resolver::{NavidromeSongPathResolver, get_full_path};
+use crate::services::library::navidrome_song_path_resolver::get_full_path;
 use crate::services::library::quality_upgrade_worker::LibrarySongRow;
 
 /// The most library albums of one name that have their files read for one download.
@@ -48,7 +49,7 @@ impl BaseDownloadService {
         &self,
         snapshot: Arc<LibrarySnapshot>,
         edit_written: Arc<EditWritten>,
-        resolver: Arc<NavidromeSongPathResolver>,
+        resolver: Arc<dyn LibraryApi>,
     ) {
         let file_of_row: FileOfRow = Arc::new(move |row| {
             resolver

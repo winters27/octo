@@ -32,11 +32,10 @@ use tracing::warn;
 use super::album_ownership::{LibraryAlbumIndex, file_name};
 use super::album_rule::{updated_after, updated_at_is};
 use super::library_snapshot::LibrarySnapshot;
-use super::navidrome_song_path_resolver::{
-    NavidromeSongPathResolver, PathSource, ResolvedSongFile, get_full_path, is_inside,
-};
+use super::navidrome_song_path_resolver::{PathSource, ResolvedSongFile, get_full_path, is_inside};
 use super::quality_upgrade_worker::LibrarySongRow;
 use super::stamp_written::{Stamp, same_second};
+use crate::services::library::library_api::LibraryApi;
 use crate::services::state_file;
 
 /// How many writes are remembered; the oldest go first.
@@ -76,11 +75,11 @@ pub trait WrittenSources: Send + Sync {
 /// The running server's sources: the library snapshot's latest copy and the resolver.
 pub struct LibraryWrittenSources {
     snapshot: Arc<LibrarySnapshot>,
-    resolver: Arc<NavidromeSongPathResolver>,
+    resolver: Arc<dyn LibraryApi>,
 }
 
 impl LibraryWrittenSources {
-    pub fn new(snapshot: Arc<LibrarySnapshot>, resolver: Arc<NavidromeSongPathResolver>) -> Self {
+    pub fn new(snapshot: Arc<LibrarySnapshot>, resolver: Arc<dyn LibraryApi>) -> Self {
         LibraryWrittenSources { snapshot, resolver }
     }
 }

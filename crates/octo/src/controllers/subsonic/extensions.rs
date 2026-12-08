@@ -420,6 +420,8 @@ pub async fn apply_library_action(
         .only_a_copy(only_a_copy)
         .with_patience(Some(patience))
         .with_by_person(true);
+    // The removal's writes and the ask below fold into one scan, asked when this answer is ready.
+    let _scan_hold = state.library_rescan.hold();
     let outcome = state
         .library_action_executor
         .start_http(&mut unlocked, request)

@@ -476,6 +476,7 @@ impl LibraryActionQuarantine {
 
     /// Move a verified file into quarantine, preserving its layout underneath so a restore is a
     /// straight copy back. The song's sidecars stay where they are.
+    #[cfg(test)]
     pub fn move_file(
         &self,
         file: &ResolvedSongFile,
@@ -488,6 +489,7 @@ impl LibraryActionQuarantine {
 
     /// [`Self::move_file`]; with `with_sidecars`, the song's own lyrics files go with it, named
     /// after its place in the trash; one that cannot move stays, and is logged.
+    #[cfg(test)]
     pub fn move_file_with_sidecars(
         &self,
         file: &ResolvedSongFile,
@@ -502,6 +504,7 @@ impl LibraryActionQuarantine {
     /// [`Self::move_file_with_sidecars`], with a keep-marks part in the note. The note is written
     /// before the file moves. With a part, a note that cannot be written refuses the move and
     /// nothing has moved; without one, the move goes on as before, its note missing.
+    #[cfg(test)]
     pub fn move_file_with_part(
         &self,
         file: &ResolvedSongFile,
@@ -1255,6 +1258,7 @@ impl LibraryActionQuarantine {
         Ok(())
     }
 
+    #[cfg(test)]
     fn try_move(
         &self,
         file: &ResolvedSongFile,
@@ -1378,6 +1382,7 @@ impl LibraryActionQuarantine {
     }
 
     /// The file itself into the trash, by [`Self::move_new`] at the size the library gave.
+    #[cfg(test)]
     fn move_audio(&self, file: &ResolvedSongFile, destination: &str) -> io::Result<Option<&'static str>> {
         self.hook_file_move()?;
         self.move_new(&file.absolute_path, destination, file.size_bytes)
@@ -1386,6 +1391,7 @@ impl LibraryActionQuarantine {
     /// Moves `from` to `to`, never over anything: a rename, or across devices a copy whose length
     /// must be `length` before `from` goes. Some words, and `to` removed, when the copy came out
     /// another length.
+    #[cfg(test)]
     fn move_new(&self, from: &str, to: &str, length: i64) -> io::Result<Option<&'static str>> {
         let Err(moving) = self.rename(from, to) else {
             return Ok(None);
@@ -1410,6 +1416,7 @@ impl LibraryActionQuarantine {
     }
 
     /// A rename that never overwrites, between the library and the trash.
+    #[cfg(test)]
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         match self.hook_rename(from) {
             Some(refused) => Err(refused),
@@ -1418,12 +1425,14 @@ impl LibraryActionQuarantine {
     }
 
     /// [`Self::move_new`] at the length `from` has now.
+    #[cfg(test)]
     fn move_new_as_is(&self, from: &str, to: &str) -> io::Result<Option<&'static str>> {
         let length = std::fs::metadata(from)?.len() as i64;
         self.move_new(from, to, length)
     }
 
     /// Removes the note of a file that did not move.
+    #[cfg(test)]
     fn drop_note(&self, trash_path: &str) {
         let _held = self.notes_lock.lock();
         try_delete(&note_path(trash_path));
@@ -1459,6 +1468,7 @@ impl LibraryActionQuarantine {
     /// Put a quarantined file back where it came from. With `music_root`, only into it, whatever
     /// the manifest beside the file says, and only from a trash path the note check accepts.
     /// A note that still has undo work in it becomes the restored note; any other is deleted.
+    #[cfg(test)]
     pub fn restore(&self, quarantine_path: &str, music_root: Option<&str>) -> QuarantineResult {
         let attempt = || -> io::Result<QuarantineResult> {
             if !file_exists(quarantine_path) {
@@ -1641,6 +1651,7 @@ impl LibraryActionQuarantine {
 
     /// One sidecar into the trash beside its song. False, and left where it is, when it is
     /// outside the music folder, a link, or anything is in the way.
+    #[cfg(test)]
     fn move_sidecar(&self, from: &str, to: &str, music_root: &str) -> bool {
         if let Some(refused) = self.outside(from, music_root) {
             info!("Library action left {from} where it is: {refused}");
@@ -1867,6 +1878,7 @@ impl LibraryActionQuarantine {
     /// After a restore: a note whose carry still has something to undo, as it is on disk now,
     /// becomes the restored note; any other note is deleted. A failed rename keeps the note in
     /// the trash, where the start pass finds it.
+    #[cfg(test)]
     fn settle_note(&self, trash_path: &str, read: &QuarantineManifest) {
         let _held = self.notes_lock.lock();
         let note = self.read_manifest(trash_path).unwrap_or_else(|| read.clone());
@@ -2662,6 +2674,7 @@ fn extension_of(path: &str) -> String {
 }
 
 /// A rename that never overwrites: refused when something is already at `to`.
+#[cfg(test)]
 fn rename_new(from: &str, to: &str) -> io::Result<()> {
     if std::fs::symlink_metadata(to).is_ok() {
         return Err(io::Error::new(
@@ -2673,6 +2686,7 @@ fn rename_new(from: &str, to: &str) -> io::Result<()> {
 }
 
 /// A copy that never overwrites: refused when something is already at `to`.
+#[cfg(test)]
 fn copy_new(from: &str, to: &str) -> io::Result<()> {
     if std::fs::symlink_metadata(to).is_ok() {
         return Err(io::Error::new(
@@ -2685,6 +2699,7 @@ fn copy_new(from: &str, to: &str) -> io::Result<()> {
 
 /// A free name for `path`: itself, then ` (2)` to ` (999)` before the extension, then a GUID. A
 /// name whose note or restored note is still there is taken too.
+#[cfg(test)]
 fn unique(path: &str) -> String {
     if !taken(path) {
         return path.to_string();
@@ -2816,6 +2831,7 @@ pub(crate) fn get_relative_path(relative_to: &str, path: &str) -> String {
 /// Whether putting a file back at `path` would sit beside another spelling of a name on its way,
 /// as Windows and SMB compare names: the file's own name in its folder, or the first folder
 /// still to be made for it in the deepest folder that is there.
+#[cfg(test)]
 fn twin_on_the_way(path: &str) -> bool {
     let target = Path::new(path);
     let Some(name) = target.file_name().and_then(|name| name.to_str()) else {
@@ -2856,6 +2872,7 @@ fn try_delete(path: &str) {
 }
 
 /// Whether a trash name is in use: a file there, or the note or restored note of one.
+#[cfg(test)]
 fn taken(path: &str) -> bool {
     file_exists(path)
         || file_exists(&note_path(path))

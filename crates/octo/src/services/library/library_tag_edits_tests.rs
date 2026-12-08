@@ -27,7 +27,7 @@ fn song(dir: &Path, name: &str, artist: &str, title: &str, album: &str) -> PathB
     file.set_title(Some(title));
     file.set_performers(&[artist.to_string()]);
     file.set_album(Some(album));
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
     path
 }
 
@@ -71,9 +71,9 @@ fn set_advisory_round_trips_and_clears() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let path = song(dir.path(), "x.mp3", "A", "B", "C");
 
-    let written = set_advisory(&path, Some(1));
-    let again = set_advisory(&path, Some(1));
-    let cleared = set_advisory(&path, None);
+    let written = set_advisory(&octo_media::tags::FixtureCommitter, &path, Some(1));
+    let again = set_advisory(&octo_media::tags::FixtureCommitter, &path, Some(1));
+    let cleared = set_advisory(&octo_media::tags::FixtureCommitter, &path, None);
 
     assert!(written.changed);
     assert!(!again.changed);
@@ -153,6 +153,7 @@ fn write_changes_only_what_differs_and_says_before_and_after() {
     let path = song(dir.path(), "a.mp3", "Logic", "America", "Everybody");
 
     let result = write(
+        &octo_media::tags::FixtureCommitter,
         &path,
         &changes(&[
             ("TITLE", Some(" America ")),
@@ -184,7 +185,11 @@ fn write_changes_only_what_differs_and_says_before_and_after() {
     );
     assert_eq!(value(&now, song_tag_fields::TITLE).as_deref(), Some("America"));
 
-    let same = write(&path, &changes(&[("year", Some("2017"))]));
+    let same = write(
+        &octo_media::tags::FixtureCommitter,
+        &path,
+        &changes(&[("year", Some("2017"))]),
+    );
     assert!(!same.changed);
     assert_eq!(same.before, same.after);
 }
@@ -195,9 +200,20 @@ fn clearing_an_isrc_takes_it_off_the_file() {
     let dir = tempfile::tempdir().expect("a temp dir");
     for name in ["a.mp3", "a.flac"] {
         let path = song(dir.path(), name, "Logic", "America", "Everybody");
-        assert!(write(&path, &changes(&[("isrc", Some("USRC11700001"))])).changed);
+        assert!(
+            write(
+                &octo_media::tags::FixtureCommitter,
+                &path,
+                &changes(&[("isrc", Some("USRC11700001"))])
+            )
+            .changed
+        );
 
-        let cleared = write(&path, &changes(&[("isrc", None)]));
+        let cleared = write(
+            &octo_media::tags::FixtureCommitter,
+            &path,
+            &changes(&[("isrc", None)]),
+        );
 
         assert!(cleared.changed, "{name}");
         assert_eq!(value(&cleared.after, song_tag_fields::ISRC), None, "{name}");
@@ -227,10 +243,11 @@ fn the_musicbrainz_ids_are_written_and_cleared_and_put_back_on_both_kinds_of_fil
             extras::set_release_track_id(&mut file, Some(TRACK));
             extras::set_text(&mut file, TagFields::ALBUM_ID, Some(RELEASE));
             extras::set_text(&mut file, TagFields::RELEASE_GROUP_ID, Some(RELEASE));
-            file.save().expect("saved");
+            file.save_fixture().expect("saved");
         }
 
         let written = write(
+            &octo_media::tags::FixtureCommitter,
             &path,
             &changes(&[
                 ("recordingId", Some(RECORDING)),
@@ -265,7 +282,10 @@ fn the_musicbrainz_ids_are_written_and_cleared_and_put_back_on_both_kinds_of_fil
         assert!(!read(&path).expect("reads").contains_key("recordingId"));
 
         let back: IndexMap<String, Option<String>> = written.before.clone();
-        assert!(write(&path, &back).changed, "{name}");
+        assert!(
+            write(&octo_media::tags::FixtureCommitter, &path, &back).changed,
+            "{name}"
+        );
         let mut file = TagFile::open(&path).expect("opens");
         assert_eq!(extras::read_recording_id(&mut file), None, "{name}");
         assert_eq!(
@@ -304,10 +324,17 @@ fn a_file_that_cannot_be_read_fails_in_plain_words() {
     let text = dir.path().join("notes.txt");
     std::fs::write(&text, "hello").expect("written");
     assert_eq!(
-        write(&text, &changes(&[("year", Some("2001"))])).error.as_deref(),
+        write(
+            &octo_media::tags::FixtureCommitter,
+            &text,
+            &changes(&[("year", Some("2001"))])
+        )
+        .error
+        .as_deref(),
         Some("this kind of file cannot hold tags the server can write")
     );
     let missing = write(
+        &octo_media::tags::FixtureCommitter,
         &dir.path().join("missing.mp3"),
         &changes(&[("year", Some("2001"))]),
     );
@@ -329,11 +356,18 @@ fn join_album_takes_the_leads_album_and_year_and_restore_album_puts_it_back() {
         let mut file = TagFile::open(&lead).expect("opens");
         file.set_year(1978);
         file.set_album_artists(&["Queen".to_string()]);
-        file.save().expect("saved");
+        file.save_fixture().expect("saved");
     }
     let before = KeptIdentityTags::read(&target, None).expect("reads");
 
-    let joined = join_album(&target, &lead, None, None, false);
+    let joined = join_album(
+        &octo_media::tags::FixtureCommitter,
+        &target,
+        &lead,
+        None,
+        None,
+        false,
+    );
 
     assert!(joined.changed, "{joined:?}");
     assert_eq!(
@@ -352,9 +386,19 @@ fn join_album_takes_the_leads_album_and_year_and_restore_album_puts_it_back() {
         value(&joined.after, song_tag_fields::TITLE).as_deref(),
         Some("Bicycle Race")
     );
-    assert!(!join_album(&target, &lead, None, None, false).changed);
+    assert!(
+        !join_album(
+            &octo_media::tags::FixtureCommitter,
+            &target,
+            &lead,
+            None,
+            None,
+            false
+        )
+        .changed
+    );
 
-    let restored = restore_album(&target, &before, None);
+    let restored = restore_album(&octo_media::tags::FixtureCommitter, &target, &before, None);
 
     assert!(restored.changed, "{restored:?}");
     let now = read(&target).expect("reads");
@@ -364,7 +408,14 @@ fn join_album_takes_the_leads_album_and_year_and_restore_album_puts_it_back() {
     );
     assert_eq!(value(&now, song_tag_fields::YEAR), None);
     assert_eq!(
-        restore_album(&target, &before, Some("19x8")).error.as_deref(),
+        restore_album(
+            &octo_media::tags::FixtureCommitter,
+            &target,
+            &before,
+            Some("19x8")
+        )
+        .error
+        .as_deref(),
         Some("The input string '19x8' was not in a correct format.")
     );
 }
@@ -377,7 +428,7 @@ fn album_pair(dir: &Path) -> (PathBuf, PathBuf) {
     let target = song(dir, "target.mp3", "Queen", "Bicycle Race", "Jazz (Disc 2)");
     let mut file = TagFile::open(&target).expect("opens");
     extras::set_text(&mut file, TagFields::ALBUM_ID, Some(OWN_RELEASE));
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
     (lead, target)
 }
 
@@ -388,7 +439,14 @@ fn a_join_that_keeps_the_release_id_changes_the_album_and_leaves_the_songs_own_i
     let before = KeptIdentityTags::read(&target, None).expect("reads");
     assert_eq!(before.album_id.as_deref(), Some(OWN_RELEASE));
 
-    let joined = join_album(&target, &lead, None, None, true);
+    let joined = join_album(
+        &octo_media::tags::FixtureCommitter,
+        &target,
+        &lead,
+        None,
+        None,
+        true,
+    );
 
     assert!(joined.changed, "{joined:?}");
     let now = KeptIdentityTags::read(&target, None).expect("reads");
@@ -399,7 +457,7 @@ fn a_join_that_keeps_the_release_id_changes_the_album_and_leaves_the_songs_own_i
         "the release id is the song's own"
     );
 
-    let restored = restore_album(&target, &before, None);
+    let restored = restore_album(&octo_media::tags::FixtureCommitter, &target, &before, None);
     assert!(restored.changed, "{restored:?}");
     let back = KeptIdentityTags::read(&target, None).expect("reads");
     assert_eq!(back.album.as_deref(), Some("Jazz (Disc 2)"));
@@ -411,7 +469,14 @@ fn a_join_that_copies_the_release_id_takes_the_leads_and_so_takes_a_stray_one_aw
     let dir = tempfile::tempdir().expect("a temp dir");
     let (lead, target) = album_pair(dir.path());
 
-    let joined = join_album(&target, &lead, None, None, false);
+    let joined = join_album(
+        &octo_media::tags::FixtureCommitter,
+        &target,
+        &lead,
+        None,
+        None,
+        false,
+    );
 
     assert!(joined.changed, "{joined:?}");
     let now = KeptIdentityTags::read(&target, None).expect("reads");
@@ -490,16 +555,16 @@ fn add_cover_fills_a_gap_only_and_remove_cover_takes_it_out() {
         .expect("encodes");
     assert!(!has_picture(&path));
 
-    assert!(add_cover(&path, &jpeg).changed);
+    assert!(add_cover(&octo_media::tags::FixtureCommitter, &path, &jpeg).changed);
     assert!(has_picture(&path));
     let pictures = TagFile::open(&path).expect("opens").pictures();
     assert_eq!(pictures[0].mime_type, "image/jpeg");
     assert_eq!(pictures[0].description, "Cover");
-    assert!(!add_cover(&path, &jpeg).changed);
+    assert!(!add_cover(&octo_media::tags::FixtureCommitter, &path, &jpeg).changed);
 
-    assert!(remove_cover(&path).changed);
+    assert!(remove_cover(&octo_media::tags::FixtureCommitter, &path).changed);
     assert!(!has_picture(&path));
-    assert!(!remove_cover(&path).changed);
+    assert!(!remove_cover(&octo_media::tags::FixtureCommitter, &path).changed);
     assert!(!has_picture(&dir.path().join("missing.flac")));
 }
 
@@ -589,7 +654,7 @@ fn spelled(dir: &Path, own: &str, others: &[(&str, &str)]) -> PathBuf {
     for (name, value) in others {
         extras::set_multi_value(&mut file, name, &[value.to_string()]);
     }
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
     path
 }
 
@@ -618,7 +683,11 @@ fn an_album_artist_edit_takes_its_other_names_off_and_the_undo_puts_them_back() 
         &[("ALBUM ARTIST", "Miki"), ("ALBUMARTISTS", "Miki")],
     );
 
-    let result = write(&path, &changes(&[("albumArtist", Some("miki"))]));
+    let result = write(
+        &octo_media::tags::FixtureCommitter,
+        &path,
+        &changes(&[("albumArtist", Some("miki"))]),
+    );
     assert!(result.changed, "{:?}", result.error);
     assert!(value(&result.before, "albumArtistNames").is_some());
     assert_eq!(result.after.get("albumArtistNames"), Some(&None));
@@ -631,7 +700,7 @@ fn an_album_artist_edit_takes_its_other_names_off_and_the_undo_puts_them_back() 
         .filter(|(key, value)| result.after.get(*key).cloned().flatten() != **value)
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
-    assert!(write(&path, &back).changed);
+    assert!(write(&octo_media::tags::FixtureCommitter, &path, &back).changed);
     assert_eq!(
         album_artists_read(&path),
         read_as(&[
@@ -648,15 +717,19 @@ fn the_album_artists_other_names_alone_come_off_and_a_file_without_them_is_left_
     let path = spelled(dir.path(), "Ye", &[("ALBUM ARTIST", "Kanye West")]);
     let take_off = changes(&[("albumArtistNames", None)]);
 
-    let result = write(&path, &take_off);
+    let result = write(&octo_media::tags::FixtureCommitter, &path, &take_off);
     assert!(result.changed, "{:?}", result.error);
     assert_eq!(album_artists_read(&path), read_as(&[("albumartist", "Ye")]));
 
-    let again = write(&path, &take_off);
+    let again = write(&octo_media::tags::FixtureCommitter, &path, &take_off);
     assert!(!again.changed);
     assert!(!again.before.contains_key("albumArtistNames"));
     // A plain edit of a file without them says nothing of them either.
-    let edit = write(&path, &changes(&[("title", Some("Stronger"))]));
+    let edit = write(
+        &octo_media::tags::FixtureCommitter,
+        &path,
+        &changes(&[("title", Some("Stronger"))]),
+    );
     assert!(edit.changed);
     assert!(!edit.before.contains_key("albumArtistNames"));
 }
@@ -676,7 +749,7 @@ fn numbered(dir: &Path, own: u32, others: &[(&str, &str)]) -> PathBuf {
     for (name, value) in others {
         extras::set_multi_value(&mut file, name, &[value.to_string()]);
     }
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
     path
 }
 
@@ -694,7 +767,11 @@ fn a_track_edit_takes_its_other_names_off_and_the_undo_puts_them_back() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let path = numbered(dir.path(), 2, &[("TRACK", "3")]);
 
-    let result = write(&path, &changes(&[("track", Some("4"))]));
+    let result = write(
+        &octo_media::tags::FixtureCommitter,
+        &path,
+        &changes(&[("track", Some("4"))]),
+    );
     assert!(result.changed, "{:?}", result.error);
     assert!(value(&result.before, "otherNames").is_some());
     assert_eq!(result.after.get("otherNames"), Some(&None));
@@ -706,7 +783,7 @@ fn a_track_edit_takes_its_other_names_off_and_the_undo_puts_them_back() {
         .filter(|(key, value)| result.after.get(*key).cloned().flatten() != **value)
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
-    assert!(write(&path, &back).changed);
+    assert!(write(&octo_media::tags::FixtureCommitter, &path, &back).changed);
     assert_eq!(
         track_numbers_read(&path),
         read_as(&[("track", "3"), ("tracknumber", "02")])
@@ -719,14 +796,18 @@ fn other_names_alone_come_off_and_a_file_without_them_is_left_alone() {
     let path = numbered(dir.path(), 2, &[("TRACK", "3")]);
     let take_off = changes(&[("otherNames", None)]);
 
-    let result = write(&path, &take_off);
+    let result = write(&octo_media::tags::FixtureCommitter, &path, &take_off);
     assert!(result.changed, "{:?}", result.error);
     assert_eq!(track_numbers_read(&path), read_as(&[("tracknumber", "02")]));
 
-    let again = write(&path, &take_off);
+    let again = write(&octo_media::tags::FixtureCommitter, &path, &take_off);
     assert!(!again.changed);
     assert!(!again.before.contains_key("otherNames"));
-    let edit = write(&path, &changes(&[("title", Some("Levitating"))]));
+    let edit = write(
+        &octo_media::tags::FixtureCommitter,
+        &path,
+        &changes(&[("title", Some("Levitating"))]),
+    );
     assert!(edit.changed);
     assert!(!edit.before.contains_key("otherNames"));
 }

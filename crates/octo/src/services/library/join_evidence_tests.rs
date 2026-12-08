@@ -12,13 +12,20 @@ fn song(dir: &Path, name: &str, album: &str) -> String {
     file.set_title(Some(name));
     file.set_performers(&["Queen".to_string()]);
     file.set_album(Some(album));
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
     path.to_string_lossy().into_owned()
 }
 
 /// Joins `target` onto `lead` as the edit service does and records the entry it would.
 fn joined(journal: &TagEditJournal, id: &str, lead: &str, target: &str) -> TagEditEntry {
-    let result = tag_edits::join_album(Path::new(target), Path::new(lead), None, None, true);
+    let result = tag_edits::join_album(
+        &octo_media::tags::FixtureCommitter,
+        Path::new(target),
+        Path::new(lead),
+        None,
+        None,
+        true,
+    );
     assert!(result.changed, "{result:?}");
     let (lead_size, lead_write_ticks) = stamp_of(lead)
         .map(|stamp| (stamp.size, stamp.write_ticks))
@@ -78,7 +85,7 @@ fn a_join_stops_holding_when_either_file_was_written_since() {
     // The song's album was set to something else by hand.
     let mut file = octo_media::tags::TagFile::open(&target).expect("opens");
     file.set_album(Some("Somewhere else"));
-    file.save().expect("saved");
+    file.save_fixture().expect("saved");
     std::fs::File::options()
         .write(true)
         .open(&target)
