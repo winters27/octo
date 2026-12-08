@@ -1377,9 +1377,6 @@ impl LastFmRadioStreamService {
             // otherwise vanish from the listener's history. Not awaited: the stream is mid-song
             // and a listen is a record, not a step.
             if let Some(listen_brainz) = &self.shared.listen_brainz {
-                let listen_brainz = Arc::clone(listen_brainz);
-                let username = session.username.clone();
-                let track = track.clone();
                 let duration = track.duration.or(song.duration);
                 // The proof's ids only while the video this stream played is the proven one.
                 let streamed = self.shared.streamed.lock().get(cache_key).cloned();
@@ -1387,19 +1384,15 @@ impl LastFmRadioStreamService {
                     let id = song.external_id.as_deref().unwrap_or(&song.id);
                     self.shared.registry.proven_for_stream(id, &video)
                 });
-                tokio::spawn(async move {
-                    listen_brainz
-                        .submit_proven_listen(
-                            &username,
-                            &track.artist,
-                            &track.title,
-                            track.album.as_deref(),
-                            duration,
-                            Utc::now(),
-                            proven.as_ref(),
-                        )
-                        .await
-                });
+                listen_brainz.enqueue_listen(
+                    &session.username,
+                    &track.artist,
+                    &track.title,
+                    track.album.as_deref(),
+                    duration,
+                    Utc::now(),
+                    proven,
+                );
             }
             // Last.fm dates a scrobble from when the song started, and this one just ended. The
             // station picked it, not the listener, and Last.fm is told as much.

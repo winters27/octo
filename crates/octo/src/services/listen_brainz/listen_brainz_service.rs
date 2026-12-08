@@ -58,6 +58,7 @@ struct QueuedListen {
     listened_at_utc: DateTime<Utc>,
     proven: Option<octo_core::soulseek::ProvenIds>,
     attempts: u8,
+    solo: bool,
 }
 
 #[derive(Default)]
@@ -69,11 +70,8 @@ struct ListenerQueue {
 
 enum BatchOutcome {
     Done(Duration),
-    Retry {
-        status: Option<u16>,
-        wait: Duration,
-        detail: String,
-    },
+    Retry { status: Option<u16>, wait: Duration },
+    SplitToSingle(Duration),
 }
 
 struct DrainGuard<'a> {
@@ -129,8 +127,12 @@ impl ListenBrainzService {
     pub const MAX_ATTEMPTS: u8 = 8;
     /// Default minimum gap between queued requests per listener (ListenBrainz asks for <= 1/s).
     pub const DEFAULT_MIN_INTERVAL: Duration = Duration::from_secs(1);
-    /// Longest single wait honored from a rate-limit header.
+    /// Longest single wait honored from a rate-limit header or exponential backoff.
     const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
+    /// Earliest timestamp ListenBrainz accepts (`2002-10-01T00:00:00Z`).
+    const MIN_LISTENED_AT_SECS: i64 = 1_033_430_400;
+    /// Furthest in the future a listen timestamp is allowed to be clamped (`now + 1 h`).
+    const MAX_FUTURE_LISTEN_SECS: i64 = 3600;
 
     pub fn new(settings: Arc<SettingsStore>) -> Self {
         let http = client_builder()
@@ -325,17 +327,20 @@ impl ListenBrainzService {
             title: title.to_string(),
             album: album.map(str::to_string),
             duration_seconds,
-            listened_at_utc,
+            listened_at_utc: clamp_listened_at(listened_at_utc, Utc::now()),
             proven,
             attempts: 0,
+            solo: false,
         };
         let now = Instant::now();
+        let mut evicted = 0usize;
         let spawn_batch = {
             let mut queues = self.queues.lock();
             let entry = queues.entry(key.clone()).or_default();
             if entry.draining {
                 while entry.pending.len() >= Self::MAX_QUEUED_PER_USER {
                     entry.pending.pop_front();
+                    evicted += 1;
                 }
                 entry.pending.push_back(item);
                 None
@@ -345,15 +350,43 @@ impl ListenBrainzService {
             } else {
                 while entry.pending.len() >= Self::MAX_QUEUED_PER_USER {
                     entry.pending.pop_front();
+                    evicted += 1;
                 }
                 entry.pending.push_back(item);
                 entry.draining = true;
                 Some(Vec::new())
             }
         };
+        self.record_eviction(username, evicted);
         if let Some(first_batch) = spawn_batch {
             tokio::spawn(Arc::clone(self).drain_listener(key, first_batch));
         }
+    }
+
+    fn record_eviction(&self, username: &str, evicted: usize) {
+        if evicted > 0 {
+            warn!(
+                "ListenBrainz queue for {username} exceeded {} plays; dropped {evicted} oldest play(s)",
+                Self::MAX_QUEUED_PER_USER
+            );
+            self.record_trouble(
+                username,
+                None,
+                "listen",
+                "Some plays waited too long and were not sent to ListenBrainz.".to_string(),
+            );
+        }
+    }
+
+    /// Exponential backoff scaled by `min_interval`: 2, 4, 8, 16, 32, then 60 s at 1 s pacing,
+    /// so 8 tries span ~4 minutes during an outage while staying fast in paced unit tests.
+    fn transient_backoff(&self, attempt: u8) -> Duration {
+        let factor = 1u32 << attempt.min(5);
+        self.min_interval
+            .saturating_mul(2)
+            .saturating_mul(factor)
+            .max(self.min_interval)
+            .min(Self::MAX_RETRY_WAIT)
     }
 
     async fn drain_listener(self: Arc<Self>, key: String, mut batch: Vec<QueuedListen>) {
@@ -385,7 +418,17 @@ impl ListenBrainzService {
                     {
                         Some(next_at - now)
                     } else {
-                        let count = entry.pending.len().min(Self::MAX_BATCH);
+                        let count = if entry.pending.front().is_some_and(|item| item.solo) {
+                            1
+                        } else {
+                            entry
+                                .pending
+                                .iter()
+                                .take(Self::MAX_BATCH)
+                                .take_while(|item| !item.solo)
+                                .count()
+                                .max(1)
+                        };
                         batch.extend(entry.pending.drain(..count));
                         None
                     }
@@ -407,7 +450,30 @@ impl ListenBrainzService {
                     }
                     batch.clear();
                 }
-                BatchOutcome::Retry { status, wait, detail } => {
+                BatchOutcome::SplitToSingle(wait) => {
+                    let username = batch
+                        .first()
+                        .map(|item| item.username.clone())
+                        .unwrap_or_default();
+                    let mut evicted = 0usize;
+                    {
+                        let mut queues = self.queues.lock();
+                        if let Some(entry) = queues.get_mut(&key) {
+                            for mut item in batch.drain(..).rev() {
+                                item.solo = true;
+                                entry.pending.push_front(item);
+                            }
+                            while entry.pending.len() > Self::MAX_QUEUED_PER_USER {
+                                entry.pending.pop_front();
+                                evicted += 1;
+                            }
+                            let at = Instant::now() + wait;
+                            entry.next_at = Some(entry.next_at.map_or(at, |prev| prev.max(at)));
+                        }
+                    }
+                    self.record_eviction(&username, evicted);
+                }
+                BatchOutcome::Retry { status, wait } => {
                     let username = batch
                         .first()
                         .map(|item| item.username.clone())
@@ -422,6 +488,7 @@ impl ListenBrainzService {
                             dropped += 1;
                         }
                     }
+                    let mut evicted = 0usize;
                     {
                         let mut queues = self.queues.lock();
                         if let Some(entry) = queues.get_mut(&key) {
@@ -430,20 +497,23 @@ impl ListenBrainzService {
                             }
                             while entry.pending.len() > Self::MAX_QUEUED_PER_USER {
                                 entry.pending.pop_front();
+                                evicted += 1;
                             }
                             let at = Instant::now() + wait;
                             entry.next_at = Some(entry.next_at.map_or(at, |prev| prev.max(at)));
                         }
                     }
+                    self.record_eviction(&username, evicted);
                     if dropped > 0 {
                         let message = match status {
                             Some(429) => {
                                 "Plays sent while ListenBrainz was limiting requests were not saved there."
                                     .to_string()
                             }
-                            Some(_) => "ListenBrainz could not accept recent submissions. Try again later."
-                                .to_string(),
-                            None => detail,
+                            _ => {
+                                "ListenBrainz was unavailable, so plays from that time were not saved there."
+                                    .to_string()
+                            }
                         };
                         self.record_trouble(&username, status, "listen", message);
                         warn!(
@@ -464,6 +534,7 @@ impl ListenBrainzService {
         let Some(token) = self.token_for(username) else {
             return BatchOutcome::Done(Duration::ZERO);
         };
+        let attempt = batch.iter().map(|item| item.attempts).max().unwrap_or(0);
         let listen_type = if batch.len() == 1 { "single" } else { "import" };
         let payload: Vec<Value> = batch
             .iter()
@@ -525,7 +596,7 @@ impl ListenBrainzService {
             }
             Ok(answer) if answer.status == reqwest::StatusCode::TOO_MANY_REQUESTS => {
                 let wait = reset_in
-                    .unwrap_or(self.min_interval)
+                    .unwrap_or_else(|| self.transient_backoff(attempt))
                     .max(self.min_interval)
                     .min(Self::MAX_RETRY_WAIT);
                 warn!(
@@ -536,13 +607,12 @@ impl ListenBrainzService {
                 BatchOutcome::Retry {
                     status: Some(429),
                     wait,
-                    detail: answer.text().trim().to_string(),
                 }
             }
             Ok(answer) if answer.status.is_server_error() => {
                 let code = answer.status.as_u16();
                 let wait = reset_in
-                    .unwrap_or_else(|| self.min_interval.saturating_mul(2))
+                    .unwrap_or_else(|| self.transient_backoff(attempt))
                     .max(self.min_interval)
                     .min(Self::MAX_RETRY_WAIT);
                 warn!(
@@ -554,8 +624,14 @@ impl ListenBrainzService {
                 BatchOutcome::Retry {
                     status: Some(code),
                     wait,
-                    detail: answer.text().trim().to_string(),
                 }
+            }
+            Ok(answer) if answer.status == reqwest::StatusCode::BAD_REQUEST && batch.len() > 1 => {
+                warn!(
+                    "ListenBrainz rejected an import batch of {} listens for {username}; retrying individually",
+                    batch.len()
+                );
+                BatchOutcome::SplitToSingle(self.min_interval)
             }
             Ok(answer) => {
                 let code = answer.status.as_u16();
@@ -575,17 +651,13 @@ impl ListenBrainzService {
             }
             Err(e) => {
                 let detail = failure_message(&e);
-                let wait = self.min_interval.saturating_mul(2).min(Self::MAX_RETRY_WAIT);
+                let wait = self.transient_backoff(attempt);
                 warn!(
                     error = %detail,
                     "ListenBrainz listen batch submission failed for {username}; retrying in {:?}",
                     wait
                 );
-                BatchOutcome::Retry {
-                    status: None,
-                    wait,
-                    detail,
-                }
+                BatchOutcome::Retry { status: None, wait }
             }
         }
     }
@@ -824,6 +896,30 @@ impl ListenBrainzService {
             TokenValidation::refused("ListenBrainz returned an unreadable answer. Try again in a while.")
         })
     }
+}
+
+impl Drop for ListenBrainzService {
+    fn drop(&mut self) {
+        let queued: usize = self
+            .queues
+            .get_mut()
+            .values()
+            .map(|entry| entry.pending.len())
+            .sum();
+        if queued > 0 {
+            warn!("ListenBrainz shut down with {queued} queued play(s) still unsent");
+        }
+    }
+}
+
+fn clamp_listened_at(at: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
+    let max_secs = now
+        .timestamp()
+        .saturating_add(ListenBrainzService::MAX_FUTURE_LISTEN_SECS);
+    let clamped = at
+        .timestamp()
+        .clamp(ListenBrainzService::MIN_LISTENED_AT_SECS, max_secs);
+    DateTime::from_timestamp(clamped, 0).unwrap_or(now)
 }
 
 /// Parses a positive duration in seconds from a ListenBrainz rate-limit header, clamped to
@@ -1411,5 +1507,180 @@ mod tests {
         );
         assert!(bodies.iter().any(|b| b.contains("Song 1")), "{bodies:?}");
         assert!(bodies.iter().any(|b| b.contains("Song 2")), "{bodies:?}");
+    }
+
+    #[tokio::test]
+    async fn rate_limit_reset_in_longer_than_pacing_is_honored() {
+        struct ResetInResponder {
+            arrivals: Arc<Mutex<Vec<Instant>>>,
+        }
+        impl wiremock::Respond for ResetInResponder {
+            fn respond(&self, _request: &wiremock::Request) -> ResponseTemplate {
+                let mut times = self.arrivals.lock();
+                times.push(Instant::now());
+                if times.len() == 1 {
+                    ResponseTemplate::new(429)
+                        .insert_header("X-RateLimit-Reset-In", "0.3")
+                        .set_body_string("rate limited")
+                } else {
+                    ResponseTemplate::new(200).set_body_string(r#"{"status":"ok"}"#)
+                }
+            }
+        }
+
+        let arrivals = Arc::new(Mutex::new(Vec::new()));
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(path("/1/submit-listens"))
+            .respond_with(ResetInResponder {
+                arrivals: Arc::clone(&arrivals),
+            })
+            .mount(&server)
+            .await;
+
+        let service = Arc::new(service(&server, tokens()).with_pacing(Duration::from_millis(100)));
+        service.enqueue_listen("alice", "Artist", "Reset Song", None, Some(180), Utc::now(), None);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !service.is_idle() {
+            assert!(Instant::now() < deadline, "ListenBrainz queue did not drain");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let times = arrivals.lock();
+        assert_eq!(times.len(), 2, "expected initial 429 then retry");
+        let gap = times[1].saturating_duration_since(times[0]);
+        assert!(
+            gap >= Duration::from_millis(280),
+            "retry waited {gap:?}, shorter than X-RateLimit-Reset-In: 0.3"
+        );
+    }
+
+    #[tokio::test]
+    async fn bad_request_on_import_batch_splits_to_single_and_clamps_bad_timestamps() {
+        struct RejectPoisonTrack {
+            accepted: Arc<Mutex<Vec<String>>>,
+        }
+        impl wiremock::Respond for RejectPoisonTrack {
+            fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+                let parsed: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+                let items = parsed["payload"].as_array().cloned().unwrap_or_default();
+                let has_poison = items
+                    .iter()
+                    .any(|i| i["track_metadata"]["track_name"].as_str() == Some("Poison"));
+                if has_poison {
+                    return ResponseTemplate::new(400).set_body_string("bad track");
+                }
+                let mut acc = self.accepted.lock();
+                for item in &items {
+                    if let Some(name) = item["track_metadata"]["track_name"].as_str() {
+                        acc.push(name.to_string());
+                    }
+                    let ts = item["listened_at"].as_i64().unwrap_or(0);
+                    assert!(
+                        ts >= ListenBrainzService::MIN_LISTENED_AT_SECS,
+                        "timestamp {ts} was not clamped above 2002-10-01"
+                    );
+                }
+                ResponseTemplate::new(200).set_body_string(r#"{"status":"ok"}"#)
+            }
+        }
+
+        let accepted = Arc::new(Mutex::new(Vec::new()));
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(path("/1/submit-listens"))
+            .respond_with(RejectPoisonTrack {
+                accepted: Arc::clone(&accepted),
+            })
+            .mount(&server)
+            .await;
+
+        let service = Arc::new(service(&server, tokens()).with_pacing(Duration::from_millis(15)));
+        let ancient = DateTime::from_timestamp(100, 0).expect("ancient");
+        let future = Utc::now() + chrono::TimeDelta::days(30);
+        // First track triggers drain; next three batch into one `import` where "Poison" causes HTTP 400.
+        service.enqueue_listen("alice", "Artist", "Lead", None, Some(180), ancient, None);
+        service.enqueue_listen("alice", "Artist", "Good 1", None, Some(180), future, None);
+        service.enqueue_listen("alice", "Artist", "Poison", None, Some(180), Utc::now(), None);
+        service.enqueue_listen("alice", "Artist", "Good 2", None, Some(180), Utc::now(), None);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !service.is_idle() {
+            assert!(Instant::now() < deadline, "ListenBrainz queue did not drain");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let got = accepted.lock().clone();
+        assert_eq!(got, vec!["Lead", "Good 1", "Good 2"]);
+    }
+
+    #[tokio::test]
+    async fn exponential_backoff_and_queue_eviction_report_honest_trouble() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(path("/1/submit-listens"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("down"))
+            .mount(&server)
+            .await;
+
+        let prod_svc = service(&server, tokens());
+        assert_eq!(prod_svc.transient_backoff(0), Duration::from_secs(2));
+        assert_eq!(prod_svc.transient_backoff(1), Duration::from_secs(4));
+        assert_eq!(prod_svc.transient_backoff(2), Duration::from_secs(8));
+        assert_eq!(prod_svc.transient_backoff(3), Duration::from_secs(16));
+        assert_eq!(prod_svc.transient_backoff(4), Duration::from_secs(32));
+        assert_eq!(prod_svc.transient_backoff(5), Duration::from_secs(60));
+        assert_eq!(prod_svc.transient_backoff(6), Duration::from_secs(60));
+
+        // Exhausting 8 retries on a 503 outage records the honest outage message.
+        let fast = Arc::new(service(&server, tokens()).with_pacing(Duration::from_millis(1)));
+        fast.enqueue_listen(
+            "alice",
+            "Artist",
+            "Outage Song",
+            None,
+            Some(180),
+            Utc::now(),
+            None,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !fast.is_idle() {
+            assert!(Instant::now() < deadline, "503 retry loop did not finish");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let trouble = fast.trouble_for("alice").expect("outage trouble recorded");
+        assert_eq!(
+            trouble.message,
+            "ListenBrainz was unavailable, so plays from that time were not saved there."
+        );
+
+        // Overflowing MAX_QUEUED_PER_USER records the honest eviction message.
+        let slow_server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(path("/1/submit-listens"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(r#"{"status":"ok"}"#)
+                    .set_delay(Duration::from_millis(200)),
+            )
+            .mount(&slow_server)
+            .await;
+        let full = Arc::new(service(&slow_server, tokens()).with_pacing(Duration::from_secs(60)));
+        let now = Utc::now();
+        for i in 0..=(ListenBrainzService::MAX_QUEUED_PER_USER + 2) {
+            full.enqueue_listen(
+                "alice",
+                "Artist",
+                &format!("Song {i}"),
+                None,
+                Some(180),
+                now,
+                None,
+            );
+        }
+        let evicted_trouble = full.trouble_for("alice").expect("eviction trouble recorded");
+        assert_eq!(
+            evicted_trouble.message,
+            "Some plays waited too long and were not sent to ListenBrainz."
+        );
     }
 }

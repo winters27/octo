@@ -1482,8 +1482,34 @@ pub async fn save_settings(
     // written, and one equal to the environment's leaves the file, so the environment decides it.
     let on_disk = state.settings_writer.load();
     let in_force = effective_document(&state, false);
+    let (saving_lb_token, posted_lb_library_plays) = inspect_listen_brainz_token_save(&patch);
     let mut remove_paths =
         leave_values_to_their_source(&mut patch, &on_disk, &in_force, &current, &state.settings);
+    // When saving a ListenBrainz token for the first time (while settings.json lacks
+    // SubmitLibraryPlays and the environment does not set it), write SubmitLibraryPlays explicitly
+    // so the file records the listener's choice rather than depending on defaults or markers alone.
+    if saving_lb_token
+        && super::settings_file::leaf(&on_disk, "ListenBrainz:SubmitLibraryPlays").is_none()
+        && state
+            .settings
+            .env_value("ListenBrainz:SubmitLibraryPlays")
+            .is_none()
+    {
+        let explicit =
+            posted_lb_library_plays.unwrap_or(Node::Bool(current.listen_brainz.submit_library_plays));
+        let section_key = patch
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case("ListenBrainz"))
+            .cloned()
+            .unwrap_or_else(|| "ListenBrainz".to_string());
+        if let Some(Node::Object(section)) = patch.get_mut(&section_key)
+            && !section
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("SubmitLibraryPlays"))
+        {
+            section.insert("SubmitLibraryPlays".into(), explicit);
+        }
+    }
     if mornye.remove_placement {
         remove_paths.push("Spotiflac:Placement".to_string());
     }
@@ -1545,6 +1571,35 @@ const SERVER_COMPUTED_KEYS: &[&str] = &[
 
 /// The stored heart download list's sources by number, as the settings bind them.
 const HEART_SOURCE_NAMES: [&str; 3] = ["Soulseek", "YouTube", "Lidarr"];
+
+/// Returns `(saving_token, posted_submit_library_plays)` for an incoming admin settings patch.
+fn inspect_listen_brainz_token_save(patch: &JsonObject) -> (bool, Option<Node>) {
+    let Some(Node::Object(section)) = patch
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("ListenBrainz"))
+        .map(|(_, v)| v)
+    else {
+        return (false, None);
+    };
+    let has_token = section
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("Token"))
+        .and_then(|(_, v)| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_user_token = section
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("UserTokens"))
+        .and_then(|(_, v)| v.as_object())
+        .is_some_and(|map| {
+            map.values()
+                .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+        });
+    let posted_library_plays = section
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("SubmitLibraryPlays"))
+        .map(|(_, v)| v.clone());
+    (has_token || has_user_token, posted_library_plays)
+}
 
 /// Leaves each posted value that changes nothing to where it comes from, so a card save never
 /// pins one. Per posted `Section.Key` (credentials and the keys the server works out are left

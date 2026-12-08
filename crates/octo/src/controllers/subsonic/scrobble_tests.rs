@@ -1378,6 +1378,7 @@ async fn twenty_back_to_back_library_scrobbles_batch_pace_and_retry_429s() {
         overlaps: usize,
         rate_limited: usize,
         import_batches: usize,
+        arrived_times: Vec<std::time::Instant>,
         last_arrived: Option<std::time::Instant>,
         last_finish: Option<std::time::Instant>,
         accepted_tracks: Vec<String>,
@@ -1394,6 +1395,7 @@ async fn twenty_back_to_back_library_scrobbles_batch_pace_and_retry_429s() {
             let now = std::time::Instant::now();
             let mut st = self.state.lock();
             st.calls += 1;
+            st.arrived_times.push(now);
             if st.last_finish.is_some_and(|finish| now < finish) {
                 st.overlaps += 1;
             }
@@ -1490,7 +1492,21 @@ async fn twenty_back_to_back_library_scrobbles_batch_pace_and_retry_429s() {
     let st = paced_state.lock();
     let expected: Vec<String> = (0..20).map(|i| format!("Title lib-{i}")).collect();
     assert_eq!(st.overlaps, 0, "no two ListenBrainz requests may overlap");
-    assert!(st.rate_limited >= 1, "expected 429 retry path to run");
+    assert_eq!(
+        st.rate_limited, 1,
+        "only the forced initial 429 should occur; later calls must stay outside the pacing window"
+    );
+    assert!(
+        st.arrived_times.len() >= 2,
+        "expected initial 429 plus paced retry/import calls"
+    );
+    for pair in st.arrived_times.windows(2) {
+        let gap = pair[1].saturating_duration_since(pair[0]);
+        assert!(
+            gap >= Duration::from_millis(100),
+            "consecutive ListenBrainz requests arrived {gap:?} apart (< 100 ms pacing interval)"
+        );
+    }
     assert!(
         st.import_batches >= 1,
         "expected back-to-back plays to batch with listen_type=import"

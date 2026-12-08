@@ -1049,3 +1049,39 @@ async fn concurrent_star_put_and_card_secret_save_never_clobbers_new_secret() {
         );
     }
 }
+
+#[tokio::test]
+async fn admin_listen_brainz_token_save_writes_submit_library_plays_and_survives_restart() {
+    let app = FileApp::new(Some("{}"), &[]);
+    save(
+        &app.app,
+        r#"{"ListenBrainz": {"Token": "lb-new-owner-token", "SubmitExternalPlays": true, "SubmitLibraryPlays": true}}"#,
+    )
+    .await;
+
+    let saved = app.saved_node();
+    assert_eq!(
+        saved
+            .get("ListenBrainz")
+            .and_then(|lb| lb.get("SubmitLibraryPlays")),
+        Some(&Node::Bool(true)),
+        "first token save must write SubmitLibraryPlays explicitly: {}",
+        app.saved()
+    );
+
+    // Reloading from the same settings file keeps library plays ON (even if the marker were gone).
+    let restarted = SettingsStore::from_env(environment(app.directory.path(), &[]), Some(app.path.clone()));
+    assert!(restarted.current().listen_brainz.submit_library_plays);
+    let _ = std::fs::remove_file(
+        app.path
+            .with_file_name(octo_core::settings::store::LISTEN_BRAINZ_LIBRARY_PLAYS_MIGRATION_FILE),
+    );
+    let restarted_without_marker =
+        SettingsStore::from_env(environment(app.directory.path(), &[]), Some(app.path.clone()));
+    assert!(
+        restarted_without_marker
+            .current()
+            .listen_brainz
+            .submit_library_plays
+    );
+}

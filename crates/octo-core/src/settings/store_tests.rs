@@ -897,12 +897,40 @@ fn existing_listen_brainz_token_migrates_submit_library_plays_to_false_while_fre
     let store_explicit = SettingsStore::from_env(env(&[]), Some(explicit.path.clone()));
     assert!(store_explicit.current().listen_brainz.submit_library_plays);
 
-    // Fresh/empty settings file and missing file stay true without writing anything.
+    // Fresh/empty settings file and missing file stay true without writing settings.json,
+    // and write the one-time marker so linking a token later never flips SubmitLibraryPlays off.
     let empty = settings_file(Some("{}"));
     let store_empty = SettingsStore::from_env(env(&[]), Some(empty.path.clone()));
     assert!(store_empty.current().listen_brainz.submit_library_plays);
+    let marker = empty
+        .path
+        .with_file_name(super::LISTEN_BRAINZ_LIBRARY_PLAYS_MIGRATION_FILE);
+    assert!(marker.exists(), "fresh load must write one-time migration marker");
+
+    // Running migration a second time (even after a token is added without SubmitLibraryPlays)
+    // is a complete no-op: SubmitLibraryPlays stays true and the file is not rewritten.
+    let manual_token = r#"{"ListenBrainz": {"Token": "lb-added-after-upgrade"}}"#;
+    std::fs::write(&empty.path, manual_token).expect("write token after upgrade");
+    let store_restarted = SettingsStore::from_env(env(&[]), Some(empty.path.clone()));
+    assert!(
+        store_restarted.current().listen_brainz.submit_library_plays,
+        "reloading after marker is written must keep SubmitLibraryPlays = true"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&empty.path).expect("read settings"),
+        manual_token,
+        "second migration check must be a no-op"
+    );
+
     let missing = settings_file(None);
     let store_missing = SettingsStore::from_env(env(&[]), Some(missing.path.clone()));
     assert!(store_missing.current().listen_brainz.submit_library_plays);
     assert!(!missing.path.exists());
+    assert!(
+        missing
+            .path
+            .with_file_name(super::LISTEN_BRAINZ_LIBRARY_PLAYS_MIGRATION_FILE)
+            .exists(),
+        "missing settings.json load must also write the one-time marker"
+    );
 }

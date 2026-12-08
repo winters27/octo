@@ -1014,6 +1014,11 @@ pub(crate) async fn save_member_listen_brainz_token(
                         return false;
                     }
                 }
+                let write_library_plays = token.is_some()
+                    && !section.keys().any(|k| eq_ignore_case(k, "SubmitLibraryPlays"))
+                    && settings_store
+                        .env_value("ListenBrainz:SubmitLibraryPlays")
+                        .is_none();
                 let Some(Node::Object(tokens)) = section.get_mut(&map_key) else {
                     shape_error = Some("ListenBrainz.UserTokens in settings.json is not a JSON object.");
                     return false;
@@ -1029,6 +1034,12 @@ pub(crate) async fn save_member_listen_brainz_token(
                             tokens.shift_remove(&key);
                         }
                         tokens.insert(user.clone(), Node::String(value.to_string()));
+                        if write_library_plays {
+                            section.insert(
+                                "SubmitLibraryPlays".into(),
+                                Node::Bool(settings_store.current().listen_brainz.submit_library_plays),
+                            );
+                        }
                         true
                     }
                     None => {

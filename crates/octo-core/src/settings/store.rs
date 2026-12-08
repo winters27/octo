@@ -40,6 +40,11 @@ pub const SETTINGS_PATH_ENV: &str = "OCTO_SETTINGS_PATH";
 /// have held (`SubsonicSettings::layout_caps`), so they outlive an edit and a restart.
 pub const LAYOUT_CAPS_FILE: &str = "layout-caps.json";
 
+/// Marker file beside settings.json written once when this version first loads settings, so the
+/// one-time `ListenBrainz.SubmitLibraryPlays` upgrade migration never runs again on fresh or
+/// already-migrated installs.
+pub const LISTEN_BRAINZ_LIBRARY_PLAYS_MIGRATION_FILE: &str = ".listenbrainz-library-plays-migrated";
+
 /// How long a burst of file changes must settle before the file is read again.
 const RELOAD_DEBOUNCE: Duration = Duration::from_millis(250);
 
@@ -141,12 +146,13 @@ impl SettingsStore {
         });
         let base = base_layers(&env);
 
-        // Preserve existing ListenBrainz installs that previously left library plays to Navidrome,
-        // unless an explicit env/base layer already chose SubmitLibraryPlays.
-        let lb_migrated = base.get("ListenBrainz:SubmitLibraryPlays").is_none()
-            && settings_path
-                .as_deref()
-                .is_some_and(migrate_listen_brainz_library_plays);
+        // One-time upgrade migration: preserve existing ListenBrainz installs that previously left
+        // library plays to Navidrome. Gated on a marker beside settings.json written on the first
+        // load whether or not anything changed, so fresh installs never migrate on later restarts.
+        let env_sets_library_plays = base.get("ListenBrainz:SubmitLibraryPlays").is_some();
+        let lb_migrated = settings_path
+            .as_deref()
+            .is_some_and(|path| migrate_listen_brainz_library_plays(path, env_sets_library_plays));
 
         // A settings.json that does not parse does not stop Octo: it keeps running on the
         // other layers, and picks the file up once it is fixed.
@@ -571,12 +577,39 @@ fn save_layout_caps(known: &mut RememberedCaps, path: &Path) {
     }
 }
 
+fn listen_brainz_migration_marker_path(settings_path: &Path) -> PathBuf {
+    settings_path.with_file_name(LISTEN_BRAINZ_LIBRARY_PLAYS_MIGRATION_FILE)
+}
+
+fn write_migration_marker(marker: &Path) {
+    let Some(dir) = marker.parent().filter(|d| !d.as_os_str().is_empty()) else {
+        return;
+    };
+    if !dir.is_dir() {
+        return;
+    }
+    let temporary = marker.with_extension("tmp");
+    if std::fs::write(&temporary, "1\n").is_ok() && std::fs::rename(&temporary, marker).is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+}
+
+/// One-time upgrade migration for `ListenBrainz.SubmitLibraryPlays`.
+///
 /// Existing installs configured before `ListenBrainz.SubmitLibraryPlays` existed were told to
-/// link ListenBrainz in Navidrome for library plays. Preserve that behavior on upgrade by writing
-/// `SubmitLibraryPlays: false` once when `settings.json` already has a ListenBrainz token or
-/// per-user token without an explicit `SubmitLibraryPlays` key. New/empty installs keep `true`.
-fn migrate_listen_brainz_library_plays(path: &Path) -> bool {
-    if !path.is_file() {
+/// link ListenBrainz in Navidrome for library plays. On the first load by this version (when the
+/// marker file beside `settings.json` is absent), if `settings.json` already has a ListenBrainz
+/// token or per-user token without an explicit `SubmitLibraryPlays` key (and no env/base layer
+/// sets it), write `SubmitLibraryPlays: false` once and write the marker. Fresh/empty installs
+/// write the marker without changing `settings.json` so linking ListenBrainz later never triggers
+/// this migration on restart.
+fn migrate_listen_brainz_library_plays(path: &Path, env_sets_library_plays: bool) -> bool {
+    let marker = listen_brainz_migration_marker_path(path);
+    if marker.exists() {
+        return false;
+    }
+    if env_sets_library_plays || !path.is_file() {
+        write_migration_marker(&marker);
         return false;
     }
     let writer = crate::settings::SettingsFileWriter::new(path);
@@ -616,15 +649,28 @@ fn migrate_listen_brainz_library_plays(path: &Path) -> bool {
         true
     });
     match updated {
-        Ok(true) => info!(
-            "Preserved ListenBrainz.SubmitLibraryPlays = false in {} for existing ListenBrainz setup",
-            path.display()
-        ),
-        Ok(false) => {}
-        Err(e) => warn!(
-            "Could not persist ListenBrainz.SubmitLibraryPlays = false in {}: {e}",
-            path.display()
-        ),
+        Ok(true) => {
+            info!(
+                "Preserved ListenBrainz.SubmitLibraryPlays = false in {} for existing ListenBrainz setup",
+                path.display()
+            );
+            write_migration_marker(&marker);
+        }
+        Ok(false) => {
+            write_migration_marker(&marker);
+        }
+        Err(crate::settings::SettingsWriteError::Corrupt(e)) => {
+            warn!(
+                "Deferred ListenBrainz.SubmitLibraryPlays migration for unreadable {}: {e}",
+                path.display()
+            );
+        }
+        Err(e) => {
+            warn!(
+                "Could not persist ListenBrainz.SubmitLibraryPlays = false in {}: {e}",
+                path.display()
+            );
+        }
     }
     needed
 }

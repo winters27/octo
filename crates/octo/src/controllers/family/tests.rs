@@ -1592,6 +1592,50 @@ async fn my_listen_brainz_is_self_service_for_members_and_surfaces_trouble() {
     );
 }
 
+#[tokio::test]
+async fn family_listen_brainz_connect_writes_submit_library_plays_and_survives_restart() {
+    use wiremock::matchers::{header, method, path};
+
+    let lb_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/1/validate-token"))
+        .and(header("authorization", "Token alex-fresh"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"valid":true,"user_name":"alex_lb"}"#))
+        .mount(&lb_server)
+        .await;
+
+    let f = fam_on_with(|_| {}, None, None, Some(lb_server.uri())).await;
+    let settings_path = f.state.settings_writer.file_path().to_path_buf();
+    std::fs::write(&settings_path, "{}").expect("seed empty settings.json");
+    let _ = f.state.settings.reload_now();
+
+    let saved = f
+        .put(
+            "/api/family/me/listenbrainz",
+            Some(&f.alex()),
+            json!({ "token": "alex-fresh" }),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+
+    let disk = std::fs::read_to_string(&settings_path).expect("read settings.json");
+    assert!(
+        disk.contains(r#""SubmitLibraryPlays": true"#),
+        "Family connect must write SubmitLibraryPlays explicitly on first token save: {disk}"
+    );
+    let restarted = octo_core::settings::SettingsStore::from_env(vec![], Some(settings_path.clone()));
+    assert!(
+        restarted.current().listen_brainz.submit_library_plays,
+        "reloading after Family connect must keep SubmitLibraryPlays = true"
+    );
+    // Even if the migration marker is absent, the explicit SubmitLibraryPlays key keeps it true.
+    let _ = std::fs::remove_file(
+        settings_path.with_file_name(octo_core::settings::store::LISTEN_BRAINZ_LIBRARY_PLAYS_MIGRATION_FILE),
+    );
+    let restarted_no_marker = octo_core::settings::SettingsStore::from_env(vec![], Some(settings_path));
+    assert!(restarted_no_marker.current().listen_brainz.submit_library_plays);
+}
+
 // ------------------------------------------------------------------------------------------
 // Managing
 // ------------------------------------------------------------------------------------------
