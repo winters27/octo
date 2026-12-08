@@ -35,8 +35,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::clock::Clock;
 use super::error::LibraryError;
+use super::id_moves::{self, Origin, Unit};
 use super::kinds::{IdOrigin, PassKind, PassPhase, ReadErrorKind, Taint};
 use super::meta::{self, LastWholePass, MAX_WITNESS_RESERVE, MAX_WITNESSES, Witness, WitnessSet};
+use super::pending_move;
 use super::proof::{self, Proof, ProofCounts};
 use super::reconcile::{self, ReconcileInput, ReconcileOutput};
 use super::rows::{self, NewSong, TaintWrite};
@@ -47,6 +49,7 @@ use super::state::{LibraryStateCell, Mounted, PassEnd, PassNow};
 use super::timer::Timer;
 use super::walk::{self, Listing, WalkStop};
 use super::witness_copy::WitnessTracker;
+use crate::services::gate::file_lock::{FileKey, file_locks};
 
 /// Rows per read batch.
 pub const BATCH: usize = 500;
@@ -75,6 +78,10 @@ pub struct ReaderSet {
     pub navidrome_prefix: LibPath,
     pub derive_key: String,
     pub album_dates: AlbumDates,
+    /// Whether commits through this reader set record id moves and pair with Octo's matcher
+    /// tiers: true when the server started in Octo mode. A Navidrome-mode library keeps
+    /// Navidrome's rules and records nothing.
+    pub octo_ids: bool,
 }
 
 impl std::fmt::Debug for ReaderSet {
@@ -82,6 +89,7 @@ impl std::fmt::Debug for ReaderSet {
         f.debug_struct("ReaderSet")
             .field("version", &self.version)
             .field("derive_key", &self.derive_key)
+            .field("octo_ids", &self.octo_ids)
             .finish_non_exhaustive()
     }
 }
@@ -118,7 +126,15 @@ impl ReaderSet {
             navidrome_prefix,
             derive_key,
             album_dates,
+            octo_ids: version.is_none(),
         }
+    }
+
+    /// The same readers with the startup mode's answer for [`ReaderSet::octo_ids`].
+    #[must_use]
+    pub fn with_octo_ids(mut self, on: bool) -> ReaderSet {
+        self.octo_ids = on;
+        self
     }
 
     pub fn navidrome_path(&self, path: &LibPath) -> LibPath {
@@ -252,7 +268,14 @@ pub async fn read_one(
                 Ok(file) => file,
                 Err(error) => return Job::Open(error),
             };
+            // The extractor reads the tags (and feeds ffprobe) from this handle; an in-place tag
+            // write of the same file waits until the read is done.
+            let header = file_locks().shared_blocking(FileKey {
+                dev: stat.dev,
+                ino: stat.ino,
+            });
             let read = extractor.extract(&mut file, &job_path, stat.size, ctx.budget());
+            drop(header);
             let expired = ctx.budget().expired();
             let handle_after = file.stat();
             let path_after = ctx.stat(&job_path);
@@ -432,6 +455,9 @@ pub type PhaseHook = Arc<dyn Fn(PassPhase) -> Pin<Box<dyn Future<Output = HookAc
 /// pass, inside the loop (the next pass waits for it).
 #[async_trait::async_trait]
 pub trait PassHooks: Send + Sync {
+    /// Any listing pass begins: before it records its start and before it reads the paths the
+    /// library's open moves and replacements hold.
+    async fn pass_starting(&self) {}
     /// A whole pass begins; the value comes back to `pass_done` with that pass.
     async fn whole_starting(&self) -> Option<i64>;
     /// A pass ended or stopped; `whole_mark` is what `whole_starting` gave a whole pass.
@@ -541,6 +567,11 @@ struct Inner {
     retry_new: Mutex<BTreeMap<LibPath, FsStat>>,
     /// Shared witness tracker for durable copy updates and Octo-change sequencing.
     witness_tracker: Mutex<Option<Arc<WitnessTracker>>>,
+    /// Called after every commit this scanner makes.
+    after_commit: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Runs between a batch's rows commit and its album refresh commit.
+    #[cfg(test)]
+    between_commits: Mutex<Option<PhaseHook>>,
 }
 
 /// One library root's scanner; `Clone` shares it.
@@ -644,6 +675,18 @@ enum Target {
     Reuse { from: i64 },
 }
 
+impl Target {
+    /// The row this read writes when the row exists before the commit. A reuse takes an absent
+    /// row's stored read into a new row (`commit_one` inserts it), so it has none: the new row
+    /// joins the unit through `add_new`.
+    fn row_key(&self) -> Option<i64> {
+        match self {
+            Target::Update { sk, .. } | Target::Rederive { sk, .. } => Some(*sk),
+            Target::Reuse { .. } | Target::New => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ReadJob {
     path: LibPath,
@@ -671,6 +714,41 @@ impl BatchOut {
         self.touched.insert(sk);
         self.batch_touched.push(sk);
     }
+}
+
+/// The meta key a batch's rows commit sets and its album refresh commit clears.
+pub fn album_refresh_pending_key(lib: i64) -> String {
+    format!("album_refresh_pending:{lib}")
+}
+
+/// Finishes a batch whose rows commit landed and whose album refresh commit never ran: every
+/// present song of `lib` has its album refreshed, the album moves are recorded as the refresh
+/// commit records them (Octo mode), and the mark is cleared. Answers whether there was one.
+pub fn recover_album_refresh(
+    conn: &Connection,
+    readers: &ReaderSet,
+    lib: i64,
+    now_ms: i64,
+) -> Result<bool, LibraryError> {
+    let key = album_refresh_pending_key(lib);
+    if meta::get(conn, &key)?.is_none() {
+        return Ok(false);
+    }
+    let songs: Vec<i64> = conn
+        .prepare("SELECT sk FROM song WHERE lib = ?1 AND rel_path IS NOT NULL ORDER BY sk")?
+        .query_map([lib], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    let mut unit = Unit::new();
+    if readers.octo_ids {
+        unit.add(conn, &songs)?;
+    }
+    rows::refresh_albums_without_artist_prune(conn, readers, lib, &songs, &[], now_ms)?;
+    if readers.octo_ids {
+        let recorded = id_moves::record(conn, &unit, now_ms)?;
+        id_moves::emptied_albums(conn, &recorded.album_from, &Origin::scan(), now_ms)?;
+    }
+    conn.execute("DELETE FROM meta WHERE key = ?1", [&key])?;
+    Ok(true)
 }
 
 /// Runs a closure in one write transaction; a library error other than SQL rolls it back and
@@ -741,6 +819,9 @@ impl Scanner {
                 }),
                 retry_new: Mutex::new(BTreeMap::new()),
                 witness_tracker: Mutex::new(None),
+                after_commit: Mutex::new(None),
+                #[cfg(test)]
+                between_commits: Mutex::new(None),
             }),
         }
     }
@@ -748,6 +829,18 @@ impl Scanner {
     /// Attaches the service's shared [`WitnessTracker`].
     pub fn set_witness_tracker(&self, tracker: Option<Arc<WitnessTracker>>) {
         *self.inner.witness_tracker.lock() = tracker;
+    }
+
+    /// `hook` runs after every commit this scanner makes (the carry worker's wake).
+    pub fn set_after_commit(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self.inner.after_commit.lock() = Some(hook);
+    }
+
+    /// `hook` runs between each batch's rows commit and its album refresh commit; `Stop` ends
+    /// the pass there as a restart would.
+    #[cfg(test)]
+    pub fn set_between_commits_hook(&self, hook: Option<PhaseHook>) {
+        *self.inner.between_commits.lock() = hook;
     }
 
     fn witness_tracker(&self) -> Option<Arc<WitnessTracker>> {
@@ -822,6 +915,10 @@ impl Scanner {
 
     fn committed(&self) {
         self.inner.state.update(|state| state.commits += 1);
+        let hook = self.inner.after_commit.lock().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     /// The loop of one root: runs pending passes one at a time, and the quick-scan, hold,
@@ -1179,6 +1276,24 @@ impl Scanner {
         let now = self.inner.clock.now_ms();
         let first_whole = kind == PassKind::Whole && !self.inner.whole_since_start.load(Ordering::SeqCst);
 
+        // Open moves and replacements nothing holds any more are settled before this pass reads
+        // the paths the rest hold.
+        let starting = self.inner.hooks.lock().clone();
+        if let Some(hooks) = starting {
+            hooks.pass_starting().await;
+        }
+
+        // A batch whose rows commit landed without its album refresh commit (a stop or a crash
+        // between the two) is finished before this pass reads anything, so a later batch's
+        // refresh can never clear its mark first.
+        {
+            let readers = Arc::clone(&readers);
+            write_lib(&self.inner.store, false, move |conn| {
+                recover_album_refresh(conn, &readers, lib, now)
+            })
+            .await?;
+        }
+
         // Begin: adopt an unfinished pass, or take the next number.
         let begun = {
             let window_key = watch_window_key(lib);
@@ -1243,7 +1358,7 @@ impl Scanner {
                 }
             });
         };
-        let listing = match walk::walk(
+        let mut listing = match walk::walk(
             &self.inner.seam,
             &walk_skips,
             &targets,
@@ -1257,6 +1372,19 @@ impl Scanner {
             Err(WalkStop::Seam(error)) => return Err(PassError::Seam(error)),
             Err(WalkStop::Cancelled) => return Err(PassError::Stopped),
         };
+
+        // Paths an open move or replacement holds: this pass neither marks them missing nor
+        // gives them a row, and their files are no witnesses.
+        let held: pending_move::Held = self
+            .inner
+            .store
+            .read(move |conn| Ok(pending_move::held_paths(conn, lib)))
+            .await
+            .map_err(PassError::Store)?
+            .map_err(PassError::Library)?;
+        // Whether the root listed any file at all, held ones included.
+        let any_file = !listing.files.is_empty();
+        listing.files.retain(|path, _| !held.contains(path));
 
         // Diff.
         let known = self
@@ -1284,13 +1412,19 @@ impl Scanner {
         let window_ms = self.inner.seam.config().racy_window;
         let now_ms = self.inner.clock.now_ms();
         let mut absent: Vec<&KnownRow> = Vec::new();
+        // A held row is outside the proof altogether: not in the proof set and not counted
+        // present, so a root whose every row is held proves empty instead of unproven (its
+        // doors stay open and the holds can settle).
         let mut counts = ProofCounts {
-            present: present_at_start,
+            present: by_path.keys().filter(|path| !held.contains(path)).count(),
             ..ProofCounts::default()
         };
         let mut proof_hits: Vec<meta::Witness> = Vec::new();
         let mut found_paths: BTreeSet<LibPath> = BTreeSet::new();
         for (path, row) in &by_path {
+            if held.contains(path) {
+                continue;
+            }
             if row.taint.is_none() {
                 counts.proof_set += 1;
             }
@@ -1521,6 +1655,7 @@ impl Scanner {
         pending.extend(earlier);
         pending.sort_by(|a, b| a.path.cmp(&b.path));
         pending.dedup_by(|a, b| a.path == b.path);
+        pending.retain(|file| !held.contains(&file.path));
 
         let mut confirmed: Vec<(i64, i64)> = Vec::new();
         for row in &absent {
@@ -1558,7 +1693,13 @@ impl Scanner {
                         > 0,
                 )
             };
-            proof::decide_whole(&counts, recheck)
+            // Every present row held and nothing listed, held files included: the root may be
+            // gone (an unmounted share lists nothing), so the empty listing proves nothing.
+            if present_at_start > 0 && counts.present == 0 && !any_file {
+                Proof::Unproven
+            } else {
+                proof::decide_whole(&counts, recheck)
+            }
         } else {
             let stored = self
                 .inner
@@ -1717,6 +1858,7 @@ impl Scanner {
             restated_witnesses,
             restated_reserve,
             inherited_matched,
+            held,
         };
         let output: ReconcileOutput = write_lib(&self.inner.store, false, move |conn| {
             reconcile::apply(conn, &input)
@@ -2109,24 +2251,54 @@ impl Scanner {
         let reserved = Arc::clone(&self.inner.reserved);
         let pids = Arc::clone(shared_pids);
         let sink = Arc::clone(out);
+        let octo_ids = readers.octo_ids;
+        let pending_key = album_refresh_pending_key(lib);
+        // Set once one row of this batch has committed: the album refresh commit below clears
+        // it, so a mark left behind means the refresh never ran.
+        let mut marked = false;
+        // The rows commit: each row's credit moves are compared inside the savepoint that
+        // writes its links.
         let outcome = self
             .inner
             .store
             .write_rows(batch, move |sp, (job, result)| {
                 let conn: &Connection = sp;
-                commit_one(
-                    conn,
-                    lib,
-                    pass,
-                    now,
-                    job,
-                    result,
-                    &pids,
-                    &ids,
-                    reserved.as_ref(),
-                    &sink,
-                )
-                .map_err(row_error)
+                let mut unit = Unit::new();
+                let mark_now = !marked;
+                let mut write = || -> Result<(), LibraryError> {
+                    if mark_now {
+                        meta::set(conn, &pending_key, "1")?;
+                    }
+                    if octo_ids && let Some(sk) = job.target.row_key() {
+                        unit.add(conn, &[sk])?;
+                    }
+                    let mark = sink.lock().batch_touched.len();
+                    commit_one(
+                        conn,
+                        lib,
+                        pass,
+                        now,
+                        job,
+                        result,
+                        &pids,
+                        &ids,
+                        reserved.as_ref(),
+                        &sink,
+                    )?;
+                    if octo_ids {
+                        let wrote: Vec<i64> = sink.lock().batch_touched[mark..].to_vec();
+                        for sk in wrote {
+                            unit.add_new(sk);
+                        }
+                        id_moves::record(conn, &unit, now)?;
+                    }
+                    Ok(())
+                };
+                let written = write().map_err(row_error);
+                if written.is_ok() {
+                    marked = true;
+                }
+                written
             })
             .await
             .map_err(PassError::Store)?;
@@ -2137,10 +2309,32 @@ impl Scanner {
         if let (Some(tracker), Some(prepared)) = (&tracker, prepared_batch) {
             tracker.finish_commit(prepared, None, false);
         }
+        #[cfg(test)]
+        {
+            let hook = self.inner.between_commits.lock().clone();
+            if let Some(hook) = hook
+                && hook(PassPhase::Reading).await == HookAction::Stop
+            {
+                return Err(PassError::Stopped);
+            }
+        }
+        // The album refresh commit: its album moves are compared inside it, and an album it
+        // leaves with no present songs merges at its end. It clears the rows commit's mark.
         let touched: Vec<i64> = std::mem::take(&mut out.lock().batch_touched);
         let readers_for_albums = Arc::clone(readers);
+        let clear_key = album_refresh_pending_key(lib);
         write_lib(&self.inner.store, false, move |conn| {
-            rows::refresh_albums_without_artist_prune(conn, &readers_for_albums, lib, &touched, &[], now)
+            let mut unit = Unit::new();
+            if octo_ids {
+                unit.add(conn, &touched)?;
+            }
+            rows::refresh_albums_without_artist_prune(conn, &readers_for_albums, lib, &touched, &[], now)?;
+            if octo_ids {
+                let recorded = id_moves::record(conn, &unit, now)?;
+                id_moves::emptied_albums(conn, &recorded.album_from, &Origin::scan(), now)?;
+            }
+            conn.execute("DELETE FROM meta WHERE key = ?1", [&clear_key])?;
+            Ok(())
         })
         .await?;
         self.committed();

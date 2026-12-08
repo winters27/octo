@@ -43,10 +43,12 @@ async fn a_song_moving_to_a_new_album_carries_its_dates_and_records_the_move() {
     kit.clock.advance(3_600_000);
     kit.fs.write("A/1.flac", &song("One", "New Name", "Ar", 1), 20);
     kit.whole_pass().await;
+    // Looked up by the old id: in Octo mode the emptied old album merges into the new one at
+    // the pass's end, so no missing album row is left to name it.
     let (to_id, moved_created): (String, i64) = kit
-        .query(
-            "SELECT to_id, created_utc FROM album_moved WHERE from_id = (
-                 SELECT id FROM album WHERE missing_since IS NOT NULL)",
+        .query_with(
+            "SELECT to_id, created_utc FROM album_moved WHERE from_id = ?1",
+            old_id.clone(),
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .await;

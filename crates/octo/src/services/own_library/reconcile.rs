@@ -9,13 +9,14 @@ use std::sync::Arc;
 
 use octo_library::LibPath;
 use octo_library::ids::IdSource;
-use octo_library::matcher::{self, Branch, MatchKey, MatchRow, Pairing};
+use octo_library::matcher::{self, Branch, MatchKey, MatchRow, Pairing, Tiers};
 use octo_library::rules::PurgeMissing;
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, ToSql, params};
 
 use super::error::LibraryError;
 use super::id_authority::{self, IdKind};
+use super::id_moves::{self, Origin, Unit};
 use super::kinds::{IdOrigin, PassKind, Taint};
 use super::meta::{self, HeldAbsences, LastWholePass, LibraryRow, Witness, WitnessSet};
 use super::proof::{self, Proof};
@@ -59,6 +60,14 @@ pub struct ReconcileInput {
     pub restated_reserve: Option<Vec<Witness>>,
     /// True when this whole pass's listing matched an inherited witness on disk.
     pub inherited_matched: bool,
+    /// Paths an open move or replacement holds (a held folder holds what is under it); never
+    /// chosen as witnesses.
+    pub held: super::pending_move::Held,
+}
+
+/// The meta key of the last pass that judged absences in a library.
+pub fn last_judged_pass_key(lib: i64) -> String {
+    format!("last_judged_pass:{lib}")
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -101,6 +110,8 @@ struct Applied<'a> {
     used: BTreeSet<MatchKey>,
     paired_old: BTreeSet<i64>,
     branches: Vec<Branch>,
+    /// The reconcile commit's songs before it wrote them, under Octo rules.
+    unit: Option<Unit>,
 }
 
 impl Applied<'_> {
@@ -111,6 +122,12 @@ impl Applied<'_> {
         };
         if !self.used.insert(pairing.fresh) {
             return Ok(());
+        }
+        if let Some(unit) = &mut self.unit {
+            unit.add(conn, &[old])?;
+            if let MatchKey::Row(young) = pairing.fresh {
+                unit.add(conn, &[young])?;
+            }
         }
         let (octo_id, from_path): (String, Vec<u8>) = conn
             .query_row(
@@ -145,7 +162,11 @@ impl Applied<'_> {
                     })
                     .optional()?
                     .ok_or(LibraryError::Changed)?;
-                rows::merge_young(conn, young, old, self.input.now_ms)?;
+                if self.unit.is_some() {
+                    rows::merge_young_with(conn, young, old, id_moves::SCAN, self.input.now_ms)?;
+                } else {
+                    rows::merge_young(conn, young, old, self.input.now_ms)?;
+                }
                 self.touched.remove(&young);
                 LibPath::from_bytes(path)
             }
@@ -225,6 +246,10 @@ pub fn apply(conn: &Connection, input: &ReconcileInput) -> Result<ReconcileOutpu
         "SELECT sk FROM song WHERE lib = ?1 AND rel_path IS NULL AND track_pid != '' ORDER BY sk",
         &[&lib],
     )?;
+    // No present row at the start and no missing row waiting for a twin: nothing this pass
+    // leaves unjudged could ever pair, so a proven pass over it counts as judged for the stem
+    // tier's mark (a new library's first pass proves empty and judges nothing).
+    let nothing_to_pair = input.present_at_start == 0 && missing_keys.is_empty();
     if judge {
         missing_keys.extend(absent.iter().copied());
     }
@@ -255,6 +280,30 @@ pub fn apply(conn: &Connection, input: &ReconcileInput) -> Result<ReconcileOutpu
     } else {
         Vec::new()
     };
+    // When the server started in Octo mode the release track id tier takes any suffix, and a
+    // pass that judges runs the stem tier over this pass's fresh rows and the rows created since
+    // the last pass that judged (a container change seen by an unjudged pass is paired by the
+    // next judged one).
+    let octo = input.readers.octo_ids;
+    let tiers = Tiers {
+        release_any_suffix: octo,
+        stem: octo && judge,
+    };
+    let wide: Vec<MatchRow> = match (tiers.stem, meta::get_i64(conn, &last_judged_pass_key(lib))?) {
+        (true, Some(last)) => {
+            let wide_keys: Vec<i64> = keys(
+                conn,
+                "SELECT sk FROM song WHERE lib = ?1 AND rel_path IS NOT NULL
+                   AND created_pass > ?2 AND created_pass < ?3 ORDER BY sk",
+                &[&lib, &last, &input.floor],
+            )?
+            .into_iter()
+            .filter(|sk| !absent.contains(sk))
+            .collect();
+            rows::match_rows(conn, &wide_keys)?
+        }
+        _ => Vec::new(),
+    };
     let mut applied = Applied {
         input,
         pending: &pending,
@@ -263,8 +312,9 @@ pub fn apply(conn: &Connection, input: &ReconcileInput) -> Result<ReconcileOutpu
         used: BTreeSet::new(),
         paired_old: BTreeSet::new(),
         branches: Vec::new(),
+        unit: octo.then(Unit::new),
     };
-    for pairing in matcher::pair(&missing_rows, &fresh, &across) {
+    for pairing in matcher::pair_with(&missing_rows, &fresh, &wide, &across, tiers) {
         applied.apply(conn, &pairing)?;
     }
     // The other way: rows other libraries lost since this library's last whole pass, against
@@ -283,7 +333,7 @@ pub fn apply(conn: &Connection, input: &ReconcileInput) -> Result<ReconcileOutpu
             )?;
             let lost_rows = rows::match_rows(conn, &lost)?;
             let lost_refs: Vec<&MatchRow> = lost_rows.iter().collect();
-            for pairing in matcher::pair_across(&lost_refs, &left) {
+            for pairing in matcher::pair_across_with(&lost_refs, &left, tiers) {
                 applied.apply(conn, &pairing)?;
             }
         }
@@ -333,6 +383,9 @@ pub fn apply(conn: &Connection, input: &ReconcileInput) -> Result<ReconcileOutpu
             },
         )?;
         applied.touched.insert(sk);
+        if let Some(unit) = &mut applied.unit {
+            unit.add_new(sk);
+        }
         handled.push(&file.path);
         out.inserted += 1;
     }
@@ -358,6 +411,9 @@ pub fn apply(conn: &Connection, input: &ReconcileInput) -> Result<ReconcileOutpu
             )?;
         } else {
             applied.albums.extend(rows::albums_of(conn, &unpaired_absent)?);
+            if let Some(unit) = &mut applied.unit {
+                unit.add(conn, &unpaired_absent)?;
+            }
             for sk in &unpaired_absent {
                 rows::mark_missing(conn, *sk, now)?;
             }
@@ -394,6 +450,9 @@ pub fn apply(conn: &Connection, input: &ReconcileInput) -> Result<ReconcileOutpu
         )?;
         applied.albums.extend(rows::albums_of(conn, &gone)?);
         for sk in &gone {
+            if octo {
+                id_moves::log_purge(conn, *sk, now)?;
+            }
             if id_authority::purge(conn, IdKind::Song, *sk)? {
                 applied.branches.push(Branch::Purge);
                 applied.touched.remove(sk);
@@ -427,6 +486,16 @@ pub fn apply(conn: &Connection, input: &ReconcileInput) -> Result<ReconcileOutpu
     let songs: Vec<i64> = applied.touched.iter().copied().collect();
     let albums: Vec<i64> = applied.albums.iter().copied().collect();
     rows::refresh_albums(conn, &input.readers, lib, &songs, &albums, now)?;
+    // The pass's end: artists were pruned by the refresh above, so an artist the pass emptied is
+    // judged here and nowhere earlier.
+    if let Some(unit) = applied.unit.take() {
+        let recorded = id_moves::record(conn, &unit, now)?;
+        id_moves::emptied_albums(conn, &recorded.album_from, &Origin::scan(), now)?;
+        id_moves::emptied_artists(conn, None, &Origin::scan(), now)?;
+    }
+    if octo && (judge || (proof_now.proven() && nothing_to_pair)) {
+        meta::set(conn, &last_judged_pass_key(lib), &pass.to_string())?;
+    }
     if purge && proof_now.proven() {
         let empty = keys(
             conn,
@@ -435,6 +504,9 @@ pub fn apply(conn: &Connection, input: &ReconcileInput) -> Result<ReconcileOutpu
             &[&lib],
         )?;
         for ak in empty {
+            if octo {
+                id_moves::purged_key(conn, IdKind::Album, ak)?;
+            }
             id_authority::purge(conn, IdKind::Album, ak)?;
         }
     }
@@ -482,12 +554,18 @@ pub fn apply(conn: &Connection, input: &ReconcileInput) -> Result<ReconcileOutpu
                 && let Some(restated) = input.restated_witnesses.as_ref()
                 && !restated.is_empty()
             {
-                let primary: Vec<Witness> = restated.iter().take(meta::MAX_WITNESSES).cloned().collect();
+                let primary: Vec<Witness> = restated
+                    .iter()
+                    .filter(|w| !input.held.contains(&w.path))
+                    .take(meta::MAX_WITNESSES)
+                    .cloned()
+                    .collect();
                 let reserve: Vec<Witness> = input
                     .restated_reserve
                     .as_ref()
                     .map(|list| {
                         list.iter()
+                            .filter(|w| !input.held.contains(&w.path))
                             .filter(|w| !primary.iter().any(|p| p.path == w.path))
                             .take(meta::MAX_WITNESS_RESERVE)
                             .cloned()
@@ -512,6 +590,10 @@ pub fn apply(conn: &Connection, input: &ReconcileInput) -> Result<ReconcileOutpu
                         })
                     })?
                     .collect::<rusqlite::Result<_>>()?;
+                let sound: Vec<Witness> = sound
+                    .into_iter()
+                    .filter(|witness| !input.held.contains(&witness.path))
+                    .collect();
                 let primary = proof::spread(&sound);
                 let remaining: Vec<Witness> = sound
                     .into_iter()
@@ -582,3 +664,7 @@ fn held_sample_paths(conn: &Connection, sks: &[i64], limit: usize) -> Result<Vec
     paths.truncate(limit);
     Ok(paths)
 }
+
+#[cfg(test)]
+#[path = "pass_ids_tests.rs"]
+mod pass_ids_tests;

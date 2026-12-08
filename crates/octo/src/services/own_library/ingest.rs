@@ -3,7 +3,7 @@
 //! ingest slot before the write; the write itself never touches the filesystem. A path that is not
 //! there writes nothing, and a call that cannot tell writes nothing.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::sync::Arc;
 
@@ -17,7 +17,8 @@ use rusqlite::{Connection, OptionalExtension};
 use super::clock::Clock;
 use super::error::{LibraryError, NOT_MOUNTED_LINE};
 use super::id_authority::{self, IdKind};
-use super::kinds::{IdOrigin, MoveKind, SongRef, Taint};
+use super::id_moves::{self, Origin, Unit};
+use super::kinds::{IdOrigin, MissingKind, MoveKind, SongRef, Taint};
 use super::meta::{self, WitnessSet};
 use super::pending_move::{self, BeginRefused, Intent, RowNow, RowPlan, Settled};
 use super::rows::{self, NewSong, TaintWrite};
@@ -26,6 +27,7 @@ use super::seam::RootSeam;
 use super::seam_types::{FsKind, FsStat, SeamError, SlotClass};
 use super::skips;
 use super::state::{Breaker, LibraryStateCell, Mounted};
+use super::walk::{self, FolderSeen, SidecarSeen, TopImage};
 
 /// How many times a call looks again when its file or row changed under it.
 pub const ATTEMPTS: usize = 3;
@@ -95,7 +97,15 @@ struct Inner {
     ids: Arc<Mutex<Box<dyn IdSource>>>,
     /// Intents whose caller has not settled them yet.
     live: Arc<Mutex<HashSet<i64>>>,
+    /// Called after every committed write.
+    after_commit: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// The reader set another running library uses, for a settle that refreshes that library's
+    /// albums.
+    readers_of: Mutex<Option<ReadersOf>>,
 }
+
+/// Answers the reader set library `lib` runs with, or `None` when it is not running.
+pub type ReadersOf = Arc<dyn Fn(i64) -> Option<Arc<ReaderSet>> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct Ingest {
@@ -170,8 +180,31 @@ impl Ingest {
                 reserved: parts.reserved,
                 ids: Arc::new(Mutex::new(parts.ids)),
                 live: Arc::new(Mutex::new(HashSet::new())),
+                after_commit: Mutex::new(None),
+                readers_of: Mutex::new(None),
             }),
         }
+    }
+
+    /// `hook` runs after every write this door commits (the carry worker's wake).
+    pub fn set_after_commit(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self.inner.after_commit.lock() = Some(hook);
+    }
+
+    /// How a known replacement's settle finds each source library's reader set, so each
+    /// library's albums are refreshed under that library's own rules.
+    pub fn set_readers_of(&self, readers_of: ReadersOf) {
+        *self.inner.readers_of.lock() = Some(readers_of);
+    }
+
+    /// The reader set this door reads and refreshes with now.
+    pub fn current_readers(&self) -> Arc<ReaderSet> {
+        self.readers()
+    }
+
+    /// The library this door writes.
+    pub fn lib(&self) -> i64 {
+        self.inner.lib
     }
 
     /// Calls after this read with `readers` (the library's settings, rules or version changed).
@@ -297,6 +330,10 @@ impl Ingest {
         match result {
             Ok(value) => {
                 self.inner.state.update(|state| state.commits += 1);
+                let hook = self.inner.after_commit.lock().clone();
+                if let Some(hook) = hook {
+                    hook();
+                }
                 Ok(value)
             }
             Err(error) => match refused.lock().take() {
@@ -347,6 +384,47 @@ impl Ingest {
     /// Records the replacement of the file at `old` by the file Octo is about to put at `new`.
     pub async fn begin_replace(&self, old: &LibPath, new: &LibPath) -> Result<Pending, IngestError> {
         self.begin(MoveKind::Replace, old, new).await
+    }
+
+    /// Records that the file Octo is about to put at `new` in this library replaces song
+    /// `old_sk`, which may be in another library; the settle keeps its id whatever the file's tags.
+    pub async fn begin_replace_song(&self, old_sk: i64, new: &LibPath) -> Result<Pending, IngestError> {
+        self.begin_replace_songs(&[old_sk], new).await
+    }
+
+    /// Records that the file Octo is about to put at `new` in this library replaces every song in
+    /// `sources`; the oldest keeps its id and the others merge into it at the settle.
+    pub async fn begin_replace_songs(&self, sources: &[i64], new: &LibPath) -> Result<Pending, IngestError> {
+        let to_lib = self.inner.lib;
+        let sources = sources.to_vec();
+        let new = new.clone();
+        let now_ms = self.inner.clock.now_ms();
+        let live = Arc::clone(&self.inner.live);
+        let entered: Arc<Mutex<Option<i64>>> = Arc::new(Mutex::new(None));
+        let entered_here = Arc::clone(&entered);
+        let begun = self
+            .write(true, move |conn| {
+                let begun = pending_move::begin_known(conn, to_lib, &sources, &new, now_ms)?;
+                if let Ok(intent) = &begun {
+                    live.lock().insert(intent.pk);
+                    *entered_here.lock() = Some(intent.pk);
+                }
+                Ok(begun)
+            })
+            .await;
+        match begun {
+            Ok(Ok(intent)) => Ok(Pending {
+                intent,
+                live: Arc::clone(&self.inner.live),
+            }),
+            Ok(Err(refused)) => Err(IngestError::Refused(refused)),
+            Err(error) => {
+                if let Some(pk) = entered.lock().take() {
+                    self.inner.live.lock().remove(&pk);
+                }
+                Err(error)
+            }
+        }
     }
 
     async fn begin(&self, kind: MoveKind, from: &LibPath, to: &LibPath) -> Result<Pending, IngestError> {
@@ -429,6 +507,9 @@ impl Ingest {
     }
 
     async fn settle(&self, intent: &Intent) -> Result<Settled, IngestError> {
+        if intent.sources.is_some() {
+            return self.settle_known(intent).await;
+        }
         self.gate()?;
         let readers = self.readers();
         let mut last = Settled::default();
@@ -457,6 +538,77 @@ impl Ingest {
             }
         }
         Ok(last)
+    }
+
+    /// A known replacement: a readable file at `to` settles every source forward in one write;
+    /// nothing at `to` drops the intent and touches no row; a file that cannot be judged now
+    /// keeps the intent for a later call.
+    async fn settle_known(&self, intent: &Intent) -> Result<Settled, IngestError> {
+        self.gate()?;
+        let readers = self.readers();
+        let mut last = Settled::default();
+        for _ in 0..ATTEMPTS {
+            let looked = intent.clone();
+            let rows = self
+                .look(move |conn| Ok(pending_move::rows_now(conn, &looked)?))
+                .await?;
+            let file = match self.probe(&intent.to).await? {
+                Probe::Absent => None,
+                Probe::File(_) => match self.read_file(&readers, &intent.to).await {
+                    Ok(file) => Some(file),
+                    Err(IngestError::Gone { .. }) => None,
+                    Err(IngestError::NotMounted) => return Err(IngestError::NotMounted),
+                    Err(_) => {
+                        return Ok(Settled {
+                            unresolved: 1,
+                            kept: true,
+                            ..Settled::default()
+                        });
+                    }
+                },
+                Probe::Other | Probe::CannotTell(_) => {
+                    return Ok(Settled {
+                        unresolved: 1,
+                        kept: true,
+                        ..Settled::default()
+                    });
+                }
+            };
+            let applied = intent.clone();
+            let readers = Arc::clone(&readers);
+            let others = self.source_readers(intent);
+            let now_ms = self.inner.clock.now_ms();
+            last = self
+                .write(true, move |conn| {
+                    pending_move::apply_known(conn, &readers, &others, &applied, &rows, file.as_ref(), now_ms)
+                })
+                .await?;
+            if last.changed == 0 {
+                return Ok(last);
+            }
+        }
+        Ok(last)
+    }
+
+    /// The reader set of every source library other than this door's, for the settle's album
+    /// refresh. A library that is not running is left out, and the settle refreshes its albums
+    /// with this door's readers (member libraries share the main library's rules, so that is
+    /// the same answer today).
+    fn source_readers(&self, intent: &Intent) -> BTreeMap<i64, Arc<ReaderSet>> {
+        let Some(readers_of) = self.inner.readers_of.lock().clone() else {
+            return BTreeMap::new();
+        };
+        let own = self.inner.lib;
+        intent
+            .sources
+            .iter()
+            .flatten()
+            .map(|source| source.lib)
+            .filter(|lib| *lib != own)
+            .collect::<BTreeSet<i64>>()
+            .into_iter()
+            .filter_map(|lib| readers_of(lib).map(|readers| (lib, readers)))
+            .collect()
     }
 
     /// One row of an intent, judged from the disk, read with the settle's reader set.
@@ -530,6 +682,16 @@ impl Ingest {
     /// A tag write in place: the row at `path` takes the re-read file, id, dates and taint kept.
     /// `before` is the file's stat taken before the write.
     pub async fn replaced(&self, path: &LibPath, before: FsStat) -> Result<SongRef, IngestError> {
+        self.replaced_as(path, before, Origin::door(id_moves::DOOR)).await
+    }
+
+    /// [`Ingest::replaced`] for a run: merges its commit causes are queued under `origin`.
+    pub async fn replaced_as(
+        &self,
+        path: &LibPath,
+        before: FsStat,
+        origin: Origin,
+    ) -> Result<SongRef, IngestError> {
         self.gate()?;
         let readers = self.readers();
         for _ in 0..ATTEMPTS {
@@ -540,9 +702,10 @@ impl Ingest {
             let lib = self.inner.lib;
             let readers = Arc::clone(&readers);
             let now_ms = self.inner.clock.now_ms();
+            let origin = origin.clone();
             let applied = self
                 .write(false, move |conn| {
-                    apply_replaced(conn, &readers, lib, &file, row, &before, now_ms)
+                    apply_replaced(conn, &readers, lib, &file, row, &before, &origin, now_ms)
                 })
                 .await?;
             match applied {
@@ -574,13 +737,23 @@ impl Ingest {
             let album = conn.query_row("SELECT album_fk FROM song WHERE sk = ?1", [sk], |row| {
                 row.get::<_, Option<i64>>(0)
             })?;
-            rows::mark_missing(conn, sk, now_ms)?;
+            let unit = door_unit(conn, &readers, &[sk])?;
+            rows::mark_missing_as(conn, sk, now_ms, MissingKind::Trashed)?;
             conn.execute(
                 "DELETE FROM octo_written WHERE lib = ?1 AND rel_path = ?2",
                 rusqlite::params![lib, path.as_bytes()],
             )?;
             pending_move::drop_witness(conn, lib, &path)?;
-            rows::refresh_albums(conn, &readers, lib, &[sk], album.as_slice(), now_ms)?;
+            finish_door(
+                conn,
+                &readers,
+                lib,
+                &[sk],
+                album.as_slice(),
+                unit.as_ref(),
+                id_moves::DOOR,
+                now_ms,
+            )?;
             Ok(SongRef::load(conn, sk)?)
         })
         .await
@@ -632,15 +805,252 @@ impl Ingest {
                 if !missing {
                     return Ok(Err(id));
                 }
-                id_authority::purge(conn, IdKind::Song, found.key)?;
-                if let Some(album) = album {
-                    rows::refresh_albums(conn, &readers, lib, &[], &[album], now_ms)?;
+                let unit = door_unit(conn, &readers, &[found.key])?;
+                if unit.is_some() {
+                    id_moves::log_purge(conn, found.key, now_ms)?;
                 }
+                id_authority::purge(conn, IdKind::Song, found.key)?;
+                finish_door(
+                    conn,
+                    &readers,
+                    lib,
+                    &[],
+                    album.as_slice(),
+                    unit.as_ref(),
+                    id_moves::DOOR,
+                    now_ms,
+                )?;
                 Ok(Ok(true))
             })
             .await?;
         outcome.map_err(|id| IngestError::NotMissing { id })
     }
+
+    /// Re-reads every indexed file directly in folder `dir` that has a present row and commits
+    /// them as one door unit (a cover or tag change Octo made to the whole folder). The same
+    /// write refreshes the folder's row (its time, images, sidecar lyric stems and the version of
+    /// the sidecar cover, chosen as a listing chooses them), also when no song row is re-read, so
+    /// a new cover shows before the next pass. Files with no row are left for the next pass. A
+    /// folder the library skips or ignores writes nothing.
+    pub async fn folder_changed(&self, dir: &LibPath) -> Result<FolderChanged, IngestError> {
+        self.gate()?;
+        let readers = self.readers();
+        let seam = &self.inner.seam;
+        let rules = &readers.skips;
+        let Some(stack) = skips::stack_for(seam, rules, SlotClass::Ingest, dir)
+            .await
+            .map_err(not_mounted_or_io)?
+        else {
+            return Ok(FolderChanged::default());
+        };
+        let own_lines = skips::folder_lines(seam, rules, SlotClass::Ingest, dir, None, None)
+            .await
+            .map_err(not_mounted_or_io)?;
+        let stack = stack.push(&own_lines);
+        let own = seam
+            .stat(SlotClass::Ingest, dir)
+            .await
+            .map_err(not_mounted_or_io)?;
+        let mut entries = seam
+            .list(SlotClass::Ingest, dir)
+            .await
+            .map_err(not_mounted_or_io)?;
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut seen = FolderSeen {
+            mtime_ns: own.mtime_ns,
+            images: Vec::new(),
+            lyrics: Vec::new(),
+            sidecar: SidecarSeen::Unread,
+        };
+        let mut top_image = TopImage::default();
+        let mut files = Vec::new();
+        let mut changed = FolderChanged::default();
+        for entry in entries {
+            let path = dir.join(&entry.name);
+            let mut stat = entry.stat;
+            let kind = match entry.kind {
+                Some(kind) if kind != FsKind::Symlink => kind,
+                _ => match seam.stat(SlotClass::Ingest, &path).await {
+                    Ok(found) => {
+                        stat = Some(found);
+                        found.kind
+                    }
+                    Err(SeamError::Io(_)) => continue,
+                    Err(error) => return Err(not_mounted_or_io(error)),
+                },
+            };
+            if kind != FsKind::File || rules.skip_entry(&path, false) || stack.should_ignore(&path) {
+                continue;
+            }
+            if rules.is_image(&path) {
+                let name = entry.name.display().into_owned();
+                top_image.offer(&name, &path, stat);
+                seen.images.push(name);
+                continue;
+            }
+            if rules.is_lyrics(&path) {
+                seen.lyrics.push(walk::stem_of(&entry.name.display()));
+                continue;
+            }
+            if !rules.is_audio(&path) {
+                continue;
+            }
+            if self.present_at(&path).await?.is_none() {
+                changed.skipped += 1;
+                continue;
+            }
+            match self.read_file(&readers, &path).await {
+                Ok(file) => files.push(file),
+                Err(IngestError::NotMounted) => return Err(IngestError::NotMounted),
+                Err(_) => changed.skipped += 1,
+            }
+        }
+        seen.lyrics.sort();
+        seen.lyrics.dedup();
+        // An image that went between the listing and its stat keeps the stored version, as the
+        // walk keeps it.
+        seen.sidecar = match top_image.seen(seam, SlotClass::Ingest).await {
+            Ok(sidecar) => sidecar,
+            Err(SeamError::Io(_)) => SidecarSeen::Unread,
+            Err(error) => return Err(not_mounted_or_io(error)),
+        };
+        let lib = self.inner.lib;
+        let now_ms = self.inner.clock.now_ms();
+        let readers_now = Arc::clone(&readers);
+        let dir = dir.clone();
+        let read = self
+            .write(false, move |conn| {
+                let library = meta::library(conn, lib)?.ok_or(LibraryError::Changed)?;
+                rows::update_folder(conn, &library, &dir, &seen)?;
+                if files.is_empty() {
+                    return Ok(0);
+                }
+                apply_folder(conn, &readers_now, lib, &files, now_ms)
+            })
+            .await?;
+        changed.read = read;
+        Ok(changed)
+    }
+}
+
+/// What [`Ingest::folder_changed`] committed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FolderChanged {
+    /// Rows that took their re-read file.
+    pub read: usize,
+    /// Files with no row, or that could not be read.
+    pub skipped: usize,
+}
+
+/// A door commit's snapshot of `sks`, when the server started in Octo mode.
+fn door_unit(conn: &Connection, readers: &ReaderSet, sks: &[i64]) -> Result<Option<Unit>, LibraryError> {
+    if !readers.octo_ids {
+        return Ok(None);
+    }
+    let mut unit = Unit::new();
+    unit.add(conn, sks)?;
+    Ok(Some(unit))
+}
+
+/// The end of a door commit: the albums of `songs` and `albums` refreshed; with a unit (Octo
+/// rules), the commit's id moves recorded, its artists re-checked and the albums and artists it
+/// emptied merged; without one, every artist re-checked as before.
+#[allow(clippy::too_many_arguments)]
+fn finish_door(
+    conn: &Connection,
+    readers: &ReaderSet,
+    lib: i64,
+    songs: &[i64],
+    albums: &[i64],
+    unit: Option<&Unit>,
+    origin: &str,
+    now_ms: i64,
+) -> Result<(), LibraryError> {
+    finish_door_as(
+        conn,
+        readers,
+        lib,
+        songs,
+        albums,
+        unit,
+        &Origin::door(origin),
+        now_ms,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_door_as(
+    conn: &Connection,
+    readers: &ReaderSet,
+    lib: i64,
+    songs: &[i64],
+    albums: &[i64],
+    unit: Option<&Unit>,
+    origin: &Origin,
+    now_ms: i64,
+) -> Result<(), LibraryError> {
+    match unit {
+        Some(unit) => {
+            rows::refresh_albums_without_artist_prune(conn, readers, lib, songs, albums, now_ms)?;
+            id_moves::finish_door(conn, unit, origin, now_ms)?;
+        }
+        None => rows::refresh_albums(conn, readers, lib, songs, albums, now_ms)?,
+    }
+    Ok(())
+}
+
+/// Inside the write: each read file's present row takes it, taint kept; a witness at the path
+/// follows a file the store knew. One unit for the whole folder.
+fn apply_folder(
+    conn: &Connection,
+    readers: &ReaderSet,
+    lib: i64,
+    files: &[ReadFile],
+    now_ms: i64,
+) -> Result<usize, LibraryError> {
+    let mut rows_at = Vec::new();
+    for file in files {
+        if let Some((sk, _)) = pending_move::present_row(conn, lib, file.path.as_bytes())? {
+            rows_at.push((sk, file));
+        }
+    }
+    let sks: Vec<i64> = rows_at.iter().map(|(sk, _)| *sk).collect();
+    let unit = door_unit(conn, readers, &sks)?;
+    let pass = pending_move::pass_counter(conn)?;
+    let mut witnesses = meta::witnesses(conn, lib)?;
+    for (sk, file) in &rows_at {
+        let (size, mtime_ns): (i64, i64) =
+            conn.query_row("SELECT size, mtime_ns FROM song WHERE sk = ?1", [sk], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+        let was = row_before(conn, *sk)?;
+        rows::take_file(conn, *sk, file, now_ms, TaintWrite::Keep)?;
+        record_retag(conn, *sk, &was, file, pass, now_ms)?;
+        if let Some(WitnessSet::List(list)) = &mut witnesses
+            && let Some(at) = list.iter().position(|witness| witness.path == file.path)
+        {
+            if list[at].size == size && list[at].mtime_ns == mtime_ns {
+                list[at].size = pending_move::stored_size(&file.stat);
+                list[at].mtime_ns = file.stat.mtime_ns;
+            } else {
+                list.remove(at);
+            }
+        }
+    }
+    if let Some(list @ WitnessSet::List(_)) = &witnesses {
+        meta::set_witnesses(conn, lib, list)?;
+    }
+    finish_door(
+        conn,
+        readers,
+        lib,
+        &sks,
+        &[],
+        unit.as_ref(),
+        id_moves::DOOR,
+        now_ms,
+    )?;
+    Ok(rows_at.len())
 }
 
 /// Whether row `sk` holds this stat already.
@@ -737,8 +1147,12 @@ pub(crate) fn apply_ingest(
     }
     let pass = pending_move::pass_counter(conn)?;
     let taint = TaintWrite::Set(Taint::Seen, pass);
+    let mut unit = door_unit(conn, readers, &[])?;
     let sk = match now {
         Some((sk, _)) => {
+            if let Some(unit) = &mut unit {
+                unit.add(conn, &[sk])?;
+            }
             let was = row_before(conn, sk)?;
             rows::take_file(conn, sk, file, now_ms, taint)?;
             record_retag(conn, sk, &was, file, pass, now_ms)?;
@@ -751,6 +1165,9 @@ pub(crate) fn apply_ingest(
             };
             match found {
                 Some(sk) => {
+                    if let Some(unit) = &mut unit {
+                        unit.add(conn, &[sk])?;
+                    }
                     let was = row_before(conn, sk)?;
                     rows::take_file(conn, sk, file, now_ms, taint)?;
                     rows::record_pairing(
@@ -766,7 +1183,7 @@ pub(crate) fn apply_ingest(
                 }
                 None => {
                     let id = id_authority::mint_song_id(conn, reserved, &mut **ids.lock())?;
-                    rows::insert_song(
+                    let sk = rows::insert_song(
                         conn,
                         lib,
                         file,
@@ -777,14 +1194,27 @@ pub(crate) fn apply_ingest(
                             now_ms,
                             taint,
                         },
-                    )?
+                    )?;
+                    if let Some(unit) = &mut unit {
+                        unit.add_new(sk);
+                    }
+                    sk
                 }
             }
         }
     };
     pending_move::mark_written(conn, lib, &file.path, now_ms)?;
     pending_move::drop_witness(conn, lib, &file.path)?;
-    rows::refresh_albums(conn, readers, lib, &[sk], &[], now_ms)?;
+    finish_door(
+        conn,
+        readers,
+        lib,
+        &[sk],
+        &[],
+        unit.as_ref(),
+        id_moves::DOOR,
+        now_ms,
+    )?;
     Ok(Applied::Done(
         SongRef::load(conn, sk)?.ok_or(LibraryError::Changed)?,
     ))
@@ -792,6 +1222,7 @@ pub(crate) fn apply_ingest(
 
 /// Inside the write: a tag write's re-read, taint kept; the witness at the path follows only a
 /// file that was the one the store knew. A retag that moves the track PID gets a pairing row.
+#[allow(clippy::too_many_arguments)]
 fn apply_replaced(
     conn: &Connection,
     readers: &ReaderSet,
@@ -799,6 +1230,7 @@ fn apply_replaced(
     file: &ReadFile,
     row: (i64, i64),
     before: &FsStat,
+    origin: &Origin,
     now_ms: i64,
 ) -> Result<Applied, LibraryError> {
     let (now, answer) = look_again(conn, lib, file, Some(row))?;
@@ -808,6 +1240,7 @@ fn apply_replaced(
     let Some((sk, _)) = now else {
         return Ok(Applied::Retry);
     };
+    let unit = door_unit(conn, readers, &[sk])?;
     let was = row_before(conn, sk)?;
     rows::take_file(conn, sk, file, now_ms, TaintWrite::Keep)?;
     record_retag(conn, sk, &was, file, pending_move::pass_counter(conn)?, now_ms)?;
@@ -822,7 +1255,7 @@ fn apply_replaced(
         }
         meta::set_witnesses(conn, lib, &WitnessSet::List(list))?;
     }
-    rows::refresh_albums(conn, readers, lib, &[sk], &[], now_ms)?;
+    finish_door_as(conn, readers, lib, &[sk], &[], unit.as_ref(), origin, now_ms)?;
     Ok(Applied::Done(
         SongRef::load(conn, sk)?.ok_or(LibraryError::Changed)?,
     ))
@@ -854,6 +1287,7 @@ fn apply_restored(
             None => return apply_ingest(conn, readers, lib, file, None, reserved, ids, now_ms),
         },
     };
+    let unit = door_unit(conn, readers, &[sk])?;
     let was = row_before(conn, sk)?;
     let pass = pending_move::pass_counter(conn)?;
     rows::take_file(conn, sk, file, now_ms, TaintWrite::Keep)?;
@@ -871,7 +1305,16 @@ fn apply_restored(
         record_retag(conn, sk, &was, file, pass, now_ms)?;
     }
     pending_move::drop_witness(conn, lib, &file.path)?;
-    rows::refresh_albums(conn, readers, lib, &[sk], &[], now_ms)?;
+    finish_door(
+        conn,
+        readers,
+        lib,
+        &[sk],
+        &[],
+        unit.as_ref(),
+        id_moves::DOOR,
+        now_ms,
+    )?;
     Ok(Applied::Done(
         SongRef::load(conn, sk)?.ok_or(LibraryError::Changed)?,
     ))
@@ -880,3 +1323,11 @@ fn apply_restored(
 #[cfg(test)]
 #[path = "ingest_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "door_ids_tests.rs"]
+mod door_ids_tests;
+
+#[cfg(test)]
+#[path = "known_replace_tests.rs"]
+mod known_replace_tests;

@@ -569,7 +569,7 @@ async fn replaced_by_keeps_the_id_and_birth_and_takes_the_new_file() {
 }
 
 #[tokio::test]
-async fn replaced_by_onto_a_row_a_pass_just_inserted_merges_it() {
+async fn a_pass_between_begin_replace_and_its_settle_mints_no_row() {
     let (kit, ingest) = rig().await;
     kit.fs.write("A/one.mp3", &body("One"), 1_000);
     let song = ingest.ingest(&p("A/one.mp3")).await.expect("ingests");
@@ -577,25 +577,18 @@ async fn replaced_by_onto_a_row_a_pass_just_inserted_merges_it() {
         .begin_replace(&p("A/one.mp3"), &p("A/one.flac"))
         .await
         .expect("records");
-    kit.fs.write("A/one.flac", &body("One (lossless)"), 3_000);
-    // A pass runs before the old file is removed and indexes the new one as a song of its own.
-    kit.whole_pass().await;
-    let young_id: String = kit
-        .store
-        .read(|conn| {
-            conn.query_row(
-                "SELECT id FROM song WHERE rel_path = CAST('A/one.flac' AS BLOB)",
-                [],
-                |row| row.get(0),
-            )
-        })
-        .await
-        .expect("the pass's row");
-    assert_ne!(young_id, song.id);
+    kit.fs.write("A/one.flac", &body("One (FLAC)"), 3_000);
     kit.fs.remove("A/one.mp3");
+    // A pass runs before the settle: both paths are held.
+    let outcome = kit.whole_pass().await;
+    assert_eq!(outcome.marked, 0, "the held old path is not marked missing");
+    assert_eq!(
+        count(&kit, "SELECT count(*) FROM song").await,
+        1,
+        "no row at the held new path"
+    );
     ingest.replaced_by(pending).await.expect("settles");
-    let row = row_of(&kit, &young_id).await.expect("the young id resolves");
-    assert_eq!(row.sk, row_of(&kit, &song.id).await.expect("row").sk);
+    let row = row_of(&kit, &song.id).await.expect("the row");
     assert_eq!(row.rel_path.as_deref(), Some("A/one.flac"));
     assert_eq!(count(&kit, "SELECT count(*) FROM song").await, 1);
     kit.close().await;
