@@ -1338,7 +1338,7 @@ impl SubsonicResponseBuilder {
         // Avoid empty path segments: clients that lex on '/' (Arpeggio in particular) treat a
         // double slash as malformed and quietly drop the entry.
         let path = format!("{}/{}/{}.{}", song.artist, album_name, song.title, suffix);
-        let artist_list = json!([{ "id": artist_id, "name": song.artist }]);
+        let artists = self.artist_entries(song, &artist_id);
         let track = song.track.unwrap_or(1);
         let genres = match song.genre.as_deref().map(str::trim) {
             Some(genre) if outside && !genre.is_empty() => json!([{ "name": genre }]),
@@ -1373,7 +1373,7 @@ impl SubsonicResponseBuilder {
             fields.insert("created".into(), millis(&self.clock.now()).into());
         }
         fields.insert("albumId".into(), album_id.into());
-        fields.insert("artistId".into(), artist_id.into());
+        fields.insert("artistId".into(), artist_id.clone().into());
         fields.insert("type".into(), "music".into());
         fields.insert("isVideo".into(), false.into());
         fields.insert("mediaType".into(), "song".into());
@@ -1386,9 +1386,12 @@ impl SubsonicResponseBuilder {
             fields.insert("comment".into(), "".into());
             fields.insert("musicBrainzId".into(), "".into());
         }
-        fields.insert("artists".into(), artist_list.clone());
+        fields.insert("artists".into(), artists);
         fields.insert("displayArtist".into(), song.artist.clone().into());
-        fields.insert("albumArtists".into(), artist_list);
+        fields.insert(
+            "albumArtists".into(),
+            json!([{ "id": artist_id, "name": song.artist }]),
+        );
         fields.insert("displayAlbumArtist".into(), song.artist.clone().into());
         fields.insert("contributors".into(), Value::Array(Vec::new()));
         if outside {
@@ -1429,6 +1432,27 @@ impl SubsonicResponseBuilder {
             fields.insert("octoSuggestedBy".into(), by.into());
         }
         fields
+    }
+
+    /// The `artists` entries of a song row: one per name when the source listed several apart,
+    /// each with the id its own artist routing mints; else the one joined artist, `joined_id`.
+    fn artist_entries(&self, song: &Song, joined_id: &str) -> Value {
+        if song.credited_artists.len() < 2 {
+            return json!([{ "id": joined_id, "name": song.artist }]);
+        }
+        let entries = song
+            .credited_artists
+            .iter()
+            .map(|name| {
+                let id = self.id_registry.register(SoulseekRouting {
+                    kind: RoutingKind::Artist,
+                    artist: Some(name.clone()),
+                    ..Default::default()
+                });
+                json!({ "id": id, "name": name })
+            })
+            .collect();
+        Value::Array(entries)
     }
 
     /// The one writer of what is learned about an outside song after its row is made, for a row

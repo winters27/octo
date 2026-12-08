@@ -617,6 +617,7 @@ impl ExternalIdRegistry {
             (p.clone(), p.pending.clone(), p.song_row_video)
         };
         let prev_proven = previous.lock().proven.clone();
+        let prev_artists = previous.lock().artists.clone();
         let mut r = routing.lock();
         // A song row mints an album routing with no Deezer id (`convert_song_to_json`), and
         // it hashes to the same id as the one an album search already resolved. Registering
@@ -643,6 +644,10 @@ impl ExternalIdRegistry {
         // names none, and must not forget it.
         if r.isrc.is_none() {
             r.isrc = prev_isrc;
+        }
+        // The artists a song's source listed apart: a mint that did not list them keeps them.
+        if r.artists.is_empty() {
+            r.artists = prev_artists;
         }
         // And the catalog artist an artist search or page settled on: every album row
         // mints its artist again by name alone, and must not undo that choice.
@@ -752,6 +757,9 @@ impl ExternalIdRegistry {
         }
         if k.isrc.is_none() {
             k.isrc = n.isrc.clone();
+        }
+        if k.artists.is_empty() {
+            k.artists = n.artists.clone();
         }
         if k.external_artist_id.is_none() {
             k.external_artist_id = n.external_artist_id.clone();

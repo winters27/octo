@@ -915,6 +915,7 @@ async fn a_radio_resolve_keeps_a_marked_pin_and_queues_the_recheck() {
     let song = resolver
         .resolve(
             "Massive Attack",
+            &[],
             "Teardrop",
             None,
             None,
