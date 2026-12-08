@@ -889,13 +889,15 @@ impl ILocalLibraryService for LocalLibraryService {
                 .get_local_path_for_external_song(external_provider, external_id)
                 .await;
         };
-        let excluded = full_path_or_self(exclude_path);
         let mut candidates: Vec<LocalSongMapping> = self.read(|map| {
             map.values()
                 .filter(|mapping| {
                     mapping.is_song(external_provider, external_id)
                         && !mapping.local_path.is_empty()
-                        && !eq_ignore_case(&full_path_or_self(&mapping.local_path), &excluded)
+                        && !crate::services::lidarr::lidarr_heart_acquisition_service::same_path(
+                            &mapping.local_path,
+                            exclude_path,
+                        )
                 })
                 .cloned()
                 .collect()
@@ -935,9 +937,7 @@ impl ILocalLibraryService for LocalLibraryService {
         let artist = artist.filter(|a| !dotnet::is_blank(a))?;
         let title = title.filter(|t| !dotnet::is_blank(t))?;
         let album = album.filter(|a| !dotnet::is_blank(a));
-        let excluded = exclude_path
-            .filter(|p| !dotnet::is_blank(p))
-            .map(full_path_or_self);
+        let excluded = exclude_path.filter(|p| !dotnet::is_blank(p));
 
         // One song in one version, however its tags write the artist and title.
         let wanted = SongIdentity::match_key(artist, title);
@@ -946,8 +946,11 @@ impl ILocalLibraryService for LocalLibraryService {
             map.values()
                 .filter(|mapping| {
                     !mapping.local_path.is_empty()
-                        && excluded.as_deref().is_none_or(|ex| {
-                            !eq_ignore_case(&full_path_or_self(&mapping.local_path), ex)
+                        && excluded.is_none_or(|ex| {
+                            !crate::services::lidarr::lidarr_heart_acquisition_service::same_path(
+                                &mapping.local_path,
+                                ex,
+                            )
                         })
                         && SongIdentity::match_key(&mapping.artist, &mapping.title) == wanted
                         // Album only narrows when both sides have one; a mapping written before

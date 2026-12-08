@@ -1263,7 +1263,12 @@ def playlist():
             entries.append(parsed_entry)
 
     total = playlist_count if (playlist_count is not None and playlist_count >= len(raw_rows)) else len(raw_rows)
-    capped = timed_out or truncated or has_more or (playlist_count is not None and playlist_count > len(raw_rows))
+    capped = (
+        timed_out
+        or truncated
+        or has_more
+        or (rc != 0 and playlist_count is not None and playlist_count > len(raw_rows))
+    )
 
     return jsonify(
         id=pid,

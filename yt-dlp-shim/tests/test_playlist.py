@@ -191,3 +191,68 @@ def test_playlist_rejects_leading_dash_handles_bad_json_types_and_exact_limit_no
     body = resp.get_json()
     assert body["capped"] is True
     assert len(body["entries"]) == 2
+
+
+def test_playlist_rc_zero_with_higher_playlist_count_is_not_capped(playlist_runs):
+    playlist_runs["rc"] = 0
+    playlist_runs["rows"] = [
+        {"id": "vid00000001", "title": "Song 1", "duration": 180, "playlist_count": 3},
+        {"id": "vid00000002", "title": "Song 2", "duration": 190},
+    ]
+    resp = client.get("/playlist?id=PLrczero123&limit=10")
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["capped"] is False
+    assert body["total"] == 3
+    assert len(body["entries"]) == 2
+
+    playlist_runs["rc"] = 1
+    resp_err = client.get("/playlist?id=PLrcerr123&limit=10")
+    assert resp_err.status_code == 200
+    assert resp_err.get_json()["capped"] is True
+
+
+def test_run_playlist_stream_enforces_line_and_byte_caps_and_kills_child(tmp_path, monkeypatch):
+    import time
+    import fake_ytdlp
+
+    fake_bin = tmp_path / "yt-dlp"
+    fake_ytdlp.make_zip(fake_bin, "2026.01.01")
+    monkeypatch.setattr(app_module, "_exe", lambda _bg=False: [sys.executable, str(fake_bin)])
+
+    # Line cap stops a huge stream early and kills the subprocess promptly.
+    monkeypatch.setenv("FAKE_YTDLP_STREAM_LINES", "5000")
+    monkeypatch.setenv("FAKE_YTDLP_STREAM_PAD", "0")
+    monkeypatch.setenv("FAKE_YTDLP_STREAM_DELAY", "0.01")
+    t0 = time.monotonic()
+    lines, _err, _rc, timed_out, truncated = app_module._run_playlist_stream(
+        ["--flat-playlist", "--", "https://www.youtube.com/playlist?list=PLlinecap"],
+        timeout=30,
+        bg=False,
+        max_lines=3,
+        max_bytes=1024 * 1024,
+    )
+    elapsed = time.monotonic() - t0
+    assert truncated is True
+    assert timed_out is False
+    assert len(lines) == 3
+    assert elapsed < 5.0
+
+    # Byte cap stops an oversized-line stream early and kills the subprocess promptly.
+    monkeypatch.setenv("FAKE_YTDLP_STREAM_LINES", "5000")
+    monkeypatch.setenv("FAKE_YTDLP_STREAM_PAD", "80")
+    monkeypatch.setenv("FAKE_YTDLP_STREAM_DELAY", "0.01")
+    t1 = time.monotonic()
+    lines_b, _err_b, _rc_b, timed_out_b, truncated_b = app_module._run_playlist_stream(
+        ["--flat-playlist", "--", "https://www.youtube.com/playlist?list=PLbytecap"],
+        timeout=30,
+        bg=False,
+        max_lines=100,
+        max_bytes=260,
+    )
+    elapsed_b = time.monotonic() - t1
+    assert truncated_b is True
+    assert timed_out_b is False
+    assert 1 <= len(lines_b) < 100
+    assert sum(len(l.encode("utf-8")) for l in lines_b) <= 260
+    assert elapsed_b < 5.0

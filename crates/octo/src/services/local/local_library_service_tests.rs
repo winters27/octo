@@ -1240,3 +1240,143 @@ async fn a_mapping_change_stamps_the_registered_song_after_the_lock_goes() {
             .is_some()
     );
 }
+
+#[tokio::test]
+async fn excluding_lookups_skip_the_excluded_path_and_keep_distinct_paths() {
+    let f = Fixture::new().await;
+    let first = f.path("Hold On.flac");
+    let alt = f.path("Hold On (Alt).flac");
+    std::fs::write(&first, b"first").expect("written");
+    std::fs::write(&alt, b"alt").expect("written");
+
+    let mut s = song("s1", "Hold On", Some("deezer"), Some("9001"));
+    s.artist = "Artist".into();
+    s.album = "Album".into();
+    f.service
+        .register_downloaded_song(&s, &first)
+        .await
+        .expect("registered first");
+    let alt_song = Song {
+        music_brainz_recording_id: Some("mbid-alt".into()),
+        ..s.clone()
+    };
+    f.service
+        .register_downloaded_song_as(
+            &alt_song,
+            &alt,
+            Some(KeptHeart {
+                users: vec!["ann".into()],
+                recording: Some(octo_core::fingerprint::heart_gate::HeardRecording {
+                    ids: vec!["mbid-alt".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("registered alt");
+
+    let by_ext = f
+        .service
+        .get_local_path_for_external_song_excluding("deezer", "9001", Some(&alt))
+        .await;
+    assert_eq!(
+        by_ext.as_deref(),
+        Some(first.as_str()),
+        "excluding one path must still return the other existing mapping"
+    );
+
+    let by_tags = f
+        .service
+        .find_mapping_by_tags_excluding(Some("Artist"), Some("Hold On"), Some("Album"), Some(&alt))
+        .await;
+    assert_eq!(
+        by_tags.as_ref().map(|m| m.local_path.as_str()),
+        Some(first.as_str()),
+        "tag exclusion must skip only the excluded path and return the sole remaining match"
+    );
+
+    #[cfg(unix)]
+    {
+        // Case-only difference on a case-sensitive filesystem is a distinct file:
+        // excluding the lowercase variant must not exclude `Case Song.flac` in either lookup.
+        let mut s_case = song("s2", "Case Song", Some("deezer"), Some("9002"));
+        s_case.artist = "Case Artist".into();
+        s_case.album = "Case Album".into();
+        let upper = f.path("Case Song.flac");
+        let lower_case = f.path("Case song.flac");
+        std::fs::write(&upper, b"upper").expect("written");
+        std::fs::write(&lower_case, b"lower_case").expect("written");
+        f.service
+            .register_downloaded_song(&s_case, &upper)
+            .await
+            .expect("registered upper");
+        let mut s_case_lower = song("s3", "Case Song", Some("deezer"), Some("9003"));
+        s_case_lower.artist = "Case Artist".into();
+        s_case_lower.album = "Case Album".into();
+        f.service
+            .register_downloaded_song(&s_case_lower, &lower_case)
+            .await
+            .expect("registered lower_case");
+
+        let by_ext_case = f
+            .service
+            .get_local_path_for_external_song_excluding("deezer", "9002", Some(&lower_case))
+            .await;
+        assert_eq!(
+            by_ext_case.as_deref(),
+            Some(upper.as_str()),
+            "case-only differing path on Unix must not exclude the distinct external-id mapping"
+        );
+
+        let by_tags_case = f
+            .service
+            .find_mapping_by_tags_excluding(
+                Some("Case Artist"),
+                Some("Case Song"),
+                Some("Case Album"),
+                Some(&lower_case),
+            )
+            .await;
+        assert_eq!(
+            by_tags_case.as_ref().map(|m| m.local_path.as_str()),
+            Some(upper.as_str()),
+            "case-only differing path on Unix must exclude only the exact path in tag lookup"
+        );
+    }
+}
+
+#[tokio::test]
+async fn find_mapping_by_tags_excluding_returns_none_when_two_other_files_remain() {
+    let f = Fixture::new().await;
+    let excluded = f.path("Ambiguous_0.flac");
+    let keep_a = f.path("Ambiguous_1.flac");
+    let keep_b = f.path("Ambiguous_2.flac");
+    for p in [&excluded, &keep_a, &keep_b] {
+        std::fs::write(p, b"audio").expect("written");
+    }
+
+    for (idx, p) in [&excluded, &keep_a, &keep_b].into_iter().enumerate() {
+        let mut s = song(
+            &format!("a{idx}"),
+            "Echo",
+            Some("deezer"),
+            Some(&format!("910{idx}")),
+        );
+        s.artist = "Band".into();
+        s.album = "Record".into();
+        f.service
+            .register_downloaded_song(&s, p)
+            .await
+            .expect("registered");
+    }
+
+    let found = f
+        .service
+        .find_mapping_by_tags_excluding(Some("Band"), Some("Echo"), Some("Record"), Some(&excluded))
+        .await;
+    assert!(
+        found.is_none(),
+        "two remaining live files after exclusion must stay ambiguous and return None"
+    );
+}

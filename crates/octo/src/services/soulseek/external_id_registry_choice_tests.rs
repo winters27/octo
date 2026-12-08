@@ -495,7 +495,7 @@ fn an_imported_playlist_pin_survives_restore_resists_octo_auto_pick_and_yields_t
         Some("octoVid0001")
     );
 
-    // M3: Re-registering the same video with VIDEO_IMPORTED must never downgrade an explicit
+    // Re-registering the same video with VIDEO_IMPORTED must never downgrade an explicit
     // person VIDEO_CHOSEN mark.
     let mut chosen_same = song("ChosenSame", 210);
     chosen_same.you_tube_id = Some("sameVid0001".into());
@@ -510,7 +510,7 @@ fn an_imported_playlist_pin_survives_restore_resists_octo_auto_pick_and_yields_t
         "re-registering the same video with VIDEO_IMPORTED must preserve VIDEO_CHOSEN"
     );
 
-    // M1: Dead/removed YouTube playlist videos can be unpinned via forget_pick_video so after_dead
+    // Dead/removed YouTube playlist videos can be unpinned via forget_pick_video so after_dead
     // can replace them with a live video.
     let mut dead_imported = song("DeadTrack", 190);
     dead_imported.you_tube_id = Some("deadVid0001".into());
@@ -796,5 +796,36 @@ fn a_re_registration_between_a_lookup_and_its_bind_keeps_the_binding() {
         video_of(registry.bound_play(&id, &p)).as_deref(),
         Some("v"),
         "carried over"
+    );
+}
+
+#[test]
+fn overrides_imported_survives_save_and_reload_on_disk() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let reg_path = dir.path().join("external-ids.json");
+    let mut imported = song("RestartTrack", 205);
+    imported.you_tube_id = Some("playlistVid1".into());
+    imported.video_pick = SoulseekRouting::VIDEO_IMPORTED;
+
+    {
+        let registry = ExternalIdRegistry::new(Some(&reg_path));
+        let id = registry.register(imported.clone());
+        registry
+            .undo_stream_choice(&id, octo("octoPicked01"))
+            .expect("undo saved to disk");
+    }
+
+    // Reopen from disk as a fresh process and re-register the playlist's imported pin.
+    let reloaded = ExternalIdRegistry::new(Some(&reg_path));
+    let id = reloaded.register(imported);
+    assert_eq!(
+        reloaded.song_video(&routing_of(&reloaded, &id)).as_deref(),
+        Some("octoPicked01"),
+        "persisted overrides_imported must survive restart and keep Octo's pick over VIDEO_IMPORTED"
+    );
+    start(&reloaded, &id);
+    assert_eq!(
+        routing_of(&reloaded, &id).you_tube_id.as_deref(),
+        Some("octoPicked01")
     );
 }

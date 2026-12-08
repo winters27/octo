@@ -1284,3 +1284,92 @@ async fn unreachable_shim_during_refresh_advances_read_utc_without_blocking_othe
     assert!(rig.store.get("alice", "link-youtube-PLdown123").unwrap().read_utc > stale);
     assert!(rig.store.get("alice", &sp_id).unwrap().read_utc > stale);
 }
+
+#[tokio::test]
+async fn refresh_failure_surfaces_no_playable_and_unsupported_notes_in_partial() {
+    use wiremock::matchers::{method, query_param};
+    let rig = rig().await;
+    let (now, clock) = moving_clock();
+    let yt_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/playlist"))
+        .and(query_param("id", "PLempty123456"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "PLempty123456",
+            "title": "Empty List",
+            "entries": [],
+            "skipped": 2,
+            "total": 2,
+            "capped": false
+        })))
+        .mount(&yt_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/playlist"))
+        .and(query_param("id", "PLunsup123456"))
+        .respond_with(ResponseTemplate::new(404).set_body_string("Not Found"))
+        .mount(&yt_server)
+        .await;
+
+    let service = ImportService::new(ImportParts {
+        store: rig.store.clone(),
+        queue: rig.queue.clone(),
+        trickle: rig.trickle.clone(),
+        matcher: rig.service.matcher().clone(),
+        playlists: ImportPlaylists::new(rig.navidrome.clone() as Arc<dyn PlaylistNavidrome>),
+        links: Arc::new(SpotifyLinkReader::with_base(
+            SpotifyLinkReader::client(),
+            &rig.server.uri(),
+        )),
+        youtube_links: Some(Arc::new(crate::services::imports::YouTubeLinkReader::with_base(
+            crate::services::imports::YouTubeLinkReader::client(),
+            &yt_server.uri(),
+        ))),
+        settings: Arc::new(SettingsStore::for_tests(AppSettings::default())),
+        tracker: None,
+    });
+    service.set_clock(clock);
+
+    let stale = *now.lock() - TimeDelta::days(2);
+    rig.store.save(ImportList {
+        id: "link-youtube-PLempty123456".into(),
+        owner: "alice".into(),
+        name: "Empty List".into(),
+        source: import_sources::LINK.into(),
+        source_ref: Some("https://www.youtube.com/playlist?list=PLempty123456".into()),
+        read_utc: stale,
+        auto_refresh: true,
+        ..Default::default()
+    });
+    rig.store.save(ImportList {
+        id: "link-youtube-PLunsup123456".into(),
+        owner: "alice".into(),
+        name: "Mix List".into(),
+        source: import_sources::LINK.into(),
+        source_ref: Some("https://www.youtube.com/playlist?list=PLunsup123456".into()),
+        read_utc: stale,
+        auto_refresh: true,
+        ..Default::default()
+    });
+
+    service.loop_once().await.unwrap();
+
+    let empty = rig.store.get("alice", "link-youtube-PLempty123456").unwrap();
+    assert!(
+        empty
+            .partial
+            .as_deref()
+            .is_some_and(|n| n.contains("no playable")),
+        "expected 'no playable' refresh note in partial, got {:?}",
+        empty.partial
+    );
+    let unsup = rig.store.get("alice", "link-youtube-PLunsup123456").unwrap();
+    assert!(
+        unsup
+            .partial
+            .as_deref()
+            .is_some_and(|n| n.contains("does not support")),
+        "expected 'does not support' refresh note in partial, got {:?}",
+        unsup.partial
+    );
+}
