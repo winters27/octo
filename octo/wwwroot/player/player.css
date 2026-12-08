@@ -15,6 +15,7 @@
   --z-content: 10;
   --z-sidebar: 20;
   --z-dock: 30;
+  --z-panel: 35;
   --z-drawer: 40;
   --z-immersive: 50;
   --z-modal: 60;
@@ -1876,6 +1877,7 @@ body:not(.has-track) .bottom-scrim { background: linear-gradient(180deg, transpa
   width: min(var(--dock-w), calc(100vw - 48px));
   height: var(--dock-h);
   transform: translateX(-50%);
+  container: dock / inline-size;
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   grid-template-areas: "left center right";
@@ -2270,6 +2272,32 @@ html[data-theme="daylight"] .range-bar:active { --fill: #12161a; }
   .nav-item span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   .nav-item { width: 46px; padding: 0; justify-content: center; }
   .album-layout { grid-template-columns: minmax(220px, 280px) minmax(0, 1fr); }
+}
+/* The same utilities step out when the Lens itself is narrow, as when the library inspector
+   docks beside the page */
+@media (min-width: 769px) {
+  @container dock (max-width: 900px) {
+    #dock-lyrics-btn { display: none; }
+  }
+  @container dock (max-width: 800px) {
+    .dock-controls #dock-shuffle, .dock-controls #dock-repeat { display: none; }
+    .dock-right .quality-pill { display: none; }
+  }
+}
+/* A docked inspector: the Lens centers on the page that is left */
+@media (min-width: 1100px) {
+  /* the glaze's own transitions, plus the slide beside the inspector */
+  .dock {
+    transition:
+      --g-lift var(--t-mid) ease, --g-ring var(--t-mid) ease, --g-inner var(--t-mid) ease,
+      --g-spec var(--t-mid) ease, --g-spec-soft var(--t-mid) ease,
+      background-color var(--t-mid) ease, color var(--t-mid) ease, transform var(--t-fast) ease,
+      left var(--t-slow) var(--ease), width var(--t-slow) var(--ease);
+  }
+  body.inspector-open .dock {
+    left: calc((100vw - var(--inspector-w, 0px) - var(--dock-gap)) / 2);
+    width: min(var(--dock-w), calc(100vw - var(--inspector-w, 0px) - var(--dock-gap) - 48px));
+  }
 }
 
 /* ── Queue drawer ─────────────────────────────────────────────────────── */
