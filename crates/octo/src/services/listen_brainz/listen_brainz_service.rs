@@ -372,7 +372,8 @@ impl ListenBrainzService {
                     };
                     if entry.pending.is_empty() {
                         entry.draining = false;
-                        if queues.len() > 256 && entry.next_at.is_none_or(|at| at <= Instant::now()) {
+                        let expired = entry.next_at.is_none_or(|at| at <= Instant::now());
+                        if expired && queues.len() > 256 {
                             queues.remove(&key);
                         }
                         guard.active = false;
