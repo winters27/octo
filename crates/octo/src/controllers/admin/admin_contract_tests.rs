@@ -1013,7 +1013,7 @@ async fn browse_auth_signs_an_admin_in_with_a_cookie_and_refuses_everyone_else()
     .await;
     assert_eq!(
         reply.text(),
-        r#"{"signedIn":true,"user":"admin","recovery":false,"signInOff":true,"serverMode":"navidrome","needsBootstrap":false}"#
+        r#"{"signedIn":true,"user":"admin","recovery":false,"signInOff":true,"serverMode":"navidrome","startupMode":"navidrome","playerUrl":"/player/","needsBootstrap":false}"#
     );
     assert_eq!(cookie_of(&reply), token);
     let reply = send(
@@ -1026,7 +1026,7 @@ async fn browse_auth_signs_an_admin_in_with_a_cookie_and_refuses_everyone_else()
     .await;
     assert_eq!(
         reply.text(),
-        r#"{"signedIn":false,"user":null,"recovery":false,"signInOff":true,"serverMode":"navidrome","needsBootstrap":false}"#
+        r#"{"signedIn":false,"user":null,"recovery":false,"signInOff":true,"serverMode":"navidrome","startupMode":"navidrome","playerUrl":"/player/","needsBootstrap":false}"#
     );
     assert!(reply.header("set-cookie").is_none());
 
@@ -1079,7 +1079,7 @@ async fn browse_auth_signs_an_admin_in_with_a_cookie_and_refuses_everyone_else()
     .await;
     assert_eq!(
         reply.text(),
-        r#"{"signedIn":false,"user":null,"recovery":false,"signInOff":true,"serverMode":"navidrome","needsBootstrap":false}"#
+        r#"{"signedIn":false,"user":null,"recovery":false,"signInOff":true,"serverMode":"navidrome","startupMode":"navidrome","playerUrl":"/player/","needsBootstrap":false}"#
     );
 }
 

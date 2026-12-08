@@ -1803,3 +1803,43 @@ async fn playlists_kept_ready_are_each_persons_and_hidden_while_the_sign_in_is_o
     assert_eq!(refused.status, StatusCode::FORBIDDEN);
     assert!(refused.text().contains("dashboard sign-in"), "{}", refused.text());
 }
+
+/// The status and the session name the mode this server started in. A saved mode that differs
+/// waits on a restart, and the status says so in words.
+#[tokio::test]
+async fn status_names_the_running_mode_and_a_mode_waiting_on_a_restart() {
+    let factory = SignInFactory::new().await;
+    factory.state.settings.fix_startup_mode();
+    let token = factory.state.browse_sessions.create("admin");
+
+    let status = factory.get_with_token("/api/admin/status", &token).await.json();
+    assert_eq!(status["startupMode"], "navidrome");
+    assert_eq!(status["pendingMode"], Value::Null);
+    assert_eq!(status["playerUrl"], "/player/");
+    let session = get(&factory.app, "/api/admin/browse/session").await.json();
+    assert_eq!(session["startupMode"], "navidrome");
+    assert_eq!(session["playerUrl"], "/player/");
+
+    let mut saved = (*factory.state.settings.current()).clone();
+    saved.server.mode = octo_core::settings::ServerMode::Octo;
+    factory.state.settings.set(saved);
+
+    let status = factory.get_with_token("/api/admin/status", &token).await.json();
+    assert_eq!(
+        status["startupMode"], "navidrome",
+        "the running mode holds until a restart"
+    );
+    assert_eq!(
+        status["pendingMode"],
+        "Restart to finish moving to Octo's own library."
+    );
+    assert_eq!(
+        get(&factory.app, "/api/admin/browse/session").await.json()["startupMode"],
+        "navidrome"
+    );
+
+    // Signed out, the status names neither.
+    let anyone = get(&factory.app, "/api/admin/status").await.json();
+    assert!(anyone.get("startupMode").is_none(), "{anyone}");
+    assert!(anyone.get("pendingMode").is_none(), "{anyone}");
+}

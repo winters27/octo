@@ -23,6 +23,7 @@ use super::plumbing::{
     browse_cookie_for, camel_case_value, error_json, header_value, is_https, ok, query_value, request_cookie,
 };
 use crate::app::AppState;
+use crate::middleware::admin_port_split::LocalPort;
 use crate::middleware::client_address::ClientAddress;
 use crate::middleware::forwarded::RequestScheme;
 use crate::services::accounts::AccountAuthOutcome;
@@ -384,6 +385,7 @@ pub async fn recovery_sign_in(
 /// off. Never prompts; answers without a sign-in. The cookie alone counts here.
 pub async fn browse_session(
     State(state): State<AppState>,
+    local_port: Option<Extension<LocalPort>>,
     scheme: Option<Extension<RequestScheme>>,
     headers: HeaderMap,
 ) -> Response {
@@ -404,6 +406,13 @@ pub async fn browse_session(
         "recovery": recovery,
         "signInOff": off,
         "serverMode": mode.as_str(),
+        "startupMode": state.settings.startup_mode().mode().as_str(),
+        "playerUrl": super::system::player_url_for(
+            &state,
+            local_port.as_deref(),
+            scheme.as_deref(),
+            &headers
+        ),
         "needsBootstrap": needs_bootstrap,
     }));
     if user.is_some()

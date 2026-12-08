@@ -27,7 +27,9 @@ use super::plumbing::{camel_case_value, cover_reply, object_result, ok};
 use super::request_binding::query;
 use crate::app::AppState;
 use crate::http::error::{json_ok, problem};
+use crate::middleware::admin_port_split::LocalPort;
 use crate::middleware::admin_sign_in_gate::{Caller, caller_of};
+use crate::middleware::forwarded::RequestScheme;
 use crate::services::admin::AdminCaller;
 use crate::services::admin::directory_browser::is_writable_gated;
 use crate::services::admin::fetched_covers::{entry_cover_path, side_for};
@@ -633,7 +635,13 @@ fn round_trip_offset(now: chrono::DateTime<Utc>) -> String {
 /// setting says), and how many crash reports are new (`crashes.new`, left out when the crash
 /// store cannot answer). Open without a sign-in, but then it answers only `ok` and `configured` per
 /// service (see [`anonymous_status`]).
-pub async fn get_status(State(state): State<AppState>, caller: Caller) -> Response {
+pub async fn get_status(
+    State(state): State<AppState>,
+    caller: Caller,
+    local_port: Option<Extension<LocalPort>>,
+    scheme: Option<Extension<RequestScheme>>,
+    headers: HeaderMap,
+) -> Response {
     if !caller_of(&caller).is_some_and(AdminCaller::is_admin) {
         return json_ok(&anonymous_status(&state).await);
     }
@@ -654,6 +662,14 @@ pub async fn get_status(State(state): State<AppState>, caller: Caller) -> Respon
         "memory": memory_json(&state, process_rss_bytes()),
         "time": round_trip_offset(Utc::now()),
     });
+    body["startupMode"] = json!(state.settings.startup_mode().mode().as_str());
+    body["pendingMode"] = json!(pending_mode_words(state.settings.pending_mode()));
+    body["playerUrl"] = json!(player_url_for(
+        &state,
+        local_port.as_deref(),
+        scheme.as_deref(),
+        &headers
+    ));
     if mode == octo_core::settings::ServerMode::Octo {
         let lib_state = state.own_library.state().get();
         let (albums, artists) = match state.own_library.live_store() {
@@ -704,6 +720,79 @@ pub async fn get_status(State(state): State<AppState>, caller: Caller) -> Respon
         body["crashes"] = crashes;
     }
     json_ok(&body)
+}
+
+/// What the dashboard says while a saved server mode waits on a restart: nothing when the saved
+/// mode is the one this process runs in.
+fn pending_mode_words(pending: Option<octo_core::settings::ServerMode>) -> Option<&'static str> {
+    match pending? {
+        octo_core::settings::ServerMode::Octo => Some("Restart to finish moving to Octo's own library."),
+        octo_core::settings::ServerMode::Navidrome => Some("Restart to finish moving back to Navidrome."),
+    }
+}
+
+/// Where the dashboard's links into the web player go. On the main port a path is enough. On the
+/// dashboard's own port they name the main port: the public address when one is set, else this
+/// request's host on the main port.
+fn player_url(
+    public_url: Option<String>,
+    on_admin_port: bool,
+    scheme: &str,
+    host: Option<&str>,
+    main_port: u16,
+) -> String {
+    const PLAYER_PATH: &str = "/player/";
+    if !on_admin_port {
+        return PLAYER_PATH.to_string();
+    }
+    if let Some(public) = public_url {
+        return format!("{}{PLAYER_PATH}", public.trim_end_matches('/'));
+    }
+    // A Host header is a host and an optional port. One naming a user, a path, a query or a
+    // fragment is not followed.
+    let Some(host) = host
+        .map(str::trim)
+        .filter(|host| !host.is_empty() && !host.contains(['@', '/', '\\', '?', '#']))
+    else {
+        return PLAYER_PATH.to_string();
+    };
+    // The forwarded scheme can name anything; only the two web schemes are written.
+    let scheme = if scheme.trim().eq_ignore_ascii_case("https") {
+        "https"
+    } else {
+        "http"
+    };
+    let Ok(mut url) = url::Url::parse(&format!("{scheme}://{host}/")) else {
+        return PLAYER_PATH.to_string();
+    };
+    if url.host_str().is_none() || !url.username().is_empty() || url.password().is_some() {
+        return PLAYER_PATH.to_string();
+    }
+    if url.set_port(Some(main_port)).is_err() {
+        return PLAYER_PATH.to_string();
+    }
+    url.set_path(PLAYER_PATH);
+    url.to_string()
+}
+
+/// The web player's address as this request should link to it (see [`player_url`]). A request
+/// without a [`LocalPort`] came in on the main port.
+pub(crate) fn player_url_for(
+    state: &AppState,
+    local_port: Option<&LocalPort>,
+    scheme: Option<&RequestScheme>,
+    headers: &HeaderMap,
+) -> String {
+    let main_port = crate::host::bind_address(std::env::var("ASPNETCORE_URLS").ok().as_deref()).port();
+    player_url(
+        crate::services::family::public_address::public_url(state),
+        local_port.is_some_and(|port| port.0 != main_port),
+        scheme.map_or("http", |scheme| scheme.0.as_str()),
+        headers
+            .get(axum::http::header::HOST)
+            .and_then(|value| value.to_str().ok()),
+        main_port,
+    )
 }
 
 const EXTERNAL_META_TIMEOUT: Duration = Duration::from_secs(2);
@@ -1409,7 +1498,7 @@ mod tests {
 
     async fn status_as(state: &AppState, caller: Caller) -> serde_json::Value {
         use http_body_util::BodyExt;
-        let reply = get_status(State(state.clone()), caller).await;
+        let reply = get_status(State(state.clone()), caller, None, None, HeaderMap::new()).await;
         let body = reply.into_body().collect().await.expect("the body").to_bytes();
         serde_json::from_slice(&body).expect("a JSON answer")
     }
@@ -1550,6 +1639,77 @@ mod tests {
             unreachable
                 .detail
                 .starts_with("Octo cannot reach Deezer (connection refused)")
+        );
+    }
+
+    #[test]
+    fn player_url_names_the_main_port_only_on_the_dashboard_port() {
+        assert_eq!(
+            player_url(None, false, "http", Some("192.168.1.5:5275"), 5275),
+            "/player/"
+        );
+        assert_eq!(
+            player_url(None, true, "http", Some("192.168.1.5:5276"), 5275),
+            "http://192.168.1.5:5275/player/"
+        );
+        assert_eq!(
+            player_url(None, true, "https", Some("[::1]:5276"), 5275),
+            "https://[::1]:5275/player/"
+        );
+        assert_eq!(
+            player_url(None, true, "http", Some("octo.lan"), 5275),
+            "http://octo.lan:5275/player/"
+        );
+        assert_eq!(
+            player_url(
+                Some("https://music.example.com".to_string()),
+                true,
+                "http",
+                Some("10.0.0.2:5276"),
+                5275
+            ),
+            "https://music.example.com/player/"
+        );
+        assert_eq!(player_url(None, true, "http", None, 5275), "/player/");
+    }
+
+    #[test]
+    fn player_url_writes_only_web_schemes_and_a_bare_host() {
+        assert_eq!(
+            player_url(None, true, "javascript", Some("octo.lan:5276"), 5275),
+            "http://octo.lan:5275/player/"
+        );
+        assert_eq!(
+            player_url(None, true, " HTTPS ", Some("octo.lan:5276"), 5275),
+            "https://octo.lan:5275/player/"
+        );
+        for host in [
+            "evil@octo.lan:5276",
+            "user:pass@octo.lan",
+            "octo.lan/elsewhere",
+            "octo.lan\\elsewhere",
+            "octo.lan?next=evil",
+            "octo.lan#top",
+        ] {
+            assert_eq!(
+                player_url(None, true, "http", Some(host), 5275),
+                "/player/",
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn pending_mode_words_name_the_mode_waiting_on_a_restart() {
+        use octo_core::settings::ServerMode;
+        assert_eq!(pending_mode_words(None), None);
+        assert_eq!(
+            pending_mode_words(Some(ServerMode::Octo)),
+            Some("Restart to finish moving to Octo's own library.")
+        );
+        assert_eq!(
+            pending_mode_words(Some(ServerMode::Navidrome)),
+            Some("Restart to finish moving back to Navidrome.")
         );
     }
 }
