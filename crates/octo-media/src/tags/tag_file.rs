@@ -7,11 +7,8 @@
 //! an ID3v2 tag. The generic properties read the first tag that has a value and write every
 //! tag, as TagLib#'s combined tag does.
 
-use std::io::{Read, Seek, SeekFrom};
-
-use lofty::io::{Length, Truncate};
-
-use super::save_target::SaveTarget;
+use std::fs::OpenOptions;
+use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -184,10 +181,6 @@ pub struct TagFile {
     pub(crate) flac_pictures: Vec<(Picture, PictureInformation)>,
     /// `TagTypesOnDisk` has ID3v2: the file arrived with an ID3v2 tag.
     pub(crate) id3v2_on_disk: bool,
-    /// The MPEG file arrived with an ID3v1 tag at its end.
-    pub(crate) id3v1_on_disk: bool,
-    /// A save leaves a missing ID3v1 tag missing instead of adding a blank one.
-    keep_id3v1_as_found: bool,
 }
 
 impl std::fmt::Debug for TagFile {
@@ -216,8 +209,9 @@ fn format_of(path: &Path) -> Option<Format> {
 
 /// Whether a FLAC file's metadata blocks (after an ID3v2 tag, if any) run to the end of the
 /// file, that is, it has no audio frames.
-fn flac_metadata_reaches_end<F: Read + Seek + Length>(file: &mut F) -> std::io::Result<bool> {
-    let length = Length::len(file)?;
+fn flac_metadata_reaches_end(file: &mut std::fs::File) -> std::io::Result<bool> {
+    use std::io::{Read, SeekFrom};
+    let length = file.metadata()?.len();
     let mut header = [0u8; 10];
     file.rewind()?;
     file.read_exact(&mut header[..4])?;
@@ -255,15 +249,11 @@ fn flac_metadata_reaches_end<F: Read + Seek + Length>(file: &mut F) -> std::io::
 /// (`Id3v2.Tag.Render`): the tag keeps the size it had on disk when its frames fit in it, and
 /// otherwise (or with no tag before) gets 1024 bytes after the frames. So an edit in place leaves
 /// the file the same size, as the library server last saw it. lofty's own rule is always 1024.
-fn taglib_padding<F: Read + Seek>(
-    file: &mut F,
-    tag: &Id3v2Tag,
-    options: WriteOptions,
-) -> Result<u32, TagError> {
+fn taglib_padding(file: &mut std::fs::File, tag: &Id3v2Tag, options: WriteOptions) -> Result<u32, TagError> {
     const DEFAULT_PADDING: u32 = 1024;
     let mut header = [0u8; 10];
     file.rewind()?;
-    let on_disk = match file.read_exact(&mut header) {
+    let on_disk = match std::io::Read::read_exact(file, &mut header) {
         Ok(()) if &header[..3] == b"ID3" && header[6..10].iter().all(|byte| byte & 0x80 == 0) => header
             [6..10]
             .iter()
@@ -295,74 +285,30 @@ const BLANK_ID3V1: [u8; 128] = {
 
 /// Puts a blank ID3v1 tag at the end of an MPEG file: over the ID3v1 tag it ends with, or after
 /// its last byte when it has none.
-fn write_blank_id3v1<F: SaveTarget>(file: &mut F) -> Result<(), TagError> {
-    let length = Length::len(file)?;
+fn write_blank_id3v1(file: &mut std::fs::File) -> Result<(), TagError> {
+    let length = file.metadata()?.len();
     let mut at = length;
     if length >= 128 {
         let mut marker = [0u8; 3];
         file.seek(SeekFrom::Start(length - 128))?;
-        file.read_exact(&mut marker)?;
+        std::io::Read::read_exact(file, &mut marker)?;
         if &marker == b"TAG" {
             at = length - 128;
         }
     }
     file.seek(SeekFrom::Start(at))?;
-    file.write_all(&BLANK_ID3V1)?;
+    std::io::Write::write_all(file, &BLANK_ID3V1)?;
     file.rewind()?;
     Ok(())
 }
 
-/// The bytes from a FLAC file's start to the end of its last metadata block, found block header
-/// by block header so the audio is never read. None when the file is not a FLAC stream or its
-/// blocks run past its end.
-fn flac_head<F: Read + Seek>(file: &mut F) -> Result<Option<Vec<u8>>, TagError> {
-    let mut header = [0u8; 10];
+/// The whole file, read from its start.
+fn read_all(file: &mut std::fs::File) -> Result<Vec<u8>, TagError> {
+    let mut bytes = Vec::new();
     file.rewind()?;
-    if file.read_exact(&mut header[..4]).is_err() {
-        file.rewind()?;
-        return Ok(None);
-    }
-    let mut position = 0u64;
-    if &header[..3] == b"ID3" {
-        file.read_exact(&mut header[4..10])?;
-        let size = header[6..10]
-            .iter()
-            .fold(0u64, |size, byte| (size << 7) | u64::from(*byte));
-        let footer = if header[5] & 0x10 != 0 { 10 } else { 0 };
-        position = 10 + size + footer;
-        file.seek(SeekFrom::Start(position))?;
-        if file.read_exact(&mut header[..4]).is_err() {
-            file.rewind()?;
-            return Ok(None);
-        }
-    }
-    if &header[..4] != b"fLaC" {
-        file.rewind()?;
-        return Ok(None);
-    }
-    position += 4;
-    loop {
-        let mut block = [0u8; 4];
-        file.seek(SeekFrom::Start(position))?;
-        if file.read_exact(&mut block).is_err() {
-            file.rewind()?;
-            return Ok(None);
-        }
-        let size = u64::from(block[1]) << 16 | u64::from(block[2]) << 8 | u64::from(block[3]);
-        position += 4 + size;
-        if block[0] & 0x80 != 0 {
-            break;
-        }
-    }
-    let Ok(length) = usize::try_from(position) else {
-        file.rewind()?;
-        return Ok(None);
-    };
-    let mut head = vec![0u8; length];
+    std::io::Read::read_to_end(file, &mut bytes)?;
     file.rewind()?;
-    let read = file.read_exact(&mut head);
-    file.rewind()?;
-    Ok(read.ok().map(|()| head))
+    Ok(bytes)
 }
 
 /// A FLAC's metadata blocks (each block's type and its bytes, header included), and where the
@@ -403,13 +349,11 @@ fn flac_metadata(bytes: &[u8]) -> Option<(Vec<(u8, std::ops::Range<usize>)>, usi
 /// (none when they fill it exactly), and otherwise gets 4096 bytes of padding. So an edit in place
 /// leaves the file the same size, as the library server last saw it. lofty keeps the old padding
 /// block as it was, so the file grows or shrinks by what the comment did.
-fn taglib_flac_padding<F: SaveTarget>(file: &mut F, before: usize) -> Result<(), TagError> {
+fn taglib_flac_padding(file: &mut std::fs::File, before: usize) -> Result<(), TagError> {
     const PADDING: u8 = 1;
     const GROWN_PADDING: usize = 4096;
-    let Some(head) = flac_head(file)? else {
-        return Ok(());
-    };
-    let Some((blocks, start, end)) = flac_metadata(&head) else {
+    let bytes = read_all(file)?;
+    let Some((blocks, start, end)) = flac_metadata(&bytes) else {
         return Ok(());
     };
     let kept: Vec<&std::ops::Range<usize>> = blocks
@@ -426,7 +370,7 @@ fn taglib_flac_padding<F: SaveTarget>(file: &mut F, before: usize) -> Result<(),
     let mut last_header = 0;
     for range in kept {
         last_header = metadata.len();
-        metadata.extend_from_slice(&head[range.clone()]);
+        metadata.extend_from_slice(&bytes[range.clone()]);
         metadata[last_header] &= 0x7f;
     }
     if padding > 0 {
@@ -436,18 +380,16 @@ fn taglib_flac_padding<F: SaveTarget>(file: &mut F, before: usize) -> Result<(),
         metadata.resize(metadata.len() + padding, 0);
     }
     metadata[last_header] |= 0x80;
-    if metadata[..] == head[start..end] {
+    if metadata[..] == bytes[start..end] {
         return Ok(());
     }
-    let total = Length::len(file)?;
-    if end as u64 == total {
-        // No audio after the metadata: lofty's splice mis-sizes an edit that runs to the end.
-        file.seek(SeekFrom::Start(start as u64))?;
-        file.write_all(&metadata)?;
-        Truncate::truncate(file, (start + metadata.len()) as u64)?;
-    } else {
-        file.splice(start as u64..end as u64, &metadata)?;
-    }
+    let mut rewritten = Vec::with_capacity(start + metadata.len() + bytes.len() - end);
+    rewritten.extend_from_slice(&bytes[..start]);
+    rewritten.extend_from_slice(&metadata);
+    rewritten.extend_from_slice(&bytes[end..]);
+    file.rewind()?;
+    file.set_len(0)?;
+    std::io::Write::write_all(file, &rewritten)?;
     file.rewind()?;
     Ok(())
 }
@@ -471,7 +413,7 @@ impl TagFile {
 
     /// Opens tags from an already-open readable handle, using `path` only to determine the
     /// container format from its extension and for diagnostics.
-    pub fn open_handle<R: Read + Seek>(path: impl AsRef<Path>, reader: &mut R) -> Result<TagFile, TagError> {
+    pub fn open_handle(path: impl AsRef<Path>, reader: &mut std::fs::File) -> Result<TagFile, TagError> {
         let path = path.as_ref().to_path_buf();
         let format = format_of(&path).ok_or_else(|| {
             TagError::Unsupported(path.extension().unwrap_or_default().to_string_lossy().into())
@@ -489,8 +431,6 @@ impl TagFile {
             apple: None,
             flac_pictures: Vec::new(),
             id3v2_on_disk: false,
-            id3v1_on_disk: false,
-            keep_id3v1_as_found: false,
         };
         match format {
             Format::Mpeg => {
@@ -498,9 +438,7 @@ impl TagFile {
                 file.set_properties(mpeg.properties().duration(), mpeg.properties().sample_rate());
                 file.take_id3(mpeg.remove_id3v2());
                 // TagLib# gives every MPEG file both ID3 tags.
-                let id3v1 = mpeg.remove_id3v1();
-                file.id3v1_on_disk = id3v1.is_some();
-                file.id3v1 = Some(id3v1.unwrap_or_default());
+                file.id3v1 = Some(mpeg.remove_id3v1().unwrap_or_default());
                 file.inner = Inner::Mpeg;
             }
             Format::Flac => {
@@ -550,7 +488,7 @@ impl TagFile {
                 file.inner = Inner::Wav;
             }
             Format::Other => {
-                let tagged = lofty::probe::Probe::new(&mut *reader).guess_file_type()?.read()?;
+                let tagged = lofty::read_from(reader)?;
                 file.set_properties(
                     tagged.properties().duration(),
                     tagged.properties().sample_rate().unwrap_or(0),
@@ -570,7 +508,7 @@ impl TagFile {
         self.id3v2 = Some(tag.map_or_else(Id3Tag::new, Id3Tag::from_lofty));
     }
 
-    fn open_ogg<R: Read + Seek>(&mut self, reader: &mut R) -> Result<(), TagError> {
+    fn open_ogg(&mut self, reader: &mut std::fs::File) -> Result<(), TagError> {
         let probe = lofty::probe::Probe::new(&mut *reader)
             .options(parse_options(false))
             .guess_file_type()?;
@@ -639,25 +577,14 @@ impl TagFile {
         self.id3v2.is_some()
     }
 
-    /// Whether a save leaves a missing ID3v1 tag missing (true) or adds a blank one as TagLib#
-    /// does (false, the default).
-    pub fn keep_id3v1_as_found(&mut self, keep: bool) {
-        self.keep_id3v1_as_found = keep;
+    /// `File.Save()`.
+    pub fn save(&mut self) -> Result<(), TagError> {
+        let mut file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        self.save_to_handle(&mut file)
     }
 
-    /// Saves onto the fixture file at this file's path. Tests only.
-    #[cfg(any(test, feature = "fixtures"))]
-    pub fn save_fixture(&mut self) -> Result<(), TagError> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&self.path)?;
-        self.save_to_handle(&mut super::save_target::FixtureTarget(file))
-    }
-
-    /// Saves this file's tags through `file`, which holds the same bytes this file was opened
-    /// from.
-    pub fn save_to_handle<F: SaveTarget>(&mut self, file: &mut F) -> Result<(), TagError> {
+    /// Saves this file's tags to an already-open read-write handle without reopening `self.path`.
+    pub fn save_to_handle(&mut self, file: &mut std::fs::File) -> Result<(), TagError> {
         file.rewind()?;
         let options = WriteOptions::new().lossy_text_encoding(true);
         match &mut self.inner {
@@ -676,7 +603,7 @@ impl TagFile {
                     }
                     None => tag_type.remove_from(file, options)?,
                 }
-                if matches!(self.inner, Inner::Mpeg) && (self.id3v1_on_disk || !self.keep_id3v1_as_found) {
+                if matches!(self.inner, Inner::Mpeg) {
                     file.rewind()?;
                     match self.id3v1.as_ref().filter(|tag| !tag.is_empty()) {
                         Some(tag) => tag.save_to(file, options)?,
@@ -702,46 +629,21 @@ impl TagFile {
                 // size of what it removed instead of to the new length. A FLAC's metadata only
                 // runs to its end when it has no audio, but then a shrinking comment would wreck
                 // it, so a byte stands in for the audio while lofty writes.
-                let Some(head) = flac_head(file)? else {
-                    // Blocks that run past the end: lofty writes onto the file itself.
-                    let stand_in = flac_metadata_reaches_end(file)?;
-                    if stand_in {
-                        file.seek(SeekFrom::End(0))?;
-                        file.write_all(&[0])?;
-                        file.rewind()?;
-                    }
-                    flac.save_to(file, options)?;
-                    if stand_in {
-                        let length = Length::len(file)?;
-                        Truncate::truncate(file, length.saturating_sub(1))?;
-                    }
-                    return Ok(());
-                };
-                // lofty keeps the old padding block as it was, so a growing comment would move
-                // the audio once for lofty and again when TagLib's padding takes the growth back.
-                // lofty and the padding pass write onto a copy of the head instead, the stand-in
-                // byte after it, and the file takes the new head in one splice: an edit the
-                // padding absorbs reads the metadata and never the audio.
-                let metadata_before = flac_metadata(&head).map(|(_, start, end)| end - start);
-                let mut copy = std::io::Cursor::new(head.clone());
-                copy.get_mut().push(0);
-                flac.save_to(&mut copy, options)?;
+                let stand_in = flac_metadata_reaches_end(file)?;
+                let metadata_before = flac_metadata(&read_all(file)?).map(|(_, start, end)| end - start);
+                if stand_in {
+                    file.seek(std::io::SeekFrom::End(0))?;
+                    std::io::Write::write_all(file, &[0])?;
+                    file.rewind()?;
+                }
+                flac.save_to(file, options)?;
+                if stand_in {
+                    let length = file.metadata()?.len();
+                    file.set_len(length.saturating_sub(1))?;
+                }
                 if let Some(before) = metadata_before {
-                    taglib_flac_padding(&mut copy, before)?;
+                    taglib_flac_padding(file, before)?;
                 }
-                let mut new_head = copy.into_inner();
-                new_head.pop();
-                if new_head != head {
-                    let old = head.len() as u64;
-                    if old == Length::len(file)? {
-                        file.rewind()?;
-                        file.write_all(&new_head)?;
-                        Truncate::truncate(file, new_head.len() as u64)?;
-                    } else {
-                        file.splice(0..old, &new_head)?;
-                    }
-                }
-                file.rewind()?;
             }
             Inner::Opus(opus) => {
                 if let Some(xiph) = &mut self.xiph {
@@ -1382,7 +1284,7 @@ mod padding_tests {
     fn retitled(path: &Path, title: &str) -> u64 {
         let mut file = TagFile::open(path).expect("opens");
         file.set_title(Some(title));
-        file.save_fixture().expect("saved");
+        file.save().expect("saved");
         std::fs::metadata(path).expect("there").len()
     }
 
@@ -1459,7 +1361,7 @@ mod padding_tests {
         let path = write(dir.path(), "song.mp3", &mp3());
         let mut file = TagFile::open(&path).expect("opens");
         file.set_composers(&["Someone".to_string()]);
-        file.save_fixture().expect("saved");
+        file.save().expect("saved");
         let first = std::fs::read(&path).expect("there");
         let tail = &first[first.len() - 128..];
         assert_eq!(&tail[..3], b"TAG");
@@ -1468,7 +1370,7 @@ mod padding_tests {
 
         let mut file = TagFile::open(&path).expect("opens");
         file.set_composers(&["Someone else".to_string()]);
-        file.save_fixture().expect("saved");
+        file.save().expect("saved");
         let second = std::fs::read(&path).expect("there");
         assert_eq!(second.len(), first.len());
         // One tag, not a second one after the first.
@@ -1484,13 +1386,11 @@ mod padding_tests {
             ("song.mp3", mp3()),
         ] {
             let path = write(dir.path(), name, &bytes);
-            let mut handle = super::super::save_target::FixtureTarget(
-                std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&path)
-                    .expect("open rw"),
-            );
+            let mut handle = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .expect("open rw");
             let mut tags = TagFile::open_handle(&path, &mut handle).expect("open handle");
             tags.set_title(Some("Handle Title"));
             tags.set_lyrics(Some("[re:Octo]\n[00:01.00]Line"));

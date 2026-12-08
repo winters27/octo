@@ -12,7 +12,6 @@ use regex::Regex;
 use octo_core::common::dotnet::{eq_ignore_case, is_null_or_white_space, to_lower_invariant};
 
 use super::apple::names;
-use super::committer::TagCommitter;
 use super::tag_file::{Format, TagError, TagFile};
 use super::tag_writer_extras::{self as extras, APPLE_MEAN, TagFields};
 
@@ -121,9 +120,9 @@ impl KeptIdentityTags {
     }
 
     /// Reads the original's identity from an already-open readable file handle.
-    pub fn read_handle<R: std::io::Read + std::io::Seek>(
+    pub fn read_handle(
         path: &Path,
-        reader: &mut R,
+        reader: &mut std::fs::File,
         navidrome_album_artist: Option<&str>,
     ) -> Option<KeptIdentity> {
         let file = TagFile::open_handle(path, reader).ok()?;
@@ -173,11 +172,22 @@ impl KeptIdentityTags {
 
     /// Overwrite the replacement's identity with the original's and remove what the original
     /// lacked. Cover, ReplayGain, lyrics, genre, ISRC, label and recording id stay.
-    pub fn apply(tags: &dyn TagCommitter, path: &Path, identity: &KeptIdentity) -> Result<(), TagError> {
-        tags.commit(path, &mut |file| {
-            Self::apply_to_file(file, identity);
-            Ok(())
-        })
+    pub fn apply(path: &Path, identity: &KeptIdentity) -> Result<(), TagError> {
+        let mut file = TagFile::open(path)?;
+        Self::apply_to_file(&mut file, identity);
+        file.save()
+    }
+
+    /// Applies `identity` and saves through an already-open read-write handle without reopening
+    /// `path`.
+    pub fn apply_handle(
+        path: &Path,
+        handle: &mut std::fs::File,
+        identity: &KeptIdentity,
+    ) -> Result<(), TagError> {
+        let mut file = TagFile::open_handle(path, handle)?;
+        Self::apply_to_file(&mut file, identity);
+        file.save_to_handle(handle)
     }
 
     /// Mutates an in-memory [`TagFile`] to carry `identity`.

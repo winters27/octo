@@ -43,7 +43,7 @@ fn tag_as_the_new_pipeline_would(path: &Path) {
     extras::set_replay_gain(&mut file, Some(-6.52), Some(0.891251), None, None);
     extras::set_release_track_id(&mut file, Some(NEW_TRACK_ID));
     extras::set_text(&mut file, TagFields::ALBUM_ID, Some(NEW_ALBUM_ID));
-    file.save_fixture().expect("saved");
+    file.save().expect("saved");
 }
 
 fn assert_the_new_tagging_survived(path: &Path) {
@@ -86,12 +86,12 @@ fn mp3_to_flac_the_replacement_reads_as_the_original() {
         extras::set_text(&mut file, TagFields::ALBUM_VERSION, Some("Original"));
         extras::set_text(&mut file, TagFields::ALBUM_ID, Some(&ALBUM_ID.to_uppercase()));
         extras::set_release_track_id(&mut file, Some(TRACK_ID));
-        file.save_fixture().expect("saved");
+        file.save().expect("saved");
     }
     let replacement = new_flac(dir.path(), "replacement");
     tag_as_the_new_pipeline_would(&replacement);
     let identity = KeptIdentityTags::read(&original, None).expect("the original reads");
-    KeptIdentityTags::apply(&crate::tags::FixtureCommitter, &replacement, &identity).expect("applied");
+    KeptIdentityTags::apply(&replacement, &identity).expect("applied");
     assert_eq!(
         (
             identity.album_id.as_deref(),
@@ -116,7 +116,7 @@ fn flac_to_flac_what_the_original_lacked_is_removed() {
         file.set_title(Some("Teardrop"));
         file.set_album(Some("Mezzanine"));
         file.set_album_artists(&strings(&["Massive Attack"]));
-        file.save_fixture().expect("saved");
+        file.save().expect("saved");
     }
     let replacement = new_flac(dir.path(), "replacement");
     tag_as_the_new_pipeline_would(&replacement);
@@ -128,10 +128,10 @@ fn flac_to_flac_what_the_original_lacked_is_removed() {
         xiph.set_field("RELEASEDATE", &["2019-01-01"]);
         xiph.set_field("YEAR", &["2019"]);
         xiph.set_field("ALBUM ARTIST", &["Someone Else"]);
-        file.save_fixture().expect("saved");
+        file.save().expect("saved");
     }
     let identity = KeptIdentityTags::read(&original, None).expect("the original reads");
-    KeptIdentityTags::apply(&crate::tags::FixtureCommitter, &replacement, &identity).expect("applied");
+    KeptIdentityTags::apply(&replacement, &identity).expect("applied");
     let after = open(&replacement);
     let fields = after.xiph.as_ref().expect("a Vorbis comment").fields.keys();
     for gone in [
@@ -160,12 +160,12 @@ fn mp3_to_flac_the_release_track_id_the_new_tagging_added_is_removed() {
         let mut file = open(&original);
         file.set_title(Some("Teardrop"));
         file.set_album(Some("Mezzanine"));
-        file.save_fixture().expect("saved");
+        file.save().expect("saved");
     }
     let replacement = new_flac(dir.path(), "replacement");
     tag_as_the_new_pipeline_would(&replacement);
     let identity = KeptIdentityTags::read(&original, None).expect("the original reads");
-    KeptIdentityTags::apply(&crate::tags::FixtureCommitter, &replacement, &identity).expect("applied");
+    KeptIdentityTags::apply(&replacement, &identity).expect("applied");
     let after = open(&replacement);
     assert_eq!(extras::read_text(&after, TagFields::RELEASE_TRACK_ID), None);
     assert_eq!(
@@ -192,12 +192,12 @@ fn m4a_to_flac_the_date_atom_counts_as_the_release_date() {
         file.set_album_artists(&strings(&["Massive Attack"]));
         file.set_year(1998);
         extras::set_text(&mut file, TagFields::ALBUM_ID, Some(ALBUM_ID));
-        file.save_fixture().expect("saved");
+        file.save().expect("saved");
     }
     let replacement = new_flac(dir.path(), "replacement");
     tag_as_the_new_pipeline_would(&replacement);
     let identity = KeptIdentityTags::read(&original, None).expect("the original reads");
-    KeptIdentityTags::apply(&crate::tags::FixtureCommitter, &replacement, &identity).expect("applied");
+    KeptIdentityTags::apply(&replacement, &identity).expect("applied");
     assert_eq!(
         (identity.release_date.as_deref(), identity.album_id.as_deref()),
         (Some("1998"), Some(ALBUM_ID))
@@ -229,7 +229,7 @@ fn no_album_artist_takes_the_name_navidrome_gave_the_album() {
             file.set_title(Some("T"));
             file.set_performers(&strings(&[artist]));
             extras::set_compilation(&mut file, compilation);
-            file.save_fixture().expect("saved");
+            file.save().expect("saved");
         }
         let identity = KeptIdentityTags::read(&original, navidrome).expect("the original reads");
         assert_eq!(
@@ -250,7 +250,7 @@ fn a_version3_album_artist_with_a_slash_stays_one_name() {
         let id3 = file.id3v2.as_mut().expect("an MP3 has an ID3v2 tag");
         id3.version = 3;
         id3.set_text_frame("TPE2", &["AC/DC"]);
-        file.save_fixture().expect("saved");
+        file.save().expect("saved");
     }
     assert_eq!(
         KeptIdentityTags::read(&original, None)
@@ -303,14 +303,20 @@ fn read_handle_and_apply_handle_preserve_pid_inputs() {
         file.set_album(Some("Mezzanine"));
         file.set_album_artists(&strings(&["Massive Attack"]));
         file.set_track(3);
-        file.save_fixture().expect("saved");
+        file.save().expect("saved");
     }
 
     let mut orig_reader = std::fs::File::open(&original).expect("open original");
     let identity =
         KeptIdentityTags::read_handle(&original, &mut orig_reader, None).expect("identity from handle");
 
-    KeptIdentityTags::apply(&crate::tags::FixtureCommitter, &replacement, &identity).expect("apply");
+    let mut rep_handle = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&replacement)
+        .expect("open replacement rw");
+    KeptIdentityTags::apply_handle(&replacement, &mut rep_handle, &identity).expect("apply handle");
+    drop(rep_handle);
 
     let mut rep_reader = std::fs::File::open(&replacement).expect("open replacement ro");
     let reread =

@@ -64,7 +64,7 @@ fn peer_flac(dir: &Path, year_only: bool) -> PathBuf {
         set("ISRC", "USUG12407311");
         set("COPYRIGHT", "2024 Grade A Productions, LLC");
     }
-    file.save_fixture().expect("saved");
+    file.save().expect("saved");
     path
 }
 
@@ -75,7 +75,7 @@ fn vorbis(path: &Path, field: &str) -> Option<String> {
 fn tidy_file(path: &Path, filed_elsewhere: bool, joins: Option<&AlbumGrouping>) -> Vec<String> {
     let mut file = open(path);
     let removed = tidy(&mut file, filed_elsewhere, joins);
-    file.save_fixture().expect("saved");
+    file.save().expect("saved");
     removed
 }
 
@@ -221,7 +221,7 @@ fn filed_elsewhere_mp3_loses_the_other_releases_frames() {
             ] {
                 id3.set_user_text(description, &[value.to_string()], true);
             }
-            file.save_fixture().expect("saved");
+            file.save().expect("saved");
         }
 
         tidy_file(&path, true, None);
@@ -256,7 +256,7 @@ fn filed_elsewhere_mp4_loses_the_other_releases_freeform_atoms() {
         apple.set_dash_box(APPLE_MEAN, "BARCODE", Some("0602475682233"));
         apple.set_dash_box(APPLE_MEAN, "LABEL", Some("Interscope"));
         apple.set_dash_box(APPLE_MEAN, "ISRC", Some("USUG12407311"));
-        file.save_fixture().expect("saved");
+        file.save().expect("saved");
     }
 
     tidy_file(&path, true, None);
@@ -284,7 +284,7 @@ fn a_label_octo_wrote_is_the_only_label() {
         extras::set_text(&mut file, TagFields::BARCODE, Some("195497822577"));
         drop_other_names(&mut file, TagFields::LABEL);
         drop_other_names(&mut file, TagFields::BARCODE);
-        file.save_fixture().expect("saved");
+        file.save().expect("saved");
     }
 
     let view = KeptIdentityTags::navidrome_view(&open(&path));
@@ -307,7 +307,7 @@ fn a_label_octo_wrote_on_id3_leaves_no_txxx_label_beside_it() {
         extras::set_multi(&mut file, TagFields::RELEASE_TYPE, &["album".to_string()]);
         drop_other_names(&mut file, TagFields::LABEL);
         drop_other_names(&mut file, TagFields::RELEASE_TYPE);
-        file.save_fixture().expect("saved");
+        file.save().expect("saved");
     }
 
     let after = open(&path);
@@ -333,7 +333,7 @@ fn totals_under_their_second_name_go_once_octo_wrote_them() {
         file.set_track_count(11);
         file.set_disc_count(1);
         drop_other_totals(&mut file);
-        file.save_fixture().expect("saved");
+        file.save().expect("saved");
     }
 
     assert_eq!(vorbis(&path, "TRACKTOTAL").as_deref(), Some("11"));
@@ -353,7 +353,7 @@ fn advisory_lands_where_the_library_server_reads_it() {
         {
             let mut file = open(&path);
             extras::set_advisory(&mut file, Some(value));
-            file.save_fixture().expect("saved");
+            file.save().expect("saved");
         }
 
         let after = open(&path);
@@ -375,7 +375,7 @@ fn advisory_out_of_range_or_unknown_leaves_the_file_alone() {
         extras::set_advisory(&mut file, Some(1));
         extras::set_advisory(&mut file, None);
         extras::set_advisory(&mut file, Some(7));
-        file.save_fixture().expect("saved");
+        file.save().expect("saved");
     }
     assert_eq!(vorbis(&path, "ITUNESADVISORY").as_deref(), Some("1"));
 }
@@ -392,7 +392,7 @@ fn advisory_on_mp4_is_the_one_byte_rating_atom() {
             .expect("an item list")
             .set_dash_box(APPLE_MEAN, "ITUNESADVISORY", Some("2"));
         extras::set_advisory(&mut file, Some(1));
-        file.save_fixture().expect("saved");
+        file.save().expect("saved");
     }
 
     let after = open(&path);
@@ -428,12 +428,12 @@ fn clear_advisory_takes_it_out_of_every_frame() {
             if let Some(apple) = file.apple.as_mut() {
                 apple.set_dash_box(APPLE_MEAN, "ITUNESADVISORY", Some("1"));
             }
-            file.save_fixture().expect("saved");
+            file.save().expect("saved");
         }
         {
             let mut file = open(&path);
             extras::clear_advisory(&mut file);
-            file.save_fixture().expect("saved");
+            file.save().expect("saved");
         }
 
         let after = open(&path);
@@ -465,7 +465,7 @@ fn a_tidy_reports_each_name_once() {
         id3.set_user_text("musicbrainz album id", &[PEER_ALBUM_ID.to_string()], true);
         id3.set_text_frame("TDRL", &["2024-11-29"]);
         id3.set_text_frame("TPUB", &["Interscope"]);
-        file.save_fixture().expect("saved");
+        file.save().expect("saved");
     }
     assert_eq!(tidy_file(&path, false, None), ["MusicBrainz Album Id", "TDRL"]);
     assert_eq!(tidy_file(&path, true, None), ["TPUB"]);
