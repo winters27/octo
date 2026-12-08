@@ -706,9 +706,10 @@ impl SoulseekDownloadService {
         // While a person's choice of the song's version stands, the download takes the video its
         // own gates heard (another person's heart keeps what that person heard), then the chosen
         // video, and never a searched or another pinned video.
-        let chosen: Option<Vec<String>> = {
+        let (chosen, chosen_imported): (Option<Vec<String>>, bool) = {
             let snapshot = routing.snapshot();
-            self.id_registry.pin_guarded(&snapshot).then(|| {
+            let imported = matches!(self.id_registry.pick_for(&snapshot), PickState::Imported);
+            let chosen = self.id_registry.pin_guarded(&snapshot).then(|| {
                 let heard = download
                     .gates
                     .iter()
@@ -722,7 +723,8 @@ impl SoulseekDownloadService {
                     }
                 }
                 order
-            })
+            });
+            (chosen, imported)
         };
         /// How many videos one download tries before it gives up.
         const MAX_VIDEOS: usize = 3;
@@ -1135,10 +1137,7 @@ impl SoulseekDownloadService {
             return Ok(path);
         }
         if chosen.is_some() {
-            let msg = if matches!(
-                self.id_registry.pick_for(&routing.snapshot()),
-                PickState::Imported
-            ) {
+            let msg = if chosen_imported {
                 "The video from this playlist could not be fetched from YouTube, so no other copy was tried"
             } else {
                 "The version chosen for this song could not be fetched from YouTube"
