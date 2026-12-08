@@ -3,6 +3,7 @@
 
 pub mod error;
 pub mod now_playing;
+pub mod rule_fns;
 pub mod smart;
 pub mod store;
 
@@ -23,6 +24,7 @@ pub use smart::{
     DEFAULT_SMART_LIMIT, MAX_SMART_LIMIT, SmartPlaylistRules, SmartRule, evaluate_smart_playlist,
     validate_rules,
 };
+pub use store::{AnnotationVersion, PlaylistSummary, PlaylistVersion};
 pub use store::{
     BindExternalOutcome, BookmarkRecord, ExternalTrackRecord, HybridProgress, InternetRadioRecord, ItemType,
     MigrationJobItemError, MigrationJobRecord, PendingFavoriteRecord, PlayQueueRecord, PlayerCapRecord,
@@ -35,6 +37,8 @@ pub struct UserDataService {
     store: UserDataStore,
     now_playing: NowPlayingRegistry,
     clock: Clock,
+    /// One snapshot per person, kept while that person's annotation version holds.
+    ann_caches: parking_lot::Mutex<HashMap<String, (AnnotationVersion, Arc<rule_fns::AnnCache>)>>,
 }
 
 impl UserDataService {
@@ -45,6 +49,7 @@ impl UserDataService {
             store: UserDataStore::new(config_dir),
             now_playing: NowPlayingRegistry::new(),
             clock,
+            ann_caches: parking_lot::Mutex::new(HashMap::new()),
         })
     }
 
@@ -60,6 +65,68 @@ impl UserDataService {
         &self.now_playing
     }
 
+    /// The store itself, for Octo's own workers (the carry worker, `OwnLibraryApi`).
+    pub fn store(&self) -> &UserDataStore {
+        &self.store
+    }
+
+    pub fn annotation_version(&self, username: &str) -> AnnotationVersion {
+        self.store.annotation_version(username)
+    }
+
+    pub fn playlist_version(&self) -> PlaylistVersion {
+        self.store.playlist_version()
+    }
+
+    /// Moves `username`'s annotation version on after a write that went around the service
+    /// (the carry worker writes through the raw store).
+    pub fn annotation_changed(&self, username: &str) {
+        self.store.annotation_changed(username);
+    }
+
+    /// Moves the playlist version on after a write that went around the service.
+    pub fn playlists_changed(&self) {
+        self.store.playlists_changed();
+    }
+
+    /// `username`'s annotations as one snapshot for `octo_ann`, read again only after one of
+    /// that person's annotation rows changed. Another person's writes never evict it.
+    pub async fn ann_cache(&self, username: &str) -> Result<Arc<rule_fns::AnnCache>, UserDataError> {
+        const KEPT: usize = 16;
+        let key = username.trim().to_ascii_lowercase();
+        let version = self.store.annotation_version(username);
+        if let Some((held, cache)) = self.ann_caches.lock().get(&key)
+            && *held == version
+        {
+            return Ok(Arc::clone(cache));
+        }
+        let mut cache = rule_fns::AnnCache::default();
+        for (kind, row) in self.store.annotations_for_user(username).await? {
+            let item = rule_fns::AnnRow {
+                starred: row.starred,
+                starred_utc: row.starred_utc,
+                rating: i64::from(row.rating),
+                play_count: row.play_count,
+                last_played_utc: row.last_played_utc,
+            };
+            let items = match kind {
+                ItemType::Song => &mut cache.songs,
+                ItemType::Album => &mut cache.albums,
+                ItemType::Artist => &mut cache.artists,
+            };
+            items.insert(row.item_id, item);
+        }
+        let cache = Arc::new(cache);
+        let mut caches = self.ann_caches.lock();
+        if caches.len() >= KEPT && !caches.contains_key(&key) {
+            caches.clear();
+        }
+        // Kept under the version read before the load: a write during the load moves the
+        // version on, so the next call reads again.
+        caches.insert(key, (version, Arc::clone(&cache)));
+        Ok(cache)
+    }
+
     pub fn now_utc(&self) -> DateTime<Utc> {
         self.clock.now()
     }
@@ -68,7 +135,7 @@ impl UserDataService {
         format_utc(self.clock.now())
     }
 
-    /// Eagerly opens `userdata.db` (called on startup when `Server:Mode` is `Octo`).
+    /// Eagerly opens `userdata.db` (called on startup in both modes).
     pub async fn open_store(&self) -> Result<(), UserDataError> {
         self.store.ensure_open().await.map(|_| ())
     }

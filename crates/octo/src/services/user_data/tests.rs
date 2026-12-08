@@ -362,3 +362,371 @@ async fn share_expiry_and_backup_restore_round_trip_preserve_userdata() {
     assert_eq!(restored_pl.song_ids, vec!["song-abc".to_string()]);
     restored.close().await;
 }
+
+fn rules_conn() -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open_in_memory().expect("opens");
+    rule_fns::reader_init(&conn).expect("the functions register");
+    conn
+}
+
+fn ann_of(
+    conn: &rusqlite::Connection,
+    kind: &str,
+    id: &str,
+    field: &str,
+) -> rusqlite::Result<rusqlite::types::Value> {
+    conn.query_row("SELECT octo_ann(?1, ?2, ?3)", [kind, id, field], |row| row.get(0))
+}
+
+#[test]
+fn rule_octo_fold_matches_trim_and_unicode_lower_case() {
+    let conn = rules_conn();
+    for text in [
+        "İstanbul",
+        "ΣΊΣΥΦΟΣ",
+        "Ｆｕｌｌ Ｍｏｏｎ",
+        "BEYONCÉ",
+        "ÆON",
+        "  Trim Me  ",
+        "100% Pure",
+        "snake_case",
+        "back\\slash",
+    ] {
+        let folded: String = conn
+            .query_row("SELECT octo_fold(?1)", [text], |row| row.get(0))
+            .expect("folds");
+        assert_eq!(folded, text.trim().to_lowercase(), "{text}");
+    }
+    let null: Option<String> = conn
+        .query_row("SELECT octo_fold(NULL)", [], |row| row.get(0))
+        .expect("folds null");
+    assert_eq!(null, None);
+}
+
+#[test]
+fn rule_octo_ann_reads_the_scope_and_a_missing_item_is_zero() {
+    let conn = rules_conn();
+    let mut cache = rule_fns::AnnCache::default();
+    cache.songs.insert(
+        "s1".to_string(),
+        rule_fns::AnnRow {
+            starred: true,
+            starred_utc: Some("2026-12-07T10:00:00Z".to_string()),
+            rating: 4,
+            play_count: 12,
+            last_played_utc: None,
+        },
+    );
+    let scope = rule_fns::AnnScope::set(Arc::new(cache));
+    use rusqlite::types::Value;
+    assert_eq!(
+        ann_of(&conn, "song", "s1", "rating").expect("reads"),
+        Value::Integer(4)
+    );
+    assert_eq!(
+        ann_of(&conn, "song", "s1", "starred").expect("reads"),
+        Value::Integer(1)
+    );
+    assert_eq!(
+        ann_of(&conn, "song", "s1", "play_count").expect("reads"),
+        Value::Integer(12)
+    );
+    assert_eq!(
+        ann_of(&conn, "song", "s1", "last_played_utc").expect("reads"),
+        Value::Null
+    );
+    assert_eq!(
+        ann_of(&conn, "song", "s2", "rating").expect("reads"),
+        Value::Integer(0)
+    );
+    assert_eq!(
+        ann_of(&conn, "album", "s1", "starred").expect("reads"),
+        Value::Integer(0)
+    );
+    assert!(ann_of(&conn, "song", "s1", "hue").is_err());
+    drop(scope);
+}
+
+#[test]
+fn rule_octo_ann_outside_a_scope_fails_with_its_words() {
+    let conn = rules_conn();
+    let scope = rule_fns::AnnScope::set(Arc::new(rule_fns::AnnCache::default()));
+    assert!(ann_of(&conn, "song", "s1", "rating").is_ok());
+    drop(scope);
+    let error = ann_of(&conn, "song", "s1", "rating").expect_err("no scope");
+    assert!(
+        error.to_string().contains(rule_fns::OUTSIDE_A_RULES_READ),
+        "{error}"
+    );
+    let other = std::thread::spawn(|| {
+        let conn = rules_conn();
+        ann_of(&conn, "song", "s1", "rating").map(|_| ())
+    })
+    .join()
+    .expect("the thread ends");
+    assert!(other.is_err(), "a scope on one thread is never seen on another");
+}
+
+#[test]
+fn rule_functions_refuse_views_and_triggers() {
+    let conn = rules_conn();
+    conn.execute_batch(
+        "CREATE TABLE t (name TEXT); CREATE VIEW v AS SELECT octo_fold(name) AS folded FROM t;",
+    )
+    .expect("the view is created");
+    conn.execute("INSERT INTO t (name) VALUES ('A')", [])
+        .expect("a row");
+    let error = conn
+        .query_row("SELECT folded FROM v", [], |row| row.get::<_, String>(0))
+        .expect_err("a view may not call it");
+    assert!(error.to_string().contains("unsafe use of octo_fold"), "{error}");
+}
+
+#[tokio::test]
+async fn v3_adds_the_indexes_and_carry_log() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let svc = UserDataService::new(dir.path(), Clock::system());
+    svc.open_store().await.expect("opens");
+    let store = svc.live_store().expect("open");
+    let names: Vec<String> = store
+        .read(|conn| {
+            let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type IN ('index', 'table')")?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+        .expect("reads");
+    for name in [
+        "idx_annotation_rating",
+        "idx_annotation_play_count",
+        "idx_annotation_last_played",
+        "idx_annotation_starred",
+        "idx_scrobble_history_song",
+        "idx_playlist_track_song",
+        "idx_external_track_bound_song",
+        "idx_annotation_item",
+        "idx_bookmark_song",
+        "carry_log",
+    ] {
+        assert!(names.iter().any(|n| n == name), "{name} is missing");
+    }
+    assert_eq!(USERDATA_SCHEMA.version, 3);
+}
+
+#[tokio::test]
+async fn v3_every_persons_row_for_one_id_is_a_search() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let svc = UserDataService::new(dir.path(), Clock::system());
+    svc.open_store().await.expect("opens");
+    let store = svc.live_store().expect("open");
+    let plans: Vec<String> = store
+        .read(|conn| {
+            let mut found = Vec::new();
+            for sql in [
+                "SELECT username FROM annotation WHERE item_type = 'song' AND item_id = 'x'",
+                "SELECT username FROM bookmark WHERE song_id = 'x'",
+            ] {
+                let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                let detail = stmt
+                    .query_map([], |row| row.get::<_, String>(3))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+                    .join("\n");
+                found.push(detail);
+            }
+            Ok(found)
+        })
+        .await
+        .expect("plans");
+    assert!(
+        plans[0].contains("idx_annotation_item"),
+        "annotation by id: {}",
+        plans[0]
+    );
+    assert!(
+        plans[1].contains("idx_bookmark_song"),
+        "bookmark by song: {}",
+        plans[1]
+    );
+    for plan in &plans {
+        assert!(plan.contains("SEARCH"), "a lookup by id scans the table: {plan}");
+    }
+}
+
+#[tokio::test]
+async fn versions_move_through_the_service_for_writes_made_around_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let svc = UserDataService::new(dir.path(), Clock::system());
+    let alice = svc.annotation_version("alice");
+    let bob = svc.annotation_version("bob");
+    let lists = svc.playlist_version();
+    svc.annotation_changed("Alice");
+    assert_ne!(svc.annotation_version("alice"), alice, "the service bumps alice");
+    assert_eq!(svc.annotation_version("bob"), bob, "bob's version stays");
+    assert_eq!(svc.playlist_version(), lists);
+    svc.playlists_changed();
+    assert_ne!(svc.playlist_version(), lists);
+}
+
+#[tokio::test]
+async fn versions_move_only_for_the_person_whose_rows_changed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let svc = UserDataService::new(dir.path(), Clock::system());
+    let alice = svc.annotation_version("alice");
+    let lists = svc.playlist_version();
+    svc.store()
+        .set_rating("bob", ItemType::Song, "s1", 3)
+        .await
+        .expect("bob rates");
+    assert_eq!(
+        svc.annotation_version("alice"),
+        alice,
+        "bob's rating leaves alice's version"
+    );
+    assert_ne!(svc.annotation_version("BOB"), svc.annotation_version("carol"));
+    svc.store()
+        .set_starred(
+            "Alice",
+            &[(ItemType::Song, "s1".to_string())],
+            true,
+            "2026-12-07T10:00:00Z",
+        )
+        .await
+        .expect("alice stars");
+    assert_ne!(svc.annotation_version("alice"), alice);
+    assert_eq!(svc.playlist_version(), lists, "annotation writes leave playlists");
+    svc.store()
+        .create_playlist_for("alice", "Road", "", "2026-12-07T10:00:00Z")
+        .await
+        .expect("a playlist");
+    assert_ne!(svc.playlist_version(), lists);
+}
+
+#[tokio::test]
+async fn versions_keep_a_snapshot_until_its_person_changes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let svc = UserDataService::new(dir.path(), Clock::system());
+    svc.store()
+        .set_rating("alice", ItemType::Song, "s1", 5)
+        .await
+        .expect("alice rates");
+    let first = svc.ann_cache("alice").await.expect("loads");
+    assert_eq!(first.songs.get("s1").map(|row| row.rating), Some(5));
+    svc.store()
+        .set_rating("bob", ItemType::Song, "s1", 1)
+        .await
+        .expect("bob rates");
+    let again = svc.ann_cache("alice").await.expect("loads");
+    assert!(Arc::ptr_eq(&first, &again), "bob's write keeps alice's snapshot");
+    svc.store()
+        .set_rating("alice", ItemType::Song, "s1", 2)
+        .await
+        .expect("alice rates again");
+    let fresh = svc.ann_cache("alice").await.expect("loads");
+    assert!(!Arc::ptr_eq(&first, &fresh));
+    assert_eq!(fresh.songs.get("s1").map(|row| row.rating), Some(2));
+}
+
+#[tokio::test]
+async fn playlist_positions_remove_and_move_in_one_write() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let svc = UserDataService::new(dir.path(), Clock::system());
+    let store = svc.store();
+    let list = store
+        .create_playlist_for("alice", "Mix", "", "2026-12-07T10:00:00Z")
+        .await
+        .expect("a playlist");
+    let ids = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    assert!(
+        store
+            .append_playlist_tracks(&list.id, ids(&["a", "b", "c", "d", "e"]), "2026-12-07T10:00:01Z")
+            .await
+            .expect("adds")
+    );
+    assert!(
+        store
+            .remove_playlist_positions(&list.id, &[1, 3], "t")
+            .await
+            .expect("removes")
+    );
+    assert_eq!(
+        store.playlist_entries(&list.id).await.expect("reads"),
+        Some(ids(&["a", "c", "e"]))
+    );
+    assert!(
+        store
+            .move_playlist_track(&list.id, 0, 3, "t")
+            .await
+            .expect("moves")
+    );
+    assert_eq!(
+        store.playlist_entries(&list.id).await.expect("reads"),
+        Some(ids(&["c", "e", "a"]))
+    );
+    assert!(
+        store
+            .move_playlist_track(&list.id, 2, 0, "t")
+            .await
+            .expect("moves")
+    );
+    assert_eq!(
+        store.playlist_entries(&list.id).await.expect("reads"),
+        Some(ids(&["a", "c", "e"]))
+    );
+    assert!(
+        !store
+            .remove_playlist_positions(&list.id, &[9], "t")
+            .await
+            .expect("refuses")
+    );
+    assert_eq!(
+        store.playlist_entries(&list.id).await.expect("reads"),
+        Some(ids(&["a", "c", "e"]))
+    );
+    let all = store.list_all_playlists().await.expect("lists");
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].song_count, 3);
+    assert!(!all[0].smart);
+}
+
+#[tokio::test]
+async fn playlist_positions_leave_a_smart_playlist_as_its_rules_make_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let svc = UserDataService::new(dir.path(), Clock::system());
+    let store = svc.store();
+    let smart = store
+        .create_smart_playlist(
+            "alice",
+            "Loved",
+            "",
+            false,
+            &SmartPlaylistRules::default(),
+            "2026-12-07T10:00:00Z",
+        )
+        .await
+        .expect("a smart playlist");
+    let ids = vec!["a".to_string(), "b".to_string()];
+    assert!(
+        !store
+            .append_playlist_tracks(&smart.id, ids, "t")
+            .await
+            .expect("refuses")
+    );
+    assert!(
+        !store
+            .remove_playlist_positions(&smart.id, &[0], "t")
+            .await
+            .expect("refuses")
+    );
+    assert!(
+        !store
+            .move_playlist_track(&smart.id, 0, 1, "t")
+            .await
+            .expect("refuses")
+    );
+    assert_eq!(
+        store.playlist_entries(&smart.id).await.expect("reads"),
+        Some(Vec::new())
+    );
+}

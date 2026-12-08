@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use octo_store::{Migration, Schema, Store, StoreError};
@@ -170,10 +171,33 @@ const MIGRATIONS: &[Migration] = &[
         CREATE INDEX idx_migration_item_error_job ON migration_item_error(job_id);
     ",
     },
+    Migration {
+        to_version: 3,
+        sql: "
+        CREATE INDEX idx_annotation_rating ON annotation(username, item_type, rating, item_id);
+        CREATE INDEX idx_annotation_play_count ON annotation(username, item_type, play_count, item_id);
+        CREATE INDEX idx_annotation_last_played ON annotation(username, item_type, last_played_utc, item_id);
+        CREATE INDEX idx_annotation_starred ON annotation(username, item_type, starred, item_id);
+        CREATE INDEX idx_scrobble_history_song ON scrobble_history(song_id);
+        CREATE INDEX idx_playlist_track_song ON playlist_track(song_id);
+        CREATE INDEX idx_external_track_bound_song ON external_track(bound_song_id);
+        CREATE INDEX idx_annotation_item ON annotation(item_type, item_id);
+        CREATE INDEX idx_bookmark_song ON bookmark(song_id);
+
+        CREATE TABLE carry_log (
+            seq INTEGER NOT NULL,
+            user TEXT NOT NULL,
+            item_type TEXT NOT NULL,
+            old_row TEXT,
+            new_row TEXT,
+            PRIMARY KEY (seq, user, item_type)
+        ) STRICT;
+    ",
+    },
 ];
 
 pub const USERDATA_SCHEMA: Schema = Schema {
-    version: 2,
+    version: 3,
     min_reader_version: 1,
     migrations: MIGRATIONS,
 };
@@ -319,11 +343,92 @@ pub struct UpdatePlaylistPatch {
     pub remove_indexes: Vec<usize>,
 }
 
+/// What one person's cached annotations were read at: the process, the count of changes that
+/// touched everyone, and this person's own count. Equal versions mean equal annotation rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AnnotationVersion {
+    pub boot: u64,
+    pub all: u64,
+    pub user: u64,
+}
+
+/// What a read that uses playlists was made at: the process and the count of playlist writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PlaylistVersion {
+    pub boot: u64,
+    pub count: u64,
+}
+
+/// A playlist as every-owner lists show it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaylistSummary {
+    pub id: String,
+    pub owner: String,
+    pub name: String,
+    pub comment: String,
+    pub public: bool,
+    pub smart: bool,
+    pub song_count: i64,
+    pub updated_utc: String,
+}
+
+/// Change counts kept in memory for the life of the process.
+struct Versions {
+    boot: u64,
+    all: AtomicU64,
+    playlists: AtomicU64,
+    users: Mutex<HashMap<String, u64>>,
+}
+
+impl Versions {
+    fn new() -> Versions {
+        Versions {
+            boot: rand::random::<u64>(),
+            all: AtomicU64::new(0),
+            playlists: AtomicU64::new(0),
+            users: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The key a person's count is kept under: the `annotation.username` collation (`NOCASE`
+    /// folds ASCII only).
+    fn key(username: &str) -> String {
+        username.trim().to_ascii_lowercase()
+    }
+
+    fn bump_user(&self, username: &str) {
+        *self.users.lock().entry(Self::key(username)).or_insert(0) += 1;
+    }
+}
+
+/// Bumps when dropped, so the bump lands after the write the function made.
+struct AfterWrite<'a> {
+    versions: &'a Versions,
+    user: Option<String>,
+    everyone: bool,
+    playlists: bool,
+}
+
+impl Drop for AfterWrite<'_> {
+    fn drop(&mut self) {
+        if let Some(user) = &self.user {
+            self.versions.bump_user(user);
+        }
+        if self.everyone {
+            self.versions.all.fetch_add(1, Ordering::SeqCst);
+        }
+        if self.playlists {
+            self.versions.playlists.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
 /// Lazy `octo_store::Store` handle for `<config_dir>/userdata.db`.
 pub struct UserDataStore {
     db_path: PathBuf,
     live: RwLock<Option<Store>>,
     open_lock: Mutex<()>,
+    versions: Versions,
 }
 
 impl UserDataStore {
@@ -334,6 +439,7 @@ impl UserDataStore {
             db_path: config_dir.join(USERDATA_DB),
             live: RwLock::new(None),
             open_lock: Mutex::new(()),
+            versions: Versions::new(),
         }
     }
 
@@ -383,6 +489,113 @@ impl UserDataStore {
         }
     }
 
+    /// The version of `username`'s annotation rows.
+    pub fn annotation_version(&self, username: &str) -> AnnotationVersion {
+        AnnotationVersion {
+            boot: self.versions.boot,
+            all: self.versions.all.load(Ordering::SeqCst),
+            user: self
+                .versions
+                .users
+                .lock()
+                .get(&Versions::key(username))
+                .copied()
+                .unwrap_or(0),
+        }
+    }
+
+    /// The version of every playlist and playlist entry.
+    pub fn playlist_version(&self) -> PlaylistVersion {
+        PlaylistVersion {
+            boot: self.versions.boot,
+            count: self.versions.playlists.load(Ordering::SeqCst),
+        }
+    }
+
+    /// Call after a write outside this store changed `username`'s annotation rows.
+    pub fn annotation_changed(&self, username: &str) {
+        self.versions.bump_user(username);
+    }
+
+    /// Call after a write outside this store changed annotation rows of people it did not name.
+    pub fn annotations_changed_for_everyone(&self) {
+        self.versions.all.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Call after a write outside this store changed a playlist or its entries.
+    pub fn playlists_changed(&self) {
+        self.versions.playlists.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn after_user(&self, username: &str) -> AfterWrite<'_> {
+        AfterWrite {
+            versions: &self.versions,
+            user: Some(username.to_string()),
+            everyone: false,
+            playlists: false,
+        }
+    }
+
+    fn after_everyone(&self, playlists: bool) -> AfterWrite<'_> {
+        AfterWrite {
+            versions: &self.versions,
+            user: None,
+            everyone: true,
+            playlists,
+        }
+    }
+
+    fn after_playlists(&self) -> AfterWrite<'_> {
+        AfterWrite {
+            versions: &self.versions,
+            user: None,
+            everyone: false,
+            playlists: true,
+        }
+    }
+
+    /// Every annotation row of `username`, for a rules read's snapshot.
+    pub async fn annotations_for_user(
+        &self,
+        username: &str,
+    ) -> Result<Vec<(ItemType, UserAnnotation)>, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(Vec::new());
+        }
+        let store = self.ensure_open().await?;
+        let username = username.trim().to_string();
+        let rows = store
+            .read(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT item_type, item_id, starred, starred_utc, rating, play_count, last_played_utc
+                     FROM annotation WHERE username = ?1",
+                )?;
+                let rows = stmt
+                    .query_map([&username], |row| {
+                        let kind = match row.get::<_, String>(0)?.as_str() {
+                            "album" => ItemType::Album,
+                            "artist" => ItemType::Artist,
+                            _ => ItemType::Song,
+                        };
+                        Ok((
+                            kind,
+                            UserAnnotation {
+                                item_id: row.get(1)?,
+                                starred: row.get::<_, i64>(2)? != 0,
+                                starred_utc: row.get(3)?,
+                                rating: row.get(4)?,
+                                play_count: row.get(5)?,
+                                last_played_utc: row.get(6)?,
+                            },
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await?;
+        Ok(rows)
+    }
+
     // -------------------------------------------------------------------------
     // Annotations: stars, ratings, play counts, scrobbles
     // -------------------------------------------------------------------------
@@ -395,6 +608,7 @@ impl UserDataStore {
         starred: bool,
         now_utc: &str,
     ) -> Result<(), UserDataError> {
+        let _changed = self.after_user(username);
         if items.is_empty() {
             return Ok(());
         }
@@ -441,6 +655,7 @@ impl UserDataStore {
         item_id: &str,
         rating: i32,
     ) -> Result<(), UserDataError> {
+        let _changed = self.after_user(username);
         if !(0..=5).contains(&rating) {
             return Err(UserDataError::InvalidInput(
                 "Rating must be between 0 and 5.".to_string(),
@@ -475,6 +690,7 @@ impl UserDataStore {
         artist_id: Option<&str>,
         played_utc: &str,
     ) -> Result<(), UserDataError> {
+        let _changed = self.after_user(username);
         let store = self.ensure_open().await?;
         let username = username.trim().to_string();
         let song_id = song_id.to_string();
@@ -510,6 +726,7 @@ impl UserDataStore {
         item_type: ItemType,
         annotations: &[UserAnnotation],
     ) -> Result<usize, UserDataError> {
+        let _changed = self.after_user(username);
         if annotations.is_empty() {
             return Ok(0);
         }
@@ -693,6 +910,7 @@ impl UserDataStore {
     /// Merges earlier `starred_utc`, higher `rating`, summed `play_count`, and later
     /// `last_played_utc` onto `to_id`, then removes the superseded `from_id` row.
     pub async fn carry_over_album_moved(&self, library_store: &Store) -> Result<usize, UserDataError> {
+        let _changed = self.after_everyone(false);
         if !self.exists_or_open() {
             return Ok(0);
         }
@@ -885,6 +1103,231 @@ impl UserDataStore {
         Ok(list)
     }
 
+    /// Every playlist of every owner, with its owner, smart flag and entry count.
+    pub async fn list_all_playlists(&self) -> Result<Vec<PlaylistSummary>, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(Vec::new());
+        }
+        let store = self.ensure_open().await?;
+        let list = store
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT p.id, p.owner, p.name, p.comment, p.public,
+                            p.rules_json IS NOT NULL AND TRIM(p.rules_json) != '',
+                            (SELECT count(*) FROM playlist_track t WHERE t.playlist_id = p.id),
+                            p.updated_utc
+                     FROM playlist p
+                     ORDER BY p.owner COLLATE NOCASE, LOWER(p.name), p.id",
+                )?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok(PlaylistSummary {
+                            id: row.get(0)?,
+                            owner: row.get(1)?,
+                            name: row.get(2)?,
+                            comment: row.get(3)?,
+                            public: row.get::<_, i64>(4)? != 0,
+                            smart: row.get::<_, i64>(5)? != 0,
+                            song_count: row.get(6)?,
+                            updated_utc: row.get(7)?,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await?;
+        Ok(list)
+    }
+
+    /// A new, empty, private manual playlist owned by `owner`.
+    pub async fn create_playlist_for(
+        &self,
+        owner: &str,
+        name: &str,
+        comment: &str,
+        now_utc: &str,
+    ) -> Result<PlaylistRecord, UserDataError> {
+        self.create_manual_playlist(owner, name, comment, false, Vec::new(), now_utc)
+            .await
+    }
+
+    /// Gives a playlist to `owner`. False when there is no such playlist.
+    pub async fn set_playlist_owner(
+        &self,
+        id: &str,
+        owner: &str,
+        now_utc: &str,
+    ) -> Result<bool, UserDataError> {
+        let _changed = self.after_playlists();
+        let store = self.ensure_open().await?;
+        let (id, owner, now) = (id.to_string(), owner.trim().to_string(), now_utc.to_string());
+        let changed = store
+            .write(move |tx| {
+                Ok(tx.execute(
+                    "UPDATE playlist SET owner = ?2, updated_utc = ?3 WHERE id = ?1",
+                    params![id, owner, now],
+                )? > 0)
+            })
+            .await?;
+        Ok(changed)
+    }
+
+    /// A playlist's song ids in order, or None when there is no such playlist.
+    pub async fn playlist_entries(&self, id: &str) -> Result<Option<Vec<String>>, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(None);
+        }
+        let store = self.ensure_open().await?;
+        let id = id.to_string();
+        let found = store
+            .read(move |conn| {
+                let known = conn
+                    .query_row("SELECT 1 FROM playlist WHERE id = ?1", [&id], |_| Ok(()))
+                    .optional()?
+                    .is_some();
+                if !known {
+                    return Ok(None);
+                }
+                Ok(Some(load_playlist_track_ids(conn, &id)?))
+            })
+            .await?;
+        Ok(found)
+    }
+
+    /// Adds songs at the end of a manual playlist. False when there is no such manual playlist (a
+    /// smart playlist's songs come from its rules and are never added by hand).
+    pub async fn append_playlist_tracks(
+        &self,
+        id: &str,
+        song_ids: Vec<String>,
+        now_utc: &str,
+    ) -> Result<bool, UserDataError> {
+        let _changed = self.after_playlists();
+        let store = self.ensure_open().await?;
+        let (id, now) = (id.to_string(), now_utc.to_string());
+        let changed = store
+            .write(move |tx| {
+                let Some(next) = tx
+                    .query_row(
+                        "SELECT (SELECT coalesce(max(position) + 1, 0) FROM playlist_track WHERE playlist_id = ?1)
+                         FROM playlist
+                         WHERE id = ?1 AND (rules_json IS NULL OR TRIM(rules_json) = '')",
+                        [&id],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .optional()?
+                else {
+                    return Ok(false);
+                };
+                for (offset, song_id) in song_ids.iter().enumerate() {
+                    tx.execute(
+                        "INSERT INTO playlist_track (playlist_id, position, song_id, added_utc)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![id, next + offset as i64, song_id, now],
+                    )?;
+                }
+                tx.execute("UPDATE playlist SET updated_utc = ?2 WHERE id = ?1", params![id, now])?;
+                Ok(true)
+            })
+            .await?;
+        Ok(changed)
+    }
+
+    /// Removes the entries at `positions` (0-based) in one write and closes the gaps. False when
+    /// there is no such playlist or a position is past its end (then nothing changes).
+    pub async fn remove_playlist_positions(
+        &self,
+        id: &str,
+        positions: &[usize],
+        now_utc: &str,
+    ) -> Result<bool, UserDataError> {
+        let _changed = self.after_playlists();
+        let store = self.ensure_open().await?;
+        let (id, now) = (id.to_string(), now_utc.to_string());
+        let drop: std::collections::BTreeSet<usize> = positions.iter().copied().collect();
+        let changed = store
+            .write(move |tx| {
+                let Some(mut entries) = playlist_rows(tx, &id)? else {
+                    return Ok(false);
+                };
+                if drop.iter().any(|position| *position >= entries.len()) {
+                    return Ok(false);
+                }
+                let mut index = 0usize;
+                entries.retain(|_| {
+                    let keep = !drop.contains(&index);
+                    index += 1;
+                    keep
+                });
+                rewrite_playlist_rows(tx, &id, &entries, &now)?;
+                Ok(true)
+            })
+            .await?;
+        Ok(changed)
+    }
+
+    /// Moves the entry at `from` so it sits before the entry now at `before` (both 0-based;
+    /// `before` equal to the length moves it to the end), every entry between shifting by one.
+    pub async fn move_playlist_track(
+        &self,
+        id: &str,
+        from: usize,
+        before: usize,
+        now_utc: &str,
+    ) -> Result<bool, UserDataError> {
+        let _changed = self.after_playlists();
+        let store = self.ensure_open().await?;
+        let (id, now) = (id.to_string(), now_utc.to_string());
+        let changed = store
+            .write(move |tx| {
+                let Some(mut entries) = playlist_rows(tx, &id)? else {
+                    return Ok(false);
+                };
+                if from >= entries.len() || before > entries.len() {
+                    return Ok(false);
+                }
+                let moved = entries.remove(from);
+                let at = if before > from { before - 1 } else { before };
+                entries.insert(at, moved);
+                rewrite_playlist_rows(tx, &id, &entries, &now)?;
+                Ok(true)
+            })
+            .await?;
+        Ok(changed)
+    }
+
+    /// Sets a playlist's comment. False when there is no such playlist.
+    pub async fn set_playlist_comment(
+        &self,
+        id: &str,
+        comment: &str,
+        now_utc: &str,
+    ) -> Result<bool, UserDataError> {
+        let _changed = self.after_playlists();
+        let store = self.ensure_open().await?;
+        let (id, comment, now) = (id.to_string(), comment.to_string(), now_utc.to_string());
+        let changed = store
+            .write(move |tx| {
+                Ok(tx.execute(
+                    "UPDATE playlist SET comment = ?2, updated_utc = ?3 WHERE id = ?1",
+                    params![id, comment, now],
+                )? > 0)
+            })
+            .await?;
+        Ok(changed)
+    }
+
+    /// Deletes a playlist whoever owns it (Octo's own workers). False when there was none.
+    pub async fn delete_playlist_any(&self, id: &str) -> Result<bool, UserDataError> {
+        let _changed = self.after_playlists();
+        let store = self.ensure_open().await?;
+        let id = id.to_string();
+        let changed = store
+            .write(move |tx| Ok(tx.execute("DELETE FROM playlist WHERE id = ?1", [&id])? > 0))
+            .await?;
+        Ok(changed)
+    }
+
     /// Loads one playlist by ID (with track IDs for manual playlists).
     pub async fn get_playlist(&self, id: &str) -> Result<Option<PlaylistRecord>, UserDataError> {
         if !self.exists_or_open() {
@@ -926,6 +1369,7 @@ impl UserDataStore {
         song_ids: Vec<String>,
         now_utc: &str,
     ) -> Result<PlaylistRecord, UserDataError> {
+        let _changed = self.after_playlists();
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err(UserDataError::InvalidInput(
@@ -979,6 +1423,7 @@ impl UserDataStore {
         song_ids: Vec<String>,
         now_utc: &str,
     ) -> Result<PlaylistRecord, UserDataError> {
+        let _changed = self.after_playlists();
         let store = self.ensure_open().await?;
         let id = id.to_string();
         let caller = caller.trim().to_string();
@@ -1035,6 +1480,7 @@ impl UserDataStore {
         patch: UpdatePlaylistPatch,
         now_utc: &str,
     ) -> Result<PlaylistRecord, UserDataError> {
+        let _changed = self.after_playlists();
         let store = self.ensure_open().await?;
         let id = id.to_string();
         let caller = caller.trim().to_string();
@@ -1119,6 +1565,7 @@ impl UserDataStore {
         rules: &SmartPlaylistRules,
         now_utc: &str,
     ) -> Result<PlaylistRecord, UserDataError> {
+        let _changed = self.after_playlists();
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err(UserDataError::InvalidInput(
@@ -1168,6 +1615,7 @@ impl UserDataStore {
         rules: Option<SmartPlaylistRules>,
         now_utc: &str,
     ) -> Result<PlaylistRecord, UserDataError> {
+        let _changed = self.after_playlists();
         let serialized_rules = match rules {
             Some(ref r) => {
                 validate_rules(r)?;
@@ -1237,6 +1685,7 @@ impl UserDataStore {
 
     /// Deletes a playlist if caller is the owner or an admin (else `UserDataError::Forbidden`).
     pub async fn delete_playlist(&self, id: &str, caller: &str, is_admin: bool) -> Result<(), UserDataError> {
+        let _changed = self.after_playlists();
         let store = self.ensure_open().await?;
         let id = id.to_string();
         let caller = caller.trim().to_string();
@@ -1601,6 +2050,7 @@ impl UserDataStore {
     /// playlists + playlist tracks, play queue, bookmarks, shares, and player caps) when an account
     /// is deleted so a later user with the same username can never inherit private data.
     pub async fn purge_user(&self, username: &str) -> Result<(), UserDataError> {
+        let _changed = self.after_everyone(true);
         if !self.exists_or_open() {
             return Ok(());
         }
@@ -2244,6 +2694,7 @@ impl UserDataStore {
         let song_id = song_id.trim().to_string();
         let now = bound_utc.to_string();
         let scoped_users: Option<Vec<String>> = allowed_users.map(|u| u.to_vec());
+        let _changed = self.after_everyone(true);
         let out = store
             .write(move |tx| {
                 let is_unbound: bool = tx
@@ -2804,6 +3255,49 @@ fn read_playlist_base(row: &rusqlite::Row<'_>) -> rusqlite::Result<PlaylistRecor
         updated_utc: row.get(7)?,
         song_ids: Vec::new(),
     })
+}
+
+/// A manual playlist's entries in order as `(song_id, added_utc)`, or None when there is no such
+/// manual playlist (a smart playlist's entries are never moved or removed by hand).
+fn playlist_rows(conn: &Connection, id: &str) -> rusqlite::Result<Option<Vec<(String, String)>>> {
+    let known = conn
+        .query_row(
+            "SELECT 1 FROM playlist WHERE id = ?1 AND (rules_json IS NULL OR TRIM(rules_json) = '')",
+            [id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if !known {
+        return Ok(None);
+    }
+    let mut stmt = conn
+        .prepare("SELECT song_id, added_utc FROM playlist_track WHERE playlist_id = ?1 ORDER BY position")?;
+    let rows = stmt
+        .query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Some(rows))
+}
+
+/// Writes a playlist's entries again at positions 0, 1, 2 and so on.
+fn rewrite_playlist_rows(
+    conn: &Connection,
+    id: &str,
+    entries: &[(String, String)],
+    now: &str,
+) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM playlist_track WHERE playlist_id = ?1", [id])?;
+    for (position, (song_id, added)) in entries.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO playlist_track (playlist_id, position, song_id, added_utc) VALUES (?1, ?2, ?3, ?4)",
+            params![id, position as i64, song_id, added],
+        )?;
+    }
+    conn.execute(
+        "UPDATE playlist SET updated_utc = ?2 WHERE id = ?1",
+        params![id, now],
+    )?;
+    Ok(())
 }
 
 fn load_playlist_track_ids(conn: &Connection, playlist_id: &str) -> rusqlite::Result<Vec<String>> {

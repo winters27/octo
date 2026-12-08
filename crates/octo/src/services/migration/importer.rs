@@ -331,6 +331,7 @@ pub async fn run_navidrome_migration(
             })
             .await
             .map_err(|e| MigrationError::Failed(format!("Could not import annotations: {e}")))?;
+        state.user_data.store().annotations_changed_for_everyone();
     }
 
     // 4. Playlists (manual + smart, idempotent by preserving Navidrome playlist ID)
@@ -388,6 +389,7 @@ pub async fn run_navidrome_migration(
             .map_err(|e| MigrationError::Failed(format!("Could not import playlists: {e}")))?;
         playlists_imported = manual_c;
         smart_playlists_imported = smart_c;
+        state.user_data.store().playlists_changed();
     }
 
     // 5. Play queues
