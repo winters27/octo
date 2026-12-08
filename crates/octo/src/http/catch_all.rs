@@ -27,7 +27,8 @@ use crate::controllers::subsonic::native::{self, NativeRequest};
 use crate::services::subsonic::{CredentialVerdict, IncomingRequest, RawRelayResult, SubsonicProxyService};
 use octo_subsonic::SubsonicResponseBuilder;
 
-/// The largest request body read for a relay: 30 MB.
+/// The largest request body read for a relay outside `/rest` (Navidrome's own web app and native
+/// API): 30 MB. A `/rest` body is held to `rest_body::REST_BODY_LIMIT`.
 const MAX_REQUEST_BODY: usize = 30_000_000;
 
 pub async fn catch_all(State(state): State<AppState>, req: Request) -> Response {
@@ -37,7 +38,7 @@ pub async fn catch_all(State(state): State<AppState>, req: Request) -> Response 
     // mode it keeps sending to Navidrome's web app (`app/`). Relative, so a reverse proxy's path
     // prefix is preserved. Other methods go on with an empty endpoint.
     if endpoint.is_empty() && (req.method() == Method::GET || req.method() == Method::HEAD) {
-        return match state.settings.current().server.mode {
+        return match state.settings.startup_mode().mode() {
             ServerMode::Octo => redirect_relative("player/"),
             ServerMode::Navidrome => redirect_relative("app/"),
         };
@@ -47,8 +48,17 @@ pub async fn catch_all(State(state): State<AppState>, req: Request) -> Response 
     }
 
     let (parts, body) = req.into_parts();
-    let Ok(body) = axum::body::to_bytes(body, MAX_REQUEST_BODY).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    let body = if endpoint.to_ascii_lowercase().starts_with("rest/") {
+        let limit = crate::http::rest_body::REST_BODY_LIMIT;
+        match crate::http::rest_body::read_rest_body(&state, &parts, body, limit).await {
+            Ok(body) => body,
+            Err(refused) => return refused,
+        }
+    } else {
+        let Ok(body) = axum::body::to_bytes(body, MAX_REQUEST_BODY).await else {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        };
+        body
     };
     let incoming = Arc::new(IncomingRequest::from_parts(&parts, body));
     let parameters = incoming.parameters();

@@ -88,7 +88,7 @@ const IMPORT_FILE_BODY: usize =
 pub(crate) fn body_limit(gate_path: &str) -> usize {
     match rest_endpoint_name(gate_path) {
         Some(name) if eq_ignore_case(name, "importFile") => IMPORT_FILE_BODY,
-        _ => MAX_BODY,
+        _ => crate::http::rest_body::REST_BODY_LIMIT,
     }
 }
 
@@ -318,13 +318,13 @@ fn web_claims(state: &AppState, token: &str) -> Option<WebClaims> {
 }
 
 /// How a Subsonic answer is written: `f`, and the `callback` of `jsonp`.
-struct Format {
+pub(crate) struct Format {
     f: String,
     callback: Option<String>,
 }
 
 impl Format {
-    fn of(parameters: &Parameters) -> Self {
+    pub(crate) fn of(parameters: &Parameters) -> Self {
         Format {
             f: parameters.get("f").map_or("xml", String::as_str).to_string(),
             callback: parameters.get("callback").cloned(),
@@ -333,10 +333,25 @@ impl Format {
 }
 
 /// A Subsonic error in the format the request asked for (`jsonp` wrapped in its callback).
-fn subsonic_error(state: &AppState, format: &Format, code: i32, message: &str) -> Response {
-    let builder = &state.subsonic_response_builder;
+pub(crate) fn subsonic_error(state: &AppState, format: &Format, code: i32, message: &str) -> Response {
+    subsonic_error_coded(state, format, code, message, None)
+}
+
+/// [`subsonic_error`] with an `octoCode` beside the code and words when `octo_code` is given, so
+/// an app can key on the refusal; Subsonic clients read only the code and words.
+pub(crate) fn subsonic_error_coded(
+    state: &AppState,
+    format: &Format,
+    code: i32,
+    message: &str,
+    octo_code: Option<&str>,
+) -> Response {
+    let error_reply = |f: &str| match octo_code {
+        None => state.subsonic_response_builder.create_error(f, code, message),
+        Some(octo_code) => coded_error(state, f, code, message, octo_code),
+    };
     if format.f == "jsonp" {
-        let reply = builder.create_error("json", code, message);
+        let reply = error_reply("json");
         let callback = format.callback.as_deref().filter(|c| {
             !c.is_empty()
                 && c.chars()
@@ -354,7 +369,38 @@ fn subsonic_error(state: &AppState, format: &Format, code: i32, message: &str) -
         return response;
     }
     let f = if format.f == "json" { "json" } else { "xml" };
-    builder.create_error(f, code, message).into_response()
+    error_reply(f).into_response()
+}
+
+/// A Subsonic `failed` answer whose `error` carries `octoCode`, shaped as the response builder's
+/// own errors are.
+fn coded_error(
+    state: &AppState,
+    f: &str,
+    code: i32,
+    message: &str,
+    octo_code: &str,
+) -> octo_subsonic::SubsonicReply {
+    use octo_subsonic::subsonic_response_builder::{SUBSONIC_NAMESPACE, SUBSONIC_VERSION};
+    use octo_subsonic::xml::XElement;
+    if f == "json" {
+        return state.subsonic_response_builder.create_json_response(json!({
+            "status": "failed",
+            "version": SUBSONIC_VERSION,
+            "error": { "code": code, "message": message, "octoCode": octo_code },
+        }));
+    }
+    octo_subsonic::SubsonicReply::xml(
+        &XElement::ns(SUBSONIC_NAMESPACE, "subsonic-response")
+            .attr("status", "failed")
+            .attr("version", SUBSONIC_VERSION)
+            .child(
+                XElement::ns(SUBSONIC_NAMESPACE, "error")
+                    .attr("code", code)
+                    .attr("message", message)
+                    .attr("octoCode", octo_code),
+            ),
+    )
 }
 
 /// A JSON refusal for Navidrome's native API and its web player's sign-in.
@@ -638,8 +684,10 @@ enum Caller {
 /// endpoint.
 async fn rest(state: AppState, req: Request, next: Next, at: Whereabouts, gate_path: &str) -> Response {
     let (parts, body) = req.into_parts();
-    let Ok(body) = axum::body::to_bytes(body, body_limit(gate_path)).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    let body = match crate::http::rest_body::read_rest_body(&state, &parts, body, body_limit(gate_path)).await
+    {
+        Ok(body) => body,
+        Err(refused) => return refused,
     };
     let content_type = header_text(&parts.headers, "content-type");
     let query = parts.uri.query().map(str::to_string);

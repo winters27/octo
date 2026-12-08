@@ -215,20 +215,14 @@ impl IncomingRequest {
         (captured && !self.body.is_empty()).then_some(&self.body)
     }
 
-    /// The client's form fields, or `None` when the request carries none: the form as read, or
-    /// when that fails the captured body read as a query string, as the request parser falls
-    /// back.
+    /// The client's form fields, or `None` when the request carries none: the form exactly as
+    /// the parameters read it, so a form that failed part way is an empty form here too.
     fn form(&self) -> Option<StringValuesCollection> {
         let content_type = self.content_type();
         if !parser::has_form_content_type(content_type) {
             return None;
         }
-        match parser::read_form(content_type.unwrap_or(""), &self.body) {
-            Ok(form) => Some(form),
-            Err(_) => self
-                .raw_body()
-                .map(|bytes| parser::parse_query_helpers(&String::from_utf8_lossy(bytes))),
-        }
+        Some(parser::form_parameters(content_type.unwrap_or(""), &self.body))
     }
 }
 
@@ -429,7 +423,7 @@ impl SubsonicProxyService {
     }
 
     fn local_upstream(&self) -> Option<&Arc<dyn LocalUpstream>> {
-        if self.shared.settings.current().server.mode != ServerMode::Octo {
+        if self.shared.settings.startup_mode().mode() != ServerMode::Octo {
             return None;
         }
         self.shared.local_upstream.get()

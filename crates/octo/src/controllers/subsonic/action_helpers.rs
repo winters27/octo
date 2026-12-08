@@ -34,7 +34,7 @@ use crate::services::last_fm::LastFmRadioTrackResolver;
 use crate::services::subsonic::{IncomingRequest, SubsonicProxyService};
 
 /// The largest request body accepted, in bytes.
-pub const MAX_REQUEST_BODY: usize = 30_000_000;
+pub const MAX_REQUEST_BODY: usize = crate::http::rest_body::REST_BODY_LIMIT;
 
 /// One Subsonic request as an action saw it: the request itself, its parameters (from the query,
 /// form and body), the format, and the request-scoped proxy.
@@ -48,14 +48,13 @@ pub struct SubsonicCall {
 
 impl SubsonicCall {
     /// Reads the body and the parameters (while Family is on, the ones the family gate read).
-    /// A body over [`MAX_REQUEST_BODY`] is refused with 413. (The refusal is a whole response,
-    /// for the action to return early with.)
+    /// A body over [`MAX_REQUEST_BODY`], or one whose sign-in disagrees with the query's, is
+    /// refused with a Subsonic error. (The refusal is a whole response, for the action to return
+    /// early with.)
     #[allow(clippy::result_large_err)]
     pub async fn read(state: &AppState, req: Request) -> Result<SubsonicCall, Response> {
         let (parts, body) = req.into_parts();
-        let Ok(body) = axum::body::to_bytes(body, MAX_REQUEST_BODY).await else {
-            return Err(StatusCode::PAYLOAD_TOO_LARGE.into_response());
-        };
+        let body = crate::http::rest_body::read_rest_body(state, &parts, body, MAX_REQUEST_BODY).await?;
         let incoming = Arc::new(IncomingRequest::from_parts(&parts, body));
         let parameters = incoming.parameters();
         let format = parameters.get("f").map_or("xml", String::as_str).to_string();

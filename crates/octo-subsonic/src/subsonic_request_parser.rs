@@ -23,6 +23,8 @@
 //!
 //!   Body values override query values; an overridden key keeps its first place.
 
+use std::collections::HashMap;
+
 use indexmap::IndexMap;
 use octo_core::common::dotnet;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -43,9 +45,33 @@ pub struct RequestParts<'a> {
 
 /// A request's values by name, from its query or its form: keys matched ignoring case,
 /// spelled as first sent, in the order first sent, each with every value it was given.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct StringValuesCollection {
     entries: Vec<(String, Vec<String>)>,
+    /// Each key's place in `entries`, under its case-folded spelling, so adding and finding a
+    /// key costs the same however many keys came before it.
+    index: HashMap<String, usize>,
+}
+
+impl PartialEq for StringValuesCollection {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
+impl Eq for StringValuesCollection {}
+
+#[cfg(test)]
+thread_local! {
+    /// How many keys were folded on this thread, for the tests that bound the work.
+    pub(crate) static KEY_FOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The key a name is matched under, ignoring case.
+fn folded(key: &str) -> String {
+    #[cfg(test)]
+    KEY_FOLDS.with(|folds| folds.set(folds.get() + 1));
+    dotnet::ordinal_ignore_case_key(key)
 }
 
 impl StringValuesCollection {
@@ -57,21 +83,25 @@ impl StringValuesCollection {
     pub fn append(&mut self, key: impl Into<String>, value: impl Into<String>) {
         let key = key.into();
         let value = value.into();
-        match self
-            .entries
-            .iter_mut()
-            .find(|(k, _)| dotnet::eq_ignore_case(k, &key))
+        let fold = folded(&key);
+        if let Some(values) = self
+            .index
+            .get(&fold)
+            .and_then(|at| self.entries.get_mut(*at))
+            .map(|(_, values)| values)
         {
-            Some((_, values)) => values.push(value),
-            None => self.entries.push((key, vec![value])),
+            values.push(value);
+            return;
         }
+        self.index.insert(fold, self.entries.len());
+        self.entries.push((key, vec![value]));
     }
 
     /// Every value sent under `key`, matched ignoring case.
     pub fn get(&self, key: &str) -> Option<&[String]> {
-        self.entries
-            .iter()
-            .find(|(k, _)| dotnet::eq_ignore_case(k, key))
+        self.index
+            .get(&folded(key))
+            .and_then(|at| self.entries.get(*at))
             .map(|(_, v)| v.as_slice())
     }
 
@@ -365,7 +395,7 @@ fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
 
 /// A form body's parameters: [`read_form`], or when that fails, what was left of the body
 /// parsed as a query string.
-fn form_parameters(content_type: &str, body: &[u8]) -> StringValuesCollection {
+pub fn form_parameters(content_type: &str, body: &[u8]) -> StringValuesCollection {
     match read_form(content_type, body) {
         Ok(form) => form,
         Err(FormError::BeforeReading(_)) => {
@@ -497,6 +527,55 @@ pub fn extract_parameter_values(request: &RequestParts<'_>, name: &str) -> Vec<S
     values
 }
 
+/// The sign-in fields, matched by name ignoring case.
+pub const AUTH_FIELDS: [&str; 5] = ["u", "p", "t", "s", "apiKey"];
+
+fn is_auth_field(key: &str) -> bool {
+    AUTH_FIELDS.iter().any(|field| dotnet::eq_ignore_case(field, key))
+}
+
+/// The sign-in fields of one place, in the order sent, each name folded.
+fn auth_pairs<'a>(pairs: impl Iterator<Item = (&'a str, &'a String)>) -> Vec<(String, &'a str)> {
+    pairs
+        .filter(|(key, _)| is_auth_field(key))
+        .map(|(key, value)| (dotnet::ordinal_ignore_case_key(key), value.as_str()))
+        .collect()
+}
+
+/// The kind of sign-in a field belongs to. A user name (`u`) is no kind of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SignInKind {
+    ApiKey,
+    Password,
+    /// A token `t` with its salt `s`.
+    Token,
+}
+
+impl SignInKind {
+    fn of(name: &str) -> Option<SignInKind> {
+        if dotnet::eq_ignore_case(name, "apiKey") {
+            Some(SignInKind::ApiKey)
+        } else if dotnet::eq_ignore_case(name, "p") {
+            Some(SignInKind::Password)
+        } else if dotnet::eq_ignore_case(name, "t") || dotnet::eq_ignore_case(name, "s") {
+            Some(SignInKind::Token)
+        } else {
+            None
+        }
+    }
+}
+
+/// The kinds of sign-in one place's fields carry, each once.
+fn sign_in_kinds(pairs: &[(String, &str)]) -> Vec<SignInKind> {
+    let mut kinds: Vec<SignInKind> = pairs
+        .iter()
+        .filter_map(|(name, _)| SignInKind::of(name))
+        .collect();
+    kinds.sort();
+    kinds.dedup();
+    kinds
+}
+
 /// What a request's body came to, read strictly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BodyReading {
@@ -548,6 +627,44 @@ pub fn read_request(request: &RequestParts<'_>) -> RequestReading {
 }
 
 impl RequestReading {
+    /// Whether sign-in fields were sent both in the query and in the body (form, multipart or
+    /// JSON) and conflict, so two readers of the request could take different sign-ins. They
+    /// conflict when a field named in both places (names without case) takes more than one
+    /// value across them, an empty value included, or when the two places carry different kinds
+    /// of sign-in: an API key, a password, or a token and its salt. A name in one place and its
+    /// password in the other is one sign-in. Sign-in in one place only never disagrees.
+    pub fn credentials_disagree(&self) -> bool {
+        let query = auth_pairs(
+            self.query
+                .iter()
+                .flat_map(|(key, values)| values.iter().map(move |value| (key, value))),
+        );
+        let body = match &self.body {
+            BodyReading::Form(form) => auth_pairs(
+                form.iter()
+                    .flat_map(|(key, values)| values.iter().map(move |value| (key, value))),
+            ),
+            BodyReading::Json(members) => {
+                auth_pairs(members.iter().map(|(key, value)| (key.as_str(), value)))
+            }
+            BodyReading::Nothing | BodyReading::Unreadable => Vec::new(),
+        };
+        if query.is_empty() || body.is_empty() {
+            return false;
+        }
+        let both = || query.iter().chain(body.iter());
+        let in_both =
+            |name: &str| query.iter().any(|(own, _)| own == name) && body.iter().any(|(own, _)| own == name);
+        let values_differ = both().any(|(name, value)| {
+            in_both(name) && both().any(|(other, other_value)| other == name && other_value != value)
+        });
+        if values_differ {
+            return true;
+        }
+        let (in_query, in_body) = (sign_in_kinds(&query), sign_in_kinds(&body));
+        !in_query.is_empty() && !in_body.is_empty() && in_query != in_body
+    }
+
     /// Whether the body could not be read.
     pub fn unreadable(&self) -> bool {
         self.body == BodyReading::Unreadable

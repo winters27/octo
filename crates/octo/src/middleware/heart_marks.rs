@@ -8,9 +8,9 @@
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::header::{CONTENT_LENGTH, ETAG};
-use axum::http::{HeaderValue, Method, StatusCode};
+use axum::http::{HeaderValue, Method};
 use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use chrono::{DateTime, SecondsFormat, Utc};
 use octo_subsonic::SubsonicCredential;
 use octo_subsonic::xml::XElement;
@@ -47,8 +47,9 @@ pub async fn heart_marks(State(state): State<AppState>, request: Request, next: 
     }
     let limit = body_limit(&gate_path(request.uri().path()));
     let (parts, body) = request.into_parts();
-    let Ok(body) = axum::body::to_bytes(body, limit).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    let body = match crate::http::rest_body::read_rest_body(&state, &parts, body, limit).await {
+        Ok(body) => body,
+        Err(refused) => return refused,
     };
     let call = SubsonicCall::from_parts(&state, &parts, body.clone());
     let response = next.run(Request::from_parts(parts, Body::from(body))).await;

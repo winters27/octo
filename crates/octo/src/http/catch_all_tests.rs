@@ -366,3 +366,322 @@ async fn a_saved_queue_with_a_refused_sign_in_is_not_read() {
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert!(on.prefetch.saved_queue_of("mallory").is_none());
 }
+
+fn counted_body(total: usize, read: Arc<std::sync::atomic::AtomicUsize>) -> Body {
+    const CHUNK: usize = 64 * 1024;
+    let chunks = total.div_ceil(CHUNK);
+    let stream = futures::stream::iter((0..chunks).map(move |n| {
+        let len = CHUNK.min(total - n * CHUNK);
+        read.fetch_add(len, std::sync::atomic::Ordering::SeqCst);
+        Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b'a'; len]))
+    }));
+    Body::from_stream(stream)
+}
+
+async fn send_body(app: &App, uri: &str, content_type: &str, length: Option<usize>, body: Body) -> Reply {
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header("content-type", content_type);
+    if let Some(length) = length {
+        req = req.header("content-length", length.to_string());
+    }
+    let res = app
+        .clone()
+        .oneshot(req.body(body).expect("request"))
+        .await
+        .expect("infallible");
+    let (parts, body) = res.into_parts();
+    let body = body.collect().await.expect("body").to_bytes();
+    Reply {
+        status: parts.status,
+        headers: parts.headers,
+        body: String::from_utf8_lossy(&body).into_owned(),
+    }
+}
+
+#[tokio::test]
+async fn rest_body_over_the_cap_is_refused_with_words_and_never_read_whole() {
+    let state = state("http://127.0.0.1:9");
+    let app = app(&state);
+    let limit = crate::http::rest_body::REST_BODY_LIMIT;
+    for uri in [
+        "/rest/notAnAction.view?f=json",
+        "/rest/getPlaylists.view?f=json",
+        "/rest/download.view?f=json&id=1",
+        "/rest/getTranscodeStream.view?f=json&mediaId=1",
+    ] {
+        for content_type in [
+            "application/x-www-form-urlencoded",
+            "application/json",
+            "multipart/form-data; boundary=x",
+        ] {
+            let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let stated = send_body(
+                &app,
+                uri,
+                content_type,
+                Some(25 * 1024 * 1024),
+                counted_body(25 * 1024 * 1024, Arc::clone(&read)),
+            )
+            .await;
+            assert!(
+                stated.body.contains("That request is too large."),
+                "{uri} {content_type}: {}",
+                stated.body
+            );
+            assert!(stated.body.contains("10"), "{uri}: {}", stated.body);
+            assert!(
+                stated.body.contains(r#""octoCode":"too_large""#),
+                "{uri}: {}",
+                stated.body
+            );
+            assert!(
+                read.load(std::sync::atomic::Ordering::SeqCst) <= limit,
+                "{uri} read past the cap"
+            );
+            let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let chunked = send_body(
+                &app,
+                uri,
+                content_type,
+                None,
+                counted_body(2 * limit, Arc::clone(&read)),
+            )
+            .await;
+            assert!(
+                chunked.body.contains("That request is too large."),
+                "{uri} chunked: {}",
+                chunked.body
+            );
+            assert!(read.load(std::sync::atomic::Ordering::SeqCst) <= limit + 64 * 1024);
+        }
+    }
+}
+
+#[tokio::test]
+async fn rest_body_of_one_mebibyte_is_read() {
+    let state = state("http://127.0.0.1:9");
+    let app = app(&state);
+    let limit = crate::http::rest_body::REST_BODY_LIMIT;
+    let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reply = send_body(
+        &app,
+        "/rest/notAnAction.view?f=json",
+        "application/octet-stream",
+        Some(limit),
+        counted_body(limit, Arc::clone(&read)),
+    )
+    .await;
+    assert!(
+        !reply.body.contains("That request is too large."),
+        "{}",
+        reply.body
+    );
+    assert_eq!(read.load(std::sync::atomic::Ordering::SeqCst), limit);
+}
+
+#[tokio::test]
+async fn the_too_large_refusal_carries_its_octo_code_in_xml_too() {
+    let state = state("http://127.0.0.1:9");
+    let app = app(&state);
+    let limit = crate::http::rest_body::REST_BODY_LIMIT;
+    let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reply = send_body(
+        &app,
+        "/rest/getPlaylists.view",
+        "application/x-www-form-urlencoded",
+        Some(2 * limit),
+        counted_body(2 * limit, Arc::clone(&read)),
+    )
+    .await;
+    assert!(
+        reply.body.contains("That request is too large."),
+        "{}",
+        reply.body
+    );
+    assert!(reply.body.contains(r#"octoCode="too_large""#), "{}", reply.body);
+    assert!(reply.body.contains(r#"status="failed""#), "{}", reply.body);
+}
+
+#[tokio::test]
+async fn rest_body_sign_in_that_disagrees_with_the_query_is_refused() {
+    let state = state("http://127.0.0.1:9");
+    let app = app(&state);
+    let reply = send(
+        &app,
+        Method::POST,
+        "/rest/getPlaylists.view?u=a&p=x&f=json&v=1.16.1&c=t",
+        &[("content-type", "application/x-www-form-urlencoded")],
+        "u=intruder&p=x",
+    )
+    .await;
+    assert!(reply.body.contains("Sign-in details disagree."), "{}", reply.body);
+    assert!(reply.body.contains("40"), "{}", reply.body);
+    let unregistered = send(
+        &app,
+        Method::POST,
+        "/rest/notAnAction.view?u=a&p=x&f=json",
+        &[("content-type", "application/json")],
+        r#"{"u":"intruder"}"#,
+    )
+    .await;
+    assert!(
+        unregistered.body.contains("Sign-in details disagree."),
+        "{}",
+        unregistered.body
+    );
+}
+
+/// The pipeline over every route Octo answers itself, so a `/rest` call reaches its own handler.
+fn routed_app(state: &AppState) -> App {
+    build_with(
+        state.clone(),
+        crate::http::pipeline::app_routes(&crate::http::static_files::StaticAssets::default()),
+    )
+}
+
+/// The Subsonic error code of a JSON answer, if it is one.
+fn error_code(body: &str) -> Option<i64> {
+    let doc: serde_json::Value = serde_json::from_str(body).ok()?;
+    doc.get("subsonic-response")?.get("error")?.get("code")?.as_i64()
+}
+
+const ROUTED: [&str; 6] = [
+    "/rest/search3.view?f=json&query=a",
+    "/rest/getTopSongs.view?f=json&artist=a",
+    "/rest/download.view?f=json&id=1",
+    "/rest/getTranscodeStream.view?f=json&mediaId=1",
+    "/rest/unstar.view?f=json&id=1",
+    "/rest/getStarred2.view?f=json",
+];
+
+#[tokio::test]
+async fn rest_body_refusals_come_from_every_handler_family_with_words() {
+    let state = state("http://127.0.0.1:9");
+    let app = routed_app(&state);
+    let limit = crate::http::rest_body::REST_BODY_LIMIT;
+    for uri in ROUTED {
+        let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let large = send_body(
+            &app,
+            uri,
+            "application/x-www-form-urlencoded",
+            Some(2 * limit),
+            counted_body(2 * limit, Arc::clone(&read)),
+        )
+        .await;
+        assert_eq!(
+            large.status,
+            StatusCode::OK,
+            "{uri}: a Subsonic error, not a bare 413"
+        );
+        assert!(
+            large.body.contains("That request is too large."),
+            "{uri}: {}",
+            large.body
+        );
+        assert_eq!(error_code(&large.body), Some(10), "{uri}: {}", large.body);
+        assert!(
+            read.load(std::sync::atomic::Ordering::SeqCst) <= limit,
+            "{uri} read past the cap"
+        );
+
+        let joined = if uri.contains('?') { '&' } else { '?' };
+        let disagree = send(
+            &app,
+            Method::POST,
+            &format!("{uri}{joined}u=a&p=x&v=1.16.1&c=t"),
+            &[("content-type", "application/x-www-form-urlencoded")],
+            "u=intruder&p=x",
+        )
+        .await;
+        assert_eq!(disagree.status, StatusCode::OK, "{uri}");
+        assert!(
+            disagree.body.contains("Sign-in details disagree."),
+            "{uri}: {}",
+            disagree.body
+        );
+        assert_eq!(error_code(&disagree.body), Some(40), "{uri}: {}", disagree.body);
+    }
+}
+
+#[tokio::test]
+async fn rest_body_over_the_cap_is_refused_with_words_while_a_hearts_mark_waits() {
+    let state = state("http://127.0.0.1:9");
+    state.star_on_arrival.remember_landed("ext-a", "nd-a", "alex");
+    assert!(state.star_on_arrival.marks_anyone());
+    let app = routed_app(&state);
+    let limit = crate::http::rest_body::REST_BODY_LIMIT;
+    let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let large = send_body(
+        &app,
+        "/rest/getAlbum.view?f=json&id=1&u=alex&p=pw&v=1.16.1&c=t",
+        "application/x-www-form-urlencoded",
+        Some(2 * limit),
+        counted_body(2 * limit, Arc::clone(&read)),
+    )
+    .await;
+    assert_eq!(large.status, StatusCode::OK, "a Subsonic error, not a bare 413");
+    assert!(
+        large.body.contains("That request is too large."),
+        "{}",
+        large.body
+    );
+    assert_eq!(error_code(&large.body), Some(10), "{}", large.body);
+    assert!(read.load(std::sync::atomic::Ordering::SeqCst) <= limit);
+}
+
+#[tokio::test]
+async fn a_large_body_outside_rest_keeps_the_relay_limit() {
+    let state = state("http://127.0.0.1:9");
+    let app = routed_app(&state);
+    let size = 2 * crate::http::rest_body::REST_BODY_LIMIT;
+    let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reply = send_body(
+        &app,
+        "/api/song",
+        "application/json",
+        Some(size),
+        counted_body(size, Arc::clone(&read)),
+    )
+    .await;
+    assert!(
+        !reply.body.contains("That request is too large."),
+        "{}",
+        reply.body
+    );
+    assert_ne!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        read.load(std::sync::atomic::Ordering::SeqCst),
+        size,
+        "the whole body was read for the relay"
+    );
+}
+
+#[tokio::test]
+async fn the_bare_address_follows_the_mode_octo_started_in() {
+    let state = AppState::for_tests(AppSettings {
+        server: octo_core::settings::ServerSettings {
+            mode: octo_core::settings::ServerMode::Octo,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    state.settings.fix_startup_mode();
+    let mut saved = (*state.settings.current()).clone();
+    saved.server.mode = octo_core::settings::ServerMode::Navidrome;
+    state.settings.set(saved);
+    let app = app(&state);
+    let reply = send(&app, Method::GET, "/", &[], "").await;
+    let location = reply
+        .headers
+        .get("location")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(
+        location, "player/",
+        "the saved Navidrome mode waits for a restart"
+    );
+}

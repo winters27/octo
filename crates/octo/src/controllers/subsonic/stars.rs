@@ -766,8 +766,9 @@ pub async fn unstar(State(state): State<AppState>, req: Request) -> axum::respon
         .filter(|caller| caller.managed)
         .map(|caller| caller.user.clone());
     let (parts, body) = req.into_parts();
-    let Ok(body) = axum::body::to_bytes(body, MAX_REQUEST_BODY).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    let body = match crate::http::rest_body::read_rest_body(&state, &parts, body, MAX_REQUEST_BODY).await {
+        Ok(body) => body,
+        Err(refused) => return refused,
     };
     let call = SubsonicCall::from_parts(&state, &parts, body.clone());
     let format = call.format();
@@ -1110,8 +1111,9 @@ pub async fn get_starred(State(state): State<AppState>, req: Request) -> axum::r
         return crate::http::catch_all::catch_all(State(state), req).await;
     }
     let (parts, body) = req.into_parts();
-    let Ok(body) = axum::body::to_bytes(body, MAX_REQUEST_BODY).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    let body = match crate::http::rest_body::read_rest_body(&state, &parts, body, MAX_REQUEST_BODY).await {
+        Ok(body) => body,
+        Err(refused) => return refused,
     };
     let call = SubsonicCall::from_parts(&state, &parts, body.clone());
     let container = if parts.uri.path().to_ascii_lowercase().contains("getstarred2") {
@@ -1761,7 +1763,7 @@ async fn learn_from_scrobbles(
         };
         // Last.fm hears about outside songs, and library songs in Octo mode (or in Navidrome mode
         // unless the admin left library plays to Navidrome so they do not double-count).
-        let is_octo_mode = state.settings.current().server.mode == octo_core::settings::ServerMode::Octo;
+        let is_octo_mode = state.settings.startup_mode().mode() == octo_core::settings::ServerMode::Octo;
         let outside = state.local_library.parse_song_id(song_id).0;
         let last_fm_takes =
             scrobbling && (outside || is_octo_mode || state.last_fm_scrobbles.takes_library_plays());

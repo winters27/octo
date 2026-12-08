@@ -449,3 +449,133 @@ fn json_object_reads_as_the_parameters_read() {
     let deep = format!("{{\"a\":{}{}}}", "[".repeat(64), "]".repeat(64));
     assert!(json_object(deep.as_bytes()).is_none());
 }
+
+#[test]
+fn twenty_thousand_distinct_keys_fold_each_key_once() {
+    let text: String = (0..20_000).map(|n| format!("k{n}=&")).collect();
+    KEY_FOLDS.with(|folds| folds.set(0));
+    let parsed = parse_query(&text);
+    let folds = KEY_FOLDS.with(std::cell::Cell::get);
+    assert_eq!(parsed.len(), 20_000);
+    assert!(folds < 4 * 20_000, "{folds} key folds for 20,000 keys");
+}
+
+#[test]
+fn mixed_case_keys_still_join_in_first_sent_order_with_the_first_spelling() {
+    let parsed = parse_query("Id=1&u=a&ID=2&U=b&id=3");
+    let keys: Vec<&str> = parsed.iter().map(|(key, _)| key).collect();
+    assert_eq!(keys, ["Id", "u"]);
+    assert_eq!(
+        parsed.get("iD"),
+        Some(&["1".to_string(), "2".to_string(), "3".to_string()][..])
+    );
+    assert_eq!(parsed.get("U"), Some(&["a".to_string(), "b".to_string()][..]));
+}
+
+#[test]
+fn a_multipart_body_with_no_boundary_stays_linear() {
+    let body: String = (0..20_000).map(|n| format!("k{n}=&")).collect();
+    KEY_FOLDS.with(|folds| folds.set(0));
+    let parsed = form_parameters("multipart/form-data", body.as_bytes());
+    let folds = KEY_FOLDS.with(std::cell::Cell::get);
+    assert_eq!(parsed.len(), 20_000);
+    assert!(folds < 4 * 20_000, "{folds} key folds");
+}
+
+fn reading(query: &str, content_type: &str, body: &str) -> RequestReading {
+    read_request(&RequestParts {
+        query: Some(query),
+        content_type: Some(content_type),
+        content_length: Some(body.len() as u64),
+        body: body.as_bytes(),
+    })
+}
+
+const FORM: &str = "application/x-www-form-urlencoded";
+
+#[test]
+fn a_field_in_both_places_with_another_value_disagrees() {
+    for field in ["u", "p", "t", "s", "apiKey"] {
+        let r = reading(&format!("{field}=a&f=json"), FORM, &format!("{field}=b"));
+        assert!(r.credentials_disagree(), "{field}");
+    }
+    assert!(reading("u=a", FORM, "U=b").credentials_disagree());
+    assert!(reading("apiKey=k", FORM, "APIKEY=x").credentials_disagree());
+    assert!(
+        reading("u=a&p=", FORM, "p=x").credentials_disagree(),
+        "empty against a value"
+    );
+    assert!(
+        reading("u=a&p=x", FORM, "p=").credentials_disagree(),
+        "a value against empty"
+    );
+    assert!(
+        reading("u=a&p=x&p=y", FORM, "p=x").credentials_disagree(),
+        "a second value in one place"
+    );
+    assert!(reading("u=a", "application/json", r#"{"u":"b"}"#).credentials_disagree());
+    let multipart = "--x\r\nContent-Disposition: form-data; name=\"t\"\r\n\r\nzz\r\n--x--\r\n";
+    assert!(reading("t=yy", "multipart/form-data; boundary=x", multipart).credentials_disagree());
+}
+
+#[test]
+fn different_kinds_of_sign_in_in_the_two_places_disagree() {
+    assert!(
+        reading("apiKey=k", FORM, "u=a&p=x").credentials_disagree(),
+        "an API key against a password"
+    );
+    assert!(
+        reading("u=a&p=x", FORM, "t=tok&s=salt").credentials_disagree(),
+        "a password against a token"
+    );
+    assert!(
+        reading("p=x", FORM, "u=a&t=b").credentials_disagree(),
+        "a password in the query, a name and token in the body"
+    );
+    assert!(
+        reading("u=a&p=x&t=tok", FORM, "p=x").credentials_disagree(),
+        "two kinds in the query against one in the body"
+    );
+}
+
+#[test]
+fn one_sign_in_split_or_repeated_across_the_two_places_agrees() {
+    assert!(
+        !reading("u=a", FORM, "p=x").credentials_disagree(),
+        "a name in the query, its password in the body"
+    );
+    assert!(
+        !reading("u=a&t=tok", FORM, "s=salt").credentials_disagree(),
+        "a token in the query, its salt in the body"
+    );
+    assert!(!reading("u=a&p=x", FORM, "u=a&p=x").credentials_disagree());
+    assert!(
+        !reading("u=a&p=x", FORM, "P=x").credentials_disagree(),
+        "the same value under another case"
+    );
+    assert!(
+        !reading("u=a&p=x", FORM, "p=x&u=a").credentials_disagree(),
+        "order alone"
+    );
+    assert!(
+        !reading("u=a", FORM, "p=x&P=x").credentials_disagree(),
+        "one value repeated"
+    );
+    assert!(
+        !reading("f=json", FORM, "u=a&p=x").credentials_disagree(),
+        "body only"
+    );
+    assert!(
+        !reading("u=a&p=x", FORM, "f=xml&size=9").credentials_disagree(),
+        "query only"
+    );
+    assert!(!reading("u=a", "application/json", r#"{"u":"a"}"#).credentials_disagree());
+    assert!(!reading("u=a", "application/json", r#"{"p":"x"}"#).credentials_disagree());
+}
+
+#[test]
+fn a_non_sign_in_field_in_both_places_keeps_the_body_winning() {
+    let r = reading("f=json&size=1", FORM, "f=xml");
+    assert!(!r.credentials_disagree());
+    assert_eq!(r.parameters().get("f").map(String::as_str), Some("xml"));
+}

@@ -880,7 +880,7 @@ async fn audio_head(State(state): State<AppState>, unlocked: Unlocked, req: Requ
     let is_download = parts.uri.path().to_ascii_lowercase().contains("download");
     let req = Request::from_parts(parts, body);
     if !state.local_library.parse_song_id(&id).0 {
-        if state.settings.current().server.mode == octo_core::settings::ServerMode::Octo
+        if state.settings.startup_mode().mode() == octo_core::settings::ServerMode::Octo
             && let Some(resp) = call.proxy.relay_head(&call.parameters, is_download).await
         {
             return Ok(resp);
@@ -907,15 +907,16 @@ async fn audio_head(State(state): State<AppState>, unlocked: Unlocked, req: Requ
 /// through the faithful relay.
 pub async fn download(State(state): State<AppState>, mut unlocked: Unlocked, req: Request) -> AppResult {
     let (parts, body) = req.into_parts();
-    let Ok(body) = axum::body::to_bytes(body, MAX_REQUEST_BODY).await else {
-        return Ok(StatusCode::PAYLOAD_TOO_LARGE.into_response());
+    let body = match crate::http::rest_body::read_rest_body(&state, &parts, body, MAX_REQUEST_BODY).await {
+        Ok(body) => body,
+        Err(refused) => return Ok(refused),
     };
     let call = SubsonicCall::from_parts(&state, &parts, body.clone());
     let outside = state.local_library.parse_song_id(call.param("id")).0;
     let req = Request::from_parts(parts, Body::from(body));
     if outside {
         serve_stream(state, &mut unlocked, req, false, None).await
-    } else if state.settings.current().server.mode == octo_core::settings::ServerMode::Octo
+    } else if state.settings.startup_mode().mode() == octo_core::settings::ServerMode::Octo
         && let Some(resp) = call.proxy.relay_download(&call.parameters).await
     {
         Ok(resp)
@@ -2090,7 +2091,7 @@ pub async fn get_cover_art(State(state): State<AppState>, req: Request) -> AppRe
     // Local library: in Octo mode, use the local cover cache (with full `Last-Modified`, `ETag`,
     // and `If-None-Match` 304 support) for sized requests, falling back to `LibraryServer` for
     // unsized/square/uncached requests and an undated stand-in when artwork is missing.
-    if state.settings.current().server.mode == octo_core::settings::ServerMode::Octo {
+    if state.settings.startup_mode().mode() == octo_core::settings::ServerMode::Octo {
         match cached_library_cover(&state, &call, &id).await {
             Ok(picture) => return Ok(cached_cover_response(&call.incoming.headers, &picture)),
             Err(NotKept::Unreachable) => return Ok(serve_placeholder(&state, false).await),
@@ -2711,7 +2712,7 @@ pub async fn get_transcode_decision(State(state): State<AppState>, req: Request)
         return Ok(media_convert::transcode_decision(&state, &call, &media_id));
     }
 
-    if state.settings.current().server.mode == ServerMode::Octo {
+    if state.settings.startup_mode().mode() == ServerMode::Octo {
         return match call
             .proxy
             .relay_raw("rest/getTranscodeDecision.view", &call.parameters)
@@ -2774,14 +2775,15 @@ pub async fn get_transcode_stream(
     req: Request,
 ) -> AppResult {
     let (parts, body) = req.into_parts();
-    let Ok(body) = axum::body::to_bytes(body, MAX_REQUEST_BODY).await else {
-        return Ok(StatusCode::PAYLOAD_TOO_LARGE.into_response());
+    let body = match crate::http::rest_body::read_rest_body(&state, &parts, body, MAX_REQUEST_BODY).await {
+        Ok(body) => body,
+        Err(refused) => return Ok(refused),
     };
     let call = SubsonicCall::from_parts(&state, &parts, body.clone());
     let media_id = call.param("mediaId").to_string();
     let req = Request::from_parts(parts, Body::from(body));
     if !state.local_library.parse_song_id(&media_id).0 {
-        if state.settings.current().server.mode == ServerMode::Octo
+        if state.settings.startup_mode().mode() == ServerMode::Octo
             && let Some(resp) = call.proxy.relay_transcode_stream(&call.parameters).await
         {
             return Ok(resp);
