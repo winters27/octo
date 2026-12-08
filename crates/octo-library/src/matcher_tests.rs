@@ -170,3 +170,234 @@ fn the_mbid_tier_needs_the_same_id_and_suffix() {
     let pairings = pair(&[row(MatchKey::Row(1), "x.mp3", &f, 10)], &[], &[other]);
     assert_eq!(pairings[0].branch, Branch::CrossLibrary);
 }
+
+fn timed(title: &str, suffix: &str, pid: &str, seconds: f32) -> SongFacts {
+    SongFacts {
+        duration: seconds,
+        ..facts(title, suffix, pid)
+    }
+}
+
+const OCTO: Tiers = Tiers {
+    release_any_suffix: true,
+    stem: true,
+};
+
+fn stem_pair(missing: &MatchRow, fresh: &[MatchRow]) -> Vec<Pairing> {
+    pair_with(std::slice::from_ref(missing), fresh, &[], &[], OCTO)
+}
+
+#[test]
+fn the_stem_tier_pairs_a_new_container_beside_it() {
+    // 1b: mp3 replaced by a flac with MusicBrainz ids added, so the track PID moved.
+    let old = row(
+        MatchKey::Row(1),
+        "A/Album/01 Song.mp3",
+        &timed("Song", "mp3", "p-old", 200.0),
+        10,
+    );
+    let new = row(
+        MatchKey::Row(2),
+        "A/Album/01 Song.flac",
+        &timed("Song", "flac", "p-new", 200.4),
+        30,
+    );
+    assert_eq!(
+        stem_pair(&old, std::slice::from_ref(&new)),
+        vec![Pairing {
+            missing: MatchKey::Row(1),
+            fresh: MatchKey::Row(2),
+            branch: Branch::Stem
+        }]
+    );
+    // 2c: a curly apostrophe straightened in the same container change.
+    let old = row(
+        MatchKey::Row(3),
+        "A/Album/02 Dont.mp3",
+        &timed("Don\u{2019}t", "mp3", "p2", 180.0),
+        10,
+    );
+    let new = row(
+        MatchKey::File(0),
+        "A/Album/02 Dont.m4a",
+        &timed("Don't", "m4a", "p3", 181.5),
+        20,
+    );
+    assert_eq!(stem_pair(&old, std::slice::from_ref(&new)).len(), 1);
+    // The wide side: a row from an earlier, unjudged pass.
+    let wide = row(
+        MatchKey::Row(9),
+        "A/Album/02 Dont.m4a",
+        &timed("Don't", "m4a", "p3", 181.5),
+        20,
+    );
+    let pairings = pair_with(
+        std::slice::from_ref(&old),
+        &[],
+        std::slice::from_ref(&wide),
+        &[],
+        OCTO,
+    );
+    assert_eq!(pairings[0].fresh, MatchKey::Row(9));
+    assert_eq!(Branch::Stem.golden_name(), "STEM");
+}
+
+#[test]
+fn stem_negatives_stay_apart() {
+    let old = row(
+        MatchKey::Row(1),
+        "A/Album/01 Intro.mp3",
+        &timed("Intro", "mp3", "p1", 60.0),
+        10,
+    );
+    let cases = [
+        (
+            "n1 other folder",
+            row(
+                MatchKey::Row(2),
+                "A/Other/01 Intro.flac",
+                &timed("Intro", "flac", "q", 60.0),
+                1,
+            ),
+        ),
+        (
+            "n2 other name",
+            row(
+                MatchKey::Row(2),
+                "A/Album/01 Intro (live).flac",
+                &timed("Intro", "flac", "q", 60.0),
+                1,
+            ),
+        ),
+        (
+            "n4 length 2.5 s off",
+            row(
+                MatchKey::Row(2),
+                "A/Album/01 Intro.flac",
+                &timed("Intro", "flac", "q", 62.5),
+                1,
+            ),
+        ),
+        (
+            "n5 same length, unrelated title",
+            row(
+                MatchKey::Row(2),
+                "A/Album/01 Intro.flac",
+                &timed("Outro", "flac", "q", 60.0),
+                1,
+            ),
+        ),
+        (
+            "n6 same title, 6 s off",
+            row(
+                MatchKey::Row(2),
+                "A/Album/01 Intro.flac",
+                &timed("Intro", "flac", "q", 66.0),
+                1,
+            ),
+        ),
+        (
+            "2d retitled remaster, 3 s off",
+            row(
+                MatchKey::Row(2),
+                "A/Album/01 Intro.flac",
+                &timed("Intro (Remastered)", "flac", "q", 63.0),
+                1,
+            ),
+        ),
+        (
+            "same suffix",
+            row(
+                MatchKey::Row(2),
+                "A/Album/01 Intro.MP3",
+                &timed("Intro", "mp3", "q", 60.0),
+                1,
+            ),
+        ),
+    ];
+    for (name, fresh) in cases {
+        assert!(stem_pair(&old, std::slice::from_ref(&fresh)).is_empty(), "{name}");
+    }
+    // n3: two twins beside it; neither is taken and both rows stay.
+    let a = row(
+        MatchKey::Row(2),
+        "A/Album/01 Intro.flac",
+        &timed("Intro", "flac", "q", 60.0),
+        1,
+    );
+    let b = row(
+        MatchKey::Row(3),
+        "A/Album/01 Intro.m4a",
+        &timed("Intro", "m4a", "r", 60.0),
+        1,
+    );
+    assert!(stem_pair(&old, &[a, b]).is_empty(), "n3");
+    // Without Octo's tiers the stem twin is never paired.
+    let twin = row(
+        MatchKey::Row(2),
+        "A/Album/01 Intro.flac",
+        &timed("Intro", "flac", "q", 60.0),
+        1,
+    );
+    assert!(pair(std::slice::from_ref(&old), std::slice::from_ref(&twin), &[]).is_empty());
+}
+
+#[test]
+fn release_track_id_takes_any_suffix_only_with_octo_tiers() {
+    let mut old_facts = timed("Song", "mp3", "p-member", 200.0);
+    old_facts.mbz_release_track_id = "rt-1".to_owned();
+    let mut new_facts = timed("Song", "flac", "p-pool", 200.0);
+    new_facts.mbz_release_track_id = "rt-1".to_owned();
+    let old = MatchRow::new(
+        MatchKey::Row(1),
+        2,
+        LibPath::from_text("Album/01 Song.mp3"),
+        &old_facts,
+        10,
+        1_000,
+    );
+    let new = MatchRow::new(
+        MatchKey::Row(7),
+        1,
+        LibPath::from_text("Album/01 Song.flac"),
+        &new_facts,
+        30,
+        2_000,
+    );
+    assert!(pair_across(&[&old], std::slice::from_ref(&new)).is_empty());
+    assert_eq!(
+        pair_across_with(&[&old], std::slice::from_ref(&new), OCTO),
+        vec![Pairing {
+            missing: MatchKey::Row(1),
+            fresh: MatchKey::Row(7),
+            branch: Branch::CrossLibrary
+        }]
+    );
+}
+
+#[test]
+fn pid_tiers_win_and_navidrome_pairing_is_unchanged() {
+    // One missing and one fresh row in a PID group stay `Single` with the stem tier on.
+    let old = row(
+        MatchKey::Row(1),
+        "A/Album/01 Song.mp3",
+        &timed("Song", "mp3", "p", 200.0),
+        10,
+    );
+    let new = row(
+        MatchKey::Row(2),
+        "A/Album/01 Song.flac",
+        &timed("Song", "flac", "p", 200.0),
+        30,
+    );
+    let with = pair_with(
+        std::slice::from_ref(&old),
+        std::slice::from_ref(&new),
+        &[],
+        &[],
+        OCTO,
+    );
+    let without = pair(std::slice::from_ref(&old), std::slice::from_ref(&new), &[]);
+    assert_eq!(with, without);
+    assert_eq!(with[0].branch, Branch::Single);
+}

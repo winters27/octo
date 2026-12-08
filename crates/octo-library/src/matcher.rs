@@ -8,7 +8,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use crate::facts::SongFacts;
+use crate::ids;
 use crate::path::LibPath;
+
+/// How far apart two lengths may be for the stem tier, in milliseconds.
+pub const STEM_WINDOW_MS: i64 = 2_000;
 
 /// A row or a file the matcher sees.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -40,6 +44,10 @@ pub struct MatchRow {
     /// When the row was created; the cross-library tiers take only rows created after the
     /// missing row.
     pub created_ms: i64,
+    /// The length in milliseconds.
+    pub duration_ms: i64,
+    /// The title lowercased with typographic quotes and dashes as their ASCII forms.
+    pub title_key: String,
 }
 
 impl MatchRow {
@@ -65,7 +73,22 @@ impl MatchRow {
             disc_number: facts.disc_number,
             track_number: facts.track_number,
             created_ms,
+            duration_ms: (f64::from(facts.duration) * 1000.0).round() as i64,
+            title_key: ids::clear(&ids::go_lower(&facts.title)),
         }
+    }
+
+    /// The same song in another container: the same library and folder, the same file name
+    /// without its extension, another suffix, lengths within [`STEM_WINDOW_MS`], and equal
+    /// non-empty titles once case and typographic marks are set aside.
+    pub fn is_stem_twin(&self, other: &MatchRow) -> bool {
+        self.library_id == other.library_id
+            && self.suffix != other.suffix
+            && self.path.parent() == other.path.parent()
+            && self.path.go_base_name() == other.path.go_base_name()
+            && (self.duration_ms - other.duration_ms).abs() <= STEM_WINDOW_MS
+            && !self.title_key.is_empty()
+            && self.title_key == other.title_key
     }
 
     /// Navidrome's `IsEquivalent`: the same file name without its extension, folder ignored.
@@ -96,6 +119,8 @@ pub enum Branch {
     Single,
     Equivalent,
     CrossLibrary,
+    /// Octo's tier: the same song in another container beside it.
+    Stem,
     /// A missing row deleted by `PurgeMissing`; not a pairing, reported beside them.
     Purge,
 }
@@ -107,6 +132,7 @@ impl Branch {
             Branch::Single => "SINGLE",
             Branch::Equivalent => "EQUIV",
             Branch::CrossLibrary => "CROSSLIB",
+            Branch::Stem => "STEM",
             Branch::Purge => "PURGE",
         }
     }
@@ -120,12 +146,33 @@ pub struct Pairing {
     pub branch: Branch,
 }
 
+/// The tiers a matcher run uses beyond Navidrome's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tiers {
+    /// The cross-library release track id tier takes a row of any suffix.
+    pub release_any_suffix: bool,
+    /// The stem tier runs over `fresh` and `wide` for every missing row no other tier paired.
+    pub stem: bool,
+}
+
 /// One library's matcher run. `missing` are its missing rows (rows already missing and the
 /// absences this pass judges); `fresh` are its rows created in the current pass and its files
 /// read in this pass that have no row; `across` are the other libraries' present rows (empty
 /// when the server has one library). Groups are by track PID; a missing row with no PID is never
 /// matched.
 pub fn pair(missing: &[MatchRow], fresh: &[MatchRow], across: &[MatchRow]) -> Vec<Pairing> {
+    pair_with(missing, fresh, &[], across, Tiers::default())
+}
+
+/// [`pair`] with Octo's tiers: `wide` are rows the stem tier also takes (rows created since the
+/// library's last judged pass that are not in `fresh`).
+pub fn pair_with(
+    missing: &[MatchRow],
+    fresh: &[MatchRow],
+    wide: &[MatchRow],
+    across: &[MatchRow],
+    tiers: Tiers,
+) -> Vec<Pairing> {
     let mut groups: BTreeMap<&str, (Vec<&MatchRow>, Vec<&MatchRow>)> = BTreeMap::new();
     for row in missing {
         if !row.track_pid.is_empty() {
@@ -184,7 +231,40 @@ pub fn pair(missing: &[MatchRow], fresh: &[MatchRow], across: &[MatchRow]) -> Ve
         }
     }
     unmatched.sort_by_key(|row| row.key);
-    pairings.extend(pair_across(&unmatched, across));
+    pairings.extend(pair_across_with(&unmatched, across, tiers));
+    if tiers.stem {
+        let paired: BTreeSet<MatchKey> = pairings.iter().map(|p| p.missing).collect();
+        let used: BTreeSet<MatchKey> = pairings.iter().map(|p| p.fresh).collect();
+        let mut left: Vec<&MatchRow> = missing.iter().filter(|row| !paired.contains(&row.key)).collect();
+        left.sort_by_key(|row| row.key);
+        let candidates: Vec<&MatchRow> = fresh.iter().chain(wide.iter()).collect();
+        pairings.extend(pair_stem(&left, &candidates, used));
+    }
+    pairings
+}
+
+/// The stem tier: each missing row takes its only unused stem twin; with none, or with more than
+/// one, it stays missing.
+fn pair_stem(missing: &[&MatchRow], candidates: &[&MatchRow], mut used: BTreeSet<MatchKey>) -> Vec<Pairing> {
+    let mut sorted: Vec<&MatchRow> = candidates.to_vec();
+    sorted.sort_by_key(|row| row.key);
+    sorted.dedup_by_key(|row| row.key);
+    let mut pairings = Vec::new();
+    for ms in missing {
+        let pool: Vec<&MatchRow> = sorted
+            .iter()
+            .copied()
+            .filter(|row| !used.contains(&row.key) && ms.is_stem_twin(row))
+            .collect();
+        if let [only] = pool.as_slice() {
+            used.insert(only.key);
+            pairings.push(Pairing {
+                missing: ms.key,
+                fresh: only.key,
+                branch: Branch::Stem,
+            });
+        }
+    }
     pairings
 }
 
@@ -194,6 +274,12 @@ pub fn pair(missing: &[MatchRow], fresh: &[MatchRow], across: &[MatchRow]) -> Ve
 /// equivalent. Candidates are rows of another library created after the missing row, each used
 /// once.
 pub fn pair_across(missing: &[&MatchRow], candidates: &[MatchRow]) -> Vec<Pairing> {
+    pair_across_with(missing, candidates, Tiers::default())
+}
+
+/// [`pair_across`]; with `tiers.release_any_suffix` the release track id tier takes a row of any
+/// suffix (the same recording in another container).
+pub fn pair_across_with(missing: &[&MatchRow], candidates: &[MatchRow], tiers: Tiers) -> Vec<Pairing> {
     let mut sorted: Vec<&MatchRow> = candidates.iter().collect();
     sorted.sort_by_key(|row| row.key);
     let mut used = BTreeSet::new();
@@ -209,10 +295,7 @@ pub fn pair_across(missing: &[&MatchRow], candidates: &[MatchRow]) -> Vec<Pairin
             }
         };
         let other = |row: &&MatchRow| {
-            !used.contains(&row.key)
-                && row.library_id != ms.library_id
-                && row.suffix == ms.suffix
-                && row.created_ms > ms.created_ms
+            !used.contains(&row.key) && row.library_id != ms.library_id && row.created_ms > ms.created_ms
         };
         let mut chosen = None;
         if !ms.mbz_release_track_id.is_empty() {
@@ -220,6 +303,7 @@ pub fn pair_across(missing: &[&MatchRow], candidates: &[MatchRow]) -> Vec<Pairin
                 .iter()
                 .copied()
                 .filter(other)
+                .filter(|row| tiers.release_any_suffix || row.suffix == ms.suffix)
                 .filter(|row| row.mbz_release_track_id == ms.mbz_release_track_id)
                 .collect();
             chosen = pick(&pool);
@@ -230,7 +314,8 @@ pub fn pair_across(missing: &[&MatchRow], candidates: &[MatchRow]) -> Vec<Pairin
                 .copied()
                 .filter(other)
                 .filter(|row| {
-                    row.mbz_release_track_id.is_empty()
+                    row.suffix == ms.suffix
+                        && row.mbz_release_track_id.is_empty()
                         && row.title == ms.title
                         && row.size == ms.size
                         && row.disc_number == ms.disc_number
