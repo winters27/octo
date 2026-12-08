@@ -21,6 +21,7 @@ pub mod library_action_playlist_provisioner;
 pub mod library_action_playlist_worker;
 pub mod library_action_quarantine;
 pub mod library_action_rating_worker;
+pub mod library_api;
 pub mod library_edit_service;
 pub mod library_identity_sweep;
 pub mod library_match_cache;
@@ -38,6 +39,7 @@ pub mod navidrome_song_path_resolver;
 pub mod navidrome_song_walk;
 pub mod notice_playlist_worker;
 pub mod notice_queue;
+pub mod own_library_api;
 pub mod quality_upgrade_worker;
 pub mod quarantine_sweep_worker;
 pub mod rejections;
@@ -51,6 +53,8 @@ pub mod version_check;
 
 #[cfg(test)]
 mod library_action_keep_file_tests;
+#[cfg(test)]
+mod library_api_tests;
 #[cfg(test)]
 pub(crate) mod library_action_test_support;
 

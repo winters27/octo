@@ -76,6 +76,17 @@ pub struct Legs {
     subsonic: Option<Candidate>,
 }
 
+impl Legs {
+    /// Legs that carry only a proved file (or none), for a library with no legs to ask.
+    pub fn proven(found: Option<ResolvedSongFile>) -> Legs {
+        Legs {
+            found,
+            native: None,
+            subsonic: None,
+        }
+    }
+}
+
 pub struct NavidromeSongPathResolver {
     identity: NavidromeIdentityService,
     library: Arc<dyn ILocalLibraryService>,
