@@ -1,8 +1,8 @@
 //! Submits listens to ListenBrainz, and checks a listener's token for the dashboard.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use octo_core::common::{dotnet, octo_user_agent};
@@ -48,9 +48,53 @@ impl TokenValidation {
     }
 }
 
-/// Submits listens to ListenBrainz for plays of external tracks. One call per
-/// completed play, best effort: a failure is logged and never reaches the client,
-/// because a listen is a record of something that already happened.
+#[derive(Debug, Clone)]
+struct QueuedListen {
+    username: String,
+    artist: String,
+    title: String,
+    album: Option<String>,
+    duration_seconds: Option<i32>,
+    listened_at_utc: DateTime<Utc>,
+    proven: Option<octo_core::soulseek::ProvenIds>,
+    attempts: u8,
+}
+
+#[derive(Default)]
+struct ListenerQueue {
+    pending: VecDeque<QueuedListen>,
+    draining: bool,
+    next_at: Option<Instant>,
+}
+
+enum BatchOutcome {
+    Done(Duration),
+    Retry {
+        status: Option<u16>,
+        wait: Duration,
+        detail: String,
+    },
+}
+
+struct DrainGuard<'a> {
+    service: &'a ListenBrainzService,
+    key: String,
+    active: bool,
+}
+
+impl Drop for DrainGuard<'_> {
+    fn drop(&mut self) {
+        if self.active
+            && let Some(entry) = self.service.queues.lock().get_mut(&self.key)
+        {
+            entry.draining = false;
+        }
+    }
+}
+
+/// Submits listens to ListenBrainz. Queued completed listens drain per listener with
+/// `import` batching, pacing, and 429 retries, best effort: a failure is logged and never
+/// reaches the client, because a listen is a record of something that already happened.
 pub struct ListenBrainzService {
     http: reqwest::Client,
     submit_url: String,
@@ -58,8 +102,12 @@ pub struct ListenBrainzService {
     /// The ListenBrainz settings: read at every use.
     settings: Arc<SettingsStore>,
     version: &'static str,
+    /// Minimum gap between queued submissions for one listener.
+    min_interval: Duration,
     /// Which listeners are family members Octo manages, once the app hands it over.
     members: OnceLock<Arc<MemberCredentials>>,
+    /// Per-listener listen queues, keyed by lowercased username.
+    queues: Mutex<HashMap<String, ListenerQueue>>,
     /// The latest submission trouble per listener (keyed by lowercased username), so Admin and
     /// Family pages can show a plain warning when a token is rejected or rate-limited.
     troubles: Mutex<HashMap<String, (String, SubmissionTrouble)>>,
@@ -72,6 +120,17 @@ impl ListenBrainzService {
     /// Listens are records of plays that already happened; a slow ListenBrainz must not
     /// hold a scrobble response or a radio stream, so the client is short-fused.
     pub const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// Most completed listens packed into a single `import` request.
+    pub const MAX_BATCH: usize = 50;
+    /// Queued listens kept per listener while ListenBrainz is limiting or unreachable.
+    pub const MAX_QUEUED_PER_USER: usize = 500;
+    /// Tries per queued listen before giving up.
+    pub const MAX_ATTEMPTS: u8 = 8;
+    /// Default minimum gap between queued requests per listener (ListenBrainz asks for <= 1/s).
+    pub const DEFAULT_MIN_INTERVAL: Duration = Duration::from_secs(1);
+    /// Longest single wait honored from a rate-limit header.
+    const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
 
     pub fn new(settings: Arc<SettingsStore>) -> Self {
         let http = client_builder()
@@ -92,9 +151,25 @@ impl ListenBrainzService {
             settings,
             // The assembly's informational version, without its +sha.
             version: octo_user_agent::version(),
+            min_interval: Self::DEFAULT_MIN_INTERVAL,
             members: OnceLock::new(),
+            queues: Mutex::new(HashMap::new()),
             troubles: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Overrides the minimum gap between queued requests per listener (used by tests).
+    pub fn with_pacing(mut self, min_interval: Duration) -> Self {
+        self.min_interval = min_interval;
+        self
+    }
+
+    /// True when no listener has queued listens waiting or a drain task currently running.
+    pub fn is_idle(&self) -> bool {
+        self.queues
+            .lock()
+            .values()
+            .all(|entry| !entry.draining && entry.pending.is_empty())
     }
 
     /// Last submission trouble recorded for `username`, if any.
@@ -183,6 +258,334 @@ impl ListenBrainzService {
     /// listeners linked ListenBrainz in Navidrome's own settings).
     pub fn takes_library_plays(&self) -> bool {
         self.settings.current().listen_brainz.submit_library_plays
+    }
+
+    /// Sends a `playing_now` notification in the background, unless this listener already has
+    /// queued completed listens waiting to drain (such as an offline backlog or 429 retry).
+    pub fn enqueue_playing_now(
+        self: &Arc<Self>,
+        username: &str,
+        artist: &str,
+        title: &str,
+        album: Option<&str>,
+        duration_seconds: Option<i32>,
+        proven: Option<octo_core::soulseek::ProvenIds>,
+    ) {
+        if self.token_for(username).is_none() || dotnet::is_blank(artist) || dotnet::is_blank(title) {
+            return;
+        }
+        let key = username.trim().to_lowercase();
+        if self
+            .queues
+            .lock()
+            .get(&key)
+            .is_some_and(|entry| !entry.pending.is_empty())
+        {
+            return;
+        }
+        let service = Arc::clone(self);
+        let user = username.to_string();
+        let artist = artist.to_string();
+        let title = title.to_string();
+        let album = album.map(str::to_string);
+        tokio::spawn(async move {
+            service
+                .submit_playing_now(
+                    &user,
+                    &artist,
+                    &title,
+                    album.as_deref(),
+                    duration_seconds,
+                    proven.as_ref(),
+                )
+                .await;
+        });
+    }
+
+    /// Queues a completed play to send on this listener's paced background queue.
+    /// Back-to-back plays batch into `import` requests and retry HTTP 429 / transient failures.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_listen(
+        self: &Arc<Self>,
+        username: &str,
+        artist: &str,
+        title: &str,
+        album: Option<&str>,
+        duration_seconds: Option<i32>,
+        listened_at_utc: DateTime<Utc>,
+        proven: Option<octo_core::soulseek::ProvenIds>,
+    ) {
+        if self.token_for(username).is_none() || dotnet::is_blank(artist) || dotnet::is_blank(title) {
+            return;
+        }
+        let key = username.trim().to_lowercase();
+        let item = QueuedListen {
+            username: username.to_string(),
+            artist: artist.to_string(),
+            title: title.to_string(),
+            album: album.map(str::to_string),
+            duration_seconds,
+            listened_at_utc,
+            proven,
+            attempts: 0,
+        };
+        let now = Instant::now();
+        let spawn_batch = {
+            let mut queues = self.queues.lock();
+            let entry = queues.entry(key.clone()).or_default();
+            if entry.draining {
+                while entry.pending.len() >= Self::MAX_QUEUED_PER_USER {
+                    entry.pending.pop_front();
+                }
+                entry.pending.push_back(item);
+                None
+            } else if entry.pending.is_empty() && entry.next_at.is_none_or(|at| at <= now) {
+                entry.draining = true;
+                Some(vec![item])
+            } else {
+                while entry.pending.len() >= Self::MAX_QUEUED_PER_USER {
+                    entry.pending.pop_front();
+                }
+                entry.pending.push_back(item);
+                entry.draining = true;
+                Some(Vec::new())
+            }
+        };
+        if let Some(first_batch) = spawn_batch {
+            tokio::spawn(Arc::clone(self).drain_listener(key, first_batch));
+        }
+    }
+
+    async fn drain_listener(self: Arc<Self>, key: String, mut batch: Vec<QueuedListen>) {
+        let mut guard = DrainGuard {
+            service: &self,
+            key: key.clone(),
+            active: true,
+        };
+        loop {
+            if batch.is_empty() {
+                let wait = {
+                    let mut queues = self.queues.lock();
+                    let Some(entry) = queues.get_mut(&key) else {
+                        guard.active = false;
+                        return;
+                    };
+                    if entry.pending.is_empty() {
+                        entry.draining = false;
+                        if queues.len() > 256 && entry.next_at.is_none_or(|at| at <= Instant::now()) {
+                            queues.remove(&key);
+                        }
+                        guard.active = false;
+                        return;
+                    }
+                    let now = Instant::now();
+                    if let Some(next_at) = entry.next_at
+                        && next_at > now
+                    {
+                        Some(next_at - now)
+                    } else {
+                        let count = entry.pending.len().min(Self::MAX_BATCH);
+                        batch.extend(entry.pending.drain(..count));
+                        None
+                    }
+                };
+                if let Some(delay) = wait {
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+            }
+
+            let outcome = self.send_queued_batch(&batch).await;
+            match outcome {
+                BatchOutcome::Done(wait) => {
+                    if !wait.is_zero() {
+                        let at = Instant::now() + wait;
+                        if let Some(entry) = self.queues.lock().get_mut(&key) {
+                            entry.next_at = Some(entry.next_at.map_or(at, |prev| prev.max(at)));
+                        }
+                    }
+                    batch.clear();
+                }
+                BatchOutcome::Retry { status, wait, detail } => {
+                    let username = batch
+                        .first()
+                        .map(|item| item.username.clone())
+                        .unwrap_or_default();
+                    let mut requeue = Vec::new();
+                    let mut dropped = 0usize;
+                    for mut item in batch.drain(..) {
+                        item.attempts = item.attempts.saturating_add(1);
+                        if item.attempts < Self::MAX_ATTEMPTS {
+                            requeue.push(item);
+                        } else {
+                            dropped += 1;
+                        }
+                    }
+                    {
+                        let mut queues = self.queues.lock();
+                        if let Some(entry) = queues.get_mut(&key) {
+                            for item in requeue.into_iter().rev() {
+                                entry.pending.push_front(item);
+                            }
+                            while entry.pending.len() > Self::MAX_QUEUED_PER_USER {
+                                entry.pending.pop_front();
+                            }
+                            let at = Instant::now() + wait;
+                            entry.next_at = Some(entry.next_at.map_or(at, |prev| prev.max(at)));
+                        }
+                    }
+                    if dropped > 0 {
+                        let message = match status {
+                            Some(429) => {
+                                "Plays sent while ListenBrainz was limiting requests were not saved there."
+                                    .to_string()
+                            }
+                            Some(_) => "ListenBrainz could not accept recent submissions. Try again later."
+                                .to_string(),
+                            None => detail,
+                        };
+                        self.record_trouble(&username, status, "listen", message);
+                        warn!(
+                            "ListenBrainz dropped {dropped} listen(s) for {username} after {} tries",
+                            Self::MAX_ATTEMPTS
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    async fn send_queued_batch(&self, batch: &[QueuedListen]) -> BatchOutcome {
+        let Some(first) = batch.first() else {
+            return BatchOutcome::Done(Duration::ZERO);
+        };
+        let username = first.username.as_str();
+        let Some(token) = self.token_for(username) else {
+            return BatchOutcome::Done(Duration::ZERO);
+        };
+        let listen_type = if batch.len() == 1 { "single" } else { "import" };
+        let payload: Vec<Value> = batch
+            .iter()
+            .map(|item| {
+                let metadata = self.track_metadata(
+                    &item.artist,
+                    &item.title,
+                    item.album.as_deref(),
+                    item.duration_seconds,
+                    item.proven.as_ref(),
+                );
+                json!({
+                    "listened_at": item.listened_at_utc.timestamp(),
+                    "track_metadata": Value::Object(metadata),
+                })
+            })
+            .collect();
+        let body = octo_core::json::to_string(&json!({
+            "listen_type": listen_type,
+            "payload": payload,
+        }));
+
+        let sent = self
+            .http
+            .post(&self.submit_url)
+            .header(CONTENT_TYPE, "application/json; charset=utf-8")
+            .header(AUTHORIZATION, format!("Token {token}"))
+            .body(body)
+            .send()
+            .await;
+        let (rate_limits, answer) = match sent {
+            Ok(response) => {
+                let limits = rate_limit_headers(response.headers());
+                (limits, HttpAnswer::read(response).await)
+            }
+            Err(e) => ((None, None), Err(e)),
+        };
+        let (reset_in, remaining) = rate_limits;
+        match answer {
+            Ok(answer) if answer.is_success() => {
+                self.clear_trouble_for_kind(username, "listen");
+                if batch.len() == 1 {
+                    info!(
+                        "ListenBrainz listen submitted for {username}: {} - {}",
+                        first.artist, first.title
+                    );
+                } else {
+                    info!("ListenBrainz imported {} listens for {username}", batch.len());
+                }
+                let wait = if remaining == Some(0) {
+                    reset_in
+                        .unwrap_or(self.min_interval)
+                        .max(self.min_interval)
+                        .min(Self::MAX_RETRY_WAIT)
+                } else {
+                    self.min_interval
+                };
+                BatchOutcome::Done(wait)
+            }
+            Ok(answer) if answer.status == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                let wait = reset_in
+                    .unwrap_or(self.min_interval)
+                    .max(self.min_interval)
+                    .min(Self::MAX_RETRY_WAIT);
+                warn!(
+                    "ListenBrainz rate-limited {} listen(s) for {username}; retrying in {:?}",
+                    batch.len(),
+                    wait
+                );
+                BatchOutcome::Retry {
+                    status: Some(429),
+                    wait,
+                    detail: answer.text().trim().to_string(),
+                }
+            }
+            Ok(answer) if answer.status.is_server_error() => {
+                let code = answer.status.as_u16();
+                let wait = reset_in
+                    .unwrap_or_else(|| self.min_interval.saturating_mul(2))
+                    .max(self.min_interval)
+                    .min(Self::MAX_RETRY_WAIT);
+                warn!(
+                    "ListenBrainz returned HTTP {code} for {} listen(s) for {username}; retrying in {:?}",
+                    batch.len(),
+                    wait
+                );
+                BatchOutcome::Retry {
+                    status: Some(code),
+                    wait,
+                    detail: answer.text().trim().to_string(),
+                }
+            }
+            Ok(answer) => {
+                let code = answer.status.as_u16();
+                let message = match answer.status {
+                    reqwest::StatusCode::UNAUTHORIZED => {
+                        "ListenBrainz rejected this token. Check or regenerate it.".to_string()
+                    }
+                    _ => "ListenBrainz could not accept recent submissions. Try again later.".to_string(),
+                };
+                self.record_trouble(username, Some(code), "listen", message);
+                warn!(
+                    "ListenBrainz rejected a listen batch for {username} with HTTP {}: {}",
+                    code,
+                    answer.text().trim()
+                );
+                BatchOutcome::Done(self.min_interval)
+            }
+            Err(e) => {
+                let detail = failure_message(&e);
+                let wait = self.min_interval.saturating_mul(2).min(Self::MAX_RETRY_WAIT);
+                warn!(
+                    error = %detail,
+                    "ListenBrainz listen batch submission failed for {username}; retrying in {:?}",
+                    wait
+                );
+                BatchOutcome::Retry {
+                    status: None,
+                    wait,
+                    detail,
+                }
+            }
+        }
     }
 
     /// Records one completed play. Returns true when ListenBrainz accepted it, false
@@ -419,6 +822,29 @@ impl ListenBrainzService {
             TokenValidation::refused("ListenBrainz returned an unreadable answer. Try again in a while.")
         })
     }
+}
+
+/// Parses a positive duration in seconds from a ListenBrainz rate-limit header, clamped to
+/// [`ListenBrainzService::MAX_RETRY_WAIT`].
+fn parse_seconds_header(headers: &reqwest::header::HeaderMap, name: &str) -> Option<Duration> {
+    let raw = headers.get(name)?.to_str().ok()?.trim();
+    let secs: f64 = raw.parse().ok()?;
+    if !secs.is_finite() || secs <= 0.0 {
+        return None;
+    }
+    Some(Duration::from_secs_f64(
+        secs.min(ListenBrainzService::MAX_RETRY_WAIT.as_secs_f64()),
+    ))
+}
+
+fn rate_limit_headers(headers: &reqwest::header::HeaderMap) -> (Option<Duration>, Option<u32>) {
+    let reset_in = parse_seconds_header(headers, "x-ratelimit-reset-in")
+        .or_else(|| parse_seconds_header(headers, "retry-after"));
+    let remaining = headers
+        .get("x-ratelimit-remaining")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u32>().ok());
+    (reset_in, remaining)
 }
 
 /// What a failed call says: its timeout, or why the connection failed.
@@ -940,5 +1366,48 @@ mod tests {
                 .await
         );
         assert!(service.trouble_for("alice").is_none());
+    }
+
+    #[tokio::test]
+    async fn playing_now_is_skipped_while_listener_queue_is_non_empty() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(path("/1/submit-listens"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(r#"{"status":"ok"}"#)
+                    .set_delay(Duration::from_millis(40)),
+            )
+            .mount(&server)
+            .await;
+
+        let service = Arc::new(service(&server, tokens()).with_pacing(Duration::from_millis(40)));
+        let now = Utc::now();
+        // First play goes in flight immediately; second play sits in alice's pending queue.
+        service.enqueue_listen("alice", "Artist", "Song 1", None, Some(180), now, None);
+        service.enqueue_listen("alice", "Artist", "Song 2", None, Some(180), now, None);
+        // While alice's queue is non-empty, playing_now is skipped.
+        service.enqueue_playing_now("alice", "Artist", "Skipped Now Playing", None, Some(180), None);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !service.is_idle() {
+            assert!(Instant::now() < deadline, "ListenBrainz queue did not drain");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let bodies: Vec<String> = received(&server)
+            .await
+            .into_iter()
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .collect();
+        assert_eq!(bodies.len(), 2, "{bodies:?}");
+        assert!(
+            bodies
+                .iter()
+                .all(|b| !b.contains(r#""listen_type":"playing_now""#)),
+            "playing_now must be skipped while queued listens wait: {bodies:?}"
+        );
+        assert!(bodies.iter().any(|b| b.contains("Song 1")), "{bodies:?}");
+        assert!(bodies.iter().any(|b| b.contains("Song 2")), "{bodies:?}");
     }
 }

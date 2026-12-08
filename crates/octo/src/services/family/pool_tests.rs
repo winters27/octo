@@ -2436,22 +2436,26 @@ async fn concurrent_detach_for_edit_preserves_shared_song_and_sibling_album_cove
     assert!(world.pool.store().get(&p_shared).is_none());
 
     // Both members detach their own sole-owner tracks in the same album folder concurrently.
-    // Hold Alex right after cover collection (before copying/moving) while Sam finishes completely:
-    // Sam must not delete `.pool/Artist/Album/cover.jpg` while Alex's track is still in `.pool/`.
-    world.pool.slow_copies(std::time::Duration::from_millis(120));
+    // Pause Alex deterministically right after `move_pool_file` while Sam finishes completely:
+    // Sam sees zero audio files left in `.pool/Artist/Album` and deletes `pool_cover`, so Alex
+    // must have materialized `alex_cover` BEFORE moving `p_alex` out of the pool.
+    let (reached, release) = world.pool.pause_detach_after_move(&p_alex);
     let alex_task = tokio::spawn({
         let pool = world.pool.clone();
         let p_alex = p_alex.clone();
         async move { pool.detach_for_edit(&p_alex, "alex").await }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-    world.pool.slow_copies(std::time::Duration::ZERO);
+    tokio::task::spawn_blocking(move || reached.recv_timeout(std::time::Duration::from_secs(5)))
+        .await
+        .expect("pause waiter joined")
+        .expect("alex reached after-move pause");
     let r_sam_sole = world.pool.detach_for_edit(&p_sam, "sam").await;
     assert!(r_sam_sole.expect("sam sole"));
     assert!(
-        pool_cover.is_file(),
-        "pool cover must stay while sibling track is still in the pool"
+        !pool_cover.exists(),
+        "Sam cleaned up the now-lonely pool cover while Alex was paused after move_pool_file"
     );
+    let _ = release.send(());
     let r_alex_sole = alex_task.await.expect("alex task joined");
     assert!(r_alex_sole.expect("alex sole"));
     assert!(!is_link(&alex_sole) && std::fs::read(&alex_sole).expect("alex sole").len() == 14);
@@ -2519,6 +2523,11 @@ async fn copy_mode_unlink_quarantines_regular_file_instead_of_permanently_deleti
     let pooled = world.pool_file(SONG, 12);
     let member_file = world.pool.link(&pooled, "alex").await.expect("linked");
     world.pool.link(&pooled, "sam").await.expect("sam linked");
+    let mut record = world.pool.store().get(&pooled).expect("pool record");
+    record.title = "Midnight City".into();
+    record.artist = "M83".into();
+    record.album = "Hurry Up".into();
+    world.pool.store().upsert(record);
     world.pool.fall_back_to_copies().await;
     assert_eq!(world.pool.mode(), LinkMode::Copy);
     assert!(!is_link(&member_file) && Path::new(&member_file).is_file());
@@ -2528,7 +2537,8 @@ async fn copy_mode_unlink_quarantines_regular_file_instead_of_permanently_deleti
         !Path::new(&member_file).exists(),
         "copy-mode member file removed from library"
     );
-    let trashed: Vec<_> = walkdir(&format!("{}/.octo-trash", world.members()))
+    let trash_root = format!("{}/.octo-trash", world.members());
+    let trashed: Vec<_> = walkdir(&trash_root)
         .into_iter()
         .filter(|p| p.ends_with("01 Song.mp3"))
         .collect();
@@ -2536,6 +2546,46 @@ async fn copy_mode_unlink_quarantines_regular_file_instead_of_permanently_deleti
         trashed.len(),
         1,
         "copy-mode member file went to quarantine instead of permanent unlink"
+    );
+    let note_path = format!(
+        "{}{}",
+        trashed[0],
+        crate::services::library::library_action_quarantine::LibraryActionQuarantine::MANIFEST_SUFFIX
+    );
+    let note_raw = std::fs::read_to_string(&note_path).expect("read manifest");
+    let note: crate::services::library::library_action_quarantine::QuarantineManifest =
+        serde_json::from_str(&note_raw).expect("parse manifest");
+    assert_eq!(note.title, "Midnight City");
+    assert_eq!(note.artist, "M83");
+    assert_eq!(note.album, "Hurry Up");
+}
+
+#[tokio::test]
+async fn copy_mode_promote_deletes_member_duplicate_without_creating_trash_row() {
+    let world = World::new(None);
+    let pooled = world.pool_file(SONG, 12);
+    let member_file = world.pool.link(&pooled, "alex").await.expect("linked");
+    world.pool.fall_back_to_copies().await;
+    assert_eq!(world.pool.mode(), LinkMode::Copy);
+    assert!(!is_link(&member_file) && Path::new(&member_file).is_file());
+
+    let shared = world.pool.promote(&pooled).await.expect("promoted");
+    assert!(
+        Path::new(&shared).is_file(),
+        "promoted file exists in shared library"
+    );
+    assert!(
+        !Path::new(&member_file).exists(),
+        "duplicate copy-mode member file deleted outright on promote"
+    );
+    let trash_root = format!("{}/.octo-trash", world.members());
+    let trashed: Vec<_> = walkdir(&trash_root)
+        .into_iter()
+        .filter(|p| p.ends_with("01 Song.mp3"))
+        .collect();
+    assert!(
+        trashed.is_empty(),
+        "copy-mode promote must not add a redundant trash row: {trashed:?}"
     );
 }
 

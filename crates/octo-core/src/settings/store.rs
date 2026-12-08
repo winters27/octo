@@ -141,6 +141,13 @@ impl SettingsStore {
         });
         let base = base_layers(&env);
 
+        // Preserve existing ListenBrainz installs that previously left library plays to Navidrome,
+        // unless an explicit env/base layer already chose SubmitLibraryPlays.
+        let lb_migrated = base.get("ListenBrainz:SubmitLibraryPlays").is_none()
+            && settings_path
+                .as_deref()
+                .is_some_and(migrate_listen_brainz_library_plays);
+
         // A settings.json that does not parse does not stop Octo: it keeps running on the
         // other layers, and picks the file up once it is fixed.
         let file_layer = match &settings_path {
@@ -164,6 +171,9 @@ impl SettingsStore {
             unsaved: None,
         });
         let mut settings = bind_logged(&tree);
+        if lb_migrated && tree.get("ListenBrainz:SubmitLibraryPlays").is_none() {
+            settings.listen_brainz.submit_library_plays = false;
+        }
         remember_layout_caps(&layout_caps, layout_caps_path.as_deref(), &mut settings);
         let settings = Arc::new(settings);
         let (tx, _) = watch::channel(settings.clone());
@@ -559,6 +569,64 @@ fn save_layout_caps(known: &mut RememberedCaps, path: &Path) {
             known.unsaved = Some(error);
         }
     }
+}
+
+/// Existing installs configured before `ListenBrainz.SubmitLibraryPlays` existed were told to
+/// link ListenBrainz in Navidrome for library plays. Preserve that behavior on upgrade by writing
+/// `SubmitLibraryPlays: false` once when `settings.json` already has a ListenBrainz token or
+/// per-user token without an explicit `SubmitLibraryPlays` key. New/empty installs keep `true`.
+fn migrate_listen_brainz_library_plays(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let writer = crate::settings::SettingsFileWriter::new(path);
+    let mut needed = false;
+    let updated = writer.update(|root| {
+        let Some(Node::Object(section)) = root
+            .iter_mut()
+            .find(|(k, _)| super::text::eq_ignore_case(k, "ListenBrainz"))
+            .map(|(_, v)| v)
+        else {
+            return false;
+        };
+        if section
+            .keys()
+            .any(|k| super::text::eq_ignore_case(k, "SubmitLibraryPlays"))
+        {
+            return false;
+        }
+        let has_token = section
+            .iter()
+            .find(|(k, _)| super::text::eq_ignore_case(k, "Token"))
+            .and_then(|(_, v)| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_user_token = section
+            .iter()
+            .find(|(k, _)| super::text::eq_ignore_case(k, "UserTokens"))
+            .and_then(|(_, v)| v.as_object())
+            .is_some_and(|map| {
+                map.values()
+                    .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+            });
+        if !has_token && !has_user_token {
+            return false;
+        }
+        needed = true;
+        section.insert("SubmitLibraryPlays".into(), Node::Bool(false));
+        true
+    });
+    match updated {
+        Ok(true) => info!(
+            "Preserved ListenBrainz.SubmitLibraryPlays = false in {} for existing ListenBrainz setup",
+            path.display()
+        ),
+        Ok(false) => {}
+        Err(e) => warn!(
+            "Could not persist ListenBrainz.SubmitLibraryPlays = false in {}: {e}",
+            path.display()
+        ),
+    }
+    needed
 }
 
 /// The process environment, with names and values that are not UTF-8 read lossily.

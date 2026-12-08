@@ -38,15 +38,34 @@ function makeNode(tag, ns = null) {
     removeAttribute(k) { delete attrs[k]; },
     appendChild(child) {
       if (!child) return child;
+      if (child.parentNode && typeof child.parentNode.removeChild === 'function') {
+        child.parentNode.removeChild(child);
+      }
       child.parentNode = this;
       this.children.push(child);
       return child;
     },
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) this.children.splice(idx, 1);
+      if (child && child.parentNode === this) child.parentNode = null;
+      return child;
+    },
+    get firstChild() {
+      return this.children[0] || null;
+    },
     replaceChildren(...items) {
+      for (const c of this.children) c.parentNode = null;
       this.children = [];
       for (const item of items) if (item) this.appendChild(item);
     },
+    classList: {
+      toggle() {},
+    },
     addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
+    dispatch(type, event = {}) {
+      for (const fn of listeners[type] || []) fn(event);
+    },
     focus() {},
     showPopover() { this.popoverCalls.push('show'); },
     hidePopover() { this.popoverCalls.push('hide'); },
@@ -217,6 +236,51 @@ test('common.js F.toast promotes #toast into the Top Layer, avoids modal inertne
   env.byId.toast.onclick();
   assert.equal(env.byId.toast.parentNode, body, 'toast returns to its home container when dismissed');
   assert.deepEqual(env.byId.toast.popoverCalls, ['hide', 'show', 'hide']);
+});
+
+test('common.js keeps #toast live inside the modal across sheet-to-sheet swaps and restores it only on close', () => {
+  const env = runFamilyEnv({ userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X)' });
+  const body = makeNode('body');
+  const sheet = makeNode('dialog');
+  sheet.open = false;
+  sheet.showModal = function () { this.open = true; this.setAttribute('open', ''); };
+  sheet.close = function () {
+    this.open = false;
+    this.removeAttribute('open');
+    this.dispatch('close');
+  };
+  env.byId.sheet = sheet;
+  body.appendChild(env.byId.toast);
+  body.appendChild(sheet);
+  env.context.MutationObserver = class { observe() {} disconnect() {} };
+  env.context.requestAnimationFrame = () => {};
+  env.context.addEventListener = () => {};
+  env.context.removeEventListener = () => {};
+  env.context.matchMedia = () => ({ matches: false });
+  env.context.document.querySelector = sel => (sel === 'dialog.fam-sheet[open]' && sheet.open ? sheet : null);
+
+  env.context.OctoFamily.openSheet('First sheet', env.context.OctoFamily.el('p', { text: 'One' }));
+  assert.equal(sheet.open, true);
+  env.context.OctoFamily.toast('Saved');
+  assert.equal(env.byId.toast.parentNode, sheet, 'toast moves inside open sheet');
+  assert.match(env.byId.toast.className, /\bover-sheet\b/);
+
+  // Replacing the first sheet with another while modal stays open must keep #toast inside #sheet.
+  env.context.OctoFamily.openDialog({ wide: false });
+  assert.equal(sheet.open, true);
+  assert.equal(
+    env.byId.toast.parentNode,
+    sheet,
+    'toast must remain inside the open modal sheet after a sheet-to-sheet swap so taps stay live',
+  );
+  assert.match(env.byId.toast.className, /\bover-sheet\b/);
+  assert.equal(env.byId.toast.popoverCalls.at(-1), 'show', 'toast re-promotes to Top Layer after swap');
+
+  // Closing the modal returns #toast home and clears over-sheet.
+  env.context.OctoFamily.closeSheet();
+  assert.equal(sheet.open, false);
+  assert.equal(env.byId.toast.parentNode, body, 'toast returns to body only when sheet closes');
+  assert.ok(!/\bover-sheet\b/.test(env.byId.toast.className), 'over-sheet class cleared on close');
 });
 
 test('family.js ListenBrainz off-state copy is honest and never promises plays will wait', () => {

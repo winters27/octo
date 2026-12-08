@@ -1,7 +1,6 @@
 //! `star`, `unstar`, `getStarred`, `getStarred2`, `setRating`, `scrobble` and `reportPlayback`.
 
 use std::net::IpAddr;
-use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -1890,18 +1889,16 @@ async fn learn_from_scrobbles(
                         .as_deref()
                         .and_then(|id| state.external_id_registry.proven_for_listen(id, &username))
                 };
-                let listen_brainz = Arc::clone(&state.listen_brainz);
-                let user = username.clone();
-                let artist = song.artist.clone();
-                let title = song.title.clone();
-                let album = song.album.clone();
-                let duration = song.duration;
-                // Spawned, not awaited: the client's scrobble reply never waits on ListenBrainz.
-                tokio::spawn(async move {
-                    listen_brainz
-                        .submit_playing_now(&user, &artist, &title, Some(&album), duration, proven.as_ref())
-                        .await;
-                });
+                // Queued/spawned, not awaited: the client's scrobble reply never waits on
+                // ListenBrainz, and playing_now is skipped while a listener's listen queue drains.
+                state.listen_brainz.enqueue_playing_now(
+                    &username,
+                    &song.artist,
+                    &song.title,
+                    Some(&song.album),
+                    song.duration,
+                    proven,
+                );
             }
             continue;
         }
@@ -1945,25 +1942,15 @@ async fn learn_from_scrobbles(
                     .as_deref()
                     .and_then(|id| state.external_id_registry.proven_for_listen(id, &username))
             };
-            let listen_brainz = Arc::clone(&state.listen_brainz);
-            let user = username.clone();
-            let artist = song.artist.clone();
-            let title = song.title.clone();
-            let album = song.album.clone();
-            let duration = song.duration;
-            tokio::spawn(async move {
-                listen_brainz
-                    .submit_proven_listen(
-                        &user,
-                        &artist,
-                        &title,
-                        Some(&album),
-                        duration,
-                        played_at,
-                        proven.as_ref(),
-                    )
-                    .await;
-            });
+            state.listen_brainz.enqueue_listen(
+                &username,
+                &song.artist,
+                &song.title,
+                Some(&song.album),
+                song.duration,
+                played_at,
+                proven,
+            );
         }
     }
     if !learning || !recorded {

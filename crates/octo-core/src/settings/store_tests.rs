@@ -865,3 +865,44 @@ fn env_example_turns_on_lyrics_for_downloads() {
         ".env.example shows LYRICS_BESIDE_DOWNLOADS=true"
     );
 }
+
+#[test]
+fn existing_listen_brainz_token_migrates_submit_library_plays_to_false_while_fresh_stays_true() {
+    // Existing install with default Token and no SubmitLibraryPlays key -> loads false and writes it.
+    let existing = settings_file(Some(r#"{"ListenBrainz": {"Token": "lb-existing-tok"}}"#));
+    let store = SettingsStore::from_env(env(&[]), Some(existing.path.clone()));
+    assert!(!store.current().listen_brainz.submit_library_plays);
+    let saved = std::fs::read_to_string(&existing.path).expect("migrated settings.json");
+    assert!(
+        saved.contains(r#""SubmitLibraryPlays": false"#),
+        "migration must persist SubmitLibraryPlays = false: {saved}"
+    );
+
+    // Existing install with per-user token and no SubmitLibraryPlays key -> also loads false and writes it.
+    let existing_user = settings_file(Some(
+        r#"{"ListenBrainz": {"UserTokens": {"alice": "lb-alice-tok"}}}"#,
+    ));
+    let store_user = SettingsStore::from_env(env(&[]), Some(existing_user.path.clone()));
+    assert!(!store_user.current().listen_brainz.submit_library_plays);
+    let saved_user = std::fs::read_to_string(&existing_user.path).expect("migrated user settings.json");
+    assert!(
+        saved_user.contains(r#""SubmitLibraryPlays": false"#),
+        "user-token migration must persist SubmitLibraryPlays = false: {saved_user}"
+    );
+
+    // Explicit SubmitLibraryPlays: true is respected and never overwritten.
+    let explicit = settings_file(Some(
+        r#"{"ListenBrainz": {"Token": "lb-tok", "SubmitLibraryPlays": true}}"#,
+    ));
+    let store_explicit = SettingsStore::from_env(env(&[]), Some(explicit.path.clone()));
+    assert!(store_explicit.current().listen_brainz.submit_library_plays);
+
+    // Fresh/empty settings file and missing file stay true without writing anything.
+    let empty = settings_file(Some("{}"));
+    let store_empty = SettingsStore::from_env(env(&[]), Some(empty.path.clone()));
+    assert!(store_empty.current().listen_brainz.submit_library_plays);
+    let missing = settings_file(None);
+    let store_missing = SettingsStore::from_env(env(&[]), Some(missing.path.clone()));
+    assert!(store_missing.current().listen_brainz.submit_library_plays);
+    assert!(!missing.path.exists());
+}

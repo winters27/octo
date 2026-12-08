@@ -201,21 +201,42 @@ function parseVerticalInsetExpansion(decls) {
   return Math.max(0, -top) + Math.max(0, -bottom);
 }
 
+function hasPositionedHost(selector, mediaRules, fullCss) {
+  const positioned = /(?:^|;)\s*position\s*:\s*(?:relative|absolute|fixed|sticky)\b/i;
+  if (mediaRules.some(r => r.targets.includes(selector) && positioned.test(r.decls))) {
+    return true;
+  }
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const baseRe = new RegExp(`(?:^|[},\\n])\\s*${escaped}\\s*\\{([^{}]*)\\}`, 'gi');
+  for (const m of fullCss.matchAll(baseRe)) {
+    if (positioned.test(m[1])) return true;
+  }
+  return false;
+}
+
 test('mobile and coarse-pointer button rules preserve the 44px touch hit target floor without bloated visuals', () => {
+  const adminCss = stripComments(readFileSync(join(adminDir, 'admin.css'), 'utf8'));
+  const familyCss = stripComments(readFileSync(join(familyDir, 'family.css'), 'utf8'));
+  const combinedCss = `${adminCss}\n${familyCss}`;
   const files = [
-    { name: 'admin.css', text: stripComments(readFileSync(join(adminDir, 'admin.css'), 'utf8')) },
-    { name: 'family.css', text: stripComments(readFileSync(join(familyDir, 'family.css'), 'utf8')) },
+    { name: 'admin.css', text: adminCss },
+    { name: 'family.css', text: familyCss },
   ];
   const violations = [];
+  const familyPhoneRules = [];
   for (const file of files) {
     const mediaRe = /@media\s*\(([^)]*(?:pointer\s*:\s*coarse|max-width\s*:\s*(?:600|760)px)[^)]*)\)\s*\{([\s\S]*?)\n\}/gi;
     for (const block of file.text.matchAll(mediaRe)) {
+      const cond = block[1].trim();
       const body = block[2];
       const rules = [...body.matchAll(/([^{}]+)\{([^{}]+)\}/g)].map(r => ({
         sel: r[1].trim(),
         targets: r[1].trim().split(',').map(s => s.trim()),
         decls: r[2],
       }));
+      if (file.name === 'family.css' && /max-width\s*:\s*600px/i.test(cond)) {
+        familyPhoneRules.push(...rules);
+      }
       const pseudoExpansion = new Map();
       for (const r of rules) {
         const exp = parseVerticalInsetExpansion(r.decls);
@@ -224,6 +245,11 @@ test('mobile and coarse-pointer button rules preserve the 44px touch hit target 
           const base = t.replace(/::(?:before|after)\s*$/i, '').trim();
           if (base !== t) {
             pseudoExpansion.set(base, Math.max(pseudoExpansion.get(base) || 0, exp));
+            if (!hasPositionedHost(base, rules, combinedCss)) {
+              violations.push(
+                `${file.name} (${cond}): ${t} expands hit area with inset, but host "${base}" is not positioned (relative/absolute/fixed/sticky)`
+              );
+            }
           }
         }
       }
@@ -236,10 +262,16 @@ test('mobile and coarse-pointer button rules preserve the 44px touch hit target 
           const px = Number(prop[2]);
           if (px > 0 && px < 44) {
             for (const target of buttonTargets) {
-              const effective = px + (pseudoExpansion.get(target) || 0);
+              const exp = pseudoExpansion.get(target) || 0;
+              const effective = px + exp;
               if (effective < 44) {
                 violations.push(
-                  `${file.name} (${block[1].trim()}): ${target} { ${prop[1]}: ${px}px } effective hit height ${effective}px < 44px`
+                  `${file.name} (${cond}): ${target} { ${prop[1]}: ${px}px } effective hit height ${effective}px < 44px`
+                );
+              }
+              if (exp > 0 && px > 40) {
+                violations.push(
+                  `${file.name} (${cond}): ${target} visual ${prop[1]}: ${px}px exceeds compact 40px cap`
                 );
               }
             }
@@ -248,7 +280,36 @@ test('mobile and coarse-pointer button rules preserve the 44px touch hit target 
       }
     }
   }
-  assert.deepEqual(violations, [], `Touch hit targets below 44px:\n${violations.join('\n')}`);
+
+  // On touch phones, admin.css sets @media (pointer: coarse) { .btn { min-height: 44px } .seg button { min-height: 40px } }.
+  // Compact Family phone controls must reset min-height: 0 so they keep their compact visual box
+  // while their ::after negative inset provides the full >= 44px touch target.
+  const requiredCompactPhoneControls = [
+    { selector: '.fam-pop .fam-close', maxVisualHeight: 32 },
+    { selector: '.fam-pop-foot .btn', maxVisualHeight: 40 },
+    { selector: '.fam-pop-top .seg button', maxVisualHeight: 30 },
+  ];
+  for (const { selector, maxVisualHeight } of requiredCompactPhoneControls) {
+    const matched = familyPhoneRules.filter(r => r.targets.includes(selector));
+    assert.ok(
+      matched.length > 0,
+      `family.css @media (max-width: 600px) must style ${selector}`,
+    );
+    const decls = matched.map(r => r.decls).join(';');
+    if (!/(?:^|;)\s*min-height\s*:\s*0(?:px)?\s*(?:;|$)/i.test(decls)) {
+      violations.push(
+        `family.css (max-width: 600px): ${selector} must declare min-height: 0 so coarse-pointer .btn/.seg min-height never bloats it`
+      );
+    }
+    const heightMatch = /(?:^|;)\s*height\s*:\s*(\d+)px/i.exec(decls);
+    if (!heightMatch || Number(heightMatch[1]) > maxVisualHeight) {
+      violations.push(
+        `family.css (max-width: 600px): ${selector} visual height must stay <= ${maxVisualHeight}px`
+      );
+    }
+  }
+
+  assert.deepEqual(violations, [], `Touch target violations:\n${violations.join('\n')}`);
 });
 
 test('toast styling uses a clean semantic rim with no crescent left stripe', () => {

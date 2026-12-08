@@ -191,7 +191,7 @@
   // Whatever an open dialog runs (its countdown, say) stops when the sheet closes or another
   // sheet takes its place.
   var cleanups = [];
-  function runCleanups() {
+  function restoreToastFromSheet() {
     var toast = document.getElementById('toast');
     if (toast && toastHome && toast.parentNode !== toastHome) {
       var wasShown = /\bshow\b/.test(toast.className || '');
@@ -202,16 +202,50 @@
         try { toast.showPopover(); } catch (ignored) { /* unsupported or detached */ }
       }
     }
+  }
+  function runCleanups() {
     var list = cleanups;
     cleanups = [];
     list.forEach(function (fn) { try { fn(); } catch (ignored) { /* keep closing */ } });
+  }
+  function onSheetClose() {
+    restoreToastFromSheet();
+    runCleanups();
+  }
+
+  function detachToastForSwap(sheet) {
+    var toast = document.getElementById('toast');
+    if (toast && toast.parentNode === sheet && typeof sheet.removeChild === 'function') {
+      sheet.removeChild(toast);
+    }
+    return toast;
+  }
+
+  function finishSheet(sheet, toast) {
+    if (!sheet.open) sheet.showModal();
+    if (toast && /\bshow\b/.test(toast.className || '')) {
+      if (!toastHome && toast.parentNode && toast.parentNode !== sheet) toastHome = toast.parentNode;
+      if (toast.parentNode !== sheet && typeof sheet.appendChild === 'function') {
+        sheet.appendChild(toast);
+      }
+      if (!/\bover-sheet\b/.test(toast.className || '')) {
+        toast.className = ((toast.className || '') + ' over-sheet').trim();
+      }
+      if (typeof toast.showPopover === 'function') {
+        hideToastPopover(toast);
+        try { toast.showPopover(); } catch (ignored) { /* unsupported or detached */ }
+      }
+    } else if (toast && toastHome && toast.parentNode !== toastHome) {
+      restoreToastHome(toast);
+      toast.className = (toast.className || '').replace(/\s*\bover-sheet\b/g, '').trim();
+    }
   }
 
   function sheetElement(kind) {
     var sheet = document.getElementById('sheet');
     if (!sheet.hasAttribute('data-watched')) {
       sheet.setAttribute('data-watched', '');
-      sheet.addEventListener('close', runCleanups);
+      sheet.addEventListener('close', onSheetClose);
       // A click on the backdrop (the dialog itself, outside its frame) closes it.
       sheet.addEventListener('click', function (e) { if (e.target === sheet) F.closeSheet(); });
     }
@@ -257,6 +291,8 @@
   // A plain sheet: a title, a close button and `body`. `options.side` makes it a side sheet.
   F.openSheet = function (title, body, options) {
     options = options || {};
+    var sheetEl = document.getElementById('sheet');
+    var toast = detachToastForSwap(sheetEl);
     var sheet = sheetElement(options.side ? 'fam-side' : 'fam-pop');
     var foot = options.foot ? F.el('div', { class: 'fam-pop-foot' }, options.foot) : null;
     sheet.appendChild(F.el('div', { class: 'fam-pop-frame' },
@@ -269,7 +305,7 @@
       scroller(F.el('div', { class: 'fam-pop-body' }, body)),
       foot));
     if (options.sub) sheet.setAttribute('aria-describedby', 'sheet-sub');
-    if (!sheet.open) sheet.showModal();
+    finishSheet(sheet, toast);
     return sheet;
   };
 
@@ -278,6 +314,8 @@
   // onClose(fn) and isOpen().
   F.openDialog = function (options) {
     options = options || {};
+    var sheetEl = document.getElementById('sheet');
+    var toast = detachToastForSwap(sheetEl);
     var sheet = sheetElement('fam-pop' + (options.wide ? ' wide' : ''));
     sheet.setAttribute('aria-describedby', 'sheet-sub');
     var parts = {
@@ -301,7 +339,7 @@
     cleanups.push(function () { open = false; });
     parts.onClose = function (fn) { cleanups.push(fn); };
     parts.isOpen = function () { return open; };
-    if (!sheet.open) sheet.showModal();
+    finishSheet(sheet, toast);
     return parts;
   };
 
