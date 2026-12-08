@@ -84,6 +84,7 @@ use crate::services::library::library_write_gate::LibraryWriteGate as MusicFolde
 use crate::services::library::tidy::layout_pass::{LayoutMapping, kept_values};
 use crate::services::library::{LibraryActionQuarantine, PathSource, ResolvedSongFile};
 use crate::services::local::ILocalLibraryService;
+use crate::services::own_library::service::KnownReplacements;
 use crate::services::soulseek::soulseek_download_service::INCOMING_FOLDER_NAME;
 
 /// The pool's folder under the members folder. The dot keeps it out of every member's
@@ -718,6 +719,8 @@ pub struct FamilyPool {
     write_gate: OnceLock<MusicFolderGate>,
     /// Server-wide placement gate, borrow-checked locks, and root spawner wired by `AppState`.
     gate_parts: OnceLock<GateParts>,
+    /// The library's known replacements, wired by `AppState`.
+    known: OnceLock<Arc<dyn KnownReplacements>>,
     /// Standalone fallback `GateParts` created lazily when no server gate is attached.
     fallback_gate: OnceLock<GateParts>,
     /// When the last sweep ran, by the steady clock.
@@ -794,6 +797,7 @@ impl FamilyPool {
             records: RecordsLock::default(),
             write_gate: OnceLock::new(),
             gate_parts: OnceLock::new(),
+            known: OnceLock::new(),
             fallback_gate: OnceLock::new(),
             last_sweep: Mutex::new(None),
             misses: Mutex::new(HashMap::new()),
@@ -833,6 +837,12 @@ impl FamilyPool {
             gate.gate.attach_pool_checker(pool as Arc<dyn PoolChecker>);
         }
         let _ = self.gate_parts.set(gate);
+    }
+
+    /// Wires the library's known replacements: a promote and a members' better copy record which
+    /// songs their new file replaces before it appears. Only the first call counts.
+    pub fn set_known_replacements(&self, known: Arc<dyn KnownReplacements>) {
+        let _ = self.known.set(known);
     }
 
     /// Returns the wired [`GateParts`], or lazily constructs a standalone fallback bundle anchored
@@ -2743,10 +2753,24 @@ impl FamilyPool {
             let Some(new_link) = self.link_path(new_path, &before.user) else {
                 continue;
             };
+            // Recorded before the new link appears, so the member's song keeps its id. An exit
+            // below leaves it unsettled, and the library settles it from the disk before its
+            // next pass.
+            let begun = match (self.known.get(), self.link_path(old_path, &before.user)) {
+                (Some(known), Some(old_link)) => {
+                    known
+                        .begin(&[PathBuf::from(old_link)], Path::new(&new_link))
+                        .await
+                }
+                _ => None,
+            };
             match self.link_claimed_in_part(passes, new_path, &before.user).await? {
                 Ok(_) => {
                     let name = self.member_name(&before.user);
                     self.remove_link_claimed_in_part(passes, old_path, &name).await?;
+                    if let Some(begun) = begun {
+                        begun.landed().await;
+                    }
                     {
                         let _records = self.records.lock();
                         self.store.remove_ref(old_path, &before.user);
@@ -2760,10 +2784,15 @@ impl FamilyPool {
                         new_path: new_link,
                     });
                 }
-                Err(e) => warn!(
-                    "FAMILY could not move {} to the better copy {new_path}: {e}",
-                    before.user
-                ),
+                Err(e) => {
+                    if let Some(begun) = begun {
+                        begun.failed().await;
+                    }
+                    warn!(
+                        "FAMILY could not move {} to the better copy {new_path}: {e}",
+                        before.user
+                    );
+                }
             }
         }
         if only.is_some() && self.store.get(old_path).is_some_and(|file| !file.refs.is_empty()) {
@@ -3060,6 +3089,17 @@ impl FamilyPool {
         let target = self
             .file_by_tags_in_part(passes, pool_path, &shared_root, &relative, &layout, PATH_BUDGET)
             .await?;
+        // Each seer's link is one song in that member's library. One record names them all, so
+        // the oldest keeps its id and the others merge into it once the file is in place.
+        let sources: Vec<PathBuf> = seers
+            .iter()
+            .filter_map(|user| self.link_path(pool_path, user))
+            .map(PathBuf::from)
+            .collect();
+        let begun = match self.known.get() {
+            Some(known) if !sources.is_empty() => known.begin(&sources, Path::new(&target)).await,
+            _ => None,
+        };
         let moved = {
             let (target, child_passes) = (target.clone(), passes.for_child());
             on_disk(move || -> Result<(), GatedFsError> {
@@ -3106,16 +3146,29 @@ impl FamilyPool {
             .await
         };
         drop(naming);
-        match moved.map_err(|err| Exit::Judge(err.into()))? {
-            Ok(()) => {}
+        // A join failure leaves the record unsettled, and the library settles it from the disk
+        // before its next pass.
+        let moved = moved.map_err(|err| Exit::Judge(err.into()))?;
+        match moved {
+            Ok(()) => {
+                if let Some(begun) = begun {
+                    begun.landed().await;
+                }
+            }
             Err(err)
                 if err.is_stale()
                     || err.is_needs_gate()
                     || err.as_root_file().is_some_and(RootFileError::is_lost_disk) =>
             {
+                if let Some(begun) = begun {
+                    begun.failed().await;
+                }
                 return Err(Exit::from(err));
             }
             Err(err) => {
+                if let Some(begun) = begun {
+                    begun.failed().await;
+                }
                 let io_err = match err {
                     GatedFsError::RootFile(rf) => rf.source,
                     other => io::Error::other(other.to_string()),
@@ -6147,3 +6200,7 @@ mod tests;
 #[cfg(test)]
 #[path = "pool_property_tests.rs"]
 mod property_tests;
+
+#[cfg(test)]
+#[path = "pool_known_tests.rs"]
+mod known_tests;

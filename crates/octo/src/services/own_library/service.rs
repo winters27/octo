@@ -9,14 +9,17 @@
     reason = "own-library service control watches and scan kick; holds no gate lock"
 )]
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::FutureExt;
+use futures::future::BoxFuture;
 use octo_core::settings::{AppSettings, OwnLibrarySettings, SettingsStore};
 use octo_library::LibPath;
 use octo_library::derive::NavidromeDeriver;
@@ -29,18 +32,20 @@ use serde::Serialize;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::card::{self, AcceptSeen, CardFacts, CardInput, CardView, Phase, WaitingWork};
+use super::carry::CarryWake;
 use super::clock::{Clock, SystemClock};
 use super::disk_fs::DiskFs;
 use super::drain;
 use super::error::LibraryError;
-use super::ingest::{Ingest, IngestParts};
+use super::ingest::{Ingest, IngestParts, Pending, ReadersOf};
 use super::kinds::{PassKind, ReportKind};
 use super::meta::{self, LibraryRow};
 use super::navidrome_walk::{self, LiveNavidrome, NavidromeSync, StoredReaders, SyncParts};
 use super::pass_reports;
+use super::pending_move;
 use super::placement::{self, AdminList, LibraryList, NavLibrary, Target, Verified};
 use super::proof;
 use super::reports::{self, StoredReport};
@@ -49,11 +54,12 @@ use super::rows;
 use super::scan_follow::{self, FollowDeps, FollowHooks, FollowTimes, NavidromeFollow, SyncFollow};
 use super::scanner::{
     AcceptMode, PassError, PassHooks, PassOutcome, PassRequest, ReaderSet, RootCounts, ScanDeps, Scanner,
+    WindowMark, recover_album_refresh, write_lib,
 };
 use super::schema;
 use super::seam::{RootSeam, SeamConfig};
 use super::seam_types::RootFs;
-use super::seam_types::SeamError;
+use super::seam_types::{SeamError, to_stored};
 use super::skips::SkipRules;
 use super::state::{LibraryState, LibraryStateCell, Mounted, ScanNoticeCell, StoreState};
 use super::timer::{RealTimer, Timer};
@@ -128,7 +134,13 @@ pub struct Seams {
 impl Seams {
     pub fn real() -> Seams {
         Seams {
-            open_store: Arc::new(|path: &Path| Store::open(path, schema::schema())),
+            open_store: Arc::new(|path: &Path| {
+                Store::open_with(
+                    path,
+                    schema::schema(),
+                    crate::services::user_data::rule_fns::library_open_options(),
+                )
+            }),
             root_fs: Arc::new(|root: &Path, events: Option<mpsc::UnboundedSender<FsEvent>>| {
                 Arc::new(DiskFs::new(root.to_path_buf(), events)) as Arc<dyn RootFs>
             }),
@@ -152,6 +164,21 @@ impl Seams {
             libraries: None,
         }
     }
+}
+
+/// Whether a present folder has never recorded its sidecar lyrics (rows from before they were
+/// recorded). One whole listing fills them all.
+async fn lyrics_unknown(store: &Store) -> bool {
+    store
+        .read(|conn| {
+            conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM folder WHERE lyrics IS NULL AND missing_since IS NULL)",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+        })
+        .await
+        .unwrap_or(false)
 }
 
 pub struct NavidromeParts {
@@ -288,6 +315,44 @@ struct DeferredRebase {
     prefix: LibPath,
 }
 
+/// Settles a known replacement once its caller's file operation ended.
+pub trait KnownSettle: Send {
+    /// The new file is in place: the replaced songs take it and keep their ids.
+    fn landed(self: Box<Self>) -> BoxFuture<'static, ()>;
+    /// The file operation failed or the file went elsewhere: settled from what is on disk.
+    fn failed(self: Box<Self>) -> BoxFuture<'static, ()>;
+}
+
+/// A recorded known replacement waiting for its file. Dropped unsettled, the library settles it
+/// from the disk before its next pass.
+pub struct KnownReplace(Box<dyn KnownSettle>);
+
+impl KnownReplace {
+    pub fn new(settle: Box<dyn KnownSettle>) -> KnownReplace {
+        KnownReplace(settle)
+    }
+
+    /// The new file is in place.
+    pub async fn landed(self) {
+        self.0.landed().await;
+    }
+
+    /// The file operation failed, or the file landed somewhere else.
+    pub async fn failed(self) {
+        self.0.failed().await;
+    }
+}
+
+/// Where Octo records that a file it is about to place replaces songs the library already has,
+/// so those songs keep their ids whatever the new file is called.
+#[async_trait]
+pub trait KnownReplacements: Send + Sync {
+    /// Records that the songs at `olds` (absolute paths, each in whichever library holds it) are
+    /// replaced by the file about to appear at `new`. `None` when nothing was recorded: no
+    /// running library holds `new`, none of `olds` is a song, or the library refused.
+    async fn begin(&self, olds: &[PathBuf], new: &Path) -> Option<KnownReplace>;
+}
+
 /// What the routes and the download path reach while the library is on.
 #[derive(Clone, Default)]
 struct Live {
@@ -309,6 +374,11 @@ struct RootLive {
 struct SecondaryRoot {
     root: PathBuf,
     scanner: Scanner,
+    /// The door for files Octo places in this library.
+    ingest: Ingest,
+    /// The scanner's state handle, kept for tests that read the member library's state.
+    #[cfg(test)]
+    state: LibraryStateCell,
     cancel: CancellationToken,
     tasks: RootTasks,
     _events: mpsc::UnboundedSender<FsEvent>,
@@ -375,6 +445,10 @@ pub struct OwnLibraryService {
     secondary_roots: Mutex<std::collections::HashMap<i64, SecondaryRoot>>,
     facts: Mutex<CardFacts>,
     ingest_calls: AtomicU64,
+    /// The carry worker's wake, set once by `AppState`; every committed write rings it.
+    carry_wake: Arc<OnceLock<Arc<CarryWake>>>,
+    /// Reads the song ids the trash notes name, for the one-time `missing_kind` fill.
+    trash_notes: OnceLock<missing_kind::TrashNotes>,
 }
 
 fn into_store(error: LibraryError) -> StoreError {
@@ -558,6 +632,8 @@ impl OwnLibraryService {
             secondary_roots: Mutex::new(std::collections::HashMap::new()),
             facts: Mutex::new(CardFacts::default()),
             ingest_calls: AtomicU64::new(0),
+            carry_wake: Arc::new(OnceLock::new()),
+            trash_notes: OnceLock::new(),
         });
         service
             .gate
@@ -735,7 +811,7 @@ impl OwnLibraryService {
     }
 
     fn is_enabled(&self, own: &OwnLibrarySettings) -> bool {
-        own.enabled || self.settings.current().server.mode == octo_core::settings::ServerMode::Octo
+        own.enabled || self.settings.startup_mode().is_octo()
     }
 
     fn is_enabled_now(&self) -> bool {
@@ -1115,9 +1191,7 @@ impl OwnLibraryService {
 
         // Start scanners for newly added secondary libraries whose folders exist.
         let own = self.own.borrow().clone();
-        let watching = own.watch
-            && (self.seams.mode == Mode::Octo
-                || self.settings.current().server.mode == octo_core::settings::ServerMode::Octo);
+        let watching = own.watch && (self.seams.mode == Mode::Octo || self.settings.startup_mode().is_octo());
         let clock = Arc::clone(&self.seams.clock);
 
         for (lib, (root, nd_lib, prefix)) in desired {
@@ -1135,20 +1209,42 @@ impl OwnLibraryService {
                 LibraryStateCell::new(),
                 SeamConfig::from_settings(&own),
             );
-            let readers = Arc::new(ReaderSet::new(
-                Arc::clone(&main_readers.extractor),
-                Arc::clone(&main_readers.deriver),
-                main_readers.settings.clone(),
-                main_readers.rules.clone(),
-                main_readers.version,
-                SkipRules::new(&main_readers.settings, main_readers.version, None, watching),
-                nd_lib,
-                prefix,
-            ));
+            let readers = Arc::new(
+                ReaderSet::new(
+                    Arc::clone(&main_readers.extractor),
+                    Arc::clone(&main_readers.deriver),
+                    main_readers.settings.clone(),
+                    main_readers.rules.clone(),
+                    main_readers.version,
+                    SkipRules::new(&main_readers.settings, main_readers.version, None, watching),
+                    nd_lib,
+                    prefix,
+                )
+                .with_octo_ids(self.octo_mode()),
+            );
+            let state = LibraryStateCell::new();
+            let ingest = Ingest::new(IngestParts {
+                lib,
+                store: store.clone(),
+                seam: Arc::clone(&seam),
+                readers: Arc::clone(&readers),
+                state: state.clone(),
+                clock: Arc::clone(&clock),
+                reserved: Arc::clone(&self.reserved),
+                ids: (self.seams.ids)(),
+            });
+            ingest.set_after_commit(self.carry_hook());
+            ingest.set_readers_of(self.readers_of_hook());
+            finish_album_refresh(&store, &readers, lib, clock.now_ms()).await;
+            if let Err(error) = ingest.finish_pending().await {
+                warn!(
+                    "Octo's own library could not settle Octo's own changes in library {lib} at start: {error}"
+                );
+            }
             let scanner = Scanner::new(ScanDeps {
                 lib,
                 store: store.clone(),
-                state: LibraryStateCell::new(),
+                state: state.clone(),
                 clock: Arc::clone(&clock),
                 timer: Arc::clone(&self.seams.timer),
                 seam,
@@ -1157,6 +1253,10 @@ impl OwnLibraryService {
                 reserved: Arc::clone(&self.reserved),
                 settings: self.own.subscribe(),
             });
+            scanner.set_after_commit(self.carry_hook());
+            scanner.set_pass_hooks(Some(Arc::new(MemberAround {
+                ingest: ingest.clone(),
+            })));
             scanner.request(PassRequest::Whole {
                 full: false,
                 accept: AcceptMode::No,
@@ -1175,6 +1275,9 @@ impl OwnLibraryService {
                 SecondaryRoot {
                     root,
                     scanner,
+                    ingest,
+                    #[cfg(test)]
+                    state,
                     cancel: sec_cancel,
                     tasks,
                     _events: events,
@@ -1313,14 +1416,17 @@ impl OwnLibraryService {
         };
         let watching = self.seams.mode == Mode::Octo && own.watch;
         let trash = trash_in(&music_root, &target.root, &settings);
-        let readers = Arc::new(make_readers(
-            &extracting.extractor,
-            &stored_readers,
-            trash.clone(),
-            watching,
-            navidrome_library_id,
-            target.prefix.clone(),
-        ));
+        let readers = Arc::new(
+            make_readers(
+                &extracting.extractor,
+                &stored_readers,
+                trash.clone(),
+                watching,
+                navidrome_library_id,
+                target.prefix.clone(),
+            )
+            .with_octo_ids(self.octo_mode()),
+        );
         let (events, events_in) = mpsc::unbounded_channel();
         let fs = (self.seams.root_fs)(&target.root, watching.then(|| events.clone()));
         let seam = RootSeam::new(
@@ -1440,8 +1546,14 @@ impl OwnLibraryService {
             reserved: Arc::clone(&self.reserved),
             ids: (self.seams.ids)(),
         });
+        ingest.set_after_commit(self.carry_hook());
+        ingest.set_readers_of(self.readers_of_hook());
+        finish_album_refresh(store, &readers, lib, clock.now_ms()).await;
         if let Err(error) = ingest.finish_pending().await {
             warn!("Octo's own library could not settle Octo's own changes at start: {error}");
+        }
+        if let Some(notes) = self.trash_notes.get() {
+            missing_kind::run_once(store, notes, music_root.to_string_lossy().into_owned()).await;
         }
         let scanner = Scanner::new(ScanDeps {
             lib,
@@ -1456,6 +1568,7 @@ impl OwnLibraryService {
             settings: self.own.subscribe(),
         });
         scanner.set_witness_tracker(Some(Arc::clone(&self.witness_tracker)));
+        scanner.set_after_commit(self.carry_hook());
         scanner.set_pass_hooks(Some(Arc::new(Around {
             service: Arc::downgrade(self),
             store: store.clone(),
@@ -1468,7 +1581,7 @@ impl OwnLibraryService {
                 full: true,
                 accept: AcceptMode::No,
             });
-        } else if self.pending_proof_pass.swap(false, Ordering::AcqRel) {
+        } else if self.pending_proof_pass.swap(false, Ordering::AcqRel) || lyrics_unknown(store).await {
             scanner.request(PassRequest::Whole {
                 full: false,
                 accept: AcceptMode::No,
@@ -1549,9 +1662,7 @@ impl OwnLibraryService {
             facts.root_line = none_fits.then(|| NONE_FITS.to_owned());
             facts.last_error = None;
         }
-        if self.seams.mode == Mode::Octo
-            || self.settings.current().server.mode == octo_core::settings::ServerMode::Octo
-        {
+        if self.seams.mode == Mode::Octo || self.settings.startup_mode().is_octo() {
             self.sync_secondary_libraries().await;
         }
         Started::Running(Running {
@@ -1601,7 +1712,8 @@ impl OwnLibraryService {
             ),
             current.navidrome_library_id,
             current.navidrome_prefix.clone(),
-        );
+        )
+        .with_octo_ids(self.octo_mode());
         if next.derive_key == current.derive_key
             && next.version == current.version
             && next.settings == current.settings
@@ -1762,6 +1874,202 @@ impl OwnLibraryService {
         self.ingest_calls.load(Ordering::SeqCst)
     }
 
+    /// The library whose root holds `abs` (the longest running root that is a prefix of it, the
+    /// main library's or a member's), its key, its door and the path inside it. `None` for a
+    /// root itself and for a path under no running root.
+    fn route(&self, abs: &Path) -> Option<(i64, Ingest, LibPath)> {
+        let abs = normalize_lexical(abs).path;
+        let mut roots: Vec<(PathBuf, i64, Ingest)> = Vec::new();
+        if let Some(root) = self.live.lock().root.as_ref() {
+            roots.push((root.root.clone(), root.scanner.lib(), root.ingest.clone()));
+        }
+        for sec in self.secondary_roots.lock().values() {
+            roots.push((sec.root.clone(), sec.scanner.lib(), sec.ingest.clone()));
+        }
+        roots
+            .into_iter()
+            .filter_map(|(root, lib, ingest)| {
+                let root = normalize_lexical(&root).path;
+                let inside = abs.strip_prefix(&root).ok()?;
+                if inside.as_os_str().is_empty() {
+                    return None;
+                }
+                Some((
+                    root.components().count(),
+                    lib,
+                    ingest,
+                    LibPath::from_os(inside.as_os_str()),
+                ))
+            })
+            .max_by_key(|(depth, ..)| *depth)
+            .map(|(_, lib, ingest, inside)| (lib, ingest, inside))
+    }
+
+    /// The door of the library whose root holds `abs`, with the path inside that library.
+    pub fn ingest_for_path(&self, abs: &Path) -> Option<(Ingest, LibPath)> {
+        self.route(abs).map(|(_, ingest, inside)| (ingest, inside))
+    }
+
+    /// The carry worker's wake, the same `Arc` the worker holds. Only the first call counts.
+    pub fn set_carry_wake(&self, wake: Arc<CarryWake>) {
+        let _ = self.carry_wake.set(wake);
+    }
+
+    /// Where the one-time `missing_kind` fill reads the trash notes. Only the first call counts;
+    /// set before the service runs.
+    pub fn set_trash_notes(&self, notes: missing_kind::TrashNotes) {
+        let _ = self.trash_notes.set(notes);
+    }
+
+    /// Rings the carry worker after a committed write, once its wake is set.
+    fn carry_hook(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let wake = Arc::clone(&self.carry_wake);
+        Arc::new(move || {
+            if let Some(wake) = wake.get() {
+                wake.wake();
+            }
+        })
+    }
+
+    /// The state of the running member library `lib`.
+    #[cfg(test)]
+    pub(crate) fn member_state(&self, lib: i64) -> Option<LibraryStateCell> {
+        self.secondary_roots.lock().get(&lib).map(|sec| sec.state.clone())
+    }
+
+    /// The running scanner of library `lib`, the main library's or a member's.
+    fn scanner_of(&self, lib: i64) -> Option<Scanner> {
+        if let Some(root) = self.live.lock().root.as_ref()
+            && root.scanner.lib() == lib
+        {
+            return Some(root.scanner.clone());
+        }
+        self.secondary_roots
+            .lock()
+            .get(&lib)
+            .map(|sec| sec.scanner.clone())
+    }
+
+    /// The door of running library `lib`, the main library's or a member's.
+    pub fn ingest_of(&self, lib: i64) -> Option<Ingest> {
+        if let Some(root) = self.live.lock().root.as_ref()
+            && root.scanner.lib() == lib
+        {
+            return Some(root.ingest.clone());
+        }
+        self.secondary_roots
+            .lock()
+            .get(&lib)
+            .map(|sec| sec.ingest.clone())
+    }
+
+    /// The main library's door, with `rel` as a path inside it. A path alone names no member
+    /// library; a caller that knows the library uses [`Self::ingest_of`].
+    pub fn ingest_for_rel(&self, rel: &LibPath) -> Option<(Ingest, LibPath)> {
+        if rel.is_root() {
+            return None;
+        }
+        self.live
+            .lock()
+            .root
+            .as_ref()
+            .map(|root| (root.ingest.clone(), rel.clone()))
+    }
+
+    /// Whether library `lib`'s scanner skips `rel`. A library that is not running skips
+    /// everything.
+    pub fn skips(&self, lib: i64, rel: &LibPath, is_dir: bool) -> bool {
+        self.scanner_of(lib)
+            .is_none_or(|scanner| scanner.readers().skips.skip_entry(rel, is_dir))
+    }
+
+    /// One scoped pass over the folders `dirs` of library `lib`, as a closed watcher window
+    /// asks for it. Nothing when the library is not running.
+    pub fn scoped_pass(&self, lib: i64, dirs: BTreeSet<LibPath>) {
+        if dirs.is_empty() {
+            return;
+        }
+        if let Some(scanner) = self.scanner_of(lib) {
+            scanner.request(PassRequest::Watcher {
+                targets: dirs,
+                window: WindowMark::Closes,
+            });
+        }
+    }
+
+    /// The absolute paths of every present song, in every running library, whose file is
+    /// `dev`/`ino`. Waits for the store: call it from a blocking-pool thread, where tag commits
+    /// run, never from a runtime worker.
+    pub fn paths_with_inode(&self, dev: u64, ino: u64) -> Vec<PathBuf> {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return Vec::new();
+        };
+        runtime.block_on(self.inode_paths(dev, ino))
+    }
+
+    async fn inode_paths(&self, dev: u64, ino: u64) -> Vec<PathBuf> {
+        // Rows of a root that keeps no file ids hold 0 and 0, which names no file.
+        if dev == 0 && ino == 0 {
+            return Vec::new();
+        }
+        let Some(store) = self.live.lock().store.clone() else {
+            return Vec::new();
+        };
+        let mut roots: std::collections::HashMap<i64, PathBuf> = std::collections::HashMap::new();
+        if let Some(root) = self.live.lock().root.as_ref() {
+            roots.insert(root.scanner.lib(), root.root.clone());
+        }
+        for (lib, sec) in self.secondary_roots.lock().iter() {
+            roots.insert(*lib, sec.root.clone());
+        }
+        let (dev, ino) = (to_stored(dev), to_stored(ino));
+        let rows = store
+            .read(move |conn| {
+                let mut statement = conn.prepare(
+                    "SELECT lib, rel_path FROM song
+                     WHERE dev = ?1 AND ino = ?2 AND rel_path IS NOT NULL ORDER BY lib, sk",
+                )?;
+                statement
+                    .query_map([dev, ino], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .await;
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(error) => {
+                warn!("Octo's own library could not find the other names of a file: {error}");
+                return Vec::new();
+            }
+        };
+        rows.into_iter()
+            .filter_map(|(lib, rel)| {
+                roots
+                    .get(&lib)
+                    .map(|root| root.join(LibPath::from_bytes(rel).to_os_string()))
+            })
+            .collect()
+    }
+
+    /// Whether this server serves the music itself, as it started (a saved mode change waits for
+    /// the restart).
+    fn octo_mode(&self) -> bool {
+        self.seams.mode == Mode::Octo || self.settings.startup_mode().is_octo()
+    }
+
+    /// How a door's known-replacement settle finds the reader set another running library uses
+    /// now: that library's door's. A library that is not running answers `None`.
+    fn readers_of_hook(self: &Arc<Self>) -> ReadersOf {
+        let service = Arc::downgrade(self);
+        Arc::new(move |lib: i64| {
+            service
+                .upgrade()?
+                .ingest_of(lib)
+                .map(|ingest| ingest.current_readers())
+        })
+    }
+
     pub async fn status(&self) -> Status {
         self.status_with_waiting(None).await
     }
@@ -1816,6 +2124,137 @@ impl OwnLibraryService {
     }
 }
 
+#[async_trait]
+impl KnownReplacements for OwnLibraryService {
+    async fn begin(&self, olds: &[PathBuf], new: &Path) -> Option<KnownReplace> {
+        let (_, ingest, to) = self.route(new)?;
+        let store = self.live.lock().store.clone()?;
+        let new_at = normalize_lexical(new).path;
+        let mut sources: Vec<i64> = Vec::new();
+        for old in olds {
+            if normalize_lexical(old).path == new_at {
+                continue;
+            }
+            let Some((lib, _, from)) = self.route(old) else {
+                continue;
+            };
+            let bytes = from.as_bytes().to_vec();
+            match store
+                .read(move |conn| pending_move::present_row(conn, lib, &bytes))
+                .await
+            {
+                Ok(Some((sk, _))) => {
+                    if !sources.contains(&sk) {
+                        sources.push(sk);
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    warn!(
+                        "Octo's own library could not look up {} before a replacement: {error}",
+                        old.display()
+                    );
+                    return None;
+                }
+            }
+        }
+        let begun = match sources.as_slice() {
+            [] => return None,
+            [one] => ingest.begin_replace_song(*one, &to).await,
+            several => ingest.begin_replace_songs(several, &to).await,
+        };
+        match begun {
+            Ok(pending) => Some(KnownReplace::new(Box::new(IngestSettle { ingest, pending }))),
+            Err(error) => {
+                debug!(
+                    "Octo's own library did not record the replacement at {}: {error}",
+                    new.display()
+                );
+                None
+            }
+        }
+    }
+}
+
+/// A known replacement held by the destination library's door.
+struct IngestSettle {
+    ingest: Ingest,
+    pending: Pending,
+}
+
+impl KnownSettle for IngestSettle {
+    fn landed(self: Box<Self>) -> BoxFuture<'static, ()> {
+        let IngestSettle { ingest, pending } = *self;
+        async move {
+            if let Err(error) = ingest.replaced_by(pending).await {
+                warn!("Octo's own library could not give the replaced songs their new file: {error}");
+            }
+        }
+        .boxed()
+    }
+
+    fn failed(self: Box<Self>) -> BoxFuture<'static, ()> {
+        let IngestSettle { ingest, pending } = *self;
+        async move {
+            if let Err(error) = ingest.abandon(pending).await {
+                warn!("Octo's own library could not settle a replacement that did not finish: {error}");
+            }
+        }
+        .boxed()
+    }
+}
+
+/// Finishes, before anything else writes to library `lib` at its start, a batch whose album
+/// refresh a stop cut off.
+async fn finish_album_refresh(store: &Store, readers: &Arc<ReaderSet>, lib: i64, now_ms: i64) {
+    let readers = Arc::clone(readers);
+    match write_lib(store, false, move |conn| {
+        recover_album_refresh(conn, &readers, lib, now_ms)
+    })
+    .await
+    {
+        Ok(true) => info!("Octo's own library finished the album refresh a stop cut off in library {lib}"),
+        Ok(false) => {}
+        Err(error) => {
+            warn!(
+                "Octo's own library could not finish the album refresh a stop cut off in library {lib}: {error}"
+            );
+        }
+    }
+}
+
+/// Settles every intent no call holds, before a pass reads what it holds.
+async fn settle_before_pass(ingest: &Ingest) {
+    if let Err(error) = ingest.finish_pending().await {
+        warn!("Octo's own library could not settle Octo's own changes before a pass: {error}");
+    }
+}
+
+/// What runs around a member library's passes: Octo's own changes in that library settled
+/// before each pass.
+struct MemberAround {
+    ingest: Ingest,
+}
+
+#[async_trait]
+impl PassHooks for MemberAround {
+    async fn pass_starting(&self) {
+        settle_before_pass(&self.ingest).await;
+    }
+
+    async fn whole_starting(&self) -> Option<i64> {
+        None
+    }
+
+    async fn pass_done(
+        &self,
+        _request: &PassRequest,
+        _result: &Result<PassOutcome, PassError>,
+        _whole_mark: Option<i64>,
+    ) {
+    }
+}
+
 /// What runs around every pass: Octo's own changes settled before a whole pass lists, the
 /// reports and the card's facts after each pass, and the unresolved intents dropped after a
 /// proven whole pass.
@@ -1829,6 +2268,10 @@ struct Around {
 
 #[async_trait]
 impl PassHooks for Around {
+    async fn pass_starting(&self) {
+        settle_before_pass(&self.ingest).await;
+    }
+
     async fn whole_starting(&self) -> Option<i64> {
         if let Err(error) = self.ingest.finish_pending().await {
             warn!("Octo's own library could not settle Octo's own changes before a pass: {error}");
@@ -2084,9 +2527,7 @@ impl MusicRootChecker for OwnLibraryService {
 
         // Step 1: own library is off -> NoGuard with zero witness I/O.
         let current_settings = self.settings.current();
-        if !current_settings.own_library.enabled
-            && current_settings.server.mode != octo_core::settings::ServerMode::Octo
-        {
+        if !current_settings.own_library.enabled && !self.settings.startup_mode().is_octo() {
             let root_dir = match open_music_root_dir(root, tracker.clone(), true, &self.config_dir).await {
                 Ok(dir) => dir,
                 Err(_) => {
@@ -2478,3 +2919,22 @@ pub(crate) mod service_kit;
 #[cfg(test)]
 #[path = "service_tests.rs"]
 mod tests;
+
+#[path = "missing_kind.rs"]
+pub mod missing_kind;
+
+#[cfg(test)]
+#[path = "known_fake.rs"]
+pub(crate) mod known_fake;
+
+#[cfg(test)]
+#[path = "known_callers_tests.rs"]
+mod known_callers_tests;
+
+#[cfg(test)]
+#[path = "missing_kind_tests.rs"]
+mod missing_kind_tests;
+
+#[cfg(test)]
+#[path = "service_start_tests.rs"]
+mod service_start_tests;
