@@ -746,6 +746,7 @@ mod real_lock {
             readers: 2,
             instance: None,
             copy_step_pages: 256,
+            reader_init: None,
         };
         (Store::open_with(db, schema_v1(), options).unwrap(), ticker)
     }

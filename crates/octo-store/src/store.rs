@@ -202,6 +202,9 @@ pub struct OpenOptions {
     pub instance: Option<String>,
     /// Pages a generation copy moves between two heartbeats.
     pub copy_step_pages: u32,
+    /// Run on every reader connection when it opens, and on the writer when reads run on it
+    /// (a folder that allows one connection). None: nothing runs.
+    pub reader_init: Option<fn(&Connection) -> rusqlite::Result<()>>,
 }
 
 impl Default for OpenOptions {
@@ -215,6 +218,7 @@ impl Default for OpenOptions {
                 .unwrap_or(2),
             instance: None,
             copy_step_pages: COPY_STEP_PAGES,
+            reader_init: None,
         }
     }
 }
@@ -267,6 +271,7 @@ pub(crate) struct Shared {
     pub(crate) ticker: Arc<dyn Ticker>,
     pub(crate) times: StoreTimes,
     pub(crate) readers: usize,
+    pub(crate) reader_init: Option<fn(&Connection) -> rusqlite::Result<()>>,
     pub(crate) schema: Schema,
     pub(crate) instance: String,
     pub(crate) state: watch::Sender<StoreState>,
@@ -479,6 +484,7 @@ impl Store {
             ticker,
             times,
             readers: options.readers.max(1),
+            reader_init: options.reader_init,
             schema,
             instance,
             state,

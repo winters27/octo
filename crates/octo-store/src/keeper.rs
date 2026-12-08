@@ -1138,11 +1138,18 @@ impl Keeper {
         let before = conn::before_migration_path(&shared.db);
         let (conn, opened) =
             conn::open_writer(&db, &before, plan.vfs(), plan.single(), checked, &shared.schema)?;
+        if plan.single()
+            && let Some(init) = shared.reader_init
+        {
+            init(&conn).map_err(|e| {
+                OpenFail::Failed(format!("could not set up the library database functions: {e}"))
+            })?;
+        }
         let interrupt = conn.get_interrupt_handle();
         let pool = if plan.single() {
             None
         } else {
-            let pool = Pool::open(&db, plan.vfs(), shared.readers)
+            let pool = Pool::open(&db, plan.vfs(), shared.readers, shared.reader_init)
                 .map_err(|e| OpenFail::Failed(format!("could not open the library database readers: {e}")))?;
             Some(Arc::new(pool))
         };

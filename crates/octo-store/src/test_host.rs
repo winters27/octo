@@ -307,6 +307,7 @@ impl TestHost {
             readers: 2,
             instance: None,
             copy_step_pages: 256,
+            reader_init: None,
         }
     }
 

@@ -23,11 +23,19 @@ struct PoolState {
 }
 
 impl Pool {
-    pub(crate) fn open(db: &Path, vfs: Option<&str>, count: usize) -> rusqlite::Result<Pool> {
+    pub(crate) fn open(
+        db: &Path,
+        vfs: Option<&str>,
+        count: usize,
+        init: Option<fn(&Connection) -> rusqlite::Result<()>>,
+    ) -> rusqlite::Result<Pool> {
         let mut idle = Vec::new();
         let mut interrupts = Vec::new();
         for _ in 0..count.max(1) {
             let conn = conn::open_reader(db, vfs)?;
+            if let Some(init) = init {
+                init(&conn)?;
+            }
             interrupts.push(conn.get_interrupt_handle());
             idle.push(conn);
         }

@@ -715,3 +715,89 @@ fn write_failed_marks_state_and_clears_on_next_write() {
     block(&rt, store.close());
     dir.close().unwrap();
 }
+
+static READER_INITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static WRITER_INITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn count_reader_init(conn: &Connection) -> rusqlite::Result<()> {
+    READER_INITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    add_probe(conn)
+}
+
+fn count_writer_init(conn: &Connection) -> rusqlite::Result<()> {
+    WRITER_INITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    add_probe(conn)
+}
+
+fn add_probe(conn: &Connection) -> rusqlite::Result<()> {
+    conn.create_scalar_function(
+        "probe_init",
+        0,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8
+            | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+        |_| Ok(7i64),
+    )
+}
+
+fn open_with_init(
+    rt: &tokio::runtime::Runtime,
+    lock: Option<LockStep>,
+    dir: &std::path::Path,
+    init: fn(&Connection) -> rusqlite::Result<()>,
+) -> (Arc<TestHost>, Store) {
+    let host = TestHost::new("host-a", 101, LOCAL);
+    if let Some(step) = lock {
+        host.push_lock(step);
+    }
+    let mut options = host.options();
+    options.reader_init = Some(init);
+    let store = Store::open_with(dir.join("library.db"), schema_v1(), options).expect("the store starts");
+    for _ in 0..3 {
+        host.ticker.tick();
+    }
+    block(rt, store.opened()).expect("the store opens");
+    (host, store)
+}
+
+fn probe(rt: &tokio::runtime::Runtime, store: &Store) -> Result<i64, StoreError> {
+    block(
+        rt,
+        store.read(|conn| conn.query_row("SELECT probe_init()", [], |row| row.get::<_, i64>(0))),
+    )
+}
+
+#[test]
+fn reader_init_runs_once_on_every_reader() {
+    let rt = rt();
+    let dir = tempfile::tempdir().unwrap();
+    let (_host, store) = open_with_init(&rt, None, dir.path(), count_reader_init);
+    assert!(!store.status().single_connection);
+    assert_eq!(READER_INITS.load(std::sync::atomic::Ordering::SeqCst), 2);
+    for _ in 0..4 {
+        assert_eq!(probe(&rt, &store).unwrap(), 7);
+    }
+    assert_eq!(READER_INITS.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[test]
+fn reader_init_runs_on_the_writer_when_reads_run_there() {
+    let rt = rt();
+    let dir = tempfile::tempdir().unwrap();
+    let (_host, store) = open_with_init(
+        &rt,
+        Some(LockStep::Unsupported("No locks available".to_string())),
+        dir.path(),
+        count_writer_init,
+    );
+    assert!(store.status().single_connection);
+    assert_eq!(WRITER_INITS.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(probe(&rt, &store).unwrap(), 7);
+}
+
+#[test]
+fn without_reader_init_no_function_is_added() {
+    let rt = rt();
+    let dir = tempfile::tempdir().unwrap();
+    let (_host, store) = open_local(&rt, dir.path());
+    assert!(probe(&rt, &store).is_err());
+}
