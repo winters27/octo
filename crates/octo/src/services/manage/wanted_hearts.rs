@@ -198,9 +198,10 @@ pub async fn ask_album(
 }
 
 /// The catalog's album against the songs the person's `getAlbum` listed. Each catalog song takes
-/// one listed song of the same [`SongIdentity::title_key`]: all found is Whole, with the copy
-/// Navidrome listed (its id, suffix and bit rate; no path); some found is Partly, their title keys
-/// with each copy's Navidrome id, which the album walk leaves out; none is Missing. A catalog album
+/// one listed song of the same [`SongIdentity::title_key`], in catalog order, so two catalog songs
+/// of one title take one listed copy each: all found is Whole, with the copy Navidrome listed (its
+/// id, suffix and bit rate; no path); some found is Partly, each found catalog song's external id
+/// with its copy's Navidrome id, which the album walk leaves out; none is Missing. A catalog album
 /// with no tracklist is Whole when the matched `songCount` is at least the catalog's `song_count`,
 /// with the listed songs as they are, so the album can still be favorited.
 pub fn person_album(album: Album, listed: &[Value], song_count: Option<i64>) -> PersonAlbum {
@@ -252,14 +253,17 @@ pub fn person_album(album: Album, listed: &[Value], song_count: Option<i64>) -> 
             continue;
         };
         let (_, _, copy) = copies.swap_remove(at);
-        if let Some(id) = &copy.navidrome_id {
-            theirs.insert(key, id.clone());
+        if let (Some(external_id), Some(id)) = (
+            song.external_id.as_deref().filter(|id| !id.is_empty()),
+            &copy.navidrome_id,
+        ) {
+            theirs.insert(external_id.to_string(), id.clone());
         }
         found.push((song.clone(), copy));
     }
     if found.len() == album.songs.len() {
         PersonAlbum::Whole(album, found)
-    } else if theirs.is_empty() {
+    } else if found.is_empty() {
         PersonAlbum::Missing
     } else {
         PersonAlbum::Partly(Arc::new(theirs))

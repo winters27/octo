@@ -233,6 +233,65 @@ async fn a_failed_download_is_kept_and_retry_rehearts_it_as_its_owner() {
     assert!(left.is_empty(), "a retried failure leaves the list");
 }
 
+fn landed(song: &str) -> EndNote {
+    EndNote {
+        key: format!("soulseek:{song}"),
+        title: "Alien Superstar".into(),
+        artist: "Beyonce".into(),
+        album: "Renaissance".into(),
+        album_keys: vec![key_of("soulseek", "ext-album-302127")],
+        wants: vec![("sam".into(), EndWant::Landed)],
+    }
+}
+
+#[tokio::test]
+async fn an_album_that_shows_up_while_its_own_download_runs_keeps_downloading() {
+    let world = world_with_release("2026-12-01").await;
+    let wanted = world.wanted();
+    wanted.request_release("sam", RG).await.expect("asks");
+    assert_eq!(state_of(&world, "sam").await, Some(WantedState::Getting));
+    {
+        let mut s = world.s.lock();
+        s.here.insert(RG.into());
+        s.running
+            .insert(("sam".into(), "soulseek".into(), "ext-album-302127".into()));
+    }
+    wanted.apply_end(landed("ext-song-1")).await.expect("applies");
+    assert_eq!(
+        state_of(&world, "sam").await,
+        Some(WantedState::Getting),
+        "the first song is not the album"
+    );
+    assert!(world.s.lock().leaves.is_empty(), "the download it started goes on");
+
+    world.s.lock().running.clear();
+    wanted.apply_end(landed("ext-song-16")).await.expect("applies");
+    assert_eq!(state_of(&world, "sam").await, Some(WantedState::Here));
+}
+
+#[tokio::test]
+async fn a_song_that_failed_is_fetched_again_before_the_album_counts_as_here() {
+    let world = world_with_release("2026-12-01").await;
+    let wanted = world.wanted();
+    wanted.request_release("sam", RG).await.expect("asks");
+    let mut failed = landed("ext-song-1");
+    failed.wants = vec![("sam".into(), EndWant::Failed("No copy was found.".into()))];
+    wanted.apply_end(failed).await.expect("applies");
+    assert_eq!(state_of(&world, "sam").await, Some(WantedState::Retrying));
+
+    world.s.lock().here.insert(RG.into());
+    wanted.apply_end(landed("ext-song-2")).await.expect("applies");
+    assert_eq!(
+        state_of(&world, "sam").await,
+        Some(WantedState::Getting),
+        "the songs that landed are not the album"
+    );
+    assert_eq!(world.s.lock().holds.len(), 2, "the missing song is fetched again");
+
+    wanted.apply_end(landed("ext-song-1")).await.expect("applies");
+    assert_eq!(state_of(&world, "sam").await, Some(WantedState::Here));
+}
+
 #[tokio::test]
 async fn a_retrying_request_stops_after_30_days_and_retry_starts_a_new_window() {
     let world = world_with_release("2026-12-01").await;
@@ -944,4 +1003,62 @@ async fn moving_to_a_kid_turns_get_it_automatically_off() {
         .expect("reads");
     assert_eq!(watches.len(), 1);
     assert!(!watches[0].auto_get, "the kid may not use Get it automatically");
+}
+
+#[tokio::test]
+async fn a_request_cancelled_during_a_pass_never_starts_a_download() {
+    let world = world_with_release("2026-12-01").await;
+    world.s.lock().albums.insert("Beyonce".into(), Some(Vec::new()));
+    let wanted = world.wanted();
+    wanted.request_release("sam", RG).await.expect("asks");
+    let copy = request_of(&world, "sam").await;
+    wanted.cancel("sam", RG).await.expect("cancels");
+    world
+        .s
+        .lock()
+        .albums
+        .insert("Beyonce".into(), Some(vec![album("2026-12-01", Some(true))]));
+    wanted.advance(&copy).await.expect("advances");
+    assert!(world.s.lock().holds.is_empty(), "nothing downloads for a cancelled request");
+    assert_eq!(state_of(&world, "sam").await, None);
+}
+
+const OTHER_ARTIST: &str = "55555555-5555-5555-5555-555555555555";
+
+#[tokio::test]
+async fn a_release_two_watched_artists_share_shows_under_both_in_either_order() {
+    for order in [[ARTIST, OTHER_ARTIST], [OTHER_ARTIST, ARTIST]] {
+        let world = FakeWorld::new(DEC_10).await;
+        {
+            let mut s = world.s.lock();
+            for artist in [ARTIST, OTHER_ARTIST] {
+                s.groups
+                    .insert(artist.into(), MbAnswer::Found(vec![group("2026-12-24")]));
+            }
+        }
+        let wanted = world.wanted();
+        wanted
+            .watch("sam", ARTIST, Some("Beyonce"), false)
+            .await
+            .expect("watches");
+        wanted
+            .watch("sam", OTHER_ARTIST, Some("JAY-Z"), false)
+            .await
+            .expect("watches");
+        for artist in order {
+            wanted.check_artist(artist, 0).await.expect("checks");
+        }
+        let mine = wanted.view("sam", false, false).await.expect("views");
+        let artists = mine["artists"].as_array().cloned().unwrap_or_default();
+        assert_eq!(artists.len(), 2, "both watches show");
+        for entry in &artists {
+            assert_eq!(
+                entry["upcoming"].as_array().map(Vec::len),
+                Some(1),
+                "{} lists the shared release after checks in the order {order:?}",
+                entry["mbid"]
+            );
+            assert_eq!(entry["upcoming"][0]["rgMbid"], RG);
+        }
+    }
 }

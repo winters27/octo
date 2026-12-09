@@ -40,7 +40,7 @@ pub const WANTED_V4_SQL: &str = "
         ) STRICT;
 
         CREATE TABLE release_source (
-            rg_mbid TEXT PRIMARY KEY NOT NULL,
+            rg_mbid TEXT NOT NULL,
             artist_mbid TEXT NOT NULL,
             artist TEXT NOT NULL DEFAULT '',
             title TEXT NOT NULL,
@@ -51,7 +51,8 @@ pub const WANTED_V4_SQL: &str = "
             first_credited INTEGER NOT NULL DEFAULT 1 CHECK (first_credited IN (0, 1)),
             first_seen_utc INTEGER NOT NULL,
             checked_utc INTEGER NOT NULL,
-            source TEXT NOT NULL CHECK (source IN ('musicbrainz', 'listenbrainz'))
+            source TEXT NOT NULL CHECK (source IN ('musicbrainz', 'listenbrainz')),
+            PRIMARY KEY (rg_mbid, artist_mbid)
         ) STRICT;
         CREATE INDEX idx_release_source_artist ON release_source(artist_mbid);
 
@@ -101,6 +102,34 @@ pub const WANTED_V4_SQL: &str = "
             name TEXT PRIMARY KEY NOT NULL,
             value INTEGER NOT NULL
         ) STRICT;
+    ";
+
+/// Gives `release_source` its key of group and artist, so a group two watched artists share keeps
+/// a row for each. It rebuilds the table and keeps every row, whatever key the file had before.
+pub const WANTED_V5_SQL: &str = "
+        CREATE TABLE release_source_v5 (
+            rg_mbid TEXT NOT NULL,
+            artist_mbid TEXT NOT NULL,
+            artist TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL,
+            date TEXT NOT NULL DEFAULT '',
+            date_precision TEXT NOT NULL CHECK (date_precision IN ('day', 'month', 'year', 'unknown')),
+            primary_type TEXT NOT NULL DEFAULT '',
+            secondary_types TEXT NOT NULL DEFAULT '[]',
+            first_credited INTEGER NOT NULL DEFAULT 1 CHECK (first_credited IN (0, 1)),
+            first_seen_utc INTEGER NOT NULL,
+            checked_utc INTEGER NOT NULL,
+            source TEXT NOT NULL CHECK (source IN ('musicbrainz', 'listenbrainz')),
+            PRIMARY KEY (rg_mbid, artist_mbid)
+        ) STRICT;
+        INSERT INTO release_source_v5 (rg_mbid, artist_mbid, artist, title, date, date_precision,
+            primary_type, secondary_types, first_credited, first_seen_utc, checked_utc, source)
+        SELECT rg_mbid, artist_mbid, artist, title, date, date_precision,
+            primary_type, secondary_types, first_credited, first_seen_utc, checked_utc, source
+        FROM release_source;
+        DROP TABLE release_source;
+        ALTER TABLE release_source_v5 RENAME TO release_source;
+        CREATE INDEX idx_release_source_artist ON release_source(artist_mbid);
     ";
 
 /// How much of a release date is known.
@@ -627,9 +656,10 @@ pub fn rekey_artist(conn: &Connection, old: &str, new: &str, now: i64) -> rusqli
         params![old, new],
     )?;
     conn.execute(
-        "UPDATE release_source SET artist_mbid = ?2 WHERE artist_mbid = ?1",
+        "UPDATE OR IGNORE release_source SET artist_mbid = ?2 WHERE artist_mbid = ?1",
         params![old, new],
     )?;
+    conn.execute("DELETE FROM release_source WHERE artist_mbid = ?1", [old])?;
     conn.execute(
         "UPDATE release_request SET artist_mbid = ?2 WHERE artist_mbid = ?1",
         params![old, new],
@@ -665,14 +695,16 @@ fn source_row(row: &Row<'_>) -> rusqlite::Result<ReleaseFact> {
     })
 }
 
-/// Saves what a source said about one group. `replace` (MusicBrainz) overwrites what was known
-/// and moves the dates and titles of every request for it that is not settled; otherwise
-/// (ListenBrainz) the row is written only when nothing was known. Answers whether a row changed.
+/// Saves what a source said about one group for one artist (`artist_mbid`); a group two watched
+/// artists share has a row for each. `replace` (MusicBrainz) overwrites what was known for that
+/// artist and moves the dates and titles of every request for the group that is not settled;
+/// otherwise (ListenBrainz) the row is written only when that artist had none. Answers whether a
+/// row changed.
 pub fn put_source(conn: &Connection, fact: &ReleaseFact, replace: bool) -> rusqlite::Result<bool> {
     let types = types_text(&fact.secondary_types);
     let verb = if replace { "INSERT" } else { "INSERT OR IGNORE" };
     let conflict = if replace {
-        " ON CONFLICT (rg_mbid) DO UPDATE SET artist_mbid = excluded.artist_mbid, artist = excluded.artist,
+        " ON CONFLICT (rg_mbid, artist_mbid) DO UPDATE SET artist = excluded.artist,
             title = excluded.title, date = excluded.date, date_precision = excluded.date_precision,
             primary_type = excluded.primary_type, secondary_types = excluded.secondary_types,
             first_credited = excluded.first_credited, checked_utc = excluded.checked_utc,
@@ -720,9 +752,14 @@ pub fn put_source(conn: &Connection, fact: &ReleaseFact, replace: bool) -> rusql
     Ok(changed > 0)
 }
 
+/// What is known of one group: of its artists' rows, the first credited artist's, then the one
+/// checked last.
 pub fn source(conn: &Connection, rg_mbid: &str) -> rusqlite::Result<Option<ReleaseFact>> {
     conn.query_row(
-        &format!("SELECT {SOURCE_COLS} FROM release_source WHERE rg_mbid = ?1"),
+        &format!(
+            "SELECT {SOURCE_COLS} FROM release_source WHERE rg_mbid = ?1
+             ORDER BY first_credited DESC, checked_utc DESC LIMIT 1"
+        ),
         [rg_mbid],
         source_row,
     )
@@ -737,21 +774,19 @@ pub fn sources_of_artist(conn: &Connection, artist_mbid: &str) -> rusqlite::Resu
     rows.collect()
 }
 
-/// MusicBrainz merged group `old` into `new`: the source row and each person's request move to
-/// `new`. A row already under `new` wins; it takes the old row's store match when it had none, so a
-/// hold the old row kept is still known. Answers how many requests moved or merged.
+/// MusicBrainz merged group `old` into `new`: each artist's source row and each person's request
+/// move to `new`. A row already under `new` wins; a request there takes the old row's store match
+/// when it had none, so a hold the old row kept is still known. Answers how many requests moved or
+/// merged.
 pub fn rekey_group(conn: &Connection, old: &str, new: &str) -> rusqlite::Result<usize> {
     if old == new {
         return Ok(0);
     }
-    if source(conn, new)?.is_some() {
-        conn.execute("DELETE FROM release_source WHERE rg_mbid = ?1", [old])?;
-    } else {
-        conn.execute(
-            "UPDATE release_source SET rg_mbid = ?2 WHERE rg_mbid = ?1",
-            params![old, new],
-        )?;
-    }
+    conn.execute(
+        "UPDATE OR IGNORE release_source SET rg_mbid = ?2 WHERE rg_mbid = ?1",
+        params![old, new],
+    )?;
+    conn.execute("DELETE FROM release_source WHERE rg_mbid = ?1", [old])?;
     let olds = query_requests(conn, "WHERE rg_mbid = ?1", params![old])?;
     for request in &olds {
         match self::request(conn, &request.username, new)? {

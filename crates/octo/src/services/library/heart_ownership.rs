@@ -16,7 +16,7 @@ use crate::services::i_music_metadata_service::IMusicMetadataService;
 pub enum PersonAlbum {
     /// Every song is in a library they can see, with the copy Navidrome listed for them.
     Whole(Album, Vec<(Song, OwnedCopy)>),
-    /// Some songs are in a library they can see (by catalog title key, with each one's Navidrome
+    /// Some songs are in a library they can see (by catalog external id, with each one's Navidrome
     /// id): the album chain fetches only the rest.
     Partly(PersonOwned),
     /// No song is there: the album chain fetches it all.

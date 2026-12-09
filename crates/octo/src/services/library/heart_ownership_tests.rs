@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::FutureExt;
-use octo_core::common::SongIdentity;
 use serde_json::{Value, json};
 use indexmap::IndexMap;
 use octo_core::common::Clock;
@@ -815,7 +814,7 @@ async fn a_partly_owned_album_goes_to_the_album_chain() {
     let theirs = walked[0].clone().expect("the person's songs go with the walk");
     assert_eq!(
         *theirs,
-        HashMap::from([(SongIdentity::title_key("Teardrop"), "nd-0".to_string())])
+        HashMap::from([("teardrop".to_string(), "nd-0".to_string())])
     );
 }
 

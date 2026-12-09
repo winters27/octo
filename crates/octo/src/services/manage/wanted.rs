@@ -481,6 +481,9 @@ pub trait WantedWorld: Send + Sync + 'static {
     fn cancel_family(&self, id: &str, user: &str);
     fn hold(&self, user: &str, provider: &str, external_id: &str);
     fn leave(&self, user: &str, provider: &str, external_id: &str);
+    /// Whether the album hold `user` placed is still fetching: their claim of it stands and a song
+    /// of it (or the album's own row, before its songs are listed) has not ended.
+    fn album_running(&self, user: &str, provider: &str, external_id: &str) -> bool;
     /// Whether the album is in a library `user` can see.
     async fn album_here(&self, user: &str, rg_mbid: &str, artist: &str, title: &str, year: i32)
     -> HereAnswer;
@@ -1342,6 +1345,16 @@ impl Wanted {
         if !request.state.moves() {
             return Ok(());
         }
+        let (user, rg) = (request.username.clone(), request.rg_mbid.clone());
+        let fresh = self
+            .world
+            .store()
+            .await?
+            .read(move |conn| rows::request(conn, &user, &rg))
+            .await?;
+        if fresh.is_none_or(|row| row.state != request.state) {
+            return Ok(());
+        }
         let now = self.world.now_ms();
         if let Some(id) = request.family_request_id.as_deref() {
             let next = self
@@ -1376,7 +1389,19 @@ impl Wanted {
             }
         }
         let out = released(request, now);
-        if out {
+        if request.family_request_id.is_none()
+            && request.state == WantedState::Getting
+            && let (Some(provider), Some(external_id)) = (&request.provider, &request.external_id)
+            && self.world.album_running(&request.username, provider, external_id)
+        {
+            return Ok(());
+        }
+        let refetch = request.state == WantedState::Retrying
+            && request.family_request_id.is_none()
+            && request.provider.is_some()
+            && request.external_id.is_some()
+            && matches!(self.world.route_of(&request.username), Route::Hold);
+        if out && !refetch {
             let answer = self.here_answer(request, known).await;
             if answer == HereAnswer::Here {
                 return self.settle_here(request).await;
@@ -1389,7 +1414,7 @@ impl Wanted {
             if answer == HereAnswer::NotHere && request.ask_person_utc.is_some() {
                 self.mark_ask_person(request, false).await?;
             }
-        } else if request.ask_person_utc.is_some() {
+        } else if !out && request.ask_person_utc.is_some() {
             // The date moved into the future: nothing is asked until it comes out again.
             self.mark_ask_person(request, false).await?;
         }

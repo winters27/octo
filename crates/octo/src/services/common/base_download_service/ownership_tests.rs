@@ -592,11 +592,11 @@ async fn a_walk_that_misses_a_track_fails_only_its_askers_want_of_it() {
     assert_eq!(*ended.lock(), 0);
 }
 
-/// Hold On and Too Much as the person's own sign-in found them.
-fn the_persons_two() -> PersonOwned {
+/// Hold On and Too Much as the person's own sign-in found them, by each track's external id.
+fn the_persons_two(owned: &Owned) -> PersonOwned {
     Arc::new(HashMap::from([
-        (SongIdentity::title_key("Hold On"), "nd-2".to_string()),
-        (SongIdentity::title_key("Too Much"), "nd-4".to_string()),
+        (owned.ids["t2"].clone(), "nd-2".to_string()),
+        (owned.ids["t4"].clone(), "nd-4".to_string()),
     ]))
 }
 
@@ -611,7 +611,7 @@ async fn a_walk_leaves_out_the_songs_the_person_already_has() {
         None,
     );
 
-    assert!(PERSON_OWNED.scope(the_persons_two(), owned.album("album-1")).await);
+    assert!(PERSON_OWNED.scope(the_persons_two(&owned), owned.album("album-1")).await);
     // Intro, Started and Connect: three starts, none for the person's two. Intro starts too:
     // the per-track check of the scan account's view is off for this walk.
     assert_eq!(owned.harness.backend.transfers(), 3);
@@ -641,7 +641,7 @@ async fn a_parallel_walk_still_fetches_a_song_only_another_folder_has() {
         Some(two_at_once()),
     );
 
-    assert!(PERSON_OWNED.scope(the_persons_two(), owned.album("album-1")).await);
+    assert!(PERSON_OWNED.scope(the_persons_two(&owned), owned.album("album-1")).await);
     assert_eq!(owned.harness.backend.transfers(), 3);
 }
 
@@ -693,7 +693,7 @@ async fn a_walk_with_the_persons_songs_never_shares_a_walk_without_them() {
     let (scan, theirs) = tokio::join!(owned.album("album-1"), async {
         // The walk without them is on its first song.
         held.reached().await;
-        let theirs = PERSON_OWNED.scope(the_persons_two(), owned.album("album-1"));
+        let theirs = PERSON_OWNED.scope(the_persons_two(&owned), owned.album("album-1"));
         tokio::pin!(theirs);
         // One poll: it finds that walk running and waits on it.
         assert!(futures::poll!(theirs.as_mut()).is_pending());
@@ -705,4 +705,45 @@ async fn a_walk_with_the_persons_songs_never_shares_a_walk_without_them() {
     // Four for the walk without them. The walk with them leaves out their two, skips Started and
     // Connect as already downloaded, and fetches Intro: two walks, not one.
     assert_eq!(owned.harness.backend.transfers(), 5);
+}
+
+/// An album with two songs of one title, the second one later on the album.
+const SKITS: [(&str, &str, i32); 3] = [("t1", "Skit", 60), ("t2", "Hold On", 200), ("t3", "Skit", 75)];
+
+#[tokio::test]
+async fn a_walk_fetches_the_second_of_two_songs_named_alike_when_the_person_has_the_first() {
+    let owned = build_owned_with(&SKITS, Vec::new(), DownloadSource::Soulseek, false, None);
+    let catalog = Album {
+        title: "NWTS".into(),
+        artist: "Drake".into(),
+        songs: SKITS
+            .iter()
+            .map(|(track, title, seconds)| Song {
+                external_id: Some(owned.ids[*track].clone()),
+                title: title.to_string(),
+                artist: "Drake".into(),
+                duration: Some(*seconds),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let listed = vec![serde_json::json!({"id": "nd-1", "title": "Skit", "suffix": "flac", "bitRate": 900})];
+    let crate::services::library::heart_ownership::PersonAlbum::Partly(theirs) =
+        crate::services::manage::wanted_hearts::person_album(catalog, &listed, None)
+    else {
+        panic!("the person has one of the three songs");
+    };
+
+    assert!(PERSON_OWNED.scope(Arc::clone(&theirs), owned.album("album-1")).await);
+    assert_eq!(
+        owned.harness.backend.transfers(),
+        2,
+        "Hold On and the second Skit"
+    );
+    assert_eq!(
+        *theirs,
+        HashMap::from([(owned.ids["t1"].clone(), "nd-1".to_string())]),
+        "the person's Skit is the first one"
+    );
 }

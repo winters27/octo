@@ -2,11 +2,11 @@
 
 use std::sync::{Arc, Mutex};
 
-use octo_store::Store;
+use octo_store::{Schema, Store};
 
 use super::*;
 use crate::services::user_data::UserDataService;
-use crate::services::user_data::store::USERDATA_SCHEMA;
+use crate::services::user_data::store::{USERDATA_DB, USERDATA_SCHEMA};
 
 const OLD: &str = "11111111-1111-1111-1111-111111111111";
 const NEW: &str = "22222222-2222-2222-2222-222222222222";
@@ -60,8 +60,8 @@ async fn v4_creates_the_wanted_tables() {
     ] {
         assert!(names.iter().any(|n| n == table), "{table} exists");
     }
-    assert_eq!(USERDATA_SCHEMA.version, 4);
-    assert_eq!(USERDATA_SCHEMA.migrations.last().map(|m| m.to_version), Some(4));
+    assert_eq!(USERDATA_SCHEMA.version, 5);
+    assert_eq!(USERDATA_SCHEMA.migrations.last().map(|m| m.to_version), Some(5));
 }
 
 #[tokio::test]
@@ -480,4 +480,98 @@ fn a_date_says_how_much_it_knows() {
     for state in WantedState::ALL {
         assert_eq!(WantedState::parse(state.as_str()), Some(state));
     }
+}
+
+#[tokio::test]
+async fn a_group_two_watched_artists_share_keeps_a_row_for_each_in_either_order() {
+    let (_dir, _service, store) = open().await;
+    for order in [[OLD, NEW], [NEW, OLD]] {
+        let (olds, news) = store
+            .write(move |tx| {
+                tx.execute("DELETE FROM release_source", [])?;
+                for artist in order {
+                    put_source(tx, &fact(RG_OLD, artist), true)?;
+                }
+                Ok((sources_of_artist(tx, OLD)?, sources_of_artist(tx, NEW)?))
+            })
+            .await
+            .expect("writes");
+        assert_eq!(olds.len(), 1, "{OLD} still lists the group after {order:?}");
+        assert_eq!(news.len(), 1, "{NEW} still lists the group after {order:?}");
+    }
+}
+
+#[tokio::test]
+async fn merges_keep_one_row_per_artist_when_both_ids_already_list_a_group() {
+    let (_dir, _service, store) = open().await;
+    let (artist_rows, group_rows) = store
+        .write(|tx| {
+            put_source(tx, &fact(RG_OLD, OLD), true)?;
+            put_source(tx, &fact(RG_OLD, NEW), true)?;
+            rekey_artist(tx, OLD, NEW, 99)?;
+            let artist_rows = sources_of_artist(tx, NEW)?;
+            put_source(tx, &fact(RG_NEW, NEW), true)?;
+            rekey_group(tx, RG_OLD, RG_NEW)?;
+            Ok((artist_rows, sources_of_artist(tx, NEW)?))
+        })
+        .await
+        .expect("writes");
+    assert_eq!(artist_rows.len(), 1, "the merged artist lists the group once");
+    let groups: Vec<&str> = group_rows.iter().map(|f| f.rg_mbid.as_str()).collect();
+    assert_eq!(groups, vec![RG_NEW], "the merged group is listed once, under its new id");
+}
+
+const V4: Schema = Schema {
+    version: 4,
+    min_reader_version: 1,
+    migrations: USERDATA_SCHEMA.migrations.split_at(4).0,
+};
+
+const ONE_COLUMN_KEY: &str = "
+    DROP TABLE release_source;
+    CREATE TABLE release_source (
+        rg_mbid TEXT PRIMARY KEY NOT NULL,
+        artist_mbid TEXT NOT NULL,
+        artist TEXT NOT NULL DEFAULT '',
+        title TEXT NOT NULL,
+        date TEXT NOT NULL DEFAULT '',
+        date_precision TEXT NOT NULL CHECK (date_precision IN ('day', 'month', 'year', 'unknown')),
+        primary_type TEXT NOT NULL DEFAULT '',
+        secondary_types TEXT NOT NULL DEFAULT '[]',
+        first_credited INTEGER NOT NULL DEFAULT 1 CHECK (first_credited IN (0, 1)),
+        first_seen_utc INTEGER NOT NULL,
+        checked_utc INTEGER NOT NULL,
+        source TEXT NOT NULL CHECK (source IN ('musicbrainz', 'listenbrainz'))
+    ) STRICT;
+    CREATE INDEX idx_release_source_artist ON release_source(artist_mbid);
+";
+
+#[tokio::test]
+async fn v5_gives_a_one_column_release_source_the_two_column_key_and_keeps_its_row() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join(USERDATA_DB);
+    let v4 = Store::open(&path, V4).expect("opens at v4");
+    v4.opened().await.expect("v4 is ready");
+    v4.write(|tx| {
+        tx.execute_batch(ONE_COLUMN_KEY)?;
+        put_source(tx, &fact(RG_OLD, OLD), false)?;
+        Ok(())
+    })
+    .await
+    .expect("writes the table as HEAD's v4 made it");
+    v4.close().await;
+
+    let v5 = Store::open(&path, USERDATA_SCHEMA).expect("opens at v5");
+    v5.opened().await.expect("v5 is ready");
+    assert_eq!(v5.status().migrated_from, Some(4), "the file came up from v4");
+    let (olds, news) = v5
+        .write(|tx| {
+            put_source(tx, &fact(RG_OLD, NEW), true)?;
+            Ok((sources_of_artist(tx, OLD)?, sources_of_artist(tx, NEW)?))
+        })
+        .await
+        .expect("the second artist's row saves");
+    assert_eq!(olds.len(), 1, "the row from before the upgrade is still there");
+    assert_eq!(news.len(), 1, "a second artist of the same group has its own row");
+    v5.close().await;
 }

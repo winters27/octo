@@ -43,6 +43,7 @@ pub struct FakeState {
     pub imports: Vec<ImportView>,
     pub holds: Vec<(String, String, String)>,
     pub leaves: Vec<(String, String, String)>,
+    pub running: HashSet<(String, String, String)>,
     pub cancels: Vec<(String, String)>,
     pub rehearts: Vec<(String, String)>,
     pub import_retries: Vec<(String, Vec<String>)>,
@@ -216,6 +217,13 @@ impl WantedWorld for FakeWorld {
             .lock()
             .leaves
             .push((user.into(), provider.into(), external_id.into()));
+    }
+
+    fn album_running(&self, user: &str, provider: &str, external_id: &str) -> bool {
+        self.s
+            .lock()
+            .running
+            .contains(&(user.to_string(), provider.to_string(), external_id.to_string()))
     }
 
     async fn album_here(

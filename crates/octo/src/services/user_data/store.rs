@@ -201,10 +201,14 @@ const MIGRATIONS: &[Migration] = &[
         to_version: 4,
         sql: super::wanted_store::WANTED_V4_SQL,
     },
+    Migration {
+        to_version: 5,
+        sql: super::wanted_store::WANTED_V5_SQL,
+    },
 ];
 
 pub const USERDATA_SCHEMA: Schema = Schema {
-    version: 4,
+    version: 5,
     min_reader_version: 1,
     migrations: MIGRATIONS,
 };

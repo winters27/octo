@@ -819,8 +819,7 @@ fn is_flac_path(path: &str) -> bool {
 }
 
 /// The songs of an album that the hearting person's own Navidrome sign-in found in a library
-/// they can see: each catalog song's [`SongIdentity::title_key`], with the Navidrome id of their
-/// copy.
+/// they can see: each catalog song's external id, with the Navidrome id of their copy.
 pub type PersonOwned = Arc<HashMap<String, String>>;
 
 tokio::task_local! {
@@ -4502,7 +4501,7 @@ impl BaseDownloadService {
         if let Ok(theirs) = PERSON_OWNED.try_with(Arc::clone) {
             let before = tracks_to_download.len();
             tracks_to_download.retain(|track| {
-                let Some(library_id) = theirs.get(&SongIdentity::title_key(&track.title)) else {
+                let Some(library_id) = theirs.get(external_id_of(track)) else {
                     return true;
                 };
                 self.track(|t| t.complete_in(&provider, external_id_of(track), library_id));
