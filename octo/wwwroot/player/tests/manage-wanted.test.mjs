@@ -1,0 +1,302 @@
+// The Wanted view: dates in a zone west of UTC, its words, stale answers after leaving, full titles,
+// and mounting only through registerView.
+//   node --test octo/wwwroot/player/tests/manage-wanted.test.mjs
+
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import vm from 'node:vm';
+
+process.env.TZ = 'America/Los_Angeles';
+
+const read = rel => readFileSync(new URL(rel, import.meta.url), 'utf8');
+const SOURCE = read('../manage-wanted.js');
+
+function load() {
+  const registered = new Map();
+  const sandbox = {
+    OctoManage: { registerView: (name, view) => registered.set(name, view) },
+    setTimeout,
+    clearTimeout,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(SOURCE, sandbox, { filename: 'manage-wanted.js' });
+  return { W: sandbox.OctoWanted, registered };
+}
+
+function fakeEl() {
+  const listeners = new Map();
+  return {
+    innerHTML: '',
+    addEventListener: (type, fn) => listeners.set(type, fn),
+    removeEventListener: type => listeners.delete(type),
+    querySelector: () => null,
+    listeners,
+  };
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise(r => { resolve = r; });
+  return { promise, resolve };
+}
+
+function ctxWith(el, client) {
+  const ctl = new AbortController();
+  return {
+    ctx: {
+      el,
+      client,
+      core: { errorWords: err => (err?.aborted ? '' : String(err?.message || err)) },
+      esc: s => String(s ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`),
+      toast: () => {},
+      announce: () => {},
+      confirmAsk: async () => 'cancel',
+      signal: ctl.signal,
+      route: { name: 'wanted' },
+      caps: {},
+    },
+    ctl,
+  };
+}
+
+test('the test runs in a zone west of UTC', () => {
+  assert.ok(new Date(2026, 11, 8).getTimezoneOffset() > 0);
+});
+
+test('release dates read as their calendar text, never a day early', () => {
+  const { W } = load();
+  assert.equal(W.formatReleaseDate('2026-12-08', 'day'), 'Dec 8, 2026');
+  assert.equal(W.formatReleaseDate('2027-01-01', 'day'), 'Jan 1, 2027');
+  assert.equal(W.formatReleaseDate('2026-12', 'month'), 'December 2026');
+  assert.equal(W.formatReleaseDate('2026', 'year'), '2026');
+  assert.equal(W.formatReleaseDate('', 'unknown'), 'Date not announced');
+  assert.equal(W.formatReleaseDate('2026-12-08', 'unknown'), 'Dec 8, 2026');
+});
+
+test("the view's words carry no dash, no preview and no lossless", () => {
+  const { W } = load();
+  const states = ['waiting', 'not-on-provider-yet', 'waiting-approval', 'over-limit', 'getting', 'retrying',
+    'not-found-yet', 'declined', 'refused', 'here', 'dropped', 'unknown-state'];
+  const words = [];
+  for (const state of states) {
+    const w = W.stateWords({ state, date: '2026-12-08', precision: 'day', detail: '' });
+    words.push(w.label, w.more);
+  }
+  for (const state of ['queued', 'searching', 'downloading', 'verifying', 'importing', 'other']) {
+    words.push(W.heartWords(state, 0.42));
+  }
+  words.push(W.kindLine('EP', ['Live']));
+  const text = words.join('\n');
+  const dash = String.fromCharCode(0x2014);
+  assert.ok(!text.includes(dash), 'no em dash');
+  assert.ok(!/preview/i.test(text));
+  assert.ok(!/lossless/i.test(text));
+  assert.ok(!/preview|lossless/i.test(SOURCE) && !SOURCE.includes(dash), 'none in the source either');
+  assert.equal(W.stateWords({ state: 'waiting', date: '2026-12-08', precision: 'day' }).label, 'Out Dec 8, 2026');
+  assert.equal(W.heartWords('downloading', 0.42), 'Downloading, 42%');
+});
+
+test('the view registers at load and never moves the page itself', () => {
+  const { registered } = load();
+  assert.equal(typeof registered.get('wanted')?.render, 'function');
+  assert.ok(!/location\.hash|pushState|replaceState|\.navigate\(/.test(SOURCE));
+});
+
+test('an answer that comes after the view left paints nothing', async () => {
+  const { W } = load();
+  const el = fakeEl();
+  const answer = deferred();
+  const client = { call: () => answer.promise, post: () => answer.promise };
+  const { ctx } = ctxWith(el, client);
+  const cleanup = W.render(ctx);
+  const loading = el.innerHTML;
+  assert.match(loading, /Loading Wanted/);
+  cleanup();
+  assert.equal(el.listeners.size, 0, 'listeners removed');
+  answer.resolve({ wanted: { isAdmin: false, hearts: [], failed: [], releases: [{ rgMbid: 'r', title: 'Late', state: 'here' }], artists: [] } });
+  await answer.promise;
+  await new Promise(r => setImmediate(r));
+  assert.equal(el.innerHTML, loading, 'the left view is untouched');
+});
+
+test('a long title shows whole', async () => {
+  const { W } = load();
+  const el = fakeEl();
+  const long = 'A very long album title that keeps going '.repeat(8).trim();
+  const client = {
+    call: async () => ({ wanted: { isAdmin: false, hearts: [], failed: [], artists: [],
+      releases: [{ rgMbid: 'r1', title: long, artist: 'Beyonce', date: '2026-12-08', precision: 'day',
+        primaryType: 'Album', secondaryTypes: [], state: 'waiting', detail: '' }] } }),
+    post: async () => ({}),
+  };
+  const { ctx, ctl } = ctxWith(el, client);
+  const cleanup = W.render(ctx);
+  await new Promise(r => setImmediate(r));
+  assert.ok(el.innerHTML.includes(long), 'the whole title');
+  assert.ok(!el.innerHTML.includes(String.fromCharCode(0x2026)), 'no ellipsis');
+  assert.match(el.innerHTML, /Out Dec 8, 2026/);
+  ctl.abort();
+  cleanup();
+});
+
+const settle = () => new Promise(r => setImmediate(r));
+const wanted = extra => ({ wanted: { isAdmin: false, hearts: [], failed: [], releases: [], artists: [], ...extra } });
+
+test('leaving through the signal alone clears the poll and the picker and removes the listeners', async () => {
+  const { W } = load();
+  const el = fakeEl();
+  let loads = 0;
+  const client = { call: async () => { loads += 1; return wanted(); }, post: async () => ({}) };
+  const { ctx, ctl } = ctxWith(el, client);
+  const cleanup = W.render(ctx);
+  await settle();
+  assert.equal(loads, 1);
+  el.listeners.get('click')({ target: { closest: () => ({ getAttribute: n => (n === 'data-w' ? 'watch-open' : null) }) } });
+  assert.match(el.innerHTML, /data-w-query/, 'the picker is open');
+  ctl.abort();
+  assert.equal(el.listeners.size, 0, 'the abort ran the cleanup');
+  const painted = el.innerHTML;
+  cleanup();
+  await settle();
+  assert.equal(el.innerHTML, painted, 'nothing paints after leaving');
+  assert.equal(loads, 1, 'no poll after leaving');
+});
+
+test('the hidden line and an unknown track count show, and the list is not called empty', async () => {
+  const { W } = load();
+  const el = fakeEl();
+  const client = {
+    call: async () => wanted({
+      someHidden: true,
+      releases: [{ rgMbid: 'r1', title: 'Clean Title', artist: 'A', date: '2026-12-08', precision: 'day',
+        primaryType: 'Album', secondaryTypes: [], state: 'waiting', detail: '', tracksKnown: false }],
+    }),
+    post: async () => ({}),
+  };
+  const { ctx, ctl } = ctxWith(el, client);
+  W.render(ctx);
+  await settle();
+  assert.ok(el.innerHTML.includes(W.SOME_HIDDEN));
+  assert.ok(el.innerHTML.includes(W.TRACKS_UNKNOWN));
+  assert.ok(!/Nothing wanted yet/.test(el.innerHTML), 'a list with hidden rows is not called empty');
+  ctl.abort();
+});
+
+test('a hidden-only list still shows the hidden line and no empty card', async () => {
+  const { W } = load();
+  const el = fakeEl();
+  const client = { call: async () => wanted({ someHidden: true }), post: async () => ({}) };
+  const { ctx, ctl } = ctxWith(el, client);
+  W.render(ctx);
+  await settle();
+  assert.ok(el.innerHTML.includes(W.SOME_HIDDEN));
+  assert.ok(!/Nothing wanted yet/.test(el.innerHTML));
+  ctl.abort();
+});
+
+test("two people's retries of one item are busy apart, and the busy one says so", async () => {
+  const { W } = load();
+  const el = fakeEl();
+  const pending = deferred();
+  const posts = [];
+  const failed = [
+    { key: 'rel:x', user: 'ann', title: 'Same', artist: 'A', why: '' },
+    { key: 'rel:x', user: 'bob', title: 'Same', artist: 'A', why: '' },
+  ];
+  const client = {
+    call: async () => wanted({ isAdmin: true, failed }),
+    post: (endpoint, params) => { posts.push(params); return pending.promise; },
+  };
+  const { ctx, ctl } = ctxWith(el, client);
+  W.render(ctx);
+  await settle();
+  const attrs = { 'data-w': 'retry', 'data-key': 'rel:x', 'data-user': 'ann' };
+  el.listeners.get('click')({ target: { closest: () => ({ getAttribute: n => attrs[n] ?? null }) } });
+  assert.equal(posts.length, 1);
+  const buttons = el.innerHTML.match(/<button[^>]*data-w="retry"[^>]*>[^<]*<\/button>/g) || [];
+  assert.equal(buttons.length, 2);
+  assert.equal(buttons.filter(b => b.includes('aria-busy="true"')).length, 1, 'only ann is busy');
+  assert.ok(buttons.some(b => b.includes('data-user="bob"') && !b.includes('disabled')), 'bob can still retry');
+  ctl.abort();
+  pending.resolve(wanted());
+});
+
+test('a refused change reads the list again', async () => {
+  const { W } = load();
+  const el = fakeEl();
+  let loads = 0;
+  const client = {
+    call: async () => { loads += 1; return wanted({ releases: [] }); },
+    post: async () => { throw new Error('This changed. Refresh to see it now.'); },
+  };
+  const { ctx, ctl } = ctxWith(el, client);
+  W.render(ctx);
+  await settle();
+  const attrs = { 'data-w': 'request', 'data-rg': 'rg1' };
+  el.listeners.get('click')({ target: { closest: () => ({ getAttribute: n => attrs[n] ?? null }) } });
+  await settle();
+  await settle();
+  assert.equal(loads, 2, 'the refusal loads Wanted again');
+  ctl.abort();
+});
+
+test('the poll waits while the picker is open, and typed text survives a repaint', async () => {
+  const { W } = load();
+  const el = fakeEl();
+  const client = { call: async () => wanted(), post: async () => ({}) };
+  const { ctx, ctl } = ctxWith(el, client);
+  W.render(ctx);
+  await settle();
+  el.listeners.get('click')({ target: { closest: () => ({ getAttribute: n => (n === 'data-w' ? 'watch-open' : null) }) } });
+  const input = { value: 'Radiohead', hasAttribute: n => n === 'data-w-query' };
+  el.listeners.get('input')({ target: input });
+  el.listeners.get('click')({ target: { closest: () => ({ getAttribute: n => (n === 'data-w' ? 'watch-close' : null) }) } });
+  el.listeners.get('click')({ target: { closest: () => ({ getAttribute: n => (n === 'data-w' ? 'watch-open' : null) }) } });
+  assert.ok(!el.innerHTML.includes('value="Radiohead"'), 'closing forgets the text');
+  el.listeners.get('input')({ target: input });
+  el.listeners.get('click')({ target: { closest: () => ({ getAttribute: n => (n === 'data-w' ? 'pick' : null) }) } });
+  assert.ok(el.innerHTML.includes('value="Radiohead"'), 'a repaint keeps what was typed');
+  assert.ok(!/octoMode/.test(SOURCE), 'the view reads no server mode');
+  assert.ok(/busy\.size \|\| picker/.test(SOURCE), 'the poll waits on the picker');
+  ctl.abort();
+});
+
+test("an admin sees a former name's rows under Not a current account and gives them on", async () => {
+  const { W } = load();
+  const el = fakeEl();
+  const posts = [];
+  const doc = wanted({
+    isAdmin: true,
+    everyone: true,
+    formerUsers: ['oldsam'],
+    accounts: ['admin', 'sam'],
+    releases: [{ rgMbid: 'r1', title: 'Left Behind', artist: 'A', date: '2026-12-08', precision: 'day',
+      primaryType: 'Album', secondaryTypes: [], state: 'waiting', detail: '', user: 'oldsam' }],
+  });
+  const client = { call: async () => doc, post: async (endpoint, params) => { posts.push([endpoint, params]); return doc; } };
+  const { ctx, ctl } = ctxWith(el, client);
+  let asked = '';
+  ctx.confirmAsk = async title => { asked = title; return 'go'; };
+  W.render(ctx);
+  try {
+    await settle();
+    const click = attrs => el.listeners.get('click')({ target: { closest: () => ({ getAttribute: n => attrs[n] ?? null }) } });
+    click({ 'data-w': 'scope', 'data-v': 'everyone' });
+    await settle();
+    assert.match(el.innerHTML, /Not a current account/);
+    assert.equal(el.innerHTML.split('Left Behind').length - 1, 1, 'the row shows once, under the old name');
+    assert.ok(el.innerHTML.includes('Give to...'));
+    click({ 'data-w': 'give-open', 'data-from': 'oldsam' });
+    assert.match(el.innerHTML, /data-w="give-go" disabled/, 'Give waits for an account');
+    el.listeners.get('input')({ target: { value: 'sam', hasAttribute: n => n === 'data-w-give-to' } });
+    click({ 'data-w': 'give-go' });
+    await settle();
+    await settle();
+    assert.equal(asked, "Give oldsam's items to sam?");
+    assert.equal(JSON.stringify(posts[0]), JSON.stringify(['moveWanted', { from: 'oldsam', to: 'sam', everyone: 'true' }]));
+    assert.ok(!el.innerHTML.includes(String.fromCharCode(0x2014)), 'no em dash');
+  } finally {
+    ctl.abort();
+  }
+});

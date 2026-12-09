@@ -1,0 +1,84 @@
+/* The Wanted view: sections on glass, rows that never clip a title, a state pill per row. */
+.w-view { display: flex; flex-direction: column; gap: 18px; padding-bottom: 32px; }
+.w-scope { align-self: flex-start; }
+.w-section { padding: 14px 16px; border-radius: var(--r-lg); }
+.w-section:not(.glaze) { padding: 0; }
+.w-h { margin: 0 0 8px; color: var(--ink-1); font-size: 13px; font-weight: 600; letter-spacing: 0.01em; }
+.w-head-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.w-head-row .w-h { margin: 0; }
+.w-head-row .btn .ic { width: 15px; height: 15px; margin-right: 6px; }
+.w-list { margin: 0; padding: 0; list-style: none; }
+.w-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 0;
+  border-top: 1px solid var(--shade);
+}
+.w-row:first-child { border-top: 0; }
+.w-row.is-sub { padding: 8px 0; }
+.w-main { flex: 1 1 auto; min-width: 0; }
+.w-title, .w-name { color: var(--ink); font-size: 14px; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
+.w-sub { margin-top: 2px; color: var(--ink-3); font-size: 12.5px; overflow-wrap: anywhere; }
+.w-why { margin-top: 4px; color: var(--ink-2); font-size: 12.5px; overflow-wrap: anywhere; }
+.w-for { color: var(--ink-2); }
+.w-note { margin-top: 4px; color: var(--ink-3); font-size: 12px; overflow-wrap: anywhere; }
+.w-hidden { margin: -6px 0 0; padding: 0 2px; color: var(--ink-3); font-size: 12.5px; }
+.w-state {
+  flex: 0 0 auto;
+  padding: 3px 10px;
+  border-radius: var(--r-pill);
+  background: var(--shade);
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.w-state.is-busy { background: var(--accent-wash); color: var(--ink); }
+.w-state.is-good { background: var(--accent-wash); color: var(--good); }
+.w-state.is-warn, .w-state.is-bad { color: var(--bad-ink); }
+.w-acts { display: flex; flex: 0 0 auto; align-items: center; gap: 8px; }
+.w-artist { margin-top: 12px; padding: 14px 16px; border-radius: var(--r-lg); }
+.w-artist-head { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 6px; }
+.w-auto { height: 30px; background: var(--shade); box-shadow: var(--shade-depth); }
+.w-none { margin: 4px 0 0; }
+.w-picker { display: flex; flex-direction: column; gap: 12px; margin-bottom: 12px; padding: 14px 16px; border-radius: var(--r-lg); }
+.w-find { display: flex; gap: 8px; }
+.w-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 34px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: var(--shade);
+  color: var(--ink);
+  font: inherit;
+}
+.w-picks { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.w-pick {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  width: 100%;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: var(--r-md);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.w-pick:hover { background: var(--glass-press); }
+.w-pick.is-on { background: var(--accent-wash); box-shadow: inset 0 0 0 1px var(--accent-rim); }
+.w-picker-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.w-give { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+.w-give-to { flex: 0 1 220px; }
+.w-grow { flex: 1 1 auto; }
+.w-error { margin: 0; color: var(--bad-ink); font-size: 13px; }
+.w-loading { padding: 24px 0; }
+@media (max-width: 640px) {
+  .w-row { flex-wrap: wrap; }
+  .w-acts { width: 100%; justify-content: flex-end; }
+}
