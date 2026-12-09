@@ -72,3 +72,12 @@ mod ledger_tests;
 mod pool_trash_tests;
 #[cfg(test)]
 mod runs_tests;
+
+pub mod inspect;
+pub mod lookup;
+pub mod merge;
+
+#[cfg(test)]
+mod inspect_tests;
+#[cfg(test)]
+mod merge_tests;

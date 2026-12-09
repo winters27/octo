@@ -461,6 +461,32 @@ impl MusicBrainzClient {
         Ok(Some(doc))
     }
 
+    /// Releases by album title and artist, for a Fix match an admin asked for: up to 10, in
+    /// MusicBrainz's order. Kept as long as a recording search.
+    pub async fn search_releases(&self, artist: &str, album: &str) -> Result<Option<Value>, MusicBrainzError> {
+        if dotnet::is_blank(album) {
+            return Ok(None);
+        }
+        let key = format!("release-search|{}", SongIdentity::match_key(artist, album));
+        if let Some(Cached::Json(cached)) = self.cache.get(&key) {
+            return Ok(Some(cached));
+        }
+        let mut query = format!("release:\"{}\"", lucene_phrase(album));
+        if !dotnet::is_blank(artist) {
+            query.push_str(&format!(" AND artist:\"{}\"", lucene_phrase(artist)));
+        }
+        let url = format!(
+            "release/?query={}&limit=10&fmt=json",
+            dotnet::escape_data_string(&query)
+        );
+        let Some(doc) = self.get(&url, "release search").await? else {
+            return Ok(None);
+        };
+        self.cache
+            .set(key, Cached::Json(doc.clone()), 1, Self::SEARCH_TTL);
+        Ok(Some(doc))
+    }
+
     /// Every recording of one song by one artist, whatever its version or length: the version
     /// check reads which of them a file's length is. On the background lane; answers are kept
     /// as long as a search's.
@@ -2610,6 +2636,11 @@ fn asked_key(name: &str) -> String {
 
 fn names_key(artist_id: &str) -> String {
     format!("artist-names|{}", dotnet::to_lower_invariant(artist_id.trim()))
+}
+
+/// Text for inside a quoted Lucene phrase: backslashes and quotes escaped.
+fn lucene_phrase(text: &str) -> String {
+    text.trim().replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 #[cfg(test)]
