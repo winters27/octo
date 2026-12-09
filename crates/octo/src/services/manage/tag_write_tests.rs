@@ -4,7 +4,7 @@
 use std::io::Cursor;
 use std::path::Path;
 
-use octo_media::tags::TagFile;
+use octo_media::tags::{TagFile, WAV_INFO_KEEPS_NAMES};
 use serde_json::{Value, json};
 
 use super::rules_sql::ListKind;
@@ -109,6 +109,181 @@ fn every_field_reads_back_on_flac_ogg_opus_and_mp3() {
 }
 
 #[test]
+fn every_field_reads_back_on_m4a_wav_and_aiff() {
+    let set = every_field();
+    for (name, fixture_name) in [("a.m4a", "eg.m4a"), ("a.wav", "eg.wav"), ("a.aiff", "eg.aiff")] {
+        let back = read(name, edited(name, fixture(fixture_name), &set));
+        for key in TAG_KEYS {
+            assert_eq!(back.get(key), set.get(key), "{name}: {key} reads back as written");
+        }
+    }
+}
+
+/// The WAV's `LIST` `INFO` chunk, header and padding included.
+fn info_chunk(bytes: &[u8]) -> Vec<u8> {
+    let at = bytes
+        .windows(12)
+        .position(|w| &w[..4] == b"LIST" && &w[8..12] == b"INFO")
+        .expect("an INFO list");
+    let size = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().expect("four bytes")) as usize;
+    bytes[at..at + 8 + size + size % 2].to_vec()
+}
+
+#[test]
+fn a_wav_tagged_only_in_riff_info_keeps_its_names_after_an_edit() {
+    let bytes = fixture("eg-latin1-info.wav");
+    assert_eq!(read("a.wav", bytes.clone())["title"], json!("Auflösen"));
+    let after = edited("a.wav", bytes.clone(), &json!({ "year": 2001 }));
+    let back = read("a.wav", after.clone());
+    assert_eq!(back["year"], json!(2001));
+    assert_eq!(
+        back["title"],
+        json!("Auflösen"),
+        "the new ID3 title keeps the real letters"
+    );
+    assert_eq!(
+        info_chunk(&after),
+        info_chunk(&bytes),
+        "the INFO list keeps its bytes"
+    );
+}
+
+#[test]
+fn a_windows_1252_info_byte_survives_an_edit_as_its_letter() {
+    let mut bytes = fixture("eg-latin1-info.wav");
+    let at = bytes
+        .windows(8)
+        .position(|w| w == b"Aufl\xf6sen")
+        .expect("the INFO title");
+    bytes[at..at + 8].copy_from_slice(b"Don\x92t Go");
+    let back = read("a.wav", edited("a.wav", bytes, &json!({ "year": 2001 })));
+    assert_eq!(back["title"], json!("Don\u{2019}t Go"));
+}
+
+/// `eg-latin1-info.wav` with its INFO list replaced by `fields`, and `before` (whole chunks)
+/// placed in front of it; the RIFF size follows.
+fn wav_with_info(before: &[u8], fields: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+    let bytes = fixture("eg-latin1-info.wav");
+    let old = info_chunk(&bytes);
+    let at = bytes
+        .windows(old.len())
+        .position(|w| w == old.as_slice())
+        .expect("the INFO list");
+    let mut list = b"INFO".to_vec();
+    for (id, text) in fields {
+        list.extend_from_slice(*id);
+        list.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        list.extend_from_slice(text);
+        if text.len() % 2 == 1 {
+            list.push(0);
+        }
+    }
+    let mut out = bytes[..at].to_vec();
+    out.extend_from_slice(before);
+    out.extend_from_slice(b"LIST");
+    out.extend_from_slice(&(list.len() as u32).to_le_bytes());
+    out.extend_from_slice(&list);
+    out.extend_from_slice(&bytes[at + old.len()..]);
+    let riff = (out.len() - 8) as u32;
+    out[4..8].copy_from_slice(&riff.to_le_bytes());
+    out
+}
+
+#[test]
+fn a_wav_with_an_empty_id3_chunk_keeps_its_info_names_after_an_edit() {
+    // An ID3v2.4 header with ten bytes of padding and no frame.
+    let mut id3 = b"ID3\x04\x00\x00\x00\x00\x00\x0a".to_vec();
+    id3.extend_from_slice(&[0; 10]);
+    let mut before = b"ID3 ".to_vec();
+    before.extend_from_slice(&(id3.len() as u32).to_le_bytes());
+    before.extend_from_slice(&id3);
+    let bytes = wav_with_info(&before, &[(b"INAM", b"Song"), (b"IART", b"Band")]);
+    assert_eq!(
+        read("a.wav", bytes.clone())["title"],
+        json!("Song"),
+        "a reader passes over the empty ID3 tag to the INFO list"
+    );
+    let back = read("a.wav", edited("a.wav", bytes, &json!({ "year": 2001 })));
+    assert_eq!(back["year"], json!(2001));
+    assert_eq!(back["title"], json!("Song"));
+    assert_eq!(back["artist"], json!(["Band"]));
+}
+
+/// The read's tags as Navidrome maps them.
+fn mapped(name: &str, bytes: &[u8]) -> std::collections::BTreeMap<String, Vec<String>> {
+    let raw = spare_extractor()
+        .extract(
+            &mut Cursor::new(bytes.to_vec()),
+            &octo_library::LibPath::from_text(name),
+            bytes.len() as u64,
+            &octo_library::read::ParseBudget::new(),
+        )
+        .expect("reads");
+    octo_library::derive::NavidromeDeriver::new()
+        .mapped_tags(&raw, &octo_library::NavidromeSettings::default())
+}
+
+#[test]
+fn info_fields_octo_does_not_map_stay_on_disk_and_a_performer_carries_over() {
+    let bytes = wav_with_info(
+        &[],
+        &[
+            (b"INAM", b"Song\0"),
+            (b"ISFT", b"Lavf58.76.100\0"),
+            (b"ISTR", b"Ann\0"),
+        ],
+    );
+    // A performer is a pair, instrument and name, joined by U+200B; ISTR has no instrument.
+    let performer = Some(vec!["\u{200b}Ann".to_owned()]);
+    assert_eq!(mapped("a.wav", &bytes).get("performer").cloned(), performer);
+    let after = edited("a.wav", bytes.clone(), &json!({ "year": 2001 }));
+    let chunk = info_chunk(&after);
+    assert_eq!(chunk, info_chunk(&bytes), "the INFO list keeps its bytes");
+    assert!(
+        chunk.windows(4).any(|w| w == b"ISFT"),
+        "the encoder field is still on disk"
+    );
+    let tags = mapped("a.wav", &after);
+    assert_eq!(
+        tags.get("performer").cloned(),
+        performer,
+        "ISTR's performer reads after the edit"
+    );
+    assert_eq!(tags.get("title"), Some(&vec!["Song".to_owned()]));
+}
+
+#[test]
+fn an_odd_chunk_without_its_pad_byte_still_seeds_the_names() {
+    let bytes = wav_with_info(b"odd \x03\x00\x00\x00abc", &[(b"INAM", b"Song\0")]);
+    assert_eq!(read("a.wav", bytes.clone())["title"], json!("Song"));
+    let back = read("a.wav", edited("a.wav", bytes, &json!({ "year": 2001 })));
+    assert_eq!(back["title"], json!("Song"));
+}
+
+#[test]
+fn clearing_every_field_of_an_info_only_wav_is_refused_in_words() {
+    let fields = parse_set(
+        ListKind::Song,
+        &json!({
+            "title": "", "artist": [], "albumartist": "", "album": "", "track": "", "disc": null,
+            "year": "", "originaldate": "", "genre": [], "composer": [], "lyricist": "", "bpm": "",
+            "explicitstatus": "", "compilation": false, "label": "", "isrc": "", "comment": ""
+        }),
+    )
+    .expect("the set is valid");
+    let mut cursor = Cursor::new(fixture("eg-latin1-info.wav"));
+    let mut file = TagFile::open_handle(Path::new("a.wav"), &mut cursor).expect("tags open");
+    apply_set(&mut file, &fields).expect("applies");
+    let error = file.save_to_handle(&mut cursor).expect_err("refused");
+    assert_eq!(error.to_string(), WAV_INFO_KEEPS_NAMES);
+    assert_eq!(
+        cursor.into_inner(),
+        fixture("eg-latin1-info.wav"),
+        "nothing was written"
+    );
+}
+
+#[test]
 fn bpm_on_vorbis_comments_reads_back() {
     for name in ["eg.flac", "eg.ogg", "eg.opus"] {
         let back = read(name, edited(name, fixture(name), &json!({ "bpm": 140 })));
@@ -123,10 +298,11 @@ fn bpm_on_vorbis_comments_reads_back() {
 #[test]
 fn two_artists_on_id3v2_3_read_back_as_two_credits() {
     let bytes = with_id3v23(without_id3v2(fixture("eg.mp3")));
-    let set = json!({ "artist": ["Artist A", "Artist B"], "albumartist": ["One", "Two"] });
+    let set = json!({ "artist": ["Artist A", "Artist B"], "albumartist": ["One", "Two"], "year": 1999 });
     let back = read("a.mp3", edited("a.mp3", bytes, &set));
     assert_eq!(back["artist"], json!(["Artist A", "Artist B"]));
     assert_eq!(back["albumartist"], json!(["One", "Two"]));
+    assert_eq!(back["year"], json!(1999), "TYER reads back as the year");
 }
 
 #[test]

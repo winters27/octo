@@ -13,6 +13,7 @@ doctest = false
 
 [dependencies]
 octo-core.workspace = true
+octo-library.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 cosmic-text.workspace = true

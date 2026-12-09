@@ -1581,7 +1581,16 @@ impl Scanner {
                             .is_some_and(|read_at| now_ms >= racy_due_ms(row.mtime_ns, read_at, window_ms));
                     let transient = row.error_kind == Some(ReadErrorKind::Transient);
                     let never_read = !row.has_raw && row.error_kind.is_none();
-                    if changed || racy_due || transient || never_read {
+                    // A reader version bump reads the container's files again on the next whole
+                    // pass (the startup one included), so the reconcile sees what they now say.
+                    // A file the newer reader could not read keeps its old key with its error, and
+                    // is not read again until it changes.
+                    let extract_stale = row.has_raw
+                        && row.error_kind.is_none()
+                        && readers
+                            .extract_key_for(path)
+                            .is_some_and(|key| key != row.extract_key);
+                    if changed || racy_due || transient || never_read || extract_stale {
                         jobs.push(ReadJob {
                             path: path.clone(),
                             stat: *stat,

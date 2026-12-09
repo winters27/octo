@@ -618,6 +618,82 @@ async fn an_outside_retag_queues_the_album_merge_from_scan() {
 }
 
 #[tokio::test]
+async fn a_file_the_newer_reader_cannot_read_is_tried_once_not_on_every_pass() {
+    let kit = Kit::new().await;
+    kit.fs.put(
+        "X/01.wav",
+        &format!("{};v2.unreadable=1", tags("Song", "Album", "Band", 1)),
+    );
+    kit.whole_pass().await;
+    kit.extractor.set_version(octo_library::read::Container::Wav, 2);
+    kit.fs.reset_counters();
+    kit.whole_pass().await;
+    assert_eq!(
+        kit.fs.counters().opens,
+        1,
+        "the first pass after the bump tries it"
+    );
+    kit.fs.reset_counters();
+    kit.whole_pass().await;
+    assert_eq!(
+        kit.fs.counters().opens,
+        0,
+        "a failed read is not tried again until the file changes"
+    );
+    kit.close().await;
+}
+
+#[tokio::test]
+async fn a_reader_version_bump_reads_its_files_again_on_the_scanners_own_start() {
+    let kit = Kit::new().await;
+    for i in 1..=3 {
+        kit.fs.put(
+            &format!("X/{i:02}.wav"),
+            &format!(
+                "{};v2.album=Auflösen",
+                tags(&format!("Song {i}"), "Aufl?sen", "Band", i)
+            ),
+        );
+    }
+    kit.fs.put("Y/01.flac", &tags("Other", "Other", "Band", 1));
+    kit.whole_pass().await;
+    let old_id = album_id(&kit, "Aufl?sen").await;
+    kit.fs.reset_counters();
+    // Nothing on disk changed; only the WAV reader is newer. The loop's own start pass, with no
+    // other request, reads the WAV files again.
+    kit.extractor.set_version(octo_library::read::Container::Wav, 2);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let scanner = kit.scanner.clone();
+    let stop = cancel.clone();
+    let task = tokio::spawn(async move { scanner.run(stop).await });
+    kit.timer.wait_sleepers(1).await;
+    cancel.cancel();
+    task.await.expect("the loop ends");
+    assert_eq!(
+        kit.fs.counters().opens,
+        3,
+        "the three WAV files, not the FLAC one"
+    );
+    let wav = LibPath::from_text("X/01.wav");
+    let key: String = kit
+        .query_with(
+            "SELECT extract_key FROM song WHERE rel_path = ?1",
+            b"X/01.wav".to_vec(),
+            |row| row.get(0),
+        )
+        .await;
+    assert_eq!(Some(key), kit.readers.extract_key_for(&wav));
+    let new_id = album_id(&kit, "Auflösen").await;
+    assert_ne!(new_id, old_id);
+    assert_eq!(
+        album_now(&kit, &old_id).await,
+        Some(new_id),
+        "the album's old id names it under its real name"
+    );
+    kit.close().await;
+}
+
+#[tokio::test]
 async fn navidrome_rules_record_nothing() {
     let kit = Kit::with(KitOptions {
         version: Some(NavidromeVersion::new(0, 65, 0)),

@@ -50,8 +50,22 @@ fn files(set: &str) -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
-/// The port's read of bytes under a file name, with no deadline.
+/// `f` with RIFF INFO text read as TagLib reads it, the one place Octo's reader means to differ.
+fn with_taglib_info_text<T>(f: impl FnOnce() -> T) -> T {
+    super::riff::TAGLIB_INFO_TEXT.with(|flag| flag.set(true));
+    let out = f();
+    super::riff::TAGLIB_INFO_TEXT.with(|flag| flag.set(false));
+    out
+}
+
+/// The port's read of bytes under a file name, with no deadline, its INFO text read as TagLib
+/// reads it.
 fn ours(bytes: &[u8], name: &str) -> Option<TaglibRead> {
+    with_taglib_info_text(|| ours_as_octo(bytes, name))
+}
+
+/// The port's read of bytes under a file name, with no deadline.
+fn ours_as_octo(bytes: &[u8], name: &str) -> Option<TaglibRead> {
     let budget = ParseBudget::new();
     let mut file = Cursor::new(bytes);
     let mut stream = Stream::new(&mut file, bytes.len() as u64, &budget, None);
@@ -372,12 +386,14 @@ fn a_read_through_the_extractor_is_stored_as_the_oracles_read_is() {
     for (name, bytes) in files("taglib") {
         let path = LibPath::from_text(&name);
         let expected = read_fixture(&name).map(TaglibRead::into_raw_read);
-        let read = extractor.extract(
-            &mut Cursor::new(bytes.clone()),
-            &path,
-            bytes.len() as u64,
-            &ParseBudget::new(),
-        );
+        let read = with_taglib_info_text(|| {
+            extractor.extract(
+                &mut Cursor::new(bytes.clone()),
+                &path,
+                bytes.len() as u64,
+                &ParseBudget::new(),
+            )
+        });
         match expected {
             Some(expected) => {
                 let mut read = read.expect("the extractor reads it");
@@ -550,4 +566,48 @@ fn tracker_modules_have_no_container_and_are_refused() {
         extractor.extract_version(Container::Flac),
         extract_version(Container::Flac)
     );
+}
+
+#[test]
+fn riff_info_text_is_utf8_or_windows_1252_and_never_a_replacement_character() {
+    assert_eq!(info_text(b"Aufl\xf6sen\0\0"), "Auflösen");
+    assert_eq!(info_text("Auflösen".as_bytes()), "Auflösen");
+    assert_eq!(info_text(b"Don\x92t"), "Don\u{2019}t");
+    assert_eq!(info_text(b"\x80 \x9f"), "\u{20ac} \u{178}");
+    assert_eq!(
+        info_text(b"\x81\x8d\x8f\x90\x9d"),
+        "\u{81}\u{8d}\u{8f}\u{90}\u{9d}"
+    );
+    assert_eq!(info_text(b"A\0\xffB"), "A");
+    assert!(!info_text(b"\xc3\x28").contains('\u{fffd}'));
+}
+
+#[test]
+fn a_latin1_info_title_reads_with_its_real_letters() {
+    let name = "eg-latin1-info.wav";
+    let bytes = test_file("taglib", name);
+    let read = ours_as_octo(&bytes, name).expect("TagLib opens it");
+    assert_eq!(read.tags.get("TITLE"), Some(&vec!["Auflösen".to_owned()]));
+    let fields = wav_info_fields(&mut Cursor::new(bytes.clone()), bytes.len() as u64);
+    assert_eq!(fields, vec![(*b"INAM", "Auflösen".to_owned())]);
+}
+
+#[test]
+fn the_editors_info_read_is_the_scanners_on_every_damaged_copy() {
+    let name = "eg-latin1-info.wav";
+    let bytes = test_file("taglib", name);
+    let copies = mutants(name, &bytes);
+    assert!(!copies.is_empty(), "{name} has damaged copies");
+    for (label, copy) in copies {
+        let scanner = ours_as_octo(&copy, name)
+            .and_then(|read| read.tags.get("TITLE").and_then(|titles| titles.first().cloned()));
+        let editor = wav_info_fields(&mut Cursor::new(copy.clone()), copy.len() as u64)
+            .into_iter()
+            .find(|(id, _)| id == b"INAM")
+            .map(|(_, text)| text);
+        assert_eq!(
+            editor, scanner,
+            "{label}: the editor seeds what the scanner shows"
+        );
+    }
 }

@@ -2183,6 +2183,7 @@ dependencies = [
  "indexmap",
  "lofty",
  "octo-core",
+ "octo-library",
  "parking_lot",
  "regex",
  "serde",

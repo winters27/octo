@@ -33,6 +33,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub use self::riff::{info_text, wav_info_fields};
 use self::stream::{Res, Stop, Stream};
 use self::tstring::TStr;
 use super::{TaglibFormat, TaglibProperties, TaglibRead, container_for_name, extract_version};

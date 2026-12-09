@@ -49,7 +49,15 @@ pub enum TagError {
     Picture(#[from] lofty::picture::error::PictureParseError),
     #[error("unsupported format: {0}")]
     Unsupported(String),
+    /// A save that would not do what it says, in the words the person sees.
+    #[error("{0}")]
+    Refused(&'static str),
 }
+
+/// Why a WAV whose names live only in its RIFF INFO list cannot have every field cleared: with no
+/// ID3v2 tag left, readers show the INFO names again, and Octo does not rewrite that list.
+pub const WAV_INFO_KEEPS_NAMES: &str =
+    "This WAV keeps its names in an older tag Octo can't clear. Keep at least one field.";
 
 /// The container a file was opened as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,6 +192,8 @@ pub struct TagFile {
     pub(crate) flac_pictures: Vec<(Picture, PictureInformation)>,
     /// `TagTypesOnDisk` has ID3v2: the file arrived with an ID3v2 tag.
     pub(crate) id3v2_on_disk: bool,
+    /// A WAV whose RIFF INFO list names something: with no ID3v2 tag, readers show those names.
+    riff_info_names: bool,
     /// The MPEG file arrived with an ID3v1 tag at its end.
     pub(crate) id3v1_on_disk: bool,
     /// A save leaves a missing ID3v1 tag missing instead of adding a blank one.
@@ -452,6 +462,55 @@ fn taglib_flac_padding<F: SaveTarget>(file: &mut F, before: usize) -> Result<(),
     Ok(())
 }
 
+/// An ID3v2 tag holding a WAV's RIFF INFO `fields` (as `wav_info_fields` reads them, the
+/// scanner's own read) under the frames the scanner reads for the same names
+/// (`propertyKeyForId`); `None` when no field has text.
+fn id3_from_riff_info(fields: &[([u8; 4], String)]) -> Option<Id3Tag> {
+    use lofty::tag::{ItemKey, Tag};
+    let mut tag = Tag::new(TagType::Id3v2);
+    for (id, text) in fields {
+        let key = match id {
+            b"IPRD" => ItemKey::AlbumTitle,
+            b"IENG" => ItemKey::Arranger,
+            b"IART" => ItemKey::TrackArtist,
+            b"IBSU" => ItemKey::TrackArtistUrl,
+            b"IBPM" => ItemKey::IntegerBpm,
+            b"ICMT" => ItemKey::Comment,
+            b"IMUS" => ItemKey::Composer,
+            b"ICOP" => ItemKey::CopyrightMessage,
+            b"ICRD" => ItemKey::RecordingDate,
+            b"PRT1" => ItemKey::SetSubtitle,
+            b"ITCH" => ItemKey::EncodedBy,
+            b"ISFT" => ItemKey::EncoderSoftware,
+            b"IDIT" => ItemKey::EncodingTime,
+            b"IGNR" => ItemKey::Genre,
+            b"ISRC" => ItemKey::Isrc,
+            b"IPUB" => ItemKey::Label,
+            b"ILNG" => ItemKey::Language,
+            b"IWRI" => ItemKey::Lyricist,
+            b"IMED" => ItemKey::OriginalMediaType,
+            b"ICNT" => ItemKey::ReleaseCountry,
+            b"IEDT" => ItemKey::Remixer,
+            b"INAM" => ItemKey::TrackTitle,
+            b"IPRT" => ItemKey::TrackNumber,
+            _ => continue,
+        };
+        if !text.trim().is_empty() {
+            tag.insert_text(key, text.clone());
+        }
+    }
+    let mut id3 = Id3Tag::from_lofty(Id3v2Tag::from(tag));
+    // lofty has no ID3v2 frame for a performer; the scanner reads a TXXX frame by its
+    // description, so `TXXX:PERFORMER` is the PERFORMER the INFO list's ISTR gave.
+    if let Some((_, performer)) = fields
+        .iter()
+        .find(|(id, text)| id == b"ISTR" && !text.trim().is_empty())
+    {
+        id3.set_user_text("PERFORMER", std::slice::from_ref(performer), false);
+    }
+    (!id3.is_empty()).then_some(id3)
+}
+
 /// lofty reads what is on disk, unconverted: TagLib# reads a version 3 date its own way (see
 /// `Id3Tag::from_lofty`), and keeps a Vorbis TRACKNUMBER and an MP4 gnre as they are.
 fn parse_options(implicit_conversions: bool) -> ParseOptions {
@@ -471,7 +530,10 @@ impl TagFile {
 
     /// Opens tags from an already-open readable handle, using `path` only to determine the
     /// container format from its extension and for diagnostics.
-    pub fn open_handle<R: Read + Seek>(path: impl AsRef<Path>, reader: &mut R) -> Result<TagFile, TagError> {
+    pub fn open_handle<R: Read + Seek + Send>(
+        path: impl AsRef<Path>,
+        reader: &mut R,
+    ) -> Result<TagFile, TagError> {
         let path = path.as_ref().to_path_buf();
         let format = format_of(&path).ok_or_else(|| {
             TagError::Unsupported(path.extension().unwrap_or_default().to_string_lossy().into())
@@ -489,6 +551,7 @@ impl TagFile {
             apple: None,
             flac_pictures: Vec::new(),
             id3v2_on_disk: false,
+            riff_info_names: false,
             id3v1_on_disk: false,
             keep_id3v1_as_found: false,
         };
@@ -547,6 +610,22 @@ impl TagFile {
                 let mut wav = WavFile::read_from(reader, parse_options(false))?;
                 file.set_properties(wav.properties().duration(), wav.properties().sample_rate());
                 file.take_id3(wav.remove_id3v2());
+                // The INFO list, read as the scanner reads it. It stays on disk as it is: a save
+                // writes only the ID3 chunk, so fields Octo does not map keep their bytes.
+                let length = reader.seek(SeekFrom::End(0))?;
+                reader.rewind()?;
+                let fields = octo_library::extract::formats::wav_info_fields(reader, length);
+                reader.rewind()?;
+                file.riff_info_names = fields.iter().any(|(_, text)| !text.trim().is_empty());
+                if file.id3v2.as_ref().is_none_or(Id3Tag::is_empty)
+                    && let Some(seeded) = id3_from_riff_info(&fields)
+                {
+                    // A reader takes the first tag that holds any frame, ID3v2 before RIFF INFO,
+                    // so the ID3v2 tag a save adds (or an ID3 chunk with no frames, which a reader
+                    // passes over) starts from what the INFO list says; seeded empty, it would
+                    // hide every name the file holds.
+                    file.id3v2 = Some(seeded);
+                }
                 file.inner = Inner::Wav;
             }
             Format::Other => {
@@ -673,6 +752,9 @@ impl TagFile {
                             file.rewind()?;
                         }
                         tag.save_to(file, tag_options)?;
+                    }
+                    None if matches!(self.inner, Inner::Wav) && self.riff_info_names => {
+                        return Err(TagError::Refused(WAV_INFO_KEEPS_NAMES));
                     }
                     None => tag_type.remove_from(file, options)?,
                 }

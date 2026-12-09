@@ -194,6 +194,25 @@ impl Extractor for ScriptedExtractor {
             _ => {}
         }
         let (mut tags, audio) = ScriptedExtractor::parse(&text, name)?;
+        // `v2.<tag>=<value>`: what a version 2 reader of the container reads for that tag in
+        // place of the plain one; a version 1 reader passes over it.
+        let newer = self.extract_version(container_for_name(name)) >= 2;
+        let versioned: Vec<String> = tags
+            .keys()
+            .filter(|key| key.starts_with("v2."))
+            .cloned()
+            .collect();
+        for key in versioned {
+            // `v2.unreadable=1`: a version 2 reader cannot read the file.
+            if newer && key == "v2.unreadable" {
+                return Err(ReadError::permanent("the file is damaged"));
+            }
+            if let Some(values) = tags.remove(&key)
+                && newer
+            {
+                tags.insert(key["v2.".len()..].to_owned(), values);
+            }
+        }
         // `pic=<text>`: one embedded picture of those bytes; `pic=unmarked`: a picture the
         // reader counted but did not mark.
         let picture = tags.remove("pic").and_then(|values| values.into_iter().next());

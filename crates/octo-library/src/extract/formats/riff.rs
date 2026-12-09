@@ -11,9 +11,12 @@ use super::property_map::PropertyMap;
 use super::stream::{Res, Stream};
 use super::tag::{Tag, union_pictures, union_properties};
 use super::tagutils;
-use super::tstring::{Enc, TStr};
+#[cfg(test)]
+use super::tstring::Enc;
+use super::tstring::TStr;
 use super::{Audio, Opened};
 use crate::extract::TaglibFormat;
+use crate::read::{ParseBudget, ReadSeek};
 
 /// `MAX_RIFF_CHUNK_COUNT`.
 const MAX_CHUNK_COUNT: usize = 50000;
@@ -167,8 +170,9 @@ const INFO_KEYS: &[(&[u8], &str)] = &[
 ];
 
 impl InfoTag {
-    /// `RIFF::Info::Tag::parse`: id, 32-bit little-endian size and UTF-8 text, each field
-    /// padded to an even length; a later field with the same id replaces the earlier one.
+    /// `RIFF::Info::Tag::parse`: id, 32-bit little-endian size and text, each field padded to
+    /// an even length; a later field with the same id replaces the earlier one. The text is read
+    /// with [`info_text`], not TagLib's UTF-8 with invalid bytes replaced.
     fn parse(s: &Stream<'_>, data: &[u8]) -> Res<InfoTag> {
         let mut tag = InfoTag::default();
         let length = u32::try_from(data.len()).unwrap_or(u32::MAX);
@@ -182,7 +186,7 @@ impl InfoTag {
             let id = bytes::mid(data, p as usize, 4);
             if is_valid_chunk_name(id) {
                 let text = bytes::mid(data, p.wrapping_add(8) as usize, size as usize);
-                tag.fields.insert(id.to_vec(), TStr::from_bytes(text, Enc::Utf8));
+                tag.fields.insert(id.to_vec(), info_tstr(text));
             }
             p = p.wrapping_add((size.wrapping_add(1) & !1).wrapping_add(8));
         }
@@ -232,6 +236,78 @@ impl Tag for InfoTag {
         }
         map
     }
+}
+
+/// Windows-1252's bytes 0x80 to 0x9F, as the WHATWG Encoding Standard maps them: the five it
+/// leaves undefined (0x81, 0x8D, 0x8F, 0x90, 0x9D) map to the same code point.
+const CP1252_HIGH: [char; 32] = [
+    '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}', '\u{017D}', '\u{008F}',
+    '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+];
+
+/// A RIFF INFO field's text as Octo reads it: the bytes up to the first NUL, kept as they are
+/// when they are UTF-8, else read as Windows-1252, the code page INFO lists are written in on
+/// Windows. Every byte maps to a character, so no name is lost to a replacement character.
+pub fn info_text(bytes: &[u8]) -> String {
+    let bytes = bytes.split(|b| *b == 0).next().unwrap_or_default();
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_owned();
+    }
+    bytes
+        .iter()
+        .map(|b| match b {
+            0x80..=0x9F => CP1252_HIGH[usize::from(b - 0x80)],
+            _ => char::from(*b),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by the oracle comparisons, which read INFO text as TagLib does so every other
+    /// difference from Navidrome's reader still shows.
+    pub(crate) static TAGLIB_INFO_TEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn info_tstr(bytes: &[u8]) -> TStr {
+    #[cfg(test)]
+    if TAGLIB_INFO_TEXT.with(std::cell::Cell::get) {
+        return TStr::from_bytes(bytes, Enc::Utf8);
+    }
+    TStr::utf8(info_text(bytes).as_bytes())
+}
+
+/// The fields of a WAV's first `LIST` `INFO` chunk as the scanner reads them, by four-byte id in
+/// id order, with [`info_text`]'s text. Empty when the file is not a WAV the reader takes, or has
+/// no INFO list.
+pub fn wav_info_fields(file: &mut dyn ReadSeek, length: u64) -> Vec<([u8; 4], String)> {
+    let budget = ParseBudget::new();
+    let mut s = Stream::new(file, length, &budget, None);
+    let read = (|| -> Res<Option<InfoTag>> {
+        let file = RiffFile::read(&mut s, false)?;
+        let mut info = None;
+        for i in 0..file.chunks.len() {
+            s.step()?;
+            if file.chunks[i].name.as_slice() == b"LIST" && info.is_none() {
+                let data = file.chunk_data(&mut s, i)?;
+                if bytes::starts_with(&data, b"INFO") {
+                    info = Some(InfoTag::parse(&s, &data)?);
+                }
+            }
+        }
+        wav_audio(&mut s, &file)?;
+        // A file the scanner refuses shows no names, so it seeds none.
+        Ok(info.filter(|_| file.valid))
+    })();
+    let Ok(Some(info)) = read else {
+        return Vec::new();
+    };
+    info.fields
+        .into_iter()
+        .filter_map(|(id, text)| Some((<[u8; 4]>::try_from(id.as_slice()).ok()?, text.c_string())))
+        .collect()
 }
 
 /// `RIFF::WAV::File::isSupported`.

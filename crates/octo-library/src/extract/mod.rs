@@ -243,7 +243,8 @@ pub const EXTRACT_VERSIONS: [(Container, u32); 12] = [
     (Container::Flac, 1),
     (Container::Ogg, 1),
     (Container::Asf, 1),
-    (Container::Wav, 1),
+    // 2: RIFF INFO text that is not UTF-8 reads as Windows-1252.
+    (Container::Wav, 2),
     (Container::Aiff, 1),
     (Container::Ape, 1),
     (Container::WavPack, 1),

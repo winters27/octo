@@ -121,7 +121,7 @@ impl KeptIdentityTags {
     }
 
     /// Reads the original's identity from an already-open readable file handle.
-    pub fn read_handle<R: std::io::Read + std::io::Seek>(
+    pub fn read_handle<R: std::io::Read + std::io::Seek + Send>(
         path: &Path,
         reader: &mut R,
         navidrome_album_artist: Option<&str>,
