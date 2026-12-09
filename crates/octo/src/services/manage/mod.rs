@@ -4,6 +4,7 @@
 pub mod counts;
 pub mod paging;
 pub mod rules;
+pub mod attention;
 pub mod rules_sql;
 
 pub mod errors;

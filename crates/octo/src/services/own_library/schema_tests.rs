@@ -1051,3 +1051,60 @@ fn v3_open_runs_and_open_files_read_their_partial_indexes() {
         "a run's files sort in memory: {found}"
     );
 }
+
+#[test]
+fn version_4_keeps_one_mark_per_kind_and_key() {
+    assert_eq!(super::SCHEMA_VERSION, 4);
+    let conn = test_db::conn();
+    conn.execute(
+        "INSERT INTO attention_dismissed (kind, key, members, dismissed_by, dismissed_at)
+         VALUES ('missing', 'song:a', NULL, 'ana', 5)",
+        [],
+    )
+    .expect("a mark");
+    let twice = conn.execute(
+        "INSERT INTO attention_dismissed (kind, key, members, dismissed_by, dismissed_at)
+         VALUES ('missing', 'song:a', NULL, 'bo', 6)",
+        [],
+    );
+    assert!(twice.is_err(), "one mark per kind and key");
+    let other_kind = conn.execute(
+        "INSERT INTO attention_dismissed (kind, key, members, dismissed_by, dismissed_at)
+         VALUES ('no-length', 'song:a', NULL, 'bo', 6)",
+        [],
+    );
+    assert!(
+        other_kind.is_ok(),
+        "the same song may be marked under another kind"
+    );
+    let text_time = conn.execute(
+        "INSERT INTO attention_dismissed (kind, key, dismissed_by, dismissed_at)
+         VALUES ('missing', 'song:b', 'ana', 'soon')",
+        [],
+    );
+    assert!(text_time.is_err(), "a strict table keeps the time a number");
+}
+
+#[test]
+fn version_4_applies_over_a_version_3_database_with_rows() {
+    let conn = rusqlite::Connection::open_in_memory().expect("opens");
+    conn.pragma_update(None, "foreign_keys", true)
+        .expect("foreign keys on");
+    conn.execute_batch(&format!(
+        "BEGIN;\n{}\n{}\n{}\n{}\nCOMMIT;",
+        test_db::META_DDL,
+        super::SCHEMA_V1,
+        super::SCHEMA_V2,
+        super::SCHEMA_V3
+    ))
+    .expect("version 3");
+    let lib = test_db::add_library(&conn);
+    test_db::add_song(&conn, lib, "s1", "a/b.flac");
+    conn.execute_batch(&format!("BEGIN;\n{}\nCOMMIT;", super::SCHEMA_V4))
+        .expect("version 4 applies over rows");
+    assert_eq!(test_db::count(&conn, "SELECT count(*) FROM song"), 1);
+    assert_eq!(
+        test_db::count(&conn, "SELECT count(*) FROM attention_dismissed"),
+        0
+    );
+}

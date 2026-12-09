@@ -3,7 +3,7 @@
 
 use octo_store::{Migration, Schema};
 
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 pub const MIN_READER_VERSION: u32 = 1;
 
 /// Version 1. Times are milliseconds since the Unix epoch, file times nanoseconds, paths the raw
@@ -568,6 +568,19 @@ CREATE INDEX edit_file_song ON edit_file(sk) WHERE sk IS NOT NULL;
 CREATE INDEX edit_file_undo_of ON edit_file(undo_of) WHERE undo_of IS NOT NULL;
 "#;
 
+/// Version 4: the "This is fine" marks of Needs attention. `members` keeps a duplicate group's
+/// song ids, so a smaller group inside a marked one stays marked.
+pub const SCHEMA_V4: &str = r#"
+CREATE TABLE attention_dismissed (
+    kind TEXT NOT NULL,
+    key TEXT NOT NULL,
+    members TEXT,
+    dismissed_by TEXT NOT NULL,
+    dismissed_at INTEGER NOT NULL,
+    PRIMARY KEY (kind, key)
+) STRICT, WITHOUT ROWID;
+"#;
+
 /// The schema the store opens the library database with.
 pub fn schema() -> Schema {
     Schema {
@@ -586,6 +599,10 @@ pub fn schema() -> Schema {
                 to_version: 3,
                 sql: SCHEMA_V3,
             },
+            Migration {
+                to_version: 4,
+                sql: SCHEMA_V4,
+            },
         ],
     }
 }
@@ -598,7 +615,7 @@ pub(crate) mod test_db {
     use octo_library::LibPath;
     use rusqlite::{Connection, params};
 
-    use super::{SCHEMA_V1, SCHEMA_V2, SCHEMA_V3};
+    use super::{SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4};
     use crate::services::own_library::meta;
 
     /// The table the store creates before any migration.
@@ -610,7 +627,7 @@ pub(crate) mod test_db {
         conn.pragma_update(None, "foreign_keys", true)
             .expect("foreign keys on");
         conn.execute_batch(&format!(
-            "BEGIN;\n{META_DDL}\n{SCHEMA_V1}\n{SCHEMA_V2}\n{SCHEMA_V3}\nCOMMIT;"
+            "BEGIN;\n{META_DDL}\n{SCHEMA_V1}\n{SCHEMA_V2}\n{SCHEMA_V3}\n{SCHEMA_V4}\nCOMMIT;"
         ))
         .expect("the schema applies");
     }
