@@ -218,6 +218,21 @@ async fn heic_and_avif_get_the_heic_words() {
 }
 
 #[tokio::test]
+async fn a_picture_that_will_not_decode_gets_its_own_words() {
+    let mut cut = jpeg(64, 64);
+    cut.truncate(20);
+    assert_eq!(
+        sniff(&cut).expect("a JPEG by its first bytes"),
+        ImageFormat::Jpeg
+    );
+    let error = prepare(Bytes::from(cut), 3000, 90)
+        .await
+        .expect_err("not decodable");
+    assert_eq!(error.message, NOT_DECODABLE);
+    assert_eq!(error.octo_code, octo_code::PICTURE_TYPE);
+}
+
+#[tokio::test]
 async fn too_many_pixels_is_read_from_the_header_alone() {
     // 70 million pixels stated, no pixel data: decoding would fail with other words.
     let error = prepare(Bytes::from(png_header_only(10_000, 7_000)), 3000, 90)

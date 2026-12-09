@@ -42,12 +42,32 @@ pub struct SmartRead<'a> {
 }
 
 /// The songs `rules` hold as `(sk, id)`, in the rules' order (title when they name none), cut to
-/// the rules' limit: `limit` (200 when unset, at most 2,000), or `limitPercent` of every match.
+/// the rules' limit: `limit` (2,000 when unset, at most 2,000), or `limitPercent` of every match.
 pub async fn matching(
     read: &SmartRead<'_>,
     rules: &Rules,
     self_id: Option<&str>,
 ) -> Result<Vec<(i64, String)>, ManageError> {
+    Ok(walk_rules(read, rules, self_id, false).await?.0)
+}
+
+/// The songs of [`matching`], and how many songs the rules match before the limit cuts them.
+pub async fn matching_counted(
+    read: &SmartRead<'_>,
+    rules: &Rules,
+    self_id: Option<&str>,
+) -> Result<(Vec<(i64, String)>, usize), ManageError> {
+    let (songs, matches) = walk_rules(read, rules, self_id, true).await?;
+    let matches = matches.unwrap_or(songs.len());
+    Ok((songs, matches))
+}
+
+async fn walk_rules(
+    read: &SmartRead<'_>,
+    rules: &Rules,
+    self_id: Option<&str>,
+    count_all: bool,
+) -> Result<(Vec<(i64, String)>, Option<usize>), ManageError> {
     if let Some(id) = self_id
         && rules.uses_playlists().iter().any(|used| used == id)
     {
@@ -69,7 +89,7 @@ pub async fn matching(
         .filter(|lib| read.viewer_libs.is_none_or(|seen| seen.contains(lib)))
         .collect();
     if libs.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let scope = SqlScope {
         libs: Some(libs),
@@ -81,6 +101,7 @@ pub async fn matching(
     let ctx = ListCtx {
         library: read.library,
         user_data: read.user_data,
+        accounts: read.accounts,
     };
     let playlists = bind_playlists(ctx, read.owner, rules, self_id, read.now_ms).await?;
     let sort = if rules.sort.is_empty() {
@@ -101,14 +122,13 @@ pub async fn matching(
         playlists: &playlists,
         seed: seed_of(None)?,
     })?);
-    let total = match rules.limit_percent {
-        Some(_) => {
-            Some(usize::try_from(count_exact(ctx, read.owner, &compiled).await?).unwrap_or(usize::MAX))
-        }
-        None => None,
+    let total = if count_all || rules.limit_percent.is_some() {
+        Some(usize::try_from(count_exact(ctx, read.owner, &compiled).await?).unwrap_or(usize::MAX))
+    } else {
+        None
     };
     let hits = walk_keys(ctx, read.owner, &compiled, Some(rules.smart_cap(total))).await?;
-    Ok(hits.into_iter().map(|hit| (hit.row, hit.id)).collect())
+    Ok((hits.into_iter().map(|hit| (hit.row, hit.id)).collect(), total))
 }
 
 /// The song ids of [`matching`].
@@ -222,8 +242,8 @@ impl ManageService {
         self.smart_answer(viewer, &playlist, &rules).await
     }
 
-    /// `previewSmartPlaylist`: the first `size` songs the rules hold for the viewer, and how many
-    /// they hold in all.
+    /// `previewSmartPlaylist`: the first `size` songs the rules hold for the viewer, how many songs
+    /// match the rules (`total`) and how many of them the playlist plays (`plays`).
     pub async fn preview_smart(
         &self,
         viewer: &Viewer,
@@ -233,8 +253,8 @@ impl ManageService {
         check_use(rules, RuleUse::Saved)?;
         let store = self.library()?;
         let read = self.smart_read(&store, viewer, &viewer.user);
-        let songs = matching(&read, rules, None).await?;
-        let total = songs.len();
+        let (songs, matches) = matching_counted(&read, rules, None).await?;
+        let plays = songs.len();
         let keys: Vec<i64> = songs.iter().take(size).map(|(sk, _)| *sk).collect();
         let ann = self
             .parts
@@ -246,7 +266,7 @@ impl ManageService {
         let items = store
             .read(move |conn| items_of(conn, ListKind::Song, &keys, &ann, admin, &None))
             .await?;
-        Ok(json!({ "items": items, "total": total }))
+        Ok(json!({ "items": items, "total": matches, "plays": plays }))
     }
 
     /// `saveSmartPlaylist`: makes a playlist for the viewer, or changes one the viewer owns (an
@@ -258,6 +278,7 @@ impl ManageService {
         let ctx = ListCtx {
             library: &store,
             user_data,
+            accounts: &self.parts.accounts,
         };
         let now_ms = self.now_ms();
         let saved = match save.id.as_deref() {

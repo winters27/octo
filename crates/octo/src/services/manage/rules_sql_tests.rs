@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use super::paging::{self, ListError};
 use super::rules::{Field, Rules, parse_sort, words};
 use super::rules_sql::{self, CompileInput, ListKind, PlaylistBindings, SqlScope};
+use super::smart::{SmartRead, matching_ids};
 use super::test_lib::{
     CREATED_MS, DAY_MS, NOW_MS, OWNER, TestLib, TestSong, ann, compile_for, compile_sorted, rules,
 };
@@ -313,6 +314,83 @@ async fn each_field_and_comparison_matches_its_songs() {
             vec!["s01"],
         ),
         (json!({"rules": []}), PRESENT.to_vec()),
+    ];
+    for (value, expected) in cases {
+        let label = value.to_string();
+        assert_eq!(matching(&lib, value).await, ids(&expected), "{label}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_year_or_a_month_date_matches_a_rule_its_period_overlaps() {
+    let lib = TestLib::new().await;
+    lib.add_songs(vec![
+        TestSong {
+            date: "2020".into(),
+            ..TestSong::new("y20", "Year")
+        },
+        TestSong {
+            date: "2024-05".into(),
+            ..TestSong::new("m05", "May")
+        },
+        TestSong {
+            date: "2024-02".into(),
+            ..TestSong::new("m02", "February")
+        },
+        TestSong {
+            date: "2024-05-31".into(),
+            ..TestSong::new("d31", "Day")
+        },
+        TestSong::new("nd", "No Date"),
+    ])
+    .await;
+    let cases: Vec<(Value, Vec<&str>)> = vec![
+        (
+            one("date", "between", json!(["2020-01-01", "2020-12-31"])),
+            vec!["y20"],
+        ),
+        (
+            one("date", "between", json!(["2020-06-01", "2020-06-30"])),
+            vec!["y20"],
+        ),
+        (
+            one("date", "between", json!(["2020-12-31", "2021-03-01"])),
+            vec!["y20"],
+        ),
+        (
+            one("date", "between", json!(["2021-01-01", "2021-12-31"])),
+            vec![],
+        ),
+        (
+            one("date", "between", json!(["2024-05-15", "2024-05-20"])),
+            vec!["m05"],
+        ),
+        (
+            one("date", "between", json!(["2024-06-01", "2024-07-01"])),
+            vec![],
+        ),
+        (one("date", "after", json!("2024-05-15")), vec!["d31", "m05"]),
+        (one("date", "after", json!("2024-06-01")), vec![]),
+        (
+            one("date", "after", json!("2024-02-28")),
+            vec!["d31", "m02", "m05"],
+        ),
+        (one("date", "after", json!("2024-02-29")), vec!["d31", "m05"]),
+        (
+            one("date", "after", json!("2020-12-30")),
+            vec!["d31", "m02", "m05", "y20"],
+        ),
+        (
+            one("date", "after", json!("2020-12-31")),
+            vec!["d31", "m02", "m05"],
+        ),
+        (one("date", "before", json!("2020-01-01")), vec![]),
+        (one("date", "before", json!("2020-01-02")), vec!["y20"]),
+        (one("date", "before", json!("2024-05-01")), vec!["m02", "y20"]),
+        (
+            one("date", "before", json!("2024-05-02")),
+            vec!["m02", "m05", "y20"],
+        ),
     ];
     for (value, expected) in cases {
         let label = value.to_string();
@@ -739,5 +817,59 @@ async fn playlist_rules_bind_each_playlist_as_its_owner_sees_it() {
     assert_eq!(
         refused(one("playlist", "inplaylist", json!("nope")), &SqlScope::saved()),
         words::PLAYLIST_REFUSED
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_smart_playlist_a_rule_names_holds_the_songs_its_owner_sees() {
+    let lib = TestLib::new().await;
+    lib.add_account("cam", &[1]).await;
+    lib.add_songs(vec![
+        TestSong::new("n1", "Alpha"),
+        TestSong {
+            lib: 2,
+            ..TestSong::new("n2", "Bravo")
+        },
+        TestSong::new("n3", "Charlie"),
+        TestSong {
+            lib: 2,
+            ..TestSong::new("n4", "Delta")
+        },
+        TestSong::new("n5", "Echo"),
+    ])
+    .await;
+    let inner_rules = rules(json!({"rules": [], "limit": 2}));
+    let inner = lib
+        .user_data
+        .create_smart_playlist_rules("cam", "First two", "", true, &inner_rules)
+        .await
+        .expect("cam's playlist");
+    let read = SmartRead {
+        library: &lib.library,
+        user_data: &lib.user_data,
+        accounts: &lib.accounts,
+        owner: "cam",
+        viewer_libs: None,
+        clean_only: false,
+        unrated_is_explicit: false,
+        now_ms: NOW_MS,
+    };
+    let shown = matching_ids(&read, &inner_rules, Some(&inner.id))
+        .await
+        .expect("the playlist reads");
+    assert_eq!(shown, ids(&["n1", "n3"]), "cam sees library 1 only");
+    let mut held = paging::smart_playlist_songs(
+        lib.ctx(),
+        OWNER,
+        &rules(one("playlist", "inplaylist", json!(inner.id))),
+        None,
+        NOW_MS,
+    )
+    .await
+    .expect("binds");
+    held.sort();
+    assert_eq!(
+        held, shown,
+        "the rule sees exactly the songs the playlist shows"
     );
 }

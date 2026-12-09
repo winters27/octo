@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use super::copies::Group;
 use super::errors::octo_code;
 use super::io::{
-    Also, Expanded, Fields, FileOutcome, FileTask, Job, Place, RunIo, Saved, SongAt, Waits, classify,
+    Also, Expanded, Fields, FileOutcome, FileTask, Job, Place, RunIo, Saved, SongAt, Waits, commit_end,
     fields_for, same_value, undo_set,
 };
 use super::ledger::{self, error_kind, run_kind, run_state};
@@ -108,6 +108,9 @@ struct Knobs {
     diverged: HashSet<PathBuf>,
     /// Files whose write fails.
     fail: HashSet<PathBuf>,
+    /// Files whose next write lands while the library does not take the change yet; each
+    /// answers so once.
+    saved_not_listed: HashSet<PathBuf>,
     /// After this many writes, the library answers read-only.
     read_only_after: Option<usize>,
     /// The next write fires the first token, then waits for the second before it writes.
@@ -244,6 +247,24 @@ impl FakeIo {
         self.mark_intent(task.item.pk, &before, &after).await;
         let mut values = current;
         values.extend(set);
+        if self.knobs.lock().saved_not_listed.remove(&task.abs) {
+            match &task.place {
+                Some(place) => {
+                    self.fs.put(&text(&place.rel), &body_of(&values));
+                }
+                None => {
+                    self.knobs.lock().outside.insert(task.abs.clone(), values);
+                }
+            }
+            return commit_end(
+                CommitError::SavedNotListed("the library's store is busy".to_string()),
+                None,
+                false,
+                before,
+                after,
+            )
+            .expect("a written file has an end");
+        }
         match &task.place {
             None => {
                 self.knobs.lock().outside.insert(task.abs.clone(), values);
@@ -1902,6 +1923,52 @@ async fn a_staged_run_id_starts_once_and_only_for_its_admin() {
 }
 
 #[tokio::test]
+async fn an_end_the_store_refused_is_recorded_before_any_other_file_is_written() {
+    let rig = Rig::new(2).await;
+    let run = rig.start(rig.ids(1..=2).await, "Beta", false).await;
+    rig.kit
+        .store
+        .write(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER hold_end BEFORE UPDATE OF state ON edit_file WHEN NEW.state = 'done'
+                 BEGIN SELECT RAISE(ABORT, 'the end is held'); END;",
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the trigger");
+    assert_eq!(rig.engine.step().await, Step::Worked);
+    assert_eq!(rig.io.writes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        rig.engine.step().await,
+        Step::NotNow,
+        "the end is recorded before anything else"
+    );
+    assert_eq!(
+        rig.io.writes.load(Ordering::SeqCst),
+        1,
+        "no file is written meanwhile"
+    );
+    rig.kit
+        .store
+        .write(|tx| {
+            tx.execute_batch("DROP TRIGGER hold_end;")?;
+            Ok(())
+        })
+        .await
+        .expect("the trigger goes");
+    drain(&rig.engine).await;
+    assert_eq!(
+        rig.io.writes.load(Ordering::SeqCst),
+        2,
+        "each file is written once"
+    );
+    assert_eq!(rig.item_states(&run).await, ["done", "done"]);
+    assert_eq!([rig.album(1), rig.album(2)], ["Beta", "Beta"]);
+    rig.kit.close().await;
+}
+
+#[tokio::test]
 async fn a_full_queue_refuses_another_change() {
     let rig = Rig::new(1).await;
     let id = rig.id(1).await;
@@ -1922,37 +1989,93 @@ async fn a_full_queue_refuses_another_change() {
 
 #[test]
 fn a_commit_error_becomes_the_words_a_person_reads() {
+    let end = |error: CommitError, short: Option<MemShort>, stopped: bool| {
+        commit_end(error, short, stopped, Value::Null, Value::Null)
+    };
     let read_only = std::io::Error::from_raw_os_error(30);
     assert!(matches!(
-        classify(CommitError::Io(read_only), None, false),
+        end(CommitError::Io(read_only), None, false),
         Ok(FileOutcome::ReadOnly)
     ));
     assert!(matches!(
-        classify(CommitError::Playing, None, false),
+        end(CommitError::Playing, None, false),
         Ok(FileOutcome::Failed {
             kind: error_kind::PLAYING,
             ..
         })
     ));
     assert!(matches!(
-        classify(CommitError::OutsideLink, None, false),
+        end(CommitError::OutsideLink, None, false),
         Ok(FileOutcome::Failed {
             kind: error_kind::OUTSIDE_LINK,
             ..
         })
     ));
     assert!(matches!(
-        classify(CommitError::NotSafe("busy".into()), None, true),
+        end(CommitError::NotSafe("busy".into()), None, true),
         Ok(FileOutcome::Cancelled)
     ));
     assert!(matches!(
-        classify(CommitError::Playing, Some(MemShort::Stopped), false),
+        end(CommitError::Playing, Some(MemShort::Stopped), false),
         Ok(FileOutcome::Cancelled)
     ));
     assert_eq!(
-        classify(CommitError::Playing, Some(MemShort::NoRoom), false).ok(),
+        end(CommitError::Playing, Some(MemShort::NoRoom), false).ok(),
         Some(FileOutcome::failed(NOT_ENOUGH_MEMORY, error_kind::MEMORY))
     );
+}
+
+#[test]
+fn a_file_saved_before_the_library_took_the_change_is_done() {
+    let saved = || CommitError::SavedNotListed("the library's store is busy".into());
+    let done = Some(FileOutcome::Done {
+        changed: true,
+        before: Some(json!({"album": "Alpha"})),
+        after: Some(json!({"album": "Beta"})),
+        message: Some(tag_commit::words::SAVED_NOT_LISTED.to_string()),
+        trash: None,
+    });
+    let end = |short: Option<MemShort>, stopped: bool| {
+        commit_end(saved(), short, stopped, json!({"album": "Alpha"}), json!({"album": "Beta"})).ok()
+    };
+    assert_eq!(end(None, false), done, "the file holds the change, and the run keeps its values");
+    assert_eq!(
+        end(Some(MemShort::NoRoom), true),
+        done,
+        "a stop or a memory refusal after the write does not undo it"
+    );
+}
+
+#[tokio::test]
+async fn a_change_saved_before_the_library_took_it_keeps_its_values_and_puts_back() {
+    let rig = Rig::new(1).await;
+    rig.io.knobs.lock().saved_not_listed.insert(abs(1));
+    let run = rig.start(rig.ids(1..=1).await, "Beta", false).await;
+    drain(&rig.engine).await;
+    assert_eq!(rig.item_states(&run).await, ["done"]);
+    assert_eq!(rig.album(1), "Beta", "the file holds the change");
+    let wanted = run.clone();
+    let (before, after, message): (Option<String>, Option<String>, Option<String>) = rig
+        .read(move |conn| {
+            conn.query_row(
+                "SELECT before, after, message FROM edit_file WHERE run = ?1",
+                [wanted],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+        })
+        .await;
+    let kept = |text: Option<String>| text.and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    assert_eq!(
+        (kept(before), kept(after)),
+        (Some(json!({"album": "Alpha"})), Some(json!({"album": "Beta"}))),
+        "the run keeps the file's old and new values"
+    );
+    assert_eq!(message.as_deref(), Some(tag_commit::words::SAVED_NOT_LISTED));
+    let undo = rig.engine.undo(&run, None, "admin").await.expect("puts back");
+    drain(&rig.engine).await;
+    assert_eq!(rig.item_states(&undo).await, ["done"]);
+    assert_eq!(rig.album(1), "Alpha", "Undo puts the old value back");
+    rig.kit.close().await;
 }
 
 #[test]
@@ -1982,6 +2105,35 @@ fn put_back_writes_only_what_the_edit_changed() {
         (words::songs(1), words::songs(12), words::songs(1_200)),
         ("1 song".into(), "12 songs".into(), "1,200 songs".into())
     );
+}
+
+#[test]
+fn a_file_that_already_holds_the_old_values_has_nothing_to_put_back() {
+    let object = |value: Value| value.as_object().cloned().expect("an object");
+    let current: TagValues = [("album".to_string(), json!("Alpha"))].into_iter().collect();
+    let job = Job::Undo {
+        before: object(json!({"album": "Alpha"})),
+        after: object(json!({"album": "Beta"})),
+    };
+    assert!(matches!(fields_for(&job, None, &current), Fields::Nothing));
+}
+
+#[tokio::test]
+async fn a_put_back_whose_file_already_holds_the_old_values_is_done() {
+    let rig = Rig::new(1).await;
+    let run = rig.start(rig.ids(1..=1).await, "Beta", false).await;
+    drain(&rig.engine).await;
+    rig.kit.fs.put(&path(1), &body(1, "Alpha"));
+    let undo = rig.engine.undo(&run, None, "admin").await.expect("puts back");
+    drain(&rig.engine).await;
+    let view = rig.engine.view(&undo).await.expect("view");
+    assert_eq!(
+        view.skipped_changed_since_count, 0,
+        "the old values are not a change since"
+    );
+    assert_eq!(rig.item_states(&undo).await, ["done"]);
+    assert_eq!(rig.album(1), "Alpha");
+    rig.kit.close().await;
 }
 
 #[test]

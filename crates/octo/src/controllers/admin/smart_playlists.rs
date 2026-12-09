@@ -27,7 +27,7 @@ use crate::services::manage::paging::{ListCtx, bind_playlists};
 use crate::services::manage::rules::{RuleError, RuleUse, Rules, check_use, validate};
 use crate::services::manage::rules_sql::ListKind;
 use crate::services::manage::service::{ManageClock, SystemClock};
-use crate::services::manage::smart::{SmartRead, USES_ITSELF, duration_of, matching};
+use crate::services::manage::smart::{SmartRead, USES_ITSELF, duration_of, matching, matching_counted};
 use crate::services::user_data::{PlaylistRecord, UserDataError};
 
 /// Maximum number of sample tracks returned by `POST /api/admin/smart-playlists/preview`.
@@ -131,6 +131,7 @@ async fn check_bound(
     let ctx = ListCtx {
         library: &store,
         user_data: &state.user_data,
+        accounts: &state.accounts,
     };
     match bind_playlists(ctx, owner, rules, self_id, SystemClock.now_ms()).await {
         Ok(_) => Ok(()),
@@ -369,7 +370,8 @@ struct PreviewSmartPlaylistBody {
 }
 
 /// `POST /api/admin/smart-playlists/preview`: evaluates draft smart playlist rules and returns
-/// `{ total, songs }` (capped at 50 sample tracks).
+/// `{ total, plays, songs }`: every match, how many of them the playlist plays, and up to 50
+/// sample tracks.
 async fn preview_smart_playlist(
     State(state): State<AppState>,
     caller: Option<Extension<AdminCaller>>,
@@ -393,13 +395,13 @@ async fn preview_smart_playlist(
         .map(str::to_string)
         .unwrap_or_else(|| caller_owner(&state, caller.as_ref().map(|Extension(c)| c)));
     let Some(store) = library_store(&state) else {
-        return ok(&json!({ "total": 0, "songs": [] }));
+        return ok(&json!({ "total": 0, "plays": 0, "songs": [] }));
     };
-    let songs = match matching(&read_for(&state, &store, &username), &rules, None).await {
-        Ok(songs) => songs,
+    let (songs, matches) = match matching_counted(&read_for(&state, &store, &username), &rules, None).await {
+        Ok(found) => found,
         Err(error) => return manage_error(&error),
     };
-    let total = songs.len();
+    let plays = songs.len();
     let keys: Vec<i64> = songs
         .iter()
         .take(PREVIEW_SAMPLE_LIMIT)
@@ -416,7 +418,7 @@ async fn preview_smart_playlist(
         Ok(items) => items,
         Err(error) => return manage_error(&ManageError::from(error)),
     };
-    ok(&json!({ "total": total, "songs": sample }))
+    ok(&json!({ "total": matches, "plays": plays, "songs": sample }))
 }
 
 // -----------------------------------------------------------------------------

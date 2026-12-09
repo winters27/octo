@@ -767,16 +767,21 @@ fn probe(rt: &tokio::runtime::Runtime, store: &Store) -> Result<i64, StoreError>
 }
 
 #[test]
-fn reader_init_runs_once_on_every_reader() {
+fn reader_init_runs_once_on_every_reader_and_on_the_writer() {
     let rt = rt();
     let dir = tempfile::tempdir().unwrap();
     let (_host, store) = open_with_init(&rt, None, dir.path(), count_reader_init);
     assert!(!store.status().single_connection);
-    assert_eq!(READER_INITS.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(READER_INITS.load(std::sync::atomic::Ordering::SeqCst), 3);
     for _ in 0..4 {
         assert_eq!(probe(&rt, &store).unwrap(), 7);
     }
-    assert_eq!(READER_INITS.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let written = block(
+        &rt,
+        store.write(|ctx| Ok(ctx.query_row("SELECT probe_init()", [], |row| row.get::<_, i64>(0))?)),
+    );
+    assert_eq!(written.expect("a write knows the reader functions"), 7);
+    assert_eq!(READER_INITS.load(std::sync::atomic::Ordering::SeqCst), 3);
 }
 
 #[test]

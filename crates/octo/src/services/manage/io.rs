@@ -302,6 +302,7 @@ pub fn fields_for(job: &Job, sk: Option<i64>, current: &TagValues) -> Fields {
             None => return Fields::Nothing,
         },
         Job::Undo { before, after } => match undo_set(current, before, after) {
+            Some(set) if set.is_empty() => return Fields::Nothing,
             Some(set) => (Value::Object(set), true),
             None => return Fields::ChangedSince,
         },
@@ -324,13 +325,18 @@ pub fn fields_for(job: &Job, sk: Option<i64>, current: &TagValues) -> Fields {
     }
 }
 
-/// An Undo's `set`: each field the edit wrote goes back to its value before. None when the file no
-/// longer holds every value the edit wrote. A field the edit left as it was is not written.
+/// An Undo's `set`: each field the edit wrote goes back to its value before. A file that already
+/// holds every value from before is put back already, and its set is empty. None when the file
+/// holds neither the values the edit wrote nor the ones from before. A field the edit left as
+/// it was is not written.
 pub fn undo_set(
     current: &TagValues,
     before: &Map<String, Value>,
     after: &Map<String, Value>,
 ) -> Option<Map<String, Value>> {
+    if holds(current, before) {
+        return Some(Map::new());
+    }
     let mut set = Map::new();
     for (key, wrote) in after {
         let now = current.get(key).unwrap_or(&Value::Null);
@@ -620,15 +626,27 @@ pub fn gate_failure(error: GatedFsError) -> Result<FileOutcome, GatedFsError> {
     })
 }
 
-/// A commit that did not write, as the item's end. `short` is why the memory guard refused, if it
-/// did; `stopped` whether the run's stop fired.
-pub fn classify(
+/// The end of a tag write whose commit answered `error`. A file that was written while the library
+/// did not take the change yet is done, and keeps the edit's `before` and `after` for Undo. `short`
+/// is why the memory guard refused, if it did; `stopped` whether the run's stop fired.
+pub fn commit_end(
     error: CommitError,
     short: Option<MemShort>,
     stopped: bool,
+    before: Value,
+    after: Value,
 ) -> Result<FileOutcome, GatedFsError> {
     let error = match error {
         CommitError::Gate(gate) => return gate_failure(gate),
+        saved @ CommitError::SavedNotListed(_) => {
+            return Ok(FileOutcome::Done {
+                changed: true,
+                before: Some(before),
+                after: Some(after),
+                message: Some(saved.to_string()),
+                trash: None,
+            });
+        }
         other => other,
     };
     match short {
@@ -1245,7 +1263,7 @@ impl Blocking {
                     trash: None,
                 })
             }
-            Err(error) => classify(error, guard.short(), task.stop.is_cancelled()),
+            Err(error) => commit_end(error, guard.short(), task.stop.is_cancelled(), before, setting),
         }
     }
 

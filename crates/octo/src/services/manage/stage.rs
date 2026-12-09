@@ -114,6 +114,19 @@ fn stage_expired() -> ManageError {
     ManageError::new(10, octo_code::STAGE_EXPIRED, words::STAGE_EXPIRED)
 }
 
+fn check_complete(stage: &Held, owner: &str) -> Result<(), ManageError> {
+    if stage.key.user != owner {
+        return Err(stage_owner());
+    }
+    if let Some(missing) = (1..=stage.parts).find(|part| !stage.chunks.contains_key(part)) {
+        return Err(ManageError::part_missing(missing, stage.parts));
+    }
+    if stage.excludes && stage.chunks.get(&1).is_none_or(|chunk| chunk.rules.is_none()) {
+        return Err(ManageError::missing());
+    }
+    Ok(())
+}
+
 impl StageStore {
     pub fn new(clock: Arc<dyn ManageClock>) -> StageStore {
         StageStore::with_limit(clock, MAX_TOTAL_BYTES)
@@ -238,15 +251,7 @@ impl StageStore {
         let Some(stage) = held.get(run_id) else {
             return Err(stage_expired());
         };
-        if stage.key.user != owner {
-            return Err(stage_owner());
-        }
-        if let Some(missing) = (1..=stage.parts).find(|part| !stage.chunks.contains_key(part)) {
-            return Err(ManageError::part_missing(missing, stage.parts));
-        }
-        if stage.excludes && stage.chunks.get(&1).is_none_or(|chunk| chunk.rules.is_none()) {
-            return Err(ManageError::missing());
-        }
+        check_complete(stage, &owner)?;
         let Some(stage) = held.remove(run_id) else {
             return Err(stage_expired());
         };
@@ -260,6 +265,40 @@ impl StageStore {
             }
         }
         Ok(staged)
+    }
+
+    /// A complete stage, joined, left in place: [`StageStore::remove`] drops it once the change
+    /// that uses it is written. A missing part is named, so the client can send it again.
+    pub fn peek(&self, user: &str, run_id: &str) -> Result<Staged, ManageError> {
+        let owner = user_key(user);
+        let now = self.clock.now_ms();
+        let mut held = self.held.lock();
+        held.retain(|_, stage| now - stage.touched_ms < STAGE_TTL_MS);
+        let Some(stage) = held.get(run_id) else {
+            return Err(stage_expired());
+        };
+        check_complete(stage, &owner)?;
+        let mut staged = Staged::default();
+        for chunk in stage.chunks.values() {
+            staged.ids.extend(chunk.ids.iter().cloned());
+            staged.exclude.extend(chunk.exclude.iter().cloned());
+            staged
+                .stamps
+                .extend(chunk.stamps.iter().map(|(id, stamp)| (id.clone(), stamp.clone())));
+            if chunk.rules.is_some() {
+                staged.rules.clone_from(&chunk.rules);
+            }
+        }
+        Ok(staged)
+    }
+
+    /// Drops `user`'s stage `run_id`. Another person's stage of that id is left alone.
+    pub fn remove(&self, user: &str, run_id: &str) {
+        let owner = user_key(user);
+        let mut held = self.held.lock();
+        if held.get(run_id).is_some_and(|stage| stage.key.user == owner) {
+            held.remove(run_id);
+        }
     }
 
     /// Bytes held across everyone's live stages.

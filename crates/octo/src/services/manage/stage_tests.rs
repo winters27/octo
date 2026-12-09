@@ -3,10 +3,13 @@ use std::sync::Arc;
 
 use super::errors::{ManageError, octo_code};
 use super::run_store::{self, NewRun, RunKind};
-use super::selection::{ParamList, Selection};
+use super::rules_sql::ListKind;
+use super::runs::{QUEUE_LIMIT, words as run_words};
+use super::selection::{ParamList, Selection, Viewer};
 use super::service::{ManageClock, TestClock};
 use super::stage::{MAX_TOTAL_BYTES, STAGE_TTL_MS, StagePart, StageStore};
-use super::test_fixture::{Fixture, START_MS};
+use super::test_fixture::{Fixture, START_MS, SongSpec};
+use serde_json::json;
 
 const RUN: &str = "wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const OTHER: &str = "wBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
@@ -356,4 +359,80 @@ async fn a_selection_id_that_already_names_a_run_answers_already_started() {
         .stage_part("ann", ids_part(OTHER, 1, 1, ids(0, 2)))
         .await
         .expect("a fresh id stages");
+}
+
+#[tokio::test]
+async fn a_staged_change_refused_for_a_full_queue_keeps_its_selection() {
+    let fixture = Fixture::start().await;
+    let lib = fixture.add_library("main").await;
+    fixture.add_song(SongSpec::new(lib, "s1", "One")).await;
+    fixture
+        .store
+        .write(|tx| {
+            for n in 0..QUEUE_LIMIT {
+                run_store::insert_run(
+                    tx,
+                    &NewRun {
+                        run: format!("queued-{n:04}"),
+                        kind: RunKind::Edit,
+                        label: "Change 1 song".to_string(),
+                        started_by: "ann".to_string(),
+                        target_run: None,
+                        set_json: None,
+                        total: 1,
+                        big: false,
+                        created_at: START_MS,
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("a full queue");
+    fixture
+        .service
+        .stage_part("ann", ids_part(RUN, 1, 1, vec!["s1".to_string()]))
+        .await
+        .expect("staged");
+    let viewer = Viewer::new("ann", true, None, false, false);
+    let staged = || Selection {
+        kind: ListKind::Song,
+        ids: Vec::new(),
+        exclude: Vec::new(),
+        rules: None,
+        stamps: BTreeMap::new(),
+        stage: Some(RUN.to_string()),
+    };
+    let set = json!({ "album": "Beta" });
+    let refused = fixture
+        .service
+        .start_edit(&viewer, "ann", staged(), &set)
+        .await
+        .expect_err("the queue is full");
+    assert_eq!(
+        (refused.octo_code, refused.message.as_str()),
+        (octo_code::RUN_BUSY, run_words::QUEUE_FULL)
+    );
+    fixture
+        .store
+        .write(|tx| {
+            tx.execute("DELETE FROM edit_run WHERE run LIKE 'queued-%'", [])?;
+            Ok(())
+        })
+        .await
+        .expect("the queue empties");
+    let started = fixture
+        .service
+        .start_edit(&viewer, "ann", staged(), &set)
+        .await
+        .expect("the same selection starts");
+    assert_eq!(started, RUN);
+    assert_eq!(
+        fixture
+            .service
+            .take_stage("ann", RUN)
+            .expect_err("the stage went with the start")
+            .octo_code,
+        octo_code::STAGE_EXPIRED
+    );
 }

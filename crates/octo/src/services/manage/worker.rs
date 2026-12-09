@@ -160,6 +160,9 @@ impl RunEngine {
     }
 
     async fn step_locked(&self) -> Step {
+        if !self.record_unrecorded().await {
+            return Step::NotNow;
+        }
         if self.batch_due() {
             self.flush().await;
             return Step::Flushed;
@@ -219,6 +222,26 @@ impl RunEngine {
             }
             (None, true) => self.set_aside(&run).await,
         }
+    }
+
+    async fn record_unrecorded(&self) -> bool {
+        let ends = self.unrecorded.lock().clone();
+        if ends.is_empty() {
+            return true;
+        }
+        let now = self.clock.now_ms();
+        let recording = ends.clone();
+        if let Err(error) = self.write(move |conn| close_items(conn, &recording, now)).await {
+            tracing::warn!(
+                "Octo could not record {} edit items yet: {}",
+                ends.len(),
+                error.message
+            );
+            return false;
+        }
+        self.unrecorded.lock().clear();
+        self.changed();
+        true
     }
 
     /// The pks of every item set aside now.
@@ -344,12 +367,14 @@ impl RunEngine {
                 .into_iter()
                 .map(|(pk, end)| (pk, shortly(end)))
                 .collect();
-            if let Err(error) = self.write(move |conn| close_items(conn, &ends, now)).await {
+            let recording = ends.clone();
+            if let Err(error) = self.write(move |conn| close_items(conn, &recording, now)).await {
                 tracing::warn!(
                     "Octo could not record a batch of change {}: {}",
                     pending.run,
                     error.message
                 );
+                self.unrecorded.lock().extend(ends);
             }
         }
         self.io.settle(&pending.run, &pks).await;
@@ -667,14 +692,14 @@ impl RunEngine {
     /// Records how item `pk` ended, and closes its journal record if the write opened one.
     pub(super) async fn end_item(&self, pk: i64, end: ItemEnd) {
         let now = self.clock.now_ms();
+        let ends = vec![(pk, end)];
+        let recording = ends.clone();
         let ended = self
-            .write(move |conn| {
-                ledger::finish_item(conn, pk, &end, now)?;
-                EditJournal::finish_in(conn, pk)
-            })
+            .write(move |conn| close_items(conn, &recording, now))
             .await;
         if let Err(error) = ended {
             tracing::warn!("Octo could not record edit item {pk}: {}", error.message);
+            self.unrecorded.lock().extend(ends);
         }
     }
 

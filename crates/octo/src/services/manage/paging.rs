@@ -15,6 +15,7 @@ use rusqlite::{Connection, Row, params_from_iter};
 use serde::{Deserialize, Serialize};
 
 use crate::services::user_data::rule_fns::{AnnCache, AnnRow, AnnScope, SetScope};
+use crate::services::accounts::AccountService;
 use crate::services::user_data::{
     AnnColumn, AnnGroup, AnnValue, AnnotationVersion, ItemType, PlaylistRecord, UserDataError,
     UserDataService,
@@ -42,6 +43,8 @@ pub const BAD_CURSOR: &str = "That list position is no longer valid. Load the li
 pub struct ListCtx<'a> {
     pub library: &'a Store,
     pub user_data: &'a UserDataService,
+    /// Whose libraries each smart playlist a rule names holds songs from.
+    pub accounts: &'a AccountService,
 }
 
 /// One row of a list: its row key in the walked table and its public id.
@@ -1109,8 +1112,9 @@ fn current_ids(conn: &Connection, ids: Vec<String>) -> rusqlite::Result<Vec<Stri
         .collect())
 }
 
-/// A smart playlist's songs as `owner` sees them, with its playlists already bound: its own
-/// sort, then its limit or its percentage of the songs that match.
+/// A smart playlist's songs as `owner` sees them, in `owner`'s libraries, with its playlists
+/// already bound: its own sort, then its limit or its percentage of the songs that match. No
+/// songs when `owner` has no account or sees no library.
 pub async fn evaluate(
     ctx: ListCtx<'_>,
     owner: &str,
@@ -1118,7 +1122,14 @@ pub async fn evaluate(
     bindings: &PlaylistBindings,
     now_ms: i64,
 ) -> Result<Vec<String>, ListError> {
-    let scope = SqlScope::saved();
+    let libs = owner_libs(ctx, owner).await?;
+    if libs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let scope = SqlScope {
+        libs: Some(libs),
+        ..SqlScope::saved()
+    };
     let compiled = Arc::new(rules_sql::compile(&CompileInput {
         kind: ListKind::Song,
         rules,
@@ -1141,6 +1152,15 @@ pub async fn evaluate(
         .into_iter()
         .map(|hit| hit.id)
         .collect())
+}
+
+async fn owner_libs(ctx: ListCtx<'_>, owner: &str) -> Result<Vec<i64>, ListError> {
+    match ctx.accounts.get_user_by_username(owner).await {
+        Ok(found) => Ok(found.map(|user| user.library_ids).unwrap_or_default()),
+        Err(error) => Err(ListError::Store(StoreError::Refused(format!(
+            "the account {owner} could not be read: {error}"
+        )))),
+    }
 }
 
 /// A smart playlist's songs, its playlist rules bound first. `self_id` is the playlist's own

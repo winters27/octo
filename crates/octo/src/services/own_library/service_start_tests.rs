@@ -90,6 +90,12 @@ async fn the_real_store_opener_registers_the_rule_functions() {
         .await
         .expect("the reader knows octo_fold");
     assert_eq!(folded.as_deref(), Some("ünïcode"));
+    assert!(!store.status().single_connection);
+    let written: Option<String> = store
+        .write(|tx| Ok(tx.query_row("SELECT octo_fold('A')", [], |row| row.get(0))?))
+        .await
+        .expect("a write knows octo_fold");
+    assert_eq!(written.as_deref(), Some("a"));
     store.close().await;
 }
 

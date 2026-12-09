@@ -12,6 +12,7 @@ use super::paging::{self, ListCtx};
 use super::rules::{RuleError, Rules, parse_sort};
 use super::rules_sql::{self, CompileInput, Compiled, ListKind, PlaylistBindings, SqlScope};
 use crate::services::own_library::schema;
+use crate::services::accounts::{AccountService, CreateUserInput, UserRoles};
 use crate::services::user_data::rule_fns;
 use crate::services::user_data::{ItemType, UserAnnotation, UserDataService};
 
@@ -125,6 +126,7 @@ const INSERT_SONG: &str =
 pub struct TestLib {
     pub library: Store,
     pub user_data: Arc<UserDataService>,
+    pub accounts: Arc<AccountService>,
     _dir: tempfile::TempDir,
 }
 
@@ -141,6 +143,7 @@ impl TestLib {
         library.opened().await.expect("library is open");
         let user_data = UserDataService::new(dir.path(), Clock::system());
         user_data.open_store().await.expect("userdata opens");
+        let accounts = AccountService::new(dir.path(), Clock::system());
         library
             .write(|tx| {
                 for (lib, name) in [(1i64, "Music"), (2, "Other")] {
@@ -153,17 +156,37 @@ impl TestLib {
             })
             .await
             .expect("libraries");
-        TestLib {
+        let lib = TestLib {
             library,
             user_data,
+            accounts,
             _dir: dir,
-        }
+        };
+        lib.add_account(OWNER, &[1, 2]).await;
+        lib
+    }
+
+    /// An account named `name` that sees the libraries `libs`.
+    pub async fn add_account(&self, name: &str, libs: &[i64]) {
+        self.accounts
+            .create_user(CreateUserInput {
+                username: name.to_string(),
+                password: "Password123!".to_string(),
+                display_name: name.to_string(),
+                email: format!("{name}@octo.local"),
+                is_admin: false,
+                roles: UserRoles::default(),
+                library_ids: libs.to_vec(),
+            })
+            .await
+            .expect("the account");
     }
 
     pub fn ctx(&self) -> ListCtx<'_> {
         ListCtx {
             library: &self.library,
             user_data: self.user_data.as_ref(),
+            accounts: self.accounts.as_ref(),
         }
     }
 

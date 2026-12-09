@@ -952,29 +952,43 @@ fn date_range(value: &Value) -> Option<(NaiveDate, NaiveDate)> {
     Some(if low <= high { (low, high) } else { (high, low) })
 }
 
-/// The release date is text (`2024`, `2024-05` or `2024-05-31`); dates compare as text.
+const DATE_FIRST_DAY: &str = "(s.date || CASE length(s.date) WHEN 4 THEN '-01-01' WHEN 7 THEN '-01' ELSE '' END)";
+
+const DATE_LAST_DAY: &str = "(CASE length(s.date) WHEN 4 THEN s.date || '-12-31' \
+     WHEN 7 THEN date(s.date || '-01', '+1 month', '-1 day') ELSE s.date END)";
+
+/// The release date is text (`2024`, `2024-05` or `2024-05-31`). A year or a month stands for
+/// its whole period: a rule matches when the period overlaps the rule's dates.
 fn date_rule(op: Op, value: &Value, out: &mut Sql) {
     let text = |date: NaiveDate| date.format("%Y-%m-%d").to_string();
     match op {
         Op::Before => match rules::date_of(value) {
             Some(date) => {
-                out.push("s.date <> '' AND s.date < ");
+                out.push("s.date <> '' AND ");
+                out.push(DATE_FIRST_DAY);
+                out.push(" < ");
                 out.bind(text(date));
             }
             None => out.push("0"),
         },
         Op::After => match rules::date_of(value) {
             Some(date) => {
-                out.push("s.date > ");
+                out.push("s.date <> '' AND ");
+                out.push(DATE_LAST_DAY);
+                out.push(" > ");
                 out.bind(text(date));
             }
             None => out.push("0"),
         },
         Op::Between => match date_range(value) {
             Some((low, high)) => {
-                out.push("s.date >= ");
+                out.push("s.date <> '' AND ");
+                out.push(DATE_LAST_DAY);
+                out.push(" >= ");
                 out.bind(text(low));
-                out.push(" AND s.date <= ");
+                out.push(" AND ");
+                out.push(DATE_FIRST_DAY);
+                out.push(" <= ");
                 out.bind(text(high));
             }
             None => out.push("0"),

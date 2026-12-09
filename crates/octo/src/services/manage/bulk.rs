@@ -172,6 +172,7 @@ impl ManageService {
             let ctx = ListCtx {
                 library: store,
                 user_data: &self.parts.user_data,
+                accounts: &self.parts.accounts,
             };
             let now_ms = self.now_ms();
             let playlists = bind_playlists(ctx, &viewer.user, rules, None, now_ms).await?;

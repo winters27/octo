@@ -26,6 +26,7 @@ pub const DECODE_ALLOC: u64 = 512 << 20;
 pub const TOO_LARGE: &str = "That picture is too large. Use one under 25 MB.";
 pub const TOO_MANY_PIXELS: &str = "That picture is too big to use. Choose one under 64 megapixels.";
 pub const NOT_READABLE: &str = "Octo can't read HEIC pictures. Choose a JPEG, PNG or WebP.";
+pub const NOT_DECODABLE: &str = "Octo couldn't read that picture. Try another file.";
 pub const WRONG_TYPE: &str = "Send the picture as a JPEG, PNG or WebP.";
 pub const BOTH: &str = "Send a picture or pick one, not both.";
 
@@ -47,6 +48,10 @@ pub fn too_many_pixels() -> ManageError {
 
 pub fn not_readable() -> ManageError {
     ManageError::new(10, octo_code::PICTURE_TYPE, NOT_READABLE)
+}
+
+pub fn not_decodable() -> ManageError {
+    ManageError::new(10, octo_code::PICTURE_TYPE, NOT_DECODABLE)
 }
 
 pub fn both() -> ManageError {
@@ -172,12 +177,12 @@ pub fn to_jpeg(bytes: &[u8], max_side: u32, quality: u8) -> Result<Picture, Mana
     let mut limits = Limits::default();
     limits.max_alloc = Some(DECODE_ALLOC);
     reader.limits(limits);
-    let mut decoder = reader.into_decoder().map_err(|_| not_readable())?;
+    let mut decoder = reader.into_decoder().map_err(|_| not_decodable())?;
     let (width, height) = decoder.dimensions();
     check_pixels(width, height)?;
-    let orientation = decoder.orientation().map_err(|_| not_readable())?;
+    let orientation = decoder.orientation().map_err(|_| not_decodable())?;
     let _one = ENCODING.lock();
-    let mut image = DynamicImage::from_decoder(decoder).map_err(|_| not_readable())?;
+    let mut image = DynamicImage::from_decoder(decoder).map_err(|_| not_decodable())?;
     image.apply_orientation(orientation);
     if image.width().max(image.height()) > max_side {
         image = image.resize(max_side, max_side, FilterType::CatmullRom);
@@ -186,7 +191,7 @@ pub fn to_jpeg(bytes: &[u8], max_side: u32, quality: u8) -> Result<Picture, Mana
     let mut jpeg = Vec::new();
     JpegEncoder::new_with_quality(&mut jpeg, quality)
         .encode_image(&rgb)
-        .map_err(|_| not_readable())?;
+        .map_err(|_| not_decodable())?;
     Ok(Picture {
         width: rgb.width(),
         height: rgb.height(),

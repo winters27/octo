@@ -321,6 +321,7 @@ pub struct RunEngine {
     pub(super) queue: Mutex<Queue>,
     pub(super) stops: Mutex<HashMap<String, CancellationToken>>,
     pub(super) pending: Mutex<Option<Pending>>,
+    pub(super) unrecorded: Mutex<Vec<(i64, ItemEnd)>>,
     /// The item being written now.
     pub(super) current: Mutex<Option<i64>>,
     /// One step at a time: the worker's steps and an Undo's batch commit never overlap.
@@ -636,6 +637,7 @@ impl RunEngine {
             queue: Mutex::new(Queue::default()),
             stops: Mutex::new(HashMap::new()),
             pending: Mutex::new(None),
+            unrecorded: Mutex::new(Vec::new()),
             current: Mutex::new(None),
             turn: tokio::sync::Mutex::new(()),
             wake: tokio::sync::Notify::new(),
@@ -885,29 +887,39 @@ impl RunEngine {
             undone_by: None,
         };
         let (items, also, guard) = (freeze.items, freeze.also, freeze.guard);
-        self.write(move |conn| {
-            if let Some(guard) = guard
-                && let Some(refused) = guard(conn)?
-            {
-                return Ok(Err(refused));
-            }
-            let waiting: i64 = conn.query_row(
-                "SELECT count(*) FROM edit_run WHERE state = 'queued'",
-                [],
-                |found| found.get(0),
-            )?;
-            if usize::try_from(waiting).unwrap_or(usize::MAX) >= QUEUE_LIMIT {
-                return Ok(Err(refuse(10, octo_code::RUN_BUSY, words::QUEUE_FULL)));
-            }
-            ledger::insert_run(conn, &row, &items)?;
-            if let Some(also) = also {
-                also(conn)?;
-            }
-            Ok(Ok(()))
-        })
-        .await??;
-        self.enqueue(&run, big);
-        self.changed();
+        let fresh = self
+            .write(move |conn| {
+                if let Some(found) = ledger::run(conn, &row.run)? {
+                    return Ok(if found.started_by == row.started_by {
+                        Ok(false)
+                    } else {
+                        Err(refuse(10, octo_code::STAGE_STARTED, words::STAGE_STARTED))
+                    });
+                }
+                if let Some(guard) = guard
+                    && let Some(refused) = guard(conn)?
+                {
+                    return Ok(Err(refused));
+                }
+                let waiting: i64 = conn.query_row(
+                    "SELECT count(*) FROM edit_run WHERE state = 'queued'",
+                    [],
+                    |found| found.get(0),
+                )?;
+                if usize::try_from(waiting).unwrap_or(usize::MAX) >= QUEUE_LIMIT {
+                    return Ok(Err(refuse(10, octo_code::RUN_BUSY, words::QUEUE_FULL)));
+                }
+                ledger::insert_run(conn, &row, &items)?;
+                if let Some(also) = also {
+                    also(conn)?;
+                }
+                Ok(Ok(true))
+            })
+            .await??;
+        if fresh {
+            self.enqueue(&run, big);
+            self.changed();
+        }
         Ok(run)
     }
 
@@ -1535,6 +1547,7 @@ impl ManageService {
         let ctx = ListCtx {
             library: &store,
             user_data: &self.parts.user_data,
+            accounts: &self.parts.accounts,
         };
         let now_ms = self.now_ms();
         let playlists = bind_playlists(ctx, &viewer.user, rules, None, now_ms).await?;
@@ -1560,9 +1573,10 @@ impl ManageService {
         let (ids, exclude, rules, stamps) = match &selection.stage {
             Some(run_id) => {
                 if let Some(run) = self.engine.existing(run_id, by).await? {
+                    self.stages.remove(by, run_id);
                     return Ok(Picked::Started(run));
                 }
-                let staged = self.take_stage(by, run_id)?;
+                let staged = self.stages.peek(by, run_id)?;
                 let rules = staged.rules.as_deref().map(read_rules).transpose()?;
                 (staged.ids, staged.exclude, rules, staged.stamps)
             }
@@ -1617,7 +1631,9 @@ impl ManageService {
                 stamps,
             } => (run_id, songs, stamps),
         };
-        self.engine
+        let stage = run_id.clone();
+        let started = self
+            .engine
             .start_songs(SongRun {
                 run_id,
                 kind: run_kind::EDIT,
@@ -1628,7 +1644,15 @@ impl ManageService {
                 stamps,
                 groups: true,
             })
-            .await
+            .await?;
+        self.stage_done(by, stage.as_deref());
+        Ok(started)
+    }
+
+    fn stage_done(&self, by: &str, stage: Option<&str>) {
+        if let Some(stage) = stage {
+            self.stages.remove(by, stage);
+        }
     }
 
     /// `manageRemove`. A member's link to a pool song moves to that member's trash only.
@@ -1649,7 +1673,10 @@ impl ManageService {
                 stamps,
             } => (run_id, songs, stamps),
         };
-        self.engine.start_remove(by, run_id, songs, stamps, None).await
+        let stage = run_id.clone();
+        let started = self.engine.start_remove(by, run_id, songs, stamps, None).await?;
+        self.stage_done(by, stage.as_deref());
+        Ok(started)
     }
 
     /// Needs attention's Move to trash, and a duplicate's Keep this one (`keep`: the copy that

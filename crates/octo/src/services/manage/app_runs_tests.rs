@@ -724,6 +724,44 @@ fn the_undo_target_is_the_callers_newest_changed_app_run() {
     );
 }
 
+fn put_back(conn: &Connection, run: &str, by: &str) {
+    conn.execute(
+        "UPDATE edit_run SET undone_by = ?2 WHERE run = ?1",
+        params![run, by],
+    )
+    .expect("put back");
+}
+
+#[test]
+fn a_second_undo_puts_back_the_retag_before_the_one_already_put_back() {
+    let conn = db();
+    run_row(&conn, "a1", "app", "amy");
+    file_row(&conn, "a1", "done", true, None, None);
+    run_row(&conn, "a2", "app", "amy");
+    file_row(&conn, "a2", "done", true, None, None);
+    assert_eq!(
+        undo_target(&conn, "amy", 7).expect("reads"),
+        UndoTarget::Run("a2".into())
+    );
+
+    run_row(&conn, "u2", "undo", "amy");
+    file_row(&conn, "u2", "done", true, None, Some(2));
+    put_back(&conn, "a2", "u2");
+    assert_eq!(
+        undo_target(&conn, "amy", 7).expect("reads"),
+        UndoTarget::Run("a1".into()),
+        "the second undo puts the first retag back"
+    );
+
+    run_row(&conn, "u1", "undo", "amy");
+    file_row(&conn, "u1", "done", true, None, Some(1));
+    put_back(&conn, "a1", "u1");
+    assert_eq!(
+        undo_target(&conn, "amy", 7).expect("reads"),
+        UndoTarget::Nothing
+    );
+}
+
 #[test]
 fn a_song_in_a_remove_runs_trash_is_found_until_put_back() {
     let conn = db();

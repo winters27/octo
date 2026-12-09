@@ -688,7 +688,9 @@ pub(crate) fn undo_target(conn: &Connection, user: &str, sk: i64) -> rusqlite::R
         return Ok(UndoTarget::Nothing);
     };
     let later: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM edit_file WHERE sk = ?1 AND pk > ?2 AND state = 'done' AND changed = 1)",
+        "SELECT EXISTS (SELECT 1 FROM edit_file f JOIN edit_run r ON r.run = f.run \
+         WHERE f.sk = ?1 AND f.pk > ?2 AND f.state = 'done' AND f.changed = 1 \
+           AND r.undone_by IS NULL AND r.kind <> 'undo')",
         params![sk, pk],
         |row| row.get(0),
     )?;

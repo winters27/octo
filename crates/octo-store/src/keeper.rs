@@ -1138,9 +1138,7 @@ impl Keeper {
         let before = conn::before_migration_path(&shared.db);
         let (conn, opened) =
             conn::open_writer(&db, &before, plan.vfs(), plan.single(), checked, &shared.schema)?;
-        if plan.single()
-            && let Some(init) = shared.reader_init
-        {
+        if let Some(init) = shared.reader_init {
             init(&conn).map_err(|e| {
                 OpenFail::Failed(format!("could not set up the library database functions: {e}"))
             })?;
