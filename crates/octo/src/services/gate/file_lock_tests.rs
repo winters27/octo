@@ -394,7 +394,6 @@ async fn a_direct_stream_reads_its_header_under_the_lock_after_its_length() {
         tokio::task::yield_now().await;
     }
     on_shared_held(key, None);
-    // A same-size write queues behind it; the header read then queues behind the write.
     let writer = tokio::task::spawn_blocking(move || {
         file_locks().exclusive(
             key.dev,
@@ -415,14 +414,17 @@ async fn a_direct_stream_reads_its_header_under_the_lock_after_its_length() {
         .await
         .expect("the writer")
         .expect("the write gets its turn");
-    until_waiting(key, &reader).await;
-    write_at(&path, 8, &[b'B'; 64]);
+    write_at(&path, 8, &[b'B'; 32]);
+    tokio::task::yield_now().await;
+    write_at(&path, 40, &[b'B'; 32]);
     drop(held);
     let body = reader.await.expect("the reader");
+    let header = &body[8..72];
     assert!(
-        body[8..72].iter().all(|b| *b == b'B'),
-        "the header was read after the write, whole"
+        header.iter().all(|b| *b == b'A') || header.iter().all(|b| *b == b'B'),
+        "the header was read whole, before the write or after it"
     );
+    assert!(body[72..].iter().all(|b| *b == b'Z'), "the audio as it was");
 }
 
 #[test]
@@ -452,9 +454,54 @@ fn a_write_gives_up_at_its_limit_and_on_cancel_and_keeps_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_writer_that_gives_up_lets_the_readers_queued_behind_it_go() {
+async fn a_waiting_writer_lets_new_readers_in_and_gets_in_when_the_last_one_lets_go() {
     let locks = Arc::new(FileLocks::default());
     let key = FileKey { dev: 7, ino: 74 };
+    let streaming = locks.shared(key).await;
+    let writing = Arc::clone(&locks);
+    let writer = tokio::task::spawn_blocking(move || {
+        writing
+            .exclusive(
+                key.dev,
+                key.ino,
+                Duration::from_secs(60),
+                &CancellationToken::new(),
+            )
+            .map(drop)
+    });
+    while locks.writers_waiting(key) == 0 {
+        assert!(
+            !writer.is_finished(),
+            "the write went ahead while a reader held the file"
+        );
+        tokio::task::yield_now().await;
+    }
+    let reading = Arc::clone(&locks);
+    tokio::time::timeout(Duration::from_secs(1), async move {
+        drop(reading.shared(key).await);
+    })
+    .await
+    .expect("a new reader is served while the writer waits");
+    assert_eq!(locks.writers_waiting(key), 1, "the writer still waits");
+    assert!(
+        !writer.is_finished(),
+        "the write waits for the reader that holds the file"
+    );
+    drop(streaming);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), writer)
+            .await
+            .expect("the writer gets in within a second once the last reader lets go")
+            .expect("the writer"),
+        Ok(())
+    );
+    assert_eq!(locks.writers_waiting(key), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_writer_that_gives_up_leaves_no_writer_waiting() {
+    let locks = Arc::new(FileLocks::default());
+    let key = FileKey { dev: 7, ino: 75 };
     let streaming = locks.shared(key).await;
     let cancel = CancellationToken::new();
     let (writing, write_cancel) = (Arc::clone(&locks), cancel.clone());
@@ -470,22 +517,44 @@ async fn a_writer_that_gives_up_lets_the_readers_queued_behind_it_go() {
         );
         tokio::task::yield_now().await;
     }
-    let reading = Arc::clone(&locks);
-    let reader = tokio::spawn(async move { drop(reading.shared(key).await) });
-    while locks.readers_waiting(key) == 0 {
+    cancel.cancel();
+    assert_eq!(writer.await.expect("the writer"), Err(StreamWait::Cancelled));
+    assert_eq!(locks.writers_waiting(key), 0, "no writer is left waiting");
+    drop(streaming);
+    assert!(locks.try_exclusive(key).is_some(), "the lock is free");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_writer_waiting_behind_a_writer_gets_in_when_it_lets_go() {
+    let locks = Arc::new(FileLocks::default());
+    let key = FileKey { dev: 7, ino: 76 };
+    let first = locks.try_exclusive(key).expect("free");
+    let writing = Arc::clone(&locks);
+    let second = tokio::task::spawn_blocking(move || {
+        writing
+            .exclusive(
+                key.dev,
+                key.ino,
+                Duration::from_secs(60),
+                &CancellationToken::new(),
+            )
+            .map(drop)
+    });
+    while locks.writers_waiting(key) == 0 {
         assert!(
-            !reader.is_finished(),
-            "a new reader went ahead of the queued writer"
+            !second.is_finished(),
+            "the second write went ahead while the first held the file"
         );
         tokio::task::yield_now().await;
     }
-    cancel.cancel();
-    assert_eq!(writer.await.expect("the writer"), Err(StreamWait::Cancelled));
-    reader
-        .await
-        .expect("the queued reader goes ahead once the writer gives up");
-    drop(streaming);
-    assert_eq!(locks.writers_waiting(key), 0);
+    drop(first);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), second)
+            .await
+            .expect("the second writer gets in within a second once the first lets go")
+            .expect("the writer"),
+        Ok(())
+    );
 }
 
 #[test]

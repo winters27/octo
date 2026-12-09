@@ -95,6 +95,8 @@ fn meta_to_file_stat(meta: &fs::Metadata) -> FileStat {
         mtime_ns,
         ctime_ns: mtime_ns,
         mode: 0,
+        uid: 0,
+        gid: 0,
         id: None,
     }
 }
@@ -280,4 +282,14 @@ pub(super) fn sync_dir_at(path: super::OpPath<'_>) -> Result<(), OpError> {
 #[cfg(not(unix))]
 pub(super) fn reflink(_src: &fs::File, _dst: &fs::File) -> bool {
     false
+}
+
+#[cfg(not(unix))]
+pub(super) fn set_owner_of(_file: &fs::File, _uid: u32, _gid: u32) -> Result<(), OpError> {
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(super) fn set_mode_of(_file: &fs::File, _mode: u32) -> Result<(), OpError> {
+    Ok(())
 }

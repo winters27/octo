@@ -306,6 +306,12 @@ impl RetagDoor for OctoSink {
             retagged(self.doors.as_ref(), &self.runtime, paths, before)
         })
     }
+
+    fn read_again(&self, paths: &[PathBuf]) {
+        for path in paths {
+            self.queue(path, false);
+        }
+    }
 }
 
 /// The door side of a tag write: every path's row takes the rewritten file before the commit

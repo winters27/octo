@@ -10,8 +10,9 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{
-    AtFlags, CWD, Dir, FileType, Mode, Nsecs, OFlags, Timespec, Timestamps, UTIME_OMIT, chmodat, linkat,
-    mkdirat, open, openat, readlinkat, renameat, statat, symlinkat, unlinkat, utimensat,
+    AtFlags, CWD, Dir, FileType, Gid, Mode, Nsecs, OFlags, Timespec, Timestamps, UTIME_OMIT, Uid, chmodat,
+    fchmod, fchown, linkat, mkdirat, open, openat, readlinkat, renameat, statat, symlinkat, unlinkat,
+    utimensat,
 };
 use rustix::io::Errno;
 
@@ -158,6 +159,8 @@ fn stat_to_file_stat(stat: rustix::fs::Stat) -> FileStat {
         mtime_ns: mtime_sec.saturating_mul(1_000_000_000).saturating_add(mtime_nsec),
         ctime_ns: ctime_sec.saturating_mul(1_000_000_000).saturating_add(ctime_nsec),
         mode: u32::try_from(stat.st_mode).unwrap_or(0) & 0o7777,
+        uid: u32::try_from(stat.st_uid).unwrap_or(0),
+        gid: u32::try_from(stat.st_gid).unwrap_or(0),
         id: Some(FileId {
             dev: u64::try_from(stat.st_dev).unwrap_or(0),
             ino: u64::try_from(stat.st_ino).unwrap_or(0),
@@ -368,6 +371,14 @@ pub(super) fn set_mode_at(path: OpPath<'_>, mode: u32) -> Result<(), OpError> {
         }
         Err(err) => Err(map_err(err)),
     }
+}
+
+pub(super) fn set_owner_of(file: &fs::File, uid: u32, gid: u32) -> Result<(), OpError> {
+    fchown(file, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid))).map_err(map_err)
+}
+
+pub(super) fn set_mode_of(file: &fs::File, mode: u32) -> Result<(), OpError> {
+    fchmod(file, Mode::from_raw_mode(mode)).map_err(map_err)
 }
 
 #[allow(

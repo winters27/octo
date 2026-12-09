@@ -29,6 +29,7 @@ pub mod words {
     pub const OUTSIDE_LINK: &str =
         "This song is a link to a file outside your libraries, so Octo can't edit it.";
     pub const UNSUPPORTED: &str = "Octo can't edit tags in this file type yet.";
+    pub const SAVED_NOT_LISTED: &str = "Saved. The library shows the change after its next scan.";
 }
 
 const MAX_SIZE: u64 = 1 << 30;
@@ -90,6 +91,11 @@ pub trait RetagDoor: Send + Sync {
         let _ = run;
         self.retagged(paths, before)
     }
+    /// Asks the library to read each path again on its next pass, after [`RetagDoor::retagged`]
+    /// failed for a file already written. By default nothing is asked.
+    fn read_again(&self, paths: &[PathBuf]) {
+        let _ = paths;
+    }
 }
 
 /// The funnel's setup, kept on the gate's write hooks.
@@ -129,6 +135,9 @@ pub enum CommitError {
     OutsideLink,
     #[error("{}", words::UNSUPPORTED)]
     Unsupported,
+    /// The file was written, and the library did not take the change yet; its next pass reads it.
+    #[error("{}", words::SAVED_NOT_LISTED)]
+    SavedNotListed(String),
     #[error("{0}")]
     Tags(#[from] TagError),
     #[error("{0}")]
@@ -451,10 +460,11 @@ pub fn commit_tags(
         return Err(CommitError::Unsupported);
     }
     let door = env.door.clone();
-    let links = door
+    let listed = door
         .as_ref()
         .map(|d| d.links_of(&path, id.dev, id.ino))
         .unwrap_or_default();
+    let links = links_holding(passes, listed, id)?;
     let nlink = gated_fs::link_count(passes, &path)?;
     let outside = nlink > 1 + links.len() as u64;
 
@@ -528,7 +538,18 @@ fn copy_tiers(
     match same_length_runs(passes, path, temp, format)? {
         Some(runs) if runs.is_empty() => Ok(Committed::Unchanged),
         Some(runs) => tier_runs(passes, env, run, path, before, temp, &runs),
-        None => tier_rename(passes, env, run, path, before, temp, links, copy),
+        None => match gated_fs::match_owner_and_mode(passes, &copy, before) {
+            Ok(()) => tier_rename(passes, env, run, path, before, temp, links, copy),
+            Err(error) if error.is_refused() => {
+                warn!(
+                    "Octo saved the tags of {} in place, since a new copy can't have the file's owner: {}",
+                    path.display(),
+                    error.io
+                );
+                tier_in_place(passes, env, run, path, before, temp, copy)
+            }
+            Err(error) => Err(CommitError::Io(error.io)),
+        },
     }
 }
 
@@ -659,7 +680,14 @@ fn finish(
     if let Some(door) = &env.door {
         let mut paths = vec![path.to_path_buf()];
         paths.extend(links.iter().cloned());
-        door.retagged(&paths, before).map_err(CommitError::NotSafe)?;
+        if let Err(error) = door.retagged(&paths, before) {
+            warn!(
+                "Octo saved the tags of {}, and the library takes the change at its next scan: {error}",
+                path.display()
+            );
+            door.read_again(&paths);
+            return Err(CommitError::SavedNotListed(error));
+        }
     }
     Ok(done)
 }
@@ -1140,6 +1168,22 @@ fn new_id(intent: &TagIntent) -> Option<FileId> {
         dev: intent.temp_dev?,
         ino: intent.temp_ino?,
     })
+}
+
+/// The library's links of the file that still hold file `id`. A path that holds another file by
+/// now is left out, so a commit never puts the edited song there. A system without inode numbers
+/// cannot tell links apart and keeps every one.
+fn links_holding(passes: &PassSet, links: Vec<PathBuf>, id: FileId) -> Result<Vec<PathBuf>, CommitError> {
+    if !cfg!(unix) {
+        return Ok(links);
+    }
+    let mut held = Vec::with_capacity(links.len());
+    for link in links {
+        if holds(passes, &link, id)? {
+            held.push(link);
+        }
+    }
+    Ok(held)
 }
 
 /// Whether `path` holds the file `id` now. A path that is gone holds nothing.

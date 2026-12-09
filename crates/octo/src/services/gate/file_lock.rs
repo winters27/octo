@@ -79,8 +79,13 @@ impl FileKey {
 struct Slot {
     lock: Arc<RwLock<()>>,
     waiting: AtomicUsize,
-    /// Writers queued for the exclusive side that do not hold it yet.
+    /// Writers waiting for the exclusive side that do not hold it yet.
     writers: AtomicUsize,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a file lock's own wake between holders; a holder never waits on a gate root while it holds the file"
+    )]
+    released: tokio::sync::Notify,
 }
 
 /// A test's stop for the readers of one file: a reader that takes the shared side marks it
@@ -170,16 +175,32 @@ pub struct FileLocks {
     slots: Mutex<Slots>,
 }
 
-/// The exclusive side, held while tag bytes are rewritten in place.
+/// The exclusive side, held while tag bytes are rewritten in place. Letting go wakes the writers
+/// waiting for the file.
 pub struct FileWriteGuard {
-    _held: OwnedRwLockWriteGuard<()>,
-    _slot: Arc<Slot>,
+    held: Option<OwnedRwLockWriteGuard<()>>,
+    slot: Arc<Slot>,
 }
 
-/// The shared side, held while header bytes are read.
+impl Drop for FileWriteGuard {
+    fn drop(&mut self) {
+        drop(self.held.take());
+        self.slot.released.notify_waiters();
+    }
+}
+
+/// The shared side, held while header bytes are read. Letting go wakes the writers waiting for
+/// the file.
 pub struct FileReadGuard {
-    _held: OwnedRwLockReadGuard<()>,
-    _slot: Arc<Slot>,
+    held: Option<OwnedRwLockReadGuard<()>>,
+    slot: Arc<Slot>,
+}
+
+impl Drop for FileReadGuard {
+    fn drop(&mut self) {
+        drop(self.held.take());
+        self.slot.released.notify_waiters();
+    }
 }
 
 /// Counts a reader from the moment it asks until it holds the lock or gives up.
@@ -199,6 +220,10 @@ impl Drop for Asking<'_> {
 }
 
 impl FileLocks {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a file lock's own wake between holders; a holder never waits on a gate root while it holds the file"
+    )]
     fn slot(&self, key: FileKey) -> Arc<Slot> {
         let mut slots = self.slots.lock();
         if let Some(slot) = slots.entries.get(&key).and_then(Weak::upgrade) {
@@ -208,6 +233,7 @@ impl FileLocks {
             lock: Arc::new(RwLock::new(())),
             waiting: AtomicUsize::new(0),
             writers: AtomicUsize::new(0),
+            released: tokio::sync::Notify::new(),
         });
         slots.entries.insert(key, Arc::downgrade(&slot));
         if slots.entries.len() > slots.prune_at.max(PRUNE_FLOOR) {
@@ -218,9 +244,9 @@ impl FileLocks {
     }
 
     /// The exclusive side of the file's lock, waiting at most `limit` and never past `cancel`.
-    /// The lock is fair, so while a writer waits, readers that ask after it wait behind it; a
-    /// writer that gives up leaves the queue and they go ahead. Blocks the calling thread: call
-    /// it from a blocking thread.
+    /// A waiting writer never joins the lock's queue: it tries again each time a holder lets go,
+    /// so readers that ask while it waits are served at once and it gets in between them. Blocks
+    /// the calling thread: call it from a blocking thread.
     pub fn exclusive(
         &self,
         dev: u64,
@@ -231,8 +257,8 @@ impl FileLocks {
         let slot = self.slot(FileKey { dev, ino });
         if let Ok(held) = Arc::clone(&slot.lock).try_write_owned() {
             return Ok(FileWriteGuard {
-                _held: held,
-                _slot: slot,
+                held: Some(held),
+                slot,
             });
         }
         if cancel.is_cancelled() {
@@ -241,27 +267,10 @@ impl FileLocks {
         if limit.is_zero() {
             return Err(StreamWait::TimedOut);
         }
-        let lock = Arc::clone(&slot.lock);
-        let writers = &slot.writers;
-        let held = block_on_wait(async move {
-            let mut acquire = std::pin::pin!(lock.write_owned());
-            // The first poll puts this writer in the lock's queue; it counts as waiting from then.
-            let _queued = match futures::poll!(acquire.as_mut()) {
-                Poll::Ready(held) => return Ok(held),
-                Poll::Pending => Asking::new(writers),
-            };
-            let deadline = tokio::time::Instant::now() + limit;
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => Err(StreamWait::Cancelled),
-                held = acquire => Ok(held),
-                () = tokio::time::sleep_until(deadline) => Err(StreamWait::TimedOut),
-            }
-        })
-        .unwrap_or(Err(StreamWait::TimedOut))?;
+        let held = block_on_wait(write_when_released(&slot, limit, cancel)).unwrap_or(Err(StreamWait::TimedOut))?;
         Ok(FileWriteGuard {
-            _held: held,
-            _slot: slot,
+            held: Some(held),
+            slot,
         })
     }
 
@@ -298,8 +307,8 @@ impl FileLocks {
         #[cfg(test)]
         shared_held(key).await;
         FileReadGuard {
-            _held: held,
-            _slot: slot,
+            held: Some(held),
+            slot,
         }
     }
 
@@ -312,8 +321,8 @@ impl FileLocks {
         #[cfg(test)]
         futures::executor::block_on(shared_held(key));
         FileReadGuard {
-            _held: held,
-            _slot: slot,
+            held: Some(held),
+            slot,
         }
     }
 
@@ -323,8 +332,8 @@ impl FileLocks {
         let slot = self.slot(key);
         let held = Arc::clone(&slot.lock).try_write_owned().ok()?;
         Some(FileWriteGuard {
-            _held: held,
-            _slot: slot,
+            held: Some(held),
+            slot,
         })
     }
 
@@ -348,6 +357,37 @@ impl FileLocks {
             .get(&key)
             .and_then(Weak::upgrade)
             .map_or(0, |slot| slot.writers.load(Ordering::SeqCst))
+    }
+}
+
+/// Takes the write side of `slot`'s lock once every holder has let go, trying again each time
+/// one does, until `limit` passes or `cancel` fires. It counts as a waiting writer until it ends.
+/// The wake is armed before each try, so a holder that lets go between the try and the wait is
+/// never missed.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a file lock's own wake between holders; a holder never waits on a gate root while it holds the file"
+)]
+async fn write_when_released(
+    slot: &Slot,
+    limit: Duration,
+    cancel: &CancellationToken,
+) -> Result<OwnedRwLockWriteGuard<()>, StreamWait> {
+    let _waiting = Asking::new(&slot.writers);
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let released = slot.released.notified();
+        tokio::pin!(released);
+        released.as_mut().enable();
+        if let Ok(held) = Arc::clone(&slot.lock).try_write_owned() {
+            return Ok(held);
+        }
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(StreamWait::Cancelled),
+            () = released => {}
+            () = tokio::time::sleep_until(deadline) => return Err(StreamWait::TimedOut),
+        }
     }
 }
 

@@ -1,7 +1,7 @@
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use octo_media::tags::{FixtureCommitter, TagCommitter, TagFile};
@@ -10,7 +10,9 @@ use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
 
 use super::file_lock::{FileKey, FileLocks, StreamRegistry};
-use super::gated_fs::{self, FileId, FileStat, GateAccess, PassSet, WriteHooks};
+use super::gated_fs::{
+    self, FileId, FileOps, FileStat, GateAccess, OpError, OsErrno, PassSet, WriteHooks,
+};
 use super::music_file_tests::{Recorder, music_only_passes, passes_with};
 use super::tag_commit::{
     CommitError, Committed, CopyCheck, FreeSpace, GatedTagCommitter, ReadSeek, Recovered, RetagDoor,
@@ -80,6 +82,8 @@ struct Door {
     retagged: Mutex<Vec<Vec<PathBuf>>>,
     /// The run each commit start-up recovery filed was made for.
     runs: Mutex<Vec<String>>,
+    refuses: AtomicBool,
+    asked_again: Mutex<Vec<PathBuf>>,
 }
 impl RetagDoor for Door {
     fn links_of(&self, _path: &Path, _dev: u64, _ino: u64) -> Vec<PathBuf> {
@@ -89,8 +93,14 @@ impl RetagDoor for Door {
         self.marks.lock().push((path.to_path_buf(), *stat));
     }
     fn retagged(&self, paths: &[PathBuf], _before: &FileStat) -> Result<(), String> {
+        if self.refuses.load(Ordering::SeqCst) {
+            return Err("the library is busy".into());
+        }
         self.retagged.lock().push(paths.to_vec());
         Ok(())
+    }
+    fn read_again(&self, paths: &[PathBuf]) {
+        self.asked_again.lock().extend(paths.iter().cloned());
     }
     fn retagged_for_run(&self, run: &str, paths: &[PathBuf], before: &FileStat) -> Result<(), String> {
         self.runs.lock().push(run.to_string());
@@ -1129,6 +1139,86 @@ fn hard_links_inside_the_libraries_are_repointed_and_outside_ones_go_in_place() 
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_save_by_rename_keeps_the_files_permission_bits() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = rig();
+    for (name, mode) in [("m640.flac", 0o640), ("m751.flac", 0o751)] {
+        let flac = r.music.join(name);
+        std::fs::write(&flac, flac_bytes(0, 5000)).expect("seed");
+        std::fs::set_permissions(&flac, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        assert_eq!(
+            title(&r, &flac, &"m".repeat(10_000)).expect("commit"),
+            Committed::Written(Tier::Rename)
+        );
+        assert_eq!(
+            std::fs::metadata(&flac).expect("meta").permissions().mode() & 0o7777,
+            mode,
+            "{name} keeps its permission bits"
+        );
+    }
+}
+
+struct RefusesOwner;
+
+impl FileOps for RefusesOwner {
+    fn set_owner_of(&self, _file: &std::fs::File, _uid: u32, _gid: u32) -> Result<(), OpError> {
+        Err(OpError::from_errno(OsErrno::Perm))
+    }
+}
+
+#[test]
+fn a_save_that_cannot_keep_the_owner_writes_in_place_and_never_renames() {
+    let mut r = rig();
+    r.passes = r.passes.with_file_ops(Arc::new(RefusesOwner));
+    let flac = r.music.join("owned.flac");
+    std::fs::write(&flac, flac_bytes(0, 5000)).expect("seed");
+    let (_, id) = stat_and_id(&r.passes, &flac);
+    let long = "o".repeat(10_000);
+    assert_eq!(
+        title(&r, &flac, &long).expect("commit"),
+        Committed::Written(Tier::InPlace),
+        "no rename"
+    );
+    assert_eq!(
+        stat_and_id(&r.passes, &flac).1,
+        id,
+        "the same file, so its owner and group stay"
+    );
+    assert_eq!(
+        TagFile::open(&flac).expect("open").title().as_deref(),
+        Some(long.as_str())
+    );
+    assert!(no_edit_copies(&r.music), "the copy is gone");
+    assert!(
+        r.journal.open_intents().expect("intents").is_empty(),
+        "every intent is closed"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_save_by_rename_run_as_root_keeps_the_files_owner_and_group() {
+    use std::os::unix::fs::MetadataExt;
+    let r = rig();
+    let probe = r.data.join("whoami");
+    std::fs::write(&probe, b"").expect("probe");
+    if std::fs::metadata(&probe).expect("probe").uid() != 0 {
+        eprintln!("skipped: not running as root");
+        return;
+    }
+    let flac = r.music.join("theirs.flac");
+    std::fs::write(&flac, flac_bytes(0, 5000)).expect("seed");
+    std::os::unix::fs::chown(&flac, Some(1000), Some(1000)).expect("chown");
+    assert_eq!(
+        title(&r, &flac, &"r".repeat(10_000)).expect("commit"),
+        Committed::Written(Tier::Rename)
+    );
+    let meta = std::fs::metadata(&flac).expect("meta");
+    assert_eq!((meta.uid(), meta.gid()), (1000, 1000), "owner and group kept");
+}
+
 #[test]
 fn pool_symlinks_are_kept_and_the_target_is_edited() {
     let r = rig();
@@ -1153,6 +1243,37 @@ fn pool_symlinks_are_kept_and_the_target_is_edited() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_link_path_that_now_holds_another_file_is_left_alone() {
+    let r = rig();
+    let a = r.music.join("l.flac");
+    std::fs::write(&a, flac_bytes(0, 2000)).expect("seed");
+    let inside = r.music.join("l2.flac");
+    std::fs::hard_link(&a, &inside).expect("link");
+    let other = r.music.join("other.flac");
+    std::fs::write(&other, b"another song").expect("another file");
+    r.door.links.lock().extend([inside.clone(), other.clone()]);
+    assert_eq!(
+        title(&r, &a, &"n".repeat(9000)).expect("commit"),
+        Committed::Written(Tier::Rename)
+    );
+    assert_eq!(
+        std::fs::read(&a).expect("a"),
+        std::fs::read(&inside).expect("inside")
+    );
+    assert_eq!(
+        std::fs::read(&other).expect("other"),
+        b"another song",
+        "the other file is left alone"
+    );
+    assert_eq!(
+        r.door.retagged.lock().last().cloned(),
+        Some(vec![a.clone(), inside.clone()]),
+        "only the paths that held the song are reported"
+    );
+}
+
 #[test]
 fn refusals_say_what_happened() {
     let r = rig();
@@ -1171,6 +1292,27 @@ fn refusals_say_what_happened() {
         .expect("commit through the trait");
     assert_eq!(r.door.marks.lock().len(), 1, "one door mark per write");
     let _ = &r.sink;
+}
+
+#[test]
+fn a_door_that_fails_after_the_write_says_it_was_saved_and_asks_for_a_read() {
+    let r = rig();
+    let flac = r.music.join("d.flac");
+    std::fs::write(&flac, flac_bytes(4096, 1000)).expect("seed");
+    r.door.refuses.store(true, Ordering::SeqCst);
+    let err = title(&r, &flac, "Saved anyway").expect_err("the library did not take it");
+    assert!(matches!(err, CommitError::SavedNotListed(_)), "{err:?}");
+    assert_eq!(err.to_string(), words::SAVED_NOT_LISTED);
+    assert_eq!(
+        TagFile::open(&flac).expect("open").title().as_deref(),
+        Some("Saved anyway"),
+        "the file holds the new tags"
+    );
+    assert_eq!(
+        r.door.asked_again.lock().clone(),
+        vec![flac.clone()],
+        "the path is queued for the next pass"
+    );
 }
 
 #[test]

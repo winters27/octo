@@ -103,6 +103,23 @@ async fn reports_batch_until_quiet_then_one_pass_per_library_source_first() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_path_the_door_could_not_take_is_read_again_by_the_next_pass() {
+    let fake = Arc::new(Fake::default());
+    let sink = OctoSink::new(fake.clone(), tokio::runtime::Handle::current());
+    let worker = tokio::spawn(Arc::clone(&sink).run(CancellationToken::new()));
+    let path = PathBuf::from("/a/z/song.flac");
+    sink.mark(&path, &stat(10));
+    sink.read_again(std::slice::from_ref(&path));
+    settle().await;
+    assert_eq!(
+        fake.passes.lock().clone(),
+        vec![(1, BTreeSet::from([LibPath::from_text("z")]))],
+        "the folder is read again, the write's mark notwithstanding"
+    );
+    worker.abort();
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_door_mark_skips_exactly_one_matching_report() {
     let fake = Arc::new(Fake::default());
     let sink = OctoSink::new(fake.clone(), tokio::runtime::Handle::current());

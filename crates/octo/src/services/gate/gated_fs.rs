@@ -241,6 +241,15 @@ impl OpError {
             io: errno.to_io_error(),
         }
     }
+
+    /// Whether the system refused the change for want of rights or support: a file owned by
+    /// someone else, or a filesystem that keeps no owners.
+    pub fn is_refused(&self) -> bool {
+        matches!(
+            self.errno,
+            OsErrno::Perm | OsErrno::Acces | OsErrno::NotSup | OsErrno::NoSys
+        )
+    }
 }
 
 /// A filesystem error returned by a gated operation under a pass root.
@@ -414,6 +423,10 @@ pub struct FileStat {
     pub mtime_ns: i64,
     pub ctime_ns: i64,
     pub mode: u32,
+    /// The owner's user id; 0 on systems without owners.
+    pub uid: u32,
+    /// The owner's group id; 0 on systems without owners.
+    pub gid: u32,
     pub id: Option<FileId>,
 }
 
@@ -459,6 +472,8 @@ impl FileStat {
                 mtime_ns: 0,
                 ctime_ns: 0,
                 mode: 0,
+                uid: 0,
+                gid: 0,
                 id: None,
             };
         };
@@ -477,6 +492,8 @@ impl FileStat {
                 mtime_ns: meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
                 ctime_ns: meta.ctime() * 1_000_000_000 + meta.ctime_nsec(),
                 mode: meta.mode(),
+                uid: meta.uid(),
+                gid: meta.gid(),
                 id: Some(FileId {
                     dev: meta.dev(),
                     ino: meta.ino(),
@@ -500,6 +517,8 @@ impl FileStat {
                 mtime_ns,
                 ctime_ns: mtime_ns,
                 mode: 0,
+                uid: 0,
+                gid: 0,
                 id: None,
             }
         }
@@ -576,6 +595,14 @@ pub trait FileOps: Send + Sync {
 
     fn set_mode_at(&self, path: OpPath<'_>, mode: u32) -> Result<(), OpError> {
         RealFileOps.set_mode_at(path, mode)
+    }
+
+    fn set_owner_of(&self, file: &fs::File, uid: u32, gid: u32) -> Result<(), OpError> {
+        RealFileOps.set_owner_of(file, uid, gid)
+    }
+
+    fn set_mode_of(&self, file: &fs::File, mode: u32) -> Result<(), OpError> {
+        RealFileOps.set_mode_of(file, mode)
     }
 
     fn set_modified_at(&self, path: OpPath<'_>, time: SystemTime) -> Result<(), OpError> {
@@ -694,6 +721,28 @@ impl FileOps for RealFileOps {
         #[cfg(not(unix))]
         {
             portable::set_mode_at(path, mode)
+        }
+    }
+
+    fn set_owner_of(&self, file: &fs::File, uid: u32, gid: u32) -> Result<(), OpError> {
+        #[cfg(unix)]
+        {
+            unix::set_owner_of(file, uid, gid)
+        }
+        #[cfg(not(unix))]
+        {
+            portable::set_owner_of(file, uid, gid)
+        }
+    }
+
+    fn set_mode_of(&self, file: &fs::File, mode: u32) -> Result<(), OpError> {
+        #[cfg(unix)]
+        {
+            unix::set_mode_of(file, mode)
+        }
+        #[cfg(not(unix))]
+        {
+            portable::set_mode_of(file, mode)
         }
     }
 
@@ -2688,6 +2737,19 @@ pub fn set_mode<A: GateAccess + ?Sized>(
         .file_ops()
         .set_mode_at(loc.as_op_path(), mode)
         .map_err(|err| loc.map_err("set_mode", err))
+}
+
+/// Gives `file`, an edit copy Octo holds open, the owner, group and permission bits of `like`,
+/// through the pass set's file seam (`fchown`, then `fchmod`, on Unix). The owner goes first,
+/// since a change of owner can clear the set-id bits.
+pub fn match_owner_and_mode<A: GateAccess + ?Sized>(
+    access: &A,
+    file: &fs::File,
+    like: &FileStat,
+) -> Result<(), OpError> {
+    let ops = access.file_ops();
+    ops.set_owner_of(file, like.uid, like.gid)?;
+    ops.set_mode_of(file, like.mode & 0o7777)
 }
 
 /// Updates the modification timestamp of `path` through its pass's handle.
