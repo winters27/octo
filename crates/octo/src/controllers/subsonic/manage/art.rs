@@ -52,7 +52,7 @@ fn required(call: &SubsonicCall, name: &str) -> Result<String, ManageError> {
 
 /// [`ManageCall::admin`] over a call read from its query alone: the same checks in the same
 /// order, with the body left unread.
-#[allow(clippy::result_large_err)]
+#[allow(clippy::result_large_err, reason = "the error is the answer itself, sent at once")]
 async fn upload_call(state: &AppState, call: SubsonicCall) -> Result<ManageCall, Response> {
     let Some(service) = state.manage.clone() else {
         return Err(manage_err(

@@ -32,6 +32,8 @@ use crate::services::library::{
     LibraryActionOutcome, LibraryActionRequest, LibraryActionState, LibraryEditOutcome, SongLookup,
     UpgradeAsk,
 };
+use crate::services::manage::app_runs::{APP_WAIT, AppAsk, AppEdit};
+use crate::services::manage::art::CoverSources;
 use crate::services::subsonic::SubsonicResponseBuilderExt;
 
 /// The state of an upgrade job that is running.
@@ -573,17 +575,64 @@ async fn apply_library_edit(state: &AppState, call: &SubsonicCall, id: &str, act
         let lookup = edits.lookup(id).await;
         return builder.create_lookup_response(id, &lookup).into_response();
     }
+    // Octo mode: Manage runs the edits it can as runs and hands the rest to the edit service; the
+    // app gets its usual answer. A dry run rehearses through the edit service alone.
+    if let Some(manage) = state
+        .manage
+        .clone()
+        .filter(|_| !state.settings.current().library_actions.dry_run)
+    {
+        let edit = match action {
+            RETAG_ACTION => AppEdit::Retag(retag_changes(call)),
+            JOIN_ALBUM_ACTION => {
+                let like = call.param("like").trim().to_string();
+                if like.is_empty() {
+                    return builder
+                        .create_error("json", 10, "Required parameter is missing: like")
+                        .into_response();
+                }
+                // New apps send merges=1: they read "still shows apart" in the answer.
+                AppEdit::JoinAlbum {
+                    like,
+                    marker: matches!(call.param("merges"), "1" | "true"),
+                }
+            }
+            COVER_ACTION if matches!(call.param("preview"), "true" | "1") => AppEdit::CoverPreview,
+            COVER_ACTION => AppEdit::Cover,
+            UNDO_ACTION => AppEdit::Undo,
+            _ => AppEdit::Restore,
+        };
+        let ask = AppAsk {
+            song_id: id.to_string(),
+            username: username.clone(),
+            edit,
+        };
+        // Not tied to the request: a run that has started finishes.
+        let tools = state.clone();
+        let outcome = tokio::spawn(async move {
+            let covers = CoverSources {
+                deezer: &tools.deezer_metadata,
+                archive: &tools.cover_art_archive,
+                music_brainz: &tools.music_brainz,
+            };
+            manage.app_edit(&edits, covers, &tools.http, ask, APP_WAIT).await
+        })
+        .await
+            .unwrap_or_else(|e| LibraryEditOutcome::new("failed", format!("The change did not finish ({e}).")));
+        info!(
+            "Library {action} for {id} by {username} from the app: {} - {}",
+            outcome.state,
+            outcome.detail.as_deref().unwrap_or("")
+        );
+        return builder
+            .create_library_edit_response(id, action, &outcome)
+            .into_response();
+    }
     // Not tied to the request either: a write that has started finishes.
     let (task_id, task_user, task_action) = (id.to_string(), username.clone(), action.to_string());
     let outcome = match action {
         RETAG_ACTION => {
-            let changes: IndexMap<String, Option<String>> = song_tag_fields::ALL
-                .iter()
-                .filter_map(|field| {
-                    call.param_opt(field)
-                        .map(|value| (field.to_string(), Some(value.to_string())))
-                })
-                .collect();
+            let changes = retag_changes(call);
             tokio::spawn(async move { edits.retag(&task_id, &task_user, changes).await }).await
         }
         JOIN_ALBUM_ACTION => {
@@ -613,6 +662,17 @@ async fn apply_library_edit(state: &AppState, call: &SubsonicCall, id: &str, act
     builder
         .create_library_edit_response(id, action, &outcome)
         .into_response()
+}
+
+/// The tags a `retag` sends, by field name; an empty one clears it.
+fn retag_changes(call: &SubsonicCall) -> IndexMap<String, Option<String>> {
+    song_tag_fields::ALL
+        .iter()
+        .filter_map(|field| {
+            call.param_opt(field)
+                .map(|value| (field.to_string(), Some(value.to_string())))
+        })
+        .collect()
 }
 
 /// The listener name when one is known, else None.

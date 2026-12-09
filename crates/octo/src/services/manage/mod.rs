@@ -91,3 +91,8 @@ pub mod image_in;
 mod art_tests;
 #[cfg(test)]
 mod image_in_tests;
+
+pub mod app_runs;
+
+#[cfg(test)]
+mod app_runs_tests;
