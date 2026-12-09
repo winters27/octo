@@ -78,6 +78,12 @@ pub trait TagJournal: Send + Sync {
     fn read_backup(&self, key: u64, suffix: &str) -> io::Result<fs::File>;
     /// The folder backups are written in, for the free space check.
     fn backup_dir(&self) -> &Path;
+
+    /// The name of the staged copy a write in `run` makes beside the file whose lock key is `ino`;
+    /// `seq` is the funnel's process-unique number, so two keys that collide never share a name.
+    fn temp_name(&self, run: &str, ino: u64, seq: u64) -> String {
+        format!(".octo-edit-{run}-{ino}-{seq}")
+    }
 }
 
 /// The L1 journal: one JSON file per intent in `<data>/tag-writes/`, backups in

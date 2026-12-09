@@ -17,13 +17,14 @@ mod t3_golden_tests;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use serde_json::{Map, Value, json};
 
 use crate::facts::{AlbumFacts, SongFacts};
 use crate::ids::new_hash;
-use crate::read::{AlbumSong, DeriveInput, Deriver, ReadError};
+use crate::read::{AlbumSong, DeriveInput, Deriver, RawRead, ReadError};
 use crate::rules::{LibraryRules, NavidromeSettings};
 
 pub use mappings::Mappings;
@@ -108,6 +109,14 @@ pub struct NavidromeDeriver {
 impl NavidromeDeriver {
     pub fn new() -> NavidromeDeriver {
         NavidromeDeriver::default()
+    }
+
+    /// Every tag a read maps to, by Navidrome's tag name, as cleaned before a song's facts are
+    /// taken from it: what the file holds, with no stand-in title, album or artist. A song's
+    /// facts keep only the album-level tags in their `tags`.
+    pub fn mapped_tags(&self, raw: &RawRead, settings: &NavidromeSettings) -> BTreeMap<String, Vec<String>> {
+        let mappings = self.mappings(settings);
+        clean::clean(&go_layer::GoLayer::from_raw(raw).tags, &mappings)
     }
 
     fn mappings(&self, settings: &NavidromeSettings) -> Arc<Mappings> {

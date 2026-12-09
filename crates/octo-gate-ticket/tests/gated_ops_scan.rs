@@ -257,6 +257,10 @@ const ALLOWED_NON_ROOTED_MODULES: &[(&str, &str)] = &[
         "services/gate/tag_journal.rs",
         "tag-write intents and their backups under the data folder",
     ),
+    (
+        "services/manage/edit_journal.rs",
+        "Manage edit backups under <data>/edit-runs, beside the tag journal's",
+    ),
 ];
 
 /// Narrow reviewed function-level exceptions inside gated modules:

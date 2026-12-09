@@ -15,6 +15,7 @@ mod xiph;
 pub mod audio_container;
 pub mod committer;
 pub mod credit_names;
+pub mod edit_fields;
 pub mod field_names;
 pub mod kept_identity;
 pub mod release_fact_tags;
@@ -25,6 +26,8 @@ pub mod tag_writer_extras;
 
 #[cfg(test)]
 mod dump;
+#[cfg(test)]
+mod edit_fields_tests;
 #[cfg(test)]
 mod fixture_tests;
 #[cfg(test)]

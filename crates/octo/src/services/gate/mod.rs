@@ -28,6 +28,8 @@ mod lint_canary;
 #[cfg(test)]
 mod locks_tests;
 #[cfg(test)]
+mod manage_commit_tests;
+#[cfg(test)]
 mod music_file_tests;
 #[cfg(test)]
 mod outer_loop_tests;

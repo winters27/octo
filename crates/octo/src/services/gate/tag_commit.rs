@@ -211,6 +211,43 @@ pub fn new_run_id() -> String {
     )
 }
 
+/// A check a caller sets on its own thread for the commits it makes there. It runs before tags
+/// are saved onto a full copy of a file, the step where the tag library holds the whole file in
+/// memory; an error ends the commit with nothing written.
+pub trait SaveGuard: Send + Sync {
+    fn before_full_save(&self, format: Format, size: u64) -> Result<(), String>;
+}
+
+thread_local! {
+    static SAVE_GUARD: std::cell::RefCell<Option<Arc<dyn SaveGuard>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `work` with `guard` asked by every commit `work` makes on this thread. The guard set
+/// before comes back when `work` ends, also when it panics.
+pub fn with_save_guard<T>(guard: Arc<dyn SaveGuard>, work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Arc<dyn SaveGuard>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            SAVE_GUARD.with(|slot| *slot.borrow_mut() = previous);
+        }
+    }
+    let previous = SAVE_GUARD.with(|slot| slot.borrow_mut().replace(guard));
+    let _restore = Restore(previous);
+    work()
+}
+
+/// Asks this thread's save guard, if one is set. The guard is cloned out first, so a long wait
+/// inside it holds no borrow of the slot.
+fn check_full_save(format: Format, size: u64) -> Result<(), CommitError> {
+    let guard = SAVE_GUARD.with(|slot| slot.borrow().clone());
+    match guard {
+        Some(guard) => guard.before_full_save(format, size).map_err(CommitError::NotSafe),
+        None => Ok(()),
+    }
+}
+
 fn env_of(passes: &PassSet) -> Result<Arc<TagCommitEnv>, CommitError> {
     let found = passes.write_hooks().and_then(|hooks| hooks.tags.clone());
     #[cfg(test)]
@@ -408,11 +445,11 @@ pub fn commit_tags(
     if env.space.available(parent)? < before.size.saturating_add(MUSIC_HEADROOM) {
         return Err(CommitError::NoMusicSpace);
     }
-    let temp = parent.join(format!(
-        ".octo-edit-{run}-{}-{}",
-        id.ino,
-        EDIT_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
+    check_full_save(format, before.size)?;
+    let temp = parent.join(
+        env.journal
+            .temp_name(run, id.ino, EDIT_SEQ.fetch_add(1, Ordering::Relaxed)),
+    );
     // The copy's intent is on disk before the copy is, so a stop anywhere from here on leaves
     // start-up recovery a copy to remove. Every way out ends it through `end_copy`.
     let staged = env

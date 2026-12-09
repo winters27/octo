@@ -42,3 +42,14 @@ mod stage_tests;
     reason = "shared by the Manage tests; not every test uses every helper"
 )]
 pub(crate) mod test_fixture;
+
+pub mod edit_journal;
+pub mod mem_room;
+pub mod tag_write;
+
+#[cfg(test)]
+mod edit_journal_tests;
+#[cfg(test)]
+mod mem_room_tests;
+#[cfg(test)]
+mod tag_write_tests;
