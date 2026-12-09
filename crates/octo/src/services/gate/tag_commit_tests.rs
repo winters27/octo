@@ -538,6 +538,77 @@ fn unchanged_edits_write_nothing() {
 }
 
 #[test]
+fn unchanged_edits_of_formats_with_no_region_tier_write_nothing() {
+    let r = rig();
+    let input = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/rust-migration/fixtures/tags/input");
+    for format in ["m4a", "opus"] {
+        let song = r.music.join(format!("same.{format}"));
+        std::fs::copy(input.join(format!("input.{format}")), &song).expect("seed");
+        title(&r, &song, "Same").expect("first");
+        let before = std::fs::read(&song).expect("read");
+        r.door.retagged.lock().clear();
+        r.door.marks.lock().clear();
+        assert_eq!(
+            title(&r, &song, "Same").expect("second"),
+            Committed::Unchanged,
+            "{format}: an edit that changes nothing is unchanged"
+        );
+        assert_eq!(std::fs::read(&song).expect("read"), before, "{format}");
+        assert!(r.door.retagged.lock().is_empty(), "{format}: no retag is reported");
+        assert!(r.door.marks.lock().is_empty(), "{format}: no write is marked");
+        assert!(
+            r.journal.open_intents().expect("intents").is_empty(),
+            "{format}: no intent is left"
+        );
+        assert!(no_edit_copies(&r.music), "{format}: the copy is removed");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unchanged_edit_of_a_file_linked_outside_the_libraries_writes_nothing() {
+    use std::os::unix::fs::MetadataExt;
+    let r = rig();
+    let flac = r.music.join("same-linked.flac");
+    std::fs::write(&flac, flac_bytes(4096, 1000)).expect("seed");
+    title(&r, &flac, "Same").expect("first");
+    let outside = r.data.join("same-linked-elsewhere.flac");
+    std::fs::hard_link(&flac, &outside).expect("link outside");
+    let long_ago = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(&flac)
+        .expect("open")
+        .set_modified(long_ago)
+        .expect("date the file");
+    let bytes = std::fs::read(&flac).expect("read");
+    let ino = std::fs::metadata(&flac).expect("stat").ino();
+    r.door.retagged.lock().clear();
+    r.door.marks.lock().clear();
+    assert_eq!(
+        title(&r, &flac, "Same").expect("second"),
+        Committed::Unchanged,
+        "an edit that changes nothing is unchanged, even on a file linked outside the libraries"
+    );
+    assert!(r.door.marks.lock().is_empty(), "no write is marked");
+    assert!(r.door.retagged.lock().is_empty(), "no retag is reported");
+    let after = std::fs::metadata(&flac).expect("stat");
+    assert_eq!(after.modified().expect("mtime"), long_ago, "no byte of the file is written");
+    assert_eq!(after.ino(), ino, "the same inode");
+    assert_eq!(
+        std::fs::metadata(&outside).expect("stat").ino(),
+        ino,
+        "the outside link still names the file"
+    );
+    assert_eq!(std::fs::read(&flac).expect("read"), bytes);
+    assert!(
+        r.journal.open_intents().expect("intents").is_empty(),
+        "no intent is left"
+    );
+    assert!(no_edit_copies(&r.music), "the copy is removed");
+}
+
+#[test]
 fn backup_space_and_free_space_refuse_before_any_change() {
     let r = rig();
     let flac = r.music.join("d.flac");
@@ -1319,13 +1390,34 @@ fn a_door_that_fails_after_the_write_says_it_was_saved_and_asks_for_a_read() {
 fn bytes_read_for_a_region_write_stay_near_the_region() {
     let r = rig();
     let flac = r.music.join("k.flac");
-    std::fs::write(&flac, flac_bytes(4096, 8 * 1024 * 1024)).expect("seed");
-    title(&r, &flac, "Small").expect("commit");
-    // The full-copy tiers would leave an edit copy or read the file twice; the region tier
-    // leaves the audio bytes as they were and makes no copy.
+    let audio = 8 * 1024 * 1024;
+    std::fs::write(&flac, flac_bytes(4096, audio)).expect("seed");
+    let read_before = bytes_this_thread_read();
+    let done = title(&r, &flac, "Small").expect("commit");
+    if let (Some(before), Some(after)) = (read_before, bytes_this_thread_read()) {
+        let read = after - before;
+        assert!(
+            read < 256 * 1024,
+            "a region write read {read} bytes of a file with {audio} bytes of audio"
+        );
+    }
+    assert_eq!(done, Committed::Written(Tier::Region));
     assert!(no_edit_copies(&r.music));
     let bytes = std::fs::read(&flac).expect("read");
-    assert!(bytes[bytes.len() - 1000..].iter().all(|b| *b == 0x55));
+    assert!(bytes[bytes.len() - audio..].iter().all(|b| *b == 0x55), "audio untouched");
+}
+
+#[cfg(target_os = "linux")]
+fn bytes_this_thread_read() -> Option<u64> {
+    let io = std::fs::read_to_string("/proc/thread-self/io").expect("the kernel counts this thread's reads");
+    io.lines()
+        .find_map(|line| line.strip_prefix("rchar:"))
+        .map(|count| count.trim().parse().expect("rchar is a number"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn bytes_this_thread_read() -> Option<u64> {
+    None
 }
 
 fn until(what: &str, mut ready: impl FnMut() -> bool) {

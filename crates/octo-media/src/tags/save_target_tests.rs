@@ -114,15 +114,39 @@ fn flac_edit_past_the_padding_keeps_the_audio_byte_for_byte() {
         target.read
     );
     let after = target.inner.into_inner();
-    assert!(after.len() > original.len(), "the metadata grew");
     assert_eq!(
-        &after[after.len() - audio..],
+        flac_audio_start(&original) + audio,
+        original.len(),
+        "the seed's audio follows its last block"
+    );
+    let audio_start = flac_audio_start(&after);
+    assert!(audio_start > flac_audio_start(&original), "the metadata grew");
+    assert_eq!(
+        after.len(),
+        audio_start + audio,
+        "the audio starts right after the last metadata block"
+    );
+    assert_eq!(
+        &after[audio_start..],
         &original[original.len() - audio..],
         "the audio is byte for byte the same"
     );
     let mut reader = Cursor::new(after);
     let reread = TagFile::open_handle("a.flac", &mut reader).expect("reopen");
     assert_eq!(reread.title().as_deref(), Some(long.as_str()));
+}
+
+fn flac_audio_start(bytes: &[u8]) -> usize {
+    assert_eq!(&bytes[..4], b"fLaC", "the stream marker comes first");
+    let mut position = 4;
+    loop {
+        let header = &bytes[position..position + 4];
+        let size = usize::from(header[1]) << 16 | usize::from(header[2]) << 8 | usize::from(header[3]);
+        position += 4 + size;
+        if header[0] & 0x80 != 0 {
+            return position;
+        }
+    }
 }
 
 /// A target whose writes stop partway, as a crash would leave it.

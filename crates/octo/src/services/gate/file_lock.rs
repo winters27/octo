@@ -337,6 +337,24 @@ impl FileLocks {
         })
     }
 
+    /// The wait [`FileLocks::exclusive`] blocks on, as a future a test polls by hand.
+    #[cfg(test)]
+    pub(crate) fn exclusive_wait(
+        &self,
+        key: FileKey,
+        limit: Duration,
+        cancel: CancellationToken,
+    ) -> impl std::future::Future<Output = Result<FileWriteGuard, StreamWait>> + Send + 'static {
+        let slot = self.slot(key);
+        async move {
+            let held = write_when_released(&slot, limit, &cancel).await?;
+            Ok(FileWriteGuard {
+                held: Some(held),
+                slot,
+            })
+        }
+    }
+
     /// Readers that asked for the shared side and do not hold it yet.
     #[cfg(test)]
     pub(crate) fn readers_waiting(&self, key: FileKey) -> usize {

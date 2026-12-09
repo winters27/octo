@@ -532,11 +532,14 @@ fn copy_tiers(
         .same_audio(&mut original, &mut copy, path)
         .map_err(CommitError::NotSafe)?;
     let copy = copy.into_music_file();
+    let runs = same_length_runs(passes, path, temp, format)?;
+    if matches!(runs.as_deref(), Some([])) {
+        return Ok(Committed::Unchanged);
+    }
     if outside {
         return tier_in_place(passes, env, run, path, before, temp, copy);
     }
-    match same_length_runs(passes, path, temp, format)? {
-        Some(runs) if runs.is_empty() => Ok(Committed::Unchanged),
+    match runs {
         Some(runs) => tier_runs(passes, env, run, path, before, temp, &runs),
         None => match gated_fs::match_owner_and_mode(passes, &copy, before) {
             Ok(()) => tier_rename(passes, env, run, path, before, temp, links, copy),

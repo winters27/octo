@@ -236,6 +236,25 @@ fn a_stop_during_the_memory_wait_leaves_the_file_untouched() {
 }
 
 #[test]
+fn a_stop_before_a_full_save_refuses_it_even_with_room() {
+    let (_data, journal) = file_journal();
+    let rig = rig(journal);
+    let roomy = tempdir().expect("root");
+    let clock = Arc::new(StepClock::default());
+    let stop = CancellationToken::new();
+    stop.cancel();
+    let guard = MemGuard::new(MemRoom::new(roomy.path()), clock.clone(), stop);
+    let tight = rig.music.join("roomy.flac");
+    let bytes = flac_bytes(0, 8000);
+    std::fs::write(&tight, &bytes).expect("flac");
+    let result = with_save_guard(guard.clone(), || retitle(&rig.passes, &tight, "r4"));
+    assert!(result.is_err(), "a stopped run starts no full save, room or not");
+    assert_eq!(guard.short(), Some(MemShort::Stopped));
+    assert_eq!(clock.waits.load(Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read(&tight).expect("read"), bytes, "the file is untouched");
+}
+
+#[test]
 fn an_armed_item_is_written_through_its_row_with_its_temp_copy_named_by_pk() {
     let tmp = tempdir().expect("tmp");
     let data = tmp.path().join("data");
