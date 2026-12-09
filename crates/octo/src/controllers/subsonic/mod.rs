@@ -22,6 +22,7 @@ pub mod transitions;
 pub(crate) mod route_tests;
 
 pub(crate) mod album_ownership;
+mod attention;
 pub mod browsing;
 pub(crate) mod caller_checks;
 pub mod downloads;
@@ -190,6 +191,7 @@ pub fn routes() -> RouteSet {
         .merge(places::routes())
         .merge(animated_art::routes())
         .merge(folders::routes())
+        .merge(attention::routes())
         .merge(stream_versions::routes())
         .merge(shares::routes())
         .merge(manage::routes())

@@ -150,6 +150,8 @@ pub const REST_ENDPOINTS: &[(&str, EndpointClass)] = &[
     ("importText", LibraryWrite),
     ("keepAcquisitionAnyway", LibraryWrite),
     ("libraryAction", LibraryWrite),
+    ("getAttention", Admin),
+    ("attentionAction", Admin),
     ("pickFoundSong", LibraryWrite),
     // Takes the caller's own heart back, as un-hearting does.
     ("removeAcquisition", Read),
