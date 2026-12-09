@@ -898,6 +898,16 @@ impl Ingest {
     /// a new cover shows before the next pass. Files with no row are left for the next pass. A
     /// folder the library skips or ignores writes nothing.
     pub async fn folder_changed(&self, dir: &LibPath) -> Result<FolderChanged, IngestError> {
+        self.folder_changed_with(dir, None).await
+    }
+
+    /// [`Ingest::folder_changed`] for a cover Octo set itself: `bump`'s songs and albums take a
+    /// new cover version in the same write.
+    pub async fn folder_changed_with(
+        &self,
+        dir: &LibPath,
+        bump: Option<CoverBump>,
+    ) -> Result<FolderChanged, IngestError> {
         self.gate()?;
         let readers = self.readers();
         let seam = &self.inner.seam;
@@ -987,10 +997,15 @@ impl Ingest {
             .write(false, move |conn| {
                 let library = meta::library(conn, lib)?.ok_or(LibraryError::Changed)?;
                 rows::update_folder(conn, &library, &dir, &seen)?;
-                if files.is_empty() {
-                    return Ok(0);
+                let read = if files.is_empty() {
+                    0
+                } else {
+                    apply_folder(conn, &readers_now, lib, &files, now_ms)?
+                };
+                if let Some(bump) = &bump {
+                    bump.write(conn, lib, now_ms)?;
                 }
-                apply_folder(conn, &readers_now, lib, &files, now_ms)
+                Ok(read)
             })
             .await?;
         changed.read = read;
@@ -1005,6 +1020,53 @@ pub struct FolderChanged {
     pub read: usize,
     /// Files with no row, or that could not be read.
     pub skipped: usize,
+}
+
+/// Rows that take a new cover version in a [`Ingest::folder_changed_with`] write: a cover Octo
+/// set itself never repeats the version it replaced.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CoverBump {
+    pub songs: Vec<i64>,
+    pub albums: Vec<i64>,
+    /// Files of this library named by path: each one's song and its album take a new version.
+    pub paths: Vec<LibPath>,
+}
+
+impl CoverBump {
+    fn write(&self, conn: &Connection, lib: i64, now_ms: i64) -> Result<(), LibraryError> {
+        let (mut songs, mut albums) = (self.songs.clone(), self.albums.clone());
+        for path in &self.paths {
+            let Some((sk, _)) = super::pending_move::present_row(conn, lib, path.as_bytes())? else {
+                continue;
+            };
+            songs.push(sk);
+            let album: Option<i64> = conn
+                .prepare_cached("SELECT album_fk FROM song WHERE sk = ?1")?
+                .query_row([sk], |row| row.get(0))
+                .optional()?
+                .flatten();
+            if let Some(album) = album
+                && !albums.contains(&album)
+            {
+                albums.push(album);
+            }
+        }
+        for (table, key, ids) in [("song", "sk", &songs), ("album", "ak", &albums)] {
+            let read = format!("SELECT cover_v FROM {table} WHERE {key} = ?1");
+            let write = format!("UPDATE {table} SET cover_v = ?1 WHERE {key} = ?2");
+            for id in ids {
+                let previous: Option<String> = conn
+                    .prepare_cached(&read)?
+                    .query_row([id], |row| row.get(0))
+                    .optional()?
+                    .flatten();
+                let version = super::cover_v::bumped(previous.as_deref(), now_ms);
+                conn.prepare_cached(&write)?
+                    .execute(rusqlite::params![version, id])?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A door commit's snapshot of `sks`, when the server started in Octo mode.
@@ -1400,3 +1462,70 @@ mod door_ids_tests;
 #[cfg(test)]
 #[path = "known_replace_tests.rs"]
 mod known_replace_tests;
+
+#[cfg(test)]
+mod cover_bump_tests {
+    use std::sync::Arc;
+
+    use octo_library::ids::OsRandom;
+
+    use super::*;
+    use crate::services::own_library::test_kit::{Kit, song};
+
+    #[tokio::test]
+    async fn a_cover_bump_by_path_gives_the_song_and_its_album_a_new_cover_version() {
+        let kit = Kit::new().await;
+        kit.fs.put("A/1.flac", &song("One", "Alpha", "Band", 1));
+        kit.fs.put("B/2.flac", &song("Two", "Beta", "Band", 1));
+        kit.whole_pass().await;
+        let ingest = Ingest::new(IngestParts {
+            lib: kit.lib,
+            store: kit.store.clone(),
+            seam: Arc::clone(&kit.seam),
+            readers: Arc::clone(&kit.readers),
+            state: kit.state.clone(),
+            clock: kit.clock.clone(),
+            reserved: Arc::new(|_: &str| false),
+            ids: Box::new(OsRandom),
+        });
+        let song_of = |path: &'static [u8]| {
+            kit.query_with(
+                "SELECT cover_v FROM song WHERE rel_path = ?1",
+                path.to_vec(),
+                |row| row.get::<_, Option<String>>(0),
+            )
+        };
+        let album_of = |path: &'static [u8]| {
+            kit.query_with(
+                "SELECT a.cover_v FROM album a JOIN song s ON s.album_fk = a.ak WHERE s.rel_path = ?1",
+                path.to_vec(),
+                |row| row.get::<_, Option<String>>(0),
+            )
+        };
+        let (song_before, album_before) = (song_of(b"A/1.flac").await, album_of(b"A/1.flac").await);
+        let other_before = song_of(b"B/2.flac").await;
+        let bump = CoverBump {
+            paths: vec![
+                LibPath::from_bytes(b"A/1.flac".to_vec()),
+                LibPath::from_bytes(b"A/gone.flac".to_vec()),
+            ],
+            ..CoverBump::default()
+        };
+        ingest
+            .folder_changed_with(&LibPath::from_bytes(b"A".to_vec()), Some(bump))
+            .await
+            .expect("the folder commit");
+        assert_ne!(
+            song_of(b"A/1.flac").await,
+            song_before,
+            "the named file's song takes a new version"
+        );
+        assert_ne!(album_of(b"A/1.flac").await, album_before, "and so does its album");
+        assert_eq!(
+            song_of(b"B/2.flac").await,
+            other_before,
+            "a file not named keeps its version"
+        );
+        kit.close().await;
+    }
+}

@@ -10,6 +10,7 @@ use octo_core::settings::SettingsStore;
 use octo_store::Store;
 use tokio_util::sync::CancellationToken;
 
+use super::candidates::CandidateCache;
 use super::counts::CountCache;
 use super::errors::{ManageError, octo_code, words};
 use super::run_store;
@@ -118,6 +119,9 @@ pub struct ManageService {
     pub(crate) stages: StageStore,
     pub(crate) counts: CountCache,
     pub(crate) engine: Arc<RunEngine>,
+    pub(crate) candidates: CandidateCache,
+    /// Cover and artist picture runs of this service work one at a time.
+    pub(crate) art_runs: tokio::sync::Mutex<()>,
     /// The app actions' history and the history keys the apps' Trash list shows (`app_trash`),
     /// handed over once at start.
     pub(crate) action_history: OnceLock<(Arc<LibraryActionJournal>, super::app_trash::ShownTrash)>,
@@ -129,6 +133,8 @@ impl ManageService {
             stages: StageStore::new(Arc::clone(&parts.clock)),
             counts: CountCache::new(),
             engine: RunEngine::new(EngineParts::live(&parts)),
+            candidates: CandidateCache::default(),
+            art_runs: tokio::sync::Mutex::new(()),
             action_history: OnceLock::new(),
             parts,
         })

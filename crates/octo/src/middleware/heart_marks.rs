@@ -24,8 +24,9 @@ use crate::services::common::StarOnArrival;
 use crate::services::family::list_rules::{Edit, edit};
 use crate::services::subsonic::CredentialVerdict;
 
-/// Endpoints whose answers are never song lists, the hearts' own, which say it themselves, and
-/// the imports, whose bodies are a whole file or list.
+/// Endpoints whose answers are never song lists, the hearts' own, which say it themselves, the
+/// imports, whose bodies are a whole file or list, and the picture routes, whose uploads are read
+/// only after their sign-in.
 const UNMARKED: &[&str] = &[
     "stream",
     "download",
@@ -38,6 +39,10 @@ const UNMARKED: &[&str] = &[
     "getstarred2",
     "importfile",
     "importtext",
+    "setcover",
+    "setartistimage",
+    "getartistimage",
+    "getcovercandidate",
 ];
 
 pub async fn heart_marks(State(state): State<AppState>, request: Request, next: Next) -> Response {

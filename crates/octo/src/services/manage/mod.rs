@@ -81,3 +81,13 @@ pub mod merge;
 mod inspect_tests;
 #[cfg(test)]
 mod merge_tests;
+
+pub mod art;
+pub mod artist_images;
+pub mod candidates;
+pub mod image_in;
+
+#[cfg(test)]
+mod art_tests;
+#[cfg(test)]
+mod image_in_tests;

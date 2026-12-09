@@ -162,6 +162,14 @@ impl AccountVault {
         String::from_utf8(plain).ok()
     }
 
+    /// A key for `label`, derived from the second half of `accounts.key`: the same on every
+    /// start while the key file stays; None until the key exists.
+    pub fn derived_key(&self, label: &str) -> Option<[u8; 32]> {
+        let keys = self.keys.read();
+        let keys = keys.as_ref()?;
+        Some(hmac_sha256(&keys.jwt, label.as_bytes()))
+    }
+
     /// Signs `claims` as an HS256 JWT under the second half of `accounts.key`.
     pub fn sign_jwt(&self, claims: &JwtClaims) -> Option<String> {
         let keys = self.keys.read();

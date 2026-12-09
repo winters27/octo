@@ -36,6 +36,7 @@ http.workspace = true
 http-body-util.workspace = true
 httpdate.workspace = true
 if-addrs.workspace = true
+image.workspace = true
 lofty.workspace = true
 indexmap.workspace = true
 ipnet.workspace = true
@@ -70,7 +71,6 @@ zip.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
-image.workspace = true
 insta.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 octo-media = { workspace = true, features = ["fixtures"] }

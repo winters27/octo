@@ -218,6 +218,28 @@ pub fn ok_empty_element(fmt: &WireFormat, key: &str) -> RenderedReply {
     }
 }
 
+/// `getArtistInfo` / `getArtistInfo2` (`key`) with the artist's picture links; empty without.
+pub fn artist_info(fmt: &WireFormat, key: &str, links: &[(&str, String)]) -> RenderedReply {
+    match fmt {
+        WireFormat::Xml => {
+            let mut element = ns_el(key);
+            for (name, url) in links {
+                element.push(ns_el(name).text(url.clone()));
+            }
+            finish_xml(&xml_envelope("ok").child(element))
+        }
+        WireFormat::Json | WireFormat::Jsonp(_) => {
+            let mut root = json_envelope("ok");
+            let object: Map<String, Value> = links
+                .iter()
+                .map(|(name, url)| ((*name).to_string(), Value::String(url.clone())))
+                .collect();
+            root.insert(key.into(), Value::Object(object));
+            finish_json(fmt, root)
+        }
+    }
+}
+
 /// `getLicense`
 pub fn license(fmt: &WireFormat) -> RenderedReply {
     match fmt {

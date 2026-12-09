@@ -4,10 +4,13 @@
 
 use crate::http::routes::RouteSet;
 
+mod art;
+#[cfg(test)]
+mod art_route_tests;
 mod catalog;
 pub mod common;
-mod runs;
 mod items;
+mod runs;
 mod stage;
 
 #[cfg(test)]
@@ -23,4 +26,5 @@ pub fn routes() -> RouteSet {
         .merge(catalog::routes())
         .merge(runs::routes())
         .merge(items::routes())
+        .merge(art::routes())
 }

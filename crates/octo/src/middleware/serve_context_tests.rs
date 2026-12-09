@@ -356,6 +356,10 @@ fn the_exclusion_list_is_the_reviewed_one() {
             "scrobble",
             "importFile",
             "importText",
+            "setCover",
+            "setArtistImage",
+            "getArtistImage",
+            "getCoverCandidate",
         ]
     );
     assert_eq!(

@@ -63,6 +63,50 @@ impl CoverArtArchiveLookup {
         }
         None
     }
+
+    /// The address of the first front picture there is for the release, then its group, in
+    /// [`Self::try_fetch`]'s order; its body is not read. A 404 is "no picture"; any other failure
+    /// with nothing found is an error, so the caller can say the archive could not be reached.
+    pub async fn front_address(
+        &self,
+        release_id: Option<&str>,
+        release_group_id: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        // A MusicBrainz id is hex digits and hyphens; anything else (a `/`, a `..`) is no id, so
+        // a joined path never leaves the archive's release folders.
+        let mbid = |id: &str| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+        let release_id = release_id.map(str::trim).filter(|id| mbid(id));
+        let release_group_id = release_group_id.map(str::trim).filter(|id| mbid(id));
+        let paths = [
+            release_id.map(|id| format!("release/{id}/front-1200")),
+            release_id.map(|id| format!("release/{id}/front-500")),
+            release_group_id.map(|id| format!("release-group/{id}/front-1200")),
+            release_group_id.map(|id| format!("release-group/{id}/front-500")),
+        ];
+        let mut failed = None;
+        for path in paths.into_iter().flatten() {
+            let url = match resolve(&self.base, &path) {
+                Ok(url) => url,
+                Err(e) => {
+                    failed = Some(e.to_string());
+                    continue;
+                }
+            };
+            match self.client.get(url.clone()).send().await {
+                Ok(answer) if answer.status().is_success() => return Ok(Some(url.to_string())),
+                Ok(answer) if answer.status() == reqwest::StatusCode::NOT_FOUND => {}
+                Ok(answer) => failed = Some(format!("{path} answered {}", answer.status())),
+                Err(e) => {
+                    debug!("cover art archive {path} failed: {e}");
+                    failed = Some(e.to_string());
+                }
+            }
+        }
+        match failed {
+            Some(error) => Err(error),
+            None => Ok(None),
+        }
+    }
 }
 
 impl Default for CoverArtArchiveLookup {
@@ -115,6 +159,45 @@ mod tests {
                 .get("user-agent")
                 .and_then(|v| v.to_str().ok()),
             Some(octo_user_agent::value())
+        );
+    }
+
+    /// The first address with a picture is answered, unread; only 404s answer "none"; a failing
+    /// archive is an error; an id that is not a MusicBrainz id is never joined into a path.
+    #[tokio::test]
+    async fn the_front_address_is_the_first_with_a_picture_and_a_failure_is_an_error() {
+        let server = MockServer::builder().start().await;
+        Mock::given(path("/release-group/bb22/front-1200"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"group-front".to_vec()))
+            .mount(&server)
+            .await;
+        Mock::given(path("/release/dd00/front-1200"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        Mock::given(path("/elsewhere/front-1200"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"not a cover".to_vec()))
+            .mount(&server)
+            .await;
+        let base = Url::parse(&format!("{}/", server.uri())).expect("parses");
+        let lookup = CoverArtArchiveLookup::with_base_url(base);
+        assert_eq!(
+            lookup.front_address(Some("aa11"), Some("bb22")).await,
+            Ok(Some(format!("{}/release-group/bb22/front-1200", server.uri())))
+        );
+        assert_eq!(
+            lookup.front_address(Some("aa11"), None).await,
+            Ok(None),
+            "404s are no picture"
+        );
+        assert!(
+            lookup.front_address(Some("dd00"), None).await.is_err(),
+            "a 503 is the archive not answering"
+        );
+        assert_eq!(
+            lookup.front_address(Some("../elsewhere"), None).await,
+            Ok(None),
+            "a path in place of an id is no id"
         );
     }
 }

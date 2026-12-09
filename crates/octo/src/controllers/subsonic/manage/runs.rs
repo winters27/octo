@@ -133,11 +133,17 @@ pub async fn manage_undo(State(state): State<AppState>, req: Request) -> Respons
     let answer: Result<Value, ManageError> = async {
         let target = required(&call, "runId")?;
         let only = items(&call)?;
-        let put_back = call
-            .service
-            .engine
-            .undo_counted(&target, only, &call.username)
-            .await?;
+        let put_back = if call.service.is_art_run(&target).await? {
+            crate::services::manage::runs::PutBack {
+                run: call.service.undo_art(&call.username, &target).await?,
+                words: None,
+            }
+        } else {
+            call.service
+                .engine
+                .undo_counted(&target, only, &call.username)
+                .await?
+        };
         Ok(put_back_answer(put_back))
     }
     .await;
@@ -161,7 +167,11 @@ pub async fn manage_finish(State(state): State<AppState>, req: Request) -> Respo
     };
     let answer: Result<Value, ManageError> = async {
         let run = required(&call, "runId")?;
-        call.service.engine.finish(&run).await?;
+        if call.service.is_art_run(&run).await? {
+            call.service.finish_art(&run).await?;
+        } else {
+            call.service.engine.finish(&run).await?;
+        }
         Ok(json!({ "runId": run }))
     }
     .await;

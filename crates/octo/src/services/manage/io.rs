@@ -668,6 +668,8 @@ pub struct LiveIo {
     lifetime: CancellationToken,
     journal: OnceLock<Arc<EditJournal>>,
     env: OnceLock<Arc<TagCommitEnv>>,
+    /// Octo's data folder (artist pictures and run folders).
+    data: PathBuf,
 }
 
 impl LiveIo {
@@ -681,6 +683,7 @@ impl LiveIo {
             lifetime,
             journal: OnceLock::new(),
             env: OnceLock::new(),
+            data: parts.data_dir.clone(),
         }
     }
 
@@ -914,6 +917,23 @@ impl RunIo for LiveIo {
             remove::abs_of(&root, &trash),
         )
         .await
+    }
+
+    async fn run_undone(&self, target: &str, kind: &str) -> Option<String> {
+        if kind != ledger::run_kind::MERGE {
+            return None;
+        }
+        let (data, run) = (self.data.clone(), target.to_string());
+        match tokio::task::spawn_blocking(move || super::artist_images::put_back_merge(&data, &run)).await {
+            Ok(Ok(_)) => None,
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    "manage: the artist pictures of merge {target} could not be put back: {error}"
+                );
+                Some(words::PICTURE_NOT_PUT_BACK.to_string())
+            }
+            Err(_) => Some(words::PICTURE_NOT_PUT_BACK.to_string()),
+        }
     }
 
     async fn purge_pool(&self, removed: PoolRemoved) -> Result<(), String> {

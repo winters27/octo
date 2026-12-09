@@ -89,6 +89,12 @@ impl AccountService {
         })
     }
 
+    /// The key artist picture links are signed with, derived from `accounts.key`.
+    pub fn image_url_key(&self) -> Option<[u8; 32]> {
+        self.vault
+            .derived_key(crate::services::manage::artist_images::IMAGE_URL_LABEL)
+    }
+
     /// Path to `<config_dir>/accounts.db`.
     pub fn db_path(&self) -> PathBuf {
         self.store.db_path()

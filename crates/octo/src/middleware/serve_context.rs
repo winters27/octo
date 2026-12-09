@@ -39,6 +39,10 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ("scrobble", "answers with no rows"),
     ("importFile", "takes an upload"),
     ("importText", "takes an upload"),
+    ("setCover", "takes a picture upload"),
+    ("setArtistImage", "takes a picture upload"),
+    ("getArtistImage", "answers with a picture"),
+    ("getCoverCandidate", "answers with a picture"),
 ];
 
 /// Paths with no song rows, or a sign-in of their own.

@@ -28,10 +28,21 @@ impl DeezerMetadataService {
     /// version check holds a file's cover against these to tell when it is another artist's.
     /// In the background lane.
     pub async fn release_covers(&self, query: &str) -> Vec<(String, String, String)> {
+        self.release_covers_checked(query).await.unwrap_or_default()
+    }
+
+    /// [`Self::release_covers`], or `None` when a search went unanswered and nothing was found,
+    /// so the caller can say Deezer could not be reached.
+    pub async fn release_covers_checked(&self, query: &str) -> Option<Vec<(String, String, String)>> {
         let mut found: Vec<(String, String, String)> = Vec::new();
+        let mut unanswered = false;
         for path in ["search/album", "search"] {
             let url = format!("{}/{path}?q={}&limit=10", self.base(), escape_data_string(query));
             let r = self.get_json(&url, true).await;
+            if r.transient {
+                unanswered = true;
+                continue;
+            }
             let Some(items) = r
                 .doc
                 .as_ref()
@@ -65,7 +76,10 @@ impl DeezerMetadataService {
                 }
             }
         }
-        found
+        if unanswered && found.is_empty() {
+            return None;
+        }
+        Some(found)
     }
 
     /// [`Self::track_by_isrc`] for a download someone waits on, in the foreground lane.

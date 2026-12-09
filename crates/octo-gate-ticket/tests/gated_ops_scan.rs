@@ -261,13 +261,30 @@ const ALLOWED_NON_ROOTED_MODULES: &[(&str, &str)] = &[
         "services/manage/edit_journal.rs",
         "Manage edit backups under <data>/edit-runs, beside the tag journal's",
     ),
+    (
+        "services/manage/artist_images.rs",
+        "uploaded artist pictures and their merge records under the data folder",
+    ),
 ];
 
 /// Narrow reviewed function-level exceptions inside gated modules:
 /// - startup directory creation that is skipped whenever `own_library.enabled` is true;
 /// - non-pass test/compat helpers retained on `LibraryActionQuarantine` and hold stores where
-///   every production caller routes through the `*_with_pass` entry.
+///   every production caller routes through the `*_with_pass` entry;
+/// - Manage art functions whose raw writes are the data folder's (saved covers under
+///   `<data>/edit-runs`, artist pictures); their music-root writes go through the pass set.
 const ALLOWED_SCOPED_FUNCTIONS: &[(&str, &str, Reach)] = &[
+    ("services/manage/art.rs", "prune_saved", Reach::NotMusicRoot),
+    (
+        "services/manage/art.rs",
+        "ManageService::set_artist_image",
+        Reach::NotMusicRoot,
+    ),
+    (
+        "services/manage/art.rs",
+        "ManageService::undo_art",
+        Reach::NotMusicRoot,
+    ),
     (
         "services/local/local_library_service.rs",
         "LocalLibraryService::create_download_directory",

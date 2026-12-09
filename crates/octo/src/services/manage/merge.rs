@@ -452,18 +452,44 @@ impl ManageService {
             into: read.into.name.clone(),
         };
         let label = format!("Merge into {}", read.into.name);
-        let run = self
+        let picture_run = crate::services::gate::tag_commit::new_run_id();
+        let (data, from_ids, into_id, recorded_run) = (
+            self.parts.data_dir.clone(),
+            read.from.iter().map(|row| row.id.clone()).collect::<Vec<_>>(),
+            read.into.id.clone(),
+            picture_run.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            super::artist_images::merge_pictures(&data, &recorded_run, &from_ids, &into_id)
+        })
+        .await
+        .map_err(read_failed)?
+        .map_err(|error| {
+            ManageError::new(0, "", format!("Octo couldn't move the artist picture: {error}"))
+        })?;
+        let started = self
             .start_run(StartRun {
                 kind: RunKind::Merge,
                 label,
                 by: by.to_string(),
-                run_id: None,
+                run_id: Some(picture_run.clone()),
                 set: serde_json::to_value(&plan).unwrap_or(Value::Null),
                 songs: read.songs.iter().map(|song| song.id.clone()).collect(),
                 stamps: HashMap::new(),
             })
-            .await?;
-        Ok(run)
+            .await;
+        if started.is_err() {
+            // No run took the picture move, so it is undone at once.
+            let data = self.parts.data_dir.clone();
+            let undone = tokio::task::spawn_blocking(move || {
+                super::artist_images::put_back_merge(&data, &picture_run)
+            })
+            .await;
+            if !matches!(undone, Ok(Ok(_))) {
+                tracing::warn!("manage: a merge that did not start could not put its artist pictures back");
+            }
+        }
+        started
     }
 
     /// `splitArtist`: a `split` run over `song_ids` that sets their artist to `name`, and their

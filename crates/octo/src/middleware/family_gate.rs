@@ -683,11 +683,21 @@ enum Caller {
 /// A `/rest` request. `gate_path` is its path as [`gate_path`] reads it, which names the
 /// endpoint.
 async fn rest(state: AppState, req: Request, next: Next, at: Whereabouts, gate_path: &str) -> Response {
-    let (parts, body) = req.into_parts();
-    let body = match crate::http::rest_body::read_rest_body(&state, &parts, body, body_limit(gate_path)).await
-    {
-        Ok(body) => body,
-        Err(refused) => return refused,
+    let (mut parts, body) = req.into_parts();
+    let upload =
+        rest_endpoint_name(gate_path).is_some_and(crate::services::manage::image_in::is_upload_endpoint);
+    let body = if upload {
+        // The picture stays unread: the gate reads and checks the query alone, and the handler
+        // reads the body only once the query's sign-in checks out.
+        parts
+            .extensions
+            .insert(crate::services::manage::image_in::UploadBody::new(body));
+        axum::body::Bytes::new()
+    } else {
+        match crate::http::rest_body::read_rest_body(&state, &parts, body, body_limit(gate_path)).await {
+            Ok(body) => body,
+            Err(refused) => return refused,
+        }
     };
     let content_type = header_text(&parts.headers, "content-type");
     let query = parts.uri.query().map(str::to_string);
@@ -712,8 +722,9 @@ async fn rest(state: AppState, req: Request, next: Next, at: Whereabouts, gate_p
     if request.reading.unreadable() {
         return subsonic_error(&state, &request.format, 0, UNREADABLE);
     }
-    // A new device redeeming a sign-in hand-over has no sign-in yet, so nobody is named.
-    if ["redeemFamilySignIn", "getFamilySignInRedeem"]
+    // A new device redeeming a sign-in hand-over has no sign-in yet, and an artist picture link
+    // is signed in place of a sign-in, so nobody is named.
+    if ["redeemFamilySignIn", "getFamilySignInRedeem", "getArtistImage"]
         .iter()
         .any(|open| eq_ignore_case(&request.endpoint, open))
     {

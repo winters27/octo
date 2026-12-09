@@ -2019,3 +2019,27 @@ async fn read_failure_album_detail_is_not_remembered_as_nothing() {
         second.answer
     );
 }
+
+/// A cover search Deezer never answers says so; one Deezer answers with nothing is an empty list.
+#[tokio::test]
+async fn a_cover_search_deezer_never_answers_is_not_an_empty_answer() {
+    let unreachable = service_on(format!("http://{}", refused_address()));
+    assert_eq!(unreachable.release_covers_checked("interstellar").await, None);
+    assert!(
+        unreachable.release_covers("interstellar").await.is_empty(),
+        "the old answer stays a list"
+    );
+
+    let server = MockServer::start().await;
+    for route in ["/search/album", "/search"] {
+        Mock::given(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"data":[],"total":0}"#))
+            .mount(&server)
+            .await;
+    }
+    let answered = service_on(server.uri());
+    assert_eq!(
+        answered.release_covers_checked("interstellar").await,
+        Some(Vec::new())
+    );
+}
