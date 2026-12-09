@@ -789,6 +789,65 @@ async fn the_annotation_walk_reads_through_its_index() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_by_id_walk_reads_through_its_columns_index() {
+    let (svc, _dir) = service().await;
+    let store = svc.store().live_store().expect("open");
+    let plans = store
+        .read(|conn| {
+            let plan = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> rusqlite::Result<String> {
+                let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                let rows = stmt
+                    .query_map(params, |row| row.get::<_, String>(3))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows.join("\n"))
+            };
+            let mut plans = Vec::new();
+            for column in [
+                AnnColumn::Rating,
+                AnnColumn::PlayCount,
+                AnnColumn::LastPlayed,
+                AnnColumn::Starred,
+            ] {
+                let value = match column {
+                    AnnColumn::LastPlayed => AnnValue::Text("2025-01-02T00:00:00Z".to_string()),
+                    _ => AnnValue::Int(1),
+                };
+                plans.push((
+                    column,
+                    plan(
+                        &annotation_ids_sql(column),
+                        rusqlite::params!["ann", "song", value, value],
+                    )?,
+                ));
+                for desc in [false, true] {
+                    plans.push((
+                        column,
+                        plan(
+                            &annotation_group_ids_sql(column, desc, false),
+                            rusqlite::params!["ann", "song", value, 1000i64],
+                        )?,
+                    ));
+                    plans.push((
+                        column,
+                        plan(
+                            &annotation_group_ids_sql(column, desc, true),
+                            rusqlite::params!["ann", "song", value, "a1", 1000i64],
+                        )?,
+                    ));
+                }
+            }
+            Ok(plans)
+        })
+        .await
+        .expect("plans");
+    assert_eq!(plans.len(), 20, "five plans for each of the four columns");
+    for (column, plan) in plans {
+        assert!(plan.contains(column.index()), "{column:?}: {plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{column:?}: {plan}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn octo_in_set_reads_the_sets_of_its_own_read() {
     let dir = tempfile::tempdir().expect("tempdir");
     let library = Store::open_with(

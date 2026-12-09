@@ -202,7 +202,7 @@ async fn one_snapshot_serves_the_page_and_the_count_when_a_rating_moves_mid_requ
         OWNER,
         ItemType::Song,
         (0..5)
-            .map(|i| ann(&format!("m{i:02}"), 3, 0, false, None))
+            .map(|i| ann(&format!("m{i:02}"), if i == 0 { 4 } else { 3 }, 0, false, None))
             .collect(),
     )
     .await;
@@ -254,9 +254,10 @@ async fn one_snapshot_serves_the_page_and_the_count_when_a_rating_moves_mid_requ
         5,
         "the pages and the count read the same snapshot: {served:?}"
     );
-    assert!(
-        served.contains(&"m00".to_string()),
-        "the row the snapshot holds as rated is served"
+    assert_eq!(
+        served.first().map(String::as_str),
+        Some("m00"),
+        "the rating group only the snapshot holds leads the list"
     );
     // The next request reads the moved rating: the count over the older snapshot was kept
     // under that snapshot's version, so it does not answer for the new one.

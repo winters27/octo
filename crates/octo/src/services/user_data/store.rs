@@ -3628,10 +3628,9 @@ pub(crate) fn annotation_groups_sql(column: AnnColumn, desc: bool, after: Option
 /// One person's annotated items with a column value from `?3` to `?4`.
 pub(crate) fn annotation_ids_sql(column: AnnColumn) -> String {
     let col = column.column();
-    let index = column.index();
     let annotated = column.annotated();
     format!(
-        "SELECT {col}, item_id FROM annotation INDEXED BY {index}
+        "SELECT {col}, item_id FROM annotation
          WHERE username = ?1 AND item_type = ?2 AND {annotated} AND {col} BETWEEN ?3 AND ?4
          ORDER BY {col} ASC, item_id ASC"
     )
@@ -3640,18 +3639,17 @@ pub(crate) fn annotation_ids_sql(column: AnnColumn) -> String {
 /// One person's items with one column value (`?3`) by id; with `has_after`, past id `?4`.
 pub(crate) fn annotation_group_ids_sql(column: AnnColumn, desc: bool, has_after: bool) -> String {
     let col = column.column();
-    let index = column.index();
     let dir = if desc { "DESC" } else { "ASC" };
     if has_after {
         let cmp = if desc { "<" } else { ">" };
         format!(
-            "SELECT item_id FROM annotation INDEXED BY {index}
+            "SELECT item_id FROM annotation
              WHERE username = ?1 AND item_type = ?2 AND {col} = ?3 AND item_id {cmp} ?4
              ORDER BY item_id {dir} LIMIT ?5"
         )
     } else {
         format!(
-            "SELECT item_id FROM annotation INDEXED BY {index}
+            "SELECT item_id FROM annotation
              WHERE username = ?1 AND item_type = ?2 AND {col} = ?3
              ORDER BY item_id {dir} LIMIT ?4"
         )

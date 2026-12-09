@@ -539,6 +539,76 @@ test('smart builder words and limits', () => {
   assert.equal(Core.isEditableRule({ field: 'futurefield', op: 'is', value: 1 }, true), false);
 });
 
+async function smartBuilderSaves(draft, act) {
+  if (!sandbox.window.OctoManageSmart) vm.runInContext(read('../manage-smart.js'), sandbox);
+  const controls = {
+    '[data-m-limit-on]': { checked: false },
+    '[data-m-limit-unit]': { value: 'songs' },
+    '[data-m-limit-amount]': { value: '' },
+  };
+  const on = {};
+  const sheet = {
+    className: '',
+    innerHTML: '',
+    addEventListener: (type, fn) => { on[type] = fn; },
+    querySelector: sel => controls[sel] || null,
+    querySelectorAll: () => [],
+    remove() {},
+    contains: () => false,
+  };
+  const sent = [];
+  const builder = sandbox.window.OctoManageSmart.createSmartBuilder({
+    doc: { activeElement: null, createElement: () => sheet, contains: () => false },
+    win: {},
+    api: {
+      getSmart: async () => ({}),
+      previewSmart: async () => ({ items: [], total: 0, plays: 0 }),
+      saveSmart: async params => { sent.push(plain(params)); return {}; },
+      deleteSmart: async () => {},
+    },
+    host: { appendChild() {} },
+    esc: v => String(v ?? ''),
+    toast() {},
+    isAdmin: () => true,
+    playlists: () => [],
+    confirmAsk: async () => 'save',
+    timers: { setTimeout: () => 0, clearTimeout() {} },
+  });
+  await builder.open({ draft });
+  on.input({ target: { dataset: { mSmartName: '' }, value: 'Since 2015' } });
+  act(controls, on);
+  assert.equal(await builder.close(), true, 'the builder saves');
+  assert.equal(sent.length, 1, 'one save');
+  return sent[0].rules;
+}
+
+test('the smart builder saves the limit its Limit to controls show', async () => {
+  const base = { matchMode: 'all', rules: [{ field: 'year', op: 'gt', value: 2014 }], sort: [{ field: 'title', order: 'asc' }] };
+
+  const off = await smartBuilderSaves({ ...base, limit: 50 }, (controls, on) => {
+    controls['[data-m-limit-on]'].checked = false;
+    controls['[data-m-limit-amount]'].value = '50';
+    on.change({ target: { dataset: { mLimitOn: '' } } });
+  });
+  deepEqual(off, base, 'unchecking Limit to sends neither limit nor limitPercent');
+
+  const songs = await smartBuilderSaves(base, (controls, on) => {
+    controls['[data-m-limit-on]'].checked = true;
+    on.change({ target: { dataset: { mLimitOn: '' } } });
+    controls['[data-m-limit-amount]'].value = '500';
+    on.input({ target: { dataset: { mLimitAmount: '' }, value: '500' } });
+  });
+  deepEqual(songs, { ...base, limit: 500 }, 'checking it with 500 sends limit 500');
+
+  const percent = await smartBuilderSaves({ ...base, limit: 500 }, (controls, on) => {
+    controls['[data-m-limit-on]'].checked = true;
+    controls['[data-m-limit-unit]'].value = 'percent';
+    controls['[data-m-limit-amount]'].value = '30';
+    on.change({ target: { dataset: { mLimitUnit: '' } } });
+  });
+  deepEqual(percent, { ...base, limitPercent: 30 }, 'percent mode sends limitPercent and no limit');
+});
+
 test('errorWords keeps server words and names network trouble plainly', () => {
   const server = new Error('Only an admin can change the library.');
   server.code = 50;
@@ -577,7 +647,6 @@ test('the builder sends no limit once Limit to is off, the payload the server te
   assert.equal('limit' in sent, false, 'an empty amount is no limit');
 
   const builder = read('../manage-smart.js');
-  assert.match(builder, /function applyLimit\(on, unit, amount\) \{\n\s+core\.setSmartLimit\(s\.rules, on, unit, amount\);\n\s+\}/);
   assert.match(builder, /const params = \{ name, rules: s\.rules \};/, 'save sends the rules as they are');
   assert.match(builder, /api\.previewSmart\(\{ rules: s\.rules \}/, 'the preview sends the same rules');
   assert.match(builder, /core\.smartCountLine\(s\.total, s\.plays\)/);
