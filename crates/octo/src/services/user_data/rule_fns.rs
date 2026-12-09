@@ -113,14 +113,15 @@ impl Drop for SetScope {
     }
 }
 
-/// Registers `octo_fold`, `octo_ann` and `octo_in_set` on a library connection: top-level SQL
-/// only, never in a view, trigger or index.
+/// Registers `octo_fold`, `octo_ann`, `octo_in_set` and `octo_shuffle` on a library connection:
+/// top-level SQL only, never in a view, trigger or index.
 pub fn reader_init(conn: &Connection) -> rusqlite::Result<()> {
     let flags =
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_DIRECTONLY;
     conn.create_scalar_function("octo_fold", 1, flags, fold)?;
     conn.create_scalar_function("octo_ann", 3, flags, ann)?;
-    conn.create_scalar_function("octo_in_set", 2, flags, in_set)
+    conn.create_scalar_function("octo_in_set", 2, flags, in_set)?;
+    conn.create_scalar_function("octo_shuffle", 2, flags, shuffle)
 }
 
 /// The options the library database opens with: the rule functions on every reader.
@@ -194,4 +195,25 @@ fn in_set(ctx: &Context<'_>) -> rusqlite::Result<i64> {
         };
         Ok(i64::from(id.is_some_and(|id| set.contains(&id))))
     })
+}
+
+/// A row's place in the random order of `seed`: the row and the seed mixed through the
+/// SplitMix64 finalizer, so each seed orders the rows independently of every other seed.
+/// The key is never negative.
+pub fn shuffle_key(row: i64, seed: u32) -> i64 {
+    let mut x = (row as u64) ^ (u64::from(seed) << 32);
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    (x >> 1) as i64
+}
+
+/// `octo_shuffle(row, seed)`: [`shuffle_key`] of the row for the seed.
+fn shuffle(ctx: &Context<'_>) -> rusqlite::Result<i64> {
+    let row: i64 = ctx.get(0)?;
+    let seed: i64 = ctx.get(1)?;
+    let seed = u32::try_from(seed)
+        .map_err(|_| rusqlite::Error::UserFunctionError(format!("octo_shuffle has no seed {seed}").into()))?;
+    Ok(shuffle_key(row, seed))
 }
