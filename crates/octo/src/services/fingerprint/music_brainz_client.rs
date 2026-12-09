@@ -2643,6 +2643,9 @@ fn lucene_phrase(text: &str) -> String {
     text.trim().replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+#[path = "music_brainz_wanted.rs"]
+pub mod wanted;
+
 #[cfg(test)]
 #[path = "music_brainz_client_tests.rs"]
 pub(crate) mod tests;
