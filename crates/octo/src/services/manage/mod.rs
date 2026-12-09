@@ -103,3 +103,7 @@ pub mod wanted;
 pub(crate) mod wanted_fake;
 #[cfg(test)]
 mod wanted_tests;
+
+pub mod release_worker;
+#[cfg(test)]
+mod release_worker_tests;
