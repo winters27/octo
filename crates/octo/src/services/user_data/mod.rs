@@ -6,6 +6,7 @@ pub mod now_playing;
 pub mod rule_fns;
 pub mod smart;
 pub mod store;
+pub mod wanted_store;
 
 #[cfg(test)]
 mod tests;
@@ -32,6 +33,10 @@ pub use store::{
     UserDataStore, format_utc,
 };
 
+/// Leaves the album holds a removed person's release requests kept, as
+/// `(username, [(provider, external id)])`.
+pub type LeaveHolds = Arc<dyn Fn(&str, &[(String, String)]) + Send + Sync>;
+
 /// Coordinates `userdata.db` and the ephemeral in-memory [`NowPlayingRegistry`].
 pub struct UserDataService {
     store: UserDataStore,
@@ -39,6 +44,7 @@ pub struct UserDataService {
     clock: Clock,
     /// One snapshot per person, kept while that person's annotation version holds.
     ann_caches: parking_lot::Mutex<HashMap<String, (AnnotationVersion, Arc<rule_fns::AnnCache>)>>,
+    leave_holds: std::sync::OnceLock<LeaveHolds>,
 }
 
 impl UserDataService {
@@ -50,6 +56,7 @@ impl UserDataService {
             now_playing: NowPlayingRegistry::new(),
             clock,
             ann_caches: parking_lot::Mutex::new(HashMap::new()),
+            leave_holds: std::sync::OnceLock::new(),
         })
     }
 
@@ -423,7 +430,34 @@ impl UserDataService {
     /// Permanently removes all private records in `userdata.db` belonging to a deleted username.
     pub async fn purge_user(&self, username: &str) -> Result<(), UserDataError> {
         self.now_playing.clear_user(username);
-        self.store.purge_user(username).await
+        let held = self.wanted_holds_of(username).await?;
+        self.store.purge_user(username).await?;
+        if !held.is_empty()
+            && let Some(leave) = self.leave_holds.get()
+        {
+            leave(username.trim(), &held);
+        }
+        Ok(())
+    }
+
+    /// Sets what leaves a removed person's album holds (once; later calls are ignored).
+    pub fn set_leave_holds(&self, hook: LeaveHolds) {
+        let _ = self.leave_holds.set(hook);
+    }
+
+    /// The albums `username`'s release requests hold, read before their rows go. Only an open store
+    /// is read: `userdata.db` opens at start in both modes, and a store never opened holds nothing.
+    async fn wanted_holds_of(&self, username: &str) -> Result<Vec<(String, String)>, UserDataError> {
+        let username = username.trim().to_string();
+        let Some(store) = self.store.live_store() else {
+            return Ok(Vec::new());
+        };
+        if username.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(store
+            .read(move |conn| wanted_store::held_keys(conn, &username))
+            .await?)
     }
 
     pub async fn increment_share_visit(&self, id: &str) -> Result<(), UserDataError> {

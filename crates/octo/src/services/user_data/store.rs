@@ -197,10 +197,14 @@ const MIGRATIONS: &[Migration] = &[
         ) STRICT;
     ",
     },
+    Migration {
+        to_version: 4,
+        sql: super::wanted_store::WANTED_V4_SQL,
+    },
 ];
 
 pub const USERDATA_SCHEMA: Schema = Schema {
-    version: 3,
+    version: 4,
     min_reader_version: 1,
     migrations: MIGRATIONS,
 };
@@ -2426,6 +2430,7 @@ impl UserDataStore {
                 tx.execute("DELETE FROM share WHERE owner = ?1", [&username])?;
                 tx.execute("DELETE FROM player_cap WHERE username = ?1", [&username])?;
                 tx.execute("DELETE FROM pending_favorite WHERE username = ?1", [&username])?;
+                super::wanted_store::purge(tx, &username)?;
                 Ok(())
             })
             .await?;

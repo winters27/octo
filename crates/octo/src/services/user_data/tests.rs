@@ -512,7 +512,9 @@ async fn v3_adds_the_indexes_and_carry_log() {
     ] {
         assert!(names.iter().any(|n| n == name), "{name} is missing");
     }
-    assert_eq!(USERDATA_SCHEMA.version, 3);
+    const {
+        assert!(USERDATA_SCHEMA.version >= 3, "v3 is in place; later versions add to it");
+    }
 }
 
 #[tokio::test]
