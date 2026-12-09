@@ -407,6 +407,35 @@ test('Keep both is a mark with Undo', async () => {
   t.cleanup();
 });
 
+test('leaving the page ends an Undo offer at once, before the view is torn down', async () => {
+  const set = [];
+  const cleared = [];
+  sandbox.window.setTimeout = (fn, ms) => {
+    const id = setTimeout(fn, ms);
+    set.push(id);
+    return id;
+  };
+  sandbox.window.clearTimeout = id => {
+    cleared.push(id);
+    clearTimeout(id);
+  };
+  try {
+    const t = await loaded({ name: 'attention' }, list([ITEM]));
+    fix(t, 'dismiss');
+    await flush();
+    t.posts[0].d.resolve({ attentionAction: { done: true, words: 'Marked as fine.', state: 'fixed' } });
+    await flush();
+    assert.equal(set.length, 1, 'the Undo offer runs on one timer');
+    t.ctl.abort();
+    assert.equal(cleared.length, 1, 'the abort itself ends the timer');
+    assert.equal(cleared[0], set[0]);
+    t.cleanup();
+  } finally {
+    delete sandbox.window.setTimeout;
+    delete sandbox.window.clearTimeout;
+  }
+});
+
 test('Show more answered after a Refresh changes nothing, and a Refresh drops old Undo offers', async () => {
   const answer = list([ITEM]);
   answer.attention.next = '0|song:s1';

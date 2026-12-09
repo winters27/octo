@@ -139,7 +139,7 @@ test('the shell cache holds every library file and moved to a new name', () => {
 test('every icon the library tools draw is in the sprite', () => {
   const have = new Set([...indexHtml.matchAll(/<symbol id="(pi-[a-z-]+)"/g)].map(m => m[1]));
   const used = new Set();
-  for (const name of manageFiles) {
+  for (const name of [...manageFiles, 'manage-attention.js']) {
     for (const m of read(name).matchAll(/['"#](pi-[a-z][a-z-]*[a-z])['"]/g)) used.add(m[1]);
   }
   assert.ok(used.size > 10);
