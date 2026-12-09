@@ -152,11 +152,31 @@ function signInGate(opts = {}) {
 // The admin user this browser is signed in as; null with the recovery code, which is nobody's.
 let signedInAs = null;
 
+// The mode this server started in, from the session and the status; null until one answers.
+let startupMode = null;
+// Where the web player is, as the server names it; on the dashboard's own port, the main port's.
+let managePlayerUrl = '/player/';
+
+// Whether a pane's per-item list lives in the web player (Octo mode).
+function manageHidden(section) {
+  return !!window.OctoServerMode?.manageHides?.(startupMode, section);
+}
+
+// Opens the web player at one of its views, in a new tab.
+function openPlayerAt(route) {
+  const href = window.OctoServerMode?.managePlayerHref?.(managePlayerUrl, route) || `/player/${route}`;
+  window.open(href, '_blank', 'noopener');
+}
+
 // Asked once at load: already signed in, sign-in switched off, or the sign-in screen first.
 async function ensureSignedIn() {
   let body = {};
   try { body = await (await fetch('/api/admin/browse/session', { credentials: 'same-origin' })).json(); } catch { }
   syncServerModeCopy(body.serverMode);
+  startupMode = typeof body.startupMode === 'string' ? body.startupMode : null;
+  if (typeof body.playerUrl === 'string' && body.playerUrl) managePlayerUrl = body.playerUrl;
+  window.OctoServerMode?.applyManagePanes?.(document, startupMode);
+  window.OctoServerMode?.applyManageLinks?.(document, managePlayerUrl);
   document.getElementById('signin-off-banner').hidden = !body.signInOff;
   if (body.signedIn) { showSignedIn(body.user, body.recovery); return; }
   if (body.signInOff) return;
@@ -263,6 +283,7 @@ function activateTab(name, { focus = false } = {}) {
   if (name === 'backup' && typeof loadBackup === 'function') loadBackup();
   else if (typeof backupController !== 'undefined') backupController?.syncGlobalBanner();
   if (name === 'users' && typeof loadUsers === 'function') loadUsers();
+  if (name === 'users' && typeof loadUsersCaps === 'function') loadUsersCaps();
   if (name === 'smartplaylists' && typeof loadSmartPlaylists === 'function') loadSmartPlaylists();
   if (name === 'subsonic' && typeof ensureMigrationController === 'function') ensureMigrationController()?.hub?.refresh?.();
   if (name === 'soulseek' && typeof loadSharing === 'function') loadSharing();
@@ -419,7 +440,8 @@ function activityCardHtml(item) {
       ? '<div class="act-bar indeterminate" aria-hidden="true"><span></span></div>'
       : `<div class="act-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(fraction * 100)}"><span style="width:${(fraction * 100).toFixed(1)}%"></span></div>`;
   const pct = running && fraction !== null ? `<span class="act-pct">${Math.round(fraction * 100)}%</span>` : '';
-  return `<button type="button" class="act-body" data-act-open="${escapeHtml(item.page)}" aria-label="${escapeHtml(item.title)}. Open its page.">
+  const opensPlayer = !!window.OctoServerMode?.activityPlayerRoute?.(startupMode, item.page);
+  return `<button type="button" class="act-body" data-act-open="${escapeHtml(item.page)}" aria-label="${escapeHtml(item.title)}. ${opensPlayer ? 'Open it in the web player.' : 'Open its page.'}">
       <span class="act-mark">${mark}</span>
       <span class="act-text"><span class="act-title">${escapeHtml(item.title)}</span><span class="act-line">${escapeHtml(activityLine(item))}</span></span>
       ${pct}
@@ -539,6 +561,12 @@ activityCards?.addEventListener('click', e => {
     return;
   }
   const page = e.target.closest('[data-act-open]')?.dataset.actOpen;
+  const playerRoute = page ? window.OctoServerMode?.activityPlayerRoute?.(startupMode, page) : null;
+  if (playerRoute) {
+    openPlayerAt(playerRoute);
+    activityRemove(card.dataset.actKey);
+    return;
+  }
   if (page && document.querySelector(`section[data-pane="${page}"]`)) {
     openTab(page);
     activityRemove(card.dataset.actKey);
@@ -667,6 +695,13 @@ async function refreshStatus() {
     }
 
     lastStatus = data;
+    if (typeof data.startupMode === 'string' && data.startupMode !== startupMode) {
+      startupMode = data.startupMode;
+      window.OctoServerMode?.applyManagePanes?.(document, startupMode);
+    }
+    if (typeof data.playerUrl === 'string' && data.playerUrl) managePlayerUrl = data.playerUrl;
+    window.OctoServerMode?.applyManageLinks?.(document, managePlayerUrl);
+    if (typeof renderRestartPending === 'function') renderRestartPending();
     if (data.serverMode) {
       syncServerModeCopy(data.serverMode);
       window.OctoServerMode?.applyStatusMode(document, data.serverMode);
@@ -1308,13 +1343,31 @@ function settingLabel(configKey) {
 function renderRestartPending() {
   const banner = document.getElementById('restart-pending');
   const restartButton = document.getElementById('restart-btn');
-  const pending = currentSettings?._meta?.RestartPending ?? [];
-  restartButton?.classList.toggle('needs-restart', pending.length > 0);
+  // Once the status names the running mode, a saved mode that differs is said in words, not
+  // listed as a setting.
+  const running = typeof lastStatus?.startupMode === 'string' ? lastStatus.startupMode.toLowerCase() : '';
+  // The settings are read again after every save, so the saved mode decides at once; the status's
+  // own words stand only while the settings name no mode.
+  const saved = typeof currentSettings?.Server?.Mode === 'string' ? currentSettings.Server.Mode.toLowerCase() : '';
+  const waitWords = {
+    octo: "Restart to finish moving to Octo's own library.",
+    navidrome: 'Restart to finish moving back to Navidrome.',
+  };
+  let modeWords = typeof lastStatus?.pendingMode === 'string' ? lastStatus.pendingMode : '';
+  if (running && saved) modeWords = saved === running ? '' : (waitWords[saved] ?? '');
+  const pending = (currentSettings?._meta?.RestartPending ?? [])
+    .filter(key => !(running && key === 'Server:Mode'));
+  const waiting = pending.length > 0 || Boolean(modeWords);
+  restartButton?.classList.toggle('needs-restart', waiting);
   if (!banner) return;
-  banner.hidden = pending.length === 0;
-  if (!pending.length) return;
+  banner.hidden = !waiting;
+  if (!waiting) return;
   const labels = [...new Set(pending.map(settingLabel))];
-  banner.innerHTML = `<span><strong>Restart Octo to apply:</strong> ${esc(labels.join(', '))}.</span>
+  const lead = modeWords ? `<strong>${esc(modeWords)}</strong>` : '';
+  const rest = labels.length
+    ? `<strong>${modeWords ? 'Also waiting on a restart:' : 'Restart Octo to apply:'}</strong> ${esc(labels.join(', '))}.`
+    : '';
+  banner.innerHTML = `<span>${[lead, rest].filter(Boolean).join(' ')}</span>
     <button type="button" class="btn btn-ghost" id="restart-pending-now">Restart now</button>`;
   document.getElementById('restart-pending-now')
     ?.addEventListener('click', () => document.getElementById('restart-btn')?.click());
@@ -1626,6 +1679,8 @@ document.querySelectorAll('form[data-section]').forEach(form => {
       }
       // The Status page's downloads card follows the Verify card's switch and key.
       if (form.dataset.section === 'soulseek-verify') refreshStatus();
+      // The status names the mode this server runs in and the mode waiting on a restart.
+      if (form.dataset.section === 'server-mode') refreshStatus();
       form.querySelector('.form-actions')?.classList.remove('dirty');
       // A saved admin password is only ever shown as the placeholder; the typed value should
       // not stay in the page after it has been saved.
@@ -7810,6 +7865,7 @@ function trashLeft(goneAt) {
 }
 
 async function loadTrash() {
+  if (manageHidden('trash')) return;
   const list = findEl('trash-list');
   const summary = findEl('trash-summary');
   if (!list) return;
@@ -9203,6 +9259,7 @@ async function lossyFetch(path, options = {}) {
 }
 
 async function loadLossy(refresh = false) {
+  if (manageHidden('lossy')) return loadUpgrades();
   const list = document.getElementById('lossy-list');
   if (!list) return;
   list.innerHTML = stateBlock('loading', 'Reading your library…');
@@ -9371,7 +9428,9 @@ function renderLossy() {
   const visible = lossyVisible();
   const view = lossy.view;
   const youTube = lossy.rows.filter(row => row.fromYouTube).length;
-  const parts = [`${lossy.rows.length} songs are not lossless${youTube ? `, ${youTube} of them from YouTube` : ''}.`];
+  const parts = manageHidden('lossy')
+    ? []
+    : [`${lossy.rows.length} songs are not lossless${youTube ? `, ${youTube} of them from YouTube` : ''}.`];
   const jobs = view?.jobs || [];
   const count = state => jobs.filter(job => job.state === state).length;
   const tally = [
@@ -9386,7 +9445,7 @@ function renderLossy() {
   const plan = view?.plan || ['Soulseek'];
   if (view?.soulseek?.warning && plan.includes('Soulseek'))
     parts.push(plan.includes('Lidarr') ? `${view.soulseek.detail} Lidarr is asked alone until it is back.` : view.soulseek.detail);
-  document.getElementById('lossy-status').textContent = parts.join(' ');
+  document.getElementById('lossy-status').textContent = parts.join(' ') || 'No better copies are being fetched right now.';
 
   const closed = lossyGateClosed();
   const gate = document.getElementById('lossy-gate');
@@ -11077,6 +11136,7 @@ const healthPlural = (n, one, many = `${one}s`) => `${(n ?? 0).toLocaleString()}
 const healthSong = id => healthReport?.songs?.[id] ?? { id, title: id };
 
 async function loadHealth({ fresh = false } = {}) {
+  if (manageHidden('health')) return;
   const body = document.getElementById('health-body');
   if (!body || healthLoading) return;
   healthLoading = true;
@@ -11968,6 +12028,10 @@ document.getElementById('health-undo')?.addEventListener('click', async event =>
   followHealthRun(data.run, 0);
 });
 document.getElementById('health-trash-link')?.addEventListener('click', () => {
+  if (manageHidden('trash')) {
+    openPlayerAt('#/trash');
+    return;
+  }
   openTab('libraryactions');
   const trash = document.getElementById('trash-section');
   if (trash) setTimeout(() => trash.scrollIntoView({ block: 'start' }), 0);
@@ -12425,7 +12489,14 @@ function ensureSmartPlaylistsController() {
 }
 
 async function loadSmartPlaylists() {
+  if (manageHidden('smartplaylists')) return undefined;
   return ensureSmartPlaylistsController()?.refresh();
+}
+
+// In Octo mode the player caps sit on the Users pane and load with it.
+async function loadUsersCaps() {
+  if (!manageHidden('smartplaylists')) return undefined;
+  return ensureSmartPlaylistsController()?.refreshCaps();
 }
 
 function syncServerModeSettings() {
@@ -12434,6 +12505,22 @@ function syncServerModeSettings() {
   window.OctoServerMode?.applyMusicServerPane(document, mode);
 }
 document.getElementById('f-server-mode')?.addEventListener('change', syncServerModeSettings);
+
+// A move switched the saved mode on the server. The page's copy of the settings takes the new mode
+// at once, then the settings and the status are read again, so the restart banner names the mode
+// now rather than at the next status check.
+async function refreshAfterModeSwitch(mode) {
+  if (currentSettings?.Server) currentSettings.Server.Mode = mode;
+  renderRestartPending();
+  try {
+    const r = await api('/api/admin/settings', { cache: 'no-store' });
+    if (r.ok) currentSettings = await r.json();
+  } catch {
+    // The mode set above stands until the next read.
+  }
+  renderRestartPending();
+  await refreshStatus();
+}
 
 let migrationController = null;
 function ensureMigrationController() {
@@ -12449,6 +12536,7 @@ function ensureMigrationController() {
         select.dispatchEvent(new Event('change', { bubbles: true }));
       }
       syncServerModeSettings();
+      refreshAfterModeSwitch(mode);
       if (typeof showRestart === 'function') showRestart();
     },
   });
