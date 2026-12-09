@@ -62,6 +62,8 @@ use crate::services::gate::{
 use crate::services::i_download_service::IDownloadService;
 use crate::services::i_music_metadata_service::IMusicMetadataService;
 use crate::services::imports::trickle_worker::{TrickleCheckLater, WAITING_FOR_ANSWER};
+use crate::services::common::base_download_service::{PERSON_OWNED, PersonOwned};
+use crate::services::library::heart_ownership::{AlbumHeartCheck, PersonAlbum};
 use crate::services::library::{HeartOwnership, OwnedCopy};
 use crate::services::lidarr::{ILidarrHeartAcquisitionService, LidarrWaits, NOT_BROUGHT_YET, StillFetched};
 use crate::services::prefetch::heard_samples::STUCK_ROUNDS;
@@ -740,6 +742,29 @@ pub(crate) enum StartPhase {
     Members,
 }
 
+/// What an album chain found before its sources.
+enum AlbumKept {
+    /// Every song is the person's: favorited, nothing downloads.
+    Yours,
+    /// Only the person's own sign-in can say and it has not: nothing downloads, the heart parks.
+    Held,
+    /// The sources run; the songs the person's own sign-in found, when it was asked, are left out
+    /// of the album walk.
+    Fetch(Option<PersonOwned>),
+}
+
+/// What starting a held album heart again did ([`HeartAcquisitionCoordinator::start_held_album`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldStart {
+    /// A chain started, and it takes the answer.
+    Started,
+    /// The heart's chain still runs, or the heart is not parked yet: a later call asks again.
+    NotYet,
+    /// Nothing will take an answer: the heart was taken back, or its person may not have music
+    /// fetched now.
+    Gone,
+}
+
 /// What the saved hearts say of a person's place in a hold of an album.
 enum HeartOf {
     /// Their heart is saved.
@@ -1217,6 +1242,51 @@ impl HeartAcquisitionCoordinator {
             store.remove(number);
             self.hearts_parked.lock().remove(&number);
         }
+    }
+
+    /// `user`'s own sign-in answered for their held heart of the album: its chain runs again and
+    /// takes that answer. A parked saved heart starts; an unsaved one (the album that follows
+    /// hearted songs) is hearted again for them. Started only when a chain started; a saved heart
+    /// not parked (its chain still runs) is NotYet, so the settle keeps it held.
+    pub(crate) fn start_held_album(self: &Arc<Self>, user: &str, provider: &str, album_id: &str, saved: bool) -> HeldStart {
+        let HeartTarget::Library(target) = self.target_for(user) else {
+            return HeldStart::Gone;
+        };
+        if !saved {
+            self.begin_album(provider, album_id, Some(user));
+            self.queue_album_for(provider, album_id, Some(user), target);
+            return HeldStart::Started;
+        }
+        let Some(store) = self.hearts() else {
+            return HeldStart::Gone;
+        };
+        let hearts = store.of_person_album(user, provider, album_id);
+        if hearts.is_empty() {
+            return HeldStart::Gone;
+        }
+        let parked = hearts
+            .iter()
+            .find(|heart| self.hearts_parked.lock().contains(&heart.number));
+        match parked {
+            Some(heart) if self.start_heart(heart) => HeldStart::Started,
+            _ => HeldStart::NotYet,
+        }
+    }
+
+    /// [`Self::queue_album_for`] for an album Wanted found missing for `user`. Where only the
+    /// person's own sign-in can say, the chain takes that answer and fetches, rather than holding
+    /// the heart for their next call.
+    pub fn queue_missing_album_for(
+        self: &Arc<Self>,
+        provider: &str,
+        album_external_id: &str,
+        user: &str,
+        target: AcquisitionTarget,
+    ) {
+        if let Some(person) = self.extras.owned.as_ref().and_then(|owned| owned.person_albums()) {
+            person.note(user, provider, album_external_id, PersonAlbum::Missing);
+        }
+        self.queue_album_for(provider, album_external_id, Some(user), target);
     }
 
     /// Starts the chain of `heart` unless a hold of its album wakes it later or the person already
@@ -8485,13 +8555,25 @@ impl HeartAcquisitionCoordinator {
     ) -> anyhow::Result<()> {
         // A saved heart that waited out an outage before a restart keeps its first deadline.
         let held_since_utc = held_since_utc.or_else(|| run.outage_since());
-        if self
+        let person_owned = match self
             .album_already_yours(provider, album_external_id, requested_by)
             .await
         {
-            self.album_whole(run);
-            return Ok(());
-        }
+            AlbumKept::Yours => {
+                self.album_whole(run);
+                return Ok(());
+            }
+            // Nothing downloads: the saved heart parks (the run is not whole), then the heart is
+            // held for the person (`album_run_over`), and their next signed-in call starts it again
+            // with their answer (`start_held_album`).
+            AlbumKept::Held => {
+                if let Some(user) = requested_by {
+                    run.hold_for_person(user.trim());
+                }
+                return Ok(());
+            }
+            AlbumKept::Fetch(person_owned) => person_owned,
+        };
         // The album's gate is built before any source runs and held for the whole chain, so every
         // source's check point files each track by its own sound.
         let user = requested_by.map(str::trim).filter(|user| !user.is_empty());
@@ -8587,17 +8669,19 @@ impl HeartAcquisitionCoordinator {
                     return Ok(());
                 }
                 let mut failure = None;
-                let walked = self
-                    .direct_downloads
-                    .download_album_with_source(
-                        provider,
-                        album_external_id,
-                        to_direct_source(step),
-                        !is_last,
-                        run.stop(),
-                        requested_by.map(|r| vec![r.to_string()]),
-                    )
-                    .await;
+                let walk = self.direct_downloads.download_album_with_source(
+                    provider,
+                    album_external_id,
+                    to_direct_source(step),
+                    !is_last,
+                    run.stop(),
+                    requested_by.map(|r| vec![r.to_string()]),
+                );
+                // The songs the person's own sign-in found stay out of the walk (`PERSON_OWNED`).
+                let walked = match &person_owned {
+                    Some(owned) => PERSON_OWNED.scope(Arc::clone(owned), walk).await,
+                    None => walk.await,
+                };
                 // The tracks the walk held wait as held album tracks; the next walk leaves them.
                 if let Some(user) = user {
                     self.file_album_holds(provider, album_external_id, user, origin);
@@ -8798,18 +8882,24 @@ impl HeartAcquisitionCoordinator {
 
     /// An album heart where every song is already in the library: each is favorited
     /// through its row, and so the album too. One missing song and the album goes down the chain,
-    /// where the songs already there are skipped as before.
+    /// where the songs already there are skipped as before. Where only the person's own sign-in can
+    /// say and it has not, the heart is held ([`HeartOwnership::check_album_heart`]).
     async fn album_already_yours(
         &self,
         provider: &str,
         album_external_id: &str,
         requested_by: Option<&str>,
-    ) -> bool {
+    ) -> AlbumKept {
         let Some(owned) = &self.extras.owned else {
-            return false;
+            return AlbumKept::Fetch(None);
         };
-        let Some((album, songs)) = owned.find_whole_album(provider, album_external_id).await else {
-            return false;
+        let (album, songs) = match owned
+            .check_album_heart(provider, album_external_id, requested_by)
+            .await
+        {
+            AlbumHeartCheck::Yours(album, songs) => (album, songs),
+            AlbumHeartCheck::Fetch(person_owned) => return AlbumKept::Fetch(person_owned),
+            AlbumHeartCheck::Held => return AlbumKept::Held,
         };
         let tracked: Vec<&(octo_core::models::domain::Song, OwnedCopy)> = songs
             .iter()
@@ -8856,7 +8946,7 @@ impl HeartAcquisitionCoordinator {
                 String::new()
             }
         );
-        true
+        AlbumKept::Yours
     }
 
     /// Close a row on the library's copy: by its Navidrome id when known, which is

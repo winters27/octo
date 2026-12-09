@@ -1,5 +1,6 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use async_trait::async_trait;
 use octo_core::fingerprint::name_check;
 use octo_core::models::domain::{Album, Song};
 use octo_core::settings::SettingsStore;
@@ -7,8 +8,53 @@ use octo_core::settings::SettingsStore;
 use super::upgrade_queue::{UpgradeAsk, UpgradeQueue};
 use super::upgrade_sources::UpgradeSources;
 use super::{LibraryOwnership, OwnedCopy};
+use crate::services::common::base_download_service::PersonOwned;
 use crate::services::family::LibraryScope;
 use crate::services::i_music_metadata_service::IMusicMetadataService;
+
+/// What a person's own Navidrome sign-in said of an album they hearted.
+pub enum PersonAlbum {
+    /// Every song is in a library they can see, with the copy Navidrome listed for them.
+    Whole(Album, Vec<(Song, OwnedCopy)>),
+    /// Some songs are in a library they can see (by catalog title key, with each one's Navidrome
+    /// id): the album chain fetches only the rest.
+    Partly(PersonOwned),
+    /// No song is there: the album chain fetches it all.
+    Missing,
+}
+
+/// What an album heart's chain does before any source runs.
+pub enum AlbumHeartCheck {
+    /// Every song is already the person's: favorited, nothing downloads.
+    Yours(Album, Vec<(Song, OwnedCopy)>),
+    /// The chain fetches what is missing. When the person's own sign-in was asked, its walk leaves
+    /// out exactly the songs it found (none for Missing) and skips nothing on the scan account's
+    /// view; None is the walk as it always was.
+    Fetch(Option<PersonOwned>),
+    /// Only the person's own sign-in can say and it has not answered: nothing downloads, and the
+    /// chain holds the heart for their next call when it is over.
+    Held,
+}
+
+/// Album hearts where only the hearting person's own sign-in can say whether the album is theirs
+/// (Navidrome mode with several music folders, or no scan sign-in). Without one, the library's own
+/// check always stands.
+#[async_trait]
+pub trait PersonAlbums: Send + Sync {
+    /// Whether only a person's own sign-in can say what is in their library now.
+    async fn only_the_person_can_say(&self) -> bool;
+    /// Keeps the answer `user`'s sign-in gave for their heart of the album, for its chain.
+    fn note(&self, user: &str, provider: &str, album_id: &str, answer: PersonAlbum);
+    /// The answer kept for the heart, taken once.
+    fn take(&self, user: &str, provider: &str, album_id: &str) -> Option<PersonAlbum>;
+    /// No answer: the heart waits for `user`'s next call, at the back of their line. `saved`: a
+    /// saved heart's chain ran it. Called once that chain is over and its heart parked.
+    fn hold(&self, user: &str, provider: &str, album_id: &str, saved: bool);
+    /// `user`'s held hearts, oldest first: (provider, album id, saved).
+    fn held_of(&self, user: &str) -> Vec<(String, String, bool)>;
+    /// The heart is no longer held.
+    fn release(&self, user: &str, provider: &str, album_id: &str);
+}
 
 /// Whether a hearted outside song, or every song of a hearted outside album, is already in the
 /// library. Asked before a heart goes anywhere: a song you have is favorited, never downloaded
@@ -21,6 +67,8 @@ pub struct HeartOwnership {
     /// Optional: without them nothing is queued for Better quality.
     upgrades: Option<Arc<UpgradeQueue>>,
     sources: Option<Arc<UpgradeSources>>,
+    /// Album hearts asked as their person; set once by Wanted's wiring.
+    person: OnceLock<Arc<dyn PersonAlbums>>,
 }
 
 impl HeartOwnership {
@@ -37,6 +85,41 @@ impl HeartOwnership {
             settings,
             upgrades,
             sources,
+            person: OnceLock::new(),
+        }
+    }
+
+    /// Album hearts asked as their person, from now on.
+    pub fn set_person_albums(&self, albums: Arc<dyn PersonAlbums>) {
+        let _ = self.person.set(albums);
+    }
+
+    pub fn person_albums(&self) -> Option<&Arc<dyn PersonAlbums>> {
+        self.person.get()
+    }
+
+    /// What an album heart's chain does first. Where only the person's own sign-in can say, the
+    /// answer their call gave decides (every song there: theirs; else fetch); with none the chain
+    /// holds the heart for their next call, never downloading blind. Elsewhere, or with nobody
+    /// named, the library's own check stands ([`Self::find_whole_album`]).
+    pub async fn check_album_heart(&self, provider: &str, album_id: &str, user: Option<&str>) -> AlbumHeartCheck {
+        if !self.settings.current().subsonic.skip_owned_songs {
+            return AlbumHeartCheck::Fetch(None);
+        }
+        if let (Some(person), Some(user)) = (self.person.get(), user.map(str::trim).filter(|u| !u.is_empty()))
+            && person.only_the_person_can_say().await
+        {
+            return match person.take(user, provider, album_id) {
+                Some(PersonAlbum::Whole(album, songs)) => AlbumHeartCheck::Yours(album, songs),
+                Some(PersonAlbum::Partly(owned)) => AlbumHeartCheck::Fetch(Some(owned)),
+                // Their own view stands for the walk too: nothing is skipped on the scan account's.
+                Some(PersonAlbum::Missing) => AlbumHeartCheck::Fetch(Some(PersonOwned::default())),
+                None => AlbumHeartCheck::Held,
+            };
+        }
+        match self.find_whole_album(provider, album_id).await {
+            Some((album, songs)) => AlbumHeartCheck::Yours(album, songs),
+            None => AlbumHeartCheck::Fetch(None),
         }
     }
 

@@ -418,8 +418,15 @@ pub fn settle_after_call(state: &AppState, user: &str, parameters: &Parameters, 
     };
     let (state, user) = (state.clone(), user.to_string());
     tokio::spawn(async move {
-        let settled = wanted_for(&state).settle_as_person(Arc::new(search)).await;
-        let refused = matches!(settled, Ok(PersonSettle { refused: true, .. }));
+        let search = Arc::new(search);
+        let settled = wanted_for(&state)
+            .settle_as_person(Arc::clone(&search) as Arc<dyn PersonSearch>)
+            .await;
+        let mut refused = matches!(settled, Ok(PersonSettle { refused: true, .. }));
+        // The same sign-in, refused for Wanted, is not tried again for the hearts.
+        if !refused {
+            refused = super::wanted_hearts::settle_hearts(&state, search.as_ref(), &user).await.refused;
+        }
         state.wanted_wake.person_asks.end_settle(&user, previous, refused);
         if let Err(error) = settled {
             warn!("Wanted could not settle held questions as the person: {error}");
@@ -713,10 +720,12 @@ impl WantedWorld for LiveWorld {
             state
                 .acquisition_tracker
                 .begin_album(provider, external_id, Some(user));
-            state.heart_acquisition_coordinator.queue_album_for(
+            // Wanted already found the album missing for them: the chain fetches it rather than
+            // holding the heart for their own sign-in.
+            state.heart_acquisition_coordinator.queue_missing_album_for(
                 provider,
                 external_id,
-                Some(user),
+                user,
                 AcquisitionTarget::Shared,
             );
         }
@@ -891,6 +900,7 @@ pub fn wire(state: &AppState, with_worker: bool) {
     if !with_worker {
         return;
     }
+    super::wanted_hearts::wire(state);
     let coordinator = Arc::clone(&state.heart_acquisition_coordinator);
     state
         .user_data

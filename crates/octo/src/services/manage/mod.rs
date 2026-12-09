@@ -115,3 +115,7 @@ mod wanted_live_tests;
 pub mod wanted_attention;
 #[cfg(test)]
 mod wanted_attention_tests;
+
+pub mod wanted_hearts;
+#[cfg(test)]
+mod wanted_hearts_tests;

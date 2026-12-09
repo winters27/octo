@@ -104,18 +104,42 @@ fn resolve_to_files(root: &std::path::Path) -> ResolveFn {
     })
 }
 
+/// The four songs most walks here take, each `(key, title, seconds)`.
+const NWTS: [(&str, &str, i32); 4] = [
+    ("t1", "Intro", 90),
+    ("t2", "Hold On", 200),
+    ("t3", "Started", 180),
+    ("t4", "Too Much", 260),
+];
+
+/// The same album with a fifth song.
+const NWTS_FIVE: [(&str, &str, i32); 5] = [
+    ("t1", "Intro", 90),
+    ("t2", "Hold On", 200),
+    ("t3", "Started", 180),
+    ("t4", "Too Much", 260),
+    ("t5", "Connect", 295),
+];
+
 fn build_owned(library: Vec<Candidate>, source: DownloadSource, better_quality: bool) -> Owned {
+    build_owned_with(&NWTS, library, source, better_quality, None)
+}
+
+/// [`build_owned`] over the tracks given, downloading as many at once as `concurrency` allows
+/// (one at a time when `None`).
+fn build_owned_with(
+    tracks: &[(&str, &str, i32)],
+    library: Vec<Candidate>,
+    source: DownloadSource,
+    better_quality: bool,
+    concurrency: Option<Arc<DownloadConcurrency>>,
+) -> Owned {
     let root = tempfile::tempdir().expect("a temp dir");
     // Each track minted from the catalog's row of it, which names its length.
     let registry = Arc::new(ExternalIdRegistry::in_memory());
     let mut ids = HashMap::new();
-    let songs: Vec<Song> = [
-        ("t1", "Intro", 90),
-        ("t2", "Hold On", 200),
-        ("t3", "Started", 180),
-        ("t4", "Too Much", 260),
-    ]
-    .iter()
+    let songs: Vec<Song> = tracks
+        .iter()
     .enumerate()
     .map(|(i, (track, title, seconds))| {
         let id = registry.register(SoulseekRouting {
@@ -189,6 +213,7 @@ fn build_owned(library: Vec<Candidate>, source: DownloadSource, better_quality: 
         ownership: Some(Arc::new(ownership)),
         upgrade_queue: Some(Arc::clone(&queue)),
         id_registry: Some(registry),
+        concurrency,
         ..Default::default()
     };
     let harness = build(root.path(), settings, None, Some(Arc::new(metadata)), services);
@@ -565,4 +590,115 @@ async fn a_walk_that_misses_a_track_fails_only_its_askers_want_of_it() {
     assert_eq!(tracker.open_wants("test", "t1"), ["bob"]);
     assert_ne!(tracker.state_of("test", "t1"), Some(AcquisitionState::Failed));
     assert_eq!(*ended.lock(), 0);
+}
+
+/// Hold On and Too Much as the person's own sign-in found them.
+fn the_persons_two() -> PersonOwned {
+    Arc::new(HashMap::from([
+        (SongIdentity::title_key("Hold On"), "nd-2".to_string()),
+        (SongIdentity::title_key("Too Much"), "nd-4".to_string()),
+    ]))
+}
+
+#[tokio::test]
+async fn a_walk_leaves_out_the_songs_the_person_already_has() {
+    // Intro is in another person's folder: the scan account sees it, the person does not.
+    let owned = build_owned_with(
+        &NWTS_FIVE,
+        vec![flac("nd-1", "Drake", "Intro", 90)],
+        DownloadSource::Soulseek,
+        false,
+        None,
+    );
+
+    assert!(PERSON_OWNED.scope(the_persons_two(), owned.album("album-1")).await);
+    // Intro, Started and Connect: three starts, none for the person's two. Intro starts too:
+    // the per-track check of the scan account's view is off for this walk.
+    assert_eq!(owned.harness.backend.transfers(), 3);
+}
+
+/// Two downloads at once, so the walk runs each track on its own spawned task.
+fn two_at_once() -> Arc<DownloadConcurrency> {
+    let concurrency = Arc::new(DownloadConcurrency::new(Arc::new(SettingsStore::for_tests(AppSettings {
+        soulseek: octo_core::settings::SoulseekSettings {
+            parallel_downloads: 2,
+            ..Default::default()
+        },
+        ..Default::default()
+    }))));
+    concurrency.prove();
+    concurrency
+}
+
+#[tokio::test]
+async fn a_parallel_walk_still_fetches_a_song_only_another_folder_has() {
+    // Intro is in another person's folder; the lanes run on tasks of their own.
+    let owned = build_owned_with(
+        &NWTS_FIVE,
+        vec![flac("nd-1", "Drake", "Intro", 90)],
+        DownloadSource::Soulseek,
+        false,
+        Some(two_at_once()),
+    );
+
+    assert!(PERSON_OWNED.scope(the_persons_two(), owned.album("album-1")).await);
+    assert_eq!(owned.harness.backend.transfers(), 3);
+}
+
+#[tokio::test]
+async fn a_parallel_walk_without_the_persons_songs_still_skips_what_the_scan_account_has() {
+    let owned = build_owned_with(
+        &NWTS_FIVE,
+        vec![flac("nd-1", "Drake", "Intro", 90)],
+        DownloadSource::Soulseek,
+        false,
+        Some(two_at_once()),
+    );
+
+    assert!(owned.album("album-1").await);
+    // Intro is skipped by the scan account's view, as it always was.
+    assert_eq!(owned.harness.backend.transfers(), 4);
+}
+
+#[tokio::test]
+async fn without_the_persons_songs_the_walk_skips_as_today() {
+    let owned = build_owned_with(
+        &NWTS_FIVE,
+        vec![flac("nd-2", "Drake", "Hold On", 200), flac("nd-4", "Drake", "Too Much", 260)],
+        DownloadSource::Soulseek,
+        false,
+        None,
+    );
+
+    assert!(owned.album("album-1").await);
+    // The scan account's view skips its two, as it always has.
+    assert_eq!(owned.harness.backend.transfers(), 3);
+}
+
+#[tokio::test]
+async fn a_walk_with_the_persons_songs_never_shares_a_walk_without_them() {
+    // Intro is in another person's folder: the scan account's walk skips it, the person needs it.
+    let owned = build_owned_with(
+        &NWTS_FIVE,
+        vec![flac("nd-1", "Drake", "Intro", 90)],
+        DownloadSource::Soulseek,
+        false,
+        None,
+    );
+    let mut held = owned.harness.backend.hold_next();
+    let (scan, theirs) = tokio::join!(owned.album("album-1"), async {
+        // The walk without them is on its first song.
+        held.reached().await;
+        let theirs = PERSON_OWNED.scope(the_persons_two(), owned.album("album-1"));
+        tokio::pin!(theirs);
+        // One poll: it finds that walk running and waits on it.
+        assert!(futures::poll!(theirs.as_mut()).is_pending());
+        held.go();
+        theirs.await
+    });
+
+    assert!(scan && theirs);
+    // Four for the walk without them. The walk with them leaves out their two, skips Started and
+    // Connect as already downloaded, and fetches Intro: two walks, not one.
+    assert_eq!(owned.harness.backend.transfers(), 5);
 }

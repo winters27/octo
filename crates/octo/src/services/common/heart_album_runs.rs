@@ -48,12 +48,21 @@ pub(crate) struct AlbumRun {
     /// Set when the chain ended with Lidarr's follow still bringing the album: the follow's end
     /// then ends the heart.
     followed: std::sync::atomic::AtomicBool,
+    /// Whom the chain waited on: only their own sign-in can say whether the album is theirs, and
+    /// it has not. The heart is held for them when the chain is over.
+    held_for: Mutex<Option<String>>,
 }
 
 impl AlbumRun {
     /// The chain ends here with Lidarr's follow still bringing the album.
     pub(super) fn following(&self) {
         self.followed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Only `user`'s own sign-in can say whether the album is theirs, and it has not: nothing
+    /// downloads, and the heart is held for them once the chain is over.
+    pub(super) fn hold_for_person(&self, user: &str) {
+        *self.held_for.lock() = Some(user.to_string());
     }
 
     /// Since when a Soulseek outage has been waited out for the saved heart this chain runs for.
@@ -169,6 +178,7 @@ impl HeartAcquisitionCoordinator {
             heart,
             whole: std::sync::atomic::AtomicBool::new(false),
             followed: std::sync::atomic::AtomicBool::new(false),
+            held_for: Mutex::new(None),
         })
     }
 
@@ -315,7 +325,9 @@ impl HeartAcquisitionCoordinator {
         let whole = run.whole.load(std::sync::atomic::Ordering::SeqCst);
         let followed = run.followed.load(std::sync::atomic::Ordering::SeqCst);
         let heart = run.heart.clone();
+        let held_for = run.held_for.lock().take();
         drop(run);
+        let saved = heart.is_some();
         // A saved heart ends with the chain that ran every source or made the album whole, and
         // only then; one cut short by shutdown or any other stop stays saved on disk. Only this
         // chain's own record goes: a heart made again since has a number of its own.
@@ -328,6 +340,15 @@ impl HeartAcquisitionCoordinator {
             } else if !stopped {
                 self.hearts_parked.lock().insert(number);
             }
+        }
+        // A chain that waited on its person's own sign-in is held for them only now, with its saved
+        // heart parked, so the settle their next call starts finds it parked and starts it.
+        if !stopping
+            && !stopped
+            && let Some(user) = held_for
+            && let Some(person) = self.extras.owned.as_ref().and_then(|owned| owned.person_albums())
+        {
+            person.hold(&user, provider, album_external_id, saved);
         }
         match ended {
             Ok(ended) => {

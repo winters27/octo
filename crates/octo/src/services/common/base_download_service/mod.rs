@@ -620,6 +620,9 @@ pub struct DownloadOptions {
     pub owner: Option<RunOwner>,
     /// Live signal flipped to `true` when the last asker leaves this run.
     pub taken_back: Option<RootSignal<bool>>,
+    /// Skip the check of the scan account's library: an album walk for a person whose own
+    /// sign-in already said which songs they have.
+    pub skip_scan_ownership: bool,
 }
 
 /// Stable owner identity for a download run so a parked record distinguishes its owner from a
@@ -815,11 +818,25 @@ fn is_flac_path(path: &str) -> bool {
     dotnet::eq_ignore_case(get_extension(path), ".flac")
 }
 
-/// A walk in [`BaseDownloadService::album_walks`]: the source and the people it walks for, and
-/// its answer once it ends.
+/// The songs of an album that the hearting person's own Navidrome sign-in found in a library
+/// they can see: each catalog song's [`SongIdentity::title_key`], with the Navidrome id of their
+/// copy.
+pub type PersonOwned = Arc<HashMap<String, String>>;
+
+tokio::task_local! {
+    /// Set by an album heart's chain around its album walk. The walk leaves out these songs and
+    /// skips the scan account's library check, which cannot see the person's other folders.
+    /// Unset, the walk is as it always was.
+    pub static PERSON_OWNED: PersonOwned;
+}
+
+/// A walk in [`BaseDownloadService::album_walks`]: the source, the people it walks for and the
+/// songs they already have, and its answer once it ends.
 struct RunningWalk {
     source: Option<DownloadSource>,
     requested_by: Option<Vec<String>>,
+    /// [`PERSON_OWNED`] as the walk started, or `None` when it was unset.
+    person_owned: Option<PersonOwned>,
     /// The track the walk leaves out, or empty for none.
     exclude: String,
     /// Stops the walk before its next track.
@@ -2915,6 +2932,7 @@ impl BaseDownloadService {
         if !is_cache
             && options.replacement.is_none()
             && !options.upgrade_search
+            && !options.skip_scan_ownership
             && (self.settings.current().subsonic.skip_owned_songs || options.prefetch)
             && let Some(ownership) = &self.services.ownership
             && let Some(owned) = ownership
@@ -4202,6 +4220,7 @@ impl BaseDownloadService {
         journal: Option<WalkJournalContext>,
     ) -> anyhow::Result<bool> {
         let app_token = self.gate_parts.gate.app_token().clone();
+        let person_owned = PERSON_OWNED.try_with(Arc::clone).ok();
         let answer = loop {
             if app_token.is_cancelled() || cancellation_token.is_cancelled() {
                 return Ok(false);
@@ -4212,6 +4231,7 @@ impl BaseDownloadService {
                     Some(running) => Err((
                         running.source == source_override
                             && running.requested_by == requested_by
+                            && running.person_owned == person_owned
                             && (running.exclude.is_empty() || running.exclude == exclude_track_external_id),
                         running.stop.clone(),
                         running.answer.clone(),
@@ -4223,6 +4243,7 @@ impl BaseDownloadService {
                             RunningWalk {
                                 source: source_override,
                                 requested_by: requested_by.clone(),
+                                person_owned: person_owned.clone(),
                                 exclude: exclude_track_external_id.to_string(),
                                 stop: cancellation_token.clone(),
                                 answer: running,
@@ -4392,7 +4413,9 @@ impl BaseDownloadService {
         // Songs already in the library stay as they are, and a lossy one is queued for a higher
         // quality copy instead of downloaded again. Only what is missing is looked for, by
         // folder or song by song.
+        // With the person's own songs set (`PERSON_OWNED`), their view stands in for this one.
         if self.settings.current().subsonic.skip_owned_songs
+            && PERSON_OWNED.try_with(|_| ()).is_err()
             && let Some(ownership) = &self.services.ownership
         {
             let album_title = album.title.as_str();
@@ -4474,6 +4497,25 @@ impl BaseDownloadService {
                 );
             }
         }
+        // The songs the person's own sign-in found: their rows close on the person's copy and
+        // nothing is fetched for them.
+        if let Ok(theirs) = PERSON_OWNED.try_with(Arc::clone) {
+            let before = tracks_to_download.len();
+            tracks_to_download.retain(|track| {
+                let Some(library_id) = theirs.get(&SongIdentity::title_key(&track.title)) else {
+                    return true;
+                };
+                self.track(|t| t.complete_in(&provider, external_id_of(track), library_id));
+                kept += 1;
+                false
+            });
+            info!(
+                "Album '{}': {} songs already in the person's own library, {} to download",
+                album.title,
+                before - tracks_to_download.len(),
+                tracks_to_download.len()
+            );
+        }
 
         // Every track of the walk is filed at its place on this album and shares the release the
         // first one settled on, and the walk measures each track so the album gain can be
@@ -4483,6 +4525,7 @@ impl BaseDownloadService {
                 .with_listing(&album),
         );
         let walk_id = journal.as_ref().map(|m| m.walk_id.as_str());
+        let skip_scan_ownership = PERSON_OWNED.try_with(|_| ()).is_ok();
         let walk = Walk {
             album_title: &album.title,
             context: &album_context,
@@ -4493,6 +4536,7 @@ impl BaseDownloadService {
             cancellation_token,
             album_external_id,
             walk_id,
+            skip_scan_ownership,
         };
 
         // Ensure the local library mappings are loaded before any track checks ownership or starts.
@@ -4544,6 +4588,7 @@ impl BaseDownloadService {
                             cancellation_token: &cancel,
                             album_external_id: &album_id,
                             walk_id: jid.as_deref(),
+                            skip_scan_ownership,
                         };
                         me.walk_track(&mut u, &track, &w).await;
                     });
@@ -4576,6 +4621,7 @@ impl BaseDownloadService {
                                     cancellation_token: &cancel,
                                     album_external_id: &album_id,
                                     walk_id: jid.as_deref(),
+                                    skip_scan_ownership,
                                 };
                                 me.walk_track(&mut u, &track, &w).await;
                             }
@@ -4751,6 +4797,7 @@ impl BaseDownloadService {
                 },
                 wait_stop: Some(walk.cancellation_token.clone()),
                 owner: Some(owner),
+                skip_scan_ownership: walk.skip_scan_ownership,
                 ..Default::default()
             };
             let targets = self.targets_for(&options);
@@ -5196,6 +5243,9 @@ struct Walk<'a> {
     album_external_id: &'a str,
     /// Journal id in `album-walks.json` when this walk is a persisted Album-mode walk.
     walk_id: Option<&'a str>,
+    /// [`PERSON_OWNED`] was set as the walk started; read on the walk's own task, since the
+    /// tracks of a wider walk run on tasks of their own.
+    skip_scan_ownership: bool,
 }
 
 #[derive(Default)]

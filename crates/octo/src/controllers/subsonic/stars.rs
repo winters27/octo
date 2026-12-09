@@ -521,6 +521,20 @@ async fn star_outside_album(
             .star_on_arrival
             .hold_album(&album_provider, album_id, &credential, Some(who));
     }
+    // Where only the person's own sign-in can say whether the album is theirs, it is asked now,
+    // with this call's sign-in, each call within PERSON_WAIT; the chain takes the answer. A
+    // member's album comes song by song into the family pool, outside this check.
+    if target == AcquisitionTarget::Shared {
+        crate::services::manage::wanted_hearts::ask_album_heart_as_person(
+            state,
+            call.proxy.clone(),
+            &call.parameters,
+            who,
+            &album_provider,
+            album_id,
+        )
+        .await;
+    }
     state
         .heart_acquisition_coordinator
         .begin_album(&album_provider, album_id, Some(who));
