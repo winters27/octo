@@ -12,8 +12,8 @@ use serde::Serialize;
 use tracing::{info, warn};
 
 use super::reader::{
-    MigrationError, MigrationOptions, NavidromeSnapshot, convert_navidrome_smart_rules,
-    read_navidrome_snapshot,
+    MigrationError, MigrationOptions, NavidromeSnapshot, NdRulesContext, convert_navidrome_smart_rules,
+    nd_playlist_refs, read_navidrome_snapshot,
 };
 use crate::app::AppState;
 use crate::services::accounts::{CreateUserInput, UpdateUserInput, UserRoles};
@@ -34,6 +34,9 @@ pub struct MigrationReport {
     pub annotations_imported: usize,
     pub playlists_imported: usize,
     pub smart_playlists_imported: usize,
+    /// Smart playlists whose rules Octo can't read, imported as regular playlists of the songs
+    /// Navidrome had in them.
+    pub smart_playlists_as_manual: Vec<String>,
     pub play_queues_imported: usize,
     pub bookmarks_imported: usize,
     pub shares_imported: usize,
@@ -337,23 +340,28 @@ pub async fn run_navidrome_migration(
     // 4. Playlists (manual + smart, idempotent by preserving Navidrome playlist ID)
     let mut playlists_imported = 0usize;
     let mut smart_playlists_imported = 0usize;
+    let mut smart_playlists_as_manual: Vec<String> = Vec::new();
     if let Some(ud_store) = state.user_data.live_store() {
         let pls = std::mem::take(&mut snap.playlists);
+        let refs = nd_playlist_refs(&pls);
         let now_for_pl = now_utc.clone();
-        let (manual_c, smart_c) = ud_store
+        let (manual_c, smart_c, manual_names) = ud_store
             .write(move |tx| {
                 let mut total_c = 0usize;
                 let mut smart_c = 0usize;
+                let mut manual_names: Vec<String> = Vec::new();
                 for pl in &pls {
-                    let converted_rules = if let Some(raw_rules) = pl.rules_json.as_deref() {
-                        // Never silently downgrade an unconvertible smart playlist to a 0-track manual playlist.
-                        let Some(rules) = convert_navidrome_smart_rules(raw_rules) else {
-                            continue;
+                    // Rules Octo can't read: the playlist comes in as a regular one holding the songs
+                    // Navidrome had in it, and the report names it.
+                    let converted_rules = pl.rules_json.as_deref().and_then(|raw_rules| {
+                        let ctx = NdRulesContext {
+                            playlist_id: &pl.id,
+                            owner_username: &pl.owner_username,
+                            playlists: &refs,
                         };
-                        serde_json::to_string(&rules).ok()
-                    } else {
-                        None
-                    };
+                        convert_navidrome_smart_rules(raw_rules, &ctx).map(|rules| rules.to_string())
+                    });
+                    let came_in_as_manual = pl.rules_json.is_some() && converted_rules.is_none();
                     let is_smart = converted_rules.is_some();
                     let inserted = tx.execute(
                         "INSERT OR IGNORE INTO playlist (id, owner, name, comment, public, rules_json, created_utc, updated_utc)
@@ -373,6 +381,9 @@ pub async fn run_navidrome_migration(
                         if is_smart {
                             smart_c += 1;
                         } else {
+                            if came_in_as_manual {
+                                manual_names.push(pl.name.clone());
+                            }
                             for (pos, sid) in pl.song_ids.iter().enumerate() {
                                 tx.execute(
                                     "INSERT OR IGNORE INTO playlist_track (playlist_id, position, song_id, added_utc)
@@ -383,12 +394,13 @@ pub async fn run_navidrome_migration(
                         }
                     }
                 }
-                Ok((total_c, smart_c))
+                Ok((total_c, smart_c, manual_names))
             })
             .await
             .map_err(|e| MigrationError::Failed(format!("Could not import playlists: {e}")))?;
         playlists_imported = manual_c;
         smart_playlists_imported = smart_c;
+        smart_playlists_as_manual = manual_names;
         state.user_data.store().playlists_changed();
     }
 
@@ -628,6 +640,7 @@ pub async fn run_navidrome_migration(
         annotations_imported,
         playlists_imported,
         smart_playlists_imported,
+        smart_playlists_as_manual,
         play_queues_imported,
         bookmarks_imported,
         shares_imported,

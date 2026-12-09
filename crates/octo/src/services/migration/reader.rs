@@ -8,9 +8,10 @@ use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 
 use super::aes_gcm::{DEFAULT_NAVIDROME_KEY, decrypt_navidrome_password};
+use crate::services::manage::rules::{RULES_MAX_BYTES, RULES_MAX_DEPTH, RULES_MAX_ITEMS, Rules};
 
 /// Minimum Navidrome goose migration number Octo supports migrating from (Navidrome 0.52+).
 /// Older databases are refused with a clear upgrade prompt.
@@ -942,117 +943,389 @@ pub fn read_navidrome_snapshot(
     })
 }
 
-/// Converts a Navidrome smart playlist JSON object into Octo's `SmartPlaylistRules`.
-/// Returns `None` if ANY clause uses an unsupported operator or field (refusing silent rule
-/// widening) or if no valid rules remain.
-pub fn convert_navidrome_smart_rules(raw: &str) -> Option<crate::services::user_data::SmartPlaylistRules> {
-    let val: Value = serde_json::from_str(raw).ok()?;
-    let obj = val.as_object()?;
-    let (match_mode, arr) = if let Some(Value::Array(a)) = obj.get("all") {
-        ("all", a)
-    } else if let Some(Value::Array(a)) = obj.get("any") {
-        ("any", a)
-    } else {
-        return None;
-    };
+/// What a smart playlist's playlist rules are checked against: one entry per Navidrome playlist.
+#[derive(Debug, Clone)]
+pub struct NdPlaylistRef {
+    pub owner_username: String,
+    pub public: bool,
+    /// The playlist has rules of its own.
+    pub smart: bool,
+    /// Its rules name another smart playlist.
+    pub uses_smart: bool,
+}
 
-    let mut rules = Vec::new();
-    for item in arr {
-        let map = item.as_object()?;
-        for (op_key, inner) in map {
-            let inner_map = inner.as_object()?;
-            let octo_op = match op_key.as_str() {
-                "is" => "is",
-                "isNot" => "isNot",
-                "contains" => "contains",
-                "notContains" => "notContains",
-                "startsWith" => "startsWith",
-                "gt" => "gt",
-                "gte" => "gte",
-                "lt" => "lt",
-                "lte" => "lte",
-                _ => return None,
-            };
-            for (field_key, field_val) in inner_map {
-                let octo_field = match field_key.to_ascii_lowercase().as_str() {
-                    "title" => "title",
-                    "artist" | "albumartist" => "artist",
-                    "album" => "album",
-                    "genre" => "genre",
-                    "year" => "year",
-                    "loved" => "loved",
-                    "rating" => "rating",
-                    "playcount" => "playCount",
-                    "bitrate" => "bitRate",
-                    "filetype" | "suffix" => "suffix",
-                    "compilation" => "compilation",
-                    _ => return None,
-                };
-                rules.push(crate::services::user_data::SmartRule {
-                    field: octo_field.to_string(),
-                    op: octo_op.to_string(),
-                    value: field_val.clone(),
-                });
+/// One playlist's place among the others, for [`convert_navidrome_smart_rules`].
+pub struct NdRulesContext<'a> {
+    pub playlist_id: &'a str,
+    pub owner_username: &'a str,
+    pub playlists: &'a HashMap<String, NdPlaylistRef>,
+}
+
+/// Navidrome fields with no Octo column: a rule naming one would match other songs, so the
+/// playlist comes in as a regular one instead.
+const ND_FIELDS_WITHOUT_OCTO: &[&str] = &[
+    "filepath",
+    "path",
+    "size",
+    "datemodified",
+    "dateloved",
+    "originalyear",
+    "originaldate",
+    "releaseyear",
+    "releasedate",
+    "sorttitle",
+    "sortalbum",
+    "sortartist",
+    "sortalbumartist",
+    "library_id",
+    "albumplaycount",
+    "albumlastplayed",
+    "albumdateloved",
+    "artistplaycount",
+    "artistlastplayed",
+    "artistdateloved",
+    "mbz_album_id",
+    "mbz_album_artist_id",
+    "mbz_artist_id",
+    "mbz_release_track_id",
+    "mbz_release_group_id",
+    "lyrics",
+];
+
+/// Fields Navidrome and Octo name alike.
+const ND_SAME_FIELDS: &[&str] = &[
+    "title",
+    "artist",
+    "albumartist",
+    "album",
+    "genre",
+    "year",
+    "date",
+    "loved",
+    "rating",
+    "playcount",
+    "lastplayed",
+    "duration",
+    "bitrate",
+    "samplerate",
+    "bitdepth",
+    "channels",
+    "compilation",
+    "haslyrics",
+    "bpm",
+    "comment",
+    "explicitstatus",
+    "albumloved",
+    "albumrating",
+    "artistloved",
+    "artistrating",
+];
+
+/// Navidrome field, Octo field.
+const ND_RENAMED_FIELDS: &[(&str, &str)] = &[
+    ("dateadded", "added"),
+    ("albumdateadded", "albumadded"),
+    ("filetype", "suffix"),
+    ("hascoverart", "hascover"),
+    ("tracknumber", "track"),
+    ("discnumber", "disc"),
+    ("mbz_recording_id", "mbid"),
+];
+
+/// Each playlist's owner, sharing and whether its rules lean on another smart playlist.
+pub fn nd_playlist_refs(playlists: &[NdMigPlaylist]) -> HashMap<String, NdPlaylistRef> {
+    let smart: HashSet<&str> = playlists
+        .iter()
+        .filter(|playlist| playlist.rules_json.is_some())
+        .map(|playlist| playlist.id.as_str())
+        .collect();
+    playlists
+        .iter()
+        .map(|playlist| {
+            let uses_smart = playlist.rules_json.as_deref().is_some_and(|raw| {
+                nd_playlist_targets(raw)
+                    .iter()
+                    .any(|target| smart.contains(target.as_str()))
+            });
+            (
+                playlist.id.clone(),
+                NdPlaylistRef {
+                    owner_username: playlist.owner_username.clone(),
+                    public: playlist.public,
+                    smart: playlist.rules_json.is_some(),
+                    uses_smart,
+                },
+            )
+        })
+        .collect()
+}
+
+/// The playlist ids a Navidrome rule set names in `inPlaylist` or `notInPlaylist`, at any depth.
+fn nd_playlist_targets(raw: &str) -> Vec<String> {
+    fn walk(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, out);
+                }
             }
+            Value::Object(object) => {
+                for (key, inner) in object {
+                    let names_playlist =
+                        key.eq_ignore_ascii_case("inPlaylist") || key.eq_ignore_ascii_case("notInPlaylist");
+                    if names_playlist && let Some(id) = inner.get("id").and_then(Value::as_str) {
+                        out.push(id.to_string());
+                    } else {
+                        walk(inner, out);
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    if rules.is_empty() {
+    let mut out = Vec::new();
+    if let Ok(value) = serde_json::from_str::<Value>(raw) {
+        walk(&value, &mut out);
+    }
+    out
+}
+
+/// Converts a Navidrome smart playlist's rules into Octo's rule language, or `None` when any part
+/// would match differently in Octo (the playlist then comes in as a regular playlist of the songs
+/// Navidrome had in it). Lowercase field and operator names; groups become `{matchMode, rules}`;
+/// `inTheRange` becomes `between`; `sort` becomes a list of `{field, order}` with `order: desc`
+/// flipping every key; `limit` is held to the most a smart playlist plays.
+pub fn convert_navidrome_smart_rules(raw: &str, ctx: &NdRulesContext<'_>) -> Option<Value> {
+    if raw.len() > RULES_MAX_BYTES {
         return None;
     }
+    let parsed: Value = serde_json::from_str(raw).ok()?;
+    let top = parsed.as_object()?;
+    if nd_number(top, "offset").is_some_and(|offset| offset > 0) {
+        return None;
+    }
+    let mut items = 0usize;
+    let (mode, rules) = nd_group(top, ctx, 0, &mut items)?;
+    let mut out = Map::new();
+    out.insert("matchMode".to_string(), json!(mode));
+    out.insert("rules".to_string(), Value::Array(rules));
+    let sort = nd_sort(top)?;
+    if !sort.is_empty() {
+        out.insert("sort".to_string(), Value::Array(sort));
+    }
+    if let Some(limit) = nd_number(top, "limit").filter(|limit| *limit > 0) {
+        let most = crate::services::user_data::MAX_SMART_LIMIT as u64;
+        out.insert("limit".to_string(), json!(limit.min(most)));
+    }
+    if let Some(percent) = nd_number(top, "limitPercent").filter(|percent| (1..=100).contains(percent)) {
+        out.insert("limitPercent".to_string(), json!(percent));
+    }
+    let out = Value::Object(out);
+    let rules = Rules::from_value(&out).ok()?;
+    crate::services::user_data::store::saved_rules_json(&rules).ok()?;
+    Some(out)
+}
 
-    let raw_sort = obj
-        .get("sort")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let mut inferred_order: Option<String> = None;
-    let sort = match raw_sort {
-        Some(s) => {
-            let first = s.split(',').next().unwrap_or(s).trim();
-            let (desc_prefix, bare) = if let Some(rest) = first.strip_prefix('-') {
-                (true, rest.trim())
-            } else {
-                (false, first)
-            };
-            if desc_prefix {
-                inferred_order = Some("desc".to_string());
+/// One `all` or `any` group: its mode and its converted rules. The top group is depth 0.
+fn nd_group(
+    group: &Map<String, Value>,
+    ctx: &NdRulesContext<'_>,
+    depth: usize,
+    items: &mut usize,
+) -> Option<(&'static str, Vec<Value>)> {
+    if depth > RULES_MAX_DEPTH {
+        return None;
+    }
+    let (mode, entries) = nd_group_parts(group)?;
+    let mut rules = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let entry = entry.as_object()?;
+        if nd_group_parts(entry).is_some() {
+            if entry.len() != 1 {
+                return None;
             }
-            let mapped = match bare.to_ascii_lowercase().as_str() {
-                "title" => "title",
-                "artist" | "albumartist" => "artist",
-                "album" => "album",
-                "year" => "year",
-                "created" | "recently_added" | "dateadded" | "date_added" => "created",
-                "rating" => "rating",
-                "playcount" | "play_count" => "playCount",
-                "lastplayed" | "last_played" | "playdate" => "lastPlayed",
-                "random" => "random",
-                _ => return None,
-            };
-            Some(mapped.to_string())
+            let (inner_mode, inner_rules) = nd_group(entry, ctx, depth + 1, items)?;
+            rules.push(json!({ "matchMode": inner_mode, "rules": inner_rules }));
+        } else {
+            rules.push(nd_rule(entry, ctx, items)?);
         }
-        None => None,
-    };
-    let order = obj
-        .get("order")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| s == "asc" || s == "desc")
-        .or(inferred_order);
-    let limit = obj
-        .get("limit")
-        .and_then(Value::as_u64)
-        .map(|n| (n as usize).clamp(1, 2000));
+        if *items > RULES_MAX_ITEMS {
+            return None;
+        }
+    }
+    Some((mode, rules))
+}
 
-    let candidate = crate::services::user_data::SmartPlaylistRules {
-        match_mode: match_mode.to_string(),
-        rules,
-        sort,
-        order,
-        limit,
+fn nd_group_parts(group: &Map<String, Value>) -> Option<(&'static str, &Vec<Value>)> {
+    group.iter().find_map(|(key, value)| {
+        let list = value.as_array()?;
+        if key.eq_ignore_ascii_case("all") {
+            Some(("all", list))
+        } else if key.eq_ignore_ascii_case("any") {
+            Some(("any", list))
+        } else {
+            None
+        }
+    })
+}
+
+/// One Navidrome condition, `{"<operator>": {"<field>": <value>}}`. Each rule and each value
+/// counts toward the rules limit.
+fn nd_rule(entry: &Map<String, Value>, ctx: &NdRulesContext<'_>, items: &mut usize) -> Option<Value> {
+    let mut parts = entry.iter();
+    let (op_name, body) = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let body = body.as_object()?;
+    let op_lower = op_name.to_ascii_lowercase();
+    *items += 2;
+    if op_lower == "inplaylist" || op_lower == "notinplaylist" {
+        let target = body.get("id").and_then(Value::as_str)?;
+        if !nd_playlist_allowed(target, ctx) {
+            return None;
+        }
+        return Some(json!({ "field": "playlist", "op": op_lower, "value": target }));
+    }
+    let mut fields = body.iter();
+    let (field_name, value) = fields.next()?;
+    if fields.next().is_some() {
+        return None;
+    }
+    let field = nd_field(field_name)?;
+    let op = nd_op(&op_lower)?;
+    let value = match op {
+        "between" => {
+            let pair = value
+                .as_array()
+                .filter(|pair| pair.len() == 2 && pair.iter().all(nd_scalar))?;
+            *items += 1;
+            Value::Array(pair.clone())
+        }
+        "inthelast" | "notinthelast" => {
+            let days = value
+                .as_u64()
+                .or_else(|| value.as_str().and_then(|text| text.trim().parse::<u64>().ok()))
+                .filter(|days| *days > 0)?;
+            json!(days)
+        }
+        _ if nd_scalar(value) => value.clone(),
+        _ => return None,
     };
-    crate::services::user_data::validate_rules(&candidate).ok()?;
-    Some(candidate)
+    Some(json!({ "field": field, "op": op, "value": value }))
+}
+
+fn nd_op(lower: &str) -> Option<&'static str> {
+    Some(match lower {
+        "is" => "is",
+        "isnot" => "isnot",
+        "contains" => "contains",
+        "notcontains" => "notcontains",
+        "startswith" => "startswith",
+        "endswith" => "endswith",
+        "gt" => "gt",
+        "gte" => "gte",
+        "lt" => "lt",
+        "lte" => "lte",
+        "before" => "before",
+        "after" => "after",
+        "intherange" => "between",
+        "inthelast" => "inthelast",
+        "notinthelast" => "notinthelast",
+        _ => return None,
+    })
+}
+
+/// Octo's name for a Navidrome field; any other plain name reads that tag.
+fn nd_field(name: &str) -> Option<String> {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() || ND_FIELDS_WITHOUT_OCTO.contains(&lower.as_str()) {
+        return None;
+    }
+    if ND_SAME_FIELDS.contains(&lower.as_str()) {
+        return Some(lower);
+    }
+    if let Some((_, octo)) = ND_RENAMED_FIELDS
+        .iter()
+        .find(|(navidrome, _)| *navidrome == lower)
+    {
+        return Some((*octo).to_string());
+    }
+    lower
+        .bytes()
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+        .then(|| format!("tag:{lower}"))
+}
+
+fn nd_scalar(value: &Value) -> bool {
+    matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_))
+}
+
+/// A playlist rule may name another playlist of the same owner or a public one, never itself, and a
+/// smart playlist only when that one names no smart playlist in turn.
+fn nd_playlist_allowed(target: &str, ctx: &NdRulesContext<'_>) -> bool {
+    if target == ctx.playlist_id {
+        return false;
+    }
+    let Some(found) = ctx.playlists.get(target) else {
+        return false;
+    };
+    (found.owner_username == ctx.owner_username || found.public) && !(found.smart && found.uses_smart)
+}
+
+/// Navidrome's `sort` ("-year,title", `-` and `+` prefixes) and `order` as Octo sort keys.
+fn nd_sort(top: &Map<String, Value>) -> Option<Vec<Value>> {
+    let text = match nd_key(top, "sort") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(text)) => text.as_str(),
+        Some(_) => return None,
+    };
+    let flip = nd_key(top, "order")
+        .and_then(Value::as_str)
+        .is_some_and(|order| order.trim().eq_ignore_ascii_case("desc"));
+    let mut keys = Vec::new();
+    for part in text.split(',').map(str::trim).filter(|part| !part.is_empty()) {
+        let (descending, name) = match part.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, part.strip_prefix('+').unwrap_or(part)),
+        };
+        let field = nd_sort_field(name.trim())?;
+        let order = if descending != flip { "desc" } else { "asc" };
+        keys.push(json!({ "field": field, "order": order }));
+    }
+    if keys.is_empty() && flip {
+        keys.push(json!({ "field": "title", "order": "desc" }));
+    }
+    Some(keys)
+}
+
+fn nd_sort_field(name: &str) -> Option<&'static str> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "title" => "title",
+        "album" => "album",
+        "artist" => "artist",
+        "albumartist" => "albumartist",
+        "year" => "year",
+        "duration" => "duration",
+        "rating" => "rating",
+        "playcount" | "play_count" => "playcount",
+        "lastplayed" | "last_played" | "playdate" => "lastplayed",
+        "random" => "random",
+        "dateadded" | "createdat" | "created" | "recently_added" | "date_added" => "added",
+        "loved" | "starred" => "loved",
+        _ => return None,
+    })
+}
+
+fn nd_key<'v>(object: &'v Map<String, Value>, key: &str) -> Option<&'v Value> {
+    object
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(key))
+        .map(|(_, value)| value)
+}
+
+fn nd_number(object: &Map<String, Value>, key: &str) -> Option<u64> {
+    nd_key(object, key).and_then(Value::as_u64)
 }
 
 /// Runs a read-only precheck over `navidrome.db` and returns an honest summary for the UI.
@@ -1141,21 +1414,32 @@ pub fn inspect_navidrome_db(opts: &MigrationOptions) -> Result<MigrationPreview,
     }
 
     let smart_playlists = snap.playlists.iter().filter(|p| p.rules_json.is_some()).count();
-    let skipped_smart: Vec<String> = snap
+    let refs = nd_playlist_refs(&snap.playlists);
+    let as_manual: Vec<String> = snap
         .playlists
         .iter()
         .filter(|p| {
-            p.rules_json
-                .as_deref()
-                .is_some_and(|raw| convert_navidrome_smart_rules(raw).is_none())
+            p.rules_json.as_deref().is_some_and(|raw| {
+                let ctx = NdRulesContext {
+                    playlist_id: &p.id,
+                    owner_username: &p.owner_username,
+                    playlists: &refs,
+                };
+                convert_navidrome_smart_rules(raw, &ctx).is_none()
+            })
         })
         .map(|p| p.name.clone())
         .collect();
-    if !skipped_smart.is_empty() {
+    if as_manual.len() == 1 {
         warnings.push(format!(
-            "{} smart playlist(s) use Navidrome rule operators or fields Octo does not yet support and will be skipped rather than widened: {}.",
-            skipped_smart.len(),
-            skipped_smart.join(", ")
+            "1 smart playlist uses Navidrome rules Octo can't read. It comes in as a regular playlist of the songs Navidrome had in it: {}.",
+            as_manual[0]
+        ));
+    } else if as_manual.len() > 1 {
+        warnings.push(format!(
+            "{} smart playlists use Navidrome rules Octo can't read. They come in as regular playlists of the songs Navidrome had in them: {}.",
+            as_manual.len(),
+            as_manual.join(", ")
         ));
     }
 

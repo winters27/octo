@@ -699,3 +699,48 @@ test('Universal Hub 4-step workflow handles Mode 1 zero-local Spotify streaming 
   assert.match(step4Html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
   assert.equal(toasts.length, 1);
 });
+
+test('migration.js done notes name the smart playlists that came in as regular playlists', async () => {
+  const M = loadMigration();
+  const doc = makeFakeDoc();
+  const api = async (url) => {
+    assert.equal(url, '/api/admin/migration/run');
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        dbPath: '/navidrome/navidrome.db',
+        schemaVersion: 20250601000000,
+        preSnapshotTaken: true,
+        librariesImported: 1,
+        usersCreated: 1,
+        usersUpdated: 0,
+        aliasesRecorded: 0,
+        annotationsImported: 0,
+        playlistsImported: 3,
+        smartPlaylistsImported: 1,
+        smartPlaylistsAsManual: ['Chain', 'Live cuts'],
+        playQueuesImported: 0,
+        bookmarksImported: 0,
+        sharesImported: 0,
+        internetRadiosImported: 0,
+        playerCapsImported: 0,
+        lastFmSessionsImported: 0,
+        listenBrainzTokensImported: 0,
+        usersNeedingPasswordReset: [],
+        lastFmUsersToRelink: [],
+        switchedToOctoMode: false,
+        rollbackNotes: [],
+      }),
+    };
+  };
+  const ctrl = M.mount({ document: doc, api, toast: () => {}, onModeSwitched: () => {} });
+  doc.elements.get('mig-db-path').value = '/navidrome/navidrome.db';
+  const report = await ctrl.runImport();
+  assert.ok(report);
+  assert.equal(doc.elements.get('mig-done-notes').hidden, false);
+  assert.match(
+    doc.elements.get('mig-done-notes-list').innerHTML,
+    /came in as regular playlists of the songs Navidrome had in them: Chain, Live cuts\./,
+  );
+});

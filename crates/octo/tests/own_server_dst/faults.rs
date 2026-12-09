@@ -485,10 +485,11 @@ pub fn build_synthetic_navidrome_db(
         [],
     )
     .unwrap();
-    // Unconvertible smart playlist (unknown field) -> must be skipped safely without silently widening!
+    // A smart playlist whose rule names a field Octo has no column for: it comes in as a regular
+    // playlist of the songs Navidrome had in it, never as a wider rule.
     conn.execute(
         r#"INSERT INTO playlist (id, owner_id, name, comment, public, rules)
-           VALUES ('nd-pl-bad-smart', 'nd-u-1', 'Unsupported Rule', 'Skip me', 0, '{"all":[{"inTheLast":{"dateAdded":7}}]}')"#,
+           VALUES ('nd-pl-bad-smart', 'nd-u-1', 'Unsupported Rule', 'Comes in as regular', 0, '{"all":[{"contains":{"filepath":"/live/"}}]}')"#,
         [],
     )
     .unwrap();

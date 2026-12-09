@@ -330,6 +330,11 @@
           `Last.fm API keys were not provided, so these listeners can relink on the Last.fm page: ${report.lastFmUsersToRelink.join(', ')}.`
         );
       }
+      if (Array.isArray(report.smartPlaylistsAsManual) && report.smartPlaylistsAsManual.length > 0) {
+        notes.push(
+          `These smart playlists use rules Octo can't read, so they came in as regular playlists of the songs Navidrome had in them: ${report.smartPlaylistsAsManual.join(', ')}.`
+        );
+      }
       if (doneNotesBox && doneNotesList) {
         doneNotesBox.hidden = notes.length === 0;
         doneNotesList.innerHTML = notes.map((n) => `<li>${esc(n)}</li>`).join('');

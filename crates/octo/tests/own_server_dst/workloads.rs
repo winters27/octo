@@ -1228,8 +1228,14 @@ pub async fn run_navidrome_migration_crash_and_idempotency(seed: u64) {
     }
     if rep1.smart_playlists_imported != 1 {
         trace.fail(format!(
-            "expected exactly 1 convertible smart playlist imported (skipping bad rule), got {}",
+            "expected exactly 1 smart playlist imported (the unreadable one comes in as regular), got {}",
             rep1.smart_playlists_imported
+        ));
+    }
+    if rep1.smart_playlists_as_manual != ["Unsupported Rule".to_string()] {
+        trace.fail(format!(
+            "expected the unreadable smart playlist reported as regular, got {:?}",
+            rep1.smart_playlists_as_manual
         ));
     }
 

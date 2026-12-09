@@ -3556,7 +3556,7 @@ pub fn format_utc(dt: DateTime<Utc>) -> String {
 
 /// The JSON a smart playlist's widened rules are saved as, after the one checker and the
 /// saved-playlist check.
-fn saved_rules_json(rules: &Rules) -> Result<String, UserDataError> {
+pub(crate) fn saved_rules_json(rules: &Rules) -> Result<String, UserDataError> {
     validate(rules)?;
     check_use(rules, RuleUse::Saved)?;
     let json = rules.to_value().to_string();
