@@ -671,8 +671,12 @@ async fn without_the_persons_songs_the_walk_skips_as_today() {
     );
 
     assert!(owned.album("album-1").await);
-    // The scan account's view skips its two, as it always has.
-    assert_eq!(owned.harness.backend.transfers(), 3);
+    assert_eq!(owned.harness.backend.transfers(), 3, "the scan account's view skips its two");
+    assert_eq!(
+        owned.harness.backend.prepared_for.lock().clone(),
+        vec![vec!["Intro".to_string(), "Started".to_string(), "Connect".to_string()]],
+        "only the songs the library lacks are looked for by folder"
+    );
 }
 
 #[tokio::test]

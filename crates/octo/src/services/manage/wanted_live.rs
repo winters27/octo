@@ -86,7 +86,7 @@ pub fn octo_mode(state: &AppState) -> bool {
     state.settings.startup_mode().is_octo()
 }
 
-fn fresh_client() -> reqwest::Client {
+pub(super) fn fresh_client() -> reqwest::Client {
     client_builder()
         .timeout(Duration::from_secs(10))
         .user_agent(octo_user_agent::value())

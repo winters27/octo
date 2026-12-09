@@ -428,6 +428,38 @@ async fn any_signed_in_call_settles_the_persons_held_requests_in_the_background(
 }
 
 #[tokio::test]
+async fn a_settle_passes_on_only_the_calls_sign_in() {
+    let (state, app, navidrome) = navidrome_with(2).await;
+    held_for_sam(&state).await;
+    let pinged = ask(&app, "sam", "good", "ping", "&musicFolderId=2&id=al-9").await;
+    assert_eq!(pinged["status"], "ok", "{pinged}");
+    row_once(&state, "sam", WantedState::Here).await;
+    let allowed = [
+        "u", "t", "s", "v", "c", "f", "query", "songCount", "artistCount", "albumCount",
+    ];
+    let searches: Vec<Vec<String>> = navidrome
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.url.path().ends_with("/rest/search3"))
+        .map(|r| {
+            let mut extra: Vec<String> = query_of(r)
+                .into_keys()
+                .filter(|key| !allowed.contains(&key.as_str()))
+                .collect();
+            extra.sort();
+            extra
+        })
+        .collect();
+    assert_eq!(
+        searches,
+        vec![Vec::<String>::new()],
+        "one search as sam, carrying the sign-in and the search, nothing else of the call"
+    );
+}
+
+#[tokio::test]
 async fn another_persons_call_leaves_the_request_alone() {
     let (state, app, navidrome) = navidrome_with(2).await;
     held_for_sam(&state).await;
@@ -445,6 +477,15 @@ async fn another_persons_call_leaves_the_request_alone() {
         (row.state, row.ask_person_utc.is_some()),
         (WantedState::Waiting, true)
     );
+    let pinged = ask(&app, "sam", "good", "ping", "").await;
+    assert_eq!(pinged["status"], "ok", "{pinged}");
+    let settled = row_once(&state, "sam", WantedState::Here).await;
+    assert!(settled.ask_person_utc.is_none(), "sam's own call still has its turn");
+    assert_eq!(
+        search_users(&navidrome).await,
+        vec!["sam".to_string()],
+        "asked once, as sam"
+    );
 }
 
 #[tokio::test]
@@ -452,17 +493,25 @@ async fn a_call_without_a_secret_spends_no_turn() {
     let (state, app, navidrome) = navidrome_with(2).await;
     held_for_sam(&state).await;
     get(&app, "/rest/ping?u=sam&v=1.16.1&c=forged&f=json").await;
-    assert!(
-        search_users(&navidrome).await.is_empty(),
-        "a bare user name asks nothing"
-    );
-    assert!(
-        state
-            .wanted_wake
-            .person_asks
-            .take_due("sam", chrono::Utc::now().timestamp_millis())
-            .is_some(),
-        "sam's next real call still settles"
+    let pinged = ask(&app, "sam", "good", "ping", "").await;
+    assert_eq!(pinged["status"], "ok", "{pinged}");
+    let row = row_once(&state, "sam", WantedState::Here).await;
+    assert!(row.ask_person_utc.is_none(), "sam's next real call settles");
+    let searches: Vec<(String, Option<String>)> = navidrome
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.url.path().ends_with("/rest/search3"))
+        .map(|r| {
+            let query = query_of(r);
+            (query.get("u").cloned().unwrap_or_default(), query.get("t").cloned())
+        })
+        .collect();
+    assert_eq!(
+        searches,
+        vec![("sam".to_string(), Some("good".to_string()))],
+        "a bare user name asks nothing; sam's real call asks once, with sam's token"
     );
 }
 

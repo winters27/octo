@@ -719,6 +719,84 @@ async fn an_owned_thirty_song_album_is_whole_with_one_search() {
     assert_eq!(navidrome.calls(), vec!["search3".to_string(), "getAlbum".to_string()], "one search3, never one per song");
 }
 
+struct ListedNavidrome {
+    listed: Vec<Value>,
+    songs: HashMap<String, Vec<String>>,
+    asked: Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl PersonSearch for ListedNavidrome {
+    fn user(&self) -> &str {
+        "alice"
+    }
+
+    async fn album_here(&self, _artist: &str, _title: &str, _year: i32) -> HereAnswer {
+        HereAnswer::Unknown
+    }
+
+    async fn ask(&self, endpoint: &str, query: &[(&str, String)]) -> Asked {
+        let id = query
+            .iter()
+            .find(|(key, _)| *key == "id")
+            .map(|(_, value)| value.clone());
+        self.asked.lock().push(match &id {
+            Some(id) => format!("{endpoint} {id}"),
+            None => endpoint.to_string(),
+        });
+        let Some(id) = id else {
+            return Asked::Answer(
+                json!({"subsonic-response": {"status": "ok", "searchResult3": {"album": self.listed.clone()}}}),
+            );
+        };
+        let songs: Vec<Value> = self
+            .songs
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .map(|(n, title)| json!({"id": format!("{id}-{n}"), "title": title, "suffix": "flac", "bitRate": 1000}))
+            .collect();
+        Asked::Answer(json!({"subsonic-response": {"status": "ok", "album": {"id": id, "song": songs}}}))
+    }
+}
+
+#[tokio::test]
+async fn the_album_heart_opens_the_listed_album_by_its_artist_not_the_first() {
+    let f = Fixture::new();
+    let titles: Vec<String> = (1..=30).map(|n| format!("Part {n}")).collect();
+    f.metadata.albums.lock().insert(
+        ("deezer".into(), "thirty".into()),
+        Album {
+            title: "Thirty".into(),
+            artist: "Massive Attack".into(),
+            songs: titles.iter().map(|title| song(title, &title.to_lowercase(), 200)).collect(),
+            ..Default::default()
+        },
+    );
+    let _coordinator = f.soulseek_only();
+    let navidrome = ListedNavidrome {
+        listed: vec![
+            json!({"id": "nd-tribute", "name": "Thirty", "artist": "A Tribute Band", "songCount": 2}),
+            json!({"id": "nd-album", "name": "Thirty", "artist": "Massive Attack", "songCount": 30}),
+        ],
+        songs: HashMap::from([
+            ("nd-tribute".to_string(), vec!["Part 1".to_string(), "Part 2".to_string()]),
+            ("nd-album".to_string(), titles.clone()),
+        ]),
+        asked: Mutex::new(Vec::new()),
+    };
+
+    let answer = ask_album(&f.built(), &navidrome, "deezer", "thirty").await;
+
+    assert_eq!(
+        navidrome.asked.lock().clone(),
+        vec!["search3".to_string(), "getAlbum nd-album".to_string()],
+        "the album by the hearted artist is the one opened"
+    );
+    assert!(matches!(answer, AlbumAnswer::Answer(PersonAlbum::Whole(_, songs)) if songs.len() == 30));
+}
+
 #[tokio::test]
 async fn a_partly_owned_album_goes_to_the_album_chain() {
     let f = Fixture::new();

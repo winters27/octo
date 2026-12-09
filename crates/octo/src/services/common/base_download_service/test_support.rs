@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use octo_core::models::domain::Song;
-use octo_core::settings::{AppSettings, SettingsStore};
+use octo_core::models::domain::{Album, Song};
+use octo_core::settings::{AppSettings, DownloadSource, SettingsStore};
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -50,6 +50,7 @@ pub(crate) struct TestBackend {
     pub hold: Mutex<Option<TransferHold>>,
     /// While set, every transfer answers that its file waits in the hold path, with this.
     pub answers_held: Mutex<Option<crate::services::common::AcquisitionHeld>>,
+    pub prepared_for: Mutex<Vec<Vec<String>>>,
 }
 
 /// One transfer held by the test: it says so on `reached`, then waits for a permit of `go`, or
@@ -132,6 +133,20 @@ impl DownloadBackend for TestBackend {
             Some(landing) => Ok(landing(&mut download.song, &download.track_id)),
             None => anyhow::bail!("Specified method is not supported."),
         }
+    }
+
+    async fn prepare_album(
+        &self,
+        _base: &BaseDownloadService,
+        _album: &Album,
+        tracks: &[Song],
+        _source: Option<DownloadSource>,
+        _cancellation_token: &CancellationToken,
+    ) -> Vec<String> {
+        self.prepared_for
+            .lock()
+            .push(tracks.iter().map(|track| track.title.clone()).collect());
+        Vec::new()
     }
 
     /// An album id the test catalog gives as `test-album:<id>`.

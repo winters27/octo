@@ -1,6 +1,9 @@
 //! The live album-heart check: when only the person can say, and the answers it keeps.
 
-use octo_core::settings::AppSettings;
+use octo_core::settings::{AppSettings, SubsonicSettings};
+use serde_json::{Value, json};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::wanted_hearts::*;
 use crate::app::AppState;
@@ -10,6 +13,52 @@ use crate::services::library::heart_ownership::{PersonAlbum, PersonAlbums};
 async fn without_a_navidrome_address_the_library_check_stands() {
     let state = AppState::for_tests(AppSettings::default());
     assert!(!only_the_person_can_say(&state).await);
+}
+
+async fn person_can_say_with_folders(folders: usize) -> bool {
+    let navidrome = MockServer::start().await;
+    let listed: Vec<Value> = (1..=folders)
+        .map(|id| json!({"id": id, "name": format!("Folder {id}")}))
+        .collect();
+    Mock::given(method("GET"))
+        .and(path("/rest/getMusicFolders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "subsonic-response": {
+                "status": "ok",
+                "version": "1.16.1",
+                "musicFolders": {"musicFolder": listed}
+            }
+        })))
+        .mount(&navidrome)
+        .await;
+    let state = AppState::for_tests(AppSettings {
+        subsonic: SubsonicSettings {
+            url: Some(navidrome.uri()),
+            auto_detect_download_path: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    state.navidrome_identity.capture_login(
+        br#"{"token":"jwt","isAdmin":true,"username":"scan","subsonicToken":"st","subsonicSalt":"ss"}"#,
+    );
+    assert!(
+        state.navidrome_identity.get_scan_auth().is_some(),
+        "the scan account is signed in"
+    );
+    only_the_person_can_say(&state).await
+}
+
+#[tokio::test]
+async fn one_music_folder_leaves_the_album_check_to_the_scan_account() {
+    assert!(
+        !person_can_say_with_folders(1).await,
+        "one folder: the scan account sees what the person sees"
+    );
+    assert!(
+        person_can_say_with_folders(2).await,
+        "two folders: only the person's own sign-in can say"
+    );
 }
 
 #[tokio::test]

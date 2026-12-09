@@ -2,6 +2,7 @@
 
 use octo_core::common::octo_user_agent;
 use octo_core::settings::AppSettings;
+use octo_subsonic::subsonic_request_parser::Parameters;
 use serde_json::json;
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -34,10 +35,7 @@ async fn fresh_releases_are_read_from_a_fake_listenbrainz_with_octos_user_agent(
         )
         .mount(&server)
         .await;
-    let client = reqwest::Client::builder()
-        .user_agent(octo_user_agent::value())
-        .build()
-        .expect("client");
+    let client = super::wanted_live::fresh_client();
     let url = format!(
         "{}/1/explore/fresh-releases/?days=30&future=true&sort=release_date",
         server.uri()
@@ -95,6 +93,36 @@ async fn the_server_wires_the_release_worker() {
     );
     wire(&state, true);
     assert!(state.workers.status().iter().any(|w| w.name == WORKER_NAME));
+}
+
+#[tokio::test]
+async fn only_a_call_carrying_a_secret_can_ask_as_its_person() {
+    let state = AppState::for_tests(AppSettings::default());
+    let signed = |user: &str, pairs: &[(&str, &str)]| {
+        let call: Parameters = pairs
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        RelaySearch::of_call(user, state.subsonic_proxy.for_client(None), &call).is_some()
+    };
+    assert!(
+        !signed(
+            "sam",
+            &[("u", "sam"), ("s", "salt"), ("v", "1.16.1"), ("c", "forged"), ("f", "json")]
+        ),
+        "a bare user name with a salt, version and client asks nothing"
+    );
+    assert!(
+        !signed("sam", &[("u", "sam"), ("t", "")]),
+        "an empty token is no secret"
+    );
+    for secret in ["t", "p", "apiKey", "jwt"] {
+        assert!(
+            signed("sam", &[("u", "sam"), (secret, "x")]),
+            "{secret} signs the call in"
+        );
+    }
+    assert!(!signed(" ", &[("t", "x")]), "a call nobody made asks nothing");
 }
 
 #[test]
