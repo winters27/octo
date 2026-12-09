@@ -36,11 +36,14 @@ pub mod manage;
 pub mod media;
 pub mod media_convert;
 pub mod stars;
+pub mod wanted;
 
 pub(crate) mod playlist_names;
 
 #[cfg(test)]
 mod test_app;
+#[cfg(test)]
+mod wanted_tests;
 
 #[cfg(test)]
 mod closed_catalog_tests;
@@ -193,6 +196,7 @@ pub fn routes() -> RouteSet {
         .merge(folders::routes())
         .merge(attention::routes())
         .merge(stream_versions::routes())
+        .merge(wanted::routes())
         .merge(shares::routes())
         .merge(manage::routes())
 }
