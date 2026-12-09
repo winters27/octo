@@ -878,6 +878,15 @@ impl ImportService {
         })
     }
 
+    /// Every import song no source had, for every owner (Wanted and Needs attention list them).
+    pub fn not_found_all(&self) -> Vec<TrickleJob> {
+        self.queue
+            .snapshot(None)
+            .into_iter()
+            .filter(|job| job.state == import_track_states::NOT_FOUND)
+            .collect()
+    }
+
     pub fn retry(&self, user: &str, keys: Option<&[String]>) -> ImportActionResult {
         let chosen: Vec<String> = match keys.filter(|k| !k.is_empty()) {
             Some(keys) => keys.to_vec(),

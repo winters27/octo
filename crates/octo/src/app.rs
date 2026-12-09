@@ -705,6 +705,8 @@ pub struct AppInner {
     pub family_write_gate: Arc<FamilyWriteGate>,
     /// Members' requests for a copy.
     pub family_request_service: Arc<RequestService>,
+    /// Wakes the Wanted release worker and carries download ends and Retry asks to it.
+    pub wanted_wake: Arc<crate::services::manage::release_worker::ReleaseWake>,
     /// Request events, for pushes and the apps.
     pub family_events: Arc<FamilyEvents>,
     /// Sign-ins made from members' current hidden passwords, for work done later as a member.
@@ -5302,6 +5304,7 @@ impl AppState {
             personal_library: navidrome.personal_library.clone(),
             family_write_gate: navidrome.family_write_gate.clone(),
             family_request_service: family_requests.service,
+            wanted_wake: crate::services::manage::release_worker::ReleaseWake::new(),
             family_events: family_requests.events,
             crash_reports: Arc::new(crate::services::crash_reports::store::CrashStore::open(
                 config_dir.join("crash-reports"),
@@ -5334,6 +5337,7 @@ impl AppState {
             state.attention.set_trash_sweep(sweep);
         }
         state.wire_crash_reports(true);
+        crate::services::manage::wanted_live::wire(&state, true);
         state
     }
 
@@ -6107,6 +6111,7 @@ impl AppState {
             personal_library: navidrome.personal_library.clone(),
             family_write_gate: navidrome.family_write_gate.clone(),
             family_request_service: family_requests.service,
+            wanted_wake: crate::services::manage::release_worker::ReleaseWake::new(),
             family_events: family_requests.events,
             crash_reports: Arc::new(crate::services::crash_reports::store::CrashStore::open(
                 config_dir.join("crash-reports"),
@@ -6132,6 +6137,7 @@ impl AppState {
         state.wire_answers();
         state.wire_bpm();
         state.wire_crash_reports(false);
+        crate::services::manage::wanted_live::wire(&state, false);
         (state, violation_guard)
     }
 }

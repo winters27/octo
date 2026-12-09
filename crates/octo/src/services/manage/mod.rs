@@ -107,3 +107,7 @@ mod wanted_tests;
 pub mod release_worker;
 #[cfg(test)]
 mod release_worker_tests;
+
+pub mod wanted_live;
+#[cfg(test)]
+mod wanted_live_tests;

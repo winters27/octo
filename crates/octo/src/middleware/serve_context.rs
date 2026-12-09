@@ -228,13 +228,25 @@ pub async fn serve_context(State(state): State<AppState>, request: Request, next
         family,
         held: state.held_files(),
     };
+    let client = ClientAddress::of(&parts.extensions);
+    // Read as the family gate reads it, so `/rest/%70ing` and `/rest/x/../ping` count too.
+    let rest = rest_endpoint_name(&gate_path(parts.uri.path())).is_some();
     let request = Request::from_parts(parts, body);
     let mut response = SERVE.scope(context.clone(), next.run(request)).await;
+    let caller = context.user.get().cloned();
     // The family gate's answer rules run on this answer after this layer, and the rows they
     // write are decided for the same caller: the answer carries its context out to them.
     response.extensions_mut().insert(context);
     // The lists' `changed` this answer served is on disk before the answer goes out.
     state.list_changed.flush();
+    // Wanted's held "here" questions for this caller settle in the background with this call's
+    // sign-in (one map lookup when there are none).
+    if rest
+        && response.status().is_success()
+        && let Some(caller) = caller
+    {
+        crate::services::manage::wanted_live::settle_after_call(&state, &caller, &parameters, client);
+    }
     response
 }
 
