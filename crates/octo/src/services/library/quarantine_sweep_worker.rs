@@ -90,6 +90,8 @@ pub struct QuarantineSweepWorker {
     ticks: tokio::sync::watch::Sender<u32>,
     #[cfg(test)]
     hold: parking_lot::Mutex<Option<TickHold>>,
+    #[cfg(test)]
+    sweep_hold: parking_lot::Mutex<Option<TickHold>>,
 }
 
 impl QuarantineSweepWorker {
@@ -113,6 +115,8 @@ impl QuarantineSweepWorker {
             ticks: tokio::sync::watch::channel(0).0,
             #[cfg(test)]
             hold: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            sweep_hold: parking_lot::Mutex::new(None),
         }
     }
 
@@ -182,6 +186,14 @@ impl QuarantineSweepWorker {
     /// the deleted day folders.
     async fn sweep(&self, reach: Reach, stopping: &CancellationToken) -> TickReport {
         let _one = self.sweeping.lock().await;
+        #[cfg(test)]
+        {
+            let hold = self.sweep_hold.lock().take();
+            if let Some(hold) = hold {
+                let _ = hold.reached.send(());
+                let _ = hold.release.await;
+            }
+        }
         let roots = (self.roots)();
         let members = roots
             .members
@@ -297,6 +309,23 @@ impl QuarantineSweepWorker {
             release: release_rx,
         });
         HeldTick { reached, release }
+    }
+
+    /// Holds the next sweep, timed or Empty trash, once it has the sweep lock, until the returned
+    /// `release` is sent or dropped.
+    pub(crate) fn hold_next_sweep(&self) -> HeldTick {
+        let (reached_tx, reached) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        *self.sweep_hold.lock() = Some(TickHold {
+            reached: reached_tx,
+            release: release_rx,
+        });
+        HeldTick { reached, release }
+    }
+
+    /// Whether a sweep holds the sweep lock now.
+    pub(crate) fn is_sweeping(&self) -> bool {
+        self.sweeping.try_lock().is_err()
     }
 }
 

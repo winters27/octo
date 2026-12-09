@@ -445,3 +445,33 @@ async fn empty_trash_takes_todays_trash_whatever_the_retention() {
         "the after-sweep step ran"
     );
 }
+
+/// Empty trash waits for a running sweep: the timed sweep keeps the sweep lock through its work,
+/// and Empty trash runs after it, over what the timed sweep left.
+#[tokio::test]
+async fn empty_trash_waits_for_a_running_sweep() {
+    let f = fixture(retention(30));
+    let old = trashed_day(&f.music, 400, "");
+    let today = trashed_day(&f.music, 0, "");
+    let worker = Arc::new(f.worker(false));
+    let held = worker.hold_next_sweep();
+    let ticking = tokio::spawn({
+        let worker = Arc::clone(&worker);
+        async move { worker.tick(&CancellationToken::new()).await }
+    });
+
+    held.reached.await.expect("the timed sweep is held");
+    assert!(worker.is_sweeping(), "the held sweep keeps the lock");
+    let emptying = tokio::spawn({
+        let worker = Arc::clone(&worker);
+        async move { worker.empty_all().await }
+    });
+    held.release.send(()).expect("released");
+
+    let ticked = ticking.await.expect("joined");
+    let emptied = emptying.await.expect("joined");
+    assert_eq!(ticked.folders, vec![old.clone()], "{ticked:?}");
+    assert_eq!(emptied.folders, vec![today.clone()], "{emptied:?}");
+    assert!(ticked.failed.is_empty() && emptied.failed.is_empty());
+    assert!(!worker.is_sweeping());
+}
