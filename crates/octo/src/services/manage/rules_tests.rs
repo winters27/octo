@@ -353,13 +353,15 @@ fn limits_percentages_and_sort_keys_are_checked() {
 
 #[test]
 fn the_smart_cap_follows_the_limit_or_the_percentage() {
-    assert_eq!(rules(json!({"rules": []})).smart_cap(None), 200);
+    assert_eq!(rules(json!({"rules": []})).smart_cap(None), 2000);
+    assert_eq!(rules(json!({"rules": []})).smart_cap(Some(2450)), 2000);
     assert_eq!(rules(json!({"rules": [], "limit": 5000})).smart_cap(None), 2000);
+    assert_eq!(rules(json!({"rules": [], "limit": 50})).smart_cap(Some(2450)), 50);
     assert_eq!(rules(json!({"rules": [], "limit": 0})).smart_cap(None), 1);
     let percent = rules(json!({"rules": [], "limitPercent": 10}));
     assert_eq!(percent.smart_cap(Some(95)), 10);
     assert_eq!(percent.smart_cap(Some(100_000)), 2000);
-    assert_eq!(percent.smart_cap(None), 200);
+    assert_eq!(percent.smart_cap(None), 2000);
 }
 
 #[test]

@@ -158,6 +158,13 @@
     };
   }
 
+  function normalizePreview(v) {
+    const page = normalizePage(v);
+    const plays = Number(v?.plays);
+    const known = v?.plays !== undefined && v?.plays !== null && Number.isFinite(plays);
+    return { ...page, plays: known ? plays : page.total };
+  }
+
   function runIdOf(env) {
     const v = readPayload(env, 'manageRun');
     return String(v?.runId || env?.runId || '');
@@ -175,7 +182,7 @@
       getSmart: (id, opts) => client.call('getSmartPlaylist', { id }, null, opts)
         .then(e => pick(e, 'smartPlaylist')),
       previewSmart: (params, opts) => client.callRules('previewSmartPlaylist', params, opts)
-        .then(e => normalizePage(pick(e, 'smartPlaylistPreview'))),
+        .then(e => normalizePreview(pick(e, 'smartPlaylistPreview'))),
       saveSmart: (params, opts) => client.post('saveSmartPlaylist', params, opts)
         .then(e => pick(e, 'smartPlaylist') || {}),
       deleteSmart: (id, opts) => client.post('deleteSmartPlaylist', { id }, opts),
@@ -1237,9 +1244,21 @@
     return '';
   }
 
-  function smartCountLine(total) {
+  function smartCountLine(total, plays = total) {
     const n = num(total);
-    return `${plural(n, 'song', 'songs')} ${n === 1 ? 'matches' : 'match'}. Playlists hold up to ${SMART_LIMIT}.`;
+    const p = plays === null || plays === undefined ? n : num(plays, n);
+    const match = `${plural(n, 'song', 'songs')} ${n === 1 ? 'matches' : 'match'}.`;
+    return p < n ? `${match} It plays the first ${fmtCount(p)}.` : match;
+  }
+
+  function setSmartLimit(rules, on, unit, amount) {
+    delete rules.limit;
+    delete rules.limitPercent;
+    const n = Math.floor(Number(amount));
+    if (!on || !(n > 0)) return rules;
+    if (unit === 'percent') rules.limitPercent = Math.min(100, n);
+    else rules.limit = n;
+    return rules;
   }
 
   function smartCountShort(total) {
@@ -1280,6 +1299,7 @@
     createCapabilityGate,
     readPayload,
     normalizePage,
+    normalizePreview,
     createManageApi,
     errorWords,
     bytesToBase64Url,
@@ -1323,5 +1343,6 @@
     validateRules,
     smartCountLine,
     smartCountShort,
+    setSmartLimit,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

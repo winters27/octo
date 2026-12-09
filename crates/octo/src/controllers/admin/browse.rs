@@ -382,7 +382,8 @@ pub async fn recovery_sign_in(
 }
 
 /// `GET /api/admin/browse/session`: who this browser is signed in as, and whether the sign-in is
-/// off. Never prompts; answers without a sign-in. The cookie alone counts here.
+/// off. Never prompts; answers without a sign-in. The cookie alone counts here. The player's
+/// address is answered only to a signed-in browser, or to anyone while the sign-in is off.
 pub async fn browse_session(
     State(state): State<AppState>,
     local_port: Option<Extension<LocalPort>>,
@@ -400,21 +401,24 @@ pub async fn browse_session(
     } else {
         false
     };
-    let mut res = ok(&json!({
+    let mut body = json!({
         "signedIn": user.is_some(),
         "user": user,
         "recovery": recovery,
         "signInOff": off,
         "serverMode": mode.as_str(),
         "startupMode": state.settings.startup_mode().mode().as_str(),
-        "playerUrl": super::system::player_url_for(
+    });
+    if user.is_some() || off {
+        body["playerUrl"] = json!(super::system::player_url_for(
             &state,
             local_port.as_deref(),
             scheme.as_deref(),
             &headers
-        ),
-        "needsBootstrap": needs_bootstrap,
-    }));
+        ));
+    }
+    body["needsBootstrap"] = json!(needs_bootstrap);
+    let mut res = ok(&body);
     if user.is_some()
         && let Some(cookie) = cookie
     {

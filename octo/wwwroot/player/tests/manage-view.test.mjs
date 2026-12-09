@@ -552,3 +552,33 @@ test('after a change ends, the selection sends the stamps of the rows read again
   assert.ok(Object.values(stamps).every(v => v.startsWith('v2-')), 'no stamp from before the change is sent');
   page.manage.destroy();
 });
+
+test('a change that ends clears a select-all selection, says so once, and offers no action', async () => {
+  const page = listPage({
+    list: songPages(2500),
+    rowHeight: () => 48,
+    answers: {
+      getManageRun: { manageRun: { state: 'done', total: 300, done: 300, changed: 300, undoable: true } },
+    },
+  });
+  page.manage.renderRoute({ name: 'songs' });
+  await flush();
+  const grid = page.parts['[data-m-grid]'];
+  const key = () => ({ key: 'a', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, target: grid, preventDefault() {}, stopPropagation() {} });
+  for (const fn of grid.listeners.get('keydown')) fn(key());
+  for (const fn of grid.listeners.get('keydown')) fn(key());
+  assert.equal(page.manage.selectionCount(), 2500, 'every match is selected');
+  assert.equal(page.hosts.bar.children.length, 1);
+
+  const before = page.announced.length;
+  page.manage.startRun('r1', { total: 300 });
+  await page.timers.runAll();
+  await flush();
+  assert.equal(page.manage.selectionCount(), 0, 'the old count is gone');
+  assert.equal(page.hosts.bar.children.length, 0, 'the bar is gone, so no action is offered');
+  assert.equal(page.body.classList.contains('is-selecting'), false);
+  const said = page.announced.slice(before);
+  assert.equal(said.length, 1, `${said}`);
+  assert.match(said[0], /^Changed .+\. The list changed, so the selection was cleared\.$/);
+  page.manage.destroy();
+});

@@ -720,6 +720,7 @@ test('migration.js done notes name the smart playlists that came in as regular p
         playlistsImported: 3,
         smartPlaylistsImported: 1,
         smartPlaylistsAsManual: ['Chain', 'Live cuts'],
+        smartPlaylistsCapped: ['Loved holds the first 2,000 of 2,450 songs.'],
         playQueuesImported: 0,
         bookmarksImported: 0,
         sharesImported: 0,
@@ -742,5 +743,9 @@ test('migration.js done notes name the smart playlists that came in as regular p
   assert.match(
     doc.elements.get('mig-done-notes-list').innerHTML,
     /came in as regular playlists of the songs Navidrome had in them: Chain, Live cuts\./,
+  );
+  assert.match(
+    doc.elements.get('mig-done-notes-list').innerHTML,
+    /A smart playlist plays up to 2,000 songs\. Loved holds the first 2,000 of 2,450 songs\./,
   );
 });

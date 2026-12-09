@@ -13,7 +13,7 @@ use tracing::{info, warn};
 
 use super::reader::{
     MigrationError, MigrationOptions, NavidromeSnapshot, NdRulesContext, convert_navidrome_smart_rules,
-    nd_playlist_refs, read_navidrome_snapshot,
+    nd_capped_line, nd_playlist_refs, read_navidrome_snapshot,
 };
 use crate::app::AppState;
 use crate::services::accounts::{CreateUserInput, UpdateUserInput, UserRoles};
@@ -37,6 +37,9 @@ pub struct MigrationReport {
     /// Smart playlists whose rules Octo can't read, imported as regular playlists of the songs
     /// Navidrome had in them.
     pub smart_playlists_as_manual: Vec<String>,
+    /// Smart playlists Navidrome held more songs in than a smart playlist plays: one line each,
+    /// naming the playlist, the 2,000 it plays and the songs Navidrome had.
+    pub smart_playlists_capped: Vec<String>,
     pub play_queues_imported: usize,
     pub bookmarks_imported: usize,
     pub shares_imported: usize,
@@ -341,15 +344,17 @@ pub async fn run_navidrome_migration(
     let mut playlists_imported = 0usize;
     let mut smart_playlists_imported = 0usize;
     let mut smart_playlists_as_manual: Vec<String> = Vec::new();
+    let mut smart_playlists_capped: Vec<String> = Vec::new();
     if let Some(ud_store) = state.user_data.live_store() {
         let pls = std::mem::take(&mut snap.playlists);
         let refs = nd_playlist_refs(&pls);
         let now_for_pl = now_utc.clone();
-        let (manual_c, smart_c, manual_names) = ud_store
+        let (manual_c, smart_c, manual_names, capped_lines) = ud_store
             .write(move |tx| {
                 let mut total_c = 0usize;
                 let mut smart_c = 0usize;
                 let mut manual_names: Vec<String> = Vec::new();
+                let mut capped_lines: Vec<String> = Vec::new();
                 for pl in &pls {
                     // Rules Octo can't read: the playlist comes in as a regular one holding the songs
                     // Navidrome had in it, and the report names it.
@@ -380,6 +385,7 @@ pub async fn run_navidrome_migration(
                         total_c += 1;
                         if is_smart {
                             smart_c += 1;
+                            capped_lines.extend(nd_capped_line(pl));
                         } else {
                             if came_in_as_manual {
                                 manual_names.push(pl.name.clone());
@@ -394,13 +400,14 @@ pub async fn run_navidrome_migration(
                         }
                     }
                 }
-                Ok((total_c, smart_c, manual_names))
+                Ok((total_c, smart_c, manual_names, capped_lines))
             })
             .await
             .map_err(|e| MigrationError::Failed(format!("Could not import playlists: {e}")))?;
         playlists_imported = manual_c;
         smart_playlists_imported = smart_c;
         smart_playlists_as_manual = manual_names;
+        smart_playlists_capped = capped_lines;
         state.user_data.store().playlists_changed();
     }
 
@@ -641,6 +648,7 @@ pub async fn run_navidrome_migration(
         playlists_imported,
         smart_playlists_imported,
         smart_playlists_as_manual,
+        smart_playlists_capped,
         play_queues_imported,
         bookmarks_imported,
         shares_imported,

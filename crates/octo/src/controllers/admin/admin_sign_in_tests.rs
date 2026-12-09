@@ -1818,6 +1818,15 @@ async fn status_names_the_running_mode_and_a_mode_waiting_on_a_restart() {
     assert_eq!(status["playerUrl"], "/player/");
     let session = get(&factory.app, "/api/admin/browse/session").await.json();
     assert_eq!(session["startupMode"], "navidrome");
+    assert!(
+        session.get("playerUrl").is_none(),
+        "no address for a browser that is not signed in: {session}"
+    );
+    let cookie = format!("octo_browse={token}");
+    let session = get_cookie(&factory.app, "/api/admin/browse/session", &cookie)
+        .await
+        .json();
+    assert_eq!(session["signedIn"], true);
     assert_eq!(session["playerUrl"], "/player/");
 
     let mut saved = (*factory.state.settings.current()).clone();

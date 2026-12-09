@@ -527,9 +527,10 @@
       renderRunToast(entry);
       syncRunSurfaces();
       if (entry.state.toastSeq !== before.toastSeq) {
-        announce(core.runView(entry.state).text);
         if (inspector) inspector.refresh();
-        if (list) list.reload();
+        const cleared = list ? list.reload() : false;
+        const said = core.runView(entry.state).text;
+        announce(cleared ? `${said} The list changed, so the selection was cleared.` : said);
       } else if (entry.state.waiting && entry.state.waiting !== before.waiting) {
         // A change that starts waiting says so once, not on every poll.
         announce(core.runView(entry.state).text);
@@ -1210,13 +1211,19 @@
         loadMore();
       }
 
-      // After a run ends: read the list again in place, keeping the selection. Its stamps are
-      // stale now; the rows read again bring the new ones.
       function reload() {
         const y = win.scrollY || 0;
         sel.clearStamps();
+        const cleared = sel.isAll();
+        if (cleared) {
+          sel.clear();
+          offerAll = false;
+          selectMode = false;
+          syncBar();
+        }
         restart();
         pendingScroll = y;
+        return cleared;
       }
 
       // ── Selection ─────────────────────────────────────────────────

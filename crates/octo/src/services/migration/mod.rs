@@ -438,6 +438,23 @@ mod tests {
                 "limit": 2000
             }))
         );
+
+        assert_eq!(
+            convert(r#"{"all":[{"is":{"loved":true}}],"limit":50,"limitPercent":10}"#),
+            Some(serde_json::json!({
+                "matchMode": "all",
+                "rules": [{"field": "loved", "op": "is", "value": true}],
+                "limit": 50
+            }))
+        );
+        assert_eq!(
+            convert(r#"{"all":[{"is":{"loved":true}}],"limit":0,"limitPercent":10}"#),
+            Some(serde_json::json!({
+                "matchMode": "all",
+                "rules": [{"field": "loved", "op": "is", "value": true}],
+                "limitPercent": 10
+            }))
+        );
     }
 
     #[tokio::test]
@@ -502,6 +519,12 @@ mod tests {
                 [],
             )
             .unwrap();
+            conn.execute_batch(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2001)
+                 INSERT INTO playlist_tracks (id, playlist_id, media_file_id)
+                 SELECT 100 + i, 'pl-nested', printf('nd-big-%d', i) FROM n",
+            )
+            .unwrap();
         }
 
         let mut settings = AppSettings::default();
@@ -535,6 +558,12 @@ mod tests {
             .find(|w| w.contains("Navidrome rules Octo can't read"))
             .expect("the preview names the playlists");
         assert!(words.contains("Chain") && words.contains("Live cuts"), "{words}");
+        assert!(
+            preview.warnings.iter().any(|w| w
+                == "A smart playlist plays up to 2,000 songs. Nested holds the first 2,000 of 2,001 songs."),
+            "{:?}",
+            preview.warnings
+        );
 
         let report = run_navidrome_migration(&state, &opts)
             .await
@@ -545,6 +574,14 @@ mod tests {
         manual.sort();
         assert_eq!(manual, vec!["Chain".to_string(), "Live cuts".to_string()]);
         assert!(serde_json::to_value(&report).unwrap()["smartPlaylistsAsManual"].is_array());
+        assert_eq!(
+            report.smart_playlists_capped,
+            vec!["Nested holds the first 2,000 of 2,001 songs.".to_string()]
+        );
+        assert_eq!(
+            serde_json::to_value(&report).unwrap()["smartPlaylistsCapped"][0],
+            "Nested holds the first 2,000 of 2,001 songs."
+        );
 
         let stored = state
             .user_data

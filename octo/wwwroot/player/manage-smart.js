@@ -38,6 +38,7 @@
         saving: false,
         dirty: false,
         total: null,
+        plays: null,
         items: [],
         previewError: '',
         seeing: false,
@@ -239,7 +240,7 @@
             <input type="number" min="1" class="m-rule-input m-limit-amount" data-m-limit-amount value="${esc(limitOn ? amount : '')}"${limitOn ? '' : ' disabled'} aria-label="Limit" />
             <select class="settings-select m-rule-input" data-m-limit-unit${limitOn ? '' : ' disabled'} aria-label="Limit unit"><option value="songs"${unit === 'songs' ? ' selected' : ''}>songs</option><option value="percent"${unit === 'percent' ? ' selected' : ''}>percent</option></select>
           </div>
-          <p class="m-field-note" data-m-limit-line>${s.total === null ? '' : esc(core.smartCountLine(s.total))}</p>
+          <p class="m-field-note" data-m-limit-line>${s.total === null ? '' : esc(core.smartCountLine(s.total, s.plays))}</p>
         </section>`;
     }
 
@@ -337,6 +338,7 @@
         const page = await api.previewSmart({ rules: s.rules }, { signal: previewCtl ? previewCtl.signal : null });
         if (!s || mine !== previewSeq) return;
         s.total = page.total === null ? page.items.length : page.total;
+        s.plays = page.plays === null ? s.total : page.plays;
         s.items = page.items.slice(0, 100);
         s.previewError = '';
       } catch (err) {
@@ -355,7 +357,7 @@
         box.innerHTML = `<div class="m-smart-preview-head">${back}<span class="m-smart-count">${esc(countShort)}</span></div>${previewHtml()}`;
       }
       const line = el.querySelector('[data-m-limit-line]');
-      if (line) line.textContent = s.total === null ? '' : core.smartCountLine(s.total);
+      if (line) line.textContent = s.total === null ? '' : core.smartCountLine(s.total, s.plays);
       const phone = el.querySelector('.m-phone-count');
       if (phone) phone.innerHTML = `<span>${esc(countShort)}</span>${countShort ? '<button type="button" class="m-link" data-m-smart-see>See them</button>' : ''}`;
     }
@@ -412,12 +414,7 @@
     }
 
     function applyLimit(on, unit, amount) {
-      delete s.rules.limit;
-      delete s.rules.limitPercent;
-      const n = Math.floor(Number(amount));
-      if (!on || !(n > 0)) return;
-      if (unit === 'percent') s.rules.limitPercent = Math.min(100, n);
-      else s.rules.limit = n;
+      core.setSmartLimit(s.rules, on, unit, amount);
     }
 
     function onChange(ev) {

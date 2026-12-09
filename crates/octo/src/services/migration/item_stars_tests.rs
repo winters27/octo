@@ -246,6 +246,79 @@ async fn album_and_artist_stars_are_written_with_their_kinds_and_unmatched_ones_
     assert_eq!(item_stars_note(&refs, &all_found), None);
 }
 
+#[tokio::test]
+async fn an_unreadable_album_star_leaves_the_album_stars_alone_and_the_job_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::for_tests_with(
+        AppSettings::default(),
+        TestServices {
+            config_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        },
+    );
+    state.user_data.open_store().await.unwrap();
+    state
+        .user_data
+        .live_store()
+        .expect("the user data store is open")
+        .write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO annotation (username, item_type, item_id, starred, rating)
+                 VALUES ('brandon', 'album', 'al-kid-a', 0, 2),
+                        ('brandon', 'album', 'al-broken', 'not a number', 0);",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let stars = [
+        star(album("Kid A", "Radiohead", Some(2000)), 5),
+        star(artist("Björk"), 4),
+    ];
+    let refs: Vec<&SourceAnnotation> = stars.iter().collect();
+    let found = vec![vec!["al-kid-a".to_string()], vec!["ar-bjork".to_string()]];
+    let mut errors = Vec::new();
+    let imported = commit_item_stars(
+        &state.user_data,
+        "brandon",
+        &refs,
+        &found,
+        false,
+        "2026-12-09T00:00:00Z",
+        &mut errors,
+    )
+    .await;
+    assert_eq!(imported, 1, "the artist star is still written");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].phase, "item_stars");
+    assert_eq!(errors[0].item_label, "album stars");
+    assert!(
+        errors[0]
+            .error_message
+            .starts_with("Octo couldn't read the album stars already here, so none were carried over: "),
+        "{}",
+        errors[0].error_message
+    );
+
+    let kid_a = state
+        .user_data
+        .get_annotation("brandon", ItemType::Album, "al-kid-a")
+        .await
+        .unwrap()
+        .expect("the album row");
+    assert!(!kid_a.starred, "nothing was written over it");
+    assert_eq!(kid_a.rating, 2);
+    let bjork = state
+        .user_data
+        .get_annotation("brandon", ItemType::Artist, "ar-bjork")
+        .await
+        .unwrap()
+        .expect("the artist star");
+    assert!(bjork.starred);
+    assert_eq!(bjork.rating, 4);
+}
+
 /// A real MP3 (20 silent MPEG-1 Layer III frames) tagged as the first song of an album.
 fn write_song(song_path: &Path, title: &str, artist: &str, album: &str, year: u32) {
     std::fs::create_dir_all(song_path.parent().expect("an album folder")).expect("create the album folder");

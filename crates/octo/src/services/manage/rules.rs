@@ -588,7 +588,7 @@ impl Rules {
     }
 
     /// How many songs a smart playlist holds: its percentage of `total` when it has one and
-    /// the total is known, else its limit (200 when unset), never more than 2,000.
+    /// the total is known, else its limit (2,000 when unset), never more than 2,000.
     pub fn smart_cap(&self, total: Option<usize>) -> usize {
         if let (Some(percent), Some(total)) = (self.limit_percent, total) {
             return total
@@ -597,7 +597,7 @@ impl Rules {
                 .clamp(1, MAX_SMART_LIMIT);
         }
         self.limit
-            .unwrap_or(DEFAULT_SMART_LIMIT)
+            .unwrap_or(MAX_SMART_LIMIT)
             .clamp(1, MAX_SMART_LIMIT)
     }
 }

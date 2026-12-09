@@ -514,7 +514,12 @@ test('merge target defaults to the artist with an MBID, else the most songs; hid
 });
 
 test('smart builder words and limits', () => {
-  assert.equal(Core.smartCountLine(312), '312 songs match. Playlists hold up to 2000.');
+  assert.equal(Core.smartCountLine(312), '312 songs match.');
+  assert.equal(Core.smartCountLine(312, 312), '312 songs match.');
+  assert.equal(Core.smartCountLine(1, 1), '1 song matches.');
+  assert.equal(Core.smartCountLine(2450, 2000), '2,450 songs match. It plays the first 2,000.');
+  assert.equal(Core.smartCountLine(312, 50), '312 songs match. It plays the first 50.');
+  assert.equal(Core.smartCountLine(312, null), '312 songs match.');
   assert.equal(Core.smartCountShort(312), '312 songs match');
   // The top group is depth 0: four nested groups below it are allowed (a migrated Navidrome
   // playlist can carry them), a fifth is not
@@ -550,4 +555,30 @@ test('readPayload takes the named key, else the only payload key', () => {
   deepEqual(plain(Core.readPayload({ status: 'ok', version: '1', libraryList: { total: 1 } }, 'libraryList')), { total: 1 });
   deepEqual(plain(Core.readPayload({ status: 'ok', version: '1', somethingElse: { total: 2 } }, 'libraryList')), { total: 2 });
   deepEqual(plain(Core.readPayload({ status: 'ok', version: '1' }, 'libraryBulk')), {});
+});
+
+test('a smart preview reads how many play beside how many match', () => {
+  const page = Core.normalizePreview({ items: [{ id: 's1' }], total: 2450, plays: 2000 });
+  assert.equal(page.total, 2450);
+  assert.equal(page.plays, 2000);
+  assert.equal(Core.normalizePreview({ items: [], total: 3 }).plays, 3, 'an older server answers no plays');
+  assert.equal(Core.normalizePreview({ items: [], totalAtLeast: 10 }).plays, 10);
+});
+
+test('the builder sends no limit once Limit to is off, the payload the server test saves', () => {
+  const sent = { matchMode: 'all', rules: [{ field: 'year', op: 'gt', value: 2014 }], sort: [{ field: 'title', order: 'asc' }] };
+  Core.setSmartLimit(sent, true, 'songs', '50');
+  deepEqual(sent, { matchMode: 'all', rules: [{ field: 'year', op: 'gt', value: 2014 }], sort: [{ field: 'title', order: 'asc' }], limit: 50 });
+  Core.setSmartLimit(sent, true, 'percent', '150');
+  deepEqual(sent, { matchMode: 'all', rules: [{ field: 'year', op: 'gt', value: 2014 }], sort: [{ field: 'title', order: 'asc' }], limitPercent: 100 });
+  Core.setSmartLimit(sent, false, 'songs', '50');
+  deepEqual(sent, { matchMode: 'all', rules: [{ field: 'year', op: 'gt', value: 2014 }], sort: [{ field: 'title', order: 'asc' }] });
+  Core.setSmartLimit(sent, true, 'songs', '');
+  assert.equal('limit' in sent, false, 'an empty amount is no limit');
+
+  const builder = read('../manage-smart.js');
+  assert.match(builder, /function applyLimit\(on, unit, amount\) \{\n\s+core\.setSmartLimit\(s\.rules, on, unit, amount\);\n\s+\}/);
+  assert.match(builder, /const params = \{ name, rules: s\.rules \};/, 'save sends the rules as they are');
+  assert.match(builder, /api\.previewSmart\(\{ rules: s\.rules \}/, 'the preview sends the same rules');
+  assert.match(builder, /core\.smartCountLine\(s\.total, s\.plays\)/);
 });

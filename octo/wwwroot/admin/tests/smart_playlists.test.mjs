@@ -359,3 +359,57 @@ test('the caps load on their own for the Users page', async () => {
   await ctrl.refreshCaps();
   assert.match(doc.map.get('sp-caps-list').innerHTML, /Player caps could not be read\. Octo is restarting\./);
 });
+
+test('a playlist without a limit shows no limit, keeps none on save, and says how many it plays', async () => {
+  const noLimit = { matchMode: 'all', rules: [{ field: 'year', op: 'gt', value: 2014 }], sort: 'title', order: 'asc' };
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(SP.serializeRulesForApi(SP.normalizeRulesPayload(noLimit)))),
+    noLimit,
+    'the payload the server test saves',
+  );
+  assert.equal(SP.normalizeRulesPayload(noLimit).limit, null);
+
+  const doc = makeMockDoc();
+  const calls = [];
+  const playlist = { id: 'sp_n', owner: 'brandon', name: 'Recent', comment: '', public: false, songCount: 2000, duration: 600, rules: noLimit };
+  const api = async (url, opts = {}) => {
+    calls.push({ url, method: opts.method || 'GET', body: opts.body ? JSON.parse(opts.body) : null });
+    if (url === '/api/admin/smart-playlists' && !opts.method) return jsonResp({ playlists: [playlist] });
+    if (url === '/api/admin/player-caps' && !opts.method) return jsonResp({ caps: [] });
+    if (url === '/api/admin/smart-playlists/preview' && opts.method === 'POST') {
+      return jsonResp({ total: 2450, plays: 2000, songs: [{ id: 's1', title: 'Midnight', artist: 'Boards', album: 'Geogaddi', duration: 245 }] });
+    }
+    if (url === '/api/admin/smart-playlists/sp_n' && opts.method === 'PUT') return jsonResp({ playlist });
+    return jsonResp({ ok: true });
+  };
+  const ctrl = SP.mount({ document: doc, api, toast: () => {}, confirm: async () => true });
+  await ctrl.refresh();
+  assert.match(doc.map.get('sp-list-root').innerHTML, /No limit \(up to 2,000\)/);
+  assert.match(doc.map.get('sp-list-root').innerHTML, /2,000 tracks/);
+
+  ctrl.openEditor(playlist, true);
+  assert.equal(doc.map.get('sp-limit').value, '', 'the field is empty, never 200');
+  assert.equal(doc.map.get('sp-limit').placeholder, 'No limit (up to 2,000)');
+  assert.equal(doc.map.get('sp-limit').disabled, false);
+
+  await ctrl.runPreview();
+  const previewCall = calls.find(c => c.url === '/api/admin/smart-playlists/preview');
+  assert.deepEqual(previewCall.body.rules, noLimit);
+  assert.equal(
+    doc.map.get('sp-preview-summary').textContent,
+    'Matches 2,450 tracks (showing first 1). It plays the first 2,000.',
+  );
+
+  doc.map.get('sp-form').dispatch('submit', { preventDefault() {} });
+  const started = performance.now();
+  while (!calls.some(c => c.method === 'PUT') && performance.now() - started < 2000) {
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  const put = calls.find(c => c.method === 'PUT');
+  assert.ok(put, 'the save went out');
+  assert.deepEqual(put.body.rules, noLimit);
+  assert.equal('limit' in put.body.rules, false, 'no 200 is written back');
+
+  ctrl.openEditor(null, false);
+  assert.equal(doc.map.get('sp-limit').value, '200', 'a new playlist still starts at 200');
+});

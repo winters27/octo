@@ -8,6 +8,7 @@
   const NO_ANSWER = 'Octo did not answer. Try again in a moment.';
   const DEFAULT_LIMIT = 200;
   const MAX_LIMIT = 2000;
+  const NO_LIMIT = `No limit (up to ${fmtCount(MAX_LIMIT)})`;
 
   const FIELD_DEFS = [
     { key: 'loved', label: 'Loved', type: 'bool', defaultOp: 'is', defaultValue: true },
@@ -154,8 +155,13 @@
     return `${mins}:${String(rem).padStart(2, '0')}`;
   }
 
+  function fmtCount(n) {
+    const v = Math.max(0, Math.floor(Number(n) || 0));
+    return String(v).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  }
+
   function plural(count, singular, pluralWord = `${singular}s`) {
-    return `${count} ${count === 1 ? singular : pluralWord}`;
+    return `${fmtCount(count)} ${count === 1 ? singular : pluralWord}`;
   }
 
   function normalizeRule(raw) {
@@ -278,9 +284,10 @@
     const sortMatch = SORT_FIELDS.find(s => s.key.toLowerCase() === sortLower) || SORT_FIELDS[0];
     const order = String(raw?.order || 'asc').trim().toLowerCase() === 'desc' ? 'desc' : 'asc';
     const parsedLimit = Number(raw?.limit);
-    const limit = !limitKept && Number.isFinite(parsedLimit) && parsedLimit >= 1
+    const hasLimit = raw?.limit !== undefined && raw?.limit !== null && raw?.limit !== '';
+    const limit = !limitKept && hasLimit && Number.isFinite(parsedLimit) && parsedLimit >= 1
       ? Math.min(MAX_LIMIT, Math.trunc(parsedLimit))
-      : DEFAULT_LIMIT;
+      : null;
     return {
       matchMode: mode,
       rules: list,
@@ -311,9 +318,10 @@
         }
       }
     }
+    const noLimit = rules?.limit === null || rules?.limit === undefined;
     const limit = Number(rules?.limit);
-    if (!rules?.kept?.limitKept && (!Number.isFinite(limit) || limit < 1 || limit > MAX_LIMIT)) {
-      return { ok: false, error: `Max tracks must be between 1 and ${MAX_LIMIT}.` };
+    if (!rules?.kept?.limitKept && !noLimit && (!Number.isFinite(limit) || limit < 1 || limit > MAX_LIMIT)) {
+      return { ok: false, error: `Max tracks must be between 1 and ${fmtCount(MAX_LIMIT)}, or left empty for no limit.` };
     }
     return { ok: true, error: '' };
   }
@@ -335,7 +343,7 @@
       out.sort = norm.sort;
       out.order = norm.order;
     }
-    if (!norm.kept.limitKept) out.limit = norm.limit;
+    if (!norm.kept.limitKept && norm.limit !== null) out.limit = norm.limit;
     return out;
   }
 
@@ -442,7 +450,7 @@
                 <span>${esc(plural(Number(pl.songCount) || 0, 'track'))}</span>
                 <span>${esc(formatDuration(pl.duration))}</span>
                 <span>${esc(sortTag)}</span>
-                <span>${rulesObj.kept.limitKept ? 'Limit set in the web player' : `Limit ${esc(rulesObj.limit)}`}</span>
+                <span>${rulesObj.kept.limitKept ? 'Limit set in the web player' : esc(rulesObj.limit === null ? NO_LIMIT : `Limit ${rulesObj.limit}`)}</span>
                 ${pl.owner ? `<span>Owner: ${esc(pl.owner)}</span>` : ''}
               </div>
             </div>
@@ -546,6 +554,7 @@
       }
 
       const total = Number(state.preview.total || 0);
+      const plays = state.preview.plays === undefined || state.preview.plays === null ? total : Number(state.preview.plays);
       const songs = Array.isArray(state.preview.songs) ? state.preview.songs : [];
       if (total === 0) {
         summary.textContent = 'Matches 0 tracks';
@@ -553,8 +562,9 @@
         return;
       }
 
-      const shownNote = total > songs.length ? ` (showing first ${songs.length})` : '';
-      summary.textContent = `Matches ${plural(total, 'track')}${shownNote}`;
+      const shownNote = Math.min(total, plays) > songs.length ? ` (showing first ${songs.length})` : '';
+      const playsNote = plays < total ? `. It plays the first ${fmtCount(plays)}.` : '';
+      summary.textContent = `Matches ${plural(total, 'track')}${shownNote}${playsNote}`;
       list.innerHTML = `<ul class="sp-preview-list">${songs.map(s => {
         const sub = [s.artist, s.album].filter(Boolean).join(' · ');
         const fmt = [s.suffix ? String(s.suffix).toUpperCase() : '', s.bitRate ? `${s.bitRate}k` : ''].filter(Boolean).join(' ');
@@ -618,7 +628,7 @@
       $('sp-match-mode').value = state.draft.rules.matchMode;
       $('sp-sort').value = state.draft.rules.sort;
       $('sp-order').value = state.draft.rules.order;
-      $('sp-limit').value = String(state.draft.rules.limit);
+      $('sp-limit').value = state.draft.rules.limit === null ? '' : String(state.draft.rules.limit);
       $('sp-error').textContent = '';
       const kept = state.draft.rules.kept;
       const sortEl = $('sp-sort');
@@ -627,6 +637,7 @@
       if (limitEl) {
         limitEl.disabled = kept.limitKept;
         if (kept.limitKept) limitEl.value = '';
+        limitEl.placeholder = kept.limitKept ? '' : NO_LIMIT;
       }
       const keptNote = $('sp-kept-note');
       if (keptNote) {
@@ -661,7 +672,10 @@
         state.draft.rules.sort = $('sp-sort')?.value || 'title';
         state.draft.rules.order = $('sp-order')?.value === 'desc' ? 'desc' : 'asc';
       }
-      if (!kept?.limitKept) state.draft.rules.limit = Number($('sp-limit')?.value);
+      if (!kept?.limitKept) {
+        const typed = String($('sp-limit')?.value ?? '').trim();
+        state.draft.rules.limit = typed === '' ? null : Number(typed);
+      }
       return state.draft;
     }
 

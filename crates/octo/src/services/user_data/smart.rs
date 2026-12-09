@@ -12,7 +12,8 @@ use crate::services::library_server::query::SongItem;
 use super::error::UserDataError;
 use super::store::UserAnnotation;
 
-/// Default maximum track count returned by a smart playlist when `limit` is omitted.
+/// The limit the admin editor fills in for a new smart playlist. A playlist without a limit
+/// holds [`MAX_SMART_LIMIT`].
 pub const DEFAULT_SMART_LIMIT: usize = 200;
 /// Hard ceiling on tracks returned by a single smart playlist evaluation.
 pub const MAX_SMART_LIMIT: usize = 2000;
@@ -266,7 +267,7 @@ pub fn validate_rules(rules: &SmartPlaylistRules) -> Result<(), UserDataError> {
 }
 
 /// Evaluates `rules` over all candidate `songs`, enriching matched tracks with live user
-/// annotations, sorting, and capping at `limit` (default 200, max 2000).
+/// annotations, sorting, and capping at `limit` (2000 when unset, max 2000).
 pub fn evaluate_smart_playlist(
     rules: &SmartPlaylistRules,
     songs: &[SongItem],
@@ -327,7 +328,7 @@ pub fn evaluate_smart_playlist(
 
     let limit = rules
         .limit
-        .unwrap_or(DEFAULT_SMART_LIMIT)
+        .unwrap_or(MAX_SMART_LIMIT)
         .clamp(1, MAX_SMART_LIMIT);
     matched.truncate(limit);
     matched

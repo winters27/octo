@@ -1277,8 +1277,9 @@ pub(super) fn item_stars_note(stars: &[&SourceAnnotation], found: &[Vec<String>]
 }
 
 /// Writes matched album and artist stars for `user`, merged with what is there as song stars are:
-/// a star stays starred, a rating already set wins when `keep_existing_ratings`. Answers how many
-/// annotation rows were written.
+/// a star stays starred, a rating already set wins when `keep_existing_ratings`. A kind whose
+/// stars here can't be read is skipped with an item error, so nothing there is overwritten.
+/// Answers how many annotation rows were written.
 pub(super) async fn commit_item_stars(
     user_data: &UserDataService,
     user: &str,
@@ -1290,10 +1291,21 @@ pub(super) async fn commit_item_stars(
 ) -> usize {
     let mut imported = 0usize;
     for item_type in [ItemType::Album, ItemType::Artist] {
-        let mut existing = user_data
-            .annotations_map(user, item_type)
-            .await
-            .unwrap_or_default();
+        let kind = if item_type == ItemType::Album { "album" } else { "artist" };
+        let mut existing = match user_data.annotations_map(user, item_type).await {
+            Ok(existing) => existing,
+            Err(e) => {
+                item_errors.push(MigrationJobItemError {
+                    phase: "item_stars".to_string(),
+                    item_key: "read".to_string(),
+                    item_label: format!("{kind} stars"),
+                    error_message: format!(
+                        "Octo couldn't read the {kind} stars already here, so none were carried over: {e}"
+                    ),
+                });
+                continue;
+            }
+        };
         let mut dirty: HashMap<String, UserAnnotation> = HashMap::new();
         for (ann, ids) in stars.iter().zip(found) {
             let ann_type = match ann.kind {
@@ -1319,15 +1331,7 @@ pub(super) async fn commit_item_stars(
             Err(e) => item_errors.push(MigrationJobItemError {
                 phase: "item_stars".to_string(),
                 item_key: "batch".to_string(),
-                item_label: format!(
-                    "{} {} stars",
-                    batch.len(),
-                    if item_type == ItemType::Album {
-                        "album"
-                    } else {
-                        "artist"
-                    }
-                ),
+                item_label: format!("{} {kind} stars", batch.len()),
                 error_message: e.to_string(),
             }),
         }

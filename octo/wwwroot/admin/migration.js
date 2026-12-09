@@ -335,6 +335,9 @@
           `These smart playlists use rules Octo can't read, so they came in as regular playlists of the songs Navidrome had in them: ${report.smartPlaylistsAsManual.join(', ')}.`
         );
       }
+      if (Array.isArray(report.smartPlaylistsCapped) && report.smartPlaylistsCapped.length > 0) {
+        notes.push(`A smart playlist plays up to 2,000 songs. ${report.smartPlaylistsCapped.join(' ')}`);
+      }
       if (doneNotesBox && doneNotesList) {
         doneNotesBox.hidden = notes.length === 0;
         doneNotesList.innerHTML = notes.map((n) => `<li>${esc(n)}</li>`).join('');

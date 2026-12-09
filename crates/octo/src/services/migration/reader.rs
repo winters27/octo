@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 
 use super::aes_gcm::{DEFAULT_NAVIDROME_KEY, decrypt_navidrome_password};
 use crate::services::manage::rules::{RULES_MAX_BYTES, RULES_MAX_DEPTH, RULES_MAX_ITEMS, Rules};
+use crate::services::own_library::card::grouped;
 
 /// Minimum Navidrome goose migration number Octo supports migrating from (Navidrome 0.52+).
 /// Older databases are refused with a clear upgrade prompt.
@@ -1094,7 +1095,8 @@ fn nd_playlist_targets(raw: &str) -> Vec<String> {
 /// would match differently in Octo (the playlist then comes in as a regular playlist of the songs
 /// Navidrome had in it). Lowercase field and operator names; groups become `{matchMode, rules}`;
 /// `inTheRange` becomes `between`; `sort` becomes a list of `{field, order}` with `order: desc`
-/// flipping every key; `limit` is held to the most a smart playlist plays.
+/// flipping every key; `limit` is held to the most a smart playlist plays, and `limitPercent` is
+/// kept only without a `limit` over 0, the one Navidrome uses.
 pub fn convert_navidrome_smart_rules(raw: &str, ctx: &NdRulesContext<'_>) -> Option<Value> {
     if raw.len() > RULES_MAX_BYTES {
         return None;
@@ -1116,14 +1118,27 @@ pub fn convert_navidrome_smart_rules(raw: &str, ctx: &NdRulesContext<'_>) -> Opt
     if let Some(limit) = nd_number(top, "limit").filter(|limit| *limit > 0) {
         let most = crate::services::user_data::MAX_SMART_LIMIT as u64;
         out.insert("limit".to_string(), json!(limit.min(most)));
-    }
-    if let Some(percent) = nd_number(top, "limitPercent").filter(|percent| (1..=100).contains(percent)) {
+    } else if let Some(percent) = nd_number(top, "limitPercent").filter(|percent| (1..=100).contains(percent)) {
         out.insert("limitPercent".to_string(), json!(percent));
     }
     let out = Value::Object(out);
     let rules = Rules::from_value(&out).ok()?;
     crate::services::user_data::store::saved_rules_json(&rules).ok()?;
     Some(out)
+}
+
+/// The words for a playlist that stays smart but held more songs in Navidrome than a smart
+/// playlist plays: it plays the first 2,000 of them. `None` when it held 2,000 or fewer.
+pub fn nd_capped_line(playlist: &NdMigPlaylist) -> Option<String> {
+    let most = crate::services::user_data::MAX_SMART_LIMIT;
+    (playlist.song_ids.len() > most).then(|| {
+        format!(
+            "{} holds the first {} of {} songs.",
+            playlist.name,
+            grouped(most as u64),
+            grouped(playlist.song_ids.len() as u64)
+        )
+    })
 }
 
 /// One `all` or `any` group: its mode and its converted rules. The top group is depth 0.
@@ -1440,6 +1455,28 @@ pub fn inspect_navidrome_db(opts: &MigrationOptions) -> Result<MigrationPreview,
             "{} smart playlists use Navidrome rules Octo can't read. They come in as regular playlists of the songs Navidrome had in them: {}.",
             as_manual.len(),
             as_manual.join(", ")
+        ));
+    }
+
+    let capped: Vec<String> = snap
+        .playlists
+        .iter()
+        .filter(|p| {
+            p.rules_json.as_deref().is_some_and(|raw| {
+                let ctx = NdRulesContext {
+                    playlist_id: &p.id,
+                    owner_username: &p.owner_username,
+                    playlists: &refs,
+                };
+                convert_navidrome_smart_rules(raw, &ctx).is_some()
+            })
+        })
+        .filter_map(nd_capped_line)
+        .collect();
+    if !capped.is_empty() {
+        warnings.push(format!(
+            "A smart playlist plays up to 2,000 songs. {}",
+            capped.join(" ")
         ));
     }
 
