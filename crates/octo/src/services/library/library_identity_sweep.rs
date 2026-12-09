@@ -1514,7 +1514,7 @@ impl LibraryIdentitySweep {
 
     /// Every song with something found, whatever its file is now. Worked out again only when
     /// the state changed: it reads every kept song and every copy beside it.
-    fn listed(&self) -> Arc<Vec<TagFinding>> {
+    pub(crate) fn listed(&self) -> Arc<Vec<TagFinding>> {
         let version = self.store.read_versioned(|_| ()).0;
         if let Some((at, listed)) = self.listed.lock().as_ref()
             && *at == version

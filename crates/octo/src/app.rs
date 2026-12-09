@@ -658,6 +658,9 @@ pub struct AppInner {
     /// `LibraryHealthService`: Library health for the dashboard, the app's checks and fixes run
     /// on the server.
     pub library_health: Arc<LibraryHealthService>,
+    /// `AttentionHub`: the Needs attention list, built on demand and rebuilt when what it reads
+    /// moves.
+    pub attention: Arc<crate::services::manage::attention::hub::AttentionHub>,
     /// `ImportService`, over the import stores (`imports.json`, `imports-trickle.json`) and the
     /// trickle (`TrickleWorker`): the "ImportService" and "TrickleWorker" workers.
     pub imports: Arc<crate::services::imports::ImportService>,
@@ -4263,6 +4266,10 @@ impl AppState {
         let held = self.held_files();
         self.local_library
             .on_mapping_paths(Arc::new(move |paths: &[String]| held.forget_lengths(paths)));
+        if let Some(manage) = self.manage.as_ref() {
+            let attention = Arc::clone(&self.attention);
+            manage.on_change(Arc::new(move || attention.bump()));
+        }
     }
 
     /// Wires the held files as [`Self::wire_answers`] and [`Self::wire_bpm`] wire them, for a test
@@ -4725,15 +4732,18 @@ impl AppState {
         workers.register("LibraryIdentitySweep", move |stopping| {
             identity_sweep.clone().run(stopping)
         });
+        // Handed to Needs attention once the state is built, for its Empty trash.
+        let trash_sweep;
         {
             use crate::services::library::quarantine_sweep_worker::{
                 QuarantineSweepParts, QuarantineSweepWorker, TrashRoots, TrashRootsFn, after_sweep_step,
             };
 
-            // The trash is emptied by its retention setting on every server, whatever library
+            // The trash is emptied by its retention setting in Navidrome mode, whatever library
             // actions, action playlists or Family are set to: the music folder's trash and the
-            // members' folder's, wherever each is at the tick. Registered here only, never in a
-            // test state.
+            // members' folder's, wherever each is at the tick. In Octo mode the timed sweep
+            // deletes nothing; only Empty trash does. Registered here only, never in a test
+            // state.
             let roots: TrashRootsFn = {
                 let resolver = navidrome.navidrome_song_path_resolver.clone();
                 let pool = navidrome.family_pool_service.clone();
@@ -4756,6 +4766,7 @@ impl AppState {
                 }));
             }
             let sweep = Arc::new(sweep);
+            trash_sweep = Some(Arc::clone(&sweep));
             workers.register("QuarantineSweep", move |stopping| {
                 Arc::clone(&sweep).run(stopping)
             });
@@ -5264,6 +5275,7 @@ impl AppState {
             library_rescan,
             library_edits,
             library_health,
+            attention: Arc::new(crate::services::manage::attention::hub::AttentionHub::new()),
             imports: imports.service,
             family_vault: stores.family_vault,
             family_store: stores.family_store,
@@ -5311,6 +5323,16 @@ impl AppState {
         state.wire_bpm();
         state.start_family();
         state.watch_family_switch();
+        {
+            // A song the trickle finished, fetched or not, can move the import kinds.
+            let attention = Arc::clone(&state.attention);
+            imports
+                .trickle
+                .on_finished(Arc::new(move |_job| attention.bump()));
+        }
+        if let Some(sweep) = trash_sweep {
+            state.attention.set_trash_sweep(sweep);
+        }
         state.wire_crash_reports(true);
         state
     }
@@ -6058,6 +6080,7 @@ impl AppState {
             library_rescan,
             library_edits,
             library_health,
+            attention: Arc::new(crate::services::manage::attention::hub::AttentionHub::new()),
             imports: imports.service,
             family_vault: stores.family_vault,
             family_store: stores.family_store,

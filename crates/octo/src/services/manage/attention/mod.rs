@@ -2,6 +2,7 @@
 //! fixes that apply to it. The list is worked out on demand from the library database and the
 //! checks that already ran; only the "This is fine" marks are stored (`attention_dismissed`).
 
+pub mod app_host;
 pub mod host;
 pub mod hub;
 pub mod sql;
