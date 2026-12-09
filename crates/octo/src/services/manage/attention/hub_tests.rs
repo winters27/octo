@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use futures::FutureExt;
 use futures::future::{BoxFuture, join_all};
@@ -38,6 +38,7 @@ struct FakeHost {
     base: AtomicU64,
     gathers: AtomicUsize,
     applied: parking_lot::Mutex<Vec<Effect>>,
+    quiet_apply: AtomicBool,
 }
 
 impl FakeHost {
@@ -117,7 +118,9 @@ impl AttentionHost for FakeHost {
 
     fn apply(&self, effect: Effect, _caller: Caller) -> BoxFuture<'_, Result<Done, Refusal>> {
         self.applied.lock().push(effect);
-        self.moved();
+        if !self.quiet_apply.load(Ordering::SeqCst) {
+            self.moved();
+        }
         async move { Ok(Done::words("applied")) }.boxed()
     }
 
@@ -338,6 +341,7 @@ fn planted() -> FakeHost {
         base: AtomicU64::new(0),
         gathers: AtomicUsize::new(0),
         applied: parking_lot::Mutex::new(Vec::new()),
+        quiet_apply: AtomicBool::new(false),
     }
 }
 
@@ -641,6 +645,21 @@ async fn each_server_fix_reaches_its_one_effect() {
         hub.list(&host, None, None, 1).await.expect("the list");
         assert!(host.gathers() > before, "{kind} {action} rebuilds the list");
     }
+}
+
+#[tokio::test]
+async fn a_fix_that_commits_nothing_to_the_library_still_rebuilds_the_list() {
+    let host = planted();
+    let hub = AttentionHub::new();
+    let held = format!("held:{}:7", host.lib);
+    hub.list(&host, None, None, 1).await.expect("the list");
+    host.quiet_apply.store(true, Ordering::SeqCst);
+    let before = host.gathers();
+    act(&hub, &host, "held", &held, "checkNow", "")
+        .await
+        .expect("check now runs");
+    hub.list(&host, None, None, 1).await.expect("the list");
+    assert!(host.gathers() > before, "check now rebuilds the list");
 }
 
 #[tokio::test]
