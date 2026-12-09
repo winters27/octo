@@ -1,9 +1,10 @@
 //! Admin REST API for Smart Playlists (`/api/admin/smart-playlists/*`) and per-player
 //! transcoding bitrate caps (`/api/admin/player-caps/*`).
 //!
-//! Protected by `admin_sign_in_gate` and `admin_guard` (deny-by-default).
-
-use std::collections::HashMap;
+//! Protected by `admin_sign_in_gate` and `admin_guard` (deny-by-default). Smart playlist rules are
+//! answered as they were saved, so rules the editor has no row for (nested groups, more sort
+//! keys, other fields) come back unchanged. Counts and previews run through the rules compiler,
+//! with the owner's stars, ratings and plays in the owner's libraries.
 
 use axum::Extension;
 use axum::body::Bytes;
@@ -11,19 +12,23 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::{delete, get, post, put};
+use octo_store::Store;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tracing::info;
+use tracing::{info, warn};
 
 use super::plumbing::{error_json, ok};
 use crate::app::AppState;
 use crate::http::routes::RouteSet;
 use crate::services::admin::{AdminCaller, AdminCallerKind};
-use crate::services::library_server::query::{LibraryQuery, LibraryScope, SongItem};
-use crate::services::user_data::{
-    ItemType, PlaylistRecord, SmartPlaylistRules, UserAnnotation, UserDataError, evaluate_smart_playlist,
-    validate_rules,
-};
+use crate::services::manage::catalog::items_of;
+use crate::services::manage::errors::ManageError;
+use crate::services::manage::paging::{ListCtx, bind_playlists};
+use crate::services::manage::rules::{RuleError, RuleUse, Rules, check_use, validate};
+use crate::services::manage::rules_sql::ListKind;
+use crate::services::manage::service::{ManageClock, SystemClock};
+use crate::services::manage::smart::{SmartRead, USES_ITSELF, duration_of, matching};
+use crate::services::user_data::{PlaylistRecord, UserDataError};
 
 /// Maximum number of sample tracks returned by `POST /api/admin/smart-playlists/preview`.
 const PREVIEW_SAMPLE_LIMIT: usize = 50;
@@ -49,8 +54,22 @@ pub fn routes() -> RouteSet {
         )
 }
 
+#[cfg(test)]
+#[path = "smart_playlists_tests.rs"]
+mod smart_playlists_tests;
+
 fn user_data_error(err: &UserDataError) -> Response {
     error_json(err.status_code(), &err.to_string())
+}
+
+fn manage_error(error: &ManageError) -> Response {
+    let status = match error.code {
+        10 => StatusCode::BAD_REQUEST,
+        50 => StatusCode::FORBIDDEN,
+        70 => StatusCode::NOT_FOUND,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    error_json(status, &error.message)
 }
 
 fn caller_owner(state: &AppState, caller: Option<&AdminCaller>) -> String {
@@ -67,48 +86,121 @@ fn caller_owner(state: &AppState, caller: Option<&AdminCaller>) -> String {
         .unwrap_or_else(|| "admin".to_string())
 }
 
-async fn load_library_and_annotations(
-    state: &AppState,
-    username: &str,
-) -> (Vec<SongItem>, HashMap<String, UserAnnotation>) {
-    let songs = match state.own_library.live_store() {
-        Some(store) => LibraryQuery::new(store)
-            .list_all_songs(LibraryScope::All)
-            .await
-            .unwrap_or_default(),
-        None => Vec::new(),
-    };
-    let annotations = state
-        .user_data
-        .annotations_map(username, ItemType::Song)
-        .await
-        .unwrap_or_default();
-    (songs, annotations)
+/// Rules from a request body, checked as a saved playlist's rules are.
+fn saved_rules(value: &Value) -> Result<Rules, RuleError> {
+    let rules = Rules::from_value(value)?;
+    validate(&rules)?;
+    check_use(&rules, RuleUse::Saved)?;
+    Ok(rules)
 }
 
-fn smart_playlist_summary_json(
-    pl: &PlaylistRecord,
-    songs: &[SongItem],
-    annotations: &HashMap<String, UserAnnotation>,
-) -> Value {
-    let rules = pl.parsed_rules().unwrap_or_default();
-    let matched = evaluate_smart_playlist(&rules, songs, annotations);
-    let duration: i64 = matched.iter().map(|s| s.duration.max(0)).sum();
-    json!({
+/// The `library.db` the counts read: the Manage service's, else the own library's.
+fn library_store(state: &AppState) -> Option<Store> {
+    state
+        .manage
+        .as_ref()
+        .and_then(|manage| manage.library().ok())
+        .or_else(|| state.own_library.live_store())
+}
+
+fn owner_of(pl: &PlaylistRecord, fallback: &str) -> String {
+    if pl.owner.trim().is_empty() {
+        fallback.to_string()
+    } else {
+        pl.owner.clone()
+    }
+}
+
+/// Binds the playlists `rules` name, as `owner` sees them, before anything is saved, the way
+/// `saveSmartPlaylist` does: a playlist that is gone or can't be used, or a loop through
+/// another smart playlist, is refused with the rule's words. With no library to read there is
+/// nothing to evaluate a smart playlist against, and the rules are saved as sent.
+#[allow(
+    clippy::result_large_err,
+    reason = "the error is the answer itself, sent at once"
+)]
+async fn check_bound(
+    state: &AppState,
+    owner: &str,
+    rules: &Rules,
+    self_id: Option<&str>,
+) -> Result<(), Response> {
+    let Some(store) = library_store(state) else {
+        return Ok(());
+    };
+    let ctx = ListCtx {
+        library: &store,
+        user_data: &state.user_data,
+    };
+    match bind_playlists(ctx, owner, rules, self_id, SystemClock.now_ms()).await {
+        Ok(_) => Ok(()),
+        Err(error) => Err(manage_error(&ManageError::from(error))),
+    }
+}
+
+fn read_for<'a>(state: &'a AppState, store: &'a Store, owner: &'a str) -> SmartRead<'a> {
+    SmartRead {
+        library: store,
+        user_data: &state.user_data,
+        accounts: &state.accounts,
+        owner,
+        viewer_libs: None,
+        clean_only: false,
+        unrated_is_explicit: false,
+        now_ms: SystemClock.now_ms(),
+    }
+}
+
+/// One smart playlist for the list and the editor: the rules exactly as saved, and the songs they
+/// hold now. Rules that can't be run show `problem` with the reason and a count of 0.
+async fn smart_playlist_summary_json(state: &AppState, pl: &PlaylistRecord, owner: &str) -> Value {
+    let stored = pl
+        .rules_json
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .unwrap_or(Value::Null);
+    let mut summary = json!({
         "id": pl.id,
         "owner": pl.owner,
         "name": pl.name,
         "comment": pl.comment,
         "public": pl.public,
-        "rules": rules,
-        "songCount": matched.len(),
-        "duration": duration,
+        "rules": stored,
+        "songCount": 0,
+        "duration": 0,
         "createdUtc": pl.created_utc,
         "updatedUtc": pl.updated_utc,
-    })
+    });
+    let counted = match (library_store(state), pl.rules()) {
+        (Some(store), Some(Ok(rules))) => {
+            match matching(&read_for(state, &store, owner), &rules, Some(&pl.id)).await {
+                Ok(songs) => {
+                    let keys = songs.iter().map(|(sk, _)| *sk).collect();
+                    duration_of(&store, keys)
+                        .await
+                        .map(|duration| (songs.len(), duration))
+                }
+                Err(error) => Err(error),
+            }
+        }
+        (_, Some(Err(error))) => Err(ManageError::from(error)),
+        _ => Ok((0, 0)),
+    };
+    match counted {
+        Ok((count, duration)) => {
+            summary["songCount"] = count.into();
+            summary["duration"] = duration.into();
+        }
+        Err(error) => {
+            warn!("smart playlist {} could not be counted: {}", pl.id, error.message);
+            summary["problem"] = error.message.into();
+        }
+    }
+    summary
 }
 
-/// `GET /api/admin/smart-playlists`: lists all smart playlists with evaluated track count and duration.
+/// `GET /api/admin/smart-playlists`: lists all smart playlists with their track count and duration
+/// for their owners.
 async fn list_smart_playlists(
     State(state): State<AppState>,
     caller: Option<Extension<AdminCaller>>,
@@ -118,46 +210,11 @@ async fn list_smart_playlists(
         Err(err) => return user_data_error(&err),
     };
     let fallback_owner = caller_owner(&state, caller.as_ref().map(|Extension(c)| c));
-    let songs = match state.own_library.live_store() {
-        Some(store) => LibraryQuery::new(store)
-            .list_all_songs(LibraryScope::All)
-            .await
-            .unwrap_or_default(),
-        None => Vec::new(),
-    };
-    // Load annotations per playlist owner so each smart playlist's count reflects its owner's
-    // stars/ratings/play counts rather than the viewing admin's annotations.
-    let mut ann_by_owner: HashMap<String, HashMap<String, crate::services::user_data::UserAnnotation>> =
-        HashMap::new();
+    let mut items = Vec::with_capacity(records.len());
     for pl in &records {
-        let owner_key = if pl.owner.trim().is_empty() {
-            fallback_owner.clone()
-        } else {
-            pl.owner.clone()
-        };
-        let norm_key = owner_key.to_ascii_lowercase();
-        if let std::collections::hash_map::Entry::Vacant(entry) = ann_by_owner.entry(norm_key) {
-            let map = state
-                .user_data
-                .annotations_map(&owner_key, ItemType::Song)
-                .await
-                .unwrap_or_default();
-            entry.insert(map);
-        }
+        let owner = owner_of(pl, &fallback_owner);
+        items.push(smart_playlist_summary_json(&state, pl, &owner).await);
     }
-    let empty_ann = HashMap::new();
-    let items: Vec<Value> = records
-        .iter()
-        .map(|pl| {
-            let owner_key = if pl.owner.trim().is_empty() {
-                fallback_owner.to_ascii_lowercase()
-            } else {
-                pl.owner.to_ascii_lowercase()
-            };
-            let anns = ann_by_owner.get(&owner_key).unwrap_or(&empty_ann);
-            smart_playlist_summary_json(pl, &songs, anns)
-        })
-        .collect();
     ok(&json!({ "playlists": items }))
 }
 
@@ -169,7 +226,7 @@ struct CreateSmartPlaylistBody {
     comment: String,
     #[serde(default)]
     public: bool,
-    rules: SmartPlaylistRules,
+    rules: Value,
 }
 
 /// `POST /api/admin/smart-playlists`: creates a smart playlist.
@@ -184,10 +241,17 @@ async fn create_smart_playlist(
             return error_json(StatusCode::BAD_REQUEST, "Send JSON with name and rules fields.");
         }
     };
+    let rules = match saved_rules(&req.rules) {
+        Ok(rules) => rules,
+        Err(error) => return error_json(StatusCode::BAD_REQUEST, &error.message),
+    };
     let owner = caller_owner(&state, caller.as_ref().map(|Extension(c)| c));
+    if let Err(refused) = check_bound(&state, &owner, &rules, None).await {
+        return refused;
+    }
     match state
         .user_data
-        .create_smart_playlist(&owner, &req.name, &req.comment, req.public, &req.rules)
+        .create_smart_playlist_rules(&owner, &req.name, &req.comment, req.public, &rules)
         .await
     {
         Ok(pl) => {
@@ -197,9 +261,8 @@ async fn create_smart_playlist(
                 pl.name,
                 pl.id
             );
-            let (songs, annotations) = load_library_and_annotations(&state, &owner).await;
             ok(&json!({
-                "playlist": smart_playlist_summary_json(&pl, &songs, &annotations)
+                "playlist": smart_playlist_summary_json(&state, &pl, &owner).await
             }))
         }
         Err(err) => user_data_error(&err),
@@ -212,7 +275,7 @@ struct UpdateSmartPlaylistBody {
     name: Option<String>,
     comment: Option<String>,
     public: Option<bool>,
-    rules: Option<SmartPlaylistRules>,
+    rules: Option<Value>,
 }
 
 /// `PUT /api/admin/smart-playlists/{id}`: updates a smart playlist's metadata or rules.
@@ -231,10 +294,35 @@ async fn update_smart_playlist(
             );
         }
     };
-    let owner = caller_owner(&state, caller.as_ref().map(|Extension(c)| c));
+    let rules = match req.rules.as_ref().map(saved_rules).transpose() {
+        Ok(rules) => rules,
+        Err(error) => return error_json(StatusCode::BAD_REQUEST, &error.message),
+    };
+    if let Some(rules) = &rules
+        && rules.uses_playlists().iter().any(|used| used == &id)
+    {
+        return error_json(StatusCode::BAD_REQUEST, USES_ITSELF);
+    }
+    if let Some(rules) = &rules {
+        // Bound as the playlist's owner sees them; a playlist that is not there is left to
+        // the update below, which answers its own not found.
+        let owner = match state.user_data.get_playlist(&id).await {
+            Ok(Some(pl)) => Some(owner_of(
+                &pl,
+                &caller_owner(&state, caller.as_ref().map(|Extension(c)| c)),
+            )),
+            Ok(None) => None,
+            Err(err) => return user_data_error(&err),
+        };
+        if let Some(owner) = owner
+            && let Err(refused) = check_bound(&state, &owner, rules, Some(&id)).await
+        {
+            return refused;
+        }
+    }
     match state
         .user_data
-        .update_smart_playlist(&id, req.name, req.comment, req.public, req.rules)
+        .update_smart_playlist_rules(&id, req.name, req.comment, req.public, rules.as_ref())
         .await
     {
         Ok(pl) => {
@@ -244,9 +332,9 @@ async fn update_smart_playlist(
                 pl.name,
                 pl.id
             );
-            let (songs, annotations) = load_library_and_annotations(&state, &owner).await;
+            let owner = owner_of(&pl, &caller_owner(&state, caller.as_ref().map(|Extension(c)| c)));
             ok(&json!({
-                "playlist": smart_playlist_summary_json(&pl, &songs, &annotations)
+                "playlist": smart_playlist_summary_json(&state, &pl, &owner).await
             }))
         }
         Err(err) => user_data_error(&err),
@@ -275,7 +363,7 @@ async fn delete_smart_playlist(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PreviewSmartPlaylistBody {
-    rules: SmartPlaylistRules,
+    rules: Value,
     #[serde(default)]
     username: Option<String>,
 }
@@ -293,9 +381,10 @@ async fn preview_smart_playlist(
             return error_json(StatusCode::BAD_REQUEST, "Send JSON with a rules object.");
         }
     };
-    if let Err(err) = validate_rules(&req.rules) {
-        return user_data_error(&err);
-    }
+    let rules = match saved_rules(&req.rules) {
+        Ok(rules) => rules,
+        Err(error) => return error_json(StatusCode::BAD_REQUEST, &error.message),
+    };
     let username = req
         .username
         .as_deref()
@@ -303,30 +392,30 @@ async fn preview_smart_playlist(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| caller_owner(&state, caller.as_ref().map(|Extension(c)| c)));
-
-    let (songs, annotations) = load_library_and_annotations(&state, &username).await;
-    let matched = evaluate_smart_playlist(&req.rules, &songs, &annotations);
-    let total = matched.len();
-    let sample: Vec<Value> = matched
-        .into_iter()
+    let Some(store) = library_store(&state) else {
+        return ok(&json!({ "total": 0, "songs": [] }));
+    };
+    let songs = match matching(&read_for(&state, &store, &username), &rules, None).await {
+        Ok(songs) => songs,
+        Err(error) => return manage_error(&error),
+    };
+    let total = songs.len();
+    let keys: Vec<i64> = songs
+        .iter()
         .take(PREVIEW_SAMPLE_LIMIT)
-        .map(|s| {
-            json!({
-                "id": s.id,
-                "title": s.title,
-                "artist": s.artist,
-                "album": s.album,
-                "genre": s.genre,
-                "year": s.year,
-                "duration": s.duration,
-                "bitRate": s.bit_rate,
-                "suffix": s.suffix,
-                "starred": s.starred,
-                "userRating": s.user_rating,
-                "playCount": s.play_count,
-            })
-        })
+        .map(|(sk, _)| *sk)
         .collect();
+    let ann = match state.user_data.ann_cache(&username).await {
+        Ok(ann) => ann,
+        Err(err) => return user_data_error(&err),
+    };
+    let sample = match store
+        .read(move |conn| items_of(conn, ListKind::Song, &keys, &ann, false, &None))
+        .await
+    {
+        Ok(items) => items,
+        Err(error) => return manage_error(&ManageError::from(error)),
+    };
     ok(&json!({ "total": total, "songs": sample }))
 }
 

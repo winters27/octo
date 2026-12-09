@@ -1151,8 +1151,23 @@ async fn octo_mode_serves_user_data_shares_smart_playlists_and_transcoding() {
     let pl_list = all_pls.envelope()["playlists"]["playlist"].as_array().unwrap();
     assert!(pl_list.iter().any(|p| p["id"] == pl_id));
     assert!(pl_list.iter().any(|p| p["id"] == sp_id && p["songCount"] == 2));
+    let sp_row = pl_list.iter().find(|p| p["id"] == sp_id).expect("the smart row");
+    assert_eq!(sp_row["octoSmart"], true);
+    assert_eq!(sp_row["octoRules"]["matchMode"], "all");
+    let manual_row = pl_list.iter().find(|p| p["id"] == pl_id).expect("the manual row");
+    assert!(
+        manual_row.get("octoSmart").is_none(),
+        "a manual playlist carries no smart flag"
+    );
+    let xml_pls = get(app, &format!("/rest/getPlaylists?{OWNER_AUTH}")).await;
+    assert!(
+        xml_pls.text().contains(r#"octoSmart="true""#),
+        "{}",
+        xml_pls.text()
+    );
 
     let sp_detail = get(app, &format!("/rest/getPlaylist?{OWNER_AUTH}&f=json&id={sp_id}")).await;
+    assert_eq!(sp_detail.envelope()["playlist"]["octoSmart"], true);
     let sp_entries = sp_detail.envelope()["playlist"]["entry"].as_array().unwrap();
     assert_eq!(sp_entries.len(), 2);
     assert_eq!(sp_entries[0]["title"], "Jason");

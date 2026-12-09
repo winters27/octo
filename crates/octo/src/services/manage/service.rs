@@ -10,6 +10,7 @@ use octo_core::settings::SettingsStore;
 use octo_store::Store;
 use tokio_util::sync::CancellationToken;
 
+use super::counts::CountCache;
 use super::errors::{ManageError, octo_code, words};
 use super::run_store;
 use super::selection::{Selection, read_rules};
@@ -113,12 +114,14 @@ pub struct ManageParts {
 pub struct ManageService {
     pub(crate) parts: ManageParts,
     pub(crate) stages: StageStore,
+    pub(crate) counts: CountCache,
 }
 
 impl ManageService {
     pub fn new(parts: ManageParts) -> Arc<Self> {
         Arc::new(Self {
             stages: StageStore::new(Arc::clone(&parts.clock)),
+            counts: CountCache::new(),
             parts,
         })
     }

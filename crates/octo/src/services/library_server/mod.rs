@@ -40,6 +40,8 @@ use crate::services::accounts::{
     decode_subsonic_password, extract_bearer_header,
 };
 use crate::services::i_download_service::DirectStreamInfo;
+use crate::services::manage::service::{ManageClock, SystemClock};
+use crate::services::manage::smart::{SmartRead, matching_ids};
 use crate::services::own_library::service::OwnLibraryService;
 use crate::services::soulseek::ExternalIdRegistry;
 use crate::services::subsonic::subsonic_proxy_service::{
@@ -47,7 +49,7 @@ use crate::services::subsonic::subsonic_proxy_service::{
 };
 use crate::services::user_data::{
     ExternalTrackRecord, ItemType, PlayQueueRecord, PlaylistRecord, UpdatePlaylistPatch, UserDataError,
-    UserDataService, evaluate_smart_playlist, format_utc,
+    UserDataService, format_utc,
 };
 
 use self::query::{
@@ -56,6 +58,18 @@ use self::query::{
 };
 use self::response::{PlayQueueView, PlaylistView, RenderedReply, ShareView, WireFormat};
 use self::transcode::{StreamPlan, TranscodeClientInfo};
+
+/// A smart playlist's rules for `octoRules`: the stored rules in the widened form, or the stored
+/// JSON as it is when it can't be read as rules. None for a manual playlist.
+fn smart_rules_of(pl: &PlaylistRecord) -> Option<serde_json::Value> {
+    match pl.rules()? {
+        Ok(rules) => Some(rules.to_value()),
+        Err(_) => pl
+            .rules_json
+            .as_deref()
+            .and_then(|text| serde_json::from_str(text).ok()),
+    }
+}
 
 /// Canonical `SoulseekRouting` builder for durable migrated `external_track` rows so
 /// registration during migration, playlist hydration, and post-restart stream recovery
@@ -1211,41 +1225,19 @@ impl LibraryServer {
     // Playlists (manual & smart)
     // -------------------------------------------------------------------------
 
-    async fn hydrate_playlist_with_cache(
+    async fn hydrate_playlist(
         &self,
         pl: &PlaylistRecord,
         principal: &Principal,
         scope: &LibraryScope,
-        all_songs_cache: Option<&[SongItem]>,
-        ann_cache: Option<&HashMap<String, crate::services::user_data::UserAnnotation>>,
     ) -> Result<(PlaylistView, Vec<SongItem>), QueryError> {
         let songs = match self.query_engine() {
             Some(query) => {
-                if let Some(rules) = pl.parsed_rules() {
-                    let owned_songs;
-                    let all_songs = match all_songs_cache {
-                        Some(cached) => cached,
-                        None => {
-                            owned_songs = query.list_all_songs(scope.clone()).await?;
-                            &owned_songs
-                        }
-                    };
-                    let owned_ann;
-                    let ann_map = match ann_cache {
-                        Some(cached) => cached,
-                        None => {
-                            owned_ann = match principal.username() {
-                                Some(u) => self
-                                    .user_data
-                                    .annotations_map(u, ItemType::Song)
-                                    .await
-                                    .unwrap_or_default(),
-                                None => HashMap::new(),
-                            };
-                            &owned_ann
-                        }
-                    };
-                    evaluate_smart_playlist(&rules, all_songs, ann_map)
+                if pl.is_smart() {
+                    let ids = self.smart_playlist_ids(pl, scope).await;
+                    let mut songs = query.get_songs_by_ids(ids, scope.clone()).await?;
+                    self.enrich_songs(principal, &mut songs).await;
+                    songs
                 } else {
                     let ext_map = self
                         .user_data
@@ -1296,7 +1288,7 @@ impl LibraryServer {
             None => {
                 // Even if library.db is empty/not scanned yet (0 local files), still serve
                 // migrated streaming tracks in playlists immediately with their star/rating badges!
-                if pl.parsed_rules().is_some() {
+                if pl.is_smart() {
                     Vec::new()
                 } else {
                     let ext_map = self
@@ -1340,18 +1332,50 @@ impl LibraryServer {
             created: pl.created_utc.clone(),
             changed: pl.updated_utc.clone(),
             cover_art,
+            smart_rules: smart_rules_of(pl),
         };
         Ok((view, songs))
     }
 
-    async fn hydrate_playlist(
-        &self,
-        pl: &PlaylistRecord,
-        principal: &Principal,
-        scope: &LibraryScope,
-    ) -> Result<(PlaylistView, Vec<SongItem>), QueryError> {
-        self.hydrate_playlist_with_cache(pl, principal, scope, None, None)
-            .await
+    /// The song ids of a smart playlist as `scope` sees it: the owner's rules, stars and plays,
+    /// in the libraries both the owner and the viewer see. A playlist whose rules can't be read
+    /// or run holds no songs, and the reason goes to the log.
+    async fn smart_playlist_ids(&self, pl: &PlaylistRecord, scope: &LibraryScope) -> Vec<String> {
+        let Some(store) = self.own_library.live_store() else {
+            return Vec::new();
+        };
+        let rules = match pl.rules() {
+            Some(Ok(rules)) => rules,
+            Some(Err(error)) => {
+                warn!(
+                    "smart playlist {} has rules Octo can't read: {}",
+                    pl.id, error.message
+                );
+                return Vec::new();
+            }
+            None => return Vec::new(),
+        };
+        let viewer_libs = match scope {
+            LibraryScope::All => None,
+            LibraryScope::Only(ids) => Some(ids.as_slice()),
+        };
+        let read = SmartRead {
+            library: &store,
+            user_data: &self.user_data,
+            accounts: &self.accounts,
+            owner: &pl.owner,
+            viewer_libs,
+            clean_only: false,
+            unrated_is_explicit: false,
+            now_ms: SystemClock.now_ms(),
+        };
+        match matching_ids(&read, &rules, Some(&pl.id)).await {
+            Ok(ids) => ids,
+            Err(error) => {
+                warn!("smart playlist {} could not be read: {}", pl.id, error.message);
+                Vec::new()
+            }
+        }
     }
 
     async fn handle_get_playlists(
@@ -1373,35 +1397,10 @@ impl LibraryServer {
             Ok(list) => list,
             Err(e) => return map_user_data_error(fmt, e),
         };
-        // Load all songs and user annotations at most ONCE across all smart playlists (fixes O(P * N) blowup).
-        let has_smart = records.iter().any(|pl| pl.parsed_rules().is_some());
-        let all_songs = if has_smart {
-            match self.query_engine() {
-                Some(query) => match query.list_all_songs(scope.clone()).await {
-                    Ok(songs) => Some(songs),
-                    Err(e) => return map_query_error(fmt, e),
-                },
-                None => Some(Vec::new()),
-            }
-        } else {
-            None
-        };
-        let ann_map = if has_smart {
-            Some(
-                self.user_data
-                    .annotations_map(username, ItemType::Song)
-                    .await
-                    .unwrap_or_default(),
-            )
-        } else {
-            None
-        };
+        // A smart playlist is one indexed query, so each is read on its own.
         let mut views = Vec::with_capacity(records.len());
         for pl in &records {
-            match self
-                .hydrate_playlist_with_cache(pl, principal, scope, all_songs.as_deref(), ann_map.as_ref())
-                .await
-            {
+            match self.hydrate_playlist(pl, principal, scope).await {
                 Ok((view, _)) => views.push(view),
                 Err(e) => return map_query_error(fmt, e),
             }

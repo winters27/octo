@@ -39,6 +39,8 @@ pub struct PlaylistView {
     pub created: String,
     pub changed: String,
     pub cover_art: String,
+    /// A smart playlist's rules (widened form); None for a manual playlist.
+    pub smart_rules: Option<Value>,
 }
 
 /// Hydrated play queue for `getPlayQueue` / `getPlayQueueByIndex`.
@@ -1314,6 +1316,10 @@ fn playlist_to_map(pl: &PlaylistView) -> Map<String, Value> {
     obj.insert("created".into(), pl.created.clone().into());
     obj.insert("changed".into(), pl.changed.clone().into());
     obj.insert("coverArt".into(), pl.cover_art.clone().into());
+    if let Some(rules) = &pl.smart_rules {
+        obj.insert("octoSmart".into(), true.into());
+        obj.insert("octoRules".into(), rules.clone());
+    }
     obj
 }
 
@@ -1330,6 +1336,10 @@ fn playlist_to_xml(pl: &PlaylistView) -> XElement {
         .attr("coverArt", pl.cover_art.as_str());
     if !pl.comment.is_empty() {
         el.set_attr("comment", pl.comment.as_str());
+    }
+    if let Some(rules) = &pl.smart_rules {
+        el.set_attr("octoSmart", "true");
+        el.set_attr("octoRules", rules.to_string());
     }
     el
 }

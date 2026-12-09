@@ -4,13 +4,17 @@
 
 use crate::http::routes::RouteSet;
 
+mod catalog;
 pub mod common;
 mod stage;
 
+#[cfg(test)]
+#[path = "catalog_tests.rs"]
+mod catalog_tests;
 #[cfg(test)]
 #[path = "common_tests.rs"]
 mod common_tests;
 
 pub fn routes() -> RouteSet {
-    RouteSet::new().merge(stage::routes())
+    RouteSet::new().merge(stage::routes()).merge(catalog::routes())
 }

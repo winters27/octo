@@ -25,6 +25,14 @@ pub(crate) mod test_lib;
 #[cfg(test)]
 #[path = "run_store_tests.rs"]
 mod run_store_tests;
+
+pub mod bulk;
+pub mod catalog;
+pub mod smart;
+
+#[cfg(test)]
+#[path = "catalog_tests.rs"]
+mod catalog_tests;
 #[cfg(test)]
 #[path = "stage_tests.rs"]
 mod stage_tests;
