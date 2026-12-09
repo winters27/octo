@@ -5338,6 +5338,7 @@ impl AppState {
         }
         state.wire_crash_reports(true);
         crate::services::manage::wanted_live::wire(&state, true);
+        crate::services::manage::wanted_attention::wire(&state);
         state
     }
 

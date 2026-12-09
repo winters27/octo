@@ -111,3 +111,7 @@ mod release_worker_tests;
 pub mod wanted_live;
 #[cfg(test)]
 mod wanted_live_tests;
+
+pub mod wanted_attention;
+#[cfg(test)]
+mod wanted_attention_tests;
