@@ -7,16 +7,27 @@ use super::sql::LibraryFindings;
 use super::{CopyRow, Dismissal, Refusal};
 use crate::services::accounts::Principal;
 
-/// Everything one snapshot is built from.
+/// What one read of Octo's library found.
 #[derive(Clone, Debug, Default)]
+pub enum LibraryRead {
+    /// Octo's library is not open.
+    #[default]
+    NotOpen,
+    /// The library is open, and reading it failed.
+    Failed,
+    Read(LibraryFindings),
+}
+
+/// Everything one snapshot is built from.
+#[derive(Clone, Debug)]
 pub struct Sources {
-    /// None while Octo's library is not open.
-    pub library: Option<LibraryFindings>,
+    pub library: LibraryRead,
     pub health: Option<HealthFindings>,
     pub tags: Vec<SweepSong>,
     pub versions: Vec<SweepSong>,
     pub upgrades: Vec<UpgradeRow>,
-    pub failures: Vec<FailureRow>,
+    /// Wanted's failures; a read that failed carries the refusal the list answers.
+    pub failures: Result<Vec<FailureRow>, Refusal>,
     pub runs: Vec<InterruptedRun>,
     pub changed: Vec<ChangedFile>,
     pub trash: TrashList,
@@ -289,7 +300,8 @@ pub trait AttentionHost: Send + Sync {
 /// Wanted's failed downloads and imports. Wanted registers it with
 /// `AttentionHub::set_failures` and bumps the hub after each change.
 pub trait FailureSource: Send + Sync {
-    fn failures(&self) -> BoxFuture<'_, Vec<FailureRow>>;
+    /// The failures now; a read that failed answers the refusal the list shows instead.
+    fn failures(&self) -> BoxFuture<'_, Result<Vec<FailureRow>, Refusal>>;
     /// Retries the same copy, or another one when `another`; answers the words to show.
     fn retry(
         &self,

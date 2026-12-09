@@ -1,8 +1,10 @@
 use octo_core::settings::AppSettings;
 
-use super::super::host::{AttentionHost, Caller, Effect};
+use super::super::host::{AttentionHost, Caller, Effect, LibraryRead};
 use super::super::hub::AttentionHub;
+use super::super::sql::LibraryFindings;
 use super::super::{octo_codes, words};
+use super::library_read;
 use super::AppHost;
 use crate::app::AppState;
 use crate::services::accounts::Principal;
@@ -121,6 +123,21 @@ async fn a_door_this_server_lacks_says_not_ready_instead_of_nothing() {
             .expect_err("no running library");
         assert_eq!(refused.words, words::NOT_OPEN, "{effect:?}");
     }
+}
+
+#[test]
+fn a_library_read_that_fails_is_told_apart_from_a_library_that_is_not_open() {
+    assert!(
+        matches!(
+            library_read(Err::<LibraryFindings, _>("database is locked")),
+            LibraryRead::Failed
+        ),
+        "a failed read is not a closed library"
+    );
+    assert!(matches!(
+        library_read(Ok::<_, &str>(LibraryFindings::default())),
+        LibraryRead::Read(_)
+    ));
 }
 
 #[tokio::test]

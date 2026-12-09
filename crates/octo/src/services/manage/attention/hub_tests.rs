@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -7,9 +8,10 @@ use rusqlite::{Connection, params};
 
 use super::super::host::{
     AppTrashRow, AttentionHost, Caller, ChangedFile, Done, Effect, FailureRow, HealthFindings,
-    InterruptedRun, PoolTrashRow, RunTrashRow, Sources, SplitRow, SweepSong, TrashList, UpgradeRow,
+    InterruptedRun, LibraryRead, PoolTrashRow, RunTrashRow, Sources, SplitRow, SweepSong, TrashList,
+    UpgradeRow,
 };
-use super::super::{CopyRow, DAY_MS, Dismissal, PAGE_MAX, Refusal, octo_codes, sql, words};
+use super::super::{CopyRow, DAY_MS, Dismissal, Fix, PAGE_MAX, Refusal, octo_codes, sql, words};
 use super::{ActAsk, AttentionHub};
 use crate::services::accounts::Principal;
 use crate::services::own_library::schema::test_db;
@@ -29,6 +31,8 @@ struct World {
     changed: Vec<ChangedFile>,
     trash: TrashList,
     closed: bool,
+    unread: bool,
+    failures_unread: bool,
 }
 
 struct FakeHost {
@@ -84,15 +88,27 @@ impl AttentionHost for FakeHost {
     fn gather(&self) -> BoxFuture<'_, Sources> {
         self.gathers.fetch_add(1, Ordering::SeqCst);
         let world = self.world.lock();
-        let library = (!world.closed)
-            .then(|| sql::read_all(&self.db.lock(), &named_ids(&world)).expect("the database kinds read"));
+        let library = if world.closed {
+            LibraryRead::NotOpen
+        } else if world.unread {
+            LibraryRead::Failed
+        } else {
+            LibraryRead::Read(
+                sql::read_all(&self.db.lock(), &named_ids(&world)).expect("the database kinds read"),
+            )
+        };
+        let failures = if world.failures_unread {
+            Err(Refusal::failed(words::TRY_AGAIN))
+        } else {
+            Ok(world.failures.clone())
+        };
         let sources = Sources {
             library,
             health: world.health.clone(),
             tags: world.tags.clone(),
             versions: world.versions.clone(),
             upgrades: world.upgrades.clone(),
-            failures: world.failures.clone(),
+            failures,
             runs: world.runs.clone(),
             changed: world.changed.clone(),
             trash: world.trash.clone(),
@@ -333,6 +349,8 @@ fn planted() -> FakeHost {
             pool: vec![],
         },
         closed: false,
+        unread: false,
+        failures_unread: false,
     };
     FakeHost {
         db: parking_lot::Mutex::new(conn),
@@ -1251,6 +1269,71 @@ async fn a_library_that_is_not_open_says_so() {
         (refused.code, refused.octo_code, refused.words.as_str()),
         (0, octo_codes::FAILED, words::NOT_OPEN)
     );
+}
+
+#[tokio::test]
+async fn a_library_read_that_fails_says_try_again_not_not_open() {
+    let host = planted();
+    host.world.lock().unread = true;
+    let hub = AttentionHub::new();
+    let refused = hub.list(&host, None, None, 10).await.expect_err("the read failed");
+    assert_eq!(
+        (refused.code, refused.octo_code, refused.words.as_str()),
+        (0, octo_codes::FAILED, words::TRY_AGAIN),
+        "a busy library is not a closed one"
+    );
+    host.world.lock().unread = false;
+    hub.list(&host, None, None, 10)
+        .await
+        .expect("a failed read is never kept as the list");
+}
+
+#[tokio::test]
+async fn failures_that_cannot_be_read_refuse_the_list_instead_of_showing_none() {
+    let host = planted();
+    host.world.lock().failures_unread = true;
+    let hub = AttentionHub::new();
+    let refused = hub
+        .list(&host, None, None, 10)
+        .await
+        .expect_err("the failures did not read");
+    assert_eq!(
+        (refused.code, refused.octo_code, refused.words.as_str()),
+        (0, octo_codes::FAILED, words::TRY_AGAIN)
+    );
+}
+
+#[tokio::test]
+async fn find_lyrics_batches_rebuild_only_when_the_library_moves() {
+    let host = planted();
+    let hub = AttentionHub::new();
+    host.quiet_apply.store(true, Ordering::SeqCst);
+    hub.act(&host, lyrics_ask(&["lyr1"]), caller())
+        .await
+        .expect("the first batch");
+    hub.act(&host, lyrics_ask(&["lyr1"]), caller())
+        .await
+        .expect("the second batch");
+    assert_eq!(
+        host.gathers(),
+        1,
+        "an unmoved library is read once for both batches"
+    );
+    host.moved();
+    hub.list(&host, None, None, 1).await.expect("the list");
+    assert_eq!(host.gathers(), 2, "the lyrics write moves the key and the list rebuilds");
+}
+
+#[test]
+fn a_fix_borrows_its_static_words_and_owns_built_ones() {
+    assert!(
+        matches!(Fix::fine().does, Cow::Borrowed(_)),
+        "static words are not copied per item"
+    );
+    assert!(matches!(
+        Fix::new("join", "Join album", String::from("Moves 1 song onto Album.")).does,
+        Cow::Owned(_)
+    ));
 }
 
 #[test]

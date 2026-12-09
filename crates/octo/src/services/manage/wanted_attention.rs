@@ -5,7 +5,7 @@ use std::sync::{Arc, Weak};
 
 use futures::future::BoxFuture;
 
-use super::attention::Refusal;
+use super::attention::{Refusal, words};
 use super::attention::host::{FailureRow, FailureSource};
 use super::wanted::{FailureNote, WantedError};
 use super::wanted_live::wanted_for;
@@ -43,6 +43,18 @@ pub fn row_of(note: FailureNote) -> FailureRow {
     }
 }
 
+/// Wanted's failures as list rows. A read that failed refuses the whole list, so Needs attention
+/// never shows zero failures it could not read.
+pub fn failure_rows(read: Result<Vec<FailureNote>, WantedError>) -> Result<Vec<FailureRow>, Refusal> {
+    match read {
+        Ok(notes) => Ok(notes.into_iter().map(row_of).collect()),
+        Err(error) => {
+            tracing::warn!("Needs attention could not read Wanted's failures: {error}");
+            Err(Refusal::failed(words::TRY_AGAIN))
+        }
+    }
+}
+
 pub fn refusal_of(failure: WantedError) -> Refusal {
     match failure {
         WantedError::NotFound | WantedError::Changed => Refusal::changed(),
@@ -56,17 +68,14 @@ pub fn started_words(another: bool) -> &'static str {
 }
 
 impl FailureSource for WantedFailures {
-    fn failures(&self) -> BoxFuture<'_, Vec<FailureRow>> {
+    fn failures(&self) -> BoxFuture<'_, Result<Vec<FailureRow>, Refusal>> {
         Box::pin(async move {
             let Some(state) = self.state() else {
-                return Vec::new();
+                return Ok(Vec::new());
             };
             let wanted = wanted_for(&state);
             drop(state);
-            match wanted.failure_notes().await {
-                Ok(notes) => notes.into_iter().map(row_of).collect(),
-                Err(_) => Vec::new(),
-            }
+            failure_rows(wanted.failure_notes().await)
         })
     }
 

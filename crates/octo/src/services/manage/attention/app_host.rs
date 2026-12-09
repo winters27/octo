@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::host::{
     AppTrashRow, AttentionHost, Caller, ChangedFile, Done, Effect, HealthFindings, InterruptedRun,
-    PoolTrashRow, RunTrashRow, Sources, SplitRow, SweepSong, TrashList, UpgradeRow,
+    LibraryRead, PoolTrashRow, RunTrashRow, Sources, SplitRow, SweepSong, TrashList, UpgradeRow,
 };
 use super::{CopyRow, Dismissal, Refusal, plural, sql, words};
 use crate::app::AppState;
@@ -58,15 +58,11 @@ impl AppHost {
         })
     }
 
-    async fn library_findings(&self, ids: Vec<String>) -> Option<sql::LibraryFindings> {
-        let store = self.state.own_library.live_store()?;
-        match store.read(move |conn| sql::read_all(conn, &ids)).await {
-            Ok(found) => Some(found),
-            Err(error) => {
-                tracing::warn!("Needs attention could not read the library: {error}");
-                None
-            }
-        }
+    async fn library_findings(&self, ids: Vec<String>) -> LibraryRead {
+        let Some(store) = self.state.own_library.live_store() else {
+            return LibraryRead::NotOpen;
+        };
+        library_read(store.read(move |conn| sql::read_all(conn, &ids)).await)
     }
 
     async fn trash_list(&self) -> Result<TrashList, Refusal> {
@@ -389,7 +385,7 @@ impl AttentionHost for AppHost {
                 .collect();
             let failures = match self.state.attention.failure_source() {
                 Some(source) => source.failures().await,
-                None => Vec::new(),
+                None => Ok(Vec::new()),
             };
             let (runs, changed) = match self.state.manage.as_ref() {
                 Some(manage) => (
@@ -496,6 +492,16 @@ fn refusal_of(error: ManageError) -> Refusal {
         code: u32::try_from(error.code).unwrap_or(0),
         octo_code: error.octo_code,
         words: error.message,
+    }
+}
+
+fn library_read<E: std::fmt::Display>(read: Result<sql::LibraryFindings, E>) -> LibraryRead {
+    match read {
+        Ok(found) => LibraryRead::Read(found),
+        Err(error) => {
+            tracing::warn!("Needs attention could not read the library: {error}");
+            LibraryRead::Failed
+        }
     }
 }
 

@@ -10,8 +10,8 @@ use std::sync::{Arc, OnceLock};
 use serde::Serialize;
 
 use super::host::{
-    AttentionHost, Caller, ChangedFile, Done, Effect, FailureRow, FailureSource, InterruptedRun, Sources,
-    SplitRow, SweepSong, TrashList, UpgradeRow,
+    AttentionHost, Caller, ChangedFile, Done, Effect, FailureRow, FailureSource, InterruptedRun, LibraryRead,
+    Sources, SplitRow, SweepSong, TrashList, UpgradeRow,
 };
 use super::{
     CopyRow, DAY_MS, Dismissal, Fix, Item, KIND_CAP, KINDS, LYRICS_BATCH, OLD_TRASH_DAYS, PAGE_MAX, Refusal,
@@ -355,9 +355,7 @@ impl AttentionHub {
         if listed.is_empty() {
             return Err(Refusal::changed());
         }
-        let done = host.apply(Effect::FindLyrics { ids: listed }, caller).await;
-        self.bump();
-        done
+        host.apply(Effect::FindLyrics { ids: listed }, caller).await
     }
 
     async fn act_on_trash(
@@ -631,9 +629,12 @@ fn fill(list: &mut KindList, mut items: Vec<Item>, marks: &Marks) {
 
 /// The snapshot `sources` make, under `key`.
 pub fn build(sources: Sources, key: u64) -> Result<Snapshot, Refusal> {
-    let Some(library) = sources.library else {
-        return Err(Refusal::failed(words::NOT_OPEN));
+    let library = match sources.library {
+        LibraryRead::Read(library) => library,
+        LibraryRead::NotOpen => return Err(Refusal::failed(words::NOT_OPEN)),
+        LibraryRead::Failed => return Err(Refusal::failed(words::TRY_AGAIN)),
     };
+    let failures = sources.failures?;
     let marks = Marks::new(&library.dismissed);
     let mut lists: Vec<KindList> = KINDS.iter().map(|_| KindList::default()).collect();
     for rows in library.kinds {
@@ -696,7 +697,7 @@ pub fn build(sources: Sources, key: u64) -> Result<Snapshot, Refusal> {
     let upgrades = sources.upgrades.iter().filter_map(upgrade_item).collect();
     fill(&mut lists[slot("better-copy")], upgrades, &marks);
     let (imports, downloads): (Vec<&FailureRow>, Vec<&FailureRow>) =
-        sources.failures.iter().partition(|row| row.import);
+        failures.iter().partition(|row| row.import);
     fill(
         &mut lists[slot("failed-download")],
         downloads.into_iter().map(failure_item).collect(),

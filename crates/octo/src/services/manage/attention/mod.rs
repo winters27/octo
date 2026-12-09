@@ -7,6 +7,7 @@ pub mod host;
 pub mod hub;
 pub mod sql;
 
+use std::borrow::Cow;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use serde::Serialize;
@@ -243,7 +244,7 @@ pub struct Fix {
     pub id: &'static str,
     pub label: &'static str,
     /// What the fix does, in one line; the list shows it before the fix runs.
-    pub does: String,
+    pub does: Cow<'static, str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask: Option<Ask>,
     /// Set when the player does this fix itself: `edit`, `lookup` and `cover` open the
@@ -254,7 +255,7 @@ pub struct Fix {
 }
 
 impl Fix {
-    pub fn new(id: &'static str, label: &'static str, does: impl Into<String>) -> Fix {
+    pub fn new(id: &'static str, label: &'static str, does: impl Into<Cow<'static, str>>) -> Fix {
         Fix {
             id,
             label,
@@ -267,7 +268,7 @@ impl Fix {
     pub fn on_client(
         id: &'static str,
         label: &'static str,
-        does: impl Into<String>,
+        does: impl Into<Cow<'static, str>>,
         client: &'static str,
     ) -> Fix {
         Fix {
@@ -288,7 +289,7 @@ impl Fix {
 
     /// "Keep both" ("Keep all" past two), the last fix of duplicates and versions: a mark keyed
     /// by the pair.
-    pub fn keep_both(label: &'static str, does: &str) -> Fix {
+    pub fn keep_both(label: &'static str, does: &'static str) -> Fix {
         Fix::new(fix_ids::KEEP_BOTH, label, does)
     }
 }

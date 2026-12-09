@@ -2,6 +2,7 @@
 
 use octo_core::settings::AppSettings;
 
+use super::attention::words;
 use super::wanted::{FailureNote, WantedError};
 use super::wanted_attention::*;
 use crate::app::AppState;
@@ -42,6 +43,13 @@ fn refusals_carry_wanteds_words() {
     assert_eq!(refused.words, "Asking for copies is off for this account.");
     assert_eq!(started_words(false), RETRY_STARTED);
     assert_eq!(started_words(true), LOOKING_AGAIN);
+}
+
+#[test]
+fn failures_that_cannot_be_read_answer_try_again() {
+    let refused = failure_rows(Err(WantedError::Store)).expect_err("a failed read is not an empty list");
+    assert_eq!(refused.words, words::TRY_AGAIN);
+    assert!(failure_rows(Ok(Vec::new())).expect("an empty list reads").is_empty());
 }
 
 #[test]
