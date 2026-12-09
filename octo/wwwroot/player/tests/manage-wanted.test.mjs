@@ -12,12 +12,13 @@ process.env.TZ = 'America/Los_Angeles';
 const read = rel => readFileSync(new URL(rel, import.meta.url), 'utf8');
 const SOURCE = read('../manage-wanted.js');
 
-function load() {
+function load(extra = {}) {
   const registered = new Map();
   const sandbox = {
     OctoManage: { registerView: (name, view) => registered.set(name, view) },
     setTimeout,
     clearTimeout,
+    ...extra,
   };
   vm.createContext(sandbox);
   vm.runInContext(SOURCE, sandbox, { filename: 'manage-wanted.js' });
@@ -258,8 +259,68 @@ test('the poll waits while the picker is open, and typed text survives a repaint
   el.listeners.get('click')({ target: { closest: () => ({ getAttribute: n => (n === 'data-w' ? 'pick' : null) }) } });
   assert.ok(el.innerHTML.includes('value="Radiohead"'), 'a repaint keeps what was typed');
   assert.ok(!/octoMode/.test(SOURCE), 'the view reads no server mode');
-  assert.ok(/busy\.size \|\| picker/.test(SOURCE), 'the poll waits on the picker');
   ctl.abort();
+});
+
+test('a poll that comes due while the picker is open waits, and loads once it closes', async () => {
+  const timers = [];
+  const { W } = load({
+    setTimeout: fn => timers.push(fn),
+    clearTimeout: id => { if (id) timers[id - 1] = null; },
+  });
+  const due = () => {
+    const at = timers.findLastIndex(fn => fn);
+    assert.ok(at >= 0, 'a poll is set');
+    const fn = timers[at];
+    timers[at] = null;
+    fn();
+  };
+  const el = fakeEl();
+  let loads = 0;
+  const client = { call: async () => { loads += 1; return wanted(); }, post: async () => ({}) };
+  const { ctx, ctl } = ctxWith(el, client);
+  const click = w => el.listeners.get('click')({ target: { closest: () => ({ getAttribute: n => (n === 'data-w' ? w : null) }) } });
+  W.render(ctx);
+  try {
+    await settle();
+    assert.equal(loads, 1);
+    click('watch-open');
+    due();
+    await settle();
+    assert.equal(loads, 1, 'the open picker holds the poll');
+    click('watch-close');
+    due();
+    await settle();
+    assert.equal(loads, 2, 'the closed picker lets the poll load');
+  } finally {
+    ctl.abort();
+  }
+});
+
+test("a former name's watches and failures leave the main lists for Not a current account", async () => {
+  const { W } = load();
+  const el = fakeEl();
+  const doc = wanted({
+    isAdmin: true,
+    everyone: true,
+    formerUsers: ['oldsam'],
+    accounts: ['admin', 'sam'],
+    artists: [{ mbid: 'a1', name: 'Gone Watcher', user: 'oldsam', autoGet: false, upcoming: [], recent: [] }],
+    failed: [{ key: 'acq:x1', title: 'Gone Failure', artist: 'A', album: 'B', reason: 'other', user: 'oldsam' }],
+  });
+  const client = { call: async () => doc, post: async () => doc };
+  const { ctx, ctl } = ctxWith(el, client);
+  W.render(ctx);
+  try {
+    await settle();
+    el.listeners.get('click')({ target: { closest: () => ({ getAttribute: n => ({ 'data-w': 'scope', 'data-v': 'everyone' })[n] ?? null }) } });
+    await settle();
+    assert.match(el.innerHTML, /Not a current account/);
+    assert.equal(el.innerHTML.split('Gone Watcher').length - 1, 1, 'the watch shows once, under the old name');
+    assert.equal(el.innerHTML.split('Gone Failure').length - 1, 1, 'the failure shows once, under the old name');
+  } finally {
+    ctl.abort();
+  }
 });
 
 test("an admin sees a former name's rows under Not a current account and gives them on", async () => {
