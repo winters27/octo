@@ -26,6 +26,7 @@ use super::lidarr_heart_acquisition_service::{same_path, translate_imported_path
 use super::{LidarrAlbumClaims, LidarrClient};
 use crate::services::common::MusicFolder;
 use crate::services::fingerprint::download_verification_service::LabelSource;
+use crate::services::gate::library_read::with_file_lock;
 use crate::services::library::UpgradeSources;
 use crate::services::subsonic::NavidromeIdentityService;
 
@@ -335,7 +336,7 @@ async fn tag_of(path: Option<&str>, key: lofty::tag::ItemKey) -> Option<String> 
     }
     tokio::task::spawn_blocking(move || {
         use lofty::file::TaggedFileExt;
-        let file = lofty::read_from_path(&path).ok()?;
+        let file = with_file_lock(&path, || lofty::read_from_path(&path)).ok()?;
         file.tags()
             .iter()
             .find_map(|tag| tag.get_string(key).filter(|id| !id.is_empty()))

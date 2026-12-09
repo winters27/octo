@@ -37,6 +37,7 @@ use super::preview_copies::{IMITATION_BUSY_RETRIES, PreviewCopies};
 use super::store::PrefetchStore;
 use crate::services::common::soulseek_hold_store::{HeldAcquisition, Holder, ShimTries, SoulseekHoldStore};
 use crate::services::fingerprint::imitation_play::{ImitationWake, is_busy_hold};
+use crate::services::gate::library_read::{open_tags, while_child_reads};
 use crate::services::gate::{UNROOTED, UnrootedGuard, gated_fs};
 use crate::services::i_download_service::AudioStream;
 use crate::services::soulseek::ExternalIdRegistry;
@@ -221,14 +222,19 @@ pub trait Printer: Send + Sync {
     }
 }
 
+/// fpcalc opens the file by its path, so each run holds the file's shared lock until fpcalc ends.
 #[async_trait]
 impl Printer for AudioFingerprinter {
     async fn fingerprint(&self, path: &Path, length_seconds: i32, timeout_seconds: i32) -> FingerprintResult {
-        AudioFingerprinter::fingerprint(self, path, length_seconds, timeout_seconds).await
+        while_child_reads(
+            path,
+            AudioFingerprinter::fingerprint(self, path, length_seconds, timeout_seconds),
+        )
+        .await
     }
 
     async fn raw(&self, path: &Path, length_seconds: i32, timeout_seconds: i32) -> Option<RawFingerprint> {
-        self.raw_fingerprint(path, length_seconds, timeout_seconds).await
+        while_child_reads(path, self.raw_fingerprint(path, length_seconds, timeout_seconds)).await
     }
 
     async fn compressed(
@@ -237,7 +243,11 @@ impl Printer for AudioFingerprinter {
         length_seconds: i32,
         timeout_seconds: i32,
     ) -> Option<(String, i32)> {
-        let result = self.fingerprint(path, length_seconds, timeout_seconds).await;
+        let result = while_child_reads(
+            path,
+            AudioFingerprinter::fingerprint(self, path, length_seconds, timeout_seconds),
+        )
+        .await;
         match (result.outcome, result.fingerprint) {
             (FingerprintOutcome::Ok, Some(fingerprint)) => Some((fingerprint, result.decoded_seconds)),
             _ => None,
@@ -1677,7 +1687,7 @@ impl HeardSamples {
             return None;
         };
         let path = self.prefetch.copy_of(key, *ready_at, source_file.as_deref())?;
-        octo_media::tags::TagFile::open(&path)
+        open_tags(&path)
             .ok()
             .map(|file| file.duration_seconds())
             .filter(|seconds| *seconds > 0)

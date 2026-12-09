@@ -27,6 +27,7 @@ use tracing::{error, info, warn};
 use super::notice_queue::NoticeQueue;
 use super::quality_upgrade_worker::compare_ordinal;
 use crate::services::framework::http::{HttpAnswer, parse_json};
+use crate::services::gate::library_read::while_child_reads;
 use crate::services::health::IHealthFields;
 use crate::services::health::library_health;
 use crate::services::library::library_api::LibraryApi;
@@ -632,7 +633,11 @@ impl DuplicateScanWorker {
             .current()
             .soulseek
             .effective_transcode_check_timeout_seconds();
-        let report = spectrum.analyze(Path::new(&file.absolute_path), timeout).await;
+        let report = while_child_reads(
+            Path::new(&file.absolute_path),
+            spectrum.analyze(Path::new(&file.absolute_path), timeout),
+        )
+        .await;
         // Unknown from a timeout or a missing ffmpeg is not remembered, so it is asked again.
         if report.verdict != SpectrumVerdict::Unknown {
             self.spectra.lock().keep(&track.id, stamp, report.clone());

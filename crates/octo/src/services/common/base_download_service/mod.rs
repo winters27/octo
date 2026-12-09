@@ -106,11 +106,9 @@ use octo_core::soulseek::SoulseekRouting;
 use octo_core::tagging::{AlbumTagContext, ReleaseIdentifier};
 use octo_gate_ticket::{RootSend, RootSignal, TicketCell, root_channel};
 use octo_media::audio::{ILoudnessMeter, Loudness};
-use octo_media::tags::TagWriterExtras;
 use parking_lot::Mutex;
 #[cfg(test)]
 use tokio::sync::watch;
-use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -131,6 +129,7 @@ use crate::services::common::{
 use crate::services::cover_art::DownloadCoverResolver;
 use crate::services::family::FamilyPlacement;
 use crate::services::fingerprint::MusicBrainzClient;
+use crate::services::gate::library_read::{LockedFacts, open_tags};
 use crate::services::gate::{
     CheckAbort, Exit, GateCancel, GateCancelled, GateParts, GatePass, GatedFsError, JudgeOutcome,
     JudgeWithPasses, Locks, LocksRef, PassSet, PlacementGate, PointOneOutcome, PointOnePass, ReadAnswers,
@@ -3541,7 +3540,7 @@ impl BaseDownloadService {
             .write_metadata_replacing(Some(finish_passes), &local_path, song, replacing.as_deref())
             .await;
         if let Some(mut values) = song.layout_values.take() {
-            let written = octo_media::tags::TagFile::open(&local_path)
+            let written = open_tags(&local_path)
                 .ok()
                 .map(|file| crate::services::common::album_identity::LayoutTags::read(&file));
             values.tags = Some(
@@ -3621,7 +3620,7 @@ impl BaseDownloadService {
             }
         }
 
-        if let Some(seconds) = octo_media::tags::TagFile::open(&local_path)
+        if let Some(seconds) = open_tags(&local_path)
             .ok()
             .map(|file| file.duration_seconds())
             .filter(|&seconds| seconds > 0)
@@ -3960,7 +3959,7 @@ impl BaseDownloadService {
         passes: &PassSet,
     ) -> String {
         let path = Path::new(local_path);
-        if let Some(seconds) = octo_media::tags::TagFile::open(local_path)
+        if let Some(seconds) = open_tags(local_path)
             .ok()
             .map(|file| file.duration_seconds())
             .filter(|&seconds| seconds > 0)
@@ -5140,7 +5139,7 @@ impl BaseDownloadService {
             self.services.release_identifier.clone().unwrap_or_else(|| {
                 Arc::new(ReleaseIdentifier::new(
                     Arc::clone(&self.settings),
-                    Arc::new(TagWriterExtras),
+                    Arc::new(LockedFacts),
                     self.services
                         .music_brainz
                         .clone()
@@ -5657,8 +5656,10 @@ impl IDownloadService for BaseDownloadService {
                 cancellation_token,
             )
             .await?;
-        let file = tokio::fs::File::open(&local_path).await?;
-        Ok(Box::pin(ReaderStream::new(file)))
+        // The landed file is a library file: counted as a stream, its tag bytes read under its lock.
+        let (stream, _length) =
+            crate::services::library_server::media::open_guarded_stream(Path::new(&local_path)).await?;
+        Ok(stream)
     }
 
     fn download_remaining_album_tracks_in_background(

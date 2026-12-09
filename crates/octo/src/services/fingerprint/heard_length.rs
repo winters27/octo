@@ -6,8 +6,8 @@
 
 use octo_core::fingerprint::heart_gate::{HeardRecord, HeardSource};
 use octo_core::soulseek::SoulseekRouting;
-use octo_media::tags::TagFile;
 
+use crate::services::gate::library_read::open_tags;
 use crate::services::prefetch::heard_samples::{HeardSamples, WholePrint, sample_id_of};
 use crate::services::soulseek::ExternalIdRegistry;
 use crate::services::you_tube::YouTubeResolver;
@@ -77,7 +77,7 @@ pub async fn heard_seconds(
 
 /// A file's own length.
 pub fn file_seconds(path: &str) -> Option<u32> {
-    positive(TagFile::open(path).ok().map(|file| file.duration_seconds()))
+    positive(open_tags(path).ok().map(|file| file.duration_seconds()))
 }
 
 /// The heard audio's own length as a gate keeps it from a record alone: the record's, else the

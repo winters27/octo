@@ -45,6 +45,7 @@ use crate::services::common::IAcquisitionActivity;
 use crate::services::family::library_index::row_full_path;
 use crate::services::family::{LibraryScope, ScopeResolver};
 use crate::services::fingerprint::MusicBrainzClient;
+use crate::services::gate::library_read::open_tags;
 use crate::services::library::library_api::LibraryApi;
 use crate::services::state_file;
 
@@ -826,7 +827,7 @@ impl LibraryIdentitySweep {
                 .map(|(id, path, stamp)| {
                     let same = !path.is_empty() && stamp_of(&path).is_some_and(|now| now == stamp);
                     let other = same
-                        .then(|| TagFile::open(&path).ok().as_ref().and_then(other_names_of))
+                        .then(|| open_tags(&path).ok().as_ref().and_then(other_names_of))
                         .flatten();
                     (id, stamp, other)
                 })
@@ -1684,7 +1685,7 @@ fn listed_recording(recording: &AcoustIdRecording) -> NamedRecording {
 
 /// The file's tags the check reads, and its artist; None when it cannot be opened.
 fn read_tags(path: &str) -> Option<(String, FileTags)> {
-    let mut file = TagFile::open(path).ok()?;
+    let mut file = open_tags(path).ok()?;
     let artist = file.performers().join("; ");
     let recording_id = extras::read_recording_id(&mut file);
     Some((

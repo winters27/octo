@@ -42,6 +42,7 @@ use crate::services::fingerprint::imitation_play::{
 use crate::services::fingerprint::music_brainz_client::{
     HeartBusy, HeartQuestions, Lane, code_question, heart_song, recording_question,
 };
+use crate::services::gate::library_read::{open_tags, read_file_facts};
 use crate::services::prefetch::heard_samples::{FpcalcClass, Printer, TopUp, WholePrint, sample_id_of};
 use crate::services::soulseek::other_takes::Takes as TrackTakes;
 use crate::services::soulseek::{PickState, SharedRouting};
@@ -1796,7 +1797,7 @@ fn master_audio(gate: &HeartGate) -> Option<HeardRecord> {
 /// A file's own ISRC tags and `MUSICBRAINZ_TRACKID`, as read from it, the title and album its
 /// tags give, and its advisory tag.
 fn labels_of(path: &str) -> (FileLabels, FileNames, Option<i32>) {
-    let facts = tag_writer_extras::read_facts(path, true);
+    let facts = read_file_facts(path, true);
     let labels = FileLabels {
         isrcs: facts.isrcs,
         recording_id: facts.recording_id.filter(|id| !id.trim().is_empty()),
@@ -1820,7 +1821,7 @@ const RATING: tag_writer_extras::TagField = tag_writer_extras::TagField {
 /// A file's advisory tag: `ITUNESADVISORY` (ID3 and Vorbis), the M4A `rtng` atom, else
 /// `RATING`. None when it carries none, or cannot be read.
 fn advisory_of(path: &str) -> Option<i32> {
-    let file = octo_media::tags::TagFile::open(path).ok()?;
+    let file = open_tags(path).ok()?;
     tag_writer_extras::read_advisory(&file)
         .or_else(|| tag_writer_extras::read_text(&file, RATING).and_then(|text| text.trim().parse().ok()))
 }

@@ -27,6 +27,7 @@ use octo_core::json::datetime;
 use octo_core::models::domain::Song;
 use octo_core::settings::SettingsStore;
 use octo_media::audio::AudioFingerprinter;
+#[cfg(test)]
 use octo_media::tags::TagFile;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,7 @@ use crate::services::family::{LibraryScope, ScopeResolver, ScopeView};
 use crate::services::fingerprint::preview_check::{
     self, FILE_SECONDS, Heard, PreviewFacts, PreviewFailure, PreviewRequest, PreviewSource,
 };
+use crate::services::gate::library_read::{open_tags, while_child_reads};
 use crate::services::library::library_walk;
 use crate::services::soulseek::ExternalIdRegistry;
 use crate::services::state_file;
@@ -123,7 +125,7 @@ impl YoutubeChecker for AppYoutubeChecker {
         // can be believed; a file that does not say how long it is is looked up by its names.
         let owned = path.to_path_buf();
         let seconds = tokio::task::spawn_blocking(move || {
-            TagFile::open(&owned)
+            open_tags(&owned)
                 .ok()
                 .map(|file| file.duration_seconds())
                 .filter(|seconds| *seconds > 0)
@@ -182,9 +184,11 @@ pub async fn hear(
     mut preview: PreviewFacts,
     timeout_seconds: i32,
 ) -> Compared {
-    let Some(file) = fingerprinter
-        .raw_fingerprint(path, FILE_SECONDS, timeout_seconds)
-        .await
+    let Some(file) = while_child_reads(
+        path,
+        fingerprinter.raw_fingerprint(path, FILE_SECONDS, timeout_seconds),
+    )
+    .await
     else {
         return Compared::FileUnreadable;
     };

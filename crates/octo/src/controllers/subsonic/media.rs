@@ -54,11 +54,13 @@ use crate::services::cover_art::local_cover_cache::{CoverPicture, Fetched, NotKe
 use crate::services::family::device_registry::detected_device_id;
 use crate::services::family::{FamilyCaller, audio_gate, family_caller};
 use crate::services::fingerprint::music_brainz_client::heart_song;
+use crate::services::gate::file_lock::{FileKey, file_locks, streams};
 use crate::services::gate::{GateCancel, PlayAnswer, PlayResolved, TargetSet, Unlocked};
 use crate::services::i_download_service::DirectStreamInfo;
 use crate::services::i_download_service::StreamPlay;
 use crate::services::i_music_metadata_service::IMusicMetadataService;
 use crate::services::library::GeneratedPlaylist;
+use crate::services::library_server::media::{guarded_range, suffix_of};
 use crate::services::prefetch::convert_rules::{Ask, AskOf, GateClient};
 use crate::services::prefetch::held_files::{Candidate, Held, ServeInputs};
 use crate::services::prefetch::{Capture, FpcalcClass, Source, from_start, sample_cap, sample_id_of};
@@ -1725,11 +1727,37 @@ fn range_not_satisfiable(size: u64) -> Response {
     response
 }
 
-/// The file, typed by its extension, with single-range support and no ETag or Last-Modified.
-pub(super) async fn serve_file(call: &SubsonicCall, path: &str) -> Result<Response, AppError> {
+/// The file, typed by its extension, with single-range support and no ETag or Last-Modified. The
+/// file counts as streamed until the body is dropped, and its tag bytes are read under the file's
+/// shared lock, so a tag write in place waits for the response.
+pub(crate) async fn serve_file(call: &SubsonicCall, path: &str) -> Result<Response, AppError> {
     let file = tokio::fs::File::open(path).await?;
-    let length = file.metadata().await?.len();
-    serve_handle(call, file, length, content_type_for_file(path)).await
+    let key = FileKey::of_path(Path::new(path), &file.metadata().await?);
+    // Counted before the length is read, so a write that resizes the file in place either waits
+    // for this response or has already finished.
+    let stream = streams().begin(key);
+    let length = {
+        let _held = file_locks().shared(key).await;
+        file.metadata().await?.len()
+    };
+    let Some(asked) = asked_range(call, length) else {
+        return Ok(range_not_satisfiable(length));
+    };
+    let body = guarded_range(
+        file,
+        key,
+        stream,
+        asked.from,
+        asked.from + asked.count,
+        length,
+        suffix_of(Path::new(path)),
+    )
+    .await?;
+    Ok(ranged_response(
+        Body::from_stream(body),
+        asked,
+        content_type_for_file(path),
+    ))
 }
 
 /// An opened file of `length` bytes as `content_type`, with single-range support and no ETag or
@@ -1740,6 +1768,27 @@ pub(super) async fn serve_handle(
     length: u64,
     content_type: &str,
 ) -> Result<Response, AppError> {
+    let Some(asked) = asked_range(call, length) else {
+        return Ok(range_not_satisfiable(length));
+    };
+    if asked.from > 0 {
+        file.seek(SeekFrom::Start(asked.from)).await?;
+    }
+    let body = Body::from_stream(ReaderStream::new(file.take(asked.count)));
+    Ok(ranged_response(body, asked, content_type))
+}
+
+/// The bytes a request asks of a file.
+struct Asked {
+    status: StatusCode,
+    from: u64,
+    count: u64,
+    content_range: Option<String>,
+}
+
+/// The single range a request asks of a file of `length` bytes; `None` for one the file cannot
+/// give.
+fn asked_range(call: &SubsonicCall, length: u64) -> Option<Asked> {
     // An If-Range the file cannot be checked against (it has no validators) sends it whole.
     let range = call
         .headers()
@@ -1748,34 +1797,37 @@ pub(super) async fn serve_handle(
         .filter(|_| !call.headers().contains_key(header::IF_RANGE))
         .map(|v| parse_range(v, length))
         .unwrap_or(RangeOutcome::Whole);
-
-    let (status, from, count, content_range) = match range {
-        RangeOutcome::Whole => (StatusCode::OK, 0, length, None),
-        RangeOutcome::Partial(from, to) => (
-            StatusCode::PARTIAL_CONTENT,
+    match range {
+        RangeOutcome::Whole => Some(Asked {
+            status: StatusCode::OK,
+            from: 0,
+            count: length,
+            content_range: None,
+        }),
+        RangeOutcome::Partial(from, to) => Some(Asked {
+            status: StatusCode::PARTIAL_CONTENT,
             from,
-            to - from + 1,
-            Some(format!("bytes {from}-{to}/{length}")),
-        ),
-        RangeOutcome::Unsatisfiable => return Ok(range_not_satisfiable(length)),
-    };
-
-    if from > 0 {
-        file.seek(SeekFrom::Start(from)).await?;
+            count: to - from + 1,
+            content_range: Some(format!("bytes {from}-{to}/{length}")),
+        }),
+        RangeOutcome::Unsatisfiable => None,
     }
-    let body = Body::from_stream(ReaderStream::new(file.take(count)));
+}
+
+/// `body` as the answer to `asked`, typed `content_type`.
+fn ranged_response(body: Body, asked: Asked, content_type: &str) -> Response {
     let mut response = Response::new(body);
-    *response.status_mut() = status;
+    *response.status_mut() = asked.status;
     let headers = response.headers_mut();
-    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(count));
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(asked.count));
     let content_type =
         HeaderValue::from_str(content_type).unwrap_or(HeaderValue::from_static("application/octet-stream"));
     headers.insert(header::CONTENT_TYPE, content_type);
     headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    if let Some(range) = content_range.and_then(|r| HeaderValue::from_str(&r).ok()) {
+    if let Some(range) = asked.content_range.and_then(|r| HeaderValue::from_str(&r).ok()) {
         headers.insert(header::CONTENT_RANGE, range);
     }
-    Ok(response)
+    response
 }
 
 /// `GetContentType`: the audio type of a file by its extension; `application/octet-stream` for

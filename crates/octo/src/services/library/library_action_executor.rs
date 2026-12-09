@@ -33,7 +33,7 @@ use octo_gate_ticket::{
     root_mailbox,
 };
 use octo_media::audio::spectrum_analyzer::{SpectrumAnalyzer, SpectrumReport};
-use octo_media::tags::{KeptIdentity, KeptIdentityTags};
+use octo_media::tags::KeptIdentity;
 use octo_subsonic::SubsonicCredential;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -68,6 +68,7 @@ use crate::services::common::{SoundDeny, StarOnArrival, TrackAcquisitionQueue};
 use crate::services::cover_art::{CoverUpgradeWorker, RejectedCovers};
 use crate::services::fingerprint::acoust_id_rate_limiter::LookupClass;
 use crate::services::fingerprint::heard_master_check::{HeardAudio, HeardMasterCheck};
+use crate::services::gate::library_read::{read_kept_identity_handle, while_child_reads};
 use crate::services::gate::{
     EntryKind, Exit, GateCancel, GateParts, GatedFsError, Locks, LoopOutcome, PassSet, PlacementGate,
     RootFileError, Target, TargetSet, Unlocked, gated_fs,
@@ -4244,7 +4245,7 @@ impl LibraryActionExecutor {
                 let child = passes.for_child();
                 Box::pin(async move {
                     gated_fs::run_blocking(move || match gated_fs::open_read(&child, &path) {
-                        Ok(mut reader) => Ok(KeptIdentityTags::read_handle(
+                        Ok(mut reader) => Ok(read_kept_identity_handle(
                             &path,
                             &mut reader,
                             album_artist.as_deref(),
@@ -5297,12 +5298,14 @@ impl LibraryActionExecutor {
         let settings = self.settings.current().soulseek.clone();
         match &self.spectrum {
             Some(spectrum) if settings.detect_transcodes => {
-                spectrum
-                    .analyze(
+                while_child_reads(
+                    Path::new(path),
+                    spectrum.analyze(
                         Path::new(path),
                         settings.effective_transcode_check_timeout_seconds(),
-                    )
-                    .await
+                    ),
+                )
+                .await
             }
             _ => SpectrumReport::unknown("not checked", 0),
         }

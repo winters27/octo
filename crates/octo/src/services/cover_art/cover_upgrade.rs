@@ -28,6 +28,7 @@ use tracing::{debug, error, info, warn};
 use super::album_cover_finder::{AlbumCoverQuery, IAlbumCoverFinder, RejectedCovers};
 use crate::services::common::MusicFolder;
 use crate::services::framework::HttpAnswer;
+use crate::services::gate::library_read::open_tags;
 use crate::services::gate::tag_commit::GatedTagCommitter;
 use crate::services::gate::{
     Exit, GateCancel, GateParts, GatedFsError, Locks, LoopOutcome, Park, PassSet, PlacementGate,
@@ -1672,7 +1673,7 @@ impl CoverUpgradeWorker {
             .first_file
             .as_deref()
             .filter(|path| Path::new(path).is_file())?;
-        let file = TagFile::open(path).ok()?;
+        let file = open_tags(path).ok()?;
         let mut bytes = front_of(&file.pictures()).map(|picture| picture.data);
         if bytes.as_ref().is_none_or(Vec::is_empty)
             && let Ok(Some((folder_file, _))) = self.folder_cover(&row.folder, true)
@@ -2042,7 +2043,7 @@ impl CoverUpgradeWorker {
         tokio::task::spawn_blocking(move || -> Result<bool, String> {
             let size_before = std::fs::metadata(&target).map_or(0, |metadata| metadata.len());
             let time_before = time_of(Path::new(&target));
-            let file = TagFile::open(&target).map_err(|failure| failure.to_string())?;
+            let file = open_tags(&target).map_err(|failure| failure.to_string())?;
             let pictures = file.pictures();
             let front = front_index(&pictures);
             let before = front.map(|at| pictures[at].data.as_slice());
@@ -2176,7 +2177,7 @@ impl CoverUpgradeWorker {
         } else {
             None
         };
-        let shown = TagFile::open(song_path)
+        let shown = open_tags(song_path)
             .ok()
             .and_then(|file| front_of(&file.pictures()))
             .map(|picture| picture.data)
@@ -2754,7 +2755,7 @@ fn restore_with_pass(
         write_beside_with_pass(passes, &entry.path, &before).map_err(FolderWriteError::Gated)?;
         return Ok(true);
     }
-    let file = TagFile::open(&entry.path).map_err(|failure| FolderWriteError::Other(failure.to_string()))?;
+    let file = open_tags(&entry.path).map_err(|failure| FolderWriteError::Other(failure.to_string()))?;
     let pictures = file.pictures();
     let front = front_index(&pictures);
     let rest = pictures
@@ -2824,7 +2825,7 @@ fn read_song_with_pass(
         }
     };
     drop(handle);
-    let file = match TagFile::open(path) {
+    let file = match open_tags(path) {
         Ok(file) => file,
         Err(failure) => {
             if let Err(err) = gated_fs::lstat(passes, path)
@@ -3028,7 +3029,7 @@ fn add_row(run: &mut CoverUpgradeRun, row: CoverUpgradeChange) -> bool {
 fn read_song(path: &str) -> Option<SongFile> {
     // Tags and pictures only: the audio properties cost extra reads, which over a network mount
     // is most of the time a scan takes.
-    let file = match TagFile::open(path) {
+    let file = match open_tags(path) {
         Ok(file) => file,
         Err(failure) => {
             debug!("Cover upgrade could not read {path}: {failure}");

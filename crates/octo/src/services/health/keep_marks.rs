@@ -27,7 +27,7 @@ use octo_core::library::generated_playlist_service::dotnet_ticks;
 use octo_core::settings::{LibraryAction, SettingsStore};
 use octo_media::tags::kept_identity::{ARTISTS_KEYS, KeptIdentity, KeptIdentityTags, NavidromeView};
 use octo_media::tags::tag_writer_extras::{self as extras, TagField, TagFields};
-use octo_media::tags::{TagCommitter, TagError, TagFile};
+use octo_media::tags::{TagCommitter, TagError};
 use parking_lot::Mutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -37,6 +37,9 @@ use super::health_fixes::{self as fixes, DuplicateFix, FixAnswer};
 use super::library_health::{DuplicateSet, IHealthFields};
 use super::library_health_service::Row;
 use crate::services::family::store_file;
+use crate::services::gate::library_read::{
+    open_tags, open_tags_handle, read_kept_identity, read_kept_identity_handle, with_file_lock,
+};
 use crate::services::gate::tag_commit::GatedTagCommitter;
 use crate::services::gate::{
     EntryKind, Exit, GateCancel, GateParts, GatedFsError, LoopOutcome, Made, PassSet, TargetSet, gated_fs,
@@ -404,8 +407,8 @@ pub fn carry_identity(
     album_artist: Option<&str>,
 ) -> Result<(), String> {
     let identity =
-        KeptIdentityTags::read(from, album_artist).ok_or("the marked copy's tags could not be read")?;
-    let mut source = TagFile::open(from).map_err(|e| tag_edits::why(&e))?;
+        read_kept_identity(from, album_artist).ok_or("the marked copy's tags could not be read")?;
+    let mut source = open_tags(from).map_err(|e| tag_edits::why(&e))?;
     let performers = source.performers();
     let view = KeptIdentityTags::navidrome_view(&source);
     let artists = view_values(&view, &ARTISTS_KEYS);
@@ -459,13 +462,13 @@ fn carry_identity_with_pass(
     use std::io::{Seek, SeekFrom};
 
     let mut from_reader = gated_fs::open_read(passes, from).map_err(StageError::Gate)?;
-    let identity = KeptIdentityTags::read_handle(from, &mut from_reader, album_artist)
+    let identity = read_kept_identity_handle(from, &mut from_reader, album_artist)
         .ok_or_else(|| StageError::Message("the marked copy's tags could not be read".to_string()))?;
     from_reader
         .seek(SeekFrom::Start(0))
         .map_err(|e| StageError::Message(e.to_string()))?;
     let mut source =
-        TagFile::open_handle(from, &mut from_reader).map_err(|e| StageError::Message(tag_edits::why(&e)))?;
+        open_tags_handle(from, &mut from_reader).map_err(|e| StageError::Message(tag_edits::why(&e)))?;
     let performers = source.performers();
     let view = KeptIdentityTags::navidrome_view(&source);
     let artists = view_values(&view, &ARTISTS_KEYS);
@@ -514,7 +517,8 @@ fn stage_with_pass(
         "{STAGING_PREFIX}{}.{extension}",
         uuid::Uuid::new_v4().simple()
     ));
-    let (copied, receipt) = gated_fs::copy(passes, audio, &staged).map_err(StageError::Gate)?;
+    let (copied, receipt) =
+        with_file_lock(audio, || gated_fs::copy(passes, audio, &staged)).map_err(StageError::Gate)?;
     let finished = (|| {
         let size = gated_fs::stat(passes, audio).map_err(StageError::Gate)?.size;
         if copied != size {

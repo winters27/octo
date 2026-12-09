@@ -17,6 +17,7 @@ use octo_core::common::Clock;
 use octo_core::common::acquisition_tracker::{fraction_of, user_safe};
 use octo_core::common::dotnet::{self, compare_ordinal_ignore_case, eq_ignore_case, to_lower_invariant};
 use octo_core::models::download::{AcquisitionCandidate, AcquisitionEvent, AcquisitionHeard};
+#[cfg(test)]
 use octo_media::tags::TagFile;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -24,6 +25,7 @@ use tracing::{debug, info};
 
 use super::SoulseekHoldStore;
 use crate::services::framework::DotnetDictionary;
+use crate::services::gate::library_read::open_tags;
 use crate::services::library::library_api::LibraryApi;
 use crate::services::local::ILocalLibraryService;
 use crate::services::subsonic::NavidromeIdentityService;
@@ -625,7 +627,7 @@ fn blank(value: &str) -> bool {
 async fn own_names(path: &str) -> Option<(String, String)> {
     let path = path.to_string();
     tokio::task::spawn_blocking(move || {
-        let file = TagFile::open(&path).ok()?;
+        let file = open_tags(&path).ok()?;
         let artist = file
             .first_performer()
             .filter(|a| !blank(a))

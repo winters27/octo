@@ -51,6 +51,7 @@ use crate::services::cover_art::CoverUpgradeJournal;
 use crate::services::family::members_place;
 use crate::services::family::pool::{FamilyPool, PoolFilesHeld, RelayoutOutcome};
 use crate::services::fingerprint::music_brainz_client::MusicBrainzClient;
+use crate::services::gate::library_read::open_tags;
 use crate::services::gate::tag_commit::GatedTagCommitter;
 use crate::services::gate::{
     Exit, GateCancel, GateParts, GatedFsError, Locks, Made, MadeKind, Park, PassSet, PlacementGate,
@@ -1794,7 +1795,7 @@ fn read_tags(file: &TagFile) -> TidyTags {
 
 /// One audio file's facts. A file whose tags cannot be read still moves with its folder.
 pub(crate) fn read_file(path: &str, in_scope: bool) -> TidyFile {
-    match TagFile::open(path) {
+    match open_tags(path) {
         Ok(mut file) => TidyFile {
             path: path.to_string(),
             tags: read_tags(&file),
@@ -1839,7 +1840,7 @@ fn retag_file(
     journal: &TidyJournal,
     stamper: &Stamper,
 ) -> Outcome {
-    let file = match TagFile::open(&retag.path) {
+    let file = match open_tags(&retag.path) {
         Ok(file) => file,
         Err(failure) => {
             return if Path::new(&retag.path).exists() {
@@ -4810,7 +4811,7 @@ fn restore_tags(
     after: &TidyTags,
     stamper: &Stamper,
 ) -> Outcome {
-    let file = match TagFile::open(path) {
+    let file = match open_tags(path) {
         Ok(file) => file,
         Err(_) if !Path::new(path).exists() => {
             return Outcome::Held("It is not at the path it was re-tagged at.".to_string());

@@ -24,6 +24,7 @@ use super::convert_rules::GateClient;
 use crate::services::family::{
     FamilyCaller, LibraryIndex, LibraryScope, LibraryWriteGate, ScopeResolver, audio_gate,
 };
+use crate::services::gate::library_read::open_tags;
 use crate::services::library::navidrome_song_list;
 use crate::services::local::{ILocalLibraryService, KeptFile};
 use crate::services::sonic::{NextPlay, RowBpm};
@@ -597,7 +598,7 @@ impl HeldFiles {
         let id = id.to_string();
         runtime.spawn_blocking(move || {
             let _permit = permit;
-            let seconds = octo_media::tags::TagFile::open(&key.0)
+            let seconds = open_tags(&key.0)
                 .ok()
                 .map(|file| file.duration_seconds())
                 .filter(|seconds| *seconds > 0);

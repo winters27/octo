@@ -23,8 +23,8 @@ use octo_core::tagging::{
 use octo_media::audio::{ILoudnessMeter, Loudness, ReplayGainTags};
 use octo_media::cover::cover_image;
 use octo_media::tags::{
-    GenreWrite, KeptIdentityTags, TagCommitter, TagError, TagFile, embed_cover, front_cover,
-    release_fact_tags, tag_writer_extras, write_album_facts, write_album_gain, write_song,
+    GenreWrite, TagCommitter, TagError, TagFile, embed_cover, front_cover, release_fact_tags,
+    tag_writer_extras, write_album_facts, write_album_gain, write_song,
 };
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -37,6 +37,9 @@ use crate::services::common::album_identity::{LayoutTags, artist_key, read_layou
 use crate::services::cover_art::CoversOnHand;
 use crate::services::fingerprint::music_brainz_client::{HeartQuestions, Lane};
 use crate::services::gate::gated_fs::{self, GatedFsError, PassSet};
+use crate::services::gate::library_read::{
+    open_tags, read_album_tags, read_file_facts, read_kept_identity, while_child_reads,
+};
 use crate::services::gate::tag_commit::{GatedTagCommitter, on_music_passes};
 use crate::services::library::navidrome_song_path_resolver::get_full_path;
 use crate::services::metadata::DeezerMetadataService;
@@ -537,9 +540,12 @@ impl BaseDownloadService {
         let meter = Arc::clone(self.services.loudness_meter.as_ref()?);
         let (path, timeout) = (path.to_string(), settings.effective_replay_gain_timeout_seconds());
         Some(tokio::spawn(async move {
-            meter
-                .measure(Path::new(&path), timeout, &CancellationToken::new())
-                .await
+            let cancel = CancellationToken::new();
+            while_child_reads(
+                Path::new(&path),
+                meter.measure(Path::new(&path), timeout, &cancel),
+            )
+            .await
         }))
     }
 
@@ -754,7 +760,7 @@ impl BaseDownloadService {
         // before Octo writes its own, so the file never names two albums at once (a barcode, a
         // release id or a track number of the album it was filed away from). Worked out on this
         // first read, and done again on the file that is written.
-        let (existing, embedded, filed_elsewhere) = match TagFile::open(file_path) {
+        let (existing, embedded, filed_elsewhere) = match open_tags(file_path) {
             Ok(mut file) => {
                 let arrived_album = file.album();
                 let filed_elsewhere =
@@ -1015,7 +1021,7 @@ impl BaseDownloadService {
         if !Path::new(original).is_file() || get_full_path(original) == get_full_path(new_path) {
             return None;
         }
-        match TagFile::open(original) {
+        match open_tags(original) {
             Ok(file) => front_cover(&file).map(|picture| picture.data),
             Err(e) => {
                 debug!("Could not read the cover of {original}: {e}");
@@ -1164,14 +1170,14 @@ impl AlbumSiblingFile {
 
     /// The file at `path`, read.
     pub(super) fn read(path: &str) -> AlbumSiblingFile {
-        let grouping = KeptIdentityTags::read(Path::new(path), None)
+        let grouping = read_kept_identity(Path::new(path), None)
             .filter(|kept| {
                 kept.album_id.is_some() || kept.release_date.is_some() || kept.album_version.is_some()
             })
             .map(|kept| AlbumGrouping::new(kept.album_id, kept.release_date, kept.album_version));
         AlbumSiblingFile {
             path: path.to_string(),
-            facts: tag_writer_extras::read_facts(path, true),
+            facts: read_file_facts(path, true),
             grouping,
             layout: read_layout_tags(Path::new(path)),
             from_library: false,
@@ -1330,7 +1336,7 @@ pub(super) fn keep_copied_artist(song: &mut Song, copied: &str) {
 /// compilation flag counts only for that album: a song the chooser filed elsewhere is not a
 /// compilation because the file it came from was ripped from one.
 fn fill_album_from_file(song: &mut Song, file_path: &str) {
-    let (album, album_artist, compilation) = tag_writer_extras::read_album(Path::new(file_path));
+    let (album, album_artist, compilation) = read_album_tags(Path::new(file_path));
     let album_blank = album.as_deref().is_none_or(dotnet::is_blank);
     let same_album = dotnet::is_blank(&song.album)
         || album_blank
@@ -1388,7 +1394,11 @@ impl PreviewLoudnessMeter for MeterPreview {
         timeout_seconds: i32,
         ct: &CancellationToken,
     ) -> anyhow::Result<Option<MeasuredLoudness>> {
-        let measured = self.0.measure(Path::new(path), timeout_seconds, ct).await;
+        let measured = while_child_reads(
+            Path::new(path),
+            self.0.measure(Path::new(path), timeout_seconds, ct),
+        )
+        .await;
         Ok(measured.map(|loudness| MeasuredLoudness {
             integrated_lufs: loudness.integrated_lufs,
             true_peak_dbfs: loudness.true_peak_dbfs,

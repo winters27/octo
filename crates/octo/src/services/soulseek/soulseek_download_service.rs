@@ -43,6 +43,7 @@ use octo_core::soulseek::{
     SoulseekRouting, SoulseekTransferProgress, SoulseekTransferState, StreamFacts,
 };
 use octo_media::audio::SpectrumReport;
+#[cfg(test)]
 use octo_media::tags::TagFile;
 use parking_lot::Mutex;
 use regex::Regex;
@@ -72,6 +73,7 @@ use crate::services::fingerprint::download_verification_service::{LabelSource, t
 use crate::services::fingerprint::preview_check::{
     self, Heard, PreviewFacts, PreviewOutcome, PreviewRequest,
 };
+use crate::services::gate::library_read::open_tags;
 use crate::services::gate::{
     Exit, GateCancel, GatedFsError, LoopOutcome, PassSet, RootFileError, RootMatch, TargetSet, UNROOTED,
     gated_fs,
@@ -514,7 +516,7 @@ impl SoulseekDownloadService {
             base.track(|t| t.stage(&provider, &id, AcquisitionState::Verifying, Some("Lidarr"), None));
         }
         let length_known = routing.duration.is_some_and(|s| s > 0)
-            && TagFile::open(local).is_ok_and(|file| file.duration_seconds() > 0);
+            && open_tags(local).is_ok_and(|file| file.duration_seconds() > 0);
         let judged = self
             .judge_file_labeled(base, routing, download, local, None, length_known, labels.clone())
             .await;
@@ -4809,7 +4811,7 @@ fn downloaded_duration_matches(path: &str, expected_seconds: Option<i32>) -> (bo
         return (true, 0);
     };
 
-    let actual_seconds = match TagFile::open(path) {
+    let actual_seconds = match open_tags(path) {
         Ok(file) => file.duration_seconds(),
         Err(e) => {
             debug!("Could not read duration of {path}: {e}");

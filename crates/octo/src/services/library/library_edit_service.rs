@@ -19,7 +19,6 @@ use octo_core::models::domain::Song;
 use octo_core::settings::{LibraryAction, MetadataSettings, SettingsStore};
 use octo_core::tagging::{AlbumTagContext, FingerprintVerifier, ReleaseIdentifier, TagPlan};
 use octo_media::cover::cover_image;
-use octo_media::tags::TagFile;
 use octo_media::tags::kept_identity::{KeptIdentity, KeptIdentityTags};
 use octo_media::tags::tag_writer_extras::{self as extras, TagFields};
 use parking_lot::Mutex;
@@ -50,6 +49,7 @@ use crate::services::common::base_download_service::BaseDownloadService;
 use crate::services::cover_art::{AlbumCoverQuery, FoundCover, IAlbumCoverFinder};
 use crate::services::family::store_file;
 use crate::services::fingerprint::DownloadVerificationService;
+use crate::services::gate::library_read::{open_tags, read_kept_identity, read_kept_identity_handle};
 use crate::services::gate::tag_commit::GatedTagCommitter;
 use crate::services::gate::{
     DeadlineEnd, Exit, GateCancel, GateParts, GatedFsError, Locks, LoopOutcome, PassSet, PlacementGate,
@@ -633,8 +633,7 @@ impl LibraryEditService {
                 ),
             );
         }
-        let album_before =
-            KeptIdentityTags::read(Path::new(&file.absolute_path), file.album_artist.as_deref());
+        let album_before = read_kept_identity(Path::new(&file.absolute_path), file.album_artist.as_deref());
         let before = time_of(Path::new(&file.absolute_path));
         let result = tag_edits::join_album(
             &GatedTagCommitter::new(passes),
@@ -741,7 +740,7 @@ impl LibraryEditService {
     /// A song as its file says it is, with the folder and library Navidrome files it under (from
     /// the file's own resolution, else from its row).
     fn side_of_file(&self, file: &ResolvedSongFile, row: Option<&LibrarySongRow>) -> Option<JoinSide> {
-        let identity = KeptIdentityTags::read(Path::new(&file.absolute_path), file.album_artist.as_deref())?;
+        let identity = read_kept_identity(Path::new(&file.absolute_path), file.album_artist.as_deref())?;
         Some(JoinSide {
             library_id: file.library_id.or_else(|| row.and_then(|row| row.library_id)),
             dir: file
@@ -1977,7 +1976,7 @@ impl LibraryEditService {
         }
 
         // The names alone still find most covers when the file cannot be read again.
-        let (release_id, barcode) = match TagFile::open(&file.absolute_path) {
+        let (release_id, barcode) = match open_tags(&file.absolute_path) {
             Ok(tag_file) => (
                 extras::read_text(&tag_file, TagFields::ALBUM_ID),
                 extras::read_text(&tag_file, TagFields::BARCODE),
@@ -2407,7 +2406,7 @@ fn file_exists(path: &str) -> bool {
 
 fn read_identity_with_pass(passes: &PassSet, path: &Path) -> Result<Option<KeptIdentity>, GatedFsError> {
     match gated_fs::open_read(passes, path) {
-        Ok(mut reader) => Ok(KeptIdentityTags::read_handle(path, &mut reader, None)),
+        Ok(mut reader) => Ok(read_kept_identity_handle(path, &mut reader, None)),
         Err(err)
             if err.is_stale()
                 || err.is_needs_gate()

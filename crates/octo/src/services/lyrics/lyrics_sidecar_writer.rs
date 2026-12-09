@@ -23,6 +23,7 @@ use octo_gate_ticket::Park;
 
 use crate::services::common::acquisition_tracker::acquisition_event_kinds;
 use crate::services::common::{AcquisitionTracker, MusicFolder};
+use crate::services::gate::library_read::{open_tags, open_tags_handle};
 use crate::services::gate::tag_commit::{GatedTagCommitter, on_music_passes};
 use crate::services::gate::{
     Exit, GateCancel, GateParts, GatedFsError, Locks, LocksRef, LoopOutcome, PassSet, PlacementGate,
@@ -182,7 +183,7 @@ impl LyricsTagAccess for TagLibLyricsTags {
     }
 
     fn duration_seconds(&self, path: &Path) -> Option<i32> {
-        let seconds = octo_media::tags::TagFile::open(path).ok()?.duration_seconds();
+        let seconds = open_tags(path).ok()?.duration_seconds();
         (seconds > 0).then_some(seconds)
     }
 
@@ -196,7 +197,7 @@ impl LyricsTagAccess for TagLibLyricsTags {
             Err(err) if is_gate_or_lost_disk(&err) => return Err(err),
             Err(err) => return Ok(Err(err.into_io_error())),
         };
-        Ok(octo_media::tags::TagFile::open_handle(path, &mut handle)
+        Ok(open_tags_handle(path, &mut handle)
             .map(|file| file.lyrics())
             .map_err(|e| io::Error::other(e.to_string())))
     }
@@ -217,7 +218,7 @@ impl LyricsTagAccess for TagLibLyricsTags {
             Err(err) if is_gate_or_lost_disk(&err) => return Err(err),
             Err(_) => return Ok(None),
         };
-        let Ok(file) = octo_media::tags::TagFile::open_handle(path, &mut handle) else {
+        let Ok(file) = open_tags_handle(path, &mut handle) else {
             return Ok(None);
         };
         let seconds = file.duration_seconds();
@@ -225,7 +226,7 @@ impl LyricsTagAccess for TagLibLyricsTags {
     }
 
     fn read_song(&self, path: &Path) -> io::Result<Option<LyricsSongTags>> {
-        match octo_media::tags::TagFile::open(path) {
+        match open_tags(path) {
             Ok(file) => {
                 let seconds = file.duration_seconds();
                 Ok(Some(LyricsSongTags {

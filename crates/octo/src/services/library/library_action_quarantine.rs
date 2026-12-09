@@ -21,6 +21,7 @@ use super::ResolvedSongFile;
 use super::kept_notes::{KeptAside, KeptCarry, KeptMove, NotePart};
 use super::library_action_journal::{LibraryActionJournal, action_name};
 use super::navidrome_song_path_resolver::{get_full_path, is_inside};
+use crate::services::gate::library_read::with_file_lock;
 use crate::services::gate::{
     GatedFsError, OsErrno, PassSet, RootFileError, UNROOTED, UnrootedGuard, gated_fs,
 };
@@ -863,7 +864,7 @@ impl LibraryActionQuarantine {
         }
         // Across devices: copy through passes, confirm exact length, then remove source. Roll
         // back the copy by receipt so a moved lease_epoch still removes the incomplete copy.
-        let (_, copied_made) = gated_fs::copy(passes, from, to)?;
+        let (_, copied_made) = with_file_lock(from, || gated_fs::copy(passes, from, to))?;
         let copied_len = match gated_fs::stat(passes, to) {
             Ok(stat) => stat.len() as i64,
             Err(err) => {

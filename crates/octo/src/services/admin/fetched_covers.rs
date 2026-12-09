@@ -14,10 +14,12 @@ use std::time::{Duration, UNIX_EPOCH};
 use futures::StreamExt;
 use octo_core::models::download::DownloadHistoryEntry;
 use octo_media::cover::cover_image;
-use octo_media::tags::{TagFile, front_cover};
+use octo_media::tags::front_cover;
 use parking_lot::Mutex;
 use tokio::sync::Semaphore;
 use tracing::debug;
+
+use crate::services::gate::library_read::open_tags;
 
 /// The side of a small cover (a row, the strip of covers): 56 px drawn at up to three times.
 pub const SMALL_SIDE: u32 = 168;
@@ -46,7 +48,7 @@ pub fn song_picture(path: &str) -> Option<Vec<u8>> {
     if path.trim().is_empty() || !file.is_file() {
         return None;
     }
-    if let Some(embedded) = TagFile::open(path)
+    if let Some(embedded) = open_tags(path)
         .ok()
         .and_then(|tags| front_cover(&tags))
         .map(|picture| picture.data)

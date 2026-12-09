@@ -19,7 +19,6 @@ use octo_core::settings::DownloadSource;
 use octo_core::tagging::candidate_sources::is_various_artists;
 use octo_media::cover::cover_files;
 use octo_media::tags::KeptIdentityTags;
-use octo_media::tags::tag_writer_extras;
 use tracing::{debug, error, info, warn};
 
 use super::tagging::AlbumSiblingFile;
@@ -37,6 +36,7 @@ use crate::services::gate::check::{GateCancel, PlacementGate, PointOneOutcome, T
 use crate::services::gate::gated_fs::{
     self, CommittedPass, GateAccess, GatedFsError, Made, PassSet, RootFileError, RootMatch, Target,
 };
+use crate::services::gate::library_read::{open_tags_handle, read_identity_tags};
 use crate::services::gate::locks::{LocksRef, Unlocked};
 use crate::services::gate::outer_loop::{Exit, LoopOutcome};
 use crate::services::gate::tag_commit::StagedCommitter;
@@ -1759,12 +1759,14 @@ impl BaseDownloadService {
                 let identity = handoff.identity.clone();
                 let (arrived, applied) = gated_fs::run_blocking(move || {
                     let arrived = match gated_fs::open_read(&child, &staged_path) {
-                        Ok(mut reader) => octo_media::tags::TagFile::open_handle(&staged_path, &mut reader)
-                            .ok()
-                            .map(|file| ArrivedTags {
-                                title: file.title(),
-                                album: file.album(),
-                            }),
+                        Ok(mut reader) => {
+                            open_tags_handle(&staged_path, &mut reader)
+                                .ok()
+                                .map(|file| ArrivedTags {
+                                    title: file.title(),
+                                    album: file.album(),
+                                })
+                        }
                         Err(err) if is_gate_or_lost_disk(&err) => return Err(err),
                         Err(_) => None,
                     };
@@ -2022,7 +2024,7 @@ impl BaseDownloadService {
         if wanted != taken {
             return false;
         }
-        let (tagged, _) = tag_writer_extras::read_identity(Path::new(target));
+        let (tagged, _) = read_identity_tags(Path::new(target));
         let existing_id = tagged.filter(|id| !id.is_empty()).or_else(|| {
             existing
                 .iter()

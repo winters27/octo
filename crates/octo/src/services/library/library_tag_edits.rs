@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use tracing::warn;
 
+use crate::services::gate::library_read::{open_tags, open_tags_handle, read_kept_identity};
 use crate::services::gate::tag_commit::GatedTagCommitter;
 use crate::services::gate::{GatedFsError, PassSet, RootFileError, gated_fs};
 use crate::services::state_file::{self, null_as_default};
@@ -142,14 +143,14 @@ const MAX_LENGTH: usize = 500;
 
 /// The fields as the file holds them; a missing one is None.
 pub fn read(path: &Path) -> Result<TagValues, TagError> {
-    let file = TagFile::open(path)?;
+    let file = open_tags(path)?;
     Ok(read_file(&file))
 }
 
 /// Pass-gated [`read`]: opens `path` through `passes` and parses tags from that handle.
 pub fn read_with_pass(passes: &PassSet, path: &Path) -> Result<Result<TagValues, TagError>, GatedFsError> {
     let mut handle = gated_fs::open_read(passes, path)?;
-    Ok(TagFile::open_handle(path, &mut handle).map(|file| read_file(&file)))
+    Ok(open_tags_handle(path, &mut handle).map(|file| read_file(&file)))
 }
 
 /// [`read`] of a file already open.
@@ -385,7 +386,7 @@ pub fn write(
     changes: &IndexMap<String, Option<String>>,
 ) -> TagEditResult {
     let run = || -> Result<TagEditResult, TagError> {
-        let mut file = TagFile::open(path)?;
+        let mut file = open_tags(path)?;
         match apply_changes(&mut file, changes) {
             AppliedChanges::Same(before) => Ok(TagEditResult::same(before)),
             AppliedChanges::Changed { before, after } => {
@@ -422,7 +423,7 @@ pub fn write_with_pass(
             return Ok(TagEditResult::failed(err.to_string()));
         }
     };
-    let mut file = match TagFile::open_handle(path, &mut handle) {
+    let mut file = match open_tags_handle(path, &mut handle) {
         Ok(file) => file,
         Err(error) => {
             warn!("Could not change the tags of {}: {error}", path.display());
@@ -533,13 +534,13 @@ pub fn join_album(
     target_album_artist: Option<&str>,
     keep_release_id: bool,
 ) -> TagEditResult {
-    let Some(lead) = KeptIdentityTags::read(lead_path, lead_album_artist) else {
+    let Some(lead) = read_kept_identity(lead_path, lead_album_artist) else {
         return TagEditResult::failed("could not read the album's tags");
     };
-    let Some(mine) = KeptIdentityTags::read(target_path, target_album_artist) else {
+    let Some(mine) = read_kept_identity(target_path, target_album_artist) else {
         return TagEditResult::failed("could not read the song's tags");
     };
-    let lead_year = match TagFile::open(lead_path) {
+    let lead_year = match open_tags(lead_path) {
         Ok(file) => file.year(),
         Err(error) => return TagEditResult::failed(why(&error)),
     };
@@ -630,7 +631,7 @@ pub fn read_advisory(file: &TagFile) -> Option<String> {
 /// form compares as that form. None when the file cannot be read.
 pub fn read_back(kind: &str, path: &Path, keys: &[String]) -> Option<TagValues> {
     if kind == tag_edit_kinds::JOIN_ALBUM {
-        let album = KeptIdentityTags::read(path, None)?;
+        let album = read_kept_identity(path, None)?;
         let mut values = TagValues::new();
         let mut put = |name: &str, value: Option<String>| {
             values.insert(name.to_string(), value);
@@ -643,7 +644,7 @@ pub fn read_back(kind: &str, path: &Path, keys: &[String]) -> Option<TagValues> 
         put("compilation", Some(album.compilation.to_string()));
         return Some(values);
     }
-    let mut file = TagFile::open(path).ok()?;
+    let mut file = open_tags(path).ok()?;
     match kind {
         tag_edit_kinds::ADVISORY => Some(advisory_only(read_advisory(&file))),
         tag_edit_kinds::COVER => {
@@ -691,7 +692,7 @@ pub fn reads_back(kind: &str, path: &Path, expected: Option<&TagValues>) -> bool
 /// `advisory` is None. In place, like every edit here.
 pub fn set_advisory(tags: &dyn TagCommitter, path: &Path, advisory: Option<i32>) -> TagEditResult {
     let run = || -> Result<TagEditResult, TagError> {
-        let file = TagFile::open(path)?;
+        let file = open_tags(path)?;
         let was = read_advisory(&file);
         let now = advisory.map(|advisory| advisory.to_string());
         if was == now {
@@ -718,14 +719,14 @@ pub fn advisory_only(value: Option<String>) -> TagValues {
 
 /// Whether the file carries a picture of its own.
 pub fn has_picture(path: &Path) -> bool {
-    TagFile::open(path).is_ok_and(|file| !file.pictures().is_empty())
+    open_tags(path).is_ok_and(|file| !file.pictures().is_empty())
 }
 
 /// Puts a front cover inside a file that has no picture. A file that has one is left alone: this
 /// fills a gap, it never replaces what someone chose.
 pub fn add_cover(tags: &dyn TagCommitter, path: &Path, cover: &[u8]) -> TagEditResult {
     let run = || -> Result<TagEditResult, TagError> {
-        let file = TagFile::open(path)?;
+        let file = open_tags(path)?;
         let before = read_file(&file);
         if !file.pictures().is_empty() {
             return Ok(TagEditResult::same(before));
@@ -745,7 +746,7 @@ pub fn add_cover(tags: &dyn TagCommitter, path: &Path, cover: &[u8]) -> TagEditR
 /// Takes every picture out of a file, to undo [`add_cover`].
 pub fn remove_cover(tags: &dyn TagCommitter, path: &Path) -> TagEditResult {
     let run = || -> Result<TagEditResult, TagError> {
-        let file = TagFile::open(path)?;
+        let file = open_tags(path)?;
         let before = read_file(&file);
         if file.pictures().is_empty() {
             return Ok(TagEditResult::same(before));

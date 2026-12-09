@@ -170,12 +170,12 @@ impl AudioFingerprinter {
         match tokio::time::timeout(timeout, tool::collect(&mut child, true)).await {
             Ok(Ok(run)) => Some(run),
             Ok(Err(error)) => {
-                tool::kill(&mut child);
+                tool::kill(&mut child).await;
                 warn!("fpcalc did not finish for {}: {error}", path.display());
                 None
             }
             Err(_) => {
-                tool::kill(&mut child);
+                tool::kill(&mut child).await;
                 warn!(
                     "fpcalc did not finish for {}: The operation was canceled.",
                     path.display()
@@ -236,7 +236,7 @@ impl AudioFingerprinter {
             Ok(mut child) => match tokio::time::timeout(timeout, tool::collect(&mut child, false)).await {
                 Ok(Ok(run)) => run.exit_code == 0,
                 Ok(Err(_)) | Err(_) => {
-                    tool::kill(&mut child);
+                    tool::kill(&mut child).await;
                     false
                 }
             },

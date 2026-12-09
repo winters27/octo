@@ -4,6 +4,7 @@
 pub mod check;
 pub mod file_lock;
 pub mod gated_fs;
+pub mod library_read;
 pub mod locks;
 pub mod outer_loop;
 pub mod probe;
@@ -20,6 +21,8 @@ mod check_tests;
 mod file_lock_tests;
 #[cfg(test)]
 mod gated_fs_tests;
+#[cfg(test)]
+mod library_read_tests;
 #[cfg(test)]
 mod lint_canary;
 #[cfg(test)]

@@ -297,7 +297,7 @@ impl SpectrumAnalyzer {
         let run = match tool::collect(&mut child, true).await {
             Ok(run) => run,
             Err(error) => {
-                tool::kill(&mut child);
+                tool::kill(&mut child).await;
                 return Err(DecodeError::Io(error));
             }
         };

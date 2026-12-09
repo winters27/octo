@@ -23,6 +23,7 @@ use crate::services::common::{AcquisitionHeld, GateOutcome, HeldAcquisition, Hel
 use crate::services::fingerprint::catalog_clip::ClipPrints;
 use crate::services::fingerprint::download_verification_service::GateBuild;
 use crate::services::fingerprint::download_verification_service::{HeartCandidate, HeartCheck, LabelSource};
+use crate::services::gate::library_read::{open_tags, read_file_facts};
 use octo_core::fingerprint::heart_gate::HeardRecord;
 use octo_core::settings::YouTubeDownloadFormat;
 
@@ -514,7 +515,7 @@ pub(crate) fn own_artist(path: &str, labels: &LabelSource) -> Option<String> {
         LabelSource::Delivered(delivered) => delivered.to_string_lossy().into_owned(),
         LabelSource::None => return None,
     };
-    let file = TagFile::open(&from).ok()?;
+    let file = open_tags(&from).ok()?;
     let named = |name: Option<String>| name.filter(|name| !SongIdentity::is_placeholder_artist(name));
     named(file.first_performer()).or_else(|| named(file.first_album_artist()))
 }
@@ -1009,7 +1010,7 @@ impl SoulseekDownloadService {
         if verdict.verdict == VerificationVerdict::Mismatch {
             match file_exists_with_pass(download.passes.as_ref(), path) {
                 Ok(true) => {
-                    let file_ms = TagFile::open(path)
+                    let file_ms = open_tags(path)
                         .ok()
                         .map(|file| file.duration().as_millis() as i64);
                     verdict = DownloadVerificationService::settle_stray_link(
@@ -1232,7 +1233,7 @@ impl SoulseekDownloadService {
         let min = base.current_soulseek_settings().effective_min_score_fraction();
         let reading = read_answer(&answer, &r, min);
         let read_labels = |from: &str| {
-            let facts = octo_media::tags::tag_writer_extras::read_facts(from, true);
+            let facts = read_file_facts(from, true);
             octo_core::fingerprint::heart_gate::FileLabels {
                 isrcs: facts.isrcs,
                 recording_id: facts.recording_id,
@@ -1636,7 +1637,7 @@ impl SoulseekDownloadService {
                 settings.effective_fingerprint_timeout_seconds(),
             )
             .await;
-        let seconds = TagFile::open(&file)
+        let seconds = open_tags(&file)
             .ok()
             .map(|tags| tags.duration_seconds())
             .filter(|seconds| *seconds > 0)

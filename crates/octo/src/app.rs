@@ -32,7 +32,6 @@ use octo_core::places::PlaceIndex;
 use octo_core::settings::{AppSettings, RestartTracker, SettingsFileWriter, SettingsStore};
 use octo_core::tagging::{CatalogLookup, FingerprintVerifier, ReleaseIdentifier, ReleaseLookup, TagPreview};
 use octo_media::audio::{AudioFingerprinter, ILoudnessMeter, LoudnessMeter, SpectrumAnalyzer};
-use octo_media::tags::TagWriterExtras;
 use octo_subsonic::SubsonicResponseBuilder;
 use tokio_util::sync::CancellationToken;
 
@@ -85,6 +84,7 @@ use crate::services::fingerprint::{
     MusicBrainzClient,
 };
 use crate::services::gate::file_lock::{file_locks, streams};
+use crate::services::gate::library_read::LockedFacts;
 use crate::services::gate::tag_journal::FileTagJournal;
 use crate::services::gate::{
     GateOptions, GateParts, Locks, PlacementGate, RootSpawner, TargetChecker, UNROOTED,
@@ -1030,7 +1030,7 @@ impl Tagging {
         let spectrum_analyzer = Arc::new(SpectrumAnalyzer::new());
         let release_identifier = Arc::new(ReleaseIdentifier::new(
             Arc::clone(settings),
-            Arc::new(TagWriterExtras),
+            Arc::new(LockedFacts),
             Some(Arc::clone(&clients.music_brainz) as Arc<dyn ReleaseLookup>),
             Some(Arc::clone(&clients.deezer_metadata) as Arc<dyn CatalogLookup>),
         ));
@@ -1044,7 +1044,7 @@ impl Tagging {
         let tag_preview = Arc::new(TagPreview::new(
             Arc::clone(settings),
             Arc::clone(&release_identifier),
-            Arc::new(TagWriterExtras),
+            Arc::new(LockedFacts),
             Some(Arc::clone(&download_verification) as Arc<dyn FingerprintVerifier>),
             Some(Arc::new(MeterPreview(Arc::clone(&loudness_meter)))),
             Arc::new(CatalogBlanks),

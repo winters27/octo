@@ -13,7 +13,7 @@ use chrono::Utc;
 use octo_core::common::dotnet::ordinal_ignore_case_key;
 use octo_core::metadata::{GenreNormalizer, GenreTagAction};
 use octo_core::settings::{GenreSettings, SettingsStore};
-use octo_media::tags::{TagError, TagFile};
+use octo_media::tags::TagError;
 use parking_lot::Mutex;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -26,6 +26,7 @@ use super::genre_backfill_state::{
     GenreBackfillChange, GenreBackfillRun, GenreBackfillScope, GenreBackfillStatus, GenreBackfillStore,
 };
 use crate::services::common::MusicFolder;
+use crate::services::gate::library_read::open_tags;
 use crate::services::gate::tag_commit::{CommitError, commit_tags, words};
 use crate::services::gate::{
     GateCancel, GateParts, GatedFsError, Locks, Park, PassSet, PlacementGate, PointOneOutcome, TargetSet,
@@ -941,7 +942,7 @@ fn process_file(
     journal: &GenreBackfillJournal,
     written: Option<&EditWritten>,
 ) -> FileOutcome {
-    let before = match TagFile::open(path) {
+    let before = match open_tags(path) {
         Ok(file) => file.genres(),
         Err(failure) => return failure_outcome(path, failure),
     };

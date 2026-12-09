@@ -43,6 +43,7 @@ use super::sonic_client::{ISonicClient, SonicAnswer, SonicParts};
 use super::sonic_store::{SonicFailure, SonicSong, SonicStore};
 use super::transition_store::{FIRST_REVISION, RevisionProgress, TransitionEntry, TransitionStore};
 use crate::services::common::{AcquisitionTracker, DownloadArrivals, IAcquisitionActivity};
+use crate::services::gate::library_read::open_tags;
 use crate::services::library::library_api::LibraryApi;
 use crate::services::library::navidrome_song_walk::{WORKER_RETRY_AFTER_DEEP, WalkFailure};
 use crate::services::library::quality_upgrade_worker::LibrarySongRow;
@@ -93,7 +94,7 @@ pub trait IPublishedTempo: Send + Sync {
 
 /// The tempo in a file's BPM tag and its ISRC, read from the file itself.
 pub fn file_tempo_tags(path: &str) -> (Option<i32>, Vec<String>) {
-    match octo_media::tags::TagFile::open(path) {
+    match open_tags(path) {
         Ok(mut file) => (
             i32::try_from(file.bpm()).ok().filter(|&bpm| bpm > 0),
             file.isrc().into_iter().collect(),

@@ -11,7 +11,6 @@ use octo_core::common::dotnet::is_null_or_white_space;
 use octo_core::lyrics::lyrics_models::LyricsResult;
 use octo_core::lyrics::lyrics_text::LyricsText;
 
-use crate::services::gate::file_lock::with_header_lock;
 use crate::services::lyrics::song_lyrics;
 use crate::services::state_file;
 
@@ -65,9 +64,9 @@ fn read_local_lyrics_sync(resolved: &ResolvedSongFile) -> Option<LyricsResult> {
     None
 }
 
-/// The lyrics in a file's tags, read under the file's shared lock.
+/// The lyrics in a file's tags; `read_tag_lyrics` reads them under the file's shared lock.
 pub(crate) fn tag_lyrics(path: &Path) -> std::io::Result<Option<String>> {
-    with_header_lock(path, || song_lyrics::read_tag_lyrics(path))
+    song_lyrics::read_tag_lyrics(path)
 }
 
 fn classify_text(text: String) -> Option<LyricsResult> {

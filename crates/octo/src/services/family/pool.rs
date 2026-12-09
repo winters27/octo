@@ -59,6 +59,7 @@ use super::library_index::{IndexedSong, LibraryIndex};
 use super::member_credentials::MemberCredentials;
 use crate::services::common::acquisition_tracker::key_of;
 use crate::services::common::album_identity::{self, AlbumIdentity, LayoutTags, Shown};
+use crate::services::gate::library_read::with_file_lock;
 use octo_gate_ticket::{GatedOwnedMutexGuard, GatedOwnedRwLockReadGuard};
 use tokio_util::sync::CancellationToken;
 
@@ -5280,7 +5281,8 @@ fn stage_copy_with_pass(
         staged_for == Staged::MoveOrNothing,
     )?;
     // Whole on the disk, and its record says so, before it takes the name.
-    let whole = copy_file_with_pass(passes, from, &staged)
+    // A whole copy of a library file reads every byte: a tag write in place waits for it.
+    let whole = with_file_lock(from, || copy_file_with_pass(passes, from, &staged))
         .and_then(|()| {
             let file = gated_fs::open_read_write(passes, &staged)?;
             file.sync_all().map_err(|source| GatedFsError::UnrootedIo {

@@ -22,6 +22,7 @@ use octo_core::fingerprint::{
 use octo_core::settings::SettingsStore;
 use octo_core::tagging::FingerprintVerifier;
 use octo_media::audio::{AudioFingerprinter, FingerprintOutcome, SpectrumAnalyzer, SpectrumReport};
+#[cfg(test)]
 use octo_media::tags::{TagFile, tag_writer_extras};
 use tracing::{debug, info, warn};
 
@@ -35,6 +36,7 @@ use super::music_brainz_client::{
 };
 use super::preview_check::{self, PreviewOutcome, PreviewRequest, PreviewSource};
 use crate::services::common::SoulseekHoldStore;
+use crate::services::gate::library_read::{open_tags, read_file_facts};
 use crate::services::prefetch::heard_samples::ResumeHold;
 use crate::services::prefetch::{HeardSamples, PreviewCopies};
 use crate::services::soulseek::ExternalIdRegistry;
@@ -552,7 +554,7 @@ impl DownloadVerificationService {
         let (Some(music_brainz), Some(requested_title)) = (&self.music_brainz, requested_title) else {
             return verdict;
         };
-        let Some(tagged) = tag_writer_extras::read_facts(path, true).recording_id else {
+        let Some(tagged) = read_file_facts(path, true).recording_id else {
             return verdict;
         };
         let timeout = Duration::from_secs(
@@ -1248,7 +1250,7 @@ impl DownloadVerificationService {
     /// The same reading the release identifier gets from `tag_writer_extras::read_facts`, which
     /// gathers the codes this way.
     pub fn read_isrcs(path: &str) -> Vec<String> {
-        tag_writer_extras::read_facts(path, true).isrcs
+        read_file_facts(path, true).isrcs
     }
 
     /// The single recording, at any score, that agrees on title, artist and length (7 seconds
@@ -1906,7 +1908,7 @@ fn recording_album(recording: &AcoustIdRecording, kind: RecordingKind) -> Option
 
 /// The file's length in whole seconds and in milliseconds; 0 and None when it cannot be read.
 fn read_duration(path: &str) -> (i32, Option<i64>) {
-    match TagFile::open(path) {
+    match open_tags(path) {
         Ok(file) => {
             let ms = file.duration().as_millis() as i64;
             (file.duration_seconds(), (ms > 0).then_some(ms))

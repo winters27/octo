@@ -225,7 +225,7 @@ impl ILoudnessMeter for LoudnessMeter {
         };
         match outcome {
             None => {
-                tool::kill(&mut child);
+                tool::kill(&mut child).await;
                 warn!(
                     "the loudness measurement of {} took longer than {timeout_seconds}s; no ReplayGain",
                     path.display()
@@ -233,7 +233,7 @@ impl ILoudnessMeter for LoudnessMeter {
                 None
             }
             Some(Err(error)) => {
-                tool::kill(&mut child);
+                tool::kill(&mut child).await;
                 debug!("the loudness measurement of {} failed: {error}", path.display());
                 None
             }

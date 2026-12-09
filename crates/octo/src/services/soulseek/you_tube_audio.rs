@@ -12,6 +12,7 @@ use tokio::io::AsyncWriteExt;
 
 use super::soulseek_gate::remux_audio_with_pass;
 use super::*;
+use crate::services::gate::library_read::open_tags;
 use crate::services::gate::{GatedFsError, OsErrno, PassSet, RootFileError, RootMatch, UNROOTED, gated_fs};
 use crate::services::prefetch::preview_copies::{PreviewSource, WholePreview, write_whole};
 use crate::services::you_tube::you_tube_resolver::Failure;
@@ -326,7 +327,7 @@ pub(crate) async fn heard_in_format_with_pass(
         return Ok(heard.to_string());
     };
     let seconds = |path: &str| {
-        TagFile::open(path)
+        open_tags(path)
             .ok()
             .map(|tags| tags.duration_seconds())
             .filter(|seconds| *seconds > 0)

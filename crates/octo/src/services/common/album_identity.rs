@@ -22,6 +22,8 @@ use octo_media::tags::TagFile;
 use octo_media::tags::tag_writer_extras::{self as extras, TagFields};
 use parking_lot::Mutex;
 
+use crate::services::gate::library_read::open_tags;
+
 /// The one key every Various Artists spelling ("VA", "Various") compares as.
 pub const VARIOUS_ARTISTS: &str = "variousartists";
 
@@ -191,7 +193,7 @@ pub fn read_layout_tags(path: &Path) -> Option<LayoutTags> {
         TAG_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         TAG_READS_HERE.with(|reads| reads.set(reads.get() + 1));
     }
-    let tags = TagFile::open(path).ok().map(|file| LayoutTags::read(&file));
+    let tags = open_tags(path).ok().map(|file| LayoutTags::read(&file));
     let mut cache = CACHE.lock();
     if !cache.files.contains_key(path) {
         cache.order.push_back(path.to_path_buf());

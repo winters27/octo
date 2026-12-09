@@ -39,6 +39,7 @@ use crate::services::fingerprint::heard_length::recorded_seconds;
 use crate::services::fingerprint::music_brainz_client::{CatalogQuestions, HeartQuestions, Lane};
 use crate::services::fingerprint::{AcoustIdClient, MusicBrainzClient};
 use crate::services::framework::DotnetDictionary;
+use crate::services::gate::library_read::{open_tags, with_file_lock};
 use crate::services::gate::{GateParts, LastAnswer, Target, TargetSet};
 use crate::services::library::navidrome_song_path_resolver::get_full_path;
 use crate::services::local::{ILocalLibraryService, KeptHeart, LocalSongMapping};
@@ -53,7 +54,6 @@ use octo_core::fingerprint::heart_gate::{
     HeardSource, HeartGate, heard_codes, read_heard_answer,
 };
 use octo_core::fingerprint::verification::{Reading, SongName, read_answer};
-use octo_media::tags::TagFile;
 
 /// The words a job's state goes by on the wire. A contract with the Octo apps.
 pub struct UpgradeStates;
@@ -1518,7 +1518,7 @@ impl AudioSummary {
         }
         let bytes = metadata.len() as i64;
         let format = dotnet::to_upper_invariant(&extension(path));
-        if let Ok(tagged) = lofty::read_from_path(path) {
+        if let Ok(tagged) = with_file_lock(path, || lofty::read_from_path(path)) {
             use lofty::file::AudioFile;
             let properties = tagged.properties();
             let bits = properties.bit_depth().map_or(0, i32::from);
@@ -2012,7 +2012,7 @@ impl KeptRechecks {
         let expected = if mapping.heart.is_some() && !kept_by_you {
             let local_path = mapping.local_path.clone();
             let seconds = tokio::task::spawn_blocking(move || {
-                TagFile::open(&local_path)
+                open_tags(&local_path)
                     .ok()
                     .map(|file| file.duration_seconds())
                     .filter(|seconds| *seconds > 0)

@@ -8,12 +8,12 @@ use std::sync::Arc;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use octo_core::library::generated_playlist_service::dotnet_ticks;
-use octo_media::tags::kept_identity::KeptIdentityTags;
 use parking_lot::Mutex;
 
 use super::album_rule::{FileStamp, JoinRecord, JoinSource};
 use super::library_tag_edits::TagEditJournal;
 use super::stamp_written::same_second;
+use crate::services::gate::library_read::read_kept_identity;
 
 /// How many of the newest joins are looked at.
 const NEWEST: usize = 300;
@@ -45,8 +45,8 @@ impl JournalJoins {
             return *known;
         }
         let (Some(lead), Some(target)) = (
-            KeptIdentityTags::read(Path::new(lead), None),
-            KeptIdentityTags::read(Path::new(target), None),
+            read_kept_identity(Path::new(lead), None),
+            read_kept_identity(Path::new(target), None),
         ) else {
             // A file that cannot be read now is asked again at the next read.
             return false;

@@ -32,6 +32,7 @@ use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, warn};
 
+use crate::services::gate::library_read::hold_paths;
 use crate::services::gate::{GatedFsError, PassSet, RootMatch, gated_fs};
 use crate::services::prefetch::heard_samples::{
     FpcalcClass, HeardFetch, HeardFile, HeardSamples, WHOLE_SONG_CAP_BYTES,
@@ -209,6 +210,9 @@ pub fn run_measured(
     file: &Path,
     timeout: Duration,
 ) -> Option<HeardMasterVerdict> {
+    // ffmpeg opens both files by their paths, up to two at once; both stay held until every decode
+    // has been finished or abandoned, which waits for its child.
+    let _held = hold_paths(&[heard, file]);
     let mut first_heard = FirstPass::new();
     if !decode_into(decoder, heard, timeout, |frames| {
         first_heard.push(frames);

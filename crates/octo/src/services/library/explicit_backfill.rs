@@ -32,8 +32,10 @@ use octo_core::tagging::explicit_advisory;
 use octo_core::tagging::explicit_lookup::{
     self, ExplicitFinding, ExplicitOutcome, IExplicitCatalog, LibrarySongFacts,
 };
+use octo_media::tags::TagError;
+#[cfg(test)]
+use octo_media::tags::TagFile;
 use octo_media::tags::tag_writer_extras::{self, TagFields};
-use octo_media::tags::{TagError, TagFile};
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -51,6 +53,7 @@ use super::library_write_gate::{LibraryJob, LibraryWriteGate};
 use super::navidrome_song_list::{self, NavidromeSongEntry};
 use super::stamp_written::{StampTarget, Stamper, same_second, time_of};
 use crate::services::common::MusicFolder;
+use crate::services::gate::library_read::open_tags;
 use crate::services::gate::tag_commit::GatedTagCommitter;
 use crate::services::gate::{
     GateCancel, GateParts, Locks, Park, PassSet, PlacementGate, PointOneOutcome, TargetSet, Unlocked,
@@ -1199,7 +1202,7 @@ fn from_navidrome(
 #[allow(clippy::type_complexity)]
 fn read_facts(path: &str) -> Result<Option<(LibrarySongFacts, i64, i64)>, String> {
     let metadata = std::fs::metadata(path).map_err(|e| e.to_string())?;
-    let file = TagFile::open(path).map_err(|error| match error {
+    let file = open_tags(path).map_err(|error| match error {
         TagError::Unsupported(_) | TagError::Read(_) => "the file could not be read as music".to_string(),
         other => other.to_string(),
     })?;

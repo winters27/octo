@@ -14,6 +14,7 @@ use octo_core::fingerprint::verification::{AnswerReading, Reading, core_title, l
 use parking_lot::Mutex;
 
 use super::AcquisitionHeld;
+use crate::services::gate::library_read::open_tags;
 
 /// One catalog track of a hearted album and the recording it must prove to be.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -308,7 +309,7 @@ pub fn fits(track: &AlbumGateTrack, title: Option<&str>, seconds: Option<i32>) -
 
 /// One file's own title tag and length, as [`fits`] reads them.
 pub fn title_and_length(path: &str) -> (Option<String>, Option<i32>) {
-    match octo_media::tags::TagFile::open(path) {
+    match open_tags(path) {
         Ok(file) => (
             file.title().filter(|title| !title.trim().is_empty()),
             Some(file.duration_seconds()).filter(|seconds| *seconds > 0),

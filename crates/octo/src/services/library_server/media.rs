@@ -158,7 +158,7 @@ pub(crate) async fn open_guarded_stream(path: &Path) -> std::io::Result<(AudioSt
     Ok((body, length))
 }
 
-fn suffix_of(path: &Path) -> String {
+pub(crate) fn suffix_of(path: &Path) -> String {
     path.extension()
         .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default()
@@ -166,7 +166,7 @@ fn suffix_of(path: &Path) -> String {
 
 /// Bytes `[from, end)` of an open file: the tag bytes read at once under the shared lock, the
 /// audio between streamed from disk with no lock held.
-async fn guarded_range(
+pub(crate) async fn guarded_range(
     file: tokio::fs::File,
     key: FileKey,
     stream: StreamGuard,

@@ -9,6 +9,7 @@ use octo_core::common::dotnet::is_null_or_white_space;
 use octo_core::lyrics::song_lyrics::OCTO_MARK;
 use octo_core::lyrics::{SongLyrics, SongLyricsPlace};
 
+use crate::services::gate::library_read::read_lyrics_tags;
 use crate::services::state_file;
 
 /// The lyrics a song file has now: a .lrc beside it first, then a .txt, then its tags.
@@ -121,7 +122,7 @@ fn read_quietly(path: &Path) -> Option<String> {
 /// The lyrics a song's own tags hold, through the tags port. A file that cannot be opened or
 /// read as audio is an error.
 pub(crate) fn read_tag_lyrics(audio_path: &Path) -> std::io::Result<Option<String>> {
-    octo_media::tags::read_lyrics(audio_path).map_err(|e| std::io::Error::other(e.to_string()))
+    read_lyrics_tags(audio_path).map_err(|e| std::io::Error::other(e.to_string()))
 }
 
 #[cfg(test)]

@@ -57,12 +57,14 @@ pub(crate) async fn collect(child: &mut Child, keep_stdout: bool) -> io::Result<
     })
 }
 
-/// `Process.Kill(entireProcessTree: true)` when it has not exited yet, best effort. Neither
-/// ffmpeg nor fpcalc starts children, so the process itself is the whole tree.
-pub(crate) fn kill(child: &mut Child) {
+/// `Process.Kill(entireProcessTree: true)` when it has not exited yet, then waits for it to be
+/// reaped, so nothing the tool had open outlives this call. Neither ffmpeg nor fpcalc starts
+/// children, so the process itself is the whole tree.
+pub(crate) async fn kill(child: &mut Child) {
     if let Ok(None) = child.try_wait() {
         let _ = child.start_kill();
     }
+    let _ = child.wait().await;
 }
 
 /// `Process.ExitCode`: the exit status, or 128 plus the signal for a process a signal ended.
@@ -75,4 +77,18 @@ fn exit_code(status: ExitStatus) -> i32 {
         }
     }
     status.code().unwrap_or(-1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_killed_tool_is_reaped_before_kill_returns() {
+        let mut child = spawn("sleep", &["30"]).expect("sleep starts");
+        assert!(child.id().is_some(), "the tool is running");
+        kill(&mut child).await;
+        assert!(child.id().is_none(), "kill returned before the tool was reaped");
+    }
 }

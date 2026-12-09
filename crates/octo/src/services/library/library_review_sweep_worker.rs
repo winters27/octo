@@ -24,6 +24,7 @@ use octo_core::models::domain::Song;
 use octo_core::settings::{
     AppSettings, DownloadSource, LibraryAction, LibraryActionSettings, SettingsStore, SoulseekSettings,
 };
+#[cfg(test)]
 use octo_media::tags::TagFile;
 use octo_media::tags::tag_writer_extras::{self, TagFields};
 use parking_lot::Mutex;
@@ -46,6 +47,7 @@ use crate::services::family::{LibraryScope, NavidromeAdmin, ScopeResolver, Scope
 use crate::services::fingerprint::AcoustIdRateLimiter;
 use crate::services::fingerprint::preview_check::{Heard, PreviewOutcome, PreviewRequest, PreviewSource};
 use crate::services::framework::DotnetDictionary;
+use crate::services::gate::library_read::open_tags;
 use crate::services::gate::{GateParts, Locks, PlacementGate};
 use crate::services::health::keep_marks::MemberMarks;
 use crate::services::library::library_api::LibraryApi;
@@ -2203,7 +2205,7 @@ impl LibraryReviewSweepWorker {
     /// title tag is named by its file name, and is never taken as tagged.
     pub fn read_tags(path: &str) -> SweptFile {
         let fallback = file_name_without_extension(path);
-        match TagFile::open(path) {
+        match open_tags(path) {
             Ok(file) => {
                 let performers = file.performers();
                 let title = file.title().filter(|title| !dotnet::is_blank(title));

@@ -18,6 +18,7 @@ use octo_media::audio::{AudioFingerprinter, RawFingerprint};
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, warn};
 
+use crate::services::gate::library_read::while_child_reads;
 use crate::services::you_tube::you_tube_resolver::{
     Failure, Lookup, ShimRefused, ShimStream, YouTubeHit, YouTubeResolver,
 };
@@ -507,9 +508,13 @@ pub async fn check(
         Ok(None) => return PreviewOutcome::Unavailable("no YouTube video for the song".into()),
         Err(why) => return outcome_of(why),
     };
-    let Some(file) = fingerprinter
-        .raw_fingerprint(path, FILE_SECONDS, timeout_seconds)
-        .await
+    // fpcalc opens the file by its path, and the review sweep hears library files here: the file's
+    // shared lock is held until fpcalc ends.
+    let Some(file) = while_child_reads(
+        path,
+        fingerprinter.raw_fingerprint(path, FILE_SECONDS, timeout_seconds),
+    )
+    .await
     else {
         return PreviewOutcome::FileUnreadable;
     };
@@ -559,10 +564,12 @@ pub(crate) async fn fingerprint_preview(
 ) -> Result<RawFingerprint, PreviewFailure> {
     let dest = preview_path();
     let print = match source.fetch_preview(video_id, &dest, background).await {
-        Ok(()) => fingerprinter
-            .raw_fingerprint(&dest, PREVIEW_SECONDS, timeout_seconds)
-            .await
-            .ok_or(PreviewFailure::Unreadable),
+        Ok(()) => while_child_reads(
+            &dest,
+            fingerprinter.raw_fingerprint(&dest, PREVIEW_SECONDS, timeout_seconds),
+        )
+        .await
+        .ok_or(PreviewFailure::Unreadable),
         Err(failure) => Err(failure),
     };
     let _allow = crate::services::gate::UNROOTED.allow(&dest);

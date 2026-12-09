@@ -22,13 +22,13 @@ use octo_core::tagging::version_audit::{
     self, IsrcEntry, KnownRecording, Resampled, Sureness, VersionFacts, VersionFinding, VersionProblem,
 };
 use octo_media::audio::{AudioFingerprinter, FingerprintOutcome};
-use octo_media::tags::tag_writer_extras;
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
 use super::library_tag_edits::song_tag_fields as fields;
 use crate::services::fingerprint::acoust_id_rate_limiter::{AcoustIdRateLimiter, LookupClass};
 use crate::services::fingerprint::{AcoustIdClient, MusicBrainzClient};
+use crate::services::gate::library_read::{open_tags, read_file_facts, while_child_reads};
 use crate::services::metadata::DeezerMetadataService;
 
 /// What the version check asks of the outside world, behind a seam so tests need no network.
@@ -115,15 +115,16 @@ impl VersionSources for OnlineVersionSources {
 
     async fn resampled_lookup(&self, path: &str, speed: f64) -> Option<AcoustIdLookup> {
         let settings = self.settings.current().soulseek.clone();
-        let print = self
-            .fingerprinter
-            .fingerprint_at_speed(
+        let print = while_child_reads(
+            Path::new(path),
+            self.fingerprinter.fingerprint_at_speed(
                 Path::new(path),
                 speed,
                 settings.effective_fingerprint_seconds(),
                 settings.effective_fingerprint_timeout_seconds(),
-            )
-            .await;
+            ),
+        )
+        .await;
         let fingerprint = print
             .fingerprint
             .filter(|f| print.outcome == FingerprintOutcome::Ok && !f.is_empty())?;
@@ -218,8 +219,8 @@ impl VersionInput {
         album: &str,
         recording_id: Option<String>,
     ) -> VersionInput {
-        let facts = tag_writer_extras::read_facts(path, true);
-        let file = octo_media::tags::TagFile::open(path).ok();
+        let facts = read_file_facts(path, true);
+        let file = open_tags(path).ok();
         let file_ms = file
             .as_ref()
             .map(|file| file.duration().as_millis() as i64)

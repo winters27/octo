@@ -16,6 +16,7 @@ use octo_core::spotiflac::{
 
 use super::*;
 use crate::services::gate::Made;
+use crate::services::gate::library_read::open_tags;
 use crate::services::spotiflac::{
     CheckSong, Connection, MornyeWaiting, SPOTIFLAC_FOLDER, SpotiflacClient, SpotiflacError,
     make_shared_folder_unrooted, make_shared_job_folder_with_pass, mornye_waited, octo_folder_name,
@@ -591,7 +592,7 @@ impl SoulseekDownloadService {
 
         // Mornye tags its files from its own catalog. Those tags are never taken as the song's
         // identity, but a title naming another version is a reason to refuse the file.
-        let own_title = TagFile::open(path).ok().and_then(|file| file.title());
+        let own_title = open_tags(path).ok().and_then(|file| file.title());
         if let Some(own_title) = own_title.filter(|own| other_version(&title, own, Against::Title)) {
             warn!("Mornye's file for '{artist} - {title}' is titled '{own_title}'; discarding it");
             discard_rejected_download_with_pass(download.passes.as_ref(), path, started_utc);
