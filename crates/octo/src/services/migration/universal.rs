@@ -16,8 +16,8 @@ use tracing::{info, warn};
 
 use super::matcher::MigrationLibraryIndex;
 use super::model::{
-    AmbiguousPreviewRow, MatchSummary, MatchTier, MigrationBundle, MigrationItemErrorView,
-    PlaylistPreviewRow, SourceKind, SourceTrack, TrackMatch, UniversalInspectRequest,
+    AmbiguousPreviewRow, AnnotationKind, MatchSummary, MatchTier, MigrationBundle, MigrationItemErrorView,
+    PlaylistPreviewRow, SourceAnnotation, SourceKind, SourceTrack, TrackMatch, UniversalInspectRequest,
     UniversalInspectResponse, UniversalRunReport, UniversalRunRequest,
 };
 use super::reader::MigrationError;
@@ -27,6 +27,7 @@ use crate::services::accounts::AccountService;
 use crate::services::backup::snapshot::SnapshotReason;
 use crate::services::imports::{ImportKeys, ImportTrack};
 use crate::services::library_server::routing_for_external_track;
+use crate::services::own_library::id_authority::{IdKind, live_key};
 use crate::services::own_library::service::OwnLibraryService;
 use crate::services::user_data::{
     ExternalTrackRecord, ItemType, MigrationJobItemError, MigrationJobRecord, UpdatePlaylistPatch,
@@ -398,7 +399,9 @@ pub async fn run_universal_migration(
     let filtered_annotations: Vec<&super::model::SourceAnnotation> = bundle
         .annotations
         .iter()
-        .filter(|ann| user_matches_filter(ann.username.as_deref()))
+        .filter(|ann| {
+            matches!(ann.kind, AnnotationKind::Song) && user_matches_filter(ann.username.as_deref())
+        })
         .collect();
 
     let filtered_play_events: Vec<&super::model::SourcePlayEvent> = bundle
@@ -615,6 +618,58 @@ pub async fn run_universal_migration(
     } else {
         0
     };
+
+    // Album and artist stars: matched against the live library the target user can see, written
+    // with their own kinds; the ones not in the library are counted in the job's notes.
+    let item_stars: Vec<&SourceAnnotation> = bundle
+        .annotations
+        .iter()
+        .filter(|ann| {
+            !matches!(ann.kind, AnnotationKind::Song) && user_matches_filter(ann.username.as_deref())
+        })
+        .collect();
+    let item_stars_imported = if item_stars.is_empty() {
+        0
+    } else {
+        let kinds: Vec<AnnotationKind> = item_stars.iter().map(|ann| ann.kind.clone()).collect();
+        let found = match state.own_library.live_store() {
+            Some(store) => {
+                let scope = allowed_libs.clone();
+                store
+                    .read(move |conn| match_item_stars(conn, &kinds, scope.as_deref()))
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+            None => Ok(vec![Vec::new(); item_stars.len()]),
+        };
+        match found {
+            Ok(found) => {
+                if let Some(note) = item_stars_note(&item_stars, &found) {
+                    notes.push(note);
+                }
+                commit_item_stars(
+                    &state.user_data,
+                    &target_user,
+                    &item_stars,
+                    &found,
+                    req.keep_existing_ratings,
+                    &started_utc,
+                    &mut item_errors,
+                )
+                .await
+            }
+            Err(e) => {
+                item_errors.push(MigrationJobItemError {
+                    phase: "item_stars".to_string(),
+                    item_key: "library".to_string(),
+                    item_label: format!("{} album and artist stars", item_stars.len()),
+                    error_message: e,
+                });
+                0
+            }
+        }
+    };
+    let annotations_imported = annotations_imported + item_stars_imported;
 
     // Commit deduplicated timestamped play events into `scrobble_history`.
     let play_pairs: Vec<(String, String)> = filtered_play_events
@@ -1098,6 +1153,219 @@ pub(crate) fn build_unmatched_csv(tracks: &[&SourceTrack]) -> String {
         out.push_str("\r\n");
     }
     out
+}
+
+/// For each album or artist star, the live ids it names in the libraries in scope (empty when it
+/// is not in the library). Albums match by album artist and title through the song matcher's key,
+/// preferring copies whose years hold the starred year; artists match by their id, the hash of the
+/// name, when the artist has a present song inside the library root (as the song matcher counts
+/// songs).
+pub(super) fn match_item_stars(
+    conn: &rusqlite::Connection,
+    kinds: &[AnnotationKind],
+    allowed: Option<&[i64]>,
+) -> rusqlite::Result<Vec<Vec<String>>> {
+    let in_scope = |lib: i64| allowed.is_none_or(|libs| libs.contains(&lib));
+    let mut albums: HashMap<String, Vec<(String, i32, i32)>> = HashMap::new();
+    if kinds
+        .iter()
+        .any(|kind| matches!(kind, AnnotationKind::Album { .. }))
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, lib, name, album_artist, min_year, max_year FROM album WHERE missing_since IS NULL",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i32>(4)?,
+                row.get::<_, i32>(5)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, lib, name, album_artist, min_year, max_year) = row?;
+            if in_scope(lib) {
+                albums
+                    .entry(SongIdentity::match_key(&album_artist, &name))
+                    .or_default()
+                    .push((id, min_year, max_year));
+            }
+        }
+    }
+    let mut artist_libs = conn.prepare(
+        "SELECT DISTINCT s.lib FROM song_artist sa
+         JOIN song s ON s.sk = sa.sk
+         JOIN artist a ON a.rk = sa.rk
+         WHERE sa.rk = ?1 AND a.missing_since IS NULL AND s.missing_since IS NULL
+           AND s.outside_root = 0",
+    )?;
+    let mut found = Vec::with_capacity(kinds.len());
+    for kind in kinds {
+        let ids = match kind {
+            AnnotationKind::Song => Vec::new(),
+            AnnotationKind::Album {
+                title,
+                album_artist,
+                year,
+            } => {
+                let candidates = albums
+                    .get(&SongIdentity::match_key(album_artist, title))
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let in_year: Vec<&(String, i32, i32)> = candidates
+                    .iter()
+                    .filter(|(_, min_year, max_year)| {
+                        year.is_none_or(|y| *max_year == 0 || (*min_year <= y && y <= *max_year))
+                    })
+                    .collect();
+                let picked: Vec<&(String, i32, i32)> = if in_year.is_empty() {
+                    candidates.iter().collect()
+                } else {
+                    in_year
+                };
+                picked.into_iter().map(|(id, _, _)| id.clone()).collect()
+            }
+            AnnotationKind::Artist { name } => {
+                let id = octo_library::ids::artist_id(name.trim());
+                match live_key(conn, IdKind::Artist, &id)? {
+                    Some(rk) => {
+                        let libs: Vec<i64> = artist_libs
+                            .query_map([rk], |row| row.get(0))?
+                            .collect::<rusqlite::Result<_>>()?;
+                        if libs.into_iter().any(in_scope) {
+                            vec![id]
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    None => Vec::new(),
+                }
+            }
+        };
+        found.push(ids);
+    }
+    Ok(found)
+}
+
+/// The job's words for stars that name nothing in the library, or `None` when every one matched.
+pub(super) fn item_stars_note(stars: &[&SourceAnnotation], found: &[Vec<String>]) -> Option<String> {
+    let mut albums = 0usize;
+    let mut artists = 0usize;
+    for (ann, ids) in stars.iter().zip(found) {
+        if !ids.is_empty() {
+            continue;
+        }
+        match ann.kind {
+            AnnotationKind::Album { .. } => albums += 1,
+            AnnotationKind::Artist { .. } => artists += 1,
+            AnnotationKind::Song => {}
+        }
+    }
+    let parts: Vec<String> = [(albums, "album", "albums"), (artists, "artist", "artists")]
+        .into_iter()
+        .filter(|(count, _, _)| *count > 0)
+        .map(|(count, one, many)| format!("{count} {}", if count == 1 { one } else { many }))
+        .collect();
+    (!parts.is_empty()).then(|| {
+        format!(
+            "Starred but not in your library, so not carried over: {}.",
+            parts.join(" and ")
+        )
+    })
+}
+
+/// Writes matched album and artist stars for `user`, merged with what is there as song stars are:
+/// a star stays starred, a rating already set wins when `keep_existing_ratings`. Answers how many
+/// annotation rows were written.
+pub(super) async fn commit_item_stars(
+    user_data: &UserDataService,
+    user: &str,
+    stars: &[&SourceAnnotation],
+    found: &[Vec<String>],
+    keep_existing_ratings: bool,
+    now_utc: &str,
+    item_errors: &mut Vec<MigrationJobItemError>,
+) -> usize {
+    let mut imported = 0usize;
+    for item_type in [ItemType::Album, ItemType::Artist] {
+        let mut existing = user_data
+            .annotations_map(user, item_type)
+            .await
+            .unwrap_or_default();
+        let mut dirty: HashMap<String, UserAnnotation> = HashMap::new();
+        for (ann, ids) in stars.iter().zip(found) {
+            let ann_type = match ann.kind {
+                AnnotationKind::Album { .. } => ItemType::Album,
+                AnnotationKind::Artist { .. } => ItemType::Artist,
+                AnnotationKind::Song => continue,
+            };
+            if ann_type != item_type {
+                continue;
+            }
+            for id in ids {
+                let merged = merge_item_star(ann, existing.get(id), keep_existing_ratings, now_utc, id);
+                existing.insert(id.clone(), merged.clone());
+                dirty.insert(id.clone(), merged);
+            }
+        }
+        if dirty.is_empty() {
+            continue;
+        }
+        let batch: Vec<UserAnnotation> = dirty.into_values().collect();
+        match user_data.upsert_annotations_batch(user, item_type, &batch).await {
+            Ok(written) => imported += written,
+            Err(e) => item_errors.push(MigrationJobItemError {
+                phase: "item_stars".to_string(),
+                item_key: "batch".to_string(),
+                item_label: format!(
+                    "{} {} stars",
+                    batch.len(),
+                    if item_type == ItemType::Album {
+                        "album"
+                    } else {
+                        "artist"
+                    }
+                ),
+                error_message: e.to_string(),
+            }),
+        }
+    }
+    imported
+}
+
+fn merge_item_star(
+    ann: &SourceAnnotation,
+    prev: Option<&UserAnnotation>,
+    keep_existing_ratings: bool,
+    now_utc: &str,
+    id: &str,
+) -> UserAnnotation {
+    let starred = ann.starred || prev.is_some_and(|p| p.starred);
+    let rating = if keep_existing_ratings && prev.is_some_and(|p| p.rating > 0) {
+        prev.map_or(ann.rating, |p| p.rating)
+    } else if ann.rating > 0 {
+        ann.rating
+    } else {
+        prev.map_or(0, |p| p.rating)
+    };
+    let starred_utc = if starred {
+        ann.starred_utc
+            .clone()
+            .or_else(|| prev.and_then(|p| p.starred_utc.clone()))
+            .or_else(|| Some(now_utc.to_string()))
+    } else {
+        None
+    };
+    UserAnnotation {
+        item_id: id.to_string(),
+        starred,
+        starred_utc,
+        rating,
+        play_count: prev.map_or(0, |p| p.play_count),
+        last_played_utc: prev.and_then(|p| p.last_played_utc.clone()),
+    }
 }
 
 #[cfg(test)]

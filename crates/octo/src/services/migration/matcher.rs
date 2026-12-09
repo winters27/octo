@@ -979,3 +979,7 @@ mod tests {
         assert_eq!(matches[2].tier, MatchTier::Unmatched);
     }
 }
+
+#[cfg(test)]
+#[path = "item_stars_tests.rs"]
+mod item_stars_tests;

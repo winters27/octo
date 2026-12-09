@@ -22,9 +22,9 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
 use super::model::{
-    ConnectionProbeRequest, ConnectionProbeResponse, DetectedSourcePath, MigrationBundle, SourceAnnotation,
-    SourceFilePayload, SourceKind, SourcePlayEvent, SourcePlaylist, SourceRadio, SourceTrack,
-    UniversalInspectRequest,
+    AnnotationKind, ConnectionProbeRequest, ConnectionProbeResponse, DetectedSourcePath, MigrationBundle,
+    SourceAnnotation, SourceFilePayload, SourceKind, SourcePlayEvent, SourcePlaylist, SourceRadio,
+    SourceTrack, UniversalInspectRequest,
 };
 use super::normalizer::{clean_streaming_title, clean_youtube_track, normalize_file_path};
 use super::reader::MigrationError;
@@ -1111,6 +1111,7 @@ fn extract_plex_sqlite(db_path: &str, high_ratings_loved: bool) -> Result<Migrat
                     rating,
                     play_count,
                     last_played_utc: last_viewed,
+                    kind: AnnotationKind::Song,
                 });
             }
         }
@@ -1292,6 +1293,7 @@ async fn extract_plex_api(
                         rating,
                         play_count: views,
                         last_played_utc: None,
+                        kind: AnnotationKind::Song,
                     });
                 }
             }
@@ -1541,6 +1543,7 @@ async fn extract_jellyfin_api(
                                 rating: 0,
                                 play_count: plays,
                                 last_played_utc: last,
+                                kind: AnnotationKind::Song,
                             });
                         }
                     }
@@ -1744,6 +1747,75 @@ async fn extract_opensubsonic_api(
                 rating: s.get("userRating").and_then(Value::as_i64).unwrap_or(0) as i32,
                 play_count: s.get("playCount").and_then(Value::as_i64).unwrap_or(0),
                 last_played_utc: s.get("played").and_then(Value::as_str).map(str::to_string),
+                kind: AnnotationKind::Song,
+            });
+        }
+    }
+
+    // Starred albums and artists, matched to the library by name when the move runs.
+    if let Some(albums) = st_val
+        .pointer("/subsonic-response/starred2/album")
+        .and_then(Value::as_array)
+    {
+        for a in albums {
+            let title = ["name", "title", "album"]
+                .iter()
+                .find_map(|key| a.get(*key).and_then(Value::as_str))
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if title.is_empty() {
+                continue;
+            }
+            b.bundle.annotations.push(SourceAnnotation {
+                username: Some(uname.to_string()),
+                track_idx: 0,
+                starred: true,
+                starred_utc: a.get("starred").and_then(Value::as_str).map(str::to_string),
+                rating: a.get("userRating").and_then(Value::as_i64).unwrap_or(0) as i32,
+                play_count: 0,
+                last_played_utc: None,
+                kind: AnnotationKind::Album {
+                    title,
+                    album_artist: a
+                        .get("artist")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string(),
+                    year: a
+                        .get("year")
+                        .and_then(Value::as_i64)
+                        .filter(|year| *year > 0)
+                        .and_then(|year| i32::try_from(year).ok()),
+                },
+            });
+        }
+    }
+    if let Some(artists) = st_val
+        .pointer("/subsonic-response/starred2/artist")
+        .and_then(Value::as_array)
+    {
+        for a in artists {
+            let Some(name) = a
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            else {
+                continue;
+            };
+            b.bundle.annotations.push(SourceAnnotation {
+                username: Some(uname.to_string()),
+                track_idx: 0,
+                starred: true,
+                starred_utc: a.get("starred").and_then(Value::as_str).map(str::to_string),
+                rating: a.get("userRating").and_then(Value::as_i64).unwrap_or(0) as i32,
+                play_count: 0,
+                last_played_utc: None,
+                kind: AnnotationKind::Artist {
+                    name: name.to_string(),
+                },
             });
         }
     }
@@ -2100,6 +2172,7 @@ fn extract_youtube_files(files: &[(String, Vec<u8>)]) -> Result<MigrationBundle,
                             rating: 0,
                             play_count: 0,
                             last_played_utc: None,
+                            kind: AnnotationKind::Song,
                         });
                     }
                     indices.push(idx);
@@ -2250,6 +2323,7 @@ fn parse_itunes_library_xml(xml: &str, b: &mut BundleBuilder) {
                         rating,
                         play_count,
                         last_played_utc: play_date,
+                        kind: AnnotationKind::Song,
                     });
                 }
             }
@@ -2545,6 +2619,7 @@ fn extract_spotify_or_csv_files(
                             rating: 0,
                             play_count: 0,
                             last_played_utc: None,
+                            kind: AnnotationKind::Song,
                         });
                     }
                     indices.push(idx);
@@ -2749,6 +2824,7 @@ async fn extract_listenbrainz_live(username: &str) -> Result<MigrationBundle, Mi
                 rating: 0,
                 play_count: 0,
                 last_played_utc: None,
+                kind: AnnotationKind::Song,
             });
         }
     }
@@ -2841,6 +2917,7 @@ fn extract_scrobble_export_files(
                     rating: 0,
                     play_count,
                     last_played_utc: None,
+                    kind: AnnotationKind::Song,
                 });
             }
         }
@@ -2938,6 +3015,7 @@ fn parse_timestamped_scrobble_csv(bytes: &[u8], is_loved: bool, b: &mut BundleBu
             rating: 0,
             play_count,
             last_played_utc: last_played,
+            kind: AnnotationKind::Song,
         });
     }
     parsed_any

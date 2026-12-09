@@ -330,12 +330,28 @@ pub struct SourcePlaylist {
 #[derive(Debug, Clone)]
 pub struct SourceAnnotation {
     pub username: Option<String>,
+    /// The song's index in the bundle's tracks; 0 and unused for album and artist stars.
     pub track_idx: usize,
     pub starred: bool,
     pub starred_utc: Option<String>,
     pub rating: i32,
     pub play_count: i64,
     pub last_played_utc: Option<String>,
+    pub kind: AnnotationKind,
+}
+
+/// What a source annotation marks: a song of the bundle, or an album or artist matched by name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnnotationKind {
+    Song,
+    Album {
+        title: String,
+        album_artist: String,
+        year: Option<i32>,
+    },
+    Artist {
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone)]
