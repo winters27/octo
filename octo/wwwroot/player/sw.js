@@ -15,6 +15,8 @@ const SHELL_ASSETS = [
   '/player/manage-smart.js',
   '/player/manage.js',
   '/player/manage.css',
+  '/player/manage-attention.js',
+  '/player/manage-attention.css',
   '/player/app.js',
   '/player/manifest.webmanifest',
   '/fonts/inter.css',

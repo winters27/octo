@@ -1,0 +1,296 @@
+/* Needs attention and Trash in the Library: chips, groups of items with their fixes, the trash
+   rows. Every color and radius comes from the player's tokens. */
+
+.ma-view {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding-bottom: 32px;
+}
+
+/* ── Chips ─────────────────────────────────────────────────────────── */
+.ma-chips-wrap {
+  position: relative;
+  margin: 0 -4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 14px, #000 calc(100% - 14px), transparent 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 14px, #000 calc(100% - 14px), transparent 100%);
+}
+.ma-chips-wrap::-webkit-scrollbar { display: none; }
+
+.ma-chips {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 14px;
+  width: max-content;
+  min-width: 100%;
+}
+
+.ma-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 14px;
+  border: 1px solid var(--rim);
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--ink-1);
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease);
+}
+.ma-chip:hover { background: var(--glass-hover); color: var(--ink); }
+.ma-chip:active { background: var(--glass-press); }
+.ma-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.ma-chip[hidden] { display: none; }
+
+.ma-chip.is-on {
+  background: var(--accent);
+  border-color: var(--accent-rim);
+  color: var(--accent-ink);
+}
+.ma-chip.is-on:hover { background: var(--accent); color: var(--accent-ink); }
+.ma-chip .ic { width: 14px; height: 14px; margin-left: -3px; }
+
+.ma-chip-n {
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-3);
+  font-weight: 500;
+}
+.ma-chip-n:empty { display: none; }
+.ma-chip.is-on .ma-chip-n { color: inherit; opacity: 0.78; }
+
+/* Trash sits apart from the kinds */
+.ma-chip-gap {
+  flex: 0 0 auto;
+  width: 1px;
+  height: 20px;
+  margin: 0 6px;
+  background: var(--hairline);
+}
+
+/* ── Groups and items ──────────────────────────────────────────────── */
+.ma-list { display: flex; flex-direction: column; gap: 22px; }
+
+.ma-group {
+  background: var(--card-bg);
+  border: 1px solid var(--rim);
+  border-radius: var(--r-md);
+  box-shadow: var(--shade-depth);
+  overflow: clip;
+}
+
+.ma-group-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin: 0;
+  padding: 14px 18px 10px;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--ink-1);
+}
+.ma-group-n {
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  color: var(--ink-3);
+}
+
+.ma-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    "text fixes"
+    "text does"
+    "note note";
+  column-gap: 20px;
+  row-gap: 6px;
+  padding: 14px 18px;
+  border-top: 1px solid var(--hairline);
+}
+.ma-group-head + .ma-item { border-top-color: transparent; }
+/* A busy row dims all but its note, so Find lyrics progress and Stop stay at full strength */
+.ma-item[aria-busy="true"] > :not(.ma-note) { opacity: 0.62; }
+
+.ma-item-text { grid-area: text; min-width: 0; }
+
+.ma-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.ma-detail {
+  margin: 3px 0 0;
+  font-size: 13px;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+.ma-why {
+  margin: 6px 0 0;
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: var(--ink-1);
+  overflow-wrap: anywhere;
+}
+
+.ma-notes {
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12.5px;
+  color: var(--ink-2);
+}
+.ma-notes li + li { margin-top: 2px; }
+
+.ma-fixes {
+  grid-area: fixes;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+}
+.ma-fixes .btn { white-space: nowrap; }
+.ma-fine { color: var(--ink-2); }
+
+.ma-does {
+  grid-area: does;
+  margin: 0;
+  max-width: 34ch;
+  justify-self: end;
+  text-align: right;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--ink-3);
+}
+.ma-does:empty { display: none; }
+
+.ma-note {
+  grid-area: note;
+  margin: 0;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-1);
+}
+.ma-note:empty { display: none; }
+.ma-note .btn { margin-left: 8px; }
+
+/* A duplicates item's copies, on a lifted inner surface */
+.ma-copies {
+  margin: 10px 0 0;
+  padding: 4px;
+  list-style: none;
+  background: var(--card-bg-elevated);
+  border: 1px solid var(--rim);
+  border-radius: var(--r-ctl);
+}
+.ma-copy {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 10px;
+  border-radius: calc(var(--r-ctl) - 3px);
+}
+.ma-copy + .ma-copy { border-top: 1px solid var(--hairline); }
+.ma-copy-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
+.ma-copy-path { font-size: 13px; color: var(--ink); overflow-wrap: anywhere; }
+.ma-copy-meta { font-size: 12px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.ma-copy.is-best .ma-copy-meta { color: var(--ink-1); font-weight: 500; }
+
+/* A row after its fix: what happened, in words, with Undo for a mark or a Manage run. Only a row
+   whose problem is gone (`is-fixed`) carries the check */
+.ma-item.is-settled {
+  grid-template-areas: "text fixes" "note note";
+  align-items: center;
+}
+.ma-settled {
+  grid-area: text;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  font-size: 13.5px;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+.ma-settled strong { color: var(--ink-1); font-weight: 600; }
+.ma-item.is-fixed .ma-settled { color: var(--ink-1); }
+.ma-settled .ic { flex: 0 0 auto; width: 16px; height: 16px; color: var(--accent); }
+.ma-item.is-settled > .btn { grid-area: fixes; }
+
+/* ── Trash ─────────────────────────────────────────────────────────── */
+.ma-trash-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding: 0 4px;
+}
+.ma-trash-sum { margin: 0; font-size: 14px; color: var(--ink-1); font-variant-numeric: tabular-nums; }
+/* Where a trash row came from (Octo, Apps or Family): a quiet tag before the removed line */
+.ma-trash-row .ma-why { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
+.ma-source {
+  flex: 0 0 auto;
+  padding: 1px 8px;
+  border: 1px solid var(--rim);
+  border-radius: var(--r-pill);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--ink-2);
+}
+.ma-source:empty { display: none; }
+/* What Empty trash did, or why it could not: a line of its own under the head */
+.ma-head-note { flex: 1 0 100%; font-size: 13.5px; }
+.ma-state + .ma-head-note { margin: 0 4px; }
+
+/* ── States and the foot ───────────────────────────────────────────── */
+.ma-loading {
+  padding: 48px 0;
+  text-align: center;
+  font-size: 14px;
+  color: var(--ink-2);
+}
+.ma-state { margin: 8px 0; }
+.ma-state .btn { margin-top: 12px; }
+
+.ma-foot {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding-top: 4px;
+}
+.ma-capped { margin: 0; font-size: 12.5px; color: var(--ink-2); text-align: center; }
+
+/* ── Narrow screens: fixes under the text, full width ──────────────── */
+@media (max-width: 720px) {
+  .ma-item {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas:
+      "text"
+      "fixes"
+      "does"
+      "note";
+    padding: 14px;
+  }
+  .ma-fixes { justify-content: flex-start; }
+  .ma-does { justify-self: start; text-align: left; max-width: none; }
+  .ma-item.is-settled { grid-template-areas: "text" "fixes" "note"; }
+  .ma-copy { flex-wrap: wrap; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ma-chip { transition: none; }
+}
