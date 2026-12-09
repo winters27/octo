@@ -561,9 +561,7 @@ async fn a_purged_song_leaves_playlists_queues_bookmarks_and_annotations() {
     assert!(cleaned);
 }
 
-#[tokio::test]
-async fn user_data_on_an_alias_is_rekeyed_to_the_live_song() {
-    let kit = kit().await;
+async fn live_song_with_navidrome_alias(kit: &Kit) {
     kit.library
         .write(|tx| {
             let conn: &Connection = tx;
@@ -582,6 +580,12 @@ async fn user_data_on_an_alias_is_rekeyed_to_the_live_song() {
         })
         .await
         .expect("the library rows");
+}
+
+#[tokio::test]
+async fn user_data_on_an_alias_is_rekeyed_to_the_live_song() {
+    let kit = kit().await;
+    live_song_with_navidrome_alias(&kit).await;
     set_ann(&kit, "alice", "song", "nd-1", row(true, 5, 2)).await;
     kit.userdata
         .write(|tx| {
@@ -630,6 +634,25 @@ async fn user_data_on_an_alias_is_rekeyed_to_the_live_song() {
         2
     );
     assert_eq!(kit.worker.rekey_aliases().await.expect("after the carry"), 0);
+}
+
+#[tokio::test]
+async fn the_worker_rekeys_aliases_before_its_first_drain() {
+    let kit = kit().await;
+    live_song_with_navidrome_alias(&kit).await;
+    set_ann(&kit, "alice", "song", "nd-1", row(true, 5, 2)).await;
+    let stop = CancellationToken::new();
+    let run = tokio::spawn(Arc::clone(&kit.worker).run(stop.clone()));
+
+    within(kit.worker.wait_drains(1)).await;
+    assert_eq!(
+        ann(&kit, "alice", "song", "live-1").await,
+        Some(row(true, 5, 2)),
+        "the worker's start re-keys the alias, and its first drain carries it"
+    );
+    assert!(ann(&kit, "alice", "song", "nd-1").await.is_none());
+    stop.cancel();
+    within(run).await.expect("joins").expect("ends cleanly");
 }
 
 #[tokio::test]

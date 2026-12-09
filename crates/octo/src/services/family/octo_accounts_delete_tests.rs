@@ -155,6 +155,111 @@ async fn deleting_a_library_with_an_open_replacement_settles_it_and_leaves_no_or
     let _ = runner.await;
 }
 
+async fn member_library(state: &AppState, dir: &std::path::Path, folder: &str) -> i64 {
+    let root = dir.join("members").join(folder);
+    std::fs::create_dir_all(&root).expect("mkdir member");
+    let lib = state
+        .family
+        .hooks(state)
+        .accounts
+        .create_library(&format!("{folder}'s library"), &root.to_string_lossy())
+        .await
+        .expect("create member lib");
+    until(|| {
+        state.own_library.member_state(lib).is_some_and(|cell| {
+            let now = cell.get();
+            now.mounted == Mounted::Proven && now.pass.is_none()
+        })
+    })
+    .await;
+    lib
+}
+
+async fn seed_song(state: &AppState, lib: i64, id: &'static str, rel: &'static str, created: i64) -> i64 {
+    state
+        .own_library
+        .live_store()
+        .expect("live store")
+        .write(move |tx| {
+            let album = format!("al-{id}");
+            tx.execute(
+                "INSERT INTO album (id, lib, rule, name, album_artist, created_utc, updated_utc)
+                 VALUES (?1, ?2, 'dir', ?1, 'Artist', ?3, ?3)",
+                params![album, lib, created],
+            )?;
+            let ak: i64 = tx.query_row("SELECT ak FROM album WHERE id = ?1", [&album], |row| row.get(0))?;
+            tx.execute(
+                "INSERT INTO song (
+                    id, id_source, lib, album_fk, rel_path, last_rel_path, size,
+                    birth_utc, created_utc, created_source, updated_utc,
+                    title, album, artist, artist_id, album_artist, album_artist_id,
+                    suffix, duration, bit_rate, genre, explicit_status, album_id
+                 ) VALUES (
+                    ?1, 'minted', ?2, ?3, ?4, ?4, 1024,
+                    ?5, ?5, 'first-sight', ?5,
+                    ?1, ?6, 'Artist', 'ar-artist', 'Artist', 'ar-artist',
+                    'flac', 210.0, 900, '', '', ?6
+                 )",
+                params![id, lib, ak, rel.as_bytes().to_vec(), created, album],
+            )?;
+            let sk: i64 = tx.query_row("SELECT sk FROM song WHERE id = ?1", [id], |row| row.get(0))?;
+            Ok(sk)
+        })
+        .await
+        .expect("seeds a song")
+}
+
+#[tokio::test]
+async fn deleting_a_library_settles_a_replacement_filed_under_another_members_older_song() {
+    let (dir, state, stop, runner, alice) = rig().await;
+    let bob = member_library(&state, dir.path(), "bob").await;
+    assert_eq!(bob, 3);
+    let bob_sk = seed_song(&state, bob, "s-bob", "bob.flac", NOW - 1).await;
+    let alice_sk: i64 = state
+        .own_library
+        .live_store()
+        .expect("live store")
+        .read(|conn| conn.query_row("SELECT sk FROM song WHERE id = 's-alice'", [], |row| row.get(0)))
+        .await
+        .expect("alice's row");
+    let pool = state.own_library.ingest_of(1).expect("the pool's door");
+    let pending = pool
+        .begin_replace_songs(&[alice_sk, bob_sk], &LibPath::from_text("promoted.flac"))
+        .await
+        .expect("records");
+    drop(pending);
+    assert_eq!(
+        count(&state, "SELECT COUNT(*) FROM pending_move WHERE lib = 3").await,
+        1,
+        "Bob's song is the older, so the record is filed under his library"
+    );
+
+    state
+        .family
+        .hooks(&state)
+        .accounts
+        .delete_library(alice)
+        .await
+        .expect("the delete succeeds");
+
+    assert_eq!(
+        count(&state, "SELECT COUNT(*) FROM pending_move").await,
+        0,
+        "no intent naming the deleted library's song is left"
+    );
+    assert_eq!(
+        count(&state, "SELECT COUNT(*) FROM song WHERE id = 's-bob' AND lib = 3").await,
+        1,
+        "nothing landed, so Bob's song stays in his library"
+    );
+    assert_eq!(
+        count(&state, "SELECT COUNT(*) FROM library WHERE lib = 2").await,
+        0
+    );
+    stop.cancel();
+    let _ = runner.await;
+}
+
 #[tokio::test]
 async fn deleting_a_library_an_open_move_lands_in_drops_it_with_the_library() {
     let (_dir, state, stop, runner, alice) = rig().await;

@@ -309,6 +309,39 @@ fn credit_sets_by_role_decide_moves() {
 }
 
 #[test]
+fn an_artist_that_changes_place_beside_a_swap_is_no_move() {
+    let conn = test_db::conn();
+    let lib = test_db::add_library(&conn);
+    let ak = album(&conn, lib, "al", 1_000);
+    let a = test_db::add_artist(&conn, "ar-a", "A");
+    let c = test_db::add_artist(&conn, "ar-c", "C");
+    let d = test_db::add_artist(&conn, "ar-d", "D");
+    let keeper = song_in(&conn, lib, "keeper", ak);
+    for (i, rk) in [a, c, d].into_iter().enumerate() {
+        credit(&conn, keeper, rk, "performer", i as i64);
+    }
+    let song = song_in(&conn, lib, "s1", ak);
+    credit(&conn, song, a, "artist", 0);
+    credit(&conn, song, c, "artist", 1);
+    let mut unit = Unit::new();
+    unit.add(&conn, &[song]).expect("snapshot");
+    uncredit(&conn, song, a, "artist");
+    conn.execute(
+        "UPDATE song_artist SET position = 0 WHERE sk = ?1 AND rk = ?2",
+        params![song, c],
+    )
+    .expect("shifted");
+    credit(&conn, song, d, "artist", 1);
+    let recorded = record(&conn, &unit, NOW).expect("recorded");
+    assert_eq!(
+        leaving(&conn),
+        vec![("artist".to_owned(), a, d, 1)],
+        "A went to D; C only changed place"
+    );
+    assert_eq!(recorded.artist_from, keys(&[a]));
+}
+
+#[test]
 fn one_song_moves_nothing_until_the_last() {
     let conn = test_db::conn();
     let lib = test_db::add_library(&conn);

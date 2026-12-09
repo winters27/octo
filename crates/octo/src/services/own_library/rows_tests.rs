@@ -304,6 +304,45 @@ async fn a_songs_cover_version_follows_its_picture_and_not_its_tags() {
 }
 
 #[tokio::test]
+async fn of_two_images_whose_names_differ_only_in_case_the_first_listed_is_the_sidecar() {
+    let kit = Kit::new().await;
+    kit.fs.write("A/1.flac", &song("One", "Al", "Ar", 1), 10);
+    kit.fs.write("A/Cover.jpg", "jpeg-upper", 20);
+    kit.fs.write("A/cover.jpg", "jpeg-lower-and-longer", 30);
+    kit.whole_pass().await;
+    let folder = || {
+        kit.query_with(
+            "SELECT cover_v FROM folder WHERE rel_path = ?1",
+            b"A".to_vec(),
+            |row| row.get::<_, Option<String>>(0),
+        )
+    };
+    let upper = kit.fs.stat_of("A/Cover.jpg");
+    let shown = cover_v::sidecar("Cover.jpg", upper.size, upper.mtime_ns);
+    assert_eq!(
+        folder().await.as_deref(),
+        Some(shown.as_str()),
+        "the name listed first wins a tie, as the cover server's stable sort picks it"
+    );
+    kit.fs.write("A/cover.jpg", "jpeg-lower-changed-again", 40);
+    kit.whole_pass().await;
+    assert_eq!(
+        folder().await.as_deref(),
+        Some(shown.as_str()),
+        "a change to the image the server does not show keeps the version"
+    );
+    kit.fs.write("A/Cover.jpg", "jpeg-upper-new", 50);
+    kit.whole_pass().await;
+    let upper = kit.fs.stat_of("A/Cover.jpg");
+    assert_eq!(
+        folder().await,
+        Some(cover_v::sidecar("Cover.jpg", upper.size, upper.mtime_ns)),
+        "a new shown image, a new version"
+    );
+    kit.close().await;
+}
+
+#[tokio::test]
 async fn an_album_version_follows_its_sidecar_and_its_pictures_but_not_their_tags() {
     let kit = Kit::new().await;
     kit.fs.write("A/1.flac", &song("One", "Al", "Ar", 1), 10);

@@ -67,11 +67,17 @@ async fn a_replacement_at_the_same_path_records_nothing() {
     kit.apply().await;
     kit.wholes(1).await;
 
+    let commits = kit.service.total_commits();
     assert!(
         kit.service
             .begin(&[PathBuf::from("/music/A/s.flac")], Path::new("/music/A/s.flac"))
             .await
             .is_none()
+    );
+    assert_eq!(
+        kit.service.total_commits(),
+        commits,
+        "a replacement at the same path writes nothing to the library"
     );
     assert!(
         kit.service

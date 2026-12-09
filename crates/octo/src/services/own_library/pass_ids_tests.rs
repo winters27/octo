@@ -367,6 +367,66 @@ async fn an_unjudged_pass_commits_retags_and_merges_nothing() {
 }
 
 #[tokio::test]
+async fn an_unjudged_pass_leaves_a_moved_file_to_its_own_absence_not_a_missing_stem_twin() {
+    let kit = Kit::new().await;
+    kit.fs.put(
+        "A/01 Song.mp3",
+        "title=Song;album=Alpha;artist=Drake;track=1;dur=200",
+    );
+    let flac = "title=Song;album=Alpha;artist=Drake;track=1;dur=200.4;mbz=6f1d2c3b-4a5e-4f60-8b7c-9d0e1f2a3b4c";
+    kit.fs.put("A/Old/01 Song.flac", flac);
+    let fill = |i: u32, extra: &str| {
+        (
+            format!("A/{i:02} Fill.mp3"),
+            format!("title=Fill {i};album=Alpha;artist=Drake;track={i};dur=100{extra}"),
+        )
+    };
+    for i in 2..=9 {
+        let (path, body) = fill(i, "");
+        kit.fs.put(&path, &body);
+    }
+    kit.fs.put(
+        "A/99 Keep.mp3",
+        "title=Keep;album=Alpha;artist=Drake;track=99;dur=90",
+    );
+    kit.whole_pass().await;
+    let mp3_id = kit.id_at("A/01 Song.mp3").await.expect("the mp3 row");
+    let flac_id = kit
+        .id_at("A/Old/01 Song.flac")
+        .await
+        .expect("the flac row");
+    kit.fs.remove("A/01 Song.mp3");
+    let judged = kit.whole_pass().await;
+    assert_eq!(judged.marked, 1, "the mp3 is judged missing");
+    assert!(!is_witness(&kit, "A/99 Keep.mp3").await);
+    kit.fs.remove("A/Old/01 Song.flac");
+    kit.fs.put("A/01 Song.flac", flac);
+    for i in 2..=9 {
+        let (path, body) = fill(i, ";comment=x");
+        kit.fs.put(&path, &body);
+    }
+    let scoped = kit.watcher_pass(&["A"], WindowMark::Closes).await;
+    assert_eq!(scoped.marked, 0, "the scoped pass does not judge absences");
+    kit.whole_pass().await;
+    assert_eq!(
+        kit.id_at("A/01 Song.flac").await.as_deref(),
+        Some(flac_id.as_str()),
+        "the moved flac keeps its own id, not the missing mp3's beside it"
+    );
+    assert_eq!(
+        kit.query_with(
+            "SELECT COUNT(*) FROM song WHERE id = ?1 AND rel_path IS NULL",
+            mp3_id,
+            |row| row.get::<_, i64>(0)
+        )
+        .await,
+        1,
+        "the mp3 stays missing"
+    );
+    kit.close().await;
+}
+
+#[tokio::test]
 async fn a_replacement_pairs_by_stem_and_counts_its_album_move_once() {
     let kit = Kit::new().await;
     kit.fs.put(
@@ -614,6 +674,50 @@ async fn an_outside_retag_queues_the_album_merge_from_scan() {
         )]
     );
     assert_eq!(album_now(&kit, &old_id).await, Some(new_id));
+    kit.close().await;
+}
+
+#[tokio::test]
+async fn an_album_a_pairing_empties_merges_at_the_pass_end() {
+    let kit = Kit::new().await;
+    kit.fs.put(
+        "A/01 Song.mp3",
+        "title=Song;album=Solo;artist=Drake;track=1;dur=200",
+    );
+    kit.fs.put(
+        "A/02 Other.mp3",
+        "title=Other;album=Alpha;artist=Drake;track=2;dur=180",
+    );
+    kit.fs.put(
+        "A/03 Third.mp3",
+        "title=Third;album=Alpha;artist=Drake;track=3;dur=150",
+    );
+    kit.whole_pass().await;
+    let solo_id = album_id(&kit, "Solo").await;
+    kit.fs.remove("A/01 Song.mp3");
+    kit.fs.put(
+        "A/01 Song.flac",
+        "title=Song;album=Solo Deluxe;artist=Drake;track=1;dur=200.6;mbz=rt-1",
+    );
+    let outcome = kit.whole_pass().await;
+    assert!(outcome.branches.contains(&octo_library::matcher::Branch::Stem));
+    let deluxe_id = album_id(&kit, "Solo Deluxe").await;
+    let album_merges: Vec<(String, String, String, String)> = merges(&kit)
+        .await
+        .into_iter()
+        .filter(|merge| merge.0 == "album")
+        .collect();
+    assert_eq!(
+        album_merges,
+        vec![(
+            "album".to_owned(),
+            solo_id.clone(),
+            deluxe_id.clone(),
+            "scan".to_owned()
+        )],
+        "the album the pairing emptied merges at the pass end"
+    );
+    assert_eq!(album_now(&kit, &solo_id).await, Some(deluxe_id));
     kit.close().await;
 }
 

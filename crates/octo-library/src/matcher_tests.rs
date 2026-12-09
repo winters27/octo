@@ -400,4 +400,66 @@ fn pid_tiers_win_and_navidrome_pairing_is_unchanged() {
     let without = pair(std::slice::from_ref(&old), std::slice::from_ref(&new), &[]);
     assert_eq!(with, without);
     assert_eq!(with[0].branch, Branch::Single);
+
+    let twin = row(
+        MatchKey::Row(3),
+        "A/Album/01 Song.m4a",
+        &timed("Song", "m4a", "q", 200.0),
+        20,
+    );
+    assert!(
+        pair(std::slice::from_ref(&old), std::slice::from_ref(&twin), &[]).is_empty(),
+        "Navidrome's pairing has no stem tier"
+    );
+    assert_eq!(
+        pair_with(
+            std::slice::from_ref(&old),
+            std::slice::from_ref(&twin),
+            &[],
+            &[],
+            OCTO,
+        )
+        .iter()
+        .map(|pairing| pairing.branch)
+        .collect::<Vec<_>>(),
+        vec![Branch::Stem]
+    );
+
+    let mut gone_facts = timed("Song", "mp3", "p-gone", 200.0);
+    gone_facts.mbz_release_track_id = "rt-1".to_owned();
+    let gone = MatchRow::new(
+        MatchKey::Row(4),
+        2,
+        LibPath::from_text("B/01 Song.mp3"),
+        &gone_facts,
+        10,
+        1_000,
+    );
+    let mut other_facts = timed("Song", "flac", "p-other", 200.0);
+    other_facts.mbz_release_track_id = "rt-1".to_owned();
+    let other = MatchRow::new(
+        MatchKey::Row(5),
+        1,
+        LibPath::from_text("C/01 Song.flac"),
+        &other_facts,
+        30,
+        2_000,
+    );
+    assert!(
+        pair(std::slice::from_ref(&gone), &[], std::slice::from_ref(&other)).is_empty(),
+        "Navidrome's release track id tier keeps to one suffix"
+    );
+    assert_eq!(
+        pair_with(
+            std::slice::from_ref(&gone),
+            &[],
+            &[],
+            std::slice::from_ref(&other),
+            OCTO,
+        )
+        .iter()
+        .map(|pairing| pairing.branch)
+        .collect::<Vec<_>>(),
+        vec![Branch::CrossLibrary]
+    );
 }
