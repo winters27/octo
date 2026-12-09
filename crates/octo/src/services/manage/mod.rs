@@ -97,3 +97,9 @@ pub mod app_runs;
 
 #[cfg(test)]
 mod app_runs_tests;
+
+pub mod wanted;
+#[cfg(test)]
+pub(crate) mod wanted_fake;
+#[cfg(test)]
+mod wanted_tests;
