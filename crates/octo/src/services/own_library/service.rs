@@ -476,8 +476,8 @@ struct SecondaryRoot {
     scanner: Scanner,
     /// The door for files Octo places in this library.
     ingest: Ingest,
-    /// The scanner's state handle, kept for tests that read the member library's state.
-    #[cfg(test)]
+    /// The scanner's state handle: its commits count toward every root's commits, and tests read
+    /// the member library's state through it.
     state: LibraryStateCell,
     cancel: CancellationToken,
     tasks: RootTasks,
@@ -1378,7 +1378,6 @@ impl OwnLibraryService {
                     root,
                     scanner,
                     ingest,
-                    #[cfg(test)]
                     state,
                     cancel: sec_cancel,
                     tasks,
@@ -2079,6 +2078,16 @@ impl OwnLibraryService {
         if let Some(wake) = self.carry_wake.get() {
             wake.wake();
         }
+    }
+
+    /// The main library's commits plus every member library's: moves when any of them writes.
+    pub fn total_commits(&self) -> u64 {
+        self.secondary_roots
+            .lock()
+            .values()
+            .fold(self.state.get().commits, |sum, sec| {
+                sum.wrapping_add(sec.state.get().commits)
+            })
     }
 
     /// The door of running library `lib`, the main library's or a member's.

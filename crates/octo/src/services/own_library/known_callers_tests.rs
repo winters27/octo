@@ -218,3 +218,36 @@ async fn a_promote_from_two_member_libraries_keeps_the_older_songs_id_and_merges
     assert_eq!(open_intents(&kit).await, 0);
     kit.stop().await;
 }
+
+#[tokio::test]
+async fn total_commits_counts_every_member_librarys_commits() {
+    let kit = ServiceKit::start(Setup::default()).await;
+    kit.fs(MUSIC).put("A/a.flac", &song("Main", "Album", "Artist", 1));
+    kit.apply().await;
+    kit.wholes(1).await;
+    assert_eq!(
+        kit.service.total_commits(),
+        kit.service.state().get().commits,
+        "no member library yet"
+    );
+    let before = kit.service.total_commits();
+
+    kit.fs("/members/alex")
+        .put("B/m.flac", &song("Member", "Tapes", "Alex", 1));
+    add_member_library(&kit, 2, "/members/alex").await;
+    kit.service.sync_secondary_libraries().await;
+    member_whole(&kit, 2).await;
+
+    let member = kit
+        .service
+        .member_state(2)
+        .expect("the member library runs")
+        .get()
+        .commits;
+    assert!(member > 0, "the member's pass committed");
+    assert_eq!(
+        kit.service.total_commits(),
+        kit.service.state().get().commits + member
+    );
+    assert!(kit.service.total_commits() > before);
+}

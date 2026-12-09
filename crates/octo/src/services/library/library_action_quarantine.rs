@@ -1588,6 +1588,19 @@ impl LibraryActionQuarantine {
         }
 
         let cutoff = now - TimeDelta::days(i64::from(days));
+        self.sweep_before(music_root, cutoff)
+    }
+
+    /// Empty trash: every day folder of every trash folder under `music_root`, whatever its age
+    /// and whatever the retention setting, under the retention sweep's own rules (a day folder
+    /// goes only when it holds an Octo note).
+    pub fn sweep_all(&self, music_root: &str) -> Swept {
+        self.sweep_before(music_root, DateTime::<Utc>::MAX_UTC)
+    }
+
+    /// Every trash folder under `music_root` swept of its day folders older than `cutoff`. A
+    /// trash folder that cannot be read is named in `failed`, and the others still run.
+    fn sweep_before(&self, music_root: &str, cutoff: DateTime<Utc>) -> Swept {
         let mut swept = Swept::default();
         for name in self.trash_folder_names() {
             let root = combine(music_root, &name);

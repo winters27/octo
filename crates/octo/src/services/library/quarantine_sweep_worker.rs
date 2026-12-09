@@ -84,6 +84,8 @@ pub struct QuarantineSweepWorker {
     after_sweep: Option<AfterSweep>,
     start_delay: Duration,
     every: Duration,
+    /// Held through one sweep, timed or Empty trash, so two never run on one day folder.
+    sweeping: tokio::sync::Mutex<()>,
     #[cfg(test)]
     ticks: tokio::sync::watch::Sender<u32>,
     #[cfg(test)]
@@ -101,6 +103,7 @@ impl QuarantineSweepWorker {
             after_sweep: None,
             start_delay: START_DELAY,
             every: EVERY,
+            sweeping: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             #[allow(
                 clippy::disallowed_types,
@@ -144,9 +147,8 @@ impl QuarantineSweepWorker {
         }
     }
 
-    /// One sweep of every trash root, on the blocking pool, with the retention read from the live
-    /// settings. The music folder's note index is filled again after its sweep, the swept songs'
-    /// Navidrome rows are forgotten, and the after-sweep step hears the deleted day folders.
+    /// One timed sweep: by the retention setting in Navidrome mode; nothing in Octo mode, where
+    /// only Empty trash deletes.
     pub(crate) async fn tick(&self, stopping: &CancellationToken) -> TickReport {
         #[cfg(test)]
         {
@@ -157,6 +159,29 @@ impl QuarantineSweepWorker {
             }
         }
 
+        let report = if self.settings.startup_mode().is_octo() {
+            TickReport::default()
+        } else {
+            self.sweep(Reach::ByAge, stopping).await
+        };
+        #[cfg(test)]
+        self.ticks.send_modify(|ticks| *ticks += 1);
+        report
+    }
+
+    /// Empty trash: every trashed file under every trash root deleted for good, whatever its age
+    /// and whatever the mode, with the same steps after as a timed sweep. Waits for a sweep that
+    /// is running.
+    pub async fn empty_all(&self) -> TickReport {
+        self.sweep(Reach::Everything, &CancellationToken::new()).await
+    }
+
+    /// One sweep of every trash root, on the blocking pool, by age with the retention read from
+    /// the live settings or of everything. The music folder's note index is filled again after
+    /// its sweep, the swept songs' Navidrome rows are forgotten, and the after-sweep step hears
+    /// the deleted day folders.
+    async fn sweep(&self, reach: Reach, stopping: &CancellationToken) -> TickReport {
+        let _one = self.sweeping.lock().await;
         let roots = (self.roots)();
         let members = roots
             .members
@@ -177,7 +202,10 @@ impl QuarantineSweepWorker {
             let journal = Arc::clone(&self.journal);
             let at = root.clone();
             let swept = tokio::task::spawn_blocking(move || {
-                let swept = quarantine.sweep_gone_at(&at, Utc::now());
+                let swept = match reach {
+                    Reach::ByAge => quarantine.sweep_gone_at(&at, Utc::now()),
+                    Reach::Everything => quarantine.sweep_all(&at),
+                };
                 if is_music {
                     quarantine.fill_index(&at, &journal);
                 }
@@ -192,10 +220,15 @@ impl QuarantineSweepWorker {
                 warn!("Trash: {line}");
             }
             if !swept.folders.is_empty() {
-                info!(
-                    "Trash: cleared {} file(s) older than {days} days from {root}.",
-                    swept.files
-                );
+                match reach {
+                    Reach::ByAge => info!(
+                        "Trash: cleared {} file(s) older than {days} days from {root}.",
+                        swept.files
+                    ),
+                    Reach::Everything => {
+                        info!("Trash: emptied {} file(s) from {root}.", swept.files);
+                    }
+                }
             }
             self.missing_rows.forget(swept.navidrome_ids).await;
             report.files += swept.files;
@@ -207,10 +240,15 @@ impl QuarantineSweepWorker {
         if let Some(step) = step {
             step(report.folders.clone(), stopping.clone()).await;
         }
-        #[cfg(test)]
-        self.ticks.send_modify(|ticks| *ticks += 1);
         report
     }
+}
+
+/// How far a sweep reaches: past the retention, or everything (Empty trash).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reach {
+    ByAge,
+    Everything,
 }
 
 /// A tick held at its start, for a test.

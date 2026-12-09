@@ -396,3 +396,52 @@ async fn the_after_sweep_step_hears_every_day_folder_a_tick_deleted() {
     assert_eq!(report.folders.len(), 2, "{report:?}");
     assert_eq!(calls.lock().as_slice(), std::slice::from_ref(&report.folders));
 }
+
+/// In Octo mode the timed sweep deletes nothing, whatever the retention; Empty trash takes every
+/// age from both roots.
+#[tokio::test]
+async fn an_octo_server_keeps_old_trash_until_empty_trash() {
+    use octo_core::settings::{ServerMode, ServerSettings};
+
+    let f = fixture(AppSettings {
+        server: ServerSettings {
+            mode: ServerMode::Octo,
+            ..Default::default()
+        },
+        ..retention(30)
+    });
+    let old = trashed_day(&f.music, 400, "");
+    let today = trashed_day(&f.members, 0, "");
+    let worker = f.worker(true);
+
+    let report = worker.tick(&CancellationToken::new()).await;
+    assert_eq!(report, TickReport::default());
+    assert!(Path::new(&old).exists(), "nothing leaves the trash on its own");
+
+    let emptied = worker.empty_all().await;
+    assert!(!Path::new(&old).exists(), "the old day folder is gone");
+    assert!(!Path::new(&today).exists(), "today's too, in the members' folder");
+    assert_eq!(emptied.folders.len(), 2, "{emptied:?}");
+    assert!(emptied.failed.is_empty(), "{emptied:?}");
+}
+
+/// Retention 0 keeps the trash for the timed sweep; Empty trash still takes today's, and the
+/// after-sweep step hears it.
+#[tokio::test]
+async fn empty_trash_takes_todays_trash_whatever_the_retention() {
+    let f = fixture(retention(0));
+    let today = trashed_day(&f.music, 0, "");
+    let (step, calls) = recorder();
+    let worker = f.worker(false).with_after_sweep(step);
+
+    assert!(worker.tick(&CancellationToken::new()).await.folders.is_empty());
+    assert!(Path::new(&today).exists());
+    let emptied = worker.empty_all().await;
+    assert_eq!(emptied.folders.len(), 1, "{emptied:?}");
+    assert!(!Path::new(&today).exists());
+    assert_eq!(
+        calls.lock().last().map(Vec::len),
+        Some(1),
+        "the after-sweep step ran"
+    );
+}

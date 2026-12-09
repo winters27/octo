@@ -860,3 +860,63 @@ async fn wait_until(done: impl Fn() -> bool) {
     }
     panic!("timed out");
 }
+
+#[tokio::test]
+async fn find_for_saves_lyrics_for_the_named_songs_only() {
+    let library = Library::new();
+    let one = library.song("01 One.mp3", "Artist", "One");
+    let two = library.song("02 Two.mp3", "Artist", "Two");
+    let source = AskingSource::new("kugou", |query| words_of(&query.title));
+    let (worker, _store) = library.job(source.clone(), None, true, FakeLocalLibrary::default());
+
+    let paths = vec![one.to_string_lossy().into_owned()];
+    let batch = worker
+        .find_for(&paths, &CancellationToken::new())
+        .await
+        .expect("no walk runs");
+
+    assert_eq!(batch, LyricsBatch { looked: 1, found: 1 });
+    assert_eq!(source.asked(), ["One"]);
+    assert!(lrc(&one).exists(), "saved beside the song");
+    assert!(!lrc(&two).exists(), "only the named songs");
+    assert!(
+        worker.try_enqueue(LyricsLibraryRequest::new(false)),
+        "the flag is let go after the batch"
+    );
+}
+
+#[tokio::test]
+async fn a_batch_and_a_walk_never_run_at_once() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let library = Library::new();
+    let one = library.song("01 One.mp3", "Artist", "One");
+    let source = AskingSource::new("kugou", |query| words_of(&query.title));
+    let (worker, _store) = library.job(source.clone(), None, true, FakeLocalLibrary::default());
+    let paths = vec![one.to_string_lossy().into_owned()];
+
+    // A walk asked for first: the batch is refused and looks nothing up
+    assert!(worker.try_enqueue(LyricsLibraryRequest::new(false)));
+    assert_eq!(worker.find_for(&paths, &CancellationToken::new()).await, None);
+    assert!(source.asked().is_empty());
+
+    // A walk asked for during a batch is refused
+    let (worker, _store) = library.job(source.clone(), None, true, FakeLocalLibrary::default());
+    let refused = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&refused);
+    let asker = Arc::downgrade(&worker);
+    source.set_after(Some(Box::new(move |_asked| {
+        if let Some(worker) = asker.upgrade() {
+            seen.store(
+                !worker.try_enqueue(LyricsLibraryRequest::new(false)),
+                Ordering::SeqCst,
+            );
+        }
+    })));
+    let batch = worker
+        .find_for(&paths, &CancellationToken::new())
+        .await
+        .expect("no walk runs");
+    assert_eq!(batch.found, 1);
+    assert!(refused.load(Ordering::SeqCst), "the walk was refused mid-batch");
+}

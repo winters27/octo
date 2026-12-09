@@ -160,6 +160,24 @@ impl std::error::Error for Cancelled {}
 /// by (None when it never was), and the error.
 type Processed = (Option<LyricsWrite>, Option<LyricsJob>, Option<String>);
 
+/// What one Find lyrics batch did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LyricsBatch {
+    /// Songs looked at.
+    pub looked: usize,
+    /// Songs that got lyrics, written or upgraded.
+    pub found: usize,
+}
+
+/// Lets the worker's `pending` flag go when a Find lyrics batch ends, however it ends.
+struct PendingHeld<'a>(&'a AtomicBool);
+
+impl Drop for PendingHeld<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// "Find lyrics for the library": walks the songs that have no lyrics file and no lyrics in
 /// their tags, and saves lyrics for each one the sources have (LYRICS_SAVE_TO says where). With
 /// the upgrade box ticked, songs whose lyrics are weaker than the sources would choose are looked
@@ -287,6 +305,50 @@ impl LyricsLibraryWorker {
 
     pub fn request_cancel(&self) {
         self.cancel_requested.store(true, Ordering::SeqCst);
+    }
+
+    /// Lyrics for these songs (absolute paths) now, outside any walk, saved where a walk saves
+    /// them. None while a walk runs or is about to: the batch holds the `pending` flag a walk
+    /// takes, so the two never write at once. Stops early on `stopping` or a run-ending error,
+    /// answering what it did.
+    pub async fn find_for(&self, paths: &[String], stopping: &CancellationToken) -> Option<LyricsBatch> {
+        if self.store.read(|run| run.status == LyricsLibraryStatus::Running)
+            || self
+                .pending
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+        {
+            return None;
+        }
+        let _held = PendingHeld(&self.pending);
+        let mut batch = LyricsBatch::default();
+        for path in paths {
+            if stopping.is_cancelled() {
+                break;
+            }
+            let (write, looked, _failure) = match self.process(path, false, stopping).await {
+                Ok(processed) => processed,
+                Err(error) => {
+                    warn!("Find lyrics stopped at {path}: {error:#}");
+                    break;
+                }
+            };
+            batch.looked += 1;
+            let outcome = write.as_ref().map(|write| write.outcome);
+            if matches!(
+                outcome,
+                Some(LyricsWriteOutcome::Written | LyricsWriteOutcome::Upgraded)
+            ) {
+                batch.found += 1;
+            }
+            if looked.is_some()
+                && outcome != Some(LyricsWriteOutcome::AlreadyThere)
+                && self.pause(stopping).await.is_err()
+            {
+                break;
+            }
+        }
+        Some(batch)
     }
 
     /// Merges the undo journal's entries written over Octo's own text, on the blocking pool.
