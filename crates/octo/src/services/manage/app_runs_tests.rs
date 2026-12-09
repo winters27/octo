@@ -604,6 +604,11 @@ fn a_retag_set_is_checked_as_manage_checks_it() {
     let refused = app_set(&changes(&[("track", "three")])).expect_err("not a number");
     assert_eq!(refused.code, 10);
     assert!(app_set(&IndexMap::new()).is_err(), "nothing to change");
+    let only = app_set(&changes(&[("title", "T"), ("comment", "note")])).expect("valid");
+    assert!(
+        only.get("comment").is_none(),
+        "only the app's nine fields reach the set: {only}"
+    );
 }
 
 fn end(run_state: &str, state: &str, changed: bool, error_kind: Option<&str>) -> RunEnd {
