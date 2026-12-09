@@ -375,6 +375,8 @@ fn is_test_only_file(rel: &str) -> bool {
         || file_name == "fake_lidarr.rs"
         || file_name == "known_fake.rs"
         || file_name == "octo_fixture.rs"
+        || file_name == "test_fixture.rs"
+        || file_name == "test_lib.rs"
         || rel.contains("/route_tests/")
         || rel.ends_with("lint_canary.rs")
 }

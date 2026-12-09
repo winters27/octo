@@ -6,6 +6,7 @@ pub mod paging;
 pub mod rules;
 pub mod rules_sql;
 
+pub mod errors;
 #[cfg(test)]
 mod paging_tests;
 #[cfg(test)]
@@ -14,5 +15,22 @@ mod parity_tests;
 mod rules_sql_tests;
 #[cfg(test)]
 mod rules_tests;
+pub mod run_store;
+pub mod selection;
+pub mod service;
+pub mod stage;
 #[cfg(test)]
 pub(crate) mod test_lib;
+
+#[cfg(test)]
+#[path = "run_store_tests.rs"]
+mod run_store_tests;
+#[cfg(test)]
+#[path = "stage_tests.rs"]
+mod stage_tests;
+#[cfg(test)]
+#[allow(
+    dead_code,
+    reason = "shared by the Manage tests; not every test uses every helper"
+)]
+pub(crate) mod test_fixture;

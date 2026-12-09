@@ -254,7 +254,10 @@ impl TestLib {
             .expect("folder");
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each argument is one column of the album row it writes"
+    )]
     pub async fn add_album(
         &self,
         ak: i64,

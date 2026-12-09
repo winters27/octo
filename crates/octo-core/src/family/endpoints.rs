@@ -184,6 +184,50 @@ pub const REST_ENDPOINTS: &[(&str, EndpointClass)] = &[
     ("savePlaylistFolder", Read),
     ("deletePlaylistFolder", Read),
     ("setPlaylistFolder", Read),
+    // The library manager (`octoManage`): admins only.
+    ("manageEdit", Admin),
+    ("manageRemove", Admin),
+    ("getManageItem", Admin),
+    ("getManageRun", Admin),
+    ("getManageRuns", Admin),
+    ("manageUndo", Admin),
+    ("manageFinish", Admin),
+    ("manageCancel", Admin),
+    ("manageKeep", Admin),
+    ("previewMerge", Admin),
+    ("mergeArtists", Admin),
+    ("splitArtist", Admin),
+    ("manageLookup", Admin),
+    ("manageApplyMatch", Admin),
+    ("findCovers", Admin),
+    ("getCoverCandidate", Admin),
+    ("setCover", Admin),
+    ("removeCover", Admin),
+    ("setArtistImage", Admin),
+    ("removeArtistImage", Admin),
+    // The library lists (`octoLibrary`): reads of the caller's own scope. A staged selection is a
+    // short-lived note in memory; its users check scope and role when they start. The smart
+    // playlist writes and libraryBulk change only the caller's own lists and stars, and refuse
+    // ids outside the caller's library.
+    ("getLibraryList", Read),
+    ("getSmartPlaylist", Read),
+    ("previewSmartPlaylist", Read),
+    ("manageStage", Read),
+    ("saveSmartPlaylist", Read),
+    ("deleteSmartPlaylist", Read),
+    ("libraryBulk", Read),
+    ("getArtistImage", Read),
+    // Wanted (`octoWanted`): a person's own watches and requests; asking for a release or a
+    // retry adds to the library.
+    ("getWanted", Read),
+    ("findArtistForWatch", Read),
+    ("watchArtist", Read),
+    ("unwatchArtist", Read),
+    ("cancelRequest", Read),
+    ("requestRelease", LibraryWrite),
+    ("retryWanted", LibraryWrite),
+    // An admin gives the Wanted rows of a name that is no longer an account to an account.
+    ("moveWanted", Admin),
 ];
 
 /// The `/rest` endpoint a path names (`/rest/getAlbum.view` is `getAlbum`), or None for any
@@ -341,6 +385,55 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for (name, _) in REST_ENDPOINTS {
             assert!(seen.insert(name.to_ascii_lowercase()), "{name} twice");
+        }
+    }
+
+    #[test]
+    fn every_library_manager_action_has_its_class() {
+        for name in [
+            "manageEdit",
+            "manageRemove",
+            "getManageItem",
+            "getManageRun",
+            "getManageRuns",
+            "manageUndo",
+            "manageFinish",
+            "manageCancel",
+            "manageKeep",
+            "previewMerge",
+            "mergeArtists",
+            "splitArtist",
+            "manageLookup",
+            "manageApplyMatch",
+            "findCovers",
+            "getCoverCandidate",
+            "setCover",
+            "removeCover",
+            "setArtistImage",
+            "removeArtistImage",
+            "moveWanted",
+        ] {
+            assert_eq!(rest_class(name), Some(Admin), "{name}");
+        }
+        for name in [
+            "getLibraryList",
+            "getSmartPlaylist",
+            "previewSmartPlaylist",
+            "manageStage",
+            "saveSmartPlaylist",
+            "deleteSmartPlaylist",
+            "libraryBulk",
+            "getArtistImage",
+            "getWanted",
+            "findArtistForWatch",
+            "watchArtist",
+            "unwatchArtist",
+            "cancelRequest",
+        ] {
+            assert_eq!(rest_class(name), Some(Read), "{name}");
+        }
+        for name in ["requestRelease", "retryWanted"] {
+            assert_eq!(rest_class(name), Some(LibraryWrite), "{name}");
         }
     }
 

@@ -1,0 +1,16 @@
+//! The Manage actions under `/rest`: `octoLibrary` (every person in Octo mode) and `octoManage`
+//! (admins). Each action answers JSON when `f=json` and XML otherwise, and in Navidrome mode
+//! answers "This needs Octo to run its own library".
+
+use crate::http::routes::RouteSet;
+
+pub mod common;
+mod stage;
+
+#[cfg(test)]
+#[path = "common_tests.rs"]
+mod common_tests;
+
+pub fn routes() -> RouteSet {
+    RouteSet::new().merge(stage::routes())
+}

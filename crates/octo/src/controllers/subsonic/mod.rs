@@ -31,6 +31,7 @@ pub mod folders;
 pub mod held;
 pub mod imports;
 pub mod lyrics;
+pub mod manage;
 pub mod media;
 pub mod media_convert;
 pub mod stars;
@@ -189,4 +190,5 @@ pub fn routes() -> RouteSet {
         .merge(folders::routes())
         .merge(stream_versions::routes())
         .merge(shares::routes())
+        .merge(manage::routes())
 }

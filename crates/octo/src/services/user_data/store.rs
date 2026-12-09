@@ -847,7 +847,10 @@ impl UserDataStore {
     /// The values `username` gave `column` on items of `item_type`, with how many items hold
     /// each, in sort order from the column's index. `after` starts past a value; `inclusive`
     /// keeps that value itself. Only annotated rows count.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each argument is one part of the walk step it reads"
+    )]
     pub async fn annotation_groups(
         &self,
         username: &str,
@@ -922,7 +925,10 @@ impl UserDataStore {
 
     /// The ids of `item_type` items that `username` gave `column` the value `value`, by id
     /// (descending when `desc`), after `after_id`, at most `limit`.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each argument is one part of the walk step it reads"
+    )]
     pub async fn annotation_group_ids(
         &self,
         username: &str,

@@ -224,7 +224,7 @@ fn the_schema_applies_in_one_transaction_and_reopens_clean() {
     );
     conn.close().map_err(|(_, error)| error).expect("closes");
     assert_eq!(schema().version, SCHEMA_VERSION);
-    assert_eq!(schema().migrations.len(), 2);
+    assert_eq!(schema().migrations.len(), SCHEMA_VERSION as usize);
 }
 
 #[test]
@@ -643,8 +643,12 @@ fn v2_adds_its_tables_columns_and_indexes() {
     ] {
         assert_eq!(index_count(&conn, index), 1, "{index} is missing");
     }
-    assert_eq!(schema().version, 2);
-    assert_eq!(schema().migrations.len(), 2);
+    assert!(
+        schema()
+            .migrations
+            .iter()
+            .any(|migration| migration.to_version == 2)
+    );
 }
 
 #[test]
@@ -801,4 +805,249 @@ fn v2_upgrades_a_v1_library_and_keeps_its_rows() {
     );
     let refused = conn.execute("UPDATE song SET missing_kind = 'lost' WHERE lib = ?1", [lib]);
     assert!(refused.is_err(), "missing_kind takes only gone or trashed");
+}
+
+#[test]
+fn v3_adds_the_run_tables_and_their_indexes() {
+    let conn = test_db::conn();
+    assert_eq!(
+        column_names(&conn, "edit_run"),
+        [
+            "run",
+            "kind",
+            "state",
+            "label",
+            "started_by",
+            "target_run",
+            "set_json",
+            "total",
+            "big",
+            "stop",
+            "created_at",
+            "started_at",
+            "finished_at",
+            "undone_by",
+        ]
+    );
+    assert_eq!(
+        column_names(&conn, "edit_file"),
+        [
+            "pk",
+            "run",
+            "seq",
+            "role",
+            "sk",
+            "song_id",
+            "lib",
+            "rel_path",
+            "target",
+            "group_item",
+            "stamp",
+            "state",
+            "tier",
+            "step",
+            "old_dev",
+            "old_ino",
+            "new_dev",
+            "new_ino",
+            "size",
+            "repoint",
+            "notify",
+            "before",
+            "after",
+            "message",
+            "error_kind",
+            "trash_path",
+            "changed",
+            "at",
+            "intent",
+            "undo_of",
+        ]
+    );
+    for index in [
+        "edit_run_recent",
+        "edit_run_open",
+        "edit_file_run",
+        "edit_file_open",
+        "edit_file_song",
+        "edit_file_undo_of",
+    ] {
+        assert_eq!(index_count(&conn, index), 1, "{index} is missing");
+    }
+    assert!(schema().version >= 3);
+    assert!(
+        schema()
+            .migrations
+            .iter()
+            .any(|migration| migration.to_version == 3 && migration.sql == SCHEMA_V3)
+    );
+    let triggers = test_db::count(&conn, "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger'");
+    assert_eq!(triggers, 21, "v3 adds no trigger");
+}
+
+fn v3_run(conn: &Connection, run: &str) {
+    conn.execute(
+        "INSERT INTO edit_run (run, kind, state, label, started_by, created_at)
+         VALUES (?1, 'edit', 'queued', 'Change 2 songs', 'ann', 1000)",
+        [run],
+    )
+    .expect("the run row");
+}
+
+#[test]
+fn v3_refuses_unknown_kinds_states_roles_and_tiers() {
+    let conn = test_db::conn();
+    let bad_runs = [
+        "INSERT INTO edit_run (run, kind, state, label, started_by, created_at)
+         VALUES ('r1', 'rename', 'queued', 'x', 'ann', 1)",
+        "INSERT INTO edit_run (run, kind, state, label, started_by, created_at)
+         VALUES ('r1', 'edit', 'paused', 'x', 'ann', 1)",
+        "INSERT INTO edit_run (run, kind, state, label, started_by, big, created_at)
+         VALUES ('r1', 'edit', 'queued', 'x', 'ann', 2, 1)",
+    ];
+    for sql in bad_runs {
+        assert!(conn.execute(sql, []).is_err(), "accepted: {sql}");
+    }
+    v3_run(&conn, "r1");
+    let bad_files = [
+        "INSERT INTO edit_file (run, seq, role, state) VALUES ('r1', 0, 'copy', 'queued')",
+        "INSERT INTO edit_file (run, seq, role, state) VALUES ('r1', 0, 'song', 'waiting')",
+        "INSERT INTO edit_file (run, seq, role, state, tier) VALUES ('r1', 0, 'song', 'intent', 'fast')",
+        "INSERT INTO edit_file (run, seq, role, state, step) VALUES ('r1', 0, 'song', 'intent', 'written')",
+        "INSERT INTO edit_file (run, seq, role, state, target) VALUES ('r1', 0, 'song', 'queued', 'disk')",
+        "INSERT INTO edit_file (run, seq, role, state) VALUES ('r1', 0, 'member_copy', 'queued')",
+        "INSERT INTO edit_file (run, seq, role, state) VALUES ('nobody', 0, 'song', 'queued')",
+    ];
+    for sql in bad_files {
+        assert!(conn.execute(sql, []).is_err(), "accepted: {sql}");
+    }
+    conn.execute(
+        "INSERT INTO edit_file (run, seq, role, state, tier, step) VALUES ('r1', 0, 'song', 'intent', 'region', 'begun')",
+        [],
+    )
+    .expect("a good file row");
+}
+
+#[test]
+fn v3_files_go_with_their_run() {
+    let conn = test_db::conn();
+    v3_run(&conn, "r1");
+    v3_run(&conn, "r2");
+    conn.execute(
+        "INSERT INTO edit_file (run, seq, role, state, target) VALUES ('r1', 0, 'pool', 'queued', 'pool')",
+        [],
+    )
+    .expect("the pool row");
+    let pool = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO edit_file (run, seq, role, state, group_item) VALUES ('r1', 1, 'member_copy', 'queued', ?1)",
+        [pool],
+    )
+    .expect("the member copy row");
+    conn.execute(
+        "INSERT INTO edit_file (run, seq, role, state) VALUES ('r2', 0, 'song', 'queued')",
+        [],
+    )
+    .expect("the other run's row");
+    conn.execute("DELETE FROM edit_run WHERE run = 'r1'", [])
+        .expect("the run goes");
+    assert_eq!(
+        test_db::count(&conn, "SELECT count(*) FROM edit_file WHERE run = 'r1'"),
+        0
+    );
+    assert_eq!(
+        test_db::count(&conn, "SELECT count(*) FROM edit_file WHERE run = 'r2'"),
+        1
+    );
+}
+
+#[test]
+fn v3_an_undo_row_outlives_the_run_it_put_back() {
+    let conn = test_db::conn();
+    let on: i64 = conn
+        .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+        .expect("reads the pragma");
+    assert_eq!(on, 1, "the test library opens with foreign keys on");
+    v3_run(&conn, "r1");
+    v3_run(&conn, "r2");
+    conn.execute(
+        "INSERT INTO edit_file (run, seq, role, state) VALUES ('r1', 0, 'song', 'done')",
+        [],
+    )
+    .expect("the edited row");
+    let edited = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO edit_file (run, seq, role, state, undo_of) VALUES ('r2', 0, 'song', 'done', ?1)",
+        [edited],
+    )
+    .expect("the undo row");
+    let undo = conn.last_insert_rowid();
+    conn.execute("DELETE FROM edit_run WHERE run = 'r1'", [])
+        .expect("the run an undo points at can go");
+    let undo_of: Option<i64> = conn
+        .query_row("SELECT undo_of FROM edit_file WHERE pk = ?1", [undo], |row| {
+            row.get(0)
+        })
+        .expect("the undo row stays");
+    assert_eq!(undo_of, None);
+}
+
+#[test]
+fn v3_the_put_back_lookup_reads_its_index() {
+    let conn = test_db::conn();
+    let found = plan(&conn, "SELECT pk FROM edit_file WHERE undo_of = ?1");
+    assert!(
+        found.contains("edit_file_undo_of"),
+        "the put-back lookup does not read edit_file_undo_of: {found}"
+    );
+}
+
+#[test]
+fn v3_upgrades_a_v2_library_and_keeps_its_rows() {
+    let conn = Connection::open_in_memory().expect("opens");
+    conn.pragma_update(None, "foreign_keys", true)
+        .expect("foreign keys on");
+    conn.execute_batch(&format!(
+        "BEGIN;\n{}\n{SCHEMA_V1}\n{SCHEMA_V2}\nCOMMIT;",
+        test_db::META_DDL
+    ))
+    .expect("v2 applies");
+    let lib = test_db::add_library(&conn);
+    let sk = test_db::add_song(&conn, lib, &id(1), "a/one.flac");
+    conn.execute_batch(&format!("BEGIN;\n{SCHEMA_V3}\nCOMMIT;"))
+        .expect("v3 applies over v2");
+    assert_eq!(test_db::count(&conn, "SELECT count(*) FROM song"), 1);
+    v3_run(&conn, "r1");
+    conn.execute(
+        "INSERT INTO edit_file (run, seq, role, sk, song_id, lib, rel_path, state)
+         VALUES ('r1', 0, 'song', ?1, ?2, ?3, x'612f6f6e652e666c6163', 'queued')",
+        params![sk, id(1), lib],
+    )
+    .expect("a file row over the old song");
+    assert_eq!(
+        test_db::count(&conn, "SELECT count(*) FROM edit_file WHERE sk IS NOT NULL"),
+        1
+    );
+}
+
+#[test]
+fn v3_open_runs_and_open_files_read_their_partial_indexes() {
+    let conn = test_db::conn();
+    for sql in [
+        "SELECT run FROM edit_run INDEXED BY edit_run_open WHERE state IN ('queued', 'running', 'interrupted')",
+        "SELECT pk FROM edit_file INDEXED BY edit_file_open WHERE run = 'r1' AND state IN ('queued', 'intent')",
+        "SELECT pk FROM edit_file INDEXED BY edit_file_song WHERE sk = 5 AND sk IS NOT NULL",
+    ] {
+        conn.prepare(sql)
+            .unwrap_or_else(|error| panic!("{sql} cannot use its index: {error}"));
+    }
+    let found = plan(&conn, "SELECT pk FROM edit_file WHERE run = 'r1' ORDER BY seq");
+    assert!(
+        found.contains("edit_file_run"),
+        "a run's files do not read edit_file_run: {found}"
+    );
+    assert!(
+        !found.contains("TEMP B-TREE"),
+        "a run's files sort in memory: {found}"
+    );
 }

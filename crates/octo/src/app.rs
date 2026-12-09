@@ -130,6 +130,7 @@ use crate::services::library::library_youtube_check::{
     AppYoutubeChecker, LibraryYoutubeCheck, YoutubeCheckStore,
 };
 use crate::services::library::navidrome_song_list;
+use crate::services::library::own_library_api::LibraryStore;
 use crate::services::library::own_library_api::{OwnLibraryApi, OwnLibraryParts};
 use crate::services::library::tidy::worker::ListSongs;
 use crate::services::library::tidy::{TidyJournal, TidyServices, TidyStore, TidyWorker};
@@ -160,6 +161,9 @@ use crate::services::local::{ILocalLibraryService, LocalLibraryService, LocalSon
 use crate::services::lyrics::{
     LyricsChoiceService, LyricsChoiceStore, LyricsLibraryStore, LyricsLibraryWorker, LyricsPathRemap,
     LyricsService, LyricsSidecarWriter, LyricsUndoJournal, lyrics_http,
+};
+use crate::services::manage::service::{
+    ManageClock, ManageParts, ManageService, SystemClock as ManageSystemClock,
 };
 use crate::services::metadata::{
     DeezerExplicitCatalog, DeezerMetadataService, DeezerPublishedTempo, DeezerRateLimitHandler,
@@ -418,6 +422,9 @@ pub struct AppInner {
     /// play queues, bookmarks, shares, internet radio stations, per-player caps (`userdata.db`),
     /// and ephemeral Now Playing sessions.
     pub user_data: Arc<UserDataService>,
+    /// `ManageService`: the library manager's lists, smart playlists, edit runs and art, over
+    /// `library.db`. Octo mode only; None in Navidrome mode.
+    pub manage: Option<Arc<ManageService>>,
     /// `PreviewCopies`: whole copies of outside songs' previews, `<config>/preview-copies`.
     pub preview_copies: Arc<PreviewCopies>,
     /// `ConvertedCopies`: songs found online made in the format a client asks for,
@@ -2107,6 +2114,40 @@ fn fill_own_library_api(
         })));
 }
 
+/// Octo's library manager, in Octo mode only. It reads the own library's store as the library
+/// slot does (or `library` when a test sets one), keeps its run backups under the data folder,
+/// and reads files under the system root the own library reads under.
+#[allow(clippy::too_many_arguments)]
+fn manage_service(
+    settings: &Arc<SettingsStore>,
+    own_library: &Arc<OwnLibraryService>,
+    accounts: &Arc<AccountService>,
+    user_data: &Arc<UserDataService>,
+    family: &Arc<FamilyPool>,
+    config_dir: &Path,
+    library: Option<LibraryStore>,
+    clock: Option<Arc<dyn ManageClock>>,
+) -> Option<Arc<ManageService>> {
+    if !settings.startup_mode().is_octo() {
+        return None;
+    }
+    let library = library.unwrap_or_else(|| {
+        let source = Arc::clone(own_library);
+        Arc::new(move || source.live_store())
+    });
+    Some(ManageService::new(ManageParts {
+        library,
+        own_library: Arc::clone(own_library),
+        user_data: Arc::clone(user_data),
+        accounts: Arc::clone(accounts),
+        settings: Arc::clone(settings),
+        family: Some(Arc::clone(family)),
+        data_dir: config_dir.to_path_buf(),
+        sys_root: PathBuf::from("/"),
+        clock: clock.unwrap_or_else(|| Arc::new(ManageSystemClock)),
+    }))
+}
+
 /// The dashboard sign-in's services: the throttle, the recovery code beside the settings, and
 /// the hourly role check.
 struct AdminSignIn {
@@ -3556,6 +3597,10 @@ impl Charts {
 /// What a handler test swaps for fakes. Anything left `None` is the production service.
 #[derive(Default)]
 pub struct TestServices {
+    /// The `library.db` the Manage service reads, in place of the own library's (Octo mode).
+    pub manage_library: Option<LibraryStore>,
+    /// The clock the Manage service reads (a test clock).
+    pub manage_clock: Option<Arc<dyn ManageClock>>,
     /// `IMusicMetadataService` (a test's mock).
     pub metadata: Option<Arc<dyn IMusicMetadataService>>,
     /// Where `LastFmService` sends its calls (the fake `ws.audioscrobbler.com`).
@@ -4965,6 +5010,16 @@ impl AppState {
             });
         }
         acquisition.acquisition_tracker.use_stop(lifetime.clone());
+        let manage = manage_service(
+            &settings,
+            &own_library,
+            &accounts,
+            &user_data,
+            &navidrome.family_pool_service,
+            &config_dir,
+            None,
+            None,
+        );
         let inner = AppInner {
             settings_writer,
             restart_tracker: Arc::new(restart_tracker),
@@ -4992,6 +5047,7 @@ impl AppState {
             places: Arc::new(PlaceIndex::new(
                 crate::controllers::subsonic::places::places_file(&config_dir),
             )),
+            manage,
             lifetime,
             download_history: stores.download_history,
             download_concurrency: stores.download_concurrency,
@@ -5732,6 +5788,16 @@ impl AppState {
             Arc::new(BackupSeams::default()),
         );
         acquisition.acquisition_tracker.use_stop(lifetime.clone());
+        let manage = manage_service(
+            &settings,
+            &own_library,
+            &accounts,
+            &user_data,
+            &navidrome.family_pool_service,
+            &config_dir,
+            overrides.manage_library.clone(),
+            overrides.manage_clock.clone(),
+        );
         let inner = AppInner {
             restart_tracker,
             settings,
@@ -5757,6 +5823,7 @@ impl AppState {
             explicit_backfill: genre_cover_jobs.explicit_backfill,
             update_host: Arc::new(UpdateHost::new(config_dir.join("update"), Clock::system())),
             places: Arc::new(PlaceIndex::new(config_dir.join("places.bin"))),
+            manage,
             lifetime,
             download_history: stores.download_history,
             download_concurrency: stores.download_concurrency,

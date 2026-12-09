@@ -3,7 +3,7 @@
 
 use octo_store::{Migration, Schema};
 
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 pub const MIN_READER_VERSION: u32 = 1;
 
 /// Version 1. Times are milliseconds since the Unix epoch, file times nanoseconds, paths the raw
@@ -505,6 +505,69 @@ BEGIN
 END;
 "#;
 
+/// Version 3: Manage runs. One `edit_run` row per change a person starts, one `edit_file` row per
+/// file it touches. A `member_copy` row names the `pool` row it copies from in `group_item`.
+/// `before` and `after` hold the tag values read back from the file, as JSON. No triggers.
+pub const SCHEMA_V3: &str = r#"
+CREATE TABLE edit_run (
+    run TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('edit', 'undo', 'remove', 'cover', 'artist_image', 'merge', 'split',
+        'match', 'app', 'app_join', 'app_cover')),
+    state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'done', 'cancelled', 'interrupted', 'partial')),
+    label TEXT NOT NULL,
+    started_by TEXT NOT NULL,
+    target_run TEXT,
+    set_json TEXT,
+    total INTEGER NOT NULL DEFAULT 0,
+    big INTEGER NOT NULL DEFAULT 0 CHECK (big IN (0, 1)),
+    stop INTEGER NOT NULL DEFAULT 0 CHECK (stop IN (0, 1)),
+    created_at INTEGER NOT NULL,
+    started_at INTEGER,
+    finished_at INTEGER,
+    undone_by TEXT
+) STRICT;
+CREATE INDEX edit_run_recent ON edit_run(created_at);
+CREATE INDEX edit_run_open ON edit_run(state) WHERE state IN ('queued', 'running', 'interrupted');
+
+CREATE TABLE edit_file (
+    pk INTEGER PRIMARY KEY,
+    run TEXT NOT NULL REFERENCES edit_run(run) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('song', 'pool', 'member_copy')),
+    sk INTEGER,
+    song_id TEXT,
+    lib INTEGER,
+    rel_path BLOB,
+    target TEXT NOT NULL DEFAULT 'library' CHECK (target IN ('library', 'pool')),
+    group_item INTEGER REFERENCES edit_file(pk),
+    stamp TEXT,
+    state TEXT NOT NULL CHECK (state IN ('queued', 'intent', 'done', 'failed', 'cancelled', 'skipped')),
+    tier TEXT CHECK (tier IN ('region', 'runs', 'rename', 'inplace')),
+    step TEXT CHECK (step IN ('begun', 'backed_up', 'renamed')),
+    old_dev INTEGER,
+    old_ino INTEGER,
+    new_dev INTEGER,
+    new_ino INTEGER,
+    size INTEGER,
+    repoint TEXT,
+    notify TEXT,
+    "before" TEXT,
+    "after" TEXT,
+    message TEXT,
+    error_kind TEXT,
+    trash_path BLOB,
+    changed INTEGER NOT NULL DEFAULT 0 CHECK (changed IN (0, 1)),
+    at INTEGER,
+    intent TEXT,
+    undo_of INTEGER REFERENCES edit_file(pk) ON DELETE SET NULL,
+    CHECK (role <> 'member_copy' OR group_item IS NOT NULL)
+) STRICT;
+CREATE INDEX edit_file_run ON edit_file(run, seq);
+CREATE INDEX edit_file_open ON edit_file(run) WHERE state IN ('queued', 'intent');
+CREATE INDEX edit_file_song ON edit_file(sk) WHERE sk IS NOT NULL;
+CREATE INDEX edit_file_undo_of ON edit_file(undo_of) WHERE undo_of IS NOT NULL;
+"#;
+
 /// The schema the store opens the library database with.
 pub fn schema() -> Schema {
     Schema {
@@ -519,6 +582,10 @@ pub fn schema() -> Schema {
                 to_version: 2,
                 sql: SCHEMA_V2,
             },
+            Migration {
+                to_version: 3,
+                sql: SCHEMA_V3,
+            },
         ],
     }
 }
@@ -531,7 +598,7 @@ pub(crate) mod test_db {
     use octo_library::LibPath;
     use rusqlite::{Connection, params};
 
-    use super::{SCHEMA_V1, SCHEMA_V2};
+    use super::{SCHEMA_V1, SCHEMA_V2, SCHEMA_V3};
     use crate::services::own_library::meta;
 
     /// The table the store creates before any migration.
@@ -542,8 +609,10 @@ pub(crate) mod test_db {
     pub fn apply(conn: &Connection) {
         conn.pragma_update(None, "foreign_keys", true)
             .expect("foreign keys on");
-        conn.execute_batch(&format!("BEGIN;\n{META_DDL}\n{SCHEMA_V1}\n{SCHEMA_V2}\nCOMMIT;"))
-            .expect("the schema applies");
+        conn.execute_batch(&format!(
+            "BEGIN;\n{META_DDL}\n{SCHEMA_V1}\n{SCHEMA_V2}\n{SCHEMA_V3}\nCOMMIT;"
+        ))
+        .expect("the schema applies");
     }
 
     pub fn conn() -> Connection {
