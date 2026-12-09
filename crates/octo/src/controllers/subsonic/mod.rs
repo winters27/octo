@@ -64,6 +64,8 @@ mod list_groups_tests;
 #[cfg(test)]
 mod lyrics_endpoint_tests;
 #[cfg(test)]
+mod manage_wiring_tests;
+#[cfg(test)]
 mod marked_lists_tests;
 #[cfg(test)]
 mod media_convert_tests;

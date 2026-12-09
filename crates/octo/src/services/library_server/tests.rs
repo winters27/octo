@@ -1470,3 +1470,123 @@ fn jpeg_helper_produces_valid_dimensions() {
     let bytes = make_jpeg(120, 80, [10, 20, 30]);
     assert_eq!(cover_image::measure(&bytes), Some((120, 80)));
 }
+
+#[tokio::test]
+async fn an_uploaded_artist_picture_is_served_from_the_config_folder_only_to_callers_who_see_the_artist() {
+    let harness = OctoHarness::start().await;
+    let app = &harness.app;
+    harness
+        .state
+        .accounts
+        .create_user(CreateUserInput {
+            username: "outsider".to_string(),
+            password: "OutsiderPass123!".to_string(),
+            display_name: "Outsider".to_string(),
+            email: "outsider@octo.local".to_string(),
+            is_admin: false,
+            roles: UserRoles {
+                stream_role: true,
+                cover_art_role: true,
+                ..UserRoles::default()
+            },
+            library_ids: Vec::new(),
+        })
+        .await
+        .expect("create outsider");
+    let outsider = "u=outsider&p=OutsiderPass123!&v=1.16.1&c=test";
+
+    let artists = get(app, &format!("/rest/getArtists?{OWNER_AUTH}&f=json")).await;
+    let midnight = artists.envelope()["artists"]["index"]
+        .as_array()
+        .expect("buckets")
+        .iter()
+        .flat_map(|bucket| bucket["artist"].as_array().into_iter().flatten())
+        .find(|artist| artist["name"] == "The Midnight")
+        .and_then(|artist| artist["id"].as_str())
+        .expect("The Midnight is listed")
+        .to_string();
+    let pictures = crate::services::manage::artist_images::images_dir(&harness._temp.path().join("config"));
+    std::fs::create_dir_all(&pictures).expect("pictures folder");
+    std::fs::write(
+        pictures.join(format!("{midnight}.jpg")),
+        make_jpeg(320, 320, [10, 200, 90]),
+    )
+    .expect("picture");
+
+    let seen = get(
+        app,
+        &format!("/rest/getCoverArt?{LISTENER_AUTH}&id=ar-{midnight}"),
+    )
+    .await;
+    assert_eq!(seen.status, StatusCode::OK, "{}", seen.text());
+    assert_eq!(
+        cover_image::measure(&seen.body),
+        Some((320, 320)),
+        "the uploaded picture, from <config>/artist-images"
+    );
+
+    let hidden = get(app, &format!("/rest/getCoverArt?{outsider}&id=ar-{midnight}")).await;
+    assert_ne!(
+        cover_image::measure(&hidden.body),
+        Some((320, 320)),
+        "no picture for an artist the caller cannot see"
+    );
+
+    // An id a merge left behind finds the picture kept under the live id.
+    let store = harness
+        .state
+        .own_library
+        .live_store()
+        .expect("live library.db store");
+    let live = midnight.clone();
+    store
+        .write(move |tx| {
+            let rk: i64 = tx.query_row("SELECT rk FROM artist WHERE id = ?1", [&live], |r| r.get(0))?;
+            tx.execute(
+                "INSERT INTO artist_alias (id, rk) VALUES ('merged-away-artist', ?1)",
+                [rk],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("an alias");
+    let by_alias = get(
+        app,
+        &format!("/rest/getCoverArt?{LISTENER_AUTH}&id=ar-merged-away-artist"),
+    )
+    .await;
+    assert_eq!(by_alias.status, StatusCode::OK, "{}", by_alias.text());
+    assert_eq!(
+        cover_image::measure(&by_alias.body),
+        Some((320, 320)),
+        "the live artist's picture, by its alias"
+    );
+    let hidden_alias = get(
+        app,
+        &format!("/rest/getCoverArt?{outsider}&id=ar-merged-away-artist"),
+    )
+    .await;
+    assert_ne!(
+        cover_image::measure(&hidden_alias.body),
+        Some((320, 320)),
+        "an alias keeps the caller's libraries"
+    );
+
+    let info = |auth: &str| format!("/rest/getArtistInfo2?{auth}&f=json&id={midnight}");
+    let hidden_info = get(app, &info(outsider)).await;
+    assert_eq!(
+        hidden_info.envelope()["artistInfo2"],
+        json!({}),
+        "{}",
+        hidden_info.text()
+    );
+    if harness.state.accounts.image_url_key().is_some() {
+        let seen_info = get(app, &info(LISTENER_AUTH)).await;
+        assert!(
+            seen_info.envelope()["artistInfo2"]["largeImageUrl"].is_string(),
+            "{}",
+            seen_info.text()
+        );
+    }
+    harness.shutdown().await;
+}

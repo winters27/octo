@@ -234,6 +234,50 @@ pub fn with_stream_versions_extensions(reply: SubsonicReply, format: &str, may_p
     }
 }
 
+/// octoLibrary: getLibraryList, the smart playlist actions and libraryBulk over Octo's own
+/// library. Listed for every caller while Octo runs its own library.
+pub const LIBRARY_EXTENSION: &str = "octoLibrary";
+pub const LIBRARY_EXTENSION_VERSION: i32 = 1;
+
+/// octoWanted: the wanted list, watched artists and release requests. Listed for every caller.
+pub const WANTED_EXTENSION: &str = "octoWanted";
+pub const WANTED_EXTENSION_VERSION: i32 = 1;
+
+/// octoManage: the library manager's edits, runs, merges, lookups and art. Listed only for an
+/// admin whose credentials were checked, while Octo runs its own library.
+pub const MANAGE_EXTENSION: &str = "octoManage";
+pub const MANAGE_EXTENSION_VERSION: i32 = 1;
+
+/// A getOpenSubsonicExtensions answer with [`WANTED_EXTENSION`] added, plus
+/// [`LIBRARY_EXTENSION`] when `octo`, and [`MANAGE_EXTENSION`] when `octo` and `manage`. A failed
+/// or unreadable answer goes out as it came.
+pub fn with_library_extensions(
+    reply: SubsonicReply,
+    format: &str,
+    octo: bool,
+    manage: bool,
+) -> SubsonicReply {
+    let mut own: Vec<(&str, &[i32])> = vec![(WANTED_EXTENSION, &[WANTED_EXTENSION_VERSION])];
+    if octo {
+        own.push((LIBRARY_EXTENSION, &[LIBRARY_EXTENSION_VERSION]));
+        if manage {
+            own.push((MANAGE_EXTENSION, &[MANAGE_EXTENSION_VERSION]));
+        }
+    }
+    let merged = if format.eq_ignore_ascii_case("json") {
+        merge_extensions_json(&reply.body, &own)
+    } else {
+        merge_extensions_xml(&reply.body, &own)
+    };
+    let Some(text) = merged else {
+        return reply;
+    };
+    SubsonicReply {
+        body: text.into_bytes(),
+        ..reply
+    }
+}
+
 /// Fields only a file in the library can truthfully have: an outside row never carries `path`
 /// or `created`, and carries `size` only when the stream's exact size is known.
 pub const FILE_ONLY_FIELDS: &[&str] = &["path", "size", "created"];

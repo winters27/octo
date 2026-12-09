@@ -161,6 +161,11 @@ pub async fn get_open_subsonic_extensions(State(state): State<AppState>, req: Re
     // choosing.
     reply =
         octo_subsonic::subsonic_response_builder::with_stream_versions_extensions(reply, &format, may_pick);
+    // The library manager: octoWanted for everyone; in Octo mode octoLibrary for everyone and
+    // octoManage for an admin whose credentials were checked.
+    let octo = state.settings.startup_mode().is_octo();
+    let manage = octo && verified_admin(&state, &call).await;
+    reply = octo_subsonic::subsonic_response_builder::with_library_extensions(reply, &format, octo, manage);
     if capped && let Some(body) = audio_gate::without_extension(&reply.body, format == "json", "transcoding")
     {
         reply.body = body;
@@ -618,7 +623,7 @@ async fn apply_library_edit(state: &AppState, call: &SubsonicCall, id: &str, act
             manage.app_edit(&edits, covers, &tools.http, ask, APP_WAIT).await
         })
         .await
-            .unwrap_or_else(|e| LibraryEditOutcome::new("failed", format!("The change did not finish ({e}).")));
+        .unwrap_or_else(|e| LibraryEditOutcome::new("failed", format!("The change did not finish ({e}).")));
         info!(
             "Library {action} for {id} by {username} from the app: {} - {}",
             outcome.state,
@@ -673,6 +678,29 @@ fn retag_changes(call: &SubsonicCall) -> IndexMap<String, Option<String>> {
                 .map(|value| (field.to_string(), Some(value.to_string())))
         })
         .collect()
+}
+
+/// Whether the caller's own credentials name an active admin. No credentials: no check, the
+/// public list. Credentials go through the throttled sign-in, so the list answers no more
+/// guesses than a sign-in would; a refused or throttled sign-in reads as not an admin.
+async fn verified_admin(state: &AppState, call: &SubsonicCall) -> bool {
+    let bearer = crate::services::accounts::extract_bearer_header(call.headers());
+    let named = ["u", "apiKey", "jwt"]
+        .iter()
+        .any(|key| call.parameters.get(*key).is_some_and(|value| !value.is_empty()));
+    if !named && bearer.is_none() {
+        return false;
+    }
+    let ip = call
+        .address
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+    matches!(
+        state
+            .accounts
+            .authenticate_params(&call.parameters, bearer.as_deref(), ip)
+            .await,
+        crate::services::accounts::AccountAuthOutcome::Accepted(user) if user.is_admin
+    )
 }
 
 /// The listener name when one is known, else None.

@@ -128,14 +128,14 @@ async fn octo_mode_registers_the_carry_worker_and_the_write_funnel() {
     let octo_dir = dir.path().join("octo");
     let state = AppState::build(store_in(&octo_dir, octo_settings(&navidrome.uri())));
     let names: Vec<String> = state.workers.status().into_iter().map(|s| s.name).collect();
-    for name in [
-        "CarryWorker",
-        "TagWriteRecovery",
-        "MusicWriteReports",
-        "OwnLibrary",
-    ] {
+    for name in ["CarryWorker", "ManageRuns", "MusicWriteReports", "OwnLibrary"] {
         assert!(names.iter().any(|n| n == name), "{name} in {names:?}");
     }
+    assert!(
+        !names.iter().any(|n| n == "TagWriteRecovery"),
+        "ManageRuns repairs them: {names:?}"
+    );
+    assert!(state.manage.is_some());
     assert_eq!(
         state.settings.settings_path().and_then(Path::parent),
         Some(octo_dir.as_path()),
@@ -151,4 +151,13 @@ async fn octo_mode_registers_the_carry_worker_and_the_write_funnel() {
         !names.iter().any(|n| n == "MusicWriteReports"),
         "Navidrome mode: {names:?}"
     );
+    assert!(
+        names.iter().any(|n| n == "TagWriteRecovery"),
+        "Navidrome mode: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n == "ManageRuns"),
+        "Navidrome mode: {names:?}"
+    );
+    assert!(state.manage.is_none());
 }

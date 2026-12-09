@@ -86,6 +86,7 @@ use crate::services::fingerprint::{
 use crate::services::gate::file_lock::{file_locks, streams};
 use crate::services::gate::library_read::LockedFacts;
 use crate::services::gate::tag_journal::FileTagJournal;
+use crate::services::gate::tag_journal::TagJournal;
 use crate::services::gate::{
     GateOptions, GateParts, Locks, PlacementGate, RootSpawner, TargetChecker, UNROOTED,
 };
@@ -162,6 +163,7 @@ use crate::services::lyrics::{
     LyricsChoiceService, LyricsChoiceStore, LyricsLibraryStore, LyricsLibraryWorker, LyricsPathRemap,
     LyricsService, LyricsSidecarWriter, LyricsUndoJournal, lyrics_http,
 };
+use crate::services::manage::edit_journal::EditJournal;
 use crate::services::manage::service::{
     ManageClock, ManageParts, ManageService, SystemClock as ManageSystemClock,
 };
@@ -2146,6 +2148,32 @@ fn manage_service(
         sys_root: PathBuf::from("/"),
         clock: clock.unwrap_or_else(|| Arc::new(ManageSystemClock)),
     }))
+}
+
+/// The write funnel's journal and, in Octo mode, the same journal for the run engine: Manage's
+/// edit journal over the file journal (armed runs keep their intents in `edit_file`), else the
+/// file journal alone. The edit journal reads `library` when a test sets one, else the own
+/// library's store, held weakly: the journal lives in the own library's write hooks, so a strong
+/// hold would keep both alive for good.
+fn edit_journal(
+    config_dir: &Path,
+    own_library: &Arc<OwnLibraryService>,
+    octo: bool,
+    library: Option<LibraryStore>,
+    runtime: tokio::runtime::Handle,
+) -> (Arc<dyn TagJournal>, Option<Arc<EditJournal>>) {
+    let files = FileTagJournal::open(config_dir).expect("the tag write journal folder");
+    if !octo {
+        return (Arc::new(files), None);
+    }
+    let library = library.unwrap_or_else(|| {
+        let source = Arc::downgrade(own_library);
+        Arc::new(move || source.upgrade().and_then(|own| own.live_store()))
+    });
+    let journal = Arc::new(
+        EditJournal::open(config_dir, files, library, runtime).expect("the edit run journal folder"),
+    );
+    (Arc::clone(&journal) as Arc<dyn TagJournal>, Some(journal))
 }
 
 /// The dashboard sign-in's services: the throttle, the recovery code beside the settings, and
@@ -4816,8 +4844,15 @@ impl AppState {
         library_actions
             .executor
             .set_known_replacements(Arc::clone(&own_library) as Arc<dyn KnownReplacements>);
+        let (journal, run_journal) = edit_journal(
+            &config_dir,
+            &own_library,
+            settings.startup_mode().is_octo(),
+            None,
+            tokio::runtime::Handle::current(),
+        );
         let writes = own_library.install_write_hooks(WriteParts {
-            journal: Arc::new(FileTagJournal::open(&config_dir).expect("the tag write journal folder")),
+            journal,
             locks: file_locks(),
             streams: streams(),
             stream_wait: Duration::from_secs(10 * 60),
@@ -4825,7 +4860,9 @@ impl AppState {
             rescan: Arc::clone(&library_rescan),
             runtime: tokio::runtime::Handle::current(),
         });
-        {
+        // Octo mode repairs torn tag writes in the "ManageRuns" worker, right before Manage settles
+        // its runs.
+        if !settings.startup_mode().is_octo() {
             let (own_library, env) = (own_library.clone(), Arc::clone(&writes.env));
             workers.register("TagWriteRecovery", move |stopping| {
                 let (own_library, env) = (own_library.clone(), Arc::clone(&env));
@@ -4958,8 +4995,10 @@ impl AppState {
             Arc::clone(&settings),
             Arc::clone(&stores.external_id_registry),
         );
+        library_server.set_artist_images(crate::services::manage::artist_images::images_dir(&config_dir));
         navidrome.subsonic_proxy.set_local_upstream(library_server);
         let backup_registry = Arc::new(BackupRegistry::with_defaults());
+        backup_registry.register_dir("artist-images");
         {
             let lib = own_library.clone();
             let fallback_path = own_library.db_path();
@@ -5020,6 +5059,34 @@ impl AppState {
             None,
             None,
         );
+        if let Some(manage) = &manage {
+            manage
+                .engine
+                .set_plan_sets(Arc::new(crate::services::manage::merge::file_set));
+            manage.set_action_history(
+                stores.library_action_journal.clone(),
+                crate::services::manage::app_trash::shown_trash(&library_edits),
+            );
+        }
+        if let (Some(manage), Some(journal)) = (&manage, &run_journal) {
+            let own_library = own_library.clone();
+            let (manage, journal, env) = (Arc::clone(manage), Arc::clone(journal), Arc::clone(&writes.env));
+            workers.register("ManageRuns", move |stopping| {
+                let own_library = own_library.clone();
+                let (manage, journal, env) = (Arc::clone(&manage), Arc::clone(&journal), Arc::clone(&env));
+                async move {
+                    // Recovery reads the library store, which opens when the own library starts.
+                    let state = own_library.state();
+                    tokio::select! {
+                        _ = state.wait_for(|now| now.store == StoreState::Open) => {}
+                        () = stopping.cancelled() => return Ok(()),
+                    }
+                    manage.start_runs(journal, env, stopping.clone());
+                    stopping.cancelled().await;
+                    Ok(())
+                }
+            });
+        }
         let inner = AppInner {
             settings_writer,
             restart_tracker: Arc::new(restart_tracker),
@@ -5713,8 +5780,15 @@ impl AppState {
             .set_known_replacements(Arc::clone(&own_library) as Arc<dyn KnownReplacements>);
         // Synchronous tests build this state outside a runtime; they make no music writes.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let (journal, _run_journal) = edit_journal(
+                &config_dir,
+                &own_library,
+                settings.startup_mode().is_octo(),
+                overrides.manage_library.clone(),
+                runtime.clone(),
+            );
             let _writes = own_library.install_write_hooks(WriteParts {
-                journal: Arc::new(FileTagJournal::open(&config_dir).expect("the tag write journal folder")),
+                journal,
                 locks: file_locks(),
                 streams: streams(),
                 stream_wait: Duration::from_secs(10 * 60),
@@ -5736,8 +5810,10 @@ impl AppState {
             Arc::clone(&settings),
             Arc::clone(&stores.external_id_registry),
         );
+        library_server.set_artist_images(crate::services::manage::artist_images::images_dir(&config_dir));
         navidrome.subsonic_proxy.set_local_upstream(library_server);
         let backup_registry = Arc::new(BackupRegistry::with_defaults());
+        backup_registry.register_dir("artist-images");
         {
             let lib = own_library.clone();
             let fallback_path = own_library.db_path();
@@ -5798,6 +5874,15 @@ impl AppState {
             overrides.manage_library.clone(),
             overrides.manage_clock.clone(),
         );
+        if let Some(manage) = &manage {
+            manage
+                .engine
+                .set_plan_sets(Arc::new(crate::services::manage::merge::file_set));
+            manage.set_action_history(
+                stores.library_action_journal.clone(),
+                crate::services::manage::app_trash::shown_trash(&library_edits),
+            );
+        }
         let inner = AppInner {
             restart_tracker,
             settings,

@@ -490,7 +490,11 @@ fn health_check_and_runs() {
         outcome_summary: None,
         error: None,
     };
-    let items = health(Some(&run), Some(now() - TimeDelta::seconds(2)), now());
+    let items = health(Some(&run), Some(now() - TimeDelta::seconds(2)), now(), false);
+    assert_eq!(
+        items[0].detail.as_deref(),
+        Some("Reading every song from Navidrome")
+    );
     assert_eq!(items.len(), 2);
     assert_eq!(items[0].id, "health:check");
     assert_eq!(
@@ -505,7 +509,7 @@ fn health_check_and_runs() {
         finished_utc: None,
         ..run.clone()
     };
-    let items = health(Some(&fix), None, now());
+    let items = health(Some(&fix), None, now(), false);
     assert_eq!(
         (items[0].state, items[0].unit, items[0].detail.as_deref()),
         ("running", Some("changes"), Some("Fixing a title"))
@@ -515,7 +519,17 @@ fn health_check_and_runs() {
         finished_utc: Some(now() - TimeDelta::hours(1)),
         ..run
     };
-    assert!(health(Some(&old), None, now()).is_empty());
+    assert!(health(Some(&old), None, now(), false).is_empty());
+}
+
+#[test]
+fn octo_modes_check_reads_its_own_library() {
+    let items = health(None, Some(now() - TimeDelta::seconds(2)), now(), true);
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        (items[0].title.as_str(), items[0].detail.as_deref()),
+        ("Checking your library", Some("Reading every song in the library"))
+    );
 }
 
 #[test]

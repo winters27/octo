@@ -803,7 +803,7 @@ async fn a_lookup_says_what_it_found_and_what_to_pick() {
     );
     assert_eq!(lookups[1].detail.as_deref(), Some("Nothing matched."));
     let finished = run.progress().finished_utc.expect("finished");
-    let items = activity::health(Some(&HealthActivity::from(&*run)), None, finished);
+    let items = activity::health(Some(&HealthActivity::from(&*run)), None, finished, false);
     assert_eq!(items.len(), 1);
     assert_eq!(
         (items[0].page, items[0].state, items[0].detail.as_deref()),
@@ -846,7 +846,7 @@ async fn the_activity_feed_shows_a_check_and_a_run_going() {
     }
     let run = health.run().expect("a run");
     let now = Utc::now();
-    let items = activity::health(Some(&HealthActivity::from(&*run)), Some(now), now);
+    let items = activity::health(Some(&HealthActivity::from(&*run)), Some(now), now, false);
 
     let titles: Vec<&str> = items.iter().map(|item| item.title.as_str()).collect();
     assert_eq!(titles, ["Checking your library", "Joining albums"]);
@@ -859,7 +859,7 @@ async fn the_activity_feed_shows_a_check_and_a_run_going() {
         ),
         (Some(0), Some(20), Some("changes"), Some("NOKIA"))
     );
-    assert!(activity::health(None, None, now).is_empty());
+    assert!(activity::health(None, None, now, false).is_empty());
     assert!(health.stop());
     gate.notify_one();
 }

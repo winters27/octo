@@ -168,7 +168,12 @@ async fn get_activity(State(state): State<AppState>, request: Request) -> Respon
         }
         let library_health = &state.library_health;
         let run = library_health.run().as_deref().map(HealthActivity::from);
-        items.extend(health(run.as_ref(), library_health.checking_since(), now));
+        items.extend(health(
+            run.as_ref(),
+            library_health.checking_since(),
+            now,
+            state.settings.startup_mode().is_octo(),
+        ));
     }
     items.extend(parked(&parked_snapshot(&state)));
     items.extend(downloads(&state.acquisition_tracker.all(), now));
@@ -938,14 +943,21 @@ impl From<&HealthRun> for HealthActivity {
     }
 }
 
-/// Library health: a check of the library while one runs, and a run of fixes or lookups.
+/// Library health: a check of the library while one runs, and a run of fixes or lookups. `octo`:
+/// Octo runs its own library, so the check reads Octo's library rather than Navidrome's.
 pub fn health(
     run: Option<&HealthActivity>,
     checking: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
+    octo: bool,
 ) -> Vec<ActivityItem> {
     let mut items = Vec::new();
     if let Some(since) = checking {
+        let reading = if octo {
+            "Reading every song in the library"
+        } else {
+            "Reading every song from Navidrome"
+        };
         items.push(
             ActivityItem::new(
                 "health:check",
@@ -954,7 +966,7 @@ pub fn health(
                 "Checking your library",
                 "running",
             )
-            .detail(Some("Reading every song from Navidrome".to_string()))
+            .detail(Some(reading.to_string()))
             .started(Some(since)),
         );
     }

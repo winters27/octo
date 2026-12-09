@@ -38,6 +38,8 @@ pub const KID_ENDPOINTS: &[&str] = &[
     "getPlayQueue",
     "getPlayQueueByIndex",
     "getSong",
+    "getLibraryList",
+    "previewSmartPlaylist",
 ];
 
 /// The message of the error 70 a kid profile gets for an explicit song.
@@ -151,6 +153,16 @@ mod tests {
         assert!(!is_explicit(None, None, false));
         assert!(is_explicit(Some(""), None, true));
         assert!(!is_explicit(Some("clean"), None, true));
+    }
+
+    #[test]
+    fn kids_get_the_filter_on_library_lists() {
+        let kid = FamilyCaller::member("kid", Preset::Kid, Abilities::preset(Preset::Kid));
+        let listener = FamilyCaller::member("sam", Preset::Listener, Abilities::preset(Preset::Listener));
+        for endpoint in ["getLibraryList", "previewSmartPlaylist"] {
+            assert!(applies(&kid, endpoint), "{endpoint}");
+            assert!(!applies(&listener, endpoint), "{endpoint}");
+        }
     }
 
     #[test]
