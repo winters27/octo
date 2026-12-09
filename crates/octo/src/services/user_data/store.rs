@@ -14,6 +14,9 @@ use serde::{Deserialize, Serialize};
 
 use super::error::UserDataError;
 use super::smart::{SmartPlaylistRules, validate_rules};
+use crate::services::manage::rules::{
+    RULES_MAX_BYTES, RuleError, RuleUse, Rules, check_use, validate, words,
+};
 
 /// SQLite filename inside `<config_dir>`.
 pub const USERDATA_DB: &str = "userdata.db";
@@ -232,6 +235,72 @@ pub struct UserAnnotation {
     pub last_played_utc: Option<String>,
 }
 
+/// An annotation column a list leads its sort with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AnnColumn {
+    Rating,
+    PlayCount,
+    LastPlayed,
+    Starred,
+}
+
+impl AnnColumn {
+    /// The `annotation` column; `octo_ann` reads the same name.
+    pub fn column(self) -> &'static str {
+        match self {
+            AnnColumn::Rating => "rating",
+            AnnColumn::PlayCount => "play_count",
+            AnnColumn::LastPlayed => "last_played_utc",
+            AnnColumn::Starred => "starred",
+        }
+    }
+
+    /// The index the walk reads the column through.
+    pub fn index(self) -> &'static str {
+        match self {
+            AnnColumn::Rating => "idx_annotation_rating",
+            AnnColumn::PlayCount => "idx_annotation_play_count",
+            AnnColumn::LastPlayed => "idx_annotation_last_played",
+            AnnColumn::Starred => "idx_annotation_starred",
+        }
+    }
+
+    /// The rows that count as annotated for the column; every other item reads as 0, or as
+    /// never for a time.
+    fn annotated(self) -> &'static str {
+        match self {
+            AnnColumn::Rating => "rating > 0",
+            AnnColumn::PlayCount => "play_count > 0",
+            AnnColumn::LastPlayed => "last_played_utc IS NOT NULL AND last_played_utc <> ''",
+            AnnColumn::Starred => "starred = 1",
+        }
+    }
+}
+
+/// One annotation value: a number, or the text of a time.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AnnValue {
+    Int(i64),
+    Text(String),
+}
+
+impl rusqlite::ToSql for AnnValue {
+    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+        Ok(match self {
+            AnnValue::Int(number) => rusqlite::types::ToSqlOutput::from(*number),
+            AnnValue::Text(text) => rusqlite::types::ToSqlOutput::from(text.as_str()),
+        })
+    }
+}
+
+/// How many of one person's items hold one annotation value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnGroup {
+    pub value: AnnValue,
+    pub count: u64,
+}
+
 /// Persisted manual or smart playlist row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -256,6 +325,15 @@ impl PlaylistRecord {
         self.rules_json
             .as_deref()
             .and_then(|raw| serde_json::from_str::<SmartPlaylistRules>(raw).ok())
+    }
+
+    /// A smart playlist's rules in the widened shape (the first form reads into it too);
+    /// `None` for a manual playlist.
+    pub fn rules(&self) -> Option<Result<Rules, RuleError>> {
+        self.rules_json
+            .as_deref()
+            .filter(|raw| !raw.trim().is_empty())
+            .map(Rules::parse)
     }
 }
 
@@ -764,6 +842,154 @@ impl UserDataStore {
             })
             .await?;
         Ok(written)
+    }
+
+    /// The values `username` gave `column` on items of `item_type`, with how many items hold
+    /// each, in sort order from the column's index. `after` starts past a value; `inclusive`
+    /// keeps that value itself. Only annotated rows count.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn annotation_groups(
+        &self,
+        username: &str,
+        item_type: ItemType,
+        column: AnnColumn,
+        desc: bool,
+        after: Option<&AnnValue>,
+        inclusive: bool,
+        limit: usize,
+    ) -> Result<Vec<AnnGroup>, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(Vec::new());
+        }
+        let store = self.ensure_open().await?;
+        let sql = annotation_groups_sql(column, desc, after.map(|_| inclusive));
+        let username = username.trim().to_string();
+        let item_type = item_type.as_str().to_string();
+        let after = after.cloned();
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let groups = store
+            .read(move |conn| {
+                let mut stmt = conn.prepare_cached(&sql)?;
+                let rows = match &after {
+                    Some(after) => stmt
+                        .query_map(params![username, item_type, after, limit], read_ann_group)?
+                        .collect::<rusqlite::Result<Vec<_>>>()?,
+                    None => stmt
+                        .query_map(params![username, item_type, limit], read_ann_group)?
+                        .collect::<rusqlite::Result<Vec<_>>>()?,
+                };
+                Ok(rows)
+            })
+            .await?;
+        Ok(groups)
+    }
+
+    /// Every item of `item_type` that `username` gave a `column` value from `first` to
+    /// `last` (either order), as `(value, item id)` in index order.
+    pub async fn annotation_ids(
+        &self,
+        username: &str,
+        item_type: ItemType,
+        column: AnnColumn,
+        first: &AnnValue,
+        last: &AnnValue,
+    ) -> Result<Vec<(AnnValue, String)>, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(Vec::new());
+        }
+        let store = self.ensure_open().await?;
+        let sql = annotation_ids_sql(column);
+        let username = username.trim().to_string();
+        let item_type = item_type.as_str().to_string();
+        let (low, high) = if first <= last {
+            (first.clone(), last.clone())
+        } else {
+            (last.clone(), first.clone())
+        };
+        let ids = store
+            .read(move |conn| {
+                let mut stmt = conn.prepare_cached(&sql)?;
+                let rows = stmt
+                    .query_map(params![username, item_type, low, high], |row| {
+                        Ok((read_ann_value(row, 0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await?;
+        Ok(ids)
+    }
+
+    /// The ids of `item_type` items that `username` gave `column` the value `value`, by id
+    /// (descending when `desc`), after `after_id`, at most `limit`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn annotation_group_ids(
+        &self,
+        username: &str,
+        item_type: ItemType,
+        column: AnnColumn,
+        value: &AnnValue,
+        after_id: Option<&str>,
+        desc: bool,
+        limit: usize,
+    ) -> Result<Vec<String>, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(Vec::new());
+        }
+        let store = self.ensure_open().await?;
+        let sql = annotation_group_ids_sql(column, desc, after_id.is_some());
+        let username = username.trim().to_string();
+        let item_type = item_type.as_str().to_string();
+        let value = value.clone();
+        let after_id = after_id.map(str::to_string);
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let ids = store
+            .read(move |conn| {
+                let mut stmt = conn.prepare_cached(&sql)?;
+                let read = |row: &rusqlite::Row<'_>| row.get::<_, String>(0);
+                let rows = match &after_id {
+                    Some(after_id) => stmt
+                        .query_map(params![username, item_type, value, after_id, limit], read)?
+                        .collect::<rusqlite::Result<Vec<_>>>()?,
+                    None => stmt
+                        .query_map(params![username, item_type, value, limit], read)?
+                        .collect::<rusqlite::Result<Vec<_>>>()?,
+                };
+                Ok(rows)
+            })
+            .await?;
+        Ok(ids)
+    }
+
+    /// A manual playlist's songs in order, each outside entry read as the library song it is
+    /// bound to. `None` when there is no such playlist or it is a smart one.
+    pub async fn playlist_song_ids_bound(&self, id: &str) -> Result<Option<Vec<String>>, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(None);
+        }
+        let store = self.ensure_open().await?;
+        let id = id.to_string();
+        let found = store
+            .read(move |conn| {
+                let rules: Option<Option<String>> = conn
+                    .query_row("SELECT rules_json FROM playlist WHERE id = ?1", [&id], |row| {
+                        row.get(0)
+                    })
+                    .optional()?;
+                let Some(rules) = rules else {
+                    return Ok(None);
+                };
+                if rules.as_deref().is_some_and(|raw| !raw.trim().is_empty()) {
+                    return Ok(None);
+                }
+                let mut stmt = conn.prepare_cached(BOUND_PLAYLIST_SQL)?;
+                let ids = stmt
+                    .query_map([&id], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(Some(ids))
+            })
+            .await?;
+        Ok(found)
     }
 
     /// Loads all annotations for `(username, item_type)` as a map keyed by `item_id`.
@@ -1624,6 +1850,127 @@ impl UserDataStore {
                         .map_err(|e| UserDataError::InvalidInput(format!("Invalid rules JSON: {e}")))?,
                 )
             }
+            None => None,
+        };
+        let store = self.ensure_open().await?;
+        let id = id.to_string();
+        let now = now_utc.to_string();
+        let outcome = store
+            .write(move |tx| {
+                let Some(mut pl) = tx
+                    .query_row(
+                        "SELECT id, owner, name, comment, public, rules_json, created_utc, updated_utc
+                         FROM playlist WHERE id = ?1",
+                        [&id],
+                        read_playlist_base,
+                    )
+                    .optional()?
+                else {
+                    return Ok(Err(UserDataError::NotFound));
+                };
+                if !pl.is_smart() {
+                    return Ok(Err(UserDataError::NotFound));
+                }
+                if let Some(n) = name {
+                    let trimmed = n.trim();
+                    if trimmed.is_empty() {
+                        return Ok(Err(UserDataError::InvalidInput(
+                            "Smart playlist name cannot be empty.".to_string(),
+                        )));
+                    }
+                    pl.name = trimmed.to_string();
+                }
+                if let Some(c) = comment {
+                    pl.comment = c;
+                }
+                if let Some(p) = public {
+                    pl.public = p;
+                }
+                if let Some(rj) = serialized_rules {
+                    pl.rules_json = Some(rj);
+                }
+                tx.execute(
+                    "UPDATE playlist
+                     SET name = ?1, comment = ?2, public = ?3, rules_json = ?4, updated_utc = ?5
+                     WHERE id = ?6",
+                    params![
+                        pl.name,
+                        pl.comment,
+                        if pl.public { 1i64 } else { 0i64 },
+                        pl.rules_json,
+                        now,
+                        id
+                    ],
+                )?;
+                pl.updated_utc = now;
+                Ok(Ok(pl))
+            })
+            .await;
+        flatten_write_result(outcome)
+    }
+
+    /// Creates a smart playlist from widened rules, checked by the one checker and as a saved
+    /// playlist's rules.
+    pub async fn create_smart_playlist_rules(
+        &self,
+        owner: &str,
+        name: &str,
+        comment: &str,
+        public: bool,
+        rules: &Rules,
+        now_utc: &str,
+    ) -> Result<PlaylistRecord, UserDataError> {
+        let _changed = self.after_playlists();
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(UserDataError::InvalidInput(
+                "Smart playlist name cannot be empty.".to_string(),
+            ));
+        }
+        let rules_json = saved_rules_json(rules)?;
+        let store = self.ensure_open().await?;
+        let id = generate_id("sp");
+        let owner = owner.trim().to_string();
+        let name = trimmed.to_string();
+        let comment = comment.to_string();
+        let now = now_utc.to_string();
+        let pub_flag: i64 = if public { 1 } else { 0 };
+        let rec = store
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO playlist (id, owner, name, comment, public, rules_json, created_utc, updated_utc)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![id, owner, name, comment, pub_flag, rules_json, now, now],
+                )?;
+                Ok(PlaylistRecord {
+                    id,
+                    owner,
+                    name,
+                    comment,
+                    public,
+                    rules_json: Some(rules_json),
+                    created_utc: now.clone(),
+                    updated_utc: now,
+                    song_ids: Vec::new(),
+                })
+            })
+            .await?;
+        Ok(rec)
+    }
+
+    /// Updates a smart playlist's name, comment, sharing and (when given) its widened rules.
+    pub async fn update_smart_playlist_rules(
+        &self,
+        id: &str,
+        name: Option<String>,
+        comment: Option<String>,
+        public: Option<bool>,
+        rules: Option<&Rules>,
+        now_utc: &str,
+    ) -> Result<PlaylistRecord, UserDataError> {
+        let _changed = self.after_playlists();
+        let serialized_rules = match rules {
+            Some(rules) => Some(saved_rules_json(rules)?),
             None => None,
         };
         let store = self.ensure_open().await?;
@@ -3194,6 +3541,106 @@ fn read_external_track_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<External
 /// Formats a UTC timestamp in canonical RFC 3339 format (`YYYY-MM-DDTHH:MM:SSZ`).
 pub fn format_utc(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// The JSON a smart playlist's widened rules are saved as, after the one checker and the
+/// saved-playlist check.
+fn saved_rules_json(rules: &Rules) -> Result<String, UserDataError> {
+    validate(rules)?;
+    check_use(rules, RuleUse::Saved)?;
+    let json = rules.to_value().to_string();
+    if json.len() > RULES_MAX_BYTES {
+        return Err(RuleError::new(words::TOO_LONG).into());
+    }
+    Ok(json)
+}
+
+const BOUND_PLAYLIST_SQL: &str = "SELECT COALESCE(e.bound_song_id, t.song_id)
+     FROM playlist_track t LEFT JOIN external_track e ON e.ext_id = t.song_id
+     WHERE t.playlist_id = ?1
+     ORDER BY t.position ASC";
+
+fn read_ann_value(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<AnnValue> {
+    match row.get_ref(index)? {
+        rusqlite::types::ValueRef::Integer(number) => Ok(AnnValue::Int(number)),
+        rusqlite::types::ValueRef::Text(text) => {
+            Ok(AnnValue::Text(String::from_utf8_lossy(text).into_owned()))
+        }
+        other => Err(rusqlite::Error::InvalidColumnType(
+            index,
+            String::new(),
+            other.data_type(),
+        )),
+    }
+}
+
+fn read_ann_group(row: &rusqlite::Row<'_>) -> rusqlite::Result<AnnGroup> {
+    Ok(AnnGroup {
+        value: read_ann_value(row, 0)?,
+        count: u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
+    })
+}
+
+/// One person's groups of a column through its index. `after`: `None` for the start,
+/// `Some(inclusive)` to start at a value (`?3`); the limit is the last parameter.
+pub(crate) fn annotation_groups_sql(column: AnnColumn, desc: bool, after: Option<bool>) -> String {
+    let col = column.column();
+    let index = column.index();
+    let annotated = column.annotated();
+    let dir = if desc { "DESC" } else { "ASC" };
+    match after {
+        None => format!(
+            "SELECT {col}, count(*) FROM annotation INDEXED BY {index}
+             WHERE username = ?1 AND item_type = ?2 AND {annotated}
+             GROUP BY {col} ORDER BY {col} {dir} LIMIT ?3"
+        ),
+        Some(inclusive) => {
+            let cmp = match (desc, inclusive) {
+                (true, false) => "<",
+                (true, true) => "<=",
+                (false, false) => ">",
+                (false, true) => ">=",
+            };
+            format!(
+                "SELECT {col}, count(*) FROM annotation INDEXED BY {index}
+                 WHERE username = ?1 AND item_type = ?2 AND {annotated} AND {col} {cmp} ?3
+                 GROUP BY {col} ORDER BY {col} {dir} LIMIT ?4"
+            )
+        }
+    }
+}
+
+/// One person's annotated items with a column value from `?3` to `?4`.
+pub(crate) fn annotation_ids_sql(column: AnnColumn) -> String {
+    let col = column.column();
+    let index = column.index();
+    let annotated = column.annotated();
+    format!(
+        "SELECT {col}, item_id FROM annotation INDEXED BY {index}
+         WHERE username = ?1 AND item_type = ?2 AND {annotated} AND {col} BETWEEN ?3 AND ?4
+         ORDER BY {col} ASC, item_id ASC"
+    )
+}
+
+/// One person's items with one column value (`?3`) by id; with `has_after`, past id `?4`.
+pub(crate) fn annotation_group_ids_sql(column: AnnColumn, desc: bool, has_after: bool) -> String {
+    let col = column.column();
+    let index = column.index();
+    let dir = if desc { "DESC" } else { "ASC" };
+    if has_after {
+        let cmp = if desc { "<" } else { ">" };
+        format!(
+            "SELECT item_id FROM annotation INDEXED BY {index}
+             WHERE username = ?1 AND item_type = ?2 AND {col} = ?3 AND item_id {cmp} ?4
+             ORDER BY item_id {dir} LIMIT ?5"
+        )
+    } else {
+        format!(
+            "SELECT item_id FROM annotation INDEXED BY {index}
+             WHERE username = ?1 AND item_type = ?2 AND {col} = ?3
+             ORDER BY item_id {dir} LIMIT ?4"
+        )
+    }
 }
 
 fn generate_id(prefix: &str) -> String {

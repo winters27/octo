@@ -3,7 +3,7 @@
 //! sets up on its own thread.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -74,13 +74,53 @@ impl Drop for AnnScope {
     }
 }
 
-/// Registers `octo_fold` and `octo_ann` on a library connection: top-level SQL only, never in
-/// a view, trigger or index.
+/// What `octo_in_set` fails with when no rules read set up its id sets on this thread.
+pub const OUTSIDE_A_SETS_READ: &str = "octo_in_set used outside a rules read";
+
+/// The song id sets a rules read binds its playlist rules to, by position.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdSets {
+    pub sets: Vec<HashSet<String>>,
+}
+
+thread_local! {
+    static SETS: RefCell<Option<Arc<IdSets>>> = const { RefCell::new(None) };
+}
+
+/// The id sets `octo_in_set` reads on this thread, from [`SetScope::set`] until the scope
+/// drops. Create it inside the read closure, on the thread that runs the statement.
+#[must_use = "the sets are cleared when the scope drops"]
+pub struct SetScope {
+    previous: Option<Arc<IdSets>>,
+    /// Keeps the scope on the thread whose slot it set.
+    _thread: PhantomData<*const ()>,
+}
+
+impl SetScope {
+    pub fn set(sets: Arc<IdSets>) -> SetScope {
+        let previous = SETS.with(|slot| slot.borrow_mut().replace(sets));
+        SetScope {
+            previous,
+            _thread: PhantomData,
+        }
+    }
+}
+
+impl Drop for SetScope {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        SETS.with(|slot| *slot.borrow_mut() = previous);
+    }
+}
+
+/// Registers `octo_fold`, `octo_ann` and `octo_in_set` on a library connection: top-level SQL
+/// only, never in a view, trigger or index.
 pub fn reader_init(conn: &Connection) -> rusqlite::Result<()> {
     let flags =
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_DIRECTONLY;
     conn.create_scalar_function("octo_fold", 1, flags, fold)?;
-    conn.create_scalar_function("octo_ann", 3, flags, ann)
+    conn.create_scalar_function("octo_ann", 3, flags, ann)?;
+    conn.create_scalar_function("octo_in_set", 2, flags, in_set)
 }
 
 /// The options the library database opens with: the rule functions on every reader.
@@ -135,5 +175,23 @@ fn field_value(row: Option<&AnnRow>, field: &str) -> rusqlite::Result<Value> {
                 format!("octo_ann has no field {other}").into(),
             ));
         }
+    })
+}
+
+/// `octo_in_set(n, id)`: 1 when `id` is in set `n` of this thread's [`SetScope`], else 0.
+fn in_set(ctx: &Context<'_>) -> rusqlite::Result<i64> {
+    let index: i64 = ctx.get(0)?;
+    let id: Option<String> = ctx.get(1)?;
+    SETS.with(|slot| {
+        let slot = slot.borrow();
+        let Some(sets) = slot.as_ref() else {
+            return Err(rusqlite::Error::UserFunctionError(OUTSIDE_A_SETS_READ.into()));
+        };
+        let Some(set) = usize::try_from(index).ok().and_then(|index| sets.sets.get(index)) else {
+            return Err(rusqlite::Error::UserFunctionError(
+                format!("octo_in_set has no set {index}").into(),
+            ));
+        };
+        Ok(i64::from(id.is_some_and(|id| set.contains(&id))))
     })
 }

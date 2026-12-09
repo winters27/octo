@@ -24,7 +24,7 @@ pub use smart::{
     DEFAULT_SMART_LIMIT, MAX_SMART_LIMIT, SmartPlaylistRules, SmartRule, evaluate_smart_playlist,
     validate_rules,
 };
-pub use store::{AnnotationVersion, PlaylistSummary, PlaylistVersion};
+pub use store::{AnnColumn, AnnGroup, AnnValue, AnnotationVersion, PlaylistSummary, PlaylistVersion};
 pub use store::{
     BindExternalOutcome, BookmarkRecord, ExternalTrackRecord, HybridProgress, InternetRadioRecord, ItemType,
     MigrationJobItemError, MigrationJobRecord, PendingFavoriteRecord, PlayQueueRecord, PlayerCapRecord,
@@ -92,13 +92,23 @@ impl UserDataService {
     /// `username`'s annotations as one snapshot for `octo_ann`, read again only after one of
     /// that person's annotation rows changed. Another person's writes never evict it.
     pub async fn ann_cache(&self, username: &str) -> Result<Arc<rule_fns::AnnCache>, UserDataError> {
+        Ok(self.ann_snapshot(username).await?.1)
+    }
+
+    /// [`UserDataService::ann_cache`] with the annotation version the snapshot was read at. The
+    /// version is read before the rows, so the snapshot is never older than the version it
+    /// carries; a write during the load moves the live version past it.
+    pub async fn ann_snapshot(
+        &self,
+        username: &str,
+    ) -> Result<(AnnotationVersion, Arc<rule_fns::AnnCache>), UserDataError> {
         const KEPT: usize = 16;
         let key = username.trim().to_ascii_lowercase();
         let version = self.store.annotation_version(username);
         if let Some((held, cache)) = self.ann_caches.lock().get(&key)
             && *held == version
         {
-            return Ok(Arc::clone(cache));
+            return Ok((version, Arc::clone(cache)));
         }
         let mut cache = rule_fns::AnnCache::default();
         for (kind, row) in self.store.annotations_for_user(username).await? {
@@ -124,7 +134,7 @@ impl UserDataService {
         // Kept under the version read before the load: a write during the load moves the
         // version on, so the next call reads again.
         caches.insert(key, (version, Arc::clone(&cache)));
-        Ok(cache)
+        Ok((version, cache))
     }
 
     pub fn now_utc(&self) -> DateTime<Utc> {
@@ -300,6 +310,36 @@ impl UserDataService {
         let now = self.now_utc_str();
         self.store
             .update_smart_playlist(id, name, comment, public, rules, &now)
+            .await
+    }
+
+    /// Creates a smart playlist from widened rules.
+    pub async fn create_smart_playlist_rules(
+        &self,
+        owner: &str,
+        name: &str,
+        comment: &str,
+        public: bool,
+        rules: &crate::services::manage::rules::Rules,
+    ) -> Result<PlaylistRecord, UserDataError> {
+        let now = self.now_utc_str();
+        self.store
+            .create_smart_playlist_rules(owner, name, comment, public, rules, &now)
+            .await
+    }
+
+    /// Updates a smart playlist; `rules` replaces its widened rules when given.
+    pub async fn update_smart_playlist_rules(
+        &self,
+        id: &str,
+        name: Option<String>,
+        comment: Option<String>,
+        public: Option<bool>,
+        rules: Option<&crate::services::manage::rules::Rules>,
+    ) -> Result<PlaylistRecord, UserDataError> {
+        let now = self.now_utc_str();
+        self.store
+            .update_smart_playlist_rules(id, name, comment, public, rules, &now)
             .await
     }
 

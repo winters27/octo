@@ -28,6 +28,7 @@ pub mod listen_brainz;
 pub mod listening;
 pub mod local;
 pub mod lyrics;
+pub mod manage;
 pub mod metadata;
 pub mod migration;
 pub mod notifications;
