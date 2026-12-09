@@ -521,6 +521,62 @@ async fn merges_keep_one_row_per_artist_when_both_ids_already_list_a_group() {
     assert_eq!(groups, vec![RG_NEW], "the merged group is listed once, under its new id");
 }
 
+#[tokio::test]
+async fn a_merged_group_keeps_each_artists_row_when_another_artist_already_lists_the_new_id() {
+    let (_dir, _service, store) = open().await;
+    let (firsts, seconds) = store
+        .write(|tx| {
+            put_source(tx, &fact(RG_OLD, OLD), true)?;
+            put_source(tx, &fact(RG_NEW, NEW), true)?;
+            rekey_group(tx, RG_OLD, RG_NEW)?;
+            Ok((sources_of_artist(tx, OLD)?, sources_of_artist(tx, NEW)?))
+        })
+        .await
+        .expect("writes");
+    let groups = |rows: Vec<ReleaseFact>| -> Vec<String> { rows.into_iter().map(|f| f.rg_mbid).collect() };
+    assert_eq!(
+        groups(firsts),
+        vec![RG_NEW.to_string()],
+        "the first artist's row follows its group to the new id"
+    );
+    assert_eq!(
+        groups(seconds),
+        vec![RG_NEW.to_string()],
+        "the second artist's row under the new id stays"
+    );
+}
+
+#[tokio::test]
+async fn a_person_is_asked_only_about_their_own_marks() {
+    let (_dir, _service, store) = open().await;
+    let (sam, alex) = store
+        .write(|tx| {
+            for (user, rg) in [("sam", RG_OLD), ("alex", RG_NEW)] {
+                insert_request(
+                    tx,
+                    &Request::for_fact(user, &fact(rg, NEW), Origin::Manual, WantedState::Getting, 1),
+                )?;
+                set_ask_person(tx, user, rg, true)?;
+            }
+            Ok((asked_of_person(tx, "sam", 10)?, asked_of_person(tx, "alex", 10)?))
+        })
+        .await
+        .expect("writes");
+    let whose = |asked: Vec<Request>| -> Vec<(String, String)> {
+        asked.into_iter().map(|r| (r.username, r.rg_mbid)).collect()
+    };
+    assert_eq!(
+        whose(sam),
+        vec![("sam".to_string(), RG_OLD.to_string())],
+        "sam is asked only about sam's mark"
+    );
+    assert_eq!(
+        whose(alex),
+        vec![("alex".to_string(), RG_NEW.to_string())],
+        "alex is asked only about alex's mark"
+    );
+}
+
 const V4: Schema = Schema {
     version: 4,
     min_reader_version: 1,
