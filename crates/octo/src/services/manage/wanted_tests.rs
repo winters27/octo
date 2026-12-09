@@ -715,14 +715,13 @@ async fn a_flagged_request_the_person_lacks_downloads_after_their_call() {
     let world = two_folder_world().await;
     let wanted = world.wanted();
     wanted.request_release("sam", RG).await.expect("asks");
-    wanted
-        .settle_as_person(FakePerson::new("sam", Has::Not))
-        .await
-        .expect("settles");
+    let sam = FakePerson::new("sam", Has::Not);
+    wanted.settle_as_person(sam.clone()).await.expect("settles");
     let row = request_of(&world, "sam").await;
     assert_eq!(row.state, WantedState::Getting);
     assert!(row.ask_person_utc.is_none());
     assert_eq!(world.s.lock().holds.len(), 1);
+    assert_eq!(sam.asks.load(Ordering::SeqCst), 1, "the person's server is asked once per album");
 }
 
 #[test]
