@@ -716,6 +716,71 @@ impl Ingest {
         Err(IngestError::Library(LibraryError::Changed))
     }
 
+    /// Several tag writes of this library in one commit, each as [`Ingest::replaced_as`] commits
+    /// it, under one `origin`; `also` runs last in the same commit. Every file is read before the
+    /// commit starts. Each path answers on its own: one with no row answers `NoRow`, one whose
+    /// row changed under the read answers `Changed`, and the others still commit. An error from
+    /// `also` rolls the whole commit back. The commit is durable: the caller deletes the files'
+    /// backups once it returns.
+    pub async fn replaced_batch(
+        &self,
+        items: Vec<(LibPath, FsStat)>,
+        origin: Origin,
+        also: Box<dyn FnOnce(&Connection) -> rusqlite::Result<()> + Send>,
+    ) -> Result<Vec<Result<SongRef, IngestError>>, IngestError> {
+        self.gate()?;
+        let readers = self.readers();
+        let mut reads: Vec<Result<(ReadFile, (i64, i64), FsStat), IngestError>> =
+            Vec::with_capacity(items.len());
+        for (path, before) in items {
+            let read = match self.present_at(&path).await? {
+                None => Err(IngestError::NoRow { path: shown(&path) }),
+                Some(row) => self
+                    .read_file(&readers, &path)
+                    .await
+                    .map(|file| (file, row, before)),
+            };
+            reads.push(read);
+        }
+        let lib = self.inner.lib;
+        let now_ms = self.inner.clock.now_ms();
+        self.write(true, move |conn| {
+            let mut answers = Vec::with_capacity(reads.len());
+            for read in reads {
+                let answer = match read {
+                    Err(error) => Err(error),
+                    Ok((file, row, before)) => {
+                        match apply_replaced(conn, &readers, lib, &file, row, &before, &origin, now_ms)? {
+                            Applied::Done(song) => Ok(song),
+                            Applied::Retry => Err(IngestError::Library(LibraryError::Changed)),
+                        }
+                    }
+                };
+                answers.push(answer);
+            }
+            also(conn).map_err(LibraryError::Sql)?;
+            Ok(answers)
+        })
+        .await
+    }
+
+    /// The files a batch did not take, each committed on its own as [`Ingest::replaced_as`]
+    /// commits it, retrying a row that changed under the read. Answers the folders of the files
+    /// that still did not take (no row at the path, or another error), for one scoped pass.
+    pub async fn settle_batch_misses(
+        &self,
+        misses: Vec<(LibPath, FsStat)>,
+        origin: Origin,
+    ) -> std::collections::BTreeSet<LibPath> {
+        let mut folders = std::collections::BTreeSet::new();
+        for (path, before) in misses {
+            if self.replaced_as(&path, before, origin.clone()).await.is_err() {
+                folders.insert(path.parent().unwrap_or_else(|| LibPath::from_text("")));
+            }
+        }
+        folders
+    }
+
     /// Octo trashed the file at `path`: its row goes missing now, its path kept.
     pub async fn removed(&self, path: &LibPath) -> Result<Option<SongRef>, IngestError> {
         self.gate()?;
@@ -1323,6 +1388,10 @@ fn apply_restored(
 #[cfg(test)]
 #[path = "ingest_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "replaced_batch_tests.rs"]
+mod replaced_batch_tests;
 
 #[cfg(test)]
 #[path = "door_ids_tests.rs"]

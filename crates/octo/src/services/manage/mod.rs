@@ -53,3 +53,22 @@ mod edit_journal_tests;
 mod mem_room_tests;
 #[cfg(test)]
 mod tag_write_tests;
+
+pub mod app_trash;
+pub mod claims;
+pub mod copies;
+pub mod io;
+pub mod ledger;
+pub mod pool_trash;
+pub mod remove;
+pub mod runs;
+pub mod worker;
+
+#[cfg(test)]
+mod app_trash_tests;
+#[cfg(test)]
+mod ledger_tests;
+#[cfg(test)]
+mod pool_trash_tests;
+#[cfg(test)]
+mod runs_tests;

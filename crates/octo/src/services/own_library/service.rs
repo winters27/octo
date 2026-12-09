@@ -2063,6 +2063,24 @@ impl OwnLibraryService {
             .map(|sec| sec.scanner.clone())
     }
 
+    /// The root folder of running library `lib`, the main library's or a member's.
+    pub fn root_of(&self, lib: i64) -> Option<PathBuf> {
+        if let Some(root) = self.live.lock().root.as_ref()
+            && root.scanner.lib() == lib
+        {
+            return Some(root.root.clone());
+        }
+        self.secondary_roots.lock().get(&lib).map(|sec| sec.root.clone())
+    }
+
+    /// Rings the carry worker, once its wake is set: for merge rows written outside a door
+    /// commit (a remove run's kept copy).
+    pub fn wake_carry(&self) {
+        if let Some(wake) = self.carry_wake.get() {
+            wake.wake();
+        }
+    }
+
     /// The door of running library `lib`, the main library's or a member's.
     pub fn ingest_of(&self, lib: i64) -> Option<Ingest> {
         if let Some(root) = self.live.lock().root.as_ref()

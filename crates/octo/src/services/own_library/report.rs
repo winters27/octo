@@ -2,6 +2,7 @@
 //! through the door is skipped once; every other report waits for 500 ms without new reports,
 //! then each touched folder gets one scoped pass, a source library's before a destination's.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
@@ -18,9 +19,103 @@ use crate::services::gate::gated_fs::{FileStat, MusicEvent, MusicReports};
 use crate::services::gate::tag_commit::RetagDoor;
 use crate::services::library::library_edit_service::LibraryRescan;
 
+use super::id_moves::Origin;
 use super::seam_types::{FsKind, FsStat};
 
 pub const QUIET: Duration = Duration::from_millis(500);
+
+thread_local! {
+    static RUN_ORIGIN: RefCell<Option<Origin>> = const { RefCell::new(None) };
+    static RUN_BATCH: RefCell<Option<Arc<BatchHold>>> = const { RefCell::new(None) };
+}
+
+/// Puts a thread-local slot back to what it held before, also when the work panics.
+struct Restore<T: 'static> {
+    slot: &'static std::thread::LocalKey<RefCell<Option<T>>>,
+    was: Option<T>,
+}
+
+impl<T: 'static> Drop for Restore<T> {
+    fn drop(&mut self) {
+        let was = self.was.take();
+        self.slot.with(|cell| *cell.borrow_mut() = was);
+    }
+}
+
+/// Runs `work` with every door commit it makes on this thread recorded under `origin` (a run's
+/// id) instead of the door's own name. The door builds its commit on the calling thread, so a
+/// commit made inside `work` carries it.
+pub fn with_origin<T>(origin: Origin, work: impl FnOnce() -> T) -> T {
+    let was = RUN_ORIGIN.with(|cell| cell.borrow_mut().replace(origin));
+    let _restore = Restore {
+        slot: &RUN_ORIGIN,
+        was,
+    };
+    work()
+}
+
+/// The origin [`with_origin`] set on this thread.
+pub fn current_origin() -> Option<Origin> {
+    RUN_ORIGIN.with(|cell| cell.borrow().clone())
+}
+
+/// One written file whose door commit waits for its batch.
+#[derive(Clone)]
+pub struct Held {
+    pub lib: i64,
+    pub rel: LibPath,
+    pub before: FsStat,
+}
+
+/// Tag writes whose door commits wait for one batch commit: inside [`with_batch`], `retagged`
+/// adds each written path here instead of committing it.
+#[derive(Default)]
+pub struct BatchHold {
+    items: Mutex<Vec<Held>>,
+}
+
+impl BatchHold {
+    pub fn new() -> Arc<BatchHold> {
+        Arc::new(BatchHold::default())
+    }
+
+    pub fn push(&self, held: Held) {
+        self.items.lock().push(held);
+    }
+
+    /// Every held write, in the order they were written; the hold is empty after.
+    pub fn take(&self) -> Vec<Held> {
+        std::mem::take(&mut *self.items.lock())
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.lock().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.lock().is_empty()
+    }
+}
+
+/// Runs `work` with every door commit it makes on this thread held in `hold`.
+pub fn with_batch<T>(hold: &Arc<BatchHold>, work: impl FnOnce() -> T) -> T {
+    let was = RUN_BATCH.with(|cell| cell.borrow_mut().replace(Arc::clone(hold)));
+    let _restore = Restore {
+        slot: &RUN_BATCH,
+        was,
+    };
+    work()
+}
+
+/// Whether this thread is inside [`with_batch`] (the run journal keeps a file's backup until its
+/// batch commits).
+pub fn batch_active() -> bool {
+    RUN_BATCH.with(|cell| cell.borrow().is_some())
+}
+
+fn current_batch() -> Option<Arc<BatchHold>> {
+    RUN_BATCH.with(|cell| cell.borrow().clone())
+}
 
 /// The library operations reports need, over the own library service (tests use a fake).
 pub trait LibraryDoors: Send + Sync {
@@ -205,6 +300,12 @@ impl RetagDoor for OctoSink {
     fn retagged(&self, paths: &[PathBuf], before: &FileStat) -> Result<(), String> {
         retagged(self.doors.as_ref(), &self.runtime, paths, before)
     }
+
+    fn retagged_for_run(&self, run: &str, paths: &[PathBuf], before: &FileStat) -> Result<(), String> {
+        with_origin(Origin::run(run), || {
+            retagged(self.doors.as_ref(), &self.runtime, paths, before)
+        })
+    }
 }
 
 /// The door side of a tag write: every path's row takes the rewritten file before the commit
@@ -215,10 +316,19 @@ pub fn retagged(
     paths: &[PathBuf],
     before: &FileStat,
 ) -> Result<(), String> {
+    let batch = current_batch();
     for path in paths {
         let Some((lib, rel)) = doors.library_of(path) else {
             continue;
         };
+        if let Some(batch) = &batch {
+            batch.push(Held {
+                lib,
+                rel,
+                before: fs_stat(before),
+            });
+            continue;
+        }
         let replaced = runtime.block_on(doors.replaced(lib, rel.clone(), fs_stat(before)));
         if let Err(no_row) = replaced {
             if no_row.starts_with("no row") {
@@ -281,11 +391,17 @@ impl LibraryDoors for OwnDoors {
 
     fn replaced(&self, lib: i64, rel: LibPath, before: FsStat) -> BoxFuture<'static, Result<(), String>> {
         let ingest = self.service.upgrade().and_then(|service| service.ingest_of(lib));
+        // Read here, on the thread that made the write; the future may run elsewhere.
+        let origin = current_origin();
         Box::pin(async move {
             let Some(ingest) = ingest else {
                 return Err(NO_LIBRARY.into());
             };
-            match ingest.replaced(&rel, before).await {
+            let replaced = match origin {
+                Some(origin) => ingest.replaced_as(&rel, before, origin).await,
+                None => ingest.replaced(&rel, before).await,
+            };
+            match replaced {
                 Ok(_) => Ok(()),
                 Err(super::ingest::IngestError::NoRow { .. }) => Err("no row".into()),
                 Err(other) => Err(other.to_string()),
@@ -328,3 +444,11 @@ impl LibraryDoors for OwnDoors {
 #[cfg(test)]
 #[path = "own_doors_tests.rs"]
 mod own_doors_tests;
+
+#[cfg(test)]
+#[path = "report_scope_tests.rs"]
+mod report_scope_tests;
+
+#[cfg(test)]
+#[path = "parked_member_tests.rs"]
+mod parked_member_tests;

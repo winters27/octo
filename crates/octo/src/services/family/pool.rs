@@ -1908,6 +1908,12 @@ impl FamilyPool {
             .ok_or_else(|| PoolError::NotMember(user.to_string()))
     }
 
+    /// Whether `user` is a member the pool links files for ([`Self::member_named`]), whether or
+    /// not their library is running now.
+    pub fn has_member(&self, user: &str) -> bool {
+        self.member_named(user).is_ok()
+    }
+
     /// Puts a pool file in `user`'s library: a relative link (or a copy in copy mode), plus the
     /// song's lyrics files and the folder's cover. Records the member's reference, tells the
     /// index the file is there, and starts a scan of their library. Doing it twice changes

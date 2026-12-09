@@ -211,6 +211,36 @@ pub fn new_run_id() -> String {
     )
 }
 
+/// What a run adds to the commits it makes on this thread: its own stop, which ends a wait for
+/// a file's streams at once.
+#[derive(Clone)]
+pub struct RunScope {
+    pub stop: CancellationToken,
+}
+
+thread_local! {
+    static RUN_SCOPE: std::cell::RefCell<Option<RunScope>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `work` with `scope` applying to every commit it makes on this thread; the scope before
+/// it comes back when `work` ends, also when it panics.
+pub fn with_run_scope<T>(scope: RunScope, work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<RunScope>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let was = self.0.take();
+            RUN_SCOPE.with(|cell| *cell.borrow_mut() = was);
+        }
+    }
+    let was = RUN_SCOPE.with(|cell| cell.borrow_mut().replace(scope));
+    let _restore = Restore(was);
+    work()
+}
+
+fn run_scope() -> Option<RunScope> {
+    RUN_SCOPE.with(|cell| cell.borrow().clone())
+}
+
 /// A check a caller sets on its own thread for the commits it makes there. It runs before tags
 /// are saved onto a full copy of a file, the step where the tag library holds the whole file in
 /// memory; an error ends the commit with nothing written.
@@ -555,16 +585,24 @@ fn remove_own_copy(passes: &PassSet, intent: &TagIntent) -> Result<(), CommitErr
 /// recovery): waits at most `env.stream_wait` for readers that hold the shared side, and gives up
 /// on the app's stop.
 fn exclusive_for(env: &TagCommitEnv, id: FileId) -> Result<FileWriteGuard, CommitError> {
+    let stop = wait_stop(env);
     env.locks
-        .exclusive(id.dev, id.ino, env.stream_wait, &env.cancel)
+        .exclusive(id.dev, id.ino, env.stream_wait, &stop)
         .map_err(wait_error)
+}
+
+/// The stop a wait for a file's readers ends on: the run's own stop inside [`with_run_scope`],
+/// the app's otherwise.
+fn wait_stop(env: &TagCommitEnv) -> CancellationToken {
+    run_scope().map_or_else(|| env.cancel.clone(), |scope| scope.stop)
 }
 
 /// Tier InPlace's exclusive side (and its recovery's): taken once no stream of the file is open,
 /// with the same wait and stop.
 fn exclusive_idle_for(env: &TagCommitEnv, id: FileId) -> Result<FileWriteGuard, CommitError> {
+    let stop = wait_stop(env);
     env.locks
-        .exclusive_when_idle(&env.streams, id.dev, id.ino, env.stream_wait, &env.cancel)
+        .exclusive_when_idle(&env.streams, id.dev, id.ino, env.stream_wait, &stop)
         .map_err(wait_error)
 }
 

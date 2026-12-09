@@ -392,6 +392,11 @@ pub fn set_to_value(fields: &[SetField]) -> Value {
     let mut object = Map::new();
     for field in fields {
         let value = match &field.value {
+            // A put back of the year carries the whole date; the year field's value stays its
+            // number.
+            SetValue::Text(Some(date)) if field.key == "year" => {
+                year_of(date).map_or(Value::Null, Value::from)
+            }
             SetValue::Text(text) => Value::String(text.clone().unwrap_or_default()),
             SetValue::Many(values) => Value::Array(values.iter().cloned().map(Value::String).collect()),
             SetValue::Number(0) => Value::Null,
@@ -472,6 +477,7 @@ fn apply_one(file: &mut TagFile, field: &SetField) {
         ("track", SetValue::Number(number)) => file.set_track(*number),
         ("disc", SetValue::Number(number)) => file.set_disc(*number),
         ("year", SetValue::Number(number)) => file.set_year(*number),
+        ("year", SetValue::Text(Some(date))) => extras::set_recording_date(file, date),
         ("bpm", SetValue::Number(number)) => file.set_bpm(*number),
         ("originaldate", SetValue::Text(Some(date))) => extras::set_original_date(file, Some(date)),
         ("originaldate", SetValue::Text(None)) => extras::clear_original_date(file),
@@ -528,6 +534,19 @@ pub fn spare_extractor() -> Arc<dyn Extractor> {
     Arc::clone(SPARE.get_or_init(|| RustExtractor::new(None) as Arc<dyn Extractor>))
 }
 
+/// The key of a run item's `before` that keeps the file's whole recording date beside its year,
+/// so a put back of the year writes the date the file held (`1999-04-05`, not `1999`). It is
+/// never one of [`TAG_KEYS`].
+pub const RECORDING_DATE: &str = "recordingdate";
+
+/// The year a date text starts with.
+fn year_of(date: &str) -> Option<u32> {
+    date.trim()
+        .get(..4)
+        .filter(|head| head.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|head| head.parse().ok())
+}
+
 /// Reads one file's tags through `extractor` and the scanner's deriver, as [`TagValues`]. The
 /// deriver's settings are its defaults, the same for every read, so two reads of one file
 /// compare equal. A caller reading a library file holds its shared lock ([`read_back`] does).
@@ -536,6 +555,15 @@ pub fn read_values(
     file: &mut dyn ReadSeek,
     path: &Path,
 ) -> Result<TagValues, String> {
+    read_dated(extractor, file, path).map(|(values, _)| values)
+}
+
+/// [`read_values`] and the file's whole recording date as it reads (empty when it has none).
+pub fn read_dated(
+    extractor: &dyn Extractor,
+    file: &mut dyn ReadSeek,
+    path: &Path,
+) -> Result<(TagValues, String), String> {
     let size = file.seek(SeekFrom::End(0)).map_err(|error| error.to_string())?;
     file.seek(SeekFrom::Start(0)).map_err(|error| error.to_string())?;
     let name = LibPath::from_os(path.file_name().unwrap_or_default());
@@ -550,16 +578,57 @@ pub fn read_values(
     let facts = DERIVER
         .derive(&input, &SETTINGS, &RULES)
         .map_err(|error| error.to_string())?;
-    Ok(values_of(&facts, &DERIVER.mapped_tags(&raw, &SETTINGS)))
+    let tags = DERIVER.mapped_tags(&raw, &SETTINGS);
+    let recorded = tags
+        .get("recordingdate")
+        .and_then(|values| values.first())
+        .cloned()
+        .unwrap_or_default();
+    Ok((values_of(&facts, &tags), recorded))
 }
 
 /// Reads the file at `path` back, through the gate and under the file's shared lock. Never call
 /// it while holding that file's lock already: the lock is not reentrant.
 pub fn read_back(passes: &PassSet, extractor: &dyn Extractor, path: &Path) -> Result<TagValues, String> {
+    read_back_dated(passes, extractor, path).map(|(values, _)| values)
+}
+
+/// [`read_back`] and the file's whole recording date ([`read_dated`]).
+pub fn read_back_dated(
+    passes: &PassSet,
+    extractor: &dyn Extractor,
+    path: &Path,
+) -> Result<(TagValues, String), String> {
     with_file_lock(path, || {
         let mut file = gated_fs::open_read(passes, path).map_err(|error| error.to_string())?;
-        read_values(extractor, &mut file, path)
+        read_dated(extractor, &mut file, path)
     })
+}
+
+/// A run item's `before`: the values of `fields`' keys, and, when the year is written and the
+/// file's recording date says more than its year, that whole date under [`RECORDING_DATE`].
+pub fn before_of(values: &TagValues, fields: &[SetField], recorded: &str) -> TagValues {
+    let mut before = pick(values, fields);
+    let recorded = recorded.trim();
+    if fields.iter().any(|field| field.key == "year") && recorded.len() > 4 && year_of(recorded).is_some() {
+        before.insert(RECORDING_DATE.to_string(), Value::String(recorded.to_string()));
+    }
+    before
+}
+
+/// A put back's year field writes the whole recording date `before` kept for that year.
+pub fn restore_recording_date(fields: &mut [SetField], before: &Map<String, Value>) {
+    let Some(Value::String(date)) = before.get(RECORDING_DATE) else {
+        return;
+    };
+    for field in fields.iter_mut().filter(|field| field.key == "year") {
+        if let SetValue::Number(year) = field.value
+            && year > 0
+            && year_of(date) == Some(year)
+        {
+            field.value = SetValue::Text(Some(date.trim().to_string()));
+        }
+    }
 }
 
 /// The values of `fields`' keys only, for a run's `before` and `after`.

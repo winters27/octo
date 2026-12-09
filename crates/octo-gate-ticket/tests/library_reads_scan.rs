@@ -84,6 +84,11 @@ const FORMS: &[Form] = &[
                 "*",
                 "the tag writer reads under its own exclusive side",
             ),
+            (
+                "services/manage/copies.rs",
+                "format_and_size",
+                "the copy check holds the pool file and the copy with hold_paths for the whole compare",
+            ),
         ],
     },
     Form {

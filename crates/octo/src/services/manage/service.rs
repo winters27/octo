@@ -2,8 +2,8 @@
 //! Manage timer reads (settable in tests).
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use octo_core::settings::SettingsStore;
@@ -13,10 +13,12 @@ use tokio_util::sync::CancellationToken;
 use super::counts::CountCache;
 use super::errors::{ManageError, octo_code, words};
 use super::run_store;
+use super::runs::{EngineParts, RunEngine};
 use super::selection::{Selection, read_rules};
 use super::stage::{StageAck, StagePart, StageStore, Staged};
 use crate::services::accounts::{AccountService, Principal};
 use crate::services::family::pool::FamilyPool;
+use crate::services::library::LibraryActionJournal;
 use crate::services::library::own_library_api::LibraryStore;
 use crate::services::own_library::service::OwnLibraryService;
 use crate::services::user_data::UserDataService;
@@ -115,6 +117,10 @@ pub struct ManageService {
     pub(crate) parts: ManageParts,
     pub(crate) stages: StageStore,
     pub(crate) counts: CountCache,
+    pub(crate) engine: Arc<RunEngine>,
+    /// The app actions' history and the history keys the apps' Trash list shows (`app_trash`),
+    /// handed over once at start.
+    pub(crate) action_history: OnceLock<(Arc<LibraryActionJournal>, super::app_trash::ShownTrash)>,
 }
 
 impl ManageService {
@@ -122,6 +128,8 @@ impl ManageService {
         Arc::new(Self {
             stages: StageStore::new(Arc::clone(&parts.clock)),
             counts: CountCache::new(),
+            engine: RunEngine::new(EngineParts::live(&parts)),
+            action_history: OnceLock::new(),
             parts,
         })
     }
@@ -202,4 +210,45 @@ pub async fn manage_admin(accounts: &AccountService, principal: &Principal) -> R
     } else {
         Err(ManageError::not_admin())
     }
+}
+
+/// A run a stop interrupted, as Needs attention lists it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunSummary {
+    pub run_id: String,
+    pub label: String,
+    pub started_by: String,
+    pub created_at: i64,
+    /// Files the run finished, failed or skipped.
+    pub done: u64,
+    pub total: u64,
+}
+
+/// A file a run could not finish because it changed outside Octo during the edit.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileSummary {
+    pub run_id: String,
+    /// The run item; `manageUndo`'s `item` and the run view name it.
+    pub pk: i64,
+    pub song_id: Option<String>,
+    pub title: String,
+    pub artist: String,
+    pub at: i64,
+}
+
+/// A song a Manage remove run moved to its library's trash.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrashedSong {
+    /// The run item; Put back posts `manageUndo` with `run` and this as `item`.
+    pub pk: i64,
+    pub run: String,
+    pub song_id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub removed_at: i64,
+    pub removed_by: String,
 }
