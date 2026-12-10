@@ -627,14 +627,17 @@ pub fn gate_failure(error: GatedFsError) -> Result<FileOutcome, GatedFsError> {
 }
 
 /// The end of a tag write whose commit answered `error`. A file that was written while the library
-/// did not take the change yet is done, and keeps the edit's `before` and `after` for Undo. `short`
-/// is why the memory guard refused, if it did; `stopped` whether the run's stop fired.
+/// did not take the change yet is done, and keeps the edit's `before` and, as `after`, what
+/// `read_back` reads from the file now, or `setting` when it can't be read, so Undo compares with
+/// the values the writer saved. `short` is why the memory guard refused, if it did; `stopped`
+/// whether the run's stop fired.
 pub fn commit_end(
     error: CommitError,
     short: Option<MemShort>,
     stopped: bool,
     before: Value,
-    after: Value,
+    setting: Value,
+    read_back: impl FnOnce() -> Option<Value>,
 ) -> Result<FileOutcome, GatedFsError> {
     let error = match error {
         CommitError::Gate(gate) => return gate_failure(gate),
@@ -642,7 +645,7 @@ pub fn commit_end(
             return Ok(FileOutcome::Done {
                 changed: true,
                 before: Some(before),
-                after: Some(after),
+                after: Some(read_back().unwrap_or(setting)),
                 message: Some(saved.to_string()),
                 trash: None,
             });
@@ -1238,6 +1241,11 @@ impl Blocking {
                 },
             )
         };
+        let read_after = || {
+            tag_write::read_back(passes, &*self.extractor, abs)
+                .ok()
+                .map(|values| to_value(&tag_write::pick(&values, &fields)))
+        };
         match committed {
             Ok(Committed::Unchanged) => Ok(FileOutcome::Done {
                 changed: false,
@@ -1252,9 +1260,7 @@ impl Blocking {
                 } else {
                     None
                 };
-                let after = tag_write::read_back(passes, &*self.extractor, abs)
-                    .map(|values| to_value(&tag_write::pick(&values, &fields)))
-                    .unwrap_or(setting);
+                let after = read_after().unwrap_or(setting);
                 Ok(FileOutcome::Done {
                     changed: true,
                     before: Some(before),
@@ -1263,7 +1269,14 @@ impl Blocking {
                     trash: None,
                 })
             }
-            Err(error) => commit_end(error, guard.short(), task.stop.is_cancelled(), before, setting),
+            Err(error) => commit_end(
+                error,
+                guard.short(),
+                task.stop.is_cancelled(),
+                before,
+                setting,
+                read_after,
+            ),
         }
     }
 

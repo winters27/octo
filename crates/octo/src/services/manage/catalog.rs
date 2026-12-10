@@ -156,7 +156,8 @@ impl ManageService {
             accounts: &self.parts.accounts,
         };
         let now_ms = self.now_ms();
-        let playlists = bind_playlists(ctx, &viewer.user, &rules, None, now_ms).await?;
+        let playlists =
+            bind_playlists(ctx, &viewer.user, &rules, None, viewer.scope.libs.as_deref(), now_ms).await?;
         let compiled = Arc::new(compile(&CompileInput {
             kind: ask.kind,
             rules: &rules,

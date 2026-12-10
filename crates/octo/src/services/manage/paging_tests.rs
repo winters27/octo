@@ -735,7 +735,7 @@ async fn the_count_cache_moves_with_what_the_count_reads() {
         .await
         .expect("playlist");
     let listed_rules = listed_rules(&playlist.id);
-    let bindings = paging::bind_playlists(ctx, OWNER, &listed_rules, None, NOW_MS)
+    let bindings = paging::bind_playlists(ctx, OWNER, &listed_rules, None, None, NOW_MS)
         .await
         .expect("binds");
     let listed =

@@ -873,3 +873,61 @@ async fn a_smart_playlist_a_rule_names_holds_the_songs_its_owner_sees() {
         "the rule sees exactly the songs the playlist shows"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_public_smart_playlist_a_rule_names_holds_what_it_shows_the_viewer() {
+    let lib = TestLib::new().await;
+    lib.add_account("amy", &[1, 2]).await;
+    lib.add_account("sam", &[1]).await;
+    lib.add_songs(vec![
+        TestSong::new("n1", "Alpha"),
+        TestSong {
+            lib: 2,
+            ..TestSong::new("n2", "Bravo")
+        },
+        TestSong::new("n3", "Charlie"),
+        TestSong {
+            lib: 2,
+            ..TestSong::new("n4", "Delta")
+        },
+        TestSong::new("n5", "Echo"),
+    ])
+    .await;
+    let inner_rules = rules(json!({"rules": [], "limit": 2}));
+    let inner = lib
+        .user_data
+        .create_smart_playlist_rules("amy", "First two", "", true, &inner_rules)
+        .await
+        .expect("amy's playlist");
+    let seen: &[i64] = &[1];
+    let as_sam = SmartRead {
+        library: &lib.library,
+        user_data: &lib.user_data,
+        accounts: &lib.accounts,
+        owner: "amy",
+        viewer_libs: Some(seen),
+        clean_only: false,
+        unrated_is_explicit: false,
+        now_ms: NOW_MS,
+    };
+    let shown = matching_ids(&as_sam, &inner_rules, Some(&inner.id))
+        .await
+        .expect("the playlist reads");
+    assert_eq!(shown, ids(&["n1", "n3"]), "sam sees amy's playlist in library 1 only");
+    let sams_own = SmartRead {
+        owner: "sam",
+        ..as_sam
+    };
+    let mut held = matching_ids(
+        &sams_own,
+        &rules(one("playlist", "inplaylist", json!(inner.id))),
+        None,
+    )
+    .await
+    .expect("binds");
+    held.sort();
+    assert_eq!(
+        held, shown,
+        "the rule sees exactly the songs the playlist shows sam"
+    );
+}

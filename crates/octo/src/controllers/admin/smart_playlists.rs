@@ -133,7 +133,7 @@ async fn check_bound(
         user_data: &state.user_data,
         accounts: &state.accounts,
     };
-    match bind_playlists(ctx, owner, rules, self_id, SystemClock.now_ms()).await {
+    match bind_playlists(ctx, owner, rules, self_id, None, SystemClock.now_ms()).await {
         Ok(_) => Ok(()),
         Err(error) => Err(manage_error(&ManageError::from(error))),
     }

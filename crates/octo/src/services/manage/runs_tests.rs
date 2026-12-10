@@ -262,6 +262,7 @@ impl FakeIo {
                 false,
                 before,
                 after,
+                || None,
             )
             .expect("a written file has an end");
         }
@@ -1990,7 +1991,7 @@ async fn a_full_queue_refuses_another_change() {
 #[test]
 fn a_commit_error_becomes_the_words_a_person_reads() {
     let end = |error: CommitError, short: Option<MemShort>, stopped: bool| {
-        commit_end(error, short, stopped, Value::Null, Value::Null)
+        commit_end(error, short, stopped, Value::Null, Value::Null, || None)
     };
     let read_only = std::io::Error::from_raw_os_error(30);
     assert!(matches!(
@@ -2036,13 +2037,34 @@ fn a_file_saved_before_the_library_took_the_change_is_done() {
         trash: None,
     });
     let end = |short: Option<MemShort>, stopped: bool| {
-        commit_end(saved(), short, stopped, json!({"album": "Alpha"}), json!({"album": "Beta"})).ok()
+        commit_end(
+            saved(),
+            short,
+            stopped,
+            json!({"album": "Alpha"}),
+            json!({"album": "Beta"}),
+            || None,
+        )
+        .ok()
     };
     assert_eq!(end(None, false), done, "the file holds the change, and the run keeps its values");
     assert_eq!(
         end(Some(MemShort::NoRoom), true),
         done,
         "a stop or a memory refusal after the write does not undo it"
+    );
+    assert_eq!(
+        commit_end(
+            saved(),
+            None,
+            false,
+            json!({"album": "Alpha"}),
+            json!({"album": " Beta "}),
+            || Some(json!({"album": "Beta"})),
+        )
+        .ok(),
+        done,
+        "the run keeps the value as the writer saved it, so a later Undo finds it unchanged"
     );
 }
 

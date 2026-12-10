@@ -103,7 +103,7 @@ async fn walk_rules(
         user_data: read.user_data,
         accounts: read.accounts,
     };
-    let playlists = bind_playlists(ctx, read.owner, rules, self_id, read.now_ms).await?;
+    let playlists = bind_playlists(ctx, read.owner, rules, self_id, read.viewer_libs, read.now_ms).await?;
     let sort = if rules.sort.is_empty() {
         vec![SortKey {
             field: Field::Title,
@@ -290,7 +290,15 @@ impl ManageService {
                 if save.rules.uses_playlists().iter().any(|used| used == id) {
                     return Err(ManageError::new(10, octo_code::RULES_INVALID, USES_ITSELF));
                 }
-                bind_playlists(ctx, &playlist.owner, &save.rules, Some(id), now_ms).await?;
+                bind_playlists(
+                    ctx,
+                    &playlist.owner,
+                    &save.rules,
+                    Some(id),
+                    viewer.scope.libs.as_deref(),
+                    now_ms,
+                )
+                .await?;
                 user_data
                     .update_smart_playlist_rules(id, save.name, save.comment, save.public, Some(&save.rules))
                     .await?
@@ -301,7 +309,7 @@ impl ManageService {
                     .map(|name| name.trim().to_string())
                     .filter(|name| !name.is_empty())
                     .ok_or_else(ManageError::missing)?;
-                bind_playlists(ctx, &viewer.user, &save.rules, None, now_ms).await?;
+                bind_playlists(ctx, &viewer.user, &save.rules, None, viewer.scope.libs.as_deref(), now_ms).await?;
                 user_data
                     .create_smart_playlist_rules(
                         &viewer.user,

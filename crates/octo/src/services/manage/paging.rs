@@ -1025,13 +1025,16 @@ fn lookup_ids(
 
 /// The songs of each playlist `rules` names, for `owner`. A playlist must be the owner's or
 /// public. A manual one binds its entries (outside entries as their bound songs, old ids as
-/// the songs they moved to); a smart one binds its own songs as its owner sees them, and may
-/// itself name only manual playlists. A playlist naming itself is refused.
+/// the songs they moved to); a smart one binds its own songs as its owner sees them, in the
+/// libraries the viewer sees too (`viewer_libs`, None for every library), so it holds what it
+/// shows the viewer, and may itself name only manual playlists. A playlist naming itself is
+/// refused.
 pub async fn bind_playlists(
     ctx: ListCtx<'_>,
     owner: &str,
     rules: &Rules,
     self_id: Option<&str>,
+    viewer_libs: Option<&[i64]>,
     now_ms: i64,
 ) -> Result<PlaylistBindings, ListError> {
     let mut bindings = PlaylistBindings::default();
@@ -1053,7 +1056,7 @@ pub async fn bind_playlists(
                     let songs = manual_ids(ctx, &inner_id).await?;
                     inner_bindings.manual.insert(inner_id, songs);
                 }
-                let songs = evaluate(ctx, &playlist.owner, &inner, &inner_bindings, now_ms).await?;
+                let songs = evaluate_in(ctx, &playlist.owner, &inner, &inner_bindings, viewer_libs, now_ms).await?;
                 bindings.smart.insert(id, songs);
             }
         }
@@ -1122,7 +1125,22 @@ pub async fn evaluate(
     bindings: &PlaylistBindings,
     now_ms: i64,
 ) -> Result<Vec<String>, ListError> {
-    let libs = owner_libs(ctx, owner).await?;
+    evaluate_in(ctx, owner, rules, bindings, None, now_ms).await
+}
+
+async fn evaluate_in(
+    ctx: ListCtx<'_>,
+    owner: &str,
+    rules: &Rules,
+    bindings: &PlaylistBindings,
+    viewer_libs: Option<&[i64]>,
+    now_ms: i64,
+) -> Result<Vec<String>, ListError> {
+    let libs: Vec<i64> = owner_libs(ctx, owner)
+        .await?
+        .into_iter()
+        .filter(|lib| viewer_libs.is_none_or(|seen| seen.contains(lib)))
+        .collect();
     if libs.is_empty() {
         return Ok(Vec::new());
     }
@@ -1172,6 +1190,6 @@ pub async fn smart_playlist_songs(
     self_id: Option<&str>,
     now_ms: i64,
 ) -> Result<Vec<String>, ListError> {
-    let bindings = bind_playlists(ctx, owner, rules, self_id, now_ms).await?;
+    let bindings = bind_playlists(ctx, owner, rules, self_id, None, now_ms).await?;
     evaluate(ctx, owner, rules, &bindings, now_ms).await
 }
