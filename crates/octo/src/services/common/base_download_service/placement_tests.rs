@@ -1110,7 +1110,8 @@ async fn write_sidecars_new_album_folder_in_organized_gets_a_cover_file() {
 
     harness
         .service
-        .write_sidecars(&Song::default(), &placement, Some(&COVER_BYTES));
+        .write_sidecars(&Song::default(), &placement, Some(&COVER_BYTES))
+        .await;
 
     assert!(root.join("A/Album/cover.jpg").is_file());
 }
@@ -1134,7 +1135,8 @@ async fn write_sidecars_existing_album_folder_gets_no_cover_file() {
 
     harness
         .service
-        .write_sidecars(&Song::default(), &placement, Some(&COVER_BYTES));
+        .write_sidecars(&Song::default(), &placement, Some(&COVER_BYTES))
+        .await;
 
     assert!(!album_dir.join("cover.jpg").exists());
 }
@@ -1149,7 +1151,8 @@ async fn write_sidecars_flat_never_gets_a_cover_file() {
 
     harness
         .service
-        .write_sidecars(&Song::default(), &placement, Some(&COVER_BYTES));
+        .write_sidecars(&Song::default(), &placement, Some(&COVER_BYTES))
+        .await;
 
     assert!(!root.join("cover.jpg").exists());
 }
@@ -1170,10 +1173,71 @@ async fn write_sidecars_never_replaces_an_existing_cover() {
 
     harness
         .service
-        .write_sidecars(&Song::default(), &placement, Some(&COVER_BYTES));
+        .write_sidecars(&Song::default(), &placement, Some(&COVER_BYTES))
+        .await;
 
     assert!(!root.join("A/Album/cover.jpg").exists());
     assert_eq!(std::fs::read(&existing).expect("read"), [1, 2, 3]);
+}
+
+#[tokio::test]
+async fn write_sidecars_and_fix_landed_extension_refuse_stale_pass() {
+    use crate::services::gate::check::GateCancel;
+    use crate::services::gate::test_kit::ScriptedChecker;
+
+    let root = Root::new();
+    let harness = root.service(FolderStructure::Organized, vec![]);
+    let checker = Arc::new(ScriptedChecker::new(
+        root.path().to_path_buf(),
+        root.join(".pool-unused"),
+    ));
+    harness.service.gate_parts.gate.set_checker(checker);
+
+    let placement = place(
+        &harness,
+        &song("A", "T"),
+        &requested("A", "T", "Album", Some(1)),
+        &root.landed("x.mp3", &mp3()),
+    )
+    .await;
+
+    let incoming = root.join(".octo-incoming");
+    std::fs::create_dir_all(&incoming).expect("incoming");
+    let misnamed = incoming.join("misnamed.mp3");
+    std::fs::write(&misnamed, flac()).expect("write flac bytes");
+
+    let gate = Arc::clone(&harness.service.gate_parts.gate);
+    let gate_inner = Arc::clone(&gate);
+    let checked = gate
+        .run_root(|mut unlocked| async move {
+            gate_inner
+                .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+                .await
+        })
+        .await;
+    let passes = match checked {
+        crate::services::gate::check::PointOneOutcome::Pass(pass) => pass.into_passes(),
+        other => panic!("expected open pass set, got {other:?}"),
+    };
+    harness
+        .service
+        .gate_parts
+        .gate
+        .bump_epoch_for_tests(Target::MusicRoot);
+
+    harness
+        .service
+        .write_sidecars_with_pass(&passes, &Song::default(), &placement, Some(&COVER_BYTES));
+    assert!(!root.join("A/Album/cover.jpg").exists());
+
+    let misnamed_str = misnamed.to_string_lossy().into_owned();
+    let ext_err = harness
+        .service
+        .fix_landed_extension(&passes, &misnamed_str, "test", "ext-stale")
+        .expect_err("stale pass must abort extension fix");
+    assert!(ext_err.downcast_ref::<GatedFsError>().is_some_and(GatedFsError::is_stale));
+    assert!(misnamed.exists());
+    assert!(!incoming.join("misnamed.flac").exists());
 }
 
 /// The small helpers the placement stands on, at their edges: a root, a bare name, no file.

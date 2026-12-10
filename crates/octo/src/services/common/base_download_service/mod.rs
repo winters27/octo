@@ -3354,7 +3354,8 @@ impl BaseDownloadService {
         Self::ensure_on_disk_with_pass(passes, &landed_path)?;
 
         if !state.extension_checked {
-            let extension_fix = self.fix_landed_extension(&landed_path, external_provider, external_id);
+            let extension_fix =
+                self.fix_landed_extension(passes, &landed_path, external_provider, external_id)?;
             if let Some(fix) = &extension_fix {
                 landed_path = fix.path.clone();
                 state.landed_path = Some(landed_path.clone());
@@ -3609,7 +3610,7 @@ impl BaseDownloadService {
             context.set_placed(&local_path, song);
         }
         if !is_cache {
-            self.write_sidecars(song, &placement, cover.as_deref());
+            self.write_sidecars_with_pass(finish_passes, song, &placement, cover.as_deref());
         }
         if let Some(plan) = song.tag_plan.as_deref_mut() {
             plan.stage_seconds
@@ -5272,12 +5273,15 @@ fn round_trip(value: &DateTime<Utc>) -> String {
     )
 }
 
-/// Sets the file's last access time to now, best-effort.
+/// Sets the file's last access time to now, best-effort, strictly outside gated roots.
 fn touch_access_time(path: &str) {
-    if let Ok(file) = std::fs::File::options().write(true).open(path) {
+    let target = Path::new(path);
+    let _allow = crate::services::gate::UNROOTED.allow(target);
+    let _ = gated_fs::unrooted_sync(target, |p| {
+        let file = std::fs::File::options().write(true).open(p)?;
         let times = std::fs::FileTimes::new().set_accessed(std::time::SystemTime::now());
-        let _ = file.set_times(times);
-    }
+        file.set_times(times)
+    });
 }
 
 /// The extension of the file name: its last dot and what follows, or empty when the name has

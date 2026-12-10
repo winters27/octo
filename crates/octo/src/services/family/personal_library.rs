@@ -83,21 +83,15 @@ impl PersonalLibrary {
         PathBuf::from(self.pool.member_root(user))
     }
 
-    /// Makes the member's folder (group writable, so Navidrome can read it whatever user it
-    /// runs as) and answers its path.
-    pub fn ensure_folder(&self, user: &str) -> io::Result<PathBuf> {
-        let folder = self.folder_of(user);
-        if !folder.is_dir() {
-            let mut builder = std::fs::DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o775);
-            }
-            builder.create(&folder)?;
-            info!("FAMILY made {}", folder.display());
-        }
+    /// Makes the member's folder through the placement gate and answers its path.
+    pub async fn ensure_folder(&self, user: &str) -> io::Result<PathBuf> {
+        let folder = self
+            .pool
+            .ensure_member_folder(user)
+            .await
+            .map(PathBuf::from)
+            .map_err(io::Error::other)?;
+        info!("FAMILY ensured {}", folder.display());
         Ok(folder)
     }
 
@@ -237,7 +231,7 @@ mod tests {
     async fn folders_and_destinations() {
         let world = World::new(None);
         let library = personal(&world);
-        let folder = library.ensure_folder("alex").expect("made");
+        let folder = library.ensure_folder("alex").await.expect("made");
         assert!(folder.is_dir());
         assert_eq!(folder, PathBuf::from(format!("{}/alex", world.members())));
         let destination = library.destination("ALEX").expect("a member");

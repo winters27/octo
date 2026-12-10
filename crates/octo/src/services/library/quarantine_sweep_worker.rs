@@ -3,6 +3,7 @@
 //! members' folder's, two minutes after start and then hourly.
 
 use std::future::Future;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,9 +12,12 @@ use futures::future::BoxFuture;
 use octo_core::settings::SettingsStore;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::{LibraryActionJournal, LibraryActionQuarantine, MissingRows, Swept};
+use crate::services::gate::{
+    Exit, GateCancel, GatedFsError, LoopOutcome, PlacementGate, Target, TargetSet, gated_fs,
+};
 
 /// How long after start the first sweep waits, so it never runs beside start-up's own disk work.
 pub const START_DELAY: Duration = Duration::from_secs(2 * 60);
@@ -70,6 +74,7 @@ pub struct QuarantineSweepParts {
     pub missing_rows: Arc<MissingRows>,
     pub settings: Arc<SettingsStore>,
     pub roots: TrashRootsFn,
+    pub placement_gate: Arc<PlacementGate>,
 }
 
 /// Empties the trash by its retention setting. It is the only caller of the retention sweep, so
@@ -81,6 +86,7 @@ pub struct QuarantineSweepWorker {
     missing_rows: Arc<MissingRows>,
     settings: Arc<SettingsStore>,
     roots: TrashRootsFn,
+    placement_gate: Arc<PlacementGate>,
     after_sweep: Option<AfterSweep>,
     start_delay: Duration,
     every: Duration,
@@ -102,6 +108,7 @@ impl QuarantineSweepWorker {
             missing_rows: parts.missing_rows,
             settings: parts.settings,
             roots: parts.roots,
+            placement_gate: parts.placement_gate,
             after_sweep: None,
             start_delay: START_DELAY,
             every: EVERY,
@@ -210,24 +217,79 @@ impl QuarantineSweepWorker {
 
         let mut report = TickReport::default();
         for (root, is_music) in sweeps {
+            if root.is_empty() {
+                continue;
+            }
+            let target = if is_music {
+                Target::MusicRoot
+            } else {
+                self.placement_gate
+                    .root_of(Path::new(&root))
+                    .unwrap_or(Target::Pool)
+            };
+            let targets = TargetSet::single(target);
+            let gate = Arc::clone(&self.placement_gate);
+            let gate_inner = Arc::clone(&gate);
             let quarantine = Arc::clone(&self.quarantine);
             let journal = Arc::clone(&self.journal);
             let at = root.clone();
-            let swept = tokio::task::spawn_blocking(move || {
-                let swept = match reach {
-                    Reach::ByAge => quarantine.sweep_gone_at(&at, Utc::now()),
-                    Reach::Everything => quarantine.sweep_all(&at),
-                };
-                if is_music {
-                    quarantine.fill_index(&at, &journal);
+            let outcome = gate
+                .run_root(|mut unlocked| async move {
+                    gate_inner
+                        .outer_loop(
+                            &mut unlocked,
+                            targets,
+                            &GateCancel::none(),
+                            &mut (),
+                            |_locks, passes, ()| {
+                                let child = passes.for_child();
+                                let quarantine = Arc::clone(&quarantine);
+                                let journal = Arc::clone(&journal);
+                                let at = at.clone();
+                                Box::pin(async move {
+                                    let swept = gated_fs::run_blocking(move || {
+                                        let swept = match reach {
+                                            Reach::ByAge => {
+                                                quarantine.sweep_gone_at_with_pass(&child, &at, Utc::now())?
+                                            }
+                                            Reach::Everything => quarantine.sweep_all_with_pass(&child, &at)?,
+                                        };
+                                        if is_music {
+                                            quarantine.fill_index(&at, &journal);
+                                        }
+                                        Ok::<_, GatedFsError>(swept)
+                                    })
+                                    .await
+                                    .map_err(Exit::from)?;
+                                    Ok(swept)
+                                })
+                            },
+                        )
+                        .await
+                })
+                .await;
+            let swept = match outcome {
+                LoopOutcome::Done(swept) => swept,
+                LoopOutcome::GateClosed(wait) => {
+                    if !is_music && !self.settings.current().family.enabled {
+                        debug!(
+                            "Trash: skipped members folder {root} while gate is closed ({})",
+                            wait.line
+                        );
+                        Swept::default()
+                    } else {
+                        Swept {
+                            failed: vec![format!("could not sweep the trash of {root} ({})", wait.line)],
+                            ..Swept::default()
+                        }
+                    }
                 }
-                swept
-            })
-            .await
-            .unwrap_or_else(|e| Swept {
-                failed: vec![format!("could not sweep the trash of {root} ({e})")],
-                ..Swept::default()
-            });
+                LoopOutcome::JudgedError(err) => Swept {
+                    failed: vec![format!("could not sweep the trash of {root} ({err})")],
+                    ..Swept::default()
+                },
+                LoopOutcome::GateCancelled | LoopOutcome::TakenBack => Swept::default(),
+            };
             for line in &swept.failed {
                 warn!("Trash: {line}");
             }

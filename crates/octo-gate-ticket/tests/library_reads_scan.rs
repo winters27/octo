@@ -300,21 +300,6 @@ const FORMS: &[Form] = &[
             ),
             (
                 "services/family/pool.rs",
-                "carry_companions_with_pass",
-                COMPANIONS,
-            ),
-            (
-                "services/family/pool.rs",
-                "copy_with_companions_with_pass",
-                COMPANIONS,
-            ),
-            (
-                "services/family/pool.rs",
-                "PoolMove::move_in_pool_with_pass",
-                "a folder's covers",
-            ),
-            (
-                "services/family/pool.rs",
                 "copy_file_with_pass",
                 "its one caller holds the source's lock; the copy_file_with_pass( form checks that call",
             ),
@@ -339,6 +324,27 @@ const FORMS: &[Form] = &[
                 PREFETCHED,
             ),
             ("services/prefetch/store.rs", "move_file_with_pass", PREFETCHED),
+        ],
+    },
+    Form {
+        label: "gated_fs::copy_atomic(",
+        shape: Shape::Call(&[&["gated_fs", "copy_atomic"]]),
+        allowed: &[
+            (
+                "services/family/pool.rs",
+                "carry_companions_with_pass",
+                COMPANIONS,
+            ),
+            (
+                "services/family/pool.rs",
+                "copy_with_companions_with_pass",
+                COMPANIONS,
+            ),
+            (
+                "services/family/pool.rs",
+                "PoolMove::move_in_pool_with_pass",
+                "a folder's covers",
+            ),
             (
                 "services/library/tidy/worker.rs",
                 "copy_cover",
@@ -361,7 +367,7 @@ const USE_FORMS: &[(&str, &[&str])] = &[
         &["read_lyrics", "read_facts", "read_album", "read_identity", "*"],
     ),
     ("lofty", &["read_from_path", "read_from"]),
-    ("gated_fs", &["copy", "*"]),
+    ("gated_fs", &["copy", "copy_atomic", "*"]),
 ];
 
 /// Same list as `gated_ops_scan.rs`: files that are test-only by name.
@@ -1395,7 +1401,7 @@ fn judging_skips_test_modules_reports_raw_reads_and_names_stale_entries() {
     );
     assert!(
         judged.stale.contains(
-            &"  services/family/pool.rs in carry_companions_with_pass: gated_fs::copy(".to_string()
+            &"  services/family/pool.rs in carry_companions_with_pass: gated_fs::copy_atomic(".to_string()
         )
     );
 }

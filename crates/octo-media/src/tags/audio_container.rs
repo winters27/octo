@@ -127,27 +127,52 @@ fn change_extension(path: &str, extension: &str) -> String {
     }
 }
 
-/// Renames a file whose extension names another format than its bytes, before anything tags
-/// it. None when the name is already right, the format is unknown, or the file is not named as
-/// music at all. A file already at the new name is never overwritten.
-pub fn fix_extension(path: &str) -> std::io::Result<Option<ExtensionFix>> {
+/// What a file's bytes say its extension should be, before any rename runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedExtensionFix {
+    pub from: String,
+    pub to: &'static str,
+    pub format: &'static str,
+}
+
+/// Reads `file`'s header bytes and reports whether `path`'s extension names another format than
+/// its contents. Returns `None` when the name is already right, the format is unknown, or the
+/// file is not named as music.
+pub fn plan_extension_fix_from_file(path: &str, file: &mut File) -> Option<PlannedExtensionFix> {
     let current = get_extension(path);
     if !known(current) {
-        return Ok(None);
+        return None;
     }
-    let Some(kind) = detect_kind(path) else {
-        return Ok(None);
-    };
+    let kind = detect_kind_from_file(file)?;
     if kind.extension.eq_ignore_ascii_case(current)
         || kind
             .aliases
             .iter()
             .any(|alias| alias.eq_ignore_ascii_case(current))
     {
-        return Ok(None);
+        return None;
     }
+    Some(PlannedExtensionFix {
+        from: current.to_ascii_lowercase(),
+        to: kind.extension,
+        format: kind.name,
+    })
+}
 
-    let mut target = change_extension(path, kind.extension);
+/// Reads `path` and reports whether its extension names another format than its contents, without
+/// renaming the file.
+pub fn plan_extension_fix(path: &str) -> Option<PlannedExtensionFix> {
+    let mut file = File::open(PathBuf::from(path)).ok()?;
+    plan_extension_fix_from_file(path, &mut file)
+}
+
+/// Candidate destination path for a planned extension fix: `attempt == 1` replaces the extension
+/// directly, and `attempt >= 2` appends ` ({attempt})` before the new extension.
+pub fn target_path_for_fix(path: &str, plan: &PlannedExtensionFix, attempt: usize) -> String {
+    if attempt <= 1 {
+        return change_extension(path, plan.to);
+    }
+    let current = get_extension(path);
     let file = Path::new(path);
     let directory = file.parent().map(Path::to_path_buf).unwrap_or_default();
     let stem = file
@@ -155,28 +180,42 @@ pub fn fix_extension(path: &str) -> std::io::Result<Option<ExtensionFix>> {
         .map(|name| name.to_string_lossy().into_owned())
         .map(|name| name[..name.len() - current.len()].to_string())
         .unwrap_or_default();
-    let mut n = 2;
+    directory
+        .join(format!("{stem} ({attempt}){}", plan.to))
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Renames a file whose extension names another format than its bytes, before anything tags
+/// it. None when the name is already right, the format is unknown, or the file is not named as
+/// music at all. A file already at the new name is never overwritten.
+pub fn fix_extension(path: &str) -> std::io::Result<Option<ExtensionFix>> {
+    let Some(plan) = plan_extension_fix(path) else {
+        return Ok(None);
+    };
+    let mut attempt = 1usize;
+    let mut target = target_path_for_fix(path, &plan, attempt);
     while Path::new(&target).exists() {
-        target = directory
-            .join(format!("{stem} ({n}){}", kind.extension))
-            .to_string_lossy()
-            .into_owned();
-        n += 1;
+        attempt += 1;
+        target = target_path_for_fix(path, &plan, attempt);
     }
-    // The loop above found a free name, so the rename overwrites nothing.
     std::fs::rename(path, &target)?;
     Ok(Some(ExtensionFix {
-        from: current.to_ascii_lowercase(),
-        to: kind.extension.to_string(),
-        format: kind.name.to_string(),
+        from: plan.from,
+        to: plan.to.to_string(),
+        format: plan.format.to_string(),
         path: target,
     }))
 }
 
 fn detect_kind(path: &str) -> Option<&'static Kind> {
     let mut file = File::open(PathBuf::from(path)).ok()?;
+    detect_kind_from_file(&mut file)
+}
+
+fn detect_kind_from_file(file: &mut File) -> Option<&'static Kind> {
     let length = file.metadata().ok()?.len();
-    let head = read(&mut file, length, 0, 64)?;
+    let head = read(file, length, 0, 64)?;
     if let Some(kind) = magic(&head) {
         return Some(kind);
     }
@@ -187,13 +226,12 @@ fn detect_kind(path: &str) -> Option<&'static Kind> {
         return None;
     }
 
-    // An ID3 tag in front: what follows it says the format. FLACs carry one now and then.
     let size = (u64::from(head[6] & 0x7F) << 21)
         | (u64::from(head[7] & 0x7F) << 14)
         | (u64::from(head[8] & 0x7F) << 7)
         | u64::from(head[9] & 0x7F);
     let end = 10 + size + if head[5] & 0x10 != 0 { 10 } else { 0 };
-    let after = read(&mut file, length, end, FRAME_SEARCH_BYTES)?;
+    let after = read(file, length, end, FRAME_SEARCH_BYTES)?;
     if let Some(behind) = magic(&after) {
         return Some(behind);
     }

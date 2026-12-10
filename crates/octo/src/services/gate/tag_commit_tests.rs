@@ -1877,3 +1877,127 @@ fn the_test_env_keeps_its_journal_in_the_folder_it_is_given() {
         Some("Journaled")
     );
 }
+
+#[test]
+fn corrupt_intent_is_quarantined_without_blocking_other_valid_intents() {
+    let r = rig();
+    let flac = r.music.join("survive.flac");
+    let original = flac_bytes(4096, 2000);
+    std::fs::write(&flac, &original).expect("seed");
+    let (stat, id) = stat_and_id(&r.passes, &flac);
+    let runs = vec![(0u64, 1024u64)];
+    let key = r
+        .journal
+        .begin(&super::tag_journal::TagIntent {
+            tier: Tier::Region,
+            run: "valid-run".into(),
+            path: flac.clone(),
+            dev: id.dev,
+            ino: id.ino,
+            size: stat.size,
+            temp: None,
+            links: vec![],
+            runs: runs.clone(),
+            step: Step::Begun,
+            temp_dev: None,
+            temp_ino: None,
+        })
+        .expect("begin valid intent");
+    r.journal
+        .write_backup(key, "region", &mut &original[..runs[0].1 as usize])
+        .expect("write backup");
+    r.journal.step(key, Step::BackedUp).expect("step");
+
+    let corrupt_path = r.data.join("tag-writes/9999.json");
+    std::fs::write(&corrupt_path, b"{not-valid-json").expect("seed corrupt intent");
+
+    let intents = r.journal.open_intents().expect("open_intents skips corrupt");
+    assert_eq!(intents.len(), 1);
+    assert_eq!(intents[0].0, key);
+    assert!(!corrupt_path.exists());
+    assert!(r.data.join("tag-writes/9999.json.corrupt").is_file());
+
+    let mut torn = original.clone();
+    torn[10..200].fill(0xAA);
+    std::fs::write(&flac, &torn).expect("torn");
+    let env = r
+        .passes
+        .write_hooks()
+        .expect("hooks")
+        .tags
+        .as_deref()
+        .expect("tags env");
+    let recovered = recover(&r.passes, env).expect("recover valid intent");
+    assert_eq!(recovered.settled, 1);
+    assert!(recovered.left.is_empty());
+    assert_eq!(std::fs::read(&flac).expect("read"), original);
+    assert!(r.journal.open_intents().expect("empty after recovery").is_empty());
+}
+
+#[test]
+fn write_backup_is_atomic_and_leaves_no_tmp_files() {
+    struct FailingReader;
+    impl std::io::Read for FailingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("simulated mid-backup failure"))
+        }
+    }
+
+    let r = rig();
+    let flac = r.music.join("backup.flac");
+    std::fs::write(&flac, flac_bytes(4096, 1000)).expect("seed");
+    let (stat, id) = stat_and_id(&r.passes, &flac);
+    let key = r
+        .journal
+        .begin(&super::tag_journal::TagIntent {
+            tier: Tier::Region,
+            run: "backup-run".into(),
+            path: flac,
+            dev: id.dev,
+            ino: id.ino,
+            size: stat.size,
+            temp: None,
+            links: vec![],
+            runs: vec![(0, 64)],
+            step: Step::Begun,
+            temp_dev: None,
+            temp_ino: None,
+        })
+        .expect("begin");
+
+    let err = r
+        .journal
+        .write_backup(key, "region", &mut FailingReader)
+        .expect_err("failing reader must return error");
+    assert!(err.to_string().contains("simulated mid-backup failure"));
+    let run_dir = r.data.join("edit-runs/backup-run");
+    assert!(!run_dir.join(format!("f{key}.region")).exists());
+    let leftover_after_fail: Vec<String> = std::fs::read_dir(&run_dir)
+        .expect("read_dir")
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        leftover_after_fail.is_empty(),
+        "no temp files left on failure: {leftover_after_fail:?}"
+    );
+
+    let payload = b"backup-region-bytes";
+    r.journal
+        .write_backup(key, "region", &mut &payload[..])
+        .expect("write_backup");
+    let mut read_back = Vec::new();
+    std::io::Read::read_to_end(
+        &mut r.journal.read_backup(key, "region").expect("read_backup"),
+        &mut read_back,
+    )
+    .expect("read");
+    assert_eq!(read_back, payload);
+
+    let entries: Vec<String> = std::fs::read_dir(&run_dir)
+        .expect("read_dir")
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec![format!("f{key}.region")]);
+}

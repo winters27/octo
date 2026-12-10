@@ -2790,19 +2790,9 @@ fn restore_with_pass(
     Ok(true)
 }
 
-/// `<path>.octo-tmp` written and moved over the file through `gated_fs`.
+/// Atomically writes `bytes` to `path` through `gated_fs`.
 fn write_beside_with_pass(passes: &PassSet, path: &str, bytes: &[u8]) -> Result<(), GatedFsError> {
-    let temp = format!("{path}.octo-tmp");
-    let made = gated_fs::write(passes, &temp, bytes)?;
-    match gated_fs::rename(passes, &temp, path) {
-        Ok(_) => Ok(()),
-        Err(err) => {
-            if !err.as_root_file().is_some_and(RootFileError::is_lost_disk) {
-                let _ = gated_fs::undo_create(&made);
-            }
-            Err(err)
-        }
-    }
+    gated_fs::write_atomic(passes, path, bytes).map(|_| ())
 }
 
 fn is_gate_abort_err(err: &GatedFsError) -> bool {

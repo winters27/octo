@@ -5223,7 +5223,7 @@ fn carry_companions_with_pass(
             continue;
         }
         let result = if is_cover || copy {
-            gated_fs::copy(passes, companion, &destination).map(|_| ())
+            gated_fs::copy_atomic(passes, companion, &destination).map(|_| ())
         } else {
             move_file_with_pass(passes, staging, Path::new(companion), &destination)
         };
@@ -5368,7 +5368,7 @@ fn copy_with_companions_with_pass(
         if gated_fs::exists(passes, &destination)? {
             continue;
         }
-        match gated_fs::copy(passes, &companion, &destination) {
+        match gated_fs::copy_atomic(passes, &companion, &destination) {
             Ok(_) => {}
             Err(err @ (GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))) => return Err(err),
             Err(err) if is_lost_disk(&err) => return Err(err),
@@ -5702,7 +5702,7 @@ impl PoolMove {
                 let Some(name) = Path::new(cover).file_name() else {
                     continue;
                 };
-                match gated_fs::copy(passes, cover, folder.join(name)) {
+                match gated_fs::copy_atomic(passes, cover, folder.join(name)) {
                     Ok(_) => {}
                     Err(err @ (GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))) => return Err(err),
                     Err(err) if is_lost_disk(&err) => return Err(err),

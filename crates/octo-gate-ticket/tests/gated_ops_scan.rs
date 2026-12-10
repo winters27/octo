@@ -322,11 +322,6 @@ const ALLOWED_SCOPED_FUNCTIONS: &[(&str, &str, Reach)] = &[
     ),
     (
         "services/library/library_action_quarantine.rs",
-        "LibraryActionQuarantine::sweep_folder",
-        Reach::MusicTrash,
-    ),
-    (
-        "services/library/library_action_quarantine.rs",
         "LibraryActionQuarantine::write_note_at",
         Reach::MusicTrash,
     ),
@@ -349,6 +344,11 @@ const ALLOWED_SCOPED_FUNCTIONS: &[(&str, &str, Reach)] = &[
     (
         "services/family/members_place.rs",
         "check_writable_standalone_pool",
+        Reach::NotMusicRoot,
+    ),
+    (
+        "services/family/pool.rs",
+        "make_dirs",
         Reach::NotMusicRoot,
     ),
     (
@@ -480,6 +480,8 @@ impl FsImports {
                 self.names.insert(local.to_string(), "fs_file".to_string());
             } else if orig == "OpenOptions" {
                 self.names.insert(local.to_string(), "open_options".to_string());
+            } else if orig == "DirBuilder" {
+                self.names.insert(local.to_string(), "dir_builder".to_string());
             }
         }
     }
@@ -515,9 +517,18 @@ fn classify_fs_call_path(path: &SynPath, imports: &FsImports) -> Option<String> 
         {
             return Some(format!("{prefix}::{last}"));
         }
+        if matches!(prefix.as_str(), "std::fs::DirBuilder" | "tokio::fs::DirBuilder") && last == "new" {
+            return Some(format!("{prefix}::{last}"));
+        }
+        if segs.len() == 3
+            && imports.names.get(&segs[0]).map(String::as_str) == Some("fs_mod")
+            && segs[1] == "DirBuilder"
+            && last == "new"
+        {
+            return Some(format!("{}::DirBuilder::{last}", segs[0]));
+        }
     }
 
-    // Two-segment `<alias>::<op>` such as `fs::rename` or `File::create`.
     if segs.len() == 2 {
         let head = &segs[0];
         if let Some(kind) = imports.names.get(head) {
@@ -525,6 +536,9 @@ fn classify_fs_call_path(path: &SynPath, imports: &FsImports) -> Option<String> 
                 return Some(format!("{head}::{last}"));
             }
             if kind == "fs_file" && matches!(last, "create" | "create_new") {
+                return Some(format!("{head}::{last}"));
+            }
+            if kind == "dir_builder" && last == "new" {
                 return Some(format!("{head}::{last}"));
             }
         }
@@ -546,15 +560,35 @@ fn is_open_options_root(expr: &Expr, imports: &FsImports) -> bool {
         Expr::Call(call) => {
             if let Expr::Path(ep) = &*call.func {
                 let segs: Vec<String> = ep.path.segments.iter().map(|s| s.ident.to_string()).collect();
-                if segs.last().map(String::as_str) != Some("new") {
-                    return false;
+                let last = segs.last().map(String::as_str);
+                if last == Some("new") {
+                    if segs.len() >= 2 && segs[segs.len() - 2] == "OpenOptions" {
+                        return true;
+                    }
+                    if segs.len() == 2
+                        && imports.names.get(&segs[0]).map(String::as_str) == Some("open_options")
+                    {
+                        return true;
+                    }
                 }
-                if segs.len() >= 2 && segs[segs.len() - 2] == "OpenOptions" {
-                    return true;
-                }
-                if segs.len() == 2 && imports.names.get(&segs[0]).map(String::as_str) == Some("open_options")
-                {
-                    return true;
+                if last == Some("options") {
+                    if segs.len() >= 3 {
+                        let prefix = segs[..segs.len() - 1].join("::");
+                        if matches!(prefix.as_str(), "std::fs::File" | "tokio::fs::File") {
+                            return true;
+                        }
+                    }
+                    if segs.len() == 3
+                        && imports.names.get(&segs[0]).map(String::as_str) == Some("fs_mod")
+                        && segs[1] == "File"
+                    {
+                        return true;
+                    }
+                    if segs.len() == 2
+                        && imports.names.get(&segs[0]).map(String::as_str) == Some("fs_file")
+                    {
+                        return true;
+                    }
                 }
             }
             false
@@ -1016,6 +1050,38 @@ fn gated_ops_scan_rejects_every_forbidden_mutation_and_ignores_prose() {
             "use std::fs::OpenOptions;\nfn f() { let _ = OpenOptions::new().create(true).write(true).open(\"a\"); }",
         ),
         (
+            "raw_file_options_write",
+            "fn f() { let _ = std::fs::File::options().write(true).open(\"a\"); }",
+        ),
+        (
+            "imported_file_options_create",
+            "use std::fs::File;\nfn f() { let _ = File::options().create(true).write(true).open(\"a\"); }",
+        ),
+        (
+            "fs_alias_file_options_append",
+            "use std::fs;\nfn f() { let _ = fs::File::options().append(true).open(\"a\"); }",
+        ),
+        (
+            "tokio_file_options_write",
+            "async fn f() { let _ = tokio::fs::File::options().write(true).open(\"a\").await; }",
+        ),
+        (
+            "raw_dir_builder_new",
+            "fn f() { let mut b = std::fs::DirBuilder::new(); let _ = b.create(\"a\"); }",
+        ),
+        (
+            "imported_dir_builder_new",
+            "use std::fs::DirBuilder;\nfn f() { let _ = DirBuilder::new().create(\"a\"); }",
+        ),
+        (
+            "fs_alias_dir_builder_new",
+            "use std::fs;\nfn f() { let _ = fs::DirBuilder::new().create(\"a\"); }",
+        ),
+        (
+            "tokio_dir_builder_new",
+            "async fn f() { let _ = tokio::fs::DirBuilder::new().create(\"a\").await; }",
+        ),
+        (
             "raw_unix_symlink",
             "fn f() { let _ = std::os::unix::fs::symlink(\"a\", \"b\"); }",
         ),
@@ -1196,6 +1262,7 @@ fn the_scoped_allowlist_names_no_music_root_writer_in_octo_mode() {
     for removed in [
         "LibraryActionQuarantine::try_move",
         "LibraryActionQuarantine::restore",
+        "LibraryActionQuarantine::sweep_folder",
         "rename_new",
         "copy_new",
         "LyricsSidecarWriter::restore",

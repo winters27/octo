@@ -3970,7 +3970,7 @@ fn copy_cover(
         }
         *journaled = true;
     }
-    match gated_fs::copy(passes, Path::new(&copy.from), to) {
+    match gated_fs::copy_atomic(passes, Path::new(&copy.from), to) {
         Ok(_) => MoveOutcome::Done(Outcome::Done),
         Err(err) => MoveOutcome::Gated {
             err,

@@ -1452,7 +1452,7 @@ impl LyricsSidecarWriter {
         }
         let res = match &entry.before {
             None => gated_fs::remove_file(passes, path),
-            Some(before) => gated_fs::write(passes, path, before.as_bytes()).map(|_| ()),
+            Some(before) => gated_fs::write_atomic(passes, path, before.as_bytes()).map(|_| ()),
         };
         match res {
             Ok(()) => Ok(true),
@@ -1489,7 +1489,7 @@ impl LyricsSidecarWriter {
             let text = found.plain.as_deref().unwrap_or("").replace("\r\n", "\n");
             (with_suffix(stem, ".txt"), format!("{}\n", text.trim()))
         };
-        gated_fs::write(passes, &target, content.as_bytes()).map(|_| ())
+        gated_fs::write_atomic(passes, &target, content.as_bytes()).map(|_| ())
     }
 
     /// Whether Octo may write inside the song: the tags hold no lyrics, or Octo's.

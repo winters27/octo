@@ -1829,7 +1829,8 @@ async fn custom_album_folder_writes_cover() {
         .await;
     rig.harness
         .service
-        .write_sidecars(&Song::default(), &placed, Some(&COVER));
+        .write_sidecars(&Song::default(), &placed, Some(&COVER))
+        .await;
     assert!(rig.at("Daft Punk - Discovery/cover.jpg").is_file());
 }
 
@@ -1842,7 +1843,8 @@ async fn custom_without_album_folder_writes_none() {
     assert_eq!(placed.album_folder, None);
     rig.harness
         .service
-        .write_sidecars(&Song::default(), &placed, Some(&COVER));
+        .write_sidecars(&Song::default(), &placed, Some(&COVER))
+        .await;
     assert!(!rig.at("Daft Punk/cover.jpg").exists());
 }
 
@@ -1859,7 +1861,8 @@ async fn disc_layout_writes_one_cover_in_the_album_folder() {
             .await;
         rig.harness
             .service
-            .write_sidecars(&Song::default(), &placed, Some(&COVER));
+            .write_sidecars(&Song::default(), &placed, Some(&COVER))
+            .await;
     }
     assert!(rig.at("Pink Floyd/The Wall/cover.jpg").is_file());
     assert!(

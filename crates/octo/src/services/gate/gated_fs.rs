@@ -2853,26 +2853,54 @@ pub fn persist<A: GateAccess + ?Sized>(
     Ok(made)
 }
 
-/// Writes `contents` to `<path>.tmp`, syncs it to disk, renames it onto `path` through the
-/// pass's handle, and best-effort syncs the parent directory.
+static ATOMIC_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const ATOMIC_TEMP_ATTEMPTS: usize = 8;
+
+fn unique_atomic_temp_path(target_path: &Path) -> PathBuf {
+    let pid = std::process::id();
+    let seq = ATOMIC_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_os = target_path.as_os_str().to_os_string();
+    tmp_os.push(format!(".octo-tmp-{pid}-{seq}"));
+    PathBuf::from(tmp_os)
+}
+
+fn open_unique_atomic_temp<A: GateAccess + ?Sized>(
+    access: &A,
+    target_path: &Path,
+    op_name: &'static str,
+) -> Result<(MadeLocation, fs::File), GatedFsError> {
+    let ops = access.file_ops();
+    let mut last_err = None;
+    for _ in 0..ATOMIC_TEMP_ATTEMPTS {
+        let tmp_path = unique_atomic_temp_path(target_path);
+        let tmp_loc = resolve_location(access, &tmp_path)?;
+        match ops.open_at(tmp_loc.as_op_path(), OpenMode::CreateNew) {
+            Ok(file) => return Ok((tmp_loc, file)),
+            Err(err) if err.errno == OsErrno::Exist => {
+                last_err = Some((tmp_loc, err));
+            }
+            Err(err) => return Err(tmp_loc.map_err(op_name, err)),
+        }
+    }
+    let (tmp_loc, err) = last_err.expect("at least one attempt ran");
+    Err(tmp_loc.map_err(op_name, err))
+}
+
+/// Writes `contents` to a unique temporary file beside `path`, syncs it to disk, renames it onto
+/// `path` through the pass's handle, and best-effort syncs the parent directory.
 pub fn write_atomic<A: GateAccess + ?Sized>(
     access: &A,
     path: impl AsRef<Path>,
     contents: &[u8],
 ) -> Result<Made, GatedFsError> {
     let target_path = path.as_ref();
-    let mut tmp_os = target_path.as_os_str().to_os_string();
-    tmp_os.push(".tmp");
-    let tmp_path = PathBuf::from(tmp_os);
-
-    let tmp_loc = resolve_location(access, &tmp_path)?;
     let dst_loc = resolve_location(access, target_path)?;
     let ops = access.file_ops();
+    let (tmp_loc, mut file) = open_unique_atomic_temp(access, &dst_loc.full_path(), "write_atomic_open")?;
 
-    let mut file = ops
-        .open_at(tmp_loc.as_op_path(), OpenMode::CreateTrunc)
-        .map_err(|err| tmp_loc.map_err("write_atomic_open", err))?;
     if let Err(io_err) = file.write_all(contents).and_then(|()| file.sync_all()) {
+        drop(file);
         let op_err = OpError::from_io(io_err);
         if !op_err.errno.is_lost_disk() {
             let _ = ops.unlink_at(tmp_loc.as_op_path());
@@ -2881,8 +2909,12 @@ pub fn write_atomic<A: GateAccess + ?Sized>(
     }
     drop(file);
 
-    ops.rename_at(tmp_loc.as_op_path(), dst_loc.as_op_path())
-        .map_err(|err| map_two_path_err("write_atomic_rename", &tmp_loc, &dst_loc, err))?;
+    if let Err(err) = ops.rename_at(tmp_loc.as_op_path(), dst_loc.as_op_path()) {
+        if !err.errno.is_lost_disk() {
+            let _ = ops.unlink_at(tmp_loc.as_op_path());
+        }
+        return Err(map_two_path_err("write_atomic_rename", &tmp_loc, &dst_loc, err));
+    }
     report_at(access, || {
         dst_loc.rooted_abs().map(|path| MusicEvent::Wrote {
             path,
@@ -2909,6 +2941,87 @@ pub fn write_atomic<A: GateAccess + ?Sized>(
         },
         ops,
     ))
+}
+
+/// Copies `from` to a unique temporary file beside `to`, verifies the byte length, syncs it to
+/// disk, renames it onto `to` through the pass's handle, and best-effort syncs the parent
+/// directory.
+pub fn copy_atomic<A: GateAccess + ?Sized>(
+    access: &A,
+    from: impl AsRef<Path>,
+    to: impl AsRef<Path>,
+) -> Result<u64, GatedFsError> {
+    let from_path = from.as_ref();
+    let target_path = to.as_ref();
+    let from_loc = resolve_location(access, from_path)?;
+    let dst_loc = resolve_location(access, target_path)?;
+    let ops = access.file_ops();
+
+    let mut src = open_read(access, from_path)?;
+    let expected_len = src
+        .metadata()
+        .map_err(|io_err| from_loc.map_err("copy_atomic_stat_src", OpError::from_io(io_err)))?
+        .len();
+
+    let (tmp_loc, mut dst) = open_unique_atomic_temp(access, &dst_loc.full_path(), "copy_atomic_open")?;
+
+    let copied = match io::copy(&mut src, &mut dst) {
+        Ok(bytes) if bytes != expected_len => {
+            drop(dst);
+            let _ = ops.unlink_at(tmp_loc.as_op_path());
+            let io_err = io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("short copy: wrote {bytes} of {expected_len} bytes"),
+            );
+            return Err(map_two_path_err(
+                "copy_atomic_copy",
+                &from_loc,
+                &dst_loc,
+                OpError::from_io(io_err),
+            ));
+        }
+        Ok(bytes) => bytes,
+        Err(io_err) => {
+            drop(dst);
+            let op_err = OpError::from_io(io_err);
+            if !op_err.errno.is_lost_disk() {
+                let _ = ops.unlink_at(tmp_loc.as_op_path());
+            }
+            return Err(map_two_path_err("copy_atomic_copy", &from_loc, &dst_loc, op_err));
+        }
+    };
+
+    if let Err(io_err) = dst.sync_all() {
+        drop(dst);
+        let op_err = OpError::from_io(io_err);
+        if !op_err.errno.is_lost_disk() {
+            let _ = ops.unlink_at(tmp_loc.as_op_path());
+        }
+        return Err(tmp_loc.map_err("copy_atomic_sync", op_err));
+    }
+    drop(dst);
+
+    if let Err(err) = ops.rename_at(tmp_loc.as_op_path(), dst_loc.as_op_path()) {
+        if !err.errno.is_lost_disk() {
+            let _ = ops.unlink_at(tmp_loc.as_op_path());
+        }
+        return Err(map_two_path_err("copy_atomic_rename", &tmp_loc, &dst_loc, err));
+    }
+
+    report_at(access, || {
+        dst_loc.rooted_abs().map(|path| MusicEvent::Wrote {
+            path,
+            stat: FileStat::from_metadata(None).with_stat_from(ops.stat_at(dst_loc.as_op_path()).ok()),
+        })
+    });
+
+    if let Some(parent) = target_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = sync_dir(access, parent);
+    }
+
+    Ok(copied)
 }
 
 /// Removes a file or symlink through its pass's handle.

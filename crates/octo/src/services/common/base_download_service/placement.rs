@@ -17,7 +17,7 @@ use octo_core::lyrics::lyrics_text::LyricsText;
 use octo_core::models::domain::Song;
 use octo_core::settings::DownloadSource;
 use octo_core::tagging::candidate_sources::is_various_artists;
-use octo_media::cover::cover_files;
+use octo_media::cover::{cover_files, cover_image};
 use octo_media::tags::KeptIdentityTags;
 use tracing::{debug, error, info, warn};
 
@@ -2169,6 +2169,18 @@ impl BaseDownloadService {
         }
     }
 
+    /// Files beside the audio file through `passes`. Best-effort; never fails a download.
+    pub fn write_sidecars_with_pass(
+        &self,
+        passes: &PassSet,
+        song: &Song,
+        placement: &Placement,
+        cover: Option<&[u8]>,
+    ) {
+        self.write_cover_sidecar_with_pass(passes, song, placement, cover);
+        self.enqueue_lyrics_sidecar(song, placement);
+    }
+
     /// Files beside the audio file. Best-effort; never fails a download.
     ///
     /// cover.jpg only in a folder the layout gives the album alone (Organized, or a custom layout
@@ -2178,15 +2190,80 @@ impl BaseDownloadService {
     /// track would change the whole album's cover. The one exception is a cover.jpg Octo wrote
     /// itself, in an album folder: a later track of the same album that found a larger cover
     /// replaces it, so a soft first track does not set the album's cover for good.
-    pub fn write_sidecars(&self, song: &Song, placement: &Placement, cover: Option<&[u8]>) {
+    pub async fn write_sidecars(&self, song: &Song, placement: &Placement, cover: Option<&[u8]>) {
         let current = self.settings.current();
         if current.metadata.write_cover_file
             && let Some(cover) = cover.filter(|c| !c.is_empty())
             && let Some(dir) = placement.album_folder.as_deref().filter(|d| !d.is_empty())
-            && cover_files::should_write(Path::new(dir), cover, placement.created_folder)
         {
-            match cover_files::write(Path::new(&dir), cover) {
-                Ok(()) => {
+            let target = self
+                .gate_parts
+                .gate
+                .root_of(Path::new(dir))
+                .unwrap_or(Target::MusicRoot);
+            let targets = TargetSet::single(target);
+            let outcome = self
+                .gate_parts
+                .gate
+                .run_root(|mut unlocked| async move {
+                    let mut state = (self, song, placement, cover);
+                    self.gate_parts
+                        .gate
+                        .outer_loop(
+                            &mut unlocked,
+                            targets,
+                            &GateCancel::none(),
+                            &mut state,
+                            |_locks, passes, (this, song, placement, cover)| {
+                                let this = *this;
+                                let song = *song;
+                                let placement = *placement;
+                                let cover = *cover;
+                                Box::pin(async move {
+                                    this.write_cover_sidecar_with_pass(
+                                        passes,
+                                        song,
+                                        placement,
+                                        Some(cover),
+                                    );
+                                    Ok(())
+                                })
+                            },
+                        )
+                        .await
+                })
+                .await;
+            match outcome {
+                LoopOutcome::Done(()) => {}
+                LoopOutcome::GateClosed(wait) => {
+                    warn!("Could not write cover.jpg beside {}: {}", placement.path, wait.line);
+                }
+                LoopOutcome::JudgedError(e) => {
+                    warn!("Could not write cover.jpg beside {}: {e}", placement.path);
+                }
+                LoopOutcome::GateCancelled | LoopOutcome::TakenBack => {}
+            }
+        }
+        self.enqueue_lyrics_sidecar(song, placement);
+    }
+
+    fn write_cover_sidecar_with_pass(
+        &self,
+        passes: &PassSet,
+        song: &Song,
+        placement: &Placement,
+        cover: Option<&[u8]>,
+    ) {
+        let current = self.settings.current();
+        if current.metadata.write_cover_file
+            && let Some(cover) = cover.filter(|c| !c.is_empty())
+            && let Some(dir) = placement.album_folder.as_deref().filter(|d| !d.is_empty())
+            && should_write_cover_with_pass(passes, Path::new(dir), cover, placement.created_folder)
+        {
+            let marked = cover_files::encode_marked_cover(cover);
+            let cover_path = Path::new(dir).join(cover_files::FILE_NAME);
+            match gated_fs::write_atomic(passes, &cover_path, &marked) {
+                Ok(_) => {
                     info!("Wrote cover.jpg beside {}", placement.path);
                     self.log_song_step(
                         song,
@@ -2198,13 +2275,13 @@ impl BaseDownloadService {
                 Err(e) => warn!("Could not write cover.jpg beside {}: {e}", placement.path),
             }
         }
+    }
 
-        // Lyrics are fetched in the background: this runs under the download lock, and a lyrics
-        // service that is slow or shedding load must not hold up the next download (#52).
+    fn enqueue_lyrics_sidecar(&self, song: &Song, placement: &Placement) {
+        let current = self.settings.current();
         if current.metadata.fetch_lyrics
             && let Some(lyrics) = &self.services.lyrics
         {
-            // The log's row hears how the look went, after the song is in.
             let row = match (
                 song.external_provider.as_deref().filter(|p| !p.is_empty()),
                 song.external_id.as_deref().filter(|i| !i.is_empty()),
@@ -2230,6 +2307,45 @@ impl BaseDownloadService {
             }
         }
     }
+}
+
+fn should_write_cover_with_pass(
+    passes: &PassSet,
+    dir: &Path,
+    cover: &[u8],
+    folder_is_new: bool,
+) -> bool {
+    let Ok(entries) = gated_fs::read_dir(passes, dir) else {
+        return false;
+    };
+    let mut existing_covers = Vec::new();
+    for entry in entries {
+        let is_file = match entry.kind {
+            Some(kind) => kind == gated_fs::EntryKind::File,
+            None => gated_fs::is_file(passes, dir.join(&entry.name)).unwrap_or(false),
+        };
+        if !is_file {
+            continue;
+        }
+        let name = entry.name.to_string_lossy();
+        if name.starts_with("folder.") {
+            return false;
+        }
+        if name.starts_with("cover.") {
+            existing_covers.push(entry.name);
+        }
+    }
+    if existing_covers.is_empty() {
+        return folder_is_new;
+    }
+    let name = existing_covers[0].to_string_lossy();
+    if existing_covers.len() != 1 || !name.eq_ignore_ascii_case(cover_files::FILE_NAME) {
+        return false;
+    }
+    let Ok(current) = gated_fs::read(passes, dir.join(&existing_covers[0])) else {
+        return false;
+    };
+    cover_image::is_octo_cover(&current) && cover_files::is_larger(cover, Some(&current))
 }
 
 /// [`commit_move_file`] on a blocking thread with a forked [`PassSet`]: a move across disks copies

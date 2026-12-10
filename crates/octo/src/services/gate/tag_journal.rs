@@ -94,6 +94,42 @@ pub struct FileTagJournal {
     next: AtomicU64,
 }
 
+static JOURNAL_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn create_unique_temp(dir: &Path, stem: &str) -> io::Result<(PathBuf, fs::File)> {
+    let pid = std::process::id();
+    let mut last_err = None;
+    for _ in 0..8 {
+        let seq = JOURNAL_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = dir.join(format!("{stem}.octo-tmp-{pid}-{seq}.tmp"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.expect("at least one attempt ran"))
+}
+
+fn quarantine_corrupt_intent(path: &Path) {
+    let mut corrupt_os = path.as_os_str().to_os_string();
+    corrupt_os.push(".corrupt");
+    let corrupt = PathBuf::from(corrupt_os);
+    if let Err(err) = fs::rename(path, &corrupt) {
+        tracing::warn!(
+            "Could not quarantine corrupt tag-write intent {} to {}: {err}",
+            path.display(),
+            corrupt.display()
+        );
+    }
+}
+
 impl FileTagJournal {
     pub fn open(data_dir: &Path) -> io::Result<FileTagJournal> {
         let intents = data_dir.join("tag-writes");
@@ -102,13 +138,16 @@ impl FileTagJournal {
         fs::create_dir_all(&runs)?;
         let mut last = 0;
         for entry in fs::read_dir(&intents)? {
-            let name = entry?.file_name();
+            let path = entry?.path();
+            let name = path.file_name();
             if let Some(key) = name
-                .to_str()
+                .and_then(|n| n.to_str())
                 .and_then(|n| n.strip_suffix(".json"))
                 .and_then(|n| n.parse::<u64>().ok())
             {
                 last = last.max(key);
+            } else if path.extension().is_some_and(|e| e == "tmp") {
+                let _ = fs::remove_file(&path);
             }
         }
         Ok(FileTagJournal {
@@ -137,11 +176,17 @@ impl FileTagJournal {
     fn write_record(&self, key: u64, intent: &TagIntent) -> io::Result<()> {
         let bytes = serde_json::to_vec(intent).map_err(io::Error::other)?;
         let path = self.record_path(key);
-        let tmp = path.with_extension("json.tmp");
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        fs::rename(&tmp, &path)?;
+        let (tmp, mut file) = create_unique_temp(&self.intents, &format!("{key}.json"))?;
+        if let Err(err) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        drop(file);
+        if let Err(err) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
         sync_dir(&self.intents)
     }
 }
@@ -201,13 +246,28 @@ impl TagJournal for FileTagJournal {
                 .and_then(|n| n.strip_suffix(".json"))
                 .and_then(|n| n.parse::<u64>().ok())
             else {
-                if path.extension().is_some_and(|e| e == "tmp") {
-                    let _ = fs::remove_file(&path);
-                }
                 continue;
             };
-            let bytes = fs::read(&path)?;
-            let intent: TagIntent = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    tracing::warn!(
+                        "Skipping unreadable tag-write intent {}: {err}",
+                        path.display()
+                    );
+                    quarantine_corrupt_intent(&path);
+                    continue;
+                }
+            };
+            let intent: TagIntent = match serde_json::from_slice(&bytes) {
+                Ok(intent) => intent,
+                Err(err) => {
+                    tracing::warn!("Skipping corrupt tag-write intent {}: {err}", path.display());
+                    quarantine_corrupt_intent(&path);
+                    continue;
+                }
+            };
             found.push((key, intent));
         }
         found.sort_by_key(|(key, _)| *key);
@@ -219,9 +279,25 @@ impl TagJournal for FileTagJournal {
         let dir = self.runs.join(&run);
         fs::create_dir_all(&dir)?;
         let path = self.backup_path(&run, key, suffix);
-        let mut file = fs::File::create(&path)?;
-        io::copy(bytes, &mut file)?;
-        file.sync_all()?;
+        let stem = format!("f{key}.{suffix}");
+        let (tmp, mut file) = match create_unique_temp(&dir, &stem) {
+            Ok(pair) => pair,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(&dir)?;
+                create_unique_temp(&dir, &stem)?
+            }
+            Err(err) => return Err(err),
+        };
+        if let Err(err) = io::copy(bytes, &mut file).and_then(|_| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        drop(file);
+        if let Err(err) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
         sync_dir(&dir)
     }
 

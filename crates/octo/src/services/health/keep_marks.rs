@@ -42,7 +42,8 @@ use crate::services::gate::library_read::{
 };
 use crate::services::gate::tag_commit::GatedTagCommitter;
 use crate::services::gate::{
-    EntryKind, Exit, GateCancel, GateParts, GatedFsError, LoopOutcome, Made, PassSet, TargetSet, gated_fs,
+    EntryKind, Exit, GateCancel, GateParts, GatedFsError, LoopOutcome, Made, PassSet, RootFileError,
+    TargetSet, gated_fs,
 };
 use crate::services::library::edit_written::EditWritten;
 use crate::services::library::kept_notes::{
@@ -59,7 +60,7 @@ use crate::services::library::stamp_written::{StampTarget, Stamper, time_of_with
 use crate::services::library::{
     FileState, KeptWalk, LibraryActionEntry, LibraryActionExecutor, LibraryActionJournal,
     LibraryActionQuarantine, LibraryActionRequest, LibraryEditOutcome, PathSource, QuarantineManifest,
-    ResolvedSongFile, StoredActionState,
+    QuarantineResult, ResolvedSongFile, StoredActionState,
 };
 use crate::services::local::{ILocalLibraryService, LocalSongMapping};
 use crate::services::playlists::held_playlists::HeldPlaylists;
@@ -1724,11 +1725,12 @@ impl KeepMarks {
                                 let trash_owned = target_trash.clone();
                                 let root_owned = root.clone();
                                 let _ = gated_fs::run_blocking(move || {
-                                    let _ = gated_fs::remove_file(&child, &target_path);
-                                    let _ = quarantine.restore_with_pass(
+                                    let _ = rollback_target_from_trash(
                                         &child,
+                                        &quarantine,
+                                        &target_path,
                                         &trash_owned,
-                                        Some(&root_owned),
+                                        &root_owned,
                                     );
                                     Ok::<_, GatedFsError>(())
                                 })
@@ -1816,11 +1818,12 @@ impl KeepMarks {
                                 let trash_owned = target_trash.clone();
                                 let root_owned = root.clone();
                                 let _ = gated_fs::run_blocking(move || {
-                                    let _ = gated_fs::remove_file(&child, &target_path);
-                                    let _ = quarantine.restore_with_pass(
+                                    let _ = rollback_target_from_trash(
                                         &child,
+                                        &quarantine,
+                                        &target_path,
                                         &trash_owned,
-                                        Some(&root_owned),
+                                        &root_owned,
                                     );
                                     Ok::<_, GatedFsError>(())
                                 })
@@ -2526,8 +2529,8 @@ impl KeepMarks {
                                     return Ok(Undone::Left(could_not_read(&aside.audio_path, &why)));
                                 }
                             }
-                            match this.state_of(&target_path) {
-                                FileState::Gone => {}
+                            let aside_info = match this.state_of(&target_path) {
+                                FileState::Gone => None,
                                 FileState::Unreadable(why) => {
                                     return Ok(Undone::Left(could_not_read(&target_path, &why)));
                                 }
@@ -2557,15 +2560,18 @@ impl KeepMarks {
                                         );
                                         return Ok(Undone::Left(CHANGED_SINCE.to_string()));
                                     }
-                                    let child = passes.for_child();
                                     let target_owned = PathBuf::from(&target_path);
-                                    gated_fs::run_blocking(move || {
-                                        gated_fs::remove_file(&child, &target_owned)
+                                    let aside_path = aside_sibling_path(&target_owned);
+                                    let child = passes.for_child();
+                                    let aside_owned = aside_path.clone();
+                                    let receipt = gated_fs::run_blocking(move || {
+                                        gated_fs::rename(&child, &target_owned, &aside_owned)
                                     })
                                     .await
                                     .map_err(Exit::from)?;
+                                    Some((aside_path, receipt))
                                 }
-                            }
+                            };
                             let restored = {
                                 let child = passes.for_child();
                                 let quarantine = Arc::clone(&this.quarantine);
@@ -2575,15 +2581,49 @@ impl KeepMarks {
                                     quarantine.restore_with_pass(&child, &trash_owned, Some(&root_owned))
                                 })
                                 .await
-                                .map_err(Exit::from)?
+                            };
+                            let restored = match restored {
+                                Ok(res) => res,
+                                Err(err) => {
+                                    if let Some((aside_path, receipt)) = aside_info {
+                                        let child = passes.for_child();
+                                        let target_owned = PathBuf::from(&target_path);
+                                        let _ = gated_fs::run_blocking(move || {
+                                            if gated_fs::undo_move(&receipt).is_err() {
+                                                let _ = gated_fs::rename(&child, &aside_path, &target_owned);
+                                            }
+                                            Ok::<_, GatedFsError>(())
+                                        })
+                                        .await;
+                                    }
+                                    return Err(Exit::from(err));
+                                }
                             };
                             if !restored.moved {
+                                if let Some((aside_path, receipt)) = aside_info {
+                                    let child = passes.for_child();
+                                    let target_owned = PathBuf::from(&target_path);
+                                    let _ = gated_fs::run_blocking(move || {
+                                        if gated_fs::undo_move(&receipt).is_err() {
+                                            let _ = gated_fs::rename(&child, &aside_path, &target_owned);
+                                        }
+                                        Ok::<_, GatedFsError>(())
+                                    })
+                                    .await;
+                                }
                                 let why = format!(
                                     "Could not put back the marked copy: {}.",
                                     restored.error.unwrap_or_default()
                                 );
                                 warn!("{why}");
                                 return Ok(Undone::Left(why));
+                            }
+                            if let Some((aside_path, _receipt)) = aside_info {
+                                let child = passes.for_child();
+                                let _ = gated_fs::run_blocking(move || {
+                                    gated_fs::remove_file(&child, &aside_path)
+                                })
+                                .await;
                             }
                             this.relink(restored.mappings.as_deref(), &target_path, passes)
                                 .await;
@@ -3782,6 +3822,65 @@ pub fn sweep_staging_under(root: &Path) -> usize {
         }
     }
     removed
+}
+
+fn aside_sibling_path(path: &Path) -> PathBuf {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if ext.is_empty() {
+        path.with_file_name(format!("{STAGING_PREFIX}back-{}", uuid::Uuid::new_v4().simple()))
+    } else {
+        path.with_file_name(format!(
+            "{STAGING_PREFIX}back-{}.{ext}",
+            uuid::Uuid::new_v4().simple()
+        ))
+    }
+}
+
+/// Moves `target_path` aside to a unique sibling before restoring `trash_path`; removes the aside
+/// file only once `restore_with_pass` reports `moved == true`, and renames the aside file back
+/// onto `target_path` if restoring fails or returns an error.
+fn rollback_target_from_trash(
+    passes: &PassSet,
+    quarantine: &LibraryActionQuarantine,
+    target_path: &Path,
+    trash_path: &str,
+    music_root: &str,
+) -> Result<QuarantineResult, GatedFsError> {
+    let aside_path = aside_sibling_path(target_path);
+    let aside_receipt = match gated_fs::rename(passes, target_path, &aside_path) {
+        Ok(receipt) => Some(receipt),
+        Err(err) if err.is_not_found() => None,
+        Err(err) => return Err(err),
+    };
+    let restored = quarantine.restore_with_pass(passes, trash_path, Some(music_root));
+    match restored {
+        Ok(res) if res.moved => {
+            if aside_receipt.is_some() {
+                let _ = gated_fs::remove_file(passes, &aside_path);
+            }
+            Ok(res)
+        }
+        Ok(res) => {
+            if let Some(receipt) = aside_receipt
+                && gated_fs::undo_move(&receipt).is_err()
+            {
+                let _ = gated_fs::rename(passes, &aside_path, target_path);
+            }
+            Ok(res)
+        }
+        Err(err) => {
+            if let Some(receipt) = aside_receipt
+                && !err.as_root_file().is_some_and(RootFileError::is_lost_disk)
+                && gated_fs::undo_move(&receipt).is_err()
+            {
+                let _ = gated_fs::rename(passes, &aside_path, target_path);
+            }
+            Err(err)
+        }
+    }
 }
 
 fn file_name(path: &str) -> String {

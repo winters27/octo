@@ -59,11 +59,16 @@ pub fn is_larger(candidate: &[u8], current: Option<&[u8]>) -> bool {
     }
 }
 
+/// Encodes `cover` as a JPEG carrying Octo's provenance mark.
+pub fn encode_marked_cover(cover: &[u8]) -> Vec<u8> {
+    cover_image::mark_as_octo(&cover_image::to_jpeg(cover))
+}
+
 /// Writes the cover as a marked JPEG, through a temporary file, so a reader never sees half of it.
 pub fn write(dir: &Path, cover: &[u8]) -> std::io::Result<()> {
     let path = dir.join(FILE_NAME);
     let temp = dir.join(format!("{FILE_NAME}.octo-tmp"));
-    std::fs::write(&temp, cover_image::mark_as_octo(&cover_image::to_jpeg(cover)))?;
+    std::fs::write(&temp, encode_marked_cover(cover))?;
     // An owner's "Cover.JPG" on a case-sensitive disk is another file; should_write has
     // already refused that folder, so this only ever replaces Octo's own.
     std::fs::rename(&temp, &path)

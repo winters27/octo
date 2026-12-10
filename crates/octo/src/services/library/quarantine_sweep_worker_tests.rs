@@ -75,12 +75,33 @@ impl Fixture {
     }
 
     fn worker_over(&self, roots: TrashRoots) -> QuarantineSweepWorker {
+        use crate::services::common::music_folder::MusicFolder;
+        use crate::services::gate::{Locks, PlacementGate, RootSpawner};
+
+        let mut settings = (*self.settings.current()).clone();
+        if let Some(members) = &roots.members {
+            settings.family.members_path = members.clone();
+        }
+        self.settings.set(settings);
+        let locks = Locks::new();
+        let token = CancellationToken::new();
+        let spawner = RootSpawner::new(locks.clone(), token.clone());
+        let music_folder = MusicFolder::new(&self.settings);
+        music_folder.set_for_tests(&roots.music);
+        let placement_gate = PlacementGate::new(
+            Arc::clone(&self.settings),
+            music_folder,
+            locks,
+            spawner,
+            token,
+        );
         QuarantineSweepWorker::new(QuarantineSweepParts {
             quarantine: Arc::clone(&self.quarantine),
             journal: Arc::new(LibraryActionJournal::new()),
             missing_rows: Arc::clone(&self.missing_rows),
             settings: Arc::clone(&self.settings),
             roots: Arc::new(move || roots.clone()),
+            placement_gate,
         })
     }
 }
@@ -474,4 +495,53 @@ async fn empty_trash_waits_for_a_running_sweep() {
     assert_eq!(emptied.folders, vec![today.clone()], "{emptied:?}");
     assert!(ticked.failed.is_empty() && emptied.failed.is_empty());
     assert!(!worker.is_sweeping());
+}
+
+#[tokio::test]
+async fn closed_gate_refuses_to_sweep_trash() {
+    use std::path::PathBuf;
+
+    use crate::services::common::music_folder::MusicFolder;
+    use crate::services::gate::test_kit::ScriptedChecker;
+    use crate::services::gate::{Locks, PlacementGate, RootSpawner, Target};
+
+    let f = fixture(retention(30));
+    let old = trashed_day(&f.music, 400, "");
+    let locks = Locks::new();
+    let token = CancellationToken::new();
+    let spawner = RootSpawner::new(locks.clone(), token.clone());
+    let music_folder = MusicFolder::new(&f.settings);
+    music_folder.set_for_tests(&f.music);
+    let placement_gate = PlacementGate::new(
+        Arc::clone(&f.settings),
+        music_folder,
+        locks,
+        spawner,
+        token,
+    );
+    let checker = Arc::new(ScriptedChecker::new(
+        PathBuf::from(&f.music),
+        PathBuf::from(&f.members),
+    ));
+    checker.set_wait(Target::MusicRoot, "The music folder is detached.", false);
+    placement_gate.set_checker(checker);
+
+    let roots = TrashRoots {
+        music: f.music.clone(),
+        members: None,
+    };
+    let worker = QuarantineSweepWorker::new(QuarantineSweepParts {
+        quarantine: Arc::clone(&f.quarantine),
+        journal: Arc::new(LibraryActionJournal::new()),
+        missing_rows: Arc::clone(&f.missing_rows),
+        settings: Arc::clone(&f.settings),
+        roots: Arc::new(move || roots.clone()),
+        placement_gate,
+    });
+
+    let report = worker.tick(&CancellationToken::new()).await;
+    assert!(Path::new(&old).is_dir(), "closed gate must leave trash untouched");
+    assert!(report.folders.is_empty(), "{report:?}");
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    assert!(report.failed[0].contains("detached"), "{report:?}");
 }

@@ -4760,6 +4760,7 @@ impl AppState {
                 missing_rows: Arc::new(MissingRows::new(navidrome.navidrome_admin.clone())),
                 settings: settings.clone(),
                 roots,
+                placement_gate: Arc::clone(&placement_gate),
             });
             if let Some(keep) = library_health.keep_marks().cloned() {
                 sweep = sweep.with_after_sweep(after_sweep_step(move |folders, stop| {

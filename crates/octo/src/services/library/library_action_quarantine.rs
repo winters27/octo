@@ -1175,7 +1175,7 @@ impl LibraryActionQuarantine {
         Ok(())
     }
 
-    /// Pass-gated [`Self::sweep_gone_at`].
+    /// Pass-gated retention sweep of every trash folder under `music_root` at `now`.
     pub fn sweep_gone_at_with_pass(
         &self,
         passes: &PassSet,
@@ -1191,6 +1191,21 @@ impl LibraryActionQuarantine {
             return Ok(Swept::default());
         }
         let cutoff = now - TimeDelta::days(i64::from(days));
+        self.sweep_before_with_pass(passes, music_root, cutoff)
+    }
+
+    /// Pass-gated Empty trash: every day folder of every trash folder under `music_root`,
+    /// whatever its age and whatever the retention setting, under the retention sweep's own rules.
+    pub fn sweep_all_with_pass(&self, passes: &PassSet, music_root: &str) -> Result<Swept, GatedFsError> {
+        self.sweep_before_with_pass(passes, music_root, DateTime::<Utc>::MAX_UTC)
+    }
+
+    fn sweep_before_with_pass(
+        &self,
+        passes: &PassSet,
+        music_root: &str,
+        cutoff: DateTime<Utc>,
+    ) -> Result<Swept, GatedFsError> {
         let mut swept = Swept::default();
         for name in self.trash_folder_names() {
             let root = combine(music_root, &name);
@@ -1559,12 +1574,14 @@ impl LibraryActionQuarantine {
 
     /// The only code in this feature that really deletes, and it goes on age rather than on
     /// which action produced the file. Retention 0 means never sweep. Answers how many files went.
+    #[cfg(test)]
     pub fn sweep(&self, music_root: &str) -> i32 {
         self.sweep_gone(music_root).files
     }
 
     /// [`Self::sweep`], also answering the Navidrome ids the deleted files' notes named: songs
     /// that can no longer be put back, which Navidrome still keeps as missing.
+    #[cfg(test)]
     pub fn sweep_gone(&self, music_root: &str) -> Swept {
         let swept = self.sweep_gone_at(music_root, Utc::now());
         for failed in &swept.failed {
@@ -1577,6 +1594,7 @@ impl LibraryActionQuarantine {
     /// earlier setting named, at `now`. A day folder older than the retention goes only when it
     /// holds at least one Octo note; another is left, logged once. Retention 0 sweeps nothing. A
     /// trash folder that cannot be read is named in `failed`, and the others still run.
+    #[cfg(test)]
     pub fn sweep_gone_at(&self, music_root: &str, now: DateTime<Utc>) -> Swept {
         let days = self
             .settings
@@ -1591,20 +1609,13 @@ impl LibraryActionQuarantine {
         self.sweep_before(music_root, cutoff)
     }
 
-    /// Empty trash: every day folder of every trash folder under `music_root`, whatever its age
-    /// and whatever the retention setting, under the retention sweep's own rules (a day folder
-    /// goes only when it holds an Octo note).
-    pub fn sweep_all(&self, music_root: &str) -> Swept {
-        self.sweep_before(music_root, DateTime::<Utc>::MAX_UTC)
-    }
-
     /// Every trash folder under `music_root` swept of its day folders older than `cutoff`. A
     /// trash folder that cannot be read is named in `failed`, and the others still run.
+    #[cfg(test)]
     fn sweep_before(&self, music_root: &str, cutoff: DateTime<Utc>) -> Swept {
         let mut swept = Swept::default();
         for name in self.trash_folder_names() {
             let root = combine(music_root, &name);
-            // A trash folder may be a link to a folder; its day folders may not.
             match std::fs::metadata(&root) {
                 Ok(meta) if meta.is_dir() => {}
                 Ok(_) => continue,
@@ -1624,6 +1635,7 @@ impl LibraryActionQuarantine {
 
     /// Removes the day folders of one trash folder that are older than `cutoff` and hold an Octo
     /// note, counting into `swept`. Stops at the first error, keeping what it removed before.
+    #[cfg(test)]
     fn sweep_folder(&self, root: &str, cutoff: DateTime<Utc>, swept: &mut Swept) -> io::Result<()> {
         for dated in std::fs::read_dir(root)? {
             let dated = dated?;
@@ -2648,6 +2660,7 @@ fn holds_octo_trash(folder: &Path) -> bool {
 }
 
 /// Whether a file name is an Octo note, or a note's temporary file a crash left.
+#[cfg(test)]
 fn is_note_file(name: &str) -> bool {
     let name = name.strip_suffix(".tmp").unwrap_or(name);
     name.ends_with(LibraryActionQuarantine::MANIFEST_SUFFIX)
@@ -2766,6 +2779,7 @@ fn parse_day(name: &str) -> Option<DateTime<Utc>> {
 
 /// The files under a dated folder, not counting the notes (trash notes, restored notes, or the
 /// temporary file of either).
+#[cfg(test)]
 fn count_files(dir: &Path) -> io::Result<i32> {
     let mut count = 0;
     for item in std::fs::read_dir(dir)? {
@@ -2782,6 +2796,7 @@ fn count_files(dir: &Path) -> io::Result<i32> {
 
 /// The Navidrome ids named by the notes under `dir`, each once. A note that cannot be read names
 /// nothing.
+#[cfg(test)]
 fn noted_ids(dir: &Path, ids: &mut Vec<String>) {
     let Ok(items) = std::fs::read_dir(dir) else {
         return;

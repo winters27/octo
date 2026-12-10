@@ -1285,3 +1285,240 @@ fn intermediate_and_final_symlinks_cannot_escape_proven_root() {
     assert!(final_err.as_root_file().is_some());
     assert_eq!(fs::read(&victim).expect("victim still intact"), b"untouched");
 }
+
+struct AtomicFaultOps {
+    create_new_paths: Mutex<Vec<PathBuf>>,
+    exist_failures_remaining: AtomicUsize,
+    fail_rename: Mutex<Option<OsErrno>>,
+    return_readonly_on_create_new: bool,
+    seek_read_offset: u64,
+}
+
+impl AtomicFaultOps {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            create_new_paths: Mutex::new(Vec::new()),
+            exist_failures_remaining: AtomicUsize::new(0),
+            fail_rename: Mutex::new(None),
+            return_readonly_on_create_new: false,
+            seek_read_offset: 0,
+        })
+    }
+}
+
+impl FileOps for AtomicFaultOps {
+    fn open_at(&self, path: OpPath<'_>, mode: OpenMode) -> Result<fs::File, OpError> {
+        if mode == OpenMode::CreateNew {
+            self.create_new_paths
+                .lock()
+                .push(path.display_path().to_path_buf());
+            if self.exist_failures_remaining.load(Ordering::Acquire) > 0 {
+                self.exist_failures_remaining.fetch_sub(1, Ordering::AcqRel);
+                return Err(OpError::from_errno(OsErrno::Exist));
+            }
+            let file = RealFileOps.open_at(path, mode)?;
+            if self.return_readonly_on_create_new {
+                drop(file);
+                return RealFileOps.open_at(path, OpenMode::Read);
+            }
+            return Ok(file);
+        }
+        let mut file = RealFileOps.open_at(path, mode)?;
+        if mode == OpenMode::Read && self.seek_read_offset > 0 {
+            use std::io::Seek;
+            let _ = file.seek(std::io::SeekFrom::Start(self.seek_read_offset));
+        }
+        Ok(file)
+    }
+
+    fn rename_at(&self, from: OpPath<'_>, to: OpPath<'_>) -> Result<(), OpError> {
+        if let Some(errno) = *self.fail_rename.lock() {
+            return Err(OpError::from_errno(errno));
+        }
+        RealFileOps.rename_at(from, to)
+    }
+}
+
+#[test]
+fn write_atomic_uses_unique_temp_names_retries_exist_and_cleans_up_on_rename_failure() {
+    let tmp = tempdir().expect("tempdir");
+    let music = tmp.path().join("music");
+    fs::create_dir_all(&music).expect("music");
+
+    let roots = Roots::new(&music, None);
+    let epoch = Arc::new(AtomicU64::new(1));
+    let ops = AtomicFaultOps::new();
+    ops.exist_failures_remaining.store(2, Ordering::Release);
+    let passes = PassSet::new(
+        [make_pass(
+            Target::MusicRoot,
+            &music,
+            Arc::clone(&epoch),
+            &roots,
+            ops.clone(),
+            None,
+        )],
+        roots,
+    )
+    .with_file_ops(ops.clone());
+
+    let dst = music.join("cover.jpg");
+    gated_fs::write_atomic(&passes, &dst, b"first").expect("first write_atomic");
+    gated_fs::write_atomic(&passes, &dst, b"second").expect("second write_atomic");
+    assert_eq!(fs::read(&dst).expect("read"), b"second");
+
+    let recorded = ops.create_new_paths.lock().clone();
+    assert_eq!(recorded.len(), 4);
+    for rel in &recorded {
+        let name = rel.to_string_lossy();
+        assert!(
+            name.starts_with("cover.jpg.octo-tmp-"),
+            "unexpected temp name: {name}"
+        );
+    }
+    let unique_count: std::collections::HashSet<&PathBuf> = recorded.iter().collect();
+    assert_eq!(unique_count.len(), recorded.len());
+
+    *ops.fail_rename.lock() = Some(OsErrno::Acces);
+    let err = gated_fs::write_atomic(&passes, &dst, b"third")
+        .expect_err("rename failure must propagate");
+    assert!(err.as_root_file().is_some_and(|e| e.errno == OsErrno::Acces));
+    assert_eq!(fs::read(&dst).expect("original intact"), b"second");
+
+    let leftover: Vec<String> = fs::read_dir(&music)
+        .expect("read_dir")
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".octo-tmp-"))
+        .collect();
+    assert!(leftover.is_empty(), "leftover temp files: {leftover:?}");
+}
+
+#[test]
+fn copy_atomic_copies_cleanly_and_leaves_no_partial_target_on_failure() {
+    let tmp = tempdir().expect("tempdir");
+    let music = tmp.path().join("music");
+    let pool = tmp.path().join("pool");
+    fs::create_dir_all(&music).expect("music");
+    fs::create_dir_all(&pool).expect("pool");
+
+    let payload = b"0123456789abcdef-cover-bytes";
+    let src = music.join("src.jpg");
+    fs::write(&src, payload).expect("seed src");
+
+    let roots = Roots::new(&music, Some(&pool));
+    let m_epoch = Arc::new(AtomicU64::new(1));
+    let p_epoch = Arc::new(AtomicU64::new(1));
+    let ops = AtomicFaultOps::new();
+    let passes = PassSet::new(
+        [
+            make_pass(
+                Target::MusicRoot,
+                &music,
+                Arc::clone(&m_epoch),
+                &roots,
+                ops.clone(),
+                None,
+            ),
+            make_pass(
+                Target::Pool,
+                &pool,
+                Arc::clone(&p_epoch),
+                &roots,
+                ops.clone(),
+                None,
+            ),
+        ],
+        roots.clone(),
+    )
+    .with_file_ops(ops.clone());
+
+    let ok_dst = pool.join("ok.jpg");
+    let copied = gated_fs::copy_atomic(&passes, &src, &ok_dst).expect("copy_atomic");
+    assert_eq!(copied, payload.len() as u64);
+    assert_eq!(fs::read(&ok_dst).expect("read ok"), payload);
+
+    *ops.fail_rename.lock() = Some(OsErrno::NoSpc);
+    let rename_dst = pool.join("rename-fail.jpg");
+    let rename_err = gated_fs::copy_atomic(&passes, &src, &rename_dst)
+        .expect_err("rename failure must fail copy_atomic");
+    assert!(rename_err.as_root_file().is_some());
+    assert!(!rename_dst.exists());
+    *ops.fail_rename.lock() = None;
+
+    let write_fail_ops = Arc::new(AtomicFaultOps {
+        create_new_paths: Mutex::new(Vec::new()),
+        exist_failures_remaining: AtomicUsize::new(0),
+        fail_rename: Mutex::new(None),
+        return_readonly_on_create_new: true,
+        seek_read_offset: 0,
+    });
+    let write_fail_passes = PassSet::new(
+        [
+            make_pass(
+                Target::MusicRoot,
+                &music,
+                Arc::clone(&m_epoch),
+                &roots,
+                write_fail_ops.clone(),
+                None,
+            ),
+            make_pass(
+                Target::Pool,
+                &pool,
+                Arc::clone(&p_epoch),
+                &roots,
+                write_fail_ops.clone(),
+                None,
+            ),
+        ],
+        roots.clone(),
+    )
+    .with_file_ops(write_fail_ops);
+    let write_dst = pool.join("write-fail.jpg");
+    gated_fs::copy_atomic(&write_fail_passes, &src, &write_dst)
+        .expect_err("write failure must fail copy_atomic");
+    assert!(!write_dst.exists());
+
+    let short_ops = Arc::new(AtomicFaultOps {
+        create_new_paths: Mutex::new(Vec::new()),
+        exist_failures_remaining: AtomicUsize::new(0),
+        fail_rename: Mutex::new(None),
+        return_readonly_on_create_new: false,
+        seek_read_offset: 5,
+    });
+    let short_passes = PassSet::new(
+        [
+            make_pass(
+                Target::MusicRoot,
+                &music,
+                Arc::clone(&m_epoch),
+                &roots,
+                short_ops.clone(),
+                None,
+            ),
+            make_pass(
+                Target::Pool,
+                &pool,
+                Arc::clone(&p_epoch),
+                &roots,
+                short_ops.clone(),
+                None,
+            ),
+        ],
+        roots,
+    )
+    .with_file_ops(short_ops);
+    let short_dst = pool.join("short-fail.jpg");
+    gated_fs::copy_atomic(&short_passes, &src, &short_dst)
+        .expect_err("short copy must fail copy_atomic");
+    assert!(!short_dst.exists());
+
+    let leftover: Vec<String> = fs::read_dir(&pool)
+        .expect("read_dir")
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".octo-tmp-"))
+        .collect();
+    assert!(leftover.is_empty(), "leftover temp files: {leftover:?}");
+}

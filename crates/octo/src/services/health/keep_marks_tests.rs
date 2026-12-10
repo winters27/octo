@@ -2098,5 +2098,100 @@ async fn move_sound_and_sweep_staging_refuse_closed_root_and_route_through_gated
     assert!(!f.root.join(A_BEST).exists());
 }
 
+#[tokio::test]
+async fn rollback_keeps_target_intact_when_quarantine_restore_fails() {
+    use crate::services::gate::check::GateCancel;
+    use crate::services::gate::test_kit::ScriptedChecker;
+
+    let f = Factory::new().await;
+    let root_str = f.root.to_string_lossy().into_owned();
+    let target = f.root.join("Artist/Album/target.flac");
+    std::fs::create_dir_all(target.parent().expect("parent")).expect("dir");
+    std::fs::write(&target, b"moved-in-audio").expect("write target");
+
+    let checker = Arc::new(ScriptedChecker::new(
+        f.root.clone(),
+        f._dir.path().join("pool"),
+    ));
+    f.state.placement_gate.set_checker(checker);
+
+    let gate = Arc::clone(&f.state.placement_gate);
+    let gate_inner = Arc::clone(&gate);
+    let checked = gate
+        .run_root(|mut unlocked| async move {
+            gate_inner
+                .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+                .await
+        })
+        .await;
+    let passes = match checked {
+        crate::services::gate::check::PointOneOutcome::Pass(pass) => pass.into_passes(),
+        other => panic!("expected open pass set, got {other:?}"),
+    };
+
+    let missing_trash = f
+        .root
+        .join(".octo-trash/2026-01-01/Artist/Album/target.flac")
+        .to_string_lossy()
+        .into_owned();
+    let quarantine = LibraryActionQuarantine::new(f.state.settings.clone());
+
+    let res = rollback_target_from_trash(&passes, &quarantine, &target, &missing_trash, &root_str)
+        .expect("rollback returns refusal without gate error");
+    assert!(!res.moved);
+    assert_eq!(
+        std::fs::read(&target).expect("target must stay intact on double fault"),
+        b"moved-in-audio"
+    );
+    let siblings: Vec<String> = std::fs::read_dir(target.parent().expect("parent"))
+        .expect("read_dir")
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(siblings, vec!["target.flac"]);
+
+    let trashed_dir = f.root.join(".octo-trash/2026-01-01/Artist/Album");
+    std::fs::create_dir_all(&trashed_dir).expect("trash dir");
+    let real_trash = trashed_dir.join("target.flac");
+    std::fs::write(&real_trash, b"original-marked-audio").expect("write trash");
+    let manifest_path = format!(
+        "{}{}",
+        real_trash.display(),
+        LibraryActionQuarantine::MANIFEST_SUFFIX
+    );
+    std::fs::write(
+        &manifest_path,
+        json!({
+            "OriginalPath": target.to_string_lossy(),
+            "NavidromeId": "song-1",
+            "Action": "Delete",
+            "Username": "alice",
+            "AtUtc": "2026-01-01T00:00:00Z"
+        })
+        .to_string(),
+    )
+    .expect("write manifest");
+
+    let ok = rollback_target_from_trash(
+        &passes,
+        &quarantine,
+        &target,
+        &real_trash.to_string_lossy(),
+        &root_str,
+    )
+    .expect("rollback succeeds when restore succeeds");
+    assert!(ok.moved);
+    assert_eq!(
+        std::fs::read(&target).expect("original restored"),
+        b"original-marked-audio"
+    );
+    let siblings_after: Vec<String> = std::fs::read_dir(target.parent().expect("parent"))
+        .expect("read_dir")
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(siblings_after, vec!["target.flac"]);
+}
+
 #[path = "keep_marks_undo_tests.rs"]
 mod undo;

@@ -36,7 +36,7 @@ use crate::services::common::acquisition_tracker::acquisition_event_kinds;
 use crate::services::common::album_identity::{LayoutTags, artist_key, read_layout_tags, without_featured};
 use crate::services::cover_art::CoversOnHand;
 use crate::services::fingerprint::music_brainz_client::{HeartQuestions, Lane};
-use crate::services::gate::gated_fs::{self, GatedFsError, PassSet};
+use crate::services::gate::gated_fs::{self, GatedFsError, PassSet, RootFileError, RootMatch};
 use crate::services::gate::library_read::{
     open_tags, read_album_tags, read_file_facts, read_kept_identity, while_child_reads,
 };
@@ -498,16 +498,67 @@ impl BaseDownloadService {
     }
 
     /// Renames a landed file whose extension names another format than its bytes (a FLAC named
-    /// .mp3, an M4A named .flac) and logs it. None when the name was right or the file could not
-    /// be renamed; the file is then tagged as it is, as before.
+    /// .mp3, an M4A named .flac) through `passes` and logs it. None when the name was right or
+    /// the file could not be renamed; gate and lost-disk errors propagate to the outer loop.
     pub(super) fn fix_landed_extension(
         &self,
+        passes: &PassSet,
         path: &str,
         provider: &str,
         external_id: &str,
-    ) -> Option<octo_media::tags::audio_container::ExtensionFix> {
-        match octo_media::tags::audio_container::fix_extension(path) {
-            Ok(Some(fix)) => {
+    ) -> anyhow::Result<Option<octo_media::tags::audio_container::ExtensionFix>> {
+        let path_ref = Path::new(path);
+        let unrooted_scope = matches!(passes.roots().match_path(path_ref), RootMatch::Outside { .. })
+            .then(|| {
+                let mut extras = vec![path_ref.to_path_buf()];
+                if let Some(parent) = path_ref.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    extras.push(parent.to_path_buf());
+                }
+                passes.for_child().with_unrooted_paths(extras)
+            });
+        let active = unrooted_scope.as_ref().unwrap_or(passes);
+
+        let mut file = match gated_fs::open_read(active, path_ref) {
+            Ok(file) => file,
+            Err(err) if is_gate_abort_error(&err) => return Err(err.into_anyhow()),
+            Err(err) => {
+                warn!("Could not check or fix the extension of {path}: {err}");
+                return Ok(None);
+            }
+        };
+        let Some(plan) = octo_media::tags::audio_container::plan_extension_fix_from_file(path, &mut file)
+        else {
+            return Ok(None);
+        };
+        drop(file);
+
+        let mut attempt = 1usize;
+        let mut target = octo_media::tags::audio_container::target_path_for_fix(path, &plan, attempt);
+        loop {
+            match gated_fs::exists(active, Path::new(&target)) {
+                Ok(true) => {
+                    attempt += 1;
+                    target = octo_media::tags::audio_container::target_path_for_fix(path, &plan, attempt);
+                }
+                Ok(false) => break,
+                Err(err) if is_gate_abort_error(&err) => return Err(err.into_anyhow()),
+                Err(err) => {
+                    warn!("Could not check or fix the extension of {path}: {err}");
+                    return Ok(None);
+                }
+            }
+        }
+
+        match gated_fs::rename(active, path_ref, Path::new(&target)) {
+            Ok(_) => {
+                let fix = octo_media::tags::audio_container::ExtensionFix {
+                    from: plan.from,
+                    to: plan.to.to_string(),
+                    format: plan.format.to_string(),
+                    path: target,
+                };
                 info!(
                     "{path} is {}; renamed from {} to {} before tagging",
                     fix.format, fix.from, fix.to
@@ -521,12 +572,12 @@ impl BaseDownloadService {
                         Some(&format!("It arrived named {}", fix.from)),
                     )
                 });
-                Some(fix)
+                Ok(Some(fix))
             }
-            Ok(None) => None,
-            Err(e) => {
-                warn!("Could not check or fix the extension of {path}: {e}");
-                None
+            Err(err) if is_gate_abort_error(&err) => Err(err.into_anyhow()),
+            Err(err) => {
+                warn!("Could not check or fix the extension of {path}: {err}");
+                Ok(None)
             }
         }
     }
@@ -1353,6 +1404,12 @@ fn fill_album_from_file(song: &mut Song, file_path: &str) {
     {
         song.album_artist = Some(album_artist.trim().to_string());
     }
+}
+
+fn is_gate_abort_error(err: &GatedFsError) -> bool {
+    err.is_stale()
+        || err.is_needs_gate()
+        || err.as_root_file().is_some_and(RootFileError::is_lost_disk)
 }
 
 /// Drop a redundant leading "Artist - " from a track title.
