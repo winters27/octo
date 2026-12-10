@@ -3,27 +3,52 @@
 
   const TWO_PI = Math.PI * 2;
   const TIME_WRAP = 40 * Math.PI;
-  const CANVAS_SIZE = 192;
-  const COVER_TEX_SIZE = 64;
+  const DEFAULT_WIDTH = 960;
+  const DEFAULT_HEIGHT = 540;
+  const MIN_WIDTH = 320;
+  const MIN_HEIGHT = 240;
+  const MAX_WIDTH = 1920;
+  const MAX_HEIGHT = 1080;
+  const CANVAS_SIZE = DEFAULT_WIDTH;
+  const FADE_DURATION_MS = 1800;
+  const RESIZE_DEBOUNCE_MS = 120;
 
   const IDLE_PALETTE = Object.freeze([
-    Object.freeze([144 / 255, 97 / 255, 250 / 255]),
-    Object.freeze([90 / 255, 63 / 255, 181 / 255]),
-    Object.freeze([44 / 255, 68 / 255, 80 / 255]),
-    Object.freeze([24 / 255, 20 / 255, 38 / 255]),
+    Object.freeze([127 / 255, 231 / 255, 255 / 255]),
+    Object.freeze([255 / 255, 196 / 255, 107 / 255]),
+    Object.freeze([183 / 255, 156 / 255, 255 / 255]),
+    Object.freeze([232 / 255, 184 / 255, 154 / 255]),
   ]);
 
   const DAYLIGHT_IDLE_PALETTE = Object.freeze([
-    Object.freeze([156 / 255, 132 / 255, 224 / 255]),
-    Object.freeze([122 / 255, 152 / 255, 168 / 255]),
-    Object.freeze([186 / 255, 198 / 255, 206 / 255]),
-    Object.freeze([226 / 255, 224 / 255, 220 / 255]),
+    Object.freeze([138 / 255, 154 / 255, 166 / 255]),
+    Object.freeze([176 / 255, 168 / 255, 156 / 255]),
+    Object.freeze([156 / 255, 168 / 255, 178 / 255]),
+    Object.freeze([212 / 255, 214 / 255, 212 / 255]),
   ]);
 
   const THEME_CONFIG = Object.freeze({
-    dark: Object.freeze({ base: [12 / 255, 12 / 255, 13 / 255], mix: 0.72, grain: 0.022, gain: 1.05 }),
-    oled: Object.freeze({ base: [0, 0, 0], mix: 0.56, grain: 0.018, gain: 0.92 }),
-    daylight: Object.freeze({ base: [239 / 255, 238 / 255, 234 / 255], mix: 0.36, grain: 0.012, gain: 1.04 }),
+    dark: Object.freeze({
+      base: [9 / 255, 9 / 255, 11 / 255],
+      peak: 0.29,
+      chroma: 0.27,
+      grain: 0.070,
+      isLight: 0.0,
+    }),
+    oled: Object.freeze({
+      base: [0, 0, 0],
+      peak: 0.22,
+      chroma: 0.21,
+      grain: 0.060,
+      isLight: 0.0,
+    }),
+    daylight: Object.freeze({
+      base: [239 / 255, 238 / 255, 234 / 255],
+      peak: 0.16,
+      chroma: 0.18,
+      grain: 0.038,
+      isLight: 1.0,
+    }),
   });
 
   const VERTEX_SHADER_SRC = [
@@ -42,111 +67,123 @@
     'precision mediump float;',
     '#endif',
     'varying vec2 vUv;',
+    'uniform vec2 uResolution;',
     'uniform float uTime;',
-    'uniform float uWarp;',
-    'uniform float uRotation;',
-    'uniform float uTurn;',
-    'uniform float uBreath;',
     'uniform float uFade;',
-    'uniform float uSeed;',
-    'uniform float uMix;',
+    'uniform float uCoverMixA;',
+    'uniform float uCoverMixB;',
+    'uniform float uPeak;',
+    'uniform float uChroma;',
     'uniform float uGrain;',
-    'uniform float uGain;',
-    'uniform float uTexMixA;',
-    'uniform float uTexMixB;',
+    'uniform float uIsLight;',
     'uniform vec3 uBase;',
     'uniform vec3 uColorA0;',
     'uniform vec3 uColorA1;',
-    'uniform vec3 uColorA2;',
-    'uniform vec3 uColorA3;',
     'uniform vec3 uColorB0;',
     'uniform vec3 uColorB1;',
-    'uniform vec3 uColorB2;',
-    'uniform vec3 uColorB3;',
-    'uniform sampler2D uTexA;',
-    'uniform sampler2D uTexB;',
-    'float divider(float rest, float lag, float scale, float y) {',
-    '  return rest + 0.17578 * sin(uWarp + lag + y * 0.1 * uRotation * scale * 10.0);',
+    'vec3 hash32(vec2 p) {',
+    '  vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));',
+    '  p3 += dot(p3, p3.yxz + 33.33);',
+    '  return fract((p3.xxy + p3.yzz) * p3.zyx);',
     '}',
-    'float warpX(float x, float y) {',
-    '  float d0 = divider(0.25, 0.0, 0.0175, y);',
-    '  float d1 = divider(0.50, 2.09440, 0.0105, y);',
-    '  float d2 = divider(0.75, 4.18879, 0.0210, y);',
-    '  float band = 0.01;',
-    '  d0 = clamp(d0, band, 1.0 - 3.0 * band);',
-    '  d1 = max(d1, d0 + band);',
-    '  d2 = min(max(d2, d1 + band), 1.0 - band);',
-    '  d1 = min(d1, d2 - band);',
-    '  d0 = min(d0, d1 - band);',
-    '  if (x < d0) return (x / d0) * 0.25;',
-    '  if (x < d1) return (1.0 + (x - d0) / (d1 - d0)) * 0.25;',
-    '  if (x < d2) return (2.0 + (x - d1) / (d2 - d1)) * 0.25;',
-    '  return (3.0 + (x - d2) / (1.0 - d2)) * 0.25;',
+    'float safePow(float x, float p) {',
+    '  return x > 0.00001 ? pow(x, p) : 0.0;',
     '}',
-    'vec2 foldUv(vec2 uv) {',
-    '  vec2 m = mod(uv, 2.0);',
-    '  return vec2(m.x > 1.0 ? 2.0 - m.x : m.x, m.y > 1.0 ? 2.0 - m.y : m.y);',
+    'float curveY(float x, float t) {',
+    '  float cx = clamp(x, 0.0, 1.0);',
+    '  float sweep = 0.14 + 0.78 * safePow(cx, 0.78);',
+    '  float sCurve = 0.145 * sin(x * 3.15 - 1.35 + 0.22 * sin(t * 0.6));',
+    '  float drift = 0.020 * sin(x * 4.5 + t * 0.45 + 0.6);',
+    '  return sweep + sCurve + drift;',
     '}',
-    'vec3 paletteField(vec2 uv, vec3 c0, vec3 c1, vec3 c2, vec3 c3) {',
-    '  vec2 p = foldUv(uv);',
-    '  float s = smoothstep(0.0, 1.0, p.x);',
-    '  float t = smoothstep(0.0, 1.0, p.y);',
-    '  vec3 top = mix(c0, c1, s);',
-    '  vec3 bot = mix(c2, c3, s);',
-    '  float w0 = exp(-3.4 * dot(p - vec2(0.24, 0.28), p - vec2(0.24, 0.28)));',
-    '  float w1 = exp(-3.1 * dot(p - vec2(0.78, 0.30), p - vec2(0.78, 0.30)));',
-    '  float w2 = exp(-3.2 * dot(p - vec2(0.30, 0.76), p - vec2(0.30, 0.76)));',
-    '  float w3 = exp(-2.9 * dot(p - vec2(0.74, 0.74), p - vec2(0.74, 0.74)));',
-    '  vec3 lobes = (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3) / max(0.001, w0 + w1 + w2 + w3);',
-    '  return mix(mix(top, bot, t), lobes, 0.52);',
-    '}',
-    'vec3 sampleLayer(vec2 uv) {',
-    '  vec2 fuv = foldUv(uv);',
-    '  vec3 palA = paletteField(fuv, uColorA0, uColorA1, uColorA2, uColorA3);',
-    '  vec3 palB = paletteField(fuv, uColorB0, uColorB1, uColorB2, uColorB3);',
-    '  vec3 srcA = mix(palA, texture2D(uTexA, fuv).rgb, uTexMixA);',
-    '  vec3 srcB = mix(palB, texture2D(uTexB, fuv).rgb, uTexMixB);',
-    '  return mix(srcA, srcB, uFade);',
-    '}',
-    'vec2 copyUv(vec2 uv, vec2 off, float zoom, float ang) {',
-    '  float sc = 1.0 / zoom;',
-    '  float c = cos(ang) * sc;',
-    '  float s = sin(ang) * sc;',
-    '  vec2 p = uv - 0.5 + off;',
-    '  return vec2(c * p.x - s * p.y, s * p.x + c * p.y) + 0.5;',
-    '}',
-    'float grain(vec2 p) {',
-    '  return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));',
+    'float curveSlope(float x, float t) {',
+    '  float eps = 0.004;',
+    '  return (curveY(x + eps, t) - curveY(x - eps, t)) / (2.0 * eps);',
     '}',
     'void main() {',
-    '  vec2 centered = vUv - 0.5;',
-    '  float ct = cos(uTurn);',
-    '  float st = sin(uTurn);',
-    '  vec2 uv = vec2(ct * centered.x - st * centered.y, st * centered.x + ct * centered.y) * 0.88 + 0.5;',
-    '  uv.x = warpX(clamp(uv.x, 0.0, 1.0), uv.y * 512.0);',
-    '  float b = uBreath;',
-    '  float r = uRotation;',
+    '  vec2 res = max(uResolution, vec2(1.0));',
+    '  vec2 uv = gl_FragCoord.xy / res;',
+    '  float asp = clamp(res.x / res.y, 0.62, 2.15);',
     '  float t = uTime;',
-    '  vec3 col = sampleLayer(copyUv(uv, vec2(0.0, 0.0), 2.6, 0.0));',
-    '  vec2 o1 = vec2(0.10 + 0.08 * sin(0.25 * t), 0.10 + 0.06 * cos(0.25 * t));',
-    '  col = mix(col, sampleLayer(copyUv(uv, o1, 2.8 * b, 0.5 * r)), 0.58);',
-    '  vec2 o2 = vec2(0.25 + 0.08 * sin(0.25 * t + 2.39996), 0.25 + 0.06 * cos(0.25 * t + 2.39996));',
-    '  col = mix(col, sampleLayer(copyUv(uv, o2, 3.4 * b, 0.5 * r + 0.15)), 0.34);',
-    '  vec2 o3 = vec2(0.05 * sin(0.5 * t), 0.04 * cos(0.5 * t));',
-    '  col = mix(col, sampleLayer(copyUv(uv, o3, 2.2 * b, r + 0.02 * sin(0.5 * t))), 0.62);',
-    '  vec2 o4 = vec2(0.30 + 0.06 * sin(0.5 * t + 1.0), 0.30 + 0.05 * cos(0.5 * t + 1.0));',
-    '  col = mix(col, sampleLayer(copyUv(uv, o4, 1.9 * b, -0.5 * r + 0.02 * sin(0.7 * t + 1.0))), 0.48);',
-    '  vec2 o5 = vec2(-0.20 + 0.07 * sin(0.4 * t), 0.40 + 0.05 * cos(0.3 * t));',
-    '  col = mix(col, sampleLayer(copyUv(uv, o5, 1.8 * b, 0.8 * r + 0.02 * sin(0.8 * t + 2.0))), 0.36);',
-    '  col = mix(uBase, col * uGain, uMix);',
-    '  float n = grain(gl_FragCoord.xy + uSeed) + grain(gl_FragCoord.yx + uSeed * 1.61803 + 17.0) - 1.0;',
-    '  col += vec3(n * uGrain);',
+    '  float x = uv.x;',
+    '  float y = uv.y;',
+    '  float yc = curveY(x, t);',
+    '  float sl = curveSlope(x, t) / asp;',
+    '  float invNorm = inversesqrt(1.0 + sl * sl);',
+    '  float d = (y - yc) * invNorm;',
+    '  float breath = 1.0 + 0.055 * sin(t * 0.42);',
+    '  float taper = mix(0.056, 0.104, smoothstep(0.06, 0.72, x)) * (1.0 - 0.18 * smoothstep(0.84, 1.08, x));',
+    '  float width = taper * breath;',
+    '  float envX = smoothstep(-0.12, 0.28, x) * (1.0 - 0.14 * smoothstep(0.88, 1.08, x));',
+    '  float sig = d >= 0.0 ? width * 0.42 : width * 1.48;',
+    '  float rCore = d / max(sig, 0.001);',
+    '  float primaryCore = exp(-rCore * rCore);',
+    '  float rRidge = d / max(width * 0.22, 0.001);',
+    '  float tightRidge = exp(-rRidge * rRidge);',
+    '  float dWisp = d + width * (0.68 + 0.28 * sin(x * 3.8 - t * 0.35 + 0.4));',
+    '  float rWisp = dWisp / max(width * 1.55, 0.001);',
+    '  float wisp = exp(-rWisp * rWisp) * 0.24;',
+    '  float lightField = clamp((primaryCore * 0.70 + tightRidge * 0.44 + wisp) * envX, 0.0, 1.0);',
+    '  float dCool = d - width * 0.26;',
+    '  float rCool = dCool / max(width * 0.25, 0.001);',
+    '  float coolBand = exp(-rCool * rCool) * (1.0 - tightRidge * 0.78) * envX;',
+    '  float dWarm = d + width * 0.42;',
+    '  float rWarm = dWarm / max(width * 0.44, 0.001);',
+    '  float warmBand = exp(-rWarm * rWarm) * (1.0 - tightRidge * 0.78) * envX;',
+    '  vec3 iceHue = mix(vec3(0.498, 0.906, 1.0), vec3(0.718, 0.612, 1.0), smoothstep(0.18, 0.88, x));',
+    '  vec3 warmHue = mix(vec3(1.0, 0.769, 0.420), vec3(0.910, 0.722, 0.604), smoothstep(0.15, 0.85, x));',
+    '  vec3 pal0 = mix(uColorA0, uColorB0, uFade);',
+    '  vec3 pal1 = mix(uColorA1, uColorB1, uFade);',
+    '  float coverMix = mix(uCoverMixA, uCoverMixB, uFade) * 0.28;',
+    '  vec3 coolCol = mix(iceHue, pal0, coverMix);',
+    '  vec3 warmCol = mix(warmHue, pal1, coverMix);',
+    '  vec3 coreCol = vec3(0.93, 0.945, 0.97);',
+    '  vec3 penumbra = (coolCol * coolBand * 1.05 + warmCol * warmBand * 0.82) * uChroma;',
+    '  float lightMask = safePow(smoothstep(0.02, 0.72, lightField), 1.35);',
+    '  vec3 h = hash32(floor(gl_FragCoord.xy));',
+    '  float speckProb = 0.88 * safePow(lightMask, 0.48);',
+    '  float speckHit = step(h.x, speckProb);',
+    '  float polarity = h.y < 0.62 ? 1.0 : -0.78;',
+    '  float speckStrength = (0.34 + 0.66 * h.z) * speckHit;',
+    '  float grainVal = polarity * speckStrength * lightMask * uGrain;',
+    '  vec3 col;',
+    '  if (uIsLight > 0.5) {',
+    '    vec3 slateVeil = vec3(0.68, 0.73, 0.77);',
+    '    vec3 tintedVeil = mix(slateVeil, mix(coolCol, warmCol, 0.45), uChroma * 0.65);',
+    '    col = mix(uBase, tintedVeil, lightField * uPeak);',
+    '    col += vec3(tightRidge * envX * 0.045);',
+    '    col += (penumbra - vec3(0.5) * (coolBand + warmBand) * uChroma * 0.35) * 0.14;',
+    '    col += vec3(grainVal * 0.65);',
+    '  } else {',
+    '    vec3 sheet = coreCol * (lightField * uPeak) + penumbra * (uPeak * 1.45);',
+    '    col = uBase + sheet + vec3(grainVal);',
+    '  }',
     '  gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);',
     '}',
   ].join('\n');
 
   function clamp01(v) {
     return Math.min(1, Math.max(0, Number(v) || 0));
+  }
+
+  function clampInt(v, min, max) {
+    return Math.min(max, Math.max(min, Math.round(v)));
+  }
+
+  function computeCanvasSize(canvas, win) {
+    const dpr = Math.min(Math.max(Number(win?.devicePixelRatio) || 1, 1), 1.5);
+    const rect = typeof canvas?.getBoundingClientRect === 'function' ? canvas.getBoundingClientRect() : null;
+    const rawW = (rect && rect.width > 0 ? rect.width : 0)
+      || (canvas && canvas.clientWidth > 0 ? canvas.clientWidth : 0)
+      || (win && win.innerWidth > 0 ? win.innerWidth : 0);
+    const rawH = (rect && rect.height > 0 ? rect.height : 0)
+      || (canvas && canvas.clientHeight > 0 ? canvas.clientHeight : 0)
+      || (win && win.innerHeight > 0 ? win.innerHeight : 0);
+    if (!rawW || !rawH) return { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT };
+    return {
+      width: clampInt(rawW * dpr, MIN_WIDTH, MAX_WIDTH),
+      height: clampInt(rawH * dpr, MIN_HEIGHT, MAX_HEIGHT),
+    };
   }
 
   function parseRgbTriplet(str) {
@@ -167,12 +204,12 @@
     const lum = 0.299 * r + 0.587 * g + 0.114 * b;
     if (mx - mn < 0.03 && lum < 0.06) return fallback.slice();
     const avg = (r + g + b) / 3;
-    const satBoost = 1.24;
-    let sr = avg + (r - avg) * satBoost;
-    let sg = avg + (g - avg) * satBoost;
-    let sb = avg + (b - avg) * satBoost;
+    const satBoost = 1.18;
+    const sr = avg + (r - avg) * satBoost;
+    const sg = avg + (g - avg) * satBoost;
+    const sb = avg + (b - avg) * satBoost;
     const curLum = Math.max(0.001, 0.299 * sr + 0.587 * sg + 0.114 * sb);
-    const targetLum = Math.min(0.68, Math.max(0.18, curLum));
+    const targetLum = Math.min(0.76, Math.max(0.32, curLum));
     const gain = targetLum / curLum;
     return [clamp01(sr * gain), clamp01(sg * gain), clamp01(sb * gain)];
   }
@@ -228,37 +265,25 @@
   }
 
   function computeTargetFps({ hidden = false, glowOff = false, reducedMotion = false, focused = true, playing = false } = {}) {
-    if (hidden || glowOff || reducedMotion) return 0;
-    if (!focused) return 10;
-    return playing ? 30 : 12;
+    if (hidden || glowOff || reducedMotion || !focused || !playing) return 0;
+    return 15;
   }
 
   function createWashMotion() {
     const state = {
       time: 0,
-      warpPhase: 0,
-      rotation: 0,
-      direction: 1,
-      turn: 0,
       breathPhase: 0,
-      seed: 0,
     };
 
     function getBreathing() {
-      return 1 + 0.1 * Math.sin(state.breathPhase);
+      return 1 + 0.055 * Math.sin(state.breathPhase);
     }
 
-    function step(dtSec, speed = 0.24) {
-      const clampedDt = Math.min(0.1, Math.max(0.004, Number(dtSec) || 0.016));
-      const k = clampedDt * 60 * Math.max(0.05, Number(speed) || 0.14);
-      state.time = (state.time + 0.016 * k) % TIME_WRAP;
-      state.warpPhase = (state.warpPhase + 0.016 * k) % TWO_PI;
-      state.rotation += 0.001 * k * getBreathing() * state.direction;
-      if (state.rotation > TWO_PI) state.direction = -1;
-      else if (state.rotation < -TWO_PI) state.direction = 1;
-      state.turn = (state.turn + 0.0015 * k) % TWO_PI;
-      state.breathPhase = (state.breathPhase + 0.016 * k / 120) % TWO_PI;
-      state.seed = (state.seed + 0.713) % 97.0;
+    function step(dtSec, speed = 0.025) {
+      const clampedDt = Math.min(0.12, Math.max(0.004, Number(dtSec) || 0.016));
+      const rate = Math.max(0.005, Number(speed) || 0.025);
+      state.time = (state.time + clampedDt * rate) % TIME_WRAP;
+      state.breathPhase = (state.breathPhase + clampedDt * rate * 0.42) % TWO_PI;
       return state;
     }
 
@@ -281,18 +306,6 @@
     return shader;
   }
 
-  function makeNeutralTexture(gl) {
-    const tex = gl.createTexture();
-    if (!tex) return null;
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([24, 20, 38, 255]));
-    return tex;
-  }
-
   function createWashController({ canvas, doc, win, theme: initTheme, glow: initGlow, reducedMotion: initReducedMotion } = {}) {
     const gDoc = doc || (typeof document !== 'undefined' ? document : null);
     const gWin = win || (typeof window !== 'undefined' ? window : null);
@@ -300,13 +313,10 @@
     let gl = null;
     let program = null;
     let quadBuf = null;
-    let texA = null;
-    let texB = null;
     let uniforms = null;
-    let scratchCanvas = null;
-    let scratchCtx = null;
     let destroyed = false;
     let rafId = null;
+    let resizeTimer = null;
     let lastFrameMs = 0;
 
     const motion = createWashMotion();
@@ -320,15 +330,12 @@
     let coverUrl = '';
     let fade = 1;
     let fadeStartMs = 0;
-    const FADE_DURATION_MS = 1400;
 
     const initialPalette = normalizePalette(null, theme);
     let colorsA = initialPalette.map(c => c.slice());
     let colorsB = initialPalette.map(c => c.slice());
-    let texMixA = 0;
-    let texMixB = 0;
-    let texSourceA = null;
-    let texSourceB = null;
+    let coverMixA = 0;
+    let coverMixB = 0;
 
     function nowStamp() {
       return typeof performance !== 'undefined' && typeof performance.now === 'function'
@@ -350,40 +357,33 @@
       });
     }
 
+    function isCrossfading() {
+      return !reducedMotion && fade < 1 && glowOn && !isHidden() && focused;
+    }
+
+    function activeLoopFps() {
+      const target = currentTargetFps();
+      if (target > 0) return target;
+      return isCrossfading() ? 15 : 0;
+    }
+
     function setReadyFlag(ready) {
       if (canvas?.classList) canvas.classList.toggle('is-ready', Boolean(ready));
       if (gDoc?.body?.classList) gDoc.body.classList.toggle('has-wash', Boolean(ready));
     }
 
-    function uploadTexture(tex, source) {
-      if (!gl || !tex || !source) return false;
-      try {
-        let uploadSource = source;
-        if (gDoc && typeof gDoc.createElement === 'function') {
-          if (!scratchCanvas) {
-            scratchCanvas = gDoc.createElement('canvas');
-            scratchCanvas.width = COVER_TEX_SIZE;
-            scratchCanvas.height = COVER_TEX_SIZE;
-            scratchCtx = scratchCanvas.getContext?.('2d') || null;
-          }
-          if (scratchCtx) {
-            scratchCtx.clearRect?.(0, 0, COVER_TEX_SIZE, COVER_TEX_SIZE);
-            scratchCtx.drawImage(source, 0, 0, COVER_TEX_SIZE, COVER_TEX_SIZE);
-            uploadSource = scratchCanvas;
-          }
-        }
-        gl.bindTexture(gl.TEXTURE_2D, tex);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, uploadSource);
-        return true;
-      } catch {
-        return false;
-      }
+    function syncCanvasSize() {
+      if (!canvas) return false;
+      const next = computeCanvasSize(canvas, gWin);
+      if (canvas.width === next.width && canvas.height === next.height) return false;
+      canvas.width = next.width;
+      canvas.height = next.height;
+      return true;
     }
 
     function initGl() {
       if (destroyed || !canvas || typeof canvas.getContext !== 'function') return false;
-      canvas.width = CANVAS_SIZE;
-      canvas.height = CANVAS_SIZE;
+      syncCanvasSize();
       const attrs = {
         alpha: false,
         antialias: false,
@@ -422,33 +422,24 @@
       quadBuf = gl.createBuffer();
       gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
       gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
-      texA = makeNeutralTexture(gl);
-      texB = makeNeutralTexture(gl);
 
       const u = name => gl.getUniformLocation(program, name);
       uniforms = {
+        uResolution: u('uResolution'),
         uTime: u('uTime'),
-        uWarp: u('uWarp'),
-        uRotation: u('uRotation'),
-        uTurn: u('uTurn'),
-        uBreath: u('uBreath'),
         uFade: u('uFade'),
-        uSeed: u('uSeed'),
-        uMix: u('uMix'),
+        uCoverMixA: u('uCoverMixA'),
+        uCoverMixB: u('uCoverMixB'),
+        uPeak: u('uPeak'),
+        uChroma: u('uChroma'),
         uGrain: u('uGrain'),
-        uGain: u('uGain'),
-        uTexMixA: u('uTexMixA'),
-        uTexMixB: u('uTexMixB'),
+        uIsLight: u('uIsLight'),
         uBase: u('uBase'),
-        uColorA: [u('uColorA0'), u('uColorA1'), u('uColorA2'), u('uColorA3')],
-        uColorB: [u('uColorB0'), u('uColorB1'), u('uColorB2'), u('uColorB3')],
-        uTexA: u('uTexA'),
-        uTexB: u('uTexB'),
+        uColorA: [u('uColorA0'), u('uColorA1')],
+        uColorB: [u('uColorB0'), u('uColorB1')],
         aPos: gl.getAttribLocation(program, 'aPos'),
       };
 
-      if (texSourceA && texMixA > 0) uploadTexture(texA, texSourceA);
-      if (texSourceB && texMixB > 0) uploadTexture(texB, texSourceB);
       setReadyFlag(true);
       return true;
     }
@@ -467,33 +458,27 @@
       gl.enableVertexAttribArray(uniforms.aPos);
       gl.vertexAttribPointer(uniforms.aPos, 2, gl.FLOAT, false, 0, 0);
 
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, texA);
-      gl.uniform1i(uniforms.uTexA, 0);
-      gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, texB);
-      gl.uniform1i(uniforms.uTexB, 1);
-
+      if (typeof gl.uniform2f === 'function') {
+        gl.uniform2f(uniforms.uResolution, canvas.width, canvas.height);
+      }
       gl.uniform1f(uniforms.uTime, motion.state.time);
-      gl.uniform1f(uniforms.uWarp, motion.state.warpPhase);
-      gl.uniform1f(uniforms.uRotation, motion.state.rotation);
-      gl.uniform1f(uniforms.uTurn, motion.state.turn);
-      gl.uniform1f(uniforms.uBreath, motion.getBreathing());
       gl.uniform1f(uniforms.uFade, fade);
-      gl.uniform1f(uniforms.uSeed, motion.state.seed);
-      gl.uniform1f(uniforms.uMix, cfg.mix);
+      gl.uniform1f(uniforms.uCoverMixA, coverMixA);
+      gl.uniform1f(uniforms.uCoverMixB, coverMixB);
+      gl.uniform1f(uniforms.uPeak, cfg.peak);
+      gl.uniform1f(uniforms.uChroma, cfg.chroma);
       gl.uniform1f(uniforms.uGrain, cfg.grain);
-      gl.uniform1f(uniforms.uGain, cfg.gain);
-      gl.uniform1f(uniforms.uTexMixA, texMixA);
-      gl.uniform1f(uniforms.uTexMixB, texMixB);
+      gl.uniform1f(uniforms.uIsLight, cfg.isLight);
       gl.uniform3f(uniforms.uBase, cfg.base[0], cfg.base[1], cfg.base[2]);
 
-      for (let i = 0; i < 4; i += 1) {
-        const a = colorsA[i] || IDLE_PALETTE[i];
-        const b = colorsB[i] || IDLE_PALETTE[i];
-        gl.uniform3f(uniforms.uColorA[i], a[0], a[1], a[2]);
-        gl.uniform3f(uniforms.uColorB[i], b[0], b[1], b[2]);
-      }
+      const a0 = colorsA[0] || IDLE_PALETTE[0];
+      const a1 = colorsA[1] || colorsA[2] || IDLE_PALETTE[1];
+      const b0 = colorsB[0] || IDLE_PALETTE[0];
+      const b1 = colorsB[1] || colorsB[2] || IDLE_PALETTE[1];
+      gl.uniform3f(uniforms.uColorA[0], a0[0], a0[1], a0[2]);
+      gl.uniform3f(uniforms.uColorA[1], a1[0], a1[1], a1[2]);
+      gl.uniform3f(uniforms.uColorB[0], b0[0], b0[1], b0[2]);
+      gl.uniform3f(uniforms.uColorB[1], b1[0], b1[1], b1[2]);
 
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
@@ -514,27 +499,26 @@
     function tick(ts) {
       rafId = null;
       if (destroyed || !gl) return;
-      const target = currentTargetFps();
-      if (target <= 0) return;
-      const minIntervalMs = (1000 / target) * 0.85;
+      const loopFps = activeLoopFps();
+      if (loopFps <= 0) return;
+      const minIntervalMs = (1000 / loopFps) * 0.85;
       if (!lastFrameMs || ts - lastFrameMs >= minIntervalMs) {
-        const dtSec = lastFrameMs ? (ts - lastFrameMs) / 1000 : 1 / target;
+        const dtSec = lastFrameMs ? (ts - lastFrameMs) / 1000 : 1 / loopFps;
         lastFrameMs = ts;
-        const speed = playing ? 0.36 : 0.14;
-        motion.step(dtSec, speed);
+        if (playing) motion.step(dtSec, 0.025);
         drawFrame(ts);
       }
-      if (gWin && typeof gWin.requestAnimationFrame === 'function') {
+      if (activeLoopFps() > 0 && gWin && typeof gWin.requestAnimationFrame === 'function') {
         rafId = gWin.requestAnimationFrame(tick);
       }
     }
 
-    function syncLoop() {
+    function syncLoop(forceStaticRedraw = false) {
       if (destroyed || !gl) return;
-      const target = currentTargetFps();
-      if (target <= 0) {
+      const loopFps = activeLoopFps();
+      if (loopFps <= 0) {
         stopLoop();
-        if (glowOn && !isHidden()) renderStaticFrame();
+        if (forceStaticRedraw && glowOn && !isHidden()) renderStaticFrame();
         return;
       }
       if (rafId === null && gWin && typeof gWin.requestAnimationFrame === 'function') {
@@ -555,22 +539,24 @@
       });
     }
 
-    function setCover(url, palette, imageSource = null) {
+    function blendedCoverMix() {
+      const f = clamp01(fade);
+      return coverMixA + (coverMixB - coverMixA) * f;
+    }
+
+    function setCover(url, palette) {
       if (destroyed) return;
       const nextUrl = String(url || '');
       const nextPalette = normalizePalette(palette, theme);
       colorsA = blendedColors();
       colorsB = nextPalette;
-      [texA, texB] = [texB, texA];
-      texSourceA = texSourceB;
-      texMixA = texMixB;
-      texSourceB = imageSource || null;
-      texMixB = imageSource && gl && uploadTexture(texB, imageSource) ? 0.38 : 0;
+      coverMixA = blendedCoverMix();
+      coverMixB = 1;
       hasCover = true;
       coverUrl = nextUrl;
       fade = reducedMotion ? 1 : 0;
       fadeStartMs = nowStamp();
-      if (currentTargetFps() <= 0) renderStaticFrame();
+      if (activeLoopFps() <= 0) renderStaticFrame();
       else syncLoop();
     }
 
@@ -581,14 +567,11 @@
       coverUrl = '';
       colorsA = blendedColors();
       colorsB = normalizePalette(null, theme);
-      [texA, texB] = [texB, texA];
-      texSourceA = texSourceB;
-      texMixA = texMixB;
-      texSourceB = null;
-      texMixB = 0;
+      coverMixA = blendedCoverMix();
+      coverMixB = 0;
       fade = reducedMotion ? 1 : 0;
       fadeStartMs = nowStamp();
-      if (currentTargetFps() <= 0) renderStaticFrame();
+      if (activeLoopFps() <= 0) renderStaticFrame();
       else syncLoop();
     }
 
@@ -600,22 +583,32 @@
     }
 
     function setAppearance(opts = {}) {
+      let needsRedraw = false;
       if (typeof opts.theme === 'string' && THEME_CONFIG[opts.theme]) {
         const prevTheme = theme;
         theme = opts.theme;
-        if (!hasCover && prevTheme !== theme) {
-          colorsA = blendedColors();
-          colorsB = normalizePalette(null, theme);
-          fade = 1;
+        if (prevTheme !== theme) {
+          needsRedraw = true;
+          if (!hasCover) {
+            colorsA = blendedColors();
+            colorsB = normalizePalette(null, theme);
+            fade = 1;
+          }
         }
       }
-      if (typeof opts.glow === 'boolean') glowOn = opts.glow;
-      if (typeof opts.reducedMotion === 'boolean') reducedMotion = opts.reducedMotion;
-      syncLoop();
+      if (typeof opts.glow === 'boolean') {
+        if (glowOn !== opts.glow) needsRedraw = true;
+        glowOn = opts.glow;
+      }
+      if (typeof opts.reducedMotion === 'boolean') {
+        if (reducedMotion !== opts.reducedMotion) needsRedraw = true;
+        reducedMotion = opts.reducedMotion;
+      }
+      syncLoop(needsRedraw);
     }
 
     function onVisibilityChange() {
-      syncLoop();
+      syncLoop(!isHidden());
     }
 
     function onFocus() {
@@ -628,14 +621,33 @@
       syncLoop();
     }
 
+    function applyResize() {
+      resizeTimer = null;
+      if (destroyed) return;
+      const changed = syncCanvasSize();
+      if (changed && gl && glowOn && !isHidden()) {
+        drawFrame(nowStamp());
+      }
+    }
+
+    function onResize() {
+      if (destroyed) return;
+      const setT = gWin?.setTimeout || setTimeout;
+      const clearT = gWin?.clearTimeout || clearTimeout;
+      if (resizeTimer !== null && typeof clearT === 'function') clearT(resizeTimer);
+      if (typeof setT === 'function') {
+        resizeTimer = setT(applyResize, RESIZE_DEBOUNCE_MS);
+      } else {
+        applyResize();
+      }
+    }
+
     function onContextLost(ev) {
       ev?.preventDefault?.();
       stopLoop();
       gl = null;
       program = null;
       quadBuf = null;
-      texA = null;
-      texB = null;
       uniforms = null;
       setReadyFlag(false);
     }
@@ -651,16 +663,20 @@
       if (destroyed) return;
       destroyed = true;
       stopLoop();
+      if (resizeTimer !== null) {
+        const clearT = gWin?.clearTimeout || clearTimeout;
+        if (typeof clearT === 'function') clearT(resizeTimer);
+        resizeTimer = null;
+      }
       gDoc?.removeEventListener?.('visibilitychange', onVisibilityChange);
       gWin?.removeEventListener?.('focus', onFocus);
       gWin?.removeEventListener?.('blur', onBlur);
+      gWin?.removeEventListener?.('resize', onResize);
       gWin?.removeEventListener?.('pagehide', destroy);
       canvas?.removeEventListener?.('webglcontextlost', onContextLost);
       canvas?.removeEventListener?.('webglcontextrestored', onContextRestored);
       if (gl) {
         try {
-          if (texA) gl.deleteTexture(texA);
-          if (texB) gl.deleteTexture(texB);
           if (quadBuf) gl.deleteBuffer(quadBuf);
           if (program) gl.deleteProgram(program);
           gl.getExtension?.('WEBGL_lose_context')?.loseContext?.();
@@ -669,12 +685,6 @@
       gl = null;
       program = null;
       quadBuf = null;
-      texA = null;
-      texB = null;
-      texSourceA = null;
-      texSourceB = null;
-      scratchCanvas = null;
-      scratchCtx = null;
       uniforms = null;
       setReadyFlag(false);
     }
@@ -682,6 +692,7 @@
     gDoc?.addEventListener?.('visibilitychange', onVisibilityChange);
     gWin?.addEventListener?.('focus', onFocus);
     gWin?.addEventListener?.('blur', onBlur);
+    gWin?.addEventListener?.('resize', onResize);
     gWin?.addEventListener?.('pagehide', destroy);
     canvas?.addEventListener?.('webglcontextlost', onContextLost);
     canvas?.addEventListener?.('webglcontextrestored', onContextRestored);
@@ -689,7 +700,7 @@
     const initialized = initGl();
     if (initialized) {
       if (glowOn && !isHidden()) drawFrame(nowStamp());
-      syncLoop();
+      if (activeLoopFps() > 0) syncLoop();
     }
 
     return {
@@ -705,6 +716,8 @@
         hasCover,
         coverUrl,
         destroyed,
+        width: canvas?.width || 0,
+        height: canvas?.height || 0,
       }),
       setCover,
       clearCover,
@@ -716,10 +729,15 @@
 
   root.OctoWash = {
     CANVAS_SIZE,
+    DEFAULT_WIDTH,
+    DEFAULT_HEIGHT,
+    MAX_WIDTH,
+    MAX_HEIGHT,
     IDLE_PALETTE,
     DAYLIGHT_IDLE_PALETTE,
     VERTEX_SHADER_SRC,
     FRAGMENT_SHADER_SRC,
+    computeCanvasSize,
     parseRgbTriplet,
     paletteFromPixels,
     computeTargetFps,

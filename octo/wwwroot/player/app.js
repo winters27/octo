@@ -2883,11 +2883,6 @@
         const user = client.getSession?.()?.username || '';
         const greet = `${greetingForHour(new Date().getHours())}${user ? `, ${user}` : ''}`;
 
-        let html = `
-          <header class="page-head">
-            <h1>${esc(greet)}</h1>
-          </header>`;
-
         const featureTiles = recent.slice(0, 6).map(album => {
           const sub = [album.artist, album.year ? String(album.year) : ''].filter(Boolean).join(' · ');
           return `
@@ -2935,6 +2930,16 @@
         const recentShelf = renderShelf('Recently added', newest, 'newest');
         const frequentShelf = renderShelf('Most played', frequent, 'frequent');
         const hasShelves = Boolean(jumpBackIn || recentShelf || frequentShelf);
+        const homeShuffleBtn = hasShelves
+          ? `<button type="button" class="btn btn-sm home-shuffle-btn hide-mobile" id="btn-home-shuffle" data-action="quick-shuffle" aria-label="Shuffle library"><svg class="ic" aria-hidden="true"><use href="#pi-shuffle"/></svg><span>Shuffle library</span></button>`
+          : '';
+        let html = `
+          <header class="page-head home-page-head">
+            <div class="home-head-row">
+              <h1>${esc(greet)}</h1>
+              ${homeShuffleBtn}
+            </div>
+          </header>`;
 
         if (!hasShelves) {
           html += upgradeSlot + stateCard(
@@ -6135,6 +6140,10 @@
 
     // Stage click delegation
     $('main-stage')?.addEventListener('click', async ev => {
+      if (ev.target.closest('[data-action="quick-shuffle"]')) {
+        triggerQuickShuffle();
+        return;
+      }
       if (ev.target.closest('[data-dismiss-upgrade]')) {
         try { window.localStorage?.setItem(PLAYER_UPGRADE_DISMISS_KEY, '1'); } catch (_) {}
         const slot = $('octo-upgrade-slot');

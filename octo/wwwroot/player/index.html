@@ -23,7 +23,7 @@
   <div id="sr-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
   <!-- Atmosphere: the playing cover's light pooling in from the top, veiled into the page -->
   <div class="ambient" aria-hidden="true">
-    <canvas class="ambient-wash" id="ambient-wash-canvas" width="192" height="192" aria-hidden="true"></canvas>
+    <canvas class="ambient-wash" id="ambient-wash-canvas" width="960" height="540" aria-hidden="true"></canvas>
     <div class="ambient-art" id="ambient-art"></div>
   </div>
 
@@ -248,9 +248,17 @@
 
       <div class="sidebar-footer">
         <div class="sidebar-sep" aria-hidden="true"></div>
-        <a class="sidebar-foot-item" id="btn-topbar-admin" href="/admin" aria-label="Server dashboard" title="Server dashboard" hidden>
-          <svg class="ic" aria-hidden="true"><use href="#pi-sliders"/></svg>
-          <span class="nav-label">Server dashboard</span>
+        <a class="sidebar-dashboard-card" id="btn-topbar-admin" href="/admin" aria-label="Return to server dashboard" title="Return to server dashboard" hidden>
+          <span class="sidebar-dashboard-emblem" aria-hidden="true">
+            <svg class="ic"><use href="#pi-sliders"/></svg>
+          </span>
+          <span class="sidebar-dashboard-meta">
+            <span class="sidebar-dashboard-title">Server dashboard</span>
+            <span class="sidebar-dashboard-sub">Return to admin</span>
+          </span>
+          <span class="sidebar-dashboard-arrow" aria-hidden="true">
+            <svg class="ic"><use href="#pi-back"/></svg>
+          </span>
         </a>
         <button type="button" class="sidebar-foot-item" id="btn-topbar-settings" data-view="settings" aria-label="Settings" title="Settings (,)">
           <svg class="ic" aria-hidden="true"><use href="#pi-gear"/></svg>

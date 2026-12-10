@@ -1199,7 +1199,10 @@ test('undecorated play/heart/back controls, Firefox-proof overlay keyframes, sli
   assert.match(playerCss, /\.nav-pill-thumb\s*\{/);
   assert.match(playerCss, /\.nav-list\.has-thumb\s+\.nav-item\.active\s*\{[^}]*background:\s*transparent/);
 
-  assert.match(indexHtml, /<a class="sidebar-foot-item" id="btn-topbar-admin" href="\/admin" aria-label="Server dashboard" title="Server dashboard" hidden>/);
+  assert.match(indexHtml, /<a class="sidebar-dashboard-card" id="btn-topbar-admin" href="\/admin" aria-label="Return to server dashboard" title="Return to server dashboard" hidden>/);
+  assert.match(indexHtml, /class="sidebar-dashboard-emblem"[\s\S]*?#pi-sliders[\s\S]*?class="sidebar-dashboard-title">Server dashboard<[\s\S]*?class="sidebar-dashboard-sub">Return to admin<[\s\S]*?class="sidebar-dashboard-arrow"[\s\S]*?#pi-back/);
+  assert.match(playerCss, /\.sidebar-dashboard-card\s*\{/);
+  assert.match(playerCss, /body\.sidebar-rail \.sidebar-dashboard-card\s*\{[^}]*width:\s*40px;[^}]*height:\s*40px/);
   assert.match(playerCss, /\.drawer-backdrop\.is-closing\s*\{[^}]*animation:\s*backdropOut 210ms/);
   assert.match(playerCss, /\.modal-backdrop\.is-closing\s*\{[^}]*animation:\s*backdropOut 180ms/);
   assert.match(indexHtml, /id="sidebar-admin-link" href="\/admin" role="menuitem">[\s\S]*?<span>Server dashboard<\/span>/);
@@ -1315,28 +1318,45 @@ test('Desktop Songs FilterBar helpers filter by text, added date, never played, 
   assert.match(playerCss, /\.filter-menu\s*\{/);
 });
 
-test('OctoWash WebGL ambient wash handles FPS caps, reduced motion, hidden pause, context loss, fallback, and pagehide cleanup', () => {
-  assert.equal(Wash.CANVAS_SIZE, 192);
+test('OctoWash WebGL optical ribbon handles native sizing, idle-static 0 FPS, 15 FPS playing drift, paused crossfade settle, resize, context loss, and pagehide cleanup', () => {
+  assert.equal(Wash.CANVAS_SIZE, 960);
+  assert.equal(Wash.DEFAULT_WIDTH, 960);
+  assert.equal(Wash.DEFAULT_HEIGHT, 540);
   assert.equal(Wash.IDLE_PALETTE.length, 4);
-  assert.match(Wash.FRAGMENT_SHADER_SRC, /grain\(gl_FragCoord\.xy \+ uSeed\)/);
-  assert.match(Wash.FRAGMENT_SHADER_SRC, /warpX/);
-  assert.match(indexHtml, /<canvas class="ambient-wash" id="ambient-wash-canvas" width="192" height="192" aria-hidden="true"><\/canvas>/);
+  assert.match(Wash.FRAGMENT_SHADER_SRC, /uniform vec2 uResolution;/);
+  assert.match(Wash.FRAGMENT_SHADER_SRC, /hash32\(floor\(gl_FragCoord\.xy\)\)/);
+  assert.match(Wash.FRAGMENT_SHADER_SRC, /smoothstep\(0\.02, 0\.72, lightField\)/);
+  assert.match(Wash.FRAGMENT_SHADER_SRC, /curveY/);
+  assert.match(indexHtml, /<canvas class="ambient-wash" id="ambient-wash-canvas" width="960" height="540" aria-hidden="true"><\/canvas>/);
   assert.match(indexHtml, /<script src="\/player\/wash\.js" defer><\/script>/);
   assert.doesNotMatch(washSrc, /\/\/|\/\*/);
   assert.doesNotMatch(washSrc, /[\u2013\u2014]/);
 
-  assert.equal(Wash.computeTargetFps({ hidden: false, glowOff: false, reducedMotion: false, focused: true, playing: true }), 30);
-  assert.equal(Wash.computeTargetFps({ hidden: false, glowOff: false, reducedMotion: false, focused: true, playing: false }), 12);
-  assert.equal(Wash.computeTargetFps({ hidden: false, glowOff: false, reducedMotion: false, focused: false, playing: true }), 10);
+  assert.deepEqual({ ...Wash.computeCanvasSize(null, null) }, { width: 960, height: 540 });
+  assert.deepEqual(
+    { ...Wash.computeCanvasSize({ getBoundingClientRect: () => ({ width: 1440, height: 900 }) }, { devicePixelRatio: 1 }) },
+    { width: 1440, height: 900 },
+  );
+  assert.deepEqual(
+    { ...Wash.computeCanvasSize({ getBoundingClientRect: () => ({ width: 1440, height: 900 }) }, { devicePixelRatio: 2 }) },
+    { width: 1920, height: 1080 },
+  );
+  assert.deepEqual(
+    { ...Wash.computeCanvasSize({ getBoundingClientRect: () => ({ width: 200, height: 120 }) }, { devicePixelRatio: 1 }) },
+    { width: 320, height: 240 },
+  );
+
+  assert.equal(Wash.computeTargetFps({ hidden: false, glowOff: false, reducedMotion: false, focused: true, playing: true }), 15);
+  assert.equal(Wash.computeTargetFps({ hidden: false, glowOff: false, reducedMotion: false, focused: true, playing: false }), 0);
+  assert.equal(Wash.computeTargetFps({ hidden: false, glowOff: false, reducedMotion: false, focused: false, playing: true }), 0);
   assert.equal(Wash.computeTargetFps({ hidden: true, glowOff: false, reducedMotion: false, focused: true, playing: true }), 0);
   assert.equal(Wash.computeTargetFps({ hidden: false, glowOff: true, reducedMotion: false, focused: true, playing: true }), 0);
   assert.equal(Wash.computeTargetFps({ hidden: false, glowOff: false, reducedMotion: true, focused: true, playing: true }), 0);
 
   const motion = Wash.createWashMotion();
-  motion.step(0.05, 0.36);
-  assert.ok(motion.state.time > 0);
-  assert.ok(motion.state.seed > 0);
-  assert.ok(motion.getBreathing() >= 0.9 && motion.getBreathing() <= 1.1);
+  motion.step(0.05, 0.025);
+  assert.ok(motion.state.time > 0 && motion.state.time < 0.01);
+  assert.ok(motion.getBreathing() >= 0.94 && motion.getBreathing() <= 1.06);
 
   const pal = Wash.paletteFromPixels(flatCover(180, 70, 220), 24, 24);
   assert.equal(pal.length, 4);
@@ -1360,11 +1380,14 @@ test('OctoWash WebGL ambient wash handles FPS caps, reduced motion, hidden pause
 
   let lostExtCalls = 0;
   let drawCalls = 0;
+  let lastRes = null;
   let nextRaf = 1;
   const rafQueue = new Map();
   const docListeners = new Map();
   const winListeners = new Map();
   const canvasListeners = new Map();
+  const pendingTimers = new Map();
+  let nextTimerId = 1;
   const addTo = (map, type, fn) => { if (!map.has(type)) map.set(type, new Set()); map.get(type).add(fn); };
   const remFrom = (map, type, fn) => { map.get(type)?.delete(fn); };
   const emitMap = (map, type, ev = {}) => { for (const fn of [...(map.get(type) || [])]) fn(ev); };
@@ -1376,18 +1399,7 @@ test('OctoWash WebGL ambient wash handles FPS caps, reduced motion, hidden pause
     LINK_STATUS: 4,
     ARRAY_BUFFER: 5,
     STATIC_DRAW: 6,
-    TEXTURE_2D: 7,
-    TEXTURE_WRAP_S: 8,
-    TEXTURE_WRAP_T: 9,
-    CLAMP_TO_EDGE: 10,
-    TEXTURE_MIN_FILTER: 11,
-    TEXTURE_MAG_FILTER: 12,
-    LINEAR: 13,
-    RGBA: 14,
-    UNSIGNED_BYTE: 15,
     FLOAT: 16,
-    TEXTURE0: 17,
-    TEXTURE1: 18,
     TRIANGLE_STRIP: 19,
     createShader: () => ({}),
     shaderSource() {},
@@ -1403,25 +1415,21 @@ test('OctoWash WebGL ambient wash handles FPS caps, reduced motion, hidden pause
     bindBuffer() {},
     bufferData() {},
     deleteBuffer() {},
-    createTexture: () => ({}),
-    bindTexture() {},
-    texParameteri() {},
-    texImage2D() {},
-    deleteTexture() {},
-    getUniformLocation: () => ({}),
+    getUniformLocation: (_p, name) => ({ name }),
     getAttribLocation: () => 0,
     viewport() {},
     useProgram() {},
     enableVertexAttribArray() {},
     vertexAttribPointer() {},
-    activeTexture() {},
-    uniform1i() {},
     uniform1f() {},
+    uniform2f(loc, x, y) { if (loc?.name === 'uResolution') lastRes = [x, y]; },
     uniform3f() {},
     drawArrays() { drawCalls += 1; },
     getExtension: name => (name === 'WEBGL_lose_context' ? { loseContext() { lostExtCalls += 1; } } : null),
   };
 
+  let boxW = 1440;
+  let boxH = 900;
   const canvasClasses = new Set();
   const bodyClasses = new Set();
   const fakeDoc = {
@@ -1432,14 +1440,18 @@ test('OctoWash WebGL ambient wash handles FPS caps, reduced motion, hidden pause
     removeEventListener: (t, fn) => remFrom(docListeners, t, fn),
   };
   const fakeWin = {
+    devicePixelRatio: 1,
     addEventListener: (t, fn) => addTo(winListeners, t, fn),
     removeEventListener: (t, fn) => remFrom(winListeners, t, fn),
+    setTimeout: fn => { const id = nextTimerId++; pendingTimers.set(id, fn); return id; },
+    clearTimeout: id => { pendingTimers.delete(id); },
     requestAnimationFrame: fn => { const id = nextRaf++; rafQueue.set(id, fn); return id; },
     cancelAnimationFrame: id => { rafQueue.delete(id); },
   };
   const fakeCanvas = {
     width: 0,
     height: 0,
+    getBoundingClientRect: () => ({ width: boxW, height: boxH }),
     classList: { toggle(k, v) { if (v) canvasClasses.add(k); else canvasClasses.delete(k); } },
     getContext: () => mockGl,
     addEventListener: (t, fn) => addTo(canvasListeners, t, fn),
@@ -1448,19 +1460,45 @@ test('OctoWash WebGL ambient wash handles FPS caps, reduced motion, hidden pause
 
   const ctl = Wash.createWashController({ canvas: fakeCanvas, doc: fakeDoc, win: fakeWin });
   assert.equal(ctl.isWebGlActive(), true);
-  assert.equal(ctl.isRunning(), true);
-  assert.equal(ctl.getTargetFps(), 12);
+  assert.equal(ctl.isRunning(), false);
+  assert.equal(ctl.getTargetFps(), 0);
+  assert.equal(fakeCanvas.width, 1440);
+  assert.equal(fakeCanvas.height, 900);
+  assert.deepEqual(lastRes, [1440, 900]);
   assert.equal(canvasClasses.has('is-ready'), true);
   assert.equal(bodyClasses.has('has-wash'), true);
   assert.equal(drawCalls, 1);
 
+  boxW = 1280;
+  boxH = 720;
+  emitMap(winListeners, 'resize');
+  assert.equal(pendingTimers.size, 1);
+  for (const [id, fn] of [...pendingTimers]) {
+    pendingTimers.delete(id);
+    fn();
+  }
+  assert.equal(fakeCanvas.width, 1280);
+  assert.equal(fakeCanvas.height, 720);
+  assert.equal(drawCalls, 2);
+
+  ctl.setCover('/rest/getCoverArt?id=a1', pal);
+  assert.equal(ctl.getState().hasCover, true);
+  assert.equal(ctl.isRunning(), true);
+  const crossfadeStep = [...rafQueue.values()][0];
+  rafQueue.clear();
+  crossfadeStep(Date.now() + 5000);
+  assert.equal(ctl.isRunning(), false);
+
   ctl.setPlaying(true);
-  assert.equal(ctl.getTargetFps(), 30);
+  assert.equal(ctl.getTargetFps(), 15);
+  assert.equal(ctl.isRunning(), true);
 
   emitMap(winListeners, 'blur');
-  assert.equal(ctl.getTargetFps(), 10);
+  assert.equal(ctl.getTargetFps(), 0);
+  assert.equal(ctl.isRunning(), false);
   emitMap(winListeners, 'focus');
-  assert.equal(ctl.getTargetFps(), 30);
+  assert.equal(ctl.getTargetFps(), 15);
+  assert.equal(ctl.isRunning(), true);
 
   fakeDoc.hidden = true;
   emitMap(docListeners, 'visibilitychange');
@@ -1493,27 +1531,36 @@ test('OctoWash WebGL ambient wash handles FPS caps, reduced motion, hidden pause
   assert.equal(ctl.isWebGlActive(), true);
   assert.equal(canvasClasses.has('is-ready'), true);
 
-  ctl.setCover('/rest/getCoverArt?id=a1', pal);
-  assert.equal(ctl.getState().hasCover, true);
   ctl.clearCover();
   assert.equal(ctl.getState().hasCover, false);
 
   emitMap(winListeners, 'pagehide');
   assert.equal(ctl.getState().destroyed, true);
   assert.equal(ctl.isRunning(), false);
+  assert.equal(winListeners.get('resize')?.size || 0, 0);
   assert.equal(lostExtCalls, 1);
 });
 
-test('OctoWash fp16-safe highp IGN grain, texture handle swap, single scratch canvas reuse, initial prefs, and clearNowPlayingLight race cancellation', () => {
+test('OctoWash highp pixel-locked grain, initial muted prefs, clearNowPlayingLight race cancellation, Home pill sizing, and desktop Shuffle placement', () => {
   assert.match(Wash.FRAGMENT_SHADER_SRC, /#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif/);
-  assert.match(Wash.FRAGMENT_SHADER_SRC, /fract\(52\.9829189 \* fract\(dot\(p, vec2\(0\.06711056, 0\.00583715\)\)\)\)/);
-  assert.match(Wash.FRAGMENT_SHADER_SRC, /grain\(gl_FragCoord\.xy \+ uSeed\)/);
+  assert.match(Wash.FRAGMENT_SHADER_SRC, /vec3 hash32\(vec2 p\)/);
+  assert.match(Wash.FRAGMENT_SHADER_SRC, /h\.y < 0\.62/);
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v3';/);
 
-  let scratchCreates = 0;
-  let texUploads = 0;
+  assert.match(playerCss, /\.ambient-wash\.is-ready\s*\{\s*opacity:\s*1;\s*\}/);
+  assert.match(playerCss, /html\[data-theme="oled"\]\s+\.ambient-wash\.is-ready\s*\{\s*opacity:\s*0\.92;\s*\}/);
+  assert.match(playerCss, /html\[data-theme="daylight"\]\s+\.ambient-wash\.is-ready\s*\{\s*opacity:\s*0\.95;\s*\}/);
+  assert.match(playerCss, /\.nav-item\s*\{[^}]*flex-shrink:\s*0;[^}]*min-height:\s*34px/);
+  assert.match(playerCss, /\.nav-group\s*\{[^}]*flex-shrink:\s*0/);
+  assert.match(playerCss, /\.sidebar-pl-btn\s*\{[^}]*flex-shrink:\s*0;[^}]*min-height:\s*36px/);
+  assert.match(playerCss, /\.topbar-shuffle-btn\s*\{[^}]*display:\s*none/);
+  const mobileBlock = playerCss.slice(playerCss.indexOf('@media (max-width: 768px)'));
+  assert.match(mobileBlock, /\.topbar-shuffle-btn\s*\{[^}]*display:\s*inline-flex/);
+  assert.match(playerCss, /\.home-head-row\s*\{/);
+  assert.match(appSrc, /id="btn-home-shuffle" data-action="quick-shuffle"/);
+  assert.match(appSrc, /ev\.target\.closest\('\[data-action="quick-shuffle"\]'\)/);
+
   let initDrawCalls = 0;
-  const boundTexSeq = [];
-  let nextTexId = 1;
   const mockGl = {
     VERTEX_SHADER: 1,
     FRAGMENT_SHADER: 2,
@@ -1521,18 +1568,7 @@ test('OctoWash fp16-safe highp IGN grain, texture handle swap, single scratch ca
     LINK_STATUS: 4,
     ARRAY_BUFFER: 5,
     STATIC_DRAW: 6,
-    TEXTURE_2D: 7,
-    TEXTURE_WRAP_S: 8,
-    TEXTURE_WRAP_T: 9,
-    CLAMP_TO_EDGE: 10,
-    TEXTURE_MIN_FILTER: 11,
-    TEXTURE_MAG_FILTER: 12,
-    LINEAR: 13,
-    RGBA: 14,
-    UNSIGNED_BYTE: 15,
     FLOAT: 16,
-    TEXTURE0: 17,
-    TEXTURE1: 18,
     TRIANGLE_STRIP: 19,
     createShader: () => ({}),
     shaderSource() {},
@@ -1548,20 +1584,14 @@ test('OctoWash fp16-safe highp IGN grain, texture handle swap, single scratch ca
     bindBuffer() {},
     bufferData() {},
     deleteBuffer() {},
-    createTexture: () => ({ id: nextTexId++ }),
-    bindTexture(_t, tex) { boundTexSeq.push(tex?.id || 0); },
-    texParameteri() {},
-    texImage2D() { texUploads += 1; },
-    deleteTexture() {},
     getUniformLocation: () => ({}),
     getAttribLocation: () => 0,
     viewport() {},
     useProgram() {},
     enableVertexAttribArray() {},
     vertexAttribPointer() {},
-    activeTexture() {},
-    uniform1i() {},
     uniform1f() {},
+    uniform2f() {},
     uniform3f() {},
     drawArrays() { initDrawCalls += 1; },
     getExtension: () => null,
@@ -1570,17 +1600,6 @@ test('OctoWash fp16-safe highp IGN grain, texture handle swap, single scratch ca
     hidden: false,
     hasFocus: () => true,
     body: { classList: { toggle() {} } },
-    createElement(tag) {
-      if (tag === 'canvas') {
-        scratchCreates += 1;
-        return {
-          width: 0,
-          height: 0,
-          getContext: () => ({ clearRect() {}, drawImage() {} }),
-        };
-      }
-      return {};
-    },
     addEventListener() {},
     removeEventListener() {},
   });
@@ -1613,21 +1632,6 @@ test('OctoWash fp16-safe highp IGN grain, texture handle swap, single scratch ca
   assert.equal(mutedCtl.isRunning(), false);
   assert.equal(initDrawCalls, 0);
   mutedCtl.destroy();
-
-  texUploads = 0;
-  scratchCreates = 0;
-  const ctl = Wash.createWashController({ canvas: makeCanvas(), doc: makeFakeDoc(), win: fakeWin });
-  const uploadsAfterInit = texUploads;
-  const pal = [[0.2, 0.4, 0.8], [0.3, 0.5, 0.7], [0.1, 0.2, 0.4], [0.4, 0.2, 0.6]];
-  ctl.setCover('/cover/1', pal, { tag: 'img1' });
-  assert.equal(texUploads - uploadsAfterInit, 1);
-  assert.equal(scratchCreates, 1);
-  ctl.setCover('/cover/2', pal, { tag: 'img2' });
-  assert.equal(texUploads - uploadsAfterInit, 2);
-  assert.equal(scratchCreates, 1);
-  ctl.clearCover();
-  assert.equal(texUploads - uploadsAfterInit, 2);
-  ctl.destroy();
 
   let pendingImg = null;
   class FakeLightImage {

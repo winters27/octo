@@ -140,7 +140,7 @@ test('list rows grow with a wrapped title; no title is clamped, clipped or cut w
 });
 
 test('the shell cache holds every library file and moved to a new name', () => {
-  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v2';/);
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v3';/);
   for (const f of [...manageFiles, 'manage.css']) assert.match(swSrc, new RegExp(`'/player/${f.replace('.', '\\.')}'`));
   for (const m of indexHtml.matchAll(/<script src="([^"]+)"/g)) assert.ok(swSrc.includes(`'${m[1]}'`), `${m[1]} is cached`);
   const order = ['subsonic.js', 'manage-core.js', 'manage-inspector.js', 'manage-smart.js', 'manage.js', 'app.js']
