@@ -340,6 +340,7 @@
       albumsLoaded: [],
       favTab: 'songs',
       immTab: 'lyrics',
+      immPanelHidden: false,
       queueTab: 'upnext',
       playlists: [],
       detailSongs: [],
@@ -489,18 +490,24 @@
       const ring = dockPlay?.closest?.('.play-ring');
       if (active) {
         if (ring) ring.dataset.buffering = 'true';
+        if (dockPlay) {
+          dockPlay.dataset.buffering = 'true';
+          dockPlay.setAttribute('aria-busy', 'true');
+        }
         if (immPlay) {
           immPlay.dataset.buffering = 'true';
           immPlay.setAttribute('aria-busy', 'true');
         }
-        if (dockPlay) dockPlay.setAttribute('aria-busy', 'true');
       } else {
         if (ring) delete ring.dataset.buffering;
+        if (dockPlay) {
+          delete dockPlay.dataset.buffering;
+          dockPlay.setAttribute('aria-busy', 'false');
+        }
         if (immPlay) {
           delete immPlay.dataset.buffering;
           immPlay.setAttribute('aria-busy', 'false');
         }
-        if (dockPlay) dockPlay.setAttribute('aria-busy', 'false');
       }
     }
 
@@ -941,9 +948,10 @@
           if ($('dock-elapsed')) $('dock-elapsed').textContent = radio ? 'LIVE' : fmtTime(cur);
         }
       }
+      const durText = radio ? '' : (ui.showRemaining && dur > 0 ? `-${fmtTime(Math.max(0, dur - cur))}` : fmtTime(dur));
       const dockDur = $('dock-duration');
       if (dockDur) {
-        dockDur.textContent = radio ? '' : (ui.showRemaining && dur > 0 ? `-${fmtTime(Math.max(0, dur - cur))}` : fmtTime(dur));
+        dockDur.textContent = durText;
         dockDur.disabled = !hasMedia || Boolean(radio);
       }
       ui.lastTickDuration = dur;
@@ -980,7 +988,11 @@
           if ($('imm-elapsed')) $('imm-elapsed').textContent = radio ? 'LIVE' : fmtTime(cur);
         }
       }
-      if ($('imm-duration')) $('imm-duration').textContent = radio ? '' : fmtTime(dur);
+      const immDur = $('imm-duration');
+      if (immDur) {
+        immDur.textContent = durText;
+        immDur.disabled = !hasMedia || Boolean(radio);
+      }
 
       const sleepPill = $('dock-sleep-pill');
       const sleepText = $('dock-sleep-text');
@@ -1106,9 +1118,15 @@
 
       // Volume, quality, Signal Path status dot & queue count
       const volVal = snap.muted ? 0 : snap.volume;
+      const volPct = `${Math.round(volVal * 100)}%`;
       const dockVol = $('dock-volume');
       dockVol.value = String(volVal);
-      dockVol.style.setProperty('--range-pct', `${Math.round(volVal * 100)}%`);
+      dockVol.style.setProperty('--range-pct', volPct);
+      const immVol = $('imm-volume');
+      if (immVol) {
+        immVol.value = String(volVal);
+        immVol.style.setProperty('--range-pct', volPct);
+      }
       const volIconName = snap.muted || snap.volume === 0 ? 'pi-volume-mute' : 'pi-volume';
       const dockMute = $('dock-mute');
       if (dockMute.dataset.icon !== volIconName) {
@@ -1146,7 +1164,20 @@
         $('imm-title').textContent = immTitleText;
         if (!$('immersive-view').hidden) window.requestAnimationFrame(() => fitTitles($('immersive-view')));
       }
-      $('imm-artist').textContent = radio ? 'Live Internet Radio' : (track ? [track.artist, track.album].filter(Boolean).join(' · ') : '');
+      const immArtist = $('imm-artist');
+      if (immArtist) {
+        immArtist.textContent = radio ? 'Live Internet Radio' : (track ? [track.artist, track.album].filter(Boolean).join(' · ') : '');
+        const artistId = !radio && track?.artistId ? String(track.artistId) : '';
+        immArtist.dataset.artistId = artistId;
+        immArtist.classList.toggle('is-link', Boolean(artistId));
+        if (artistId) {
+          immArtist.setAttribute('role', 'button');
+          immArtist.setAttribute('tabindex', '0');
+        } else {
+          immArtist.removeAttribute('role');
+          immArtist.removeAttribute('tabindex');
+        }
+      }
       const codec = formatCodecBadge(track, snap.streamSpec);
       const immCodec = $('imm-codec-badge');
       immCodec.hidden = !codec;
@@ -4249,19 +4280,22 @@
       const t = engine.getSnapshot().track;
       if (t) toggleStarSong(t.id, Boolean(t.starred));
     });
-    $('dock-duration')?.addEventListener('click', () => {
+    function syncDurationToggleTitles() {
+      const label = ui.showRemaining ? 'Show song length' : 'Show time left';
+      if ($('dock-duration')) $('dock-duration').title = label;
+      if ($('imm-duration')) $('imm-duration').title = label;
+    }
+    function toggleShowRemaining() {
       ui.showRemaining = !ui.showRemaining;
-      try { window.localStorage?.setItem('octo.player.timeLeft', ui.showRemaining ? '1' : '0'); } catch { /* private mode */ }
-      $('dock-duration').title = ui.showRemaining ? 'Show song length' : 'Show time left';
+      try { window.localStorage?.setItem('octo.player.timeLeft', ui.showRemaining ? '1' : '0'); } catch {}
+      syncDurationToggleTitles();
       renderPlaybackTick(engine.getSnapshot());
-    });
-    if ($('dock-duration')) $('dock-duration').title = ui.showRemaining ? 'Show song length' : 'Show time left';
+    }
+    $('dock-duration')?.addEventListener('click', toggleShowRemaining);
+    $('imm-duration')?.addEventListener('click', toggleShowRemaining);
+    syncDurationToggleTitles();
 
-    // Hovering the scrubber shows the time a click would jump to
-    (() => {
-      const wrap = $('dock-seek-wrap');
-      const tip = $('dock-seek-tip');
-      const seek = $('dock-seek');
+    function bindSeekTooltip(wrap, tip, seek) {
       if (!wrap || !tip || !seek) return;
       wrap.addEventListener('pointermove', ev => {
         const dur = ui.lastTickDuration;
@@ -4274,7 +4308,9 @@
         tip.classList.add('is-on');
       });
       wrap.addEventListener('pointerleave', () => tip.classList.remove('is-on'));
-    })();
+    }
+    bindSeekTooltip($('dock-seek-wrap'), $('dock-seek-tip'), $('dock-seek'));
+    bindSeekTooltip($('imm-seek-wrap'), $('imm-seek-tip'), $('imm-seek'));
 
     $('dock-quality')?.addEventListener('click', () => openSignalPathModal());
     $('dock-sleep-pill')?.addEventListener('click', () => openSettingsModal('playback'));
@@ -4375,30 +4411,41 @@
     bindQueueListClicks($('imm-queue-panel'));
 
     // Immersive Now Playing
-    function setImmersiveTab(tab) {
-      ui.immTab = tab === 'queue' ? 'queue' : 'lyrics';
+    function setImmersiveTab(tab, { allowToggle = false } = {}) {
+      const nextTab = tab === 'queue' ? 'queue' : 'lyrics';
+      if (allowToggle && nextTab === ui.immTab && !ui.immPanelHidden) {
+        ui.immPanelHidden = true;
+      } else {
+        ui.immTab = nextTab;
+        ui.immPanelHidden = false;
+      }
+      const view = $('immersive-view');
+      view?.classList.toggle('is-centered', ui.immPanelHidden);
       doc.querySelectorAll('.imm-tab').forEach(b => {
-        const active = b.dataset.immTab === ui.immTab;
+        const active = !ui.immPanelHidden && b.dataset.immTab === ui.immTab;
         b.classList.toggle('active', active);
         b.setAttribute('aria-selected', String(active));
       });
       const lyricsPanel = $('imm-lyrics-panel');
       const queuePanel = $('imm-queue-panel');
-      lyricsPanel.hidden = ui.immTab !== 'lyrics';
-      queuePanel.hidden = ui.immTab !== 'queue';
-      if (ui.immTab === 'queue') renderQueueList(queuePanel, engine.getSnapshot());
-      const activePanel = ui.immTab === 'queue' ? queuePanel : lyricsPanel;
-      if (activePanel && !prefersReducedMotion()) {
-        activePanel.classList.remove('is-panel-in');
-        void activePanel.offsetWidth;
-        activePanel.classList.add('is-panel-in');
-        const onEnd = ev => {
-          if (ev && ev.target !== activePanel) return;
+      lyricsPanel.hidden = ui.immPanelHidden || ui.immTab !== 'lyrics';
+      queuePanel.hidden = ui.immPanelHidden || ui.immTab !== 'queue';
+      if (!ui.immPanelHidden && ui.immTab === 'queue') renderQueueList(queuePanel, engine.getSnapshot());
+      if (!ui.immPanelHidden) {
+        const activePanel = ui.immTab === 'queue' ? queuePanel : lyricsPanel;
+        if (activePanel && !prefersReducedMotion()) {
           activePanel.classList.remove('is-panel-in');
-          activePanel.removeEventListener('animationend', onEnd);
-        };
-        activePanel.addEventListener('animationend', onEnd);
+          void activePanel.offsetWidth;
+          activePanel.classList.add('is-panel-in');
+          const onEnd = ev => {
+            if (ev && ev.target !== activePanel) return;
+            activePanel.classList.remove('is-panel-in');
+            activePanel.removeEventListener('animationend', onEnd);
+          };
+          activePanel.addEventListener('animationend', onEnd);
+        }
       }
+      if (view && !view.hidden) window.requestAnimationFrame(() => fitTitles(view));
     }
     function setImmersiveOpen(open) {
       const view = $('immersive-view');
@@ -4444,6 +4491,38 @@
     $('imm-quality')?.addEventListener('click', () => openSignalPathModal());
     $('imm-codec-badge')?.addEventListener('click', () => openSignalPathModal());
     bindSeekSlider($('imm-seek'), $('imm-elapsed'), 'isSeekingImm');
+    $('imm-volume')?.addEventListener('input', ev => engine.setVolume(ev.target.value));
+    $('imm-vol-down')?.addEventListener('click', () => {
+      const snap = engine.getSnapshot();
+      const cur = snap.muted ? 0 : Number(snap.volume) || 0;
+      engine.setVolume(Math.max(0, Math.round((cur - 0.1) * 100) / 100));
+    });
+    $('imm-vol-up')?.addEventListener('click', () => {
+      const snap = engine.getSnapshot();
+      const cur = snap.muted ? 0 : Number(snap.volume) || 0;
+      engine.setVolume(Math.min(1, Math.round((cur + 0.1) * 100) / 100));
+    });
+    $('imm-vol-wrap')?.addEventListener('wheel', ev => {
+      if (!ev.deltaY) return;
+      ev.preventDefault();
+      const snap = engine.getSnapshot();
+      const cur = snap.muted ? 0 : Number(snap.volume) || 0;
+      const step = ev.deltaY < 0 ? 0.05 : -0.05;
+      engine.setVolume(Math.max(0, Math.min(1, Math.round((cur + step) * 100) / 100)));
+    }, { passive: false });
+    const openImmersiveArtist = () => {
+      const artistId = $('imm-artist')?.dataset?.artistId;
+      if (!artistId) return;
+      setImmersiveOpen(false);
+      navigateRoute({ name: 'artist', id: artistId });
+    };
+    $('imm-artist')?.addEventListener('click', openImmersiveArtist);
+    $('imm-artist')?.addEventListener('keydown', ev => {
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        openImmersiveArtist();
+      }
+    });
     $('imm-heart')?.addEventListener('click', () => {
       const t = engine.getSnapshot().track;
       if (t) toggleStarSong(t.id, Boolean(t.starred));
@@ -4466,7 +4545,7 @@
       if (line) engine.seek(Number(line.dataset.lyricTime));
     });
     doc.querySelectorAll('.imm-tab').forEach(tabBtn => {
-      tabBtn.addEventListener('click', () => setImmersiveTab(tabBtn.dataset.immTab));
+      tabBtn.addEventListener('click', () => setImmersiveTab(tabBtn.dataset.immTab, { allowToggle: true }));
     });
 
     // Modal close handlers

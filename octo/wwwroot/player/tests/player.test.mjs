@@ -754,10 +754,11 @@ test('artwork light is one normalized hue: orange stays light, grey stays neutra
   assert.ok(lum(blue.tint) > lum(blue.light) && lum(blue.light) > lum(blue.glow) && lum(blue.glow) > lum(blue.ink));
 });
 
-test('Lens: one glass capsule, glaze containers with shaded controls, nothing blurred from a cover', () => {
-  // The desktop Lens is a capsule whose radius is half its height, the record concentric in it
-  assert.match(playerCss, /\.dock\s*\{[^}]*border-radius:\s*calc\(var\(--dock-h\) \/ 2\)/);
-  assert.match(playerCss, /\.dock-art\s*\{[^}]*border-radius:\s*50%/);
+test('Lens: floating frosted glass bar, glaze containers with shaded controls, nothing blurred from a cover', () => {
+  assert.match(playerCss, /\.dock\s*\{[^}]*border-radius:\s*18px/);
+  assert.match(playerCss, /\.dock-art\s*\{[^}]*border-radius:\s*11px/);
+  assert.match(playerCss, /\.dock-progress\s*\{[^}]*opacity:\s*1/);
+  assert.doesNotMatch(playerCss, /\.dock-progress\s*\{[^}]*opacity:\s*0\s*;/);
   assert.match(indexHtml, /class="dock glaze frosted" id="player-dock"/);
   // Play sits in a progress ring drawn with pathLength 100, fed by the tick
   assert.match(indexHtml, /id="dock-ring-fill"[^>]*pathLength="100"/);
@@ -906,4 +907,43 @@ test('classic library sort helpers order songs and artists cleanly with missing 
   assert.deepEqual(App.sortClassicArtists(sampleArtists, 'za').map(a => a.id), ['a1', 'a3', 'a2']);
   assert.deepEqual(App.sortClassicArtists(sampleArtists, 'albums').map(a => a.id), ['a3', 'a1', 'a2']);
   assert.deepEqual(App.sortClassicArtists(sampleArtists, 'starred').map(a => a.id), ['a2']);
+});
+
+test('Octo desktop glass dock and full player alignment: face-value scrubber, clean Play, volume row, and centered toggle', () => {
+  assert.match(playerCss, /--dock-h:\s*86px/);
+  assert.match(playerCss, /--dock-w:\s*1000px/);
+  assert.match(playerCss, /--dock-gap:\s*18px/);
+  assert.match(playerCss, /\.dock-body\s*\{[^}]*flex-direction:\s*column/);
+  assert.match(playerCss, /\.dock-line\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+auto\s+minmax\(0,\s*1fr\)/);
+  assert.match(playerCss, /\.play-ring-svg\s*\{[^}]*display:\s*none/);
+  assert.match(playerCss, /\.play-pill\[data-buffering="true"\]::after\s*\{[^}]*inset:\s*-4px/);
+  assert.match(playerCss, /\.dock-progress\s*\{[^}]*opacity:\s*1;[^}]*pointer-events:\s*auto/);
+  assert.match(playerCss, /body:not\(\.has-track\)\s+\.dock-progress\s*\{[^}]*opacity:\s*0\.42/);
+  assert.doesNotMatch(playerCss, /\.dock:has\([^)]*\)\s+\.dock-sub\s*\{[^}]*opacity:\s*0/);
+  assert.match(playerCss, /\.dock-art\s*\{[^}]*width:\s*58px;[^}]*height:\s*58px;[^}]*border-radius:\s*11px/);
+
+  const mobileBlock = playerCss.slice(playerCss.indexOf('@media (max-width: 768px)'));
+  assert.match(mobileBlock, /\.dock-art\s*\{[^}]*width:\s*42px;[^}]*height:\s*42px;[^}]*border-radius:\s*9px/);
+  assert.match(mobileBlock, /\.dock \.play-pill\s*\{[^}]*width:\s*36px;[^}]*height:\s*36px/);
+  assert.match(mobileBlock, /\.dock-mobile-progress\s*\{[^}]*height:\s*3px/);
+  assert.match(mobileBlock, /\.dock-mobile-progress-fill\s*\{[^}]*display:\s*block/);
+
+  assert.match(indexHtml, /id="imm-seek-wrap"[\s\S]*?id="imm-seek"[\s\S]*?id="imm-seek-tip"/);
+  assert.match(indexHtml, /<button[^>]*class="time-label time-toggle"[^>]*id="imm-duration"/);
+  assert.match(indexHtml, /id="imm-vol-wrap"[\s\S]*?id="imm-vol-down"[\s\S]*?id="imm-volume"[\s\S]*?id="imm-vol-up"/);
+
+  assert.match(appSrc, /bindSeekTooltip\(\$\('imm-seek-wrap'\),\s*\$\('imm-seek-tip'\),\s*\$\('imm-seek'\)\)/);
+  assert.match(appSrc, /\$\('imm-duration'\)\?\.addEventListener\('click',\s*toggleShowRemaining\)/);
+  assert.match(appSrc, /\$\('imm-volume'\)\?\.addEventListener\('input'/);
+  assert.match(appSrc, /\$\('imm-vol-down'\)\?\.addEventListener\('click'/);
+  assert.match(appSrc, /\$\('imm-vol-up'\)\?\.addEventListener\('click'/);
+  assert.match(appSrc, /\$\('imm-vol-wrap'\)\?\.addEventListener\('wheel'/);
+  assert.match(appSrc, /function setImmersiveTab\(tab,\s*\{\s*allowToggle = false\s*\} = \{\}\)/);
+  assert.match(appSrc, /view\?\.classList\.toggle\('is-centered',\s*ui\.immPanelHidden\)/);
+  assert.match(appSrc, /dockPlay\.dataset\.buffering = 'true'/);
+
+  assert.match(playerCss, /\.imm-vol-wrap\s*\{[^}]*display:\s*flex/);
+  assert.match(playerCss, /\.imm-right\s*\{[^}]*border-radius:\s*20px/);
+  assert.match(playerCss, /\.immersive\.is-centered\s+\.imm-grid\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+  assert.match(playerCss, /\.immersive\.is-centered\s+\.imm-right\s*\{[^}]*display:\s*none/);
 });

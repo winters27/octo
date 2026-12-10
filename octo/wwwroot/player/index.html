@@ -421,10 +421,13 @@
           </button>
         </div>
         <div class="imm-seek-wrap">
-          <input type="range" class="range-bar" id="imm-seek" min="0" max="100" value="0" step="0.1" aria-label="Seek track" />
+          <div class="seek-wrap" id="imm-seek-wrap">
+            <input type="range" class="range-bar" id="imm-seek" min="0" max="100" value="0" step="0.1" aria-label="Seek track" />
+            <span class="seek-tip" id="imm-seek-tip" aria-hidden="true">0:00</span>
+          </div>
           <div class="imm-times">
             <span id="imm-elapsed">0:00</span>
-            <span id="imm-duration">0:00</span>
+            <button type="button" class="time-label time-toggle" id="imm-duration" title="Show time left">0:00</button>
           </div>
         </div>
         <div class="imm-transport">
@@ -440,6 +443,15 @@
           <button type="button" class="icon-btn" id="imm-repeat" aria-label="Repeat">
             <svg class="ic"><use href="#pi-repeat"/></svg>
             <span class="repeat-one-dot" id="imm-repeat-one" hidden>1</span>
+          </button>
+        </div>
+        <div class="imm-vol-wrap" id="imm-vol-wrap">
+          <button type="button" class="icon-btn imm-vol-btn" id="imm-vol-down" aria-label="Quieter" title="Quieter">
+            <svg class="ic" aria-hidden="true"><use href="#pi-volume-mute"/></svg>
+          </button>
+          <input type="range" class="range-bar imm-vol-bar" id="imm-volume" min="0" max="1" value="0.85" step="0.01" aria-label="Volume" />
+          <button type="button" class="icon-btn imm-vol-btn" id="imm-vol-up" aria-label="Louder" title="Louder">
+            <svg class="ic" aria-hidden="true"><use href="#pi-volume"/></svg>
           </button>
         </div>
         <div class="imm-actions-bar glaze frosted">
