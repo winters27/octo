@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use octo_library::path::LibPath;
@@ -23,6 +23,8 @@ use super::id_moves::Origin;
 use super::seam_types::{FsKind, FsStat};
 
 pub const QUIET: Duration = Duration::from_millis(500);
+const MARK_TTL: Duration = Duration::from_secs(60);
+const MAX_MARKS: usize = 4_096;
 
 thread_local! {
     static RUN_ORIGIN: RefCell<Option<Origin>> = const { RefCell::new(None) };
@@ -151,8 +153,8 @@ struct Batch {
     /// Libraries in the order their passes run.
     order: Vec<i64>,
     dirs: BTreeMap<i64, BTreeSet<LibPath>>,
-    /// Door marks: `(lib, rel)` and the close stat the funnel stored.
-    marks: BTreeMap<(i64, LibPath), FileStat>,
+    /// Door marks: `(lib, rel)` with the close stat and insertion time.
+    marks: BTreeMap<(i64, LibPath), (FileStat, Instant)>,
     /// Bumped on every report; the worker runs once it holds still for [`QUIET`].
     seq: u64,
 }
@@ -163,6 +165,38 @@ impl Batch {
             self.order.push(lib);
         }
         self.dirs.entry(lib).or_default().insert(dir);
+    }
+
+    fn prune_marks(&mut self, now: Instant) {
+        self.marks
+            .retain(|_, (_, at)| now.saturating_duration_since(*at) < MARK_TTL);
+    }
+
+    fn insert_mark(&mut self, key: (i64, LibPath), stat: FileStat, now: Instant) {
+        self.prune_marks(now);
+        if !self.marks.contains_key(&key) {
+            while self.marks.len() >= MAX_MARKS {
+                if let Some(oldest_key) = self
+                    .marks
+                    .iter()
+                    .min_by_key(|(_, (_, at))| *at)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.marks.remove(&oldest_key);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.marks.insert(key, (stat, now));
+    }
+
+    fn take_mark_at(&mut self, lib: i64, rel: &LibPath, stat: &FileStat, now: Instant) -> bool {
+        self.prune_marks(now);
+        let Some((marked, _)) = self.marks.remove(&(lib, rel.clone())) else {
+            return false;
+        };
+        marked.size == stat.size && marked.mtime_ns == stat.mtime_ns && marked.id == stat.id
     }
 }
 
@@ -191,16 +225,7 @@ impl OctoSink {
     }
 
     fn take_mark(&self, lib: i64, rel: &LibPath, stat: &FileStat) -> bool {
-        let mut batch = self.batch.lock();
-        match batch.marks.get(&(lib, rel.clone())) {
-            Some(marked)
-                if marked.size == stat.size && marked.mtime_ns == stat.mtime_ns && marked.id == stat.id =>
-            {
-                batch.marks.remove(&(lib, rel.clone()));
-                true
-            }
-            _ => false,
-        }
+        self.batch.lock().take_mark_at(lib, rel, stat, Instant::now())
     }
 
     fn queue(&self, abs: &Path, is_dir: bool) {
@@ -243,6 +268,7 @@ impl OctoSink {
             }
             let (order, mut dirs) = {
                 let mut batch = self.batch.lock();
+                batch.prune_marks(Instant::now());
                 (std::mem::take(&mut batch.order), std::mem::take(&mut batch.dirs))
             };
             for lib in order {
@@ -293,7 +319,7 @@ impl RetagDoor for OctoSink {
 
     fn mark(&self, path: &Path, stat: &FileStat) {
         if let Some((lib, rel)) = self.doors.library_of(path) {
-            self.batch.lock().marks.insert((lib, rel), *stat);
+            self.batch.lock().insert_mark((lib, rel), *stat, Instant::now());
         }
     }
 
@@ -458,3 +484,53 @@ mod report_scope_tests;
 #[cfg(test)]
 #[path = "parked_member_tests.rs"]
 mod parked_member_tests;
+
+#[cfg(test)]
+mod mark_tests {
+    use super::*;
+
+    fn stat(size: u64, mtime_ns: i64) -> FileStat {
+        FileStat {
+            kind: crate::services::gate::gated_fs::EntryKind::File,
+            size,
+            mtime_ns,
+            ctime_ns: mtime_ns,
+            mode: 0,
+            uid: 0,
+            gid: 0,
+            id: None,
+        }
+    }
+
+    #[test]
+    fn take_mark_removes_stale_mismatches_and_enforces_ttl_and_cap() {
+        let mut batch = Batch::default();
+        let t0 = Instant::now();
+        let rel_a = LibPath::from_text("A/1.flac");
+        let rel_b = LibPath::from_text("A/2.flac");
+
+        batch.insert_mark((1, rel_a.clone()), stat(100, 10), t0);
+        assert!(!batch.take_mark_at(1, &rel_a, &stat(999, 10), t0));
+        assert!(
+            batch.marks.is_empty(),
+            "stale mark must be evicted even on stat mismatch"
+        );
+
+        batch.insert_mark((1, rel_a.clone()), stat(100, 10), t0);
+        assert!(batch.take_mark_at(1, &rel_a, &stat(100, 10), t0 + Duration::from_secs(5)));
+        assert!(batch.marks.is_empty());
+
+        batch.insert_mark((1, rel_b.clone()), stat(200, 20), t0);
+        assert!(!batch.take_mark_at(1, &rel_b, &stat(200, 20), t0 + MARK_TTL));
+        assert!(batch.marks.is_empty());
+
+        let mut capped = Batch::default();
+        for i in 0..(MAX_MARKS + 10) {
+            let p = LibPath::from_text(&format!("D/{i}.flac"));
+            capped.insert_mark((1, p), stat(i as u64, 1), t0 + Duration::from_micros(i as u64));
+        }
+        assert_eq!(capped.marks.len(), MAX_MARKS);
+        assert!(!capped.marks.contains_key(&(1, LibPath::from_text("D/0.flac"))));
+        assert!(capped.marks.contains_key(&(1, LibPath::from_text(&format!("D/{}.flac", MAX_MARKS + 9)))));
+    }
+}

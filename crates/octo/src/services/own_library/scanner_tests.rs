@@ -514,3 +514,128 @@ async fn symlinks_are_followed_and_a_loop_ends() {
     assert_eq!(present, vec!["A/1.flac".to_owned(), "Link/1.flac".to_owned()]);
     kit.close().await;
 }
+
+#[tokio::test]
+async fn scoped_watcher_query_touches_only_target_prefix_and_handles_special_chars() {
+    let kit = Kit::new().await;
+    kit.fs.put("100%_mix\\rock/1.flac", &song("Hit", "Mix", "Ar", 1));
+    kit.fs.put("100%_mix\\rock/sub/2.flac", &song("Sub", "Mix", "Ar", 2));
+    kit.fs.put("100%_mix\\rock2/3.flac", &song("Sibling", "Mix", "Ar", 3));
+    kit.fs.put("Other/4.flac", &song("Other", "Other", "Ar", 4));
+    kit.whole_pass().await;
+
+    let lib = kit.lib;
+    let target = LibPath::from_text("100%_mix\\rock");
+    let (scoped, _) = kit
+        .store
+        .read(move |conn| super::known_rows_scoped(conn, lib, &[target]))
+        .await
+        .expect("scoped query");
+    let mut scoped_paths: Vec<String> = scoped
+        .into_iter()
+        .filter_map(|r| r.path.map(|p| p.display().into_owned()))
+        .collect();
+    scoped_paths.sort();
+    assert_eq!(
+        scoped_paths,
+        vec![
+            "100%_mix\\rock/1.flac".to_owned(),
+            "100%_mix\\rock/sub/2.flac".to_owned(),
+        ]
+    );
+
+    kit.advance(60_000);
+    kit.fs.put("100%_mix\\rock/1.flac", &song("Hit Edited", "Mix", "Ar", 1));
+    let outcome = kit
+        .watcher_pass(&["100%_mix\\rock"], WindowMark::Closes)
+        .await;
+    assert_eq!(outcome.read, 1);
+    assert_eq!(title_at(&kit, "100%_mix\\rock/1.flac").await, "Hit Edited");
+    assert_eq!(title_at(&kit, "Other/4.flac").await, "Other");
+    kit.close().await;
+}
+
+#[tokio::test]
+async fn reread_candidates_uses_indexed_filters_and_respects_cap() {
+    let kit = Kit::new().await;
+    for n in 1..=5 {
+        kit.fs.put(&format!("A/{n}.flac"), &song(&format!("Clean {n}"), "Al", "Ar", n));
+    }
+    kit.fs
+        .write("B/racy.flac", &song("Racy", "Al", "Ar", 6), ns(KIT_START_MS));
+    kit.whole_pass().await;
+
+    kit.store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE song SET read_error = 'timeout', read_error_kind = 'deadline'
+                 WHERE rel_path = CAST('A/2.flac' AS BLOB)",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE song SET derive_key = 'stale-key'
+                 WHERE rel_path = CAST('A/3.flac' AS BLOB)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("mark deadline and stale derive");
+
+    let lib = kit.lib;
+    let readers = kit.scanner.readers();
+    let window = kit.seam.config().racy_window;
+    let now_due = KIT_START_MS + 5_000;
+
+    let readers_all = Arc::clone(&readers);
+    let picked = kit
+        .store
+        .read(move |conn| {
+            super::reread_candidates(conn, lib, now_due, window, &readers_all, 10)
+        })
+        .await
+        .expect("reread candidates");
+    let mut picked_paths: Vec<(String, bool)> = picked
+        .into_iter()
+        .map(|(r, full_read)| (r.path.expect("present").display().into_owned(), full_read))
+        .collect();
+    picked_paths.sort();
+    assert_eq!(
+        picked_paths,
+        vec![
+            ("A/2.flac".to_owned(), true),
+            ("A/3.flac".to_owned(), false),
+            ("B/racy.flac".to_owned(), true),
+        ]
+    );
+
+    let readers_cap = Arc::clone(&readers);
+    let capped = kit
+        .store
+        .read(move |conn| {
+            super::reread_candidates(conn, lib, now_due, window, &readers_cap, 2)
+        })
+        .await
+        .expect("capped reread candidates");
+    assert_eq!(capped.len(), 2);
+
+    kit.advance(5_000);
+    let reread = kit.reread_pass().await;
+    assert_eq!(reread.read, 2);
+    assert!(!racy_at(&kit, "B/racy.flac").await);
+    let deadline_after: Option<String> = kit
+        .query(
+            "SELECT read_error_kind FROM song WHERE rel_path = CAST('A/2.flac' AS BLOB)",
+            |r| r.get(0),
+        )
+        .await;
+    assert_eq!(deadline_after, None);
+    let derive_after: String = kit
+        .query(
+            "SELECT derive_key FROM song WHERE rel_path = CAST('A/3.flac' AS BLOB)",
+            |r| r.get(0),
+        )
+        .await;
+    assert_eq!(derive_after, readers.derive_key);
+    kit.close().await;
+}

@@ -480,8 +480,24 @@ struct SecondaryRoot {
     /// the member library's state through it.
     state: LibraryStateCell,
     cancel: CancellationToken,
-    tasks: RootTasks,
+    tasks: Option<RootTasks>,
     _events: mpsc::UnboundedSender<FsEvent>,
+}
+
+impl SecondaryRoot {
+    async fn stop(mut self) {
+        self.cancel.cancel();
+        if let Some(tasks) = self.tasks.take() {
+            let _ = tasks.scanner.await;
+            let _ = tasks.watcher.await;
+        }
+    }
+}
+
+impl Drop for SecondaryRoot {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
 }
 
 /// A root's running tasks.
@@ -539,6 +555,8 @@ pub struct OwnLibraryService {
     retry_wake: watch::Sender<u64>,
     /// Serializes switching on, off and the worker's stop.
     switch: tokio::sync::Mutex<()>,
+    /// Serializes secondary-library sync and teardown so no watcher or task can outlive stop.
+    secondary_sync: tokio::sync::Mutex<()>,
     life: Mutex<Option<Life>>,
     open_retry: Mutex<Option<OpenRetry>>,
     live: Mutex<Live>,
@@ -728,6 +746,7 @@ impl OwnLibraryService {
             retrying: AtomicBool::new(false),
             retry_wake: watch::channel(0).0,
             switch: tokio::sync::Mutex::new(()),
+            secondary_sync: tokio::sync::Mutex::new(()),
             life: Mutex::new(None),
             open_retry: Mutex::new(None),
             live: Mutex::new(Live::default()),
@@ -1184,6 +1203,7 @@ impl OwnLibraryService {
     }
 
     async fn stop_root(&self, running: Running) {
+        self.live.lock().root = None;
         self.stop_all_secondary_roots().await;
         running.cancel.cancel();
         let _ = running.tasks.scanner.await;
@@ -1191,7 +1211,6 @@ impl OwnLibraryService {
         if let Some(follow) = running.follow {
             let _ = follow.await;
         }
-        self.live.lock().root = None;
         self.state.update(|state| {
             state.pass = None;
             state.mounted = Mounted::Unknown;
@@ -1199,20 +1218,20 @@ impl OwnLibraryService {
     }
 
     async fn stop_all_secondary_roots(&self) {
+        let _sync = self.secondary_sync.lock().await;
         let taken: Vec<SecondaryRoot> = {
             let mut map = self.secondary_roots.lock();
             map.drain().map(|(_, v)| v).collect()
         };
         for sec in taken {
-            sec.cancel.cancel();
-            let _ = sec.tasks.scanner.await;
-            let _ = sec.tasks.watcher.await;
+            sec.stop().await;
         }
     }
 
     /// Synchronizes scanners and watchers for all active secondary libraries (`lib > 1`, e.g.
     /// Family personal libraries in Octo mode) against the `library` table in `library.db`.
     pub async fn sync_secondary_libraries(self: &Arc<Self>) {
+        let _sync = self.secondary_sync.lock().await;
         let (store, main_readers) = {
             let live = self.live.lock();
             let Some(store) = live.store.clone() else {
@@ -1286,17 +1305,17 @@ impl OwnLibraryService {
             stale_ids.into_iter().filter_map(|id| map.remove(&id)).collect()
         };
         for sec in to_stop {
-            sec.cancel.cancel();
-            let _ = sec.tasks.scanner.await;
-            let _ = sec.tasks.watcher.await;
+            sec.stop().await;
         }
 
-        // Start scanners for newly added secondary libraries whose folders exist.
         let own = self.own.borrow().clone();
         let watching = own.watch && (self.seams.mode == Mode::Octo || self.settings.startup_mode().is_octo());
         let clock = Arc::clone(&self.seams.clock);
 
         for (lib, (root, nd_lib, prefix)) in desired {
+            if self.live.lock().root.is_none() {
+                break;
+            }
             if self.secondary_roots.lock().contains_key(&lib) {
                 continue;
             }
@@ -1343,6 +1362,9 @@ impl OwnLibraryService {
                     "Octo's own library could not settle Octo's own changes in library {lib} at start: {error}"
                 );
             }
+            if self.live.lock().root.is_none() {
+                break;
+            }
             let scanner = Scanner::new(ScanDeps {
                 lib,
                 store: store.clone(),
@@ -1372,18 +1394,31 @@ impl OwnLibraryService {
                 None,
                 sec_cancel.clone(),
             );
-            self.secondary_roots.lock().insert(
-                lib,
-                SecondaryRoot {
-                    root,
-                    scanner,
-                    ingest,
-                    state,
-                    cancel: sec_cancel,
-                    tasks,
-                    _events: events,
-                },
-            );
+            let sec = SecondaryRoot {
+                root,
+                scanner,
+                ingest,
+                state,
+                cancel: sec_cancel,
+                tasks: Some(tasks),
+                _events: events,
+            };
+            let inserted = {
+                let live = self.live.lock();
+                if live.root.is_some() {
+                    Ok(self.secondary_roots.lock().insert(lib, sec))
+                } else {
+                    Err(sec)
+                }
+            };
+            match inserted {
+                Ok(Some(prev)) => prev.stop().await,
+                Ok(None) => {}
+                Err(sec) => {
+                    sec.stop().await;
+                    break;
+                }
+            }
         }
     }
 

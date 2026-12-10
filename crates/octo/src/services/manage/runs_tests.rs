@@ -502,6 +502,7 @@ fn engine_over(kit: &Kit, io: &Arc<FakeIo>, clock: &Arc<TestClock>) -> Arc<RunEn
         library,
         io,
         clock,
+        data_dir: None,
         lifetime: CancellationToken::new(),
     })
 }
@@ -2492,6 +2493,125 @@ async fn needs_attention_lists_interrupted_runs_with_their_counts() {
     assert!(
         rig.read(ledger::interrupted).await.is_empty(),
         "a kept run leaves the list"
+    );
+    rig.kit.close().await;
+}
+
+#[tokio::test]
+async fn prune_if_due_drops_expired_runs_merge_pictures_and_empty_dirs_while_keeping_recent_and_active() {
+    let rig = Rig::new(2).await;
+    let data = tempfile::tempdir().expect("data tempdir");
+    let day_ms: i64 = 24 * 60 * 60 * 1000;
+    let now_ms = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("unix epoch")
+            .as_millis(),
+    )
+    .expect("now ms")
+        + 95 * day_ms;
+    let old_ms = now_ms - 91 * day_ms;
+    let recent_ms = now_ms - 10 * day_ms;
+
+    rig.kit
+        .store
+        .write_with(WriteOptions { durable: true }, move |ctx| {
+            ctx.execute(
+                "INSERT INTO edit_run (run, kind, state, label, started_by, total, created_at, finished_at)
+                 VALUES ('expired-done', 'merge', 'done', 'Old merge', 'admin', 1, ?1, ?1)",
+                [old_ms],
+            )?;
+            ctx.execute(
+                "INSERT INTO edit_file (run, seq, role, state, changed, at)
+                 VALUES ('expired-done', 0, 'song', 'done', 1, ?1)",
+                [old_ms],
+            )?;
+            ctx.execute(
+                "INSERT INTO edit_run (run, kind, state, label, started_by, total, created_at, finished_at)
+                 VALUES ('recent-done', 'merge', 'done', 'Recent merge', 'admin', 1, ?1, ?1)",
+                [recent_ms],
+            )?;
+            ctx.execute(
+                "INSERT INTO edit_file (run, seq, role, state, changed, at)
+                 VALUES ('recent-done', 0, 'song', 'done', 1, ?1)",
+                [recent_ms],
+            )?;
+            ctx.execute(
+                "INSERT INTO edit_run (run, kind, state, label, started_by, total, created_at)
+                 VALUES ('active-queued', 'edit', 'queued', 'Active edit', 'admin', 1, ?1)",
+                [old_ms],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("seed edit runs");
+
+    let expired_merge = crate::services::manage::artist_images::merge_dir(data.path(), "expired-done");
+    std::fs::create_dir_all(&expired_merge).expect("expired merge dir");
+    std::fs::write(expired_merge.join("record.json"), b"{}").expect("expired merge record");
+
+    let expired_covers = crate::services::manage::art::covers_dir(data.path(), "expired-done");
+    std::fs::create_dir_all(&expired_covers).expect("expired covers dir");
+    std::fs::write(expired_covers.join("1.json"), b"[]").expect("expired cover file");
+
+    let empty_orphan = data.path().join("edit-runs").join("empty-orphan");
+    std::fs::create_dir_all(&empty_orphan).expect("empty orphan dir");
+
+    let active_dir = data.path().join("edit-runs").join("active-queued");
+    std::fs::create_dir_all(&active_dir).expect("active dir");
+
+    let recent_backup_dir = data.path().join("edit-runs").join("recent-done");
+    std::fs::create_dir_all(&recent_backup_dir).expect("recent dir");
+    std::fs::write(recent_backup_dir.join("7.orig"), b"keep").expect("recent backup");
+
+    let store = rig.kit.store.clone();
+    let library: LibraryStore = Arc::new(move || Some(store.clone()));
+    let clock = TestClock::new(now_ms);
+    let engine = RunEngine::new(EngineParts {
+        library,
+        io: rig.io.clone(),
+        clock: clock.clone(),
+        data_dir: Some(data.path().to_path_buf()),
+        lifetime: CancellationToken::new(),
+    });
+
+    assert_eq!(engine.prune_if_due().await, 1);
+
+    let remaining_runs: Vec<String> = rig
+        .kit
+        .store
+        .read(|conn| {
+            let mut stmt = conn.prepare("SELECT run FROM edit_run ORDER BY run")?;
+            stmt.query_map([], |r| r.get(0))?.collect()
+        })
+        .await
+        .expect("query remaining runs");
+    assert_eq!(remaining_runs, vec!["active-queued", "recent-done"]);
+
+    let expired_files: i64 = rig
+        .kit
+        .store
+        .read(|conn| {
+            conn.query_row(
+                "SELECT count(*) FROM edit_file WHERE run = 'expired-done'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .await
+        .expect("query expired files");
+    assert_eq!(expired_files, 0);
+
+    assert!(!expired_merge.exists());
+    assert!(!data.path().join("edit-runs").join("expired-done").exists());
+    assert!(!empty_orphan.exists());
+    assert!(active_dir.is_dir());
+    assert!(recent_backup_dir.join("7.orig").is_file());
+
+    assert_eq!(
+        engine.prune_if_due().await,
+        0,
+        "throttled within 24 hours"
     );
     rig.kit.close().await;
 }

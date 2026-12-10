@@ -286,6 +286,21 @@ impl SongItem {
     }
 }
 
+/// Lightweight summary of a single local song for playlist list views (`getPlaylists`).
+#[derive(Debug, Clone)]
+pub struct SongSummary {
+    pub duration: i64,
+    pub cover_art: String,
+}
+
+/// Lightweight aggregate of a manual playlist whose tracks are all local songs.
+#[derive(Debug, Clone, Default)]
+pub struct LocalPlaylistSummary {
+    pub song_count: usize,
+    pub duration: i64,
+    pub first_cover_art: Option<String>,
+}
+
 /// Resolved song on disk for streaming, downloading, cover extraction, and local lyrics.
 #[derive(Debug, Clone)]
 pub struct ResolvedSongFile {
@@ -1541,6 +1556,139 @@ impl LibraryQuery {
                     if let Some(song) = rows.pop() {
                         out.push(song);
                     }
+                }
+                Ok(out)
+            })
+            .await?)
+    }
+
+    /// Summarizes an ordered list of local song IDs (preserving duplicates and resolving aliases)
+    /// using SQL `COUNT(*)` / `SUM(duration)` and fetching only the first resolved track's cover.
+    pub async fn summarize_local_playlist_tracks(
+        &self,
+        ids: &[String],
+        scope: LibraryScope,
+    ) -> Result<LocalPlaylistSummary, QueryError> {
+        if ids.is_empty() {
+            return Ok(LocalPlaylistSummary::default());
+        }
+        let Some(s_lib) = scope.sql_clause("s") else {
+            return Ok(LocalPlaylistSummary::default());
+        };
+        let ids_json = serde_json::to_string(ids).unwrap_or_else(|_| "[]".to_string());
+        Ok(self
+            .store
+            .read(move |conn| {
+                let agg_sql = format!(
+                    "WITH wanted(ord, req_id) AS (
+                         SELECT CAST(key AS INTEGER), value FROM json_each(?1)
+                     ),
+                     resolved AS (
+                         SELECT w.ord, COALESCE(s_direct.sk, sa.sk) AS sk
+                         FROM wanted w
+                         LEFT JOIN song s_direct ON s_direct.id = w.req_id
+                         LEFT JOIN song_alias sa ON s_direct.sk IS NULL AND sa.id = w.req_id
+                     )
+                     SELECT COUNT(*), COALESCE(SUM(CAST(ROUND(MAX(s.duration, 0)) AS INTEGER)), 0)
+                     FROM resolved r
+                     JOIN song s ON s.sk = r.sk
+                     WHERE s.missing_since IS NULL AND s.outside_root = 0
+                       AND s.rel_path IS NOT NULL AND {s_lib}"
+                );
+                let (count, duration): (i64, i64) =
+                    conn.query_row(&agg_sql, [&ids_json], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                let first_cover_art = if count > 0 {
+                    let cover_sql = format!(
+                        "WITH wanted(ord, req_id) AS (
+                             SELECT CAST(key AS INTEGER), value FROM json_each(?1)
+                         ),
+                         resolved AS (
+                             SELECT w.ord, COALESCE(s_direct.sk, sa.sk) AS sk
+                             FROM wanted w
+                             LEFT JOIN song s_direct ON s_direct.id = w.req_id
+                             LEFT JOIN song_alias sa ON s_direct.sk IS NULL AND sa.id = w.req_id
+                         )
+                         SELECT s.id, s.cover_v
+                         FROM resolved r
+                         JOIN song s ON s.sk = r.sk
+                         WHERE s.missing_since IS NULL AND s.outside_root = 0
+                           AND s.rel_path IS NOT NULL AND {s_lib}
+                         ORDER BY r.ord ASC
+                         LIMIT 1"
+                    );
+                    conn.query_row(&cover_sql, [&ids_json], |row| {
+                        let id: String = row.get(0)?;
+                        let cover_v: Option<String> = row.get(1)?;
+                        Ok(cover_v::versioned("mf", &id, cover_v.as_deref()))
+                    })
+                    .optional()?
+                } else {
+                    None
+                };
+                Ok(LocalPlaylistSummary {
+                    song_count: usize::try_from(count.max(0)).unwrap_or(0),
+                    duration: duration.max(0),
+                    first_cover_art,
+                })
+            })
+            .await?)
+    }
+
+    /// Resolves duration and cover art for a set of local song IDs without hydrating full
+    /// `SongItem` structs or loading genres/annotations.
+    pub async fn summarize_songs_by_ids(
+        &self,
+        ids: Vec<String>,
+        scope: LibraryScope,
+    ) -> Result<HashMap<String, SongSummary>, QueryError> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let Some(s_lib) = scope.sql_clause("s") else {
+            return Ok(HashMap::new());
+        };
+        let mut unique: Vec<String> = Vec::with_capacity(ids.len());
+        let mut seen: HashSet<String> = HashSet::with_capacity(ids.len());
+        for id in ids {
+            if seen.insert(id.clone()) {
+                unique.push(id);
+            }
+        }
+        let ids_json = serde_json::to_string(&unique).unwrap_or_else(|_| "[]".to_string());
+        Ok(self
+            .store
+            .read(move |conn| {
+                let sql = format!(
+                    "WITH wanted(req_id) AS (
+                         SELECT value FROM json_each(?1)
+                     ),
+                     resolved AS (
+                         SELECT w.req_id, COALESCE(s_direct.sk, sa.sk) AS sk
+                         FROM wanted w
+                         LEFT JOIN song s_direct ON s_direct.id = w.req_id
+                         LEFT JOIN song_alias sa ON s_direct.sk IS NULL AND sa.id = w.req_id
+                     )
+                     SELECT r.req_id, s.id, s.duration, s.cover_v
+                     FROM resolved r
+                     JOIN song s ON s.sk = r.sk
+                     WHERE s.missing_since IS NULL AND s.outside_root = 0
+                       AND s.rel_path IS NOT NULL AND {s_lib}"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let mut out = HashMap::new();
+                let mut rows = stmt.query([&ids_json])?;
+                while let Some(row) = rows.next()? {
+                    let req_id: String = row.get(0)?;
+                    let live_id: String = row.get(1)?;
+                    let duration_f: f64 = row.get(2)?;
+                    let cover_v: Option<String> = row.get(3)?;
+                    out.insert(
+                        req_id,
+                        SongSummary {
+                            duration: (duration_f.round() as i64).max(0),
+                            cover_art: cover_v::versioned("mf", &live_id, cover_v.as_deref()),
+                        },
+                    );
                 }
                 Ok(out)
             })

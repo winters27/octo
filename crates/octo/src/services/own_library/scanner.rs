@@ -10,7 +10,7 @@
     reason = "scanner worker wake and settings watch; holds no gate lock"
 )]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::hash::Hash;
 use std::pin::Pin;
@@ -24,7 +24,7 @@ use octo_library::LibPath;
 use octo_library::facts::SongFacts;
 use octo_library::ids::IdSource;
 use octo_library::matcher::Branch;
-use octo_library::read::{DeriveInput, Deriver, Extractor, RawRead, ReadError, StoredRaw, extract_key};
+use octo_library::read::{Container, DeriveInput, Deriver, Extractor, RawRead, ReadError, StoredRaw, extract_key};
 use octo_library::rules::{LibraryRules, NavidromeSettings, NavidromeVersion, table_for};
 use octo_store::{RowError, Store, StoreError};
 use parking_lot::Mutex;
@@ -613,35 +613,213 @@ pub(crate) struct KnownRow {
     pub generation: i64,
 }
 
+const KNOWN_ROW_COLS: &str = "sk, rel_path, size, mtime_ns, ctime_ns, dev, ino, extract_key, derive_key, racy, \
+     read_at, read_error_kind, taint, taint_pass, track_pid, raw_cut, raw IS NOT NULL, generation";
+
+fn map_known_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<KnownRow> {
+    Ok(KnownRow {
+        sk: row.get(0)?,
+        path: row.get::<_, Option<Vec<u8>>>(1)?.map(LibPath::from_bytes),
+        size: row.get(2)?,
+        mtime_ns: row.get(3)?,
+        ctime_ns: row.get(4)?,
+        dev: row.get(5)?,
+        ino: row.get(6)?,
+        extract_key: row.get(7)?,
+        derive_key: row.get(8)?,
+        racy: row.get(9)?,
+        read_at: row.get(10)?,
+        error_kind: row.get(11)?,
+        taint: row.get(12)?,
+        taint_pass: row.get(13)?,
+        track_pid: row.get(14)?,
+        raw_cut: row.get(15)?,
+        has_raw: row.get(16)?,
+        generation: row.get(17)?,
+    })
+}
+
 fn known_rows(conn: &Connection, lib: i64) -> rusqlite::Result<Vec<KnownRow>> {
-    let mut statement = conn.prepare(
-        "SELECT sk, rel_path, size, mtime_ns, ctime_ns, dev, ino, extract_key, derive_key, racy,
-                read_at, read_error_kind, taint, taint_pass, track_pid, raw_cut, raw IS NOT NULL, generation
-         FROM song WHERE lib = ?1",
-    )?;
-    let rows = statement.query_map([lib], |row| {
-        Ok(KnownRow {
-            sk: row.get(0)?,
-            path: row.get::<_, Option<Vec<u8>>>(1)?.map(LibPath::from_bytes),
-            size: row.get(2)?,
-            mtime_ns: row.get(3)?,
-            ctime_ns: row.get(4)?,
-            dev: row.get(5)?,
-            ino: row.get(6)?,
-            extract_key: row.get(7)?,
-            derive_key: row.get(8)?,
-            racy: row.get(9)?,
-            read_at: row.get(10)?,
-            error_kind: row.get(11)?,
-            taint: row.get(12)?,
-            taint_pass: row.get(13)?,
-            track_pid: row.get(14)?,
-            raw_cut: row.get(15)?,
-            has_raw: row.get(16)?,
-            generation: row.get(17)?,
-        })
-    })?;
+    let mut statement = conn.prepare(&format!("SELECT {KNOWN_ROW_COLS} FROM song WHERE lib = ?1"))?;
+    let rows = statement.query_map([lib], map_known_row)?;
     rows.collect()
+}
+
+fn collapse_targets(targets: &[LibPath]) -> Vec<LibPath> {
+    let mut sorted: Vec<LibPath> = targets.to_vec();
+    sorted.sort_by(|a, b| a.as_bytes().len().cmp(&b.as_bytes().len()).then_with(|| a.cmp(b)));
+    let mut kept: Vec<LibPath> = Vec::with_capacity(sorted.len());
+    for target in sorted {
+        if !kept.iter().any(|ancestor| target.starts_with(ancestor)) {
+            kept.push(target);
+        }
+    }
+    kept
+}
+
+pub(crate) fn known_rows_scoped(
+    conn: &Connection,
+    lib: i64,
+    targets: &[LibPath],
+) -> rusqlite::Result<(Vec<KnownRow>, BTreeSet<String>)> {
+    if targets.is_empty() || targets.iter().any(LibPath::is_root) {
+        let all = known_rows(conn, lib)?;
+        let mut missing_pids = BTreeSet::new();
+        for row in &all {
+            if row.path.is_none() && !row.track_pid.is_empty() {
+                missing_pids.insert(row.track_pid.clone());
+            }
+        }
+        return Ok((all, missing_pids));
+    }
+
+    let collapsed = collapse_targets(targets);
+    let mut by_sk: BTreeMap<i64, KnownRow> = BTreeMap::new();
+    let mut exact_stmt = conn.prepare(&format!(
+        "SELECT {KNOWN_ROW_COLS} FROM song WHERE lib = ?1 AND rel_path = ?2"
+    ))?;
+    let mut prefix_stmt = conn.prepare(&format!(
+        "SELECT {KNOWN_ROW_COLS} FROM song WHERE lib = ?1 AND rel_path IS NOT NULL AND rel_path >= ?2 AND rel_path < ?3"
+    ))?;
+    for target in &collapsed {
+        let raw = target.as_bytes();
+        for row in exact_stmt.query_map(params![lib, raw], map_known_row)? {
+            let row = row?;
+            by_sk.insert(row.sk, row);
+        }
+        let mut lower = Vec::with_capacity(raw.len() + 1);
+        lower.extend_from_slice(raw);
+        lower.push(b'/');
+        let mut upper = Vec::with_capacity(raw.len() + 1);
+        upper.extend_from_slice(raw);
+        upper.push(b'/' + 1);
+        for row in prefix_stmt.query_map(params![lib, lower.as_slice(), upper.as_slice()], map_known_row)? {
+            let row = row?;
+            by_sk.insert(row.sk, row);
+        }
+    }
+
+    let mut missing_stmt = conn.prepare(
+        "SELECT DISTINCT track_pid FROM song WHERE lib = ?1 AND rel_path IS NULL AND track_pid <> ''",
+    )?;
+    let missing_pids: BTreeSet<String> = missing_stmt
+        .query_map([lib], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?;
+
+    Ok((by_sk.into_values().collect(), missing_pids))
+}
+
+pub(crate) fn reread_candidates(
+    conn: &Connection,
+    lib: i64,
+    now_ms: i64,
+    window: Duration,
+    readers: &ReaderSet,
+    limit: usize,
+) -> rusqlite::Result<Vec<(KnownRow, bool)>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let window_ms = i64::try_from(window.as_millis()).unwrap_or(i64::MAX);
+    let racy_read_cutoff = now_ms.saturating_sub(window_ms);
+    let mut picked: Vec<(KnownRow, bool)> = Vec::new();
+    let mut seen: HashSet<i64> = HashSet::new();
+
+    {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {KNOWN_ROW_COLS} FROM song
+             WHERE lib = ?1 AND rel_path IS NOT NULL AND racy = 1
+               AND read_at IS NOT NULL AND read_at <= ?2"
+        ))?;
+        let mut rows = stmt.query_map(params![lib, racy_read_cutoff], map_known_row)?;
+        while let Some(row) = rows.next().transpose()? {
+            let due = row
+                .read_at
+                .is_some_and(|read_at| now_ms >= racy_due_ms(row.mtime_ns, read_at, window));
+            if due && seen.insert(row.sk) {
+                picked.push((row, true));
+                if picked.len() >= limit {
+                    return Ok(picked);
+                }
+            }
+        }
+    }
+
+    {
+        let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {KNOWN_ROW_COLS} FROM song
+             WHERE lib = ?1 AND rel_path IS NOT NULL AND read_error_kind = 'deadline'
+             LIMIT ?2"
+        ))?;
+        let mut rows = stmt.query_map(params![lib, sql_limit], map_known_row)?;
+        while let Some(row) = rows.next().transpose()? {
+            if seen.insert(row.sk) {
+                picked.push((row, true));
+                if picked.len() >= limit {
+                    return Ok(picked);
+                }
+            }
+        }
+    }
+
+    {
+        let valid_keys: [String; 12] =
+            Container::ALL.map(|c| extract_key(c, readers.extractor.extract_version(c)));
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {KNOWN_ROW_COLS} FROM song
+             WHERE lib = ?1 AND rel_path IS NOT NULL AND raw IS NOT NULL
+               AND (
+                 (derive_key <> ?2 AND read_error_kind IS NULL)
+                 OR extract_key NOT IN (?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+               )"
+        ))?;
+        let mut rows = stmt.query_map(
+            params![
+                lib,
+                &readers.derive_key,
+                &valid_keys[0],
+                &valid_keys[1],
+                &valid_keys[2],
+                &valid_keys[3],
+                &valid_keys[4],
+                &valid_keys[5],
+                &valid_keys[6],
+                &valid_keys[7],
+                &valid_keys[8],
+                &valid_keys[9],
+                &valid_keys[10],
+                &valid_keys[11],
+            ],
+            map_known_row,
+        )?;
+        while let Some(row) = rows.next().transpose()? {
+            if seen.contains(&row.sk) {
+                continue;
+            }
+            let Some(path) = row.path.as_ref() else {
+                continue;
+            };
+            let extract_stale = readers
+                .extract_key_for(path)
+                .is_some_and(|key| row.has_raw && key != row.extract_key);
+            let derive_stale =
+                row.has_raw && row.derive_key != readers.derive_key && row.error_kind.is_none();
+            if extract_stale {
+                seen.insert(row.sk);
+                picked.push((row, true));
+            } else if derive_stale {
+                let raw_cut = row.raw_cut;
+                seen.insert(row.sk);
+                picked.push((row, raw_cut));
+            }
+            if picked.len() >= limit {
+                return Ok(picked);
+            }
+        }
+    }
+
+    Ok(picked)
 }
 
 /// The taint a re-read in place writes: a file changed at its row's own path leaves the proof
@@ -1386,16 +1564,26 @@ impl Scanner {
         let any_file = !listing.files.is_empty();
         listing.files.retain(|path, _| !held.contains(path));
 
-        // Diff.
-        let known = self
-            .inner
-            .store
-            .read(move |conn| known_rows(conn, lib))
-            .await
-            .map_err(PassError::Store)?;
+        let scoped_watcher =
+            kind == PassKind::Watcher && !targets.is_empty() && !targets.iter().any(LibPath::is_root);
+        let (known, mut missing_pids) = if scoped_watcher {
+            let scoped_targets = targets.clone();
+            self.inner
+                .store
+                .read(move |conn| known_rows_scoped(conn, lib, &scoped_targets))
+                .await
+                .map_err(PassError::Store)?
+        } else {
+            let all = self
+                .inner
+                .store
+                .read(move |conn| known_rows(conn, lib))
+                .await
+                .map_err(PassError::Store)?;
+            (all, BTreeSet::new())
+        };
         let in_scope = |path: &LibPath| proof::under_any(path, &targets);
         let mut by_path: BTreeMap<LibPath, &KnownRow> = BTreeMap::new();
-        let mut missing_pids: BTreeSet<String> = BTreeSet::new();
         for row in &known {
             match &row.path {
                 Some(path) => {
@@ -2365,7 +2553,6 @@ impl Scanner {
         let settings = self.settings();
         let now_ms = self.inner.clock.now_ms();
         let window = self.inner.seam.config().racy_window;
-        let derive_key = readers.derive_key.clone();
         let pass = write_lib(&self.inner.store, false, meta::next_pass).await?;
         self.committed();
         self.inner.state.update(|state| {
@@ -2380,31 +2567,15 @@ impl Scanner {
                 read: 0,
             });
         });
-        let rows = self
+        let readers_for_query = Arc::clone(&readers);
+        let mut picked = self
             .inner
             .store
-            .read(move |conn| known_rows(conn, lib))
+            .read(move |conn| {
+                reread_candidates(conn, lib, now_ms, window, &readers_for_query, REREAD_CAP + 1)
+            })
             .await
             .map_err(PassError::Store)?;
-        let mut picked: Vec<(KnownRow, bool)> = Vec::new();
-        for row in rows.into_iter().filter(|row| row.path.is_some()) {
-            let racy_due = row.racy
-                && row
-                    .read_at
-                    .is_some_and(|read_at| now_ms >= racy_due_ms(row.mtime_ns, read_at, window));
-            let deadline = row.error_kind == Some(ReadErrorKind::Deadline);
-            let path = row.path.clone().expect("present");
-            let extract_stale = readers
-                .extract_key_for(&path)
-                .is_some_and(|key| row.has_raw && key != row.extract_key);
-            let derive_stale = row.has_raw && row.derive_key != derive_key && row.error_kind.is_none();
-            if racy_due || deadline || extract_stale {
-                picked.push((row, true));
-            } else if derive_stale {
-                let raw_cut = row.raw_cut;
-                picked.push((row, raw_cut));
-            }
-        }
         let more = picked.len() > REREAD_CAP;
         picked.truncate(REREAD_CAP);
         let retry_new: Vec<(LibPath, FsStat)> = std::mem::take(&mut *self.inner.retry_new.lock())

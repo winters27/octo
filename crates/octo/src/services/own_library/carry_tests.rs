@@ -725,3 +725,129 @@ async fn an_idle_worker_carries_a_new_merge_when_woken() {
     stop.cancel();
     within(run).await.expect("joins").expect("ends cleanly");
 }
+
+#[tokio::test]
+async fn prune_history_drops_expired_completed_rows_and_preserves_recent_and_open_work() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let library =
+        Store::open(dir.path().join("library.db"), schema::schema()).expect("library store");
+    library.opened().await.expect("library ready");
+    let user_data = UserDataService::new(dir.path(), octo_core::common::Clock::system());
+    user_data.open_store().await.expect("userdata opens");
+    let userdata = user_data.live_store().expect("userdata open");
+
+    let day_ms: i64 = 24 * 60 * 60 * 1_000;
+    let now_ms: i64 = 1_800_000_000_000;
+    let old_ms = now_ms - 95 * day_ms;
+    let recent_ms = now_ms - 10 * day_ms;
+
+    let clock = ManualClock::new(now_ms);
+    let wake = CarryWake::new();
+    let worker = CarryWorker::new(library.clone(), user_data, wake, clock);
+
+    let (old_done_seq, old_protected_seq, recent_done_seq): (i64, i64, i64) = library
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO id_merge (kind, old_id, new_id, origin, at, carried)
+                 VALUES ('song', 'o1', 'n1', 'scan', ?1, 1)",
+                [old_ms],
+            )?;
+            let old_done = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO id_merge (kind, old_id, new_id, origin, at, carried)
+                 VALUES ('song', 'o2', 'n2', 'scan', ?1, 1)",
+                [old_ms],
+            )?;
+            let old_protected = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO id_merge (kind, old_id, new_id, origin, at, carried, target_seq)
+                 VALUES ('undo_carry', 'n2', 'o2', 'undo', ?1, 0, ?2)",
+                params![now_ms, old_protected],
+            )?;
+            tx.execute(
+                "INSERT INTO id_merge (kind, old_id, new_id, origin, at, carried)
+                 VALUES ('song', 'o3', 'n3', 'scan', ?1, 0)",
+                [old_ms],
+            )?;
+            tx.execute(
+                "INSERT INTO id_merge (kind, old_id, new_id, origin, at, carried)
+                 VALUES ('song', 'o4', 'n4', 'scan', ?1, 1)",
+                [recent_ms],
+            )?;
+            let recent_done = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO purge_log (song_id, at, cleaned) VALUES ('p-old-done', ?1, 1)",
+                [old_ms],
+            )?;
+            tx.execute(
+                "INSERT INTO purge_log (song_id, at, cleaned) VALUES ('p-old-open', ?1, 0)",
+                [old_ms],
+            )?;
+            tx.execute(
+                "INSERT INTO purge_log (song_id, at, cleaned) VALUES ('p-recent-done', ?1, 1)",
+                [recent_ms],
+            )?;
+            tx.execute(
+                "INSERT INTO album_moved (from_id, to_id, pass, at_utc, created_utc)
+                 VALUES ('am-old', 'am-new1', 1, ?1, ?1)",
+                [old_ms],
+            )?;
+            tx.execute(
+                "INSERT INTO album_moved (from_id, to_id, pass, at_utc, created_utc)
+                 VALUES ('am-recent', 'am-new2', 2, ?1, ?1)",
+                [recent_ms],
+            )?;
+            Ok((old_done, old_protected, recent_done))
+        })
+        .await
+        .expect("seed history");
+
+    userdata
+        .write(move |tx| {
+            for seq in [old_done_seq, old_protected_seq, recent_done_seq] {
+                tx.execute(
+                    "INSERT INTO carry_log (seq, user, item_type, old_row, new_row)
+                     VALUES (?1, 'alice', 'song', '{}', '{}')",
+                    [seq],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("seed carry_log");
+
+    let first = worker.prune_history_if_due().await.expect("prune");
+    assert_eq!(
+        first,
+        PruneOutcome {
+            id_merges: 1,
+            carry_logs: 1,
+            purge_logs: 1,
+            album_moved: 1,
+        }
+    );
+
+    let (merges_left, purges_left, moved_left): (i64, i64, i64) = library
+        .read(|conn| {
+            Ok((
+                conn.query_row("SELECT COUNT(*) FROM id_merge", [], |r| r.get(0))?,
+                conn.query_row("SELECT COUNT(*) FROM purge_log", [], |r| r.get(0))?,
+                conn.query_row("SELECT COUNT(*) FROM album_moved", [], |r| r.get(0))?,
+            ))
+        })
+        .await
+        .expect("library counts");
+    assert_eq!((merges_left, purges_left, moved_left), (4, 2, 1));
+
+    let carry_logs_left: Vec<i64> = userdata
+        .read(|conn| {
+            let mut stmt = conn.prepare("SELECT seq FROM carry_log ORDER BY seq")?;
+            stmt.query_map([], |r| r.get(0))?.collect()
+        })
+        .await
+        .expect("carry_log rows");
+    assert_eq!(carry_logs_left, vec![old_protected_seq, recent_done_seq]);
+
+    let second = worker.prune_history_if_due().await.expect("throttled prune");
+    assert_eq!(second, PruneOutcome::default());
+}

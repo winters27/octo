@@ -603,3 +603,62 @@ async fn initial_open_store_failure_exposes_retry_and_recovers_without_toggling(
     assert_eq!(kit.service.state().get().mounted, Mounted::Proven);
     kit.stop().await;
 }
+
+#[tokio::test]
+async fn concurrent_sync_secondary_libraries_and_stop_all_never_leak_roots() {
+    let kit = ServiceKit::start(Setup::default()).await;
+    kit.fs(MUSIC).put("A/a.flac", &body("a", 1));
+    kit.apply().await;
+    kit.wholes(1).await;
+
+    let member_root = "/members/race";
+    kit.fs(member_root).put("B/b.flac", &body("b", 1));
+    kit.store()
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO library (lib, navidrome_library_id, navidrome_prefix, name, root, created_utc)
+                 VALUES (2, 2, x'', 'member race', ?1, 0)",
+                rusqlite::params![member_root.as_bytes()],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("insert secondary library");
+
+    for _ in 0..8 {
+        let svc_sync = Arc::clone(&kit.service);
+        let svc_stop = Arc::clone(&kit.service);
+        tokio::join!(
+            svc_sync.sync_secondary_libraries(),
+            svc_stop.stop_all_secondary_roots()
+        );
+    }
+
+    kit.service.sync_secondary_libraries().await;
+    let cancel_before = kit
+        .service
+        .secondary_roots
+        .lock()
+        .get(&2)
+        .expect("secondary root running")
+        .cancel
+        .clone();
+    assert!(!cancel_before.is_cancelled());
+
+    kit.service.live.lock().root = None;
+    let svc_sync = Arc::clone(&kit.service);
+    let svc_stop = Arc::clone(&kit.service);
+    tokio::join!(
+        svc_sync.sync_secondary_libraries(),
+        svc_stop.stop_all_secondary_roots()
+    );
+    assert!(
+        kit.service.secondary_roots.lock().is_empty(),
+        "no secondary root may remain after main root stops"
+    );
+    assert!(
+        cancel_before.is_cancelled(),
+        "stopped secondary root token must be cancelled"
+    );
+    kit.stop().await;
+}

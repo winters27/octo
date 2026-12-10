@@ -9,6 +9,7 @@
 
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -17,6 +18,7 @@ use lofty::file::TaggedFileExt;
 use lofty::picture::PictureType;
 use octo_media::cover::cover_image;
 use octo_media::tags::{TagFile, front_cover};
+use tokio::sync::Semaphore;
 
 use crate::services::gate::file_lock::with_header_lock;
 
@@ -26,6 +28,11 @@ use super::query::CoverTarget;
 const MIN_COVER_SIZE: u32 = 32;
 const MAX_COVER_SIZE: u32 = 2400;
 const RESIZE_JPEG_QUALITY: u8 = 85;
+const MAX_CONCURRENT_COVER_EXTRACTS: usize = 16;
+const MAX_SIDECAR_BYTES: u64 = 32 * 1024 * 1024;
+
+static COVER_EXTRACT_SEMAPHORE: LazyLock<Semaphore> =
+    LazyLock::new(|| Semaphore::new(MAX_CONCURRENT_COVER_EXTRACTS));
 
 /// Standard sidecar cover filenames checked when `folder.images` is empty or unavailable.
 const FALLBACK_SIDECAR_NAMES: &[&str] = &[
@@ -62,6 +69,7 @@ pub struct CoverArtBytes {
 /// Extracts cover art for `target` on the blocking pool, resizing when `requested_size` is
 /// positive (clamped to `32..=2400`). Returns `None` when no readable artwork exists.
 pub async fn extract_cover(target: CoverTarget, requested_size: Option<i32>) -> Option<CoverArtBytes> {
+    let _permit = COVER_EXTRACT_SEMAPHORE.acquire().await.ok()?;
     tokio::task::spawn_blocking(move || extract_cover_sync(&target, requested_size))
         .await
         .ok()
@@ -152,37 +160,36 @@ fn read_embedded_picture_unlocked(path: &Path) -> Option<Vec<u8>> {
     None
 }
 
+fn read_bounded_sidecar(path: &Path) -> Option<Vec<u8>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_SIDECAR_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    (!bytes.is_empty()).then_some(bytes)
+}
+
 fn read_sidecar_from_target(target: &CoverTarget) -> Option<(Vec<u8>, PathBuf)> {
     let dir = target.folder_dir.as_deref()?;
     if !dir.is_dir() {
         return None;
     }
-    // First prefer images indexed in `folder.images`, ranked by standard cover stems.
     if !target.folder_images.is_empty() {
         let mut candidates: Vec<&str> = target.folder_images.iter().map(String::as_str).collect();
         candidates.sort_by_key(|name| sidecar_rank(name));
         for name in candidates {
             let candidate = dir.join(name);
-            if candidate.is_file()
-                && let Ok(bytes) = std::fs::read(&candidate)
-                && !bytes.is_empty()
-            {
+            if let Some(bytes) = read_bounded_sidecar(&candidate) {
                 return Some((bytes, candidate));
             }
         }
     }
-    // When the folder's image list was indexed during scan, trust it instead of issuing 16
-    // sequential stat() probes per coverless album (especially costly on NAS/cloud mounts).
     if target.folder_indexed {
         return None;
     }
-    // Fallback to standard cover filenames on disk for unindexed folders.
     for name in FALLBACK_SIDECAR_NAMES {
         let candidate = dir.join(name);
-        if candidate.is_file()
-            && let Ok(bytes) = std::fs::read(&candidate)
-            && !bytes.is_empty()
-        {
+        if let Some(bytes) = read_bounded_sidecar(&candidate) {
             return Some((bytes, candidate));
         }
     }
@@ -219,4 +226,36 @@ fn cache_headers_for(path: &Path, byte_len: usize, size: Option<u32>) -> (String
 #[cfg(test)]
 pub(crate) fn embedded_picture_for_tests(path: &Path) -> Option<Vec<u8>> {
     read_embedded_picture(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sidecar_exceeding_32_mib_is_skipped_in_favor_of_bounded_candidate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let huge = dir.path().join("cover.jpg");
+        let f = std::fs::File::create(&huge).expect("create huge sidecar");
+        f.set_len(MAX_SIDECAR_BYTES + 1).expect("set huge length");
+        drop(f);
+
+        let small = dir.path().join("folder.jpg");
+        let jpeg_stub = [0xFFu8, 0xD8, 0xFF, 0xD9];
+        std::fs::write(&small, jpeg_stub).expect("write fallback sidecar");
+
+        let target = CoverTarget {
+            audio_path: None,
+            folder_dir: Some(dir.path().to_path_buf()),
+            folder_images: vec!["cover.jpg".to_string(), "folder.jpg".to_string()],
+            folder_indexed: true,
+            prefer_embedded: false,
+        };
+        let extracted = extract_cover(target, None).await.expect("fallback sidecar");
+        assert_eq!(extracted.bytes.as_ref(), &jpeg_stub);
+        assert_eq!(
+            COVER_EXTRACT_SEMAPHORE.available_permits(),
+            MAX_CONCURRENT_COVER_EXTRACTS
+        );
+    }
 }

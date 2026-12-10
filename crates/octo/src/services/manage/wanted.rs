@@ -288,6 +288,19 @@ struct PersonAsk {
 }
 
 impl PersonAsks {
+    fn prune_stale_locked(people: &mut HashMap<String, PersonAsk>, now: i64) {
+        people.retain(|_, ask| {
+            if !(ask.pending || ask.hearts)
+                && ask
+                    .last_ms
+                    .is_some_and(|last| now.saturating_sub(last) >= PERSON_SETTLE_GAP_MS)
+            {
+                return false;
+            }
+            ask.pending || ask.hearts || ask.last_ms.is_some()
+        });
+    }
+
     /// `user` has a held question.
     pub fn mark(&self, user: &str) {
         self.people.lock().entry(user.to_lowercase()).or_default().pending = true;
@@ -295,16 +308,39 @@ impl PersonAsks {
 
     /// After a settle: whether `user` still has held questions.
     pub fn set_pending(&self, user: &str, pending: bool) {
-        self.people.lock().entry(user.to_lowercase()).or_default().pending = pending;
+        let key = user.to_lowercase();
+        let mut people = self.people.lock();
+        if pending {
+            people.entry(key).or_default().pending = true;
+        } else if let Some(ask) = people.get_mut(&key) {
+            ask.pending = false;
+            if !ask.hearts && ask.last_ms.is_none() {
+                people.remove(&key);
+            }
+        }
     }
 
     /// Whether `user` has album hearts held for their own sign-in.
     pub fn set_hearts(&self, user: &str, held: bool) {
-        self.people.lock().entry(user.to_lowercase()).or_default().hearts = held;
+        let key = user.to_lowercase();
+        let mut people = self.people.lock();
+        if held {
+            people.entry(key).or_default().hearts = true;
+        } else if let Some(ask) = people.get_mut(&key) {
+            ask.hearts = false;
+            if !ask.pending && ask.last_ms.is_none() {
+                people.remove(&key);
+            }
+        }
+    }
+
+    /// Removes all in-memory settle tracking for a deleted user.
+    pub fn clear_user(&self, user: &str) {
+        self.people.lock().remove(&user.trim().to_lowercase());
     }
 
     /// The store's list of people with held questions, read at each worker pass.
-    pub fn replace(&self, users: &[String]) {
+    pub fn replace(&self, users: &[String], now: i64) {
         let wanted: HashSet<String> = users.iter().map(|u| u.to_lowercase()).collect();
         let mut people = self.people.lock();
         for (name, ask) in people.iter_mut() {
@@ -313,7 +349,7 @@ impl PersonAsks {
         for name in wanted {
             people.entry(name).or_default().pending = true;
         }
-        people.retain(|_, ask| ask.pending || ask.hearts || ask.last_ms.is_some());
+        Self::prune_stale_locked(&mut people, now);
     }
 
     /// Whether `user`'s held questions should be settled now: some are held and the last settle
@@ -321,6 +357,7 @@ impl PersonAsks {
     /// answered, for [`PersonAsks::give_back`].
     pub fn take_due(&self, user: &str, now: i64) -> Option<Option<i64>> {
         let mut people = self.people.lock();
+        Self::prune_stale_locked(&mut people, now);
         let ask = people.get_mut(&user.to_lowercase())?;
         if !(ask.pending || ask.hearts) || ask.last_ms.is_some_and(|last| now - last < PERSON_SETTLE_GAP_MS) {
             return None;
@@ -330,8 +367,13 @@ impl PersonAsks {
 
     /// A settle Navidrome refused (a forged or wrong sign-in) gives its turn back.
     pub fn give_back(&self, user: &str, previous: Option<i64>) {
-        if let Some(ask) = self.people.lock().get_mut(&user.to_lowercase()) {
+        let key = user.to_lowercase();
+        let mut people = self.people.lock();
+        if let Some(ask) = people.get_mut(&key) {
             ask.last_ms = previous;
+            if !ask.pending && !ask.hearts && ask.last_ms.is_none() {
+                people.remove(&key);
+            }
         }
     }
 
@@ -888,7 +930,9 @@ impl Wanted {
             .await?
             .read(rows::users_with_person_asks)
             .await?;
-        self.world.person_asks().replace(&users);
+        self.world
+            .person_asks()
+            .replace(&users, self.world.now_ms());
         Ok(())
     }
 

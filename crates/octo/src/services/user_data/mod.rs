@@ -37,6 +37,9 @@ pub use store::{
 /// `(username, [(provider, external id)])`.
 pub type LeaveHolds = Arc<dyn Fn(&str, &[(String, String)]) + Send + Sync>;
 
+/// Invoked whenever an account is purged so in-memory caches drop entries for that username.
+pub type OnUserPurge = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Coordinates `userdata.db` and the ephemeral in-memory [`NowPlayingRegistry`].
 pub struct UserDataService {
     store: UserDataStore,
@@ -45,6 +48,7 @@ pub struct UserDataService {
     /// One snapshot per person, kept while that person's annotation version holds.
     ann_caches: parking_lot::Mutex<HashMap<String, (AnnotationVersion, Arc<rule_fns::AnnCache>)>>,
     leave_holds: std::sync::OnceLock<LeaveHolds>,
+    on_user_purge: std::sync::OnceLock<OnUserPurge>,
 }
 
 impl UserDataService {
@@ -57,6 +61,7 @@ impl UserDataService {
             clock,
             ann_caches: parking_lot::Mutex::new(HashMap::new()),
             leave_holds: std::sync::OnceLock::new(),
+            on_user_purge: std::sync::OnceLock::new(),
         })
     }
 
@@ -66,6 +71,10 @@ impl UserDataService {
 
     pub fn live_store(&self) -> Option<Store> {
         self.store.live_store()
+    }
+
+    pub fn exists_or_open(&self) -> bool {
+        self.store.exists_or_open()
     }
 
     pub fn now_playing(&self) -> &NowPlayingRegistry {
@@ -430,6 +439,9 @@ impl UserDataService {
     /// Permanently removes all private records in `userdata.db` belonging to a deleted username.
     pub async fn purge_user(&self, username: &str) -> Result<(), UserDataError> {
         self.now_playing.clear_user(username);
+        self.ann_caches
+            .lock()
+            .remove(&username.trim().to_ascii_lowercase());
         let held = self.wanted_holds_of(username).await?;
         self.store.purge_user(username).await?;
         if !held.is_empty()
@@ -437,12 +449,20 @@ impl UserDataService {
         {
             leave(username.trim(), &held);
         }
+        if let Some(hook) = self.on_user_purge.get() {
+            hook(username.trim());
+        }
         Ok(())
     }
 
     /// Sets what leaves a removed person's album holds (once; later calls are ignored).
     pub fn set_leave_holds(&self, hook: LeaveHolds) {
         let _ = self.leave_holds.set(hook);
+    }
+
+    /// Sets a hook notified whenever an account is purged (once; later calls are ignored).
+    pub fn set_on_user_purge(&self, hook: OnUserPurge) {
+        let _ = self.on_user_purge.set(hook);
     }
 
     /// The albums `username`'s release requests hold, read before their rows go. Only an open store

@@ -135,10 +135,14 @@ impl RunEngine {
             tokio::pin!(woken);
             woken.as_mut().enable();
             match self.step().await {
-                Step::Idle => tokio::select! {
-                    () = &mut woken => {}
-                    () = stopping.cancelled() => break,
-                },
+                Step::Idle => {
+                    self.prune_if_due().await;
+                    tokio::select! {
+                        () = &mut woken => {}
+                        () = tokio::time::sleep(Duration::from_secs(3600)) => {}
+                        () = stopping.cancelled() => break,
+                    }
+                }
                 Step::NotNow => tokio::select! {
                     () = tokio::time::sleep(Duration::from_secs(1)) => {}
                     () = stopping.cancelled() => break,

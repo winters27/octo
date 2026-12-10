@@ -1211,4 +1211,41 @@ mod closed_root {
             "the song holds the pictures it had before: none"
         );
     }
+
+    #[tokio::test]
+    async fn art_error_removes_stop_token_and_preserves_concurrent_finish_token() {
+        let rig = Rig::new(&["one"]).await;
+        rig.open();
+
+        let _hold = rig.service.art_runs.lock().await;
+        let run = rig.cover("one").await;
+        assert!(rig.has_stop(&run));
+
+        let saved_new = super::covers_dir(&rig.service.parts.data_dir, &run).join("new.jpg");
+        std::fs::remove_file(&saved_new).expect("remove saved cover to force Err");
+        drop(_hold);
+
+        rig.until_stop_let_go(&run).await;
+        assert!(
+            !rig.has_stop(&run),
+            "stop token must be removed after work_art returns Err"
+        );
+
+        let old_token = rig.service.engine.stop_handle("concurrent-run");
+        rig.service.engine.stops.lock().remove("concurrent-run");
+        let fresh_token = rig.service.engine.stop_handle("concurrent-run");
+        assert!(!Arc::ptr_eq(&old_token, &fresh_token));
+
+        rig.service.forget_stop("concurrent-run", &old_token);
+        assert!(
+            rig.has_stop("concurrent-run"),
+            "stale turn must not remove a concurrent Finish's fresh token"
+        );
+
+        rig.service.forget_stop("concurrent-run", &fresh_token);
+        assert!(
+            !rig.has_stop("concurrent-run"),
+            "matching token must be removed cleanly"
+        );
+    }
 }

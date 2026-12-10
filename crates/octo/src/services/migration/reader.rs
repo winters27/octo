@@ -219,18 +219,12 @@ pub struct NdMigPlayerCap {
 /// RAII wrapper around a private temporary copy of `navidrome.db` (plus optional `-wal`/`-shm`
 /// sidecars) so Octo never writes to Navidrome's directory while still replaying uncommitted WAL
 /// frames faithfully and avoiding `immutable=1` data loss or non-ASCII URI encoding bugs.
+/// Field order is load-bearing: `conn` drops before `_temp_dir` so SQLite closes its file handles
+/// prior to temporary directory removal.
 struct SnapshotHandle {
     conn: Connection,
-    temp_dir: Option<std::path::PathBuf>,
+    _temp_dir: Option<tempfile::TempDir>,
     had_uncommitted_wal: bool,
-}
-
-impl Drop for SnapshotHandle {
-    fn drop(&mut self) {
-        if let Some(dir) = self.temp_dir.take() {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-    }
 }
 
 fn encode_sqlite_uri(path: &Path) -> String {
@@ -293,46 +287,33 @@ fn open_snapshot(path: &Path) -> Result<SnapshotHandle, MigrationError> {
     let journal_src = sibling_with_suffix(path, "-journal");
     let had_uncommitted_wal = std::fs::metadata(&wal_src).is_ok_and(|m| m.len() > 0);
 
-    // Copy navidrome.db (and any -wal/-shm/-journal sidecars) into a private temp directory so
-    // SQLite can replay uncommitted WAL/journal frames without ever touching Navidrome's live
-    // directory or using `immutable=1` (which silently ignores `-wal`).
-    let tmp_dir = std::env::temp_dir().join(format!("octo-nd-mig-{}", uuid::Uuid::new_v4()));
-    if std::fs::create_dir_all(&tmp_dir).is_ok() {
-        let tmp_db = tmp_dir.join("navidrome.db");
+    if let Ok(tmp_dir) = tempfile::Builder::new().prefix("octo-nd-mig-").tempdir() {
+        let tmp_db = tmp_dir.path().join("navidrome.db");
         if std::fs::copy(path, &tmp_db).is_ok() {
             if wal_src.is_file() {
-                let _ = std::fs::copy(&wal_src, tmp_dir.join("navidrome.db-wal"));
+                let _ = std::fs::copy(&wal_src, tmp_dir.path().join("navidrome.db-wal"));
             }
             if shm_src.is_file() {
-                let _ = std::fs::copy(&shm_src, tmp_dir.join("navidrome.db-shm"));
+                let _ = std::fs::copy(&shm_src, tmp_dir.path().join("navidrome.db-shm"));
             }
             if journal_src.is_file() {
-                let _ = std::fs::copy(&journal_src, tmp_dir.join("navidrome.db-journal"));
+                let _ = std::fs::copy(&journal_src, tmp_dir.path().join("navidrome.db-journal"));
             }
             let flags = if had_uncommitted_wal || journal_src.is_file() {
-                // Allow SQLite to recover/replay the copied WAL/journal inside our private temp copy only.
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX
             } else {
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
             };
-            match Connection::open_with_flags(&tmp_db, flags) {
-                Ok(conn) => {
-                    return Ok(SnapshotHandle {
-                        conn,
-                        temp_dir: Some(tmp_dir),
-                        had_uncommitted_wal,
-                    });
-                }
-                Err(_) => {
-                    let _ = std::fs::remove_dir_all(&tmp_dir);
-                }
+            if let Ok(conn) = Connection::open_with_flags(&tmp_db, flags) {
+                return Ok(SnapshotHandle {
+                    conn,
+                    _temp_dir: Some(tmp_dir),
+                    had_uncommitted_wal,
+                });
             }
-        } else {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
         }
     }
 
-    // Fallback: open directly read-only without `immutable=1` using proper UTF-8 URI encoding.
     let uri = encode_sqlite_uri(path);
     let flags =
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -340,7 +321,7 @@ fn open_snapshot(path: &Path) -> Result<SnapshotHandle, MigrationError> {
         Connection::open_with_flags(&uri, flags).map_err(|e| MigrationError::OpenFailed(e.to_string()))?;
     Ok(SnapshotHandle {
         conn,
-        temp_dir: None,
+        _temp_dir: None,
         had_uncommitted_wal,
     })
 }
@@ -1518,4 +1499,45 @@ pub fn inspect_navidrome_db(opts: &MigrationOptions) -> Result<MigrationPreview,
         warnings,
         rollback_notes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_handle_removes_temp_dir_after_closing_connection() {
+        let src_dir = tempfile::tempdir().expect("source temp dir");
+        let db_path = src_dir.path().join("navidrome.db");
+        {
+            let conn = Connection::open(&db_path).expect("create db");
+            conn.pragma_update(None, "journal_mode", "WAL").expect("wal");
+            conn.execute_batch(
+                "CREATE TABLE probe (id INTEGER PRIMARY KEY, val TEXT);
+                 INSERT INTO probe (val) VALUES ('ok');",
+            )
+            .expect("seed db");
+        }
+
+        let handle = open_snapshot(&db_path).expect("open snapshot");
+        let temp_path = handle
+            ._temp_dir
+            .as_ref()
+            .expect("snapshot should copy into a temp dir")
+            .path()
+            .to_path_buf();
+        assert!(temp_path.is_dir());
+
+        let value: String = handle
+            .conn
+            .query_row("SELECT val FROM probe WHERE id = 1", [], |r| r.get(0))
+            .expect("query snapshot");
+        assert_eq!(value, "ok");
+
+        drop(handle);
+        assert!(
+            !temp_path.exists(),
+            "temp directory must be deleted after SnapshotHandle drops"
+        );
+    }
 }

@@ -18,6 +18,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use octo_store::{Store, StoreError};
@@ -40,6 +41,9 @@ pub const CHUNK: usize = 500;
 pub const SAFETY_TICK: Duration = Duration::from_secs(60);
 /// The origin of the merges written for user data that names a song through an alias.
 pub const REKEY_ORIGIN: &str = "rekey";
+/// Completed carry/purge/album-move rows older than 90 days are pruned periodically.
+pub const HISTORY_RETENTION_MS: i64 = 90 * 24 * 60 * 60 * 1_000;
+const HISTORY_PRUNE_INTERVAL_MS: i64 = 24 * 60 * 60 * 1_000;
 
 /// Every person's annotation of one item.
 pub(crate) const ANNOTATIONS_OF: &str =
@@ -89,6 +93,15 @@ pub struct DrainOutcome {
     pub purges: usize,
     /// `userdata.db` transactions committed.
     pub userdata_commits: usize,
+}
+
+/// What one retention prune removed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PruneOutcome {
+    pub id_merges: usize,
+    pub carry_logs: usize,
+    pub purge_logs: usize,
+    pub album_moved: usize,
 }
 
 /// One person's annotation of one item, as `carry_log` keeps it.
@@ -174,6 +187,7 @@ pub struct CarryWorker {
     clock: Arc<dyn Clock>,
     /// Drains finished since start.
     drains: WatchCell<u64>,
+    last_prune_ms: AtomicI64,
     #[cfg(test)]
     fail_after_userdata: std::sync::atomic::AtomicBool,
 }
@@ -191,6 +205,7 @@ impl CarryWorker {
             wake,
             clock,
             drains: WatchCell::new(0),
+            last_prune_ms: AtomicI64::new(i64::MIN),
             #[cfg(test)]
             fail_after_userdata: std::sync::atomic::AtomicBool::new(false),
         })
@@ -206,6 +221,9 @@ impl CarryWorker {
             if let Err(error) = self.drain().await {
                 warn!("Octo could not move stars and plays after a library change: {error}");
             }
+            if let Err(error) = self.prune_history_if_due().await {
+                warn!("Octo could not prune old carry history: {error}");
+            }
             self.drains.modify(|count| *count += 1);
             let woken = self.wake.notify.notified();
             tokio::select! {
@@ -215,6 +233,95 @@ impl CarryWorker {
             }
         }
         Ok(())
+    }
+
+    /// Runs retention cleanup at most once every 24 hours.
+    pub async fn prune_history_if_due(&self) -> Result<PruneOutcome, CarryError> {
+        let now_ms = self.clock.now_ms();
+        let last = self.last_prune_ms.load(Ordering::Relaxed);
+        if last != i64::MIN && now_ms.saturating_sub(last) < HISTORY_PRUNE_INTERVAL_MS {
+            return Ok(PruneOutcome::default());
+        }
+        let outcome = self.prune_history().await?;
+        self.last_prune_ms.store(now_ms, Ordering::Relaxed);
+        Ok(outcome)
+    }
+
+    /// Prunes completed `id_merge` (`carried = 1`), matching `carry_log` rows in `userdata.db`,
+    /// completed `purge_log` (`cleaned = 1`), and `album_moved` rows older than 90 days.
+    pub async fn prune_history(&self) -> Result<PruneOutcome, CarryError> {
+        let cutoff = self.clock.now_ms().saturating_sub(HISTORY_RETENTION_MS);
+        let mut out = PruneOutcome::default();
+        loop {
+            let seqs: Vec<i64> = self
+                .library
+                .read(move |conn| {
+                    let mut stmt = conn.prepare(
+                        "SELECT seq FROM id_merge
+                         WHERE carried = 1 AND at < ?1
+                           AND NOT EXISTS (
+                             SELECT 1 FROM id_merge u
+                             WHERE u.carried = 0 AND u.target_seq = id_merge.seq
+                           )
+                         ORDER BY seq ASC
+                         LIMIT ?2",
+                    )?;
+                    let list = stmt
+                        .query_map(params![cutoff, CHUNK as i64], |r| r.get(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    Ok(list)
+                })
+                .await
+                .map_err(CarryError::Library)?;
+            if seqs.is_empty() {
+                break;
+            }
+            if self.user_data.exists_or_open() {
+                let userdata = self.userdata().await?;
+                let log_seqs = seqs.clone();
+                let deleted_logs: usize = userdata
+                    .write(move |tx| {
+                        let mut stmt = tx.prepare("DELETE FROM carry_log WHERE seq = ?1")?;
+                        let mut count = 0usize;
+                        for seq in log_seqs {
+                            count += stmt.execute([seq])?;
+                        }
+                        Ok(count)
+                    })
+                    .await
+                    .map_err(CarryError::UserData)?;
+                out.carry_logs += deleted_logs;
+            }
+            let merge_seqs = seqs.clone();
+            let deleted_merges: usize = self
+                .library
+                .write(move |tx| {
+                    let mut stmt = tx.prepare("DELETE FROM id_merge WHERE seq = ?1 AND carried = 1")?;
+                    let mut count = 0usize;
+                    for seq in merge_seqs {
+                        count += stmt.execute([seq])?;
+                    }
+                    Ok(count)
+                })
+                .await
+                .map_err(CarryError::Library)?;
+            out.id_merges += deleted_merges;
+            if seqs.len() < CHUNK {
+                break;
+            }
+        }
+        let (purge_logs, album_moved): (usize, usize) = self
+            .library
+            .write(move |tx| {
+                let purged = tx.execute("DELETE FROM purge_log WHERE cleaned = 1 AND at < ?1", [cutoff])?;
+                let moved = tx.execute("DELETE FROM album_moved WHERE at_utc < ?1", [cutoff])?;
+                Ok((purged, moved))
+            })
+            .await
+            .map_err(CarryError::Library)?;
+        out.purge_logs = purge_logs;
+        out.album_moved = album_moved;
+        Ok(out)
     }
 
     /// Drains finished since start.

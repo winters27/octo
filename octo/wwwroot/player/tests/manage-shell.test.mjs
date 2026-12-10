@@ -1601,3 +1601,251 @@ test('refreshSidebarPlaylists guards cross-user races, showAlbums SWR preserves 
   assert.equal(abortedCount, 1);
   assert.match(appSrc, /doc\.fonts\?\.ready\?\.then\?\.\(\(\)\s*=>\s*syncNavThumb\(true\)\)/);
 });
+
+test('showAlbums validates sortKey against the 7 known sorts and caps cached album arrays per sort', async () => {
+  const viewCache = { albums: new Map() };
+  const requestedSorts = [];
+  const bigBatch = Array.from({ length: 60 }, (_, i) => ({ id: `al-${i}`, name: `Album ${i}` }));
+  const stage = { innerHTML: '' };
+  const ui = { viewNonce: 0, view: '', albumSort: 'newest', albumOffset: 0, albumsLoaded: [], albumsFilter: '' };
+  const scope = {
+    ALBUMS_PAGE_SIZE: 60,
+    ALBUMS_CACHE_CAP: 100,
+    CACHE_TTL: { albums: 60000 },
+    AbortController,
+    ui,
+    viewCache,
+    esc: s => String(s ?? ''),
+    manageTakesRoute: () => false,
+    pushHash: () => {},
+    setNavActive: () => {},
+    setLoading: () => {},
+    setError: () => {},
+    libraryTabs: () => '',
+    albumCardHtml: a => `<article>${a.name}</article>`,
+    stateCard: t => `<div>${t}</div>`,
+    $: id => (id === 'main-stage' ? stage : null),
+    client: {
+      isSignedIn: () => true,
+      getAlbumList2: async (sort, size, offset) => {
+        requestedSorts.push({ sort, size, offset });
+        return bigBatch.map((a, i) => ({ id: `al-${offset + i}`, name: `Album ${offset + i}` }));
+      },
+    },
+  };
+  const { beginViewLoad, showAlbums } = runApp(['beginViewLoad', 'showAlbums'], scope);
+
+  await showAlbums('__bogus_sort__', { updateHash: false });
+  assert.equal(ui.albumSort, 'newest');
+  assert.equal(requestedSorts[0].sort, 'newest');
+  assert.equal(viewCache.albums.has('__bogus_sort__'), false);
+  assert.equal(viewCache.albums.get('newest').items.length, 60);
+
+  await showAlbums('newest', { updateHash: false, append: true });
+  assert.equal(ui.albumsLoaded.length, 120);
+  const cached = viewCache.albums.get('newest');
+  assert.equal(cached.items.length, 100);
+  assert.equal(cached.hasMore, true);
+});
+
+test('signOutUser disables sleep timer and clears session ui arrays and radioStations', () => {
+  const sleepModes = [];
+  let queueCleared = 0;
+  let signedOut = 0;
+  let authShown = 0;
+  const ui = {
+    userProfile: { username: 'alice' },
+    profilePromise: Promise.resolve(),
+    playlists: [{ id: 'p1' }],
+    detailSongs: [{ id: 's1' }],
+    albumsLoaded: [{ id: 'al1' }],
+    albumOffset: 60,
+    radioStations: new Map([['r1', { id: 'r1' }]]),
+    historyStack: ['#/home', '#/albums'],
+  };
+  const scope = {
+    ui,
+    manage: null,
+    capabilities: null,
+    lastLiveSig: 'playing',
+    liveChannel: null,
+    doc: {},
+    faviconState: {},
+    window: { localStorage: null },
+    clearViewCache: () => {},
+    publishLiveState: () => {},
+    updateDynamicFavicon: () => {},
+    syncBufferingVisual: () => {},
+    showAuthScreen: () => { authShown += 1; },
+    $: () => null,
+    engine: {
+      setSleepTimer: mode => { sleepModes.push(mode); },
+      clearQueue: () => { queueCleared += 1; },
+    },
+    client: {
+      signOut: () => { signedOut += 1; },
+    },
+  };
+  const { signOutUser } = runApp(['signOutUser'], scope);
+  signOutUser();
+
+  assert.deepEqual(sleepModes, ['off']);
+  assert.deepEqual(plain(ui.playlists), []);
+  assert.deepEqual(plain(ui.detailSongs), []);
+  assert.deepEqual(plain(ui.albumsLoaded), []);
+  assert.equal(ui.albumOffset, 0);
+  assert.equal(ui.radioStations.size, 0);
+  assert.deepEqual(plain(ui.historyStack), []);
+  assert.equal(queueCleared, 1);
+  assert.equal(signedOut, 1);
+  assert.equal(authShown, 1);
+});
+
+test('animateStage cleans up prior animationend and animationcancel listeners before adding new ones', () => {
+  const listeners = { animationend: [], animationcancel: [] };
+  const classes = new Set();
+  const stage = {
+    offsetWidth: 100,
+    classList: {
+      add: c => classes.add(c),
+      remove: c => classes.delete(c),
+      contains: c => classes.has(c),
+    },
+    addEventListener(type, fn) {
+      listeners[type].push(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners[type] = listeners[type].filter(f => f !== fn);
+    },
+  };
+  const scope = {
+    prefersReducedMotion: () => false,
+    $: id => (id === 'main-stage' ? stage : null),
+  };
+  const { animateStage } = runApp(['animateStage'], scope);
+
+  animateStage();
+  animateStage();
+  animateStage();
+  assert.equal(listeners.animationend.length, 1);
+  assert.equal(listeners.animationcancel.length, 1);
+  assert.equal(classes.has('is-entering'), true);
+
+  listeners.animationcancel[0]({ target: stage });
+  assert.equal(classes.has('is-entering'), false);
+  assert.equal(listeners.animationend.length, 0);
+  assert.equal(listeners.animationcancel.length, 0);
+});
+
+test('loadClassicSongsCatalog clears pages and liveSeenIds on settle and liveChannel closes on pagehide', () => {
+  const catalogSrc = appFunction('loadClassicSongsCatalog');
+  assert.match(catalogSrc, /pages\.clear\(\);[\s\S]*liveSeenIds\.clear\(\);/);
+  assert.match(appSrc, /window\.addEventListener\('pagehide',\s*\(\)\s*=>\s*\{[\s\S]*liveChannel\.close\(\)/);
+});
+
+test('manage.js evicts dismissed terminal runs, caps myRuns at 20, and bounds perHash as a 16-entry LRU', async () => {
+  const manageSrc = read('manage.js');
+  const coreSrc = read('manage-core.js');
+  assert.match(manageSrc, /const MAX_MY_RUNS = 20;/);
+  assert.match(manageSrc, /const MAX_PER_HASH = 16;/);
+
+  const timers = new Map();
+  let nextTimerId = 1;
+  const setT = (fn, ms) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, ms });
+    return id;
+  };
+  const clearT = id => { timers.delete(id); };
+
+  const toastHost = fakeEl();
+  const doc = {
+    body: fakeEl(),
+    activeElement: null,
+    createElement: () => fakeEl(),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const sandbox = { window: {}, console, AbortController, setTimeout, clearTimeout, TextEncoder, TextDecoder, btoa, atob };
+  vm.createContext(sandbox);
+  vm.runInContext(coreSrc, sandbox, { filename: 'manage-core.js' });
+  vm.runInContext(manageSrc, sandbox, { filename: 'manage.js' });
+
+  const undoCalled = [];
+  const reply = async (endpoint, params) => {
+    if (endpoint === 'getManageRun') {
+      return {
+        manageRun: {
+          runId: params.runId,
+          kind: 'edit',
+          state: 'done',
+          total: 1,
+          done: 1,
+          changed: 1,
+          failedCount: 0,
+          undoable: true,
+        },
+      };
+    }
+    if (endpoint === 'manageUndo') {
+      undoCalled.push(params.runId);
+      return { manageRun: { runId: `undo-${params.runId}` } };
+    }
+    return {};
+  };
+  const client = {
+    call: reply,
+    post: reply,
+    callRules: reply,
+    upload: reply,
+    restUrl: endpoint => `/rest/${endpoint}`,
+  };
+
+  const ctrl = sandbox.window.OctoManage.createManage({
+    client,
+    doc,
+    win: { addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false }) },
+    stageEl: () => fakeEl(),
+    hosts: { bar: fakeEl(), inspector: fakeEl(), sheet: fakeEl(), pop: fakeEl(), slab: fakeEl(), toast: toastHost },
+    esc: s => String(s ?? ''),
+    fmtTime: s => String(s ?? ''),
+    toast: () => {},
+    announce: () => {},
+    openModal: () => {},
+    closeModal: () => {},
+    pushHash: () => {},
+    timers: { setTimeout: setT, clearTimeout: clearT },
+  });
+
+  for (let i = 1; i <= 25; i += 1) {
+    ctrl.startRun(`run-${i}`, { total: 1, noun: 'songs', mine: true });
+  }
+  assert.equal(ctrl.runCount(), 25);
+  const pollTimers = Array.from(timers.entries()).filter(([, t]) => t.ms === 0);
+  for (const [id, t] of pollTimers) {
+    timers.delete(id);
+    await t.fn();
+  }
+  const dismissTimers = Array.from(timers.entries()).filter(([, t]) => t.ms === 10000);
+  assert.equal(dismissTimers.length, 25);
+  for (const [id, t] of dismissTimers) {
+    timers.delete(id);
+    t.fn();
+  }
+  assert.equal(toastHost.children.length, 0);
+  assert.equal(ctrl.runCount(), 0);
+  assert.equal(
+    ctrl.handleUndoKey({
+      key: 'z',
+      ctrlKey: true,
+      metaKey: false,
+      shiftKey: false,
+      altKey: false,
+      target: { closest: () => true },
+      preventDefault() {},
+    }),
+    false,
+  );
+  assert.deepEqual(undoCalled, []);
+  ctrl.destroy();
+});

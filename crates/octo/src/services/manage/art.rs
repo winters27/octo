@@ -1715,32 +1715,33 @@ impl ManageService {
         ended
     }
 
-    /// Lets go of run `run`'s Stop once it fired, so the engine keeps no stop for a run that
-    /// ended. A Stop that has not fired is kept: it may be a Finish's fresh one.
-    fn forget_stop(&self, run: &str) {
-        let mut stops = self.engine.stops.lock();
-        if stops.get(run).is_some_and(CancellationToken::is_cancelled) {
-            stops.remove(run);
-        }
+    /// Lets go of run `run`'s Stop token if it still matches this turn's handle, preserving any
+    /// fresh Stop installed by a concurrent Finish.
+    pub(super) fn forget_stop(&self, run: &str, stop: &Arc<CancellationToken>) {
+        self.engine.remove_stop_if(run, stop);
     }
 
     /// Works cover run `run` on its own task. A run that waits on a closed root is set aside
-    /// ([`ManageService::wait_for_root`]). A run that ended lets go of its Stop; a stopped one
-    /// lets go of the Stop that fired, so a Finish starts it with a fresh one.
+    /// ([`ManageService::wait_for_root`]). Every terminal outcome (`Ended`, `Stopped`, or `Err`)
+    /// releases this turn's Stop handle via identity check so no child token leaks while a
+    /// concurrent Finish keeps its fresh handle.
     fn spawn_art(self: &Arc<Self>, run: String) {
         let service = Arc::clone(self);
+        let stop = self.engine.stop_handle(&run);
         tokio::spawn(async move {
-            match service.work_art(&run).await {
-                Ok(ArtEnd::Waits { key, target, ticket }) => service.wait_for_root(run, key, target, ticket),
+            match service.work_art(&run, &stop).await {
+                Ok(ArtEnd::Waits { key, target, ticket }) => {
+                    service.wait_for_root(run, key, target, ticket, stop);
+                }
                 Ok(ArtEnd::Ended) => {
-                    service.engine.stops.lock().remove(&run);
+                    service.forget_stop(&run, &stop);
                 }
                 Ok(ArtEnd::Stopped) => {
-                    service.forget_stop(&run);
+                    service.forget_stop(&run, &stop);
                     service.engine.changed();
                 }
                 Err(error) => {
-                    service.forget_stop(&run);
+                    service.forget_stop(&run, &stop);
                     service.engine.changed();
                     tracing::warn!(run = %run, "a cover run stopped: {}", error.message);
                 }
@@ -1753,16 +1754,20 @@ impl ManageService {
     /// ticket, the run's Stop or Octo stopping, holding no request, no engine turn and no art
     /// lock. When the gate opens the root and the run was not stopped, the run goes on from the
     /// files it did not reach.
-    fn wait_for_root(self: &Arc<Self>, run: String, key: i64, target: Target, ticket: WakeTicket) {
+    fn wait_for_root(
+        self: &Arc<Self>,
+        run: String,
+        key: i64,
+        target: Target,
+        ticket: WakeTicket,
+        stop: Arc<CancellationToken>,
+    ) {
         let why = waits_of(target, self.active_family().is_some());
-        let stop = self.engine.stop_token(&run);
         {
             let mut parked = self.engine.parked.lock();
-            // Checked under the lock `RunEngine::cancel`'s `unpark_run` takes: a Stop that landed
-            // since the run's turn ended is seen here, and the run is never set aside again.
             if stop.is_cancelled() {
                 drop(parked);
-                self.forget_stop(&run);
+                self.forget_stop(&run, &stop);
                 return;
             }
             parked.runs.entry(run.clone()).or_default().insert(target);
@@ -1778,7 +1783,6 @@ impl ManageService {
         self.engine.changed();
         let (service, reopen) = (Arc::downgrade(self), Reopen::new(ticket));
         tokio::spawn(async move {
-            // A Stop wins over a root that opened at the same moment.
             let opened = tokio::select! {
                 biased;
                 () = stop.cancelled() => false,
@@ -1792,12 +1796,10 @@ impl ManageService {
                 service.engine.changed();
                 service.spawn_art(run);
             } else {
-                // `RunEngine::cancel` already took a stopped run out of what waits, and a Finish
-                // since may have set it aside again; only a shutdown leaves the entry here.
                 if service.engine.lifetime.is_cancelled() {
                     service.engine.unpark_run(&run);
                 }
-                service.forget_stop(&run);
+                service.forget_stop(&run, &stop);
                 service.engine.changed();
             }
         });
@@ -1806,7 +1808,11 @@ impl ManageService {
     /// Works cover run `run` (or its undo) as far as it can: to its end, to its Stop, or to a
     /// closed root, where the files it did not reach stay queued. The art lock is let go before
     /// it answers, so nothing waits on a closed root while holding it.
-    pub(crate) async fn work_art(self: &Arc<Self>, run: &str) -> Result<ArtEnd, ManageError> {
+    pub(crate) async fn work_art(
+        self: &Arc<Self>,
+        run: &str,
+        cancel: &CancellationToken,
+    ) -> Result<ArtEnd, ManageError> {
         let _one = self.art_runs.lock().await;
         let store = self.library()?;
         let data = self.parts.data_dir.clone();
@@ -1814,9 +1820,6 @@ impl ManageService {
             .await
             .map_err(read_failed)?;
         let loaded = load_run(&store, run).await?;
-        // The run's Stop, a child of Octo's lifetime: manageStop and a shutdown both end a try.
-        let cancel = self.engine.stop_token(run);
-        // A Stop that landed while this turn waited for the art lock already ended the run.
         if loaded.state != "running" || cancel.is_cancelled() {
             return Ok(ArtEnd::Stopped);
         }
@@ -1840,7 +1843,7 @@ impl ManageService {
                 };
                 if album.is_some()
                     && let Some(halt) = self
-                        .folder_phase(&store, run, &cancel, &covers, &folders, jpeg.clone())
+                        .folder_phase(&store, run, cancel, &covers, &folders, jpeg.clone())
                         .await?
                 {
                     return Ok(self.halted(&loaded, &folders, &songs, album, &[], halt).await);
@@ -1850,7 +1853,7 @@ impl ManageService {
                     None => ItemOp::Remove,
                 };
                 let (members, halt) = self
-                    .item_phase(&store, run, &cancel, &covers, &loaded, &op)
+                    .item_phase(&store, run, cancel, &covers, &loaded, &op)
                     .await?;
                 if let Some(halt) = halt {
                     return Ok(self
@@ -1874,14 +1877,14 @@ impl ManageService {
                 let saved = covers_dir(&self.parts.data_dir, &target);
                 if album.is_some()
                     && let Some(halt) = self
-                        .undo_folder_phase(&store, run, &cancel, &saved, &folders)
+                        .undo_folder_phase(&store, run, cancel, &saved, &folders)
                         .await?
                 {
                     return Ok(self.halted(&loaded, &folders, &songs, album, &[], halt).await);
                 }
                 let op = ItemOp::PutBack(saved.clone());
                 let (members, halt) = self
-                    .item_phase(&store, run, &cancel, &saved, &loaded, &op)
+                    .item_phase(&store, run, cancel, &saved, &loaded, &op)
                     .await?;
                 if let Some(halt) = halt {
                     return Ok(self

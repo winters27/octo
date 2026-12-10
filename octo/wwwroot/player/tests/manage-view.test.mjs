@@ -889,3 +889,50 @@ test('Escape does not clear selection when focus is inside an input, select, tex
   }
   page.manage.destroy();
 });
+
+test('perHash list memory acts as a 16-entry LRU evicting the least recently used list key', async () => {
+  const page = listPage({ list: songPages(2), rowHeight: () => 48 });
+  const core = page.win.OctoManageCore;
+  const routeFor = i => ({
+    name: 'songs',
+    state: core.encodeState({
+      text: `filter-${i}`,
+    }),
+  });
+  const selectFirst = () => {
+    const grid = page.parts['[data-m-grid]'];
+    const cell = {
+      dataset: { mIndex: '0' },
+      closest: sel => (sel === '[data-m-check]' || sel === '[data-m-index]' ? cell : null),
+    };
+    for (const fn of grid.listeners.get('click')) fn({ target: cell });
+  };
+
+  page.manage.renderRoute(routeFor(0));
+  await flush();
+  selectFirst();
+  assert.equal(page.manage.selectionCount(), 1);
+
+  page.manage.renderRoute(routeFor(1));
+  await flush();
+  selectFirst();
+  assert.equal(page.manage.selectionCount(), 1);
+
+  page.manage.renderRoute(routeFor(0));
+  await flush();
+  assert.equal(page.manage.selectionCount(), 1);
+
+  for (let i = 2; i <= 16; i += 1) {
+    page.manage.renderRoute(routeFor(i));
+    await flush();
+  }
+
+  page.manage.renderRoute(routeFor(0));
+  await flush();
+  assert.equal(page.manage.selectionCount(), 1);
+
+  page.manage.renderRoute(routeFor(1));
+  await flush();
+  assert.equal(page.manage.selectionCount(), 0);
+  page.manage.destroy();
+});

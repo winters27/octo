@@ -551,17 +551,35 @@ pub fn history_of(conn: &Connection, sk: i64, limit: usize) -> rusqlite::Result<
 }
 
 /// Drops finished runs (`done`, `cancelled`, `partial`) that finished before `before_ms`, with
+/// their files, returning the purged run ids. A run with a file still in the trash (moved there
+/// and not put back or emptied) stays whatever its age.
+pub fn purge_older_than_ids(conn: &Connection, before_ms: i64) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT run FROM edit_run WHERE state IN ('done', 'cancelled', 'partial') AND finished_at < ?1
+           AND NOT EXISTS (
+             SELECT 1 FROM edit_file f
+             WHERE f.run = edit_run.run AND f.trash_path IS NOT NULL AND f.state = 'done'
+               AND coalesce(f.error_kind, '') <> 'purged'
+               AND NOT EXISTS (SELECT 1 FROM edit_file u WHERE u.undo_of = f.pk
+                                 AND (u.state = 'done' OR (u.state = 'failed' AND u.error_kind = 'not_in_trash'))))",
+    )?;
+    let ids: Vec<String> = stmt
+        .query_map([before_ms], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut drop_children =
+        conn.prepare("DELETE FROM edit_file WHERE run = ?1 AND group_item IS NOT NULL")?;
+    let mut drop_run = conn.prepare("DELETE FROM edit_run WHERE run = ?1")?;
+    for id in &ids {
+        drop_children.execute([id])?;
+        drop_run.execute([id])?;
+    }
+    Ok(ids)
+}
+
+/// Drops finished runs (`done`, `cancelled`, `partial`) that finished before `before_ms`, with
 /// their files. A run with a file still in the trash (moved there and not put back) stays
 /// whatever its age: its rows are how Put back and Empty trash find the file. Answers how many
 /// runs.
 pub fn purge_older_than(conn: &Connection, before_ms: i64) -> rusqlite::Result<usize> {
-    conn.execute(
-        "DELETE FROM edit_run WHERE state IN ('done', 'cancelled', 'partial') AND finished_at < ?1
-           AND NOT EXISTS (
-             SELECT 1 FROM edit_file f
-             WHERE f.run = edit_run.run AND f.trash_path IS NOT NULL AND f.state = 'done'
-               AND NOT EXISTS (SELECT 1 FROM edit_file u WHERE u.undo_of = f.pk
-                                 AND (u.state = 'done' OR (u.state = 'failed' AND u.error_kind = 'not_in_trash'))))",
-        [before_ms],
-    )
+    purge_older_than_ids(conn, before_ms).map(|ids| ids.len())
 }

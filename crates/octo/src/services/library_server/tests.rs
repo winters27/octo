@@ -1907,3 +1907,121 @@ async fn s1_get_playlists_200k_scale() {
 
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn get_playlists_summarizes_manual_local_and_external_playlists_matching_detail() {
+    let harness = OctoHarness::start().await;
+    let app = &harness.app;
+
+    let random = get(app, &format!("/rest/getRandomSongs?{OWNER_AUTH}&f=json&size=10")).await;
+    assert_eq!(random.status, StatusCode::OK, "{}", random.text());
+    let local_songs = random.envelope()["randomSongs"]["song"]
+        .as_array()
+        .expect("local songs");
+    assert!(local_songs.len() >= 2);
+    let song_a = local_songs[0]["id"].as_str().expect("song a").to_string();
+    let song_b = local_songs[1]["id"].as_str().expect("song b").to_string();
+
+    let ext_unbound = "ext-unbound-summary-1".to_string();
+    let ext_bound = "ext-bound-summary-2".to_string();
+    harness
+        .state
+        .user_data
+        .upsert_external_tracks(&[
+            crate::services::user_data::ExternalTrackRecord {
+                ext_id: ext_unbound.clone(),
+                track_key: "yt:unbound1".to_string(),
+                title: "Cloud Track".to_string(),
+                artist: "Cloud Artist".to_string(),
+                album: "Cloud Album".to_string(),
+                duration_secs: Some(215),
+                isrc: None,
+                spotify_uri: None,
+                youtube_video_id: Some("dQw4w9WgXcQ".to_string()),
+                source_kind: "youtube".to_string(),
+                bound_song_id: None,
+                bound_utc: None,
+                created_utc: "2026-01-01T00:00:00Z".to_string(),
+            },
+            crate::services::user_data::ExternalTrackRecord {
+                ext_id: ext_bound.clone(),
+                track_key: "yt:bound2".to_string(),
+                title: "Upgraded Track".to_string(),
+                artist: "Local Artist".to_string(),
+                album: "Local Album".to_string(),
+                duration_secs: Some(999),
+                isrc: None,
+                spotify_uri: None,
+                youtube_video_id: Some("abcdefghijk".to_string()),
+                source_kind: "youtube".to_string(),
+                bound_song_id: Some(song_b.clone()),
+                bound_utc: Some("2026-01-02T00:00:00Z".to_string()),
+                created_utc: "2026-01-01T00:00:00Z".to_string(),
+            },
+        ])
+        .await
+        .expect("seed external tracks");
+
+    let local_pl = harness
+        .state
+        .user_data
+        .create_manual_playlist(
+            "owner",
+            "Local With Dup",
+            "",
+            true,
+            vec![song_a.clone(), song_b.clone(), song_a.clone()],
+        )
+        .await
+        .expect("create local playlist");
+    let hybrid_pl = harness
+        .state
+        .user_data
+        .create_manual_playlist(
+            "owner",
+            "Hybrid Mix",
+            "",
+            true,
+            vec![ext_unbound.clone(), ext_bound.clone(), song_a.clone()],
+        )
+        .await
+        .expect("create hybrid playlist");
+    let empty_pl = harness
+        .state
+        .user_data
+        .create_manual_playlist("owner", "Empty Manual", "", true, Vec::new())
+        .await
+        .expect("create empty playlist");
+
+    let list_resp = get(app, &format!("/rest/getPlaylists?{OWNER_AUTH}&f=json")).await;
+    assert_eq!(list_resp.status, StatusCode::OK, "{}", list_resp.text());
+    let rows = list_resp.envelope()["playlists"]["playlist"]
+        .as_array()
+        .expect("playlists array");
+
+    for pl_id in [&local_pl.id, &hybrid_pl.id, &empty_pl.id] {
+        let summary = rows
+            .iter()
+            .find(|p| p["id"] == pl_id.as_str())
+            .unwrap_or_else(|| panic!("missing playlist {pl_id}"));
+        let detail_resp = get(app, &format!("/rest/getPlaylist?{OWNER_AUTH}&f=json&id={pl_id}")).await;
+        assert_eq!(detail_resp.status, StatusCode::OK, "{}", detail_resp.text());
+        let detail = &detail_resp.envelope()["playlist"];
+        assert_eq!(summary["songCount"], detail["songCount"], "songCount for {pl_id}");
+        assert_eq!(summary["duration"], detail["duration"], "duration for {pl_id}");
+        assert_eq!(summary["coverArt"], detail["coverArt"], "coverArt for {pl_id}");
+    }
+
+    let local_row = rows.iter().find(|p| p["id"] == local_pl.id.as_str()).unwrap();
+    assert_eq!(local_row["songCount"], 3);
+
+    let hybrid_row = rows.iter().find(|p| p["id"] == hybrid_pl.id.as_str()).unwrap();
+    assert_eq!(hybrid_row["songCount"], 3);
+
+    let empty_row = rows.iter().find(|p| p["id"] == empty_pl.id.as_str()).unwrap();
+    assert_eq!(empty_row["songCount"], 0);
+    assert_eq!(empty_row["duration"], 0);
+    assert_eq!(empty_row["coverArt"], format!("pl-{}", empty_pl.id));
+
+    harness.shutdown().await;
+}

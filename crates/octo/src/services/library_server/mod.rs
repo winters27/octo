@@ -1545,6 +1545,101 @@ impl LibraryServer {
         })
     }
 
+    fn external_track_cover_art(&self, ext: &ExternalTrackRecord) -> String {
+        if let Some(reg) = &self.external_ids {
+            reg.register(routing_for_external_track(ext))
+        } else {
+            ext.ext_id.clone()
+        }
+    }
+
+    async fn summarize_manual_playlist(
+        &self,
+        pl: &PlaylistRecord,
+        scope: &LibraryScope,
+    ) -> Result<PlaylistView, QueryError> {
+        let fallback_cover = || format!("pl-{}", pl.id);
+        let (song_count, duration, cover_art) = if pl.song_ids.is_empty() {
+            (0, 0, fallback_cover())
+        } else {
+            let ext_map = self
+                .user_data
+                .get_external_tracks_by_ids(&pl.song_ids)
+                .await
+                .unwrap_or_default();
+            if ext_map.is_empty() {
+                if let Some(query) = self.query_engine() {
+                    let summary = query
+                        .summarize_local_playlist_tracks(&pl.song_ids, scope.clone())
+                        .await?;
+                    (
+                        summary.song_count,
+                        summary.duration,
+                        summary.first_cover_art.unwrap_or_else(fallback_cover),
+                    )
+                } else {
+                    (0, 0, fallback_cover())
+                }
+            } else {
+                let local_map = if let Some(query) = self.query_engine() {
+                    let local_lookup_ids: Vec<String> = pl
+                        .song_ids
+                        .iter()
+                        .filter_map(|id| match ext_map.get(id) {
+                            Some(ext) => ext.bound_song_id.clone(),
+                            None => Some(id.clone()),
+                        })
+                        .collect();
+                    query.summarize_songs_by_ids(local_lookup_ids, scope.clone()).await?
+                } else {
+                    HashMap::new()
+                };
+                let mut count: usize = 0;
+                let mut total_dur: i64 = 0;
+                let mut first_cover: Option<String> = None;
+                for raw_id in &pl.song_ids {
+                    if let Some(ext) = ext_map.get(raw_id) {
+                        if let Some(bound_id) = &ext.bound_song_id
+                            && let Some(local) = local_map.get(bound_id)
+                        {
+                            count += 1;
+                            total_dur += local.duration.max(0);
+                            if first_cover.is_none() {
+                                first_cover = Some(local.cover_art.clone());
+                            }
+                            continue;
+                        }
+                        count += 1;
+                        total_dur += i64::from(ext.duration_secs.unwrap_or(0).max(0));
+                        if first_cover.is_none() {
+                            first_cover = Some(self.external_track_cover_art(ext));
+                        }
+                    } else if let Some(local) = local_map.get(raw_id) {
+                        count += 1;
+                        total_dur += local.duration.max(0);
+                        if first_cover.is_none() {
+                            first_cover = Some(local.cover_art.clone());
+                        }
+                    }
+                }
+                (count, total_dur, first_cover.unwrap_or_else(fallback_cover))
+            }
+        };
+        Ok(PlaylistView {
+            id: pl.id.clone(),
+            name: pl.name.clone(),
+            comment: pl.comment.clone(),
+            owner: pl.owner.clone(),
+            public: pl.public,
+            song_count,
+            duration,
+            created: pl.created_utc.clone(),
+            changed: pl.updated_utc.clone(),
+            cover_art,
+            smart_rules: smart_rules_of(pl),
+        })
+    }
+
     async fn handle_get_playlists(
         &self,
         principal: &Principal,
@@ -1569,9 +1664,7 @@ impl LibraryServer {
                 if pl.is_smart() {
                     self.summarize_smart_playlist(&pl, scope).await
                 } else {
-                    self.hydrate_playlist(&pl, principal, scope)
-                        .await
-                        .map(|(view, _)| view)
+                    self.summarize_manual_playlist(&pl, scope).await
                 }
             })
             .buffered(8)

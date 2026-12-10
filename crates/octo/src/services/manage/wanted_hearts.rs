@@ -27,6 +27,10 @@ use crate::services::subsonic::subsonic_proxy_service::SubsonicProxyService;
 
 /// How long an answer waits for its heart's chain to take it.
 pub const ANSWER_KEPT: Duration = Duration::from_secs(600);
+/// How long a held album heart waits for the user's next signed-in call.
+pub const HELD_TTL: Duration = Duration::from_secs(3600);
+/// Global cap across all users for held album hearts awaiting a signed-in call.
+pub const MAX_HELD_HEARTS: usize = 1_024;
 
 type HeartKey = (String, String, String);
 
@@ -38,13 +42,41 @@ fn key(user: &str, provider: &str, album_id: &str) -> HeartKey {
     )
 }
 
+type HeldEntry = (String, String, bool, Instant);
+
 /// The live [`PersonAlbums`]: answers waiting for their chains, and each person's held hearts.
 /// Holds the server weakly.
 pub struct LiveHeartCheck {
     inner: Weak<AppInner>,
     answers: Mutex<HashMap<HeartKey, (Instant, PersonAlbum)>>,
-    /// Held hearts by person, oldest first: (provider, album id, saved).
-    held: Mutex<HashMap<String, Vec<(String, String, bool)>>>,
+    /// Held hearts by person, oldest first: (provider, album id, saved, held_at).
+    held: Mutex<HashMap<String, Vec<HeldEntry>>>,
+}
+
+fn prune_held_locked(held: &mut HashMap<String, Vec<HeldEntry>>, now: Instant) {
+    held.retain(|_, list| {
+        list.retain(|(_, _, _, at)| now.saturating_duration_since(*at) < HELD_TTL);
+        !list.is_empty()
+    });
+}
+
+fn evict_oldest_held_locked(held: &mut HashMap<String, Vec<HeldEntry>>) {
+    let mut oldest: Option<(String, usize, Instant)> = None;
+    for (user, list) in held.iter() {
+        for (idx, (_, _, _, at)) in list.iter().enumerate() {
+            if oldest.as_ref().is_none_or(|(_, _, best)| *at < *best) {
+                oldest = Some((user.clone(), idx, *at));
+            }
+        }
+    }
+    if let Some((user, idx, _)) = oldest
+        && let Some(list) = held.get_mut(&user)
+    {
+        list.remove(idx);
+        if list.is_empty() {
+            held.remove(&user);
+        }
+    }
 }
 
 impl LiveHeartCheck {
@@ -58,6 +90,65 @@ impl LiveHeartCheck {
 
     fn state(&self) -> Option<AppState> {
         self.inner.upgrade().map(|inner| AppState { inner })
+    }
+
+    pub(super) fn hold_at(&self, user: &str, provider: &str, album_id: &str, saved: bool, now: Instant) {
+        let name = user.trim().to_lowercase();
+        {
+            let mut held = self.held.lock();
+            prune_held_locked(&mut held, now);
+            let existing = held
+                .get_mut(&name)
+                .and_then(|list| list.iter_mut().find(|(p, a, _, _)| p == provider && a == album_id));
+            if let Some(entry) = existing {
+                entry.2 = saved;
+                entry.3 = now;
+            } else {
+                let mut total: usize = held.values().map(Vec::len).sum();
+                while total >= MAX_HELD_HEARTS {
+                    evict_oldest_held_locked(&mut held);
+                    total = held.values().map(Vec::len).sum();
+                }
+                held.entry(name)
+                    .or_default()
+                    .push((provider.to_string(), album_id.to_string(), saved, now));
+            }
+        }
+        if let Some(state) = self.state() {
+            state.wanted_wake.person_asks.set_hearts(user, true);
+        }
+    }
+
+    pub(super) fn held_of_at(&self, user: &str, now: Instant) -> Vec<(String, String, bool)> {
+        let name = user.trim().to_lowercase();
+        let list = {
+            let mut held = self.held.lock();
+            prune_held_locked(&mut held, now);
+            held.get(&name)
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .map(|(p, a, s, _)| (p.clone(), a.clone(), *s))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        if list.is_empty()
+            && let Some(state) = self.state()
+        {
+            state.wanted_wake.person_asks.set_hearts(user, false);
+        }
+        list
+    }
+
+    /// Removes all held hearts, cached answers, and person-ask state for a deleted user.
+    pub fn purge_user(&self, user: &str) {
+        let name = user.trim().to_lowercase();
+        self.held.lock().remove(&name);
+        self.answers.lock().retain(|(u, _, _), _| *u != name);
+        if let Some(state) = self.state() {
+            state.wanted_wake.person_asks.clear_user(user);
+        }
     }
 }
 
@@ -87,35 +178,26 @@ impl PersonAlbums for LiveHeartCheck {
     }
 
     fn hold(&self, user: &str, provider: &str, album_id: &str, saved: bool) {
-        {
-            let mut held = self.held.lock();
-            let list = held.entry(user.trim().to_lowercase()).or_default();
-            if !list.iter().any(|(p, a, _)| p == provider && a == album_id) {
-                list.push((provider.to_string(), album_id.to_string(), saved));
-            }
-        }
-        if let Some(state) = self.state() {
-            state.wanted_wake.person_asks.set_hearts(user, true);
-        }
+        self.hold_at(user, provider, album_id, saved, Instant::now());
     }
 
     fn held_of(&self, user: &str) -> Vec<(String, String, bool)> {
-        self.held
-            .lock()
-            .get(&user.trim().to_lowercase())
-            .cloned()
-            .unwrap_or_default()
+        self.held_of_at(user, Instant::now())
     }
 
     fn release(&self, user: &str, provider: &str, album_id: &str) {
         let name = user.trim().to_lowercase();
         let mut held = self.held.lock();
         if let Some(list) = held.get_mut(&name) {
-            list.retain(|(p, a, _)| !(p == provider && a == album_id));
+            list.retain(|(p, a, _, _)| !(p == provider && a == album_id));
             if list.is_empty() {
                 held.remove(&name);
             }
         }
+    }
+
+    fn clear_user(&self, user: &str) {
+        self.purge_user(user);
     }
 }
 
@@ -374,7 +456,10 @@ pub async fn settle_held(
 
 /// Album hearts ask as their person from now on.
 pub fn wire(state: &AppState) {
-    state
-        .heart_ownership
-        .set_person_albums(LiveHeartCheck::new(state));
+    let check = LiveHeartCheck::new(state);
+    let check_for_purge = Arc::clone(&check);
+    state.user_data.set_on_user_purge(Arc::new(move |user| {
+        check_for_purge.purge_user(user);
+    }));
+    state.heart_ownership.set_person_albums(check);
 }

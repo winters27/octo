@@ -74,6 +74,18 @@
     const myRuns = [];
     const perHash = new Map();
     const tabCounts = new Map();
+    const MAX_MY_RUNS = 20;
+    const MAX_PER_HASH = 16;
+
+    function rememberHash(key, memory) {
+      if (perHash.has(key)) perHash.delete(key);
+      while (perHash.size >= MAX_PER_HASH) {
+        const oldest = perHash.keys().next().value;
+        if (oldest === undefined) break;
+        perHash.delete(oldest);
+      }
+      perHash.set(key, memory);
+    }
     const phoneMq = win && typeof win.matchMedia === 'function' ? win.matchMedia('(max-width: 768px)') : null;
     const isPhone = () => Boolean(phoneMq && phoneMq.matches);
 
@@ -321,7 +333,7 @@
       if (!list) return;
       const l = list;
       list = null;
-      perHash.set(l.key(), l.memory());
+      rememberHash(l.key(), l.memory());
       l.teardown();
       closePop();
       clearBar();
@@ -535,7 +547,21 @@
         misses: 0,
       };
       runs.set(id, entry);
-      if (mine) myRuns.push(id);
+      if (mine) {
+        const existingIdx = myRuns.indexOf(id);
+        if (existingIdx !== -1) myRuns.splice(existingIdx, 1);
+        myRuns.push(id);
+        while (myRuns.length > MAX_MY_RUNS) {
+          const evictedId = myRuns.shift();
+          const evicted = runs.get(evictedId);
+          if (evicted && !evicted.toastEl && core.isTerminal(evicted.state.phase)) {
+            if (evicted.timer !== null) clearT(evicted.timer);
+            evicted.timer = null;
+            if (evicted.ctl) { try { evicted.ctl.abort(); } catch {} evicted.ctl = null; }
+            runs.delete(evictedId);
+          }
+        }
+      }
       renderRunToast(entry);
       syncRunSurfaces();
       schedulePoll(entry, 0);
@@ -655,11 +681,22 @@
     }
 
     function dropRunToast(entry) {
-      entry.endTimer = null;
+      clearRunEndTimer(entry);
       entry.hovered = false;
       entry.focused = false;
       if (entry.toastEl) entry.toastEl.remove();
       entry.toastEl = null;
+      if (core.isTerminal(entry.state.phase)) {
+        const id = entry.state.runId;
+        if (runs.get(id) === entry) {
+          if (entry.timer !== null) clearT(entry.timer);
+          entry.timer = null;
+          if (entry.ctl) { try { entry.ctl.abort(); } catch {} entry.ctl = null; }
+          runs.delete(id);
+        }
+        const idx = myRuns.indexOf(id);
+        if (idx !== -1) myRuns.splice(idx, 1);
+      }
     }
 
     async function stopRun(entry) {
@@ -2067,6 +2104,8 @@
       writeHash();
       const memory = perHash.get(key);
       if (memory) {
+        perHash.delete(key);
+        perHash.set(key, memory);
         sel.restore(memory.selection);
         active = memory.active || 0;
         pendingScroll = memory.scrollY || 0;

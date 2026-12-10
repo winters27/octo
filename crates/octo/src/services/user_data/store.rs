@@ -485,6 +485,10 @@ impl Versions {
     fn bump_user(&self, username: &str) {
         *self.users.lock().entry(Self::key(username)).or_insert(0) += 1;
     }
+
+    fn remove_user(&self, username: &str) {
+        self.users.lock().remove(&Self::key(username));
+    }
 }
 
 /// Bumps when dropped, so the bump lands after the write the function made.
@@ -2412,6 +2416,7 @@ impl UserDataStore {
     /// is deleted so a later user with the same username can never inherit private data.
     pub async fn purge_user(&self, username: &str) -> Result<(), UserDataError> {
         let _changed = self.after_everyone(true);
+        self.versions.remove_user(username);
         if !self.exists_or_open() {
             return Ok(());
         }
@@ -3381,6 +3386,15 @@ impl UserDataStore {
                         ])?;
                     }
                 }
+                tx.execute(
+                    "DELETE FROM migration_job
+                     WHERE job_id NOT IN (
+                         SELECT job_id FROM migration_job
+                         ORDER BY started_utc DESC, rowid DESC
+                         LIMIT 50
+                     )",
+                    [],
+                )?;
                 Ok(())
             })
             .await?;
@@ -3810,5 +3824,70 @@ fn flatten_write_result<T>(
         Ok(Ok(v)) => Ok(v),
         Ok(Err(e)) => Err(e),
         Err(e) => Err(UserDataError::from(e)),
+    }
+}
+
+#[cfg(test)]
+mod retention_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn migration_job_retains_newest_50_cascading_errors_and_purge_user_clears_version_map() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = UserDataStore::new(dir.path());
+
+        store.annotation_changed("alice");
+        assert!(store.versions.users.lock().contains_key("alice"));
+        store.purge_user("alice").await.expect("purge user");
+        assert!(
+            !store.versions.users.lock().contains_key("alice"),
+            "deleted user must be removed from versions.users"
+        );
+
+        for i in 0..60usize {
+            let job = MigrationJobRecord {
+                job_id: format!("job-{i:03}"),
+                source_kind: "csv".to_string(),
+                source_label: format!("Import {i}"),
+                status: "done".to_string(),
+                phase: "complete".to_string(),
+                total_items: 1,
+                processed_items: 1,
+                pre_snapshot_id: None,
+                report_json: None,
+                started_utc: format!("2026-01-01T00:{:02}:{:02}Z", i / 60, i % 60),
+                updated_utc: format!("2026-01-01T00:{:02}:{:02}Z", i / 60, i % 60),
+                finished_utc: Some(format!("2026-01-01T00:{:02}:{:02}Z", i / 60, i % 60)),
+            };
+            let errs = vec![MigrationJobItemError {
+                phase: "match".to_string(),
+                item_key: format!("k-{i}"),
+                item_label: format!("Track {i}"),
+                error_message: "unmatched".to_string(),
+            }];
+            store
+                .record_migration_job(job, &errs)
+                .await
+                .expect("record migration job");
+        }
+
+        let live = store.live_store().expect("store open");
+        let (job_count, err_count): (i64, i64) = live
+            .read(|conn| {
+                let jobs: i64 = conn.query_row("SELECT COUNT(*) FROM migration_job", [], |r| r.get(0))?;
+                let errs: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM migration_item_error", [], |r| r.get(0))?;
+                Ok((jobs, errs))
+            })
+            .await
+            .expect("counts");
+        assert_eq!(job_count, 50);
+        assert_eq!(err_count, 50);
+
+        let listed = store.list_migration_jobs(50).await.expect("list jobs");
+        assert_eq!(listed.len(), 50);
+        assert_eq!(listed[0].job_id, "job-059");
+        assert_eq!(listed[49].job_id, "job-010");
+        store.close().await;
     }
 }

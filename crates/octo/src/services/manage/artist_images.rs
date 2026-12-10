@@ -3,10 +3,11 @@
 //! an HMAC-SHA256 over `artist|id|v|size` under a key derived from `accounts.key`, and `v`
 //! changes whenever the picture does.
 
+use std::collections::HashSet;
 use std::fs::Metadata;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use octo_core::family::codes::constant_time_eq;
 use sha2::{Digest, Sha256};
@@ -214,4 +215,51 @@ pub fn put_back_merge(data: &Path, run: &str) -> io::Result<bool> {
         saved(id)?;
     }
     Ok(true)
+}
+
+/// Removes `merge-picture/` and `covers/` backups for purged runs, prunes any remaining
+/// `merge-picture/` folders older than `keep_days`, and removes now-empty `<data>/edit-runs/<run>/`
+/// directories for runs not in `open_runs`. Blocking.
+pub fn prune_merge_pictures(
+    data: &Path,
+    purged_runs: &[String],
+    open_runs: &HashSet<String>,
+    now: SystemTime,
+    keep_days: u64,
+) {
+    let edit_runs_root = data.join("edit-runs");
+    for run in purged_runs {
+        if open_runs.contains(run) {
+            continue;
+        }
+        let run_dir = edit_runs_root.join(run);
+        let _ = std::fs::remove_dir_all(run_dir.join("merge-picture"));
+        let _ = std::fs::remove_dir_all(run_dir.join("covers"));
+        let _ = std::fs::remove_dir(&run_dir);
+    }
+
+    let Ok(entries) = std::fs::read_dir(&edit_runs_root) else {
+        return;
+    };
+    let keep = Duration::from_secs(keep_days.saturating_mul(86_400));
+    for entry in entries.flatten() {
+        let run_dir = entry.path();
+        if !run_dir.is_dir() {
+            continue;
+        }
+        let run_name = entry.file_name().to_string_lossy().into_owned();
+        if open_runs.contains(&run_name) {
+            continue;
+        }
+        let merge_path = run_dir.join("merge-picture");
+        let expired = std::fs::metadata(&merge_path)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age > keep);
+        if expired {
+            let _ = std::fs::remove_dir_all(&merge_path);
+        }
+        let _ = std::fs::remove_dir(&run_dir);
+    }
 }

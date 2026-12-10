@@ -463,6 +463,14 @@
         liveChannel = new BroadcastChannel(LIVE_CHANNEL_NAME);
       } catch {}
     }
+    if (liveChannel && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('pagehide', () => {
+        if (liveChannel) {
+          try { liveChannel.close(); } catch {}
+          liveChannel = null;
+        }
+      });
+    }
     const faviconState = { lastUrl: null, seq: 0 };
     let lastLiveSig = null;
 
@@ -654,18 +662,27 @@
     }
 
     function animateStage() {
-      if (prefersReducedMotion()) return;
       const stage = $('main-stage');
-      if (!stage) return;
+      if (stage && typeof stage._octoStageAnimCleanup === 'function') {
+        stage._octoStageAnimCleanup();
+      }
+      if (prefersReducedMotion() || !stage) return;
       stage.classList.remove('is-entering');
       void stage.offsetWidth;
       stage.classList.add('is-entering');
       const onEnd = ev => {
         if (ev && ev.target !== stage) return;
+        cleanup();
+      };
+      const cleanup = () => {
         stage.classList.remove('is-entering');
         stage.removeEventListener('animationend', onEnd);
+        stage.removeEventListener('animationcancel', onEnd);
+        if (stage._octoStageAnimCleanup === cleanup) stage._octoStageAnimCleanup = null;
       };
+      stage._octoStageAnimCleanup = cleanup;
       stage.addEventListener('animationend', onEnd);
+      stage.addEventListener('animationcancel', onEnd);
     }
 
     function animatePanelIn(panelEl) {
@@ -2284,14 +2301,22 @@
           settled = true;
           if (cache && cache.songsInFlight === job) cache.songsInFlight = null;
           if (aborted) {
+            pages.clear();
+            liveSeenIds.clear();
+            listeners.clear();
+            foregroundSignals.clear();
             rejectJob(abortErr());
             return;
           }
           if (failedError && failedPageIndex <= shortPageIndex) {
+            pages.clear();
+            liveSeenIds.clear();
+            listeners.clear();
+            foregroundSignals.clear();
             rejectJob(failedError);
             return;
           }
-          const merged = [];
+          const finalSongs = [];
           const seen = new Set();
           let hitCap = false;
           for (let p = 0; p <= maxPageScheduled; p += 1) {
@@ -2303,16 +2328,20 @@
                 if (seen.has(sid)) continue;
                 seen.add(sid);
               }
-              merged.push(s);
-              if (merged.length >= maxCatalog) {
+              finalSongs.push(s);
+              if (finalSongs.length >= maxCatalog) {
                 hitCap = true;
                 break;
               }
             }
             if (hitCap || batch.length < pageSize) break;
           }
-          job.songs = merged;
-          const result = { songs: merged, complete: !hitCap, fallback: false, ts: Date.now() };
+          pages.clear();
+          liveSeenIds.clear();
+          listeners.clear();
+          foregroundSignals.clear();
+          job.songs = finalSongs;
+          const result = { songs: finalSongs, complete: !hitCap, fallback: false, ts: Date.now() };
           if (cache && (typeof client.isSignedIn !== 'function' || client.isSignedIn())) {
             cache.songs = result;
           }
@@ -3132,11 +3161,6 @@
       const nonce = append ? ui.viewNonce : ++ui.viewNonce;
       const signal = typeof beginViewLoad === 'function' ? beginViewLoad() : null;
       ui.view = 'albums';
-      ui.albumSort = sort || 'newest';
-      const sortKey = ui.albumSort;
-      const cacheMap = typeof viewCache !== 'undefined' && viewCache?.albums ? viewCache.albums : null;
-      const ttl = typeof CACHE_TTL !== 'undefined' ? CACHE_TTL.albums : 60000;
-      const reqOpts = signal ? { signal } : {};
       const sorts = [
         { key: 'newest', label: 'Recently added' },
         { key: 'recent', label: 'Recently played' },
@@ -3146,6 +3170,22 @@
         { key: 'starred', label: 'Favorites' },
         { key: 'random', label: 'Random' },
       ];
+      const validSorts = new Set(sorts.map(s => s.key));
+      const sortKey = validSorts.has(sort) ? sort : 'newest';
+      ui.albumSort = sortKey;
+      const cacheMap = typeof viewCache !== 'undefined' && viewCache?.albums ? viewCache.albums : null;
+      const maxCachedAlbums = typeof ALBUMS_CACHE_CAP === 'number' && ALBUMS_CACHE_CAP > 0 ? ALBUMS_CACHE_CAP : 500;
+      const ttl = typeof CACHE_TTL !== 'undefined' ? CACHE_TTL.albums : 60000;
+      const reqOpts = signal ? { signal } : {};
+      const storeAlbumCache = (items, hasMore) => {
+        if (!cacheMap || (typeof client.isSignedIn === 'function' && !client.isSignedIn())) return;
+        const capped = items.length > maxCachedAlbums ? items.slice(0, maxCachedAlbums) : items;
+        cacheMap.set(sortKey, {
+          items: capped,
+          hasMore: Boolean(hasMore) || items.length > maxCachedAlbums,
+          ts: Date.now(),
+        });
+      };
       const safeEsc = typeof esc === 'function' ? esc : v => String(v ?? '');
       const albumsSig = list => (list || []).map(a => a.id).join(',');
       let currentHasMore = false;
@@ -3239,12 +3279,10 @@
           if (Date.now() - cached.ts > ttl) {
             const prevSig = albumsSig(cached.items);
             const prevCount = (cached.items || []).length;
-            const revalidateSize = Math.max(ALBUMS_PAGE_SIZE, prevCount);
+            const revalidateSize = Math.min(maxCachedAlbums, Math.max(ALBUMS_PAGE_SIZE, prevCount));
             client.getAlbumList2(sortKey, revalidateSize, 0, reqOpts).then(batch => {
               const nextHasMore = batch.length >= revalidateSize && sortKey !== 'random';
-              if (cacheMap && (typeof client.isSignedIn !== 'function' || client.isSignedIn())) {
-                cacheMap.set(sortKey, { items: batch, hasMore: nextHasMore, ts: Date.now() });
-              }
+              storeAlbumCache(batch, nextHasMore);
               if (nonce !== ui.viewNonce) return;
               if (albumsSig(batch) !== prevSig) {
                 if (prevCount === 0 && batch.length > 0) {
@@ -3270,9 +3308,7 @@
         if (nonce !== ui.viewNonce) return;
         const nextItems = append ? ui.albumsLoaded.concat(batch) : batch;
         const nextHasMore = batch.length === ALBUMS_PAGE_SIZE && sortKey !== 'random';
-        if (cacheMap && (typeof client.isSignedIn !== 'function' || client.isSignedIn())) {
-          cacheMap.set(sortKey, { items: nextItems, hasMore: nextHasMore, ts: Date.now() });
-        }
+        storeAlbumCache(nextItems, nextHasMore);
         mountAlbumsStage(nextItems, nextHasMore, !append);
       } catch (err) {
         if (err?.aborted || nonce !== ui.viewNonce) return;
@@ -4964,12 +5000,19 @@
       if (capabilities) capabilities.reset();
       ui.userProfile = null;
       ui.profilePromise = null;
+      ui.playlists = [];
+      ui.detailSongs = [];
+      ui.albumsLoaded = [];
+      ui.albumOffset = 0;
+      if (ui.radioStations && typeof ui.radioStations.clear === 'function') ui.radioStations.clear();
+      ui.historyStack = [];
       const topbarAdmin = $('btn-topbar-admin');
       if (topbarAdmin) topbarAdmin.hidden = true;
       lastLiveSig = 'idle';
       publishLiveState(null, window.localStorage, liveChannel);
       updateDynamicFavicon(doc, '', faviconState);
       syncBufferingVisual(false);
+      if (typeof engine?.setSleepTimer === 'function') engine.setSleepTimer('off');
       engine.clearQueue();
       client.signOut();
       showAuthScreen();

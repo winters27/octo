@@ -32,6 +32,8 @@ use super::query::ResolvedSongFile;
 /// Streaming chunk buffer for direct disk audio playback (reduces per-chunk blocking pool hops
 /// by 32x versus `ReaderStream`'s default 4 KB buffer).
 const DIRECT_STREAM_BUFFER_BYTES: usize = 128 * 1024;
+/// Upper bound for any single in-memory header or tail buffer read under the shared file lock.
+const MAX_LOCKED_SPAN_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Serves an audio file directly from disk with HTTP Range (`206` / `416`), `If-Range`,
 /// `ETag`, `Last-Modified`, `Accept-Ranges: bytes`, `HEAD` empty-body headers, and optional
@@ -218,8 +220,15 @@ fn locked_parts(
 ) -> std::io::Result<Parts> {
     let _held = locks.shared_blocking(key);
     let span = header_span(file, total, suffix)?;
-    let middle_from = span.head_end.clamp(from, end);
-    let middle_to = span.tail_from.unwrap_or(end).clamp(middle_from, end);
+    let middle_from = span
+        .head_end
+        .clamp(from, end)
+        .min(from.saturating_add(MAX_LOCKED_SPAN_BYTES));
+    let middle_to = span
+        .tail_from
+        .unwrap_or(end)
+        .clamp(middle_from, end)
+        .max(end.saturating_sub(MAX_LOCKED_SPAN_BYTES));
     let head = read_span(file, from, middle_from)?;
     let tail = read_span(file, middle_to, end)?;
     Ok(Parts {
@@ -234,8 +243,15 @@ fn read_span(file: &mut std::fs::File, from: u64, to: u64) -> std::io::Result<By
     if to <= from {
         return Ok(Bytes::new());
     }
+    let span_len = to - from;
+    if span_len > MAX_LOCKED_SPAN_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("locked media span ({span_len} bytes) exceeds 16 MiB cap"),
+        ));
+    }
     file.seek(SeekFrom::Start(from))?;
-    let len = usize::try_from(to - from).map_err(std::io::Error::other)?;
+    let len = usize::try_from(span_len).map_err(std::io::Error::other)?;
     let mut bytes = vec![0u8; len];
     file.read_exact(&mut bytes)?;
     Ok(Bytes::from(bytes))
@@ -322,5 +338,40 @@ pub fn sanitize_download_filename(raw: &str) -> String {
         "track".to_string()
     } else {
         trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    #[test]
+    fn read_span_rejects_oversized_allocation_and_locked_parts_caps_head_to_16_mib() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("huge-header.mp3");
+        let total = 17 * 1024 * 1024 + 512;
+        {
+            let mut f = std::fs::File::create(&path).expect("create mp3");
+            let id3_header: [u8; 10] = [b'I', b'D', b'3', 3, 0, 0, 0x08, 0x40, 0x00, 0x00];
+            f.write_all(&id3_header).expect("write id3 header");
+            f.set_len(total).expect("extend sparse file");
+        }
+
+        let mut file = std::fs::File::open(&path).expect("open mp3");
+        let err = read_span(&mut file, 0, MAX_LOCKED_SPAN_BYTES + 1)
+            .expect_err("oversized read_span must fail cleanly");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let locks = FileLocks::default();
+        let meta = file.metadata().expect("metadata");
+        let key = FileKey::of_path(&path, &meta);
+        let parts = locked_parts(&locks, &mut file, key, 0, total, total, "mp3")
+            .expect("locked_parts caps head buffer cleanly");
+        assert_eq!(parts.head.len() as u64, MAX_LOCKED_SPAN_BYTES);
+        assert_eq!(parts.middle_from, MAX_LOCKED_SPAN_BYTES);
+        assert!(parts.middle_to > parts.middle_from);
+        assert!(parts.tail.len() <= 128);
     }
 }

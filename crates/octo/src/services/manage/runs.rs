@@ -5,7 +5,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, SecondsFormat};
 use octo_library::LibPath;
@@ -16,6 +18,8 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+use super::art;
+use super::artist_images;
 use super::catalog::{sort_keys, walk_keys};
 use super::claims::Claims;
 use super::edit_journal::EditJournal;
@@ -29,7 +33,7 @@ use super::pool_trash;
 use super::remove;
 use super::rules::{RuleUse, Rules, check_use};
 use super::rules_sql::{CompileInput, ListKind, compile};
-use super::run_store::RunKind;
+use super::run_store::{self, RunKind};
 use super::selection::{Selection, Viewer, read_rules};
 use super::service::{
     FileSummary, ManageClock, ManageParts, ManageService, RunSummary, TrashedSong, manage_admin,
@@ -54,8 +58,11 @@ pub const QUEUE_LIMIT: usize = 20;
 /// How long a finished run shows in the recent runs list. Put back has no age limit: it needs only
 /// what the run saved (the trashed files, the values before), which stays until Empty trash.
 pub const KEEP_DAYS: i64 = 30;
+/// How long finished `edit_run` rows and merge-picture backups are retained before pruning.
+pub const RETENTION_DAYS: i64 = 90;
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+const PRUNE_INTERVAL_MS: i64 = DAY_MS;
 
 /// The words of runs and their files.
 pub mod words {
@@ -268,6 +275,7 @@ pub struct EngineParts {
     pub library: LibraryStore,
     pub io: Arc<dyn RunIo>,
     pub clock: Arc<dyn ManageClock>,
+    pub data_dir: Option<PathBuf>,
     /// Ends every wait of every run when Octo stops.
     pub lifetime: CancellationToken,
 }
@@ -279,6 +287,7 @@ impl EngineParts {
             library: Arc::clone(&parts.library),
             io: Arc::new(LiveIo::new(parts, lifetime.clone())),
             clock: Arc::clone(&parts.clock),
+            data_dir: Some(parts.data_dir.clone()),
             lifetime,
         }
     }
@@ -316,10 +325,11 @@ pub struct RunEngine {
     pub(super) library: LibraryStore,
     pub(super) io: Arc<dyn RunIo>,
     pub(super) clock: Arc<dyn ManageClock>,
+    pub(super) data_dir: Option<PathBuf>,
     pub(super) lifetime: CancellationToken,
     pub(super) claims: Claims,
     pub(super) queue: Mutex<Queue>,
-    pub(super) stops: Mutex<HashMap<String, CancellationToken>>,
+    pub(super) stops: Mutex<HashMap<String, Arc<CancellationToken>>>,
     pub(super) pending: Mutex<Option<Pending>>,
     pub(super) unrecorded: Mutex<Vec<(i64, ItemEnd)>>,
     /// The item being written now.
@@ -336,6 +346,7 @@ pub struct RunEngine {
     /// The engine itself, for the watcher tasks that wake it.
     pub(super) me: Weak<RunEngine>,
     pub(super) plan_sets: OnceLock<PlanSets>,
+    last_prune_ms: AtomicI64,
     hooks: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
 }
 
@@ -632,6 +643,7 @@ impl RunEngine {
             library: parts.library,
             io: parts.io,
             clock: parts.clock,
+            data_dir: parts.data_dir,
             lifetime: parts.lifetime,
             claims: Claims::default(),
             queue: Mutex::new(Queue::default()),
@@ -642,6 +654,7 @@ impl RunEngine {
             turn: tokio::sync::Mutex::new(()),
             wake: tokio::sync::Notify::new(),
             plan_sets: OnceLock::new(),
+            last_prune_ms: AtomicI64::new(i64::MIN),
             hooks: Mutex::new(Vec::new()),
         })
     }
@@ -663,13 +676,66 @@ impl RunEngine {
         }
     }
 
+    /// The shared stop handle of `run`, allowing identity-checked removal when a turn ends.
+    pub(super) fn stop_handle(&self, run: &str) -> Arc<CancellationToken> {
+        Arc::clone(
+            self.stops
+                .lock()
+                .entry(run.to_string())
+                .or_insert_with(|| Arc::new(self.lifetime.child_token())),
+        )
+    }
+
     /// The stop of `run`: a child of Octo's lifetime, so a shutdown ends its waits too.
     pub fn stop_token(&self, run: &str) -> CancellationToken {
-        self.stops
-            .lock()
-            .entry(run.to_string())
-            .or_insert_with(|| self.lifetime.child_token())
-            .clone()
+        (*self.stop_handle(run)).clone()
+    }
+
+    /// Removes `run`'s stop token only when the stored entry matches `token` by identity,
+    /// preserving any fresh token installed by a concurrent Finish.
+    pub(super) fn remove_stop_if(&self, run: &str, token: &Arc<CancellationToken>) {
+        let mut stops = self.stops.lock();
+        if stops.get(run).is_some_and(|current| Arc::ptr_eq(current, token)) {
+            stops.remove(run);
+        }
+    }
+
+    /// Prunes expired finished runs (`edit_run` / `edit_file`), saved cover backups, expired
+    /// `merge-picture/` folders, and empty `<data>/edit-runs/<run>/` directories at most once
+    /// every 24 hours.
+    pub async fn prune_if_due(&self) -> usize {
+        let now_ms = self.clock.now_ms();
+        let last = self.last_prune_ms.load(Ordering::Relaxed);
+        if last != i64::MIN && now_ms.saturating_sub(last) < PRUNE_INTERVAL_MS {
+            return 0;
+        }
+        let cutoff_ms = now_ms.saturating_sub(RETENTION_DAYS * DAY_MS);
+        let Ok((purged, open)) = self
+            .write(move |conn| {
+                let purged = run_store::purge_older_than_ids(conn, cutoff_ms)?;
+                let open: HashSet<String> = run_store::open_runs(conn)?
+                    .into_iter()
+                    .map(|row| row.run)
+                    .collect();
+                Ok((purged, open))
+            })
+            .await
+        else {
+            return 0;
+        };
+        self.last_prune_ms.store(now_ms, Ordering::Relaxed);
+        let purged_count = purged.len();
+        if let Some(data) = self.data_dir.clone() {
+            let now_sys = u64::try_from(now_ms)
+                .map(|ms| UNIX_EPOCH + Duration::from_millis(ms))
+                .unwrap_or_else(|_| SystemTime::now());
+            let _ = tokio::task::spawn_blocking(move || {
+                art::prune_saved(&data, now_sys);
+                artist_images::prune_merge_pictures(&data, &purged, &open, now_sys, RETENTION_DAYS as u64);
+            })
+            .await;
+        }
+        purged_count
     }
 
     pub(super) fn enqueue(&self, run: &str, big: bool) {
@@ -1502,6 +1568,7 @@ impl ManageService {
         let engine = Arc::clone(&self.engine);
         tokio::spawn(async move {
             engine.recover_at_start().await;
+            engine.prune_if_due().await;
             engine.run(stopping).await;
         });
     }

@@ -54,6 +54,8 @@ pub trait PersonAlbums: Send + Sync {
     fn held_of(&self, user: &str) -> Vec<(String, String, bool)>;
     /// The heart is no longer held.
     fn release(&self, user: &str, provider: &str, album_id: &str);
+    /// Clears all held hearts and cached answers for a deleted user.
+    fn clear_user(&self, _user: &str) {}
 }
 
 /// Whether a hearted outside song, or every song of a hearted outside album, is already in the

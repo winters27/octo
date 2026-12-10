@@ -79,8 +79,14 @@ fn prune_sessions(map: &mut HashMap<String, StoredSession>) {
     }
 }
 
+fn prune_unmatched_csvs(map: &mut HashMap<String, CachedCsv>, now: Instant) {
+    map.retain(|_, entry| now.saturating_duration_since(entry.created_at) < SESSION_TTL);
+}
+
 fn store_unmatched_csv(job_id: String, csv: String) {
+    let now = Instant::now();
     let mut csvs = UNMATCHED_CSVS.lock();
+    prune_unmatched_csvs(&mut csvs, now);
     while csvs.len() >= MAX_CACHED_CSVS {
         if let Some(oldest_key) = csvs
             .iter()
@@ -92,18 +98,15 @@ fn store_unmatched_csv(job_id: String, csv: String) {
             break;
         }
     }
-    csvs.insert(
-        job_id,
-        CachedCsv {
-            created_at: Instant::now(),
-            csv,
-        },
-    );
+    csvs.insert(job_id, CachedCsv { created_at: now, csv });
 }
 
 /// Returns the cached RFC 4180 CSV of unmatched tracks for a completed universal migration job.
 pub fn get_unmatched_csv(job_id: &str) -> Option<String> {
-    UNMATCHED_CSVS.lock().get(job_id).map(|c| c.csv.clone())
+    let now = Instant::now();
+    let mut csvs = UNMATCHED_CSVS.lock();
+    prune_unmatched_csvs(&mut csvs, now);
+    csvs.get(job_id).map(|c| c.csv.clone())
 }
 
 async fn allowed_libraries_for_user(
@@ -1758,5 +1761,35 @@ mod tests {
             .unwrap()
             .expect("ext final");
         assert_eq!(ext_final.bound_song_id.as_deref(), Some("shared-library-song"));
+    }
+
+    #[test]
+    fn unmatched_csv_cache_expires_entries_older_than_session_ttl() {
+        let now = Instant::now();
+        let stale_at = now.checked_sub(SESSION_TTL + Duration::from_secs(1));
+        let mut map = HashMap::new();
+        map.insert(
+            "fresh".to_string(),
+            CachedCsv {
+                created_at: now,
+                csv: "title\nFresh".to_string(),
+            },
+        );
+        if let Some(expired_at) = stale_at {
+            map.insert(
+                "expired".to_string(),
+                CachedCsv {
+                    created_at: expired_at,
+                    csv: "title\nExpired".to_string(),
+                },
+            );
+            prune_unmatched_csvs(&mut map, now);
+            assert!(!map.contains_key("expired"));
+            assert!(map.contains_key("fresh"));
+        } else {
+            let later = now + SESSION_TTL + Duration::from_secs(1);
+            prune_unmatched_csvs(&mut map, later);
+            assert!(map.is_empty());
+        }
     }
 }

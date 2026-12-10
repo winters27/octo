@@ -97,3 +97,63 @@ async fn a_chain_taking_its_answer_settles_the_held_heart() {
         "no later call asks about it again"
     );
 }
+
+#[tokio::test]
+async fn live_heart_check_enforces_ttl_cap_and_user_purge_and_person_asks_prunes_stale_entries() {
+    use std::time::{Duration, Instant};
+
+    let state = AppState::for_tests(AppSettings::default());
+    wire(&state);
+    let check = LiveHeartCheck::new(&state);
+    let t0 = Instant::now();
+
+    check.hold_at("alice", "deezer", "old-album", true, t0);
+    assert_eq!(check.held_of_at("alice", t0 + Duration::from_secs(60)).len(), 1);
+    assert!(
+        check.held_of_at("alice", t0 + HELD_TTL).is_empty(),
+        "held hearts older than 1h must expire"
+    );
+
+    let total = MAX_HELD_HEARTS + 20;
+    for i in 0..total {
+        let user = format!("u{}", i % 16);
+        let at = t0 + Duration::from_micros(i as u64);
+        check.hold_at(&user, "deezer", &format!("al-{i}"), false, at);
+    }
+    let count_after_cap: usize = (0..16)
+        .map(|u| check.held_of_at(&format!("u{u}"), t0 + Duration::from_secs(1)).len())
+        .sum();
+    assert_eq!(count_after_cap, MAX_HELD_HEARTS);
+
+    let wired = state
+        .heart_ownership
+        .person_albums()
+        .expect("wired person_albums");
+    wired.hold("bob", "deezer", "bob-album", true);
+    assert_eq!(wired.held_of("bob").len(), 1);
+    state.user_data.purge_user("bob").await.expect("purge bob");
+    assert!(
+        wired.held_of("bob").is_empty(),
+        "purge_user hook must clear held hearts for deleted user"
+    );
+
+    let asks = &state.wanted_wake.person_asks;
+    asks.mark("carol");
+    assert!(asks.take_due("carol", 1_000).is_some());
+    asks.set_pending("carol", false);
+    asks.replace(&[], 1_000 + super::wanted::PERSON_SETTLE_GAP_MS - 1);
+    asks.mark("carol");
+    assert!(
+        asks.take_due("carol", 1_000 + super::wanted::PERSON_SETTLE_GAP_MS - 1)
+            .is_none(),
+        "throttle stays active within PERSON_SETTLE_GAP_MS"
+    );
+    asks.set_pending("carol", false);
+    asks.replace(&[], 1_000 + super::wanted::PERSON_SETTLE_GAP_MS);
+    asks.mark("carol");
+    assert_eq!(
+        asks.take_due("carol", 1_000 + super::wanted::PERSON_SETTLE_GAP_MS),
+        Some(None),
+        "stale last_ms entry must be evicted once PERSON_SETTLE_GAP_MS elapses"
+    );
+}
