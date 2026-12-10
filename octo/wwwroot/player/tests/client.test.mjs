@@ -214,3 +214,33 @@ test('search3 forwards empty query as "" and includes songOffset only when great
   const q3 = new URL(seen[2], 'http://x').searchParams;
   assert.equal(q3.get('query'), 'beatles');
 });
+
+test('read helpers forward AbortSignal to fetch and reject with aborted when cancelled', async () => {
+  const seenSignals = [];
+  const hang = (url, init) => new Promise((resolve, reject) => {
+    seenSignals.push({ url, signal: init.signal });
+    init.signal.addEventListener('abort', () => reject(new Error('aborted')));
+  });
+  const client = signedClient(hang);
+
+  const cases = [
+    ctl => client.getAlbumList2('newest', 12, 0, { signal: ctl.signal }),
+    ctl => client.getArtists({ signal: ctl.signal }),
+    ctl => client.search3('', { artistCount: 0, albumCount: 0, songCount: 500, songOffset: 0, signal: ctl.signal }),
+    ctl => client.getArtist('ar-1', { signal: ctl.signal }),
+    ctl => client.getAlbum('al-1', { signal: ctl.signal }),
+    ctl => client.getPlaylists({ signal: ctl.signal }),
+    ctl => client.getPlaylist('pl-1', { signal: ctl.signal }),
+    ctl => client.getStarred2({ signal: ctl.signal }),
+    ctl => client.getRandomSongs(50, { signal: ctl.signal }),
+  ];
+
+  for (const run of cases) {
+    const ctl = new AbortController();
+    const pending = run(ctl);
+    ctl.abort();
+    await assert.rejects(pending, err => err.aborted === true);
+  }
+  assert.equal(seenSignals.length, cases.length);
+  assert.ok(seenSignals.every(s => s.signal && s.signal.aborted === true));
+});

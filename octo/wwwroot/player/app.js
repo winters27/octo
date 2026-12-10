@@ -5,7 +5,18 @@
   'use strict';
 
   const ALBUMS_PAGE_SIZE = 60;
-  const SONGS_PAGE_SIZE = 200;
+  const SONGS_PAGE_SIZE = 500;
+  const SONGS_MAX_CATALOG = 50000;
+  const SONGS_RENDER_STEP = 150;
+  const SONGS_QUEUE_CAP = 1000;
+  const CACHE_TTL = Object.freeze({
+    home: 45000,
+    songs: 180000,
+    albums: 60000,
+    artists: 120000,
+    playlists: 60000,
+    favorites: 60000,
+  });
   const LIVE_STATE_KEY = 'octo.player.liveState.v1';
   const LIVE_CHANNEL_NAME = 'octo-live-playback';
   const DEFAULT_FAVICON_URL = '/Assets/octo_logo.png';
@@ -132,7 +143,8 @@
   function parseCreatedTimestamp(val) {
     if (typeof val === 'number' && Number.isFinite(val)) return val;
     if (!val) return NaN;
-    const ms = Date.parse(String(val));
+    const normalized = String(val).trim().replace(/(\.\d{3})\d+/, '$1');
+    const ms = Date.parse(normalized);
     return Number.isFinite(ms) ? ms : NaN;
   }
 
@@ -178,6 +190,9 @@
         if (c === 0) c = cmpText(a.title, b.title);
       } else if (sortKey === 'created') {
         c = cmpPosNum(parseCreatedTimestamp(a.created), parseCreatedTimestamp(b.created));
+        if (c === 0) c = cmpText(a.album, b.album);
+        if (c === 0) c = (Number(a.discNumber) || 1) - (Number(b.discNumber) || 1);
+        if (c === 0) c = (Number(a.track) || 0) - (Number(b.track) || 0);
         if (c === 0) c = cmpText(a.title, b.title);
       } else if (sortKey === 'playCount') {
         c = cmpPosNum(a.playCount, b.playCount);
@@ -493,11 +508,71 @@
       lastRingPct: 0,
       lastRingTrackId: '',
       overlayTimers: new Map(),
-      songsSort: 'default',
-      songsDir: 'asc',
+      songsSort: 'created',
+      songsDir: 'desc',
       artistSort: 'az',
       albumsFilter: '',
+      viewAbort: null,
+      songsObserver: null,
     };
+
+    const viewCache = {
+      home: null,
+      songs: null,
+      albums: new Map(),
+      artists: null,
+      playlists: null,
+      favorites: null,
+      songsInFlight: null,
+      homePrewarmTimer: null,
+    };
+
+    function makeAbortError() {
+      const err = new Error('Request cancelled.');
+      err.name = 'AbortError';
+      err.aborted = true;
+      return err;
+    }
+
+    function clearViewCache() {
+      if (viewCache.homePrewarmTimer !== null) {
+        clearTimeout(viewCache.homePrewarmTimer);
+        viewCache.homePrewarmTimer = null;
+      }
+      if (ui.viewAbort) {
+        try { ui.viewAbort.abort(); } catch {}
+        ui.viewAbort = null;
+      }
+      if (ui.songsObserver) {
+        try { ui.songsObserver.disconnect(); } catch {}
+        ui.songsObserver = null;
+      }
+      if (viewCache.songsInFlight) {
+        try { viewCache.songsInFlight.abort(); } catch {}
+        viewCache.songsInFlight = null;
+      }
+      viewCache.home = null;
+      viewCache.songs = null;
+      viewCache.albums.clear();
+      viewCache.artists = null;
+      viewCache.playlists = null;
+      viewCache.favorites = null;
+    }
+
+    function beginViewLoad() {
+      if (ui.viewAbort) {
+        try { ui.viewAbort.abort(); } catch {}
+        ui.viewAbort = null;
+      }
+      if (ui.songsObserver) {
+        try { ui.songsObserver.disconnect(); } catch {}
+        ui.songsObserver = null;
+      }
+      if (typeof AbortController !== 'function') return null;
+      const controller = new AbortController();
+      ui.viewAbort = controller;
+      return controller.signal;
+    }
 
     function prefersReducedMotion() {
       const mode = doc.documentElement?.dataset?.motion;
@@ -1009,7 +1084,7 @@
     function artImgTag(coverId, size = 300) {
       const url = client.coverArtUrl(coverId, size);
       if (!url) return '<svg class="ic"><use href="#pi-note"/></svg>';
-      return `<img src="${esc(url)}" alt="" loading="lazy" onerror="this.remove()" />`;
+      return `<img src="${esc(url)}" alt="" loading="lazy" decoding="async" onerror="this.remove()" />`;
     }
 
     function renderStarButtons(songId, currentRating) {
@@ -1777,6 +1852,7 @@
 
     function showToolsCard(route, updateHash, title, body, action = '') {
       ++ui.viewNonce;
+      if (typeof beginViewLoad === 'function') beginViewLoad();
       ui.view = route.name;
       if (updateHash) pushHash(routeHash(route));
       setNavActive(route.name);
@@ -1841,6 +1917,7 @@
         return true;
       }
       ++ui.viewNonce;
+      if (typeof beginViewLoad === 'function') beginViewLoad();
       ui.view = route.name;
       if (updateHash) pushHash(routeHash(route));
       setNavActive(route.name);
@@ -2022,9 +2099,7 @@
       });
     }
 
-    // ── Sidebar Playlists Refresh ─────────────────────────────────────
-    async function refreshSidebarPlaylists() {
-      const list = await client.getPlaylists().catch(() => []);
+    function renderSidebarPlaylists(list) {
       ui.playlists = list;
       const box = $('sidebar-playlist-list');
       if (!box) return;
@@ -2035,7 +2110,7 @@
       box.innerHTML = list.map(pl => {
         const coverUrl = pl.coverArt ? client.coverArtUrl(pl.coverArt, 64) : '';
         const cover = coverUrl
-          ? `<img src="${esc(coverUrl)}" alt="" loading="lazy" onerror="this.remove()" />`
+          ? `<img src="${esc(coverUrl)}" alt="" loading="lazy" decoding="async" onerror="this.remove()" />`
           : '<svg class="ic"><use href="#pi-playlist"/></svg>';
         const count = Number(pl.songCount || 0);
         return `
@@ -2047,21 +2122,341 @@
       }).join('');
     }
 
-    // ── Views ─────────────────────────────────────────────────────────
+    async function refreshSidebarPlaylists(opts = {}) {
+      let list = [];
+      let ok = false;
+      try {
+        list = await client.getPlaylists(opts);
+        ok = true;
+      } catch (err) {
+        if (err?.aborted) throw err;
+        list = [];
+      }
+      if (ok && typeof viewCache !== 'undefined' && viewCache && (typeof client.isSignedIn !== 'function' || client.isSignedIn())) {
+        viewCache.playlists = { items: list, ts: Date.now() };
+      }
+      renderSidebarPlaylists(list);
+      return list;
+    }
+
+    function loadClassicSongsCatalog({ concurrency = 2, signal = null, onProgress = null, force = false } = {}) {
+      const cache = typeof viewCache !== 'undefined' ? viewCache : null;
+      const pageSize = typeof SONGS_PAGE_SIZE === 'number' && SONGS_PAGE_SIZE > 0 ? SONGS_PAGE_SIZE : 500;
+      const maxCatalog = typeof SONGS_MAX_CATALOG === 'number' && SONGS_MAX_CATALOG > 0 ? SONGS_MAX_CATALOG : 50000;
+      const desiredConcurrency = Math.max(1, Math.min(4, Number(concurrency) || 1));
+      const abortErr = () => {
+        const err = new Error('Request cancelled.');
+        err.name = 'AbortError';
+        err.aborted = true;
+        return err;
+      };
+
+      if (signal?.aborted) return Promise.reject(abortErr());
+
+      if (force && cache) {
+        if (cache.songsInFlight) {
+          try { cache.songsInFlight.abort(); } catch {}
+          cache.songsInFlight = null;
+        }
+        cache.songs = null;
+      }
+
+      let job = cache?.songsInFlight || null;
+      if (!job) {
+        const Controller = typeof AbortController === 'function' ? AbortController : null;
+        const controller = Controller ? new Controller() : null;
+        const listeners = new Set();
+        const foregroundSignals = new Set();
+        let hasBackground = false;
+        let currentConcurrency = desiredConcurrency;
+        let aborted = false;
+        let page0Done = false;
+        let stopScheduling = false;
+        let activeWorkers = 0;
+        let nextPage = 1;
+        let maxPageScheduled = 0;
+        let shortPageIndex = Infinity;
+        let failedError = null;
+        let failedPageIndex = Infinity;
+        let settled = false;
+        const pages = new Map();
+        const liveSeenIds = new Set();
+        let liveCount = 0;
+        let resolveJob;
+        let rejectJob;
+
+        const notifyProgress = () => {
+          for (const fn of listeners) {
+            try { fn(liveCount); } catch {}
+          }
+        };
+
+        const finishIfReady = () => {
+          if (settled || activeWorkers > 0) return;
+          if (!aborted && !failedError && !stopScheduling) return;
+          settled = true;
+          if (cache && cache.songsInFlight === job) cache.songsInFlight = null;
+          if (aborted) {
+            rejectJob(abortErr());
+            return;
+          }
+          if (failedError && failedPageIndex <= shortPageIndex) {
+            rejectJob(failedError);
+            return;
+          }
+          const merged = [];
+          const seen = new Set();
+          let hitCap = false;
+          for (let p = 0; p <= maxPageScheduled; p += 1) {
+            if (!pages.has(p)) break;
+            const batch = pages.get(p);
+            for (const s of batch) {
+              const sid = s?.id;
+              if (sid) {
+                if (seen.has(sid)) continue;
+                seen.add(sid);
+              }
+              merged.push(s);
+              if (merged.length >= maxCatalog) {
+                hitCap = true;
+                break;
+              }
+            }
+            if (hitCap || batch.length < pageSize) break;
+          }
+          job.songs = merged;
+          const result = { songs: merged, complete: !hitCap, fallback: false, ts: Date.now() };
+          if (cache && (typeof client.isSignedIn !== 'function' || client.isSignedIn())) {
+            cache.songs = result;
+          }
+          resolveJob(result);
+        };
+
+        const recordBatchProgress = batch => {
+          let added = 0;
+          for (const s of batch) {
+            const sid = s?.id;
+            if (sid) {
+              if (liveSeenIds.has(sid)) continue;
+              liveSeenIds.add(sid);
+            }
+            added += 1;
+            job.songs.push(s);
+          }
+          liveCount += added;
+          if (added > 0) notifyProgress();
+        };
+
+        const spawnWorkers = () => {
+          if (!page0Done || stopScheduling || aborted || failedError) return;
+          while (activeWorkers < currentConcurrency && !stopScheduling && !aborted && !failedError) {
+            if (nextPage * pageSize >= maxCatalog) {
+              stopScheduling = true;
+              break;
+            }
+            const p = nextPage;
+            nextPage += 1;
+            activeWorkers += 1;
+            fetchPage(p);
+          }
+        };
+
+        const fetchPage = pageIndex => {
+          if (pageIndex > maxPageScheduled) maxPageScheduled = pageIndex;
+          const offset = pageIndex * pageSize;
+          const reqOpts = {
+            artistCount: 0,
+            albumCount: 0,
+            songCount: pageSize,
+            songOffset: offset,
+            ...(controller ? { signal: controller.signal } : {}),
+          };
+          client.search3('', reqOpts).then(res => {
+            activeWorkers -= 1;
+            if (settled || aborted) {
+              finishIfReady();
+              return;
+            }
+            const batch = Array.isArray(res?.songs) ? res.songs : [];
+            pages.set(pageIndex, batch);
+            recordBatchProgress(batch);
+            if (batch.length < pageSize) {
+              if (pageIndex < shortPageIndex) shortPageIndex = pageIndex;
+              stopScheduling = true;
+            } else if (liveCount >= maxCatalog) {
+              stopScheduling = true;
+            }
+            if (pageIndex === 0) page0Done = true;
+            if (!stopScheduling) spawnWorkers();
+            finishIfReady();
+          }, err => {
+            activeWorkers -= 1;
+            if (settled) return;
+            if (aborted || (!failedError && err?.aborted)) {
+              aborted = true;
+              finishIfReady();
+              return;
+            }
+            if (pageIndex > shortPageIndex) {
+              finishIfReady();
+              return;
+            }
+            if (pageIndex === 0 && !isSubsonicAuthError(err)) {
+              stopScheduling = true;
+              const fbOpts = controller ? { signal: controller.signal } : {};
+              client.getRandomSongs(100, fbOpts).then(fallbackSongs => {
+                if (settled) return;
+                settled = true;
+                if (cache && cache.songsInFlight === job) cache.songsInFlight = null;
+                if (aborted) {
+                  rejectJob(abortErr());
+                  return;
+                }
+                const list = Array.isArray(fallbackSongs) ? fallbackSongs : [];
+                job.songs = list;
+                const result = { songs: list, complete: false, fallback: true, ts: Date.now() };
+                if (cache && (typeof client.isSignedIn !== 'function' || client.isSignedIn())) {
+                  cache.songs = result;
+                }
+                resolveJob(result);
+              }, fbErr => {
+                if (settled) return;
+                settled = true;
+                if (cache && cache.songsInFlight === job) cache.songsInFlight = null;
+                rejectJob(aborted || fbErr?.aborted ? abortErr() : fbErr);
+              });
+              return;
+            }
+            if (pageIndex < failedPageIndex) {
+              failedPageIndex = pageIndex;
+              failedError = err;
+            }
+            stopScheduling = true;
+            if (controller) {
+              try { controller.abort(); } catch {}
+            }
+            finishIfReady();
+          });
+        };
+
+        const promise = new Promise((resolve, reject) => {
+          resolveJob = resolve;
+          rejectJob = reject;
+        });
+
+        job = {
+          promise,
+          songs: [],
+          get loadedCount() { return liveCount; },
+          addListener(fn) {
+            if (typeof fn === 'function') listeners.add(fn);
+          },
+          removeListener(fn) {
+            listeners.delete(fn);
+          },
+          upgradeConcurrency(next) {
+            if (next > currentConcurrency) {
+              currentConcurrency = next;
+              spawnWorkers();
+            }
+          },
+          addCaller(callerSignal) {
+            if (!callerSignal) {
+              hasBackground = true;
+              return () => {};
+            }
+            foregroundSignals.add(callerSignal);
+            return () => {
+              foregroundSignals.delete(callerSignal);
+              if (foregroundSignals.size === 0 && !hasBackground && !settled) {
+                job.abort();
+              } else if (foregroundSignals.size === 0 && hasBackground) {
+                currentConcurrency = 1;
+              }
+            };
+          },
+          abort() {
+            if (aborted || settled) return;
+            aborted = true;
+            stopScheduling = true;
+            settled = true;
+            if (cache && cache.songsInFlight === job) cache.songsInFlight = null;
+            if (controller) {
+              try { controller.abort(); } catch {}
+            }
+            rejectJob(abortErr());
+          },
+        };
+
+        if (cache) cache.songsInFlight = job;
+        activeWorkers = 1;
+        fetchPage(0);
+      } else {
+        job.upgradeConcurrency(desiredConcurrency);
+      }
+
+      if (typeof onProgress === 'function') {
+        job.addListener(onProgress);
+        if (job.loadedCount > 0) {
+          try { onProgress(job.loadedCount); } catch {}
+        }
+      }
+
+      const releaseCaller = job.addCaller(signal);
+
+      if (!signal) {
+        return job.promise.finally(() => {
+          if (typeof onProgress === 'function') job.removeListener(onProgress);
+          releaseCaller();
+        });
+      }
+
+      return new Promise((resolve, reject) => {
+        const onAbort = () => {
+          if (typeof onProgress === 'function') job.removeListener(onProgress);
+          releaseCaller();
+          reject(abortErr());
+        };
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+        job.promise.then(res => {
+          signal.removeEventListener('abort', onAbort);
+          if (typeof onProgress === 'function') job.removeListener(onProgress);
+          releaseCaller();
+          resolve(res);
+        }, err => {
+          signal.removeEventListener('abort', onAbort);
+          if (typeof onProgress === 'function') job.removeListener(onProgress);
+          releaseCaller();
+          reject(err);
+        });
+      });
+    }
+
     async function showHome({ updateHash = true } = {}) {
       const nonce = ++ui.viewNonce;
+      const signal = typeof beginViewLoad === 'function' ? beginViewLoad() : null;
       ui.view = 'home';
       if (updateHash) pushHash('#/home');
       setNavActive('home');
-      setLoading('Loading your library…');
-      try {
-        const [newest, recent, frequent] = await Promise.all([
-          client.getAlbumList2('newest', 12),
-          client.getAlbumList2('recent', 12),
-          client.getAlbumList2('frequent', 12),
-        ]);
-        if (nonce !== ui.viewNonce) return;
-        const user = client.getSession()?.username || '';
+
+      const cache = typeof viewCache !== 'undefined' ? viewCache : null;
+      const ttl = typeof CACHE_TTL !== 'undefined' ? CACHE_TTL.home : 45000;
+      const reqOpts = signal ? { signal } : {};
+      const homeSig = data => [
+        (data.newest || []).map(a => a.id).join(','),
+        (data.recent || []).map(a => a.id).join(','),
+        (data.frequent || []).map(a => a.id).join(','),
+      ].join('|');
+
+      const renderHome = (data, animate) => {
+        const newest = data.newest || [];
+        const recent = data.recent || [];
+        const frequent = data.frequent || [];
+        const user = client.getSession?.()?.username || '';
         const greet = `${greetingForHour(new Date().getHours())}${user ? `, ${user}` : ''}`;
 
         let html = `
@@ -2069,7 +2464,6 @@
             <h1>${esc(greet)}</h1>
           </header>`;
 
-        // Jump back in: the albums you were just playing, as wide tiles you can start at once
         const featureTiles = recent.slice(0, 6).map(album => {
           const sub = [album.artist, album.year ? String(album.year) : ''].filter(Boolean).join(' · ');
           return `
@@ -2129,171 +2523,289 @@
         }
         $('main-stage').innerHTML = html;
         if (typeof syncUpgradePromo === 'function') syncUpgradePromo();
-        if (typeof animateStage === 'function') animateStage();
-      } catch (err) {
+        if (animate && typeof animateStage === 'function') animateStage();
+      };
+
+      const schedulePrewarm = () => {
+        if (!cache || typeof loadClassicSongsCatalog !== 'function') return;
+        if (cache.songs || cache.songsInFlight) return;
+        if (cache.homePrewarmTimer !== null) clearTimeout(cache.homePrewarmTimer);
+        cache.homePrewarmTimer = setTimeout(() => {
+          cache.homePrewarmTimer = null;
+          if (typeof client.isSignedIn === 'function' && !client.isSignedIn()) return;
+          const caps = typeof capabilities !== 'undefined' && capabilities?.current ? capabilities.current() : null;
+          if (!caps || caps.state !== 'ok' || caps.octoMode) return;
+          if (cache.songs || cache.songsInFlight) return;
+          loadClassicSongsCatalog({ concurrency: 1 }).catch(() => {});
+        }, 1200);
+      };
+
+      const fetchHome = async () => {
+        const [newest, recent, frequent] = await Promise.all([
+          client.getAlbumList2('newest', 12, 0, reqOpts),
+          client.getAlbumList2('recent', 12, 0, reqOpts),
+          client.getAlbumList2('frequent', 12, 0, reqOpts),
+        ]);
+        return { newest, recent, frequent, ts: Date.now() };
+      };
+
+      const cached = cache?.home || null;
+      if (cached) {
+        renderHome(cached, true);
+        schedulePrewarm();
+        if (Date.now() - cached.ts > ttl) {
+          const prevSig = homeSig(cached);
+          fetchHome().then(fresh => {
+            if (cache && (typeof client.isSignedIn !== 'function' || client.isSignedIn())) {
+              cache.home = fresh;
+            }
+            if (nonce !== ui.viewNonce) return;
+            if (homeSig(fresh) !== prevSig) renderHome(fresh, false);
+          }).catch(() => {});
+        }
+        return;
+      }
+
+      setLoading('Loading your library…');
+      try {
+        const fresh = await fetchHome();
+        if (cache && (typeof client.isSignedIn !== 'function' || client.isSignedIn())) {
+          cache.home = fresh;
+        }
         if (nonce !== ui.viewNonce) return;
+        renderHome(fresh, true);
+        schedulePrewarm();
+      } catch (err) {
+        if (err?.aborted || nonce !== ui.viewNonce) return;
         setError(err.message, () => showHome({ updateHash: false }));
       }
     }
 
-    async function showSongs({ updateHash = true, route = null } = {}) {
+    async function showSongs({ updateHash = true, route = null, forceRefresh = false } = {}) {
       if (manageTakesRoute(route || { name: 'songs' }, { updateHash })) return;
       const nonce = ++ui.viewNonce;
+      const signal = typeof beginViewLoad === 'function' ? beginViewLoad() : null;
       ui.view = 'songs';
       if (updateHash) pushHash('#/songs');
       setNavActive('songs');
-      setLoading('Loading songs…');
-      try {
-        let songs = [];
-        let hasMore = false;
-        let usedFallback = false;
-        try {
-          const res = await client.search3('', { artistCount: 0, albumCount: 0, songCount: SONGS_PAGE_SIZE, songOffset: 0 });
-          songs = res.songs || [];
-          hasMore = songs.length === SONGS_PAGE_SIZE;
-        } catch (searchErr) {
-          if (isSubsonicAuthError(searchErr)) throw searchErr;
-          songs = await client.getRandomSongs(100);
-          usedFallback = true;
-          hasMore = false;
+
+      const cache = typeof viewCache !== 'undefined' ? viewCache : null;
+      const ttl = typeof CACHE_TTL !== 'undefined' ? CACHE_TTL.songs : 180000;
+      const renderStep = typeof SONGS_RENDER_STEP === 'number' && SONGS_RENDER_STEP > 0 ? SONGS_RENDER_STEP : 150;
+
+      if (forceRefresh && cache) {
+        if (cache.songsInFlight) {
+          try { cache.songsInFlight.abort(); } catch {}
+          cache.songsInFlight = null;
         }
-        if (nonce !== ui.viewNonce) return;
+        cache.songs = null;
+      }
 
-        const safeEsc = typeof esc === 'function' ? esc : v => String(v ?? '');
-        const sortFn = typeof sortClassicSongs === 'function' ? sortClassicSongs : list => list.slice();
-        const fmtDur = typeof fmtCompactDuration === 'function'
-          ? fmtCompactDuration
-          : sec => {
-              const total = Math.max(0, Math.floor(Number(sec) || 0));
-              if (total <= 0) return '';
-              const h = Math.floor(total / 3600);
-              const m = Math.floor((total % 3600) / 60);
-              return h > 0 ? `${h}h ${String(m).padStart(2, '0')}m` : `${Math.max(1, m)}m`;
-            };
-
-        if (!ui.songsSort) ui.songsSort = 'default';
-        if (ui.songsDir !== 'desc') ui.songsDir = 'asc';
-
-        let filterText = '';
-        let favOnly = false;
-        let selectedGenre = '';
-        let loadingMore = false;
-
-        const descDefaultKeys = new Set(['created', 'playCount', 'rating', 'year']);
-
-        const matchSong = (song, term) => {
-          if (!term) return true;
-          const hay = `${song.title || ''} ${song.artist || ''} ${song.album || ''} ${song.genre || ''}`.toLowerCase();
-          return hay.includes(term);
-        };
-
-        const syncGenres = () => {
-          const sel = $('songs-genre-select');
-          if (!sel) return;
-          const genreSet = new Set();
-          for (const s of songs) {
-            const g = String(s.genre || '').trim();
-            if (g) genreSet.add(g);
-          }
-          if (selectedGenre) genreSet.add(selectedGenre);
-          const genres = Array.from(genreSet).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true }));
-          sel.hidden = genres.length === 0;
-          sel.innerHTML = `<option value="">All genres</option>${genres.map(g => `<option value="${safeEsc(g)}"${g === selectedGenre ? ' selected' : ''}>${safeEsc(g)}</option>`).join('')}`;
-          sel.value = selectedGenre;
-        };
-
-        const renderColHead = () => {
-          const headEl = $('songs-col-head');
-          if (!headEl) return;
-          headEl.hidden = !songs.length;
-          if (!songs.length) return;
-          const activeSort = ui.songsSort || 'default';
-          const activeDir = ui.songsDir === 'desc' ? 'desc' : 'asc';
-          const chev = `<svg class="ic sort-ic" aria-hidden="true"><use href="#${activeDir === 'desc' ? 'pi-chev-down' : 'pi-chev-up'}"/></svg>`;
-          const colBtn = (key, label, cls) => {
-            const on = activeSort === key && key !== 'default';
-            const ariaSort = on ? (activeDir === 'desc' ? 'descending' : 'ascending') : 'none';
-            return `<button type="button" class="songs-col-btn ${cls}${on ? ' is-active' : ''}" data-songs-col="${key}" aria-sort="${ariaSort}"><span>${label}</span>${on ? chev : ''}</button>`;
+      const safeEsc = typeof esc === 'function' ? esc : v => String(v ?? '');
+      const sortFn = typeof sortClassicSongs === 'function' ? sortClassicSongs : list => list.slice();
+      const fmtDur = typeof fmtCompactDuration === 'function'
+        ? fmtCompactDuration
+        : sec => {
+            const total = Math.max(0, Math.floor(Number(sec) || 0));
+            if (total <= 0) return '';
+            const h = Math.floor(total / 3600);
+            const m = Math.floor((total % 3600) / 60);
+            return h > 0 ? `${h}h ${String(m).padStart(2, '0')}m` : `${Math.max(1, m)}m`;
           };
-          headEl.innerHTML = `${colBtn('default', '#', 'songs-col-num')}<span class="songs-col-thumb-spacer" aria-hidden="true"></span>${colBtn('title', 'Title', 'songs-col-title')}${colBtn('album', 'Album', 'songs-col-album')}${colBtn('playCount', 'Plays', 'songs-col-plays')}<span class="songs-col-tools-spacer" aria-hidden="true"></span>${colBtn('duration', 'Time', 'songs-col-dur')}`;
-        };
 
-        const renderList = () => {
-          const activeSort = ui.songsSort || 'default';
-          const activeDir = ui.songsDir === 'desc' ? 'desc' : 'asc';
-          const term = filterText.trim().toLowerCase();
-          const isFiltered = Boolean(term || favOnly || selectedGenre);
-          const filtered = isFiltered
-            ? songs.filter(s => (!favOnly || Boolean(s.starred)) && (!selectedGenre || String(s.genre || '').trim() === selectedGenre) && matchSong(s, term))
-            : songs;
-          const visible = sortFn(filtered, activeSort, activeDir);
-          ui.detailSongs = visible;
-          const stage = $('main-stage');
-          const emptyVisible = visible.length === 0;
-          const playBtn = stage?.querySelector?.('[data-play-detail]');
-          if (playBtn) playBtn.disabled = emptyVisible;
-          const shuffleBtn = stage?.querySelector?.('[data-shuffle-detail]');
-          if (shuffleBtn) shuffleBtn.disabled = emptyVisible;
-          const sortSel = $('songs-sort-select');
-          if (sortSel) sortSel.value = activeSort;
-          const dirBtn = $('songs-sort-dir');
-          if (dirBtn) {
-            dirBtn.hidden = activeSort === 'default';
-            const label = activeDir === 'desc' ? 'Sort ascending' : 'Sort descending';
-            dirBtn.setAttribute?.('aria-label', label);
-            dirBtn.title = label;
-            dirBtn.innerHTML = `<svg class="ic" aria-hidden="true"><use href="#${activeDir === 'desc' ? 'pi-chev-down' : 'pi-chev-up'}"/></svg>`;
-          }
-          const favBtn = $('songs-fav-only');
-          if (favBtn) {
-            favBtn.setAttribute?.('aria-pressed', String(favOnly));
-            favBtn.innerHTML = `<svg class="ic" aria-hidden="true"><use href="#${favOnly ? 'pi-heart-fill' : 'pi-heart'}"/></svg><span>Favorites</span>`;
-          }
-          const clearBtn = $('songs-clear-filters');
-          if (clearBtn) clearBtn.hidden = !isFiltered;
-          renderColHead();
-          const countEl = $('songs-count');
-          if (countEl) {
-            const totalSec = visible.reduce((acc, s) => acc + (Number(s.duration) || 0), 0);
-            const durStr = fmtDur(totalSec);
-            const durSuffix = durStr ? ` · ${durStr}` : '';
-            if (!songs.length) {
-              countEl.textContent = '';
-            } else if (isFiltered) {
-              countEl.textContent = `${visible.length} of ${songs.length}${hasMore ? '+' : ''} songs${durSuffix}`;
-            } else {
-              countEl.textContent = `${songs.length}${hasMore ? '+' : ''} ${songs.length === 1 ? 'song' : 'songs'}${durSuffix}`;
-            }
-          }
-          const tableEl = $('songs-table');
-          if (tableEl) {
-            if (!songs.length) {
-              tableEl.innerHTML = stateCard('No songs yet', 'Songs appear once your music server has scanned your library.', { icon: 'pi-disc' });
-            } else if (!visible.length) {
-              tableEl.innerHTML = stateCard('No matching songs', 'Try a different filter, or clear filters to see loaded songs.', { icon: 'pi-search' });
-            } else {
-              tableEl.innerHTML = visible.map((s, i) => trackRowHtml(s, i, { showThumb: true, showNumber: true, useListIndex: true, showColumns: true })).join('');
-            }
-          }
-          const moreEl = $('songs-load-more');
-          if (moreEl) {
-            moreEl.innerHTML = hasMore && !usedFallback
-              ? `<button type="button" class="btn btn-ghost" id="btn-load-more-songs"${loadingMore ? ' disabled' : ''}>${loadingMore ? 'Loading more songs…' : 'Load more songs'}</button>`
-              : '';
-          }
-        };
+      if (!ui.songsSort) ui.songsSort = 'created';
+      if (ui.songsDir !== 'asc' && ui.songsDir !== 'desc') {
+        ui.songsDir = ui.songsSort === 'default' ? 'asc' : 'desc';
+      }
 
+      let songs = [];
+      let complete = true;
+      let usedFallback = false;
+      let filterText = '';
+      let favOnly = false;
+      let selectedGenre = '';
+      let currentVisible = [];
+      let renderedCount = 0;
+      let renderLimit = renderStep;
+
+      const descDefaultKeys = new Set(['created', 'playCount', 'rating', 'year']);
+
+      const songsSig = list => (list || []).map(s => `${s.id || ''}:${s.created || ''}:${s.starred ? 1 : 0}:${s.userRating || 0}`).join(',');
+
+      const matchSong = (song, term) => {
+        if (!term) return true;
+        const hay = `${song.title || ''} ${song.artist || ''} ${song.album || ''} ${song.genre || ''}`.toLowerCase();
+        return hay.includes(term);
+      };
+
+      const disconnectObserver = () => {
+        if (ui.songsObserver) {
+          try { ui.songsObserver.disconnect(); } catch {}
+          ui.songsObserver = null;
+        }
+      };
+
+      const syncGenres = () => {
+        const sel = $('songs-genre-select');
+        if (!sel) return;
+        const genreSet = new Set();
+        for (const s of songs) {
+          const g = String(s.genre || '').trim();
+          if (g) genreSet.add(g);
+        }
+        if (selectedGenre) genreSet.add(selectedGenre);
+        const genres = Array.from(genreSet).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true }));
+        sel.hidden = genres.length === 0;
+        sel.innerHTML = `<option value="">All genres</option>${genres.map(g => `<option value="${safeEsc(g)}"${g === selectedGenre ? ' selected' : ''}>${safeEsc(g)}</option>`).join('')}`;
+        sel.value = selectedGenre;
+      };
+
+      const renderColHead = () => {
+        const headEl = $('songs-col-head');
+        if (!headEl) return;
+        headEl.hidden = !songs.length;
+        if (!songs.length) return;
+        const activeSort = ui.songsSort || 'created';
+        const activeDir = ui.songsDir === 'desc' ? 'desc' : 'asc';
+        const chev = `<svg class="ic sort-ic" aria-hidden="true"><use href="#${activeDir === 'desc' ? 'pi-chev-down' : 'pi-chev-up'}"/></svg>`;
+        const colBtn = (key, label, cls, titleAttr = '') => {
+          const on = activeSort === key && key !== 'default';
+          const ariaSort = on ? (activeDir === 'desc' ? 'descending' : 'ascending') : 'none';
+          const titlePart = titleAttr ? ` title="${safeEsc(titleAttr)}"` : '';
+          return `<button type="button" class="songs-col-btn ${cls}${on ? ' is-active' : ''}" data-songs-col="${key}" aria-sort="${ariaSort}"${titlePart}><span>${label}</span>${on ? chev : ''}</button>`;
+        };
+        headEl.innerHTML = `${colBtn('default', '#', 'songs-col-num', 'Reset to Recently added')}<span class="songs-col-thumb-spacer" aria-hidden="true"></span>${colBtn('title', 'Title', 'songs-col-title')}${colBtn('album', 'Album', 'songs-col-album')}${colBtn('playCount', 'Plays', 'songs-col-plays')}<span class="songs-col-tools-spacer" aria-hidden="true"></span>${colBtn('duration', 'Time', 'songs-col-dur')}`;
+      };
+
+      const appendMoreRows = () => {
+        if (nonce !== ui.viewNonce || renderedCount >= currentVisible.length) return;
+        const tableEl = $('songs-table');
+        if (!tableEl) return;
+        const nextEnd = Math.min(currentVisible.length, renderedCount + renderStep);
+        renderLimit = nextEnd;
+        const chunkHtml = currentVisible
+          .slice(renderedCount, nextEnd)
+          .map((s, offset) => trackRowHtml(s, renderedCount + offset, { showThumb: true, showNumber: true, useListIndex: true, showColumns: true }))
+          .join('');
+        if (typeof tableEl.insertAdjacentHTML === 'function') {
+          tableEl.insertAdjacentHTML('beforeend', chunkHtml);
+        } else {
+          tableEl.innerHTML += chunkHtml;
+        }
+        renderedCount = nextEnd;
+        renderMoreFooter();
+      };
+
+      const renderMoreFooter = () => {
+        disconnectObserver();
+        const moreEl = $('songs-load-more');
+        if (!moreEl) return;
+        if (renderedCount < currentVisible.length) {
+          moreEl.innerHTML = `<button type="button" class="btn btn-ghost" id="btn-load-more-songs">Show more songs (${renderedCount.toLocaleString('en-US')} of ${currentVisible.length.toLocaleString('en-US')})</button>`;
+          if (typeof IntersectionObserver === 'function') {
+            try {
+              const obs = new IntersectionObserver(entries => {
+                if (nonce !== ui.viewNonce) {
+                  obs.disconnect();
+                  if (ui.songsObserver === obs) ui.songsObserver = null;
+                  return;
+                }
+                if (entries.some(e => e.isIntersecting)) appendMoreRows();
+              }, { rootMargin: '320px 0px' });
+              obs.observe(moreEl);
+              ui.songsObserver = obs;
+            } catch {}
+          }
+        } else {
+          moreEl.innerHTML = '';
+        }
+      };
+
+      const renderList = () => {
+        const activeSort = ui.songsSort || 'created';
+        const activeDir = ui.songsDir === 'desc' ? 'desc' : 'asc';
+        const term = filterText.trim().toLowerCase();
+        const isFiltered = Boolean(term || favOnly || selectedGenre);
+        const filtered = isFiltered
+          ? songs.filter(s => (!favOnly || Boolean(s.starred)) && (!selectedGenre || String(s.genre || '').trim() === selectedGenre) && matchSong(s, term))
+          : songs;
+        const visible = sortFn(filtered, activeSort, activeDir);
+        currentVisible = visible;
+        ui.detailSongs = visible;
+        const hasCapMore = !complete && !usedFallback;
+        const stage = $('main-stage');
+        const emptyVisible = visible.length === 0;
+        const playBtn = stage?.querySelector?.('[data-play-detail]');
+        if (playBtn) playBtn.disabled = emptyVisible;
+        const shuffleBtn = stage?.querySelector?.('[data-shuffle-detail]');
+        if (shuffleBtn) shuffleBtn.disabled = emptyVisible;
+        const sortSel = $('songs-sort-select');
+        if (sortSel) sortSel.value = activeSort;
+        const dirBtn = $('songs-sort-dir');
+        if (dirBtn) {
+          dirBtn.hidden = activeSort === 'default';
+          const label = activeSort === 'created'
+            ? (activeDir === 'desc' ? 'Newest first (click to reverse)' : 'Oldest first (click to reverse)')
+            : (activeDir === 'desc' ? 'Sort ascending' : 'Sort descending');
+          dirBtn.setAttribute?.('aria-label', label);
+          dirBtn.title = label;
+          dirBtn.innerHTML = `<svg class="ic" aria-hidden="true"><use href="#${activeDir === 'desc' ? 'pi-chev-down' : 'pi-chev-up'}"/></svg>`;
+        }
+        const favBtn = $('songs-fav-only');
+        if (favBtn) {
+          favBtn.setAttribute?.('aria-pressed', String(favOnly));
+          favBtn.innerHTML = `<svg class="ic" aria-hidden="true"><use href="#${favOnly ? 'pi-heart-fill' : 'pi-heart'}"/></svg><span>Favorites</span>`;
+        }
+        const clearBtn = $('songs-clear-filters');
+        if (clearBtn) clearBtn.hidden = !isFiltered;
+        renderColHead();
+        const countEl = $('songs-count');
+        if (countEl) {
+          const totalSec = visible.reduce((acc, s) => acc + (Number(s.duration) || 0), 0);
+          const durStr = fmtDur(totalSec);
+          const durSuffix = durStr ? ` · ${durStr}` : '';
+          if (!songs.length) {
+            countEl.textContent = '';
+          } else if (isFiltered) {
+            countEl.textContent = `${visible.length.toLocaleString('en-US')} of ${songs.length.toLocaleString('en-US')}${hasCapMore ? '+' : ''} songs${durSuffix}`;
+          } else {
+            countEl.textContent = `${songs.length.toLocaleString('en-US')}${hasCapMore ? '+' : ''} ${songs.length === 1 ? 'song' : 'songs'}${durSuffix}`;
+          }
+        }
+        const tableEl = $('songs-table');
+        if (tableEl) {
+          if (!songs.length) {
+            renderedCount = 0;
+            tableEl.innerHTML = stateCard('No songs yet', 'Songs appear once your music server has scanned your library.', { icon: 'pi-disc' });
+          } else if (!visible.length) {
+            renderedCount = 0;
+            tableEl.innerHTML = stateCard('No matching songs', 'Try a different filter, or clear filters to see loaded songs.', { icon: 'pi-search' });
+          } else {
+            const slice = visible.slice(0, renderLimit);
+            renderedCount = slice.length;
+            tableEl.innerHTML = slice.map((s, i) => trackRowHtml(s, i, { showThumb: true, showNumber: true, useListIndex: true, showColumns: true })).join('');
+          }
+        }
+        renderMoreFooter();
+      };
+
+      const mountSongsStage = animate => {
         const sortOptions = [
-          ['default', 'Server order'],
+          ['created', 'Recently added'],
           ['title', 'Title'],
           ['artist', 'Artist'],
           ['album', 'Album'],
-          ['created', 'Recently added'],
           ['playCount', 'Most played'],
           ['rating', 'Highest rated'],
           ['year', 'Year'],
           ['duration', 'Duration'],
+          ['default', 'Server order'],
         ].map(([k, l]) => `<option value="${k}"${k === ui.songsSort ? ' selected' : ''}>${l}</option>`).join('');
+
+        const initDirLabel = ui.songsSort === 'created'
+          ? (ui.songsDir === 'desc' ? 'Newest first (click to reverse)' : 'Oldest first (click to reverse)')
+          : (ui.songsDir === 'desc' ? 'Sort ascending' : 'Sort descending');
+        const initDirIcon = ui.songsDir === 'desc' ? 'pi-chev-down' : 'pi-chev-up';
 
         $('main-stage').innerHTML = `
           <header class="page-head">
@@ -2305,8 +2817,8 @@
               <button type="button" class="btn btn-ghost" id="btn-shuffle-library"><svg class="ic"><use href="#pi-shuffle"/></svg>Shuffle library</button>
               <div class="songs-sort-group">
                 <label class="sort-wrap"><span class="sr-only">Sort songs</span><select class="sort-select" id="songs-sort-select">${sortOptions}</select></label>
-                <button type="button" class="icon-btn songs-sort-dir" id="songs-sort-dir" aria-label="Sort descending" title="Sort descending"${ui.songsSort === 'default' ? ' hidden' : ''}>
-                  <svg class="ic" aria-hidden="true"><use href="#pi-chev-up"/></svg>
+                <button type="button" class="icon-btn songs-sort-dir" id="songs-sort-dir" aria-label="${safeEsc(initDirLabel)}" title="${safeEsc(initDirLabel)}"${ui.songsSort === 'default' ? ' hidden' : ''}>
+                  <svg class="ic" aria-hidden="true"><use href="#${initDirIcon}"/></svg>
                 </button>
               </div>
               <button type="button" class="songs-filter-pill" id="songs-fav-only" aria-pressed="false"><svg class="ic" aria-hidden="true"><use href="#pi-heart"/></svg><span>Favorites</span></button>
@@ -2315,6 +2827,9 @@
               <button type="button" class="btn btn-ghost btn-sm" id="songs-clear-filters" hidden>Clear filters</button>` : ''}
               <span class="spacer"></span>
               <span class="page-count" id="songs-count"></span>
+              <button type="button" class="icon-btn songs-sort-dir" id="songs-refresh" aria-label="Refresh songs" title="Refresh library">
+                <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></g></svg>
+              </button>
             </div>
           </header>
           <div id="octo-upgrade-slot" data-upgrade-variant="compact" hidden></div>
@@ -2325,13 +2840,14 @@
         syncGenres();
         renderList();
         if (typeof syncUpgradePromo === 'function') syncUpgradePromo();
-        if (typeof animateStage === 'function') animateStage();
+        if (animate && typeof animateStage === 'function') animateStage();
 
         const filterInput = $('songs-filter-input');
         if (filterInput) {
           filterInput.addEventListener('input', () => {
             if (nonce !== ui.viewNonce) return;
             filterText = filterInput.value || '';
+            renderLimit = renderStep;
             renderList();
           });
         }
@@ -2340,9 +2856,10 @@
         if (sortSelect) {
           sortSelect.addEventListener('change', () => {
             if (nonce !== ui.viewNonce) return;
-            const key = sortSelect.value || 'default';
+            const key = sortSelect.value || 'created';
             ui.songsSort = key;
             ui.songsDir = descDefaultKeys.has(key) ? 'desc' : 'asc';
+            renderLimit = renderStep;
             renderList();
           });
         }
@@ -2352,6 +2869,7 @@
           sortDirBtn.addEventListener('click', () => {
             if (nonce !== ui.viewNonce || ui.songsSort === 'default') return;
             ui.songsDir = ui.songsDir === 'asc' ? 'desc' : 'asc';
+            renderLimit = renderStep;
             renderList();
           });
         }
@@ -2361,6 +2879,7 @@
           favBtn.addEventListener('click', () => {
             if (nonce !== ui.viewNonce) return;
             favOnly = !favOnly;
+            renderLimit = renderStep;
             renderList();
           });
         }
@@ -2370,6 +2889,7 @@
           genreSelect.addEventListener('change', () => {
             if (nonce !== ui.viewNonce) return;
             selectedGenre = genreSelect.value || '';
+            renderLimit = renderStep;
             renderList();
           });
         }
@@ -2381,6 +2901,7 @@
             filterText = '';
             favOnly = false;
             selectedGenre = '';
+            renderLimit = renderStep;
             if (filterInput) filterInput.value = '';
             if (genreSelect) genreSelect.value = '';
             renderList();
@@ -2395,15 +2916,24 @@
             if (!btn) return;
             const key = btn.dataset.songsCol;
             if (key === 'default') {
-              ui.songsSort = 'default';
-              ui.songsDir = 'asc';
+              ui.songsSort = 'created';
+              ui.songsDir = 'desc';
             } else if (ui.songsSort === key) {
               ui.songsDir = ui.songsDir === 'asc' ? 'desc' : 'asc';
             } else {
               ui.songsSort = key;
               ui.songsDir = descDefaultKeys.has(key) ? 'desc' : 'asc';
             }
+            renderLimit = renderStep;
             renderList();
+          });
+        }
+
+        const refreshBtn = $('songs-refresh');
+        if (refreshBtn) {
+          refreshBtn.addEventListener('click', () => {
+            if (nonce !== ui.viewNonce) return;
+            showSongs({ updateHash: false, forceRefresh: true });
           });
         }
 
@@ -2436,47 +2966,87 @@
 
         const moreHost = $('songs-load-more');
         if (moreHost) {
-          moreHost.addEventListener('click', async ev => {
+          moreHost.addEventListener('click', ev => {
             if (!ev.target.closest('#btn-load-more-songs')) return;
-            if (loadingMore || !hasMore || usedFallback || nonce !== ui.viewNonce) return;
-            loadingMore = true;
-            renderList();
-            try {
-              const next = await client.search3('', { artistCount: 0, albumCount: 0, songCount: SONGS_PAGE_SIZE, songOffset: songs.length });
-              if (nonce !== ui.viewNonce) return;
-              const batch = next.songs || [];
-              songs = songs.concat(batch);
-              hasMore = batch.length === SONGS_PAGE_SIZE;
-              loadingMore = false;
-              syncGenres();
-              renderList();
-            } catch (err) {
-              if (nonce !== ui.viewNonce) return;
-              loadingMore = false;
-              renderList();
-              toast(err.message, 'error');
-            }
+            appendMoreRows();
           });
         }
-      } catch (err) {
+      };
+
+      const cached = !forceRefresh ? (cache?.songs || null) : null;
+      if (cached) {
+        songs = cached.songs || [];
+        complete = cached.complete !== false;
+        usedFallback = Boolean(cached.fallback);
+        mountSongsStage(true);
+        if (Date.now() - cached.ts > ttl && !cache.songsInFlight) {
+          const prevSig = songsSig(songs);
+          const prevCount = songs.length;
+          loadClassicSongsCatalog({ concurrency: 1, signal }).then(fresh => {
+            if (nonce !== ui.viewNonce) return;
+            if (songsSig(fresh.songs) !== prevSig) {
+              songs = fresh.songs || [];
+              complete = fresh.complete !== false;
+              usedFallback = Boolean(fresh.fallback);
+              if (prevCount === 0 && songs.length > 0) {
+                mountSongsStage(false);
+              } else {
+                syncGenres();
+                renderList();
+              }
+            }
+          }).catch(() => {});
+        }
+        return;
+      }
+
+      const stageEl = $('main-stage');
+      if (stageEl) {
+        stageEl.innerHTML = `
+          <header class="page-head">
+            <h1>Library</h1>
+            ${libraryTabs('songs')}
+          </header>
+          <div class="state-card is-loading">
+            <div class="state-mark" aria-hidden="true"></div>
+            <p id="songs-loading-status" role="status">Loading library…</p>
+          </div>`;
+      }
+
+      try {
+        const result = await loadClassicSongsCatalog({
+          concurrency: 2,
+          signal,
+          force: forceRefresh,
+          onProgress: loaded => {
+            if (nonce !== ui.viewNonce) return;
+            const statusEl = $('songs-loading-status');
+            if (statusEl && loaded > 0) {
+              statusEl.textContent = `Loading library… ${loaded.toLocaleString('en-US')} ${loaded === 1 ? 'song' : 'songs'}`;
+            }
+          },
+        });
         if (nonce !== ui.viewNonce) return;
-        setError(err.message, () => showSongs({ updateHash: false }));
+        songs = result.songs || [];
+        complete = result.complete !== false;
+        usedFallback = Boolean(result.fallback);
+        mountSongsStage(true);
+      } catch (err) {
+        if (err?.aborted || nonce !== ui.viewNonce) return;
+        setError(err.message, () => showSongs({ updateHash: false, forceRefresh: true }));
       }
     }
 
     async function showAlbums(sort = ui.albumSort, { updateHash = true, append = false, route = null } = {}) {
       if (!append && manageTakesRoute(route || { name: 'albums' }, { updateHash })) return;
       const nonce = append ? ui.viewNonce : ++ui.viewNonce;
+      const signal = typeof beginViewLoad === 'function' ? beginViewLoad() : null;
       ui.view = 'albums';
       ui.albumSort = sort || 'newest';
-      if (!append) {
-        ui.albumOffset = 0;
-        ui.albumsLoaded = [];
-        ui.albumsFilter = '';
-        if (updateHash) pushHash(`#/albums?sort=${encodeURIComponent(ui.albumSort)}`);
-        setNavActive('albums');
-        setLoading('Loading albums…');
-      }
+      const sortKey = ui.albumSort;
+      const cacheMap = typeof viewCache !== 'undefined' && viewCache?.albums ? viewCache.albums : null;
+      const ttl = typeof CACHE_TTL !== 'undefined' ? CACHE_TTL.albums : 60000;
+      const reqOpts = signal ? { signal } : {};
       const sorts = [
         { key: 'newest', label: 'Recently added' },
         { key: 'recent', label: 'Recently played' },
@@ -2486,13 +3056,52 @@
         { key: 'starred', label: 'Favorites' },
         { key: 'random', label: 'Random' },
       ];
-      try {
-        const batch = await client.getAlbumList2(ui.albumSort, ALBUMS_PAGE_SIZE, ui.albumOffset);
-        if (nonce !== ui.viewNonce) return;
-        ui.albumsLoaded = append ? ui.albumsLoaded.concat(batch) : batch;
-        ui.albumOffset = ui.albumsLoaded.length;
-        const hasMore = batch.length === ALBUMS_PAGE_SIZE && ui.albumSort !== 'random';
-        const safeEsc = typeof esc === 'function' ? esc : v => String(v ?? '');
+      const safeEsc = typeof esc === 'function' ? esc : v => String(v ?? '');
+      const albumsSig = list => (list || []).map(a => a.id).join(',');
+      let currentHasMore = false;
+
+      const matchAlbum = (album, term) => {
+        if (!term) return true;
+        const hay = `${album.name || album.title || ''} ${album.artist || ''} ${album.genre || ''} ${album.year || ''}`.toLowerCase();
+        return hay.includes(term);
+      };
+
+      const renderAlbumsGrid = () => {
+        const count = ui.albumsLoaded.length;
+        const term = (ui.albumsFilter || '').trim().toLowerCase();
+        const visible = term ? ui.albumsLoaded.filter(a => matchAlbum(a, term)) : ui.albumsLoaded;
+        const countEl = $('albums-count');
+        if (countEl) {
+          if (!count) {
+            countEl.textContent = '';
+          } else if (term) {
+            countEl.textContent = `${visible.length} of ${count}${currentHasMore ? '+' : ''} albums`;
+          } else {
+            countEl.textContent = `${count}${currentHasMore ? '+' : ''} ${count === 1 ? 'album' : 'albums'}`;
+          }
+        }
+        const gridHost = $('albums-grid-host');
+        if (gridHost) {
+          if (!count) {
+            gridHost.innerHTML = stateCard(
+              ui.albumSort === 'starred' ? 'No favorite albums yet' : 'No albums here yet',
+              ui.albumSort === 'starred'
+                ? 'Heart an album and it shows up under this sort.'
+                : 'Try another sort, or scan your music folder from the admin dashboard.',
+              { icon: ui.albumSort === 'starred' ? 'pi-heart' : 'pi-disc' },
+            );
+          } else if (!visible.length) {
+            gridHost.innerHTML = stateCard('No matching albums', 'Try a different word, or clear the filter to see loaded albums.', { icon: 'pi-search' });
+          } else {
+            gridHost.innerHTML = `<div class="album-grid">${visible.map(albumCardHtml).join('')}</div>${currentHasMore ? '<div class="load-more"><button type="button" class="btn btn-ghost" id="btn-load-more-albums">Show more albums</button></div>' : ''}`;
+          }
+        }
+      };
+
+      const mountAlbumsStage = (items, hasMore, animate) => {
+        ui.albumsLoaded = items;
+        ui.albumOffset = items.length;
+        currentHasMore = Boolean(hasMore);
         const pills = sorts.map(s => (
           `<button type="button" class="pill${s.key === ui.albumSort ? ' active' : ''}" data-album-sort="${safeEsc(s.key)}" aria-pressed="${s.key === ui.albumSort}">${safeEsc(s.label)}</button>`
         )).join('');
@@ -2501,43 +3110,6 @@
         )).join('');
         const count = ui.albumsLoaded.length;
         const filterVal = ui.albumsFilter || '';
-
-        const matchAlbum = (album, term) => {
-          if (!term) return true;
-          const hay = `${album.name || album.title || ''} ${album.artist || ''} ${album.genre || ''} ${album.year || ''}`.toLowerCase();
-          return hay.includes(term);
-        };
-
-        const renderAlbumsGrid = () => {
-          const term = (ui.albumsFilter || '').trim().toLowerCase();
-          const visible = term ? ui.albumsLoaded.filter(a => matchAlbum(a, term)) : ui.albumsLoaded;
-          const countEl = $('albums-count');
-          if (countEl) {
-            if (!count) {
-              countEl.textContent = '';
-            } else if (term) {
-              countEl.textContent = `${visible.length} of ${count}${hasMore ? '+' : ''} albums`;
-            } else {
-              countEl.textContent = `${count}${hasMore ? '+' : ''} ${count === 1 ? 'album' : 'albums'}`;
-            }
-          }
-          const gridHost = $('albums-grid-host');
-          if (gridHost) {
-            if (!count) {
-              gridHost.innerHTML = stateCard(
-                ui.albumSort === 'starred' ? 'No favorite albums yet' : 'No albums here yet',
-                ui.albumSort === 'starred'
-                  ? 'Heart an album and it shows up under this sort.'
-                  : 'Try another sort, or scan your music folder from the admin dashboard.',
-                { icon: ui.albumSort === 'starred' ? 'pi-heart' : 'pi-disc' },
-              );
-            } else if (!visible.length) {
-              gridHost.innerHTML = stateCard('No matching albums', 'Try a different word, or clear the filter to see loaded albums.', { icon: 'pi-search' });
-            } else {
-              gridHost.innerHTML = `<div class="album-grid">${visible.map(albumCardHtml).join('')}</div>${hasMore ? '<div class="load-more"><button type="button" class="btn btn-ghost" id="btn-load-more-albums">Show more albums</button></div>' : ''}`;
-            }
-          }
-        };
 
         $('main-stage').innerHTML = `
           <header class="page-head">
@@ -2564,20 +3136,68 @@
           });
         }
         if (typeof syncUpgradePromo === 'function') syncUpgradePromo();
-        if (!append && typeof animateStage === 'function') animateStage();
-      } catch (err) {
+        if (animate && typeof animateStage === 'function') animateStage();
+      };
+
+      if (!append) {
+        ui.albumsFilter = '';
+        if (updateHash) pushHash(`#/albums?sort=${encodeURIComponent(sortKey)}`);
+        setNavActive('albums');
+        const cached = cacheMap ? cacheMap.get(sortKey) : null;
+        if (cached) {
+          mountAlbumsStage(cached.items || [], cached.hasMore, true);
+          if (Date.now() - cached.ts > ttl) {
+            const prevSig = albumsSig(cached.items);
+            const prevCount = (cached.items || []).length;
+            client.getAlbumList2(sortKey, ALBUMS_PAGE_SIZE, 0, reqOpts).then(batch => {
+              const nextHasMore = batch.length === ALBUMS_PAGE_SIZE && sortKey !== 'random';
+              if (cacheMap && (typeof client.isSignedIn !== 'function' || client.isSignedIn())) {
+                cacheMap.set(sortKey, { items: batch, hasMore: nextHasMore, ts: Date.now() });
+              }
+              if (nonce !== ui.viewNonce) return;
+              if (albumsSig(batch) !== prevSig) {
+                if (prevCount === 0 && batch.length > 0) {
+                  mountAlbumsStage(batch, nextHasMore, false);
+                } else {
+                  ui.albumsLoaded = batch;
+                  ui.albumOffset = batch.length;
+                  currentHasMore = nextHasMore;
+                  renderAlbumsGrid();
+                }
+              }
+            }).catch(() => {});
+          }
+          return;
+        }
+        ui.albumOffset = 0;
+        ui.albumsLoaded = [];
+        setLoading('Loading albums…');
+      }
+
+      try {
+        const batch = await client.getAlbumList2(sortKey, ALBUMS_PAGE_SIZE, ui.albumOffset, reqOpts);
         if (nonce !== ui.viewNonce) return;
+        const nextItems = append ? ui.albumsLoaded.concat(batch) : batch;
+        const nextHasMore = batch.length === ALBUMS_PAGE_SIZE && sortKey !== 'random';
+        if (cacheMap && (typeof client.isSignedIn !== 'function' || client.isSignedIn())) {
+          cacheMap.set(sortKey, { items: nextItems, hasMore: nextHasMore, ts: Date.now() });
+        }
+        mountAlbumsStage(nextItems, nextHasMore, !append);
+      } catch (err) {
+        if (err?.aborted || nonce !== ui.viewNonce) return;
         setError(err.message, () => showAlbums(ui.albumSort, { updateHash: false }));
       }
     }
 
     async function showAlbumDetail(albumId, { updateHash = true } = {}) {
       const nonce = ++ui.viewNonce;
+      const signal = typeof beginViewLoad === 'function' ? beginViewLoad() : null;
+      const reqOpts = signal ? { signal } : {};
       ui.view = 'album';
       if (updateHash) pushHash(`#/album/${encodeURIComponent(albumId)}`);
       setLoading('Loading album…', 'detail');
       try {
-        const album = await client.getAlbum(albumId);
+        const album = await client.getAlbum(albumId, reqOpts);
         if (nonce !== ui.viewNonce) return;
         if (!album) { setError('Album not found.'); return; }
         const songs = album.song || [];
@@ -2587,7 +3207,6 @@
         const artId = album.coverArt || album.id;
         applyPageLight(doc, client.coverArtUrl(artId, 160));
 
-        // Group by disc number if multi-disc
         const discs = new Set(songs.map(s => Number(s.discNumber) || 1));
         const multiDisc = discs.size > 1;
         let lastDisc = null;
@@ -2603,7 +3222,6 @@
 
         const discCount = discs.size;
         const songCount = `${songs.length} ${songs.length === 1 ? 'song' : 'songs'}`;
-        // The colophon: the record's facts under its cover, each one only when it is known
         const colophon = [
           album.year ? ['Released', String(album.year)] : null,
           ['Length', totalDur > 0 ? `${songCount}, ${fmtTotalDuration(totalDur)}` : songCount],
@@ -2640,7 +3258,7 @@
           </section>`;
         if (typeof animateStage === 'function') animateStage();
       } catch (err) {
-        if (nonce !== ui.viewNonce) return;
+        if (err?.aborted || nonce !== ui.viewNonce) return;
         setError(err.message, () => showAlbumDetail(albumId, { updateHash: false }));
       }
     }
@@ -2648,61 +3266,66 @@
     async function showArtists({ updateHash = true, route = null } = {}) {
       if (manageTakesRoute(route || { name: 'artists' }, { updateHash })) return;
       const nonce = ++ui.viewNonce;
+      const signal = typeof beginViewLoad === 'function' ? beginViewLoad() : null;
+      const reqOpts = signal ? { signal } : {};
       ui.view = 'artists';
       if (updateHash) pushHash('#/artists');
       setNavActive('artists');
-      setLoading('Loading artists…');
-      try {
-        const artists = await client.getArtists();
-        if (nonce !== ui.viewNonce) return;
-        const safeEsc = typeof esc === 'function' ? esc : v => String(v ?? '');
-        const sortArtistsFn = typeof sortClassicArtists === 'function' ? sortClassicArtists : list => list.slice();
-        if (!ui.artistSort) ui.artistSort = 'az';
-        let filterText = '';
-        const sorts = [
-          { key: 'az', label: 'A to Z' },
-          { key: 'za', label: 'Z to A' },
-          { key: 'albums', label: 'Most albums' },
-          { key: 'starred', label: 'Favorites' },
-        ];
 
-        const renderArtists = () => {
-          const activeSort = ui.artistSort || 'az';
-          const term = filterText.trim().toLowerCase();
-          const sorted = sortArtistsFn(artists, activeSort);
-          const visible = term ? sorted.filter(a => String(a.name || '').toLowerCase().includes(term)) : sorted;
-          const stage = $('main-stage');
-          stage?.querySelectorAll?.('[data-artist-sort]')?.forEach(btn => {
-            const on = btn.dataset.artistSort === activeSort;
-            btn.classList?.toggle('active', on);
-            btn.setAttribute?.('aria-pressed', String(on));
-          });
-          const sel = $('artists-sort-select');
-          if (sel) sel.value = activeSort;
-          const countEl = $('artists-count');
-          if (countEl) {
-            if (!artists.length) {
-              countEl.textContent = '';
-            } else if (term || activeSort === 'starred') {
-              countEl.textContent = `${visible.length} of ${artists.length} ${artists.length === 1 ? 'artist' : 'artists'}`;
-            } else {
-              countEl.textContent = `${artists.length} ${artists.length === 1 ? 'artist' : 'artists'}`;
-            }
-          }
-          const gridHost = $('artists-grid-host');
-          if (gridHost) {
-            if (!artists.length) {
-              gridHost.innerHTML = stateCard('No artists yet', 'Artists appear once a library scan finds music. Start one from the admin dashboard.', { icon: 'pi-users', action: '<a class="btn" href="/admin">Open admin</a>' });
-            } else if (!visible.length) {
-              gridHost.innerHTML = activeSort === 'starred' && !term
-                ? stateCard('No favorite artists yet', 'Artists you heart in any Subsonic app show up here.', { icon: 'pi-heart' })
-                : stateCard('No matching artists', 'Try a different word, or clear the filter to see all artists.', { icon: 'pi-search' });
-            } else {
-              gridHost.innerHTML = `<div class="artist-grid">${visible.map(a => artistCardHtml(a)).join('')}</div>`;
-            }
-          }
-        };
+      const cache = typeof viewCache !== 'undefined' ? viewCache : null;
+      const ttl = typeof CACHE_TTL !== 'undefined' ? CACHE_TTL.artists : 120000;
+      const safeEsc = typeof esc === 'function' ? esc : v => String(v ?? '');
+      const sortArtistsFn = typeof sortClassicArtists === 'function' ? sortClassicArtists : list => list.slice();
+      if (!ui.artistSort) ui.artistSort = 'az';
+      let artists = [];
+      let filterText = '';
+      const sorts = [
+        { key: 'az', label: 'A to Z' },
+        { key: 'za', label: 'Z to A' },
+        { key: 'albums', label: 'Most albums' },
+        { key: 'starred', label: 'Favorites' },
+      ];
+      const artistsSig = list => (list || []).map(a => `${a.id}:${a.albumCount || 0}:${a.starred ? 1 : 0}`).join(',');
 
+      const renderArtists = () => {
+        const activeSort = ui.artistSort || 'az';
+        const term = filterText.trim().toLowerCase();
+        const sorted = sortArtistsFn(artists, activeSort);
+        const visible = term ? sorted.filter(a => String(a.name || '').toLowerCase().includes(term)) : sorted;
+        const stage = $('main-stage');
+        stage?.querySelectorAll?.('[data-artist-sort]')?.forEach(btn => {
+          const on = btn.dataset.artistSort === activeSort;
+          btn.classList?.toggle('active', on);
+          btn.setAttribute?.('aria-pressed', String(on));
+        });
+        const sel = $('artists-sort-select');
+        if (sel) sel.value = activeSort;
+        const countEl = $('artists-count');
+        if (countEl) {
+          if (!artists.length) {
+            countEl.textContent = '';
+          } else if (term || activeSort === 'starred') {
+            countEl.textContent = `${visible.length} of ${artists.length} ${artists.length === 1 ? 'artist' : 'artists'}`;
+          } else {
+            countEl.textContent = `${artists.length} ${artists.length === 1 ? 'artist' : 'artists'}`;
+          }
+        }
+        const gridHost = $('artists-grid-host');
+        if (gridHost) {
+          if (!artists.length) {
+            gridHost.innerHTML = stateCard('No artists yet', 'Artists appear once a library scan finds music. Start one from the admin dashboard.', { icon: 'pi-users', action: '<a class="btn" href="/admin">Open admin</a>' });
+          } else if (!visible.length) {
+            gridHost.innerHTML = activeSort === 'starred' && !term
+              ? stateCard('No favorite artists yet', 'Artists you heart in any Subsonic app show up here.', { icon: 'pi-heart' })
+              : stateCard('No matching artists', 'Try a different word, or clear the filter to see all artists.', { icon: 'pi-search' });
+          } else {
+            gridHost.innerHTML = `<div class="artist-grid">${visible.map(a => artistCardHtml(a)).join('')}</div>`;
+          }
+        }
+      };
+
+      const mountArtistsStage = (list, animate) => {
+        artists = list || [];
         const pills = sorts.map(s => (
           `<button type="button" class="pill${s.key === ui.artistSort ? ' active' : ''}" data-artist-sort="${safeEsc(s.key)}" aria-pressed="${s.key === ui.artistSort}">${safeEsc(s.label)}</button>`
         )).join('');
@@ -2753,20 +3376,56 @@
           });
         }
         if (typeof syncUpgradePromo === 'function') syncUpgradePromo();
-        if (typeof animateStage === 'function') animateStage();
-      } catch (err) {
+        if (animate && typeof animateStage === 'function') animateStage();
+      };
+
+      const cached = cache?.artists || null;
+      if (cached) {
+        mountArtistsStage(cached.items, true);
+        if (Date.now() - cached.ts > ttl) {
+          const prevSig = artistsSig(cached.items);
+          const prevCount = (cached.items || []).length;
+          client.getArtists(reqOpts).then(fresh => {
+            if (cache && (typeof client.isSignedIn !== 'function' || client.isSignedIn())) {
+              cache.artists = { items: fresh, ts: Date.now() };
+            }
+            if (nonce !== ui.viewNonce) return;
+            if (artistsSig(fresh) !== prevSig) {
+              if (prevCount === 0 && fresh.length > 0) {
+                mountArtistsStage(fresh, false);
+              } else {
+                artists = fresh;
+                renderArtists();
+              }
+            }
+          }).catch(() => {});
+        }
+        return;
+      }
+
+      setLoading('Loading artists…');
+      try {
+        const fresh = await client.getArtists(reqOpts);
+        if (cache && (typeof client.isSignedIn !== 'function' || client.isSignedIn())) {
+          cache.artists = { items: fresh, ts: Date.now() };
+        }
         if (nonce !== ui.viewNonce) return;
+        mountArtistsStage(fresh, true);
+      } catch (err) {
+        if (err?.aborted || nonce !== ui.viewNonce) return;
         setError(err.message, () => showArtists({ updateHash: false }));
       }
     }
 
     async function showArtistDetail(artistId, { updateHash = true } = {}) {
       const nonce = ++ui.viewNonce;
+      const signal = typeof beginViewLoad === 'function' ? beginViewLoad() : null;
+      const reqOpts = signal ? { signal } : {};
       ui.view = 'artist';
       if (updateHash) pushHash(`#/artist/${encodeURIComponent(artistId)}`);
       setLoading('Loading artist…', 'detail');
       try {
-        const artist = await client.getArtist(artistId);
+        const artist = await client.getArtist(artistId, reqOpts);
         if (nonce !== ui.viewNonce) return;
         if (!artist) { setError('Artist not found.'); return; }
         const albums = artist.album || [];
@@ -2791,28 +3450,33 @@
           </section>`;
         if (typeof animateStage === 'function') animateStage();
       } catch (err) {
-        if (nonce !== ui.viewNonce) return;
+        if (err?.aborted || nonce !== ui.viewNonce) return;
         setError(err.message, () => showArtistDetail(artistId, { updateHash: false }));
       }
     }
 
     async function showPlaylists({ updateHash = true } = {}) {
       const nonce = ++ui.viewNonce;
+      const signal = typeof beginViewLoad === 'function' ? beginViewLoad() : null;
+      const reqOpts = signal ? { signal } : {};
       ui.view = 'playlists';
       if (updateHash) pushHash('#/playlists');
       setNavActive('playlists');
-      setLoading('Loading playlists…');
-      try {
-        await refreshSidebarPlaylists();
-        if (nonce !== ui.viewNonce) return;
-        const list = ui.playlists;
+
+      const cache = typeof viewCache !== 'undefined' ? viewCache : null;
+      const ttl = typeof CACHE_TTL !== 'undefined' ? CACHE_TTL.playlists : 60000;
+      const playlistsSig = list => (list || []).map(p => `${p.id}:${p.name || ''}:${p.songCount || 0}:${p.duration || 0}`).join(',');
+
+      const renderPlaylistsStage = (list, animate) => {
+        if (typeof renderSidebarPlaylists === 'function') renderSidebarPlaylists(list);
+        else ui.playlists = list;
         $('main-stage').innerHTML = `
           <header class="page-head">
             <h1>Library</h1>
             ${libraryTabs('playlists')}
             <div class="page-controls">
               <button type="button" class="btn btn-primary" id="btn-create-playlist"><svg class="ic"><use href="#pi-plus"/></svg>New playlist</button>
-              ${manage && capabilities?.current().octoMode ? '<a class="btn" href="#/smart/new"><svg class="ic"><use href="#pi-sliders"/></svg>New smart playlist</a>' : ''}
+              ${typeof manage !== 'undefined' && manage && capabilities?.current().octoMode ? '<a class="btn" href="#/smart/new"><svg class="ic"><use href="#pi-sliders"/></svg>New smart playlist</a>' : ''}
               <span class="spacer"></span>
               ${list.length ? `<span class="page-count">${list.length} ${list.length === 1 ? 'playlist' : 'playlists'}</span>` : ''}
             </div>
@@ -2829,20 +3493,50 @@
                 </article>`;
               }).join('')}</div>`
             : stateCard('No playlists yet', 'Make one here, or save your queue as a playlist from the queue panel. Every Subsonic app you use sees them too.', { icon: 'pi-playlist' })}`;
-        if (typeof animateStage === 'function') animateStage();
-      } catch (err) {
+        if (animate && typeof animateStage === 'function') animateStage();
+      };
+
+      const cached = cache?.playlists || null;
+      if (cached) {
+        renderPlaylistsStage(cached.items || [], true);
+        if (Date.now() - cached.ts > ttl) {
+          const prevSig = playlistsSig(cached.items);
+          client.getPlaylists(reqOpts).then(fresh => {
+            if (cache && (typeof client.isSignedIn !== 'function' || client.isSignedIn())) {
+              cache.playlists = { items: fresh, ts: Date.now() };
+            }
+            if (typeof renderSidebarPlaylists === 'function') renderSidebarPlaylists(fresh);
+            else ui.playlists = fresh;
+            if (nonce !== ui.viewNonce) return;
+            if (playlistsSig(fresh) !== prevSig) renderPlaylistsStage(fresh, false);
+          }).catch(() => {});
+        }
+        return;
+      }
+
+      setLoading('Loading playlists…');
+      try {
+        const list = await client.getPlaylists(reqOpts);
+        if (cache && (typeof client.isSignedIn !== 'function' || client.isSignedIn())) {
+          cache.playlists = { items: list, ts: Date.now() };
+        }
         if (nonce !== ui.viewNonce) return;
+        renderPlaylistsStage(list, true);
+      } catch (err) {
+        if (err?.aborted || nonce !== ui.viewNonce) return;
         setError(err.message, () => showPlaylists({ updateHash: false }));
       }
     }
 
     async function showPlaylistDetail(playlistId, { updateHash = true } = {}) {
       const nonce = ++ui.viewNonce;
+      const signal = typeof beginViewLoad === 'function' ? beginViewLoad() : null;
+      const reqOpts = signal ? { signal } : {};
       ui.view = 'playlist';
       if (updateHash) pushHash(`#/playlist/${encodeURIComponent(playlistId)}`);
       setLoading('Loading playlist…', 'detail');
       try {
-        const pl = await client.getPlaylist(playlistId);
+        const pl = await client.getPlaylist(playlistId, reqOpts);
         if (nonce !== ui.viewNonce) return;
         if (!pl) { setError('Playlist not found.'); return; }
         const songs = pl.entry || [];
@@ -2874,8 +3568,6 @@
           <section class="track-table">${rows || stateCard('This playlist is empty', 'Use the plus button on any song to add it here.', { icon: 'pi-plus' })}</section>`;
         doc.querySelectorAll('.sidebar-pl-btn').forEach(b => b.classList.toggle('active', b.dataset.openPlaylist === String(playlistId)));
         if (typeof animateStage === 'function') animateStage();
-        // A cold load of a smart playlist's page can arrive before the server's answer, so
-        // Edit rules waits for it (loadCapabilities hands the answer to the tools first)
         if (manage && capabilities) {
           const mine = manage;
           capabilities.ready().then(() => {
@@ -2884,40 +3576,51 @@
           });
         }
       } catch (err) {
-        if (nonce !== ui.viewNonce) return;
+        if (err?.aborted || nonce !== ui.viewNonce) return;
         setError(err.message, () => showPlaylistDetail(playlistId, { updateHash: false }));
       }
     }
 
     async function showFavorites(tab = ui.favTab, { updateHash = true } = {}) {
       const nonce = ++ui.viewNonce;
+      const signal = typeof beginViewLoad === 'function' ? beginViewLoad() : null;
+      const reqOpts = signal ? { signal } : {};
       ui.view = 'favorites';
       ui.favTab = tab || 'songs';
       if (updateHash) pushHash(`#/favorites?tab=${encodeURIComponent(ui.favTab)}`);
       setNavActive('favorites');
-      setLoading('Loading favorites…');
-      try {
-        const fav = await client.getStarred2();
-        if (nonce !== ui.viewNonce) return;
-        ui.detailSongs = fav.songs;
+
+      const cache = typeof viewCache !== 'undefined' ? viewCache : null;
+      const ttl = typeof CACHE_TTL !== 'undefined' ? CACHE_TTL.favorites : 60000;
+      const favSig = d => [
+        (d?.songs || []).map(s => s.id).join(','),
+        (d?.albums || []).map(a => a.id).join(','),
+        (d?.artists || []).map(a => a.id).join(','),
+      ].join('|');
+
+      const renderFavoritesStage = (fav, animate) => {
+        const songs = fav?.songs || [];
+        const albums = fav?.albums || [];
+        const artists = fav?.artists || [];
+        ui.detailSongs = songs;
         const pills = [
-          { key: 'songs', label: 'Songs', n: fav.songs.length },
-          { key: 'albums', label: 'Albums', n: fav.albums.length },
-          { key: 'artists', label: 'Artists', n: fav.artists.length },
+          { key: 'songs', label: 'Songs', n: songs.length },
+          { key: 'albums', label: 'Albums', n: albums.length },
+          { key: 'artists', label: 'Artists', n: artists.length },
         ].map(t => `<button type="button" class="pill${t.key === ui.favTab ? ' active' : ''}" data-fav-tab="${t.key}" aria-pressed="${t.key === ui.favTab}">${esc(t.label)} <span class="pill-count">${esc(t.n)}</span></button>`).join('');
 
         let content = '';
         if (ui.favTab === 'songs') {
-          content = fav.songs.length
-            ? `<section class="track-table">${fav.songs.map((s, i) => trackRowHtml(s, i, { showThumb: true, showNumber: true, useListIndex: true })).join('')}</section>`
+          content = songs.length
+            ? `<section class="track-table">${songs.map((s, i) => trackRowHtml(s, i, { showThumb: true, showNumber: true, useListIndex: true })).join('')}</section>`
             : stateCard('No favorite songs yet', 'Tap the heart while a song plays, or on any row, and it lands here.', { icon: 'pi-heart' });
         } else if (ui.favTab === 'albums') {
-          content = fav.albums.length
-            ? `<div class="album-grid">${fav.albums.map(albumCardHtml).join('')}</div>`
+          content = albums.length
+            ? `<div class="album-grid">${albums.map(albumCardHtml).join('')}</div>`
             : stateCard('No favorite albums yet', 'Albums you heart in any Subsonic app show up here.', { icon: 'pi-disc' });
         } else {
-          content = fav.artists.length
-            ? `<div class="artist-grid">${fav.artists.map(a => artistCardHtml(a, { showAlbumCount: false })).join('')}</div>`
+          content = artists.length
+            ? `<div class="artist-grid">${artists.map(a => artistCardHtml(a, { showAlbumCount: false })).join('')}</div>`
             : stateCard('No favorite artists yet', 'Artists you heart in any Subsonic app show up here.', { icon: 'pi-users' });
         }
 
@@ -2927,27 +3630,55 @@
             <div class="page-controls">
               <div class="pill-bar" role="group" aria-label="Show favorite">${pills}</div>
               <span class="spacer"></span>
-              ${ui.favTab === 'songs' && fav.songs.length ? '<button type="button" class="btn btn-primary" data-play-detail="0"><svg class="ic"><use href="#pi-play"/></svg>Play all</button>' : ''}
+              ${ui.favTab === 'songs' && songs.length ? '<button type="button" class="btn btn-primary" data-play-detail="0"><svg class="ic"><use href="#pi-play"/></svg>Play all</button>' : ''}
             </div>
           </header>
           ${content}`;
-        if (typeof animateStage === 'function') animateStage();
-      } catch (err) {
+        if (animate && typeof animateStage === 'function') animateStage();
+      };
+
+      const cached = cache?.favorites || null;
+      if (cached) {
+        renderFavoritesStage(cached.data, true);
+        if (Date.now() - cached.ts > ttl) {
+          const prevSig = favSig(cached.data);
+          client.getStarred2(reqOpts).then(fresh => {
+            if (cache && (typeof client.isSignedIn !== 'function' || client.isSignedIn())) {
+              cache.favorites = { data: fresh, ts: Date.now() };
+            }
+            if (nonce !== ui.viewNonce) return;
+            if (favSig(fresh) !== prevSig) renderFavoritesStage(fresh, false);
+          }).catch(() => {});
+        }
+        return;
+      }
+
+      setLoading('Loading favorites…');
+      try {
+        const fav = await client.getStarred2(reqOpts);
+        if (cache && (typeof client.isSignedIn !== 'function' || client.isSignedIn())) {
+          cache.favorites = { data: fav, ts: Date.now() };
+        }
         if (nonce !== ui.viewNonce) return;
+        renderFavoritesStage(fav, true);
+      } catch (err) {
+        if (err?.aborted || nonce !== ui.viewNonce) return;
         setError(err.message, () => showFavorites(ui.favTab, { updateHash: false }));
       }
     }
 
     async function showExplore({ updateHash = true } = {}) {
       const nonce = ++ui.viewNonce;
+      const signal = typeof beginViewLoad === 'function' ? beginViewLoad() : null;
+      const reqOpts = signal ? { signal } : {};
       ui.view = 'explore';
       if (updateHash) pushHash('#/explore');
       setNavActive('explore');
       setLoading('Loading genres and radio…');
       try {
         const [genres, stations] = await Promise.all([
-          client.getGenres().catch(() => []),
-          client.getInternetRadioStations().catch(() => []),
+          client.getGenres(reqOpts).catch(err => { if (err?.aborted) throw err; return []; }),
+          client.getInternetRadioStations(reqOpts).catch(err => { if (err?.aborted) throw err; return []; }),
         ]);
         if (nonce !== ui.viewNonce) return;
         const liveUrl = engine.getSnapshot().activeRadio?.streamUrl;
@@ -2996,18 +3727,20 @@
           </section>`;
         if (typeof animateStage === 'function') animateStage();
       } catch (err) {
-        if (nonce !== ui.viewNonce) return;
+        if (err?.aborted || nonce !== ui.viewNonce) return;
         setError(err.message, () => showExplore({ updateHash: false }));
       }
     }
 
     async function showGenreDetail(genre, { updateHash = true } = {}) {
       const nonce = ++ui.viewNonce;
+      const signal = typeof beginViewLoad === 'function' ? beginViewLoad() : null;
+      const reqOpts = signal ? { signal } : {};
       ui.view = 'genre';
       if (updateHash) pushHash(`#/genre/${encodeURIComponent(genre)}`);
       setLoading(`Loading ${genre}…`);
       try {
-        const songs = await client.getSongsByGenre(genre, 100);
+        const songs = await client.getSongsByGenre(genre, 100, 0, reqOpts);
         if (nonce !== ui.viewNonce) return;
         ui.detailSongs = songs;
         $('main-stage').innerHTML = `
@@ -3024,20 +3757,22 @@
           <section class="track-table">${songs.map((s, i) => trackRowHtml(s, i, { showThumb: true, showNumber: true, useListIndex: true })).join('') || stateCard('No songs in this genre', 'Its songs may have been retagged since the last scan.', { icon: 'pi-disc' })}</section>`;
         if (typeof animateStage === 'function') animateStage();
       } catch (err) {
-        if (nonce !== ui.viewNonce) return;
+        if (err?.aborted || nonce !== ui.viewNonce) return;
         setError(err.message, () => showGenreDetail(genre, { updateHash: false }));
       }
     }
 
     async function showSearch(query, { updateHash = true } = {}) {
       const nonce = ++ui.viewNonce;
+      const signal = typeof beginViewLoad === 'function' ? beginViewLoad() : null;
+      const reqOpts = signal ? { signal } : {};
       ui.view = 'search';
       ui.searchQuery = query;
       if (updateHash) pushHash(`#/search?q=${encodeURIComponent(query)}`);
       setNavActive('search');
       setLoading(`Searching for "${query}"…`);
       try {
-        const res = await client.search3(query);
+        const res = await client.search3(query, reqOpts);
         if (nonce !== ui.viewNonce) return;
         ui.detailSongs = res.songs;
         const empty = !res.artists.length && !res.albums.length && !res.songs.length;
@@ -3052,7 +3787,7 @@
           ${res.artists.length ? `<section class="shelf"><div class="shelf-head"><h2>Artists</h2></div><div class="artist-grid">${res.artists.map(a => artistCardHtml(a, { showAlbumCount: false })).join('')}</div></section>` : ''}`;
         if (typeof animateStage === 'function') animateStage();
       } catch (err) {
-        if (nonce !== ui.viewNonce) return;
+        if (err?.aborted || nonce !== ui.viewNonce) return;
         setError(err.message, () => showSearch(query, { updateHash: false }));
       }
     }
@@ -3078,6 +3813,7 @@
           if (!name) return;
           try {
             await client.createPlaylist(name, initialSongIds);
+            viewCache.playlists = null;
             closeModal();
             toast(`Created "${name}".`);
             await refreshSidebarPlaylists();
@@ -3101,6 +3837,7 @@
         body.querySelector('#confirm-del-pl')?.addEventListener('click', async () => {
           try {
             await client.deletePlaylist(playlistId);
+            viewCache.playlists = null;
             closeModal();
             toast('Playlist deleted.');
             await refreshSidebarPlaylists();
@@ -3129,6 +3866,7 @@
           if (btn) {
             try {
               await client.updatePlaylist(btn.dataset.pickPl, { songIdToAdd: songId });
+              viewCache.playlists = null;
               closeModal();
               toast('Added to playlist.');
               refreshSidebarPlaylists();
@@ -3382,6 +4120,7 @@
       const isEntering = ui.view !== 'settings';
       let activeTab = SETTINGS_TABS.includes(initialTab) ? initialTab : 'playback';
       ++ui.viewNonce;
+      if (typeof beginViewLoad === 'function') beginViewLoad();
       ui.view = 'settings';
       setNavActive('settings');
       if (updateHash) pushHash(`#/settings/${activeTab}`);
@@ -4050,9 +4789,24 @@
         if (currentlyStarred) await client.unstar({ id: songId });
         else await client.star({ id: songId });
         const nextVal = !currentlyStarred;
-        engine.updateTrackMetadata(songId, { starred: nextVal ? new Date().toISOString() : undefined });
+        const nextStamp = nextVal ? new Date().toISOString() : undefined;
+        engine.updateTrackMetadata(songId, { starred: nextStamp });
         for (const s of ui.detailSongs) {
-          if (s.id === songId) s.starred = nextVal ? new Date().toISOString() : undefined;
+          if (s.id === songId) s.starred = nextStamp;
+        }
+        if (typeof viewCache !== 'undefined' && viewCache) {
+          if (viewCache.songs?.songs) {
+            for (const s of viewCache.songs.songs) {
+              if (s.id === songId) s.starred = nextStamp;
+            }
+          }
+          if (viewCache.songsInFlight?.songs) {
+            for (const s of viewCache.songsInFlight.songs) {
+              if (s.id === songId) s.starred = nextStamp;
+            }
+          }
+          viewCache.favorites = null;
+          viewCache.albums.delete('starred');
         }
         doc.querySelectorAll(`[data-toggle-star="${CSS.escape(songId)}"]`).forEach(btn => {
           btn.setAttribute('aria-pressed', String(nextVal));
@@ -4079,6 +4833,18 @@
         for (const s of ui.detailSongs) {
           if (s.id === songId) s.userRating = next;
         }
+        if (typeof viewCache !== 'undefined' && viewCache) {
+          if (viewCache.songs?.songs) {
+            for (const s of viewCache.songs.songs) {
+              if (s.id === songId) s.userRating = next;
+            }
+          }
+          if (viewCache.songsInFlight?.songs) {
+            for (const s of viewCache.songsInFlight.songs) {
+              if (s.id === songId) s.userRating = next;
+            }
+          }
+        }
         doc.querySelectorAll(`.track-row[data-song-id="${CSS.escape(songId)}"] .star-rating`).forEach(box => {
           box.innerHTML = renderStarButtons(songId, next);
         });
@@ -4100,6 +4866,7 @@
     }
 
     function signOutUser() {
+      if (typeof clearViewCache === 'function') clearViewCache();
       if (manage) manage.destroy();
       manage = null;
       if (capabilities) capabilities.reset();
@@ -4430,17 +5197,21 @@
 
       const playDetail = ev.target.closest('[data-play-detail]');
       if (playDetail && ui.detailSongs.length) {
-        playTracksWithUndo(ui.detailSongs, Number(playDetail.dataset.playDetail) || 0);
+        const startIdx = Number(playDetail.dataset.playDetail) || 0;
+        const queueSlice = ui.detailSongs.length > SONGS_QUEUE_CAP ? ui.detailSongs.slice(0, SONGS_QUEUE_CAP) : ui.detailSongs;
+        playTracksWithUndo(queueSlice, Math.min(startIdx, queueSlice.length - 1));
         return;
       }
       if (ev.target.closest('[data-shuffle-detail]') && ui.detailSongs.length) {
         const order = root.OctoPlayerEngine.shuffledOrder(ui.detailSongs.length, -1);
-        playTracksWithUndo(order.map(i => ui.detailSongs[i]), 0);
+        const picked = (order.length > SONGS_QUEUE_CAP ? order.slice(0, SONGS_QUEUE_CAP) : order).map(i => ui.detailSongs[i]);
+        playTracksWithUndo(picked, 0);
         return;
       }
       if (ev.target.closest('[data-enqueue-detail]') && ui.detailSongs.length) {
-        engine.enqueue(ui.detailSongs);
-        toast(`Added ${ui.detailSongs.length} tracks to queue.`);
+        const slice = ui.detailSongs.length > SONGS_QUEUE_CAP ? ui.detailSongs.slice(0, SONGS_QUEUE_CAP) : ui.detailSongs;
+        engine.enqueue(slice);
+        toast(`Added ${slice.length} tracks to queue.`);
         return;
       }
       const shareDetail = ev.target.closest('[data-share-detail]');
@@ -4505,6 +5276,9 @@
             engine.playNext(song);
             engine.next(false);
           }
+        } else if (ui.detailSongs.length > SONGS_QUEUE_CAP) {
+          const start = Math.max(0, Math.min(idx - 50, ui.detailSongs.length - SONGS_QUEUE_CAP));
+          playTracksWithUndo(ui.detailSongs.slice(start, start + SONGS_QUEUE_CAP), idx - start);
         } else {
           playTracksWithUndo(ui.detailSongs, idx);
         }
@@ -4966,6 +5740,7 @@
     fmtTime,
     fmtTotalDuration,
     fmtCompactDuration,
+    parseCreatedTimestamp,
     sortClassicSongs,
     sortClassicArtists,
     greetingForHour,

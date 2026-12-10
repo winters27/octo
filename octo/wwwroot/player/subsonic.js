@@ -531,25 +531,25 @@
         call('getUser', username ? { username } : {}, null, opts).then(e => e.user || null),
       getOpenSubsonicExtensions: (opts = {}) =>
         call('getOpenSubsonicExtensions', {}, null, opts).then(e => e.openSubsonicExtensions || []),
-      getAlbumList2: (type = 'newest', size = 24, offset = 0) =>
-        call('getAlbumList2', { type, size, offset }).then(e => e.albumList2?.album || []),
-      getArtists: () =>
-        call('getArtists').then(e => {
+      getAlbumList2: (type = 'newest', size = 24, offset = 0, opts = {}) =>
+        call('getAlbumList2', { type, size, offset }, null, opts).then(e => e.albumList2?.album || []),
+      getArtists: (opts = {}) =>
+        call('getArtists', {}, null, opts).then(e => {
           const indexes = e.artists?.index || [];
           return indexes.flatMap(idx => idx.artist || []);
         }),
-      getArtist: id => call('getArtist', { id }).then(e => e.artist || null),
-      getAlbum: id => call('getAlbum', { id }).then(e => e.album || null),
-      getSong: id => call('getSong', { id }).then(e => e.song || null),
-      getPlaylists: () => call('getPlaylists').then(e => e.playlists?.playlist || []),
-      getPlaylist: id => call('getPlaylist', { id }).then(e => e.playlist || null),
+      getArtist: (id, opts = {}) => call('getArtist', { id }, null, opts).then(e => e.artist || null),
+      getAlbum: (id, opts = {}) => call('getAlbum', { id }, null, opts).then(e => e.album || null),
+      getSong: (id, opts = {}) => call('getSong', { id }, null, opts).then(e => e.song || null),
+      getPlaylists: (opts = {}) => call('getPlaylists', {}, null, opts).then(e => e.playlists?.playlist || []),
+      getPlaylist: (id, opts = {}) => call('getPlaylist', { id }, null, opts).then(e => e.playlist || null),
       createPlaylist: (name, songIds = []) =>
         call('createPlaylist', { name, songId: songIds }).then(e => e.playlist || null),
       updatePlaylist: (playlistId, opts = {}) =>
         call('updatePlaylist', { playlistId, ...opts }),
       deletePlaylist: id => call('deletePlaylist', { id }),
-      getStarred2: () =>
-        call('getStarred2').then(e => ({
+      getStarred2: (opts = {}) =>
+        call('getStarred2', {}, null, opts).then(e => ({
           artists: e.starred2?.artist || [],
           albums: e.starred2?.album || [],
           songs: e.starred2?.song || [],
@@ -557,23 +557,23 @@
       star: ({ id, albumId, artistId } = {}) => call('star', { id, albumId, artistId }),
       unstar: ({ id, albumId, artistId } = {}) => call('unstar', { id, albumId, artistId }),
       setRating: (id, rating) => call('setRating', { id, rating }),
-      search3: (query, { artistCount = 8, albumCount = 12, songCount = 24, songOffset = 0 } = {}) =>
+      search3: (query, { artistCount = 8, albumCount = 12, songCount = 24, songOffset = 0, signal = null, timeoutMs = 0 } = {}) =>
         call('search3', {
           query: query === '' || query === undefined || query === null ? '""' : query,
           artistCount,
           albumCount,
           songCount,
           ...(songOffset > 0 ? { songOffset } : {}),
-        }).then(e => ({
+        }, null, { signal, timeoutMs }).then(e => ({
           artists: e.searchResult3?.artist || [],
           albums: e.searchResult3?.album || [],
           songs: e.searchResult3?.song || [],
         })),
-      getGenres: () => call('getGenres').then(e => e.genres?.genre || []),
-      getSongsByGenre: (genre, count = 50, offset = 0) =>
-        call('getSongsByGenre', { genre, count, offset }).then(e => e.songsByGenre?.song || []),
-      getRandomSongs: (size = 40) =>
-        call('getRandomSongs', { size }).then(e => e.randomSongs?.song || []),
+      getGenres: (opts = {}) => call('getGenres', {}, null, opts).then(e => e.genres?.genre || []),
+      getSongsByGenre: (genre, count = 50, offset = 0, opts = {}) =>
+        call('getSongsByGenre', { genre, count, offset }, null, opts).then(e => e.songsByGenre?.song || []),
+      getRandomSongs: (size = 50, opts = {}) =>
+        call('getRandomSongs', { size }, null, opts).then(e => e.randomSongs?.song || []),
       getSimilarSongs2: (id, count = 20) =>
         call('getSimilarSongs2', { id, count, octoMix: 'client' }).then(e => e.similarSongs2?.song || []),
       getLyricsBySongId: id =>
@@ -601,8 +601,8 @@
           expires: expiresMs || undefined,
           downloadable: typeof downloadable === 'boolean' ? (downloadable ? 'true' : 'false') : undefined,
         }).then(e => (e.shares?.share || [])[0] || null),
-      getInternetRadioStations: () =>
-        call('getInternetRadioStations').then(e => e.internetRadioStations?.internetRadioStation || []),
+      getInternetRadioStations: (opts = {}) =>
+        call('getInternetRadioStations', {}, null, opts).then(e => e.internetRadioStations?.internetRadioStation || []),
     };
   }
 

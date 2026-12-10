@@ -918,6 +918,33 @@ test('classic library sort helpers order songs and artists cleanly with missing 
   assert.deepEqual(App.sortClassicArtists(sampleArtists, 'starred').map(a => a.id), ['a2']);
 });
 
+test('parseCreatedTimestamp normalizes nanosecond ISO timestamps and sortClassicSongs breaks created ties by album, disc, track, and title', () => {
+  assert.equal(
+    App.parseCreatedTimestamp('2026-11-22T04:06:25.307227235Z'),
+    Date.parse('2026-11-22T04:06:25.307Z'),
+  );
+  assert.equal(
+    App.parseCreatedTimestamp('2026-11-22T04:06:25.307227235+02:00'),
+    Date.parse('2026-11-22T04:06:25.307+02:00'),
+  );
+  assert.equal(Number.isNaN(App.parseCreatedTimestamp('')), true);
+
+  const sameInstant = '2026-11-22T04:06:25.307227235Z';
+  const songs = [
+    { id: 'd2-t1', title: 'Disc Two Opener', album: 'Alpha', discNumber: 2, track: 1, created: sameInstant },
+    { id: 'd1-t2', title: 'Second Track', album: 'Alpha', discNumber: 1, track: 2, created: sameInstant },
+    { id: 'd1-t1', title: 'First Track', album: 'Alpha', discNumber: 1, track: 1, created: sameInstant },
+    { id: 'beta-t1', title: 'Beta Track', album: 'Beta', discNumber: 1, track: 1, created: sameInstant },
+    { id: 'newest', title: 'Latest Single', album: 'Zeta', discNumber: 1, track: 1, created: '2026-11-22T04:06:25.900123456Z' },
+    { id: 'missing', title: 'No Date', album: 'AAA', discNumber: 1, track: 1, created: '' },
+  ];
+  assert.deepEqual(
+    App.sortClassicSongs(songs, 'created', 'desc').map(s => s.id),
+    ['newest', 'd1-t1', 'd1-t2', 'd2-t1', 'beta-t1', 'missing'],
+  );
+  assert.match(appSrc, /decoding="async"/);
+});
+
 test('Octo desktop glass dock and full player alignment: face-value scrubber, clean Play, volume row, and centered toggle', () => {
   assert.match(playerCss, /--dock-h:\s*86px/);
   assert.match(playerCss, /--dock-w:\s*1000px/);

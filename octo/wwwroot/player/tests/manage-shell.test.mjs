@@ -504,17 +504,63 @@ test('Songs and Wanted show in Navidrome mode; Needs attention and Trash stay Oc
   tools.manage.destroy();
 });
 
-test('classic showSongs loads paged songs, filters inline, loads more with songOffset, and falls back on error', async () => {
+test('classic showSongs paginates 500-song search3 pages, deduplicates IDs, defaults to Recently added DESC, windows rows, and falls back on error', async () => {
   const searchCalls = [];
   let randomCalls = 0;
   let shouldFailSearch = false;
-  const makeSongs = (start, count) => Array.from({ length: count }, (_, idx) => ({
-    id: `s-${start + idx}`,
-    title: idx === 0 && start === 0 ? 'Paranoid Android' : `Track ${start + idx}`,
-    artist: idx === 0 && start === 0 ? 'Radiohead' : 'Artist',
-    album: 'OK Computer',
+  const page0 = Array.from({ length: 500 }, (_, idx) => ({
+    id: `s-${idx}`,
+    title: idx === 10 ? 'Paranoid Android' : `Old Track ${idx}`,
+    artist: idx === 10 ? 'Radiohead' : 'Archive Artist',
+    album: 'Old Album',
+    discNumber: 1,
+    track: idx + 1,
     duration: 240,
+    created: '2025-01-01T00:00:00.000000000Z',
   }));
+  const page1 = [
+    ...page0.slice(495, 500),
+    {
+      id: 's-tie-2',
+      title: 'Tie Track Two',
+      artist: 'Tie Artist',
+      album: 'Fresh LP',
+      discNumber: 1,
+      track: 2,
+      duration: 200,
+      created: '2026-11-20T12:00:00.123456789Z',
+    },
+    {
+      id: 's-tie-1',
+      title: 'Tie Track One',
+      artist: 'Tie Artist',
+      album: 'Fresh LP',
+      discNumber: 1,
+      track: 1,
+      duration: 200,
+      created: '2026-11-20T12:00:00.123456789Z',
+    },
+    {
+      id: 's-newest',
+      title: 'Brand New Arrival',
+      artist: 'New Artist',
+      album: 'Latest Drop',
+      discNumber: 1,
+      track: 1,
+      duration: 180,
+      created: '2026-11-22T04:06:25.307227235Z',
+    },
+    ...Array.from({ length: 112 }, (_, idx) => ({
+      id: `s-p2-${idx}`,
+      title: `Page Two Track ${idx}`,
+      artist: 'Later Artist',
+      album: 'Later Album',
+      discNumber: 1,
+      track: idx + 1,
+      duration: 240,
+      created: '2025-06-01T00:00:00.000000000Z',
+    })),
+  ];
 
   const makeEl = () => {
     const listeners = new Map();
@@ -522,7 +568,11 @@ test('classic showSongs loads paged songs, filters inline, loads more with songO
       innerHTML: '',
       textContent: '',
       value: '',
+      hidden: false,
       disabled: false,
+      title: '',
+      attrs: {},
+      setAttribute(k, v) { this.attrs[k] = String(v); },
       addEventListener: (ev, fn) => listeners.set(ev, fn),
       emit: (ev, arg = {}) => listeners.get(ev)?.(arg),
     };
@@ -545,11 +595,32 @@ test('classic showSongs loads paged songs, filters inline, loads more with songO
     ['songs-table', makeEl()],
     ['songs-load-more', makeEl()],
     ['songs-filter-input', makeEl()],
+    ['songs-sort-dir', makeEl()],
+    ['songs-loading-status', makeEl()],
   ]);
   const ui = { viewNonce: 0, view: '', detailSongs: [] };
+  const viewCache = {
+    home: null,
+    songs: null,
+    albums: new Map(),
+    artists: null,
+    playlists: null,
+    favorites: null,
+    songsInFlight: null,
+    homePrewarmTimer: null,
+  };
+  const App = loadApp();
   const scope = {
-    SONGS_PAGE_SIZE: 200,
+    SONGS_PAGE_SIZE: 500,
+    SONGS_MAX_CATALOG: 50000,
+    SONGS_RENDER_STEP: 150,
+    CACHE_TTL: { songs: 180000 },
+    AbortController,
     ui,
+    viewCache,
+    esc: s => String(s ?? ''),
+    sortClassicSongs: App.sortClassicSongs,
+    fmtCompactDuration: App.fmtCompactDuration,
     manageTakesRoute: () => false,
     pushHash: () => {},
     setNavActive: () => {},
@@ -562,33 +633,54 @@ test('classic showSongs loads paged songs, filters inline, loads more with songO
     stateCard: title => `<div class="state-card">${title}</div>`,
     $: id => els.get(id) || null,
     client: {
+      isSignedIn: () => true,
       search3: async (q, opts) => {
         searchCalls.push({ q, opts });
         if (shouldFailSearch) throw new Error('search3 unavailable');
-        if (opts.songOffset === 0) return { songs: makeSongs(0, 200), albums: [], artists: [] };
-        return { songs: makeSongs(200, 15), albums: [], artists: [] };
+        if (opts.songOffset === 0) return { songs: page0, albums: [], artists: [] };
+        if (opts.songOffset === 500) return { songs: page1, albums: [], artists: [] };
+        return { songs: [], albums: [], artists: [] };
       },
       getRandomSongs: async n => {
         randomCalls += 1;
-        return makeSongs(0, Math.min(n, 3));
+        return page0.slice(0, Math.min(n, 3));
       },
     },
   };
 
-  const { showSongs } = runApp(['showSongs'], scope);
+  const { showSongs } = runApp(['beginViewLoad', 'loadClassicSongsCatalog', 'showSongs'], scope);
   await showSongs({ updateHash: true });
-  assert.equal(searchCalls.length, 1);
+  assert.ok(searchCalls.length >= 2);
   assert.equal(searchCalls[0].q, '');
-  assert.deepEqual({ ...searchCalls[0].opts }, { artistCount: 0, albumCount: 0, songCount: 200, songOffset: 0 });
-  assert.equal(ui.detailSongs.length, 200);
-  assert.equal(els.get('songs-count').textContent, '200+ songs · 13h 20m');
-  assert.match(els.get('songs-load-more').innerHTML, /btn-load-more-songs/);
-  assert.match(els.get('songs-table').innerHTML, /data-thumb="true"/);
+  assert.equal(searchCalls[0].opts.songCount, 500);
+  assert.equal(searchCalls[0].opts.songOffset, 0);
+  assert.ok(searchCalls.some(c => c.opts.songOffset === 500));
+  assert.equal(ui.songsSort, 'created');
+  assert.equal(ui.songsDir, 'desc');
+  assert.equal(ui.detailSongs.length, 615);
+  assert.equal(ui.detailSongs[0].id, 's-newest');
+  assert.equal(ui.detailSongs[1].id, 's-tie-1');
+  assert.equal(ui.detailSongs[2].id, 's-tie-2');
+  assert.equal(els.get('songs-sort-dir').hidden, false);
+  assert.equal(els.get('songs-sort-dir').title, 'Newest first (click to reverse)');
+  assert.match(els.get('songs-sort-dir').innerHTML, /pi-chev-down/);
+  assert.match(els.get('songs-count').textContent, /^615 songs · /);
+  assert.match(els.get('songs-table').innerHTML, /data-idx="0"/);
+  assert.match(els.get('songs-table').innerHTML, /data-idx="149"/);
+  assert.doesNotMatch(els.get('songs-table').innerHTML, /data-idx="150"/);
+  assert.match(els.get('songs-load-more').innerHTML, /Show more songs \(150 of 615\)/);
+
+  const callsAfterCold = searchCalls.length;
+  els.get('songs-load-more').emit('click', { target: { closest: sel => (sel === '#btn-load-more-songs' ? {} : null) } });
+  assert.equal(searchCalls.length, callsAfterCold);
+  assert.match(els.get('songs-table').innerHTML, /data-idx="299"/);
+  assert.doesNotMatch(els.get('songs-table').innerHTML, /data-idx="300"/);
+  assert.match(els.get('songs-load-more').innerHTML, /Show more songs \(300 of 615\)/);
 
   els.get('songs-filter-input').value = 'radiohead';
   els.get('songs-filter-input').emit('input');
   assert.equal(ui.detailSongs.length, 1);
-  assert.equal(els.get('songs-count').textContent, '1 of 200+ songs · 4m');
+  assert.equal(els.get('songs-count').textContent, '1 of 615 songs · 4m');
   assert.equal(playDetailBtn.disabled, false);
   assert.equal(shuffleDetailBtn.disabled, false);
 
@@ -600,19 +692,15 @@ test('classic showSongs loads paged songs, filters inline, loads more with songO
 
   els.get('songs-filter-input').value = '';
   els.get('songs-filter-input').emit('input');
-  assert.equal(ui.detailSongs.length, 200);
+  assert.equal(ui.detailSongs.length, 615);
   assert.equal(playDetailBtn.disabled, false);
   assert.equal(shuffleDetailBtn.disabled, false);
 
-  await els.get('songs-load-more').emit('click', { target: { closest: sel => (sel === '#btn-load-more-songs' ? {} : null) } });
-  assert.equal(searchCalls.length, 2);
-  assert.equal(searchCalls[1].opts.songOffset, 200);
-  assert.equal(ui.detailSongs.length, 215);
-  assert.equal(els.get('songs-count').textContent, '215 songs · 14h 20m');
-  assert.equal(els.get('songs-load-more').innerHTML, '');
+  await showSongs({ updateHash: false });
+  assert.equal(searchCalls.length, callsAfterCold);
 
   shouldFailSearch = true;
-  await showSongs({ updateHash: false });
+  await showSongs({ updateHash: false, forceRefresh: true });
   assert.equal(randomCalls, 1);
   assert.equal(ui.detailSongs.length, 3);
 });
@@ -900,9 +988,9 @@ test('classic Songs controls sort, filter by favorites and genre, clear filters,
     },
   };
 
-  const { showSongs } = runApp(['showSongs'], scope);
+  const { showSongs } = runApp(['loadClassicSongsCatalog', 'showSongs'], scope);
   await showSongs({ updateHash: false });
-  assert.deepEqual(ui.detailSongs.map(s => s.id), ['s1', 's2', 's3']);
+  assert.deepEqual(plain(ui.detailSongs.map(s => s.id)), ['s1', 's2', 's3']);
   assert.equal(els.get('songs-count').textContent, '3 songs · 10m');
   assert.equal(els.get('songs-sort-dir').hidden, true);
   assert.equal(els.get('songs-genre-select').hidden, false);
@@ -911,17 +999,21 @@ test('classic Songs controls sort, filter by favorites and genre, clear filters,
 
   els.get('songs-sort-select').value = 'title';
   els.get('songs-sort-select').emit('change');
-  assert.deepEqual(ui.detailSongs.map(s => s.id), ['s2', 's3', 's1']);
+  assert.deepEqual(plain(ui.detailSongs.map(s => s.id)), ['s2', 's3', 's1']);
   assert.equal(els.get('songs-sort-dir').hidden, false);
 
   els.get('songs-sort-dir').emit('click');
-  assert.deepEqual(ui.detailSongs.map(s => s.id), ['s1', 's3', 's2']);
+  assert.deepEqual(plain(ui.detailSongs.map(s => s.id)), ['s1', 's3', 's2']);
+
+  els.get('songs-col-head').emit('click', { target: { closest: () => ({ dataset: { songsCol: 'default' } }) } });
+  assert.equal(ui.songsSort, 'created');
+  assert.equal(ui.songsDir, 'desc');
 
   els.get('songs-col-head').emit('click', { target: { closest: () => ({ dataset: { songsCol: 'playCount' } }) } });
-  assert.deepEqual(ui.detailSongs.map(s => s.id), ['s2', 's3', 's1']);
+  assert.deepEqual(plain(ui.detailSongs.map(s => s.id)), ['s2', 's3', 's1']);
 
   els.get('songs-fav-only').emit('click');
-  assert.deepEqual(ui.detailSongs.map(s => s.id), ['s3', 's1']);
+  assert.deepEqual(plain(ui.detailSongs.map(s => s.id)), ['s3', 's1']);
   assert.equal(els.get('songs-clear-filters').hidden, false);
   assert.equal(els.get('songs-count').textContent, '2 of 3 songs · 5m');
 
@@ -1037,4 +1129,134 @@ test('classic Artists and Albums support sorting and live inline filtering witho
   assert.equal(albumFetches, 1);
   assert.equal(albumEls.get('albums-count').textContent, '1 of 2 albums');
   assert.match(albumEls.get('albums-grid-host').innerHTML, /Kind of Blue/);
+});
+
+test('SWR view cache serves Home immediately across Home -> Settings -> Home, revalidates after TTL, shares in-flight songs walk, and clears on signOutUser', async () => {
+  let albumCalls = 0;
+  let loadingCalls = 0;
+  let animateCalls = 0;
+  let newestVersion = 1;
+  const stage = { innerHTML: '' };
+  const ui = { viewNonce: 0, view: '', userProfile: null, profilePromise: null, viewAbort: null, songsObserver: null };
+  const viewCache = {
+    home: null,
+    songs: null,
+    albums: new Map([['newest', { items: [{ id: 'al-1' }], hasMore: false, ts: Date.now() }]]),
+    artists: { items: [{ id: 'ar-1' }], ts: Date.now() },
+    playlists: { items: [{ id: 'pl-1' }], ts: Date.now() },
+    favorites: { data: { songs: [], albums: [], artists: [] }, ts: Date.now() },
+    songsInFlight: null,
+    homePrewarmTimer: null,
+  };
+
+  let signedIn = true;
+  let releasePage0;
+  const searchCalls = [];
+  const scope = {
+    SONGS_PAGE_SIZE: 500,
+    SONGS_MAX_CATALOG: 50000,
+    CACHE_TTL: { home: 45000, songs: 180000, albums: 60000, artists: 120000, playlists: 60000, favorites: 60000 },
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    ui,
+    viewCache,
+    manage: null,
+    capabilities: { reset() {}, current: () => ({ state: 'ok', octoMode: true }) },
+    lastLiveSig: '',
+    liveChannel: null,
+    faviconState: { lastUrl: null, seq: 0 },
+    doc: {},
+    window: { localStorage: null },
+    esc: s => String(s ?? ''),
+    greetingForHour: () => 'Good afternoon',
+    artImgTag: id => `<img data-art="${id}" />`,
+    albumCardHtml: a => `<article data-album="${a.id}">${a.name}</article>`,
+    stateCard: title => `<div class="state-card">${title}</div>`,
+    pushHash: () => {},
+    setNavActive: () => {},
+    setLoading: () => { loadingCalls += 1; },
+    setError: () => {},
+    syncUpgradePromo: () => {},
+    animateStage: () => { animateCalls += 1; },
+    publishLiveState: () => {},
+    updateDynamicFavicon: () => {},
+    syncBufferingVisual: () => {},
+    isSubsonicAuthError: () => false,
+    showAuthScreen: () => {},
+    engine: { clearQueue() {} },
+    $: id => (id === 'main-stage' ? stage : null),
+    client: {
+      isSignedIn: () => signedIn,
+      getSession: () => ({ username: 'brandon' }),
+      signOut: () => { signedIn = false; },
+      getAlbumList2: async type => {
+        albumCalls += 1;
+        if (type === 'newest') return [{ id: `new-${newestVersion}`, name: `Newest ${newestVersion}`, artist: 'Artist' }];
+        return [];
+      },
+      search3: async (q, opts) => {
+        searchCalls.push(opts);
+        if (opts.songOffset === 0) {
+          await new Promise(resolve => { releasePage0 = resolve; });
+          return { songs: [{ id: 's-1', title: 'One' }], albums: [], artists: [] };
+        }
+        return { songs: [], albums: [], artists: [] };
+      },
+      getRandomSongs: async () => [],
+    },
+  };
+
+  const { beginViewLoad, clearViewCache, loadClassicSongsCatalog, showHome, signOutUser } = runApp(
+    ['beginViewLoad', 'clearViewCache', 'loadClassicSongsCatalog', 'showHome', 'signOutUser'],
+    scope,
+  );
+
+  await showHome({ updateHash: false });
+  assert.equal(albumCalls, 3);
+  assert.equal(loadingCalls, 1);
+  assert.equal(animateCalls, 1);
+  assert.ok(viewCache.home);
+  assert.match(stage.innerHTML, /Newest 1/);
+
+  const homeSignal = ui.viewAbort.signal;
+  beginViewLoad();
+  assert.equal(homeSignal.aborted, true);
+  ui.view = 'settings';
+
+  await showHome({ updateHash: false });
+  assert.equal(albumCalls, 3);
+  assert.equal(loadingCalls, 1);
+  assert.equal(animateCalls, 2);
+  assert.match(stage.innerHTML, /Newest 1/);
+
+  viewCache.home.ts = Date.now() - 60000;
+  newestVersion = 2;
+  await showHome({ updateHash: false });
+  assert.equal(loadingCalls, 1);
+  assert.equal(animateCalls, 3);
+  await settle();
+  assert.equal(albumCalls, 6);
+  assert.equal(animateCalls, 3);
+  assert.match(stage.innerHTML, /Newest 2/);
+
+  const bgWalk = loadClassicSongsCatalog({ concurrency: 1 });
+  const fgCtl = new AbortController();
+  const fgWalk = loadClassicSongsCatalog({ concurrency: 2, signal: fgCtl.signal });
+  assert.equal(searchCalls.length, 1);
+  releasePage0();
+  const [bgRes, fgRes] = await Promise.all([bgWalk, fgWalk]);
+  assert.equal(bgRes.songs.length, 1);
+  assert.equal(fgRes.songs.length, 1);
+  assert.equal(searchCalls.length, 1);
+  assert.ok(viewCache.songs);
+
+  signOutUser();
+  assert.equal(viewCache.home, null);
+  assert.equal(viewCache.songs, null);
+  assert.equal(viewCache.albums.size, 0);
+  assert.equal(viewCache.artists, null);
+  assert.equal(viewCache.playlists, null);
+  assert.equal(viewCache.favorites, null);
+  assert.equal(signedIn, false);
 });

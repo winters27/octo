@@ -120,6 +120,9 @@ test('normalizeListState keeps known parts and fills defaults per kind', () => {
   deepEqual(plain(s.cols), ['title', 'artist'], 'admin-only and unknown columns are dropped');
   assert.equal(Core.normalizeListState({}, 'album', false).view, 'grid');
   assert.equal(Core.normalizeListState({}, 'song', false).view, 'table');
+  assert.equal(Core.SORTS.song[0].value, '-added');
+  assert.equal(Core.SORTS.song[0].label, 'Recently added');
+  assert.equal(Core.normalizeListState({}, 'song', false).sort, '-added');
   const admin = Core.normalizeListState({ cols: ['path'], chips: ['missing'] }, 'song', true);
   deepEqual(plain(admin.cols), ['title', 'path']);
   deepEqual(plain(admin.chips), ['missing']);

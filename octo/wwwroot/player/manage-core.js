@@ -329,10 +329,10 @@
 
   const SORTS = {
     song: [
+      { value: '-added', label: 'Recently added' },
       { value: 'title', label: 'Title' },
       { value: 'artist,album,disc,track', label: 'Artist' },
       { value: 'album,disc,track', label: 'Album' },
-      { value: '-added', label: 'Recently added' },
       { value: '-year,album', label: 'Newest release' },
       { value: '-playcount', label: 'Most played' },
       { value: '-lastplayed', label: 'Recently played' },
