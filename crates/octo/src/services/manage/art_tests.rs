@@ -728,18 +728,25 @@ mod family_covers {
 }
 
 mod closed_root {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
+    use std::time::Duration;
 
     use octo_core::settings::{AppSettings, ServerMode};
     use octo_gate_ticket::Guarded;
     use octo_library::LibPath;
+    use octo_media::tags::TagFile;
     use octo_store::Store;
     use rusqlite::params;
     use tempfile::TempDir;
     use tokio::sync::Semaphore;
+    use tokio_util::sync::CancellationToken;
 
     use crate::app::{AppState, TestServices};
+    use crate::services::gate::file_lock::{file_locks, streams};
+    use crate::services::gate::gated_fs::{FileStat, MusicEvent, MusicReports, WriteHooks};
+    use crate::services::gate::tag_commit::{CopyCheck, ReadSeek, RealFreeSpace, RetagDoor, TagCommitEnv};
+    use crate::services::gate::tag_journal::FileTagJournal;
     use crate::services::gate::test_kit::ScriptedChecker;
     use crate::services::gate::{Target, TargetChecker};
     use crate::services::manage::image_in::Picture;
@@ -1088,5 +1095,104 @@ mod closed_root {
         let view = rig.service.engine.view(&run).await.expect("view");
         assert_eq!((view.state.as_str(), view.waiting), (run_state::CANCELLED, None));
         assert_eq!(rig.song("one"), flac(), "the stopped run never wrote the song");
+    }
+
+    struct Quiet;
+
+    impl MusicReports for Quiet {
+        fn report(&self, _event: MusicEvent) {}
+    }
+
+    struct AnyAudio;
+
+    impl CopyCheck for AnyAudio {
+        fn same_audio(
+            &self,
+            _original: &mut dyn ReadSeek,
+            _copy: &mut dyn ReadSeek,
+            _path: &Path,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct BusyLibrary;
+
+    impl RetagDoor for BusyLibrary {
+        fn links_of(&self, _path: &Path, _dev: u64, _ino: u64) -> Vec<PathBuf> {
+            Vec::new()
+        }
+
+        fn mark(&self, _path: &Path, _stat: &FileStat) {}
+
+        fn retagged(&self, _paths: &[PathBuf], _before: &FileStat) -> Result<(), String> {
+            Err("the library's store is busy".to_string())
+        }
+    }
+
+    impl Rig {
+        fn library_busy(&self) {
+            let data = self._dir.path().join("tag-data");
+            std::fs::create_dir_all(&data).expect("the tag journal folder");
+            self.state.placement_gate.set_write_hooks(WriteHooks {
+                sink: Arc::new(Quiet),
+                tags: Some(Arc::new(TagCommitEnv {
+                    journal: Arc::new(FileTagJournal::open(&data).expect("the tag journal")),
+                    locks: file_locks(),
+                    streams: streams(),
+                    check: Arc::new(AnyAudio),
+                    space: Arc::new(RealFreeSpace),
+                    door: Some(Arc::new(BusyLibrary)),
+                    stream_wait: Duration::from_secs(10),
+                    cancel: CancellationToken::new(),
+                })),
+            });
+        }
+
+        async fn until_ended(&self, run: &str) -> String {
+            loop {
+                let state = self.state_of(run).await;
+                if state != run_state::QUEUED && state != run_state::RUNNING {
+                    return state;
+                }
+                self.next_change().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cover_saved_while_the_library_was_busy_ends_done_and_puts_back() {
+        let rig = Rig::new(&["one"]).await;
+        rig.library_busy();
+        rig.open();
+        let song = rig.music.join("Album").join("one.flac");
+        let first = rig.cover("one").await;
+        assert_eq!(rig.until_ended(&first).await, run_state::DONE);
+        let view = rig.service.engine.view(&first).await.expect("view");
+        assert_eq!(
+            (view.changed, view.failed_count),
+            (1, 0),
+            "a cover saved before the library took it counts as changed"
+        );
+        assert_eq!(
+            TagFile::open(&song).expect("reads").pictures().len(),
+            1,
+            "the file holds the cover"
+        );
+        let undo = rig
+            .service
+            .undo_art("owner", &first)
+            .await
+            .expect("a put back starts");
+        assert_eq!(rig.until_ended(&undo).await, run_state::DONE);
+        assert_eq!(
+            rig.undone_by(&first).await,
+            Some(undo),
+            "the cover run is put back"
+        );
+        assert!(
+            TagFile::open(&song).expect("reads").pictures().is_empty(),
+            "the song holds the pictures it had before: none"
+        );
     }
 }

@@ -10,9 +10,7 @@ use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
 
 use super::file_lock::{FileKey, FileLocks, StreamRegistry};
-use super::gated_fs::{
-    self, FileId, FileOps, FileStat, GateAccess, OpError, OsErrno, PassSet, WriteHooks,
-};
+use super::gated_fs::{self, FileId, FileOps, FileStat, GateAccess, OpError, OsErrno, PassSet, WriteHooks};
 use super::music_file_tests::{Recorder, music_only_passes, passes_with};
 use super::tag_commit::{
     CommitError, Committed, CopyCheck, FreeSpace, GatedTagCommitter, ReadSeek, Recovered, RetagDoor,
@@ -554,7 +552,10 @@ fn unchanged_edits_of_formats_with_no_region_tier_write_nothing() {
             "{format}: an edit that changes nothing is unchanged"
         );
         assert_eq!(std::fs::read(&song).expect("read"), before, "{format}");
-        assert!(r.door.retagged.lock().is_empty(), "{format}: no retag is reported");
+        assert!(
+            r.door.retagged.lock().is_empty(),
+            "{format}: no retag is reported"
+        );
         assert!(r.door.marks.lock().is_empty(), "{format}: no write is marked");
         assert!(
             r.journal.open_intents().expect("intents").is_empty(),
@@ -593,7 +594,11 @@ fn an_unchanged_edit_of_a_file_linked_outside_the_libraries_writes_nothing() {
     assert!(r.door.marks.lock().is_empty(), "no write is marked");
     assert!(r.door.retagged.lock().is_empty(), "no retag is reported");
     let after = std::fs::metadata(&flac).expect("stat");
-    assert_eq!(after.modified().expect("mtime"), long_ago, "no byte of the file is written");
+    assert_eq!(
+        after.modified().expect("mtime"),
+        long_ago,
+        "no byte of the file is written"
+    );
     assert_eq!(after.ino(), ino, "the same inode");
     assert_eq!(
         std::fs::metadata(&outside).expect("stat").ino(),
@@ -1239,6 +1244,52 @@ impl FileOps for RefusesOwner {
     }
 }
 
+struct RefusesWrites {
+    owner: bool,
+    open: AtomicBool,
+}
+
+impl FileOps for RefusesWrites {
+    fn set_owner_of(&self, file: &std::fs::File, uid: u32, gid: u32) -> Result<(), OpError> {
+        if self.owner {
+            return Err(OpError::from_errno(OsErrno::Perm));
+        }
+        gated_fs::RealFileOps.set_owner_of(file, uid, gid)
+    }
+
+    fn open_at(
+        &self,
+        path: gated_fs::OpPath<'_>,
+        mode: gated_fs::OpenMode,
+    ) -> Result<std::fs::File, OpError> {
+        if mode == gated_fs::OpenMode::ReadWrite && self.open.load(Ordering::SeqCst) {
+            return Err(OpError::from_errno(OsErrno::Acces));
+        }
+        gated_fs::RealFileOps.open_at(path, mode)
+    }
+}
+
+fn no_intent_and_no_backup(r: &Rig) {
+    assert!(
+        r.journal.open_intents().expect("intents").is_empty(),
+        "no intent is left open"
+    );
+    let left: Vec<PathBuf> = std::fs::read_dir(r.journal.backup_dir())
+        .expect("the backup folder")
+        .flat_map(|run| {
+            std::fs::read_dir(run.expect("a run folder").path())
+                .into_iter()
+                .flatten()
+        })
+        .map(|entry| entry.expect("an entry").path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext == "region" || ext == "orig")
+        })
+        .collect();
+    assert!(left.is_empty(), "no backup is left: {left:?}");
+}
+
 #[test]
 fn a_save_that_cannot_keep_the_owner_writes_in_place_and_never_renames() {
     let mut r = rig();
@@ -1266,6 +1317,122 @@ fn a_save_that_cannot_keep_the_owner_writes_in_place_and_never_renames() {
         r.journal.open_intents().expect("intents").is_empty(),
         "every intent is closed"
     );
+}
+
+#[test]
+fn a_save_the_owner_refuses_in_place_says_so_and_leaves_no_intent_or_backup() {
+    let mut r = rig();
+    r.passes = r.passes.with_file_ops(Arc::new(RefusesWrites {
+        owner: true,
+        open: AtomicBool::new(true),
+    }));
+    let flac = r.music.join("locked.flac");
+    std::fs::write(&flac, flac_bytes(0, 5000)).expect("seed");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&flac, std::fs::Permissions::from_mode(0o444)).expect("chmod");
+    }
+    let before = std::fs::read(&flac).expect("read");
+    let err = title(&r, &flac, &"o".repeat(10_000)).expect_err("refused");
+    no_intent_and_no_backup(&r);
+    assert!(matches!(err, CommitError::OwnerKept), "{err:?}");
+    assert_eq!(err.to_string(), words::OWNER_KEPT);
+    assert_eq!(
+        std::fs::read(&flac).expect("read"),
+        before,
+        "the file is left as it was"
+    );
+    assert!(no_edit_copies(&r.music), "the copy is gone");
+}
+
+#[test]
+fn a_refused_open_in_any_tier_leaves_nothing_and_the_song_can_be_edited_again() {
+    let input = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/rust-migration/fixtures/tags/input");
+    let mut r = rig();
+    let ops = Arc::new(RefusesWrites {
+        owner: false,
+        open: AtomicBool::new(false),
+    });
+    r.passes = r.passes.with_file_ops(ops.clone());
+    let flac = r.music.join("region.flac");
+    std::fs::write(&flac, flac_bytes(4096, 1000)).expect("seed");
+    let opus = r.music.join("runs.opus");
+    std::fs::copy(input.join("input.opus"), &opus).expect("seed");
+    title(&r, &opus, "Same").expect("the first save");
+    let linked = r.music.join("linked.flac");
+    std::fs::write(&linked, flac_bytes(0, 2000)).expect("seed");
+    std::fs::hard_link(&linked, r.data.join("linked-elsewhere.flac")).expect("link outside");
+    let long = "w".repeat(9000);
+    for (song, text, tier) in [
+        (&flac, "Fits", Tier::Region),
+        (&opus, "Sane", Tier::Runs),
+        (&linked, long.as_str(), Tier::InPlace),
+    ] {
+        ops.open.store(true, Ordering::SeqCst);
+        let before = std::fs::read(song).expect("read");
+        let err = title(&r, song, text).expect_err("the open is refused");
+        assert!(matches!(err, CommitError::NotWritable), "{tier:?}: {err:?}");
+        assert_eq!(err.to_string(), words::NOT_WRITABLE, "{tier:?}");
+        no_intent_and_no_backup(&r);
+        assert_eq!(
+            std::fs::read(song).expect("read"),
+            before,
+            "{tier:?}: no byte is written"
+        );
+        ops.open.store(false, Ordering::SeqCst);
+        assert_eq!(
+            title(&r, song, text).expect("the next edit"),
+            Committed::Written(tier),
+            "{tier:?}: nothing stuck is left, so the song can be edited again"
+        );
+    }
+}
+
+#[test]
+fn a_region_write_never_reads_links_under_a_root_its_passes_lack() {
+    let r = rig();
+    let pool = r.music.parent().expect("the test folder").join("pool");
+    let passes = music_only_passes(&r.music, &pool, Arc::clone(&r.sink))
+        .with_write_hooks(r.passes.write_hooks().cloned());
+    let flac = r.music.join("doors.flac");
+    std::fs::write(&flac, flac_bytes(4096, 1000)).expect("seed");
+    let door_link = pool.join("doors.flac");
+    r.door.links.lock().push(door_link.clone());
+    let done = commit_tags(&passes, "run1", &flac, &mut |f: &mut TagFile| {
+        f.set_title(Some("Region"));
+        Ok(())
+    })
+    .expect("a region write keeps the file, so it needs no link");
+    assert_eq!(done, Committed::Written(Tier::Region));
+    assert_eq!(
+        TagFile::open(&flac).expect("open").title().as_deref(),
+        Some("Region")
+    );
+    assert_eq!(
+        r.door.retagged.lock().last().cloned(),
+        Some(vec![flac.clone(), door_link]),
+        "the door is told its own links as it listed them"
+    );
+}
+
+#[test]
+fn the_committer_counts_a_saved_file_the_library_has_not_taken_yet_as_saved() {
+    let r = rig();
+    let flac = r.music.join("later.flac");
+    std::fs::write(&flac, flac_bytes(4096, 1000)).expect("seed");
+    r.door.refuses.store(true, Ordering::SeqCst);
+    GatedTagCommitter::new(&r.passes)
+        .commit(&flac, &mut |f| {
+            f.set_title(Some("Saved"));
+            Ok(())
+        })
+        .expect("a written file is saved, and the library reads it at its next pass");
+    assert_eq!(
+        TagFile::open(&flac).expect("open").title().as_deref(),
+        Some("Saved")
+    );
+    assert_eq!(r.door.asked_again.lock().clone(), vec![flac.clone()]);
 }
 
 #[cfg(unix)]
@@ -1387,6 +1554,32 @@ fn a_door_that_fails_after_the_write_says_it_was_saved_and_asks_for_a_read() {
 }
 
 #[test]
+fn a_read_only_file_on_the_region_tier_says_octo_may_not_change_it() {
+    let mut r = rig();
+    r.passes = r.passes.with_file_ops(Arc::new(RefusesWrites {
+        owner: false,
+        open: AtomicBool::new(true),
+    }));
+    let flac = r.music.join("read-only.flac");
+    std::fs::write(&flac, flac_bytes(4096, 1000)).expect("seed");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&flac, std::fs::Permissions::from_mode(0o444)).expect("chmod");
+    }
+    let before = std::fs::read(&flac).expect("read");
+    let err = title(&r, &flac, "Fits").expect_err("refused");
+    no_intent_and_no_backup(&r);
+    assert_eq!(err.to_string(), words::NOT_WRITABLE);
+    assert!(matches!(err, CommitError::NotWritable), "{err:?}");
+    assert_eq!(
+        std::fs::read(&flac).expect("read"),
+        before,
+        "the file is left as it was"
+    );
+}
+
+#[test]
 fn bytes_read_for_a_region_write_stay_near_the_region() {
     let r = rig();
     let flac = r.music.join("k.flac");
@@ -1404,7 +1597,10 @@ fn bytes_read_for_a_region_write_stay_near_the_region() {
     assert_eq!(done, Committed::Written(Tier::Region));
     assert!(no_edit_copies(&r.music));
     let bytes = std::fs::read(&flac).expect("read");
-    assert!(bytes[bytes.len() - audio..].iter().all(|b| *b == 0x55), "audio untouched");
+    assert!(
+        bytes[bytes.len() - audio..].iter().all(|b| *b == 0x55),
+        "audio untouched"
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -1505,9 +1701,10 @@ fn a_region_write_queued_behind_a_reader_gives_up_on_the_apps_stop() {
         assert_eq!(err.to_string(), words::NOT_SAFE);
     });
     assert_eq!(std::fs::read(&flac).expect("read"), before, "no byte written");
+    no_intent_and_no_backup(&r);
     assert!(
-        r.journal.open_intents().expect("intents").is_empty(),
-        "the intent was dropped"
+        r.sink.0.lock().is_empty(),
+        "a writer that wrote nothing reports no write"
     );
 }
 

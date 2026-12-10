@@ -504,7 +504,7 @@ fn write_pictures(
         Ok(())
     };
     match with_origin(Origin::run(run), || commit_tags(passes, run, path, &mut apply)) {
-        Ok(_) => Ok(Ok(())),
+        Ok(_) | Err(CommitError::SavedNotListed(_)) => Ok(Ok(())),
         Err(CommitError::Gate(error)) if error.is_stale() || error.is_needs_gate() => Err(error),
         Err(error) => Ok(Err(error.to_string())),
     }

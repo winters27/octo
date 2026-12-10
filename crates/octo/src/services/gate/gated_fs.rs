@@ -245,11 +245,15 @@ impl OpError {
     /// Whether the system refused the change for want of rights or support: a file owned by
     /// someone else, or a filesystem that keeps no owners.
     pub fn is_refused(&self) -> bool {
-        matches!(
-            self.errno,
-            OsErrno::Perm | OsErrno::Acces | OsErrno::NotSup | OsErrno::NoSys
-        )
+        refused_errno(self.errno)
     }
+}
+
+fn refused_errno(errno: OsErrno) -> bool {
+    matches!(
+        errno,
+        OsErrno::Perm | OsErrno::Acces | OsErrno::NotSup | OsErrno::NoSys
+    )
 }
 
 /// A filesystem error returned by a gated operation under a pass root.
@@ -268,6 +272,12 @@ pub struct RootFileError {
 impl RootFileError {
     pub fn is_lost_disk(&self) -> bool {
         self.errno.is_lost_disk()
+    }
+
+    /// Whether the system refused the call for want of rights or support: the same test as
+    /// [`OpError::is_refused`].
+    pub fn is_refused(&self) -> bool {
+        refused_errno(self.errno)
     }
 
     pub fn is_not_found(&self) -> bool {
@@ -2252,6 +2262,12 @@ impl MusicFile {
             sink.report(MusicEvent::Wrote { path, stat });
         }
         Ok(stat)
+    }
+
+    /// Closes a handle that wrote nothing, with no write report, so the library is not asked to
+    /// read a file that did not change.
+    pub fn close_unwritten(mut self) {
+        self.report = None;
     }
 
     /// The plain file, for a caller that hands it to an API taking `std::fs::File`. The write

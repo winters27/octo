@@ -30,6 +30,9 @@ pub mod words {
         "This song is a link to a file outside your libraries, so Octo can't edit it.";
     pub const UNSUPPORTED: &str = "Octo can't edit tags in this file type yet.";
     pub const SAVED_NOT_LISTED: &str = "Saved. The library shows the change after its next scan.";
+    pub const OWNER_KEPT: &str =
+        "Octo can't save this file without changing its owner, so it was left as it was.";
+    pub const NOT_WRITABLE: &str = "Octo isn't allowed to change this file, so it was left as it was.";
 }
 
 const MAX_SIZE: u64 = 1 << 30;
@@ -138,6 +141,12 @@ pub enum CommitError {
     /// The file was written, and the library did not take the change yet; its next pass reads it.
     #[error("{}", words::SAVED_NOT_LISTED)]
     SavedNotListed(String),
+    /// A new copy can't keep the file's owner, and the file itself refuses Octo's writes.
+    #[error("{}", words::OWNER_KEPT)]
+    OwnerKept,
+    /// The file refuses Octo's writes, in a tier that keeps the file.
+    #[error("{}", words::NOT_WRITABLE)]
+    NotWritable,
     #[error("{0}")]
     Tags(#[from] TagError),
     #[error("{0}")]
@@ -186,9 +195,10 @@ impl TagCommitter for GatedTagCommitter<'_> {
         path: &Path,
         apply: &mut dyn FnMut(&mut TagFile) -> Result<(), TagError>,
     ) -> Result<(), TagError> {
-        commit_tags(self.passes, &self.run, path, apply)
-            .map(|_| ())
-            .map_err(CommitError::into_tag_error)
+        match commit_tags(self.passes, &self.run, path, apply) {
+            Ok(_) | Err(CommitError::SavedNotListed(_)) => Ok(()),
+            Err(error) => Err(error.into_tag_error()),
+        }
     }
 }
 
@@ -459,19 +469,16 @@ pub fn commit_tags(
     if format == Format::Other {
         return Err(CommitError::Unsupported);
     }
-    let door = env.door.clone();
-    let listed = door
+    let listed = env
+        .door
         .as_ref()
-        .map(|d| d.links_of(&path, id.dev, id.ino))
+        .map(|door| door.links_of(&path, id.dev, id.ino))
         .unwrap_or_default();
-    let links = links_holding(passes, listed, id)?;
-    let nlink = gated_fs::link_count(passes, &path)?;
-    let outside = nlink > 1 + links.len() as u64;
 
-    if matches!(format, Format::Flac | Format::Mpeg) && !outside {
+    if matches!(format, Format::Flac | Format::Mpeg) {
         drop(probe);
         if let Some(done) = tier_region(passes, &env, run, &path, &before, format, &mut reader, apply)? {
-            return finish(&env, passes, &path, &links, &before, done);
+            return finish(&env, passes, &path, &listed, &before, done);
         }
         reader.seek(SeekFrom::Start(0))?;
         probe = TagFile::open_handle(&path, &mut reader)?;
@@ -495,17 +502,17 @@ pub fn commit_tags(
     let staged = env
         .journal
         .begin_copy(&intent(Tier::Rename, run, &path, &before, Some(&temp), &[], &[]))?;
-    let result = copy_tiers(
-        passes, &env, run, &path, &before, &temp, &links, format, outside, apply,
-    );
+    let result = copy_tiers(passes, &env, run, &path, &before, &temp, listed, format, apply);
     end_copy(passes, &env, staged, &temp);
-    let done = result?;
+    let (done, links) = result?;
     finish(&env, passes, &path, &links, &before, done)
 }
 
 /// The full-copy tiers: a copy beside the file, saved and verified, decides between tiers Runs,
 /// Rename and InPlace. The caller has begun the copy's intent and ends it after this returns,
-/// whatever it returns.
+/// whatever it returns. Answers how the commit ended and the links the library is told of: the
+/// door's list as it is for a write that keeps the file, the links that still hold the file once
+/// the choice between Rename and InPlace read them.
 #[allow(clippy::too_many_arguments)]
 fn copy_tiers(
     passes: &PassSet,
@@ -514,11 +521,10 @@ fn copy_tiers(
     path: &Path,
     before: &FileStat,
     temp: &Path,
-    links: &[PathBuf],
+    listed: Vec<PathBuf>,
     format: Format,
-    outside: bool,
     apply: &mut dyn FnMut(&mut TagFile) -> Result<(), TagError>,
-) -> Result<Committed, CommitError> {
+) -> Result<(Committed, Vec<PathBuf>), CommitError> {
     let (mut copy, _kind) = gated_fs::copy_for_edit(passes, path, temp)?;
     copy.seek(SeekFrom::Start(0))?;
     let mut tags = TagFile::open_handle(path, &mut copy)?;
@@ -534,26 +540,35 @@ fn copy_tiers(
     let copy = copy.into_music_file();
     let runs = same_length_runs(passes, path, temp, format)?;
     if matches!(runs.as_deref(), Some([])) {
-        return Ok(Committed::Unchanged);
+        return Ok((Committed::Unchanged, listed));
     }
-    if outside {
-        return tier_in_place(passes, env, run, path, before, temp, copy);
+    if let Some(runs) = runs {
+        return Ok((tier_runs(passes, env, run, path, before, temp, &runs)?, listed));
     }
-    match runs {
-        Some(runs) => tier_runs(passes, env, run, path, before, temp, &runs),
-        None => match gated_fs::match_owner_and_mode(passes, &copy, before) {
-            Ok(()) => tier_rename(passes, env, run, path, before, temp, links, copy),
-            Err(error) if error.is_refused() => {
-                warn!(
-                    "Octo saved the tags of {} in place, since a new copy can't have the file's owner: {}",
-                    path.display(),
-                    error.io
-                );
-                tier_in_place(passes, env, run, path, before, temp, copy)
-            }
-            Err(error) => Err(CommitError::Io(error.io)),
-        },
+    let id = before.id.expect("checked by the caller");
+    let links = links_holding(passes, listed, id)?;
+    if gated_fs::link_count(passes, path)? > 1 + links.len() as u64 {
+        let unwritten = Unwritten::open(passes, env, path).map_err(not_writable_if_refused)?;
+        return Ok((
+            tier_in_place(passes, run, path, before, temp, copy, unwritten)?,
+            links,
+        ));
     }
+    let done = match gated_fs::match_owner_and_mode(passes, &copy, before) {
+        Ok(()) => tier_rename(passes, env, run, path, before, temp, &links, copy)?,
+        Err(error) if error.is_refused() => {
+            let unwritten = Unwritten::open(passes, env, path).map_err(owner_kept_if_refused)?;
+            let done = tier_in_place(passes, run, path, before, temp, copy, unwritten)?;
+            warn!(
+                "Octo saved the tags of {} in place, since a new copy can't have the file's owner: {}",
+                path.display(),
+                error.io
+            );
+            done
+        }
+        Err(error) => return Err(CommitError::Io(error.io)),
+    };
+    Ok((done, links))
 }
 
 /// Ends a copy's intent: removes the staged copy, then the intent, in that order. A copy that
@@ -634,6 +649,76 @@ fn wait_error(wait: StreamWait) -> CommitError {
     match wait {
         StreamWait::TimedOut => CommitError::Playing,
         StreamWait::Cancelled => CommitError::NotSafe("cancelled".into()),
+    }
+}
+
+struct Unwritten<'e> {
+    env: &'e TagCommitEnv,
+    writer: Option<MusicFile>,
+    key: Option<u64>,
+}
+
+impl<'e> Unwritten<'e> {
+    fn open(passes: &PassSet, env: &'e TagCommitEnv, path: &Path) -> Result<Self, GatedFsError> {
+        Ok(Self {
+            env,
+            writer: Some(gated_fs::open_read_write(passes, path)?),
+            key: None,
+        })
+    }
+
+    fn begin_backed_up(
+        &mut self,
+        planned: &TagIntent,
+        suffix: &str,
+        backup: &mut dyn Read,
+    ) -> Result<(), CommitError> {
+        let key = self.env.journal.begin(planned)?;
+        self.key = Some(key);
+        self.env.journal.write_backup(key, suffix, backup)?;
+        self.env.journal.step(key, Step::BackedUp)?;
+        Ok(())
+    }
+
+    fn writing(mut self) -> (MusicFile, u64) {
+        let writer = self.writer.take().expect("opened by Unwritten::open");
+        let key = self.key.take().expect("begun before the first byte");
+        (writer, key)
+    }
+}
+
+impl Drop for Unwritten<'_> {
+    fn drop(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            writer.close_unwritten();
+        }
+        if let Some(key) = self.key.take()
+            && let Err(err) = self.env.journal.done(key)
+        {
+            warn!(
+                "Octo could not close a tag write it stopped before its first byte, and closes it at the next edit of the file or the next start: {err}"
+            );
+        }
+    }
+}
+
+fn open_refused(error: &GatedFsError) -> bool {
+    error.as_root_file().is_some_and(|file| file.is_refused())
+}
+
+fn owner_kept_if_refused(error: GatedFsError) -> CommitError {
+    if open_refused(&error) {
+        CommitError::OwnerKept
+    } else {
+        CommitError::Gate(error)
+    }
+}
+
+fn not_writable_if_refused(error: GatedFsError) -> CommitError {
+    if open_refused(&error) {
+        CommitError::NotWritable
+    } else {
+        CommitError::Gate(error)
     }
 }
 
@@ -757,20 +842,14 @@ fn tier_region(
         return Err(CommitError::NoDataSpace);
     }
     let id = before.id.expect("checked by the caller");
-    let key = env
-        .journal
-        .begin(&intent(Tier::Region, run, path, before, None, &[], &runs))?;
-    env.journal.write_backup(key, "region", &mut backup.as_slice())?;
-    env.journal.step(key, Step::BackedUp)?;
-    // No music byte has changed yet, so a write that cannot have the lock drops its intent.
-    let _guard = match exclusive_for(env, id) {
-        Ok(guard) => guard,
-        Err(err) => {
-            env.journal.done(key)?;
-            return Err(err);
-        }
-    };
-    let mut writer = gated_fs::open_read_write(passes, path)?;
+    let mut unwritten = Unwritten::open(passes, env, path).map_err(not_writable_if_refused)?;
+    unwritten.begin_backed_up(
+        &intent(Tier::Region, run, path, before, None, &[], &runs),
+        "region",
+        &mut backup.as_slice(),
+    )?;
+    let _guard = exclusive_for(env, id)?;
+    let (mut writer, key) = unwritten.writing();
     let mut new_bytes = out[..region].to_vec();
     if tail.is_some() {
         new_bytes.extend_from_slice(&out[out.len() - 128..]);
@@ -849,20 +928,14 @@ fn tier_runs(
     if env.space.available(env.journal.backup_dir())? < old.len() as u64 + DATA_HEADROOM_SMALL {
         return Err(CommitError::NoDataSpace);
     }
-    let key = env
-        .journal
-        .begin(&intent(Tier::Runs, run, path, before, None, &[], runs))?;
-    env.journal.write_backup(key, "region", &mut old.as_slice())?;
-    env.journal.step(key, Step::BackedUp)?;
-    // No music byte has changed yet, so a write that cannot have the lock drops its intent.
-    let _guard = match exclusive_for(env, id) {
-        Ok(guard) => guard,
-        Err(err) => {
-            env.journal.done(key)?;
-            return Err(err);
-        }
-    };
-    let mut writer = gated_fs::open_read_write(passes, path)?;
+    let mut unwritten = Unwritten::open(passes, env, path).map_err(not_writable_if_refused)?;
+    unwritten.begin_backed_up(
+        &intent(Tier::Runs, run, path, before, None, &[], runs),
+        "region",
+        &mut old.as_slice(),
+    )?;
+    let _guard = exclusive_for(env, id)?;
+    let (mut writer, key) = unwritten.writing();
     if let Err(err) = write_runs(&mut writer, runs, &new) {
         restore_runs(&mut writer, runs, &old)?;
         env.journal.done(key)?;
@@ -927,33 +1000,26 @@ fn sync_parents(passes: &PassSet, path: &Path, links: &[PathBuf]) {
 
 fn tier_in_place(
     passes: &PassSet,
-    env: &TagCommitEnv,
     run: &str,
     path: &Path,
     before: &FileStat,
     temp: &Path,
     mut copy: MusicFile,
+    mut unwritten: Unwritten<'_>,
 ) -> Result<Committed, CommitError> {
+    let env = unwritten.env;
     let id = before.id.expect("checked by the caller");
     if env.space.available(env.journal.backup_dir())? < before.size.saturating_add(DATA_HEADROOM_FULL) {
         return Err(CommitError::NoDataSpace);
     }
-    let key = env
-        .journal
-        .begin(&intent(Tier::InPlace, run, path, before, Some(temp), &[], &[]))?;
     let mut original = gated_fs::open_read(passes, path)?;
-    env.journal.write_backup(key, "orig", &mut original)?;
-    env.journal.step(key, Step::BackedUp)?;
-    // The lock is taken only once no stream of the file is open; a stream that begins while
-    // this waits for the lock is counted under the lock, which then waits again.
-    let _guard = match exclusive_idle_for(env, id) {
-        Ok(guard) => guard,
-        Err(err) => {
-            env.journal.done(key)?;
-            return Err(err);
-        }
-    };
-    let mut writer = gated_fs::open_read_write(passes, path)?;
+    unwritten.begin_backed_up(
+        &intent(Tier::InPlace, run, path, before, Some(temp), &[], &[]),
+        "orig",
+        &mut original,
+    )?;
+    let _guard = exclusive_idle_for(env, id)?;
+    let (mut writer, key) = unwritten.writing();
     let written = (|| -> io::Result<()> {
         copy.seek(SeekFrom::Start(0))?;
         writer.seek(SeekFrom::Start(0))?;
