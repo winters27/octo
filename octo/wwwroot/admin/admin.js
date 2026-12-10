@@ -706,7 +706,7 @@ async function refreshStatus() {
       syncServerModeCopy(data.serverMode);
       window.OctoServerMode?.applyStatusMode(document, data.serverMode);
     }
-    window.OctoLaunchpad?.apply(document, data, currentSettings, { onOpenTab: openTab });
+    window.OctoLaunchpad?.apply(document, data, currentSettings, { onOpenTab: openTab, playerUrl: managePlayerUrl });
     updateStatusBadge(data, lastOwnLibraryStatus);
     if (statusLastChecked) {
       statusLastChecked.textContent = new Date().toLocaleTimeString();

@@ -11,8 +11,8 @@ const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf
 const adminCss = fs.readFileSync(path.join(__dirname, '..', 'admin.css'), 'utf8');
 const adminJs = fs.readFileSync(path.join(__dirname, '..', 'admin.js'), 'utf8');
 
-function loadLaunchpad() {
-  const ctx = { window: {}, URL };
+function loadLaunchpad(location = null) {
+  const ctx = { window: location ? { location } : {}, URL };
   ctx.globalThis = ctx;
   vm.runInNewContext(launchpadSrc, ctx);
   return ctx.window.OctoLaunchpad;
@@ -93,6 +93,8 @@ test('Octo mode renders built-in Octo Player emblem, real library counts, stream
   assert.match(heroSlot.innerHTML, /31/);
   assert.match(heroSlot.innerHTML, /Streaming/);
   assert.doesNotMatch(heroSlot.innerHTML, /target="_blank"/);
+  assert.doesNotMatch(sideSlot.innerHTML, /lp-side-player-link/);
+  assert.doesNotMatch(heroSlot.innerHTML, /lp-hero-secondary/);
 });
 
 test('Octo mode with 0 tracks offers honest Ready to add music copy and Move music here shortcut', () => {
@@ -163,6 +165,69 @@ test('External Navidrome mode shows Navidrome emblem, real track count without f
   // Must NOT fake 0 albums or 0 artists when external server returned null
   assert.doesNotMatch(heroSlot.innerHTML, /Albums/);
   assert.doesNotMatch(heroSlot.innerHTML, /Artists/);
+  assert.match(sideSlot.innerHTML, /lp-side-player-link/);
+  assert.match(sideSlot.innerHTML, /href="\/player\/"/);
+  assert.match(heroSlot.innerHTML, /lp-hero-secondary/);
+  assert.match(heroSlot.innerHTML, /Open Web Player/);
+});
+
+test('Navidrome launch URL rewrites unreachable internal container and loopback hosts to browser hostname while preserving real domains', () => {
+  const L = loadLaunchpad({ hostname: '192.168.50.21' });
+  assert.equal(L.safeLaunchUrl('http://navidrome:4533'), 'http://192.168.50.21:4533');
+  assert.equal(L.safeLaunchUrl('http://navidrome-starter:4533/app/'), 'http://192.168.50.21:4533/app');
+  assert.equal(L.safeLaunchUrl('http://host.docker.internal:4533'), 'http://192.168.50.21:4533');
+  assert.equal(L.safeLaunchUrl('http://localhost:4533'), 'http://192.168.50.21:4533');
+  assert.equal(L.safeLaunchUrl('http://127.0.0.1:4533'), 'http://192.168.50.21:4533');
+  assert.equal(L.safeLaunchUrl('http://music.lan:4533'), 'http://music.lan:4533');
+  assert.equal(L.safeLaunchUrl('http://192.168.50.99:4533'), 'http://192.168.50.99:4533');
+  assert.equal(L.safeLaunchUrl('https://navidrome.example.com'), 'https://navidrome.example.com');
+
+  const localL = loadLaunchpad({ hostname: 'localhost' });
+  assert.equal(localL.safeLaunchUrl('http://localhost:4533'), 'http://localhost:4533');
+
+  const sideSlot = makeSlot('sidebar-player-launchpad');
+  const mobileSlot = makeSlot('mobile-player-launchpad');
+  const heroSlot = makeSlot('status-player-hero');
+  const doc = {
+    getElementById: (id) => (
+      id === 'sidebar-player-launchpad'
+        ? sideSlot
+        : id === 'mobile-player-launchpad'
+          ? mobileSlot
+          : id === 'status-player-hero'
+            ? heroSlot
+            : null
+    ),
+  };
+
+  const model = L.apply(
+    doc,
+    {
+      serverMode: 'Navidrome',
+      musicBackend: {
+        kind: 'navidrome',
+        name: 'Navidrome',
+        connected: true,
+        configured: true,
+        webUrl: 'http://navidrome:4533',
+        tracks: 210,
+      },
+    },
+    null,
+    { playerUrl: 'http://192.168.50.21:5275/player/' },
+  );
+
+  assert.equal(model.webUrl, 'http://192.168.50.21:4533');
+  assert.equal(model.subtitle, '192.168.50.21:4533');
+  assert.equal(model.playerUrl, 'http://192.168.50.21:5275/player');
+  assert.match(sideSlot.innerHTML, /href="http:\/\/192\.168\.50\.21:4533"/);
+  assert.match(sideSlot.innerHTML, /href="http:\/\/192\.168\.50\.21:5275\/player"/);
+  assert.match(mobileSlot.innerHTML, /href="http:\/\/192\.168\.50\.21:4533"/);
+  assert.match(mobileSlot.innerHTML, /href="http:\/\/192\.168\.50\.21:5275\/player"/);
+  assert.match(heroSlot.innerHTML, /href="http:\/\/192\.168\.50\.21:4533"/);
+  assert.match(heroSlot.innerHTML, /href="http:\/\/192\.168\.50\.21:5275\/player"/);
+  assert.match(heroSlot.innerHTML, /192\.168\.50\.21:4533/);
+  assert.doesNotMatch(heroSlot.innerHTML, /navidrome:4533/);
 });
 
 test('Offline or unconfigured external server falls back honestly to Music server setup tab and blocks unsafe URLs', () => {

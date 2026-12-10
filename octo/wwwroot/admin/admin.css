@@ -2970,6 +2970,7 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
     flex-shrink: 0;
     display: flex;
     align-items: center;
+    gap: 6px;
   }
   .lp-mobile-pill {
     display: inline-flex;
@@ -3175,6 +3176,9 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .sidebar-launchpad-slot {
   margin: 0 var(--s-l) var(--s-m);
   flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 .lp-side-card {
@@ -3212,6 +3216,38 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .lp-side-card.is-state-off {
   border-color: rgba(255, 255, 255, 0.09);
   background: linear-gradient(180deg, rgba(255, 255, 255, 0.05), rgba(255, 255, 255, 0.02));
+}
+
+.lp-side-card.is-compact {
+  padding: 7px 11px;
+  border-radius: 12px;
+}
+
+.lp-side-card.is-compact .lp-side-top {
+  gap: 8px;
+}
+
+.lp-side-card.is-compact .lp-side-title {
+  font-size: 12.5px;
+  font-weight: 650;
+}
+
+.lp-side-card.is-compact .lp-side-launch {
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+}
+
+@media (min-width: 761px) and (max-width: 1024px) {
+  .lp-side-card.is-compact {
+    width: 48px;
+    height: 40px;
+    padding: 0;
+    border-radius: 12px;
+  }
+  .lp-side-card.is-compact .lp-side-top {
+    gap: 0;
+  }
 }
 
 @media (hover: hover) {
@@ -3296,6 +3332,11 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
   background: transparent;
   box-shadow: none;
   overflow: visible;
+}
+
+.lp-emblem-xs {
+  width: 20px;
+  height: 20px;
 }
 
 .lp-emblem-sm {
@@ -3470,7 +3511,16 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
   flex-shrink: 0;
 }
 
-.lp-hero-cta {
+.lp-hero-cta-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.lp-hero-cta,
+.lp-hero-secondary {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -3478,7 +3528,8 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
   text-decoration: none;
 }
 
-.lp-hero-cta:hover {
+.lp-hero-cta:hover,
+.lp-hero-secondary:hover {
   text-decoration: none;
 }
 
@@ -3576,7 +3627,13 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
     width: 100%;
     align-items: stretch;
   }
-  .lp-hero-cta {
+  .lp-hero-cta-row {
+    width: 100%;
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .lp-hero-cta,
+  .lp-hero-secondary {
     width: 100%;
     min-height: 44px;
   }

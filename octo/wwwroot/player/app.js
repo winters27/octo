@@ -5,6 +5,7 @@
   'use strict';
 
   const ALBUMS_PAGE_SIZE = 60;
+  const SONGS_PAGE_SIZE = 200;
 
   function esc(value) {
     return String(value ?? '')
@@ -587,7 +588,7 @@
     function navigateBack(fallbackTarget) {
       const prevHash = ui.historyStack[ui.historyStack.length - 1];
       if (!prevHash) {
-        const known = ['albums', 'artists', 'playlists', 'explore'];
+        const known = ['songs', 'albums', 'artists', 'playlists', 'explore'];
         navigateRoute({ name: known.includes(fallbackTarget) ? fallbackTarget : 'home' });
         return;
       }
@@ -606,6 +607,7 @@
     function openRoute(route, opts = { updateHash: false }) {
       const r = route || { name: 'home' };
       if (manage) manage.routeChanged(r);
+      if (r.name === 'songs') return showSongs({ ...opts, route: r });
       if (r.name === 'albums') return showAlbums(r.sort || ui.albumSort, { ...opts, route: r });
       if (r.name === 'album' && r.id) return showAlbumDetail(r.id, opts);
       if (r.name === 'artists') return showArtists({ ...opts, route: r });
@@ -1119,7 +1121,7 @@
     }
 
     const LIBRARY_VIEWS = ['songs', 'albums', 'artists', 'playlists', 'wanted', 'attention', 'trash', 'smart'];
-    const MANAGE_ONLY = new Set(['songs', 'wanted', 'attention', 'trash']);
+    const MANAGE_ONLY = new Set(['wanted', 'attention', 'trash']);
     function setNavActive(viewName) {
       doc.querySelectorAll('.sidebar-pl-btn.active').forEach(b => b.classList.remove('active'));
       if (viewName === 'search') {
@@ -1145,9 +1147,7 @@
     function libraryTabs(active) {
       const caps = manage && capabilities ? capabilities.current() : null;
       const octo = Boolean(caps?.octoMode);
-      const tabs = [];
-      if (octo) tabs.push(['songs', 'Songs']);
-      tabs.push(['albums', 'Albums'], ['artists', 'Artists'], ['playlists', 'Playlists']);
+      const tabs = [['songs', 'Songs'], ['albums', 'Albums'], ['artists', 'Artists'], ['playlists', 'Playlists']];
       if (wantedOffered(caps)) tabs.push(['wanted', 'Wanted']);
       if (octo && caps.canManage && manage.hasView('attention')) tabs.push(['attention', 'Needs attention']);
       const on = active === 'trash' ? 'attention' : active;
@@ -1257,7 +1257,13 @@
     }
 
     function showManaged(route, { updateHash = true } = {}) {
-      if (!manageTakesRoute(route, { updateHash })) showAlbums(ui.albumSort, { updateHash });
+      if (!manageTakesRoute(route, { updateHash })) {
+        if (route?.name === 'songs') {
+          showSongs({ updateHash, route });
+          return;
+        }
+        showAlbums(ui.albumSort, { updateHash });
+      }
     }
 
     // The smart playlist builder opens over the Playlists page
@@ -1533,6 +1539,125 @@
       } catch (err) {
         if (nonce !== ui.viewNonce) return;
         setError(err.message, () => showHome({ updateHash: false }));
+      }
+    }
+
+    async function showSongs({ updateHash = true, route = null } = {}) {
+      if (manageTakesRoute(route || { name: 'songs' }, { updateHash })) return;
+      const nonce = ++ui.viewNonce;
+      ui.view = 'songs';
+      if (updateHash) pushHash('#/songs');
+      setNavActive('songs');
+      setLoading('Loading songs…');
+      try {
+        let songs = [];
+        let hasMore = false;
+        let usedFallback = false;
+        try {
+          const res = await client.search3('', { artistCount: 0, albumCount: 0, songCount: SONGS_PAGE_SIZE, songOffset: 0 });
+          songs = res.songs || [];
+          hasMore = songs.length === SONGS_PAGE_SIZE;
+        } catch (searchErr) {
+          if (isSubsonicAuthError(searchErr)) throw searchErr;
+          songs = await client.getRandomSongs(100);
+          usedFallback = true;
+          hasMore = false;
+        }
+        if (nonce !== ui.viewNonce) return;
+
+        let filterText = '';
+        let loadingMore = false;
+
+        const matchSong = (song, term) => {
+          if (!term) return true;
+          const hay = `${song.title || ''} ${song.artist || ''} ${song.album || ''}`.toLowerCase();
+          return hay.includes(term);
+        };
+
+        const renderList = () => {
+          const term = filterText.trim().toLowerCase();
+          const visible = term ? songs.filter(s => matchSong(s, term)) : songs;
+          ui.detailSongs = visible;
+          const countEl = $('songs-count');
+          if (countEl) {
+            if (!songs.length) {
+              countEl.textContent = '';
+            } else if (term) {
+              countEl.textContent = `${visible.length} of ${songs.length}${hasMore ? '+' : ''} songs`;
+            } else {
+              countEl.textContent = `${songs.length}${hasMore ? '+' : ''} ${songs.length === 1 ? 'song' : 'songs'}`;
+            }
+          }
+          const tableEl = $('songs-table');
+          if (tableEl) {
+            if (!songs.length) {
+              tableEl.innerHTML = stateCard('No songs yet', 'Songs appear once your music server has scanned your library.', { icon: 'pi-disc' });
+            } else if (!visible.length) {
+              tableEl.innerHTML = stateCard('No matching songs', 'Try a different word, or clear the filter to see loaded songs.', { icon: 'pi-search' });
+            } else {
+              tableEl.innerHTML = visible.map((s, i) => trackRowHtml(s, i, { showThumb: true, showNumber: true, useListIndex: true })).join('');
+            }
+          }
+          const moreEl = $('songs-load-more');
+          if (moreEl) {
+            moreEl.innerHTML = hasMore && !usedFallback
+              ? `<button type="button" class="btn btn-ghost" id="btn-load-more-songs"${loadingMore ? ' disabled' : ''}>${loadingMore ? 'Loading more songs…' : 'Load more songs'}</button>`
+              : '';
+          }
+        };
+
+        $('main-stage').innerHTML = `
+          <header class="page-head">
+            <h1>Library</h1>
+            ${libraryTabs('songs')}
+            <div class="page-controls">
+              ${songs.length ? `<button type="button" class="btn btn-primary" data-play-detail="0"><svg class="ic"><use href="#pi-play"/></svg>Play</button>
+              <button type="button" class="btn" data-shuffle-detail="1"><svg class="ic"><use href="#pi-shuffle"/></svg>Shuffle</button>
+              <input type="search" id="songs-filter-input" class="inline-filter" placeholder="Filter loaded songs" aria-label="Filter loaded songs" autocomplete="off" />` : ''}
+              <span class="spacer"></span>
+              <span class="page-count" id="songs-count"></span>
+            </div>
+          </header>
+          <section class="track-table" id="songs-table"></section>
+          <div class="load-more" id="songs-load-more"></div>`;
+
+        renderList();
+
+        const filterInput = $('songs-filter-input');
+        if (filterInput) {
+          filterInput.addEventListener('input', () => {
+            if (nonce !== ui.viewNonce) return;
+            filterText = filterInput.value || '';
+            renderList();
+          });
+        }
+
+        const moreHost = $('songs-load-more');
+        if (moreHost) {
+          moreHost.addEventListener('click', async ev => {
+            if (!ev.target.closest('#btn-load-more-songs')) return;
+            if (loadingMore || !hasMore || usedFallback || nonce !== ui.viewNonce) return;
+            loadingMore = true;
+            renderList();
+            try {
+              const next = await client.search3('', { artistCount: 0, albumCount: 0, songCount: SONGS_PAGE_SIZE, songOffset: songs.length });
+              if (nonce !== ui.viewNonce) return;
+              const batch = next.songs || [];
+              songs = songs.concat(batch);
+              hasMore = batch.length === SONGS_PAGE_SIZE;
+              loadingMore = false;
+              renderList();
+            } catch (err) {
+              if (nonce !== ui.viewNonce) return;
+              loadingMore = false;
+              renderList();
+              toast(err.message, 'error');
+            }
+          });
+        }
+      } catch (err) {
+        if (nonce !== ui.viewNonce) return;
+        setError(err.message, () => showSongs({ updateHash: false }));
       }
     }
 
@@ -3144,7 +3269,7 @@
       const select = ev.target.closest?.('[data-lib-select]');
       if (!select) return;
       const v = select.value;
-      if (v === 'albums' || v === 'artists' || v === 'playlists' || MANAGE_ONLY.has(v)) navigateRoute({ name: v });
+      if (v === 'songs' || v === 'albums' || v === 'artists' || v === 'playlists' || MANAGE_ONLY.has(v)) navigateRoute({ name: v });
     });
 
     // Stage click delegation
@@ -3152,7 +3277,7 @@
       const libTab = ev.target.closest('[data-lib-view]');
       if (libTab) {
         const v = libTab.dataset.libView;
-        if (v === 'albums' || v === 'artists' || v === 'playlists' || MANAGE_ONLY.has(v)) navigateRoute({ name: v });
+        if (v === 'songs' || v === 'albums' || v === 'artists' || v === 'playlists' || MANAGE_ONLY.has(v)) navigateRoute({ name: v });
         return;
       }
       // Try again reads the profile again too: a profile that timed out is never reused

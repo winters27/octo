@@ -557,8 +557,14 @@
       star: ({ id, albumId, artistId } = {}) => call('star', { id, albumId, artistId }),
       unstar: ({ id, albumId, artistId } = {}) => call('unstar', { id, albumId, artistId }),
       setRating: (id, rating) => call('setRating', { id, rating }),
-      search3: (query, { artistCount = 8, albumCount = 12, songCount = 24 } = {}) =>
-        call('search3', { query, artistCount, albumCount, songCount }).then(e => ({
+      search3: (query, { artistCount = 8, albumCount = 12, songCount = 24, songOffset = 0 } = {}) =>
+        call('search3', {
+          query: query === '' || query === undefined || query === null ? '""' : query,
+          artistCount,
+          albumCount,
+          songCount,
+          ...(songOffset > 0 ? { songOffset } : {}),
+        }).then(e => ({
           artists: e.searchResult3?.artist || [],
           albums: e.searchResult3?.album || [],
           songs: e.searchResult3?.song || [],

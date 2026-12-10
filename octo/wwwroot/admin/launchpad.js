@@ -26,6 +26,11 @@
     return fmtNum(num);
   }
 
+  function isLoopbackHost(hostname) {
+    const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+    return h === 'localhost' || h === '127.0.0.1' || h === '::1';
+  }
+
   function safeLaunchUrl(raw) {
     const trimmed = String(raw || '').trim();
     if (!trimmed) return null;
@@ -37,6 +42,17 @@
       if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
         parsed.username = '';
         parsed.password = '';
+        const host = parsed.hostname.toLowerCase();
+        const browserHost = String(root.location?.hostname || '').trim();
+        const isUnreachableLocal =
+          host === 'host.docker.internal' ||
+          (!host.includes('.') && !host.includes(':') && host !== 'localhost') ||
+          (isLoopbackHost(host) && browserHost && !isLoopbackHost(browserHost));
+        if (isUnreachableLocal && browserHost) {
+          parsed.hostname = browserHost.includes(':') && !browserHost.startsWith('[')
+            ? `[${browserHost}]`
+            : browserHost;
+        }
         return parsed.href.replace(/\/+$/, '');
       }
     } catch (_) {
@@ -61,7 +77,7 @@
     return Number.isFinite(n) && n >= 0 ? n : null;
   }
 
-  function normalizeBackend(statusData, currentSettings) {
+  function normalizeBackend(statusData, currentSettings, opts) {
     const mb = statusData && typeof statusData === 'object' ? statusData.musicBackend : null;
     const rawMode = String(
       (mb && mb.kind) ||
@@ -84,10 +100,11 @@
 
     const scanning = Boolean(mb ? mb.scanning : (isOcto && statusData?.library?.scanning));
 
+    const playerUrl = safeLaunchUrl(opts?.playerUrl || statusData?.playerUrl) || '/player/';
     const rawWebUrl = mb && 'webUrl' in mb
       ? mb.webUrl
-      : (isOcto ? '/player/' : (currentSettings?.Subsonic?.Url || null));
-    const webUrl = safeLaunchUrl(rawWebUrl);
+      : (isOcto ? playerUrl : (currentSettings?.Subsonic?.Url || null));
+    const webUrl = isOcto && rawWebUrl === '/player/' ? playerUrl : safeLaunchUrl(rawWebUrl);
 
     const tracks = numOrNull(mb && 'tracks' in mb ? mb.tracks : (isOcto ? statusData?.library?.songs : null));
     const albums = numOrNull(mb && 'albums' in mb ? mb.albums : (isOcto ? statusData?.library?.albums : null));
@@ -186,6 +203,7 @@
       heroTitle,
       subtitle,
       webUrl,
+      playerUrl,
       canLaunch,
       externalTarget: !isOcto && canLaunch,
       ctaLabel,
@@ -217,6 +235,21 @@
       : 'type="button" data-lp-open-tab="subsonic"';
     const ariaLabel = `${model.sidebarTitle} (${model.statusLabel}) - ${model.quickLine}`;
 
+    const playerCard = !model.isOcto
+      ? `
+      <a class="lp-side-card is-octo is-compact lp-side-player-link" href="${esc(model.playerUrl)}" aria-label="Open Web Player" title="Open Web Player">
+        <div class="lp-side-top">
+          ${renderEmblem('octo', 'lp-emblem-xs')}
+          <div class="lp-side-head">
+            <div class="lp-side-title-row">
+              <span class="lp-side-title">Web Player</span>
+            </div>
+          </div>
+          <span class="lp-side-launch" aria-hidden="true">${renderArrowIcon(false)}</span>
+        </div>
+      </a>`
+      : '';
+
     return `
       <${tag} class="lp-side-card is-${esc(model.kind)} is-state-${esc(model.statusKind)}" ${attrs} aria-label="${esc(ariaLabel)}" title="${esc(ariaLabel)}">
         <div class="lp-side-top">
@@ -230,7 +263,7 @@
           </div>
           <span class="lp-side-launch" aria-hidden="true">${renderArrowIcon(model.externalTarget)}</span>
         </div>
-      </${tag}>`;
+      </${tag}>${playerCard}`;
   }
 
   function renderGearIcon() {
@@ -257,6 +290,13 @@
           <span>${esc(model.ctaLabel)}</span>
         </button>`;
 
+    const secondaryCta = !model.isOcto && model.configured
+      ? `<a class="btn lp-hero-secondary" href="${esc(model.playerUrl)}">
+          ${renderArrowIcon(false)}
+          <span>Open Web Player</span>
+        </a>`
+      : '';
+
     const moveShortcut = model.showMoveShortcut
       ? '<button type="button" class="lp-settings-link" data-lp-open-tab="subsonic" data-lp-focus="move-to-octo-hub">Move music here</button>'
       : '';
@@ -278,7 +318,10 @@
             </div>
           </div>
           <div class="lp-hero-actions">
-            ${primaryCta}
+            <div class="lp-hero-cta-row">
+              ${primaryCta}
+              ${secondaryCta}
+            </div>
             <div class="lp-hero-links">
               ${moveShortcut}
               <button type="button" class="lp-settings-link" data-lp-open-tab="subsonic" title="Configure music server settings">
@@ -319,17 +362,24 @@
       : 'type="button" data-lp-open-tab="subsonic"';
     const shortLabel = model.isOcto ? 'Player' : model.kind === 'navidrome' ? 'Navidrome' : 'Library';
     const ariaLabel = `${model.sidebarTitle} (${model.statusLabel}) - ${model.quickLine}`;
+    const playerPill = !model.isOcto && model.configured
+      ? `
+      <a class="lp-mobile-pill is-octo" href="${esc(model.playerUrl)}" aria-label="Open Web Player" title="Open Web Player">
+        ${renderEmblem('octo', 'lp-emblem-xs')}
+        <span class="lp-mobile-label">Player</span>
+      </a>`
+      : '';
     return `
       <${tag} class="lp-mobile-pill is-${esc(model.kind)} is-state-${esc(model.statusKind)}" ${attrs} aria-label="${esc(ariaLabel)}" title="${esc(ariaLabel)}">
         ${renderEmblem(model.kind, 'lp-emblem-xs')}
         <span class="lp-mobile-label">${esc(shortLabel)}</span>
         <span class="lp-dot is-${esc(model.statusKind)}" aria-hidden="true"></span>
-      </${tag}>`;
+      </${tag}>${playerPill}`;
   }
 
   function apply(doc, statusData, currentSettings, opts) {
     if (!doc) return null;
-    const model = normalizeBackend(statusData, currentSettings);
+    const model = normalizeBackend(statusData, currentSettings, opts);
     const onOpenTab = opts?.onOpenTab;
 
     const sideSlot = doc.getElementById('sidebar-player-launchpad');

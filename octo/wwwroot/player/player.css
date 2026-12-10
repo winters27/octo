@@ -1201,6 +1201,26 @@ html[data-theme="daylight"] .menu-item.is-danger .ic { color: #9b1c1c; }
 .sort-select::picker-icon { display: none; }
 .sort-select:hover { background-color: var(--shade); color: var(--ink); }
 .sort-select option { background: var(--film-solid); color: var(--ink); }
+.inline-filter {
+  height: 34px;
+  min-width: 180px;
+  flex: 0 1 240px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: var(--shade-hover);
+  box-shadow: var(--shade-depth);
+  color: var(--ink);
+  font-size: 13.5px;
+  outline: none;
+  transition: background-color var(--t-fast) ease, box-shadow var(--t-fast) ease;
+}
+.inline-filter::placeholder { color: var(--ink-3); }
+.inline-filter:hover { background: var(--shade); }
+.inline-filter:focus-visible {
+  background: var(--shade);
+  box-shadow: var(--shade-depth), 0 0 0 2px var(--accent-rim);
+}
 
 /* ── Album and artist grids ───────────────────────────────────────────── */
 .album-grid {

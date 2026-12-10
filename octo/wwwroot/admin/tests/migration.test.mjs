@@ -363,6 +363,8 @@ test('Universal Move to Octo hub ships all 13 local SVG brand marks with zero ex
   assert.doesNotMatch(adminJsSrc, /\nloadSonic\(\);\s*\n/);
   assert.doesNotMatch(adminJsSrc, /\nloadRadioOutcomes\(\);\s*\n/);
   assert.match(migCss, /#umig-step-3\s*\{[^}]*scroll-margin-top:/);
+  assert.doesNotMatch(migCss, /\.mig-source-name\s*\{[^}]*white-space:\s*nowrap/);
+  assert.match(migCss, /\.mig-source-card\s*\{[^}]*overflow:\s*hidden/);
 });
 
 test('Universal Hub passes targetUsername on inspect and updates diff counts on Match Review override', async () => {

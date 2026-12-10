@@ -617,7 +617,8 @@
   }
   .mig-source-name {
     font-size: 13px;
-    white-space: nowrap;
+    line-height: 1.2;
+    text-wrap: balance;
   }
 }
 
@@ -642,6 +643,7 @@
   align-items: flex-start;
   gap: 10px;
   min-width: 0;
+  overflow: hidden;
   padding: 13px 14px;
   border-radius: 14px;
   border: 1px solid var(--hairline);
@@ -1300,11 +1302,8 @@
     grid-column: 2;
     grid-row: 1;
     font-size: 14px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    overflow-wrap: normal;
-    word-break: normal;
+    line-height: 1.25;
+    overflow-wrap: break-word;
   }
   .mig-source-pills {
     grid-column: 2;

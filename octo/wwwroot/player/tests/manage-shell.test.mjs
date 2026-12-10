@@ -168,8 +168,9 @@ test('list filters replace the address; they never add history or set the hash',
 // Takes one `function name(...) {...}` out of app.js by matching its braces, so a test can run
 // the real code with stand-ins for what it calls
 function appFunction(name) {
-  const start = appSrc.indexOf(`function ${name}(`);
-  assert.ok(start >= 0, `app.js has ${name}`);
+  const rawStart = appSrc.indexOf(`function ${name}(`);
+  assert.ok(rawStart >= 0, `app.js has ${name}`);
+  const start = appSrc.slice(Math.max(0, rawStart - 6), rawStart) === 'async ' ? rawStart - 6 : rawStart;
   let i = appSrc.indexOf('(', start);
   let depth = 0;
   for (; i < appSrc.length; i += 1) {
@@ -306,12 +307,12 @@ function shell(tools) {
   const scope = {
     manage: tools.manage,
     window: tools.page,
-    MANAGE_ONLY: new Set(['songs', 'wanted', 'attention', 'trash']),
+    MANAGE_ONLY: new Set(['wanted', 'attention', 'trash']),
     ui: { albumSort: 'newest', favTab: 'songs', historyStack: [] },
     $: () => null,
     pushHash: hash => opened.push(['pushHash', hash]),
   };
-  for (const name of ['showAlbums', 'showAlbumDetail', 'showArtists', 'showManaged', 'showSmart', 'showArtistDetail', 'showPlaylists', 'showPlaylistDetail', 'showFavorites', 'showExplore', 'showGenreDetail', 'showSearch', 'showHome']) {
+  for (const name of ['showSongs', 'showAlbums', 'showAlbumDetail', 'showArtists', 'showManaged', 'showSmart', 'showArtistDetail', 'showPlaylists', 'showPlaylistDetail', 'showFavorites', 'showExplore', 'showGenreDetail', 'showSearch', 'showHome']) {
     scope[name] = opener(name);
   }
   return { ...runApp(['navigateRoute', 'openRoute'], scope), opened };
@@ -431,7 +432,7 @@ function tabsAndRoutes(tools, caps) {
     manage: tools.manage,
     capabilities: { current: () => caps, status: () => 'ready', ready: () => Promise.resolve(caps) },
     root: { OctoManageCore: tools.core },
-    MANAGE_ONLY: new Set(['songs', 'wanted', 'attention', 'trash']),
+    MANAGE_ONLY: new Set(['wanted', 'attention', 'trash']),
     ui: { viewNonce: 0, view: '' },
     esc: s => String(s ?? ''),
     pushHash: hash => pushed.push(hash),
@@ -445,7 +446,7 @@ function tabsAndRoutes(tools, caps) {
   return { ...fns, stage, pushed };
 }
 
-test('Wanted shows and opens in Navidrome mode; Songs, Needs attention and Trash stay Octo only', () => {
+test('Songs and Wanted show in Navidrome mode; Needs attention and Trash stay Octo only', () => {
   const tools = libraryTools();
   let mounted = 0;
   tools.win.OctoManage.registerView('wanted', {
@@ -459,18 +460,23 @@ test('Wanted shows and opens in Navidrome mode; Songs, Needs attention and Trash
   tools.manage.setCapabilities(navidrome);
   const app = tabsAndRoutes(tools, navidrome);
   const tabs = app.libraryTabs('albums');
+  assert.match(tabs, /data-lib-view="songs"/, 'the Songs tab is present in Navidrome mode');
+  assert.ok(tabs.indexOf('data-lib-view="songs"') < tabs.indexOf('data-lib-view="albums"'), 'Songs leads before Albums');
   assert.match(tabs, /data-lib-view="wanted"/, 'the Wanted tab is there for a signed-in listener');
-  assert.doesNotMatch(tabs, /data-lib-view="songs"|data-lib-view="attention"/);
+  assert.doesNotMatch(tabs, /data-lib-view="attention"/);
 
   assert.equal(app.manageTakesRoute({ name: 'wanted' }), true);
   assert.equal(mounted, 1, '#/wanted mounts the Wanted view');
   assert.deepEqual(app.pushed, ['#/wanted']);
 
-  assert.equal(app.manageTakesRoute({ name: 'songs' }), true);
-  assert.match(app.stage.innerHTML, new RegExp(tools.core.WORDS.navidromeLine.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.equal(app.manageTakesRoute({ name: 'songs' }), false, 'Songs falls through to classic showSongs in Navidrome mode');
   assert.equal(app.manageTakesRoute({ name: 'albums' }), false, 'Albums keeps its classic page');
 
-  // A server that doesn't offer Wanted: no tab, and the address says so
+  assert.equal(app.manageTakesRoute({ name: 'attention' }), true);
+  assert.match(app.stage.innerHTML, new RegExp(tools.core.WORDS.navidromeLine.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.equal(app.manageTakesRoute({ name: 'trash' }), true);
+  assert.match(app.stage.innerHTML, new RegExp(tools.core.WORDS.navidromeLine.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+
   const octoNoWanted = { state: 'ok', octoMode: true, canManage: true, hasWanted: false, isAdmin: true };
   tools.manage.setCapabilities(octoNoWanted);
   const octo = tabsAndRoutes(tools, octoNoWanted);
@@ -478,10 +484,102 @@ test('Wanted shows and opens in Navidrome mode; Songs, Needs attention and Trash
   assert.match(octoTabs, /data-lib-view="songs"/);
   assert.match(octoTabs, /data-lib-view="attention"/);
   assert.doesNotMatch(octoTabs, /data-lib-view="wanted"/);
+  assert.equal(octo.manageTakesRoute({ name: 'songs' }), true, 'Songs opens Octo manage list in Octo mode');
   assert.equal(octo.manageTakesRoute({ name: 'wanted' }), true);
   assert.equal(mounted, 1, 'not mounted');
   assert.match(octo.stage.innerHTML, /This part of the library is on its way/);
   tools.manage.destroy();
+});
+
+test('classic showSongs loads paged songs, filters inline, loads more with songOffset, and falls back on error', async () => {
+  const searchCalls = [];
+  let randomCalls = 0;
+  let shouldFailSearch = false;
+  const makeSongs = (start, count) => Array.from({ length: count }, (_, idx) => ({
+    id: `s-${start + idx}`,
+    title: idx === 0 && start === 0 ? 'Paranoid Android' : `Track ${start + idx}`,
+    artist: idx === 0 && start === 0 ? 'Radiohead' : 'Artist',
+    album: 'OK Computer',
+    duration: 240,
+  }));
+
+  const makeEl = () => {
+    const listeners = new Map();
+    return {
+      innerHTML: '',
+      textContent: '',
+      value: '',
+      addEventListener: (ev, fn) => listeners.set(ev, fn),
+      emit: (ev, arg = {}) => listeners.get(ev)?.(arg),
+    };
+  };
+
+  const els = new Map([
+    ['main-stage', makeEl()],
+    ['songs-count', makeEl()],
+    ['songs-table', makeEl()],
+    ['songs-load-more', makeEl()],
+    ['songs-filter-input', makeEl()],
+  ]);
+  const ui = { viewNonce: 0, view: '', detailSongs: [] };
+  const scope = {
+    SONGS_PAGE_SIZE: 200,
+    ui,
+    manageTakesRoute: () => false,
+    pushHash: () => {},
+    setNavActive: () => {},
+    setLoading: () => {},
+    setError: () => {},
+    toast: () => {},
+    isSubsonicAuthError: () => false,
+    libraryTabs: active => `<nav data-active="${active}"></nav>`,
+    trackRowHtml: (s, i, opts) => `<div data-id="${s.id}" data-idx="${i}" data-thumb="${opts.showThumb}">${s.title}</div>`,
+    stateCard: title => `<div class="state-card">${title}</div>`,
+    $: id => els.get(id) || null,
+    client: {
+      search3: async (q, opts) => {
+        searchCalls.push({ q, opts });
+        if (shouldFailSearch) throw new Error('search3 unavailable');
+        if (opts.songOffset === 0) return { songs: makeSongs(0, 200), albums: [], artists: [] };
+        return { songs: makeSongs(200, 15), albums: [], artists: [] };
+      },
+      getRandomSongs: async n => {
+        randomCalls += 1;
+        return makeSongs(0, Math.min(n, 3));
+      },
+    },
+  };
+
+  const { showSongs } = runApp(['showSongs'], scope);
+  await showSongs({ updateHash: true });
+  assert.equal(searchCalls.length, 1);
+  assert.equal(searchCalls[0].q, '');
+  assert.deepEqual({ ...searchCalls[0].opts }, { artistCount: 0, albumCount: 0, songCount: 200, songOffset: 0 });
+  assert.equal(ui.detailSongs.length, 200);
+  assert.equal(els.get('songs-count').textContent, '200+ songs');
+  assert.match(els.get('songs-load-more').innerHTML, /btn-load-more-songs/);
+  assert.match(els.get('songs-table').innerHTML, /data-thumb="true"/);
+
+  els.get('songs-filter-input').value = 'radiohead';
+  els.get('songs-filter-input').emit('input');
+  assert.equal(ui.detailSongs.length, 1);
+  assert.equal(els.get('songs-count').textContent, '1 of 200+ songs');
+
+  els.get('songs-filter-input').value = '';
+  els.get('songs-filter-input').emit('input');
+  assert.equal(ui.detailSongs.length, 200);
+
+  await els.get('songs-load-more').emit('click', { target: { closest: sel => (sel === '#btn-load-more-songs' ? {} : null) } });
+  assert.equal(searchCalls.length, 2);
+  assert.equal(searchCalls[1].opts.songOffset, 200);
+  assert.equal(ui.detailSongs.length, 215);
+  assert.equal(els.get('songs-count').textContent, '215 songs');
+  assert.equal(els.get('songs-load-more').innerHTML, '');
+
+  shouldFailSearch = true;
+  await showSongs({ updateHash: false });
+  assert.equal(randomCalls, 1);
+  assert.equal(ui.detailSongs.length, 3);
 });
 
 test('Try again and a page back from the cache read the profile again', async () => {

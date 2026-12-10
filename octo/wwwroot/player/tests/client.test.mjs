@@ -188,3 +188,25 @@ test('an error carries the server octoCode and octoPart next to its words', asyn
   }));
   await assert.rejects(plainClient.call('getSong', { id: 'x' }), err => err.code === 70 && err.octoCode === '' && err.octoPart === 0);
 });
+
+test('search3 forwards empty query as "" and includes songOffset only when greater than zero', async () => {
+  const seen = [];
+  const client = signedClient(async url => {
+    seen.push(url);
+    return okResponse({ searchResult3: { song: [{ id: 's1', title: 'One' }] } });
+  });
+
+  const first = await client.search3('', { artistCount: 0, albumCount: 0, songCount: 200, songOffset: 0 });
+  assert.equal(first.songs.length, 1);
+  const q1 = new URL(seen[0], 'http://x').searchParams;
+  assert.equal(q1.get('query'), '""');
+  assert.equal(q1.get('artistCount'), '0');
+  assert.equal(q1.get('albumCount'), '0');
+  assert.equal(q1.get('songCount'), '200');
+  assert.equal(q1.has('songOffset'), false);
+
+  await client.search3('', { artistCount: 0, albumCount: 0, songCount: 200, songOffset: 200 });
+  const q2 = new URL(seen[1], 'http://x').searchParams;
+  assert.equal(q2.get('query'), '""');
+  assert.equal(q2.get('songOffset'), '200');
+});
