@@ -531,6 +531,8 @@
         call('getUser', username ? { username } : {}, null, opts).then(e => e.user || null),
       getOpenSubsonicExtensions: (opts = {}) =>
         call('getOpenSubsonicExtensions', {}, null, opts).then(e => e.openSubsonicExtensions || []),
+      getAcquisitions: (opts = {}) =>
+        call('getAcquisitions', {}, null, opts).then(e => e.acquisitions?.acquisition || []),
       getAlbumList2: (type = 'newest', size = 24, offset = 0, opts = {}) =>
         call('getAlbumList2', { type, size, offset }, null, opts).then(e => e.albumList2?.album || []),
       getArtists: (opts = {}) =>

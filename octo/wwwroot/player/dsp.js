@@ -127,10 +127,12 @@
       return {
         status: 'idle',
         statusLabel: 'Idle',
+        isExternal: false,
         nodes: [],
       };
     }
 
+    const isExternal = Boolean(track.isExternal || /^ext-/i.test(String(track.id || '')));
     const suffix = String(track.suffix || '').toLowerCase();
     const isLosslessSource = LOSSLESS_SUFFIXES.has(suffix);
     const isTranscoded = Boolean(streamSpec?.isTranscoded);
@@ -163,16 +165,21 @@
     if (track.bitRate) srcParts.push(`${track.bitRate} kbps`);
     const sizeMb = formatBytesMb(track.size);
     if (sizeMb) srcParts.push(sizeMb);
+    if (isExternal) srcParts.push('Online stream');
 
     // Node 2: Transport
     const transportTitle = isTranscoded
       ? `Server Transcode (${streamSpec?.label || String(streamSpec?.format || 'Transcode').toUpperCase()})`
-      : 'Direct Play (HTTP 206 Byte-Range)';
+      : (isExternal ? 'Octo Zero-Wait Stream' : 'Direct Play (HTTP 206 Byte-Range)');
     const transportDetail = isTranscoded
-      ? (quality?.key === 'original'
-          ? 'Automatic browser codec compatibility transcode'
-          : `Streaming quality preset: ${quality?.label || quality?.shortLabel || 'Custom'}`)
-      : 'Unmodified audio bytes directly from your Octo library';
+      ? (isExternal
+          ? 'Live online stream transcoded for browser playback'
+          : (quality?.key === 'original'
+              ? 'Automatic browser codec compatibility transcode'
+              : `Streaming quality preset: ${quality?.label || quality?.shortLabel || 'Custom'}`))
+      : (isExternal
+          ? 'Streamed live through Octo; add to your library to keep a permanent copy'
+          : 'Unmodified audio bytes directly from your Octo library');
 
     // Node 3: Processing
     const dspSteps = [];
@@ -219,6 +226,7 @@
     return {
       status,
       statusLabel,
+      isExternal,
       nodes: [
         { stage: 'Source', title: track.title || 'Track', detail: srcParts.join(' · ') || 'Audio file' },
         { stage: 'Transport', title: transportTitle, detail: transportDetail },

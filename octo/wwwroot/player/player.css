@@ -2191,6 +2191,117 @@ html[data-theme="daylight"] .album-card:focus-visible .album-art-box {
   .album-art-scrim,
   .album-card-play { display: none; }
 }
+.album-card-add {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 3;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(12, 12, 14, 0.64);
+  backdrop-filter: blur(12px) saturate(140%);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+  color: #ffffff;
+  box-shadow: 0 4px 12px -4px rgba(0, 0, 0, 0.65);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: transform var(--t-fast) var(--ease), background var(--t-fast) ease, border-color var(--t-fast) ease, color var(--t-fast) ease;
+}
+.album-card-add .ic { width: 15px; height: 15px; }
+.album-card-add .add-ring { width: 18px; height: 18px; }
+.album-card-add:hover {
+  background: rgba(12, 12, 14, 0.84);
+  border-color: rgba(255, 255, 255, 0.42);
+  transform: scale(1.07);
+}
+.album-card-add:focus-visible { outline: 2px solid var(--accent-bright); outline-offset: 2px; }
+.album-card-add:active { transform: scale(0.95); }
+.album-card-add.is-busy {
+  background: rgba(12, 12, 14, 0.80);
+  border-color: rgba(255, 255, 255, 0.34);
+  color: #ffffff;
+}
+.album-card-add.is-done {
+  background: rgba(12, 12, 14, 0.80);
+  border-color: color-mix(in srgb, var(--good) 58%, transparent);
+  color: var(--good);
+}
+.album-card-add.is-failed {
+  background: rgba(12, 12, 14, 0.80);
+  border-color: color-mix(in srgb, var(--bad) 58%, transparent);
+  color: var(--bad);
+}
+.add-ring {
+  display: block;
+  flex-shrink: 0;
+  overflow: visible;
+}
+.add-ring circle {
+  fill: none;
+  stroke-width: 2.4;
+}
+.add-ring-track {
+  stroke: currentColor;
+  opacity: 0.24;
+}
+.add-ring-fill {
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-dasharray: 100 100;
+  transform: rotate(-90deg);
+  transform-origin: 12px 12px;
+  transition: stroke-dashoffset 220ms linear;
+}
+.add-ring.is-indeterminate .add-ring-fill {
+  stroke-dasharray: 32 68;
+  stroke-dashoffset: 0;
+  animation: addRingSpin 0.9s linear infinite;
+}
+@keyframes addRingSpin {
+  from { transform: rotate(-90deg); }
+  to { transform: rotate(270deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .add-ring.is-indeterminate .add-ring-fill { animation-duration: 2.2s; }
+}
+html[data-motion="reduced"] .add-ring.is-indeterminate .add-ring-fill { animation-duration: 2.2s; }
+.detail-add-btn,
+.signal-add-btn { gap: 8px; }
+.detail-add-btn .add-ring,
+.signal-add-btn .add-ring { width: 16px; height: 16px; }
+.add-lib-btn { color: var(--ink-2); }
+.add-lib-btn .add-ring { width: 16px; height: 16px; }
+.add-lib-btn:hover,
+.add-lib-btn.is-busy,
+.dock-heart[data-mode="add"]:hover,
+.dock-heart[data-mode="add"].is-busy,
+.detail-add-btn.is-busy,
+.signal-add-btn.is-busy { color: var(--ink); }
+.dock-heart[data-mode="add"] { color: var(--ink-1); }
+.dock-heart .add-ring { width: 17px; height: 17px; }
+.imm-head #imm-heart .add-ring { width: 22px; height: 22px; }
+.imm-head #imm-heart[data-mode="add"] { color: rgba(255, 255, 255, 0.88); }
+.imm-head #imm-heart[data-mode="add"].is-busy { color: #ffffff; }
+html[data-theme="daylight"] .imm-head #imm-heart[data-mode="add"] { color: var(--ink-1); }
+html[data-theme="daylight"] .imm-head #imm-heart[data-mode="add"].is-busy { color: var(--ink); }
+.add-lib-btn.is-done,
+.dock-heart[data-mode="add"].is-done,
+.imm-head #imm-heart[data-mode="add"].is-done,
+.detail-add-btn.is-done,
+.signal-add-btn.is-done { color: var(--good); }
+.add-lib-btn.is-failed,
+.dock-heart[data-mode="add"].is-failed,
+.imm-head #imm-heart[data-mode="add"].is-failed,
+.detail-add-btn.is-failed,
+.signal-add-btn.is-failed { color: var(--bad); }
+.track-row:has(.add-lib-btn.is-busy) .track-tools,
+.track-row:has(.add-lib-btn.is-done) .track-tools,
+.track-row:has(.add-lib-btn.is-failed) .track-tools { opacity: 1; }
 .album-card-title {
   margin-top: 12px;
   font-size: 14px;
@@ -4131,6 +4242,7 @@ body.queue-open .toast-host { right: min(436px, calc(100vw - 20px)); }
   .track-tools [data-play-next] { display: none; }
   .track-tools { opacity: 1; }
   .track-tools [data-toggle-star]:not([aria-pressed="true"]) { opacity: 0.55; }
+  .track-tools .add-lib-btn:not(.is-busy):not(.is-done):not(.is-failed) { opacity: 0.82; }
   .track-dur { width: 40px; font-size: 12.5px; }
 
   /* The slab: one frosted glaze sheet at the foot holding the mini player, a hairline, and
