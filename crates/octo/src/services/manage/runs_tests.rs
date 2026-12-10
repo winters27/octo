@@ -2615,3 +2615,26 @@ async fn prune_if_due_drops_expired_runs_merge_pictures_and_empty_dirs_while_kee
     );
     rig.kit.close().await;
 }
+
+#[tokio::test]
+async fn cancel_interrupted_run_clears_stop_token_entry() {
+    let mut rig = Rig::new(4).await;
+    let run = interrupted(&mut rig).await;
+    assert_eq!(
+        rig.engine.view(&run).await.expect("view").state,
+        run_state::INTERRUPTED
+    );
+
+    let unchanged = rig.engine.cancel(&run).await.expect("cancel interrupted run");
+    assert_eq!(unchanged, 0);
+    assert_eq!(
+        rig.engine.view(&run).await.expect("view").state,
+        run_state::INTERRUPTED
+    );
+    assert_eq!(
+        rig.engine.stops_len(),
+        0,
+        "cancelling an interrupted run must not leak an entry in stops"
+    );
+    rig.kit.close().await;
+}

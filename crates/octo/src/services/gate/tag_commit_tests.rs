@@ -2001,3 +2001,48 @@ fn write_backup_is_atomic_and_leaves_no_tmp_files() {
         .collect();
     assert_eq!(entries, vec![format!("f{key}.region")]);
 }
+
+#[test]
+fn open_intents_propagates_read_os_error_without_quarantining_intent() {
+    let r = rig();
+    let flac = r.music.join("keep-valid.flac");
+    let original = flac_bytes(4096, 1000);
+    std::fs::write(&flac, &original).expect("seed");
+    let (stat, id) = stat_and_id(&r.passes, &flac);
+    let key = r
+        .journal
+        .begin(&super::tag_journal::TagIntent {
+            tier: Tier::Region,
+            run: "valid-os-err".into(),
+            path: flac,
+            dev: id.dev,
+            ino: id.ino,
+            size: stat.size,
+            temp: None,
+            links: vec![],
+            runs: vec![(0, 64)],
+            step: Step::Begun,
+            temp_dev: None,
+            temp_ino: None,
+        })
+        .expect("begin valid intent");
+
+    let unreadable = r.data.join("tag-writes/5555.json");
+    std::fs::create_dir(&unreadable).expect("directory at intent path causes fs::read OS error");
+
+    let err = r
+        .journal
+        .open_intents()
+        .expect_err("non-NotFound fs::read OS error must propagate");
+    assert_ne!(err.kind(), std::io::ErrorKind::NotFound);
+    assert!(
+        unreadable.is_dir(),
+        "unreadable intent must not be renamed to .corrupt"
+    );
+    assert!(!r.data.join("tag-writes/5555.json.corrupt").exists());
+
+    std::fs::remove_dir(&unreadable).expect("remove dir");
+    let intents = r.journal.open_intents().expect("valid intent survives");
+    assert_eq!(intents.len(), 1);
+    assert_eq!(intents[0].0, key);
+}

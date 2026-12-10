@@ -217,6 +217,10 @@ pub fn put_back_merge(data: &Path, run: &str) -> io::Result<bool> {
     Ok(true)
 }
 
+/// Minimum age before an empty unpurged `<data>/edit-runs/<run>/` directory is removed, avoiding
+/// a race with a newly created run's first backup write.
+const EMPTY_RUN_DIR_GRACE: Duration = Duration::from_secs(3_600);
+
 /// Removes `merge-picture/` and `covers/` backups for purged runs, prunes any remaining
 /// `merge-picture/` folders older than `keep_days`, and removes now-empty `<data>/edit-runs/<run>/`
 /// directories for runs not in `open_runs`. Blocking.
@@ -257,9 +261,42 @@ pub fn prune_merge_pictures(
             .ok()
             .and_then(|modified| now.duration_since(modified).ok())
             .is_some_and(|age| age > keep);
+        let dir_old = std::fs::metadata(&run_dir)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age > EMPTY_RUN_DIR_GRACE);
         if expired {
             let _ = std::fs::remove_dir_all(&merge_path);
         }
-        let _ = std::fs::remove_dir(&run_dir);
+        if expired || dir_old {
+            let _ = std::fs::remove_dir(&run_dir);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_merge_pictures_keeps_fresh_empty_run_dirs_and_removes_aged_ones() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fresh_dir = dir.path().join("edit-runs/fresh-run");
+        std::fs::create_dir_all(&fresh_dir).expect("fresh dir");
+
+        let now = SystemTime::now();
+        prune_merge_pictures(dir.path(), &[], &HashSet::new(), now, 90);
+        assert!(
+            fresh_dir.is_dir(),
+            "fresh empty run dir inside grace window must remain untouched"
+        );
+
+        let after_grace = now + EMPTY_RUN_DIR_GRACE + Duration::from_secs(60);
+        prune_merge_pictures(dir.path(), &[], &HashSet::new(), after_grace, 90);
+        assert!(
+            !fresh_dir.exists(),
+            "empty run dir older than grace window must be removed"
+        );
     }
 }

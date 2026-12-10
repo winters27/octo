@@ -90,6 +90,11 @@ impl UserDataService {
         self.store.annotation_version(username)
     }
 
+    /// Number of usernames currently tracked in the in-memory annotation version table.
+    pub fn tracked_annotation_users_len(&self) -> usize {
+        self.store.tracked_annotation_users_len()
+    }
+
     pub fn playlist_version(&self) -> PlaylistVersion {
         self.store.playlist_version()
     }

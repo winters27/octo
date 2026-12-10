@@ -639,3 +639,52 @@ async fn reread_candidates_uses_indexed_filters_and_respects_cap() {
     assert_eq!(derive_after, readers.derive_key);
     kit.close().await;
 }
+
+#[tokio::test]
+async fn reread_candidates_handles_racy_deadline_overlap_and_returns_full_limit() {
+    let kit = Kit::new().await;
+    for n in 1..=4 {
+        kit.fs.write(
+            &format!("O/{n}.flac"),
+            &song(&format!("Track {n}"), "Al", "Ar", n),
+            ns(KIT_START_MS),
+        );
+    }
+    kit.whole_pass().await;
+
+    kit.store
+        .write(|tx| {
+            for n in 1..=4 {
+                tx.execute(
+                    "UPDATE song SET read_error = 'timeout', read_error_kind = 'deadline'
+                     WHERE rel_path = CAST(?1 AS BLOB)",
+                    [format!("O/{n}.flac")],
+                )?;
+            }
+            for n in 1..=2 {
+                tx.execute(
+                    "UPDATE song SET racy = 1, read_at = ?1
+                     WHERE rel_path = CAST(?2 AS BLOB)",
+                    params![KIT_START_MS, format!("O/{n}.flac")],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("seed overlapping racy and deadline rows");
+
+    let lib = kit.lib;
+    let readers = kit.scanner.readers();
+    let window = kit.seam.config().racy_window;
+    let now_due = KIT_START_MS + 5_000;
+
+    let picked = kit
+        .store
+        .read(move |conn| super::reread_candidates(conn, lib, now_due, window, &readers, 3))
+        .await
+        .expect("reread candidates");
+    assert_eq!(picked.len(), 3);
+    let unique_sks: std::collections::HashSet<i64> = picked.iter().map(|(r, _)| r.sk).collect();
+    assert_eq!(unique_sks.len(), 3);
+    kit.close().await;
+}

@@ -579,6 +579,11 @@ impl UserDataStore {
         }
     }
 
+    /// Number of usernames currently tracked in the in-memory annotation version table.
+    pub fn tracked_annotation_users_len(&self) -> usize {
+        self.versions.users.lock().len()
+    }
+
     /// The version of `username`'s annotation rows.
     pub fn annotation_version(&self, username: &str) -> AnnotationVersion {
         AnnotationVersion {

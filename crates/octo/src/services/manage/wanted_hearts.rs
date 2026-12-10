@@ -53,14 +53,21 @@ pub struct LiveHeartCheck {
     held: Mutex<HashMap<String, Vec<HeldEntry>>>,
 }
 
-fn prune_held_locked(held: &mut HashMap<String, Vec<HeldEntry>>, now: Instant) {
-    held.retain(|_, list| {
+fn prune_held_locked(held: &mut HashMap<String, Vec<HeldEntry>>, now: Instant) -> Vec<String> {
+    let mut emptied = Vec::new();
+    held.retain(|user, list| {
         list.retain(|(_, _, _, at)| now.saturating_duration_since(*at) < HELD_TTL);
-        !list.is_empty()
+        if list.is_empty() {
+            emptied.push(user.clone());
+            false
+        } else {
+            true
+        }
     });
+    emptied
 }
 
-fn evict_oldest_held_locked(held: &mut HashMap<String, Vec<HeldEntry>>) {
+fn evict_oldest_held_locked(held: &mut HashMap<String, Vec<HeldEntry>>) -> Option<String> {
     let mut oldest: Option<(String, usize, Instant)> = None;
     for (user, list) in held.iter() {
         for (idx, (_, _, _, at)) in list.iter().enumerate() {
@@ -75,8 +82,10 @@ fn evict_oldest_held_locked(held: &mut HashMap<String, Vec<HeldEntry>>) {
         list.remove(idx);
         if list.is_empty() {
             held.remove(&user);
+            return Some(user);
         }
     }
+    None
 }
 
 impl LiveHeartCheck {
@@ -92,11 +101,11 @@ impl LiveHeartCheck {
         self.inner.upgrade().map(|inner| AppState { inner })
     }
 
-    pub(super) fn hold_at(&self, user: &str, provider: &str, album_id: &str, saved: bool, now: Instant) {
+    pub fn hold_at(&self, user: &str, provider: &str, album_id: &str, saved: bool, now: Instant) {
         let name = user.trim().to_lowercase();
-        {
+        let mut emptied = {
             let mut held = self.held.lock();
-            prune_held_locked(&mut held, now);
+            let mut emptied = prune_held_locked(&mut held, now);
             let existing = held
                 .get_mut(&name)
                 .and_then(|list| list.iter_mut().find(|(p, a, _, _)| p == provider && a == album_id));
@@ -106,39 +115,56 @@ impl LiveHeartCheck {
             } else {
                 let mut total: usize = held.values().map(Vec::len).sum();
                 while total >= MAX_HELD_HEARTS {
-                    evict_oldest_held_locked(&mut held);
+                    if let Some(evicted) = evict_oldest_held_locked(&mut held) {
+                        emptied.push(evicted);
+                    }
                     total = held.values().map(Vec::len).sum();
                 }
-                held.entry(name)
+                held.entry(name.clone())
                     .or_default()
                     .push((provider.to_string(), album_id.to_string(), saved, now));
             }
-        }
+            emptied
+        };
+        emptied.retain(|u| u != &name);
         if let Some(state) = self.state() {
+            for u in emptied {
+                state.wanted_wake.person_asks.set_hearts(&u, false);
+            }
             state.wanted_wake.person_asks.set_hearts(user, true);
         }
     }
 
-    pub(super) fn held_of_at(&self, user: &str, now: Instant) -> Vec<(String, String, bool)> {
+    pub fn held_of_at(&self, user: &str, now: Instant) -> Vec<(String, String, bool)> {
         let name = user.trim().to_lowercase();
-        let list = {
+        let (list, emptied) = {
             let mut held = self.held.lock();
-            prune_held_locked(&mut held, now);
-            held.get(&name)
+            let emptied = prune_held_locked(&mut held, now);
+            let list = held
+                .get(&name)
                 .map(|entries| {
                     entries
                         .iter()
                         .map(|(p, a, s, _)| (p.clone(), a.clone(), *s))
                         .collect::<Vec<_>>()
                 })
-                .unwrap_or_default()
+                .unwrap_or_default();
+            (list, emptied)
         };
-        if list.is_empty()
-            && let Some(state) = self.state()
-        {
-            state.wanted_wake.person_asks.set_hearts(user, false);
+        if let Some(state) = self.state() {
+            for u in emptied {
+                state.wanted_wake.person_asks.set_hearts(&u, false);
+            }
+            if list.is_empty() {
+                state.wanted_wake.person_asks.set_hearts(user, false);
+            }
         }
         list
+    }
+
+    /// Total number of held album hearts currently tracked across all users.
+    pub fn held_total_len(&self) -> usize {
+        self.held.lock().values().map(Vec::len).sum()
     }
 
     /// Removes all held hearts, cached answers, and person-ask state for a deleted user.
@@ -187,12 +213,24 @@ impl PersonAlbums for LiveHeartCheck {
 
     fn release(&self, user: &str, provider: &str, album_id: &str) {
         let name = user.trim().to_lowercase();
-        let mut held = self.held.lock();
-        if let Some(list) = held.get_mut(&name) {
-            list.retain(|(p, a, _, _)| !(p == provider && a == album_id));
-            if list.is_empty() {
-                held.remove(&name);
+        let became_empty = {
+            let mut held = self.held.lock();
+            if let Some(list) = held.get_mut(&name) {
+                list.retain(|(p, a, _, _)| !(p == provider && a == album_id));
+                if list.is_empty() {
+                    held.remove(&name);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
             }
+        };
+        if became_empty
+            && let Some(state) = self.state()
+        {
+            state.wanted_wake.person_asks.set_hearts(user, false);
         }
     }
 

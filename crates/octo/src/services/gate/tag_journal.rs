@@ -117,7 +117,7 @@ fn create_unique_temp(dir: &Path, stem: &str) -> io::Result<(PathBuf, fs::File)>
     Err(last_err.expect("at least one attempt ran"))
 }
 
-fn quarantine_corrupt_intent(path: &Path) {
+fn quarantine_corrupt_intent(path: &Path) -> bool {
     let mut corrupt_os = path.as_os_str().to_os_string();
     corrupt_os.push(".corrupt");
     let corrupt = PathBuf::from(corrupt_os);
@@ -127,7 +127,9 @@ fn quarantine_corrupt_intent(path: &Path) {
             path.display(),
             corrupt.display()
         );
+        return false;
     }
+    true
 }
 
 impl FileTagJournal {
@@ -251,20 +253,15 @@ impl TagJournal for FileTagJournal {
             let bytes = match fs::read(&path) {
                 Ok(bytes) => bytes,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                Err(err) => {
-                    tracing::warn!(
-                        "Skipping unreadable tag-write intent {}: {err}",
-                        path.display()
-                    );
-                    quarantine_corrupt_intent(&path);
-                    continue;
-                }
+                Err(err) => return Err(err),
             };
             let intent: TagIntent = match serde_json::from_slice(&bytes) {
                 Ok(intent) => intent,
                 Err(err) => {
                     tracing::warn!("Skipping corrupt tag-write intent {}: {err}", path.display());
-                    quarantine_corrupt_intent(&path);
+                    if quarantine_corrupt_intent(&path) {
+                        let _ = sync_dir(&self.intents);
+                    }
                     continue;
                 }
             };

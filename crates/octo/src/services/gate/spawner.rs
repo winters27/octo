@@ -24,7 +24,7 @@ pub struct RootSpawner {
 }
 
 impl RootSpawner {
-    pub(crate) fn new(locks: Locks, app_token: CancellationToken) -> Self {
+    pub fn new(locks: Locks, app_token: CancellationToken) -> Self {
         Self {
             locks,
             app_token,

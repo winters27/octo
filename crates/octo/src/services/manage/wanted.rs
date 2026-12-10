@@ -339,6 +339,16 @@ impl PersonAsks {
         self.people.lock().remove(&user.trim().to_lowercase());
     }
 
+    /// Number of users currently tracked for in-memory settle checks.
+    pub fn len(&self) -> usize {
+        self.people.lock().len()
+    }
+
+    /// Whether no users are currently tracked for in-memory settle checks.
+    pub fn is_empty(&self) -> bool {
+        self.people.lock().is_empty()
+    }
+
     /// The store's list of people with held questions, read at each worker pass.
     pub fn replace(&self, users: &[String], now: i64) {
         let wanted: HashSet<String> = users.iter().map(|u| u.to_lowercase()).collect();

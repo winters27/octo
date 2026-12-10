@@ -592,7 +592,7 @@ pub struct WatchWindow {
 
 /// A row as the diff reads it.
 #[derive(Clone, Debug)]
-pub(crate) struct KnownRow {
+pub struct KnownRow {
     pub sk: i64,
     pub path: Option<LibPath>,
     pub size: i64,
@@ -709,7 +709,7 @@ pub(crate) fn known_rows_scoped(
     Ok((by_sk.into_values().collect(), missing_pids))
 }
 
-pub(crate) fn reread_candidates(
+pub fn reread_candidates(
     conn: &Connection,
     lib: i64,
     now_ms: i64,
@@ -746,13 +746,11 @@ pub(crate) fn reread_candidates(
     }
 
     {
-        let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut stmt = conn.prepare(&format!(
             "SELECT {KNOWN_ROW_COLS} FROM song
-             WHERE lib = ?1 AND rel_path IS NOT NULL AND read_error_kind = 'deadline'
-             LIMIT ?2"
+             WHERE lib = ?1 AND rel_path IS NOT NULL AND read_error_kind = 'deadline'"
         ))?;
-        let mut rows = stmt.query_map(params![lib, sql_limit], map_known_row)?;
+        let mut rows = stmt.query_map([lib], map_known_row)?;
         while let Some(row) = rows.next().transpose()? {
             if seen.insert(row.sk) {
                 picked.push((row, true));

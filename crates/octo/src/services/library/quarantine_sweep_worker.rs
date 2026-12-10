@@ -233,13 +233,14 @@ impl QuarantineSweepWorker {
             let quarantine = Arc::clone(&self.quarantine);
             let journal = Arc::clone(&self.journal);
             let at = root.clone();
+            let cancel = GateCancel::none().with_run(stopping.clone());
             let outcome = gate
                 .run_root(|mut unlocked| async move {
                     gate_inner
                         .outer_loop(
                             &mut unlocked,
                             targets,
-                            &GateCancel::none(),
+                            &cancel,
                             &mut (),
                             |_locks, passes, ()| {
                                 let child = passes.for_child();

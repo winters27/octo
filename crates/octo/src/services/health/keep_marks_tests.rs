@@ -2193,5 +2193,183 @@ async fn rollback_keeps_target_intact_when_quarantine_restore_fails() {
     assert_eq!(siblings_after, vec!["target.flac"]);
 }
 
+#[tokio::test]
+async fn rollback_never_overwrites_restored_target_on_post_move_error_and_skips_undo_on_lost_disk() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::services::common::music_folder::MusicFolder;
+    use crate::services::gate::check::{GateCancel, GateOptions, PlacementGate};
+    use crate::services::gate::gated_fs::{FileOps, OpError, OpPath, OsErrno, RealFileOps};
+    use crate::services::gate::test_kit::ScriptedChecker;
+    use crate::services::gate::{Locks, RootSpawner};
+
+    struct PostRestoreFaultOps {
+        target: PathBuf,
+        restored_seen: AtomicBool,
+        fault_injected: AtomicBool,
+        fail_stat_lost_disk: AtomicBool,
+    }
+
+    impl FileOps for PostRestoreFaultOps {
+        fn rename_noreplace_at(&self, from: OpPath<'_>, to: OpPath<'_>) -> Result<(), OpError> {
+            let res = RealFileOps.rename_noreplace_at(from, to);
+            if res.is_ok() && self.target.ends_with(to.display_path()) {
+                self.restored_seen.store(true, Ordering::SeqCst);
+            }
+            res
+        }
+
+        fn rename_at(&self, from: OpPath<'_>, to: OpPath<'_>) -> Result<(), OpError> {
+            let res = RealFileOps.rename_at(from, to);
+            if res.is_ok() && self.target.ends_with(to.display_path()) {
+                self.restored_seen.store(true, Ordering::SeqCst);
+            }
+            res
+        }
+
+        fn stat_at(&self, path: OpPath<'_>) -> Result<crate::services::gate::FileStat, OpError> {
+            if self.fail_stat_lost_disk.load(Ordering::SeqCst) {
+                return Err(OpError::from_errno(OsErrno::Stale));
+            }
+            if self.restored_seen.load(Ordering::SeqCst)
+                && !self.fault_injected.swap(true, Ordering::SeqCst)
+            {
+                return Err(OpError::from_errno(OsErrno::Acces));
+            }
+            RealFileOps.stat_at(path)
+        }
+    }
+
+    let f = Factory::new().await;
+    let root_str = f.root.to_string_lossy().into_owned();
+    let target = f.root.join("Artist/Album/target.flac");
+    let target_lrc = f.root.join("Artist/Album/target.lrc");
+    std::fs::create_dir_all(target.parent().expect("parent")).expect("dir");
+    std::fs::write(&target, b"moved-in-audio").expect("write target");
+
+    let trashed_dir = f.root.join(".octo-trash/2026-01-01/Artist/Album");
+    std::fs::create_dir_all(&trashed_dir).expect("trash dir");
+    let real_trash = trashed_dir.join("target.flac");
+    let trash_lrc = trashed_dir.join("target.lrc");
+    std::fs::write(&real_trash, b"original-marked-audio").expect("write trash");
+    std::fs::write(&trash_lrc, b"[00:01.00] lyrics").expect("write trash sidecar");
+    let manifest_path = format!(
+        "{}{}",
+        real_trash.display(),
+        LibraryActionQuarantine::MANIFEST_SUFFIX
+    );
+    std::fs::write(
+        &manifest_path,
+        json!({
+            "OriginalPath": target.to_string_lossy(),
+            "NavidromeId": "song-1",
+            "Action": "Delete",
+            "Username": "alice",
+            "AtUtc": "2026-01-01T00:00:00Z",
+            "Sidecars": [{
+                "OriginalPath": target_lrc.to_string_lossy(),
+                "QuarantinePath": trash_lrc.to_string_lossy()
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write manifest");
+
+    let fault_ops = Arc::new(PostRestoreFaultOps {
+        target: target.clone(),
+        restored_seen: AtomicBool::new(false),
+        fault_injected: AtomicBool::new(false),
+        fail_stat_lost_disk: AtomicBool::new(false),
+    });
+    let checker = Arc::new(ScriptedChecker::new(
+        f.root.clone(),
+        f._dir.path().join("pool"),
+    ));
+    let locks = Locks::new();
+    let token = CancellationToken::new();
+    let spawner = RootSpawner::new(locks.clone(), token.clone());
+    let music_folder = MusicFolder::new(&f.state.settings);
+    music_folder.set_for_tests(&root_str);
+    let gate = PlacementGate::with_options(
+        Arc::clone(&f.state.settings),
+        music_folder,
+        locks,
+        spawner,
+        token,
+        GateOptions {
+            checker: Some(checker),
+            file_ops: Some(Arc::clone(&fault_ops) as Arc<dyn FileOps>),
+            ..Default::default()
+        },
+    );
+    let gate_inner = Arc::clone(&gate);
+    let checked = gate
+        .run_root(|mut unlocked| async move {
+            gate_inner
+                .point_one(&mut unlocked, TargetSet::music_root(), &GateCancel::none())
+                .await
+        })
+        .await;
+    let passes = match checked {
+        crate::services::gate::check::PointOneOutcome::Pass(pass) => pass.into_passes(),
+        other => panic!("expected open pass set, got {other:?}"),
+    };
+    let quarantine = LibraryActionQuarantine::new(f.state.settings.clone());
+
+    let err = rollback_target_from_trash(
+        &passes,
+        &quarantine,
+        &target,
+        &real_trash.to_string_lossy(),
+        &root_str,
+    )
+    .expect_err("post-move fault must return error");
+    assert!(
+        !err.as_root_file().is_some_and(RootFileError::is_lost_disk),
+        "injected EACCES is not lost-disk: {err}"
+    );
+    assert!(fault_ops.restored_seen.load(Ordering::SeqCst));
+    assert!(fault_ops.fault_injected.load(Ordering::SeqCst));
+    assert_eq!(
+        std::fs::read(&target).expect("restored original must remain intact"),
+        b"original-marked-audio",
+        "rollback must never overwrite an already-restored original audio file"
+    );
+    let aside_files: Vec<PathBuf> = std::fs::read_dir(target.parent().expect("parent"))
+        .expect("read_dir")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p != &target)
+        .collect();
+    assert_eq!(aside_files.len(), 1);
+    assert_eq!(
+        std::fs::read(&aside_files[0]).expect("aside preserves moved-in bytes"),
+        b"moved-in-audio"
+    );
+
+    let target2 = f.root.join("Artist/Album/lost.flac");
+    std::fs::write(&target2, b"staged-for-lost").expect("write target2");
+    fault_ops.restored_seen.store(false, Ordering::SeqCst);
+    fault_ops.fault_injected.store(false, Ordering::SeqCst);
+    fault_ops.fail_stat_lost_disk.store(true, Ordering::SeqCst);
+    let lost_err = rollback_target_from_trash(
+        &passes,
+        &quarantine,
+        &target2,
+        &real_trash.to_string_lossy(),
+        &root_str,
+    )
+    .expect_err("lost-disk stat must return error");
+    assert!(
+        lost_err.as_root_file().is_some_and(RootFileError::is_lost_disk),
+        "expected lost-disk error, got {lost_err}"
+    );
+    fault_ops.fail_stat_lost_disk.store(false, Ordering::SeqCst);
+    assert!(
+        !target2.exists(),
+        "lost-disk error must not attempt undo_move back onto target"
+    );
+}
+
 #[path = "keep_marks_undo_tests.rs"]
 mod undo;

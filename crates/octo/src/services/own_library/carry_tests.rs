@@ -851,3 +851,88 @@ async fn prune_history_drops_expired_completed_rows_and_preserves_recent_and_ope
     let second = worker.prune_history_if_due().await.expect("throttled prune");
     assert_eq!(second, PruneOutcome::default());
 }
+
+#[tokio::test]
+async fn prune_history_preserves_id_merge_and_carry_log_for_live_edit_runs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let now_ms = 200 * 24 * 60 * 60 * 1_000_i64;
+    let old_ms = now_ms - HISTORY_RETENTION_MS - 10_000;
+    let library = Store::open(dir.path().join("library.db"), schema::schema()).expect("library");
+    library.opened().await.expect("opened");
+    let user_data = UserDataService::new(dir.path(), octo_core::common::Clock::system());
+    let userdata = user_data.store().ensure_open().await.expect("userdata");
+    let clock = ManualClock::new(now_ms);
+    let worker = CarryWorker::new(library.clone(), Arc::clone(&user_data), CarryWake::new(), clock);
+
+    let (live_run_seq, plain_seq): (i64, i64) = library
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO edit_run (run, kind, state, label, started_by, total, created_at, finished_at)
+                 VALUES ('remove-old-trashed', 'remove', 'done', 'Remove', 'admin', 1, ?1, ?1)",
+                [old_ms],
+            )?;
+            tx.execute(
+                "INSERT INTO id_merge (kind, old_id, new_id, origin, at, carried)
+                 VALUES ('song', 'rem-old', 'rem-new', 'remove-old-trashed', ?1, 1)",
+                [old_ms],
+            )?;
+            let live_run = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO id_merge (kind, old_id, new_id, origin, at, carried)
+                 VALUES ('song', 'scan-old', 'scan-new', 'scan', ?1, 1)",
+                [old_ms],
+            )?;
+            let plain = tx.last_insert_rowid();
+            Ok((live_run, plain))
+        })
+        .await
+        .expect("seed edit_run and merges");
+
+    userdata
+        .write(move |tx| {
+            for seq in [live_run_seq, plain_seq] {
+                tx.execute(
+                    "INSERT INTO carry_log (seq, user, item_type, old_row, new_row)
+                     VALUES (?1, 'alice', 'song', '{}', '{}')",
+                    [seq],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("seed carry_log");
+
+    let first = worker.prune_history().await.expect("first prune");
+    assert_eq!(first.id_merges, 1);
+    assert_eq!(first.carry_logs, 1);
+
+    let remaining_merges: Vec<i64> = library
+        .read(|conn| {
+            let mut stmt = conn.prepare("SELECT seq FROM id_merge ORDER BY seq")?;
+            stmt.query_map([], |r| r.get(0))?.collect()
+        })
+        .await
+        .expect("read id_merge");
+    assert_eq!(remaining_merges, vec![live_run_seq]);
+
+    let remaining_logs: Vec<i64> = userdata
+        .read(|conn| {
+            let mut stmt = conn.prepare("SELECT seq FROM carry_log ORDER BY seq")?;
+            stmt.query_map([], |r| r.get(0))?.collect()
+        })
+        .await
+        .expect("read carry_log");
+    assert_eq!(remaining_logs, vec![live_run_seq]);
+
+    library
+        .write(|tx| {
+            tx.execute("DELETE FROM edit_run WHERE run = 'remove-old-trashed'", [])?;
+            Ok(())
+        })
+        .await
+        .expect("delete edit_run");
+
+    let second = worker.prune_history().await.expect("second prune");
+    assert_eq!(second.id_merges, 1);
+    assert_eq!(second.carry_logs, 1);
+}

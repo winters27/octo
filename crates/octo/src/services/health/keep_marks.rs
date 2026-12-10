@@ -2341,11 +2341,35 @@ impl KeepMarks {
                 quarantine.restore_with_pass(&child, &trash_owned, Some(&root_owned))
             })
             .await
-            .map_err(StageError::Gate)?
+        };
+        let restored = match restored {
+            Ok(res) => res,
+            Err(err) => {
+                if let Some(receipt) = aside_receipt
+                    && !err.as_root_file().is_some_and(RootFileError::is_lost_disk)
+                {
+                    let target_for_log = record.target_path.clone();
+                    if let Err(undo_err) =
+                        gated_fs::run_blocking(move || gated_fs::undo_move(&receipt)).await
+                    {
+                        warn!(
+                            "Could not restore staged file back to {target_for_log} after restore error: {undo_err}"
+                        );
+                    }
+                }
+                return Err(StageError::Gate(err));
+            }
         };
         if !restored.moved {
             if let Some(receipt) = aside_receipt {
-                let _ = gated_fs::run_blocking(move || gated_fs::undo_move(&receipt)).await;
+                let target_for_log = record.target_path.clone();
+                if let Err(undo_err) =
+                    gated_fs::run_blocking(move || gated_fs::undo_move(&receipt)).await
+                {
+                    warn!(
+                        "Could not restore staged file back to {target_for_log} after restore refusal: {undo_err}"
+                    );
+                }
             }
             return Err(StageError::Message(format!(
                 "Could not put back the marked copy: {}.",
@@ -2585,31 +2609,31 @@ impl KeepMarks {
                             let restored = match restored {
                                 Ok(res) => res,
                                 Err(err) => {
-                                    if let Some((aside_path, receipt)) = aside_info {
-                                        let child = passes.for_child();
-                                        let target_owned = PathBuf::from(&target_path);
-                                        let _ = gated_fs::run_blocking(move || {
-                                            if gated_fs::undo_move(&receipt).is_err() {
-                                                let _ = gated_fs::rename(&child, &aside_path, &target_owned);
-                                            }
-                                            Ok::<_, GatedFsError>(())
-                                        })
-                                        .await;
+                                    if let Some((_, receipt)) = aside_info
+                                        && !err.as_root_file().is_some_and(RootFileError::is_lost_disk)
+                                    {
+                                        let target_for_log = target_path.clone();
+                                        if let Err(undo_err) =
+                                            gated_fs::run_blocking(move || gated_fs::undo_move(&receipt)).await
+                                        {
+                                            warn!(
+                                                "Could not restore staged file back to {target_for_log} after restore error: {undo_err}"
+                                            );
+                                        }
                                     }
                                     return Err(Exit::from(err));
                                 }
                             };
                             if !restored.moved {
-                                if let Some((aside_path, receipt)) = aside_info {
-                                    let child = passes.for_child();
-                                    let target_owned = PathBuf::from(&target_path);
-                                    let _ = gated_fs::run_blocking(move || {
-                                        if gated_fs::undo_move(&receipt).is_err() {
-                                            let _ = gated_fs::rename(&child, &aside_path, &target_owned);
-                                        }
-                                        Ok::<_, GatedFsError>(())
-                                    })
-                                    .await;
+                                if let Some((_, receipt)) = aside_info {
+                                    let target_for_log = target_path.clone();
+                                    if let Err(undo_err) =
+                                        gated_fs::run_blocking(move || gated_fs::undo_move(&receipt)).await
+                                    {
+                                        warn!(
+                                            "Could not restore staged file back to {target_for_log} after restore refusal: {undo_err}"
+                                        );
+                                    }
                                 }
                                 let why = format!(
                                     "Could not put back the marked copy: {}.",
@@ -3840,9 +3864,10 @@ fn aside_sibling_path(path: &Path) -> PathBuf {
 }
 
 /// Moves `target_path` aside to a unique sibling before restoring `trash_path`; removes the aside
-/// file only once `restore_with_pass` reports `moved == true`, and renames the aside file back
-/// onto `target_path` if restoring fails or returns an error.
-fn rollback_target_from_trash(
+/// file only once `restore_with_pass` reports `moved == true`, and calls non-replacing
+/// `gated_fs::undo_move` on failure or non-lost-disk error, leaving `target_path` untouched if
+/// another file already occupies it.
+pub fn rollback_target_from_trash(
     passes: &PassSet,
     quarantine: &LibraryActionQuarantine,
     target_path: &Path,
@@ -3865,18 +3890,24 @@ fn rollback_target_from_trash(
         }
         Ok(res) => {
             if let Some(receipt) = aside_receipt
-                && gated_fs::undo_move(&receipt).is_err()
+                && let Err(undo_err) = gated_fs::undo_move(&receipt)
             {
-                let _ = gated_fs::rename(passes, &aside_path, target_path);
+                warn!(
+                    "Could not restore staged file back to {} after restore refusal: {undo_err}",
+                    target_path.display()
+                );
             }
             Ok(res)
         }
         Err(err) => {
             if let Some(receipt) = aside_receipt
                 && !err.as_root_file().is_some_and(RootFileError::is_lost_disk)
-                && gated_fs::undo_move(&receipt).is_err()
+                && let Err(undo_err) = gated_fs::undo_move(&receipt)
             {
-                let _ = gated_fs::rename(passes, &aside_path, target_path);
+                warn!(
+                    "Could not restore staged file back to {} after restore error: {undo_err}",
+                    target_path.display()
+                );
             }
             Err(err)
         }

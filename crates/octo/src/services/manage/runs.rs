@@ -686,6 +686,11 @@ impl RunEngine {
         )
     }
 
+    /// Number of per-run stop tokens currently tracked in memory.
+    pub fn stops_len(&self) -> usize {
+        self.stops.lock().len()
+    }
+
     /// The stop of `run`: a child of Octo's lifetime, so a shutdown ends its waits too.
     pub fn stop_token(&self, run: &str) -> CancellationToken {
         (*self.stop_handle(run)).clone()
@@ -1012,12 +1017,17 @@ impl RunEngine {
                     return Ok(None);
                 };
                 let stopping = !row.ended();
+                let was_interrupted = row.state == run_state::INTERRUPTED;
                 if stopping {
                     ledger::set_stop(conn, &wanted, true)?;
                     ledger::cancel_remaining(conn, &wanted, None, now)?;
                     ledger::set_run_state(conn, &wanted, run_state::CANCELLED, now)?;
                 }
-                Ok(Some((ledger::counts(conn, &wanted)?.cancelled, stopping)))
+                Ok(Some((
+                    ledger::counts(conn, &wanted)?.cancelled,
+                    stopping,
+                    was_interrupted,
+                )))
             })
             .await;
         drop(turn);
@@ -1028,12 +1038,11 @@ impl RunEngine {
                 return Err(error);
             }
         };
-        let Some((unchanged, stopping)) = found else {
+        let Some((unchanged, stopping, was_interrupted)) = found else {
             self.stops.lock().remove(run);
             return Err(not_found());
         };
-        if !stopping {
-            // A run that already ended keeps no stop: a Finish starts it with a fresh one.
+        if !stopping || was_interrupted {
             self.stops.lock().remove(run);
         }
         self.settle_kept(run).await;

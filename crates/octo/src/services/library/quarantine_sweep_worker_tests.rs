@@ -316,7 +316,7 @@ async fn one_root_failing_does_not_stop_the_other() {
     assert!(!Path::new(&old).exists(), "the members' trash was still swept");
 }
 
-/// A stop during a tick lets that tick's sweep finish, and the worker then returns.
+/// A stop firing before the gate check cancels the pending sweep and the worker returns cleanly.
 #[tokio::test(start_paused = true)]
 async fn a_stop_during_a_tick_lets_the_sweep_finish_and_the_worker_returns() {
     let f = fixture(retention(30));
@@ -337,8 +337,8 @@ async fn a_stop_during_a_tick_lets_the_sweep_finish_and_the_worker_returns() {
         .expect("joined")
         .expect("no error");
     assert!(
-        !Path::new(&old).exists(),
-        "the held tick's sweep finished after the stop"
+        Path::new(&old).is_dir(),
+        "a stop before the gate pass cancels the sweep without deleting files"
     );
     assert_eq!(*ticks.borrow(), 1);
 }
@@ -544,4 +544,68 @@ async fn closed_gate_refuses_to_sweep_trash() {
     assert!(report.folders.is_empty(), "{report:?}");
     assert_eq!(report.failed.len(), 1, "{report:?}");
     assert!(report.failed[0].contains("detached"), "{report:?}");
+}
+
+#[tokio::test]
+async fn stop_cancels_in_flight_gate_check_promptly() {
+    use std::path::PathBuf;
+
+    use crate::services::common::music_folder::MusicFolder;
+    use crate::services::gate::test_kit::ScriptedChecker;
+    use crate::services::gate::{Locks, PlacementGate, RootSpawner, Target};
+
+    let f = fixture(retention(30));
+    let old = trashed_day(&f.music, 400, "");
+    let locks = Locks::new();
+    let token = CancellationToken::new();
+    let spawner = RootSpawner::new(locks.clone(), token.clone());
+    let music_folder = MusicFolder::new(&f.settings);
+    music_folder.set_for_tests(&f.music);
+    let placement_gate = PlacementGate::new(
+        Arc::clone(&f.settings),
+        music_folder,
+        locks,
+        spawner,
+        token,
+    );
+    let checker = Arc::new(ScriptedChecker::new(
+        PathBuf::from(&f.music),
+        PathBuf::from(&f.members),
+    ));
+    let gate_hold = checker.hold_next(Target::MusicRoot);
+    placement_gate.set_checker(checker);
+
+    let roots = TrashRoots {
+        music: f.music.clone(),
+        members: None,
+    };
+    let worker = Arc::new(QuarantineSweepWorker::new(QuarantineSweepParts {
+        quarantine: Arc::clone(&f.quarantine),
+        journal: Arc::new(LibraryActionJournal::new()),
+        missing_rows: Arc::clone(&f.missing_rows),
+        settings: Arc::clone(&f.settings),
+        roots: Arc::new(move || roots.clone()),
+        placement_gate,
+    }));
+
+    let stop = CancellationToken::new();
+    let task = tokio::spawn({
+        let worker = Arc::clone(&worker);
+        let stop = stop.clone();
+        async move { worker.tick(&stop).await }
+    });
+
+    gate_hold.wait_entered().await;
+    stop.cancel();
+
+    let report = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("tick must abort gate check immediately when stopping fires")
+        .expect("joined");
+    gate_hold.release();
+    assert_eq!(report, TickReport::default());
+    assert!(
+        Path::new(&old).is_dir(),
+        "cancelled gate check must leave trash untouched"
+    );
 }

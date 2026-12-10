@@ -247,43 +247,78 @@ impl CarryWorker {
         Ok(outcome)
     }
 
-    /// Prunes completed `id_merge` (`carried = 1`), matching `carry_log` rows in `userdata.db`,
-    /// completed `purge_log` (`cleaned = 1`), and `album_moved` rows older than 90 days.
+    /// Prunes completed `id_merge` (`carried = 1`) not referenced by open `undo_carry` rows or
+    /// live `edit_run` rows, matching `carry_log` rows in `userdata.db`, completed `purge_log`
+    /// (`cleaned = 1`), and `album_moved` rows older than 90 days.
     pub async fn prune_history(&self) -> Result<PruneOutcome, CarryError> {
         let cutoff = self.clock.now_ms().saturating_sub(HISTORY_RETENTION_MS);
         let mut out = PruneOutcome::default();
+        let mut after_seq = i64::MIN;
         loop {
+            let cursor = after_seq;
             let seqs: Vec<i64> = self
                 .library
                 .read(move |conn| {
                     let mut stmt = conn.prepare(
                         "SELECT seq FROM id_merge
-                         WHERE carried = 1 AND at < ?1
+                         WHERE seq > ?1 AND carried = 1 AND at < ?2
                            AND NOT EXISTS (
                              SELECT 1 FROM id_merge u
                              WHERE u.carried = 0 AND u.target_seq = id_merge.seq
                            )
+                           AND NOT EXISTS (
+                             SELECT 1 FROM edit_run r
+                             WHERE r.run = id_merge.origin
+                           )
                          ORDER BY seq ASC
-                         LIMIT ?2",
+                         LIMIT ?3",
                     )?;
                     let list = stmt
-                        .query_map(params![cutoff, CHUNK as i64], |r| r.get(0))?
+                        .query_map(params![cursor, cutoff, CHUNK as i64], |r| r.get(0))?
                         .collect::<rusqlite::Result<Vec<_>>>()?;
                     Ok(list)
                 })
                 .await
                 .map_err(CarryError::Library)?;
-            if seqs.is_empty() {
+            let Some(&last_seq) = seqs.last() else {
                 break;
-            }
-            if self.user_data.exists_or_open() {
+            };
+            let batch_len = seqs.len();
+            after_seq = last_seq;
+            let deleted_seqs: Vec<i64> = self
+                .library
+                .write(move |tx| {
+                    let mut stmt = tx.prepare(
+                        "DELETE FROM id_merge
+                         WHERE seq = ?1 AND carried = 1
+                           AND NOT EXISTS (
+                             SELECT 1 FROM id_merge u
+                             WHERE u.carried = 0 AND u.target_seq = id_merge.seq
+                           )
+                           AND NOT EXISTS (
+                             SELECT 1 FROM edit_run r
+                             WHERE r.run = id_merge.origin
+                           )
+                         RETURNING seq",
+                    )?;
+                    let mut deleted = Vec::with_capacity(seqs.len());
+                    for seq in seqs {
+                        if let Some(removed) = stmt.query_row([seq], |r| r.get::<_, i64>(0)).optional()? {
+                            deleted.push(removed);
+                        }
+                    }
+                    Ok(deleted)
+                })
+                .await
+                .map_err(CarryError::Library)?;
+            out.id_merges += deleted_seqs.len();
+            if !deleted_seqs.is_empty() && self.user_data.exists_or_open() {
                 let userdata = self.userdata().await?;
-                let log_seqs = seqs.clone();
                 let deleted_logs: usize = userdata
                     .write(move |tx| {
                         let mut stmt = tx.prepare("DELETE FROM carry_log WHERE seq = ?1")?;
                         let mut count = 0usize;
-                        for seq in log_seqs {
+                        for seq in deleted_seqs {
                             count += stmt.execute([seq])?;
                         }
                         Ok(count)
@@ -292,21 +327,7 @@ impl CarryWorker {
                     .map_err(CarryError::UserData)?;
                 out.carry_logs += deleted_logs;
             }
-            let merge_seqs = seqs.clone();
-            let deleted_merges: usize = self
-                .library
-                .write(move |tx| {
-                    let mut stmt = tx.prepare("DELETE FROM id_merge WHERE seq = ?1 AND carried = 1")?;
-                    let mut count = 0usize;
-                    for seq in merge_seqs {
-                        count += stmt.execute([seq])?;
-                    }
-                    Ok(count)
-                })
-                .await
-                .map_err(CarryError::Library)?;
-            out.id_merges += deleted_merges;
-            if seqs.len() < CHUNK {
+            if batch_len < CHUNK {
                 break;
             }
         }

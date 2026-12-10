@@ -157,3 +157,38 @@ async fn live_heart_check_enforces_ttl_cap_and_user_purge_and_person_asks_prunes
         "stale last_ms entry must be evicted once PERSON_SETTLE_GAP_MS elapses"
     );
 }
+
+#[tokio::test]
+async fn pruning_and_eviction_clear_person_asks_for_emptied_users() {
+    use std::time::{Duration, Instant};
+
+    let state = AppState::for_tests(AppSettings::default());
+    let check = LiveHeartCheck::new(&state);
+    let t0 = Instant::now();
+
+    check.hold_at("alice", "deezer", "al-old", true, t0);
+    assert_eq!(state.wanted_wake.person_asks.len(), 1);
+
+    check.hold_at("bob", "deezer", "al-new", true, t0 + HELD_TTL);
+    assert!(
+        state.wanted_wake.person_asks.take_due("alice", 0).is_none(),
+        "expired user must be cleared from person_asks when pruned during another user's hold"
+    );
+    assert_eq!(state.wanted_wake.person_asks.len(), 1);
+
+    let t1 = t0 + HELD_TTL + Duration::from_secs(10);
+    check.hold_at("victim", "deezer", "al-victim", false, t1);
+    for i in 0..MAX_HELD_HEARTS {
+        let user = format!("fill{}", i % 16);
+        let at = t1 + Duration::from_micros((i + 1) as u64);
+        check.hold_at(&user, "deezer", &format!("al-{i}"), false, at);
+    }
+    assert!(
+        check.held_of_at("victim", t1 + Duration::from_secs(1)).is_empty(),
+        "victim must be evicted once MAX_HELD_HEARTS is exceeded"
+    );
+    assert!(
+        state.wanted_wake.person_asks.take_due("victim", 0).is_none(),
+        "evicted user must be cleared from person_asks"
+    );
+}
