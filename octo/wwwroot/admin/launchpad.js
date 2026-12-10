@@ -413,7 +413,7 @@
           </div>
         </div>
         <div class="lp-upgrade-actions">
-          <button type="button" class="btn btn-primary lp-upgrade-cta" data-lp-open-tab="subsonic" data-lp-focus="move-to-octo-hub">
+          <button type="button" class="btn btn-primary lp-upgrade-cta" data-lp-open-tab="migration">
             <span>Move to Octo</span>
             <svg class="lp-upgrade-cta-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
           </button>
@@ -467,7 +467,7 @@
     }
 
     const moveShortcut = model.showMoveShortcut
-      ? '<button type="button" class="lp-settings-link" data-lp-open-tab="subsonic" data-lp-focus="move-to-octo-hub">Move music here</button>'
+      ? '<button type="button" class="lp-settings-link" data-lp-open-tab="migration">Move music here</button>'
       : '';
 
     return `

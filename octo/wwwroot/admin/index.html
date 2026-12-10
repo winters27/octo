@@ -77,6 +77,10 @@
             <svg class="icon brand" aria-hidden="true"><use href="#b-navidrome"/></svg>
             <span>Music server</span>
           </button>
+          <button class="sidebar-nav-item" data-tab="migration">
+            <svg class="icon" aria-hidden="true"><use href="#i-file-arrow-up"/></svg>
+            <span>Move to Octo</span>
+          </button>
           <button class="sidebar-nav-item" data-tab="library">
             <svg class="icon" aria-hidden="true"><use href="#i-folder-open"/></svg>
             <span>Library folder</span>
@@ -1352,230 +1356,14 @@
           </form>
         </div>
 
-        <div class="set-section" id="navidrome-migration-section" data-spot="move-to-octo-hub">
-          <div class="set-head">
-            <h3 class="set-title">Move to Octo</h3>
-            <p class="set-desc">Bring your playlists, favorites, ratings, and listening history from any music app or server. Everything runs read-only on your source and safely backs up Octo first.</p>
-          </div>
-
-          <!-- Universal 13-source Hub (Servers, Streaming Platforms with Zero-Wait Hybrid + Diff-Curation, History & Playlist Files) -->
-          <div class="set-card mig-card" id="move-to-octo-hub">
-            <div class="mig-stepper" id="mig-hub-stepper" aria-label="Move to Octo steps">
-              <span class="mig-step-pill is-active" id="umig-pill-1"><span class="mig-step-num">1</span><span>Source</span></span>
-              <span class="mig-step-pill" id="umig-pill-2"><span class="mig-step-num">2</span><span>Connect</span></span>
-              <span class="mig-step-pill" id="umig-pill-3"><span class="mig-step-num">3</span><span>Preview</span></span>
-              <span class="mig-step-pill" id="umig-pill-4"><span class="mig-step-num">4</span><span>Done</span></span>
-            </div>
-
-            <div class="mig-error" id="umig-error" role="alert" hidden></div>
-
-            <!-- Hub Step 1: Source Picker Grid (13 authentic local SVG brand cards) -->
-            <div class="mig-panel" id="umig-step-1">
-              <div class="mig-hub-groups" id="umig-source-groups"></div>
-              <div class="mig-reassurance">
-                <svg class="icon" aria-hidden="true"><use href="#i-key"/></svg>
-                <span>Migrating from more than one place? Run this assistant as many times as you like. Octo merges play counts, stars, and playlists safely without creating duplicates.</span>
+        <div class="set-section" id="subsonic-migration-pointer">
+          <div class="set-card">
+            <div class="set-row">
+              <div class="set-info">
+                <div class="set-info-t">Move to Octo</div>
+                <div class="set-info-d">Transfer playlists, favorites, ratings, and listening history from Navidrome, Plex, Jellyfin, Spotify, Apple Music, and more in a focused assistant.</div>
               </div>
-            </div>
-
-            <!-- Hub Step 2: Adaptive Connect / Drop Zone -->
-            <div class="mig-panel" id="umig-step-2" hidden></div>
-
-            <!-- Hub Step 3: Live Preview & Honest Controls -->
-            <div class="mig-panel" id="umig-step-3" hidden></div>
-
-            <!-- Hub Step 4: Celebration Summary -->
-            <div class="mig-panel" id="umig-step-4" hidden></div>
-
-            <div class="mig-hybrid-bar-card" id="umig-hybrid-strip" hidden>
-              <div class="mig-hybrid-head">
-                <div class="mig-hybrid-copy">
-                  <span class="mig-hybrid-title">Streaming-to-owned upgrade progress</span>
-                  <span class="mig-hybrid-meta" id="umig-hybrid-meta"></span>
-                </div>
-                <button type="button" class="btn btn-ghost btn-sm" id="umig-reconcile-btn">Check files</button>
-              </div>
-              <div class="mig-seg-bar">
-                <div class="mig-seg-good" id="umig-hybrid-owned-bar" style="width:0%"></div>
-                <div class="mig-seg-accent" id="umig-hybrid-stream-bar" style="width:0%"></div>
-              </div>
-            </div>
-          </div>
-
-          <!-- Dedicated Navidrome SQLite read-only card (opened seamlessly when Navidrome is picked) -->
-          <div class="set-card mig-card" id="mig-navidrome-card" hidden>
-            <div class="mig-review-head">
-              <div style="display:flex;align-items:center;gap:12px">
-                <span class="mig-source-logo"><svg aria-hidden="true"><use href="#b-navidrome"/></svg></span>
-                <div>
-                  <div style="font-size:15px;font-weight:650;color:var(--ink)">Move from Navidrome</div>
-                  <div style="font-size:12px;color:var(--ink-2)">Strictly read-only SQLite import from <code>navidrome.db</code></div>
-                </div>
-              </div>
-              <button type="button" class="btn btn-ghost btn-sm" id="mig-back-to-hub-btn">All sources</button>
-            </div>
-            <div class="mig-stepper" aria-label="Migration steps">
-              <span class="mig-step-pill is-active" id="mig-pill-1"><span class="mig-step-num">1</span><span>Locate &amp; inspect</span></span>
-              <span class="mig-step-sep" aria-hidden="true"></span>
-              <span class="mig-step-pill" id="mig-pill-2"><span class="mig-step-num">2</span><span>Review &amp; confirm</span></span>
-              <span class="mig-step-sep" aria-hidden="true"></span>
-              <span class="mig-step-pill" id="mig-pill-3"><span class="mig-step-num">3</span><span>Complete</span></span>
-            </div>
-
-            <div class="mig-error" id="mig-error" role="alert" hidden></div>
-
-            <!-- Step 1: Locate & inspect -->
-            <form class="mig-panel" id="mig-step-inspect" novalidate>
-              <div class="mig-field">
-                  <label class="mig-label" for="mig-db-path">Path to <code>navidrome.db</code></label>
-                  <input class="set-input" id="mig-db-path" type="text" autocomplete="off" spellcheck="false" placeholder="/navidrome-data/navidrome.db" />
-                  <div class="mig-hint">Enter the file path inside Octo's container or host filesystem. Mount Navidrome's data directory read-only if running in Docker.</div>
-                </div>
-
-                <div class="mig-reassurance">
-                  <svg class="icon" aria-hidden="true"><use href="#i-key"/></svg>
-                  <span>Octo opens <code>navidrome.db</code> strictly read-only and never modifies or writes sidecar files in Navidrome's folder. Your Navidrome setup stays completely untouched.</span>
-                </div>
-
-                <details class="mig-disclosure">
-                  <summary>Advanced: custom password key or admin check (optional)</summary>
-                  <div class="mig-disclosure-body">
-                    <div class="mig-field">
-                      <label class="mig-label" for="mig-password-key">Navidrome password encryption key (<code>ND_PASSWORDENCRYPTIONKEY</code>)</label>
-                      <div class="mig-secret-wrap">
-                        <input class="set-input" id="mig-password-key" type="password" autocomplete="off" placeholder="Leave blank if you used Navidrome's default key" />
-                        <button type="button" class="mig-secret-toggle" data-target="mig-password-key" aria-pressed="false">Show</button>
-                      </div>
-                    </div>
-                    <div class="mig-field-grid">
-                      <div class="mig-field">
-                        <label class="mig-label" for="mig-admin-user">Admin username (optional check)</label>
-                        <input class="set-input" id="mig-admin-user" type="text" autocomplete="off" placeholder="e.g. brandon" />
-                      </div>
-                      <div class="mig-field">
-                        <label class="mig-label" for="mig-admin-pass">Admin password (optional check)</label>
-                        <div class="mig-secret-wrap">
-                          <input class="set-input" id="mig-admin-pass" type="password" autocomplete="off" placeholder="Verify key decrypts cleanly" />
-                          <button type="button" class="mig-secret-toggle" data-target="mig-admin-pass" aria-pressed="false">Show</button>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                </details>
-
-                <div class="mig-actions">
-                  <span class="mig-status-note" id="mig-inspect-status" aria-live="polite"></span>
-                  <div class="mig-actions-group">
-                    <button type="submit" class="btn btn-primary" id="mig-inspect-btn">Inspect database</button>
-                  </div>
-                </div>
-            </form>
-
-            <!-- Step 2: Review & confirm -->
-            <div class="mig-panel" id="mig-step-review" hidden>
-              <div class="mig-review-head">
-                <div class="mig-review-meta">
-                  <div class="mig-review-path" id="mig-review-path"></div>
-                  <div class="mig-review-badges" id="mig-review-badges"></div>
-                </div>
-                <button type="button" class="btn btn-ghost btn-sm" id="mig-change-file-btn">Change file</button>
-              </div>
-
-              <div class="mig-kpi-grid" id="mig-review-kpis"></div>
-
-              <div class="mig-warn-box" id="mig-review-warn" hidden>
-                <div class="mig-warn-head">
-                  <svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg>
-                  <span>Action recommended before importing</span>
-                </div>
-                <ul class="mig-bullet-list" id="mig-review-warn-list" hidden></ul>
-
-                <div class="mig-key-inline" id="mig-review-key-wrap" hidden>
-                  <div class="mig-field">
-                    <label class="mig-label" for="mig-review-password-key">Custom <code>ND_PASSWORDENCRYPTIONKEY</code></label>
-                    <div class="mig-secret-wrap">
-                      <input class="set-input" id="mig-review-password-key" type="password" autocomplete="off" placeholder="Paste your Navidrome password encryption key" />
-                      <button type="button" class="mig-secret-toggle" data-target="mig-review-password-key" aria-pressed="false">Show</button>
-                    </div>
-                  </div>
-                  <button type="button" class="btn btn-ghost" id="mig-recheck-key-btn">Re-check key</button>
-                </div>
-
-                <div class="mig-field-grid" id="mig-review-lastfm-wrap" hidden>
-                  <div class="mig-field">
-                    <label class="mig-label" for="mig-lastfm-key">Last.fm API key (optional)</label>
-                    <input class="set-input" id="mig-lastfm-key" type="text" autocomplete="off" placeholder="From ND_LASTFM_APIKEY" />
-                  </div>
-                  <div class="mig-field">
-                    <label class="mig-label" for="mig-lastfm-secret">Last.fm API secret (optional)</label>
-                    <div class="mig-secret-wrap">
-                      <input class="set-input" id="mig-lastfm-secret" type="password" autocomplete="off" placeholder="From ND_LASTFM_SECRET" />
-                      <button type="button" class="mig-secret-toggle" data-target="mig-lastfm-secret" aria-pressed="false">Show</button>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <details class="mig-disclosure">
-                <summary>What happens if you want to switch back?</summary>
-                <div class="mig-disclosure-body">
-                  <ul class="mig-bullet-list" id="mig-rollback-list"></ul>
-                </div>
-              </details>
-
-              <div class="mig-switch-row">
-                <div class="mig-switch-text">
-                  <div class="mig-switch-title">Switch Octo to built-in Music Server mode after import</div>
-                  <div class="mig-switch-desc">Saves Server.Mode = Octo automatically so Octo serves your library directly after restart.</div>
-                </div>
-                <label class="switch">
-                  <input type="checkbox" id="mig-switch-mode" checked />
-                  <span class="sw-track"></span>
-                  <span class="sw-thumb"></span>
-                </label>
-              </div>
-
-              <div class="mig-actions">
-                <span class="mig-status-note" id="mig-run-status" aria-live="polite"></span>
-                <div class="mig-actions-group">
-                  <button type="button" class="btn btn-ghost" id="mig-back-btn">Back</button>
-                  <button type="button" class="btn btn-primary" id="mig-run-btn">Import into Octo</button>
-                </div>
-              </div>
-            </div>
-
-            <!-- Step 3: Complete -->
-            <div class="mig-panel" id="mig-step-done" hidden>
-              <div class="mig-done-banner">
-                <div class="mig-done-head">
-                  <div class="mig-done-title">
-                    <svg class="icon" aria-hidden="true"><use href="#i-check-circle"/></svg>
-                    <span>Migration complete</span>
-                  </div>
-                  <div class="mig-review-badges" id="mig-done-badges"></div>
-                </div>
-                <p class="mig-done-text" id="mig-done-summary"></p>
-              </div>
-
-              <div class="mig-kpi-grid" id="mig-done-kpis"></div>
-
-              <div class="mig-warn-box" id="mig-done-notes" hidden>
-                <div class="mig-warn-head">
-                  <svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg>
-                  <span>Follow-up notes</span>
-                </div>
-                <ul class="mig-bullet-list" id="mig-done-notes-list"></ul>
-              </div>
-
-              <div class="mig-actions">
-                <div class="mig-actions-group">
-                  <button type="button" class="btn btn-ghost btn-sm" id="mig-done-reset-btn">Run another import</button>
-                </div>
-                <div class="mig-actions-group">
-                  <button type="button" class="btn btn-ghost" data-open-tab="users">Open Users</button>
-                  <a class="btn btn-primary" href="/player/" target="_blank" rel="noopener">Open Web Player</a>
-                </div>
-              </div>
+              <button type="button" class="btn btn-primary" data-open-tab="migration">Open Move to Octo</button>
             </div>
           </div>
         </div>
@@ -1685,6 +1473,244 @@
               </div>
             </details>
           </form>
+        </div>
+      </section>
+
+      <section data-pane="migration">
+        <div class="mig-focus-bar" id="mig-focus-bar" hidden>
+          <button type="button" class="btn btn-ghost btn-sm" id="mig-exit-focus-btn">
+            <svg class="icon mig-back-icon" aria-hidden="true"><use href="#i-caret-right"/></svg>
+            <span>Back to Admin</span>
+          </button>
+          <span class="mig-focus-crumb" id="mig-focus-crumb">Move to Octo</span>
+          <button type="button" class="btn btn-ghost btn-sm" id="mig-focus-all-sources-btn">All sources</button>
+        </div>
+
+        <header class="page-header" id="mig-page-header">
+          <div>
+            <h1>Move to Octo</h1>
+            <p>Bring your playlists, favorites, ratings, and listening history from any music app or server. Everything runs read-only on your source and backs up Octo first.</p>
+          </div>
+        </header>
+
+        <div class="set-section" id="navidrome-migration-section" data-spot="move-to-octo-hub">
+          <div class="set-head">
+            <h3 class="set-title">Move to Octo</h3>
+            <p class="set-desc">Bring your playlists, favorites, ratings, and listening history from any music app or server. Everything runs read-only on your source and safely backs up Octo first.</p>
+          </div>
+
+          <div class="set-card mig-card" id="move-to-octo-hub">
+            <div class="mig-stepper" id="mig-hub-stepper" aria-label="Move to Octo steps">
+              <span class="mig-step-pill is-active" id="umig-pill-1"><span class="mig-step-num">1</span><span>Source</span></span>
+              <span class="mig-step-pill" id="umig-pill-2"><span class="mig-step-num">2</span><span>Connect</span></span>
+              <span class="mig-step-pill" id="umig-pill-3"><span class="mig-step-num">3</span><span>Preview</span></span>
+              <span class="mig-step-pill" id="umig-pill-4"><span class="mig-step-num">4</span><span>Done</span></span>
+            </div>
+
+            <div class="mig-error" id="umig-error" role="alert" hidden></div>
+
+            <div class="mig-panel" id="umig-step-1">
+              <div class="mig-hub-groups" id="umig-source-groups"></div>
+              <div class="mig-reassurance">
+                <svg class="icon" aria-hidden="true"><use href="#i-key"/></svg>
+                <span>Migrating from more than one place? Run this assistant as many times as you like. Octo merges play counts, stars, and playlists safely without creating duplicates.</span>
+              </div>
+            </div>
+
+            <div class="mig-panel" id="umig-step-2" hidden></div>
+
+            <div class="mig-panel" id="umig-step-3" hidden></div>
+
+            <div class="mig-panel" id="umig-step-4" hidden></div>
+
+            <div class="mig-hybrid-bar-card" id="umig-hybrid-strip" hidden>
+              <div class="mig-hybrid-head">
+                <div class="mig-hybrid-copy">
+                  <span class="mig-hybrid-title">Streaming-to-owned upgrade progress</span>
+                  <span class="mig-hybrid-meta" id="umig-hybrid-meta"></span>
+                </div>
+                <button type="button" class="btn btn-ghost btn-sm" id="umig-reconcile-btn">Check files</button>
+              </div>
+              <div class="mig-seg-bar">
+                <div class="mig-seg-good" id="umig-hybrid-owned-bar" style="width:0%"></div>
+                <div class="mig-seg-accent" id="umig-hybrid-stream-bar" style="width:0%"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="set-card mig-card" id="mig-navidrome-card" hidden>
+            <div class="mig-review-head">
+              <div style="display:flex;align-items:center;gap:12px">
+                <span class="mig-source-logo"><svg aria-hidden="true"><use href="#b-navidrome"/></svg></span>
+                <div>
+                  <div style="font-size:15px;font-weight:650;color:var(--ink)">Move from Navidrome</div>
+                  <div style="font-size:12px;color:var(--ink-2)">Strictly read-only SQLite import from <code>navidrome.db</code></div>
+                </div>
+              </div>
+              <button type="button" class="btn btn-ghost btn-sm" id="mig-back-to-hub-btn">All sources</button>
+            </div>
+            <div class="mig-stepper" aria-label="Migration steps">
+              <span class="mig-step-pill is-active" id="mig-pill-1"><span class="mig-step-num">1</span><span>Locate &amp; inspect</span></span>
+              <span class="mig-step-sep" aria-hidden="true"></span>
+              <span class="mig-step-pill" id="mig-pill-2"><span class="mig-step-num">2</span><span>Review &amp; confirm</span></span>
+              <span class="mig-step-sep" aria-hidden="true"></span>
+              <span class="mig-step-pill" id="mig-pill-3"><span class="mig-step-num">3</span><span>Complete</span></span>
+            </div>
+
+            <div class="mig-error" id="mig-error" role="alert" hidden></div>
+
+            <form class="mig-panel" id="mig-step-inspect" novalidate>
+              <div class="mig-field">
+                  <label class="mig-label" for="mig-db-path">Path to <code>navidrome.db</code></label>
+                  <input class="set-input" id="mig-db-path" type="text" autocomplete="off" spellcheck="false" placeholder="/navidrome-data/navidrome.db" />
+                  <div class="mig-hint">Enter the file path inside Octo's container or host filesystem. Mount Navidrome's data directory read-only if running in Docker.</div>
+                </div>
+
+                <div class="mig-reassurance">
+                  <svg class="icon" aria-hidden="true"><use href="#i-key"/></svg>
+                  <span>Octo opens <code>navidrome.db</code> strictly read-only and never modifies or writes sidecar files in Navidrome's folder. Your Navidrome setup stays completely untouched.</span>
+                </div>
+
+                <details class="mig-disclosure">
+                  <summary>Advanced: custom password key or admin check (optional)</summary>
+                  <div class="mig-disclosure-body">
+                    <div class="mig-field">
+                      <label class="mig-label" for="mig-password-key">Navidrome password encryption key (<code>ND_PASSWORDENCRYPTIONKEY</code>)</label>
+                      <div class="mig-secret-wrap">
+                        <input class="set-input" id="mig-password-key" type="password" autocomplete="off" placeholder="Leave blank if you used Navidrome's default key" />
+                        <button type="button" class="mig-secret-toggle" data-target="mig-password-key" aria-pressed="false">Show</button>
+                      </div>
+                    </div>
+                    <div class="mig-field-grid">
+                      <div class="mig-field">
+                        <label class="mig-label" for="mig-admin-user">Admin username (optional check)</label>
+                        <input class="set-input" id="mig-admin-user" type="text" autocomplete="off" placeholder="e.g. brandon" />
+                      </div>
+                      <div class="mig-field">
+                        <label class="mig-label" for="mig-admin-pass">Admin password (optional check)</label>
+                        <div class="mig-secret-wrap">
+                          <input class="set-input" id="mig-admin-pass" type="password" autocomplete="off" placeholder="Verify key decrypts cleanly" />
+                          <button type="button" class="mig-secret-toggle" data-target="mig-admin-pass" aria-pressed="false">Show</button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </details>
+
+                <div class="mig-actions">
+                  <span class="mig-status-note" id="mig-inspect-status" aria-live="polite"></span>
+                  <div class="mig-actions-group">
+                    <button type="submit" class="btn btn-primary" id="mig-inspect-btn">Inspect database</button>
+                  </div>
+                </div>
+            </form>
+
+            <div class="mig-panel" id="mig-step-review" hidden>
+              <div class="mig-review-head">
+                <div class="mig-review-meta">
+                  <div class="mig-review-path" id="mig-review-path"></div>
+                  <div class="mig-review-badges" id="mig-review-badges"></div>
+                </div>
+                <button type="button" class="btn btn-ghost btn-sm" id="mig-change-file-btn">Change file</button>
+              </div>
+
+              <div class="mig-kpi-grid" id="mig-review-kpis"></div>
+
+              <div class="mig-warn-box" id="mig-review-warn" hidden>
+                <div class="mig-warn-head">
+                  <svg class="icon" aria-hidden="true"><use id="mig-review-warn-icon" href="#i-warning"/></svg>
+                  <span id="mig-review-warn-title">Action recommended before importing</span>
+                </div>
+                <ul class="mig-bullet-list" id="mig-review-warn-list" hidden></ul>
+                <div class="mig-wal-help-slot" id="mig-review-wal-help" hidden></div>
+
+                <div class="mig-key-inline" id="mig-review-key-wrap" hidden>
+                  <div class="mig-field">
+                    <label class="mig-label" for="mig-review-password-key">Custom <code>ND_PASSWORDENCRYPTIONKEY</code></label>
+                    <div class="mig-secret-wrap">
+                      <input class="set-input" id="mig-review-password-key" type="password" autocomplete="off" placeholder="Paste your Navidrome password encryption key" />
+                      <button type="button" class="mig-secret-toggle" data-target="mig-review-password-key" aria-pressed="false">Show</button>
+                    </div>
+                  </div>
+                  <button type="button" class="btn btn-ghost" id="mig-recheck-key-btn">Re-check key</button>
+                </div>
+
+                <div class="mig-field-grid" id="mig-review-lastfm-wrap" hidden>
+                  <div class="mig-field">
+                    <label class="mig-label" for="mig-lastfm-key">Last.fm API key (optional)</label>
+                    <input class="set-input" id="mig-lastfm-key" type="text" autocomplete="off" placeholder="From ND_LASTFM_APIKEY" />
+                  </div>
+                  <div class="mig-field">
+                    <label class="mig-label" for="mig-lastfm-secret">Last.fm API secret (optional)</label>
+                    <div class="mig-secret-wrap">
+                      <input class="set-input" id="mig-lastfm-secret" type="password" autocomplete="off" placeholder="From ND_LASTFM_SECRET" />
+                      <button type="button" class="mig-secret-toggle" data-target="mig-lastfm-secret" aria-pressed="false">Show</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <details class="mig-disclosure">
+                <summary>What happens if you want to switch back?</summary>
+                <div class="mig-disclosure-body">
+                  <ul class="mig-bullet-list" id="mig-rollback-list"></ul>
+                </div>
+              </details>
+
+              <div class="mig-switch-row">
+                <div class="mig-switch-text">
+                  <div class="mig-switch-title">Switch Octo to built-in Music Server mode after import</div>
+                  <div class="mig-switch-desc">Saves Server.Mode = Octo automatically so Octo serves your library directly after restart.</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="mig-switch-mode" checked />
+                  <span class="sw-track"></span>
+                  <span class="sw-thumb"></span>
+                </label>
+              </div>
+
+              <div class="mig-actions">
+                <span class="mig-status-note" id="mig-run-status" aria-live="polite"></span>
+                <div class="mig-actions-group">
+                  <button type="button" class="btn btn-ghost" id="mig-back-btn">Back</button>
+                  <button type="button" class="btn btn-primary" id="mig-run-btn">Import into Octo</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="mig-panel" id="mig-step-done" hidden>
+              <div class="mig-done-banner">
+                <div class="mig-done-head">
+                  <div class="mig-done-title">
+                    <svg class="icon" aria-hidden="true"><use href="#i-check-circle"/></svg>
+                    <span>Migration complete</span>
+                  </div>
+                  <div class="mig-review-badges" id="mig-done-badges"></div>
+                </div>
+                <p class="mig-done-text" id="mig-done-summary"></p>
+              </div>
+
+              <div class="mig-kpi-grid" id="mig-done-kpis"></div>
+
+              <div class="mig-warn-box" id="mig-done-notes" hidden>
+                <div class="mig-warn-head">
+                  <svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg>
+                  <span>Follow-up notes</span>
+                </div>
+                <ul class="mig-bullet-list" id="mig-done-notes-list"></ul>
+              </div>
+
+              <div class="mig-actions">
+                <div class="mig-actions-group">
+                  <button type="button" class="btn btn-ghost btn-sm" id="mig-done-reset-btn">Run another import</button>
+                </div>
+                <div class="mig-actions-group">
+                  <button type="button" class="btn btn-ghost" data-open-tab="users">Open Users</button>
+                  <a class="btn btn-primary" href="/player/" target="_blank" rel="noopener">Open Web Player</a>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
 

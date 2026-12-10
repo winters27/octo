@@ -751,3 +751,278 @@ test('migration.js done notes name the smart playlists that came in as regular p
     /A smart playlist plays up to 2,000 songs\. Loved holds the first 2,000 of 2,450 songs\./,
   );
 });
+
+test('dedicated Move to Octo pane, sidebar nav, subsonic pointer card, and hash redirect are wired cleanly', () => {
+  const adminJsSrc = fs.readFileSync(path.join(__dirname, '..', 'admin.js'), 'utf8');
+  const navIdx = indexHtml.indexOf('data-tab="subsonic"');
+  const migNavIdx = indexHtml.indexOf('data-tab="migration"');
+  const libNavIdx = indexHtml.indexOf('data-tab="library"');
+  assert.ok(navIdx > 0 && migNavIdx > navIdx && libNavIdx > migNavIdx, 'Move to Octo sits right after Music server in Setup nav');
+
+  const subsonicPaneStart = indexHtml.indexOf('<section data-pane="subsonic">');
+  const subsonicPaneEnd = indexHtml.indexOf('</section>', subsonicPaneStart);
+  const subsonicPaneHtml = indexHtml.slice(subsonicPaneStart, subsonicPaneEnd);
+  assert.doesNotMatch(subsonicPaneHtml, /id="navidrome-migration-section"/);
+  assert.match(subsonicPaneHtml, /data-open-tab="migration"/);
+  assert.match(subsonicPaneHtml, /Open Move to Octo/);
+
+  const migPaneStart = indexHtml.indexOf('<section data-pane="migration">');
+  const migPaneEnd = indexHtml.indexOf('</section>', migPaneStart);
+  assert.ok(migPaneStart > 0 && migPaneEnd > migPaneStart, 'dedicated migration pane exists');
+  const migPaneHtml = indexHtml.slice(migPaneStart, migPaneEnd);
+  assert.match(migPaneHtml, /id="mig-focus-bar"/);
+  assert.match(migPaneHtml, /id="mig-exit-focus-btn"/);
+  assert.match(migPaneHtml, /id="mig-focus-crumb"/);
+  assert.match(migPaneHtml, /id="mig-focus-all-sources-btn"/);
+  assert.match(migPaneHtml, /id="mig-page-header"/);
+  assert.match(migPaneHtml, /id="navidrome-migration-section"\s+data-spot="move-to-octo-hub"/);
+  assert.match(migPaneHtml, /id="mig-review-warn-title"/);
+  assert.match(migPaneHtml, /id="mig-review-wal-help"/);
+
+  assert.match(adminJsSrc, /target === 'subsonic' && spot === 'move-to-octo-hub'/);
+  assert.match(adminJsSrc, /activateTab\('migration'\)/);
+  assert.match(adminJsSrc, /history\.replaceState\(null, '', '#migration'\)/);
+  assert.match(adminJsSrc, /onExitFocus:\s*\(\)\s*=>\s*openTab\(lastNonMigrationTab \|\| 'status'\)/);
+});
+
+test('focus mode toggles body.mig-focused across Navidrome, Universal Hub steps, All sources, Back to Admin, and inactive pane', async () => {
+  const M = loadMigration();
+  const doc = makeFakeDoc();
+  const body = makeFakeElement('body', 'body');
+  const migPane = makeFakeElement('mig-pane', 'section');
+  migPane.classList.add('active');
+  doc.body = body;
+  doc.querySelector = (sel) => (sel === 'section[data-pane="migration"]' ? migPane : null);
+
+  const extraIds = [
+    'move-to-octo-hub',
+    'mig-navidrome-card',
+    'mig-back-to-hub-btn',
+    'mig-focus-bar',
+    'mig-focus-crumb',
+    'mig-exit-focus-btn',
+    'mig-focus-all-sources-btn',
+    'umig-error',
+    'umig-pill-1',
+    'umig-pill-2',
+    'umig-pill-3',
+    'umig-pill-4',
+    'umig-step-1',
+    'umig-step-2',
+    'umig-step-3',
+    'umig-step-4',
+    'umig-source-groups',
+    'umig-hybrid-strip',
+    'umig-hybrid-meta',
+    'umig-hybrid-owned-bar',
+    'umig-hybrid-stream-bar',
+    'umig-reconcile-btn',
+  ];
+  for (const id of extraIds) {
+    const el = makeFakeElement(id);
+    el.style = {};
+    if (id === 'mig-navidrome-card' || id === 'mig-focus-bar') el.hidden = true;
+    doc.elements.set(id, el);
+  }
+
+  let exited = 0;
+  const api = async (url) => {
+    if (url === '/api/admin/migration/sources') {
+      return { ok: true, json: async () => ({ sources: M.DEFAULT_SOURCES, detectedPaths: [], users: ['brandon'] }) };
+    }
+    return { ok: true, json: async () => ({ hybrid: { ownedCount: 0, streamingCount: 0 } }) };
+  };
+
+  const ctrl = M.mount({
+    document: doc,
+    api,
+    toast: () => {},
+    onExitFocus: () => {
+      exited += 1;
+    },
+  });
+
+  assert.equal(body.classList.contains('mig-focused'), false);
+  assert.equal(doc.elements.get('mig-focus-bar').hidden, true);
+
+  const navSource = M.DEFAULT_SOURCES.find((s) => s.kind === 'navidrome');
+  ctrl.hub.openSourceStep2(navSource);
+  assert.equal(body.classList.contains('mig-focused'), true);
+  assert.equal(doc.elements.get('mig-focus-bar').hidden, false);
+  assert.equal(doc.elements.get('mig-focus-crumb').textContent, 'Move from Navidrome');
+
+  doc.elements.get('mig-focus-all-sources-btn').dispatch('click');
+  assert.equal(body.classList.contains('mig-focused'), false);
+  assert.equal(doc.elements.get('mig-focus-bar').hidden, true);
+  assert.equal(doc.elements.get('mig-navidrome-card').hidden, true);
+
+  const plexSource = M.DEFAULT_SOURCES.find((s) => s.kind === 'plex');
+  ctrl.hub.openSourceStep2(plexSource);
+  assert.equal(body.classList.contains('mig-focused'), true);
+  assert.equal(doc.elements.get('mig-focus-bar').hidden, false);
+  assert.equal(doc.elements.get('mig-focus-crumb').textContent, 'Move from Plex / Plexamp');
+
+  migPane.classList.remove('active');
+  ctrl.syncFocusMode();
+  assert.equal(body.classList.contains('mig-focused'), false);
+  assert.equal(doc.elements.get('mig-focus-bar').hidden, true);
+
+  migPane.classList.add('active');
+  ctrl.syncFocusMode();
+  assert.equal(body.classList.contains('mig-focused'), true);
+
+  doc.elements.get('mig-exit-focus-btn').dispatch('click');
+  assert.equal(exited, 1);
+  assert.equal(body.classList.contains('mig-focused'), false);
+  assert.equal(doc.elements.get('mig-focus-bar').hidden, true);
+});
+
+test('classifyMigrationWarnings, renderPauseServerHelpMarkup, calm vs hard WAL modes, Re-inspect, and Universal Hub WAL guide work cleanly', async () => {
+  const M = loadMigration();
+  const split = M.classifyMigrationWarnings([
+    'Found active -wal journal next to navidrome.db',
+    'Database has active WAL transactions',
+    'Custom password encryption key required.',
+  ]);
+  assert.equal(split.walWarnings.length, 2);
+  assert.deepEqual([...split.otherWarnings], ['Custom password encryption key required.']);
+
+  const helpHtml = M.renderPauseServerHelpMarkup('Plex / Plexamp', 'plex');
+  assert.match(helpHtml, /How to pause Plex \/ Plexamp \(optional\)/);
+  assert.match(helpHtml, /data-mig-copy="docker compose stop plex"/);
+  assert.match(helpHtml, /docker compose start plex/);
+  assert.match(helpHtml, /find plex, and click Stop\./);
+  assert.match(helpHtml, /data-mig-copy="sudo systemctl stop plex"/);
+
+  const doc = makeFakeDoc();
+  for (const id of ['mig-review-warn-title', 'mig-review-warn-icon', 'mig-review-wal-help']) {
+    doc.elements.set(id, makeFakeElement(id));
+  }
+  const toasts = [];
+  let inspectCalls = 0;
+  const basePreview = {
+    dbPath: '/navidrome/navidrome.db',
+    schemaVersion: 20250601000000,
+    counts: { users: 1, libraries: 1, userLibraryGrants: 1, songs: 10, albums: 1, annotations: 2, playlists: 1, smartPlaylists: 0, playQueues: 0, bookmarks: 0, shares: 0, internetRadios: 0, playerCaps: 0, listenBrainzTokens: 0, lastFmSessions: 0 },
+    customPasswordKeyRequired: false,
+    passwordKeyVerified: true,
+    needsLastFmKeys: false,
+    rollbackNotes: ['Read-only.'],
+  };
+  const api = async (url) => {
+    assert.equal(url, '/api/admin/migration/inspect');
+    inspectCalls += 1;
+    if (inspectCalls === 1) {
+      return { ok: true, json: async () => ({ ...basePreview, warnings: ['Found active -wal journal alongside navidrome.db.'] }) };
+    }
+    return { ok: true, json: async () => ({ ...basePreview, warnings: [] }) };
+  };
+
+  const ctrl = M.mount({ document: doc, api, toast: (m, t) => toasts.push({ m, t }) });
+  doc.elements.get('mig-db-path').value = '/navidrome/navidrome.db';
+
+  await ctrl.runInspect();
+  assert.equal(doc.elements.get('mig-review-warn').hidden, false);
+  assert.equal(doc.elements.get('mig-review-warn').classList.contains('is-calm'), true);
+  assert.equal(doc.elements.get('mig-review-warn-title').textContent, 'Navidrome is still running (safe to continue)');
+  assert.equal(doc.elements.get('mig-review-warn-icon').getAttribute('href'), '#i-info-fill');
+  assert.equal(doc.elements.get('mig-review-warn-list').hidden, true);
+  assert.equal(doc.elements.get('mig-review-wal-help').hidden, false);
+  assert.match(doc.elements.get('mig-review-wal-help').innerHTML, /mig-wal-reinspect-btn/);
+  assert.match(doc.elements.get('mig-review-wal-help').innerHTML, /docker compose stop navidrome/);
+
+  ctrl.renderPreview({
+    ...basePreview,
+    customPasswordKeyRequired: true,
+    warnings: ['Active WAL file detected.', 'Custom password encryption key required.'],
+  });
+  assert.equal(doc.elements.get('mig-review-warn').classList.contains('is-calm'), false);
+  assert.equal(doc.elements.get('mig-review-warn-title').textContent, 'Action recommended before importing');
+  assert.equal(doc.elements.get('mig-review-warn-icon').getAttribute('href'), '#i-warning');
+  assert.equal(doc.elements.get('mig-review-warn-list').hidden, false);
+  assert.match(doc.elements.get('mig-review-warn-list').innerHTML, /Custom password encryption key required\./);
+  assert.doesNotMatch(doc.elements.get('mig-review-warn-list').innerHTML, /Active WAL/);
+  assert.equal(doc.elements.get('mig-review-wal-help').hidden, false);
+
+  doc.elements.get('navidrome-migration-section').dispatch('click', {
+    target: { closest: (sel) => (sel === '#mig-wal-reinspect-btn' ? {} : null) },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(inspectCalls, 2);
+  assert.equal(doc.elements.get('mig-review-warn').hidden, true);
+  assert.match(doc.elements.get('mig-review-badges').innerHTML, /Flushed and ready/);
+  assert.equal(toasts.length, 1);
+  assert.match(toasts[0].m, /Navidrome is paused and flushed/);
+
+  const hubDoc = makeFakeDoc();
+  for (const id of [
+    'move-to-octo-hub', 'mig-navidrome-card', 'mig-back-to-hub-btn', 'umig-error',
+    'umig-pill-1', 'umig-pill-2', 'umig-pill-3', 'umig-pill-4',
+    'umig-step-1', 'umig-step-2', 'umig-step-3', 'umig-step-4',
+    'umig-source-groups', 'umig-hybrid-strip', 'umig-hybrid-meta',
+    'umig-hybrid-owned-bar', 'umig-hybrid-stream-bar', 'umig-reconcile-btn',
+  ]) {
+    const el = makeFakeElement(id);
+    el.style = {};
+    hubDoc.elements.set(id, el);
+  }
+  const hubApi = async (url) => {
+    if (url === '/api/admin/migration/sources') {
+      return { ok: true, json: async () => ({ sources: M.DEFAULT_SOURCES, detectedPaths: [], users: ['brandon'] }) };
+    }
+    if (url === '/api/admin/migration/universal/inspect') {
+      return {
+        ok: true,
+        json: async () => ({
+          sessionId: 's-wal-1',
+          sourceKind: 'jellyfin',
+          sourceLabel: 'Jellyfin',
+          onboardingMode: 'collector_diff',
+          matchSummary: { total: 5, matchedTotal: 5, ambiguous: 0, unmatched: 0, matchPct: 100, elapsedMs: 4 },
+          playlists: [],
+          annotationsCount: 0,
+          playEventsCount: 0,
+          radiosCount: 0,
+          sourceUsers: [],
+          ambiguousSamples: [],
+          warnings: ['Jellyfin database has an active -wal journal.'],
+          rollbackNotes: [],
+          tricklePerHour: 10,
+        }),
+      };
+    }
+    return { ok: true, json: async () => ({ hybrid: { ownedCount: 0, streamingCount: 0 } }) };
+  };
+  const hubCtrl = M.mount({ document: hubDoc, api: hubApi, toast: () => {} });
+  hubCtrl.hub.openSourceStep2(M.DEFAULT_SOURCES.find((s) => s.kind === 'jellyfin'));
+  await hubCtrl.hub.runUniversalInspect();
+  const step3Html = hubDoc.elements.get('umig-step-3').innerHTML;
+  assert.match(step3Html, /mig-warn-box is-calm/);
+  assert.match(step3Html, /Jellyfin is still running \(safe to continue\)/);
+  assert.match(step3Html, /data-mig-copy="docker compose stop jellyfin"/);
+  assert.match(step3Html, /#i-info-fill/);
+});
+
+test('admin and migration motion rules define Firefox-proof keyframes, sliding sidebar indicator, and reduced-motion guards', () => {
+  const adminCss = fs.readFileSync(path.join(__dirname, '..', 'admin.css'), 'utf8');
+  const adminJs = fs.readFileSync(path.join(__dirname, '..', 'admin.js'), 'utf8');
+  const migCss = fs.readFileSync(path.join(__dirname, '..', 'migration.css'), 'utf8');
+
+  assert.match(adminCss, /@keyframes\s+pane-in\s*\{[\s\S]*?translateY\(12px\)\s+scale\(0\.994\)/);
+  assert.match(adminCss, /section\[data-pane\]\.active\s*\{[^}]*animation:\s*pane-in\s+250ms\s+cubic-bezier\(0\.22,\s*1,\s*0\.36,\s*1\)\s+both/);
+  assert.match(adminCss, /@keyframes\s+modal-rise\s*\{[\s\S]*?translateY\(14px\)\s+scale\(0\.975\)/);
+  assert.match(adminCss, /\.sidebar-nav-indicator\s*\{/);
+  assert.match(adminCss, /\.sidebar-nav\.has-indicator\s+\.sidebar-nav-item\.active\s*\{[^}]*background:\s*transparent/);
+  assert.match(adminCss, /\.btn:active\s*\{[^}]*scale\(0\.975\)/);
+  assert.match(adminCss, /\.sidebar-nav-item:active\s*\{[^}]*scale\(0\.985\)/);
+  assert.match(adminCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?section\[data-pane\]\.active[\s\S]*?\.sidebar-nav-indicator/);
+  assert.match(adminJs, /sidebar-nav-indicator/);
+  assert.match(adminJs, /syncSidebarIndicator/);
+
+  assert.match(migCss, /@keyframes\s+migStepIn\s*\{[\s\S]*?translateY\(12px\)\s+scale\(0\.992\)/);
+  assert.match(migCss, /@keyframes\s+migReveal\s*\{/);
+  assert.match(migCss, /\.mig-panel:not\(\[hidden\]\)[\s\S]*?animation:\s*migStepIn\s+240ms\s+cubic-bezier\(0\.22,\s*1,\s*0\.36,\s*1\)\s+both/);
+  assert.match(migCss, /\.mig-disclosure\[open\]\s*>\s*\.mig-disclosure-body\s*\{[^}]*animation:\s*migReveal\s+200ms/);
+  assert.match(migCss, /\.mig-focus-bar:not\(\[hidden\]\)\s*\{[^}]*animation:\s*migReveal\s+220ms/);
+  assert.match(migCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\.mig-panel:not\(\[hidden\]\)/);
+});

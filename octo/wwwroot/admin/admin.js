@@ -202,6 +202,60 @@ function icon(name, extraClass = '') {
 // ────────────────────────────────────────────────────────────────
 const navItems = document.querySelectorAll('.sidebar-nav-item');
 const panes    = document.querySelectorAll('section[data-pane]');
+const sidebarNav = document.querySelector('.sidebar-nav');
+let sidebarNavIndicator = null;
+let sidebarIndicatorPlaced = false;
+let lastNonMigrationTab = 'status';
+
+function ensureSidebarIndicator() {
+  if (!sidebarNav) return null;
+  if (!sidebarNavIndicator) {
+    sidebarNavIndicator = document.createElement('span');
+    sidebarNavIndicator.className = 'sidebar-nav-indicator is-instant';
+    sidebarNavIndicator.setAttribute('aria-hidden', 'true');
+    sidebarNav.prepend(sidebarNavIndicator);
+  }
+  return sidebarNavIndicator;
+}
+
+function syncSidebarIndicator(instant = false) {
+  if (!sidebarNav) return;
+  const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+  if (reduced) {
+    sidebarNav.classList.remove('has-indicator');
+    if (sidebarNavIndicator) sidebarNavIndicator.style.opacity = '0';
+    return;
+  }
+  const active = sidebarNav.querySelector('.sidebar-nav-item.active');
+  if (!active || active.hidden || active.offsetHeight <= 0) {
+    if (sidebarNavIndicator) sidebarNavIndicator.style.opacity = '0';
+    sidebarNav.classList.remove('has-indicator');
+    return;
+  }
+  const ind = ensureSidebarIndicator();
+  if (!ind) return;
+  const top = active.offsetParent === sidebarNav
+    ? active.offsetTop
+    : active.getBoundingClientRect().top - sidebarNav.getBoundingClientRect().top + sidebarNav.scrollTop;
+  const h = active.offsetHeight;
+  const skipTransition = instant || !sidebarIndicatorPlaced;
+  if (skipTransition) {
+    ind.classList.add('is-instant');
+  } else {
+    ind.classList.remove('is-instant');
+  }
+  ind.style.transform = `translateY(${Math.round(top)}px)`;
+  ind.style.height = `${Math.round(h)}px`;
+  ind.style.opacity = '1';
+  sidebarNav.classList.add('has-indicator');
+  if (skipTransition) {
+    void ind.offsetHeight;
+    ind.classList.remove('is-instant');
+    sidebarIndicatorPlaced = true;
+  }
+}
+
+window.addEventListener('resize', () => syncSidebarIndicator(true));
 
 // On a phone the 56px top bar stays stuck to the top, and the full sidebar opens as a slide-over
 // drawer. --strip-h keeps anchor jumps below the sticky top bar.
@@ -216,6 +270,7 @@ function setMobileDrawer(open) {
   document.body.classList.toggle('drawer-open', isOpen);
   if (mobileNavToggle) mobileNavToggle.setAttribute('aria-expanded', String(isOpen));
   if (mobileDrawerBackdrop) mobileDrawerBackdrop.hidden = !isOpen;
+  if (isOpen) requestAnimationFrame(() => syncSidebarIndicator(true));
 }
 mobileNavToggle?.addEventListener('click', () => setMobileDrawer(!document.body.classList.contains('drawer-open')));
 mobileNavClose?.addEventListener('click', () => setMobileDrawer(false));
@@ -243,6 +298,7 @@ const paneRoutes = {
 // focus: true when the user chose the pane, so keyboard and screen-reader focus follows them
 // to its heading instead of being left on a sidebar button that no longer describes the page.
 function activateTab(name, { focus = false } = {}) {
+  if (name !== 'migration' && typeof lastNonMigrationTab !== 'undefined') lastNonMigrationTab = name;
   let activeLabel = '';
   navItems.forEach(b => {
     const on = b.dataset.tab === name;
@@ -254,6 +310,7 @@ function activateTab(name, { focus = false } = {}) {
       b.removeAttribute('aria-current');
     }
   });
+  if (typeof syncSidebarIndicator === 'function') syncSidebarIndicator(false);
   if (typeof mobileTopbarTitle !== 'undefined' && mobileTopbarTitle && activeLabel) {
     mobileTopbarTitle.textContent = activeLabel;
   }
@@ -285,7 +342,16 @@ function activateTab(name, { focus = false } = {}) {
   if (name === 'users' && typeof loadUsers === 'function') loadUsers();
   if (name === 'users' && typeof loadUsersCaps === 'function') loadUsersCaps();
   if (name === 'smartplaylists' && typeof loadSmartPlaylists === 'function') loadSmartPlaylists();
-  if (name === 'subsonic' && typeof ensureMigrationController === 'function') ensureMigrationController()?.hub?.refresh?.();
+  if (name === 'migration' && typeof ensureMigrationController === 'function') {
+    const mig = ensureMigrationController();
+    mig?.hub?.refresh?.();
+    mig?.syncFocusMode?.();
+  } else {
+    document.body?.classList?.remove?.('mig-focused');
+    if (typeof migrationController !== 'undefined' && migrationController) {
+      migrationController.syncFocusMode?.();
+    }
+  }
   if (name === 'soulseek' && typeof loadSharing === 'function') loadSharing();
   if (name === 'family' && typeof loadFamily === 'function') loadFamily();
   if (name === 'downloads' && typeof loadPrefetch === 'function') loadPrefetch();
@@ -315,6 +381,11 @@ navItems.forEach(btn => btn.addEventListener('click', () => openTab(btn.dataset.
 // activating the active pane again is harmless.
 function followHash() {
   const [target, spot] = (location.hash.slice(1) || 'status').split('/');
+  if (target === 'subsonic' && spot === 'move-to-octo-hub') {
+    activateTab('migration');
+    history.replaceState(null, '', '#migration');
+    return;
+  }
   const pane = document.querySelector(`section[data-pane="${target}"]`);
   const route = Object.hasOwn(paneRoutes, target) ? paneRoutes[target] : null;
   if (pane && !pane.classList.contains('active')) activateTab(target);
@@ -12426,6 +12497,7 @@ async function loadFamily() {
 // ────────────────────────────────────────────────────────────────
 ready.then(() => {
   if (location.hash) followHash();
+  requestAnimationFrame(() => syncSidebarIndicator(true));
   loadSettings();
   loadAmbient();
   activityTick();
@@ -12555,6 +12627,10 @@ function ensureMigrationController() {
     document,
     api,
     toast,
+    onExitFocus: () => openTab(lastNonMigrationTab || 'status'),
+    onFocusChange: (focused) => {
+      if (!focused) requestAnimationFrame(() => syncSidebarIndicator(true));
+    },
     onModeSwitched: (mode) => {
       const select = document.getElementById('f-server-mode');
       if (select) {

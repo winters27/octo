@@ -133,6 +133,62 @@
       .join('');
   }
 
+  const WAL_WARNING_RE = /active\s+(?:wal|journal|-wal)|-wal\b/i;
+
+  const SERVICE_SLUGS = {
+    navidrome: 'navidrome',
+    plex: 'plex',
+    jellyfin: 'jellyfin',
+    emby: 'emby',
+  };
+
+  function classifyMigrationWarnings(warnings) {
+    const list = Array.isArray(warnings) ? warnings : [];
+    const walWarnings = [];
+    const otherWarnings = [];
+    for (const item of list) {
+      const text = String(item ?? '');
+      if (WAL_WARNING_RE.test(text)) {
+        walWarnings.push(text);
+      } else if (text.trim()) {
+        otherWarnings.push(text);
+      }
+    }
+    return { walWarnings, otherWarnings };
+  }
+
+  function renderPauseServerHelpMarkup(sourceName, serviceSlug) {
+    const name = esc(sourceName || 'your server');
+    const slug = esc(serviceSlug || 'server');
+    const dockerStop = `docker compose stop ${slug}`;
+    const systemdStop = `sudo systemctl stop ${slug}`;
+    return `
+      <details class="mig-disclosure mig-wal-help">
+        <summary>How to pause ${name} (optional)</summary>
+        <div class="mig-disclosure-body mig-wal-help-body">
+          <div class="mig-wal-option">
+            <div class="mig-wal-option-title">Docker Compose</div>
+            <div class="mig-cmd-row">
+              <code class="mig-cmd">${dockerStop}</code>
+              <button type="button" class="btn btn-ghost btn-sm mig-copy-btn" data-mig-copy="${dockerStop}">Copy</button>
+            </div>
+            <div class="mig-wal-option-hint">Start it again later with <code>docker compose start ${slug}</code>.</div>
+          </div>
+          <div class="mig-wal-option">
+            <div class="mig-wal-option-title">Portainer, Unraid, Docker Desktop, Synology, or CasaOS</div>
+            <div class="mig-wal-option-desc">Open your Containers list, find ${slug}, and click Stop.</div>
+          </div>
+          <div class="mig-wal-option">
+            <div class="mig-wal-option-title">Linux service (systemd)</div>
+            <div class="mig-cmd-row">
+              <code class="mig-cmd">${systemdStop}</code>
+              <button type="button" class="btn btn-ghost btn-sm mig-copy-btn" data-mig-copy="${systemdStop}">Copy</button>
+            </div>
+          </div>
+        </div>
+      </details>`;
+  }
+
   async function readErrorMessage(response, fallback) {
     try {
       const data = await response.json();
@@ -153,9 +209,18 @@
     const api = opts.api;
     const toast = opts.toast || (() => {});
     const onModeSwitched = opts.onModeSwitched || (() => {});
+    const onExitFocus = opts.onExitFocus || (() => {});
+    const onFocusChange = opts.onFocusChange || (() => {});
 
     const rootEl = doc.getElementById('navidrome-migration-section');
     if (!rootEl) return null;
+
+    const navCardEl = doc.getElementById('mig-navidrome-card');
+    const focusBarEl = doc.getElementById('mig-focus-bar');
+    const focusCrumbEl = doc.getElementById('mig-focus-crumb');
+    const exitFocusBtn = doc.getElementById('mig-exit-focus-btn');
+    const focusAllSourcesBtn = doc.getElementById('mig-focus-all-sources-btn');
+    let hub = null;
 
     const stepPills = [
       doc.getElementById('mig-pill-1'),
@@ -179,7 +244,10 @@
     const reviewBadgesEl = doc.getElementById('mig-review-badges');
     const reviewKpisEl = doc.getElementById('mig-review-kpis');
     const reviewWarnBox = doc.getElementById('mig-review-warn');
+    const reviewWarnTitle = doc.getElementById('mig-review-warn-title');
+    const reviewWarnIcon = doc.getElementById('mig-review-warn-icon');
     const reviewWarnList = doc.getElementById('mig-review-warn-list');
+    const reviewWalHelp = doc.getElementById('mig-review-wal-help');
     const reviewKeyWrap = doc.getElementById('mig-review-key-wrap');
     const reviewKeyInput = doc.getElementById('mig-review-password-key');
     const reviewKeyRecheckBtn = doc.getElementById('mig-recheck-key-btn');
@@ -205,7 +273,78 @@
       busy: false,
       preview: null,
       report: null,
+      hadWalWarning: false,
     };
+
+    function isMigrationPaneActive() {
+      const pane = rootEl.closest?.('section[data-pane="migration"]')
+        || doc.querySelector?.('section[data-pane="migration"]');
+      if (!pane) return true;
+      return Boolean(pane.classList?.contains?.('active'));
+    }
+
+    function syncFocusMode() {
+      const hubState = hub?.getHubState?.() || { step: 1, selectedSource: null };
+      const navVisible = Boolean(navCardEl && !navCardEl.hidden);
+      const hubActive = hubState.step > 1;
+      const focused = isMigrationPaneActive() && (navVisible || hubActive);
+      doc.body?.classList?.toggle?.('mig-focused', focused);
+      if (focusBarEl) focusBarEl.hidden = !focused;
+      if (focusCrumbEl) {
+        if (navVisible) {
+          focusCrumbEl.textContent = 'Move from Navidrome';
+        } else if (hubActive && hubState.selectedSource?.name) {
+          focusCrumbEl.textContent = `Move from ${hubState.selectedSource.name}`;
+        } else {
+          focusCrumbEl.textContent = 'Move to Octo';
+        }
+      }
+      onFocusChange(focused);
+      return focused;
+    }
+
+    function fallbackCopy(text, onDone) {
+      try {
+        if (typeof doc.createElement === 'function' && doc.body?.appendChild) {
+          const ta = doc.createElement('textarea');
+          ta.value = text;
+          ta.setAttribute?.('readonly', '');
+          if (ta.style) {
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            ta.style.pointerEvents = 'none';
+          }
+          doc.body.appendChild(ta);
+          ta.select?.();
+          doc.execCommand?.('copy');
+          ta.remove?.();
+          onDone();
+          return;
+        }
+      } catch (_) {}
+      toast('Copy failed. Select and copy the command manually.');
+    }
+
+    function copyCommandText(text, btn) {
+      const done = () => {
+        if (!btn) return;
+        const prev = btn.dataset?.migCopyLabel || btn.textContent || 'Copy';
+        if (btn.dataset) btn.dataset.migCopyLabel = prev;
+        btn.textContent = 'Copied';
+        clearTimeout(btn._migCopyTimer);
+        btn._migCopyTimer = setTimeout(() => {
+          btn.textContent = prev;
+        }, 1600);
+      };
+      const nav = root.navigator || (typeof navigator !== 'undefined' ? navigator : null);
+      if (nav?.clipboard && typeof nav.clipboard.writeText === 'function') {
+        Promise.resolve(nav.clipboard.writeText(text)).then(done).catch(() => {
+          fallbackCopy(text, done);
+        });
+        return;
+      }
+      fallbackCopy(text, done);
+    }
 
     function setError(message) {
       if (!errorEl) return;
@@ -236,6 +375,8 @@
       if (inspectBtn) inspectBtn.disabled = busy;
       if (runBtn) runBtn.disabled = busy;
       if (reviewKeyRecheckBtn) reviewKeyRecheckBtn.disabled = busy;
+      const walReinspectBtn = doc.getElementById('mig-wal-reinspect-btn');
+      if (walReinspectBtn) walReinspectBtn.disabled = busy;
       if (inspectStatus) inspectStatus.textContent = busy && state.step === 1 ? message || '' : '';
       if (runStatus) runStatus.textContent = busy && state.step === 2 ? message || '' : '';
     }
@@ -257,6 +398,11 @@
 
     function renderPreview(preview) {
       state.preview = preview;
+      const { walWarnings, otherWarnings } = classifyMigrationWarnings(preview.warnings);
+      const hasWal = walWarnings.length > 0;
+      const walResolved = state.hadWalWarning && !hasWal;
+      state.hadWalWarning = hasWal;
+
       if (reviewPathEl) reviewPathEl.textContent = preview.dbPath || '';
       if (reviewBadgesEl) {
         const badges = [
@@ -267,17 +413,56 @@
         } else if (preview.passwordKeyVerified) {
           badges.push('<span class="mig-badge ok">Passwords verified</span>');
         }
+        if (walResolved) {
+          badges.push('<span class="mig-badge ok">Flushed and ready</span>');
+        }
         reviewBadgesEl.innerHTML = badges.join('');
+      }
+      if (walResolved) {
+        toast('Navidrome is paused and flushed. Ready for a clean import.', 'ok');
       }
       if (reviewKpisEl) {
         reviewKpisEl.innerHTML = renderKpiTiles(summarizePreviewKpis(preview));
       }
 
-      const warnings = Array.isArray(preview.warnings) ? preview.warnings : [];
       const needKey = !!preview.customPasswordKeyRequired;
       const needLfm = !!preview.needsLastFmKeys;
-      const showWarnBox = needKey || needLfm || warnings.length > 0;
-      if (reviewWarnBox) reviewWarnBox.hidden = !showWarnBox;
+      const isCalmOnly = hasWal && !needKey && !needLfm && otherWarnings.length === 0;
+      const showWarnBox = needKey || needLfm || hasWal || otherWarnings.length > 0;
+      if (reviewWarnBox) {
+        reviewWarnBox.hidden = !showWarnBox;
+        reviewWarnBox.classList?.toggle?.('is-calm', isCalmOnly);
+      }
+      const warnIconEl = reviewWarnIcon || reviewWarnBox?.querySelector?.('.mig-warn-head use');
+      if (isCalmOnly) {
+        if (reviewWarnTitle) reviewWarnTitle.textContent = 'Navidrome is still running (safe to continue)';
+        if (warnIconEl) warnIconEl.setAttribute?.('href', '#i-info-fill');
+        if (reviewWarnList) {
+          reviewWarnList.innerHTML = '';
+          reviewWarnList.hidden = true;
+        }
+      } else {
+        if (reviewWarnTitle) reviewWarnTitle.textContent = 'Action recommended before importing';
+        if (warnIconEl) warnIconEl.setAttribute?.('href', '#i-warning');
+        if (reviewWarnList) {
+          reviewWarnList.innerHTML = otherWarnings.map((w) => `<li>${esc(w)}</li>`).join('');
+          reviewWarnList.hidden = otherWarnings.length === 0;
+        }
+      }
+      if (reviewWalHelp) {
+        if (hasWal) {
+          reviewWalHelp.hidden = false;
+          reviewWalHelp.innerHTML = `
+            <p class="mig-wal-note">Your live database is safe. Octo already read a private copy including its active <code>-wal</code> journal and never modifies Navidrome's folder. Pausing Navidrome first is optional and only flushes plays or stars from the last minute. If nobody is listening right now, you can import safely as-is.</p>
+            <div class="mig-wal-action-row">
+              ${renderPauseServerHelpMarkup('Navidrome', 'navidrome')}
+              <button type="button" class="btn btn-ghost btn-sm" id="mig-wal-reinspect-btn">Re-inspect now</button>
+            </div>`;
+        } else {
+          reviewWalHelp.hidden = true;
+          reviewWalHelp.innerHTML = '';
+        }
+      }
       if (reviewKeyWrap) {
         reviewKeyWrap.hidden = !needKey;
         if (needKey && reviewKeyInput && passwordKeyInput && !reviewKeyInput.value && passwordKeyInput.value) {
@@ -285,10 +470,6 @@
         }
       }
       if (reviewLfmWrap) reviewLfmWrap.hidden = !needLfm;
-      if (reviewWarnList) {
-        reviewWarnList.innerHTML = warnings.map((w) => `<li>${esc(w)}</li>`).join('');
-        reviewWarnList.hidden = warnings.length === 0;
-      }
 
       const rollback = Array.isArray(preview.rollbackNotes) ? preview.rollbackNotes : [];
       if (rollbackListEl) {
@@ -440,11 +621,13 @@
 
     changeFileBtn?.addEventListener('click', () => {
       setError('');
+      state.hadWalWarning = false;
       setStep(1);
     });
 
     backBtn?.addEventListener('click', () => {
       setError('');
+      state.hadWalWarning = false;
       setStep(1);
     });
 
@@ -456,19 +639,57 @@
       setError('');
       state.preview = null;
       state.report = null;
+      state.hadWalWarning = false;
       setStep(1);
+    });
+
+    rootEl.addEventListener('click', (ev) => {
+      const copyBtn = ev.target?.closest?.('[data-mig-copy]');
+      if (copyBtn) {
+        const cmd = copyBtn.getAttribute('data-mig-copy');
+        if (cmd) copyCommandText(cmd, copyBtn);
+        return;
+      }
+      if (ev.target?.closest?.('#mig-wal-reinspect-btn')) {
+        runInspect();
+      }
+    });
+
+    function returnToAllSources() {
+      setError('');
+      state.hadWalWarning = false;
+      if (navCardEl) navCardEl.hidden = true;
+      if (hub) {
+        hub.returnToSourcePicker();
+      } else {
+        syncFocusMode();
+      }
+    }
+
+    focusAllSourcesBtn?.addEventListener('click', () => {
+      returnToAllSources();
+    });
+
+    exitFocusBtn?.addEventListener('click', () => {
+      doc.body?.classList?.remove?.('mig-focused');
+      if (focusBarEl) focusBarEl.hidden = true;
+      onFocusChange(false);
+      onExitFocus();
     });
 
     setStep(1);
 
-    const hub = mountUniversalHub({
+    hub = mountUniversalHub({
       doc,
       api,
       toast,
       onModeSwitched,
-      navCardEl: doc.getElementById('mig-navidrome-card'),
+      onStateChange: syncFocusMode,
+      navCardEl,
       dbPathInput,
     });
+
+    syncFocusMode();
 
     return {
       getState: () => ({ ...state }),
@@ -477,6 +698,7 @@
       renderPreview,
       renderReport,
       setStep,
+      syncFocusMode,
       hub,
     };
   }
@@ -605,7 +827,7 @@
     ];
   }
 
-  function mountUniversalHub({ doc, api, toast, onModeSwitched, navCardEl, dbPathInput }) {
+  function mountUniversalHub({ doc, api, toast, onModeSwitched, onStateChange, navCardEl, dbPathInput }) {
     const hubEl = doc.getElementById('move-to-octo-hub');
     if (!hubEl) return null;
 
@@ -645,6 +867,7 @@
       hybridData: null,
       acquireMissing: false,
       hybridStream: true,
+      hadWalWarning: false,
     };
 
     function setHubError(msg) {
@@ -664,6 +887,7 @@
 
     function setHubStep(n) {
       hState.step = n;
+      if (n === 1 && navCardEl) navCardEl.hidden = true;
       if (step1El) step1El.hidden = n !== 1;
       if (step2El) step2El.hidden = n !== 2;
       if (step3El) step3El.hidden = n !== 3;
@@ -675,6 +899,7 @@
         p.classList.toggle('is-done', stepNum < n);
       });
       syncHybridStripVisibility();
+      onStateChange?.();
       const isNarrow = typeof root.innerWidth === 'number' && root.innerWidth <= 760;
       if (n === 3 && isNarrow && step3El && typeof step3El.scrollIntoView === 'function') {
         step3El.scrollIntoView({ block: 'start', behavior: 'auto' });
@@ -733,6 +958,7 @@
     function openSourceStep2(source) {
       hState.selectedSource = source;
       hState.uploadedFiles = [];
+      hState.hadWalWarning = false;
       setHubError('');
 
       if (source.kind === 'navidrome') {
@@ -742,6 +968,7 @@
         if (detected && dbPathInput && !dbPathInput.value.trim()) {
           dbPathInput.value = detected.path;
         }
+        onStateChange?.();
         return;
       }
 
@@ -1028,6 +1255,35 @@
         ? `<span class="mig-badge" id="umig-matched-badge">Zero-Wait ready · ${fmtNum(ms.total)} tracks</span>`
         : `<span class="mig-badge${matchedCount > 0 ? ' ok' : ''}" id="umig-matched-badge">Matched ${fmtNum(matchedCount)} / ${fmtNum(ms.total)} in ${fmtNum(ms.elapsedMs)} ms</span>`;
 
+      const { walWarnings, otherWarnings } = classifyMigrationWarnings(p.warnings);
+      const hasWal = walWarnings.length > 0;
+      const walResolved = hState.hadWalWarning && !hasWal;
+      hState.hadWalWarning = hasWal;
+      if (walResolved) {
+        toast(`${s.name} is paused and flushed. Ready for a clean import.`, 'ok');
+      }
+      const isCalmWalOnly = hasWal && otherWarnings.length === 0;
+      const serviceSlug = SERVICE_SLUGS[s.kind] || s.kind;
+      const walHelpHtml = hasWal
+        ? `
+          <p class="mig-wal-note">Your live database is safe. Octo already read a private copy including its active <code>-wal</code> journal and never modifies ${esc(s.name)}'s folder. Pausing ${esc(s.name)} first is optional and only flushes plays or stars from the last minute. If nobody is listening right now, you can import safely as-is.</p>
+          <div class="mig-wal-action-row">
+            ${renderPauseServerHelpMarkup(s.name, serviceSlug)}
+            <button type="button" class="btn btn-ghost btn-sm" id="umig-wal-reinspect-btn">Re-inspect now</button>
+          </div>`
+        : '';
+      const warningsHtml = hasWal || otherWarnings.length
+        ? `
+          <div class="mig-warn-box${isCalmWalOnly ? ' is-calm' : ''}">
+            <div class="mig-warn-head">
+              <svg class="icon" aria-hidden="true"><use href="#${isCalmWalOnly ? 'i-info-fill' : 'i-warning'}"/></svg>
+              <span>${isCalmWalOnly ? `${esc(s.name)} is still running (safe to continue)` : 'Notes before importing'}</span>
+            </div>
+            ${otherWarnings.length ? `<ul class="mig-bullet-list">${otherWarnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>` : ''}
+            ${walHelpHtml}
+          </div>`
+        : '';
+
       step3El.innerHTML = `
         <div class="mig-review-head">
           <div style="display:flex;align-items:center;gap:12px">
@@ -1037,6 +1293,7 @@
               <div class="mig-review-badges" style="margin-top:4px">
                 ${matchedBadgeHtml}
                 ${notOwnedCount > 0 ? `<span class="mig-badge" id="umig-not-owned-badge">${fmtNum(notOwnedCount)} streaming / missing</span>` : ''}
+                ${walResolved ? '<span class="mig-badge ok">Flushed and ready</span>' : ''}
               </div>
             </div>
           </div>
@@ -1060,11 +1317,7 @@
 
         <div class="mig-kpi-grid">${renderKpiTiles(summarizeUniversalPreviewKpis(p))}</div>
 
-        ${(p.warnings || []).length ? `
-          <div class="mig-warn-box">
-            <div class="mig-warn-head"><svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg><span>Notes before importing</span></div>
-            <ul class="mig-bullet-list">${p.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>
-          </div>` : ''}
+        ${warningsHtml}
 
         ${(p.playlists || []).length ? `
           <div class="mig-group">
@@ -1385,17 +1638,18 @@
         return;
       }
       if (ev.target.closest('#umig-back-1') || ev.target.closest('#umig-cancel-2') || ev.target.closest('#umig-import-another')) {
-        setHubError('');
-        hState.preview = null;
-        hState.report = null;
-        hState.uploadedFiles = [];
-        setHubStep(1);
+        returnToSourcePicker();
         return;
       }
       if (ev.target.closest('#umig-change-input') || ev.target.closest('#umig-back-2')) {
         setHubError('');
         hState.preview = null;
+        hState.hadWalWarning = false;
         setHubStep(2);
+        return;
+      }
+      if (ev.target.closest('#umig-wal-reinspect-btn')) {
+        runUniversalInspect();
         return;
       }
       const csvBtn = ev.target.closest('[data-umig-csv-job]');
@@ -1518,10 +1772,20 @@
       }
     });
 
-    backToHubBtn?.addEventListener('click', () => {
+    function returnToSourcePicker() {
+      setHubError('');
+      hState.preview = null;
+      hState.report = null;
+      hState.uploadedFiles = [];
+      hState.selectedSource = null;
+      hState.hadWalWarning = false;
       if (navCardEl) navCardEl.hidden = true;
       hubEl.hidden = false;
       setHubStep(1);
+    }
+
+    backToHubBtn?.addEventListener('click', () => {
+      returnToSourcePicker();
     });
 
     reconcileBtn?.addEventListener('click', async () => {
@@ -1554,6 +1818,7 @@
     return {
       getHubState: () => ({ ...hState }),
       openSourceStep2,
+      returnToSourcePicker,
       runUniversalInspect,
       runUniversalCommit,
       updateMatchReviewCounts,
@@ -1565,6 +1830,8 @@
   root.OctoMigration = {
     DEFAULT_SOURCES,
     buildPayload,
+    classifyMigrationWarnings,
+    renderPauseServerHelpMarkup,
     summarizePreviewKpis,
     summarizeReportKpis,
     summarizeUniversalPreviewKpis,

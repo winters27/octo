@@ -327,12 +327,31 @@ h1[tabindex="-1"]:focus-visible { outline-offset: 4px; border-radius: var(--r-ro
 .sidebar-brand-tag { font-size: var(--t-label); color: var(--text-muted); }
 
 .sidebar-nav {
+  position: relative;
   flex: 1;
   overflow-y: auto;
   padding: 10px var(--s-l) calc(var(--s-l) + 12px);
   scrollbar-width: thin;
   -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 14px, #000 calc(100% - 18px), transparent 100%);
   mask-image: linear-gradient(to bottom, transparent 0, #000 14px, #000 calc(100% - 18px), transparent 100%);
+}
+.sidebar-nav-indicator {
+  position: absolute;
+  top: 0;
+  left: var(--s-l);
+  right: var(--s-l);
+  height: 40px;
+  border-radius: var(--r-control);
+  background: rgba(255, 255, 255, 0.12);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), inset 0 0 0 1px rgba(255, 255, 255, 0.07), 0 1px 3px rgba(0, 0, 0, 0.25);
+  z-index: 0;
+  pointer-events: none;
+  opacity: 0;
+  will-change: transform, height;
+  transition: transform 260ms cubic-bezier(0.22, 1, 0.36, 1), height 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease;
+}
+.sidebar-nav-indicator.is-instant {
+  transition: none;
 }
 .sidebar-nav-section + .sidebar-nav-section { margin-top: var(--s-l); }
 .sidebar-nav-label {
@@ -360,17 +379,23 @@ h1[tabindex="-1"]:focus-visible { outline-offset: 4px; border-radius: var(--r-ro
   font-weight: 500;
   text-align: left;
   position: relative;
-  transition: background var(--t-hover) var(--ease), color var(--t-hover) var(--ease);
+  z-index: 1;
+  transition: background var(--t-hover) var(--ease), color var(--t-hover) var(--ease), transform var(--t-press) var(--ease);
 }
 .sidebar-nav-item > span:not(.sidebar-nav-badge):not(.visually-hidden) {
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .sidebar-nav-item .icon { width: 18px; height: 18px; color: var(--text-secondary); }
 .sidebar-nav-item:hover { background: var(--hover); color: var(--ink); }
+.sidebar-nav-item:active { transform: scale(0.985); }
 .sidebar-nav-item.active {
   background: rgba(255, 255, 255, 0.12);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), inset 0 0 0 1px rgba(255, 255, 255, 0.07), 0 1px 3px rgba(0, 0, 0, 0.25);
   color: var(--ink);
+}
+.sidebar-nav.has-indicator .sidebar-nav-item.active {
+  background: transparent;
+  box-shadow: none;
 }
 .sidebar-nav-item.active .icon { color: var(--accent); }
 .sidebar-nav-item:focus-visible { outline-offset: -2px; }
@@ -406,10 +431,10 @@ h1[tabindex="-1"]:focus-visible { outline-offset: 4px; border-radius: var(--r-ro
   min-width: 0;
 }
 
-section[data-pane] { display: none; animation: pane-in var(--t-card) var(--ease); }
-section[data-pane].active { display: block; }
+section[data-pane] { display: none; }
+section[data-pane].active { display: block; animation: pane-in 250ms cubic-bezier(0.22, 1, 0.36, 1) both; }
 @keyframes pane-in {
-  from { opacity: 0; transform: translateY(4px); }
+  from { opacity: 0; transform: translateY(12px) scale(0.994); }
   to   { opacity: 1; transform: none; }
 }
 
@@ -485,7 +510,7 @@ section[data-pane].active { display: block; }
     transform var(--t-press) var(--ease);
 }
 .btn:hover { background-color: rgba(255, 255, 255, 0.16); color: var(--ink); text-decoration: none; }
-.btn:active { transform: scale(0.97); }
+.btn:active { transform: scale(0.975); }
 .btn .icon { width: 16px; height: 16px; color: currentColor; }
 
 .btn-ghost {
@@ -2828,7 +2853,7 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
   border-radius: 24px;
   padding: var(--s-page);
   box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.6), inset 0 0 0 1px var(--hairline), inset 0 1px 0 rgba(255, 255, 255, 0.06), var(--shadow-raised);
-  animation: modal-rise var(--t-card) var(--ease);
+  animation: modal-rise 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 .modal-title { font-size: var(--t-section); font-weight: 700; color: var(--ink); }
 .modal-desc { margin-top: var(--s-s); font-size: var(--t-meta); line-height: 1.5; color: var(--text-muted); }
@@ -2838,7 +2863,7 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .modal-actions { display: flex; justify-content: flex-end; gap: var(--s-m); margin-top: var(--s-2xl); }
 @keyframes modal-fade { from { opacity: 0; } to { opacity: 1; } }
 @keyframes modal-rise {
-  from { opacity: 0; transform: translateY(6px) scale(.99); }
+  from { opacity: 0; transform: translateY(14px) scale(0.975); }
   to   { opacity: 1; transform: none; }
 }
 
@@ -3219,6 +3244,7 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
   .sidebar-brand { justify-content: center; padding: var(--s-xl) 0 var(--s-m); }
   .sidebar-brand-text { display: none; }
   .sidebar-nav { padding: 0 var(--s-m) var(--s-m); }
+  .sidebar-nav-indicator { left: var(--s-m); right: var(--s-m); }
   .sidebar-nav-label {
     height: 1px;
     padding: 0;
@@ -4677,4 +4703,33 @@ textarea.set-input.layout-template {
 @container (max-width: 480px) {
   .layout-examples { grid-template-columns: 1fr; row-gap: var(--s-l); }
   .layout-example { grid-template-columns: 1fr; row-gap: 0; }
+}
+
+@media (min-width: 761px) {
+  body.mig-focused .app {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  body.mig-focused .sidebar {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  section[data-pane].active,
+  .modal,
+  .modal-backdrop {
+    animation: none;
+  }
+  .sidebar-nav-indicator {
+    display: none;
+    transition: none;
+  }
+  .sidebar-nav.has-indicator .sidebar-nav-item.active {
+    background: rgba(255, 255, 255, 0.12);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), inset 0 0 0 1px rgba(255, 255, 255, 0.07), 0 1px 3px rgba(0, 0, 0, 0.25);
+  }
+  .btn:active,
+  .sidebar-nav-item:active {
+    transform: none;
+  }
 }

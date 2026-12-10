@@ -141,6 +141,7 @@ test('Octo mode with 0 tracks offers honest Ready to add music copy and Move mus
   assert.equal(model.showMoveShortcut, true);
   assert.match(sideSlot.innerHTML, /Ready to add music/);
   assert.match(heroSlot.innerHTML, /Move music here/);
+  assert.match(heroSlot.innerHTML, /data-lp-open-tab="migration"[^>]*>Move music here/);
 });
 
 test('External Navidrome mode prioritizes Web Player first, Navidrome secondary, real track count, and Move to Octo card', () => {
@@ -206,7 +207,8 @@ test('External Navidrome mode prioritizes Web Player first, Navidrome secondary,
   assert.doesNotMatch(heroSlot.innerHTML, /Artists/);
   assert.match(heroSlot.innerHTML, /lp-upgrade-card/);
   assert.match(heroSlot.innerHTML, /Move from Navidrome to Octo/);
-  assert.match(heroSlot.innerHTML, /data-lp-open-tab="subsonic" data-lp-focus="move-to-octo-hub"/);
+  assert.match(heroSlot.innerHTML, /lp-upgrade-cta" data-lp-open-tab="migration"/);
+  assert.doesNotMatch(heroSlot.innerHTML, /data-lp-focus="move-to-octo-hub"/);
 });
 
 test('Generic OpenSubsonic servers like Gonic and unnamed Music Server render tailored names and Move to Octo dismissal works', () => {
