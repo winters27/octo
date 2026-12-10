@@ -252,7 +252,7 @@
   // vivid pixels, then set to a fixed lightness and a capped chroma, so a dark or muddy cover
   // never browns the canvas. Warm hues sit lighter and quieter; a grey cover gives neutral light.
   // Colors come back as "r g b" so each use picks its own strength.
-  const NEUTRAL_LIGHT = Object.freeze({ light: '196 204 208', glow: '150 160 166', tint: '226 230 232', ink: '28 31 33', neutral: true });
+  const NEUTRAL_LIGHT = Object.freeze({ light: '196 204 208', glow: '150 160 166', tint: '226 230 232', ink: '28 31 33', washA: '68 78 86', washB: '48 58 66', neutral: true });
 
   function srgbToLinear(v) {
     const c = v / 255;
@@ -300,12 +300,15 @@
 
   function artLightFromPixels(data) {
     let wa = 0; let wb = 0; let wsum = 0;
+    const samples = [];
     for (let i = 0; i + 3 < data.length; i += 4) {
       if (data[i + 3] < 128) continue;
       const [L, a, b] = rgbToOklab(data[i], data[i + 1], data[i + 2]);
-      if (L < 0.12 || L > 0.97) continue; // near black and near white say nothing about hue
-      const w = 0.02 + Math.hypot(a, b);
+      if (L < 0.12 || L > 0.97) continue;
+      const pc = Math.hypot(a, b);
+      const w = 0.02 + pc;
       wa += a * w; wb += b * w; wsum += w;
+      if (pc >= 0.03) samples.push([a, b, pc]);
     }
     if (!wsum) return { ...NEUTRAL_LIGHT };
     const a = wa / wsum; const b = wb / wsum;
@@ -315,11 +318,24 @@
     const hue = ((h * 180) / Math.PI + 360) % 360;
     const warm = hue >= 40 && hue <= 110;
     const C = Math.min(chroma, warm ? 0.06 : 0.085);
+    let s2a = 0; let s2b = 0; let s2w = 0;
+    for (const [pa, pb, pc] of samples) {
+      const ph = Math.atan2(pb, pa);
+      const dist = Math.abs(Math.sin((ph - h) / 2));
+      const w2 = pc * (0.15 + dist * dist * 1.4);
+      s2a += pa * w2; s2b += pb * w2; s2w += w2;
+    }
+    const h2 = s2w > 0 ? Math.atan2(s2b / s2w, s2a / s2w) : h + 0.45;
+    const c2 = s2w > 0 ? Math.hypot(s2a / s2w, s2b / s2w) : chroma;
+    const washC1 = Math.min(Math.max(chroma * 1.45, 0.085), warm ? 0.145 : 0.175);
+    const washC2 = Math.min(Math.max(c2 * 1.35, 0.075), 0.165);
     return {
       light: oklchToRgbString(warm ? 0.72 : 0.66, C, h),
       glow: oklchToRgbString(0.58, C, h),
       tint: oklchToRgbString(0.9, C * 0.45, h),
       ink: oklchToRgbString(0.22, C * 0.6, h),
+      washA: oklchToRgbString(warm ? 0.50 : 0.48, washC1, h),
+      washB: oklchToRgbString(0.42, washC2, h2),
       neutral: false,
       hue: Math.round(hue),
     };
@@ -353,6 +369,8 @@
       s.setProperty('--np-glow', light.glow);
       s.setProperty('--np-tint', light.tint);
       s.setProperty('--np-ink', light.ink);
+      s.setProperty('--np-wash-a', light.washA || light.glow);
+      s.setProperty('--np-wash-b', light.washB || light.light);
       s.setProperty('--glow-1', `rgb(${light.glow} / 0.34)`);
       s.setProperty('--glow-2', `rgb(${light.light} / 0.16)`);
     });
@@ -2197,7 +2215,7 @@
             const ariaSort = on ? (activeDir === 'desc' ? 'descending' : 'ascending') : 'none';
             return `<button type="button" class="songs-col-btn ${cls}${on ? ' is-active' : ''}" data-songs-col="${key}" aria-sort="${ariaSort}"><span>${label}</span>${on ? chev : ''}</button>`;
           };
-          headEl.innerHTML = `${colBtn('default', '#', 'songs-col-num')}${colBtn('title', 'Title', 'songs-col-title')}${colBtn('album', 'Album', 'songs-col-album')}${colBtn('playCount', 'Plays', 'songs-col-plays')}<span class="songs-col-tools-spacer" aria-hidden="true"></span>${colBtn('duration', 'Time', 'songs-col-dur')}`;
+          headEl.innerHTML = `${colBtn('default', '#', 'songs-col-num')}<span class="songs-col-thumb-spacer" aria-hidden="true"></span>${colBtn('title', 'Title', 'songs-col-title')}${colBtn('album', 'Album', 'songs-col-album')}${colBtn('playCount', 'Plays', 'songs-col-plays')}<span class="songs-col-tools-spacer" aria-hidden="true"></span>${colBtn('duration', 'Time', 'songs-col-dur')}`;
         };
 
         const renderList = () => {
