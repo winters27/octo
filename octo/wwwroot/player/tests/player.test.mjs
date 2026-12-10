@@ -1503,3 +1503,192 @@ test('OctoWash WebGL ambient wash handles FPS caps, reduced motion, hidden pause
   assert.equal(ctl.isRunning(), false);
   assert.equal(lostExtCalls, 1);
 });
+
+test('OctoWash fp16-safe highp IGN grain, texture handle swap, single scratch canvas reuse, initial prefs, and clearNowPlayingLight race cancellation', () => {
+  assert.match(Wash.FRAGMENT_SHADER_SRC, /#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif/);
+  assert.match(Wash.FRAGMENT_SHADER_SRC, /fract\(52\.9829189 \* fract\(dot\(p, vec2\(0\.06711056, 0\.00583715\)\)\)\)/);
+  assert.match(Wash.FRAGMENT_SHADER_SRC, /grain\(gl_FragCoord\.xy \+ uSeed\)/);
+
+  let scratchCreates = 0;
+  let texUploads = 0;
+  let initDrawCalls = 0;
+  const boundTexSeq = [];
+  let nextTexId = 1;
+  const mockGl = {
+    VERTEX_SHADER: 1,
+    FRAGMENT_SHADER: 2,
+    COMPILE_STATUS: 3,
+    LINK_STATUS: 4,
+    ARRAY_BUFFER: 5,
+    STATIC_DRAW: 6,
+    TEXTURE_2D: 7,
+    TEXTURE_WRAP_S: 8,
+    TEXTURE_WRAP_T: 9,
+    CLAMP_TO_EDGE: 10,
+    TEXTURE_MIN_FILTER: 11,
+    TEXTURE_MAG_FILTER: 12,
+    LINEAR: 13,
+    RGBA: 14,
+    UNSIGNED_BYTE: 15,
+    FLOAT: 16,
+    TEXTURE0: 17,
+    TEXTURE1: 18,
+    TRIANGLE_STRIP: 19,
+    createShader: () => ({}),
+    shaderSource() {},
+    compileShader() {},
+    getShaderParameter: () => true,
+    deleteShader() {},
+    createProgram: () => ({}),
+    attachShader() {},
+    linkProgram() {},
+    getProgramParameter: () => true,
+    deleteProgram() {},
+    createBuffer: () => ({}),
+    bindBuffer() {},
+    bufferData() {},
+    deleteBuffer() {},
+    createTexture: () => ({ id: nextTexId++ }),
+    bindTexture(_t, tex) { boundTexSeq.push(tex?.id || 0); },
+    texParameteri() {},
+    texImage2D() { texUploads += 1; },
+    deleteTexture() {},
+    getUniformLocation: () => ({}),
+    getAttribLocation: () => 0,
+    viewport() {},
+    useProgram() {},
+    enableVertexAttribArray() {},
+    vertexAttribPointer() {},
+    activeTexture() {},
+    uniform1i() {},
+    uniform1f() {},
+    uniform3f() {},
+    drawArrays() { initDrawCalls += 1; },
+    getExtension: () => null,
+  };
+  const makeFakeDoc = () => ({
+    hidden: false,
+    hasFocus: () => true,
+    body: { classList: { toggle() {} } },
+    createElement(tag) {
+      if (tag === 'canvas') {
+        scratchCreates += 1;
+        return {
+          width: 0,
+          height: 0,
+          getContext: () => ({ clearRect() {}, drawImage() {} }),
+        };
+      }
+      return {};
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  });
+  const fakeWin = {
+    addEventListener() {},
+    removeEventListener() {},
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame() {},
+  };
+  const makeCanvas = () => ({
+    width: 0,
+    height: 0,
+    classList: { toggle() {} },
+    getContext: () => mockGl,
+    addEventListener() {},
+    removeEventListener() {},
+  });
+
+  const mutedCtl = Wash.createWashController({
+    canvas: makeCanvas(),
+    doc: makeFakeDoc(),
+    win: fakeWin,
+    theme: 'daylight',
+    glow: false,
+    reducedMotion: true,
+  });
+  assert.equal(mutedCtl.getState().theme, 'daylight');
+  assert.equal(mutedCtl.getState().glowOn, false);
+  assert.equal(mutedCtl.getState().reducedMotion, true);
+  assert.equal(mutedCtl.isRunning(), false);
+  assert.equal(initDrawCalls, 0);
+  mutedCtl.destroy();
+
+  texUploads = 0;
+  scratchCreates = 0;
+  const ctl = Wash.createWashController({ canvas: makeCanvas(), doc: makeFakeDoc(), win: fakeWin });
+  const uploadsAfterInit = texUploads;
+  const pal = [[0.2, 0.4, 0.8], [0.3, 0.5, 0.7], [0.1, 0.2, 0.4], [0.4, 0.2, 0.6]];
+  ctl.setCover('/cover/1', pal, { tag: 'img1' });
+  assert.equal(texUploads - uploadsAfterInit, 1);
+  assert.equal(scratchCreates, 1);
+  ctl.setCover('/cover/2', pal, { tag: 'img2' });
+  assert.equal(texUploads - uploadsAfterInit, 2);
+  assert.equal(scratchCreates, 1);
+  ctl.clearCover();
+  assert.equal(texUploads - uploadsAfterInit, 2);
+  ctl.destroy();
+
+  let pendingImg = null;
+  class FakeLightImage {
+    constructor() {
+      this.crossOrigin = '';
+      this.onload = null;
+      pendingImg = this;
+    }
+    set src(v) { this._src = v; }
+    get src() { return this._src; }
+  }
+  const styleProps = new Map();
+  let washSetCount = 0;
+  let washClearCount = 0;
+  const lightDoc = {
+    defaultView: { Image: FakeLightImage },
+    documentElement: {
+      style: {
+        setProperty(k, v) { styleProps.set(k, v); },
+        removeProperty(k) { styleProps.delete(k); },
+      },
+    },
+    createElement: () => ({
+      width: 24,
+      height: 24,
+      getContext: () => ({
+        drawImage() {},
+        getImageData: () => ({ data: flatCover(20, 60, 180) }),
+      }),
+    }),
+  };
+  const lightWash = {
+    setCover() { washSetCount += 1; },
+    clearCover() { washClearCount += 1; },
+  };
+  App.applyNowPlayingLight(lightDoc, '/rest/getCoverArt?id=slow', lightWash);
+  const staleImg = pendingImg;
+  App.clearNowPlayingLight(lightDoc, lightWash);
+  assert.equal(washClearCount, 1);
+  staleImg.onload();
+  assert.equal(washSetCount, 0);
+  assert.equal(styleProps.size, 0);
+});
+
+test('Desktop shell visual polish, sidebar playlists reachability, filter-menu Escape isolation, dock narrow collapse, and mobile 360px row layout', () => {
+  const manageCss = read('../manage.css');
+  assert.match(indexHtml, /<button type="button" class="nav-item" data-view="playlists" title="Playlists">/);
+  assert.match(playerCss, /\.nav-item \.nav-badge,\s*\.nav-badge\.lib-tab-count\s*\{[^}]*margin-left:\s*auto/);
+  assert.match(playerCss, /body\.sidebar-rail \.sidebar \.sidebar-account\s*\{/);
+  assert.doesNotMatch(playerCss, /body\.sidebar-rail \.sidebar-account\s*\{/);
+  assert.match(playerCss, /@media \(min-width: 769px\)\s*\{[\s\S]*?\.topbar \.search-wrap\s*\{\s*display:\s*none;\s*\}[\s\S]*?\.lib-tabs\s*\{\s*display:\s*none;\s*\}/);
+  assert.match(playerCss, /@container dock \(max-width: 580px\)\s*\{[\s\S]*?\.vol-wrap \.range-bar\s*\{[^}]*width:\s*0/);
+  assert.match(playerCss, /\.songs-col-head\s*\{[^}]*grid-template-columns:[^;]*minmax\(220px,\s*2\.2fr\)\s+minmax\(120px,\s*1fr\)/);
+  assert.match(playerCss, /\.track-row\.has-cols\s*\{[^}]*grid-template-columns:[^;]*minmax\(220px,\s*2\.2fr\)\s+minmax\(120px,\s*1fr\)/);
+  assert.match(playerCss, /@media \(max-width: 768px\)\s*\{[\s\S]*?\.track-row\.has-cols\s*\{[^}]*grid-template-columns:\s*24px 42px minmax\(0, 1fr\) auto 40px/);
+  assert.match(playerCss, /@media \(max-width: 768px\)\s*\{[\s\S]*?\.track-row\.has-cols \.track-tools\s*\{\s*width:\s*auto;\s*\}/);
+  assert.match(playerCss, /@media \(max-width: 420px\)\s*\{[\s\S]*?\.track-row\.has-cols\s*\{[^}]*grid-template-columns:\s*20px 42px minmax\(0, 1fr\) auto 36px/);
+  assert.match(manageCss, /\.workspace\s*\{\s*transition:\s*margin-left 220ms var\(--ease-out\),\s*padding-right 240ms var\(--ease-out\);/);
+  assert.match(appSrc, /applySidebarRail\(w > 768 && w <= 1023,\s*false\)/);
+  assert.match(appSrc, /if \(ev\.key !== 'Escape' && typeof ui\.closeSongsFilterMenu === 'function'\) return;/);
+  assert.match(appSrc, /if \(ui\.closeSongsFilterMenu === closeThis\) ui\.closeSongsFilterMenu = null;/);
+  assert.match(appSrc, /if \(trigger === \$\('sidebar-account'\) && winW > 768\)/);
+  assert.doesNotMatch(appSrc, /songs-fav-only|songs-genre-select/);
+});

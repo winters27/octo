@@ -928,12 +928,12 @@ test('openOverlay and closeOverlay hide immediately under reduced motion and can
   assert.equal(doneCount, 1);
 });
 
-test('classic Songs controls sort, filter by favorites and genre, clear filters, and shuffle library', async () => {
+test('classic Songs controls sort, filter via filter menu with keyboard nav and Escape self-clear, clear filters, and shuffle library', async () => {
   const randomPlayed = [];
   const sampleSongs = [
-    { id: 's1', title: 'Zebra', artist: 'Artist B', album: 'Album 2', genre: 'Rock', duration: 200, playCount: 4, starred: '2025-01-01T00:00:00Z' },
-    { id: 's2', title: 'Alpha', artist: 'Artist A', album: 'Album 1', genre: 'Jazz', duration: 300, playCount: 25 },
-    { id: 's3', title: 'Middle', artist: 'Artist C', album: 'Album 3', genre: 'Rock', duration: 100, playCount: 12, starred: '2025-02-01T00:00:00Z' },
+    { id: 's1', title: 'Zebra', artist: 'Artist B', album: 'Album 2', genre: 'Rock', year: 2022, duration: 200, playCount: 4, starred: '2025-01-01T00:00:00Z' },
+    { id: 's2', title: 'Alpha', artist: 'Artist A', album: 'Album 1', genre: 'Jazz', year: 1996, duration: 300, playCount: 25 },
+    { id: 's3', title: 'Middle', artist: 'Artist C', album: 'Album 3', genre: 'Rock', year: 2024, duration: 100, playCount: 12, starred: '2025-02-01T00:00:00Z' },
   ];
   const makeEl = () => {
     const listeners = new Map();
@@ -944,10 +944,111 @@ test('classic Songs controls sort, filter by favorites and genre, clear filters,
       hidden: false,
       disabled: false,
       attrs: {},
+      style: {},
+      focused: false,
+      focus() { this.focused = true; doc.activeElement = this; },
       setAttribute(k, v) { this.attrs[k] = String(v); },
+      getAttribute(k) { return this.attrs[k] ?? null; },
+      getBoundingClientRect: () => ({ left: 40, top: 180, right: 140, bottom: 212, width: 100, height: 32 }),
+      contains(node) { return node === this; },
       addEventListener(ev, fn) { listeners.set(ev, fn); },
+      removeEventListener(ev, fn) { if (listeners.get(ev) === fn) listeners.delete(ev); },
       emit(ev, arg = {}) { return listeners.get(ev)?.(arg); },
     };
+  };
+  let mountedMenu = null;
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const parseMenuRows = html => {
+    const rows = [];
+    const re = /<button[^>]*class="filter-menu-row"([^>]*)>([\s\S]*?)<\/button>/g;
+    let m;
+    while ((m = re.exec(html)) !== null) {
+      const attrsStr = m[1];
+      const dataset = {};
+      const pageM = attrsStr.match(/data-fm-page="([^"]*)"/);
+      if (pageM) dataset.fmPage = pageM[1];
+      const keyM = attrsStr.match(/data-fm-key="([^"]*)"/);
+      if (keyM) dataset.fmKey = keyM[1];
+      const valM = attrsStr.match(/data-fm-val="([^"]*)"/);
+      if (valM) dataset.fmVal = valM[1];
+      const row = {
+        dataset,
+        disabled: /\bdisabled\b/.test(attrsStr),
+        text: m[2].replace(/<[^>]+>/g, ''),
+        closest: sel => (sel === '.filter-menu-row' ? row : null),
+        focus() { doc.activeElement = row; },
+      };
+      rows.push(row);
+    }
+    return rows;
+  };
+  const doc = {
+    activeElement: null,
+    body: {
+      appendChild(node) {
+        node.parentNode = this;
+        node.isConnected = true;
+        mountedMenu = node;
+        els.set(node.id, node);
+      },
+    },
+    createElement() {
+      const listeners = new Map();
+      let html = '';
+      let rows = [];
+      const el = {
+        id: '',
+        className: '',
+        attrs: {},
+        style: {},
+        offsetWidth: 236,
+        offsetHeight: 300,
+        scrollHeight: 300,
+        parentNode: null,
+        isConnected: false,
+        set innerHTML(v) {
+          html = String(v || '');
+          rows = parseMenuRows(html);
+        },
+        get innerHTML() { return html; },
+        setAttribute(k, v) { this.attrs[k] = String(v); },
+        querySelector(sel) {
+          if (sel === '.filter-menu-row:not(:disabled)') return rows.find(r => !r.disabled) || null;
+          const pm = sel.match(/\[data-fm-page="([^"]+)"\]/);
+          if (pm) return rows.find(r => !r.disabled && r.dataset.fmPage === pm[1]) || null;
+          return null;
+        },
+        querySelectorAll(sel) {
+          if (sel === '.filter-menu-row:not(:disabled)') return rows.filter(r => !r.disabled);
+          return rows;
+        },
+        contains(node) { return node === el || rows.includes(node); },
+        addEventListener(ev, fn) { listeners.set(ev, fn); },
+        emit(ev, arg = {}) { return listeners.get(ev)?.(arg); },
+        remove() {
+          this.parentNode = null;
+          this.isConnected = false;
+          if (mountedMenu === el) mountedMenu = null;
+          els.delete(this.id);
+        },
+      };
+      return el;
+    },
+    addEventListener(ev, fn) {
+      if (!docListeners.has(ev)) docListeners.set(ev, new Set());
+      docListeners.get(ev).add(fn);
+    },
+    removeEventListener(ev, fn) { docListeners.get(ev)?.delete(fn); },
+  };
+  const win = {
+    innerWidth: 1200,
+    innerHeight: 500,
+    addEventListener(ev, fn) {
+      if (!winListeners.has(ev)) winListeners.set(ev, new Set());
+      winListeners.get(ev).add(fn);
+    },
+    removeEventListener(ev, fn) { winListeners.get(ev)?.delete(fn); },
   };
   const els = new Map([
     ['main-stage', makeEl()],
@@ -955,22 +1056,27 @@ test('classic Songs controls sort, filter by favorites and genre, clear filters,
     ['songs-table', makeEl()],
     ['songs-load-more', makeEl()],
     ['songs-filter-input', makeEl()],
+    ['songs-filter-pills', makeEl()],
+    ['songs-add-filter', makeEl()],
     ['songs-sort-select', makeEl()],
     ['songs-sort-dir', makeEl()],
-    ['songs-fav-only', makeEl()],
-    ['songs-genre-select', makeEl()],
     ['songs-clear-filters', makeEl()],
     ['songs-col-head', makeEl()],
     ['btn-shuffle-library', makeEl()],
   ]);
-  const ui = { viewNonce: 0, view: '', detailSongs: [], songsSort: 'default', songsDir: 'asc' };
+  const ui = { viewNonce: 0, view: '', detailSongs: [], songsSort: 'default', songsDir: 'asc', closeSongsFilterMenu: null };
   const App = loadApp();
   const scope = {
     SONGS_PAGE_SIZE: 200,
     ui,
+    doc,
+    window: win,
     esc: s => String(s ?? ''),
     sortClassicSongs: App.sortClassicSongs,
     fmtCompactDuration: App.fmtCompactDuration,
+    applySongFilterRules: App.applySongFilterRules,
+    describeSongFilterRules: App.describeSongFilterRules,
+    extractSongFilterFacets: App.extractSongFilterFacets,
     manageTakesRoute: () => false,
     pushHash: () => {},
     setNavActive: () => {},
@@ -994,9 +1100,6 @@ test('classic Songs controls sort, filter by favorites and genre, clear filters,
   assert.deepEqual(plain(ui.detailSongs.map(s => s.id)), ['s1', 's2', 's3']);
   assert.equal(els.get('songs-count').textContent, '3 songs · 10m');
   assert.equal(els.get('songs-sort-dir').hidden, true);
-  assert.equal(els.get('songs-genre-select').hidden, false);
-  assert.match(els.get('songs-genre-select').innerHTML, /Jazz/);
-  assert.match(els.get('songs-genre-select').innerHTML, /Rock/);
 
   els.get('songs-sort-select').value = 'title';
   els.get('songs-sort-select').emit('change');
@@ -1013,13 +1116,58 @@ test('classic Songs controls sort, filter by favorites and genre, clear filters,
   els.get('songs-col-head').emit('click', { target: { closest: () => ({ dataset: { songsCol: 'playCount' } }) } });
   assert.deepEqual(plain(ui.detailSongs.map(s => s.id)), ['s2', 's3', 's1']);
 
-  els.get('songs-fav-only').emit('click');
+  els.get('songs-add-filter').emit('click', { stopPropagation() {} });
+  assert.ok(mountedMenu);
+  assert.equal(els.get('songs-add-filter').attrs['aria-expanded'], 'true');
+  assert.equal(typeof ui.closeSongsFilterMenu, 'function');
+  assert.match(mountedMenu.style.maxHeight, /^\d+px$/);
+  assert.ok(parseInt(mountedMenu.style.maxHeight, 10) <= 500 - 212);
+
+  const mainRows = mountedMenu.querySelectorAll('.filter-menu-row:not(:disabled)');
+  assert.equal(doc.activeElement, mainRows[0]);
+  let prevented = 0;
+  let stopped = 0;
+  const keyEv = key => ({
+    key,
+    target: doc.activeElement,
+    preventDefault() { prevented += 1; },
+    stopPropagation() { stopped += 1; },
+  });
+  mountedMenu.emit('keydown', keyEv('ArrowDown'));
+  assert.equal(doc.activeElement, mainRows[1]);
+  mountedMenu.emit('keydown', keyEv('ArrowUp'));
+  assert.equal(doc.activeElement, mainRows[0]);
+  mountedMenu.emit('keydown', keyEv('End'));
+  assert.equal(doc.activeElement, mainRows[mainRows.length - 1]);
+  mountedMenu.emit('keydown', keyEv('ArrowUp'));
+  assert.equal(doc.activeElement.dataset.fmPage, 'genre');
+  mountedMenu.emit('keydown', keyEv('ArrowRight'));
+  assert.match(mountedMenu.innerHTML, /Jazz/);
+  assert.match(mountedMenu.innerHTML, /Rock/);
+  mountedMenu.emit('keydown', keyEv('ArrowLeft'));
+  assert.equal(doc.activeElement.dataset.fmPage, 'genre');
+  assert.ok(prevented >= 6 && stopped >= 6);
+
+  ui.closeSongsFilterMenu();
+  assert.equal(ui.closeSongsFilterMenu, null);
+  assert.equal(mountedMenu, null);
+  assert.equal(els.get('songs-add-filter').attrs['aria-expanded'], 'false');
+  assert.equal(docListeners.get('click')?.size || 0, 0);
+  assert.equal(winListeners.get('resize')?.size || 0, 0);
+
+  els.get('songs-add-filter').emit('click', { stopPropagation() {} });
+  const favRow = mountedMenu.querySelectorAll('.filter-menu-row:not(:disabled)').find(r => r.dataset.fmKey === 'favorites');
+  mountedMenu.emit('click', { target: favRow, stopPropagation() {} });
   assert.deepEqual(plain(ui.detailSongs.map(s => s.id)), ['s3', 's1']);
   assert.equal(els.get('songs-clear-filters').hidden, false);
   assert.equal(els.get('songs-count').textContent, '2 of 3 songs · 5m');
+  assert.match(els.get('songs-filter-pills').innerHTML, /Favorites/);
 
-  els.get('songs-genre-select').value = 'Jazz';
-  els.get('songs-genre-select').emit('change');
+  els.get('songs-add-filter').emit('click', { stopPropagation() {} });
+  const genreRow = mountedMenu.querySelectorAll('.filter-menu-row:not(:disabled)').find(r => r.dataset.fmPage === 'genre');
+  mountedMenu.emit('click', { target: genreRow, stopPropagation() {} });
+  const jazzRow = mountedMenu.querySelectorAll('.filter-menu-row:not(:disabled)').find(r => r.dataset.fmVal === 'Jazz');
+  mountedMenu.emit('click', { target: jazzRow, stopPropagation() {} });
   assert.equal(ui.detailSongs.length, 0);
 
   els.get('songs-clear-filters').emit('click');
@@ -1743,7 +1891,7 @@ test('loadClassicSongsCatalog clears pages and liveSeenIds on settle and liveCha
   assert.match(appSrc, /window\.addEventListener\('pagehide',\s*\(\)\s*=>\s*\{[\s\S]*liveChannel\.close\(\)/);
 });
 
-test('manage.js evicts dismissed terminal runs, caps myRuns at 20, and bounds perHash as a 16-entry LRU', async () => {
+test('manage.js keeps undoable mine runs up to MAX_MY_RUNS=20 after toast dismissal so Ctrl+Z still works, evicts non-undoable and capped runs, and bounds perHash as a 16-entry LRU', async () => {
   const manageSrc = read('manage.js');
   const coreSrc = read('manage-core.js');
   assert.match(manageSrc, /const MAX_MY_RUNS = 20;/);
@@ -1774,16 +1922,19 @@ test('manage.js evicts dismissed terminal runs, caps myRuns at 20, and bounds pe
   const undoCalled = [];
   const reply = async (endpoint, params) => {
     if (endpoint === 'getManageRun') {
+      const rid = String(params.runId);
+      const isNoChange = rid === 'no-change';
+      const isNotUndoable = rid === 'not-undoable';
       return {
         manageRun: {
-          runId: params.runId,
+          runId: rid,
           kind: 'edit',
           state: 'done',
           total: 1,
           done: 1,
-          changed: 1,
+          changed: isNoChange ? 0 : 1,
           failedCount: 0,
-          undoable: true,
+          undoable: !isNotUndoable,
         },
       };
     }
@@ -1817,35 +1968,308 @@ test('manage.js evicts dismissed terminal runs, caps myRuns at 20, and bounds pe
     timers: { setTimeout: setT, clearTimeout: clearT },
   });
 
+  ctrl.startRun('other-user', { total: 1, noun: 'songs', mine: false });
+  ctrl.startRun('no-change', { total: 1, noun: 'songs', mine: true });
+  ctrl.startRun('not-undoable', { total: 1, noun: 'songs', mine: true });
   for (let i = 1; i <= 25; i += 1) {
     ctrl.startRun(`run-${i}`, { total: 1, noun: 'songs', mine: true });
   }
-  assert.equal(ctrl.runCount(), 25);
-  const pollTimers = Array.from(timers.entries()).filter(([, t]) => t.ms === 0);
-  for (const [id, t] of pollTimers) {
-    timers.delete(id);
-    await t.fn();
-  }
-  const dismissTimers = Array.from(timers.entries()).filter(([, t]) => t.ms === 10000);
-  assert.equal(dismissTimers.length, 25);
-  for (const [id, t] of dismissTimers) {
-    timers.delete(id);
-    t.fn();
-  }
+  assert.equal(ctrl.runCount(), 28);
+
+  const flushTimers = async ms => {
+    const batch = Array.from(timers.entries()).filter(([, t]) => t.ms === ms);
+    for (const [id, t] of batch) {
+      timers.delete(id);
+      await t.fn();
+    }
+    return batch.length;
+  };
+
+  await flushTimers(0);
+  const dismissed = await flushTimers(10000);
+  assert.equal(dismissed, 28);
   assert.equal(toastHost.children.length, 0);
-  assert.equal(ctrl.runCount(), 0);
-  assert.equal(
-    ctrl.handleUndoKey({
-      key: 'z',
-      ctrlKey: true,
-      metaKey: false,
-      shiftKey: false,
-      altKey: false,
-      target: { closest: () => true },
-      preventDefault() {},
-    }),
-    false,
-  );
-  assert.deepEqual(undoCalled, []);
+  assert.equal(ctrl.runCount(), 20);
+
+  ctrl.startRun('other-after', { total: 1, noun: 'songs', mine: false });
+  await flushTimers(0);
+  await flushTimers(10000);
+  assert.equal(ctrl.runCount(), 20);
+
+  ctrl.startRun('no-change', { total: 1, noun: 'songs', mine: true });
+  await flushTimers(0);
+  await flushTimers(10000);
+  assert.equal(ctrl.runCount(), 19);
+
+  ctrl.startRun('not-undoable', { total: 1, noun: 'songs', mine: true });
+  await flushTimers(0);
+  await flushTimers(10000);
+  assert.equal(ctrl.runCount(), 19);
+
+  const undoKeyEv = () => ({
+    key: 'z',
+    ctrlKey: true,
+    metaKey: false,
+    shiftKey: false,
+    altKey: false,
+    target: { closest: () => true },
+    preventDefault() {},
+  });
+
+  assert.equal(ctrl.handleUndoKey(undoKeyEv()), true);
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(undoCalled, ['run-25']);
+
+  assert.equal(await flushTimers(0), 1);
+  assert.equal(await flushTimers(10000), 1);
+  assert.equal(ctrl.runCount(), 18);
+
+  assert.equal(ctrl.handleUndoKey(undoKeyEv()), true);
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(undoCalled, ['run-25', 'run-24']);
+
   ctrl.destroy();
+});
+
+test('setAccountMenuOpen anchors above sidebar-account without overlapping player-dock in expanded and rail modes', () => {
+  const menu = {
+    hidden: true,
+    offsetWidth: 248,
+    offsetHeight: 260,
+    style: {},
+    classList: { contains: () => false, add() {}, remove() {} },
+    querySelector: () => ({ focus() {} }),
+  };
+  const sidebarAccount = {
+    attrs: {},
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getBoundingClientRect: () => ({ left: 10, top: 846, right: 222, bottom: 890, width: 212, height: 44 }),
+  };
+  const mobileAccount = {
+    attrs: {},
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getBoundingClientRect: () => ({ left: 304, top: 8, right: 348, bottom: 52, width: 44, height: 44 }),
+  };
+  let dockRect = { left: 336, top: 796, right: 1336, bottom: 882, width: 1000, height: 86 };
+  const playerDock = {
+    hidden: false,
+    getBoundingClientRect: () => dockRect,
+  };
+  const bodyClasses = new Set();
+  const win = { innerWidth: 1440, innerHeight: 900 };
+  const scope = {
+    ui: { accountAnchor: null },
+    doc: { body: { classList: { contains: c => bodyClasses.has(c) } } },
+    window: win,
+    openOverlay: el => { el.hidden = false; },
+    closeOverlay: el => { el.hidden = true; },
+    $: id => {
+      if (id === 'account-menu') return menu;
+      if (id === 'sidebar-account') return sidebarAccount;
+      if (id === 'btn-mobile-account') return mobileAccount;
+      if (id === 'player-dock') return playerDock;
+      return null;
+    },
+  };
+  const { setAccountMenuOpen } = runApp(['setAccountMenuOpen'], scope);
+
+  setAccountMenuOpen(true, sidebarAccount);
+  assert.equal(menu.style.left, '12px');
+  assert.equal(menu.style.top, '578px');
+  assert.ok(12 + menu.offsetWidth < dockRect.left);
+
+  bodyClasses.add('sidebar-rail');
+  win.innerWidth = 960;
+  dockRect = { left: 88, top: 796, right: 936, bottom: 882, width: 848, height: 86 };
+  setAccountMenuOpen(true, sidebarAccount);
+  assert.equal(menu.style.left, '72px');
+  assert.ok(parseInt(menu.style.top, 10) + menu.offsetHeight <= dockRect.top - 10);
+
+  bodyClasses.clear();
+  win.innerWidth = 360;
+  win.innerHeight = 780;
+  setAccountMenuOpen(true, mobileAccount);
+  assert.equal(menu.style.left, '');
+  assert.equal(menu.style.top, '62px');
+  assert.equal(menu.style.right, '12px');
+});
+
+test('syncSidebarManageItems shows Wanted in Classic/Navidrome mode when hasWanted is true', () => {
+  const tools = libraryTools();
+  tools.win.OctoManage.registerView('wanted', { render: () => () => {} });
+  tools.win.OctoManage.registerView('attention', { render: () => () => {} });
+  const attBtn = { hidden: true };
+  const attBadge = { textContent: '' };
+  const wantBtn = { hidden: true };
+  let thumbsSynced = 0;
+  let caps = { state: 'ok', octoMode: false, canManage: false, hasWanted: true };
+  const scope = {
+    manage: tools.manage,
+    capabilities: { current: () => caps },
+    $: id => (id === 'sidebar-nav-attention' ? attBtn : (id === 'sidebar-attention-badge' ? attBadge : (id === 'sidebar-nav-wanted' ? wantBtn : null))),
+    syncNavThumb: () => { thumbsSynced += 1; },
+  };
+  const { syncSidebarManageItems } = runApp(['wantedOffered', 'syncSidebarManageItems'], scope);
+
+  syncSidebarManageItems();
+  assert.equal(wantBtn.hidden, false);
+  assert.equal(attBtn.hidden, true);
+  assert.equal(thumbsSynced, 1);
+
+  caps = { state: 'ok', octoMode: false, canManage: false, hasWanted: false };
+  syncSidebarManageItems();
+  assert.equal(wantBtn.hidden, true);
+
+  caps = { state: 'ok', octoMode: true, canManage: true, hasWanted: true };
+  syncSidebarManageItems();
+  assert.equal(wantBtn.hidden, false);
+  assert.equal(attBtn.hidden, false);
+  tools.manage.destroy();
+});
+
+test('history stack reconciles browser hashchange and in-app Back/Forward uses replaceState without duplicate loops', () => {
+  const replaced = [];
+  const opened = [];
+  const backBtn = { disabled: true };
+  const fwdBtn = { disabled: true };
+  const win = {
+    location: { hash: '#/home', href: 'https://octo.local/player/#/home' },
+    history: {
+      state: { k: 1 },
+      replaceState(_st, _t, url) {
+        replaced.push(url);
+        win.location.hash = url;
+      },
+    },
+  };
+  const ui = { historyStack: [], forwardStack: [], expectedHash: '' };
+  const App = loadApp();
+  const scope = {
+    ui,
+    window: win,
+    manage: null,
+    parseRouteHash: App.parseRouteHash,
+    openRoute: (route, opts) => opened.push({ route: { ...route }, opts: { ...opts } }),
+    navigateRoute: route => opened.push({ nav: { ...route } }),
+    $: id => (id === 'btn-nav-back' ? backBtn : (id === 'btn-nav-forward' ? fwdBtn : null)),
+  };
+  const fns = runApp([
+    'syncHistoryButtons',
+    'extractHashFromUrl',
+    'replaceHashUrl',
+    'reconcileHistoryOnHashChange',
+    'pushHash',
+    'navigateBack',
+    'navigateForward',
+  ], scope);
+
+  fns.pushHash('#/albums');
+  fns.pushHash('#/songs');
+  assert.deepEqual(plain(ui.historyStack), ['#/home', '#/albums']);
+  assert.deepEqual(plain(ui.forwardStack), []);
+  assert.equal(backBtn.disabled, false);
+  assert.equal(fwdBtn.disabled, true);
+
+  fns.reconcileHistoryOnHashChange('#/songs', '#/albums');
+  win.location.hash = '#/albums';
+  assert.deepEqual(plain(ui.historyStack), ['#/home']);
+  assert.deepEqual(plain(ui.forwardStack), ['#/songs']);
+  assert.equal(fwdBtn.disabled, false);
+
+  fns.reconcileHistoryOnHashChange('#/albums', '#/songs');
+  win.location.hash = '#/songs';
+  assert.deepEqual(plain(ui.historyStack), ['#/home', '#/albums']);
+  assert.deepEqual(plain(ui.forwardStack), []);
+
+  fns.reconcileHistoryOnHashChange('#/songs', '#/genres');
+  win.location.hash = '#/genres';
+  assert.deepEqual(plain(ui.historyStack), ['#/home', '#/albums', '#/songs']);
+  assert.deepEqual(plain(ui.forwardStack), []);
+
+  ui.historyStack.push('#/genres');
+  fns.navigateBack('home');
+  assert.deepEqual(replaced, ['#/songs']);
+  assert.deepEqual(plain(ui.historyStack), ['#/home', '#/albums']);
+  assert.deepEqual(plain(ui.forwardStack), ['#/genres']);
+  assert.equal(opened[0].route.name, 'songs');
+
+  fns.navigateForward();
+  assert.deepEqual(replaced, ['#/songs', '#/genres']);
+  assert.deepEqual(plain(ui.historyStack), ['#/home', '#/albums', '#/songs']);
+  assert.deepEqual(plain(ui.forwardStack), []);
+  assert.equal(opened[1].route.name, 'genres');
+});
+
+test('renderSidebarPlaylists preserves active playlist highlight and signOutUser clears sidebar playlists and attention badge', () => {
+  const plBox = { innerHTML: '' };
+  const attBadge = { textContent: '7' };
+  const attNav = { hidden: false };
+  const wantNav = { hidden: false };
+  let thumbsSynced = 0;
+  let lightCleared = 0;
+  const ui = {
+    view: 'playlist',
+    activePlaylistId: 'pl-2',
+    playlists: [],
+    userProfile: { username: 'alice' },
+    profilePromise: null,
+    detailSongs: [],
+    albumsLoaded: [],
+    albumOffset: 0,
+    lastArtId: 'cov-1',
+    expectedHash: '#/playlist/pl-2',
+    radioStations: new Map(),
+    historyStack: ['#/home'],
+    forwardStack: ['#/songs'],
+    closeSongsFilterMenu: null,
+  };
+  const scope = {
+    ui,
+    manage: null,
+    capabilities: null,
+    lastLiveSig: 'playing',
+    liveChannel: null,
+    doc: { querySelectorAll: () => [] },
+    faviconState: {},
+    window: { localStorage: null },
+    esc: s => String(s ?? ''),
+    syncNavThumb: () => { thumbsSynced += 1; },
+    syncHistoryButtons: () => {},
+    clearViewCache: () => {},
+    clearNowPlayingLight: () => { lightCleared += 1; },
+    publishLiveState: () => {},
+    updateDynamicFavicon: () => {},
+    syncBufferingVisual: () => {},
+    showAuthScreen: () => {},
+    $: id => {
+      if (id === 'sidebar-playlist-list') return plBox;
+      if (id === 'sidebar-attention-badge') return attBadge;
+      if (id === 'sidebar-nav-attention') return attNav;
+      if (id === 'sidebar-nav-wanted') return wantNav;
+      return null;
+    },
+    engine: { setSleepTimer: () => {}, clearQueue: () => {} },
+    client: {
+      coverArtUrl: () => '',
+      signOut: () => {},
+    },
+  };
+  const { renderSidebarPlaylists, signOutUser } = runApp(['renderSidebarPlaylists', 'signOutUser'], scope);
+
+  renderSidebarPlaylists([
+    { id: 'pl-1', name: 'Ambient', songCount: 5 },
+    { id: 'pl-2', name: 'Focus', songCount: 12 },
+  ]);
+  assert.match(plBox.innerHTML, /class="sidebar-pl-btn active" data-open-playlist="pl-2"[^>]*aria-current="page"/);
+  assert.match(plBox.innerHTML, /class="sidebar-pl-btn" data-open-playlist="pl-1"/);
+  assert.equal(thumbsSynced, 1);
+
+  signOutUser();
+  assert.equal(ui.activePlaylistId, '');
+  assert.deepEqual(plain(ui.playlists), []);
+  assert.match(plBox.innerHTML, /sidebar-empty/);
+  assert.equal(attBadge.textContent, '');
+  assert.equal(attNav.hidden, true);
+  assert.equal(wantNav.hidden, true);
+  assert.equal(lightCleared, 1);
 });

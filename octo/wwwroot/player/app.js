@@ -440,8 +440,9 @@
   }
 
   function sampleArtLight(doc, url, onLight) {
-    if (!url || typeof Image === 'undefined') return;
-    const img = new Image();
+    const ImgCtor = typeof Image === 'function' ? Image : doc?.defaultView?.Image;
+    if (!url || typeof ImgCtor !== 'function') return;
+    const img = new ImgCtor();
     img.crossOrigin = 'anonymous';
     img.onload = () => {
       try {
@@ -478,6 +479,22 @@
         wash.setCover(url, palette, img || null);
       }
     });
+  }
+
+  function clearNowPlayingLight(doc, wash = null) {
+    nowPlayingLightSeq += 1;
+    const s = doc?.documentElement?.style;
+    if (s && typeof s.removeProperty === 'function') {
+      s.removeProperty('--np-light');
+      s.removeProperty('--np-glow');
+      s.removeProperty('--np-tint');
+      s.removeProperty('--np-ink');
+      s.removeProperty('--np-wash-a');
+      s.removeProperty('--np-wash-b');
+      s.removeProperty('--glow-1');
+      s.removeProperty('--glow-2');
+    }
+    wash?.clearCover?.();
   }
 
   // A detail page's own cover lights only that page, never the player
@@ -548,11 +565,27 @@
         })
       : null;
 
+    const initialDevicePrefs = prefs?.getDevice?.() || {};
+    const initialPrefersLight = typeof window !== 'undefined'
+      && typeof window.matchMedia === 'function'
+      && window.matchMedia('(prefers-color-scheme: light)').matches;
+    const initialTheme = initialDevicePrefs.theme === 'system'
+      ? (initialPrefersLight ? 'daylight' : 'dark')
+      : (initialDevicePrefs.theme || 'dark');
+    const initialReducedMotion = initialDevicePrefs.motionMode === 'reduced'
+      || (initialDevicePrefs.motionMode !== 'full'
+        && typeof window !== 'undefined'
+        && typeof window.matchMedia === 'function'
+        && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+
     const wash = root.OctoWash?.createWashController
       ? root.OctoWash.createWashController({
           canvas: $('ambient-wash-canvas'),
           doc,
           win: window,
+          theme: initialTheme,
+          glow: initialDevicePrefs.dynamicGlow !== false,
+          reducedMotion: initialReducedMotion,
         })
       : null;
 
@@ -597,9 +630,10 @@
       viewNonce: 0,
       historyStack: [],
       forwardStack: [],
+      activePlaylistId: '',
       accountAnchor: null,
       closeSongsFilterMenu: null,
-      suppressHashChange: false,
+      expectedHash: '',
       isSeekingDock: false,
       isSeekingImm: false,
       lastRatingSig: '',
@@ -1251,18 +1285,59 @@
       if (fwdBtn) fwdBtn.disabled = !ui.forwardStack?.length;
     }
 
+    function extractHashFromUrl(url) {
+      const text = String(url || '');
+      const idx = text.indexOf('#');
+      return idx >= 0 ? text.slice(idx) : '';
+    }
+
+    function replaceHashUrl(targetHash) {
+      if (typeof window === 'undefined' || !window.location) return;
+      if (window.history && typeof window.history.replaceState === 'function') {
+        try {
+          window.history.replaceState(window.history.state, '', targetHash);
+          return;
+        } catch {}
+      }
+      ui.expectedHash = targetHash;
+      window.location.hash = targetHash;
+    }
+
+    function reconcileHistoryOnHashChange(oldHash, newHash) {
+      if (oldHash === newHash) return;
+      if (newHash && ui.historyStack[ui.historyStack.length - 1] === newHash) {
+        ui.historyStack.pop();
+        if (oldHash && ui.forwardStack[ui.forwardStack.length - 1] !== oldHash) {
+          ui.forwardStack.push(oldHash);
+          if (ui.forwardStack.length > 40) ui.forwardStack.shift();
+        }
+      } else if (newHash && ui.forwardStack[ui.forwardStack.length - 1] === newHash) {
+        ui.forwardStack.pop();
+        if (oldHash && ui.historyStack[ui.historyStack.length - 1] !== oldHash) {
+          ui.historyStack.push(oldHash);
+          if (ui.historyStack.length > 40) ui.historyStack.shift();
+        }
+      } else {
+        if (oldHash && ui.historyStack[ui.historyStack.length - 1] !== oldHash) {
+          ui.historyStack.push(oldHash);
+          if (ui.historyStack.length > 40) ui.historyStack.shift();
+        }
+        ui.forwardStack = [];
+      }
+      syncHistoryButtons();
+    }
+
     function pushHash(hashStr) {
       if (typeof window === 'undefined' || !window.location) return;
       const normalized = hashStr.startsWith('#') ? hashStr : `#${hashStr}`;
       if (window.location.hash === normalized) return;
-      if (window.location.hash) {
+      if (window.location.hash && ui.historyStack[ui.historyStack.length - 1] !== window.location.hash) {
         ui.historyStack.push(window.location.hash);
         if (ui.historyStack.length > 40) ui.historyStack.shift();
       }
       ui.forwardStack = [];
-      ui.suppressHashChange = true;
+      ui.expectedHash = normalized;
       window.location.hash = normalized;
-      setTimeout(() => { ui.suppressHashChange = false; }, 0);
       syncHistoryButtons();
     }
 
@@ -1281,8 +1356,13 @@
     }
 
     function navigateBack(fallbackTarget) {
+      const currentHash = typeof window !== 'undefined' && window.location ? window.location.hash : '';
+      while (ui.historyStack.length && ui.historyStack[ui.historyStack.length - 1] === currentHash) {
+        ui.historyStack.pop();
+      }
       const prevHash = ui.historyStack[ui.historyStack.length - 1];
       if (!prevHash) {
+        syncHistoryButtons();
         const known = ['songs', 'albums', 'artists', 'genres', 'playlists', 'recent', 'explore'];
         navigateRoute({ name: known.includes(fallbackTarget) ? fallbackTarget : 'home' });
         return;
@@ -1290,13 +1370,12 @@
       const route = parseRouteHash(prevHash);
       const go = () => {
         if (ui.historyStack[ui.historyStack.length - 1] === prevHash) ui.historyStack.pop();
-        if (window.location.hash) {
-          ui.forwardStack.push(window.location.hash);
+        const cur = typeof window !== 'undefined' && window.location ? window.location.hash : '';
+        if (cur && cur !== prevHash && ui.forwardStack[ui.forwardStack.length - 1] !== cur) {
+          ui.forwardStack.push(cur);
           if (ui.forwardStack.length > 40) ui.forwardStack.shift();
         }
-        ui.suppressHashChange = true;
-        window.location.hash = prevHash;
-        setTimeout(() => { ui.suppressHashChange = false; }, 0);
+        replaceHashUrl(prevHash);
         openRoute(route, { updateHash: false });
         syncHistoryButtons();
       };
@@ -1305,18 +1384,24 @@
     }
 
     function navigateForward() {
+      const currentHash = typeof window !== 'undefined' && window.location ? window.location.hash : '';
+      while (ui.forwardStack.length && ui.forwardStack[ui.forwardStack.length - 1] === currentHash) {
+        ui.forwardStack.pop();
+      }
       const nextHash = ui.forwardStack[ui.forwardStack.length - 1];
-      if (!nextHash) return;
+      if (!nextHash) {
+        syncHistoryButtons();
+        return;
+      }
       const route = parseRouteHash(nextHash);
       const go = () => {
         if (ui.forwardStack[ui.forwardStack.length - 1] === nextHash) ui.forwardStack.pop();
-        if (window.location.hash) {
-          ui.historyStack.push(window.location.hash);
+        const cur = typeof window !== 'undefined' && window.location ? window.location.hash : '';
+        if (cur && cur !== nextHash && ui.historyStack[ui.historyStack.length - 1] !== cur) {
+          ui.historyStack.push(cur);
           if (ui.historyStack.length > 40) ui.historyStack.shift();
         }
-        ui.suppressHashChange = true;
-        window.location.hash = nextHash;
-        setTimeout(() => { ui.suppressHashChange = false; }, 0);
+        replaceHashUrl(nextHash);
         openRoute(route, { updateHash: false });
         syncHistoryButtons();
       };
@@ -1518,7 +1603,7 @@
       } else if (!artId && ui.lastArtId) {
         ui.lastArtId = '';
         $('ambient-art')?.classList.remove('has-art');
-        if (typeof wash !== 'undefined' && wash) wash.clearCover();
+        clearNowPlayingLight(doc, typeof wash !== 'undefined' ? wash : null);
       }
 
       // Dock track info
@@ -1947,7 +2032,11 @@
     const LIBRARY_VIEWS = ['songs', 'albums', 'artists', 'genres', 'playlists', 'wanted', 'attention', 'trash', 'smart'];
     const MANAGE_ONLY = new Set(['wanted', 'attention', 'trash']);
     function setNavActive(viewName) {
-      doc.querySelectorAll('.sidebar-pl-btn.active').forEach(b => b.classList.remove('active'));
+      doc.querySelectorAll('.sidebar-pl-btn.active').forEach(b => {
+        b.classList.remove('active');
+        b.removeAttribute('aria-current');
+      });
+      if (viewName !== 'playlist') ui.activePlaylistId = '';
       const settingsBtn = $('btn-topbar-settings');
       const isSettings = viewName === 'settings';
       if (settingsBtn) {
@@ -2039,7 +2128,7 @@
       }
       const wantBtn = $('sidebar-nav-wanted');
       if (wantBtn) {
-        const showWant = Boolean(octo && wantedOffered(caps));
+        const showWant = Boolean(wantedOffered(caps));
         wantBtn.hidden = !showWant;
       }
       syncNavThumb(true);
@@ -2423,6 +2512,7 @@
       if (!box) return;
       if (!list.length) {
         box.innerHTML = '<div class="sidebar-empty">Playlists you make show up here.</div>';
+        if (typeof syncNavThumb === 'function') syncNavThumb(true);
         return;
       }
       box.innerHTML = list.map(pl => {
@@ -2431,13 +2521,15 @@
           ? `<img src="${esc(coverUrl)}" alt="" loading="lazy" decoding="async" onerror="this.remove()" />`
           : '<svg class="ic"><use href="#pi-playlist"/></svg>';
         const count = Number(pl.songCount || 0);
+        const isActive = ui.view === 'playlist' && String(pl.id) === String(ui.activePlaylistId || '');
         return `
-        <button type="button" class="sidebar-pl-btn" data-open-playlist="${esc(pl.id)}" title="${esc(pl.name)}">
+        <button type="button" class="sidebar-pl-btn${isActive ? ' active' : ''}" data-open-playlist="${esc(pl.id)}" title="${esc(pl.name)}"${isActive ? ' aria-current="page"' : ''}>
           <span class="sidebar-pl-cover" aria-hidden="true">${cover}</span>
           <span class="sidebar-pl-name">${esc(pl.name)}</span>
           <span class="sidebar-pl-count" aria-label="${count} ${count === 1 ? 'track' : 'tracks'}">${esc(count)}</span>
         </button>`;
       }).join('');
+      if (typeof syncNavThumb === 'function') syncNavThumb(true);
     }
 
     async function refreshSidebarPlaylists(opts = {}) {
@@ -3013,25 +3105,12 @@
         }
       };
 
-      const syncGenres = () => {
-        const sel = $('songs-genre-select');
-        if (!sel) return;
-        const genreSet = new Set(facetsFn(songs).genres);
-        if (filterRules.genre) genreSet.add(filterRules.genre);
-        const genres = Array.from(genreSet).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true }));
-        sel.hidden = genres.length === 0;
-        sel.innerHTML = `<option value="">All genres</option>${genres.map(g => `<option value="${safeEsc(g)}"${g === filterRules.genre ? ' selected' : ''}>${safeEsc(g)}</option>`).join('')}`;
-        sel.value = filterRules.genre || '';
-      };
-
       const clearAllFilters = () => {
         filterText = '';
         filterRules = {};
         renderLimit = renderStep;
         const inputEl = $('songs-filter-input');
         if (inputEl) inputEl.value = '';
-        const genreSel = $('songs-genre-select');
-        if (genreSel) genreSel.value = '';
         closeFilterMenu();
         renderList();
       };
@@ -3136,12 +3215,6 @@
             `<button type="button" class="filter-pill" data-remove-filter="${safeEsc(p.key)}" aria-label="Remove filter ${safeEsc(p.label)}"><span>${safeEsc(p.label)}</span><svg class="ic" aria-hidden="true"><use href="#pi-close"/></svg></button>`
           )).join('');
         }
-        const favBtn = $('songs-fav-only');
-        if (favBtn) {
-          const favOn = Boolean(filterRules.favorites);
-          favBtn.setAttribute?.('aria-pressed', String(favOn));
-          favBtn.innerHTML = `<svg class="ic" aria-hidden="true"><use href="#${favOn ? 'pi-heart-fill' : 'pi-heart'}"/></svg><span>Favorites</span>`;
-        }
         const clearBtn = $('songs-clear-filters');
         if (clearBtn) clearBtn.hidden = !isFiltered;
         renderColHead();
@@ -3190,7 +3263,6 @@
           closeFilterMenu();
           return;
         }
-        const facets = facetsFn(songs);
         let menuPage = 'main';
         const menu = doc.createElement('div');
         menu.id = 'songs-filter-menu';
@@ -3209,7 +3281,32 @@
         const checkMark = active => (active ? '<svg class="ic filter-menu-check" aria-hidden="true"><use href="#pi-check"/></svg>' : '');
         const moreMark = '<svg class="ic filter-menu-more" aria-hidden="true"><use href="#pi-chev-right"/></svg>';
 
+        const positionMenu = () => {
+          const rect = anchorBtn.getBoundingClientRect();
+          const winW = window?.innerWidth || 1200;
+          const winH = window?.innerHeight || 800;
+          const pad = 12;
+          const gap = 6;
+          const rawBelow = Math.floor(winH - rect.bottom - pad - gap);
+          const rawAbove = Math.floor(rect.top - pad - gap);
+          const naturalH = Math.min(420, menu.scrollHeight || menu.offsetHeight || 320);
+          const openAbove = rawBelow < naturalH && rawAbove > rawBelow;
+          const availH = Math.max(120, Math.min(420, openAbove ? rawAbove : rawBelow));
+          menu.style.maxHeight = `${availH}px`;
+          const menuW = Math.max(224, menu.offsetWidth || 236);
+          const menuH = Math.min(availH, menu.scrollHeight || menu.offsetHeight || availH);
+          const maxLeft = Math.max(10, winW - menuW - pad);
+          const left = Math.max(10, Math.min(Math.round(rect.left), maxLeft));
+          const top = openAbove
+            ? Math.max(pad, Math.round(rect.top - menuH - gap))
+            : Math.max(pad, Math.min(Math.round(rect.bottom + gap), Math.max(pad, winH - menuH - pad)));
+          menu.style.left = `${left}px`;
+          menu.style.top = `${top}px`;
+          menu.style.transformOrigin = openAbove ? 'bottom left' : 'top left';
+        };
+
         const paintMenu = () => {
+          const facets = facetsFn(songs);
           if (menuPage === 'rating') {
             menu.innerHTML = `
               <button type="button" class="filter-menu-row" data-fm-page="main" role="menuitem"><svg class="ic" aria-hidden="true"><use href="#pi-back"/></svg><span class="filter-menu-label">Back</span></button>
@@ -3218,63 +3315,57 @@
                 const label = stars === 5 ? '5 stars' : `${stars}+ stars`;
                 return `<button type="button" class="filter-menu-row" data-fm-key="rating" data-fm-val="${stars}" role="menuitem"><span class="filter-menu-label">${label}</span>${checkMark(filterRules.rating === stars)}</button>`;
               }).join('')}`;
-            return;
-          }
-          if (menuPage === 'genre') {
+          } else if (menuPage === 'genre') {
             menu.innerHTML = `
               <button type="button" class="filter-menu-row" data-fm-page="main" role="menuitem"><svg class="ic" aria-hidden="true"><use href="#pi-back"/></svg><span class="filter-menu-label">Back</span></button>
               <div class="filter-menu-sep" role="separator"></div>
               ${facets.genres.map(g => (
                 `<button type="button" class="filter-menu-row" data-fm-key="genre" data-fm-val="${safeEsc(g)}" role="menuitem"><span class="filter-menu-label">${safeEsc(g)}</span>${checkMark(filterRules.genre === g)}</button>`
               )).join('')}`;
-            return;
-          }
-          if (menuPage === 'year') {
+          } else if (menuPage === 'year') {
             menu.innerHTML = `
               <button type="button" class="filter-menu-row" data-fm-page="main" role="menuitem"><svg class="ic" aria-hidden="true"><use href="#pi-back"/></svg><span class="filter-menu-label">Back</span></button>
               <div class="filter-menu-sep" role="separator"></div>
               ${facets.decades.map(dec => (
                 `<button type="button" class="filter-menu-row" data-fm-key="decade" data-fm-val="${dec}" role="menuitem"><span class="filter-menu-label">${dec}s</span>${checkMark(filterRules.decade === dec)}</button>`
               )).join('')}`;
-            return;
+          } else {
+            menu.innerHTML = `
+              <div class="filter-menu-title">Added</div>
+              <button type="button" class="filter-menu-row" data-fm-key="added" data-fm-val="week" role="menuitem"><span class="filter-menu-label">In the last week</span>${checkMark(filterRules.added === 'week')}</button>
+              <button type="button" class="filter-menu-row" data-fm-key="added" data-fm-val="month" role="menuitem"><span class="filter-menu-label">In the last month</span>${checkMark(filterRules.added === 'month')}</button>
+              <button type="button" class="filter-menu-row" data-fm-key="added" data-fm-val="year" role="menuitem"><span class="filter-menu-label">In the last year</span>${checkMark(filterRules.added === 'year')}</button>
+              <div class="filter-menu-sep" role="separator"></div>
+              <div class="filter-menu-title">Played</div>
+              <button type="button" class="filter-menu-row" data-fm-key="played" data-fm-val="never" role="menuitem"><span class="filter-menu-label">Never played</span>${checkMark(filterRules.played === 'never')}</button>
+              <div class="filter-menu-sep" role="separator"></div>
+              <button type="button" class="filter-menu-row" data-fm-key="favorites" data-fm-val="true" role="menuitem"><span class="filter-menu-label">Favorites</span>${checkMark(Boolean(filterRules.favorites))}</button>
+              <button type="button" class="filter-menu-row" data-fm-key="lossless" data-fm-val="true" role="menuitem"><span class="filter-menu-label">Lossless</span>${checkMark(Boolean(filterRules.lossless))}</button>
+              <div class="filter-menu-sep" role="separator"></div>
+              <button type="button" class="filter-menu-row" data-fm-page="rating" role="menuitem"><span class="filter-menu-label">Rating</span>${moreMark}</button>
+              <button type="button" class="filter-menu-row" data-fm-page="genre" role="menuitem"${facets.genres.length ? '' : ' disabled'}><span class="filter-menu-label">Genre</span>${moreMark}</button>
+              <button type="button" class="filter-menu-row" data-fm-page="year" role="menuitem"${facets.decades.length ? '' : ' disabled'}><span class="filter-menu-label">Year</span>${moreMark}</button>`;
           }
-          menu.innerHTML = `
-            <div class="filter-menu-title">Added</div>
-            <button type="button" class="filter-menu-row" data-fm-key="added" data-fm-val="week" role="menuitem"><span class="filter-menu-label">In the last week</span>${checkMark(filterRules.added === 'week')}</button>
-            <button type="button" class="filter-menu-row" data-fm-key="added" data-fm-val="month" role="menuitem"><span class="filter-menu-label">In the last month</span>${checkMark(filterRules.added === 'month')}</button>
-            <button type="button" class="filter-menu-row" data-fm-key="added" data-fm-val="year" role="menuitem"><span class="filter-menu-label">In the last year</span>${checkMark(filterRules.added === 'year')}</button>
-            <div class="filter-menu-sep" role="separator"></div>
-            <div class="filter-menu-title">Played</div>
-            <button type="button" class="filter-menu-row" data-fm-key="played" data-fm-val="never" role="menuitem"><span class="filter-menu-label">Never played</span>${checkMark(filterRules.played === 'never')}</button>
-            <div class="filter-menu-sep" role="separator"></div>
-            <button type="button" class="filter-menu-row" data-fm-key="favorites" data-fm-val="true" role="menuitem"><span class="filter-menu-label">Favorites</span>${checkMark(Boolean(filterRules.favorites))}</button>
-            <button type="button" class="filter-menu-row" data-fm-key="lossless" data-fm-val="true" role="menuitem"><span class="filter-menu-label">Lossless</span>${checkMark(Boolean(filterRules.lossless))}</button>
-            <div class="filter-menu-sep" role="separator"></div>
-            <button type="button" class="filter-menu-row" data-fm-page="rating" role="menuitem"><span class="filter-menu-label">Rating</span>${moreMark}</button>
-            <button type="button" class="filter-menu-row" data-fm-page="genre" role="menuitem"${facets.genres.length ? '' : ' disabled'}><span class="filter-menu-label">Genre</span>${moreMark}</button>
-            <button type="button" class="filter-menu-row" data-fm-page="year" role="menuitem"${facets.decades.length ? '' : ' disabled'}><span class="filter-menu-label">Year</span>${moreMark}</button>`;
+          if (menu.isConnected || menu.parentNode) positionMenu();
         };
 
         paintMenu();
         doc.body.appendChild(menu);
         anchorBtn.setAttribute('aria-expanded', 'true');
-
-        const rect = anchorBtn.getBoundingClientRect();
-        const menuW = Math.max(224, menu.offsetWidth || 236);
-        const menuH = Math.min(420, menu.offsetHeight || 320);
-        const maxLeft = Math.max(10, (window?.innerWidth || 1200) - menuW - 12);
-        const left = Math.max(10, Math.min(Math.round(rect.left), maxLeft));
-        const spaceBelow = (window?.innerHeight || 800) - rect.bottom - 14;
-        const top = spaceBelow < menuH && rect.top > menuH + 14
-          ? Math.max(10, Math.round(rect.top - menuH - 6))
-          : Math.round(rect.bottom + 6);
-        menu.style.left = `${left}px`;
-        menu.style.top = `${top}px`;
+        positionMenu();
 
         const onOutsideClick = ev => {
-          if (!menu.contains(ev.target) && !anchorBtn.contains(ev.target)) closeFilterMenu();
+          if (!menu.contains(ev.target) && !anchorBtn.contains(ev.target)) closeThis();
         };
-        const onWindowResize = () => closeFilterMenu();
+        const onWindowResize = () => closeThis();
+
+        const closeThis = () => {
+          if (ui.closeSongsFilterMenu === closeThis) ui.closeSongsFilterMenu = null;
+          doc.removeEventListener('click', onOutsideClick);
+          window?.removeEventListener?.('resize', onWindowResize);
+          anchorBtn.setAttribute('aria-expanded', 'false');
+          menu.remove();
+        };
 
         menu.addEventListener('click', ev => {
           ev.stopPropagation();
@@ -3294,15 +3385,58 @@
           else toggleRule(key, rawVal);
         });
 
+        menu.addEventListener('keydown', ev => {
+          if (ev.key === 'Escape') {
+            ev.preventDefault();
+            ev.stopPropagation();
+            closeThis();
+            anchorBtn.focus?.();
+            return;
+          }
+          const rows = Array.from(menu.querySelectorAll('.filter-menu-row:not(:disabled)'));
+          if (!rows.length) return;
+          const idx = rows.indexOf(doc.activeElement);
+          if (ev.key === 'ArrowDown') {
+            ev.preventDefault();
+            ev.stopPropagation();
+            rows[idx >= 0 ? (idx + 1) % rows.length : 0]?.focus?.();
+          } else if (ev.key === 'ArrowUp') {
+            ev.preventDefault();
+            ev.stopPropagation();
+            rows[idx > 0 ? idx - 1 : rows.length - 1]?.focus?.();
+          } else if (ev.key === 'Home') {
+            ev.preventDefault();
+            ev.stopPropagation();
+            rows[0]?.focus?.();
+          } else if (ev.key === 'End') {
+            ev.preventDefault();
+            ev.stopPropagation();
+            rows[rows.length - 1]?.focus?.();
+          } else if (ev.key === 'ArrowRight') {
+            const cur = idx >= 0 ? rows[idx] : ev.target?.closest?.('.filter-menu-row');
+            if (cur?.dataset?.fmPage && cur.dataset.fmPage !== 'main') {
+              ev.preventDefault();
+              ev.stopPropagation();
+              menuPage = cur.dataset.fmPage;
+              paintMenu();
+              menu.querySelector('.filter-menu-row:not(:disabled)')?.focus?.();
+            }
+          } else if ((ev.key === 'ArrowLeft' || ev.key === 'Backspace') && menuPage !== 'main') {
+            ev.preventDefault();
+            ev.stopPropagation();
+            const prevPage = menuPage;
+            menuPage = 'main';
+            paintMenu();
+            const backTarget = menu.querySelector(`.filter-menu-row[data-fm-page="${prevPage}"]:not(:disabled)`)
+              || menu.querySelector('.filter-menu-row:not(:disabled)');
+            backTarget?.focus?.();
+          }
+        });
+
         doc.addEventListener('click', onOutsideClick);
         window?.addEventListener?.('resize', onWindowResize);
 
-        ui.closeSongsFilterMenu = () => {
-          doc.removeEventListener('click', onOutsideClick);
-          window?.removeEventListener?.('resize', onWindowResize);
-          anchorBtn.setAttribute('aria-expanded', 'false');
-          menu.remove();
-        };
+        ui.closeSongsFilterMenu = closeThis;
         menu.querySelector('.filter-menu-row:not(:disabled)')?.focus?.();
       };
 
@@ -3371,7 +3505,6 @@
           <section class="track-table" id="songs-table"></section>
           <div class="load-more" id="songs-load-more"></div>`;
 
-        syncGenres();
         renderList();
         if (typeof syncUpgradePromo === 'function') syncUpgradePromo();
         if (animate && typeof animateStage === 'function') animateStage();
@@ -3448,29 +3581,6 @@
           sortDirBtn.addEventListener('click', () => {
             if (nonce !== ui.viewNonce || ui.songsSort === 'default') return;
             ui.songsDir = ui.songsDir === 'asc' ? 'desc' : 'asc';
-            renderLimit = renderStep;
-            renderList();
-          });
-        }
-
-        const favBtn = $('songs-fav-only');
-        if (favBtn) {
-          favBtn.addEventListener('click', () => {
-            if (nonce !== ui.viewNonce) return;
-            if (filterRules.favorites) delete filterRules.favorites;
-            else filterRules.favorites = true;
-            renderLimit = renderStep;
-            renderList();
-          });
-        }
-
-        const genreSelect = $('songs-genre-select');
-        if (genreSelect) {
-          genreSelect.addEventListener('change', () => {
-            if (nonce !== ui.viewNonce) return;
-            const val = genreSelect.value || '';
-            if (val) filterRules.genre = val;
-            else delete filterRules.genre;
             renderLimit = renderStep;
             renderList();
           });
@@ -3575,7 +3685,6 @@
               if (prevCount === 0 && songs.length > 0) {
                 mountSongsStage(false);
               } else {
-                syncGenres();
                 renderList();
               }
             }
@@ -4125,6 +4234,7 @@
       const signal = typeof beginViewLoad === 'function' ? beginViewLoad() : null;
       const reqOpts = signal ? { signal } : {};
       ui.view = 'playlist';
+      ui.activePlaylistId = String(playlistId);
       if (updateHash) pushHash(`#/playlist/${encodeURIComponent(playlistId)}`);
       setLoading('Loading playlist…', 'detail');
       try {
@@ -4159,7 +4269,12 @@
           </section>
           <section class="track-table">${rows || stateCard('This playlist is empty', 'Use the plus button on any song to add it here.', { icon: 'pi-plus' })}</section>`;
         setNavActive('playlist');
-        doc.querySelectorAll('.sidebar-pl-btn').forEach(b => b.classList.toggle('active', b.dataset.openPlaylist === String(playlistId)));
+        doc.querySelectorAll('.sidebar-pl-btn').forEach(b => {
+          const on = b.dataset.openPlaylist === String(playlistId);
+          b.classList.toggle('active', on);
+          if (on) b.setAttribute('aria-current', 'page');
+          else b.removeAttribute('aria-current');
+        });
         syncNavThumb();
         if (typeof animateStage === 'function') animateStage();
         if (manage && capabilities) {
@@ -5588,22 +5703,30 @@
       ui.userProfile = null;
       ui.profilePromise = null;
       ui.playlists = [];
+      ui.activePlaylistId = '';
       ui.detailSongs = [];
       ui.albumsLoaded = [];
       ui.albumOffset = 0;
       ui.lastArtId = '';
+      ui.expectedHash = '';
       if (ui.radioStations && typeof ui.radioStations.clear === 'function') ui.radioStations.clear();
       ui.historyStack = [];
       ui.forwardStack = [];
       if (typeof syncHistoryButtons === 'function') syncHistoryButtons();
+      if (typeof renderSidebarPlaylists === 'function') renderSidebarPlaylists([]);
       const topbarAdmin = $('btn-topbar-admin');
       if (topbarAdmin) topbarAdmin.hidden = true;
       const attNav = $('sidebar-nav-attention');
       if (attNav) attNav.hidden = true;
+      const attBadge = $('sidebar-attention-badge');
+      if (attBadge) attBadge.textContent = '';
       const wantNav = $('sidebar-nav-wanted');
       if (wantNav) wantNav.hidden = true;
-      if (typeof wash !== 'undefined' && wash) {
-        wash.setPlaying(false);
+      $('ambient-art')?.classList.remove('has-art');
+      if (typeof wash !== 'undefined' && wash) wash.setPlaying(false);
+      if (typeof clearNowPlayingLight === 'function') {
+        clearNowPlayingLight(doc, typeof wash !== 'undefined' ? wash : null);
+      } else if (typeof wash !== 'undefined' && wash) {
         wash.clearCover();
       }
       lastLiveSig = 'idle';
@@ -5689,11 +5812,21 @@
 
     // ── Event Wiring ──────────────────────────────────────────────────
     window.addEventListener('hashchange', ev => {
-      if (ui.suppressHashChange || !client.isSignedIn()) return;
-      const route = parseRouteHash(window.location.hash);
-      // Unsaved tags or rules ask before the page changes
-      if (manage && manage.holdsRoute(route, ev?.oldURL)) return;
-      openRoute(route, { updateHash: false });
+      const newHash = window.location.hash;
+      if (ui.expectedHash) {
+        const expected = ui.expectedHash;
+        ui.expectedHash = '';
+        if (newHash === expected) return;
+      }
+      if (!client.isSignedIn()) return;
+      const oldHash = extractHashFromUrl(ev?.oldURL);
+      const route = parseRouteHash(newHash);
+      const proceed = () => {
+        reconcileHistoryOnHashChange(oldHash, newHash);
+        openRoute(route, { updateHash: false });
+      };
+      if (manage && manage.holdsRoute(route, ev?.oldURL, proceed)) return;
+      proceed();
     });
 
     // A page restored from the browser's back cache asks the server again what it offers
@@ -5761,18 +5894,36 @@
         if (avEl) avEl.textContent = $('sidebar-avatar')?.textContent || '';
         openOverlay(menu);
         const r = trigger.getBoundingClientRect();
+        const winW = window.innerWidth || 1280;
+        const winH = window.innerHeight || 800;
+        const menuW = menu.offsetWidth || 248;
+        const menuH = menu.offsetHeight || 260;
         menu.style.width = '';
-        if (trigger === $('sidebar-account')) {
+        if (trigger === $('sidebar-account') && winW > 768) {
+          const isRail = doc.body.classList.contains('sidebar-rail');
+          const left = Math.max(12, Math.min(isRail ? 72 : 12, winW - menuW - 12));
+          let anchorBottom = r.top - 8;
+          const dock = $('player-dock');
+          if (dock && !dock.hidden) {
+            const dockRect = dock.getBoundingClientRect();
+            const hitsDockX = dockRect.width > 0 && left < dockRect.right + 8 && (left + menuW) > dockRect.left - 8;
+            if (hitsDockX && dockRect.height > 0) {
+              anchorBottom = Math.min(anchorBottom, dockRect.top - 10);
+            }
+          }
+          const top = Math.max(12, Math.round(anchorBottom - menuH));
           menu.style.right = '';
-          menu.style.top = '';
-          menu.style.left = `${Math.round(r.right + 10)}px`;
-          menu.style.bottom = `${Math.max(12, Math.round(window.innerHeight - r.bottom))}px`;
+          menu.style.bottom = '';
+          menu.style.left = `${Math.round(left)}px`;
+          menu.style.top = `${top}px`;
           menu.style.transformOrigin = 'bottom left';
         } else {
+          const top = Math.max(12, Math.min(Math.round(r.bottom + 10), Math.max(12, winH - menuH - 12)));
+          const right = Math.max(8, Math.min(Math.round(winW - r.right), Math.max(8, winW - menuW - 8)));
           menu.style.left = '';
           menu.style.bottom = '';
-          menu.style.top = `${Math.round(r.bottom + 10)}px`;
-          menu.style.right = `${Math.max(8, Math.round(window.innerWidth - r.right))}px`;
+          menu.style.top = `${top}px`;
+          menu.style.right = `${right}px`;
           menu.style.transformOrigin = 'top right';
         }
         const first = menu.querySelector('.menu-item:not([hidden])');
@@ -5840,7 +5991,7 @@
         return;
       }
       const w = window.innerWidth || 1280;
-      applySidebarRail(w > 760 && w <= 1023, false);
+      applySidebarRail(w > 768 && w <= 1023, false);
     }
 
     function loadFoldedGroups() {
@@ -6508,6 +6659,8 @@
         return;
       }
 
+      if (ev.key !== 'Escape' && typeof ui.closeSongsFilterMenu === 'function') return;
+
       if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && (ev.key === 'k' || ev.key === 'K')) {
         ev.preventDefault();
         focusGlobalSearch();
@@ -6630,6 +6783,8 @@
     isSubsonicAuthError,
     parseRouteHash,
     artLightFromPixels,
+    applyNowPlayingLight,
+    clearNowPlayingLight,
     publishLiveState,
     updateDynamicFavicon,
     boot,

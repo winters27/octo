@@ -1085,7 +1085,8 @@ html[data-theme="daylight"] .nav-item.active .ic { color: var(--accent); }
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.nav-badge {
+.nav-item .nav-badge,
+.nav-badge.lib-tab-count {
   margin-left: auto;
   min-width: 18px;
   height: 18px;
@@ -1100,8 +1101,10 @@ html[data-theme="daylight"] .nav-item.active .ic { color: var(--accent); }
   font-variant-numeric: tabular-nums;
   flex-shrink: 0;
 }
-html[data-theme="daylight"] .nav-badge { color: var(--accent); }
-.nav-badge:empty { display: none; }
+html[data-theme="daylight"] .nav-item .nav-badge,
+html[data-theme="daylight"] .nav-badge.lib-tab-count { color: var(--accent); }
+.nav-item .nav-badge:empty,
+.nav-badge.lib-tab-count:empty { display: none; }
 .nav-group {
   display: flex;
   flex-direction: column;
@@ -1388,11 +1391,11 @@ body.sidebar-rail .sidebar-foot-item {
   justify-content: center;
   padding: 0;
 }
-body.sidebar-rail .sidebar-account {
+body.sidebar-rail .sidebar .sidebar-account {
   justify-content: center;
   padding: 4px;
 }
-body.sidebar-rail .sidebar-account-id {
+body.sidebar-rail .sidebar .sidebar-account-id {
   justify-content: center;
   width: auto;
 }
@@ -1422,6 +1425,7 @@ body.is-scrolled .topbar {
   align-items: center;
   gap: 2px;
 }
+.topbar .search-wrap,
 .mobile-only-search,
 .mobile-more-btn,
 .mobile-account-btn {
@@ -3027,6 +3031,8 @@ html[data-theme="daylight"] .range-bar:active { --fill: #12161a; }
   .album-layout { grid-template-columns: minmax(220px, 280px) minmax(0, 1fr); }
 }
 @media (min-width: 769px) {
+  .topbar .search-wrap { display: none; }
+  .lib-tabs { display: none; }
   html body .m-bar-host {
     left: calc(var(--sidebar-cur-w) + (100vw - var(--sidebar-cur-w)) / 2);
     width: min(1040px, calc(100vw - var(--sidebar-cur-w) - 48px));
@@ -3041,6 +3047,19 @@ html[data-theme="daylight"] .range-bar:active { --fill: #12161a; }
   }
   @container dock (max-width: 680px) {
     .dock-line { grid-template-columns: minmax(0, 1fr) auto auto; }
+  }
+  @container dock (max-width: 580px) {
+    .vol-wrap .range-bar {
+      width: 0;
+      opacity: 0;
+      margin: 0;
+    }
+    .vol-wrap:hover .range-bar,
+    .vol-wrap:focus-within .range-bar {
+      width: 76px;
+      opacity: 1;
+      margin: 0 6px 0 2px;
+    }
   }
 }
 @media (min-width: 1100px) {
@@ -3836,7 +3855,7 @@ body.queue-open .toast-host { right: min(436px, calc(100vw - 20px)); }
     height: calc(var(--topbar-h) + env(safe-area-inset-top));
   }
   .sidebar { display: none; }
-  .mobile-only-search { display: flex; flex: 1 1 auto; width: auto; height: 44px; }
+  .topbar .mobile-only-search { display: flex; flex: 1 1 auto; width: auto; height: 44px; }
   .mobile-more-btn { display: inline-flex; width: 42px; height: 42px; }
   .mobile-account-btn { display: grid; place-items: center; width: 44px; height: 44px; padding: 0; border-radius: 50%; }
   .topbar-right { flex: 0 0 auto; gap: 6px; }
@@ -4930,9 +4949,10 @@ html[data-theme="oled"] .songs-sort-dir:hover {
 }
 
 .songs-col-head {
-  display: flex;
+  display: grid;
+  grid-template-columns: 26px 42px minmax(220px, 2.2fr) minmax(120px, 1fr) 58px 178px 48px;
   align-items: center;
-  gap: 14px;
+  column-gap: 14px;
   padding: 0 12px 8px;
   margin-bottom: 4px;
   border-bottom: 1px solid var(--hairline);
@@ -4972,52 +4992,67 @@ html[data-theme="daylight"] .songs-col-btn .sort-ic {
 
 .songs-col-num {
   width: 26px;
-  flex-shrink: 0;
   justify-content: flex-end;
+  justify-self: end;
 }
 
 .songs-col-thumb-spacer {
   width: 42px;
-  flex-shrink: 0;
 }
 
 .songs-col-title {
-  flex: 1 1 0;
+  min-width: 0;
+  justify-self: start;
 }
 
 .songs-col-album,
 .track-album-col {
-  flex: 0 1 26%;
   min-width: 0;
+  width: 100%;
+}
+
+.songs-col-album {
+  justify-self: start;
 }
 
 .songs-col-plays,
 .track-plays {
   width: 58px;
-  flex-shrink: 0;
   justify-content: flex-end;
+  justify-self: end;
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
 
 .songs-col-tools-spacer {
   width: 178px;
-  flex-shrink: 0;
 }
 
 .songs-col-dur {
   width: 48px;
-  flex-shrink: 0;
   justify-content: flex-end;
+  justify-self: end;
+}
+
+.track-row.has-cols {
+  display: grid;
+  grid-template-columns: 26px 42px minmax(220px, 2.2fr) minmax(120px, 1fr) 58px 178px 48px;
+  align-items: center;
+  column-gap: 14px;
 }
 
 .track-row.has-cols .track-main {
-  flex: 1 1 0;
+  min-width: 0;
+  width: 100%;
 }
 
 .track-row.has-cols .track-tools {
   width: 178px;
   justify-content: flex-end;
+}
+
+.track-row.has-cols .track-dur {
+  justify-self: end;
 }
 
 .track-album-col {
@@ -5087,6 +5122,18 @@ html[data-theme="daylight"] .songs-col-btn .sort-ic {
   .track-plays {
     display: none;
   }
+  .songs-col-head,
+  .track-row.has-cols {
+    grid-template-columns: 26px 42px minmax(220px, 2.2fr) minmax(120px, 1fr) 178px 48px;
+  }
+}
+
+@media (max-width: 860px) {
+  .songs-col-head,
+  .track-row.has-cols {
+    grid-template-columns: 26px 42px minmax(160px, 2.2fr) minmax(90px, 1fr) 178px 48px;
+    column-gap: 10px;
+  }
 }
 
 @media (max-width: 768px) {
@@ -5094,6 +5141,19 @@ html[data-theme="daylight"] .songs-col-btn .sort-ic {
   .track-album-col,
   .track-plays {
     display: none;
+  }
+  .track-row.has-cols {
+    grid-template-columns: 24px 42px minmax(0, 1fr) auto 40px;
+    column-gap: 10px;
+  }
+  .track-row.has-cols .track-num {
+    width: 24px;
+  }
+  .track-row.has-cols .track-main {
+    min-width: 0;
+  }
+  .track-row.has-cols .track-tools {
+    width: auto;
   }
   .track-sub-album {
     display: inline;
@@ -5107,6 +5167,20 @@ html[data-theme="daylight"] .songs-col-btn .sort-ic {
   }
   .artists-sort-select-wrap {
     display: inline-flex;
+  }
+}
+
+@media (max-width: 420px) {
+  .track-row.has-cols {
+    grid-template-columns: 20px 42px minmax(0, 1fr) auto 36px;
+    column-gap: 8px;
+    padding: 6px 6px;
+  }
+  .track-row.has-cols .track-num {
+    width: 20px;
+  }
+  .track-row.has-cols .track-dur {
+    width: 36px;
   }
 }
 
@@ -5490,6 +5564,7 @@ html[data-theme="daylight"] .filter-pill:hover {
   max-width: 280px;
   max-height: min(420px, calc(100vh - 32px));
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 6px;
   border-radius: 16px;
   background: var(--sheet-bg);

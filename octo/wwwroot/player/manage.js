@@ -692,10 +692,20 @@
           if (entry.timer !== null) clearT(entry.timer);
           entry.timer = null;
           if (entry.ctl) { try { entry.ctl.abort(); } catch {} entry.ctl = null; }
-          runs.delete(id);
         }
-        const idx = myRuns.indexOf(id);
-        if (idx !== -1) myRuns.splice(idx, 1);
+        const s = entry.state;
+        const keepForUndo = Boolean(
+          s.mine
+          && s.undoable
+          && s.changed > 0
+          && ['done', 'cancelled', 'partial', 'interrupted'].includes(s.phase)
+          && myRuns.includes(id),
+        );
+        if (!keepForUndo) {
+          if (runs.get(id) === entry) runs.delete(id);
+          const idx = myRuns.indexOf(id);
+          if (idx !== -1) myRuns.splice(idx, 1);
+        }
       }
     }
 

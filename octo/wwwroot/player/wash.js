@@ -36,7 +36,11 @@
   ].join('\n');
 
   const FRAGMENT_SHADER_SRC = [
+    '#ifdef GL_FRAGMENT_PRECISION_HIGH',
+    'precision highp float;',
+    '#else',
     'precision mediump float;',
+    '#endif',
     'varying vec2 vUv;',
     'uniform float uTime;',
     'uniform float uWarp;',
@@ -112,7 +116,7 @@
     '  return vec2(c * p.x - s * p.y, s * p.x + c * p.y) + 0.5;',
     '}',
     'float grain(vec2 p) {',
-    '  return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);',
+    '  return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));',
     '}',
     'void main() {',
     '  vec2 centered = vUv - 0.5;',
@@ -289,7 +293,7 @@
     return tex;
   }
 
-  function createWashController({ canvas, doc, win } = {}) {
+  function createWashController({ canvas, doc, win, theme: initTheme, glow: initGlow, reducedMotion: initReducedMotion } = {}) {
     const gDoc = doc || (typeof document !== 'undefined' ? document : null);
     const gWin = win || (typeof window !== 'undefined' ? window : null);
 
@@ -299,15 +303,17 @@
     let texA = null;
     let texB = null;
     let uniforms = null;
+    let scratchCanvas = null;
+    let scratchCtx = null;
     let destroyed = false;
     let rafId = null;
     let lastFrameMs = 0;
 
     const motion = createWashMotion();
 
-    let theme = 'dark';
-    let glowOn = true;
-    let reducedMotion = false;
+    let theme = typeof initTheme === 'string' && THEME_CONFIG[initTheme] ? initTheme : 'dark';
+    let glowOn = typeof initGlow === 'boolean' ? initGlow : true;
+    let reducedMotion = typeof initReducedMotion === 'boolean' ? initReducedMotion : false;
     let playing = false;
     let focused = gDoc && typeof gDoc.hasFocus === 'function' ? gDoc.hasFocus() : true;
     let hasCover = false;
@@ -316,8 +322,9 @@
     let fadeStartMs = 0;
     const FADE_DURATION_MS = 1400;
 
-    let colorsA = IDLE_PALETTE.map(c => c.slice());
-    let colorsB = IDLE_PALETTE.map(c => c.slice());
+    const initialPalette = normalizePalette(null, theme);
+    let colorsA = initialPalette.map(c => c.slice());
+    let colorsB = initialPalette.map(c => c.slice());
     let texMixA = 0;
     let texMixB = 0;
     let texSourceA = null;
@@ -353,13 +360,16 @@
       try {
         let uploadSource = source;
         if (gDoc && typeof gDoc.createElement === 'function') {
-          const small = gDoc.createElement('canvas');
-          small.width = COVER_TEX_SIZE;
-          small.height = COVER_TEX_SIZE;
-          const ctx = small.getContext?.('2d');
-          if (ctx) {
-            ctx.drawImage(source, 0, 0, COVER_TEX_SIZE, COVER_TEX_SIZE);
-            uploadSource = small;
+          if (!scratchCanvas) {
+            scratchCanvas = gDoc.createElement('canvas');
+            scratchCanvas.width = COVER_TEX_SIZE;
+            scratchCanvas.height = COVER_TEX_SIZE;
+            scratchCtx = scratchCanvas.getContext?.('2d') || null;
+          }
+          if (scratchCtx) {
+            scratchCtx.clearRect?.(0, 0, COVER_TEX_SIZE, COVER_TEX_SIZE);
+            scratchCtx.drawImage(source, 0, 0, COVER_TEX_SIZE, COVER_TEX_SIZE);
+            uploadSource = scratchCanvas;
           }
         }
         gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -551,9 +561,9 @@
       const nextPalette = normalizePalette(palette, theme);
       colorsA = blendedColors();
       colorsB = nextPalette;
+      [texA, texB] = [texB, texA];
       texSourceA = texSourceB;
       texMixA = texMixB;
-      if (gl && texA && texSourceA && texMixA > 0) uploadTexture(texA, texSourceA);
       texSourceB = imageSource || null;
       texMixB = imageSource && gl && uploadTexture(texB, imageSource) ? 0.38 : 0;
       hasCover = true;
@@ -571,9 +581,9 @@
       coverUrl = '';
       colorsA = blendedColors();
       colorsB = normalizePalette(null, theme);
+      [texA, texB] = [texB, texA];
       texSourceA = texSourceB;
       texMixA = texMixB;
-      if (gl && texA && texSourceA && texMixA > 0) uploadTexture(texA, texSourceA);
       texSourceB = null;
       texMixB = 0;
       fade = reducedMotion ? 1 : 0;
@@ -661,6 +671,10 @@
       quadBuf = null;
       texA = null;
       texB = null;
+      texSourceA = null;
+      texSourceB = null;
+      scratchCanvas = null;
+      scratchCtx = null;
       uniforms = null;
       setReadyFlag(false);
     }
@@ -674,7 +688,7 @@
 
     const initialized = initGl();
     if (initialized) {
-      drawFrame(nowStamp());
+      if (glowOn && !isHidden()) drawFrame(nowStamp());
       syncLoop();
     }
 

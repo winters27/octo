@@ -834,7 +834,7 @@ html[data-theme="daylight"] .m-more-cue::before {
 
 /* ── Inspector docked: the stage and the Lens make room ───────────── */
 @media (min-width: 1100px) {
-  .workspace { transition: padding-right 240ms var(--ease-out); }
+  .workspace { transition: margin-left 220ms var(--ease-out), padding-right 240ms var(--ease-out); }
   .m-bar-host { transition: left 240ms var(--ease-out), width 240ms var(--ease-out); }
   body.inspector-open .workspace { padding-right: calc(var(--inspector-w) + var(--dock-gap)); }
   body.inspector-open .m-bar-host {
