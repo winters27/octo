@@ -262,7 +262,10 @@ async fn an_album_that_shows_up_while_its_own_download_runs_keeps_downloading() 
         Some(WantedState::Getting),
         "the first song is not the album"
     );
-    assert!(world.s.lock().leaves.is_empty(), "the download it started goes on");
+    assert!(
+        world.s.lock().leaves.is_empty(),
+        "the download it started goes on"
+    );
 
     world.s.lock().running.clear();
     wanted.apply_end(landed("ext-song-16")).await.expect("applies");
@@ -820,7 +823,11 @@ async fn a_flagged_request_the_person_lacks_downloads_after_their_call() {
     assert_eq!(row.state, WantedState::Getting);
     assert!(row.ask_person_utc.is_none());
     assert_eq!(world.s.lock().holds.len(), 1);
-    assert_eq!(sam.asks.load(Ordering::SeqCst), 1, "the person's server is asked once per album");
+    assert_eq!(
+        sam.asks.load(Ordering::SeqCst),
+        1,
+        "the person's server is asked once per album"
+    );
 }
 
 #[test]
@@ -1059,7 +1066,10 @@ async fn a_request_cancelled_during_a_pass_never_starts_a_download() {
         .albums
         .insert("Beyonce".into(), Some(vec![album("2026-12-01", Some(true))]));
     wanted.advance(&copy).await.expect("advances");
-    assert!(world.s.lock().holds.is_empty(), "nothing downloads for a cancelled request");
+    assert!(
+        world.s.lock().holds.is_empty(),
+        "nothing downloads for a cancelled request"
+    );
     assert_eq!(state_of(&world, "sam").await, None);
 }
 
@@ -1083,14 +1093,27 @@ async fn a_request_cancelled_or_settled_while_here_is_asked_starts_no_download()
 }
 
 #[tokio::test]
-async fn a_request_cancelled_as_its_hold_is_placed_lets_the_hold_go() {
-    let world = world_with_release("2026-12-01").await;
-    world.s.lock().cancel_on_hold = true;
-    world.wanted().request_release("sam", RG).await.expect("asks");
-    assert_eq!(state_of(&world, "sam").await, None, "the request is gone");
-    let s = world.s.lock();
-    assert_eq!(s.holds.len(), 1, "the hold went out once the match was written");
-    assert_eq!(s.leaves, s.holds, "and was let go once the request was found gone");
+async fn a_request_cancelled_or_settled_as_its_hold_is_placed_lets_the_hold_go() {
+    for race in [HereRace::Cancel, HereRace::Settle] {
+        let world = world_with_release("2026-12-01").await;
+        world.s.lock().hold_race = Some(race);
+        world.wanted().request_release("sam", RG).await.expect("asks");
+        let left = match race {
+            HereRace::Cancel => None,
+            HereRace::Settle => Some(WantedState::Here),
+        };
+        assert_eq!(state_of(&world, "sam").await, left, "{race:?}");
+        let s = world.s.lock();
+        assert_eq!(
+            s.holds.len(),
+            1,
+            "{race:?}: the hold went out once the match was written"
+        );
+        assert_eq!(
+            s.leaves, s.holds,
+            "{race:?}: and was let go once the request moved on"
+        );
+    }
 }
 
 const OTHER_ARTIST: &str = "55555555-5555-5555-5555-555555555555";

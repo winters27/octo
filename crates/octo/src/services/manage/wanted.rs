@@ -1574,7 +1574,11 @@ impl Wanted {
             .await?
             .read(move |conn| rows::request(conn, &user, &rg))
             .await?;
-        Ok(row.is_some_and(|row| row.acquisition_key.as_deref() == Some(key.as_str())))
+        Ok(row.is_some_and(|row| {
+            matches!(row.state, WantedState::Getting | WantedState::Retrying)
+                && row.family_request_id.is_none()
+                && row.acquisition_key.as_deref() == Some(key.as_str())
+        }))
     }
 
     async fn schedule(

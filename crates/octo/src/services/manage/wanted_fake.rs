@@ -10,10 +10,10 @@ use octo_store::Store;
 use parking_lot::Mutex;
 
 use super::wanted::*;
+use crate::services::common::acquisition_tracker::key_of;
 use crate::services::fingerprint::music_brainz_client::wanted::{
     ArtistChoice, ArtistNow, GroupFact, MbAnswer,
 };
-use crate::services::common::acquisition_tracker::key_of;
 use crate::services::user_data::UserDataService;
 use crate::services::user_data::wanted_store::{self as rows, Failure, WantedState};
 
@@ -51,10 +51,10 @@ pub struct FakeState {
     pub asked_groups: Vec<String>,
     /// What happens to the request while the next "here" question runs.
     pub here_race: Option<HereRace>,
-    /// The next hold is followed by its request being cancelled.
-    pub cancel_on_hold: bool,
-    /// The person and album download whose requests the next store read cancels first.
-    pub held_to_cancel: Option<(String, String)>,
+    /// What happens to the request right after the next hold is placed.
+    pub hold_race: Option<HereRace>,
+    /// The pending race, person, and album download to apply on the next store read.
+    pub held_race: Option<(HereRace, String, String)>,
 }
 
 /// What happens to a request while Wanted asks whether its album is here.
@@ -107,17 +107,25 @@ impl FakeWorld {
 #[async_trait]
 impl WantedWorld for FakeWorld {
     async fn store(&self) -> Result<Store, WantedError> {
-        let held = self.s.lock().held_to_cancel.take();
-        if let Some((user, key)) = held {
+        let held = self.s.lock().held_race.take();
+        if let Some((race, user, key)) = held {
+            let now = self.now.load(Ordering::SeqCst);
             self.store
                 .write(move |tx| {
                     for request in rows::requests_for_key(tx, &user, &key)? {
-                        rows::delete_request(tx, &user, &request.rg_mbid)?;
+                        match race {
+                            HereRace::Cancel => {
+                                rows::delete_request(tx, &user, &request.rg_mbid)?;
+                            }
+                            HereRace::Settle => {
+                                rows::set_state(tx, &user, &request.rg_mbid, WantedState::Here, "", now)?;
+                            }
+                        }
                     }
                     Ok(())
                 })
                 .await
-                .expect("the cancel after the hold writes");
+                .expect("the race after the hold writes");
         }
         Ok(self.store.clone())
     }
@@ -236,9 +244,8 @@ impl WantedWorld for FakeWorld {
     fn hold(&self, user: &str, provider: &str, external_id: &str) {
         let mut s = self.s.lock();
         s.holds.push((user.into(), provider.into(), external_id.into()));
-        if s.cancel_on_hold {
-            s.cancel_on_hold = false;
-            s.held_to_cancel = Some((user.to_string(), key_of(provider, external_id)));
+        if let Some(race) = s.hold_race.take() {
+            s.held_race = Some((race, user.to_string(), key_of(provider, external_id)));
         }
     }
 
