@@ -32,11 +32,22 @@ async fn octo_mode_admin_calls_never_reach_the_navidrome_address() {
         TestServices::default(),
     );
     state.settings.fix_startup_mode();
-    state.navidrome_identity.capture_login(
-        br#"{"token":"jwt-1","isAdmin":true,"username":"admin","subsonicToken":"tok","subsonicSalt":"salt"}"#,
+    state
+        .accounts
+        .bootstrap_owner("keeper", "KeeperPass123!", Some("Keeper"), Some("keeper@octo.local"))
+        .await
+        .expect("the owner");
+    assert!(
+        state.navidrome_identity.get_scan_auth().is_some(),
+        "the owner gives Octo a Subsonic sign-in it could send"
     );
 
     assert!(admin_subsonic(&state, "search3", "query=halo").await.is_none());
+    assert_eq!(
+        fake.received_requests().await.map_or(0, |asked| asked.len()),
+        0,
+        "admin_subsonic asked the Navidrome address"
+    );
     let _ = admin_songs(&state, "halo").await;
     let _ = admin_song(&state, "s-halo").await;
 

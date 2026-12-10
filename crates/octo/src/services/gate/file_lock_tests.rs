@@ -687,6 +687,67 @@ fn a_cut_short_or_malformed_layout_has_no_audio_start() {
     );
 }
 
+#[test]
+fn a_last_metadata_block_that_runs_past_the_end_has_no_audio_start() {
+    let mut cut = b"fLaC\x84\x00\x00\x64".to_vec();
+    cut.extend(std::iter::repeat_n(b'A', 20));
+    let total = cut.len() as u64;
+    assert_eq!(
+        audio_start(&mut std::io::Cursor::new(cut.clone()), Format::Flac, total).expect("reads"),
+        0,
+        "a cut-short FLAC whose last block claims more than the file holds has no audio start"
+    );
+    assert_eq!(
+        header_span(&mut std::io::Cursor::new(cut), total, "flac")
+            .expect("reads")
+            .head_end,
+        0,
+        "and its header reader holds nothing past the file"
+    );
+
+    let mut whole = b"fLaC\x84\x00\x00\x14".to_vec();
+    whole.extend(std::iter::repeat_n(b'A', 20));
+    let total = whole.len() as u64;
+    assert_eq!(
+        audio_start(&mut std::io::Cursor::new(whole), Format::Flac, total).expect("reads"),
+        total,
+        "a last block that ends exactly at the end of the file starts the audio there"
+    );
+}
+
+#[test]
+fn an_mp4_box_whose_size_wraps_the_offset_has_no_audio_start() {
+    let large = u64::MAX - 15;
+    assert_eq!(
+        32u64.wrapping_add(large),
+        16,
+        "the size wraps the second box's offset onto the inner mdat"
+    );
+    let mut wrap = vec![0, 0, 0, 32];
+    wrap.extend_from_slice(b"free");
+    wrap.extend(std::iter::repeat_n(b'Z', 8));
+    wrap.extend_from_slice(&[0, 0, 0, 8]);
+    wrap.extend_from_slice(b"mdat");
+    wrap.extend(std::iter::repeat_n(b'Z', 8));
+    wrap.extend_from_slice(&[0, 0, 0, 1]);
+    wrap.extend_from_slice(b"free");
+    wrap.extend_from_slice(&large.to_be_bytes());
+    wrap.extend(std::iter::repeat_n(b'Z', 16));
+    let total = wrap.len() as u64;
+    assert_eq!(total, 64);
+    assert_eq!(
+        audio_start(&mut std::io::Cursor::new(wrap.clone()), Format::Mp4, total).expect("reads"),
+        0,
+        "a box size that wraps the offset has no audio start"
+    );
+    assert_eq!(
+        header_span(&mut std::io::Cursor::new(wrap), total, "m4a")
+            .expect("reads")
+            .head_end,
+        0
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tag_read_by_path_waits_for_an_in_place_write() {
     let dir = tempfile::tempdir().expect("tempdir");

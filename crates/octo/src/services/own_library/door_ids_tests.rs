@@ -118,6 +118,37 @@ async fn a_run_after_another_writers_finish_leaves_the_merge_to_scan() {
 }
 
 #[tokio::test]
+async fn a_merge_belongs_to_the_run_whose_commit_empties_the_album() {
+    let kit = Kit::new().await;
+    for i in 1..=3 {
+        kit.fs
+            .put(&format!("A/{i:02}.flac"), &tags(&format!("Song {i}"), "Alpha", i));
+    }
+    kit.whole_pass().await;
+    let ingest = door(&kit);
+    for i in 1..=2 {
+        retag(
+            &kit,
+            &ingest,
+            &format!("A/{i:02}.flac"),
+            &format!("Song {i}"),
+            "Beta",
+            i,
+            "run-1",
+        )
+        .await;
+    }
+    assert!(merges(&kit).await.is_empty(), "Alpha still holds a song");
+    retag(&kit, &ingest, "A/03.flac", "Song 3", "Beta", 3, "run-2").await;
+    assert_eq!(
+        merges(&kit).await,
+        vec![("album".to_owned(), "run-2".to_owned())],
+        "the run whose commit emptied Alpha owns the merge"
+    );
+    kit.close().await;
+}
+
+#[tokio::test]
 async fn a_trash_marks_the_row_trashed_and_ends_episodes() {
     let kit = Kit::new().await;
     for i in 1..=3 {
