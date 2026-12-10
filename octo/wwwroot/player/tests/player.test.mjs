@@ -12,6 +12,7 @@ const prefsSrc = read('../prefs.js');
 const dspSrc = read('../dsp.js');
 const subsonicSrc = read('../subsonic.js');
 const engineSrc = read('../engine.js');
+const washSrc = read('../wash.js');
 const appSrc = read('../app.js');
 const indexHtml = read('../index.html');
 const playerCss = read('../player.css');
@@ -33,12 +34,14 @@ vm.runInContext(prefsSrc, sandbox);
 vm.runInContext(dspSrc, sandbox);
 vm.runInContext(subsonicSrc, sandbox);
 vm.runInContext(engineSrc, sandbox);
+vm.runInContext(washSrc, sandbox);
 vm.runInContext(appSrc, sandbox);
 
 const Prefs = sandbox.window.OctoPlayerPrefs;
 const Dsp = sandbox.window.OctoPlayerDsp;
 const Sub = sandbox.window.OctoSubsonic;
 const Eng = sandbox.window.OctoPlayerEngine;
+const Wash = sandbox.window.OctoWash;
 const App = sandbox.window.OctoWebPlayer;
 
 test('RFC 1321 MD5 test vectors match standard digests', () => {
@@ -653,6 +656,7 @@ test('subsonic avoids lossy-to-lossy transcoding and PWA manifest + SW obey zero
     ['dsp.js', dspSrc],
     ['subsonic.js', subsonicSrc],
     ['engine.js', engineSrc],
+    ['wash.js', washSrc],
     ['manifest.webmanifest', manifestSrc],
     ['sw.js', swSrc],
   ]) {
@@ -778,7 +782,8 @@ test('Lens: floating frosted glass bar, glaze containers with shaded controls, n
   assert.match(playerCss, /\.mobile-tab\.active\s*\{[^}]*background:\s*var\(--shade\)/);
   // Navigation is Home, Library, Favorites, Radio; Library owns albums, artists and playlists
   for (const label of ['Home', 'Library', 'Favorites', 'Radio']) assert.match(indexHtml, new RegExp(`<span>${label}</span>`));
-  assert.equal((indexHtml.match(/data-group="library"/g) || []).length, 2);
+  assert.equal((indexHtml.match(/data-group="library"/g) || []).length, 1);
+  assert.match(indexHtml, /data-nav-group="library"/);
   assert.match(appSrc, /libraryTabs\('albums'\)/);
   assert.match(appSrc, /libraryTabs\('artists'\)/);
   assert.match(appSrc, /libraryTabs\('playlists'\)/);
@@ -1188,13 +1193,13 @@ test('undecorated play/heart/back controls, Firefox-proof overlay keyframes, sli
   assert.match(appSrc, /function syncSlidingThumb\(/);
   assert.match(appSrc, /function triggerNudge\(/);
 
-  assert.match(indexHtml, /<nav class="nav-list glaze frosted">\s*<span class="nav-pill-thumb" id="nav-pill-thumb" aria-hidden="true"><\/span>/);
+  assert.match(indexHtml, /<nav class="nav-list" data-orient="vertical">\s*<span class="nav-pill-thumb" id="nav-pill-thumb" aria-hidden="true"><\/span>/);
   assert.match(indexHtml, /id="queue-tabs-thumb"/);
   assert.match(indexHtml, /id="imm-tabs-thumb"/);
   assert.match(playerCss, /\.nav-pill-thumb\s*\{/);
   assert.match(playerCss, /\.nav-list\.has-thumb\s+\.nav-item\.active\s*\{[^}]*background:\s*transparent/);
 
-  assert.match(indexHtml, /<a class="btn btn-round hide-mobile" id="btn-topbar-admin" href="\/admin" aria-label="Server dashboard" title="Server dashboard" hidden>/);
+  assert.match(indexHtml, /<a class="sidebar-foot-item" id="btn-topbar-admin" href="\/admin" aria-label="Server dashboard" title="Server dashboard" hidden>/);
   assert.match(playerCss, /\.drawer-backdrop\.is-closing\s*\{[^}]*animation:\s*backdropOut 210ms/);
   assert.match(playerCss, /\.modal-backdrop\.is-closing\s*\{[^}]*animation:\s*backdropOut 180ms/);
   assert.match(indexHtml, /id="sidebar-admin-link" href="\/admin" role="menuitem">[\s\S]*?<span>Server dashboard<\/span>/);
@@ -1202,4 +1207,299 @@ test('undecorated play/heart/back controls, Firefox-proof overlay keyframes, sli
   assert.match(appSrc, /const topbarAdmin = \$\('btn-topbar-admin'\);\s*if \(topbarAdmin\) topbarAdmin\.hidden = prof\.adminRole === false;/);
   assert.match(appSrc, /\/admin#migration/);
   assert.doesNotMatch(appSrc, /\/admin#subsonic\/move-to-octo-hub/);
+});
+
+test('Octo Desktop left glass sidebar structure, rail collapse, collapsible groups, live playlists, and dock alignment', () => {
+  assert.match(indexHtml, /<aside class="sidebar" id="app-sidebar" aria-label="Library navigation">/);
+  assert.match(indexHtml, /id="btn-sidebar-rail"/);
+  assert.match(indexHtml, /id="btn-sidebar-search-rail"/);
+  assert.match(indexHtml, /id="global-search"/);
+  assert.match(indexHtml, /id="search-clear"/);
+  assert.match(indexHtml, /data-nav-group="library"/);
+  assert.match(indexHtml, /data-nav-group="yours"/);
+  assert.match(indexHtml, /class="nav-group sidebar-playlists" data-nav-group="playlists"/);
+  assert.doesNotMatch(indexHtml, /class="[^"]*sidebar-playlists[^"]*"[^>]*\bhidden\b/);
+  assert.match(indexHtml, /id="sidebar-new-playlist"/);
+  assert.match(indexHtml, /id="sidebar-playlist-list"/);
+  assert.match(indexHtml, /id="sidebar-nav-attention"[^>]*data-view="attention"[^>]*hidden/);
+  assert.match(indexHtml, /id="sidebar-attention-badge"/);
+  assert.match(indexHtml, /id="sidebar-nav-wanted"[^>]*data-view="wanted"[^>]*hidden/);
+  for (const view of ['home', 'songs', 'albums', 'artists', 'genres', 'favorites', 'recent', 'explore', 'settings']) {
+    assert.match(indexHtml, new RegExp(`data-view="${view}"`), `missing sidebar view ${view}`);
+  }
+  assert.match(indexHtml, /id="btn-topbar-settings"[^>]*data-view="settings"/);
+  assert.match(indexHtml, /id="btn-topbar-admin"[^>]*href="\/admin"[^>]*hidden/);
+  assert.match(indexHtml, /class="sidebar-account-meta"/);
+  assert.doesNotMatch(indexHtml, /class="sidebar-account-meta sr-only"/);
+  assert.match(indexHtml, /id="btn-nav-back"/);
+  assert.match(indexHtml, /id="btn-nav-forward"/);
+  assert.match(indexHtml, /id="mobile-search"/);
+  assert.match(indexHtml, /id="btn-mobile-account"/);
+
+  assert.match(playerCss, /--sidebar-w:\s*232px/);
+  assert.match(playerCss, /--sidebar-rail-w:\s*64px/);
+  assert.match(playerCss, /--sidebar-selected:\s*rgba\(0,\s*0,\s*0,\s*0\.72\)/);
+  assert.match(playerCss, /--page-shade:\s*rgba\(12,\s*12,\s*13,\s*0\.34\)/);
+  assert.match(playerCss, /\.workspace\s*\{[^}]*margin-left:\s*var\(--sidebar-cur-w\)/);
+  assert.match(playerCss, /\.dock\s*\{[^}]*left:\s*calc\(var\(--sidebar-cur-w\)\s*\+\s*\(100vw\s*-\s*var\(--sidebar-cur-w\)\)\s*\/\s*2\)/);
+  assert.match(playerCss, /body\.inspector-open \.dock\s*\{[^}]*var\(--sidebar-cur-w\)/);
+
+  assert.match(appSrc, /octo_player_sidebar_rail/);
+  assert.match(appSrc, /octo_player_sidebar_groups/);
+  assert.deepEqual({ ...App.parseRouteHash('#/genres') }, { name: 'genres' });
+  assert.deepEqual({ ...App.parseRouteHash('#/recent') }, { name: 'recent' });
+});
+
+test('Desktop Songs FilterBar helpers filter by text, added date, never played, favorites, lossless, rating, genre, and decade', () => {
+  const now = Date.parse('2026-12-10T12:00:00Z');
+  const songs = [
+    { id: 's1', title: 'Midnight Glass', artist: 'Kestrel', album: 'Harbor', genre: 'Electronic', year: 2024, suffix: 'flac', playCount: 12, userRating: 5, starred: '2026-12-01T00:00:00Z', created: '2026-12-08T10:00:00Z' },
+    { id: 's2', title: 'Warm Tape', artist: 'Solis', album: 'Drift', genre: 'Jazz', year: 2016, suffix: 'mp3', playCount: 0, userRating: 4, created: '2026-11-20T10:00:00Z' },
+    { id: 's3', title: 'Cold Vinyl', artist: 'Marrow', album: 'North', genre: 'Rock', year: 1998, suffix: 'alac', playCount: 0, userRating: 2, created: '2026-04-01T10:00:00Z' },
+    { id: 's4', title: 'Old Archive', artist: 'Marrow', album: 'Vault', genre: 'Jazz', year: 1984, suffix: 'wav', playCount: 5, userRating: 3, created: '2024-01-01T10:00:00Z' },
+    { id: 's5', title: 'Studio Master', artist: 'Aurelia', album: 'Pulse', genre: 'Electronic', year: 2021, suffix: 'dsf', playCount: 1, userRating: 5, starred: '2026-10-01T00:00:00Z', created: '2026-12-09T10:00:00Z' },
+  ];
+
+  assert.equal(App.isLosslessSong({ suffix: 'flac' }), true);
+  assert.equal(App.isLosslessSong({ suffix: 'ALAC' }), true);
+  assert.equal(App.isLosslessSong({ suffix: 'wav' }), true);
+  assert.equal(App.isLosslessSong({ suffix: 'aiff' }), true);
+  assert.equal(App.isLosslessSong({ suffix: 'dsd' }), true);
+  assert.equal(App.isLosslessSong({ suffix: 'mp3' }), false);
+  assert.equal(App.isLosslessSong({ suffix: 'opus' }), false);
+
+  const facets = App.extractSongFilterFacets(songs);
+  assert.deepEqual([...facets.genres], ['Electronic', 'Jazz', 'Rock']);
+  assert.deepEqual([...facets.decades], [2020, 2010, 1990, 1980]);
+
+  assert.deepEqual(App.applySongFilterRules(songs, { text: 'marrow' }, now).map(s => s.id), ['s3', 's4']);
+  assert.deepEqual(App.applySongFilterRules(songs, { rules: { added: 'week' } }, now).map(s => s.id), ['s1', 's5']);
+  assert.deepEqual(App.applySongFilterRules(songs, { rules: { added: 'month' } }, now).map(s => s.id), ['s1', 's2', 's5']);
+  assert.deepEqual(App.applySongFilterRules(songs, { rules: { added: 'year' } }, now).map(s => s.id), ['s1', 's2', 's3', 's5']);
+  assert.deepEqual(App.applySongFilterRules(songs, { rules: { played: 'never' } }, now).map(s => s.id), ['s2', 's3']);
+  assert.deepEqual(App.applySongFilterRules(songs, { rules: { favorites: true } }, now).map(s => s.id), ['s1', 's5']);
+  assert.deepEqual(App.applySongFilterRules(songs, { rules: { lossless: true } }, now).map(s => s.id), ['s1', 's3', 's4', 's5']);
+  assert.deepEqual(App.applySongFilterRules(songs, { rules: { rating: 5 } }, now).map(s => s.id), ['s1', 's5']);
+  assert.deepEqual(App.applySongFilterRules(songs, { rules: { rating: 4 } }, now).map(s => s.id), ['s1', 's2', 's5']);
+  assert.deepEqual(App.applySongFilterRules(songs, { rules: { genre: 'Jazz' } }, now).map(s => s.id), ['s2', 's4']);
+  assert.deepEqual(App.applySongFilterRules(songs, { rules: { decade: 2020 } }, now).map(s => s.id), ['s1', 's5']);
+  assert.deepEqual(App.applySongFilterRules(songs, { rules: { lossless: true, played: 'never', decade: 1990 } }, now).map(s => s.id), ['s3']);
+
+  const pills = App.describeSongFilterRules({
+    added: 'week',
+    played: 'never',
+    favorites: true,
+    lossless: true,
+    rating: 4,
+    genre: 'Jazz',
+    decade: 2010,
+  });
+  assert.deepEqual([...pills.map(p => `${p.key}:${p.label}`)], [
+    'added:Added in the last week',
+    'played:Never played',
+    'favorites:Favorites',
+    'lossless:Lossless',
+    'rating:4+ stars',
+    'genre:Jazz',
+    'decade:2010s',
+  ]);
+  assert.deepEqual([...App.describeSongFilterRules({ rating: 5 }).map(p => p.label)], ['5 stars']);
+
+  assert.match(appSrc, /placeholder="Filter these songs"/);
+  assert.match(appSrc, /id="songs-add-filter"/);
+  assert.match(appSrc, /id="songs-filter-pills"/);
+  assert.match(appSrc, /Clear all/);
+  assert.match(appSrc, /No songs match these filters/);
+  assert.match(playerCss, /\.filter-bar\s*\{/);
+  assert.match(playerCss, /\.filter-pill\s*\{/);
+  assert.match(playerCss, /\.filter-menu\s*\{/);
+});
+
+test('OctoWash WebGL ambient wash handles FPS caps, reduced motion, hidden pause, context loss, fallback, and pagehide cleanup', () => {
+  assert.equal(Wash.CANVAS_SIZE, 192);
+  assert.equal(Wash.IDLE_PALETTE.length, 4);
+  assert.match(Wash.FRAGMENT_SHADER_SRC, /grain\(gl_FragCoord\.xy \+ uSeed\)/);
+  assert.match(Wash.FRAGMENT_SHADER_SRC, /warpX/);
+  assert.match(indexHtml, /<canvas class="ambient-wash" id="ambient-wash-canvas" width="192" height="192" aria-hidden="true"><\/canvas>/);
+  assert.match(indexHtml, /<script src="\/player\/wash\.js" defer><\/script>/);
+  assert.doesNotMatch(washSrc, /\/\/|\/\*/);
+  assert.doesNotMatch(washSrc, /[\u2013\u2014]/);
+
+  assert.equal(Wash.computeTargetFps({ hidden: false, glowOff: false, reducedMotion: false, focused: true, playing: true }), 30);
+  assert.equal(Wash.computeTargetFps({ hidden: false, glowOff: false, reducedMotion: false, focused: true, playing: false }), 12);
+  assert.equal(Wash.computeTargetFps({ hidden: false, glowOff: false, reducedMotion: false, focused: false, playing: true }), 10);
+  assert.equal(Wash.computeTargetFps({ hidden: true, glowOff: false, reducedMotion: false, focused: true, playing: true }), 0);
+  assert.equal(Wash.computeTargetFps({ hidden: false, glowOff: true, reducedMotion: false, focused: true, playing: true }), 0);
+  assert.equal(Wash.computeTargetFps({ hidden: false, glowOff: false, reducedMotion: true, focused: true, playing: true }), 0);
+
+  const motion = Wash.createWashMotion();
+  motion.step(0.05, 0.36);
+  assert.ok(motion.state.time > 0);
+  assert.ok(motion.state.seed > 0);
+  assert.ok(motion.getBreathing() >= 0.9 && motion.getBreathing() <= 1.1);
+
+  const pal = Wash.paletteFromPixels(flatCover(180, 70, 220), 24, 24);
+  assert.equal(pal.length, 4);
+  assert.ok(pal.every(c => c.length === 3 && c.every(v => v >= 0 && v <= 1)));
+
+  const fallbackCtl = Wash.createWashController({
+    canvas: {
+      width: 0,
+      height: 0,
+      classList: { set: new Set(), toggle(k, v) { if (v) this.set.add(k); else this.set.delete(k); } },
+      getContext: () => null,
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    doc: { hidden: false, body: { classList: { toggle() {} } }, addEventListener() {}, removeEventListener() {} },
+    win: { addEventListener() {}, removeEventListener() {}, requestAnimationFrame: () => 1, cancelAnimationFrame() {} },
+  });
+  assert.equal(fallbackCtl.isWebGlActive(), false);
+  assert.equal(fallbackCtl.isRunning(), false);
+  fallbackCtl.destroy();
+
+  let lostExtCalls = 0;
+  let drawCalls = 0;
+  let nextRaf = 1;
+  const rafQueue = new Map();
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const canvasListeners = new Map();
+  const addTo = (map, type, fn) => { if (!map.has(type)) map.set(type, new Set()); map.get(type).add(fn); };
+  const remFrom = (map, type, fn) => { map.get(type)?.delete(fn); };
+  const emitMap = (map, type, ev = {}) => { for (const fn of [...(map.get(type) || [])]) fn(ev); };
+
+  const mockGl = {
+    VERTEX_SHADER: 1,
+    FRAGMENT_SHADER: 2,
+    COMPILE_STATUS: 3,
+    LINK_STATUS: 4,
+    ARRAY_BUFFER: 5,
+    STATIC_DRAW: 6,
+    TEXTURE_2D: 7,
+    TEXTURE_WRAP_S: 8,
+    TEXTURE_WRAP_T: 9,
+    CLAMP_TO_EDGE: 10,
+    TEXTURE_MIN_FILTER: 11,
+    TEXTURE_MAG_FILTER: 12,
+    LINEAR: 13,
+    RGBA: 14,
+    UNSIGNED_BYTE: 15,
+    FLOAT: 16,
+    TEXTURE0: 17,
+    TEXTURE1: 18,
+    TRIANGLE_STRIP: 19,
+    createShader: () => ({}),
+    shaderSource() {},
+    compileShader() {},
+    getShaderParameter: () => true,
+    deleteShader() {},
+    createProgram: () => ({}),
+    attachShader() {},
+    linkProgram() {},
+    getProgramParameter: () => true,
+    deleteProgram() {},
+    createBuffer: () => ({}),
+    bindBuffer() {},
+    bufferData() {},
+    deleteBuffer() {},
+    createTexture: () => ({}),
+    bindTexture() {},
+    texParameteri() {},
+    texImage2D() {},
+    deleteTexture() {},
+    getUniformLocation: () => ({}),
+    getAttribLocation: () => 0,
+    viewport() {},
+    useProgram() {},
+    enableVertexAttribArray() {},
+    vertexAttribPointer() {},
+    activeTexture() {},
+    uniform1i() {},
+    uniform1f() {},
+    uniform3f() {},
+    drawArrays() { drawCalls += 1; },
+    getExtension: name => (name === 'WEBGL_lose_context' ? { loseContext() { lostExtCalls += 1; } } : null),
+  };
+
+  const canvasClasses = new Set();
+  const bodyClasses = new Set();
+  const fakeDoc = {
+    hidden: false,
+    hasFocus: () => true,
+    body: { classList: { toggle(k, v) { if (v) bodyClasses.add(k); else bodyClasses.delete(k); } } },
+    addEventListener: (t, fn) => addTo(docListeners, t, fn),
+    removeEventListener: (t, fn) => remFrom(docListeners, t, fn),
+  };
+  const fakeWin = {
+    addEventListener: (t, fn) => addTo(winListeners, t, fn),
+    removeEventListener: (t, fn) => remFrom(winListeners, t, fn),
+    requestAnimationFrame: fn => { const id = nextRaf++; rafQueue.set(id, fn); return id; },
+    cancelAnimationFrame: id => { rafQueue.delete(id); },
+  };
+  const fakeCanvas = {
+    width: 0,
+    height: 0,
+    classList: { toggle(k, v) { if (v) canvasClasses.add(k); else canvasClasses.delete(k); } },
+    getContext: () => mockGl,
+    addEventListener: (t, fn) => addTo(canvasListeners, t, fn),
+    removeEventListener: (t, fn) => remFrom(canvasListeners, t, fn),
+  };
+
+  const ctl = Wash.createWashController({ canvas: fakeCanvas, doc: fakeDoc, win: fakeWin });
+  assert.equal(ctl.isWebGlActive(), true);
+  assert.equal(ctl.isRunning(), true);
+  assert.equal(ctl.getTargetFps(), 12);
+  assert.equal(canvasClasses.has('is-ready'), true);
+  assert.equal(bodyClasses.has('has-wash'), true);
+  assert.equal(drawCalls, 1);
+
+  ctl.setPlaying(true);
+  assert.equal(ctl.getTargetFps(), 30);
+
+  emitMap(winListeners, 'blur');
+  assert.equal(ctl.getTargetFps(), 10);
+  emitMap(winListeners, 'focus');
+  assert.equal(ctl.getTargetFps(), 30);
+
+  fakeDoc.hidden = true;
+  emitMap(docListeners, 'visibilitychange');
+  assert.equal(ctl.isRunning(), false);
+  assert.equal(rafQueue.size, 0);
+
+  fakeDoc.hidden = false;
+  emitMap(docListeners, 'visibilitychange');
+  assert.equal(ctl.isRunning(), true);
+
+  ctl.setAppearance({ glow: false });
+  assert.equal(ctl.isRunning(), false);
+  ctl.setAppearance({ glow: true });
+  assert.equal(ctl.isRunning(), true);
+
+  const drawsBeforeReduced = drawCalls;
+  ctl.setAppearance({ reducedMotion: true });
+  assert.equal(ctl.isRunning(), false);
+  assert.equal(drawCalls, drawsBeforeReduced + 1);
+  ctl.setAppearance({ reducedMotion: false });
+  assert.equal(ctl.isRunning(), true);
+
+  let prevented = false;
+  emitMap(canvasListeners, 'webglcontextlost', { preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(ctl.isWebGlActive(), false);
+  assert.equal(canvasClasses.has('is-ready'), false);
+
+  emitMap(canvasListeners, 'webglcontextrestored');
+  assert.equal(ctl.isWebGlActive(), true);
+  assert.equal(canvasClasses.has('is-ready'), true);
+
+  ctl.setCover('/rest/getCoverArt?id=a1', pal);
+  assert.equal(ctl.getState().hasCover, true);
+  ctl.clearCover();
+  assert.equal(ctl.getState().hasCover, false);
+
+  emitMap(winListeners, 'pagehide');
+  assert.equal(ctl.getState().destroyed, true);
+  assert.equal(ctl.isRunning(), false);
+  assert.equal(lostExtCalls, 1);
 });

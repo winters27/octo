@@ -226,6 +226,89 @@
     return base.sort((a, b) => cmpText(a.name, b.name));
   }
 
+  const LOSSLESS_SUFFIXES = new Set(['flac', 'alac', 'wav', 'aiff', 'aif', 'dsd', 'dsf', 'dff', 'ape', 'wv', 'pcm']);
+
+  function isLosslessSong(song) {
+    if (!song) return false;
+    const suffix = String(song.suffix || '').trim().toLowerCase();
+    if (suffix && LOSSLESS_SUFFIXES.has(suffix)) return true;
+    const mime = String(song.contentType || '').toLowerCase();
+    return Boolean(mime && (mime.includes('flac') || mime.includes('wav') || mime.includes('aiff') || mime.includes('alac') || mime.includes('dsd')));
+  }
+
+  function extractSongFilterFacets(songs) {
+    const genreSet = new Set();
+    const decadeSet = new Set();
+    for (const s of songs || []) {
+      const g = String(s?.genre || '').trim();
+      if (g) genreSet.add(g);
+      const y = Number(s?.year) || 0;
+      if (y >= 1900 && y <= 2100) decadeSet.add(Math.floor(y / 10) * 10);
+    }
+    const genres = Array.from(genreSet).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true }));
+    const decades = Array.from(decadeSet).sort((a, b) => b - a);
+    return { genres, decades };
+  }
+
+  function applySongFilterRules(songs, query = {}, nowMs = Date.now()) {
+    if (!Array.isArray(songs)) return [];
+    const term = String(query?.text || '').trim().toLowerCase();
+    const rules = query?.rules || {};
+    const addedDays = rules.added === 'week' ? 7 : (rules.added === 'month' ? 30 : (rules.added === 'year' ? 365 : 0));
+    const addedCutoff = addedDays > 0 ? nowMs - addedDays * 86400000 : null;
+    const minRating = Number(rules.rating) || 0;
+    const wantGenre = String(rules.genre || '').trim();
+    const wantDecade = Number(rules.decade) || 0;
+    const hasRule = Boolean(
+      term
+      || addedCutoff !== null
+      || rules.played === 'never'
+      || rules.favorites
+      || rules.lossless
+      || minRating > 0
+      || wantGenre
+      || wantDecade > 0,
+    );
+    if (!hasRule) return songs;
+    return songs.filter(song => {
+      if (rules.favorites && !song.starred) return false;
+      if (rules.lossless && !isLosslessSong(song)) return false;
+      if (rules.played === 'never' && Number(song.playCount) > 0) return false;
+      if (minRating > 0 && (Number(song.userRating) || 0) < minRating) return false;
+      if (wantGenre && String(song.genre || '').trim() !== wantGenre) return false;
+      if (wantDecade > 0) {
+        const y = Number(song.year) || 0;
+        if (y < wantDecade || y >= wantDecade + 10) return false;
+      }
+      if (addedCutoff !== null) {
+        const ts = parseCreatedTimestamp(song.created);
+        if (Number.isNaN(ts) || ts < addedCutoff) return false;
+      }
+      if (term) {
+        const hay = `${song.title || ''} ${song.artist || ''} ${song.album || ''} ${song.genre || ''} ${song.year || ''}`.toLowerCase();
+        if (!hay.includes(term)) return false;
+      }
+      return true;
+    });
+  }
+
+  function describeSongFilterRules(rules = {}) {
+    const pills = [];
+    if (rules.added === 'week') pills.push({ key: 'added', label: 'Added in the last week' });
+    else if (rules.added === 'month') pills.push({ key: 'added', label: 'Added in the last month' });
+    else if (rules.added === 'year') pills.push({ key: 'added', label: 'Added in the last year' });
+    if (rules.played === 'never') pills.push({ key: 'played', label: 'Never played' });
+    if (rules.favorites) pills.push({ key: 'favorites', label: 'Favorites' });
+    if (rules.lossless) pills.push({ key: 'lossless', label: 'Lossless' });
+    const rating = Number(rules.rating) || 0;
+    if (rating >= 1 && rating <= 5) {
+      pills.push({ key: 'rating', label: rating === 5 ? '5 stars' : `${rating}+ stars` });
+    }
+    if (rules.genre) pills.push({ key: 'genre', label: String(rules.genre) });
+    if (Number(rules.decade) > 0) pills.push({ key: 'decade', label: `${Number(rules.decade)}s` });
+    return pills;
+  }
+
   function greetingForHour(hour) {
     if (hour < 5) return 'Late night listening';
     if (hour < 12) return 'Good morning';
@@ -367,17 +450,17 @@
         canvas.height = 24;
         const ctx = canvas.getContext('2d', { willReadFrequently: true });
         ctx.drawImage(img, 0, 0, 24, 24);
-        onLight(artLightFromPixels(ctx.getImageData(0, 0, 24, 24).data));
-      } catch { /* canvas tainted or unavailable: the light stays as it was */ }
+        const px = ctx.getImageData(0, 0, 24, 24).data;
+        onLight(artLightFromPixels(px), px, img);
+      } catch {}
     };
     img.src = url;
   }
 
-  // The playing cover lights the canvas, the dock and Now Playing
   let nowPlayingLightSeq = 0;
-  function applyNowPlayingLight(doc, url) {
+  function applyNowPlayingLight(doc, url, wash = null) {
     const seq = ++nowPlayingLightSeq;
-    sampleArtLight(doc, url, light => {
+    sampleArtLight(doc, url, (light, px, img) => {
       if (seq !== nowPlayingLightSeq) return;
       const s = doc.documentElement.style;
       s.setProperty('--np-light', light.light);
@@ -388,6 +471,12 @@
       s.setProperty('--np-wash-b', light.washB || light.light);
       s.setProperty('--glow-1', `rgb(${light.glow} / 0.34)`);
       s.setProperty('--glow-2', `rgb(${light.light} / 0.16)`);
+      if (wash && typeof wash.setCover === 'function') {
+        const palette = root.OctoWash?.paletteFromPixels && px
+          ? root.OctoWash.paletteFromPixels(px, 24, 24)
+          : [light.washA || light.glow, light.washB || light.light, light.glow, light.ink];
+        wash.setCover(url, palette, img || null);
+      }
     });
   }
 
@@ -424,6 +513,8 @@
     if (head === 'playlists') return { name: 'playlists' };
     if (head === 'playlist' && segs[1]) return { name: 'playlist', id: segs[1] };
     if (head === 'favorites') return { name: 'favorites', tab: params.get('tab') || '' };
+    if (head === 'recent') return { name: 'recent' };
+    if (head === 'genres') return { name: 'genres' };
     if (head === 'explore') return { name: 'explore' };
     if (head === 'genre' && segs[1]) return { name: 'genre', genre: segs[1] };
     if (head === 'search') return { name: 'search', q: params.get('q') || '' };
@@ -454,6 +545,14 @@
       ? root.OctoPlayerDsp.createDspChain({
           deckA: $('audio-el'),
           deckB: $('audio-deck-b'),
+        })
+      : null;
+
+    const wash = root.OctoWash?.createWashController
+      ? root.OctoWash.createWashController({
+          canvas: $('ambient-wash-canvas'),
+          doc,
+          win: window,
         })
       : null;
 
@@ -497,6 +596,9 @@
       authMode: 'password',
       viewNonce: 0,
       historyStack: [],
+      forwardStack: [],
+      accountAnchor: null,
+      closeSongsFilterMenu: null,
       suppressHashChange: false,
       isSeekingDock: false,
       isSeekingImm: false,
@@ -735,6 +837,36 @@
         thumbEl.style.opacity = '0';
         return;
       }
+      const vertical = container.dataset?.orient === 'vertical';
+      if (vertical) {
+        const height = active.offsetHeight || 0;
+        if (height <= 0) {
+          container.classList.remove('has-thumb');
+          thumbEl.style.opacity = '0';
+          return;
+        }
+        let top = active.offsetTop || 0;
+        let parent = active.offsetParent;
+        while (parent && parent !== container && container.contains?.(parent)) {
+          top += parent.offsetTop || 0;
+          parent = parent.offsetParent;
+        }
+        const wasVisible = thumbEl.style.opacity === '1' && container.classList.contains('has-thumb');
+        if (instant || !wasVisible) {
+          const prevTransition = thumbEl.style.transition;
+          thumbEl.style.transition = 'none';
+          thumbEl.style.height = `${height}px`;
+          thumbEl.style.transform = `translateY(${top}px)`;
+          void thumbEl.offsetWidth;
+          thumbEl.style.transition = prevTransition || '';
+        } else {
+          thumbEl.style.height = `${height}px`;
+          thumbEl.style.transform = `translateY(${top}px)`;
+        }
+        container.classList.add('has-thumb');
+        thumbEl.style.opacity = '1';
+        return;
+      }
       const width = active.offsetWidth || 0;
       if (width <= 0) {
         container.classList.remove('has-thumb');
@@ -759,7 +891,7 @@
     }
 
     function syncNavThumb(instant = false) {
-      syncSlidingThumb(doc.querySelector('.nav-list'), $('nav-pill-thumb'), '.nav-item.active', instant);
+      syncSlidingThumb(doc.querySelector('.nav-list'), $('nav-pill-thumb'), '.nav-item.active, .sidebar-pl-btn.active', instant);
     }
 
     function syncImmTabThumb(instant = false) {
@@ -848,6 +980,13 @@
           resolvedTheme === 'daylight' ? '#f5f3ef' : (resolvedTheme === 'oled' ? '#000000' : '#0c0c0d'),
         );
       }
+      if (typeof wash !== 'undefined' && wash && typeof wash.setAppearance === 'function') {
+        wash.setAppearance({
+          theme: resolvedTheme,
+          glow: d.dynamicGlow !== false,
+          reducedMotion: prefersReducedMotion(),
+        });
+      }
       syncNavThumb(true);
       syncImmTabThumb(true);
       syncQueueTabThumb(true);
@@ -860,6 +999,10 @@
         mq.addEventListener('change', () => {
           if (prefs?.getDevice?.().theme === 'system') applyAppearancePrefs();
         });
+      }
+      const rmq = window.matchMedia('(prefers-reduced-motion: reduce)');
+      if (typeof rmq.addEventListener === 'function') {
+        rmq.addEventListener('change', () => applyAppearancePrefs());
       }
     }
     if (prefs?.subscribe) {
@@ -1101,7 +1244,13 @@
       if (onClose) onClose();
     }
 
-    // ── Route hash synchronization ────────────────────────────────────
+    function syncHistoryButtons() {
+      const backBtn = $('btn-nav-back');
+      const fwdBtn = $('btn-nav-forward');
+      if (backBtn) backBtn.disabled = !ui.historyStack?.length;
+      if (fwdBtn) fwdBtn.disabled = !ui.forwardStack?.length;
+    }
+
     function pushHash(hashStr) {
       if (typeof window === 'undefined' || !window.location) return;
       const normalized = hashStr.startsWith('#') ? hashStr : `#${hashStr}`;
@@ -1110,15 +1259,13 @@
         ui.historyStack.push(window.location.hash);
         if (ui.historyStack.length > 40) ui.historyStack.shift();
       }
+      ui.forwardStack = [];
       ui.suppressHashChange = true;
       window.location.hash = normalized;
       setTimeout(() => { ui.suppressHashChange = false; }, 0);
+      syncHistoryButtons();
     }
 
-    // Every page change a person starts (the nav, Library's tabs, a card, search, Back) goes
-    // through here. Unsaved tags or rules ask first, and opening the route lets the library
-    // tools drop what the old page held: the selection bar, a mounted view and its requests.
-    // opts.hash, when given, is the exact address to show.
     function navigateRoute(route, opts = { updateHash: true }) {
       const r = route || { name: 'home' };
       const go = () => {
@@ -1136,17 +1283,42 @@
     function navigateBack(fallbackTarget) {
       const prevHash = ui.historyStack[ui.historyStack.length - 1];
       if (!prevHash) {
-        const known = ['songs', 'albums', 'artists', 'playlists', 'explore'];
+        const known = ['songs', 'albums', 'artists', 'genres', 'playlists', 'recent', 'explore'];
         navigateRoute({ name: known.includes(fallbackTarget) ? fallbackTarget : 'home' });
         return;
       }
       const route = parseRouteHash(prevHash);
       const go = () => {
         if (ui.historyStack[ui.historyStack.length - 1] === prevHash) ui.historyStack.pop();
+        if (window.location.hash) {
+          ui.forwardStack.push(window.location.hash);
+          if (ui.forwardStack.length > 40) ui.forwardStack.shift();
+        }
         ui.suppressHashChange = true;
         window.location.hash = prevHash;
         setTimeout(() => { ui.suppressHashChange = false; }, 0);
         openRoute(route, { updateHash: false });
+        syncHistoryButtons();
+      };
+      if (manage && manage.holdsRoute(route, window.location.href, go)) return;
+      go();
+    }
+
+    function navigateForward() {
+      const nextHash = ui.forwardStack[ui.forwardStack.length - 1];
+      if (!nextHash) return;
+      const route = parseRouteHash(nextHash);
+      const go = () => {
+        if (ui.forwardStack[ui.forwardStack.length - 1] === nextHash) ui.forwardStack.pop();
+        if (window.location.hash) {
+          ui.historyStack.push(window.location.hash);
+          if (ui.historyStack.length > 40) ui.historyStack.shift();
+        }
+        ui.suppressHashChange = true;
+        window.location.hash = nextHash;
+        setTimeout(() => { ui.suppressHashChange = false; }, 0);
+        openRoute(route, { updateHash: false });
+        syncHistoryButtons();
       };
       if (manage && manage.holdsRoute(route, window.location.href, go)) return;
       go();
@@ -1154,11 +1326,14 @@
 
     function openRoute(route, opts = { updateHash: false }) {
       const r = route || { name: 'home' };
+      if (typeof ui.closeSongsFilterMenu === 'function') ui.closeSongsFilterMenu();
       if (manage) manage.routeChanged(r);
       if (r.name === 'songs') return showSongs({ ...opts, route: r });
       if (r.name === 'albums') return showAlbums(r.sort || ui.albumSort, { ...opts, route: r });
       if (r.name === 'album' && r.id) return showAlbumDetail(r.id, opts);
       if (r.name === 'artists') return showArtists({ ...opts, route: r });
+      if (r.name === 'genres') return showGenres(opts);
+      if (r.name === 'recent') return showRecent(opts);
       if (MANAGE_ONLY.has(r.name)) return showManaged(r, opts);
       if (r.name === 'smart' && r.id) return showSmart(r, opts);
       if (r.name === 'artist' && r.id) return showArtistDetail(r.id, opts);
@@ -1169,9 +1344,10 @@
       if (r.name === 'genre' && r.genre) return showGenreDetail(r.genre, opts);
       if (r.name === 'settings') return showSettings(r.tab || 'playback', opts);
       if (r.name === 'search' && r.q) {
-        // Typing reaches here too: the box keeps what is typed (a space before the next word)
         if ($('global-search') && $('global-search').value.trim() !== r.q) $('global-search').value = r.q;
         if ($('search-clear')) $('search-clear').hidden = false;
+        if ($('mobile-search') && $('mobile-search').value.trim() !== r.q) $('mobile-search').value = r.q;
+        if ($('mobile-search-clear')) $('mobile-search-clear').hidden = false;
         return showSearch(r.q, opts);
       }
       return showHome(opts);
@@ -1328,15 +1504,21 @@
           : `Now playing: ${track.title}${track.artist ? ` by ${track.artist}` : ''}`);
       }
 
-      // The playing cover's light: sampled once per cover, normalized, then pooled by CSS
       doc.body.classList.toggle('has-track', Boolean(track || radio));
+      if (typeof wash !== 'undefined' && wash) {
+        wash.setPlaying(Boolean(snap.playing));
+      }
       if (artId && artId !== ui.lastArtId) {
         ui.lastArtId = artId;
         const lightUrl = client.coverArtUrl(artId, 160);
         if (lightUrl) {
           $('ambient-art')?.classList.add('has-art');
-          applyNowPlayingLight(doc, lightUrl);
+          applyNowPlayingLight(doc, lightUrl, typeof wash !== 'undefined' ? wash : null);
         }
+      } else if (!artId && ui.lastArtId) {
+        ui.lastArtId = '';
+        $('ambient-art')?.classList.remove('has-art');
+        if (typeof wash !== 'undefined' && wash) wash.clearCover();
       }
 
       // Dock track info
@@ -1762,7 +1944,7 @@
         </div>`;
     }
 
-    const LIBRARY_VIEWS = ['songs', 'albums', 'artists', 'playlists', 'wanted', 'attention', 'trash', 'smart'];
+    const LIBRARY_VIEWS = ['songs', 'albums', 'artists', 'genres', 'playlists', 'wanted', 'attention', 'trash', 'smart'];
     const MANAGE_ONLY = new Set(['wanted', 'attention', 'trash']);
     function setNavActive(viewName) {
       doc.querySelectorAll('.sidebar-pl-btn.active').forEach(b => b.classList.remove('active'));
@@ -1773,7 +1955,7 @@
         if (isSettings) settingsBtn.setAttribute('aria-current', 'page');
         else settingsBtn.removeAttribute('aria-current');
       }
-      if (viewName === 'search' || isSettings) {
+      if (viewName === 'search' || isSettings || viewName === 'playlist') {
         doc.querySelectorAll('.nav-item, .mobile-tab').forEach(btn => {
           btn.classList.remove('active');
           btn.removeAttribute('aria-current');
@@ -1781,10 +1963,25 @@
         syncNavThumb();
         return;
       }
-      const topLevel = ['home', ...LIBRARY_VIEWS, 'favorites', 'explore'].includes(viewName)
-        ? viewName : ui.view;
+      const mapped = viewName === 'trash'
+        ? 'attention'
+        : (viewName === 'album'
+          ? 'albums'
+          : (viewName === 'artist'
+            ? 'artists'
+            : (viewName === 'genre'
+              ? 'genres'
+              : (viewName === 'smart' ? 'playlists' : viewName))));
+      const topLevel = ['home', ...LIBRARY_VIEWS, 'favorites', 'recent', 'explore'].includes(mapped)
+        ? mapped : ui.view;
       const inLibrary = LIBRARY_VIEWS.includes(topLevel);
-      doc.querySelectorAll('.nav-item, .mobile-tab').forEach(btn => {
+      doc.querySelectorAll('.nav-item').forEach(btn => {
+        const on = btn.dataset.view === topLevel;
+        btn.classList.toggle('active', on);
+        if (on) btn.setAttribute('aria-current', 'page');
+        else btn.removeAttribute('aria-current');
+      });
+      doc.querySelectorAll('.mobile-tab').forEach(btn => {
         const on = btn.dataset.view === topLevel || (inLibrary && btn.dataset.group === 'library');
         btn.classList.toggle('active', on);
         if (on) btn.setAttribute('aria-current', 'page');
@@ -1827,12 +2024,33 @@
       return caps.hasWanted === true;
     }
 
-    // Redraws the tabs already on the page once the server's answer arrives
+    function syncSidebarManageItems() {
+      const caps = manage && capabilities ? capabilities.current() : null;
+      const octo = Boolean(caps?.octoMode);
+      const attBtn = $('sidebar-nav-attention');
+      if (attBtn) {
+        const showAtt = Boolean(octo && caps?.canManage && manage?.hasView?.('attention'));
+        attBtn.hidden = !showAtt;
+        const badge = $('sidebar-attention-badge');
+        if (badge) {
+          const n = showAtt ? (manage?.tabCount?.('attention') || 0) : 0;
+          badge.textContent = n ? n.toLocaleString('en-US') : '';
+        }
+      }
+      const wantBtn = $('sidebar-nav-wanted');
+      if (wantBtn) {
+        const showWant = Boolean(octo && wantedOffered(caps));
+        wantBtn.hidden = !showWant;
+      }
+      syncNavThumb(true);
+    }
+
     function refreshLibraryTabs() {
       doc.querySelectorAll('.lib-tabs').forEach(nav => {
         const active = nav.querySelector('.lib-tab.active')?.dataset.libView || '';
         nav.outerHTML = libraryTabs(active);
       });
+      syncSidebarManageItems();
     }
 
     const PLAYER_UPGRADE_DISMISS_KEY = 'octo.player.dismissMoveToOcto';
@@ -2736,8 +2954,7 @@
       let complete = true;
       let usedFallback = false;
       let filterText = '';
-      let favOnly = false;
-      let selectedGenre = '';
+      let filterRules = {};
       let currentVisible = [];
       let renderedCount = 0;
       let renderLimit = renderStep;
@@ -2746,11 +2963,40 @@
 
       const songsSig = list => (list || []).map(s => `${s.id || ''}:${s.created || ''}:${s.starred ? 1 : 0}:${s.userRating || 0}`).join(',');
 
-      const matchSong = (song, term) => {
-        if (!term) return true;
-        const hay = `${song.title || ''} ${song.artist || ''} ${song.album || ''} ${song.genre || ''}`.toLowerCase();
-        return hay.includes(term);
-      };
+      const filterFn = typeof applySongFilterRules === 'function'
+        ? applySongFilterRules
+        : (list, query) => {
+            const term = String(query?.text || '').trim().toLowerCase();
+            const r = query?.rules || {};
+            if (!term && !r.favorites && !r.genre) return list;
+            return list.filter(s => {
+              if (r.favorites && !s.starred) return false;
+              if (r.genre && String(s.genre || '').trim() !== r.genre) return false;
+              if (term) {
+                const hay = `${s.title || ''} ${s.artist || ''} ${s.album || ''} ${s.genre || ''} ${s.year || ''}`.toLowerCase();
+                if (!hay.includes(term)) return false;
+              }
+              return true;
+            });
+          };
+
+      const describeFn = typeof describeSongFilterRules === 'function'
+        ? describeSongFilterRules
+        : () => [];
+
+      const facetsFn = typeof extractSongFilterFacets === 'function'
+        ? extractSongFilterFacets
+        : list => {
+            const set = new Set();
+            for (const s of list || []) {
+              const g = String(s?.genre || '').trim();
+              if (g) set.add(g);
+            }
+            return {
+              genres: Array.from(set).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true })),
+              decades: [],
+            };
+          };
 
       const disconnectObserver = () => {
         if (ui.songsObserver) {
@@ -2759,19 +3005,35 @@
         }
       };
 
+      const closeFilterMenu = () => {
+        if (typeof ui.closeSongsFilterMenu === 'function') {
+          const fn = ui.closeSongsFilterMenu;
+          ui.closeSongsFilterMenu = null;
+          fn();
+        }
+      };
+
       const syncGenres = () => {
         const sel = $('songs-genre-select');
         if (!sel) return;
-        const genreSet = new Set();
-        for (const s of songs) {
-          const g = String(s.genre || '').trim();
-          if (g) genreSet.add(g);
-        }
-        if (selectedGenre) genreSet.add(selectedGenre);
+        const genreSet = new Set(facetsFn(songs).genres);
+        if (filterRules.genre) genreSet.add(filterRules.genre);
         const genres = Array.from(genreSet).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true }));
         sel.hidden = genres.length === 0;
-        sel.innerHTML = `<option value="">All genres</option>${genres.map(g => `<option value="${safeEsc(g)}"${g === selectedGenre ? ' selected' : ''}>${safeEsc(g)}</option>`).join('')}`;
-        sel.value = selectedGenre;
+        sel.innerHTML = `<option value="">All genres</option>${genres.map(g => `<option value="${safeEsc(g)}"${g === filterRules.genre ? ' selected' : ''}>${safeEsc(g)}</option>`).join('')}`;
+        sel.value = filterRules.genre || '';
+      };
+
+      const clearAllFilters = () => {
+        filterText = '';
+        filterRules = {};
+        renderLimit = renderStep;
+        const inputEl = $('songs-filter-input');
+        if (inputEl) inputEl.value = '';
+        const genreSel = $('songs-genre-select');
+        if (genreSel) genreSel.value = '';
+        closeFilterMenu();
+        renderList();
       };
 
       const renderColHead = () => {
@@ -2838,10 +3100,11 @@
       const renderList = () => {
         const activeSort = ui.songsSort || 'created';
         const activeDir = ui.songsDir === 'desc' ? 'desc' : 'asc';
-        const term = filterText.trim().toLowerCase();
-        const isFiltered = Boolean(term || favOnly || selectedGenre);
+        const activePills = describeFn(filterRules);
+        const hasRule = Object.keys(filterRules).some(k => Boolean(filterRules[k]));
+        const isFiltered = Boolean(filterText.trim() || hasRule);
         const filtered = isFiltered
-          ? songs.filter(s => (!favOnly || Boolean(s.starred)) && (!selectedGenre || String(s.genre || '').trim() === selectedGenre) && matchSong(s, term))
+          ? filterFn(songs, { text: filterText, rules: filterRules })
           : songs;
         const visible = sortFn(filtered, activeSort, activeDir);
         currentVisible = visible;
@@ -2865,10 +3128,19 @@
           dirBtn.title = label;
           dirBtn.innerHTML = `<svg class="ic" aria-hidden="true"><use href="#${activeDir === 'desc' ? 'pi-chev-down' : 'pi-chev-up'}"/></svg>`;
         }
+        const filterClearBtn = $('songs-filter-clear');
+        if (filterClearBtn) filterClearBtn.hidden = !filterText;
+        const pillsHost = $('songs-filter-pills');
+        if (pillsHost) {
+          pillsHost.innerHTML = activePills.map(p => (
+            `<button type="button" class="filter-pill" data-remove-filter="${safeEsc(p.key)}" aria-label="Remove filter ${safeEsc(p.label)}"><span>${safeEsc(p.label)}</span><svg class="ic" aria-hidden="true"><use href="#pi-close"/></svg></button>`
+          )).join('');
+        }
         const favBtn = $('songs-fav-only');
         if (favBtn) {
-          favBtn.setAttribute?.('aria-pressed', String(favOnly));
-          favBtn.innerHTML = `<svg class="ic" aria-hidden="true"><use href="#${favOnly ? 'pi-heart-fill' : 'pi-heart'}"/></svg><span>Favorites</span>`;
+          const favOn = Boolean(filterRules.favorites);
+          favBtn.setAttribute?.('aria-pressed', String(favOn));
+          favBtn.innerHTML = `<svg class="ic" aria-hidden="true"><use href="#${favOn ? 'pi-heart-fill' : 'pi-heart'}"/></svg><span>Favorites</span>`;
         }
         const clearBtn = $('songs-clear-filters');
         if (clearBtn) clearBtn.hidden = !isFiltered;
@@ -2898,7 +3170,10 @@
             tableEl.innerHTML = stateCard('No songs yet', 'Songs appear once your music server has scanned your library.', { icon: 'pi-disc' });
           } else if (!visible.length) {
             renderedCount = 0;
-            tableEl.innerHTML = stateCard('No matching songs', 'Try a different filter, or clear filters to see loaded songs.', { icon: 'pi-search' });
+            tableEl.innerHTML = stateCard('No songs match these filters', 'Take a filter off, or clear them all.', {
+              icon: 'pi-filter',
+              action: '<button type="button" class="btn btn-ghost" data-clear-song-filters>Clear filters</button>',
+            });
           } else {
             const slice = visible.slice(0, renderLimit);
             renderedCount = slice.length;
@@ -2908,7 +3183,131 @@
         renderMoreFooter();
       };
 
+      const openFilterMenu = anchorBtn => {
+        if (!anchorBtn || typeof doc === 'undefined' || !doc?.body) return;
+        const existing = $('songs-filter-menu');
+        if (existing) {
+          closeFilterMenu();
+          return;
+        }
+        const facets = facetsFn(songs);
+        let menuPage = 'main';
+        const menu = doc.createElement('div');
+        menu.id = 'songs-filter-menu';
+        menu.className = 'filter-menu';
+        menu.setAttribute('role', 'menu');
+        menu.setAttribute('aria-label', 'Add song filter');
+
+        const toggleRule = (key, value) => {
+          if (filterRules[key] === value) delete filterRules[key];
+          else filterRules[key] = value;
+          renderLimit = renderStep;
+          closeFilterMenu();
+          renderList();
+        };
+
+        const checkMark = active => (active ? '<svg class="ic filter-menu-check" aria-hidden="true"><use href="#pi-check"/></svg>' : '');
+        const moreMark = '<svg class="ic filter-menu-more" aria-hidden="true"><use href="#pi-chev-right"/></svg>';
+
+        const paintMenu = () => {
+          if (menuPage === 'rating') {
+            menu.innerHTML = `
+              <button type="button" class="filter-menu-row" data-fm-page="main" role="menuitem"><svg class="ic" aria-hidden="true"><use href="#pi-back"/></svg><span class="filter-menu-label">Back</span></button>
+              <div class="filter-menu-sep" role="separator"></div>
+              ${[5, 4, 3, 2, 1].map(stars => {
+                const label = stars === 5 ? '5 stars' : `${stars}+ stars`;
+                return `<button type="button" class="filter-menu-row" data-fm-key="rating" data-fm-val="${stars}" role="menuitem"><span class="filter-menu-label">${label}</span>${checkMark(filterRules.rating === stars)}</button>`;
+              }).join('')}`;
+            return;
+          }
+          if (menuPage === 'genre') {
+            menu.innerHTML = `
+              <button type="button" class="filter-menu-row" data-fm-page="main" role="menuitem"><svg class="ic" aria-hidden="true"><use href="#pi-back"/></svg><span class="filter-menu-label">Back</span></button>
+              <div class="filter-menu-sep" role="separator"></div>
+              ${facets.genres.map(g => (
+                `<button type="button" class="filter-menu-row" data-fm-key="genre" data-fm-val="${safeEsc(g)}" role="menuitem"><span class="filter-menu-label">${safeEsc(g)}</span>${checkMark(filterRules.genre === g)}</button>`
+              )).join('')}`;
+            return;
+          }
+          if (menuPage === 'year') {
+            menu.innerHTML = `
+              <button type="button" class="filter-menu-row" data-fm-page="main" role="menuitem"><svg class="ic" aria-hidden="true"><use href="#pi-back"/></svg><span class="filter-menu-label">Back</span></button>
+              <div class="filter-menu-sep" role="separator"></div>
+              ${facets.decades.map(dec => (
+                `<button type="button" class="filter-menu-row" data-fm-key="decade" data-fm-val="${dec}" role="menuitem"><span class="filter-menu-label">${dec}s</span>${checkMark(filterRules.decade === dec)}</button>`
+              )).join('')}`;
+            return;
+          }
+          menu.innerHTML = `
+            <div class="filter-menu-title">Added</div>
+            <button type="button" class="filter-menu-row" data-fm-key="added" data-fm-val="week" role="menuitem"><span class="filter-menu-label">In the last week</span>${checkMark(filterRules.added === 'week')}</button>
+            <button type="button" class="filter-menu-row" data-fm-key="added" data-fm-val="month" role="menuitem"><span class="filter-menu-label">In the last month</span>${checkMark(filterRules.added === 'month')}</button>
+            <button type="button" class="filter-menu-row" data-fm-key="added" data-fm-val="year" role="menuitem"><span class="filter-menu-label">In the last year</span>${checkMark(filterRules.added === 'year')}</button>
+            <div class="filter-menu-sep" role="separator"></div>
+            <div class="filter-menu-title">Played</div>
+            <button type="button" class="filter-menu-row" data-fm-key="played" data-fm-val="never" role="menuitem"><span class="filter-menu-label">Never played</span>${checkMark(filterRules.played === 'never')}</button>
+            <div class="filter-menu-sep" role="separator"></div>
+            <button type="button" class="filter-menu-row" data-fm-key="favorites" data-fm-val="true" role="menuitem"><span class="filter-menu-label">Favorites</span>${checkMark(Boolean(filterRules.favorites))}</button>
+            <button type="button" class="filter-menu-row" data-fm-key="lossless" data-fm-val="true" role="menuitem"><span class="filter-menu-label">Lossless</span>${checkMark(Boolean(filterRules.lossless))}</button>
+            <div class="filter-menu-sep" role="separator"></div>
+            <button type="button" class="filter-menu-row" data-fm-page="rating" role="menuitem"><span class="filter-menu-label">Rating</span>${moreMark}</button>
+            <button type="button" class="filter-menu-row" data-fm-page="genre" role="menuitem"${facets.genres.length ? '' : ' disabled'}><span class="filter-menu-label">Genre</span>${moreMark}</button>
+            <button type="button" class="filter-menu-row" data-fm-page="year" role="menuitem"${facets.decades.length ? '' : ' disabled'}><span class="filter-menu-label">Year</span>${moreMark}</button>`;
+        };
+
+        paintMenu();
+        doc.body.appendChild(menu);
+        anchorBtn.setAttribute('aria-expanded', 'true');
+
+        const rect = anchorBtn.getBoundingClientRect();
+        const menuW = Math.max(224, menu.offsetWidth || 236);
+        const menuH = Math.min(420, menu.offsetHeight || 320);
+        const maxLeft = Math.max(10, (window?.innerWidth || 1200) - menuW - 12);
+        const left = Math.max(10, Math.min(Math.round(rect.left), maxLeft));
+        const spaceBelow = (window?.innerHeight || 800) - rect.bottom - 14;
+        const top = spaceBelow < menuH && rect.top > menuH + 14
+          ? Math.max(10, Math.round(rect.top - menuH - 6))
+          : Math.round(rect.bottom + 6);
+        menu.style.left = `${left}px`;
+        menu.style.top = `${top}px`;
+
+        const onOutsideClick = ev => {
+          if (!menu.contains(ev.target) && !anchorBtn.contains(ev.target)) closeFilterMenu();
+        };
+        const onWindowResize = () => closeFilterMenu();
+
+        menu.addEventListener('click', ev => {
+          ev.stopPropagation();
+          const row = ev.target?.closest?.('.filter-menu-row');
+          if (!row || row.disabled) return;
+          if (row.dataset.fmPage) {
+            menuPage = row.dataset.fmPage;
+            paintMenu();
+            menu.querySelector('.filter-menu-row:not(:disabled)')?.focus?.();
+            return;
+          }
+          const key = row.dataset.fmKey;
+          const rawVal = row.dataset.fmVal;
+          if (!key) return;
+          if (key === 'favorites' || key === 'lossless') toggleRule(key, true);
+          else if (key === 'rating' || key === 'decade') toggleRule(key, Number(rawVal));
+          else toggleRule(key, rawVal);
+        });
+
+        doc.addEventListener('click', onOutsideClick);
+        window?.addEventListener?.('resize', onWindowResize);
+
+        ui.closeSongsFilterMenu = () => {
+          doc.removeEventListener('click', onOutsideClick);
+          window?.removeEventListener?.('resize', onWindowResize);
+          anchorBtn.setAttribute('aria-expanded', 'false');
+          menu.remove();
+        };
+        menu.querySelector('.filter-menu-row:not(:disabled)')?.focus?.();
+      };
+
       const mountSongsStage = animate => {
+        closeFilterMenu();
         const sortOptions = [
           ['created', 'Recently added'],
           ['title', 'Title'],
@@ -2916,8 +3315,8 @@
           ['album', 'Album'],
           ['playCount', 'Most played'],
           ['rating', 'Highest rated'],
-          ['year', 'Year'],
           ['duration', 'Duration'],
+          ['year', 'Year'],
           ['default', 'Server order'],
         ].map(([k, l]) => `<option value="${k}"${k === ui.songsSort ? ' selected' : ''}>${l}</option>`).join('');
 
@@ -2928,28 +3327,44 @@
 
         $('main-stage').innerHTML = `
           <header class="page-head">
-            <h1>Library</h1>
-            ${libraryTabs('songs')}
-            <div class="page-controls songs-controls">
-              ${songs.length ? `<button type="button" class="btn btn-primary" data-play-detail="0"><svg class="ic"><use href="#pi-play"/></svg>Play</button>
-              <button type="button" class="btn" data-shuffle-detail="1"><svg class="ic"><use href="#pi-shuffle"/></svg>Shuffle</button>
-              <button type="button" class="btn btn-ghost" id="btn-shuffle-library"><svg class="ic"><use href="#pi-shuffle"/></svg>Shuffle library</button>
-              <div class="songs-sort-group">
-                <label class="sort-wrap"><span class="sr-only">Sort songs</span><select class="sort-select" id="songs-sort-select">${sortOptions}</select></label>
-                <button type="button" class="icon-btn songs-sort-dir" id="songs-sort-dir" aria-label="${safeEsc(initDirLabel)}" title="${safeEsc(initDirLabel)}"${ui.songsSort === 'default' ? ' hidden' : ''}>
-                  <svg class="ic" aria-hidden="true"><use href="#${initDirIcon}"/></svg>
+            <div class="songs-page-top">
+              <div class="songs-page-heading">
+                <h1>Songs</h1>
+                <p class="page-count songs-page-sub" id="songs-count"></p>
+              </div>
+              <div class="songs-page-actions">
+                ${songs.length ? `<button type="button" class="btn btn-primary" data-play-detail="0"><svg class="ic"><use href="#pi-play"/></svg>Play</button>
+                <button type="button" class="btn" data-shuffle-detail="1"><svg class="ic"><use href="#pi-shuffle"/></svg>Shuffle</button>
+                <button type="button" class="btn btn-ghost" id="btn-shuffle-library"><svg class="ic"><use href="#pi-shuffle"/></svg>Shuffle library</button>` : ''}
+                <button type="button" class="icon-btn songs-sort-dir" id="songs-refresh" aria-label="Refresh songs" title="Refresh library">
+                  <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></g></svg>
                 </button>
               </div>
-              <button type="button" class="songs-filter-pill" id="songs-fav-only" aria-pressed="false"><svg class="ic" aria-hidden="true"><use href="#pi-heart"/></svg><span>Favorites</span></button>
-              <label class="sort-wrap"><span class="sr-only">Filter by genre</span><select class="sort-select songs-genre-select" id="songs-genre-select" hidden><option value="">All genres</option></select></label>
-              <input type="search" id="songs-filter-input" class="inline-filter" placeholder="Filter songs…" aria-label="Filter songs" autocomplete="off" />
-              <button type="button" class="btn btn-ghost btn-sm" id="songs-clear-filters" hidden>Clear filters</button>` : ''}
-              <span class="spacer"></span>
-              <span class="page-count" id="songs-count"></span>
-              <button type="button" class="icon-btn songs-sort-dir" id="songs-refresh" aria-label="Refresh songs" title="Refresh library">
-                <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></g></svg>
-              </button>
             </div>
+            ${libraryTabs('songs')}
+            ${songs.length ? `<div class="page-controls songs-controls filter-bar">
+              <div class="filter-field">
+                <svg class="ic filter-field-ic" aria-hidden="true"><use href="#pi-filter"/></svg>
+                <input type="search" id="songs-filter-input" class="filter-field-input" placeholder="Filter these songs" aria-label="Filter these songs" autocomplete="off" />
+                <button type="button" class="filter-field-clear" id="songs-filter-clear" aria-label="Clear filter text" hidden>
+                  <svg class="ic" aria-hidden="true"><use href="#pi-close"/></svg>
+                </button>
+              </div>
+              <div class="filter-pills" id="songs-filter-pills"></div>
+              <button type="button" class="filter-text-action" id="songs-add-filter" aria-haspopup="menu" aria-expanded="false">
+                <svg class="ic" aria-hidden="true"><use href="#pi-plus"/></svg>
+                <span>Add filter</span>
+              </button>
+              <button type="button" class="filter-text-action" id="songs-clear-filters" hidden>Clear all</button>
+              <div class="filter-bar-sort">
+                <div class="songs-sort-group">
+                  <label class="sort-wrap"><span class="sr-only">Sort songs</span><select class="sort-select" id="songs-sort-select">${sortOptions}</select></label>
+                  <button type="button" class="icon-btn songs-sort-dir" id="songs-sort-dir" aria-label="${safeEsc(initDirLabel)}" title="${safeEsc(initDirLabel)}"${ui.songsSort === 'default' ? ' hidden' : ''}>
+                    <svg class="ic" aria-hidden="true"><use href="#${initDirIcon}"/></svg>
+                  </button>
+                </div>
+              </div>
+            </div>` : ''}
           </header>
           <div id="octo-upgrade-slot" data-upgrade-variant="compact" hidden></div>
           <div class="songs-col-head" id="songs-col-head" hidden></div>
@@ -2968,6 +3383,51 @@
             filterText = filterInput.value || '';
             renderLimit = renderStep;
             renderList();
+          });
+          filterInput.addEventListener('keydown', ev => {
+            if (ev.key === 'Escape' && filterText) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              filterText = '';
+              filterInput.value = '';
+              renderLimit = renderStep;
+              renderList();
+            }
+          });
+        }
+
+        const filterClearBtn = $('songs-filter-clear');
+        if (filterClearBtn) {
+          filterClearBtn.addEventListener('click', () => {
+            if (nonce !== ui.viewNonce) return;
+            filterText = '';
+            if (filterInput) {
+              filterInput.value = '';
+              filterInput.focus?.();
+            }
+            renderLimit = renderStep;
+            renderList();
+          });
+        }
+
+        const pillsHost = $('songs-filter-pills');
+        if (pillsHost) {
+          pillsHost.addEventListener('click', ev => {
+            if (nonce !== ui.viewNonce) return;
+            const pill = ev.target?.closest?.('[data-remove-filter]');
+            if (!pill) return;
+            delete filterRules[pill.dataset.removeFilter];
+            renderLimit = renderStep;
+            renderList();
+          });
+        }
+
+        const addFilterBtn = $('songs-add-filter');
+        if (addFilterBtn) {
+          addFilterBtn.addEventListener('click', ev => {
+            if (nonce !== ui.viewNonce) return;
+            ev.stopPropagation();
+            openFilterMenu(addFilterBtn);
           });
         }
 
@@ -2997,7 +3457,8 @@
         if (favBtn) {
           favBtn.addEventListener('click', () => {
             if (nonce !== ui.viewNonce) return;
-            favOnly = !favOnly;
+            if (filterRules.favorites) delete filterRules.favorites;
+            else filterRules.favorites = true;
             renderLimit = renderStep;
             renderList();
           });
@@ -3007,7 +3468,9 @@
         if (genreSelect) {
           genreSelect.addEventListener('change', () => {
             if (nonce !== ui.viewNonce) return;
-            selectedGenre = genreSelect.value || '';
+            const val = genreSelect.value || '';
+            if (val) filterRules.genre = val;
+            else delete filterRules.genre;
             renderLimit = renderStep;
             renderList();
           });
@@ -3017,13 +3480,15 @@
         if (clearBtn) {
           clearBtn.addEventListener('click', () => {
             if (nonce !== ui.viewNonce) return;
-            filterText = '';
-            favOnly = false;
-            selectedGenre = '';
-            renderLimit = renderStep;
-            if (filterInput) filterInput.value = '';
-            if (genreSelect) genreSelect.value = '';
-            renderList();
+            clearAllFilters();
+          });
+        }
+
+        const tableEl = $('songs-table');
+        if (tableEl) {
+          tableEl.addEventListener('click', ev => {
+            if (nonce !== ui.viewNonce) return;
+            if (ev.target?.closest?.('[data-clear-song-filters]')) clearAllFilters();
           });
         }
 
@@ -3693,7 +4158,9 @@
             </div>
           </section>
           <section class="track-table">${rows || stateCard('This playlist is empty', 'Use the plus button on any song to add it here.', { icon: 'pi-plus' })}</section>`;
+        setNavActive('playlist');
         doc.querySelectorAll('.sidebar-pl-btn').forEach(b => b.classList.toggle('active', b.dataset.openPlaylist === String(playlistId)));
+        syncNavThumb();
         if (typeof animateStage === 'function') animateStage();
         if (manage && capabilities) {
           const mine = manage;
@@ -3794,6 +4261,125 @@
       }
     }
 
+    async function showGenres({ updateHash = true } = {}) {
+      const nonce = ++ui.viewNonce;
+      const signal = typeof beginViewLoad === 'function' ? beginViewLoad() : null;
+      const reqOpts = signal ? { signal } : {};
+      ui.view = 'genres';
+      if (updateHash) pushHash('#/genres');
+      setNavActive('genres');
+      setLoading('Loading genres…');
+      try {
+        const genres = await client.getGenres(reqOpts);
+        if (nonce !== ui.viewNonce) return;
+        const sortedGenres = (genres || []).slice().sort((a, b) => (Number(b.songCount) || 0) - (Number(a.songCount) || 0));
+        $('main-stage').innerHTML = `
+          <header class="page-head">
+            <h1>Genres</h1>
+            ${libraryTabs('genres')}
+            ${sortedGenres.length ? `<div class="page-controls">
+              <input type="search" id="genres-filter-input" class="inline-filter" placeholder="Filter genres…" aria-label="Filter genres" autocomplete="off" />
+              <span class="spacer"></span>
+              <span class="page-count" id="genres-count">${sortedGenres.length.toLocaleString('en-US')} ${sortedGenres.length === 1 ? 'genre' : 'genres'}</span>
+            </div>` : ''}
+          </header>
+          <section class="shelf" id="genres-grid-host"></section>`;
+        const renderGenres = term => {
+          const q = String(term || '').trim().toLowerCase();
+          const filtered = q ? sortedGenres.filter(g => String(g.value || '').toLowerCase().includes(q)) : sortedGenres;
+          const countEl = $('genres-count');
+          if (countEl) {
+            countEl.textContent = q
+              ? `${filtered.length.toLocaleString('en-US')} of ${sortedGenres.length.toLocaleString('en-US')} genres`
+              : `${sortedGenres.length.toLocaleString('en-US')} ${sortedGenres.length === 1 ? 'genre' : 'genres'}`;
+          }
+          const host = $('genres-grid-host');
+          if (!host) return;
+          if (!sortedGenres.length) {
+            host.innerHTML = stateCard('No genres yet', 'Genres come from your files\' tags and appear after a library scan.', { icon: 'pi-tag' });
+          } else if (!filtered.length) {
+            host.innerHTML = stateCard('No matching genres', 'Try a different filter term.', { icon: 'pi-search' });
+          } else {
+            host.innerHTML = `<div class="genre-cloud">${filtered.map(g => {
+              const n = Number(g.songCount || 0);
+              return `
+              <button type="button" class="genre-chip" data-open-genre="${esc(g.value)}">
+                <span>${esc(g.value)}</span>
+                <span class="genre-count">${esc(n)} ${n === 1 ? 'song' : 'songs'}</span>
+              </button>`;
+            }).join('')}</div>`;
+          }
+        };
+        renderGenres('');
+        $('genres-filter-input')?.addEventListener('input', ev => {
+          if (nonce !== ui.viewNonce) return;
+          renderGenres(ev.target.value);
+        });
+        if (typeof animateStage === 'function') animateStage();
+      } catch (err) {
+        if (err?.aborted || nonce !== ui.viewNonce) return;
+        setError(err.message, () => showGenres({ updateHash: false }));
+      }
+    }
+
+    async function showRecent({ updateHash = true } = {}) {
+      const nonce = ++ui.viewNonce;
+      const signal = typeof beginViewLoad === 'function' ? beginViewLoad() : null;
+      const reqOpts = signal ? { signal } : {};
+      ui.view = 'recent';
+      if (updateHash) pushHash('#/recent');
+      setNavActive('recent');
+      setLoading('Loading recently added…');
+      try {
+        const cachedSongs = typeof viewCache !== 'undefined' && viewCache?.songs?.songs ? viewCache.songs.songs : null;
+        const [newestAlbums, songPool] = await Promise.all([
+          client.getAlbumList2('newest', 18, 0, reqOpts).catch(err => { if (err?.aborted) throw err; return []; }),
+          cachedSongs
+            ? Promise.resolve(cachedSongs)
+            : client.search3('', { songCount: 150, songOffset: 0, albumCount: 0, artistCount: 0, ...reqOpts })
+                .then(res => res?.songs || [])
+                .catch(err => { if (err?.aborted) throw err; return []; }),
+        ]);
+        if (nonce !== ui.viewNonce) return;
+        const recentSongs = sortClassicSongs(songPool || [], 'created', 'desc').slice(0, 50);
+        ui.detailSongs = recentSongs;
+        $('main-stage').innerHTML = `
+          <header class="page-head">
+            <div class="songs-page-top">
+              <div class="songs-page-heading">
+                <h1>Recently added</h1>
+                <p class="page-count songs-page-sub">${newestAlbums.length ? `${newestAlbums.length} recent ${newestAlbums.length === 1 ? 'album' : 'albums'}` : 'Latest additions to your library'}</p>
+              </div>
+              <div class="songs-page-actions">
+                ${recentSongs.length ? `<button type="button" class="btn btn-primary" data-play-detail="0"><svg class="ic"><use href="#pi-play"/></svg>Play</button>
+                <button type="button" class="btn" data-shuffle-detail="1"><svg class="ic"><use href="#pi-shuffle"/></svg>Shuffle</button>` : ''}
+                <button type="button" class="btn btn-ghost" data-lib-view="songs">All songs</button>
+              </div>
+            </div>
+          </header>
+          <section class="shelf">
+            <div class="shelf-head">
+              <div class="shelf-head-left"><h2>Latest albums</h2></div>
+              ${newestAlbums.length ? '<button type="button" class="shelf-link" data-open-albums-sort="newest">All albums<svg class="ic" aria-hidden="true"><use href="#pi-chev-right"/></svg></button>' : ''}
+            </div>
+            ${newestAlbums.length
+              ? `<div class="album-grid">${newestAlbums.map(albumCardHtml).join('')}</div>`
+              : stateCard('No albums yet', 'Newly scanned albums appear here.', { icon: 'pi-disc' })}
+          </section>
+          ${recentSongs.length ? `<section class="shelf">
+            <div class="shelf-head">
+              <div class="shelf-head-left"><h2>Latest songs</h2></div>
+              <button type="button" class="shelf-link" data-lib-view="songs">Open Songs<svg class="ic" aria-hidden="true"><use href="#pi-chev-right"/></svg></button>
+            </div>
+            <div class="track-table">${recentSongs.map((s, i) => trackRowHtml(s, i, { showThumb: true, showNumber: true, useListIndex: true })).join('')}</div>
+          </section>` : ''}`;
+        if (typeof animateStage === 'function') animateStage();
+      } catch (err) {
+        if (err?.aborted || nonce !== ui.viewNonce) return;
+        setError(err.message, () => showRecent({ updateHash: false }));
+      }
+    }
+
     async function showExplore({ updateHash = true } = {}) {
       const nonce = ++ui.viewNonce;
       const signal = typeof beginViewLoad === 'function' ? beginViewLoad() : null;
@@ -3801,7 +4387,7 @@
       ui.view = 'explore';
       if (updateHash) pushHash('#/explore');
       setNavActive('explore');
-      setLoading('Loading genres and radio…');
+      setLoading('Loading live radio and genres…');
       try {
         const [genres, stations] = await Promise.all([
           client.getGenres(reqOpts).catch(err => { if (err?.aborted) throw err; return []; }),
@@ -3820,21 +4406,8 @@
         const sortedGenres = genres.slice().sort((a, b) => (Number(b.songCount) || 0) - (Number(a.songCount) || 0));
         $('main-stage').innerHTML = `
           <header class="page-head">
-            <h1>Genres &amp; Radio</h1>
+            <h1>Live radio</h1>
           </header>
-          <section class="shelf">
-            <div class="shelf-head"><h2>Genres</h2></div>
-            ${sortedGenres.length
-              ? `<div class="genre-cloud">${sortedGenres.map(g => {
-                  const n = Number(g.songCount || 0);
-                  return `
-                  <button type="button" class="genre-chip" data-open-genre="${esc(g.value)}">
-                    <span>${esc(g.value)}</span>
-                    <span class="genre-count">${esc(n)} ${n === 1 ? 'song' : 'songs'}</span>
-                  </button>`;
-                }).join('')}</div>`
-              : stateCard('No genres yet', 'Genres come from your files\' tags and appear after a library scan.', { icon: 'pi-disc' })}
-          </section>
           <section class="shelf">
             <div class="shelf-head"><h2>Internet radio</h2></div>
             ${stations.length
@@ -3851,6 +4424,19 @@
                   </div>`;
                 }).join('')}</div>`
               : stateCard('No radio stations saved', 'Add internet radio streams from any OpenSubsonic app and tune in here.', { icon: 'pi-radio' })}
+          </section>
+          <section class="shelf">
+            <div class="shelf-head"><h2>Genres</h2></div>
+            ${sortedGenres.length
+              ? `<div class="genre-cloud">${sortedGenres.map(g => {
+                  const n = Number(g.songCount || 0);
+                  return `
+                  <button type="button" class="genre-chip" data-open-genre="${esc(g.value)}">
+                    <span>${esc(g.value)}</span>
+                    <span class="genre-count">${esc(n)} ${n === 1 ? 'song' : 'songs'}</span>
+                  </button>`;
+                }).join('')}</div>`
+              : stateCard('No genres yet', 'Genres come from your files\' tags and appear after a library scan.', { icon: 'pi-disc' })}
           </section>`;
         if (typeof animateStage === 'function') animateStage();
       } catch (err) {
@@ -4994,6 +5580,7 @@
     }
 
     function signOutUser() {
+      if (typeof ui.closeSongsFilterMenu === 'function') ui.closeSongsFilterMenu();
       if (typeof clearViewCache === 'function') clearViewCache();
       if (manage) manage.destroy();
       manage = null;
@@ -5004,10 +5591,21 @@
       ui.detailSongs = [];
       ui.albumsLoaded = [];
       ui.albumOffset = 0;
+      ui.lastArtId = '';
       if (ui.radioStations && typeof ui.radioStations.clear === 'function') ui.radioStations.clear();
       ui.historyStack = [];
+      ui.forwardStack = [];
+      if (typeof syncHistoryButtons === 'function') syncHistoryButtons();
       const topbarAdmin = $('btn-topbar-admin');
       if (topbarAdmin) topbarAdmin.hidden = true;
+      const attNav = $('sidebar-nav-attention');
+      if (attNav) attNav.hidden = true;
+      const wantNav = $('sidebar-nav-wanted');
+      if (wantNav) wantNav.hidden = true;
+      if (typeof wash !== 'undefined' && wash) {
+        wash.setPlaying(false);
+        wash.clearCover();
+      }
       lastLiveSig = 'idle';
       publishLiveState(null, window.localStorage, liveChannel);
       updateDynamicFavicon(doc, '', faviconState);
@@ -5018,7 +5616,6 @@
       showAuthScreen();
     }
 
-    // ── Auth & Session Lifecycle ──────────────────────────────────────
     function showAuthScreen(errorMsg = '') {
       $('app-shell').hidden = true;
       $('player-dock').hidden = true;
@@ -5036,12 +5633,16 @@
       $('player-dock').hidden = false;
       $('mobile-tabs').hidden = false;
       const username = (client.getSession()?.username || 'Listener').trim() || 'Listener';
+      const initial = username.charAt(0).toUpperCase();
       const userEl = $('sidebar-user');
       if (userEl) userEl.textContent = username;
       const avatarEl = $('sidebar-avatar');
-      if (avatarEl) avatarEl.textContent = username.charAt(0).toUpperCase();
+      if (avatarEl) avatarEl.textContent = initial;
+      const mobileAvatarEl = $('mobile-avatar');
+      if (mobileAvatarEl) mobileAvatarEl.textContent = initial;
       const roleEl = $('sidebar-role');
       if (roleEl) roleEl.textContent = 'Listener';
+      if (typeof syncHistoryButtons === 'function') syncHistoryButtons();
       renderPlayerChrome(engine.getSnapshot());
       if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
         window.requestAnimationFrame(() => syncNavThumb(true));
@@ -5144,13 +5745,13 @@
       }
     });
 
-    // Account menu: drops from the avatar at the top right, its right edge on the avatar's;
-    // closes on Escape, outside click or a pick
-    function setAccountMenuOpen(open) {
+    function setAccountMenuOpen(open, anchorEl = null) {
       const menu = $('account-menu');
-      const trigger = $('sidebar-account');
+      const trigger = anchorEl || ui.accountAnchor || $('sidebar-account');
       if (!menu || !trigger) return;
-      trigger.setAttribute('aria-expanded', String(open));
+      if (open) ui.accountAnchor = trigger;
+      $('sidebar-account')?.setAttribute('aria-expanded', String(open && trigger === $('sidebar-account')));
+      $('btn-mobile-account')?.setAttribute('aria-expanded', String(open && trigger === $('btn-mobile-account')));
       if (open) {
         const nameEl = $('account-menu-name');
         if (nameEl) nameEl.textContent = $('sidebar-user')?.textContent || 'Listener';
@@ -5160,11 +5761,20 @@
         if (avEl) avEl.textContent = $('sidebar-avatar')?.textContent || '';
         openOverlay(menu);
         const r = trigger.getBoundingClientRect();
-        menu.style.left = '';
-        menu.style.bottom = '';
         menu.style.width = '';
-        menu.style.top = `${Math.round(r.bottom + 10)}px`;
-        menu.style.right = `${Math.max(8, Math.round(window.innerWidth - r.right))}px`;
+        if (trigger === $('sidebar-account')) {
+          menu.style.right = '';
+          menu.style.top = '';
+          menu.style.left = `${Math.round(r.right + 10)}px`;
+          menu.style.bottom = `${Math.max(12, Math.round(window.innerHeight - r.bottom))}px`;
+          menu.style.transformOrigin = 'bottom left';
+        } else {
+          menu.style.left = '';
+          menu.style.bottom = '';
+          menu.style.top = `${Math.round(r.bottom + 10)}px`;
+          menu.style.right = `${Math.max(8, Math.round(window.innerWidth - r.right))}px`;
+          menu.style.transformOrigin = 'top right';
+        }
         const first = menu.querySelector('.menu-item:not([hidden])');
         if (first) first.focus();
       } else {
@@ -5173,7 +5783,11 @@
     }
     $('sidebar-account')?.addEventListener('click', ev => {
       ev.stopPropagation();
-      setAccountMenuOpen(!isOverlayActive($('account-menu')));
+      setAccountMenuOpen(!isOverlayActive($('account-menu')), $('sidebar-account'));
+    });
+    $('btn-mobile-account')?.addEventListener('click', ev => {
+      ev.stopPropagation();
+      setAccountMenuOpen(!isOverlayActive($('account-menu')), $('btn-mobile-account'));
     });
     $('account-menu')?.addEventListener('click', ev => {
       if (ev.target.closest('.menu-item')) setAccountMenuOpen(false);
@@ -5190,8 +5804,111 @@
       const menu = $('account-menu');
       if (menu && isOverlayActive(menu) && !menu.contains(ev.target)) setAccountMenuOpen(false);
     });
+
+    const SIDEBAR_RAIL_KEY = 'octo_player_sidebar_rail';
+    const SIDEBAR_GROUPS_KEY = 'octo_player_sidebar_groups';
+
+    function readSidebarRailPref() {
+      try {
+        const raw = window.localStorage?.getItem(SIDEBAR_RAIL_KEY);
+        if (raw === '1') return true;
+        if (raw === '0') return false;
+      } catch {}
+      return null;
+    }
+
+    function applySidebarRail(isRail, persist = false) {
+      const rail = Boolean(isRail);
+      doc.body.classList.toggle('sidebar-rail', rail);
+      const btn = $('btn-sidebar-rail');
+      if (btn) {
+        btn.setAttribute('aria-pressed', String(rail));
+        const label = rail ? 'Expand sidebar' : 'Collapse sidebar';
+        btn.setAttribute('aria-label', label);
+        btn.title = label;
+      }
+      if (persist) {
+        try { window.localStorage?.setItem(SIDEBAR_RAIL_KEY, rail ? '1' : '0'); } catch {}
+      }
+      window.requestAnimationFrame?.(() => syncNavThumb(true));
+    }
+
+    function syncResponsiveSidebarRail() {
+      const saved = readSidebarRailPref();
+      if (saved !== null) {
+        applySidebarRail(saved, false);
+        return;
+      }
+      const w = window.innerWidth || 1280;
+      applySidebarRail(w > 760 && w <= 1023, false);
+    }
+
+    function loadFoldedGroups() {
+      try {
+        const parsed = JSON.parse(window.localStorage?.getItem(SIDEBAR_GROUPS_KEY) || '[]');
+        return new Set(Array.isArray(parsed) ? parsed.filter(v => typeof v === 'string') : []);
+      } catch {
+        return new Set();
+      }
+    }
+
+    function saveFoldedGroups(set) {
+      try {
+        window.localStorage?.setItem(SIDEBAR_GROUPS_KEY, JSON.stringify(Array.from(set)));
+      } catch {}
+    }
+
+    const foldedGroups = loadFoldedGroups();
+    doc.querySelectorAll('.nav-group[data-nav-group]').forEach(groupEl => {
+      const key = groupEl.dataset.navGroup;
+      const isFolded = foldedGroups.has(key);
+      groupEl.classList.toggle('is-folded', isFolded);
+      const head = groupEl.querySelector('[data-toggle-group]');
+      if (head) head.setAttribute('aria-expanded', String(!isFolded));
+    });
+    syncResponsiveSidebarRail();
+
+    $('btn-sidebar-rail')?.addEventListener('click', () => {
+      applySidebarRail(!doc.body.classList.contains('sidebar-rail'), true);
+    });
+
+    $('sidebar-brand-home')?.addEventListener('click', () => navigateRoute({ name: 'home' }));
+
+    function focusGlobalSearch() {
+      const mobileView = (window.innerWidth || 1280) <= 768;
+      if (mobileView && $('mobile-search')) {
+        $('mobile-search').focus();
+        return;
+      }
+      if (doc.body.classList.contains('sidebar-rail')) {
+        applySidebarRail(false, false);
+      }
+      $('global-search')?.focus();
+    }
+
+    $('btn-sidebar-search-rail')?.addEventListener('click', () => focusGlobalSearch());
+
+    doc.querySelectorAll('[data-toggle-group]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.toggleGroup;
+        const groupEl = btn.closest('.nav-group');
+        if (!groupEl || !key) return;
+        const nextFolded = !groupEl.classList.contains('is-folded');
+        groupEl.classList.toggle('is-folded', nextFolded);
+        btn.setAttribute('aria-expanded', String(!nextFolded));
+        if (nextFolded) foldedGroups.add(key);
+        else foldedGroups.delete(key);
+        saveFoldedGroups(foldedGroups);
+        syncNavThumb(true);
+      });
+    });
+
+    $('btn-nav-back')?.addEventListener('click', () => navigateBack('home'));
+    $('btn-nav-forward')?.addEventListener('click', () => navigateForward());
+
     window.addEventListener('resize', () => {
       if (isOverlayActive($('account-menu'))) setAccountMenuOpen(false);
+      syncResponsiveSidebarRail();
       syncNavThumb(true);
       syncImmTabThumb(true);
       syncQueueTabThumb(true);
@@ -5221,11 +5938,11 @@
       fitTimer = setTimeout(() => fitTitles(doc), 120);
     });
 
-    // Sidebar & mobile nav
+    const SIDEBAR_ROUTES = new Set(['home', 'songs', 'albums', 'artists', 'genres', 'playlists', 'favorites', 'recent', 'explore', 'attention', 'wanted']);
     doc.querySelectorAll('.nav-item, .mobile-tab').forEach(btn => {
       btn.addEventListener('click', () => {
         const v = btn.dataset.view;
-        if (['home', 'albums', 'artists', 'playlists', 'favorites', 'explore'].includes(v)) navigateRoute({ name: v });
+        if (SIDEBAR_ROUTES.has(v)) navigateRoute({ name: v });
       });
     });
 
@@ -5235,22 +5952,24 @@
       if (btn) navigateRoute({ name: 'playlist', id: btn.dataset.openPlaylist });
     });
 
-    // Global search
-    $('global-search')?.addEventListener('input', ev => {
-      const q = ev.target.value.trim();
-      $('search-clear').hidden = !q;
+    function handleSearchValue(rawVal, sourceId) {
+      const q = String(rawVal || '').trim();
+      if (sourceId !== 'global-search' && $('global-search')) $('global-search').value = rawVal;
+      if (sourceId !== 'mobile-search' && $('mobile-search')) $('mobile-search').value = rawVal;
+      if ($('search-clear')) $('search-clear').hidden = !q;
+      if ($('mobile-search-clear')) $('mobile-search-clear').hidden = !q;
       if (ui.searchTimer) clearTimeout(ui.searchTimer);
       if (!q) {
         if (ui.view === 'search') navigateRoute({ name: 'home' });
         return;
       }
       ui.searchTimer = setTimeout(() => navigateRoute({ name: 'search', q }), 220);
-    });
-    $('search-clear')?.addEventListener('click', () => {
-      $('global-search').value = '';
-      $('search-clear').hidden = true;
-      if (ui.view === 'search') navigateRoute({ name: 'home' });
-    });
+    }
+
+    $('global-search')?.addEventListener('input', ev => handleSearchValue(ev.target.value, 'global-search'));
+    $('mobile-search')?.addEventListener('input', ev => handleSearchValue(ev.target.value, 'mobile-search'));
+    $('search-clear')?.addEventListener('click', () => handleSearchValue('', 'clear'));
+    $('mobile-search-clear')?.addEventListener('click', () => handleSearchValue('', 'clear'));
 
     // Quick shuffle library
     $('btn-quick-shuffle')?.addEventListener('click', triggerQuickShuffle);
@@ -5776,11 +6495,22 @@
       }
 
       if (ev.key === 'Escape') {
-        if (!$('account-menu').hidden && !$('account-menu').classList.contains('is-closing')) { setAccountMenuOpen(false); $('sidebar-account')?.focus(); return; }
+        if (typeof ui.closeSongsFilterMenu === 'function') {
+          ui.closeSongsFilterMenu();
+          $('songs-add-filter')?.focus();
+          return;
+        }
+        if (!$('account-menu').hidden && !$('account-menu').classList.contains('is-closing')) { setAccountMenuOpen(false); (ui.accountAnchor || $('sidebar-account'))?.focus(); return; }
         if (!$('modal-backdrop').hidden && !$('modal-backdrop').classList.contains('is-closing')) closeModal();
         else if (!$('immersive-view').hidden && !$('immersive-view').classList.contains('is-closing')) setImmersiveOpen(false);
         else if (!$('queue-drawer-backdrop').hidden && !$('queue-drawer-backdrop').classList.contains('is-closing')) toggleQueueDrawer(false);
         else if (manage && manage.handleEscape(ev)) ev.preventDefault();
+        return;
+      }
+
+      if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && (ev.key === 'k' || ev.key === 'K')) {
+        ev.preventDefault();
+        focusGlobalSearch();
         return;
       }
 
@@ -5813,7 +6543,7 @@
         engine.togglePlay();
       } else if (ev.key === '/') {
         ev.preventDefault();
-        $('global-search')?.focus();
+        focusGlobalSearch();
       } else if (ev.key === '?') {
         ev.preventDefault();
         openSettingsModal('shortcuts');
@@ -5890,6 +6620,10 @@
     parseCreatedTimestamp,
     sortClassicSongs,
     sortClassicArtists,
+    isLosslessSong,
+    extractSongFilterFacets,
+    applySongFilterRules,
+    describeSongFilterRules,
     greetingForHour,
     formatCodecBadge,
     initials,
