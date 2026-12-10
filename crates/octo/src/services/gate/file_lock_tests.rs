@@ -3,23 +3,20 @@
 //! stream holds it until the stream ends, every stream counts until its body drops, and a wait
 //! for a file's streams ends on the last end, on cancel, or at its limit.
 
-use std::future::Future;
+use std::cell::Cell;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::Arc;
-use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
-
-use parking_lot::Mutex;
 
 use axum::http::{HeaderMap, HeaderValue, header};
 use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
 
 use super::file_lock::{
-    FileKey, FileLocks, FileWriteGuard, HeldStop, StreamRegistry, StreamWait, audio_start, file_locks,
-    header_span, on_shared_held, streams,
+    FileKey, FileLocks, HeldStop, StreamRegistry, StreamWait, audio_start, file_locks, header_span,
+    on_release_notify, on_shared_held, streams,
 };
 use crate::services::library_server::media::{open_guarded_stream, serve_library_file};
 use crate::services::library_server::transcode::{TranscodeFormat, stream_transcoded};
@@ -503,51 +500,19 @@ async fn a_waiting_writer_lets_new_readers_in_and_gets_in_when_the_last_one_lets
     assert_eq!(locks.writers_waiting(key), 0);
 }
 
-type WriteWait = Pin<Box<dyn Future<Output = Result<FileWriteGuard, StreamWait>> + Send>>;
-
-/// A writer's wait that is polled inside its own wake, on the thread that wakes it.
-struct PolledOnWake {
-    wait: Mutex<Option<WriteWait>>,
-    done: Mutex<Option<Result<FileWriteGuard, StreamWait>>>,
-}
-
-impl PolledOnWake {
-    fn start(wait: WriteWait) -> Arc<PolledOnWake> {
-        let writer = Arc::new(PolledOnWake {
-            wait: Mutex::new(Some(wait)),
-            done: Mutex::new(None),
+fn observe_release(release: impl FnOnce()) -> (usize, bool) {
+    let notified_count = Rc::new(Cell::new(0usize));
+    let lock_was_free_at_notify = Rc::new(Cell::new(false));
+    {
+        let count = Rc::clone(&notified_count);
+        let was_free = Rc::clone(&lock_was_free_at_notify);
+        let _observer = on_release_notify(move |slot| {
+            count.set(count.get() + 1);
+            was_free.set(slot.is_free());
         });
-        writer.poll_now();
-        writer
+        release();
     }
-
-    fn poll_now(self: &Arc<Self>) {
-        let waker = Waker::from(Arc::clone(self));
-        let mut cx = Context::from_waker(&waker);
-        let mut wait = self.wait.lock();
-        let polled = match wait.as_mut() {
-            Some(running) => running.as_mut().poll(&mut cx),
-            None => return,
-        };
-        if let Poll::Ready(out) = polled {
-            *wait = None;
-            *self.done.lock() = Some(out);
-        }
-    }
-
-    fn got_in(&self) -> bool {
-        matches!(*self.done.lock(), Some(Ok(_)))
-    }
-}
-
-impl Wake for PolledOnWake {
-    fn wake(self: Arc<Self>) {
-        self.poll_now();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.poll_now();
-    }
+    (notified_count.get(), lock_was_free_at_notify.get())
 }
 
 #[tokio::test(start_paused = true)]
@@ -557,34 +522,50 @@ async fn a_waiting_writer_is_woken_only_once_the_holder_has_let_go() {
 
     let key = FileKey { dev: 7, ino: 77 };
     let reader = locks.shared(key).await;
-    let writer = PolledOnWake::start(Box::pin(locks.exclusive_wait(
-        key,
-        limit,
-        CancellationToken::new(),
-    )));
+    let writer = tokio::spawn(locks.exclusive_wait(key, limit, CancellationToken::new()));
+    while locks.writers_waiting(key) == 0 {
+        assert!(
+            !writer.is_finished(),
+            "the writer went ahead while the reader held the file"
+        );
+        tokio::task::yield_now().await;
+    }
     assert_eq!(locks.writers_waiting(key), 1, "the writer waits for the reader");
-    drop(reader);
+    let (notified_count, lock_was_free_at_notify) = observe_release(|| drop(reader));
+    assert_eq!(notified_count, 1);
     assert!(
-        writer.got_in(),
-        "a writer woken by the last reader finds the file free and takes it"
+        lock_was_free_at_notify,
+        "a writer woken by the last reader finds the file free"
+    );
+    assert!(
+        writer.await.expect("the writer").is_ok(),
+        "a writer woken by the last reader takes the file"
     );
 
     let key = FileKey { dev: 7, ino: 78 };
     let holder = locks.try_exclusive(key).expect("nobody holds the file");
-    let writer = PolledOnWake::start(Box::pin(locks.exclusive_wait(
-        key,
-        limit,
-        CancellationToken::new(),
-    )));
+    let writer = tokio::spawn(locks.exclusive_wait(key, limit, CancellationToken::new()));
+    while locks.writers_waiting(key) == 0 {
+        assert!(
+            !writer.is_finished(),
+            "the writer went ahead while the previous writer held the file"
+        );
+        tokio::task::yield_now().await;
+    }
     assert_eq!(
         locks.writers_waiting(key),
         1,
         "the writer waits for the writer before it"
     );
-    drop(holder);
+    let (notified_count, lock_was_free_at_notify) = observe_release(|| drop(holder));
+    assert_eq!(notified_count, 1);
     assert!(
-        writer.got_in(),
-        "a writer woken by the writer before it finds the file free and takes it"
+        lock_was_free_at_notify,
+        "a writer woken by the writer before it finds the file free"
+    );
+    assert!(
+        writer.await.expect("the writer").is_ok(),
+        "a writer woken by the writer before it takes the file"
     );
 }
 

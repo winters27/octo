@@ -76,7 +76,7 @@ impl FileKey {
     }
 }
 
-struct Slot {
+pub(crate) struct Slot {
     lock: Arc<RwLock<()>>,
     waiting: AtomicUsize,
     /// Writers waiting for the exclusive side that do not hold it yet.
@@ -86,6 +86,52 @@ struct Slot {
         reason = "a file lock's own wake between holders; a holder never waits on a gate root while it holds the file"
     )]
     released: tokio::sync::Notify,
+}
+
+impl Slot {
+    fn notify_released(&self) {
+        #[cfg(test)]
+        ON_RELEASE_NOTIFY.with(|hook| {
+            if let Some(callback) = hook.borrow_mut().as_mut() {
+                callback(self);
+            }
+        });
+        self.released.notify_waiters();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_free(&self) -> bool {
+        self.lock.try_write().is_ok()
+    }
+}
+
+#[cfg(test)]
+type ReleaseNotifyHook = Box<dyn FnMut(&Slot)>;
+
+#[cfg(test)]
+thread_local! {
+    static ON_RELEASE_NOTIFY: std::cell::RefCell<Option<ReleaseNotifyHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct ReleaseNotifyGuard {
+    previous: Option<ReleaseNotifyHook>,
+}
+
+#[cfg(test)]
+impl Drop for ReleaseNotifyGuard {
+    fn drop(&mut self) {
+        ON_RELEASE_NOTIFY.with(|hook| {
+            *hook.borrow_mut() = self.previous.take();
+        });
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn on_release_notify(observer: impl FnMut(&Slot) + 'static) -> ReleaseNotifyGuard {
+    let previous = ON_RELEASE_NOTIFY.with(|hook| hook.borrow_mut().replace(Box::new(observer)));
+    ReleaseNotifyGuard { previous }
 }
 
 /// A test's stop for the readers of one file: a reader that takes the shared side marks it
@@ -185,7 +231,7 @@ pub struct FileWriteGuard {
 impl Drop for FileWriteGuard {
     fn drop(&mut self) {
         drop(self.held.take());
-        self.slot.released.notify_waiters();
+        self.slot.notify_released();
     }
 }
 
@@ -199,7 +245,7 @@ pub struct FileReadGuard {
 impl Drop for FileReadGuard {
     fn drop(&mut self) {
         drop(self.held.take());
-        self.slot.released.notify_waiters();
+        self.slot.notify_released();
     }
 }
 
