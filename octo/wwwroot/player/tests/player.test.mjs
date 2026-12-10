@@ -781,3 +781,129 @@ test('Lens: one glass capsule, glaze containers with shaded controls, nothing bl
   assert.doesNotMatch(playerCss, /\.imm-bg-art\s*\{[^}]*filter:\s*blur/);
   assert.doesNotMatch(playerCss, /\.ambient-art\s*\{[^}]*filter:\s*blur/);
 });
+
+test('engine ignores timeupdate while pendingMeta is active on resumed direct track', async () => {
+  const listeners = new Map();
+  const audio = {
+    src: '',
+    paused: true,
+    volume: 1,
+    muted: false,
+    currentTime: 0,
+    duration: 240,
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = listeners.get(type) || [];
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    removeAttribute(attr) { if (attr === 'src') this.src = ''; },
+    emit(type) { for (const fn of [...(listeners.get(type) || [])]) fn(); },
+    load() {},
+    play() { this.paused = false; this.emit('play'); return Promise.resolve(); },
+    pause() { this.paused = true; this.emit('pause'); },
+  };
+  let tickCount = 0;
+  const client = {
+    isSignedIn: () => true,
+    getQuality: () => ({ key: 'original', shortLabel: 'Original', format: 'raw', maxBitRate: 0 }),
+    resolveStream: () => ({ format: 'raw', maxBitRate: 0, isTranscoded: false, label: 'Original' }),
+    streamUrl: id => `/rest/stream?id=${id}`,
+    coverArtUrl: id => `/rest/getCoverArt?id=${id}`,
+    scrobble: () => Promise.resolve(),
+    savePlayQueue: () => Promise.resolve(),
+    getPlayQueue: async () => ({
+      current: 's1',
+      position: 84000,
+      entry: [{ id: 's1', title: 'Resumed Track', duration: 240, suffix: 'flac' }],
+    }),
+  };
+
+  const eng = Eng.createEngine({
+    audio,
+    client,
+    onTick: () => { tickCount += 1; },
+  });
+
+  await eng.restoreSavedQueue();
+  assert.equal(eng.getSnapshot().currentTime, 84);
+  eng.play();
+
+  audio.currentTime = 0;
+  audio.emit('timeupdate');
+  assert.equal(eng.getSnapshot().currentTime, 84);
+  assert.equal(tickCount, 0);
+
+  audio.emit('loadedmetadata');
+  assert.equal(audio.currentTime, 84);
+  audio.currentTime = 85;
+  audio.emit('timeupdate');
+  assert.equal(eng.getSnapshot().currentTime, 85);
+  assert.equal(tickCount, 1);
+});
+
+test('motion system markup, zero-jolt play stack, buffering arc, back arrow, and CSS transitions', () => {
+  assert.match(indexHtml, /id="imm-close"[^>]*aria-label="Back"[^>]*title="Back \(Esc\)"[\s\S]*?<use href="#pi-back"\/>/);
+  assert.match(indexHtml, /id="dock-play"[\s\S]*?class="play-icon-stack"[\s\S]*?class="ic ic-play"[\s\S]*?class="ic ic-pause"/);
+  assert.match(indexHtml, /id="imm-play"[\s\S]*?class="play-icon-stack"[\s\S]*?class="ic ic-play"[\s\S]*?class="ic ic-pause"/);
+  assert.match(indexHtml, /class="play-ring-svg"[\s\S]*?class="play-ring-fill"[\s\S]*?class="play-ring-busy"[^>]*pathLength="100"/);
+
+  assert.doesNotMatch(appSrc, /dockPlay\.innerHTML\s*=/);
+  assert.doesNotMatch(appSrc, /immPlay\.innerHTML\s*=/);
+  assert.match(appSrc, /syncBufferingVisual/);
+  assert.match(appSrc, /ringFill\.style\.transition = 'none'/);
+  assert.match(appSrc, /function openOverlay\(/);
+  assert.match(appSrc, /function closeOverlay\(/);
+  assert.match(appSrc, /function prefersReducedMotion\(/);
+  assert.match(appSrc, /function animateStage\(/);
+
+  assert.match(playerCss, /\.play-icon-stack\s*\{/);
+  assert.match(playerCss, /\.play-ring-busy\s*\{/);
+  assert.match(playerCss, /\.immersive\.is-open\s*\{/);
+  assert.match(playerCss, /\.immersive\.is-closing\s*\{/);
+  assert.match(playerCss, /\.immersive\[data-playing="false"\]\s+\.imm-art-frame\s*\{/);
+  assert.match(playerCss, /\.drawer-backdrop\.is-closing\s*\{/);
+  assert.match(playerCss, /\.modal-backdrop\.is-closing\s*\{/);
+  assert.match(playerCss, /\.toast\.is-leaving\s*\{/);
+  assert.match(playerCss, /\.stage\.is-entering\s*\{/);
+  assert.match(playerCss, /\.songs-col-head\s*\{/);
+  assert.match(playerCss, /html\[data-theme="oled"\]\s+\.songs-filter-pill/);
+  assert.match(playerCss, /html\[data-theme="daylight"\]\s+\.songs-filter-pill\[aria-pressed="true"\]/);
+  assert.match(playerCss, /html\[data-motion="reduced"\]/);
+  assert.match(playerCss, /@media \(prefers-reduced-motion: reduce\)/);
+  assert.doesNotMatch(playerCss, /\.play-pill\[aria-busy="true"\]::after/);
+});
+
+test('classic library sort helpers order songs and artists cleanly with missing values at bottom', () => {
+  const sampleSongs = [
+    { id: '1', title: 'Track 10', artist: 'B', album: 'Beta', created: '2024-01-01T00:00:00Z', playCount: 0, userRating: 0, year: 0, duration: 180 },
+    { id: '2', title: 'Track 2', artist: 'A', album: 'Alpha', created: '2025-05-01T00:00:00Z', playCount: 42, userRating: 5, year: 2023, duration: 240 },
+    { id: '3', title: 'Track 1', artist: '', album: '', created: '', playCount: 5, userRating: 3, year: 1999, duration: 120 },
+  ];
+  assert.deepEqual(App.sortClassicSongs(sampleSongs, 'title', 'asc').map(s => s.id), ['3', '2', '1']);
+  assert.deepEqual(App.sortClassicSongs(sampleSongs, 'title', 'desc').map(s => s.id), ['1', '2', '3']);
+  assert.deepEqual(App.sortClassicSongs(sampleSongs, 'artist', 'asc').map(s => s.id), ['2', '1', '3']);
+  assert.deepEqual(App.sortClassicSongs(sampleSongs, 'playCount', 'desc').map(s => s.id), ['2', '3', '1']);
+  assert.deepEqual(App.sortClassicSongs(sampleSongs, 'playCount', 'asc').map(s => s.id), ['3', '2', '1']);
+  assert.deepEqual(App.sortClassicSongs(sampleSongs, 'rating', 'desc').map(s => s.id), ['2', '3', '1']);
+  assert.deepEqual(App.sortClassicSongs(sampleSongs, 'year', 'desc').map(s => s.id), ['2', '3', '1']);
+  assert.deepEqual(App.sortClassicSongs(sampleSongs, 'created', 'desc').map(s => s.id), ['2', '1', '3']);
+  assert.deepEqual(App.sortClassicSongs(sampleSongs, 'duration', 'asc').map(s => s.id), ['3', '1', '2']);
+  assert.equal(App.fmtCompactDuration(0), '');
+  assert.equal(App.fmtCompactDuration(240), '4m');
+  assert.equal(App.fmtCompactDuration(3840), '1h 04m');
+  assert.equal(App.fmtCompactDuration(58320), '16h 12m');
+
+  const sampleArtists = [
+    { id: 'a1', name: 'Zeta', albumCount: 2 },
+    { id: 'a2', name: 'Alpha', albumCount: 1, starred: '2025-01-01T00:00:00Z' },
+    { id: 'a3', name: 'Beta', albumCount: 9 },
+  ];
+  assert.deepEqual(App.sortClassicArtists(sampleArtists, 'az').map(a => a.id), ['a2', 'a3', 'a1']);
+  assert.deepEqual(App.sortClassicArtists(sampleArtists, 'za').map(a => a.id), ['a1', 'a3', 'a2']);
+  assert.deepEqual(App.sortClassicArtists(sampleArtists, 'albums').map(a => a.id), ['a3', 'a1', 'a2']);
+  assert.deepEqual(App.sortClassicArtists(sampleArtists, 'starred').map(a => a.id), ['a2']);
+});

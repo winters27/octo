@@ -568,14 +568,14 @@ test('classic showSongs loads paged songs, filters inline, loads more with songO
   assert.equal(searchCalls[0].q, '');
   assert.deepEqual({ ...searchCalls[0].opts }, { artistCount: 0, albumCount: 0, songCount: 200, songOffset: 0 });
   assert.equal(ui.detailSongs.length, 200);
-  assert.equal(els.get('songs-count').textContent, '200+ songs');
+  assert.equal(els.get('songs-count').textContent, '200+ songs · 13h 20m');
   assert.match(els.get('songs-load-more').innerHTML, /btn-load-more-songs/);
   assert.match(els.get('songs-table').innerHTML, /data-thumb="true"/);
 
   els.get('songs-filter-input').value = 'radiohead';
   els.get('songs-filter-input').emit('input');
   assert.equal(ui.detailSongs.length, 1);
-  assert.equal(els.get('songs-count').textContent, '1 of 200+ songs');
+  assert.equal(els.get('songs-count').textContent, '1 of 200+ songs · 4m');
   assert.equal(playDetailBtn.disabled, false);
   assert.equal(shuffleDetailBtn.disabled, false);
 
@@ -595,7 +595,7 @@ test('classic showSongs loads paged songs, filters inline, loads more with songO
   assert.equal(searchCalls.length, 2);
   assert.equal(searchCalls[1].opts.songOffset, 200);
   assert.equal(ui.detailSongs.length, 215);
-  assert.equal(els.get('songs-count').textContent, '215 songs');
+  assert.equal(els.get('songs-count').textContent, '215 songs · 14h 20m');
   assert.equal(els.get('songs-load-more').innerHTML, '');
 
   shouldFailSearch = true;
@@ -778,4 +778,250 @@ test('external-server Move to Octo upgrade promo wires home and library slots, d
   store.set('octo.player.dismissMoveToOcto', '1');
   syncUpgradePromo();
   assert.equal(slot.hidden, true);
+});
+
+test('openOverlay and closeOverlay hide immediately under reduced motion and cancel pending closes on reopen', () => {
+  const makeOverlay = id => {
+    const el = fakeEl('div');
+    el.id = id;
+    el.hidden = true;
+    el.offsetWidth = 100;
+    return el;
+  };
+  let motion = 'reduced';
+  const ui = { overlayTimers: new Map() };
+  const scope = {
+    ui,
+    doc: { documentElement: { dataset: { get motion() { return motion; } } } },
+    window: { matchMedia: () => ({ matches: false }) },
+    setTimeout,
+    clearTimeout,
+  };
+  const { openOverlay, closeOverlay } = runApp(
+    ['prefersReducedMotion', 'clearOverlayTimer', 'openOverlay', 'closeOverlay'],
+    scope,
+  );
+
+  const el = makeOverlay('immersive-view');
+  let doneCount = 0;
+  openOverlay(el);
+  assert.equal(el.hidden, false);
+  assert.equal(el.classList.contains('is-open'), true);
+  closeOverlay(el, 220, () => { doneCount += 1; });
+  assert.equal(el.hidden, true);
+  assert.equal(el.classList.contains('is-closing'), false);
+  assert.equal(doneCount, 1);
+
+  motion = 'full';
+  openOverlay(el);
+  assert.equal(el.hidden, false);
+  assert.equal(el.classList.contains('is-open'), true);
+  closeOverlay(el, 220, () => { doneCount += 1; });
+  assert.equal(el.hidden, false);
+  assert.equal(el.classList.contains('is-closing'), true);
+  openOverlay(el);
+  assert.equal(el.classList.contains('is-closing'), false);
+  assert.equal(el.classList.contains('is-open'), true);
+  assert.equal(ui.overlayTimers.size, 0);
+  assert.equal(doneCount, 1);
+});
+
+test('classic Songs controls sort, filter by favorites and genre, clear filters, and shuffle library', async () => {
+  const randomPlayed = [];
+  const sampleSongs = [
+    { id: 's1', title: 'Zebra', artist: 'Artist B', album: 'Album 2', genre: 'Rock', duration: 200, playCount: 4, starred: '2025-01-01T00:00:00Z' },
+    { id: 's2', title: 'Alpha', artist: 'Artist A', album: 'Album 1', genre: 'Jazz', duration: 300, playCount: 25 },
+    { id: 's3', title: 'Middle', artist: 'Artist C', album: 'Album 3', genre: 'Rock', duration: 100, playCount: 12, starred: '2025-02-01T00:00:00Z' },
+  ];
+  const makeEl = () => {
+    const listeners = new Map();
+    return {
+      innerHTML: '',
+      textContent: '',
+      value: '',
+      hidden: false,
+      disabled: false,
+      attrs: {},
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      addEventListener(ev, fn) { listeners.set(ev, fn); },
+      emit(ev, arg = {}) { return listeners.get(ev)?.(arg); },
+    };
+  };
+  const els = new Map([
+    ['main-stage', makeEl()],
+    ['songs-count', makeEl()],
+    ['songs-table', makeEl()],
+    ['songs-load-more', makeEl()],
+    ['songs-filter-input', makeEl()],
+    ['songs-sort-select', makeEl()],
+    ['songs-sort-dir', makeEl()],
+    ['songs-fav-only', makeEl()],
+    ['songs-genre-select', makeEl()],
+    ['songs-clear-filters', makeEl()],
+    ['songs-col-head', makeEl()],
+    ['btn-shuffle-library', makeEl()],
+  ]);
+  const ui = { viewNonce: 0, view: '', detailSongs: [], songsSort: 'default', songsDir: 'asc' };
+  const App = loadApp();
+  const scope = {
+    SONGS_PAGE_SIZE: 200,
+    ui,
+    esc: s => String(s ?? ''),
+    sortClassicSongs: App.sortClassicSongs,
+    fmtCompactDuration: App.fmtCompactDuration,
+    manageTakesRoute: () => false,
+    pushHash: () => {},
+    setNavActive: () => {},
+    setLoading: () => {},
+    setError: () => {},
+    toast: () => {},
+    playTracksWithUndo: (tracks, idx) => { randomPlayed.push({ count: tracks.length, idx }); return true; },
+    isSubsonicAuthError: () => false,
+    libraryTabs: active => `<nav data-active="${active}"></nav>`,
+    trackRowHtml: (s, i, opts) => `<div data-id="${s.id}" data-cols="${opts.showColumns}">${s.title}</div>`,
+    stateCard: title => `<div class="state-card">${title}</div>`,
+    $: id => els.get(id) || null,
+    client: {
+      search3: async () => ({ songs: sampleSongs, albums: [], artists: [] }),
+      getRandomSongs: async n => sampleSongs.slice(0, Math.min(n, sampleSongs.length)),
+    },
+  };
+
+  const { showSongs } = runApp(['showSongs'], scope);
+  await showSongs({ updateHash: false });
+  assert.deepEqual(ui.detailSongs.map(s => s.id), ['s1', 's2', 's3']);
+  assert.equal(els.get('songs-count').textContent, '3 songs · 10m');
+  assert.equal(els.get('songs-sort-dir').hidden, true);
+  assert.equal(els.get('songs-genre-select').hidden, false);
+  assert.match(els.get('songs-genre-select').innerHTML, /Jazz/);
+  assert.match(els.get('songs-genre-select').innerHTML, /Rock/);
+
+  els.get('songs-sort-select').value = 'title';
+  els.get('songs-sort-select').emit('change');
+  assert.deepEqual(ui.detailSongs.map(s => s.id), ['s2', 's3', 's1']);
+  assert.equal(els.get('songs-sort-dir').hidden, false);
+
+  els.get('songs-sort-dir').emit('click');
+  assert.deepEqual(ui.detailSongs.map(s => s.id), ['s1', 's3', 's2']);
+
+  els.get('songs-col-head').emit('click', { target: { closest: () => ({ dataset: { songsCol: 'playCount' } }) } });
+  assert.deepEqual(ui.detailSongs.map(s => s.id), ['s2', 's3', 's1']);
+
+  els.get('songs-fav-only').emit('click');
+  assert.deepEqual(ui.detailSongs.map(s => s.id), ['s3', 's1']);
+  assert.equal(els.get('songs-clear-filters').hidden, false);
+  assert.equal(els.get('songs-count').textContent, '2 of 3 songs · 5m');
+
+  els.get('songs-genre-select').value = 'Jazz';
+  els.get('songs-genre-select').emit('change');
+  assert.equal(ui.detailSongs.length, 0);
+
+  els.get('songs-clear-filters').emit('click');
+  assert.equal(ui.detailSongs.length, 3);
+  assert.equal(els.get('songs-clear-filters').hidden, true);
+
+  await els.get('btn-shuffle-library').emit('click');
+  assert.deepEqual(randomPlayed, [{ count: 3, idx: 0 }]);
+});
+
+test('classic Artists and Albums support sorting and live inline filtering without refetching', async () => {
+  const makeEl = () => {
+    const listeners = new Map();
+    return {
+      innerHTML: '',
+      textContent: '',
+      value: '',
+      hidden: false,
+      addEventListener(ev, fn) { listeners.set(ev, fn); },
+      emit(ev, arg = {}) { return listeners.get(ev)?.(arg); },
+    };
+  };
+  const App = loadApp();
+
+  const artistEls = new Map([
+    ['main-stage', makeEl()],
+    ['artists-sort-bar', makeEl()],
+    ['artists-sort-select', makeEl()],
+    ['artists-filter-input', makeEl()],
+    ['artists-count', makeEl()],
+    ['artists-grid-host', makeEl()],
+  ]);
+  const artistUi = { viewNonce: 0, view: '', artistSort: 'az' };
+  const artistScope = {
+    ui: artistUi,
+    esc: s => String(s ?? ''),
+    sortClassicArtists: App.sortClassicArtists,
+    manageTakesRoute: () => false,
+    pushHash: () => {},
+    setNavActive: () => {},
+    setLoading: () => {},
+    setError: () => {},
+    libraryTabs: active => `<nav data-active="${active}"></nav>`,
+    artistCardHtml: a => `<article data-artist="${a.id}">${a.name}</article>`,
+    stateCard: title => `<div class="state-card">${title}</div>`,
+    $: id => artistEls.get(id) || null,
+    client: {
+      getArtists: async () => [
+        { id: 'ar1', name: 'Radiohead', albumCount: 9, starred: '2025-01-01T00:00:00Z' },
+        { id: 'ar2', name: 'Boards of Canada', albumCount: 4 },
+        { id: 'ar3', name: 'Aphex Twin', albumCount: 12 },
+      ],
+    },
+  };
+  const { showArtists } = runApp(['showArtists'], artistScope);
+  await showArtists({ updateHash: false });
+  assert.equal(artistEls.get('artists-count').textContent, '3 artists');
+  assert.ok(artistEls.get('artists-grid-host').innerHTML.indexOf('Aphex Twin') < artistEls.get('artists-grid-host').innerHTML.indexOf('Radiohead'));
+
+  artistEls.get('artists-sort-select').value = 'albums';
+  artistEls.get('artists-sort-select').emit('change');
+  assert.ok(artistEls.get('artists-grid-host').innerHTML.indexOf('Aphex Twin') < artistEls.get('artists-grid-host').innerHTML.indexOf('Radiohead'));
+
+  artistEls.get('artists-filter-input').value = 'canada';
+  artistEls.get('artists-filter-input').emit('input');
+  assert.equal(artistEls.get('artists-count').textContent, '1 of 3 artists');
+  assert.match(artistEls.get('artists-grid-host').innerHTML, /Boards of Canada/);
+
+  const albumEls = new Map([
+    ['main-stage', makeEl()],
+    ['albums-filter-input', makeEl()],
+    ['albums-count', makeEl()],
+    ['albums-grid-host', makeEl()],
+  ]);
+  let albumFetches = 0;
+  const albumUi = { viewNonce: 0, view: '', albumSort: 'newest', albumOffset: 0, albumsLoaded: [], albumsFilter: '' };
+  const albumScope = {
+    ALBUMS_PAGE_SIZE: 60,
+    ui: albumUi,
+    esc: s => String(s ?? ''),
+    manageTakesRoute: () => false,
+    pushHash: () => {},
+    setNavActive: () => {},
+    setLoading: () => {},
+    setError: () => {},
+    libraryTabs: active => `<nav data-active="${active}"></nav>`,
+    albumCardHtml: a => `<article data-album="${a.id}">${a.name}</article>`,
+    stateCard: title => `<div class="state-card">${title}</div>`,
+    $: id => albumEls.get(id) || null,
+    client: {
+      getAlbumList2: async () => {
+        albumFetches += 1;
+        return [
+          { id: 'al1', name: 'OK Computer', artist: 'Radiohead', genre: 'Alternative', year: 1997 },
+          { id: 'al2', name: 'Kind of Blue', artist: 'Miles Davis', genre: 'Jazz', year: 1959 },
+        ];
+      },
+    },
+  };
+  const { showAlbums } = runApp(['showAlbums'], albumScope);
+  await showAlbums('alphabeticalByArtist', { updateHash: false });
+  assert.equal(albumFetches, 1);
+  assert.match(albumEls.get('main-stage').innerHTML, /alphabeticalByArtist/);
+  assert.equal(albumEls.get('albums-count').textContent, '2 albums');
+
+  albumEls.get('albums-filter-input').value = 'miles';
+  albumEls.get('albums-filter-input').emit('input');
+  assert.equal(albumFetches, 1);
+  assert.equal(albumEls.get('albums-count').textContent, '1 of 2 albums');
+  assert.match(albumEls.get('albums-grid-host').innerHTML, /Kind of Blue/);
 });

@@ -268,9 +268,13 @@
           <svg class="play-ring-svg" viewBox="0 0 48 48" aria-hidden="true">
             <circle class="play-ring-track" cx="24" cy="24" r="22.5" pathLength="100" />
             <circle class="play-ring-fill" id="dock-ring-fill" cx="24" cy="24" r="22.5" pathLength="100" />
+            <circle class="play-ring-busy" cx="24" cy="24" r="22.5" pathLength="100" />
           </svg>
-          <button type="button" class="play-pill" id="dock-play" aria-label="Play" title="Play / Pause (Space)">
-            <svg class="ic" aria-hidden="true"><use href="#pi-play"/></svg>
+          <button type="button" class="play-pill" id="dock-play" data-icon="pi-play" data-playing="false" aria-label="Play" title="Play / Pause (Space)">
+            <span class="play-icon-stack" aria-hidden="true">
+              <svg class="ic ic-play"><use href="#pi-play"/></svg>
+              <svg class="ic ic-pause"><use href="#pi-pause"/></svg>
+            </span>
           </button>
         </span>
         <button type="button" class="icon-btn" id="dock-next" aria-label="Next track" title="Next">
@@ -392,8 +396,8 @@
     <div class="imm-bg-glow" aria-hidden="true"></div>
     <header class="imm-top">
       <span class="imm-grabber" aria-hidden="true"></span>
-      <button type="button" class="icon-btn glaze" id="imm-close" aria-label="Close Now Playing" title="Close (Esc)">
-        <svg class="ic" aria-hidden="true"><use href="#pi-chev-down"/></svg>
+      <button type="button" class="icon-btn glaze" id="imm-close" aria-label="Back" title="Back (Esc)">
+        <svg class="ic" aria-hidden="true"><use href="#pi-back"/></svg>
       </button>
       <button type="button" class="imm-quality-badge glaze" id="imm-codec-badge" hidden title="Inspect audio signal path (I)"></button>
       <div class="imm-tabs glaze frosted" role="tablist">
@@ -426,7 +430,12 @@
         <div class="imm-transport">
           <button type="button" class="icon-btn" id="imm-shuffle" aria-label="Shuffle" aria-pressed="false"><svg class="ic"><use href="#pi-shuffle"/></svg></button>
           <button type="button" class="icon-btn" id="imm-prev" aria-label="Previous"><svg class="ic"><use href="#pi-prev"/></svg></button>
-          <button type="button" class="play-pill play-pill-lg glaze frosted lit" id="imm-play" aria-label="Play"><svg class="ic"><use href="#pi-play"/></svg></button>
+          <button type="button" class="play-pill play-pill-lg glaze frosted lit" id="imm-play" data-icon="pi-play" data-playing="false" aria-label="Play">
+            <span class="play-icon-stack" aria-hidden="true">
+              <svg class="ic ic-play"><use href="#pi-play"/></svg>
+              <svg class="ic ic-pause"><use href="#pi-pause"/></svg>
+            </span>
+          </button>
           <button type="button" class="icon-btn" id="imm-next" aria-label="Next"><svg class="ic"><use href="#pi-next"/></svg></button>
           <button type="button" class="icon-btn" id="imm-repeat" aria-label="Repeat">
             <svg class="ic"><use href="#pi-repeat"/></svg>

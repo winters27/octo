@@ -1223,6 +1223,7 @@
       });
       el.addEventListener('timeupdate', () => {
         if (!isPrimary()) return;
+        if (pendingMeta && pendingMeta.deck === el) return;
         const pos = state.streamBaseOffset + (el.currentTime || 0);
         if (pos > state.lastTickTime) {
           state.playedSeconds += (pos - state.lastTickTime);
