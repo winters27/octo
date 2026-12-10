@@ -659,6 +659,25 @@
       }
     }
 
+    function onPageHide(ev) {
+      if (ev?.persisted) {
+        stopLoop();
+        return;
+      }
+      destroy();
+    }
+
+    function onPageShow(ev) {
+      if (destroyed) return;
+      if (ev?.persisted || !isHidden()) {
+        if (!gl) initGl();
+        if (gl && glowOn && !isHidden()) {
+          drawFrame(nowStamp());
+          syncLoop();
+        }
+      }
+    }
+
     function destroy() {
       if (destroyed) return;
       destroyed = true;
@@ -672,7 +691,8 @@
       gWin?.removeEventListener?.('focus', onFocus);
       gWin?.removeEventListener?.('blur', onBlur);
       gWin?.removeEventListener?.('resize', onResize);
-      gWin?.removeEventListener?.('pagehide', destroy);
+      gWin?.removeEventListener?.('pagehide', onPageHide);
+      gWin?.removeEventListener?.('pageshow', onPageShow);
       canvas?.removeEventListener?.('webglcontextlost', onContextLost);
       canvas?.removeEventListener?.('webglcontextrestored', onContextRestored);
       if (gl) {
@@ -693,7 +713,8 @@
     gWin?.addEventListener?.('focus', onFocus);
     gWin?.addEventListener?.('blur', onBlur);
     gWin?.addEventListener?.('resize', onResize);
-    gWin?.addEventListener?.('pagehide', destroy);
+    gWin?.addEventListener?.('pagehide', onPageHide);
+    gWin?.addEventListener?.('pageshow', onPageShow);
     canvas?.addEventListener?.('webglcontextlost', onContextLost);
     canvas?.addEventListener?.('webglcontextrestored', onContextRestored);
 

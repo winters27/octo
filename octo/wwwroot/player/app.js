@@ -348,6 +348,8 @@
   const MAX_ACQ_ENTRIES = 500;
   const ACQ_POLL_MS = 2000;
   const ACQ_MISSING_GRACE_MS = 12000;
+  const ACQ_MAX_CONSECUTIVE_ERRORS = 5;
+  const ACQ_MAX_BACKOFF_MS = 30000;
   const ACQ_STATE_TO_PHASE = Object.freeze({
     queued: 'waiting',
     searching: 'searching',
@@ -378,7 +380,9 @@
     if (!phase) return null;
     const rawProgress = row.progress;
     const hasProgress = rawProgress !== null && rawProgress !== undefined && rawProgress !== '' && Number.isFinite(Number(rawProgress));
-    const progress = hasProgress ? Math.max(0, Math.min(100, Number(rawProgress))) : null;
+    const num = hasProgress ? Number(rawProgress) : null;
+    const scaled = num === null ? null : (num <= 1 ? Math.round(num * 10000) / 100 : num);
+    const progress = scaled === null ? null : Math.max(0, Math.min(100, scaled));
     return {
       phase,
       progress,
@@ -427,6 +431,76 @@
     return rArt === mArt;
   }
 
+  function aggregateAlbumEntries(entries, expectedCount = 0) {
+    if (!Array.isArray(entries) || !entries.length) return null;
+    const valid = entries.filter(Boolean);
+    if (!valid.length) return null;
+    const sample = valid.find(e => e.album || e.artist) || valid[0];
+    const album = sample.album || '';
+    const artist = sample.artist || '';
+    const inFlight = valid.filter(e => isInFlightPhase(e.phase));
+    if (inFlight.length > 0) {
+      let phase = 'waiting';
+      if (inFlight.some(e => e.phase === 'downloading')) phase = 'downloading';
+      else if (inFlight.some(e => e.phase === 'adding')) phase = 'adding';
+      else if (inFlight.some(e => e.phase === 'checking')) phase = 'checking';
+      else if (inFlight.some(e => e.phase === 'searching')) phase = 'searching';
+      let progress = null;
+      if (phase === 'downloading') {
+        const trackEntries = valid.filter(e => e.kind !== 'album');
+        const pool = trackEntries.length > 0 ? trackEntries : valid;
+        const hasNumeric = pool.some(e => e.phase === 'downloading' && e.progress !== null && e.progress !== undefined && Number.isFinite(Number(e.progress)));
+        if (hasNumeric) {
+          const denom = Math.max(pool.length, Number(expectedCount) || 0, 1);
+          let sum = 0;
+          for (const e of pool) {
+            if (e.phase === 'done' || e.phase === 'checking' || e.phase === 'adding') {
+              sum += 100;
+            } else if (e.phase === 'downloading' && e.progress !== null && e.progress !== undefined && Number.isFinite(Number(e.progress))) {
+              sum += Math.max(0, Math.min(100, Number(e.progress)));
+            }
+          }
+          progress = Math.max(0, Math.min(100, sum / denom));
+        }
+      }
+      return {
+        phase,
+        progress,
+        error: '',
+        libraryId: '',
+        kind: 'album',
+        album,
+        artist,
+      };
+    }
+    const minDone = Math.max(1, Number(expectedCount) || 0);
+    if (valid.length >= minDone && valid.every(e => e.phase === 'done')) {
+      const albumRow = valid.find(e => e.kind === 'album' && e.libraryId);
+      return {
+        phase: 'done',
+        progress: 100,
+        error: '',
+        libraryId: albumRow ? String(albumRow.libraryId).trim() : '',
+        kind: 'album',
+        album,
+        artist,
+      };
+    }
+    const failed = valid.find(e => e.phase === 'failed');
+    if (failed) {
+      return {
+        phase: 'failed',
+        progress: null,
+        error: failed.error || '',
+        libraryId: '',
+        kind: 'album',
+        album,
+        artist,
+      };
+    }
+    return null;
+  }
+
   function renderAddButtonInner(entry, size = 18) {
     const phase = typeof entry === 'string' ? entry : (entry?.phase || 'none');
     if (phase === 'done') {
@@ -451,9 +525,11 @@
     return '<svg class="ic" aria-hidden="true"><use href="#pi-plus"/></svg>';
   }
 
-  function renderDetailAddAlbumContent(entry) {
+  function renderDetailAddAlbumContent(entry, defaultLabel = 'Add to library') {
     const phase = typeof entry === 'string' ? entry : (entry?.phase || 'none');
-    const text = phase === 'failed' ? 'Try again' : phaseLabel(entry);
+    const text = phase === 'none'
+      ? defaultLabel
+      : (phase === 'failed' ? 'Try again' : phaseLabel(entry));
     return `${renderAddButtonInner(entry, 16)}<span class="detail-add-label">${esc(text)}</span>`;
   }
 
@@ -560,7 +636,7 @@
     };
   }
 
-  function sampleArtLight(doc, url, onLight) {
+  function sampleArtLight(doc, url, onLight, onError = null) {
     const ImgCtor = typeof Image === 'function' ? Image : doc?.defaultView?.Image;
     if (!url || typeof ImgCtor !== 'function') return;
     const img = new ImgCtor();
@@ -574,7 +650,12 @@
         ctx.drawImage(img, 0, 0, 24, 24);
         const px = ctx.getImageData(0, 0, 24, 24).data;
         onLight(artLightFromPixels(px), px, img);
-      } catch {}
+      } catch {
+        if (typeof onError === 'function') onError();
+      }
+    };
+    img.onerror = () => {
+      if (typeof onError === 'function') onError();
     };
     img.src = url;
   }
@@ -582,24 +663,33 @@
   let nowPlayingLightSeq = 0;
   function applyNowPlayingLight(doc, url, wash = null) {
     const seq = ++nowPlayingLightSeq;
-    sampleArtLight(doc, url, (light, px, img) => {
-      if (seq !== nowPlayingLightSeq) return;
-      const s = doc.documentElement.style;
-      s.setProperty('--np-light', light.light);
-      s.setProperty('--np-glow', light.glow);
-      s.setProperty('--np-tint', light.tint);
-      s.setProperty('--np-ink', light.ink);
-      s.setProperty('--np-wash-a', light.washA || light.glow);
-      s.setProperty('--np-wash-b', light.washB || light.light);
-      s.setProperty('--glow-1', `rgb(${light.glow} / 0.34)`);
-      s.setProperty('--glow-2', `rgb(${light.light} / 0.16)`);
-      if (wash && typeof wash.setCover === 'function') {
-        const palette = root.OctoWash?.paletteFromPixels && px
-          ? root.OctoWash.paletteFromPixels(px, 24, 24)
-          : [light.washA || light.glow, light.washB || light.light, light.glow, light.ink];
-        wash.setCover(url, palette, img || null);
-      }
-    });
+    sampleArtLight(
+      doc,
+      url,
+      (light, px, img) => {
+        if (seq !== nowPlayingLightSeq) return;
+        const s = doc.documentElement.style;
+        s.setProperty('--np-light', light.light);
+        s.setProperty('--np-glow', light.glow);
+        s.setProperty('--np-tint', light.tint);
+        s.setProperty('--np-ink', light.ink);
+        s.setProperty('--np-wash-a', light.washA || light.glow);
+        s.setProperty('--np-wash-b', light.washB || light.light);
+        s.setProperty('--glow-1', `rgb(${light.glow} / 0.34)`);
+        s.setProperty('--glow-2', `rgb(${light.light} / 0.16)`);
+        if (wash && typeof wash.setCover === 'function') {
+          const palette = root.OctoWash?.paletteFromPixels && px
+            ? root.OctoWash.paletteFromPixels(px, 24, 24)
+            : [light.washA || light.glow, light.washB || light.light, light.glow, light.ink];
+          wash.setCover(url, palette, img || null);
+        }
+      },
+      () => {
+        if (seq !== nowPlayingLightSeq) return;
+        doc?.getElementById?.('ambient-art')?.classList?.remove('has-art');
+        clearNowPlayingLight(doc, wash);
+      },
+    );
   }
 
   function clearNowPlayingLight(doc, wash = null) {
@@ -623,9 +713,16 @@
   function applyPageLight(doc, url) {
     const seq = ++pageLightSeq;
     doc.documentElement.style.setProperty('--pg-light', NEUTRAL_LIGHT.light);
-    sampleArtLight(doc, url, light => {
-      if (seq === pageLightSeq) doc.documentElement.style.setProperty('--pg-light', light.light);
-    });
+    sampleArtLight(
+      doc,
+      url,
+      light => {
+        if (seq === pageLightSeq) doc.documentElement.style.setProperty('--pg-light', light.light);
+      },
+      () => {
+        if (seq === pageLightSeq) doc.documentElement.style.setProperty('--pg-light', NEUTRAL_LIGHT.light);
+      },
+    );
   }
 
   function parseRouteHash(rawHash) {
@@ -861,9 +958,33 @@
       phases: new Map(),
       landed: new Map(),
       albumMeta: new Map(),
+      albumTracks: new Map(),
       timer: null,
       inFlightPoll: false,
+      consecutiveErrors: 0,
+      gen: 0,
     };
+
+    function resolveLandedSongId(songId) {
+      const id = String(songId || '');
+      return (id && acq.landed.get(id)) || id;
+    }
+
+    function relatedTrackIds(songId) {
+      const id = String(songId || '');
+      const ids = new Set();
+      if (!id) return ids;
+      ids.add(id);
+      const mapped = acq.landed.get(id);
+      if (mapped) ids.add(mapped);
+      for (const [extId, libId] of acq.landed.entries()) {
+        if (libId === id || (mapped && libId === mapped)) {
+          ids.add(extId);
+          ids.add(libId);
+        }
+      }
+      return ids;
+    }
 
     function isExternalLive(item) {
       return isExternalItem(item, acq.landed);
@@ -879,16 +1000,41 @@
       return Number.isFinite(owned) && owned > 0 && Number.isFinite(total) && total > owned;
     }
 
-    function findAlbumAcquisition(albumId, albumName = '', albumArtist = '') {
+    function findAlbumAcquisition(albumId, albumName = '', albumArtist = '', missingTrackIds = null) {
       const id = String(albumId || '');
+      const trackedIds = Array.isArray(missingTrackIds) && missingTrackIds.length > 0
+        ? missingTrackIds
+        : (id ? (acq.albumTracks.get(id) || null) : null);
+      if (trackedIds && trackedIds.length > 0) {
+        const trackEntries = [];
+        for (const tid of trackedIds) {
+          const e = acq.phases.get(tid);
+          if (e) {
+            trackEntries.push(e);
+          } else if (acq.landed.has(tid)) {
+            trackEntries.push({
+              phase: 'done',
+              progress: 100,
+              error: '',
+              libraryId: acq.landed.get(tid),
+              kind: 'download',
+              album: albumName,
+              artist: albumArtist,
+            });
+          }
+        }
+        return aggregateAlbumEntries(trackEntries, trackedIds.length);
+      }
       if (id && acq.phases.has(id)) return acq.phases.get(id);
       if (albumName) {
         const meta = { name: albumName, artist: albumArtist };
+        const matched = [];
         for (const entry of acq.phases.values()) {
-          if (entry.kind === 'album' && sameAlbumKey(entry.album, entry.artist, meta)) {
-            return entry;
+          if (sameAlbumKey(entry.album, entry.artist, meta)) {
+            matched.push(entry);
           }
         }
+        if (matched.length > 0) return aggregateAlbumEntries(matched);
       }
       return null;
     }
@@ -929,6 +1075,18 @@
         }
         if (!removed) break;
       }
+      while (acq.albumTracks.size > MAX_ACQ_ENTRIES) {
+        let removed = false;
+        for (const k of acq.albumTracks.keys()) {
+          const entry = acq.phases.get(k);
+          if (!entry || !isInFlightPhase(entry.phase)) {
+            acq.albumTracks.delete(k);
+            removed = true;
+            break;
+          }
+        }
+        if (!removed) break;
+      }
     }
 
     function stopAcquisitionPoll() {
@@ -938,32 +1096,42 @@
       }
     }
 
-    function scheduleAcquisitionPoll() {
+    function nextAcqPollDelayMs() {
+      if (acq.consecutiveErrors <= 0) return ACQ_POLL_MS;
+      return Math.min(ACQ_MAX_BACKOFF_MS, ACQ_POLL_MS * (2 ** Math.min(acq.consecutiveErrors, 4)));
+    }
+
+    function scheduleAcquisitionPoll(delayMs = null) {
       if (acq.timer !== null) return;
       if (!client.isSignedIn() || doc.hidden || !hasInFlightAcquisitions()) return;
+      const ms = Number.isFinite(delayMs) && delayMs > 0 ? delayMs : nextAcqPollDelayMs();
       acq.timer = setTimeout(() => {
         acq.timer = null;
         pollAcquisitions();
-      }, ACQ_POLL_MS);
+      }, ms);
     }
 
     function resetAcquisitions() {
+      acq.gen += 1;
       stopAcquisitionPoll();
       acq.inFlightPoll = false;
+      acq.consecutiveErrors = 0;
       acq.phases.clear();
       acq.landed.clear();
       acq.albumMeta.clear();
+      acq.albumTracks.clear();
     }
 
     function applyMappedAcquisition(key, mapped, now) {
       if (!key || !mapped) return false;
       const prev = acq.phases.get(key);
       const wasDone = prev?.phase === 'done';
+      const cleanLibId = mapped.libraryId ? String(mapped.libraryId).trim() : '';
       const next = {
         phase: mapped.phase,
         progress: mapped.progress,
         error: mapped.error,
-        libraryId: mapped.libraryId,
+        libraryId: cleanLibId,
         kind: mapped.kind || prev?.kind || '',
         album: mapped.album || prev?.album || '',
         artist: mapped.artist || prev?.artist || '',
@@ -972,7 +1140,9 @@
       };
       acq.phases.set(key, next);
       if (mapped.phase === 'done') {
-        acq.landed.set(key, mapped.libraryId || key);
+        if (cleanLibId) {
+          acq.landed.set(key, cleanLibId);
+        }
         return !wasDone;
       }
       return false;
@@ -1032,26 +1202,51 @@
         const id = btn.dataset.addLibraryAlbum || '';
         const name = btn.dataset.albumName || '';
         const artist = btn.dataset.albumArtist || '';
-        const entry = findAlbumAcquisition(id, name, artist);
+        const rawMissing = String(btn.dataset.addLibraryMissingTracks || '').trim();
+        const missingIds = rawMissing ? rawMissing.split(',').map(s => s.trim()).filter(Boolean) : null;
+        const entry = findAlbumAcquisition(id, name, artist, missingIds);
         const phase = entry?.phase || 'none';
         const isDetail = btn.id === 'btn-detail-add-album';
-        const label = phase === 'none'
-          ? (isDetail ? 'Add to library' : `Add ${name || 'album'} to library`)
-          : phaseLabel(entry);
+        let defaultLabel = btn.dataset.defaultLabel || (isDetail ? 'Add to library' : `Add ${name || 'album'} to library`);
+        if (isDetail && missingIds && missingIds.length > 0 && phase === 'none') {
+          const remaining = missingIds.filter(tid => !acq.landed.has(tid) && acq.phases.get(tid)?.phase !== 'done').length;
+          if (remaining > 0) {
+            defaultLabel = remaining === 1 ? 'Add missing song' : `Add ${remaining} missing songs`;
+          }
+        }
+        const label = phase === 'none' ? defaultLabel : phaseLabel(entry);
         applyAddPhaseClasses(btn, phase);
         btn.setAttribute('aria-label', label);
         btn.title = label;
-        const sig = `${isDetail ? 'detail' : 'card'}:${phase}:${entry?.progress ?? ''}:${entry?.error ?? ''}`;
+        const sig = `${isDetail ? 'detail' : 'card'}:${phase}:${entry?.progress ?? ''}:${entry?.error ?? ''}:${defaultLabel}`;
         if (btn.dataset.renderSig !== sig) {
           btn.dataset.renderSig = sig;
-          btn.innerHTML = isDetail ? renderDetailAddAlbumContent(entry) : renderAddButtonInner(entry, 16);
+          btn.innerHTML = isDetail ? renderDetailAddAlbumContent(entry, defaultLabel) : renderAddButtonInner(entry, 16);
         }
       });
       doc.querySelectorAll('[data-add-library-song]').forEach(btn => {
         const id = btn.dataset.addLibrarySong || '';
-        const entry = acq.phases.get(id) || null;
-        const phase = entry?.phase || 'none';
         const isSignalBtn = btn.id === 'sp-add-library';
+        const landedId = !isSignalBtn && id ? (acq.landed.get(id) || '') : '';
+        if (landedId) {
+          delete btn.dataset.addLibrarySong;
+          delete btn.dataset.songTitle;
+          btn.removeAttribute('data-add-library-song');
+          btn.removeAttribute('data-song-title');
+          btn.classList.remove('add-lib-btn');
+          applyAddPhaseClasses(btn, 'none');
+          btn.dataset.toggleStar = landedId;
+          btn.setAttribute('data-toggle-star', landedId);
+          btn.setAttribute('aria-pressed', 'false');
+          btn.setAttribute('aria-label', 'Love track');
+          btn.title = 'Love';
+          btn.dataset.renderSig = `heart:${landedId}:false`;
+          btn.innerHTML = '<svg class="ic" aria-hidden="true"><use href="#pi-heart"/></svg>';
+          return;
+        }
+        const entry = acq.phases.get(id)
+          || (acq.landed.has(id) ? { phase: 'done', progress: 100, error: '', libraryId: acq.landed.get(id) } : null);
+        const phase = entry?.phase || 'none';
         const label = phase === 'none'
           ? (isSignalBtn ? 'Add to library' : 'Not in your library. Click to add it')
           : phaseLabel(entry);
@@ -1072,12 +1267,16 @@
     async function pollAcquisitions({ isResume = false } = {}) {
       if (acq.inFlightPoll || !client.isSignedIn()) return;
       if (typeof client.getAcquisitions !== 'function') return;
+      const gen = acq.gen;
       acq.inFlightPoll = true;
+      let abortedByErrorLimit = false;
       try {
         const rows = await client.getAcquisitions({ timeoutMs: 8000 });
-        if (!client.isSignedIn()) return;
+        if (gen !== acq.gen || !client.isSignedIn()) return;
+        acq.consecutiveErrors = 0;
         const now = Date.now();
         const matchedIds = new Set();
+        const mappedRows = [];
         let anyNewlyDone = false;
         let playingTrackLanded = false;
         const curTrackId = String((typeof engine !== 'undefined' && engine?.getSnapshot ? engine.getSnapshot().track?.id : '') || '');
@@ -1086,6 +1285,7 @@
           const mapped = mapAcquisitionRow(row);
           if (!mapped) continue;
           const rowId = String(row.id || '');
+          mappedRows.push({ rowId, row, mapped });
           if (rowId) {
             matchedIds.add(rowId);
             const newlyDone = applyMappedAcquisition(rowId, mapped, now);
@@ -1094,14 +1294,58 @@
               if (curTrackId && rowId === curTrackId) playingTrackLanded = true;
             }
           }
-          if (mapped.kind === 'album') {
-            for (const [albumId, meta] of acq.albumMeta.entries()) {
-              if (albumId === rowId) continue;
-              if (sameAlbumKey(row.album, row.artist, meta)) {
-                matchedIds.add(albumId);
-                if (applyMappedAcquisition(albumId, mapped, now)) {
-                  anyNewlyDone = true;
-                }
+        }
+
+        const trackedAlbumIds = new Set([...acq.albumMeta.keys(), ...acq.albumTracks.keys()]);
+        for (const albumId of trackedAlbumIds) {
+          const trackedIds = acq.albumTracks.get(albumId);
+          if (Array.isArray(trackedIds) && trackedIds.length > 0) {
+            if (!trackedIds.some(tid => matchedIds.has(tid))) continue;
+            matchedIds.add(albumId);
+            const trackEntries = [];
+            for (const tid of trackedIds) {
+              const e = acq.phases.get(tid);
+              if (e) {
+                trackEntries.push(e);
+              } else if (acq.landed.has(tid)) {
+                trackEntries.push({
+                  phase: 'done',
+                  progress: 100,
+                  error: '',
+                  libraryId: acq.landed.get(tid),
+                  kind: 'download',
+                });
+              }
+            }
+            const agg = aggregateAlbumEntries(trackEntries, trackedIds.length);
+            if (agg) {
+              const meta = acq.albumMeta.get(albumId);
+              if (meta) {
+                if (!agg.album) agg.album = meta.name;
+                if (!agg.artist) agg.artist = meta.artist;
+              }
+              if (applyMappedAcquisition(albumId, agg, now)) {
+                anyNewlyDone = true;
+              }
+            }
+            continue;
+          }
+          const meta = acq.albumMeta.get(albumId);
+          if (!meta) continue;
+          const albumMatched = [];
+          for (const item of mappedRows) {
+            if (item.rowId === albumId || sameAlbumKey(item.row.album, item.row.artist, meta)) {
+              albumMatched.push(item.mapped);
+            }
+          }
+          if (albumMatched.length > 0) {
+            matchedIds.add(albumId);
+            const agg = aggregateAlbumEntries(albumMatched);
+            if (agg) {
+              if (!agg.album) agg.album = meta.name;
+              if (!agg.artist) agg.artist = meta.artist;
+              if (applyMappedAcquisition(albumId, agg, now)) {
+                anyNewlyDone = true;
               }
             }
           }
@@ -1128,39 +1372,86 @@
 
         syncAcquisitionControls();
 
-        if (playingTrackLanded && typeof renderPlayerChrome === 'function' && typeof engine !== 'undefined') {
-          ui.lastRatingSig = '';
-          renderPlayerChrome(engine.getSnapshot());
+        if (playingTrackLanded) {
+          if (typeof renderPlayerChrome === 'function' && typeof engine !== 'undefined') {
+            ui.lastRatingSig = '';
+            renderPlayerChrome(engine.getSnapshot());
+          }
+          const bd = $('modal-backdrop');
+          const modalOpen = Boolean(bd && !bd.hidden && !bd.classList?.contains('is-closing'));
+          const isSignalModal = Boolean($('sp-add-library') || $('modal-title')?.textContent === 'Audio Signal Path');
+          if (modalOpen && isSignalModal && typeof openSignalPathModal === 'function') {
+            openSignalPathModal();
+          }
         }
       } catch {
-      } finally {
-        acq.inFlightPoll = false;
-        if (hasInFlightAcquisitions() && !doc.hidden && client.isSignedIn()) {
-          scheduleAcquisitionPoll();
-        } else {
+        if (gen !== acq.gen) return;
+        acq.consecutiveErrors += 1;
+        const now = Date.now();
+        const hitLimit = acq.consecutiveErrors >= ACQ_MAX_CONSECUTIVE_ERRORS;
+        let mutated = false;
+        for (const [id, entry] of [...acq.phases.entries()]) {
+          if (!isInFlightPhase(entry.phase)) continue;
+          const refTime = entry.lastSeenAt || entry.askedAt || 0;
+          const isStaleOptimistic = entry.lastSeenAt === 0 && refTime > 0 && (now - refTime) > ACQ_MISSING_GRACE_MS;
+          if (hitLimit || isStaleOptimistic) {
+            acq.phases.set(id, {
+              ...entry,
+              phase: 'failed',
+              progress: null,
+              error: 'Could not check download status',
+            });
+            mutated = true;
+          }
+        }
+        if (mutated) {
+          pruneAcqMaps();
+          syncAcquisitionControls();
+        }
+        if (hitLimit) {
+          abortedByErrorLimit = true;
           stopAcquisitionPoll();
+        }
+      } finally {
+        if (gen === acq.gen) {
+          acq.inFlightPoll = false;
+          if (!abortedByErrorLimit && hasInFlightAcquisitions() && !doc.hidden && client.isSignedIn()) {
+            scheduleAcquisitionPoll();
+          } else {
+            stopAcquisitionPoll();
+          }
         }
       }
     }
 
-    function resumeAcquisitions() {
-      return pollAcquisitions({ isResume: true }).catch(() => {});
+    async function resumeAcquisitions() {
+      const gen = acq.gen;
+      try {
+        await pollAcquisitions({ isResume: true });
+      } catch {}
+      if (gen !== acq.gen) return;
     }
 
     async function requestAddSong(songId, title = '') {
       const id = String(songId || '');
       if (!id) return;
+      if (acq.landed.has(id)) {
+        toast('In your library');
+        return;
+      }
       const existing = acq.phases.get(id);
       if (existing && (isInFlightPhase(existing.phase) || existing.phase === 'done')) {
         toast(phaseLabel(existing));
         return;
       }
+      const gen = acq.gen;
+      acq.consecutiveErrors = 0;
       acq.phases.set(id, {
         phase: 'waiting',
         progress: null,
         error: '',
         libraryId: '',
-        kind: 'song',
+        kind: 'download',
         album: '',
         artist: '',
         askedAt: Date.now(),
@@ -1170,21 +1461,93 @@
       syncAcquisitionControls();
       try {
         await client.star({ id });
+        if (gen !== acq.gen) return;
         toast('Adding to your library');
         scheduleAcquisitionPoll();
       } catch (err) {
+        if (gen !== acq.gen) return;
         const msg = err?.message || 'Request failed';
         acq.phases.set(id, {
           phase: 'failed',
           progress: null,
           error: msg,
           libraryId: '',
-          kind: 'song',
+          kind: 'download',
           album: '',
           artist: '',
           askedAt: Date.now(),
           lastSeenAt: 0,
         });
+        pruneAcqMaps();
+        syncAcquisitionControls();
+        toast(msg, 'error');
+      }
+    }
+
+    async function requestAddTracksForAlbum(albumId, trackIds, albumName = '', albumArtist = '') {
+      const id = String(albumId || '');
+      const ids = Array.isArray(trackIds)
+        ? [...new Set(trackIds.map(t => String(t || '').trim()).filter(Boolean))]
+        : [];
+      if (!id || !ids.length) return;
+      const existing = findAlbumAcquisition(id, albumName, albumArtist, ids);
+      if (existing && (isInFlightPhase(existing.phase) || existing.phase === 'done')) {
+        toast(phaseLabel(existing));
+        return;
+      }
+      const pendingIds = ids.filter(tid => {
+        if (acq.landed.has(tid)) return false;
+        const e = acq.phases.get(tid);
+        return !e || (!isInFlightPhase(e.phase) && e.phase !== 'done');
+      });
+      if (!pendingIds.length) {
+        syncAcquisitionControls();
+        return;
+      }
+      const gen = acq.gen;
+      const now = Date.now();
+      acq.consecutiveErrors = 0;
+      acq.albumTracks.set(id, ids);
+      if (albumName || albumArtist) {
+        acq.albumMeta.set(id, { name: String(albumName || ''), artist: String(albumArtist || '') });
+      }
+      for (const tid of pendingIds) {
+        acq.phases.set(tid, {
+          phase: 'waiting',
+          progress: null,
+          error: '',
+          libraryId: '',
+          kind: 'download',
+          album: String(albumName || ''),
+          artist: String(albumArtist || ''),
+          askedAt: now,
+          lastSeenAt: 0,
+        });
+      }
+      pruneAcqMaps();
+      syncAcquisitionControls();
+      try {
+        await client.star({ id: pendingIds });
+        if (gen !== acq.gen) return;
+        toast('Adding to your library');
+        scheduleAcquisitionPoll();
+      } catch (err) {
+        if (gen !== acq.gen) return;
+        const msg = err?.message || 'Request failed';
+        const errAt = Date.now();
+        for (const tid of pendingIds) {
+          acq.phases.set(tid, {
+            phase: 'failed',
+            progress: null,
+            error: msg,
+            libraryId: '',
+            kind: 'download',
+            album: String(albumName || ''),
+            artist: String(albumArtist || ''),
+            askedAt: errAt,
+            lastSeenAt: 0,
+          });
+        }
         pruneAcqMaps();
         syncAcquisitionControls();
         toast(msg, 'error');
@@ -1199,6 +1562,31 @@
         toast(phaseLabel(existing));
         return;
       }
+      const gen = acq.gen;
+      if (!isExternalItem({ id }) && typeof client.getAlbum === 'function') {
+        try {
+          const detail = await client.getAlbum(id);
+          if (gen !== acq.gen) return;
+          const missingIds = (detail?.song || []).filter(isExternalLive).map(s => String(s.id || '')).filter(Boolean);
+          if (missingIds.length > 0) {
+            return requestAddTracksForAlbum(
+              id,
+              missingIds,
+              albumName || detail?.name || detail?.title || '',
+              albumArtist || detail?.artist || '',
+            );
+          }
+          if (detail && !isExternalLive(detail)) {
+            toast('In your library');
+            return;
+          }
+        } catch (err) {
+          if (gen !== acq.gen) return;
+          toast(err?.message || 'Request failed', 'error');
+          return;
+        }
+      }
+      acq.consecutiveErrors = 0;
       if (albumName || albumArtist) {
         acq.albumMeta.set(id, { name: String(albumName || ''), artist: String(albumArtist || '') });
       }
@@ -1217,9 +1605,11 @@
       syncAcquisitionControls();
       try {
         await client.star({ albumId: id });
+        if (gen !== acq.gen) return;
         toast('Adding to your library');
         scheduleAcquisitionPoll();
       } catch (err) {
+        if (gen !== acq.gen) return;
         const msg = err?.message || 'Request failed';
         acq.phases.set(id, {
           phase: 'failed',
@@ -2555,9 +2945,10 @@
         ? ` is-${songPhase}${isInFlightPhase(songPhase) ? ' is-busy' : ''}`
         : '';
       const songAddSig = `row:${songPhase}:${songAcq?.progress ?? ''}:${songAcq?.error ?? ''}`;
+      const starTargetId = resolveLandedSongId(song.id);
       const primaryActionBtn = isExtSong
         ? `<button type="button" class="icon-btn-sm add-lib-btn${songAddCls}" data-add-library-song="${esc(song.id)}" data-song-title="${esc(song.title || '')}" data-render-sig="${esc(songAddSig)}" aria-label="${esc(songAddTitle)}" title="${esc(songAddTitle)}">${renderAddButtonInner(songAcq, 16)}</button>`
-        : `<button type="button" class="icon-btn-sm${loved ? ' is-active' : ''}" data-toggle-star="${esc(song.id)}" aria-pressed="${loved}" aria-label="Love track" title="Love">
+        : `<button type="button" class="icon-btn-sm${loved ? ' is-active' : ''}" data-toggle-star="${esc(starTargetId)}" aria-pressed="${loved}" aria-label="Love track" title="Love">
               <svg class="ic"><use href="#${loved ? 'pi-heart-fill' : 'pi-heart'}"/></svg>
             </button>`;
       return `
@@ -2574,7 +2965,7 @@
             <div class="star-rating">${renderStarButtons(song.id, song.userRating)}</div>
             ${primaryActionBtn}
             <button type="button" class="icon-btn-sm" data-add-to-pl="${esc(song.id)}" aria-label="Add to playlist" title="Add to playlist">
-              <svg class="ic"><use href="#pi-plus"/></svg>
+              <svg class="ic"><use href="#pi-playlist-add"/></svg>
             </button>
             <button type="button" class="icon-btn-sm" data-play-next="${idx}" aria-label="Play next" title="Play next">
               <svg class="ic"><use href="#pi-queue"/></svg>
@@ -4493,16 +4884,35 @@
         const eyebrow = [album.genre, album.year ? String(album.year) : ''].filter(Boolean).join(' · ') || 'Album';
         const detailAlbumName = album.name || album.title || '';
         const detailAlbumArtist = album.artist || '';
-        const albumShowAdd = albumNeedsLibraryAdd(album) || songs.some(isExternalLive);
-        const albumAddEntry = albumShowAdd ? findAlbumAcquisition(album.id, detailAlbumName, detailAlbumArtist) : null;
+        const missingExternalSongs = songs.filter(isExternalLive);
+        const albumIsExternal = isExternalLive(album);
+        const isPartialLocalAlbum = !albumIsExternal && missingExternalSongs.length > 0;
+        const missingTrackIds = isPartialLocalAlbum
+          ? missingExternalSongs.map(s => String(s.id || '')).filter(Boolean)
+          : [];
+        const existingTrackedIds = !albumIsExternal ? (acq.albumTracks.get(String(album.id || '')) || []) : [];
+        const activeMissingIds = missingTrackIds.length > 0 ? missingTrackIds : existingTrackedIds;
+        const albumShowAdd = albumIsExternal || activeMissingIds.length > 0 || albumNeedsLibraryAdd(album);
+        const defaultDetailLabel = isPartialLocalAlbum
+          ? (missingTrackIds.length === 1 ? 'Add missing song' : `Add ${missingTrackIds.length} missing songs`)
+          : 'Add to library';
+        const albumAddEntry = albumShowAdd
+          ? findAlbumAcquisition(album.id, detailAlbumName, detailAlbumArtist, activeMissingIds)
+          : null;
         const albumAddPhase = albumAddEntry?.phase || 'none';
-        const albumAddTitle = phaseLabel(albumAddEntry);
+        const albumAddTitle = albumAddPhase === 'none' ? defaultDetailLabel : phaseLabel(albumAddEntry);
         const albumAddCls = albumAddPhase !== 'none'
           ? ` is-${albumAddPhase}${isInFlightPhase(albumAddPhase) ? ' is-busy' : ''}`
           : '';
-        const albumAddSig = `detail:${albumAddPhase}:${albumAddEntry?.progress ?? ''}:${albumAddEntry?.error ?? ''}`;
+        const missingAttr = activeMissingIds.length > 0
+          ? ` data-add-library-missing-tracks="${esc(activeMissingIds.join(','))}"`
+          : '';
+        const defaultLabelAttr = defaultDetailLabel !== 'Add to library'
+          ? ` data-default-label="${esc(defaultDetailLabel)}"`
+          : '';
+        const albumAddSig = `detail:${albumAddPhase}:${albumAddEntry?.progress ?? ''}:${albumAddEntry?.error ?? ''}:${defaultDetailLabel}`;
         const detailAddAlbumBtn = albumShowAdd
-          ? `<button type="button" class="btn detail-add-btn${albumAddCls}" id="btn-detail-add-album" data-add-library-album="${esc(album.id)}" data-album-name="${esc(detailAlbumName)}" data-album-artist="${esc(detailAlbumArtist)}" data-render-sig="${esc(albumAddSig)}" aria-label="${esc(albumAddTitle)}" title="${esc(albumAddTitle)}">${renderDetailAddAlbumContent(albumAddEntry)}</button>`
+          ? `<button type="button" class="btn detail-add-btn${albumAddCls}" id="btn-detail-add-album" data-add-library-album="${esc(album.id)}"${missingAttr}${defaultLabelAttr} data-album-name="${esc(detailAlbumName)}" data-album-artist="${esc(detailAlbumArtist)}" data-render-sig="${esc(albumAddSig)}" aria-label="${esc(albumAddTitle)}" title="${esc(albumAddTitle)}">${renderDetailAddAlbumContent(albumAddEntry, defaultDetailLabel)}</button>`
           : '';
         $('main-stage').innerHTML = `
           <div class="detail-hero-bg" aria-hidden="true"></div>
@@ -5253,7 +5663,11 @@
     }
 
     function openAddToPlaylistModal(songId) {
-      // A smart playlist fills itself from its rules, so songs can't be added to it by hand
+      const resolveId = id => (typeof acq !== 'undefined' && acq?.landed?.get(String(id || ''))) || id;
+      const targetIds = Array.isArray(songId)
+        ? songId.map(resolveId)
+        : resolveId(songId);
+      const initialIds = Array.isArray(targetIds) ? targetIds : [targetIds];
       const opts = ui.playlists.filter(pl => pl.octoSmart !== true).map(pl => `
         <button type="button" class="modal-option" data-pick-pl="${esc(pl.id)}">
           <span>${esc(pl.name)}</span>
@@ -5268,7 +5682,7 @@
           const btn = ev.target.closest('[data-pick-pl]');
           if (btn) {
             try {
-              await client.updatePlaylist(btn.dataset.pickPl, { songIdToAdd: songId });
+              await client.updatePlaylist(btn.dataset.pickPl, { songIdToAdd: targetIds });
               viewCache.playlists = null;
               closeModal();
               toast('Added to playlist.');
@@ -5278,7 +5692,7 @@
             }
           }
           if (ev.target.closest('#modal-new-pl-with-song')) {
-            openCreatePlaylistModal([songId]);
+            openCreatePlaylistModal(initialIds);
           }
         });
       });
@@ -5369,7 +5783,26 @@
 
     function openSignalPathModal() {
       const snap = engine.getSnapshot();
-      const sp = snap.signalPath || engine.getSignalPath();
+      const spTrack = snap.track || null;
+      const spTrackId = String(spTrack?.id || '');
+      const spLanded = Boolean(spTrack && (acq.landed.has(spTrackId) || acq.phases.get(spTrackId)?.phase === 'done'));
+      let sp = null;
+      if (spTrack && root.OctoPlayerDsp?.buildSignalPath) {
+        sp = root.OctoPlayerDsp.buildSignalPath({
+          track: spTrack,
+          streamSpec: snap.streamSpec,
+          quality: snap.quality || client.getQuality(),
+          dspActive: Boolean(snap.dspActive),
+          replayGain: snap.replayGain || null,
+          userPrefs: prefs?.getUser?.() || {},
+          outputSampleRate: snap.outputSampleRate || 0,
+          outputLabel: snap.outputLabel || 'System Default',
+          albumGaplessBypassed: Boolean(snap.albumGaplessBypassed),
+          landed: spLanded,
+        });
+      } else {
+        sp = (typeof engine.getSignalPath === 'function' ? engine.getSignalPath({ landed: spLanded }) : null) || snap.signalPath;
+      }
       const u = prefs?.getUser?.() || {};
       const currentQ = client.getQuality().key;
       const capKbps = Number(ui.userProfile?.maxBitRate || 0);
@@ -5401,12 +5834,11 @@
         <button type="button" class="pill${q.key === currentQ ? ' active' : ''}" data-sp-quality="${esc(q.key)}">${esc(q.shortLabel)}</button>
       `).join('');
 
-      const spTrack = snap.track || null;
-      const spTrackId = String(spTrack?.id || '');
-      const spShowAdd = Boolean(spTrack && (isExternalLive(spTrack) || (isExternalItem(spTrack) && acq.phases.get(spTrackId)?.phase === 'done')));
+      const spShowAdd = Boolean(spTrack && (isExternalLive(spTrack) || (isExternalItem(spTrack) && spLanded)));
       let spAddHtml = '';
       if (spShowAdd) {
-        const spEntry = acq.phases.get(spTrackId) || null;
+        const spEntry = acq.phases.get(spTrackId)
+          || (acq.landed.has(spTrackId) ? { phase: 'done', progress: 100, error: '', libraryId: acq.landed.get(spTrackId) } : null);
         const spPhase = spEntry?.phase || 'none';
         const spLabel = phaseLabel(spEntry);
         const spCls = spPhase !== 'none'
@@ -6210,36 +6642,41 @@
     // ── Star & Rating Mutations ───────────────────────────────────────
     async function toggleStarSong(songId, currentlyStarred) {
       try {
-        const targetId = (typeof acq !== 'undefined' && acq?.landed?.get(String(songId))) || songId;
+        const targetId = resolveLandedSongId(songId);
+        const matchIds = relatedTrackIds(songId);
         if (currentlyStarred) await client.unstar({ id: targetId });
         else await client.star({ id: targetId });
         const nextVal = !currentlyStarred;
         const nextStamp = nextVal ? new Date().toISOString() : undefined;
-        engine.updateTrackMetadata(songId, { starred: nextStamp });
+        for (const id of matchIds) {
+          engine.updateTrackMetadata(id, { starred: nextStamp });
+        }
         for (const s of ui.detailSongs) {
-          if (s.id === songId) s.starred = nextStamp;
+          if (matchIds.has(s.id)) s.starred = nextStamp;
         }
         if (typeof viewCache !== 'undefined' && viewCache) {
           if (viewCache.songs?.songs) {
             for (const s of viewCache.songs.songs) {
-              if (s.id === songId) s.starred = nextStamp;
+              if (matchIds.has(s.id)) s.starred = nextStamp;
             }
           }
           if (viewCache.songsInFlight?.songs) {
             for (const s of viewCache.songsInFlight.songs) {
-              if (s.id === songId) s.starred = nextStamp;
+              if (matchIds.has(s.id)) s.starred = nextStamp;
             }
           }
           viewCache.favorites = null;
           viewCache.albums.delete('starred');
         }
-        doc.querySelectorAll(`[data-toggle-star="${CSS.escape(songId)}"]`).forEach(btn => {
-          btn.setAttribute('aria-pressed', String(nextVal));
-          btn.classList.toggle('is-active', nextVal);
-          btn.innerHTML = `<svg class="ic"><use href="#${nextVal ? 'pi-heart-fill' : 'pi-heart'}"/></svg>`;
-          if (nextVal) triggerPop(btn);
-        });
-        if (nextVal && engine.getSnapshot().track?.id === songId) {
+        for (const id of matchIds) {
+          doc.querySelectorAll(`[data-toggle-star="${CSS.escape(id)}"]`).forEach(btn => {
+            btn.setAttribute('aria-pressed', String(nextVal));
+            btn.classList.toggle('is-active', nextVal);
+            btn.innerHTML = `<svg class="ic"><use href="#${nextVal ? 'pi-heart-fill' : 'pi-heart'}"/></svg>`;
+            if (nextVal) triggerPop(btn);
+          });
+        }
+        if (nextVal && matchIds.has(engine.getSnapshot().track?.id)) {
           triggerPop($('dock-heart'));
           triggerPop($('imm-heart'));
         }
@@ -6250,29 +6687,35 @@
 
     async function rateSong(songId, rating) {
       try {
-        const current = ui.detailSongs.find(s => s.id === songId)?.userRating
-          || (engine.getSnapshot().track?.id === songId ? engine.getSnapshot().track.userRating : 0);
+        const targetId = resolveLandedSongId(songId);
+        const matchIds = relatedTrackIds(songId);
+        const current = ui.detailSongs.find(s => matchIds.has(s.id))?.userRating
+          || (matchIds.has(engine.getSnapshot().track?.id) ? engine.getSnapshot().track.userRating : 0);
         const next = Number(current) === rating ? 0 : rating;
-        await client.setRating(songId, next);
-        engine.updateTrackMetadata(songId, { userRating: next });
+        await client.setRating(targetId, next);
+        for (const id of matchIds) {
+          engine.updateTrackMetadata(id, { userRating: next });
+        }
         for (const s of ui.detailSongs) {
-          if (s.id === songId) s.userRating = next;
+          if (matchIds.has(s.id)) s.userRating = next;
         }
         if (typeof viewCache !== 'undefined' && viewCache) {
           if (viewCache.songs?.songs) {
             for (const s of viewCache.songs.songs) {
-              if (s.id === songId) s.userRating = next;
+              if (matchIds.has(s.id)) s.userRating = next;
             }
           }
           if (viewCache.songsInFlight?.songs) {
             for (const s of viewCache.songsInFlight.songs) {
-              if (s.id === songId) s.userRating = next;
+              if (matchIds.has(s.id)) s.userRating = next;
             }
           }
         }
-        doc.querySelectorAll(`.track-row[data-song-id="${CSS.escape(songId)}"] .star-rating`).forEach(box => {
-          box.innerHTML = renderStarButtons(songId, next);
-        });
+        for (const id of matchIds) {
+          doc.querySelectorAll(`.track-row[data-song-id="${CSS.escape(id)}"] .star-rating`).forEach(box => {
+            box.innerHTML = renderStarButtons(id, next);
+          });
+        }
       } catch (err) {
         toast(err.message, 'error');
       }
@@ -6789,11 +7232,22 @@
       const addAlbumBtn = ev.target.closest('[data-add-library-album]');
       if (addAlbumBtn) {
         ev.stopPropagation();
-        requestAddAlbum(
-          addAlbumBtn.dataset.addLibraryAlbum,
-          addAlbumBtn.dataset.albumName || '',
-          addAlbumBtn.dataset.albumArtist || '',
-        );
+        const rawMissing = String(addAlbumBtn.dataset.addLibraryMissingTracks || '').trim();
+        if (rawMissing) {
+          const missingIds = rawMissing.split(',').map(s => s.trim()).filter(Boolean);
+          requestAddTracksForAlbum(
+            addAlbumBtn.dataset.addLibraryAlbum,
+            missingIds,
+            addAlbumBtn.dataset.albumName || '',
+            addAlbumBtn.dataset.albumArtist || '',
+          );
+        } else {
+          requestAddAlbum(
+            addAlbumBtn.dataset.addLibraryAlbum,
+            addAlbumBtn.dataset.albumName || '',
+            addAlbumBtn.dataset.albumArtist || '',
+          );
+        }
         return;
       }
       const playAlbum = ev.target.closest('[data-play-album]');
@@ -7418,12 +7872,14 @@
     mapAcquisitionRow,
     phaseLabel,
     sameAlbumKey,
+    aggregateAlbumEntries,
     renderAddButtonInner,
     renderDetailAddAlbumContent,
     parseRouteHash,
     artLightFromPixels,
     applyNowPlayingLight,
     clearNowPlayingLight,
+    applyPageLight,
     DEFAULT_ART_FALLBACK,
     PLAYLIST_ART_FALLBACK,
     buildArtHtml,

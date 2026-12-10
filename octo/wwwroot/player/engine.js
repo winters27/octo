@@ -342,7 +342,7 @@
       return Math.max(0, Math.ceil((state.sleepEndsAt - Date.now()) / 1000));
     }
 
-    function getSignalPath() {
+    function getSignalPath(opts = {}) {
       if (!root.OctoPlayerDsp?.buildSignalPath) return null;
       return root.OctoPlayerDsp.buildSignalPath({
         track: currentTrack(),
@@ -354,6 +354,7 @@
         outputSampleRate: state.outputSampleRate,
         outputLabel: state.outputLabel,
         albumGaplessBypassed: state.albumGaplessBypassed,
+        landed: Boolean(opts?.landed),
       });
     }
 
@@ -380,7 +381,9 @@
         replayGain: state.replayGain,
         sleepMode: state.sleepMode,
         sleepRemainingSec: sleepRemainingSec(),
+        outputSampleRate: state.outputSampleRate,
         outputLabel: state.outputLabel,
+        albumGaplessBypassed: state.albumGaplessBypassed,
         signalPath: getSignalPath(),
       };
     }

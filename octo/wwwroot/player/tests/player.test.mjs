@@ -1534,10 +1534,24 @@ test('OctoWash WebGL optical ribbon handles native sizing, idle-static 0 FPS, 15
   ctl.clearCover();
   assert.equal(ctl.getState().hasCover, false);
 
-  emitMap(winListeners, 'pagehide');
+  const drawsBeforeBfcache = drawCalls;
+  emitMap(winListeners, 'pagehide', { persisted: true });
+  assert.equal(ctl.getState().destroyed, false);
+  assert.equal(ctl.isWebGlActive(), true);
+  assert.equal(ctl.isRunning(), false);
+  assert.equal(lostExtCalls, 0);
+
+  emitMap(winListeners, 'pageshow', { persisted: true });
+  assert.equal(ctl.getState().destroyed, false);
+  assert.equal(ctl.isWebGlActive(), true);
+  assert.equal(ctl.isRunning(), true);
+  assert.equal(drawCalls, drawsBeforeBfcache + 1);
+
+  emitMap(winListeners, 'pagehide', { persisted: false });
   assert.equal(ctl.getState().destroyed, true);
   assert.equal(ctl.isRunning(), false);
   assert.equal(winListeners.get('resize')?.size || 0, 0);
+  assert.equal(winListeners.get('pageshow')?.size || 0, 0);
   assert.equal(lostExtCalls, 1);
 });
 
@@ -1638,16 +1652,30 @@ test('OctoWash highp pixel-locked grain, initial muted prefs, clearNowPlayingLig
     constructor() {
       this.crossOrigin = '';
       this.onload = null;
+      this.onerror = null;
       pendingImg = this;
     }
     set src(v) { this._src = v; }
     get src() { return this._src; }
   }
   const styleProps = new Map();
+  const ambientArtClasses = new Set();
   let washSetCount = 0;
   let washClearCount = 0;
   const lightDoc = {
     defaultView: { Image: FakeLightImage },
+    getElementById(id) {
+      if (id === 'ambient-art') {
+        return {
+          classList: {
+            add(c) { ambientArtClasses.add(c); },
+            remove(c) { ambientArtClasses.delete(c); },
+            contains(c) { return ambientArtClasses.has(c); },
+          },
+        };
+      }
+      return null;
+    },
     documentElement: {
       style: {
         setProperty(k, v) { styleProps.set(k, v); },
@@ -1674,6 +1702,36 @@ test('OctoWash highp pixel-locked grain, initial muted prefs, clearNowPlayingLig
   staleImg.onload();
   assert.equal(washSetCount, 0);
   assert.equal(styleProps.size, 0);
+
+  ambientArtClasses.add('has-art');
+  App.applyNowPlayingLight(lightDoc, '/rest/getCoverArt?id=good', lightWash);
+  pendingImg.onload();
+  assert.equal(washSetCount, 1);
+  assert.equal(styleProps.has('--np-light'), true);
+  assert.equal(ambientArtClasses.has('has-art'), true);
+
+  App.applyNowPlayingLight(lightDoc, '/rest/getCoverArt?id=missing-404', lightWash);
+  const brokenImg = pendingImg;
+  brokenImg.onerror();
+  assert.equal(ambientArtClasses.has('has-art'), false);
+  assert.equal(washClearCount, 2);
+  assert.equal(styleProps.has('--np-light'), false);
+
+  ambientArtClasses.add('has-art');
+  App.applyNowPlayingLight(lightDoc, '/rest/getCoverArt?id=slow-404', lightWash);
+  const staleErrImg = pendingImg;
+  App.applyNowPlayingLight(lightDoc, '/rest/getCoverArt?id=next-ok', lightWash);
+  const nextOkImg = pendingImg;
+  nextOkImg.onload();
+  staleErrImg.onerror();
+  assert.equal(ambientArtClasses.has('has-art'), true);
+  assert.equal(washClearCount, 2);
+  assert.equal(styleProps.has('--np-light'), true);
+
+  App.applyPageLight(lightDoc, '/rest/getCoverArt?id=album-404');
+  const page404Img = pendingImg;
+  page404Img.onerror();
+  assert.equal(styleProps.get('--pg-light'), '196 204 208');
 });
 
 test('Desktop shell visual polish, sidebar playlists reachability, filter-menu Escape isolation, dock narrow collapse, and mobile 360px row layout', () => {
@@ -1818,10 +1876,35 @@ test('dsp.buildSignalPath reports honest Octo Zero-Wait Stream and Online stream
     dspActive: false,
   });
   assert.equal(extDirect.isExternal, true);
+  assert.equal(extDirect.landed, false);
   assert.equal(extDirect.nodes[0].detail, 'M4A · 128 kbps · Online stream');
   assert.equal(extDirect.nodes[1].title, 'Octo Zero-Wait Stream');
   assert.equal(extDirect.nodes[1].detail, 'Streamed live through Octo; add to your library to keep a permanent copy');
   assert.doesNotMatch(extDirect.nodes[1].detail, /from your Octo library/i);
+
+  const extLanded = Dsp.buildSignalPath({
+    track: { id: 'ext-yt-1', title: 'Midnight', suffix: 'm4a', bitRate: 128, isExternal: true },
+    streamSpec: { isTranscoded: false, format: 'raw' },
+    quality: { key: 'original', shortLabel: 'Original' },
+    dspActive: false,
+    landed: true,
+  });
+  assert.equal(extLanded.isExternal, true);
+  assert.equal(extLanded.landed, true);
+  assert.equal(extLanded.nodes[0].detail, 'M4A · 128 kbps · Online stream · Saved to library');
+  assert.equal(extLanded.nodes[1].title, 'Octo Zero-Wait Stream');
+  assert.equal(extLanded.nodes[1].detail, 'Streamed live through Octo; saved to your library (future plays use your local copy)');
+  assert.doesNotMatch(extLanded.nodes[1].detail, /add to your library to keep a permanent copy/i);
+
+  const extLandedTranscoded = Dsp.buildSignalPath({
+    track: { id: 'ext-2', title: 'Transcoded Online', suffix: 'opus', bitRate: 160, isExternal: true, landedInLibrary: true },
+    streamSpec: { isTranscoded: true, format: 'mp3', label: 'MP3 192k', maxBitRate: 192 },
+    quality: { key: 'mp3-192', shortLabel: 'MP3 192k' },
+    dspActive: false,
+  });
+  assert.equal(extLandedTranscoded.landed, true);
+  assert.match(extLandedTranscoded.nodes[0].detail, /Online stream · Saved to library/);
+  assert.match(extLandedTranscoded.nodes[1].detail, /saved to your library/i);
 
   const extBare = Dsp.buildSignalPath({
     track: { id: 'EXT-99', title: 'Bare Stream' },
@@ -1855,13 +1938,14 @@ test('dsp.buildSignalPath reports honest Octo Zero-Wait Stream and Online stream
 
   const idleSp = Dsp.buildSignalPath({});
   assert.equal(idleSp.isExternal, false);
+  assert.equal(idleSp.landed, false);
 });
 
 test('OctoSubsonic client fetches getAcquisitions rows cleanly', async () => {
   const urls = [];
   const sampleRows = [
-    { id: 'ext-s1', state: 'downloading', progress: 58, kind: 'song' },
-    { id: 'ext-alb-2', state: 'done', libraryId: 'lib-alb-2', kind: 'album', album: 'Solar Drift', artist: 'Kestrel' },
+    { id: 'ext-s1', state: 'downloading', progress: 0.58, kind: 'download', album: 'Solar Drift', artist: 'Kestrel' },
+    { id: 'ext-alb-2', state: 'done', progress: 1.0, libraryId: 'lib-alb-2', kind: 'album', album: 'Solar Drift', artist: 'Kestrel' },
   ];
   const client = Sub.createClient({
     fetchImpl: async url => {
@@ -1889,7 +1973,8 @@ test('OctoSubsonic client fetches getAcquisitions rows cleanly', async () => {
   const rows = await client.getAcquisitions();
   assert.equal(rows.length, 2);
   assert.equal(rows[0].id, 'ext-s1');
-  assert.equal(rows[0].progress, 58);
+  assert.equal(rows[0].progress, 0.58);
+  assert.equal(rows[0].kind, 'download');
   assert.equal(rows[1].libraryId, 'lib-alb-2');
   assert.ok(urls.some(u => u.includes('/rest/getAcquisitions?')));
 
@@ -1919,14 +2004,17 @@ test('Acquisition helpers classify external items, map all 7 server states, form
   assert.equal(App.isExternalItem({ id: 'ext-track-2', isExternal: true }, landed), true);
 
   const cases = [
-    [{ id: 'e1', state: 'queued' }, 'waiting', 'Waiting its turn'],
-    [{ id: 'e2', state: 'searching' }, 'searching', 'Searching for a source'],
-    [{ id: 'e3', state: 'downloading', progress: 42 }, 'downloading', 'Downloading 42%'],
-    [{ id: 'e4', state: 'downloading', progress: null }, 'downloading', 'Downloading'],
-    [{ id: 'e5', state: 'verifying' }, 'checking', 'Checking it is the right song'],
-    [{ id: 'e6', state: 'importing' }, 'adding', 'Adding to your library'],
-    [{ id: 'e7', state: 'done', libraryId: 'lib-77' }, 'done', 'In your library'],
-    [{ id: 'e8', state: 'failed', error: 'No peers online' }, 'failed', 'Could not add it: No peers online. Click to try again.'],
+    [{ id: 'e1', state: 'queued', kind: 'download' }, 'waiting', 'Waiting its turn'],
+    [{ id: 'e2', state: 'searching', kind: 'download' }, 'searching', 'Searching for a source'],
+    [{ id: 'e3', state: 'downloading', progress: 0.42, kind: 'download' }, 'downloading', 'Downloading 42%'],
+    [{ id: 'e3b', state: 'downloading', progress: 0.99, kind: 'download' }, 'downloading', 'Downloading 99%'],
+    [{ id: 'e3c', state: 'downloading', progress: 1.0, kind: 'download' }, 'downloading', 'Downloading 100%'],
+    [{ id: 'e3d', state: 'downloading', progress: 0, kind: 'download' }, 'downloading', 'Downloading 0%'],
+    [{ id: 'e4', state: 'downloading', progress: null, kind: 'download' }, 'downloading', 'Downloading'],
+    [{ id: 'e5', state: 'verifying', kind: 'download' }, 'checking', 'Checking it is the right song'],
+    [{ id: 'e6', state: 'importing', kind: 'download' }, 'adding', 'Adding to your library'],
+    [{ id: 'e7', state: 'done', progress: 1.0, libraryId: 'lib-77', kind: 'download' }, 'done', 'In your library'],
+    [{ id: 'e8', state: 'failed', error: 'No peers online', kind: 'download' }, 'failed', 'Could not add it: No peers online. Click to try again.'],
   ];
   for (const [row, expectedPhase, expectedLabel] of cases) {
     const mapped = App.mapAcquisitionRow(row);
@@ -1934,6 +2022,14 @@ test('Acquisition helpers classify external items, map all 7 server states, form
     assert.equal(mapped.phase, expectedPhase);
     assert.equal(App.phaseLabel(mapped), expectedLabel);
   }
+  const mapped42 = App.mapAcquisitionRow({ id: 'e3', state: 'downloading', progress: 0.42, kind: 'download' });
+  assert.equal(mapped42.progress, 42);
+  assert.equal(App.phaseLabel(mapped42), 'Downloading 42%');
+  assert.match(App.renderAddButtonInner(mapped42, 16), /stroke-dashoffset:58\.0/);
+  const mapped99 = App.mapAcquisitionRow({ id: 'e3b', state: 'downloading', progress: 0.99, kind: 'download' });
+  assert.equal(mapped99.progress, 99);
+  assert.equal(App.phaseLabel(mapped99), 'Downloading 99%');
+  assert.match(App.renderAddButtonInner(mapped99, 16), /stroke-dashoffset:1\.0/);
   assert.equal(App.mapAcquisitionRow({ id: 'e7', state: 'done', libraryId: 'lib-77' }).libraryId, 'lib-77');
   assert.equal(App.mapAcquisitionRow({ id: 'e9', state: 'unknown' }), null);
   assert.equal(App.mapAcquisitionRow({ id: 'e10', state: '' }), null);
@@ -1945,24 +2041,49 @@ test('Acquisition helpers classify external items, map all 7 server states, form
   assert.equal(App.sameAlbumKey('Solar Drift', 'Other', { name: 'Solar Drift', artist: 'Kestrel' }), false);
   assert.equal(App.sameAlbumKey('Solar Drift', '', { name: 'Solar Drift', artist: 'Kestrel' }), true);
 
+  const aggMixed = App.aggregateAlbumEntries([
+    { phase: 'done', progress: 100, kind: 'download', album: 'Solar Drift', artist: 'Kestrel' },
+    { phase: 'downloading', progress: 60, kind: 'download', album: 'Solar Drift', artist: 'Kestrel' },
+  ]);
+  assert.equal(aggMixed.phase, 'downloading');
+  assert.equal(aggMixed.progress, 80);
+  const aggPartialNotDone = App.aggregateAlbumEntries([{ phase: 'done', progress: 100, kind: 'download' }], 2);
+  assert.equal(aggPartialNotDone, null);
+  const aggAllDone = App.aggregateAlbumEntries([
+    { phase: 'done', progress: 100, kind: 'download', libraryId: 'lib-s1' },
+    { phase: 'done', progress: 100, kind: 'download', libraryId: 'lib-s2' },
+  ], 2);
+  assert.equal(aggAllDone.phase, 'done');
+  assert.equal(aggAllDone.libraryId, '');
+  const aggFailed = App.aggregateAlbumEntries([
+    { phase: 'done', progress: 100, kind: 'download' },
+    { phase: 'failed', progress: null, error: 'Source offline', kind: 'download' },
+  ], 2);
+  assert.equal(aggFailed.phase, 'failed');
+  assert.equal(aggFailed.error, 'Source offline');
+
   assert.match(App.renderAddButtonInner(null, 16), /#pi-plus/);
   assert.match(App.renderAddButtonInner({ phase: 'waiting' }, 16), /class="add-ring is-indeterminate"/);
   assert.match(App.renderAddButtonInner({ phase: 'searching' }, 16), /class="add-ring is-indeterminate"/);
   assert.match(App.renderAddButtonInner({ phase: 'checking' }, 16), /class="add-ring is-indeterminate"/);
   assert.match(App.renderAddButtonInner({ phase: 'adding' }, 16), /class="add-ring is-indeterminate"/);
   assert.match(App.renderAddButtonInner({ phase: 'downloading', progress: null }, 16), /class="add-ring is-indeterminate"/);
-  const detRing = App.renderAddButtonInner({ phase: 'downloading', progress: 58 }, 16);
+  const mapped58 = App.mapAcquisitionRow({ id: 'e58', state: 'downloading', progress: 0.58, kind: 'download' });
+  const detRing = App.renderAddButtonInner(mapped58, 16);
   assert.match(detRing, /class="add-ring"/);
   assert.doesNotMatch(detRing, /is-indeterminate/);
   assert.match(detRing, /stroke-dashoffset:42\.0/);
   assert.match(App.renderAddButtonInner({ phase: 'done' }, 16), /#pi-check/);
   assert.match(App.renderAddButtonInner({ phase: 'failed' }, 16), /#pi-alert/);
-  assert.match(App.renderDetailAddAlbumContent({ phase: 'downloading', progress: 58 }), /Downloading 58%/);
+  assert.match(App.renderDetailAddAlbumContent(mapped58), /Downloading 58%/);
   assert.match(App.renderDetailAddAlbumContent({ phase: 'done' }), /#pi-check[\s\S]*In your library/);
+  assert.match(App.renderDetailAddAlbumContent(null, 'Add 2 missing songs'), /Add 2 missing songs/);
 });
 
 test('Add-to-library controls wire all 4 UI surfaces, polling lifecycle, and Phosphor alert icon cleanly', () => {
   assert.match(indexHtml, /<symbol id="pi-alert" viewBox="0 0 256 256">/);
+  assert.match(indexHtml, /<symbol id="pi-playlist-add" viewBox="0 0 256 256">/);
+  assert.match(indexHtml, /id="imm-add-pl"[\s\S]*?<use href="#pi-playlist-add"\/>/);
   assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v3';/);
 
   assert.match(appSrc, /const MAX_ACQ_ENTRIES = 500;/);
@@ -1971,6 +2092,7 @@ test('Add-to-library controls wire all 4 UI surfaces, polling lifecycle, and Pho
   assert.match(appSrc, /class="album-card-add\$\{addCls\}" data-add-library-album="\$\{esc\(album\.id\)\}"/);
   assert.match(appSrc, /id="btn-detail-add-album" data-add-library-album="\$\{esc\(album\.id\)\}"/);
   assert.match(appSrc, /class="icon-btn-sm add-lib-btn\$\{songAddCls\}" data-add-library-song="\$\{esc\(song\.id\)\}"/);
+  assert.match(appSrc, /data-add-to-pl="\$\{esc\(song\.id\)\}"[\s\S]*?<use href="#pi-playlist-add"\/>/);
   assert.match(appSrc, /function syncTrackHeartOrAdd\(btn, track\)/);
   assert.match(appSrc, /syncTrackHeartOrAdd\(dockHeart, track\)/);
   assert.match(appSrc, /syncTrackHeartOrAdd\(\$\('imm-heart'\), track\)/);
@@ -1999,7 +2121,9 @@ test('Runtime surfaces render Add-to-library for external items, Heart for owned
   const acqBlock = sliceBlock(appSrc, '    const acq = {', '    function beginViewLoad()');
   const cardRowBlock = sliceBlock(appSrc, '    function albumCardHtml(album)', '    const LIBRARY_VIEWS =');
   const albumDetailBlock = sliceBlock(appSrc, '    async function showAlbumDetail(', '    async function showArtists(');
+  const addPlModalBlock = sliceBlock(appSrc, '    function openAddToPlaylistModal(', '    async function openShareModal(');
   const signalModalBlock = sliceBlock(appSrc, '    function openSignalPathModal()', '    function copyPlainText(');
+  const starRateBlock = sliceBlock(appSrc, '    async function toggleStarSong(', '    async function triggerQuickShuffle(');
   const helpersBlock = sliceBlock(appSrc, '  function esc(value)', '  function greetingForHour(');
   const acqPureBlock = sliceBlock(appSrc, '  const MAX_ACQ_ENTRIES = 500;', '  const NEUTRAL_LIGHT =');
 
@@ -2010,6 +2134,7 @@ test('Runtime surfaces render Add-to-library for external items, Heart for owned
     return {
       id,
       innerHTML: '',
+      textContent: '',
       title: '',
       hidden: false,
       dataset: {},
@@ -2030,16 +2155,42 @@ test('Runtime surfaces render Add-to-library for external items, Heart for owned
   const stageEl = makeEl('main-stage');
   const dockHeart = makeEl('dock-heart');
   const immHeart = makeEl('imm-heart');
+  const modalBackdrop = makeEl('modal-backdrop');
+  modalBackdrop.hidden = true;
+  const modalTitle = makeEl('modal-title');
+  const trackRowAddBtn = makeEl('');
+  trackRowAddBtn.dataset.addLibrarySong = 'ext-s1';
+  trackRowAddBtn.setAttribute('data-add-library-song', 'ext-s1');
+  trackRowAddBtn.classList.add('add-lib-btn');
+  const noLibRowBtn = makeEl('');
+  noLibRowBtn.dataset.addLibrarySong = 'ext-nolib';
+  noLibRowBtn.setAttribute('data-add-library-song', 'ext-nolib');
+  noLibRowBtn.classList.add('add-lib-btn');
+  const partialDetailBtn = makeEl('btn-detail-add-album');
+  partialDetailBtn.dataset.addLibraryAlbum = 'al-1';
+  partialDetailBtn.dataset.addLibraryMissingTracks = 'ext-m1,ext-m2';
+  partialDetailBtn.dataset.defaultLabel = 'Add 2 missing songs';
+  partialDetailBtn.dataset.albumName = 'Half Owned';
+  partialDetailBtn.dataset.albumArtist = 'Kestrel';
+
   const els = new Map([
     ['main-stage', stageEl],
     ['dock-heart', dockHeart],
     ['imm-heart', immHeart],
+    ['modal-backdrop', modalBackdrop],
+    ['modal-title', modalTitle],
   ]);
   const starCalls = [];
+  const ratingCalls = [];
+  const playlistUpdateCalls = [];
+  const createPlaylistCalls = [];
   const toasts = [];
+  const scheduledDelays = [];
   let modalHtml = '';
   let modalBody = null;
   let acqRows = [];
+  let acqError = null;
+  let acqPendingResolve = null;
   let chromeRefreshes = 0;
   let playingTrack = { id: 'ext-s1', title: 'Midnight Drift', artist: 'Kestrel', suffix: 'm4a', bitRate: 128, isExternal: true };
 
@@ -2048,16 +2199,36 @@ test('Runtime surfaces render Add-to-library for external items, Heart for owned
     songs: { songs: [] },
     albums: new Map([['newest', []]]),
     artists: { list: [] },
+    playlists: [{ id: 'pl-1', name: 'Mix' }],
   };
-  const ui = { viewNonce: 0, view: 'home', detailSongs: [], userProfile: { shareRole: true, maxBitRate: 0 }, lastRatingSig: 'x' };
+  const ui = {
+    viewNonce: 0,
+    view: 'home',
+    detailSongs: [{ id: 'ext-s1', title: 'Midnight Drift', userRating: 0 }],
+    playlists: [{ id: 'pl-1', name: 'Late Night', songCount: 3 }],
+    userProfile: { shareRole: true, maxBitRate: 0 },
+    lastRatingSig: 'x',
+  };
   const client = {
     isSignedIn: () => true,
     coverArtUrl: id => `/rest/getCoverArt?id=${id}`,
     getQuality: () => Sub.QUALITY_PRESETS[0],
     star: async args => { starCalls.push(args); return {}; },
-    getAcquisitions: async () => acqRows,
-    getAlbum: async id => (id === 'ext-alb-1'
-      ? {
+    unstar: async args => { starCalls.push({ unstar: true, ...args }); return {}; },
+    setRating: async (id, rating) => { ratingCalls.push({ id, rating }); return {}; },
+    updatePlaylist: async (plId, opts) => { playlistUpdateCalls.push({ plId, opts }); return {}; },
+    getAcquisitions: async () => {
+      if (acqPendingResolve) {
+        return new Promise(resolve => {
+          acqPendingResolve = resolve;
+        });
+      }
+      if (acqError) throw acqError;
+      return acqRows;
+    },
+    getAlbum: async id => {
+      if (id === 'ext-alb-1') {
+        return {
           id: 'ext-alb-1',
           name: 'Solar Drift',
           artist: 'Kestrel',
@@ -2067,21 +2238,51 @@ test('Runtime surfaces render Add-to-library for external items, Heart for owned
             { id: 'ext-s1', title: 'Midnight Drift', artist: 'Kestrel', duration: 210, track: 1, isExternal: true },
             { id: 'lib-s2', title: 'Owned Bonus', artist: 'Kestrel', duration: 195, track: 2, isExternal: false, starred: '2026-01-01' },
           ],
-        }
-      : {
-          id: 'lib-alb-1',
-          name: 'Archive',
+        };
+      }
+      if (id === 'al-1') {
+        return {
+          id: 'al-1',
+          name: 'Half Owned',
           artist: 'Kestrel',
           isExternal: false,
-          year: 2024,
-          song: [{ id: 'lib-s1', title: 'Track One', artist: 'Kestrel', duration: 180, track: 1, isExternal: false }],
-        }),
+          year: 2025,
+          song: [
+            { id: 'lib-o1', title: 'Owned One', artist: 'Kestrel', duration: 180, track: 1, isExternal: false },
+            { id: 'ext-m1', title: 'Missing One', artist: 'Kestrel', duration: 200, track: 2, isExternal: true },
+            { id: 'ext-m2', title: 'Missing Two', artist: 'Kestrel', duration: 205, track: 3, isExternal: true },
+          ],
+        };
+      }
+      if (id === 'al-single') {
+        return {
+          id: 'al-single',
+          name: 'Almost Owned',
+          artist: 'Kestrel',
+          isExternal: false,
+          year: 2025,
+          song: [
+            { id: 'lib-o2', title: 'Owned Track', artist: 'Kestrel', duration: 180, track: 1, isExternal: false },
+            { id: 'ext-m3', title: 'One Missing', artist: 'Kestrel', duration: 200, track: 2, isExternal: true },
+          ],
+        };
+      }
+      return {
+        id: 'lib-alb-1',
+        name: 'Archive',
+        artist: 'Kestrel',
+        isExternal: false,
+        year: 2024,
+        song: [{ id: 'lib-s1', title: 'Track One', artist: 'Kestrel', duration: 180, track: 1, isExternal: false }],
+      };
+    },
   };
   const engine = {
     getSnapshot: () => ({
       track: playingTrack,
       playing: true,
       quality: Sub.QUALITY_PRESETS[0],
+      streamSpec: { isTranscoded: false, format: 'raw' },
       signalPath: Dsp.buildSignalPath({
         track: playingTrack,
         streamSpec: { isTranscoded: false, format: 'raw' },
@@ -2089,15 +2290,33 @@ test('Runtime surfaces render Add-to-library for external items, Heart for owned
         dspActive: false,
       }),
     }),
-    getSignalPath() { return this.getSnapshot().signalPath; },
+    getSignalPath(opts = {}) {
+      return Dsp.buildSignalPath({
+        track: playingTrack,
+        streamSpec: { isTranscoded: false, format: 'raw' },
+        quality: Sub.QUALITY_PRESETS[0],
+        dspActive: false,
+        landed: Boolean(opts?.landed),
+      });
+    },
+    updateTrackMetadata(id, patch) {
+      if (playingTrack && playingTrack.id === id) Object.assign(playingTrack, patch);
+    },
     setQuality() {},
   };
 
+  let dynamicSongBtns = [trackRowAddBtn, noLibRowBtn];
+  let dynamicAlbumBtns = [partialDetailBtn];
   const ctx = {
-    root: { OctoSubsonic: Sub },
+    root: { OctoSubsonic: Sub, OctoPlayerDsp: Dsp },
+    CSS: { escape: s => String(s) },
     doc: {
       hidden: false,
-      querySelectorAll: () => [],
+      querySelectorAll: sel => {
+        if (sel === '[data-add-library-song]') return dynamicSongBtns.filter(b => b.dataset.addLibrarySong);
+        if (sel === '[data-add-library-album]') return dynamicAlbumBtns;
+        return [];
+      },
     },
     $: id => els.get(id) || null,
     client,
@@ -2118,18 +2337,28 @@ test('Runtime surfaces render Add-to-library for external items, Heart for owned
     toast: (msg, kind = 'info') => toasts.push({ msg, kind }),
     renderPlayerChrome: () => { chromeRefreshes += 1; },
     openSettingsModal() {},
-    openModal: (_title, html, onReady) => {
+    closeModal() { modalBackdrop.hidden = true; },
+    refreshSidebarPlaylists() {},
+    openCreatePlaylistModal(ids) { createPlaylistCalls.push(ids); },
+    triggerPop() {},
+    openModal: (title, html, onReady) => {
+      modalBackdrop.hidden = false;
+      modalTitle.textContent = title;
       modalHtml = html;
       modalBody = makeEl('modal-body');
       if (typeof onReady === 'function') onReady(modalBody);
     },
-    setTimeout: fn => { ctx.lastTimer = fn; return 1; },
+    setTimeout: (fn, ms) => {
+      scheduledDelays.push(ms);
+      ctx.lastTimer = fn;
+      return scheduledDelays.length;
+    },
     clearTimeout: () => { ctx.lastTimer = null; },
     lastTimer: null,
   };
   vm.createContext(ctx);
   vm.runInContext(
-    `${helpersBlock}\n${acqPureBlock}\n${acqBlock}\n${cardRowBlock}\n${albumDetailBlock}\n${signalModalBlock}\nthis.api = { acq, albumCardHtml, trackRowHtml, showAlbumDetail, openSignalPathModal, syncTrackHeartOrAdd, requestAddSong, requestAddAlbum, pollAcquisitions, resetAcquisitions, pruneAcqMaps };`,
+    `${helpersBlock}\n${acqPureBlock}\n${acqBlock}\n${cardRowBlock}\n${albumDetailBlock}\n${addPlModalBlock}\n${signalModalBlock}\n${starRateBlock}\nthis.api = { acq, albumCardHtml, trackRowHtml, showAlbumDetail, openSignalPathModal, openAddToPlaylistModal, syncTrackHeartOrAdd, syncAcquisitionControls, findAlbumAcquisition, requestAddSong, requestAddAlbum, requestAddTracksForAlbum, pollAcquisitions, resumeAcquisitions, resetAcquisitions, pruneAcqMaps, toggleStarSong, rateSong };`,
     ctx,
   );
   const { api } = ctx;
@@ -2146,6 +2375,7 @@ test('Runtime surfaces render Add-to-library for external items, Heart for owned
 
   const extRow = api.trackRowHtml({ id: 'ext-s1', title: 'Midnight Drift', artist: 'Kestrel', duration: 210, isExternal: true }, 0);
   assert.match(extRow, /data-add-library-song="ext-s1"/);
+  assert.match(extRow, /data-add-to-pl="ext-s1"[\s\S]*?#pi-playlist-add/);
   assert.doesNotMatch(extRow, /data-toggle-star=/);
 
   const ownedRow = api.trackRowHtml({ id: 'lib-s2', title: 'Owned Bonus', artist: 'Kestrel', duration: 195, isExternal: false, starred: '2026-01-01' }, 1);
@@ -2157,6 +2387,14 @@ test('Runtime surfaces render Add-to-library for external items, Heart for owned
   assert.match(stageEl.innerHTML, /Add to library/);
   assert.match(stageEl.innerHTML, /data-add-library-song="ext-s1"/);
   assert.match(stageEl.innerHTML, /data-toggle-star="lib-s2"/);
+
+  await api.showAlbumDetail('al-1', { updateHash: false });
+  assert.match(stageEl.innerHTML, /id="btn-detail-add-album" data-add-library-album="al-1" data-add-library-missing-tracks="ext-m1,ext-m2"/);
+  assert.match(stageEl.innerHTML, /Add 2 missing songs/);
+
+  await api.showAlbumDetail('al-single', { updateHash: false });
+  assert.match(stageEl.innerHTML, /data-add-library-missing-tracks="ext-m3"/);
+  assert.match(stageEl.innerHTML, /Add missing song/);
 
   await api.showAlbumDetail('lib-alb-1', { updateHash: false });
   assert.doesNotMatch(stageEl.innerHTML, /id="btn-detail-add-album"/);
@@ -2172,6 +2410,7 @@ test('Runtime surfaces render Add-to-library for external items, Heart for owned
   api.openSignalPathModal();
   assert.match(modalHtml, /Octo Zero-Wait Stream/);
   assert.match(modalHtml, /Online stream/);
+  assert.match(modalHtml, /add to your library to keep a permanent copy/);
   assert.match(modalHtml, /id="sp-add-library" data-add-library-song="ext-s1"/);
 
   await api.requestAddSong('ext-s1', 'Midnight Drift');
@@ -2180,15 +2419,39 @@ test('Runtime surfaces render Add-to-library for external items, Heart for owned
   assert.equal(dockHeart.classList.contains('is-waiting'), true);
   assert.match(dockHeart.innerHTML, /add-ring is-indeterminate/);
 
-  acqRows = [{ id: 'ext-s1', state: 'downloading', progress: 58, kind: 'song' }];
+  acqRows = [{ id: 'ext-s1', state: 'downloading', progress: 0.58, kind: 'download', album: 'Solar Drift', artist: 'Kestrel' }];
   await api.pollAcquisitions();
   assert.equal(dockHeart.classList.contains('is-downloading'), true);
   assert.match(dockHeart.innerHTML, /stroke-dashoffset:42\.0/);
   assert.equal(dockHeart.title, 'Downloading 58%');
 
-  acqRows = [{ id: 'ext-s1', state: 'done', libraryId: 'lib-real-1', kind: 'song' }];
+  const inferredAlbumEntry = api.findAlbumAcquisition('ext-alb-1', 'Solar Drift', 'Kestrel');
+  assert.equal(inferredAlbumEntry?.phase, 'downloading');
+  assert.equal(inferredAlbumEntry?.progress, 58);
+
+  acqRows = [
+    { id: 'ext-s1', state: 'done', progress: 1.0, libraryId: 'lib-real-1', kind: 'download', album: 'Solar Drift', artist: 'Kestrel' },
+    { id: 'ext-nolib', state: 'done', progress: 1.0, kind: 'download' },
+  ];
   await api.pollAcquisitions();
   assert.equal(api.acq.landed.get('ext-s1'), 'lib-real-1');
+  assert.equal(api.acq.landed.has('ext-nolib'), false);
+  assert.equal(noLibRowBtn.dataset.addLibrarySong, 'ext-nolib');
+  assert.equal(noLibRowBtn.classList.contains('is-done'), true);
+  assert.match(noLibRowBtn.innerHTML, /#pi-check/);
+
+  assert.equal(trackRowAddBtn.dataset.addLibrarySong, undefined);
+  assert.equal(trackRowAddBtn.getAttribute('data-add-library-song'), null);
+  assert.equal(trackRowAddBtn.classList.contains('add-lib-btn'), false);
+  assert.equal(trackRowAddBtn.dataset.toggleStar, 'lib-real-1');
+  assert.equal(trackRowAddBtn.getAttribute('aria-label'), 'Love track');
+  assert.equal(trackRowAddBtn.getAttribute('aria-pressed'), 'false');
+  assert.match(trackRowAddBtn.innerHTML, /#pi-heart/);
+
+  assert.doesNotMatch(modalHtml, /add to your library to keep a permanent copy/i);
+  assert.match(modalHtml, /Online stream · Saved to library/);
+  assert.match(modalHtml, /saved to your library/i);
+
   assert.equal(viewCache.home, null);
   assert.equal(viewCache.songs, null);
   assert.equal(viewCache.artists, null);
@@ -2197,6 +2460,91 @@ test('Runtime surfaces render Add-to-library for external items, Heart for owned
   assert.equal(dockHeart.dataset.mode, 'heart');
   assert.equal(immHeart.dataset.mode, 'heart');
   assert.match(dockHeart.innerHTML, /#pi-heart/);
+
+  await api.rateSong('ext-s1', 5);
+  assert.equal(ratingCalls.length, 1);
+  assert.equal(ratingCalls[0].id, 'lib-real-1');
+  assert.equal(ratingCalls[0].rating, 5);
+
+  api.openAddToPlaylistModal('ext-s1');
+  modalBody.trigger('click', { target: { closest: sel => (sel === '[data-pick-pl]' ? { dataset: { pickPl: 'pl-1' } } : null) } });
+  await Promise.resolve();
+  assert.equal(playlistUpdateCalls.length, 1);
+  assert.equal(playlistUpdateCalls[0].opts.songIdToAdd, 'lib-real-1');
+
+  api.openAddToPlaylistModal(['ext-s1', 'lib-s2']);
+  modalBody.trigger('click', { target: { closest: sel => (sel === '#modal-new-pl-with-song' ? {} : null) } });
+  assert.deepEqual([...createPlaylistCalls[0]], ['lib-real-1', 'lib-s2']);
+
+  await api.requestAddTracksForAlbum('al-1', ['ext-m1', 'ext-m2'], 'Half Owned', 'Kestrel');
+  const partialStarCall = starCalls[starCalls.length - 1];
+  assert.deepEqual([...partialStarCall.id], ['ext-m1', 'ext-m2']);
+  assert.equal(partialStarCall.albumId, undefined);
+  assert.equal(partialDetailBtn.classList.contains('is-waiting'), true);
+
+  acqRows = [
+    { id: 'ext-m1', state: 'downloading', progress: 0.5, kind: 'download', album: 'Half Owned', artist: 'Kestrel' },
+    { id: 'ext-m2', state: 'queued', kind: 'download', album: 'Half Owned', artist: 'Kestrel' },
+  ];
+  await api.pollAcquisitions();
+  assert.equal(partialDetailBtn.classList.contains('is-downloading'), true);
+  assert.match(partialDetailBtn.innerHTML, /Downloading 25%/);
+
+  acqRows = [
+    { id: 'ext-m1', state: 'done', progress: 1.0, libraryId: 'lib-m1', kind: 'download', album: 'Half Owned', artist: 'Kestrel' },
+    { id: 'ext-m2', state: 'done', progress: 1.0, libraryId: 'lib-m2', kind: 'download', album: 'Half Owned', artist: 'Kestrel' },
+  ];
+  await api.pollAcquisitions();
+  assert.equal(partialDetailBtn.classList.contains('is-done'), true);
+  assert.match(partialDetailBtn.innerHTML, /In your library/);
+
+  api.resetAcquisitions();
+  await api.requestAddAlbum('ext-alb-9', 'Deep Orbit', 'Vesper');
+  assert.equal(starCalls[starCalls.length - 1].albumId, 'ext-alb-9');
+  api.acq.phases.get('ext-alb-9').askedAt = Date.now() - 20000;
+  acqRows = [
+    { id: 'ext-o1', state: 'downloading', progress: 0.42, kind: 'download', album: 'Deep Orbit', artist: 'Vesper' },
+    { id: 'ext-o2', state: 'queued', kind: 'download', album: 'Deep Orbit', artist: 'Vesper' },
+  ];
+  await api.pollAcquisitions();
+  assert.equal(api.acq.phases.get('ext-alb-9')?.phase, 'downloading');
+  assert.equal(api.acq.phases.get('ext-alb-9')?.progress, 21);
+
+  acqRows = [
+    { id: 'ext-o1', state: 'done', progress: 1.0, libraryId: 'lib-o1', kind: 'download', album: 'Deep Orbit', artist: 'Vesper' },
+    { id: 'ext-o2', state: 'done', progress: 1.0, libraryId: 'lib-o2', kind: 'download', album: 'Deep Orbit', artist: 'Vesper' },
+  ];
+  await api.pollAcquisitions();
+  assert.equal(api.acq.phases.get('ext-alb-9')?.phase, 'done');
+
+  api.resetAcquisitions();
+  scheduledDelays.length = 0;
+  await api.requestAddSong('ext-err', 'Unstable Track');
+  acqError = new Error('HTTP 500');
+  for (let i = 0; i < 5; i += 1) {
+    ctx.lastTimer = null;
+    api.acq.timer = null;
+    await api.pollAcquisitions();
+  }
+  assert.deepEqual(scheduledDelays.slice(-4), [4000, 8000, 16000, 30000]);
+  assert.equal(api.acq.consecutiveErrors, 5);
+  assert.equal(api.acq.timer, null);
+  assert.equal(ctx.lastTimer, null);
+  assert.equal(api.acq.phases.get('ext-err')?.phase, 'failed');
+  assert.equal(api.acq.phases.get('ext-err')?.error, 'Could not check download status');
+  acqError = null;
+
+  api.resetAcquisitions();
+  let releasePoll = null;
+  acqPendingResolve = () => {};
+  const stalePollPromise = api.pollAcquisitions();
+  releasePoll = acqPendingResolve;
+  acqPendingResolve = null;
+  api.resetAcquisitions();
+  assert.equal(api.acq.gen > 0, true);
+  releasePoll([{ id: 'ext-stale', state: 'downloading', progress: 0.5, kind: 'download' }]);
+  await stalePollPromise;
+  assert.equal(api.acq.phases.has('ext-stale'), false);
 
   playingTrack = { id: 'lib-s2', title: 'Owned Bonus', artist: 'Kestrel', suffix: 'flac', isExternal: false, starred: '2026-01-01' };
   api.openSignalPathModal();
@@ -2211,4 +2559,5 @@ test('Runtime surfaces render Add-to-library for external items, Heart for owned
   api.resetAcquisitions();
   assert.equal(api.acq.phases.size, 0);
   assert.equal(api.acq.landed.size, 0);
+  assert.equal(api.acq.albumTracks.size, 0);
 });

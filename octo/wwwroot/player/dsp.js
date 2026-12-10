@@ -122,17 +122,20 @@
     outputSampleRate = 0,
     outputLabel = 'System Default',
     albumGaplessBypassed = false,
+    landed = false,
   } = {}) {
     if (!track) {
       return {
         status: 'idle',
         statusLabel: 'Idle',
         isExternal: false,
+        landed: false,
         nodes: [],
       };
     }
 
     const isExternal = Boolean(track.isExternal || /^ext-/i.test(String(track.id || '')));
+    const isLanded = Boolean(landed || track.landedInLibrary);
     const suffix = String(track.suffix || '').toLowerCase();
     const isLosslessSource = LOSSLESS_SUFFIXES.has(suffix);
     const isTranscoded = Boolean(streamSpec?.isTranscoded);
@@ -165,7 +168,7 @@
     if (track.bitRate) srcParts.push(`${track.bitRate} kbps`);
     const sizeMb = formatBytesMb(track.size);
     if (sizeMb) srcParts.push(sizeMb);
-    if (isExternal) srcParts.push('Online stream');
+    if (isExternal) srcParts.push(isLanded ? 'Online stream · Saved to library' : 'Online stream');
 
     // Node 2: Transport
     const transportTitle = isTranscoded
@@ -173,12 +176,16 @@
       : (isExternal ? 'Octo Zero-Wait Stream' : 'Direct Play (HTTP 206 Byte-Range)');
     const transportDetail = isTranscoded
       ? (isExternal
-          ? 'Live online stream transcoded for browser playback'
+          ? (isLanded
+              ? 'Live online stream transcoded for browser playback; saved to your library (future plays use your local copy)'
+              : 'Live online stream transcoded for browser playback')
           : (quality?.key === 'original'
               ? 'Automatic browser codec compatibility transcode'
               : `Streaming quality preset: ${quality?.label || quality?.shortLabel || 'Custom'}`))
       : (isExternal
-          ? 'Streamed live through Octo; add to your library to keep a permanent copy'
+          ? (isLanded
+              ? 'Streamed live through Octo; saved to your library (future plays use your local copy)'
+              : 'Streamed live through Octo; add to your library to keep a permanent copy')
           : 'Unmodified audio bytes directly from your Octo library');
 
     // Node 3: Processing
@@ -227,6 +234,7 @@
       status,
       statusLabel,
       isExternal,
+      landed: isLanded,
       nodes: [
         { stage: 'Source', title: track.title || 'Track', detail: srcParts.join(' · ') || 'Audio file' },
         { stage: 'Transport', title: transportTitle, detail: transportDetail },
