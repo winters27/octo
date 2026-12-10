@@ -2329,14 +2329,16 @@ html[data-theme="daylight"] .range-bar:active { --fill: #12161a; }
   display: flex;
   flex-direction: column;
   border-radius: 28px;
-  background: var(--surface-strong);
+  background: var(--film-solid);
   backdrop-filter: blur(44px) saturate(170%);
   -webkit-backdrop-filter: blur(44px) saturate(170%);
   box-shadow: var(--float-depth);
   overflow: hidden;
   animation: drawerIn 280ms var(--ease-out);
 }
-@keyframes drawerIn { from { transform: translateX(24px); opacity: 0; } to { transform: none; opacity: 1; } }
+html[data-theme="oled"] .queue-drawer { background: #0e1013; }
+html[data-theme="daylight"] .queue-drawer { background: #fcfbf9; }
+@keyframes drawerIn { from { transform: translateX(24px); } to { transform: none; } }
 .drawer-handle { display: none; }
 .drawer-head {
   display: flex;
@@ -3202,6 +3204,8 @@ html[data-theme="daylight"] .settings-tab.active .ic { color: var(--accent); }
 .settings-label { font-size: 13.5px; font-weight: 600; color: var(--ink); }
 .settings-note { font-size: 12.5px; color: var(--ink-2); margin-top: 2px; line-height: 1.45; }
 .settings-select {
+  display: inline-flex;
+  align-items: center;
   height: 36px;
   min-width: 228px;
   padding: 0 32px 0 12px;
@@ -3216,7 +3220,7 @@ html[data-theme="daylight"] .settings-tab.active .ic { color: var(--accent); }
   color: var(--ink);
   font-size: 13px;
   font-weight: 550;
-  line-height: 1.2;
+  line-height: 1;
   -webkit-appearance: none;
   appearance: none;
   cursor: pointer;

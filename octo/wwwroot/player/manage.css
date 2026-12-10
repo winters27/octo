@@ -519,7 +519,7 @@ body.is-selecting .toast-host { bottom: calc(var(--dock-h) + var(--dock-gap) + v
   border-radius: 24px;
   animation: inspectorIn 240ms var(--ease-out);
 }
-body.queue-open .m-inspector.is-docked { opacity: 0; pointer-events: none; transition: opacity var(--t-fast) ease; }
+body.queue-open .m-inspector.is-docked { opacity: 0; pointer-events: none; transition: none; }
 @keyframes inspectorIn { from { opacity: 0; transform: translateX(12px); } to { opacity: 1; transform: none; } }
 .m-inspector.is-sheet {
   position: fixed;
