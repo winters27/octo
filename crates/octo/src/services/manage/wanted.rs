@@ -481,8 +481,8 @@ pub trait WantedWorld: Send + Sync + 'static {
     fn cancel_family(&self, id: &str, user: &str);
     fn hold(&self, user: &str, provider: &str, external_id: &str);
     fn leave(&self, user: &str, provider: &str, external_id: &str);
-    /// Whether the album hold `user` placed is still fetching: their claim of it stands and a song
-    /// of it (or the album's own row, before its songs are listed) has not ended.
+    /// Whether a chain of the album runs now for `user` (the chains the heart coordinator lists,
+    /// never the download list's rows, which are pruned).
     fn album_running(&self, user: &str, provider: &str, external_id: &str) -> bool;
     /// Whether the album is in a library `user` can see.
     async fn album_here(&self, user: &str, rg_mbid: &str, artist: &str, title: &str, year: i32)
@@ -1341,6 +1341,16 @@ impl Wanted {
         Ok(())
     }
 
+    fn album_walk_running(&self, request: &Request) -> bool {
+        if request.family_request_id.is_none()
+            && matches!(request.state, WantedState::Getting | WantedState::Retrying)
+            && let (Some(provider), Some(external_id)) = (&request.provider, &request.external_id)
+        {
+            return self.world.album_running(&request.username, provider, external_id);
+        }
+        false
+    }
+
     async fn step(&self, request: &Request, known: Option<HereAnswer>) -> Result<(), WantedError> {
         if !request.state.moves() {
             return Ok(());
@@ -1389,11 +1399,7 @@ impl Wanted {
             }
         }
         let out = released(request, now);
-        if request.family_request_id.is_none()
-            && request.state == WantedState::Getting
-            && let (Some(provider), Some(external_id)) = (&request.provider, &request.external_id)
-            && self.world.album_running(&request.username, provider, external_id)
-        {
+        if self.album_walk_running(request) {
             return Ok(());
         }
         let refetch = request.state == WantedState::Retrying
@@ -1493,55 +1499,82 @@ impl Wanted {
             explicit,
             tracks_known,
         };
-        match self.world.route_of(user) {
-            Route::Hold => self.world.hold(user, &matched.provider, &matched.external_id),
-            Route::Family {
-                save_only,
-                clean_only,
-                weekly_limit,
-                used,
-            } => {
-                if save_only {
-                    matched.state = WantedState::Refused;
-                    matched.detail = NO_REQUESTS_MESSAGE.to_string();
-                } else if clean_only && explicit == Some(true) {
-                    matched.state = WantedState::Refused;
-                    matched.detail = CLEAN_ONLY_WORDS.to_string();
-                } else if weekly_limit > 0 && used >= weekly_limit {
-                    matched.state = WantedState::OverLimit;
-                } else {
-                    match self.world.ask_family(user, &matched.external_id).await {
-                        Ok(answer) => match family_next(&answer) {
-                            Next::Set(WantedState::Retrying, detail) => {
-                                matched.state = WantedState::Retrying;
-                                matched.detail = detail;
-                            }
-                            Next::Set(state, detail) => {
-                                matched.family_request_id = Some(answer.id.clone());
-                                matched.state = state;
-                                matched.detail = detail;
-                            }
-                            Next::Remove => matched.state = WantedState::Retrying,
-                        },
-                        Err(words) => {
-                            matched.state = WantedState::Refused;
-                            matched.detail = words;
+        let route = self.world.route_of(user);
+        let holds = matches!(route, Route::Hold);
+        if let Route::Family {
+            save_only,
+            clean_only,
+            weekly_limit,
+            used,
+        } = route
+        {
+            if save_only {
+                matched.state = WantedState::Refused;
+                matched.detail = NO_REQUESTS_MESSAGE.to_string();
+            } else if clean_only && explicit == Some(true) {
+                matched.state = WantedState::Refused;
+                matched.detail = CLEAN_ONLY_WORDS.to_string();
+            } else if weekly_limit > 0 && used >= weekly_limit {
+                matched.state = WantedState::OverLimit;
+            } else {
+                match self.world.ask_family(user, &matched.external_id).await {
+                    Ok(answer) => match family_next(&answer) {
+                        Next::Set(WantedState::Retrying, detail) => {
+                            matched.state = WantedState::Retrying;
+                            matched.detail = detail;
                         }
+                        Next::Set(state, detail) => {
+                            matched.family_request_id = Some(answer.id.clone());
+                            matched.state = state;
+                            matched.detail = detail;
+                        }
+                        Next::Remove => matched.state = WantedState::Retrying,
+                    },
+                    Err(words) => {
+                        matched.state = WantedState::Refused;
+                        matched.detail = words;
                     }
                 }
             }
         }
-        let (user, rg, now) = (
+        let (key, family_id) = (matched.acquisition_key.clone(), matched.family_request_id.clone());
+        let (provider, external_id) = (matched.provider.clone(), matched.external_id.clone());
+        let (owner, rg, old, now) = (
             request.username.clone(),
             request.rg_mbid.clone(),
+            request.state,
             self.world.now_ms(),
         );
-        self.world
+        let written = self
+            .world
             .store()
             .await?
-            .write(move |tx| Ok(rows::set_match(tx, &user, &rg, &matched, now)?))
+            .write(move |tx| Ok(rows::set_match(tx, &owner, &rg, old, &matched, now)?))
             .await?;
+        if !written {
+            if let Some(id) = &family_id {
+                self.world.cancel_family(id, user);
+            }
+            return Ok(());
+        }
+        if holds {
+            self.world.hold(user, &provider, &external_id);
+            if !self.match_stands(request, &key).await? {
+                self.world.leave(user, &provider, &external_id);
+            }
+        }
         Ok(())
+    }
+
+    async fn match_stands(&self, request: &Request, key: &str) -> Result<bool, WantedError> {
+        let (user, rg, key) = (request.username.clone(), request.rg_mbid.clone(), key.to_string());
+        let row = self
+            .world
+            .store()
+            .await?
+            .read(move |conn| rows::request(conn, &user, &rg))
+            .await?;
+        Ok(row.is_some_and(|row| row.acquisition_key.as_deref() == Some(key.as_str())))
     }
 
     async fn schedule(

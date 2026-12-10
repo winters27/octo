@@ -332,6 +332,7 @@ async fn a_match_keeps_its_explicit_mark_and_a_hidden_refusal_takes_no_open_slot
                 tx,
                 "sam",
                 RG_OLD,
+                WantedState::NotOnProviderYet,
                 &Matched {
                     provider: "soulseek".into(),
                     external_id: "ext-album".into(),
@@ -372,6 +373,36 @@ async fn a_match_keeps_its_explicit_mark_and_a_hidden_refusal_takes_no_open_slot
         Inserted::Added,
         "500 hidden refusals leave the person free to ask"
     );
+}
+
+#[tokio::test]
+async fn a_match_is_written_only_over_the_state_it_was_made_from() {
+    let (_dir, _service, store) = open().await;
+    let matched = Matched {
+        provider: "soulseek".into(),
+        external_id: "ext-album".into(),
+        acquisition_key: "soulseek:ext-album".into(),
+        family_request_id: None,
+        state: WantedState::Getting,
+        detail: String::new(),
+        explicit: None,
+        tracks_known: None,
+    };
+    let (stale, fresh, row) = store
+        .write(move |tx| {
+            insert_request(
+                tx,
+                &Request::for_fact("sam", &fact(RG_OLD, NEW), Origin::Manual, WantedState::Here, 1),
+            )?;
+            let stale = set_match(tx, "sam", RG_OLD, WantedState::NotOnProviderYet, &matched, 2)?;
+            let fresh = set_match(tx, "sam", RG_OLD, WantedState::Here, &matched, 3)?;
+            Ok((stale, fresh, request(tx, "sam", RG_OLD)?))
+        })
+        .await
+        .expect("writes");
+    assert!(!stale, "a request that moved on is left as it is");
+    assert!(fresh, "a request still in the state the match was made from takes it");
+    assert_eq!(row.map(|r| r.state), Some(WantedState::Getting));
 }
 
 #[tokio::test]

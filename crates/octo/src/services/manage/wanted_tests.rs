@@ -6,7 +6,7 @@ use crate::services::common::acquisition_tracker::key_of;
 use crate::services::family::request_service::NO_REQUESTS_MESSAGE;
 use crate::services::fingerprint::music_brainz_client::wanted::{GroupFact, MbAnswer};
 use crate::services::manage::wanted::*;
-use crate::services::manage::wanted_fake::FakeWorld;
+use crate::services::manage::wanted_fake::{FakeWorld, HereRace};
 use crate::services::user_data::wanted_store::{self as rows, DatePrecision, WantedState};
 
 const ARTIST: &str = "22222222-2222-2222-2222-222222222222";
@@ -290,6 +290,46 @@ async fn a_song_that_failed_is_fetched_again_before_the_album_counts_as_here() {
 
     wanted.apply_end(landed("ext-song-1")).await.expect("applies");
     assert_eq!(state_of(&world, "sam").await, Some(WantedState::Here));
+}
+
+#[tokio::test]
+async fn a_song_that_fails_while_the_album_walk_runs_is_fetched_again_only_after_the_walk() {
+    let world = world_with_release("2026-12-01").await;
+    let wanted = world.wanted();
+    wanted.request_release("sam", RG).await.expect("asks");
+    world
+        .s
+        .lock()
+        .running
+        .insert(("sam".into(), "soulseek".into(), "ext-album-302127".into()));
+    let mut failed = landed("ext-song-1");
+    failed.wants = vec![("sam".into(), EndWant::Failed("No copy was found.".into()))];
+    wanted.apply_end(failed).await.expect("applies");
+    assert_eq!(state_of(&world, "sam").await, Some(WantedState::Retrying));
+    wanted.apply_end(landed("ext-song-2")).await.expect("applies");
+    assert_eq!(
+        world.s.lock().holds.len(),
+        1,
+        "no second chain starts while the walk runs"
+    );
+    assert_eq!(state_of(&world, "sam").await, Some(WantedState::Retrying));
+
+    world.s.lock().running.clear();
+    wanted
+        .advance(&request_of(&world, "sam").await)
+        .await
+        .expect("steps");
+    assert_eq!(
+        world.s.lock().holds.len(),
+        2,
+        "once the walk is over, the missing song is fetched again"
+    );
+    assert_eq!(state_of(&world, "sam").await, Some(WantedState::Getting));
+    wanted
+        .advance(&request_of(&world, "sam").await)
+        .await
+        .expect("steps");
+    assert_eq!(world.s.lock().holds.len(), 2, "and only once");
 }
 
 #[tokio::test]
@@ -1021,6 +1061,36 @@ async fn a_request_cancelled_during_a_pass_never_starts_a_download() {
     wanted.advance(&copy).await.expect("advances");
     assert!(world.s.lock().holds.is_empty(), "nothing downloads for a cancelled request");
     assert_eq!(state_of(&world, "sam").await, None);
+}
+
+#[tokio::test]
+async fn a_request_cancelled_or_settled_while_here_is_asked_starts_no_download() {
+    for race in [HereRace::Cancel, HereRace::Settle] {
+        let world = world_with_release("2026-12-01").await;
+        world.s.lock().here_race = Some(race);
+        world.wanted().request_release("sam", RG).await.expect("asks");
+        let left = match race {
+            HereRace::Cancel => None,
+            HereRace::Settle => Some(WantedState::Here),
+        };
+        assert_eq!(
+            state_of(&world, "sam").await,
+            left,
+            "{race:?}: the request stays as the other step left it"
+        );
+        assert!(world.s.lock().holds.is_empty(), "{race:?}: nothing holds");
+    }
+}
+
+#[tokio::test]
+async fn a_request_cancelled_as_its_hold_is_placed_lets_the_hold_go() {
+    let world = world_with_release("2026-12-01").await;
+    world.s.lock().cancel_on_hold = true;
+    world.wanted().request_release("sam", RG).await.expect("asks");
+    assert_eq!(state_of(&world, "sam").await, None, "the request is gone");
+    let s = world.s.lock();
+    assert_eq!(s.holds.len(), 1, "the hold went out once the match was written");
+    assert_eq!(s.leaves, s.holds, "and was let go once the request was found gone");
 }
 
 const OTHER_ARTIST: &str = "55555555-5555-5555-5555-555555555555";

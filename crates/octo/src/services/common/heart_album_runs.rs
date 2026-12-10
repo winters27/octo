@@ -233,6 +233,17 @@ impl HeartAcquisitionCoordinator {
         self.album_runs.lock().runs.values().any(|run| run.album == album)
     }
 
+    /// Whether a chain of the album runs now for `user`: listed for them and not left by them.
+    pub(crate) fn album_runs_for(&self, provider: &str, album_external_id: &str, user: &str) -> bool {
+        let album = key_of(provider, album_external_id);
+        let user = to_lower_invariant(user.trim());
+        self.album_runs
+            .lock()
+            .runs
+            .values()
+            .any(|run| run.album == album && run.people.contains(&user))
+    }
+
     /// `who` hearted the album: its songs are theirs from now on. Under the list's lock, so the end
     /// of a chain they took back reads their new heart whole or not at all.
     pub(crate) fn begin_album(&self, provider: &str, album_external_id: &str, who: Option<&str>) {

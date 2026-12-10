@@ -999,19 +999,21 @@ pub fn set_state(
 }
 
 /// Records the store album a request matched, its explicit mark, whether its track count was
-/// checked, and where routing put it.
+/// checked, and where routing put it, only while the request is still in state `old`. Whether it
+/// was written.
 pub fn set_match(
     conn: &Connection,
     username: &str,
     rg_mbid: &str,
+    old: WantedState,
     matched: &Matched,
     now: i64,
-) -> rusqlite::Result<()> {
-    conn.execute(
+) -> rusqlite::Result<bool> {
+    let changed = conn.execute(
         "UPDATE release_request SET provider = ?3, external_id = ?4, acquisition_key = ?5,
              family_request_id = ?6, state = ?7, detail = ?8, updated_utc = ?9, explicit = ?10,
              tracks_known = ?11
-         WHERE username = ?1 AND rg_mbid = ?2",
+         WHERE username = ?1 AND rg_mbid = ?2 AND state = ?12",
         params![
             username,
             rg_mbid,
@@ -1023,10 +1025,11 @@ pub fn set_match(
             matched.detail,
             now,
             matched.explicit,
-            matched.tracks_known
+            matched.tracks_known,
+            old.as_str()
         ],
     )?;
-    Ok(())
+    Ok(changed > 0)
 }
 
 /// Forgets a request's Family request (it failed; the next refresh asks again).

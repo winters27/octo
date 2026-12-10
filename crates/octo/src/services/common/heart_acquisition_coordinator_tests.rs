@@ -1095,3 +1095,34 @@ async fn a_heart_on_a_song_downloaded_ahead_is_kept_at_once_without_the_source_c
     assert_eq!(outcome, TrackOutcome::Landed("/music/kept.flac".into()));
     assert!(lidarr.track_calls.lock().is_empty(), "never handed to Lidarr");
 }
+
+#[tokio::test]
+async fn wanted_sees_an_album_chain_that_runs_for_its_person_with_no_claim_on_the_download_list() {
+    use crate::services::manage::wanted::WantedWorld as _;
+    let state = crate::app::AppState::for_tests(AppSettings::default());
+    let world = crate::services::manage::wanted_live::LiveWorld::new(&state);
+    assert!(
+        !state.acquisition_tracker.claims_album("soulseek", "wanted-album", "sam"),
+        "the download list holds no claim of the album, as after its rows were pruned"
+    );
+    assert!(
+        !world.album_running("sam", "soulseek", "wanted-album"),
+        "no chain runs yet"
+    );
+    let run = state
+        .heart_acquisition_coordinator
+        .album_run("soulseek", "wanted-album", ["Sam"]);
+    assert!(
+        world.album_running("sam", "soulseek", "wanted-album"),
+        "a chain listed for the person runs for them"
+    );
+    assert!(
+        !world.album_running("alex", "soulseek", "wanted-album"),
+        "and for nobody else"
+    );
+    drop(run);
+    assert!(
+        !world.album_running("sam", "soulseek", "wanted-album"),
+        "the chain's end ends the walk"
+    );
+}

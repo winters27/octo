@@ -23,7 +23,7 @@ use super::wanted::*;
 use crate::app::{AppInner, AppState};
 use crate::services::accounts::{AuthUser, Principal};
 use crate::services::common::AcquisitionTarget;
-use crate::services::common::acquisition_tracker::{AcquisitionEnd, WantOutcome, key_of};
+use crate::services::common::acquisition_tracker::{AcquisitionEnd, WantOutcome};
 use crate::services::family::{LibraryScope as MemberScope, WriteDecision};
 use crate::services::fingerprint::music_brainz_client::Lane;
 use crate::services::fingerprint::music_brainz_client::wanted::{
@@ -740,15 +740,11 @@ impl WantedWorld for LiveWorld {
     }
 
     fn album_running(&self, user: &str, provider: &str, external_id: &str) -> bool {
-        let Some(state) = self.state() else {
-            return false;
-        };
-        let tracker = &state.acquisition_tracker;
-        if !tracker.claims_album(provider, external_id, user) {
-            return false;
-        }
-        let tally = tracker.album_tally(provider, external_id);
-        tally.running || (tally.listed == 0 && tracker.is_running(&key_of(provider, external_id)))
+        self.state().is_some_and(|state| {
+            state
+                .heart_acquisition_coordinator
+                .album_runs_for(provider, external_id, user)
+        })
     }
 
     async fn album_here(

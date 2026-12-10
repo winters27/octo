@@ -13,8 +13,9 @@ use super::wanted::*;
 use crate::services::fingerprint::music_brainz_client::wanted::{
     ArtistChoice, ArtistNow, GroupFact, MbAnswer,
 };
+use crate::services::common::acquisition_tracker::key_of;
 use crate::services::user_data::UserDataService;
-use crate::services::user_data::wanted_store::Failure;
+use crate::services::user_data::wanted_store::{self as rows, Failure, WantedState};
 
 #[derive(Default)]
 pub struct FakeState {
@@ -48,6 +49,21 @@ pub struct FakeState {
     pub rehearts: Vec<(String, String)>,
     pub import_retries: Vec<(String, Vec<String>)>,
     pub asked_groups: Vec<String>,
+    /// What happens to the request while the next "here" question runs.
+    pub here_race: Option<HereRace>,
+    /// The next hold is followed by its request being cancelled.
+    pub cancel_on_hold: bool,
+    /// The person and album download whose requests the next store read cancels first.
+    pub held_to_cancel: Option<(String, String)>,
+}
+
+/// What happens to a request while Wanted asks whether its album is here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HereRace {
+    /// The person cancels it.
+    Cancel,
+    /// Another step settles it here.
+    Settle,
 }
 
 pub struct FakeWorld {
@@ -91,6 +107,18 @@ impl FakeWorld {
 #[async_trait]
 impl WantedWorld for FakeWorld {
     async fn store(&self) -> Result<Store, WantedError> {
+        let held = self.s.lock().held_to_cancel.take();
+        if let Some((user, key)) = held {
+            self.store
+                .write(move |tx| {
+                    for request in rows::requests_for_key(tx, &user, &key)? {
+                        rows::delete_request(tx, &user, &request.rg_mbid)?;
+                    }
+                    Ok(())
+                })
+                .await
+                .expect("the cancel after the hold writes");
+        }
         Ok(self.store.clone())
     }
 
@@ -206,10 +234,12 @@ impl WantedWorld for FakeWorld {
     }
 
     fn hold(&self, user: &str, provider: &str, external_id: &str) {
-        self.s
-            .lock()
-            .holds
-            .push((user.into(), provider.into(), external_id.into()));
+        let mut s = self.s.lock();
+        s.holds.push((user.into(), provider.into(), external_id.into()));
+        if s.cancel_on_hold {
+            s.cancel_on_hold = false;
+            s.held_to_cancel = Some((user.to_string(), key_of(provider, external_id)));
+        }
     }
 
     fn leave(&self, user: &str, provider: &str, external_id: &str) {
@@ -234,15 +264,40 @@ impl WantedWorld for FakeWorld {
         _title: &str,
         _year: i32,
     ) -> HereAnswer {
-        let mut s = self.s.lock();
-        s.here_asks.push((user.to_string(), rg_mbid.to_string()));
-        if s.ask_as_person {
-            HereAnswer::AskAsPerson
-        } else if s.here.contains(rg_mbid) {
-            HereAnswer::Here
-        } else {
-            HereAnswer::NotHere
+        let (answer, race) = {
+            let mut s = self.s.lock();
+            s.here_asks.push((user.to_string(), rg_mbid.to_string()));
+            let answer = if s.ask_as_person {
+                HereAnswer::AskAsPerson
+            } else if s.here.contains(rg_mbid) {
+                HereAnswer::Here
+            } else {
+                HereAnswer::NotHere
+            };
+            (answer, s.here_race.take())
+        };
+        if let Some(race) = race {
+            let (user, rg, now) = (
+                user.to_string(),
+                rg_mbid.to_string(),
+                self.now.load(Ordering::SeqCst),
+            );
+            self.store
+                .write(move |tx| {
+                    match race {
+                        HereRace::Cancel => {
+                            rows::delete_request(tx, &user, &rg)?;
+                        }
+                        HereRace::Settle => {
+                            rows::set_state(tx, &user, &rg, WantedState::Here, "", now)?;
+                        }
+                    }
+                    Ok(())
+                })
+                .await
+                .expect("the race writes");
         }
+        answer
     }
 
     async fn known_users(&self) -> Option<Vec<String>> {
