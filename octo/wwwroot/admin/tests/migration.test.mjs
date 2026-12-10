@@ -10,7 +10,7 @@ const migrationSrc = fs.readFileSync(path.join(__dirname, '..', 'migration.js'),
 const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
 
 function loadMigration() {
-  const sandbox = { window: {}, globalThis: {} };
+  const sandbox = { window: {}, globalThis: {}, setTimeout, clearTimeout };
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
   vm.runInNewContext(migrationSrc, sandbox, { filename: 'migration.js' });
@@ -895,9 +895,10 @@ test('classifyMigrationWarnings, renderPauseServerHelpMarkup, calm vs hard WAL m
   assert.match(helpHtml, /data-mig-copy="sudo systemctl stop plex"/);
 
   const doc = makeFakeDoc();
-  for (const id of ['mig-review-warn-title', 'mig-review-warn-icon', 'mig-review-wal-help']) {
+  for (const id of ['mig-review-warn-title', 'mig-review-warn-icon', 'mig-review-wal-help', 'mig-wal-reinspect-btn']) {
     doc.elements.set(id, makeFakeElement(id));
   }
+  doc.elements.get('mig-wal-reinspect-btn').hidden = true;
   const toasts = [];
   let inspectCalls = 0;
   const basePreview = {
@@ -928,7 +929,8 @@ test('classifyMigrationWarnings, renderPauseServerHelpMarkup, calm vs hard WAL m
   assert.equal(doc.elements.get('mig-review-warn-icon').getAttribute('href'), '#i-info-fill');
   assert.equal(doc.elements.get('mig-review-warn-list').hidden, true);
   assert.equal(doc.elements.get('mig-review-wal-help').hidden, false);
-  assert.match(doc.elements.get('mig-review-wal-help').innerHTML, /mig-wal-reinspect-btn/);
+  assert.equal(doc.elements.get('mig-wal-reinspect-btn').hidden, false);
+  assert.doesNotMatch(doc.elements.get('mig-review-wal-help').innerHTML, /mig-wal-action-row/);
   assert.match(doc.elements.get('mig-review-wal-help').innerHTML, /docker compose stop navidrome/);
 
   ctrl.renderPreview({
@@ -943,6 +945,7 @@ test('classifyMigrationWarnings, renderPauseServerHelpMarkup, calm vs hard WAL m
   assert.match(doc.elements.get('mig-review-warn-list').innerHTML, /Custom password encryption key required\./);
   assert.doesNotMatch(doc.elements.get('mig-review-warn-list').innerHTML, /Active WAL/);
   assert.equal(doc.elements.get('mig-review-wal-help').hidden, false);
+  assert.equal(doc.elements.get('mig-wal-reinspect-btn').hidden, false);
 
   doc.elements.get('navidrome-migration-section').dispatch('click', {
     target: { closest: (sel) => (sel === '#mig-wal-reinspect-btn' ? {} : null) },
@@ -950,6 +953,7 @@ test('classifyMigrationWarnings, renderPauseServerHelpMarkup, calm vs hard WAL m
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(inspectCalls, 2);
   assert.equal(doc.elements.get('mig-review-warn').hidden, true);
+  assert.equal(doc.elements.get('mig-wal-reinspect-btn').hidden, true);
   assert.match(doc.elements.get('mig-review-badges').innerHTML, /Flushed and ready/);
   assert.equal(toasts.length, 1);
   assert.match(toasts[0].m, /Navidrome is paused and flushed/);
@@ -999,8 +1003,140 @@ test('classifyMigrationWarnings, renderPauseServerHelpMarkup, calm vs hard WAL m
   const step3Html = hubDoc.elements.get('umig-step-3').innerHTML;
   assert.match(step3Html, /mig-warn-box is-calm/);
   assert.match(step3Html, /Jellyfin is still running \(safe to continue\)/);
+  assert.match(step3Html, /<div class="mig-warn-head">[\s\S]*?id="umig-wal-reinspect-btn"[\s\S]*?<\/div>/);
+  assert.doesNotMatch(step3Html, /mig-wal-action-row/);
   assert.match(step3Html, /data-mig-copy="docker compose stop jellyfin"/);
   assert.match(step3Html, /#i-info-fill/);
+  assert.match(indexHtml, /<div class="mig-warn-head">[\s\S]*?id="mig-review-warn-title"[\s\S]*?id="mig-wal-reinspect-btn"[\s\S]*?<\/div>/);
+});
+
+test('Universal Hub Step 3 Re-inspect disables controls, updates status text, and preserves Step 3 target user', async () => {
+  const M = loadMigration();
+  const doc = makeFakeDoc();
+  for (const id of [
+    'move-to-octo-hub', 'mig-navidrome-card', 'mig-back-to-hub-btn', 'umig-error',
+    'umig-pill-1', 'umig-pill-2', 'umig-pill-3', 'umig-pill-4',
+    'umig-step-1', 'umig-step-2', 'umig-step-3', 'umig-step-4',
+    'umig-source-groups', 'umig-hybrid-strip', 'umig-hybrid-meta',
+    'umig-hybrid-owned-bar', 'umig-hybrid-stream-bar', 'umig-reconcile-btn',
+    'umig-step2-target-user', 'umig-target-user', 'umig-wal-reinspect-btn',
+    'umig-run-btn', 'umig-step3-status',
+  ]) {
+    const el = makeFakeElement(id);
+    el.style = {};
+    doc.elements.set(id, el);
+  }
+  doc.elements.get('umig-step2-target-user').value = 'alice';
+  doc.elements.get('umig-target-user').value = 'bob';
+  doc.elements.get('umig-step3-status').textContent = 'Automatic safety snapshot saved before writing.';
+
+  const inspectBodies = [];
+  let releaseSecondInspect = null;
+  let inspectCount = 0;
+  const makePreview = (warnings) => ({
+    sessionId: `s-reinspect-${inspectCount}`,
+    sourceKind: 'jellyfin',
+    sourceLabel: 'Jellyfin',
+    onboardingMode: 'collector_diff',
+    matchSummary: { total: 5, matchedTotal: 5, ambiguous: 0, unmatched: 0, matchPct: 100, elapsedMs: 4 },
+    playlists: [],
+    annotationsCount: 0,
+    playEventsCount: 0,
+    radiosCount: 0,
+    sourceUsers: [],
+    ambiguousSamples: [],
+    warnings,
+    rollbackNotes: [],
+    tricklePerHour: 10,
+  });
+  const api = async (url, init = {}) => {
+    if (url === '/api/admin/migration/sources') {
+      return { ok: true, json: async () => ({ sources: M.DEFAULT_SOURCES, detectedPaths: [], users: ['alice', 'bob'] }) };
+    }
+    if (url === '/api/admin/migration/universal/inspect') {
+      inspectCount += 1;
+      inspectBodies.push(JSON.parse(init.body));
+      if (inspectCount === 1) {
+        return { ok: true, json: async () => makePreview(['Active -wal journal found.']) };
+      }
+      await new Promise((resolve) => { releaseSecondInspect = resolve; });
+      return { ok: true, json: async () => makePreview([]) };
+    }
+    return { ok: true, json: async () => ({ hybrid: { ownedCount: 0, streamingCount: 0 } }) };
+  };
+
+  const ctrl = M.mount({ document: doc, api, toast: () => {} });
+  await new Promise((r) => setTimeout(r, 10));
+  ctrl.hub.openSourceStep2(M.DEFAULT_SOURCES.find((s) => s.kind === 'jellyfin'));
+  await ctrl.hub.runUniversalInspect();
+  assert.equal(ctrl.hub.getHubState().step, 3);
+  assert.equal(inspectBodies[0].targetUsername, 'alice');
+
+  const reinspectBtn = doc.elements.get('umig-wal-reinspect-btn');
+  const runBtn = doc.elements.get('umig-run-btn');
+  const step3Status = doc.elements.get('umig-step3-status');
+
+  const pending = ctrl.hub.runUniversalInspect();
+  assert.equal(reinspectBtn.disabled, true);
+  assert.equal(runBtn.disabled, true);
+  assert.match(step3Status.textContent, /Re-inspecting Jellyfin/);
+
+  releaseSecondInspect();
+  await pending;
+
+  assert.equal(reinspectBtn.disabled, false);
+  assert.equal(runBtn.disabled, false);
+  assert.equal(step3Status.textContent, 'Automatic safety snapshot saved before writing.');
+  assert.equal(inspectBodies.length, 2);
+  assert.equal(inspectBodies[1].targetUsername, 'bob');
+  assert.equal(ctrl.hub.getHubState().targetUser, 'bob');
+});
+
+test('fallbackCopy honors execCommand boolean return and admin focus/sidebar/mobile-crumb guards hold', () => {
+  const M = loadMigration();
+  const doc = makeFakeDoc();
+  const appended = [];
+  let execResult = false;
+  doc.body = { appendChild: (el) => appended.push(el) };
+  doc.createElement = (tag) => {
+    const el = makeFakeElement('tmp', tag);
+    el.style = {};
+    el.select = () => {};
+    el.remove = () => {};
+    return el;
+  };
+  doc.execCommand = () => execResult;
+
+  const toasts = [];
+  const api = async () => ({ ok: true, json: async () => ({ sources: M.DEFAULT_SOURCES, detectedPaths: [], users: ['brandon'] }) });
+  M.mount({ document: doc, api, toast: (m) => toasts.push(m) });
+
+  const copyBtn = makeFakeElement('copy-1', 'button');
+  copyBtn.dataset = {};
+  copyBtn.textContent = 'Copy';
+  copyBtn.setAttribute('data-mig-copy', 'docker compose stop navidrome');
+
+  doc.elements.get('navidrome-migration-section').dispatch('click', {
+    target: { closest: (sel) => (sel === '[data-mig-copy]' ? copyBtn : null) },
+  });
+  assert.equal(copyBtn.textContent, 'Copy failed');
+  assert.equal(toasts.length, 1);
+  clearTimeout(copyBtn._migCopyTimer);
+
+  execResult = true;
+  doc.elements.get('navidrome-migration-section').dispatch('click', {
+    target: { closest: (sel) => (sel === '[data-mig-copy]' ? copyBtn : null) },
+  });
+  assert.equal(copyBtn.textContent, 'Copied');
+  clearTimeout(copyBtn._migCopyTimer);
+
+  const adminJs = fs.readFileSync(path.join(__dirname, '..', 'admin.js'), 'utf8');
+  const migCss = fs.readFileSync(path.join(__dirname, '..', 'migration.css'), 'utf8');
+  assert.match(adminJs, /function updateFamilyEntry\(supported\)\s*\{[\s\S]*?syncSidebarIndicator\(true\)/);
+  assert.match(adminJs, /document\.fonts\?\.ready\?\.then\?\.\(\(\)\s*=>\s*syncSidebarIndicator\(true\)\)/);
+  assert.match(adminJs, /name === 'migration' && document\.body\?\.classList\?\.contains\?\.\('mig-focused'\)[\s\S]*?mig-exit-focus-btn/);
+  assert.match(migCss, /\.mig-warn-head-action\s*\{[^}]*margin-left:\s*auto/);
+  assert.match(migCss, /@media\s*\(max-width:\s*760px\)\s*\{[\s\S]*?\.mig-focus-bar\s+\.mig-focus-crumb\s*\{\s*display:\s*none;\s*\}/);
 });
 
 test('admin and migration motion rules define Firefox-proof keyframes, sliding sidebar indicator, and reduced-motion guards', () => {

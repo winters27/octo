@@ -1957,6 +1957,7 @@
       }
       if (capabilities.status() === 'loading') {
         const nonce = ++ui.viewNonce;
+        if (typeof beginViewLoad === 'function') beginViewLoad();
         ui.view = route.name;
         if (updateHash) pushHash(routeHash(route));
         setNavActive(route.name);
@@ -2205,6 +2206,7 @@
     }
 
     async function refreshSidebarPlaylists(opts = {}) {
+      const user = client.getSession?.()?.username || '';
       let list = [];
       let ok = false;
       try {
@@ -2214,7 +2216,10 @@
         if (err?.aborted) throw err;
         list = [];
       }
-      if (ok && typeof viewCache !== 'undefined' && viewCache && (typeof client.isSignedIn !== 'function' || client.isSignedIn())) {
+      if ((typeof client.isSignedIn === 'function' && !client.isSignedIn()) || (client.getSession?.()?.username || '') !== user) {
+        return [];
+      }
+      if (ok && typeof viewCache !== 'undefined' && viewCache) {
         viewCache.playlists = { items: list, ts: Date.now() };
       }
       renderSidebarPlaylists(list);
@@ -2327,6 +2332,7 @@
           }
           liveCount += added;
           if (added > 0) notifyProgress();
+          return added;
         };
 
         const spawnWorkers = () => {
@@ -2361,8 +2367,8 @@
             }
             const batch = Array.isArray(res?.songs) ? res.songs : [];
             pages.set(pageIndex, batch);
-            recordBatchProgress(batch);
-            if (batch.length < pageSize) {
+            const added = recordBatchProgress(batch);
+            if (batch.length < pageSize || (pageIndex > 0 && batch.length > 0 && added === 0)) {
               if (pageIndex < shortPageIndex) shortPageIndex = pageIndex;
               stopScheduling = true;
             } else if (liveCount >= maxCatalog) {
@@ -2374,8 +2380,8 @@
           }, err => {
             activeWorkers -= 1;
             if (settled) return;
-            if (aborted || (!failedError && err?.aborted)) {
-              aborted = true;
+            if (aborted || err?.aborted) {
+              if (!failedError) aborted = true;
               finishIfReady();
               return;
             }
@@ -2397,9 +2403,6 @@
                 const list = Array.isArray(fallbackSongs) ? fallbackSongs : [];
                 job.songs = list;
                 const result = { songs: list, complete: false, fallback: true, ts: Date.now() };
-                if (cache && (typeof client.isSignedIn !== 'function' || client.isSignedIn())) {
-                  cache.songs = result;
-                }
                 resolveJob(result);
               }, fbErr => {
                 if (settled) return;
@@ -2848,6 +2851,11 @@
           const durSuffix = durStr ? ` · ${durStr}` : '';
           if (!songs.length) {
             countEl.textContent = '';
+          } else if (usedFallback) {
+            const noun = songs.length === 1 ? 'random song' : 'random songs';
+            countEl.textContent = isFiltered
+              ? `${visible.length.toLocaleString('en-US')} of ${songs.length.toLocaleString('en-US')} ${noun} (fallback)${durSuffix}`
+              : `${songs.length.toLocaleString('en-US')} ${noun} (fallback)${durSuffix}`;
           } else if (isFiltered) {
             countEl.textContent = `${visible.length.toLocaleString('en-US')} of ${songs.length.toLocaleString('en-US')}${hasCapMore ? '+' : ''} songs${durSuffix}`;
           } else {
@@ -3055,21 +3063,21 @@
         }
       };
 
-      const cached = !forceRefresh ? (cache?.songs || null) : null;
+      const cached = !forceRefresh && cache?.songs && !cache.songs.fallback ? cache.songs : null;
       if (cached) {
         songs = cached.songs || [];
         complete = cached.complete !== false;
-        usedFallback = Boolean(cached.fallback);
+        usedFallback = false;
         mountSongsStage(true);
         if (Date.now() - cached.ts > ttl && !cache.songsInFlight) {
           const prevSig = songsSig(songs);
           const prevCount = songs.length;
           loadClassicSongsCatalog({ concurrency: 1, signal }).then(fresh => {
-            if (nonce !== ui.viewNonce) return;
+            if (nonce !== ui.viewNonce || fresh.fallback) return;
             if (songsSig(fresh.songs) !== prevSig) {
               songs = fresh.songs || [];
               complete = fresh.complete !== false;
-              usedFallback = Boolean(fresh.fallback);
+              usedFallback = false;
               if (prevCount === 0 && songs.length > 0) {
                 mountSongsStage(false);
               } else {
@@ -3231,8 +3239,9 @@
           if (Date.now() - cached.ts > ttl) {
             const prevSig = albumsSig(cached.items);
             const prevCount = (cached.items || []).length;
-            client.getAlbumList2(sortKey, ALBUMS_PAGE_SIZE, 0, reqOpts).then(batch => {
-              const nextHasMore = batch.length === ALBUMS_PAGE_SIZE && sortKey !== 'random';
+            const revalidateSize = Math.max(ALBUMS_PAGE_SIZE, prevCount);
+            client.getAlbumList2(sortKey, revalidateSize, 0, reqOpts).then(batch => {
+              const nextHasMore = batch.length >= revalidateSize && sortKey !== 'random';
               if (cacheMap && (typeof client.isSignedIn !== 'function' || client.isSignedIn())) {
                 cacheMap.set(sortKey, { items: batch, hasMore: nextHasMore, ts: Date.now() });
               }
@@ -5823,6 +5832,8 @@
     if (typeof navigator !== 'undefined' && navigator.serviceWorker && typeof navigator.serviceWorker.register === 'function') {
       navigator.serviceWorker.register('/player/sw.js', { scope: '/player' }).catch(() => {});
     }
+
+    doc.fonts?.ready?.then?.(() => syncNavThumb(true));
 
     bootSession();
   }

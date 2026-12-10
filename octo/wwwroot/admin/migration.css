@@ -264,14 +264,25 @@
 .mig-warn-head {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: var(--s-m);
   font-size: var(--t-body);
   font-weight: 600;
   color: var(--ink);
 }
 
+.mig-warn-head > span {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
 .mig-warn-head .icon {
   color: var(--warn);
+  flex-shrink: 0;
+}
+
+.mig-warn-head-action {
+  margin-left: auto;
   flex-shrink: 0;
 }
 
@@ -1399,17 +1410,8 @@ body.mig-focused #umig-back-1 {
   line-height: 1.55;
 }
 
-.mig-wal-action-row {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--s-m);
-  flex-wrap: wrap;
-}
-
-.mig-wal-action-row .mig-wal-help {
-  flex: 1 1 300px;
-  min-width: 0;
+.mig-wal-help {
+  width: 100%;
 }
 
 .mig-wal-help-body {
@@ -1508,6 +1510,9 @@ body.mig-focused #umig-back-1 {
     padding: 8px 10px;
     margin-bottom: var(--s-l);
     border-radius: 16px;
+  }
+  .mig-focus-bar .mig-focus-crumb {
+    display: none;
   }
   .mig-focus-bar .btn-sm {
     min-height: 36px;

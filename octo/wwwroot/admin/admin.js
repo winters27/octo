@@ -360,10 +360,17 @@ function activateTab(name, { focus = false } = {}) {
   if (typeof showCrashes === 'function') showCrashes(name === 'crashes');
   if (focus) {
     window.scrollTo({ top: 0 });
-    const heading = document.querySelector(`section[data-pane="${name}"] h1`);
-    if (heading) {
-      heading.setAttribute('tabindex', '-1');
-      heading.focus({ preventScroll: true });
+    const exitFocusBtn = name === 'migration' && document.body?.classList?.contains?.('mig-focused')
+      ? document.getElementById('mig-exit-focus-btn')
+      : null;
+    if (exitFocusBtn) {
+      exitFocusBtn.focus({ preventScroll: true });
+    } else {
+      const heading = document.querySelector(`section[data-pane="${name}"] h1`);
+      if (heading) {
+        heading.setAttribute('tabindex', '-1');
+        heading.focus({ preventScroll: true });
+      }
     }
   }
 }
@@ -12288,6 +12295,7 @@ function updateFamilyEntry(supported) {
   const pane = document.getElementById('family-pane');
   if (nav) nav.hidden = !supported;
   if (pane) pane.hidden = !supported;
+  if (typeof syncSidebarIndicator === 'function') syncSidebarIndicator(true);
 }
 
 function familyEl(tag, props, ...children) {
@@ -12498,6 +12506,7 @@ async function loadFamily() {
 ready.then(() => {
   if (location.hash) followHash();
   requestAnimationFrame(() => syncSidebarIndicator(true));
+  document.fonts?.ready?.then?.(() => syncSidebarIndicator(true));
   loadSettings();
   loadAmbient();
   activityTick();

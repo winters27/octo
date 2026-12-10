@@ -1194,7 +1194,9 @@ test('undecorated play/heart/back controls, Firefox-proof overlay keyframes, sli
   assert.match(playerCss, /\.nav-pill-thumb\s*\{/);
   assert.match(playerCss, /\.nav-list\.has-thumb\s+\.nav-item\.active\s*\{[^}]*background:\s*transparent/);
 
-  assert.match(indexHtml, /<a class="btn btn-round" id="btn-topbar-admin" href="\/admin" aria-label="Server dashboard" title="Server dashboard" hidden>/);
+  assert.match(indexHtml, /<a class="btn btn-round hide-mobile" id="btn-topbar-admin" href="\/admin" aria-label="Server dashboard" title="Server dashboard" hidden>/);
+  assert.match(playerCss, /\.drawer-backdrop\.is-closing\s*\{[^}]*animation:\s*backdropOut 210ms/);
+  assert.match(playerCss, /\.modal-backdrop\.is-closing\s*\{[^}]*animation:\s*backdropOut 180ms/);
   assert.match(indexHtml, /id="sidebar-admin-link" href="\/admin" role="menuitem">[\s\S]*?<span>Server dashboard<\/span>/);
   assert.doesNotMatch(indexHtml, /<span>Server admin<\/span>/);
   assert.match(appSrc, /const topbarAdmin = \$\('btn-topbar-admin'\);\s*if \(topbarAdmin\) topbarAdmin\.hidden = prof\.adminRole === false;/);

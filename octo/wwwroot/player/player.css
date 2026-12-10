@@ -2645,7 +2645,7 @@ html[data-theme="daylight"] .range-bar:active { --fill: #12161a; }
 }
 .drawer-backdrop.is-closing {
   pointer-events: none;
-  animation: backdropOut 200ms var(--ease) forwards;
+  animation: backdropOut 210ms var(--ease) forwards;
 }
 @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
 .queue-drawer {
@@ -3223,7 +3223,7 @@ html[data-theme="daylight"] .lyrics-empty small { color: var(--ink-3); }
 }
 .modal-backdrop.is-closing {
   pointer-events: none;
-  animation: backdropOut 170ms var(--ease) forwards;
+  animation: backdropOut 180ms var(--ease) forwards;
 }
 .modal-card {
   width: min(460px, 100%);

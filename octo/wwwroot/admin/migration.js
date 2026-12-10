@@ -303,10 +303,12 @@
       return focused;
     }
 
-    function fallbackCopy(text, onDone) {
+    function fallbackCopy(text, onDone, onFail) {
+      let copied = false;
+      let ta = null;
       try {
-        if (typeof doc.createElement === 'function' && doc.body?.appendChild) {
-          const ta = doc.createElement('textarea');
+        if (typeof doc.createElement === 'function' && doc.body?.appendChild && typeof doc.execCommand === 'function') {
+          ta = doc.createElement('textarea');
           ta.value = text;
           ta.setAttribute?.('readonly', '');
           if (ta.style) {
@@ -316,34 +318,42 @@
           }
           doc.body.appendChild(ta);
           ta.select?.();
-          doc.execCommand?.('copy');
-          ta.remove?.();
-          onDone();
-          return;
+          copied = doc.execCommand('copy') === true;
         }
-      } catch (_) {}
+      } catch (_) {
+        copied = false;
+      } finally {
+        ta?.remove?.();
+      }
+      if (copied) {
+        onDone();
+        return;
+      }
+      if (typeof onFail === 'function') onFail();
       toast('Copy failed. Select and copy the command manually.');
     }
 
     function copyCommandText(text, btn) {
-      const done = () => {
+      const setLabel = (label) => {
         if (!btn) return;
         const prev = btn.dataset?.migCopyLabel || btn.textContent || 'Copy';
         if (btn.dataset) btn.dataset.migCopyLabel = prev;
-        btn.textContent = 'Copied';
+        btn.textContent = label;
         clearTimeout(btn._migCopyTimer);
         btn._migCopyTimer = setTimeout(() => {
           btn.textContent = prev;
         }, 1600);
       };
+      const done = () => setLabel('Copied');
+      const fail = () => setLabel('Copy failed');
       const nav = root.navigator || (typeof navigator !== 'undefined' ? navigator : null);
       if (nav?.clipboard && typeof nav.clipboard.writeText === 'function') {
         Promise.resolve(nav.clipboard.writeText(text)).then(done).catch(() => {
-          fallbackCopy(text, done);
+          fallbackCopy(text, done, fail);
         });
         return;
       }
-      fallbackCopy(text, done);
+      fallbackCopy(text, done, fail);
     }
 
     function setError(message) {
@@ -449,15 +459,14 @@
           reviewWarnList.hidden = otherWarnings.length === 0;
         }
       }
+      const reviewWalReinspectBtn = doc.getElementById('mig-wal-reinspect-btn');
+      if (reviewWalReinspectBtn) reviewWalReinspectBtn.hidden = !hasWal;
       if (reviewWalHelp) {
         if (hasWal) {
           reviewWalHelp.hidden = false;
           reviewWalHelp.innerHTML = `
             <p class="mig-wal-note">Your live database is safe. Octo already read a private copy including its active <code>-wal</code> journal and never modifies Navidrome's folder. Pausing Navidrome first is optional and only flushes plays or stars from the last minute. If nobody is listening right now, you can import safely as-is.</p>
-            <div class="mig-wal-action-row">
-              ${renderPauseServerHelpMarkup('Navidrome', 'navidrome')}
-              <button type="button" class="btn btn-ghost btn-sm" id="mig-wal-reinspect-btn">Re-inspect now</button>
-            </div>`;
+            ${renderPauseServerHelpMarkup('Navidrome', 'navidrome')}`;
         } else {
           reviewWalHelp.hidden = true;
           reviewWalHelp.innerHTML = '';
@@ -1267,10 +1276,7 @@
       const walHelpHtml = hasWal
         ? `
           <p class="mig-wal-note">Your live database is safe. Octo already read a private copy including its active <code>-wal</code> journal and never modifies ${esc(s.name)}'s folder. Pausing ${esc(s.name)} first is optional and only flushes plays or stars from the last minute. If nobody is listening right now, you can import safely as-is.</p>
-          <div class="mig-wal-action-row">
-            ${renderPauseServerHelpMarkup(s.name, serviceSlug)}
-            <button type="button" class="btn btn-ghost btn-sm" id="umig-wal-reinspect-btn">Re-inspect now</button>
-          </div>`
+          ${renderPauseServerHelpMarkup(s.name, serviceSlug)}`
         : '';
       const warningsHtml = hasWal || otherWarnings.length
         ? `
@@ -1278,6 +1284,7 @@
             <div class="mig-warn-head">
               <svg class="icon" aria-hidden="true"><use href="#${isCalmWalOnly ? 'i-info-fill' : 'i-warning'}"/></svg>
               <span>${isCalmWalOnly ? `${esc(s.name)} is still running (safe to continue)` : 'Notes before importing'}</span>
+              ${hasWal ? '<button type="button" class="btn btn-ghost btn-sm mig-warn-head-action" id="umig-wal-reinspect-btn">Re-inspect now</button>' : ''}
             </div>
             ${otherWarnings.length ? `<ul class="mig-bullet-list">${otherWarnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>` : ''}
             ${walHelpHtml}
@@ -1482,12 +1489,24 @@
       const s = hState.selectedSource;
       if (!s) return null;
       setHubError('');
+      const fromStep3 = hState.step === 3;
       const statusEl = doc.getElementById('umig-step2-status');
+      const step3StatusEl = fromStep3 ? doc.getElementById('umig-step3-status') : null;
+      const prevStep3Status = step3StatusEl ? step3StatusEl.textContent : '';
       const btn = doc.getElementById('umig-scan-btn');
+      const walReinspectBtn = doc.getElementById('umig-wal-reinspect-btn');
+      const runBtn = doc.getElementById('umig-run-btn');
       if (btn) btn.disabled = true;
+      if (walReinspectBtn) walReinspectBtn.disabled = true;
+      if (runBtn) runBtn.disabled = true;
       if (statusEl) statusEl.textContent = `Scanning ${s.name} and matching against your library…`;
+      if (step3StatusEl) step3StatusEl.textContent = `Re-inspecting ${s.name}…`;
       try {
-        const targetUsername = doc.getElementById('umig-step2-target-user')?.value || hState.targetUser || null;
+        const targetUsername =
+          (fromStep3 ? doc.getElementById('umig-target-user')?.value : null)
+          || doc.getElementById('umig-step2-target-user')?.value
+          || hState.targetUser
+          || null;
         if (targetUsername) hState.targetUser = targetUsername;
         const payload = {
           sourceKind: s.kind,
@@ -1519,7 +1538,10 @@
         return null;
       } finally {
         if (btn) btn.disabled = false;
+        if (walReinspectBtn) walReinspectBtn.disabled = false;
+        if (runBtn) runBtn.disabled = false;
         if (statusEl) statusEl.textContent = '';
+        if (step3StatusEl) step3StatusEl.textContent = prevStep3Status;
       }
     }
 

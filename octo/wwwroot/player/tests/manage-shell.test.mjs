@@ -1379,3 +1379,225 @@ test('closeOverlay finishes on animationend, syncSlidingThumb tracks active nav 
   signOutUser();
   assert.equal(topbarAdmin.hidden, true);
 });
+
+test('loadClassicSongsCatalog propagates out-of-order page 2 HTTP 500 error instead of AbortError', async () => {
+  const page0 = Array.from({ length: 500 }, (_, i) => ({ id: `p0-${i}`, title: `Track ${i}` }));
+  const viewCache = { songs: null, songsInFlight: null };
+  const scope = {
+    SONGS_PAGE_SIZE: 500,
+    SONGS_MAX_CATALOG: 50000,
+    AbortController,
+    viewCache,
+    isSubsonicAuthError: () => false,
+    client: {
+      isSignedIn: () => true,
+      search3: (q, opts) => {
+        if (opts.songOffset === 0) return Promise.resolve({ songs: page0 });
+        if (opts.songOffset === 500) {
+          return new Promise((_, reject) => {
+            opts.signal?.addEventListener('abort', () => {
+              const abortErr = new Error('Request cancelled.');
+              abortErr.name = 'AbortError';
+              abortErr.aborted = true;
+              reject(abortErr);
+            }, { once: true });
+          });
+        }
+        return Promise.reject(new Error('HTTP 500 Internal Server Error'));
+      },
+      getRandomSongs: async () => [],
+    },
+  };
+  const { loadClassicSongsCatalog } = runApp(['loadClassicSongsCatalog'], scope);
+  await assert.rejects(
+    loadClassicSongsCatalog({ concurrency: 2 }),
+    err => {
+      assert.equal(err.message, 'HTTP 500 Internal Server Error');
+      assert.notEqual(err.name, 'AbortError');
+      assert.notEqual(err.aborted, true);
+      return true;
+    },
+  );
+  assert.equal(viewCache.songs, null);
+  assert.equal(viewCache.songsInFlight, null);
+});
+
+test('search3 fallback is never cached in viewCache.songs and labels the count honestly', async () => {
+  const randomList = Array.from({ length: 3 }, (_, i) => ({
+    id: `rnd-${i}`,
+    title: `Random ${i}`,
+    artist: 'Artist',
+    album: 'Album',
+    duration: 180,
+  }));
+  const makeEl = () => ({
+    innerHTML: '',
+    textContent: '',
+    value: '',
+    hidden: false,
+    disabled: false,
+    attrs: {},
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    addEventListener() {},
+    querySelector() { return null; },
+  });
+  const els = new Map([
+    ['main-stage', makeEl()],
+    ['songs-count', makeEl()],
+    ['songs-table', makeEl()],
+    ['songs-load-more', makeEl()],
+    ['songs-loading-status', makeEl()],
+  ]);
+  const ui = { viewNonce: 0, view: '', detailSongs: [] };
+  const viewCache = { songs: null, songsInFlight: null };
+  const App = loadApp();
+  const scope = {
+    SONGS_PAGE_SIZE: 500,
+    SONGS_MAX_CATALOG: 50000,
+    SONGS_RENDER_STEP: 150,
+    CACHE_TTL: { songs: 180000 },
+    AbortController,
+    ui,
+    viewCache,
+    esc: s => String(s ?? ''),
+    sortClassicSongs: App.sortClassicSongs,
+    fmtCompactDuration: App.fmtCompactDuration,
+    manageTakesRoute: () => false,
+    pushHash: () => {},
+    setNavActive: () => {},
+    setLoading: () => {},
+    setError: () => {},
+    toast: () => {},
+    isSubsonicAuthError: () => false,
+    libraryTabs: active => `<nav data-active="${active}"></nav>`,
+    trackRowHtml: s => `<div data-id="${s.id}">${s.title}</div>`,
+    stateCard: title => `<div class="state-card">${title}</div>`,
+    $: id => els.get(id) || null,
+    client: {
+      isSignedIn: () => true,
+      search3: async () => { throw new Error('search3 failed'); },
+      getRandomSongs: async () => randomList,
+    },
+  };
+  const { beginViewLoad, loadClassicSongsCatalog, showSongs } = runApp(
+    ['beginViewLoad', 'loadClassicSongsCatalog', 'showSongs'],
+    scope,
+  );
+  const direct = await loadClassicSongsCatalog({ concurrency: 1 });
+  assert.equal(direct.fallback, true);
+  assert.equal(direct.songs.length, 3);
+  assert.equal(viewCache.songs, null);
+
+  await showSongs({ updateHash: false });
+  assert.equal(viewCache.songs, null);
+  assert.match(els.get('songs-count').textContent, /^3 random songs \(fallback\)/);
+
+  viewCache.songs = { songs: [{ id: 'real-1', title: 'Real', duration: 120 }], complete: true, fallback: false, ts: Date.now() - 300000 };
+  await showSongs({ updateHash: false });
+  await settle();
+  assert.equal(viewCache.songs.songs[0].id, 'real-1');
+  assert.equal(ui.detailSongs[0].id, 'real-1');
+  assert.match(els.get('songs-count').textContent, /^1 song/);
+});
+
+test('loadClassicSongsCatalog stops early when a server ignores songOffset and repeats identical IDs', async () => {
+  const repeatedPage = Array.from({ length: 500 }, (_, i) => ({ id: `dup-${i}`, title: `Dup ${i}` }));
+  let searchCalls = 0;
+  const viewCache = { songs: null, songsInFlight: null };
+  const scope = {
+    SONGS_PAGE_SIZE: 500,
+    SONGS_MAX_CATALOG: 50000,
+    AbortController,
+    viewCache,
+    isSubsonicAuthError: () => false,
+    client: {
+      isSignedIn: () => true,
+      search3: async () => {
+        searchCalls += 1;
+        return { songs: repeatedPage };
+      },
+      getRandomSongs: async () => [],
+    },
+  };
+  const { loadClassicSongsCatalog } = runApp(['loadClassicSongsCatalog'], scope);
+  const result = await loadClassicSongsCatalog({ concurrency: 2 });
+  assert.ok(searchCalls <= 3, `expected at most 3 search3 calls, got ${searchCalls}`);
+  assert.equal(result.songs.length, 500);
+  assert.equal(result.fallback, false);
+});
+
+test('refreshSidebarPlaylists guards cross-user races, showAlbums SWR preserves expanded page size, manageTakesRoute aborts prior loads, and boot syncs nav thumb on font ready', async () => {
+  let currentUser = 'alice';
+  let signedIn = true;
+  let releasePlaylists;
+  let rendered = null;
+  const viewCache = { playlists: null, albums: new Map() };
+  const playlistScope = {
+    viewCache,
+    renderSidebarPlaylists: list => { rendered = list; },
+    client: {
+      isSignedIn: () => signedIn,
+      getSession: () => ({ username: currentUser }),
+      getPlaylists: () => new Promise(resolve => { releasePlaylists = resolve; }),
+    },
+  };
+  const { refreshSidebarPlaylists } = runApp(['refreshSidebarPlaylists'], playlistScope);
+  const pending = refreshSidebarPlaylists();
+  currentUser = 'bob';
+  releasePlaylists([{ id: 'p-alice', name: 'Alice Mix' }]);
+  const result = await pending;
+  assert.deepEqual(plain(result), []);
+  assert.equal(viewCache.playlists, null);
+  assert.equal(rendered, null);
+
+  const albumSizes = [];
+  const cachedAlbums = Array.from({ length: 120 }, (_, i) => ({ id: `al-${i}`, name: `Album ${i}` }));
+  viewCache.albums.set('newest', { items: cachedAlbums, hasMore: true, ts: Date.now() - 120000 });
+  const stage = { innerHTML: '' };
+  const albumScope = {
+    ALBUMS_PAGE_SIZE: 60,
+    CACHE_TTL: { albums: 60000 },
+    AbortController,
+    ui: { viewNonce: 0, view: '', albumSort: 'newest', albumOffset: 0, albumsLoaded: [], albumsFilter: '' },
+    viewCache,
+    esc: s => String(s ?? ''),
+    manageTakesRoute: () => false,
+    pushHash: () => {},
+    setNavActive: () => {},
+    setLoading: () => {},
+    setError: () => {},
+    libraryTabs: () => '',
+    albumCardHtml: a => `<article>${a.name}</article>`,
+    stateCard: t => `<div>${t}</div>`,
+    $: id => (id === 'main-stage' ? stage : null),
+    client: {
+      isSignedIn: () => true,
+      getAlbumList2: async (sort, size) => {
+        albumSizes.push(size);
+        return cachedAlbums;
+      },
+    },
+  };
+  const { beginViewLoad, showAlbums } = runApp(['beginViewLoad', 'showAlbums'], albumScope);
+  await showAlbums('newest', { updateHash: false });
+  await settle();
+  assert.deepEqual(albumSizes, [120]);
+
+  let abortedCount = 0;
+  const routeScope = {
+    manage: {},
+    capabilities: { status: () => 'loading', ready: () => new Promise(() => {}) },
+    root: { OctoManageCore: {} },
+    MANAGE_ONLY: new Set(['wanted', 'attention', 'trash']),
+    ui: { viewNonce: 0, view: '' },
+    beginViewLoad: () => { abortedCount += 1; },
+    pushHash: () => {},
+    setNavActive: () => {},
+    setLoading: () => {},
+    openRoute: () => {},
+  };
+  const { manageTakesRoute } = runApp(['routeHash', 'manageTakesRoute'], routeScope);
+  assert.equal(manageTakesRoute({ name: 'songs' }), true);
+  assert.equal(abortedCount, 1);
+  assert.match(appSrc, /doc\.fonts\?\.ready\?\.then\?\.\(\(\)\s*=>\s*syncNavThumb\(true\)\)/);
+});
