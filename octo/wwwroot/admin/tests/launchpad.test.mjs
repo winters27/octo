@@ -9,6 +9,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const launchpadSrc = fs.readFileSync(path.join(__dirname, '..', 'launchpad.js'), 'utf8');
 const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
 const adminCss = fs.readFileSync(path.join(__dirname, '..', 'admin.css'), 'utf8');
+const migrationCss = fs.readFileSync(path.join(__dirname, '..', 'migration.css'), 'utf8');
 const adminJs = fs.readFileSync(path.join(__dirname, '..', 'admin.js'), 'utf8');
 
 function loadLaunchpad(location = null) {
@@ -20,17 +21,31 @@ function loadLaunchpad(location = null) {
 
 function makeSlot(id) {
   const listeners = new Map();
+  let removed = false;
   return {
     id,
     innerHTML: '',
     hidden: true,
     dataset: {},
+    get upgradeRemoved() { return removed; },
+    querySelector(sel) {
+      if (sel === '[data-lp-upgrade-card]') {
+        return { remove() { removed = true; } };
+      }
+      return null;
+    },
     addEventListener(type, fn) {
       listeners.set(type, fn);
     },
-    clickWith(btn) {
+    clickWith(btn, selector = '[data-lp-open-tab]') {
       const fn = listeners.get('click');
-      if (fn) fn({ target: { closest: () => btn } });
+      if (fn) {
+        fn({
+          target: {
+            closest: (s) => (s === selector ? btn : null),
+          },
+        });
+      }
     },
   };
 }
@@ -93,8 +108,10 @@ test('Octo mode renders built-in Octo Player emblem, real library counts, stream
   assert.match(heroSlot.innerHTML, /31/);
   assert.match(heroSlot.innerHTML, /Streaming/);
   assert.doesNotMatch(heroSlot.innerHTML, /target="_blank"/);
-  assert.doesNotMatch(sideSlot.innerHTML, /lp-side-player-link/);
+  assert.doesNotMatch(sideSlot.innerHTML, /is-compact/);
   assert.doesNotMatch(heroSlot.innerHTML, /lp-hero-secondary/);
+  assert.equal(model.showUpgradeCard, false);
+  assert.doesNotMatch(heroSlot.innerHTML, /lp-upgrade-card/);
 });
 
 test('Octo mode with 0 tracks offers honest Ready to add music copy and Move music here shortcut', () => {
@@ -126,12 +143,21 @@ test('Octo mode with 0 tracks offers honest Ready to add music copy and Move mus
   assert.match(heroSlot.innerHTML, /Move music here/);
 });
 
-test('External Navidrome mode shows Navidrome emblem, real track count without fake zero albums/artists, and opens in new tab', () => {
+test('External Navidrome mode prioritizes Web Player first, Navidrome secondary, real track count, and Move to Octo card', () => {
   const L = loadLaunchpad();
   const sideSlot = makeSlot('sidebar-player-launchpad');
+  const mobileSlot = makeSlot('mobile-player-launchpad');
   const heroSlot = makeSlot('status-player-hero');
   const doc = {
-    getElementById: (id) => (id === 'sidebar-player-launchpad' ? sideSlot : id === 'status-player-hero' ? heroSlot : null),
+    getElementById: (id) => (
+      id === 'sidebar-player-launchpad'
+        ? sideSlot
+        : id === 'mobile-player-launchpad'
+          ? mobileSlot
+          : id === 'status-player-hero'
+            ? heroSlot
+            : null
+    ),
   };
 
   const model = L.apply(doc, {
@@ -153,22 +179,107 @@ test('External Navidrome mode shows Navidrome emblem, real track count without f
   });
 
   assert.equal(model.kind, 'navidrome');
+  assert.equal(model.serverName, 'Navidrome');
   assert.equal(model.canLaunch, true);
   assert.equal(model.externalTarget, true);
+  assert.equal(model.showUpgradeCard, true);
   assert.match(sideSlot.innerHTML, /#b-navidrome/);
+  assert.match(sideSlot.innerHTML, /href="\/player\/"/);
   assert.match(sideSlot.innerHTML, /href="http:\/\/music\.lan:4533"/);
   assert.match(sideSlot.innerHTML, /target="_blank" rel="noopener noreferrer"/);
   assert.match(sideSlot.innerHTML, /4,320 tracks/);
+  assert.ok(
+    sideSlot.innerHTML.indexOf('href="/player/"') < sideSlot.innerHTML.indexOf('href="http://music.lan:4533"'),
+    'Web Player card leads before external Navidrome compact card in sidebar',
+  );
+  assert.match(sideSlot.innerHTML, /lp-side-card is-navidrome is-compact/);
+  assert.ok(
+    mobileSlot.innerHTML.indexOf('href="/player/"') < mobileSlot.innerHTML.indexOf('href="http://music.lan:4533"'),
+    'Player mobile pill leads before secondary Navidrome pill',
+  );
+  assert.match(mobileSlot.innerHTML, /lp-mobile-pill is-navidrome is-secondary/);
   assert.match(heroSlot.innerHTML, /<h2 class="lp-hero-title">Navidrome<\/h2>/);
-  assert.match(heroSlot.innerHTML, /Open Navidrome/);
+  assert.match(heroSlot.innerHTML, /id="status-player-launch-btn" href="\/player\/"[\s\S]*Open Web Player/);
+  assert.match(heroSlot.innerHTML, /lp-hero-secondary" href="http:\/\/music\.lan:4533" target="_blank" rel="noopener noreferrer"[\s\S]*Open Navidrome/);
   assert.match(heroSlot.innerHTML, /music\.lan:4533/);
-  // Must NOT fake 0 albums or 0 artists when external server returned null
   assert.doesNotMatch(heroSlot.innerHTML, /Albums/);
   assert.doesNotMatch(heroSlot.innerHTML, /Artists/);
-  assert.match(sideSlot.innerHTML, /lp-side-player-link/);
-  assert.match(sideSlot.innerHTML, /href="\/player\/"/);
-  assert.match(heroSlot.innerHTML, /lp-hero-secondary/);
-  assert.match(heroSlot.innerHTML, /Open Web Player/);
+  assert.match(heroSlot.innerHTML, /lp-upgrade-card/);
+  assert.match(heroSlot.innerHTML, /Move from Navidrome to Octo/);
+  assert.match(heroSlot.innerHTML, /data-lp-open-tab="subsonic" data-lp-focus="move-to-octo-hub"/);
+});
+
+test('Generic OpenSubsonic servers like Gonic and unnamed Music Server render tailored names and Move to Octo dismissal works', () => {
+  const L = loadLaunchpad({ hostname: '192.168.50.21' });
+  const store = new Map();
+  const storage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+  };
+  const sideSlot = makeSlot('sidebar-player-launchpad');
+  const mobileSlot = makeSlot('mobile-player-launchpad');
+  const heroSlot = makeSlot('status-player-hero');
+  const doc = {
+    getElementById: (id) => (
+      id === 'sidebar-player-launchpad'
+        ? sideSlot
+        : id === 'mobile-player-launchpad'
+          ? mobileSlot
+          : id === 'status-player-hero'
+            ? heroSlot
+            : null
+    ),
+  };
+
+  const gonicModel = L.apply(
+    doc,
+    {
+      serverMode: 'Navidrome',
+      musicBackend: {
+        kind: 'subsonic',
+        name: 'Gonic',
+        connected: true,
+        configured: true,
+        webUrl: 'http://gonic:4747',
+        tracks: 980,
+      },
+    },
+    null,
+    { storage },
+  );
+
+  assert.equal(gonicModel.serverName, 'Gonic');
+  assert.equal(gonicModel.webUrl, 'http://192.168.50.21:4747');
+  assert.match(sideSlot.innerHTML, /Gonic/);
+  assert.match(mobileSlot.innerHTML, />Gonic<\/span>/);
+  assert.match(heroSlot.innerHTML, /Open Gonic/);
+  assert.match(heroSlot.innerHTML, /Move from Gonic to Octo/);
+
+  heroSlot.clickWith({ closest: () => null }, '[data-lp-dismiss-upgrade]');
+  assert.equal(store.get('octo.admin.dismissMoveToOcto'), '1');
+  assert.equal(heroSlot.upgradeRemoved, true);
+
+  const afterDismiss = L.normalizeBackend(
+    {
+      serverMode: 'Navidrome',
+      musicBackend: { kind: 'subsonic', name: 'Gonic', connected: true, configured: true, webUrl: 'http://gonic:4747' },
+    },
+    null,
+    { storage },
+  );
+  assert.equal(afterDismiss.showUpgradeCard, false);
+  assert.equal(L.renderUpgradeCardMarkup(afterDismiss), '');
+
+  const unnamedModel = L.normalizeBackend(
+    {
+      serverMode: 'Navidrome',
+      musicBackend: { kind: 'subsonic', name: '', connected: true, configured: true, webUrl: 'http://music.lan:4747' },
+    },
+  );
+  assert.equal(unnamedModel.serverName, 'Music Server');
+  assert.match(L.renderHeroMarkup(unnamedModel), /Open Music Server/);
+  assert.match(L.renderUpgradeCardMarkup(unnamedModel), /Run your whole library in Octo/);
+  assert.match(L.renderMobilePillMarkup(unnamedModel), />Server<\/span>/);
 });
 
 test('Navidrome launch URL rewrites unreachable internal container and loopback hosts to browser hostname while preserving real domains', () => {
@@ -302,6 +413,7 @@ test('Admin HTML, CSS, and JS wire Launchpad cleanly with valid icons.svg symbol
   assert.match(indexHtml, /id="mobile-nav-toggle"/);
   assert.match(indexHtml, /id="mobile-drawer-backdrop"/);
   assert.match(indexHtml, /id="status-player-hero"/);
+  assert.match(indexHtml, /id="navidrome-migration-section"\s+data-spot="move-to-octo-hub"/);
   assert.match(indexHtml, /src="\/admin\/launchpad\.js"/);
   assert.match(adminJs, /window\.OctoLaunchpad\?\.apply/);
   const onOpenTabMatch = adminJs.match(/OctoLaunchpad\?\.apply\([^)]*onOpenTab:\s*([A-Za-z0-9_$]+)/);
@@ -310,11 +422,25 @@ test('Admin HTML, CSS, and JS wire Launchpad cleanly with valid icons.svg symbol
   assert.doesNotMatch(adminJs, /\bshowTab\b/);
   assert.match(adminCss, /\.sidebar-launchpad-slot/);
   assert.match(adminCss, /\.lp-hero-card/);
+  assert.match(adminCss, /\.lp-upgrade-card/);
   assert.match(adminCss, /\.mobile-topbar\s*\{/);
   assert.match(adminCss, /\.sidebar-nav\s*\{[^}]*mask-image:\s*linear-gradient\(to bottom/);
   assert.doesNotMatch(adminCss, /#toast\.(?:ok|error)\s*\{[^}]*inset 3px 0 0/);
+  const baseLaunchAt = adminCss.indexOf('.lp-side-launch {');
+  const railAt = adminCss.lastIndexOf('@media (min-width: 761px) and (max-width: 1024px)');
+  assert.ok(baseLaunchAt > 0 && railAt > baseLaunchAt, 'tablet rail media query sits after base .lp-side-launch rules');
+  const railTail = adminCss.slice(railAt, railAt + 700);
+  assert.match(railTail, /\.lp-side-card\.is-compact/);
+  assert.match(railTail, /\.lp-side-head,\s*\.lp-side-launch\s*\{\s*display:\s*none;/);
+  const firstRailAt = adminCss.indexOf('@media (min-width: 761px) and (max-width: 1024px)');
+  const firstRailEnd = adminCss.indexOf('@media (pointer: coarse)', firstRailAt);
+  assert.doesNotMatch(adminCss.slice(firstRailAt, firstRailEnd), /\.lp-side-/);
+  assert.match(adminCss, /@media\s*\(max-width:\s*480px\)\s*\{[\s\S]*?\.mobile-topbar-slot\s+\.lp-mobile-pill\.is-secondary\s+\.lp-mobile-label\s*\{\s*display:\s*none;/);
+  const migSourceNameAt = migrationCss.indexOf('.mig-source-name {');
+  const migDesktopAt = migrationCss.indexOf('@media (min-width: 1180px)');
+  assert.ok(migSourceNameAt > 0 && migDesktopAt > migSourceNameAt, 'migration.css 1180px media query sits after .mig-source-name');
   assert.doesNotMatch(launchpadSrc, /https?:\/\//);
-  assert.doesNotMatch(launchpadSrc, /\u2014/);
+  assert.doesNotMatch(launchpadSrc, /\u2014|\u2013/);
 
   // Compact sidebar count formatting prevents truncation for >= 10,000 tracks while hero keeps exact counts
   const bigModel = L.normalizeBackend({

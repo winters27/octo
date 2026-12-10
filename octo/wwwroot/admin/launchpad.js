@@ -71,6 +71,17 @@
     }
   }
 
+  const DISMISS_UPGRADE_KEY = 'octo.admin.dismissMoveToOcto';
+
+  function isUpgradeDismissed(storage) {
+    try {
+      const store = storage || root.localStorage;
+      return Boolean(store && store.getItem(DISMISS_UPGRADE_KEY) === '1');
+    } catch (_) {
+      return false;
+    }
+  }
+
   function numOrNull(v) {
     if (v === null || v === undefined || v === '') return null;
     const n = Number(v);
@@ -112,16 +123,13 @@
     const streamingTracks = numOrNull(mb && 'streamingTracks' in mb ? mb.streamingTracks : null);
 
     const rawName = String(mb?.name || '').trim();
-    const sidebarTitle = isOcto
-      ? 'Web Player'
+    const serverName = isOcto
+      ? 'Octo'
       : kind === 'navidrome'
         ? 'Navidrome'
         : (rawName || 'Music Server');
-    const heroTitle = isOcto
-      ? 'Web Player'
-      : kind === 'navidrome'
-        ? 'Navidrome'
-        : (rawName || 'Music Server');
+    const sidebarTitle = isOcto ? 'Web Player' : serverName;
+    const heroTitle = isOcto ? 'Web Player' : serverName;
 
     let statusKind = 'ok';
     let statusLabel = isOcto ? 'Online' : 'Connected';
@@ -148,13 +156,11 @@
     const canLaunch = Boolean(webUrl) && (isOcto || connected);
     const ctaLabel = !configured
       ? 'Set up server'
-      : !canLaunch
-        ? 'Check server'
-        : isOcto
-          ? 'Open Player'
-          : kind === 'navidrome'
-            ? 'Open Navidrome'
-            : `Open ${rawName || 'Library'}`;
+      : isOcto
+        ? 'Open Player'
+        : !connected
+          ? 'Check server'
+          : 'Open Web Player';
 
     let quickLine = '';
     if (!configured) {
@@ -199,6 +205,8 @@
       scanning,
       statusKind,
       statusLabel,
+      rawName,
+      serverName,
       sidebarTitle,
       heroTitle,
       subtitle,
@@ -210,6 +218,7 @@
       quickLine,
       stats,
       showMoveShortcut: isOcto && tracks === 0,
+      showUpgradeCard: !isOcto && !isUpgradeDismissed(opts?.storage),
     };
   }
 
@@ -229,31 +238,12 @@
   }
 
   function renderSidebarMarkup(model) {
-    const tag = model.canLaunch ? 'a' : 'button';
-    const attrs = model.canLaunch
-      ? `href="${esc(model.webUrl)}"${model.externalTarget ? ' target="_blank" rel="noopener noreferrer"' : ''}`
-      : 'type="button" data-lp-open-tab="subsonic"';
-    const ariaLabel = `${model.sidebarTitle} (${model.statusLabel}) - ${model.quickLine}`;
-
-    const playerCard = !model.isOcto
-      ? `
-      <a class="lp-side-card is-octo is-compact lp-side-player-link" href="${esc(model.playerUrl)}" aria-label="Open Web Player" title="Open Web Player">
+    if (model.isOcto) {
+      const ariaLabel = `${model.sidebarTitle} (${model.statusLabel}) - ${model.quickLine}`;
+      return `
+      <a class="lp-side-card is-octo is-state-${esc(model.statusKind)}" href="${esc(model.playerUrl)}" aria-label="${esc(ariaLabel)}" title="${esc(ariaLabel)}">
         <div class="lp-side-top">
-          ${renderEmblem('octo', 'lp-emblem-xs')}
-          <div class="lp-side-head">
-            <div class="lp-side-title-row">
-              <span class="lp-side-title">Web Player</span>
-            </div>
-          </div>
-          <span class="lp-side-launch" aria-hidden="true">${renderArrowIcon(false)}</span>
-        </div>
-      </a>`
-      : '';
-
-    return `
-      <${tag} class="lp-side-card is-${esc(model.kind)} is-state-${esc(model.statusKind)}" ${attrs} aria-label="${esc(ariaLabel)}" title="${esc(ariaLabel)}">
-        <div class="lp-side-top">
-          ${renderEmblem(model.kind, 'lp-emblem-sm')}
+          ${renderEmblem('octo', 'lp-emblem-sm')}
           <div class="lp-side-head">
             <div class="lp-side-title-row">
               <span class="lp-side-title">${esc(model.sidebarTitle)}</span>
@@ -261,13 +251,97 @@
             </div>
             <div class="lp-side-meta">${esc(model.quickLine)}</div>
           </div>
-          <span class="lp-side-launch" aria-hidden="true">${renderArrowIcon(model.externalTarget)}</span>
+          <span class="lp-side-launch" aria-hidden="true">${renderArrowIcon(false)}</span>
         </div>
-      </${tag}>${playerCard}`;
+      </a>`;
+    }
+
+    const playerAria = `Web Player (${model.statusLabel}) - ${model.quickLine}`;
+    const extTag = model.canLaunch ? 'a' : 'button';
+    const extAttrs = model.canLaunch
+      ? `href="${esc(model.webUrl)}" target="_blank" rel="noopener noreferrer"`
+      : 'type="button" data-lp-open-tab="subsonic"';
+    const extAria = `${model.serverName} (${model.statusLabel}) - ${model.quickLine}`;
+    const extIcon = model.canLaunch ? renderArrowIcon(true) : renderGearIcon();
+
+    return `
+      <a class="lp-side-card is-octo is-state-${esc(model.statusKind)}" href="${esc(model.playerUrl)}" aria-label="${esc(playerAria)}" title="${esc(playerAria)}">
+        <div class="lp-side-top">
+          ${renderEmblem('octo', 'lp-emblem-sm')}
+          <div class="lp-side-head">
+            <div class="lp-side-title-row">
+              <span class="lp-side-title">Web Player</span>
+              <span class="lp-dot is-${esc(model.statusKind)}" aria-hidden="true"></span>
+            </div>
+            <div class="lp-side-meta">${esc(model.quickLine)}</div>
+          </div>
+          <span class="lp-side-launch" aria-hidden="true">${renderArrowIcon(false)}</span>
+        </div>
+      </a>
+      <${extTag} class="lp-side-card is-${esc(model.kind)} is-compact is-state-${esc(model.statusKind)}" ${extAttrs} aria-label="${esc(extAria)}" title="${esc(extAria)}">
+        <div class="lp-side-top">
+          ${renderEmblem(model.kind, 'lp-emblem-xs')}
+          <div class="lp-side-head">
+            <div class="lp-side-title-row">
+              <span class="lp-side-title">${esc(model.serverName)}</span>
+              <span class="lp-dot is-${esc(model.statusKind)}" aria-hidden="true"></span>
+            </div>
+          </div>
+          <span class="lp-side-launch" aria-hidden="true">${extIcon}</span>
+        </div>
+      </${extTag}>`;
   }
 
   function renderGearIcon() {
     return '<svg class="lp-settings-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
+  }
+
+  function renderUpgradeCardMarkup(model) {
+    if (!model || !model.showUpgradeCard) return '';
+    const hasSpecificServer = (model.kind === 'navidrome' || Boolean(model.rawName)) && model.serverName !== 'Music Server';
+    const title = hasSpecificServer
+      ? `Move from ${model.serverName} to Octo`
+      : 'Run your whole library in Octo';
+
+    return `
+      <aside class="lp-upgrade-card" data-lp-upgrade-card aria-label="Move to Octo built-in server">
+        <button type="button" class="lp-upgrade-dismiss" data-lp-dismiss-upgrade aria-label="Dismiss Move to Octo card" title="Dismiss">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+        <div class="lp-upgrade-body">
+          <span class="lp-upgrade-kicker">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+            <span>All-in-one server</span>
+          </span>
+          <h3 class="lp-upgrade-title">${esc(title)}</h3>
+          <p class="lp-upgrade-desc">Drop the second server and unlock direct library control. Edit tags and artwork in place, catch missing metadata in Needs attention, build live smart playlists, and keep every playlist, favorite, rating, and play count intact.</p>
+          <div class="lp-upgrade-chips">
+            <span class="lp-upgrade-chip">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+              <span>Tag &amp; cover editor</span>
+            </span>
+            <span class="lp-upgrade-chip">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.8H20l-4.9 3.6 1.9 5.8L12 14.6 7 18.2l1.9-5.8L4 8.8h6.1z"/></svg>
+              <span>Needs attention</span>
+            </span>
+            <span class="lp-upgrade-chip">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><circle cx="3.5" cy="6" r="1.5"/><circle cx="3.5" cy="12" r="1.5"/><circle cx="3.5" cy="18" r="1.5"/></svg>
+              <span>Smart playlists</span>
+            </span>
+            <span class="lp-upgrade-chip">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><circle cx="7" cy="7.5" r="1"/><circle cx="7" cy="16.5" r="1"/></svg>
+              <span>One server</span>
+            </span>
+          </div>
+        </div>
+        <div class="lp-upgrade-actions">
+          <button type="button" class="btn btn-primary lp-upgrade-cta" data-lp-open-tab="subsonic" data-lp-focus="move-to-octo-hub">
+            <span>Move to Octo</span>
+            <svg class="lp-upgrade-cta-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+          </button>
+          <span class="lp-upgrade-trust">Read-only on your source · Backs up first</span>
+        </div>
+      </aside>`;
   }
 
   function renderHeroMarkup(model) {
@@ -281,21 +355,38 @@
         </div>`
       : '';
 
-    const primaryCta = model.canLaunch
-      ? `<a class="btn btn-primary lp-hero-cta" id="status-player-launch-btn" href="${esc(model.webUrl)}"${model.externalTarget ? ' target="_blank" rel="noopener noreferrer"' : ''}>
-          ${renderArrowIcon(model.externalTarget)}
-          <span>${esc(model.ctaLabel)}</span>
-        </a>`
-      : `<button type="button" class="btn btn-primary lp-hero-cta" id="status-player-launch-btn" data-lp-open-tab="subsonic">
-          <span>${esc(model.ctaLabel)}</span>
-        </button>`;
+    let primaryCta = '';
+    let secondaryCta = '';
 
-    const secondaryCta = !model.isOcto && model.configured
-      ? `<a class="btn lp-hero-secondary" href="${esc(model.playerUrl)}">
+    if (model.isOcto) {
+      primaryCta = `<a class="btn btn-primary lp-hero-cta" id="status-player-launch-btn" href="${esc(model.playerUrl)}">
+          ${renderArrowIcon(false)}
+          <span>Open Player</span>
+        </a>`;
+    } else if (!model.configured) {
+      primaryCta = `<button type="button" class="btn btn-primary lp-hero-cta" id="status-player-launch-btn" data-lp-open-tab="subsonic">
+          <span>Set up server</span>
+        </button>`;
+    } else if (!model.connected) {
+      primaryCta = `<button type="button" class="btn btn-primary lp-hero-cta" id="status-player-launch-btn" data-lp-open-tab="subsonic">
+          <span>Check server</span>
+        </button>`;
+      secondaryCta = `<a class="btn lp-hero-secondary" href="${esc(model.playerUrl)}">
           ${renderArrowIcon(false)}
           <span>Open Web Player</span>
-        </a>`
-      : '';
+        </a>`;
+    } else {
+      primaryCta = `<a class="btn btn-primary lp-hero-cta" id="status-player-launch-btn" href="${esc(model.playerUrl)}">
+          ${renderArrowIcon(false)}
+          <span>Open Web Player</span>
+        </a>`;
+      if (model.canLaunch) {
+        secondaryCta = `<a class="btn lp-hero-secondary" href="${esc(model.webUrl)}" target="_blank" rel="noopener noreferrer">
+          ${renderArrowIcon(true)}
+          <span>Open ${esc(model.serverName)}</span>
+        </a>`;
+      }
+    }
 
     const moveShortcut = model.showMoveShortcut
       ? '<button type="button" class="lp-settings-link" data-lp-open-tab="subsonic" data-lp-focus="move-to-octo-hub">Move music here</button>'
@@ -332,21 +423,34 @@
           </div>
         </div>
         ${metricStripHtml}
-      </div>`;
+      </div>${renderUpgradeCardMarkup(model)}`;
   }
 
-  function wireOpenTabDelegation(el, onOpenTab, doc) {
-    if (!el || el.dataset?.lpDelegated === '1') return;
+  function wireOpenTabDelegation(el, onOpenTab, doc, storage) {
+    if (!el) return;
+    el._lpHandlers = { onOpenTab, doc, storage };
+    if (el.dataset?.lpDelegated === '1') return;
     if (el.dataset) el.dataset.lpDelegated = '1';
     el.addEventListener('click', (ev) => {
+      const h = el._lpHandlers || {};
+      const dismissBtn = ev.target?.closest?.('[data-lp-dismiss-upgrade]');
+      if (dismissBtn) {
+        try {
+          const store = h.storage || root.localStorage;
+          store?.setItem?.(DISMISS_UPGRADE_KEY, '1');
+        } catch (_) {}
+        const card = dismissBtn.closest?.('[data-lp-upgrade-card]') || el.querySelector?.('[data-lp-upgrade-card]');
+        card?.remove?.();
+        return;
+      }
       const btn = ev.target?.closest?.('[data-lp-open-tab]');
       if (!btn) return;
       const tab = btn.getAttribute('data-lp-open-tab');
       const focusId = btn.getAttribute('data-lp-focus');
-      if (typeof onOpenTab === 'function' && tab) {
-        onOpenTab(tab);
-        if (focusId && doc) {
-          const target = doc.getElementById(focusId);
+      if (typeof h.onOpenTab === 'function' && tab) {
+        h.onOpenTab(tab);
+        if (focusId && h.doc) {
+          const target = h.doc.querySelector?.(`[data-spot="${focusId}"]`) || h.doc.getElementById?.(focusId);
           if (target && typeof target.scrollIntoView === 'function') {
             setTimeout(() => target.scrollIntoView({ behavior: 'smooth', block: 'start' }), 60);
           }
@@ -356,51 +460,63 @@
   }
 
   function renderMobilePillMarkup(model) {
-    const tag = model.canLaunch ? 'a' : 'button';
-    const attrs = model.canLaunch
-      ? `href="${esc(model.webUrl)}"${model.externalTarget ? ' target="_blank" rel="noopener noreferrer"' : ''}`
-      : 'type="button" data-lp-open-tab="subsonic"';
-    const shortLabel = model.isOcto ? 'Player' : model.kind === 'navidrome' ? 'Navidrome' : 'Library';
-    const ariaLabel = `${model.sidebarTitle} (${model.statusLabel}) - ${model.quickLine}`;
-    const playerPill = !model.isOcto && model.configured
-      ? `
-      <a class="lp-mobile-pill is-octo" href="${esc(model.playerUrl)}" aria-label="Open Web Player" title="Open Web Player">
+    if (model.isOcto) {
+      const ariaLabel = `${model.sidebarTitle} (${model.statusLabel}) - ${model.quickLine}`;
+      return `
+      <a class="lp-mobile-pill is-octo is-state-${esc(model.statusKind)}" href="${esc(model.playerUrl)}" aria-label="${esc(ariaLabel)}" title="${esc(ariaLabel)}">
         ${renderEmblem('octo', 'lp-emblem-xs')}
         <span class="lp-mobile-label">Player</span>
-      </a>`
-      : '';
+        <span class="lp-dot is-${esc(model.statusKind)}" aria-hidden="true"></span>
+      </a>`;
+    }
+
+    const playerAria = `Web Player (${model.statusLabel}) - ${model.quickLine}`;
+    const extTag = model.canLaunch ? 'a' : 'button';
+    const extAttrs = model.canLaunch
+      ? `href="${esc(model.webUrl)}" target="_blank" rel="noopener noreferrer"`
+      : 'type="button" data-lp-open-tab="subsonic"';
+    const shortLabel = model.kind === 'navidrome'
+      ? 'Navidrome'
+      : (model.rawName && model.rawName.length <= 12 ? model.rawName : 'Server');
+    const extAria = `${model.serverName} (${model.statusLabel}) - ${model.quickLine}`;
+
     return `
-      <${tag} class="lp-mobile-pill is-${esc(model.kind)} is-state-${esc(model.statusKind)}" ${attrs} aria-label="${esc(ariaLabel)}" title="${esc(ariaLabel)}">
+      <a class="lp-mobile-pill is-octo is-state-${esc(model.statusKind)}" href="${esc(model.playerUrl)}" aria-label="${esc(playerAria)}" title="${esc(playerAria)}">
+        ${renderEmblem('octo', 'lp-emblem-xs')}
+        <span class="lp-mobile-label">Player</span>
+        <span class="lp-dot is-${esc(model.statusKind)}" aria-hidden="true"></span>
+      </a>
+      <${extTag} class="lp-mobile-pill is-${esc(model.kind)} is-secondary is-state-${esc(model.statusKind)}" ${extAttrs} aria-label="${esc(extAria)}" title="${esc(extAria)}">
         ${renderEmblem(model.kind, 'lp-emblem-xs')}
         <span class="lp-mobile-label">${esc(shortLabel)}</span>
-        <span class="lp-dot is-${esc(model.statusKind)}" aria-hidden="true"></span>
-      </${tag}>${playerPill}`;
+      </${extTag}>`;
   }
 
   function apply(doc, statusData, currentSettings, opts) {
     if (!doc) return null;
     const model = normalizeBackend(statusData, currentSettings, opts);
     const onOpenTab = opts?.onOpenTab;
+    const storage = opts?.storage;
 
     const sideSlot = doc.getElementById('sidebar-player-launchpad');
     if (sideSlot) {
       sideSlot.innerHTML = renderSidebarMarkup(model);
       sideSlot.hidden = false;
-      wireOpenTabDelegation(sideSlot, onOpenTab, doc);
+      wireOpenTabDelegation(sideSlot, onOpenTab, doc, storage);
     }
 
     const mobileSlot = doc.getElementById('mobile-player-launchpad');
     if (mobileSlot) {
       mobileSlot.innerHTML = renderMobilePillMarkup(model);
       mobileSlot.hidden = false;
-      wireOpenTabDelegation(mobileSlot, onOpenTab, doc);
+      wireOpenTabDelegation(mobileSlot, onOpenTab, doc, storage);
     }
 
     const heroSlot = doc.getElementById('status-player-hero');
     if (heroSlot) {
       heroSlot.innerHTML = renderHeroMarkup(model);
       heroSlot.hidden = false;
-      wireOpenTabDelegation(heroSlot, onOpenTab, doc);
+      wireOpenTabDelegation(heroSlot, onOpenTab, doc, storage);
     }
 
     return model;
@@ -412,6 +528,7 @@
     renderSidebarMarkup,
     renderMobilePillMarkup,
     renderHeroMarkup,
+    renderUpgradeCardMarkup,
     apply,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

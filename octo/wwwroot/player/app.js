@@ -1182,6 +1182,112 @@
       });
     }
 
+    const PLAYER_UPGRADE_DISMISS_KEY = 'octo.player.dismissMoveToOcto';
+
+    function isPlayerUpgradeDismissed() {
+      try {
+        return window.localStorage?.getItem(PLAYER_UPGRADE_DISMISS_KEY) === '1';
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function shouldShowUpgradePromo() {
+      const caps = capabilities?.current?.();
+      return Boolean(
+        caps &&
+        caps.state === 'ok' &&
+        !caps.octoMode &&
+        ui.userProfile?.adminRole !== false &&
+        !isPlayerUpgradeDismissed()
+      );
+    }
+
+    function renderUpgradePromoMarkup(variant) {
+      if (variant === 'compact') {
+        return `
+          <aside class="octo-upgrade-strip" aria-label="Move to Octo built-in server">
+            <div class="octo-upgrade-strip-left">
+              <span class="octo-upgrade-strip-emblem" aria-hidden="true">
+                <img src="/Assets/octo_logo.png" alt="" class="octo-upgrade-logo" />
+              </span>
+              <div class="octo-upgrade-strip-copy">
+                <strong class="octo-upgrade-strip-title">Want to edit tags, fix covers, and manage this library directly?</strong>
+                <span class="octo-upgrade-strip-sub">Switch to Octo's built-in server to unlock power tools and drop the second server.</span>
+              </div>
+            </div>
+            <div class="octo-upgrade-strip-right">
+              <a class="btn btn-primary octo-upgrade-strip-cta" href="/admin#subsonic/move-to-octo-hub">Move to Octo</a>
+              <button type="button" class="octo-upgrade-dismiss is-inline" data-dismiss-upgrade aria-label="Dismiss Move to Octo banner" title="Dismiss">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+              </button>
+            </div>
+          </aside>`;
+      }
+      return `
+        <aside class="octo-upgrade-card" aria-label="Move to Octo built-in server">
+          <button type="button" class="octo-upgrade-dismiss" data-dismiss-upgrade aria-label="Dismiss Move to Octo card" title="Dismiss">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+          <div class="octo-upgrade-main">
+            <div class="octo-upgrade-emblem" aria-hidden="true">
+              <img src="/Assets/octo_logo.png" alt="" class="octo-upgrade-logo" />
+            </div>
+            <div class="octo-upgrade-copy">
+              <span class="octo-upgrade-kicker">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+                <span>All-in-one server</span>
+              </span>
+              <h2 class="octo-upgrade-title">Unlock full library control in Octo</h2>
+              <p class="octo-upgrade-desc">Run Octo as your only music server to edit tags and covers right here, catch issues in Needs attention, build smart playlists, and drop the second server. Playlists, favorites, ratings, and play history move over read-only.</p>
+              <div class="octo-upgrade-chips">
+                <span class="octo-upgrade-chip">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+                  <span>Edit tags &amp; art</span>
+                </span>
+                <span class="octo-upgrade-chip">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.8H20l-4.9 3.6 1.9 5.8L12 14.6 7 18.2l1.9-5.8L4 8.8h6.1z"/></svg>
+                  <span>Needs attention</span>
+                </span>
+                <span class="octo-upgrade-chip">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><circle cx="3.5" cy="6" r="1.5"/><circle cx="3.5" cy="12" r="1.5"/><circle cx="3.5" cy="18" r="1.5"/></svg>
+                  <span>Smart playlists</span>
+                </span>
+                <span class="octo-upgrade-chip">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><circle cx="7" cy="7.5" r="1"/><circle cx="7" cy="16.5" r="1"/></svg>
+                  <span>One server</span>
+                </span>
+              </div>
+            </div>
+          </div>
+          <div class="octo-upgrade-actions">
+            <a class="btn btn-primary octo-upgrade-cta" href="/admin#subsonic/move-to-octo-hub">
+              <span>Move to Octo</span>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+            </a>
+            <span class="octo-upgrade-trust">Read-only on your source</span>
+          </div>
+        </aside>`;
+    }
+
+    function syncUpgradePromo() {
+      const slot = $('octo-upgrade-slot');
+      if (!slot) return;
+      if (!shouldShowUpgradePromo()) {
+        slot.innerHTML = '';
+        slot.hidden = true;
+        return;
+      }
+      const variant = slot.dataset?.upgradeVariant || 'home';
+      slot.innerHTML = renderUpgradePromoMarkup(variant);
+      slot.hidden = false;
+    }
+
+    function syncManageChrome() {
+      refreshLibraryTabs();
+      syncUpgradePromo();
+    }
+
     // ── Library tools (Octo mode) ─────────────────────────────────────
     function routeHash(route) {
       const base = route.name === 'attention' && route.kind
@@ -1239,7 +1345,14 @@
       // can't open
       if (!caps.octoMode && route.name !== 'wanted') {
         if (!MANAGE_ONLY.has(route.name)) return false;
-        showToolsCard(route, updateHash, 'Library tools', core.WORDS.navidromeLine);
+        const canAdmin = ui.userProfile?.adminRole !== false;
+        const body = canAdmin
+          ? `${core.WORDS.navidromeLine} Switch to Octo's built-in server to edit tags and artwork, run Needs attention, and build live smart playlists.`
+          : core.WORDS.navidromeLine;
+        const action = canAdmin
+          ? '<a class="btn btn-primary" href="/admin#subsonic/move-to-octo-hub">Move to Octo</a>'
+          : '';
+        showToolsCard(route, updateHash, 'Library tools', body, action);
         return true;
       }
       if ((route.name === 'attention' || route.name === 'trash') && !caps.canManage) {
@@ -1372,7 +1485,8 @@
       capabilities.start().then(caps => {
         if (!caps || manage !== mine) return;
         manage.setCapabilities(caps);
-        refreshLibraryTabs();
+        if (typeof syncManageChrome === 'function') syncManageChrome();
+        else refreshLibraryTabs();
         if (ui.view === 'playlists' && caps.octoMode) showPlaylists({ updateHash: false });
       });
     }
@@ -1520,22 +1634,22 @@
             </div>
             <div class="feature-grid">${featureTiles}</div>
           </section>` : '';
-        const shelves = [
-          jumpBackIn,
-          renderShelf('Recently added', newest, 'newest'),
-          renderShelf('Most played', frequent, 'frequent'),
-        ].filter(Boolean).join('');
+        const upgradeSlot = '<div id="octo-upgrade-slot" data-upgrade-variant="home" hidden></div>';
+        const recentShelf = renderShelf('Recently added', newest, 'newest');
+        const frequentShelf = renderShelf('Most played', frequent, 'frequent');
+        const hasShelves = Boolean(jumpBackIn || recentShelf || frequentShelf);
 
-        if (!shelves) {
-          html += stateCard(
+        if (!hasShelves) {
+          html += upgradeSlot + stateCard(
             'No music here yet',
             'Point Octo at your music folder in the admin dashboard and run a scan. Your albums show up here as soon as it finishes.',
             { icon: 'pi-disc', action: '<a class="btn btn-primary" href="/admin">Open admin</a>' },
           );
         } else {
-          html += shelves;
+          html += [jumpBackIn, upgradeSlot, recentShelf, frequentShelf].filter(Boolean).join('');
         }
         $('main-stage').innerHTML = html;
+        if (typeof syncUpgradePromo === 'function') syncUpgradePromo();
       } catch (err) {
         if (nonce !== ui.viewNonce) return;
         setError(err.message, () => showHome({ updateHash: false }));
@@ -1578,6 +1692,12 @@
           const term = filterText.trim().toLowerCase();
           const visible = term ? songs.filter(s => matchSong(s, term)) : songs;
           ui.detailSongs = visible;
+          const stage = $('main-stage');
+          const emptyVisible = visible.length === 0;
+          const playBtn = stage?.querySelector?.('[data-play-detail]');
+          if (playBtn) playBtn.disabled = emptyVisible;
+          const shuffleBtn = stage?.querySelector?.('[data-shuffle-detail]');
+          if (shuffleBtn) shuffleBtn.disabled = emptyVisible;
           const countEl = $('songs-count');
           if (countEl) {
             if (!songs.length) {
@@ -1618,10 +1738,12 @@
               <span class="page-count" id="songs-count"></span>
             </div>
           </header>
+          <div id="octo-upgrade-slot" data-upgrade-variant="compact" hidden></div>
           <section class="track-table" id="songs-table"></section>
           <div class="load-more" id="songs-load-more"></div>`;
 
         renderList();
+        if (typeof syncUpgradePromo === 'function') syncUpgradePromo();
 
         const filterInput = $('songs-filter-input');
         if (filterInput) {
@@ -1705,6 +1827,7 @@
               ${count ? `<span class="page-count">${count}${hasMore ? '+' : ''} ${count === 1 ? 'album' : 'albums'}</span>` : ''}
             </div>
           </header>
+          <div id="octo-upgrade-slot" data-upgrade-variant="compact" hidden></div>
           ${count
             ? `<div class="album-grid">${ui.albumsLoaded.map(albumCardHtml).join('')}</div>
                ${hasMore ? '<div class="load-more"><button type="button" class="btn btn-ghost" id="btn-load-more-albums">Show more albums</button></div>' : ''}`
@@ -1715,6 +1838,7 @@
                 : 'Try another sort, or scan your music folder from the admin dashboard.',
               { icon: ui.albumSort === 'starred' ? 'pi-heart' : 'pi-disc' },
             )}`;
+        if (typeof syncUpgradePromo === 'function') syncUpgradePromo();
       } catch (err) {
         if (nonce !== ui.viewNonce) return;
         setError(err.message, () => showAlbums(ui.albumSort, { updateHash: false }));
@@ -1810,9 +1934,11 @@
             ${libraryTabs('artists')}
             ${artists.length ? `<div class="page-controls"><span class="page-count">${artists.length} ${artists.length === 1 ? 'artist' : 'artists'}</span></div>` : ''}
           </header>
+          <div id="octo-upgrade-slot" data-upgrade-variant="compact" hidden></div>
           ${artists.length
             ? `<div class="artist-grid">${artists.map(a => artistCardHtml(a)).join('')}</div>`
             : stateCard('No artists yet', 'Artists appear once a library scan finds music. Start one from the admin dashboard.', { icon: 'pi-users', action: '<a class="btn" href="/admin">Open admin</a>' })}`;
+        if (typeof syncUpgradePromo === 'function') syncUpgradePromo();
       } catch (err) {
         if (nonce !== ui.viewNonce) return;
         setError(err.message, () => showArtists({ updateHash: false }));
@@ -3084,6 +3210,7 @@
       if (roleEl) roleEl.textContent = prof.adminRole === false ? 'Listener' : 'Owner';
       const immShare = $('imm-share');
       if (immShare) immShare.hidden = prof.shareRole === false;
+      if (typeof syncUpgradePromo === 'function') syncUpgradePromo();
       return prof;
     }
 
@@ -3274,6 +3401,15 @@
 
     // Stage click delegation
     $('main-stage')?.addEventListener('click', async ev => {
+      if (ev.target.closest('[data-dismiss-upgrade]')) {
+        try { window.localStorage?.setItem(PLAYER_UPGRADE_DISMISS_KEY, '1'); } catch (_) {}
+        const slot = $('octo-upgrade-slot');
+        if (slot) {
+          slot.innerHTML = '';
+          slot.hidden = true;
+        }
+        return;
+      }
       const libTab = ev.target.closest('[data-lib-view]');
       if (libTab) {
         const v = libTab.dataset.libView;

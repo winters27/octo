@@ -209,4 +209,8 @@ test('search3 forwards empty query as "" and includes songOffset only when great
   const q2 = new URL(seen[1], 'http://x').searchParams;
   assert.equal(q2.get('query'), '""');
   assert.equal(q2.get('songOffset'), '200');
+
+  await client.search3('beatles');
+  const q3 = new URL(seen[2], 'http://x').searchParams;
+  assert.equal(q3.get('query'), 'beatles');
 });

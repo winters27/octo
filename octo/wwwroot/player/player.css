@@ -3473,3 +3473,393 @@ html[data-theme="daylight"] .settings-select { background-color: #ffffff; }
   .eq-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); row-gap: 14px; }
   .shortcut-grid { grid-template-columns: 1fr; }
 }
+
+#octo-upgrade-slot:not([hidden])[data-upgrade-variant="home"] {
+  margin-top: 28px;
+}
+
+#octo-upgrade-slot:not([hidden])[data-upgrade-variant="compact"] {
+  margin-bottom: 18px;
+}
+
+.octo-upgrade-card {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  padding: 22px 26px;
+  border-radius: var(--r-xl);
+  overflow: hidden;
+  border: 1px solid rgba(151, 177, 185, 0.24);
+  background:
+    radial-gradient(66% 150% at 0% 0%, rgba(151, 177, 185, 0.20), transparent 60%),
+    radial-gradient(56% 135% at 100% 100%, rgba(114, 134, 211, 0.16), transparent 58%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.08), rgba(255, 255, 255, 0.025)),
+    var(--surface);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.04),
+    0 20px 44px -18px rgba(0, 0, 0, 0.56);
+  backdrop-filter: blur(24px) saturate(145%);
+  -webkit-backdrop-filter: blur(24px) saturate(145%);
+}
+
+.octo-upgrade-card::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.34) 28%, rgba(151, 177, 185, 0.30) 72%, transparent);
+}
+
+.octo-upgrade-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 18px;
+  min-width: 0;
+  flex: 1 1 380px;
+  padding-right: 20px;
+}
+
+.octo-upgrade-emblem {
+  width: 48px;
+  height: 48px;
+  flex-shrink: 0;
+  display: inline-grid;
+  place-items: center;
+  margin-top: 2px;
+}
+
+.octo-upgrade-logo {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.octo-upgrade-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.octo-upgrade-kicker {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: var(--r-pill);
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+  color: var(--accent-bright);
+  background: var(--accent-wash);
+  box-shadow: inset 0 0 0 1px var(--accent-rim);
+}
+
+.octo-upgrade-kicker svg {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+}
+
+.octo-upgrade-title {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+  color: var(--ink);
+}
+
+.octo-upgrade-desc {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--ink-1);
+  max-width: 64ch;
+}
+
+.octo-upgrade-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 2px;
+}
+
+.octo-upgrade-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: var(--r-pill);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-1);
+  background: rgba(255, 255, 255, 0.06);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.12),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+
+.octo-upgrade-chip svg {
+  width: 13px;
+  height: 13px;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.octo-upgrade-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  flex-shrink: 0;
+  padding-top: 14px;
+}
+
+.octo-upgrade-cta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 40px;
+  padding: 0 18px;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.octo-upgrade-cta svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  transition: transform var(--t-fast) var(--ease);
+}
+
+@media (hover: hover) {
+  .octo-upgrade-cta:hover svg {
+    transform: translateX(2px);
+  }
+}
+
+.octo-upgrade-trust {
+  font-size: 11.5px;
+  color: var(--ink-3);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.octo-upgrade-dismiss {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: var(--r-pill);
+  display: inline-grid;
+  place-items: center;
+  background: transparent;
+  color: var(--ink-3);
+  cursor: pointer;
+  transition: background var(--t-fast) ease, color var(--t-fast) ease;
+}
+
+.octo-upgrade-dismiss.is-inline {
+  position: static;
+  flex-shrink: 0;
+}
+
+.octo-upgrade-dismiss svg {
+  width: 14px;
+  height: 14px;
+  display: block;
+}
+
+.octo-upgrade-dismiss:hover {
+  background: var(--glass-hover);
+  color: var(--ink);
+}
+
+.octo-upgrade-dismiss:focus-visible {
+  outline: 2px solid var(--accent-rim);
+  outline-offset: 2px;
+  color: var(--ink);
+}
+
+.octo-upgrade-strip {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 16px;
+  border-radius: var(--r-lg);
+  overflow: hidden;
+  border: 1px solid rgba(151, 177, 185, 0.20);
+  background:
+    radial-gradient(60% 180% at 0% 50%, rgba(151, 177, 185, 0.16), transparent 58%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.068), rgba(255, 255, 255, 0.022)),
+    var(--surface);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    0 10px 26px -16px rgba(0, 0, 0, 0.48);
+  backdrop-filter: blur(20px) saturate(140%);
+  -webkit-backdrop-filter: blur(20px) saturate(140%);
+}
+
+.octo-upgrade-strip-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.octo-upgrade-strip-emblem {
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  display: inline-grid;
+  place-items: center;
+}
+
+.octo-upgrade-strip-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.octo-upgrade-strip-title {
+  font-size: 13.5px;
+  font-weight: 650;
+  line-height: 1.3;
+  color: var(--ink);
+}
+
+.octo-upgrade-strip-sub {
+  font-size: 12.5px;
+  line-height: 1.35;
+  color: var(--ink-2);
+}
+
+.octo-upgrade-strip-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.octo-upgrade-strip-cta {
+  min-height: 34px;
+  padding: 0 14px;
+  font-size: 12.5px;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+html[data-theme="oled"] .octo-upgrade-card {
+  border-color: rgba(151, 177, 185, 0.24);
+  background:
+    radial-gradient(66% 150% at 0% 0%, rgba(151, 177, 185, 0.16), transparent 60%),
+    radial-gradient(56% 135% at 100% 100%, rgba(114, 134, 211, 0.14), transparent 58%),
+    linear-gradient(180deg, #13171d, #0d1014);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.15),
+    0 18px 40px -16px rgba(0, 0, 0, 0.85);
+}
+
+html[data-theme="oled"] .octo-upgrade-strip {
+  border-color: rgba(151, 177, 185, 0.22);
+  background:
+    radial-gradient(60% 180% at 0% 50%, rgba(151, 177, 185, 0.14), transparent 58%),
+    linear-gradient(180deg, #12161b, #0c0f13);
+}
+
+html[data-theme="oled"] .octo-upgrade-chip {
+  background: rgba(255, 255, 255, 0.055);
+  box-shadow: inset 0 0 0 1px rgba(151, 177, 185, 0.18);
+}
+
+html[data-theme="daylight"] .octo-upgrade-card {
+  border-color: rgba(59, 88, 102, 0.20);
+  background:
+    radial-gradient(68% 150% at 0% 0%, rgba(59, 88, 102, 0.12), transparent 62%),
+    radial-gradient(56% 135% at 100% 100%, rgba(114, 134, 211, 0.10), transparent 58%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.92), rgba(255, 255, 255, 0.72));
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.96),
+    0 16px 34px -18px rgba(24, 32, 38, 0.22);
+}
+
+html[data-theme="daylight"] .octo-upgrade-card::before {
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.98) 30%, rgba(59, 88, 102, 0.16) 72%, transparent);
+}
+
+html[data-theme="daylight"] .octo-upgrade-chip {
+  color: var(--ink-1);
+  background: rgba(59, 88, 102, 0.07);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.85),
+    inset 0 0 0 1px rgba(59, 88, 102, 0.14);
+}
+
+html[data-theme="daylight"] .octo-upgrade-strip {
+  border-color: rgba(59, 88, 102, 0.18);
+  background:
+    radial-gradient(60% 180% at 0% 50%, rgba(59, 88, 102, 0.10), transparent 60%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.90), rgba(255, 255, 255, 0.72));
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    0 12px 26px -16px rgba(24, 32, 38, 0.18);
+}
+
+@media (max-width: 760px) {
+  .octo-upgrade-card {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 16px;
+    padding: 18px 16px 16px;
+    border-radius: 18px;
+  }
+  .octo-upgrade-main {
+    flex-direction: column;
+    gap: 12px;
+    flex: none;
+    padding-right: 26px;
+  }
+  .octo-upgrade-emblem {
+    width: 38px;
+    height: 38px;
+  }
+  .octo-upgrade-actions {
+    align-items: stretch;
+    padding-top: 0;
+  }
+  .octo-upgrade-cta {
+    width: 100%;
+    min-height: 44px;
+  }
+  .octo-upgrade-trust {
+    text-align: center;
+    white-space: normal;
+  }
+  .octo-upgrade-strip {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+    padding: 14px;
+  }
+  .octo-upgrade-strip-right {
+    justify-content: space-between;
+  }
+  .octo-upgrade-strip-cta {
+    flex: 1 1 auto;
+    min-height: 40px;
+  }
+}

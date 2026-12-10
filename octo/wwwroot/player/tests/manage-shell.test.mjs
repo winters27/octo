@@ -509,13 +509,25 @@ test('classic showSongs loads paged songs, filters inline, loads more with songO
       innerHTML: '',
       textContent: '',
       value: '',
+      disabled: false,
       addEventListener: (ev, fn) => listeners.set(ev, fn),
       emit: (ev, arg = {}) => listeners.get(ev)?.(arg),
     };
   };
 
+  const playDetailBtn = makeEl();
+  const shuffleDetailBtn = makeEl();
+  const mainStageEl = makeEl();
+  mainStageEl.querySelector = sel => (
+    sel === '[data-play-detail]'
+      ? playDetailBtn
+      : sel === '[data-shuffle-detail]'
+        ? shuffleDetailBtn
+        : null
+  );
+
   const els = new Map([
-    ['main-stage', makeEl()],
+    ['main-stage', mainStageEl],
     ['songs-count', makeEl()],
     ['songs-table', makeEl()],
     ['songs-load-more', makeEl()],
@@ -564,10 +576,20 @@ test('classic showSongs loads paged songs, filters inline, loads more with songO
   els.get('songs-filter-input').emit('input');
   assert.equal(ui.detailSongs.length, 1);
   assert.equal(els.get('songs-count').textContent, '1 of 200+ songs');
+  assert.equal(playDetailBtn.disabled, false);
+  assert.equal(shuffleDetailBtn.disabled, false);
+
+  els.get('songs-filter-input').value = 'zzzz-no-match';
+  els.get('songs-filter-input').emit('input');
+  assert.equal(ui.detailSongs.length, 0);
+  assert.equal(playDetailBtn.disabled, true);
+  assert.equal(shuffleDetailBtn.disabled, true);
 
   els.get('songs-filter-input').value = '';
   els.get('songs-filter-input').emit('input');
   assert.equal(ui.detailSongs.length, 200);
+  assert.equal(playDetailBtn.disabled, false);
+  assert.equal(shuffleDetailBtn.disabled, false);
 
   await els.get('songs-load-more').emit('click', { target: { closest: sel => (sel === '#btn-load-more-songs' ? {} : null) } });
   assert.equal(searchCalls.length, 2);
@@ -695,4 +717,65 @@ test('inspector .m-field > select preserves custom chevron and shrinks inside ha
   }
   assert.ok(blocks.some(([, , body]) => /min-width:\s*0\b/.test(body)));
   assert.ok(blocks.some(([, , body]) => /padding:\s*0\s+32px\s+0\s+12px/.test(body)));
+});
+
+test('external-server Move to Octo upgrade promo wires home and library slots, dismissal key, deep link, and all themes', () => {
+  assert.match(appSrc, /octo-upgrade-slot/);
+  assert.match(appSrc, /octo\.player\.dismissMoveToOcto/);
+  assert.match(appSrc, /\/admin#subsonic\/move-to-octo-hub/);
+  assert.match(appFunction('showHome'), /id="octo-upgrade-slot" data-upgrade-variant="home"/);
+  assert.match(appFunction('showSongs'), /id="octo-upgrade-slot" data-upgrade-variant="compact"/);
+  assert.match(appFunction('showAlbums'), /id="octo-upgrade-slot" data-upgrade-variant="compact"/);
+  assert.match(appFunction('showArtists'), /id="octo-upgrade-slot" data-upgrade-variant="compact"/);
+  assert.match(appFunction('manageTakesRoute'), /\/admin#subsonic\/move-to-octo-hub/);
+
+  assert.match(playerCss, /\.octo-upgrade-card\s*\{/);
+  assert.match(playerCss, /\.octo-upgrade-strip\s*\{/);
+  assert.match(playerCss, /html\[data-theme="oled"\]\s+\.octo-upgrade-card\s*\{/);
+  assert.match(playerCss, /html\[data-theme="oled"\]\s+\.octo-upgrade-strip\s*\{/);
+  assert.match(playerCss, /html\[data-theme="daylight"\]\s+\.octo-upgrade-card\s*\{/);
+  assert.match(playerCss, /html\[data-theme="daylight"\]\s+\.octo-upgrade-strip\s*\{/);
+
+  const store = new Map();
+  const slot = { innerHTML: '', hidden: true, dataset: { upgradeVariant: 'home' } };
+  let caps = { state: 'ok', octoMode: false };
+  const ui = { userProfile: { adminRole: true } };
+  const scope = {
+    PLAYER_UPGRADE_DISMISS_KEY: 'octo.player.dismissMoveToOcto',
+    window: {
+      localStorage: {
+        getItem: k => (store.has(k) ? store.get(k) : null),
+        setItem: (k, v) => store.set(k, String(v)),
+      },
+    },
+    capabilities: { current: () => caps },
+    ui,
+    $: id => (id === 'octo-upgrade-slot' ? slot : null),
+  };
+  const { syncUpgradePromo } = runApp(['isPlayerUpgradeDismissed', 'shouldShowUpgradePromo', 'renderUpgradePromoMarkup', 'syncUpgradePromo'], scope);
+
+  syncUpgradePromo();
+  assert.equal(slot.hidden, false);
+  assert.match(slot.innerHTML, /Unlock full library control in Octo/);
+  assert.match(slot.innerHTML, /\/admin#subsonic\/move-to-octo-hub/);
+
+  slot.dataset.upgradeVariant = 'compact';
+  syncUpgradePromo();
+  assert.equal(slot.hidden, false);
+  assert.match(slot.innerHTML, /octo-upgrade-strip/);
+
+  caps = { state: 'ok', octoMode: true };
+  syncUpgradePromo();
+  assert.equal(slot.hidden, true);
+  assert.equal(slot.innerHTML, '');
+
+  caps = { state: 'ok', octoMode: false };
+  ui.userProfile = { adminRole: false };
+  syncUpgradePromo();
+  assert.equal(slot.hidden, true);
+
+  ui.userProfile = { adminRole: true };
+  store.set('octo.player.dismissMoveToOcto', '1');
+  syncUpgradePromo();
+  assert.equal(slot.hidden, true);
 });
