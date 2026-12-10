@@ -351,7 +351,7 @@
 
     function listHtml() {
       if (s.error) return stateCard(WORDS.failed, s.error, `<button type="button" class="btn" data-ma-act="reload">${WORDS.tryAgain}</button>`);
-      if (s.loading) return `<div class="ma-loading" role="status">${isTrash ? WORDS.loadingTrash : WORDS.loading}</div>`;
+      if (s.loading) return `<div class="state-card is-loading ma-loading" role="status" aria-busy="true"><div class="state-mark" aria-hidden="true"></div><p>${isTrash ? WORDS.loadingTrash : WORDS.loading}</p></div>`;
       if (isTrash) return trashHtml();
       if (!s.items.length) return stateCard(kind ? WORDS.emptyKind : WORDS.empty, '');
       let html = '';

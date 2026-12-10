@@ -677,7 +677,7 @@
       if (!doc) {
         el.innerHTML = `<div class="w-view">${scopeHtml()}${loadError
           ? `<div class="state-card is-error"><h3>Couldn't open Wanted</h3><p>${esc(loadError)}</p></div>`
-          : '<div class="w-loading m-quiet" aria-busy="true">Loading Wanted</div>'}</div>`;
+          : '<div class="state-card is-loading w-loading" role="status" aria-busy="true"><div class="state-mark" aria-hidden="true"></div><p>Loading Wanted</p></div>'}</div>`;
         restoreFocus(savedFocus);
         return;
       }

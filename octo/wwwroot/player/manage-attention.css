@@ -11,7 +11,7 @@
 /* ── Chips ─────────────────────────────────────────────────────────── */
 .ma-chips-wrap {
   position: relative;
-  margin: 0 -4px;
+  margin: 0 -14px;
   overflow-x: auto;
   scrollbar-width: none;
   -webkit-mask-image: linear-gradient(to right, transparent 0, #000 14px, #000 calc(100% - 14px), transparent 100%);
@@ -289,6 +289,10 @@
   .ma-does { justify-self: start; text-align: left; max-width: none; }
   .ma-item.is-settled { grid-template-areas: "text" "fixes" "note"; }
   .ma-copy { flex-wrap: wrap; }
+}
+
+@media (pointer: coarse) {
+  .ma-chip { min-height: 44px; padding: 0 16px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
