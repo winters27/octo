@@ -89,6 +89,26 @@ impl AudioFormat {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExpectedAudioProps {
+    duration: Duration,
+    sample_rate: Option<u32>,
+    channels: Option<u8>,
+}
+
+fn read_expected_props(path: &Path) -> ExpectedAudioProps {
+    let probed = Probe::open(path)
+        .unwrap_or_else(|e| panic!("fixture probe open {}: {e}", path.display()))
+        .read()
+        .unwrap_or_else(|e| panic!("fixture lofty parse {}: {e}", path.display()));
+    let props = probed.properties();
+    ExpectedAudioProps {
+        duration: props.duration(),
+        sample_rate: props.sample_rate(),
+        channels: props.channels(),
+    }
+}
+
 struct AudioFixtures {
     flac: Vec<u8>,
     mp3: Vec<u8>,
@@ -97,6 +117,13 @@ struct AudioFixtures {
     opus: Vec<u8>,
     wav: Vec<u8>,
     aiff: Vec<u8>,
+    flac_props: ExpectedAudioProps,
+    mp3_props: ExpectedAudioProps,
+    m4a_props: ExpectedAudioProps,
+    ogg_props: ExpectedAudioProps,
+    opus_props: ExpectedAudioProps,
+    wav_props: ExpectedAudioProps,
+    aiff_props: ExpectedAudioProps,
     cover_png: Vec<u8>,
 }
 
@@ -112,6 +139,18 @@ impl AudioFixtures {
             AudioFormat::Aiff => &self.aiff,
         }
     }
+
+    fn props(&self, fmt: AudioFormat) -> ExpectedAudioProps {
+        match fmt {
+            AudioFormat::Flac => self.flac_props,
+            AudioFormat::Mp3 => self.mp3_props,
+            AudioFormat::M4a => self.m4a_props,
+            AudioFormat::Ogg => self.ogg_props,
+            AudioFormat::Opus => self.opus_props,
+            AudioFormat::Wav => self.wav_props,
+            AudioFormat::Aiff => self.aiff_props,
+        }
+    }
 }
 
 static FIXTURES: LazyLock<AudioFixtures> = LazyLock::new(|| {
@@ -123,14 +162,29 @@ static FIXTURES: LazyLock<AudioFixtures> = LazyLock::new(|| {
     let tag_input = repo_root.join("docs/rust-migration/fixtures/tags/input");
     let taglib = repo_root.join("crates/octo-library/testdata/taglib-tests");
 
+    let flac_path = tag_input.join("input.flac");
+    let mp3_path = tag_input.join("input.mp3");
+    let m4a_path = tag_input.join("input.m4a");
+    let opus_path = tag_input.join("input.opus");
+    let ogg_path = taglib.join("empty.ogg");
+    let wav_path = taglib.join("empty.wav");
+    let aiff_path = taglib.join("empty.aiff");
+
     AudioFixtures {
-        flac: fs::read(tag_input.join("input.flac")).expect("input.flac"),
-        mp3: fs::read(tag_input.join("input.mp3")).expect("input.mp3"),
-        m4a: fs::read(tag_input.join("input.m4a")).expect("input.m4a"),
-        opus: fs::read(tag_input.join("input.opus")).expect("input.opus"),
-        ogg: fs::read(taglib.join("empty.ogg")).expect("empty.ogg"),
-        wav: fs::read(taglib.join("empty.wav")).expect("empty.wav"),
-        aiff: fs::read(taglib.join("empty.aiff")).expect("empty.aiff"),
+        flac: fs::read(&flac_path).expect("input.flac"),
+        mp3: fs::read(&mp3_path).expect("input.mp3"),
+        m4a: fs::read(&m4a_path).expect("input.m4a"),
+        opus: fs::read(&opus_path).expect("input.opus"),
+        ogg: fs::read(&ogg_path).expect("empty.ogg"),
+        wav: fs::read(&wav_path).expect("empty.wav"),
+        aiff: fs::read(&aiff_path).expect("empty.aiff"),
+        flac_props: read_expected_props(&flac_path),
+        mp3_props: read_expected_props(&mp3_path),
+        m4a_props: read_expected_props(&m4a_path),
+        ogg_props: read_expected_props(&ogg_path),
+        opus_props: read_expected_props(&opus_path),
+        wav_props: read_expected_props(&wav_path),
+        aiff_props: read_expected_props(&aiff_path),
         cover_png: fs::read(tag_input.join("cover.png")).expect("cover.png"),
     }
 });
@@ -202,6 +256,7 @@ impl TargetChecker for OpenChecker {
 enum FaultRule {
     None,
     FailNextOpen(OsErrno),
+    FailNextWriteOpen(OsErrno),
     FailNextRename(OsErrno),
     FailPostRestoreStat {
         errno: OsErrno,
@@ -214,6 +269,8 @@ struct FaultFileOps {
     watch_target: Mutex<Option<PathBuf>>,
     restored_seen: AtomicBool,
     fault_fired: AtomicBool,
+    read_opens: AtomicUsize,
+    write_opens: AtomicUsize,
 }
 
 impl FaultFileOps {
@@ -223,6 +280,8 @@ impl FaultFileOps {
             watch_target: Mutex::new(None),
             restored_seen: AtomicBool::new(false),
             fault_fired: AtomicBool::new(false),
+            read_opens: AtomicUsize::new(0),
+            write_opens: AtomicUsize::new(0),
         })
     }
 
@@ -231,11 +290,18 @@ impl FaultFileOps {
         *self.watch_target.lock() = None;
         self.restored_seen.store(false, Ordering::SeqCst);
         self.fault_fired.store(false, Ordering::SeqCst);
+        self.read_opens.store(0, Ordering::SeqCst);
+        self.write_opens.store(0, Ordering::SeqCst);
     }
 
     fn arm_next_open(&self, errno: OsErrno) {
         self.clear();
         *self.rule.lock() = FaultRule::FailNextOpen(errno);
+    }
+
+    fn arm_next_write_open(&self, errno: OsErrno) {
+        self.clear();
+        *self.rule.lock() = FaultRule::FailNextWriteOpen(errno);
     }
 
     fn arm_next_rename(&self, errno: OsErrno) {
@@ -256,6 +322,14 @@ impl FaultFileOps {
 
     fn fired(&self) -> bool {
         self.fault_fired.load(Ordering::SeqCst)
+    }
+
+    fn read_opens(&self) -> usize {
+        self.read_opens.load(Ordering::SeqCst)
+    }
+
+    fn write_opens(&self) -> usize {
+        self.write_opens.load(Ordering::SeqCst)
     }
 
     fn note_rename_target(&self, to: OpPath<'_>) {
@@ -289,11 +363,25 @@ impl FileOps for FaultFileOps {
     }
 
     fn open_at(&self, path: OpPath<'_>, mode: OpenMode) -> Result<fs::File, OpError> {
+        let is_read = matches!(mode, OpenMode::Read);
+        if is_read {
+            self.read_opens.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.write_opens.fetch_add(1, Ordering::SeqCst);
+        }
         let mut guard = self.rule.lock();
-        if let FaultRule::FailNextOpen(errno) = *guard {
-            *guard = FaultRule::None;
-            self.fault_fired.store(true, Ordering::SeqCst);
-            return Err(OpError::from_errno(errno));
+        match *guard {
+            FaultRule::FailNextOpen(errno) => {
+                *guard = FaultRule::None;
+                self.fault_fired.store(true, Ordering::SeqCst);
+                return Err(OpError::from_errno(errno));
+            }
+            FaultRule::FailNextWriteOpen(errno) if !is_read => {
+                *guard = FaultRule::None;
+                self.fault_fired.store(true, Ordering::SeqCst);
+                return Err(OpError::from_errno(errno));
+            }
+            _ => {}
         }
         drop(guard);
         RealFileOps.open_at(path, mode)
@@ -366,8 +454,21 @@ impl CopyCheck for ExtractorCopyCheck {
         copy: &mut dyn ReadSeek,
         path: &Path,
     ) -> Result<(), String> {
+        const SAME_LENGTH_MS: i64 = 100;
         let before = self.extract_props(original, path)?;
         let after = self.extract_props(copy, path)?;
+        if after.codec != before.codec {
+            return Err(format!(
+                "audio codec drifted: {} vs {}",
+                before.codec, after.codec
+            ));
+        }
+        if (after.duration_ms - before.duration_ms).abs() > SAME_LENGTH_MS {
+            return Err(format!(
+                "audio duration drifted: {} ms vs {} ms",
+                before.duration_ms, after.duration_ms
+            ));
+        }
         if before.sample_rate != after.sample_rate || before.channels != after.channels {
             return Err(format!("audio properties drifted: {before:?} vs {after:?}"));
         }
@@ -598,7 +699,26 @@ fn verify_audio_file(
         .unwrap_or_else(|e| panic!("seed {seed}: probe open {}: {e}", path.display()))
         .read()
         .unwrap_or_else(|e| panic!("seed {seed}: lofty parse {}: {e}", path.display()));
-    let _ = probed.properties();
+    let props = probed.properties();
+    let expected_props = FIXTURES.props(fmt);
+    assert_eq!(
+        props.duration(),
+        expected_props.duration,
+        "seed {seed}: duration drifted for {} ({fmt:?})",
+        path.display()
+    );
+    assert_eq!(
+        props.sample_rate(),
+        expected_props.sample_rate,
+        "seed {seed}: sample_rate drifted for {} ({fmt:?})",
+        path.display()
+    );
+    assert_eq!(
+        props.channels(),
+        expected_props.channels,
+        "seed {seed}: channels drifted for {} ({fmt:?})",
+        path.display()
+    );
 
     let tag_file = TagFile::open(path)
         .unwrap_or_else(|e| panic!("seed {seed}: TagFile::open {}: {e}", path.display()));
@@ -678,12 +798,92 @@ fn scenario_tags_and_journal_recovery(seed: u64, rng: &mut SplitMix64, env: &See
     } else {
         OsErrno::Acces
     };
-    env.ops.arm_next_open(fault_errno);
-    let _ = commit_tags(&env.passes, &format!("run-{seed}-fault"), &track, &mut |f| {
-        f.set_title(Some("Must-Not-Half-Write"));
+    let huge_title = format!("Must-Not-Half-Write-{}", "X".repeat(16 * 1024));
+
+    env.ops.arm_next_write_open(fault_errno);
+    let write_fault_res = commit_tags(&env.passes, &format!("run-{seed}-wfault"), &track, &mut |f| {
+        f.set_title(Some(&huge_title));
         Ok(())
     });
+    assert!(
+        write_fault_res.is_err(),
+        "seed {seed} ({fmt:?}): write-mode open fault must fail commit_tags"
+    );
+    assert!(
+        env.ops.fired(),
+        "seed {seed} ({fmt:?}): write-mode open fault must fire"
+    );
+    assert!(
+        env.ops.read_opens() >= 2,
+        "seed {seed} ({fmt:?}): commit_tags must proceed past open_read before write fault"
+    );
+    assert!(
+        env.ops.write_opens() >= 1,
+        "seed {seed} ({fmt:?}): commit_tags must attempt temp write open"
+    );
     env.ops.clear();
+    assert!(
+        env.journal.open_intents().expect("open_intents").is_empty(),
+        "seed {seed} ({fmt:?}): write-open fault must close copy intent cleanly"
+    );
+    for entry in fs::read_dir(&dir).expect("read dir after write fault").flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.contains(".octo-edit-") && !name.starts_with(".octo-keep-") && !name.contains(".octo-tmp-"),
+            "seed {seed} ({fmt:?}): write-open fault leaked staging file {name}"
+        );
+    }
+    assert_eq!(
+        sha256_bytes(&fs::read(&track).expect("read after write fault")),
+        pre_fault_hash,
+        "seed {seed} ({fmt:?}): write-open fault must leave file byte-identical"
+    );
+
+    let rename_errno = if rng.coin() {
+        OsErrno::NoSpc
+    } else {
+        OsErrno::Acces
+    };
+    env.ops.arm_next_rename(rename_errno);
+    let rename_fault_res = commit_tags(&env.passes, &format!("run-{seed}-rfault"), &track, &mut |f| {
+        f.set_title(Some(&huge_title));
+        Ok(())
+    });
+    assert!(
+        rename_fault_res.is_err(),
+        "seed {seed} ({fmt:?}): rename-phase fault must fail commit_tags"
+    );
+    assert!(
+        env.ops.fired(),
+        "seed {seed} ({fmt:?}): rename-phase fault must fire"
+    );
+    assert!(
+        env.ops.read_opens() >= 2,
+        "seed {seed} ({fmt:?}): commit_tags must proceed past open_read before rename fault"
+    );
+    assert!(
+        env.ops.write_opens() >= 1,
+        "seed {seed} ({fmt:?}): commit_tags must create temp copy before rename fault"
+    );
+    env.ops.clear();
+    for entry in fs::read_dir(&dir).expect("read dir after rename fault").flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.contains(".octo-edit-") && !name.starts_with(".octo-keep-") && !name.contains(".octo-tmp-"),
+            "seed {seed} ({fmt:?}): rename-phase fault leaked staging file {name}"
+        );
+    }
+    let settled_after_rename_fault = recover(&env.passes, &env.tag_env)
+        .unwrap_or_else(|e| panic!("seed {seed} ({fmt:?}): recover after rename fault failed: {e}"));
+    assert_eq!(
+        settled_after_rename_fault.settled, 1,
+        "seed {seed} ({fmt:?}): rename fault must settle its rename intent via recover"
+    );
+    assert!(settled_after_rename_fault.left.is_empty());
+    assert!(
+        env.journal.open_intents().expect("open_intents").is_empty(),
+        "seed {seed} ({fmt:?}): all intents must be closed after rename-fault recovery"
+    );
     let after_fault = fs::read(&track).expect("read after fault");
     assert_eq!(
         sha256_bytes(&after_fault),
@@ -1041,12 +1241,18 @@ fn scenario_quarantine_and_keep_marks_rollback(
     env.ops.clear();
     env.refresh_passes(seed, rt);
     assert!(!lost_target.exists(), "seed {seed}: lost-disk must not undo_move");
+    let mut cleaned = 0usize;
     for entry in fs::read_dir(&dir).expect("read dir").flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.contains(".octo-aside-") {
+        if name.starts_with(".octo-keep-") {
             fs::remove_file(entry.path()).expect("clean lost-disk aside");
+            cleaned += 1;
         }
     }
+    assert_eq!(
+        cleaned, 1,
+        "seed {seed}: lost-disk rollback must leave exactly 1 .octo-keep- aside file"
+    );
 
     let _ = quarantine
         .sweep_all_with_pass(&env.passes, &root_str)
@@ -1109,9 +1315,13 @@ fn scenario_concurrent_readers(seed: u64, env: &SeedEnv, fmt: AudioFormat) {
                 let _ = TagFile::open(&track_reader)
                     .unwrap_or_else(|e| panic!("seed {seed}: concurrent reader saw corrupt audio: {e}"));
             });
-            reads_counter.fetch_add(1, Ordering::Relaxed);
+            reads_counter.fetch_add(1, Ordering::Release);
         }
     });
+
+    while reads_done.load(Ordering::Acquire) == 0 {
+        std::thread::yield_now();
+    }
 
     for round in 1..=6usize {
         let next_lrc = format!(
@@ -1130,6 +1340,10 @@ fn scenario_concurrent_readers(seed: u64, env: &SeedEnv, fmt: AudioFormat) {
 
     stop.store(true, Ordering::Release);
     reader_thread.join().expect("reader thread clean");
+    assert!(
+        reads_done.load(Ordering::Acquire) > 0,
+        "seed {seed}: concurrent reader must complete at least one read"
+    );
 
     verify_audio_file(
         seed,
@@ -1150,7 +1364,10 @@ fn audit_tree_invariants(seed: u64, root: &Path) {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
             assert!(
-                !name.contains(".octo-tmp-") && !name.contains(".octo-edit-") && !name.ends_with(".tmp"),
+                !name.contains(".octo-tmp-")
+                    && !name.contains(".octo-edit-")
+                    && !name.starts_with(".octo-keep-")
+                    && !name.ends_with(".tmp"),
                 "seed {seed}: stray temp file left behind at {}",
                 path.display()
             );

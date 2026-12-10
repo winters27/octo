@@ -74,7 +74,15 @@ pub struct CoverArtBytes {
 /// Extracts cover art for `target` on the blocking pool, resizing when `requested_size` is
 /// positive (clamped to `32..=2400`). Returns `None` when no readable artwork exists.
 pub async fn extract_cover(target: CoverTarget, requested_size: Option<i32>) -> Option<CoverArtBytes> {
-    let permit = COVER_EXTRACT_SEMAPHORE.clone().acquire_owned().await.ok()?;
+    extract_cover_with_semaphore(Arc::clone(&COVER_EXTRACT_SEMAPHORE), target, requested_size).await
+}
+
+async fn extract_cover_with_semaphore(
+    sem: Arc<Semaphore>,
+    target: CoverTarget,
+    requested_size: Option<i32>,
+) -> Option<CoverArtBytes> {
+    let permit = sem.acquire_owned().await.ok()?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         extract_cover_sync(&target, requested_size)
@@ -240,11 +248,9 @@ pub(crate) fn embedded_picture_for_tests(path: &Path) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
-    static PERMIT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
     #[tokio::test]
     async fn sidecar_exceeding_32_mib_is_skipped_in_favor_of_bounded_candidate() {
-        let _guard = PERMIT_TEST_LOCK.lock().await;
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_COVER_EXTRACTS));
         let dir = tempfile::tempdir().expect("tempdir");
         let huge = dir.path().join("cover.jpg");
         let f = std::fs::File::create(&huge).expect("create huge sidecar");
@@ -262,31 +268,26 @@ mod tests {
             folder_indexed: true,
             prefer_embedded: false,
         };
-        let extracted = extract_cover(target, None).await.expect("fallback sidecar");
+        let extracted = extract_cover_with_semaphore(Arc::clone(&sem), target, None)
+            .await
+            .expect("fallback sidecar");
         assert_eq!(extracted.bytes.as_ref(), &jpeg_stub);
-        assert_eq!(
-            COVER_EXTRACT_SEMAPHORE.available_permits(),
-            MAX_CONCURRENT_COVER_EXTRACTS
-        );
+        assert_eq!(sem.available_permits(), MAX_CONCURRENT_COVER_EXTRACTS);
     }
 
     #[tokio::test]
     async fn cancelled_extract_cover_holds_owned_permit_until_blocking_work_finishes() {
-        let _guard = PERMIT_TEST_LOCK.lock().await;
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_COVER_EXTRACTS));
         let dir = tempfile::tempdir().expect("tempdir");
         let audio = dir.path().join("blocked.flac");
         std::fs::write(&audio, b"not-a-valid-flac").expect("seed audio");
 
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let locked_path = audio.clone();
-        let holder = std::thread::spawn(move || {
-            with_header_lock(&locked_path, || {
-                entered_tx.send(()).expect("signal entered");
-                let _ = release_rx.recv();
-            });
-        });
-        entered_rx.recv().expect("header lock acquired");
+        let meta = std::fs::metadata(&audio).expect("audio metadata");
+        let key = crate::services::gate::file_lock::FileKey::of_path(&audio, &meta);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let exclusive = crate::services::gate::file_lock::file_locks()
+            .exclusive(key.dev, key.ino, std::time::Duration::from_secs(5), &cancel)
+            .expect("acquire exclusive header lock");
 
         let target = CoverTarget {
             audio_path: Some(audio),
@@ -295,16 +296,16 @@ mod tests {
             folder_indexed: false,
             prefer_embedded: true,
         };
-        let task = tokio::spawn(extract_cover(target, None));
+        let task = tokio::spawn(extract_cover_with_semaphore(Arc::clone(&sem), target, None));
 
         for _ in 0..200 {
-            if COVER_EXTRACT_SEMAPHORE.available_permits() == MAX_CONCURRENT_COVER_EXTRACTS - 1 {
+            if sem.available_permits() == MAX_CONCURRENT_COVER_EXTRACTS - 1 {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         assert_eq!(
-            COVER_EXTRACT_SEMAPHORE.available_permits(),
+            sem.available_permits(),
             MAX_CONCURRENT_COVER_EXTRACTS - 1,
             "extract_cover must acquire a semaphore permit before entering spawn_blocking"
         );
@@ -312,23 +313,19 @@ mod tests {
         task.abort();
         let _ = task.await;
         assert_eq!(
-            COVER_EXTRACT_SEMAPHORE.available_permits(),
+            sem.available_permits(),
             MAX_CONCURRENT_COVER_EXTRACTS - 1,
             "dropping the async future must not release the permit while blocking work still runs"
         );
 
-        release_tx.send(()).expect("release header lock");
-        holder.join().expect("holder thread joined");
+        drop(exclusive);
 
         for _ in 0..200 {
-            if COVER_EXTRACT_SEMAPHORE.available_permits() == MAX_CONCURRENT_COVER_EXTRACTS {
+            if sem.available_permits() == MAX_CONCURRENT_COVER_EXTRACTS {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        assert_eq!(
-            COVER_EXTRACT_SEMAPHORE.available_permits(),
-            MAX_CONCURRENT_COVER_EXTRACTS
-        );
+        assert_eq!(sem.available_permits(), MAX_CONCURRENT_COVER_EXTRACTS);
     }
 }

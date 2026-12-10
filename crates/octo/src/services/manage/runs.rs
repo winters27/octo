@@ -1003,7 +1003,8 @@ impl RunEngine {
     /// open batch commits before the run is marked stopped, so its counts and Put back see every
     /// file it wrote.
     pub async fn cancel(&self, run: &str) -> Result<i64, ManageError> {
-        self.stop_token(run).cancel();
+        let stop = self.stop_handle(run);
+        stop.cancel();
         // A run set aside on a closed root holds nothing: its items are only skipped, so the turn
         // comes at once. The run leaves the parked set under the turn, so a step that sets one of
         // its items aside has already ended and none is set aside after.
@@ -1017,33 +1018,28 @@ impl RunEngine {
                     return Ok(None);
                 };
                 let stopping = !row.ended();
-                let was_interrupted = row.state == run_state::INTERRUPTED;
                 if stopping {
                     ledger::set_stop(conn, &wanted, true)?;
                     ledger::cancel_remaining(conn, &wanted, None, now)?;
                     ledger::set_run_state(conn, &wanted, run_state::CANCELLED, now)?;
                 }
-                Ok(Some((
-                    ledger::counts(conn, &wanted)?.cancelled,
-                    stopping,
-                    was_interrupted,
-                )))
+                Ok(Some((ledger::counts(conn, &wanted)?.cancelled, stopping)))
             })
             .await;
         drop(turn);
         let found = match stopped {
             Ok(found) => found,
             Err(error) => {
-                self.stops.lock().remove(run);
+                self.remove_stop_if(run, &stop);
                 return Err(error);
             }
         };
-        let Some((unchanged, stopping, was_interrupted)) = found else {
-            self.stops.lock().remove(run);
+        let Some((unchanged, stopping)) = found else {
+            self.remove_stop_if(run, &stop);
             return Err(not_found());
         };
-        if !stopping || was_interrupted {
-            self.stops.lock().remove(run);
+        if !stopping {
+            self.remove_stop_if(run, &stop);
         }
         self.settle_kept(run).await;
         self.changed();

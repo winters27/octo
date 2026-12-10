@@ -103,60 +103,56 @@ impl LiveHeartCheck {
 
     pub fn hold_at(&self, user: &str, provider: &str, album_id: &str, saved: bool, now: Instant) {
         let name = user.trim().to_lowercase();
-        let mut emptied = {
-            let mut held = self.held.lock();
-            let mut emptied = prune_held_locked(&mut held, now);
-            let existing = held
-                .get_mut(&name)
-                .and_then(|list| list.iter_mut().find(|(p, a, _, _)| p == provider && a == album_id));
-            if let Some(entry) = existing {
-                entry.2 = saved;
-                entry.3 = now;
-            } else {
-                let mut total: usize = held.values().map(Vec::len).sum();
-                while total >= MAX_HELD_HEARTS {
-                    if let Some(evicted) = evict_oldest_held_locked(&mut held) {
-                        emptied.push(evicted);
-                    }
-                    total = held.values().map(Vec::len).sum();
+        let state = self.state();
+        let mut held = self.held.lock();
+        let mut emptied = prune_held_locked(&mut held, now);
+        let existing = held
+            .get_mut(&name)
+            .and_then(|list| list.iter_mut().find(|(p, a, _, _)| p == provider && a == album_id));
+        if let Some(entry) = existing {
+            entry.2 = saved;
+            entry.3 = now;
+        } else {
+            let mut total: usize = held.values().map(Vec::len).sum();
+            while total >= MAX_HELD_HEARTS {
+                if let Some(evicted) = evict_oldest_held_locked(&mut held) {
+                    emptied.push(evicted);
                 }
-                held.entry(name.clone())
-                    .or_default()
-                    .push((provider.to_string(), album_id.to_string(), saved, now));
+                total = held.values().map(Vec::len).sum();
             }
-            emptied
-        };
+            held.entry(name.clone())
+                .or_default()
+                .push((provider.to_string(), album_id.to_string(), saved, now));
+        }
         emptied.retain(|u| u != &name);
-        if let Some(state) = self.state() {
+        if let Some(state) = state {
             for u in emptied {
                 state.wanted_wake.person_asks.set_hearts(&u, false);
             }
-            state.wanted_wake.person_asks.set_hearts(user, true);
+            state.wanted_wake.person_asks.set_hearts(&name, true);
         }
     }
 
     pub fn held_of_at(&self, user: &str, now: Instant) -> Vec<(String, String, bool)> {
         let name = user.trim().to_lowercase();
-        let (list, emptied) = {
-            let mut held = self.held.lock();
-            let emptied = prune_held_locked(&mut held, now);
-            let list = held
-                .get(&name)
-                .map(|entries| {
-                    entries
-                        .iter()
-                        .map(|(p, a, s, _)| (p.clone(), a.clone(), *s))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            (list, emptied)
-        };
-        if let Some(state) = self.state() {
+        let state = self.state();
+        let mut held = self.held.lock();
+        let emptied = prune_held_locked(&mut held, now);
+        let list = held
+            .get(&name)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|(p, a, s, _)| (p.clone(), a.clone(), *s))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if let Some(state) = state {
             for u in emptied {
                 state.wanted_wake.person_asks.set_hearts(&u, false);
             }
             if list.is_empty() {
-                state.wanted_wake.person_asks.set_hearts(user, false);
+                state.wanted_wake.person_asks.set_hearts(&name, false);
             }
         }
         list
@@ -170,11 +166,15 @@ impl LiveHeartCheck {
     /// Removes all held hearts, cached answers, and person-ask state for a deleted user.
     pub fn purge_user(&self, user: &str) {
         let name = user.trim().to_lowercase();
-        self.held.lock().remove(&name);
-        self.answers.lock().retain(|(u, _, _), _| *u != name);
-        if let Some(state) = self.state() {
-            state.wanted_wake.person_asks.clear_user(user);
+        let state = self.state();
+        {
+            let mut held = self.held.lock();
+            held.remove(&name);
+            if let Some(state) = state.as_ref() {
+                state.wanted_wake.person_asks.clear_user(&name);
+            }
         }
+        self.answers.lock().retain(|(u, _, _), _| *u != name);
     }
 }
 
@@ -213,24 +213,23 @@ impl PersonAlbums for LiveHeartCheck {
 
     fn release(&self, user: &str, provider: &str, album_id: &str) {
         let name = user.trim().to_lowercase();
-        let became_empty = {
-            let mut held = self.held.lock();
-            if let Some(list) = held.get_mut(&name) {
-                list.retain(|(p, a, _, _)| !(p == provider && a == album_id));
-                if list.is_empty() {
-                    held.remove(&name);
-                    true
-                } else {
-                    false
-                }
+        let state = self.state();
+        let mut held = self.held.lock();
+        let became_empty = if let Some(list) = held.get_mut(&name) {
+            list.retain(|(p, a, _, _)| !(p == provider && a == album_id));
+            if list.is_empty() {
+                held.remove(&name);
+                true
             } else {
                 false
             }
+        } else {
+            false
         };
         if became_empty
-            && let Some(state) = self.state()
+            && let Some(state) = state
         {
-            state.wanted_wake.person_asks.set_hearts(user, false);
+            state.wanted_wake.person_asks.set_hearts(&name, false);
         }
     }
 

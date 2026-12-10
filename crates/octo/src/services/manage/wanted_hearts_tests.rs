@@ -184,11 +184,21 @@ async fn pruning_and_eviction_clear_person_asks_for_emptied_users() {
         check.hold_at(&user, "deezer", &format!("al-{i}"), false, at);
     }
     assert!(
+        state.wanted_wake.person_asks.take_due("victim", 0).is_none(),
+        "evicted user must be cleared from person_asks"
+    );
+    assert_eq!(state.wanted_wake.person_asks.len(), 16);
+    assert!(
         check.held_of_at("victim", t1 + Duration::from_secs(1)).is_empty(),
         "victim must be evicted once MAX_HELD_HEARTS is exceeded"
     );
-    assert!(
-        state.wanted_wake.person_asks.take_due("victim", 0).is_none(),
-        "evicted user must be cleared from person_asks"
+
+    check.hold_at("  MixedCase  ", "deezer", "al-mixed", false, t1 + Duration::from_secs(2));
+    assert_eq!(state.wanted_wake.person_asks.len(), 17);
+    check.release("mixedcase", "deezer", "al-mixed");
+    assert_eq!(
+        state.wanted_wake.person_asks.len(),
+        16,
+        "trimmed lowercase normalization must clear person_asks consistently across hold and release"
     );
 }

@@ -332,7 +332,7 @@ async fn settle_and_prune(
     let day_ms: i64 = 24 * 60 * 60 * 1_000;
     clock.advance_ms(95 * day_ms);
     let _ = engine.prune_if_due().await;
-    let _ = carry.prune_history().await;
+    carry.prune_history().await.expect("prune_history");
 
     *heart_clock += HELD_TTL + Duration::from_secs(60);
     let _ = heart_check.held_of_at("u0", *heart_clock);
@@ -372,7 +372,10 @@ fn assert_no_stray_temps(root: &Path) {
         let p = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         assert!(
-            !name.contains(".octo-tmp-") && !name.ends_with(".tmp"),
+            !name.contains(".octo-tmp-")
+                && !name.contains(".octo-edit-")
+                && !name.starts_with(".octo-keep-")
+                && !name.ends_with(".tmp"),
             "stray temp left behind at {}",
             p.display()
         );
@@ -506,6 +509,13 @@ async fn memory_soak_dst_suite() {
     let mut secondary_mounted = false;
     let mut playlist_ids: Vec<String> = Vec::new();
     let mut cover_tasks = Vec::new();
+    let mut np_seq: usize = 0;
+    let mut np_per_user_cap_hit = false;
+    let mut np_global_cap_hit = false;
+    let np_batch = ((4_608 / (ops / 10).max(1)) + 1).max(24);
+    let mut heart_cap_hit = false;
+    let mut heart_evicted_user_verified = false;
+    let mut heart_seq: usize = 0;
 
     let mut rss_warm_kb = 0u64;
     let mut fd_warm = 0usize;
@@ -606,32 +616,34 @@ async fn memory_soak_dst_suite() {
             2 => {
                 let now_dt =
                     DateTime::<Utc>::from_timestamp_millis(clock.current_ms()).unwrap_or_else(Utc::now);
-                let now_str = format_utc(now_dt + TimeDelta::milliseconds(op as i64));
-                let job = MigrationJobRecord {
-                    job_id: format!("mig-{op}"),
-                    source_kind: "navidrome".to_string(),
-                    source_label: "soak".to_string(),
-                    status: "completed".to_string(),
-                    phase: "done".to_string(),
-                    total_items: 10,
-                    processed_items: 10,
-                    pre_snapshot_id: None,
-                    report_json: Some("{}".to_string()),
-                    started_utc: now_str.clone(),
-                    updated_utc: now_str.clone(),
-                    finished_utc: Some(now_str),
-                };
-                let errs = [MigrationJobItemError {
-                    phase: "playlist".to_string(),
-                    item_key: format!("k-{op}"),
-                    item_label: "track".to_string(),
-                    error_message: "missing".to_string(),
-                }];
-                user_data
-                    .store()
-                    .record_migration_job(job, &errs)
-                    .await
-                    .expect("record_migration_job");
+                for sub in 0..2usize {
+                    let now_str = format_utc(now_dt + TimeDelta::milliseconds((op * 2 + sub) as i64));
+                    let job = MigrationJobRecord {
+                        job_id: format!("mig-{op}-{sub}"),
+                        source_kind: "navidrome".to_string(),
+                        source_label: "soak".to_string(),
+                        status: "completed".to_string(),
+                        phase: "done".to_string(),
+                        total_items: 10,
+                        processed_items: 10,
+                        pre_snapshot_id: None,
+                        report_json: Some("{}".to_string()),
+                        started_utc: now_str.clone(),
+                        updated_utc: now_str.clone(),
+                        finished_utc: Some(now_str),
+                    };
+                    let errs = [MigrationJobItemError {
+                        phase: "playlist".to_string(),
+                        item_key: format!("k-{op}-{sub}"),
+                        item_label: "track".to_string(),
+                        error_message: "missing".to_string(),
+                    }];
+                    user_data
+                        .store()
+                        .record_migration_job(job, &errs)
+                        .await
+                        .expect("record_migration_job");
+                }
                 let jobs = user_data
                     .store()
                     .list_migration_jobs(100)
@@ -649,19 +661,41 @@ async fn memory_soak_dst_suite() {
             }
             3 => {
                 let np = user_data.now_playing();
-                for burst in 0..16 {
-                    let u = format!("np_u_{}", (op + burst) % 180);
-                    let p = format!("player_{}", (op * 7 + burst) % 48);
-                    let s = &song_ids[(op + burst) % song_ids.len()];
-                    np.set_playing(&u, &p, "Client", s);
+                if op == 3 || op % 250 == 3 {
+                    let burst_user = "np_burst_user";
+                    for p in 0..40usize {
+                        let player = format!("burst_p_{op}_{p}");
+                        let s = &song_ids[(op + p) % song_ids.len()];
+                        np.set_playing(burst_user, &player, "Client", s);
+                    }
+                    let active = np.list_active();
+                    let burst_count = active
+                        .iter()
+                        .filter(|entry| entry.username == burst_user)
+                        .count();
+                    assert_eq!(
+                        burst_count, 32,
+                        "per-user 32-player cap must hold on >32-player burst: got {burst_count}"
+                    );
+                    np_per_user_cap_hit = true;
                 }
-                if op % 40 == 3 {
+                for _ in 0..np_batch {
+                    let u = format!("np_u_{}", np_seq % 256);
+                    let p = format!("player_{}", np_seq / 256);
+                    let s = &song_ids[np_seq % song_ids.len()];
+                    np.set_playing(&u, &p, "Client", s);
+                    np_seq += 1;
+                }
+                if op % 40 == 3 || op + 10 >= ops {
                     let active = np.list_active();
                     assert!(
                         active.len() <= 4_096,
                         "now_playing exceeded 4096 global cap: {}",
                         active.len()
                     );
+                    if active.len() == 4_096 {
+                        np_global_cap_hit = true;
+                    }
                     let mut per_user: HashMap<&str, usize> = HashMap::new();
                     for entry in &active {
                         let count = per_user.entry(&entry.username).or_insert(0);
@@ -781,22 +815,52 @@ async fn memory_soak_dst_suite() {
                 if op % 100 == 5 {
                     clock.advance_ms(95 * 24 * 60 * 60 * 1_000);
                     let _ = engine.prune_if_due().await;
-                    let _ = carry.prune_history().await;
+                    carry.prune_history().await.expect("prune_history");
                 }
             }
             6 => {
-                for b in 0..8 {
-                    let user = format!("heart_u_{}", (op + b) % 48);
-                    heart_clock += Duration::from_millis(1);
-                    heart_check.hold_at(&user, "deezer", &format!("al-{op}-{b}"), true, heart_clock);
-                }
-                if op % 80 == 6 {
-                    heart_clock += HELD_TTL + Duration::from_secs(1);
-                    let _ = heart_check.held_of_at("heart_u_0", heart_clock);
-                    app_state
-                        .wanted_wake
-                        .person_asks
-                        .replace(&[], clock.current_ms() + 1_000_000);
+                if op == 6 || op % 250 == 6 {
+                    let victim = format!("heart_victim_{op}");
+                    heart_clock += Duration::from_micros(1);
+                    heart_check.hold_at(&victim, "deezer", &format!("al-v-{op}"), true, heart_clock);
+                    for i in 0..(MAX_HELD_HEARTS + 32) {
+                        let user = format!("heart_u_{}", i % 256);
+                        heart_clock += Duration::from_micros(1);
+                        heart_check.hold_at(&user, "deezer", &format!("al-{op}-{i}"), true, heart_clock);
+                    }
+                    assert_eq!(
+                        heart_check.held_total_len(),
+                        MAX_HELD_HEARTS,
+                        "LiveHeartCheck must hit MAX_HELD_HEARTS cap and evict oldest"
+                    );
+                    assert!(
+                        app_state.wanted_wake.person_asks.take_due(&victim, 0).is_none(),
+                        "evicted user {victim} must be cleared from person_asks"
+                    );
+                    assert_eq!(
+                        app_state.wanted_wake.person_asks.len(),
+                        256,
+                        "person_asks must track only the 256 surviving users after eviction"
+                    );
+                    heart_cap_hit = true;
+                    heart_evicted_user_verified = true;
+                } else {
+                    for _ in 0..16 {
+                        let user = format!("heart_u_{}", heart_seq % 256);
+                        heart_clock += Duration::from_millis(1);
+                        heart_check.hold_at(&user, "deezer", &format!("al-s-{heart_seq}"), true, heart_clock);
+                        heart_seq += 1;
+                    }
+                    if op % 100 == 86 {
+                        heart_clock += HELD_TTL + Duration::from_secs(1);
+                        let _ = heart_check.held_of_at("heart_u_0", heart_clock);
+                        app_state
+                            .wanted_wake
+                            .person_asks
+                            .replace(&[], clock.current_ms() + 1_000_000);
+                        assert_eq!(heart_check.held_total_len(), 0);
+                        assert_eq!(app_state.wanted_wake.person_asks.len(), 0);
+                    }
                 }
                 assert!(
                     heart_check.held_total_len() <= MAX_HELD_HEARTS,
@@ -814,6 +878,7 @@ async fn memory_soak_dst_suite() {
                 let size = if op % 3 == 0 { Some(128) } else { None };
                 let task = tokio::spawn(extract_cover(target, size));
                 if op % 20 == 7 {
+                    tokio::task::yield_now().await;
                     task.abort();
                     let _ = task.await;
                 } else {
@@ -920,8 +985,19 @@ async fn memory_soak_dst_suite() {
         "memory_soak_dst: {ops} ops | VmRSS warm={rss_warm_kb}kB end={rss_end_kb}kB delta={rss_delta_kb}kB | FDs warm={fd_warm} end={fd_end}"
     );
 
+    assert!(
+        np_per_user_cap_hit,
+        "now_playing per-user 32-player cap was never reached"
+    );
+    assert!(
+        np_global_cap_hit,
+        "now_playing global 4096 cap was never reached"
+    );
     let now_playing_len = user_data.now_playing().list_active().len();
-    assert!(now_playing_len <= 4_096, "now_playing leaked: {now_playing_len}");
+    assert_eq!(
+        now_playing_len, 4_096,
+        "now_playing must plateau at 4096: {now_playing_len}"
+    );
 
     let mig_count: i64 = user_data
         .live_store()
@@ -929,7 +1005,7 @@ async fn memory_soak_dst_suite() {
         .read(|conn| conn.query_row("SELECT COUNT(*) FROM migration_job", [], |r| r.get(0)))
         .await
         .expect("migration_job count");
-    assert!(mig_count <= 50, "migration_job exceeded cap: {mig_count}");
+    assert_eq!(mig_count, 50, "migration_job must enforce 50-row cap: {mig_count}");
 
     let tracked_users = user_data.tracked_annotation_users_len();
     assert!(
@@ -938,26 +1014,50 @@ async fn memory_soak_dst_suite() {
     );
     assert_eq!(engine.stops_len(), 0, "RunEngine stops map leaked entries");
     assert!(
-        heart_check.held_total_len() <= MAX_HELD_HEARTS,
-        "LiveHeartCheck held exceeded cap"
+        heart_cap_hit,
+        "LiveHeartCheck MAX_HELD_HEARTS cap was never reached"
     );
     assert!(
-        app_state.wanted_wake.person_asks.len() <= 64,
-        "PersonAsks leaked entries: {}",
-        app_state.wanted_wake.person_asks.len()
+        heart_evicted_user_verified,
+        "LiveHeartCheck eviction clearing person_asks was never verified"
+    );
+    assert_eq!(
+        heart_check.held_total_len(),
+        0,
+        "LiveHeartCheck held must drain to 0 after TTL expiry"
+    );
+    assert_eq!(
+        app_state.wanted_wake.person_asks.len(),
+        0,
+        "PersonAsks must drain to 0 after TTL expiry"
     );
 
-    let (edit_run_count, id_merge_count): (i64, i64) = library
-        .read(|conn| {
-            Ok((
-                conn.query_row("SELECT COUNT(*) FROM edit_run", [], |r| r.get(0))?,
-                conn.query_row("SELECT COUNT(*) FROM id_merge", [], |r| r.get(0))?,
-            ))
-        })
+    let (edit_run_count, id_merge_count, purge_log_count, album_moved_count): (i64, i64, i64, i64) =
+        library
+            .read(|conn| {
+                Ok((
+                    conn.query_row("SELECT COUNT(*) FROM edit_run", [], |r| r.get(0))?,
+                    conn.query_row("SELECT COUNT(*) FROM id_merge", [], |r| r.get(0))?,
+                    conn.query_row("SELECT COUNT(*) FROM purge_log", [], |r| r.get(0))?,
+                    conn.query_row("SELECT COUNT(*) FROM album_moved", [], |r| r.get(0))?,
+                ))
+            })
+            .await
+            .expect("library table counts");
+    let carry_log_count: i64 = user_data
+        .live_store()
+        .expect("userdata store")
+        .read(|conn| conn.query_row("SELECT COUNT(*) FROM carry_log", [], |r| r.get(0)))
         .await
-        .expect("table counts");
-    assert!(edit_run_count <= 64, "edit_run failed to prune: {edit_run_count}");
-    assert!(id_merge_count <= 64, "id_merge failed to prune: {id_merge_count}");
+        .expect("carry_log count");
+    assert_eq!(edit_run_count, 0, "edit_run failed to prune to 0: {edit_run_count}");
+    assert_eq!(id_merge_count, 0, "id_merge failed to prune to 0: {id_merge_count}");
+    assert_eq!(carry_log_count, 0, "carry_log failed to prune to 0: {carry_log_count}");
+    assert_eq!(purge_log_count, 0, "purge_log failed to prune to 0: {purge_log_count}");
+    assert_eq!(
+        album_moved_count, 0,
+        "album_moved failed to prune to 0: {album_moved_count}"
+    );
     assert_eq!(
         available_cover_extract_permits(),
         MAX_CONCURRENT_COVER_EXTRACTS,

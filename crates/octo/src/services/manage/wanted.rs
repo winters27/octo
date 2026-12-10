@@ -322,7 +322,7 @@ impl PersonAsks {
 
     /// Whether `user` has album hearts held for their own sign-in.
     pub fn set_hearts(&self, user: &str, held: bool) {
-        let key = user.to_lowercase();
+        let key = user.trim().to_lowercase();
         let mut people = self.people.lock();
         if held {
             people.entry(key).or_default().hearts = true;

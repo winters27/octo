@@ -2638,3 +2638,49 @@ async fn cancel_interrupted_run_clears_stop_token_entry() {
     );
     rig.kit.close().await;
 }
+
+#[tokio::test]
+async fn cancel_ended_run_does_not_remove_replaced_stop_token() {
+    let mut rig = Rig::new(4).await;
+    let run = interrupted(&mut rig).await;
+
+    let turn = rig.engine.turn.lock().await;
+    let cancelling = tokio::spawn({
+        let (engine, run) = (Arc::clone(&rig.engine), run.clone());
+        async move { engine.cancel(&run).await }
+    });
+
+    while !rig
+        .engine
+        .stops
+        .lock()
+        .get(&run)
+        .is_some_and(|tok| tok.is_cancelled())
+    {
+        tokio::task::yield_now().await;
+    }
+
+    let fresh = Arc::new(CancellationToken::new());
+    rig.engine.stops.lock().insert(run.clone(), Arc::clone(&fresh));
+    drop(turn);
+
+    let unchanged = cancelling
+        .await
+        .expect("cancel task joined")
+        .expect("cancel ended run");
+    assert_eq!(unchanged, 0);
+    assert_eq!(rig.engine.stops_len(), 1);
+    let installed = rig
+        .engine
+        .stops
+        .lock()
+        .get(&run)
+        .cloned()
+        .expect("fresh token must stay installed");
+    assert!(
+        Arc::ptr_eq(&installed, &fresh),
+        "cancel must not remove a fresh stop token installed for the same run id"
+    );
+    assert!(!fresh.is_cancelled());
+    rig.kit.close().await;
+}
