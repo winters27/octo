@@ -54,9 +54,9 @@ pub mod version_check;
 #[cfg(test)]
 mod library_action_keep_file_tests;
 #[cfg(test)]
-mod library_api_tests;
-#[cfg(test)]
 pub(crate) mod library_action_test_support;
+#[cfg(test)]
+mod library_api_tests;
 
 pub use album_ownership::{AlbumOwnership, CatalogTrack, LibraryAlbum, LibraryAlbumIndex, Standing};
 pub use album_rule::{AlbumRuleReader, LibraryRule, RuleSource};

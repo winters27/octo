@@ -1291,7 +1291,11 @@ pub(super) async fn commit_item_stars(
 ) -> usize {
     let mut imported = 0usize;
     for item_type in [ItemType::Album, ItemType::Artist] {
-        let kind = if item_type == ItemType::Album { "album" } else { "artist" };
+        let kind = if item_type == ItemType::Album {
+            "album"
+        } else {
+            "artist"
+        };
         let mut existing = match user_data.annotations_map(user, item_type).await {
             Ok(existing) => existing,
             Err(e) => {

@@ -5,8 +5,8 @@ use std::sync::{Arc, Weak};
 
 use futures::future::BoxFuture;
 
-use super::attention::{Refusal, words};
 use super::attention::host::{FailureRow, FailureSource};
+use super::attention::{Refusal, words};
 use super::wanted::{FailureNote, WantedError};
 use super::wanted_live::wanted_for;
 use crate::app::{AppInner, AppState};

@@ -1102,7 +1102,9 @@ async fn wanted_sees_an_album_chain_that_runs_for_its_person_with_no_claim_on_th
     let state = crate::app::AppState::for_tests(AppSettings::default());
     let world = crate::services::manage::wanted_live::LiveWorld::new(&state);
     assert!(
-        !state.acquisition_tracker.claims_album("soulseek", "wanted-album", "sam"),
+        !state
+            .acquisition_tracker
+            .claims_album("soulseek", "wanted-album", "sam"),
         "the download list holds no claim of the album, as after its rows were pruned"
     );
     assert!(

@@ -557,7 +557,11 @@ async fn a_waiting_writer_is_woken_only_once_the_holder_has_let_go() {
 
     let key = FileKey { dev: 7, ino: 77 };
     let reader = locks.shared(key).await;
-    let writer = PolledOnWake::start(Box::pin(locks.exclusive_wait(key, limit, CancellationToken::new())));
+    let writer = PolledOnWake::start(Box::pin(locks.exclusive_wait(
+        key,
+        limit,
+        CancellationToken::new(),
+    )));
     assert_eq!(locks.writers_waiting(key), 1, "the writer waits for the reader");
     drop(reader);
     assert!(
@@ -567,8 +571,16 @@ async fn a_waiting_writer_is_woken_only_once_the_holder_has_let_go() {
 
     let key = FileKey { dev: 7, ino: 78 };
     let holder = locks.try_exclusive(key).expect("nobody holds the file");
-    let writer = PolledOnWake::start(Box::pin(locks.exclusive_wait(key, limit, CancellationToken::new())));
-    assert_eq!(locks.writers_waiting(key), 1, "the writer waits for the writer before it");
+    let writer = PolledOnWake::start(Box::pin(locks.exclusive_wait(
+        key,
+        limit,
+        CancellationToken::new(),
+    )));
+    assert_eq!(
+        locks.writers_waiting(key),
+        1,
+        "the writer waits for the writer before it"
+    );
     drop(holder);
     assert!(
         writer.got_in(),

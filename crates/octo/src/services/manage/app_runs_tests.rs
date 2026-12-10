@@ -756,10 +756,7 @@ fn a_second_undo_puts_back_the_retag_before_the_one_already_put_back() {
     run_row(&conn, "u1", "undo", "amy");
     file_row(&conn, "u1", "done", true, None, Some(1));
     put_back(&conn, "a1", "u1");
-    assert_eq!(
-        undo_target(&conn, "amy", 7).expect("reads"),
-        UndoTarget::Nothing
-    );
+    assert_eq!(undo_target(&conn, "amy", 7).expect("reads"), UndoTarget::Nothing);
 }
 
 #[test]

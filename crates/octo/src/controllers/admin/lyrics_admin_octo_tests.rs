@@ -34,7 +34,12 @@ async fn octo_mode_admin_calls_never_reach_the_navidrome_address() {
     state.settings.fix_startup_mode();
     state
         .accounts
-        .bootstrap_owner("keeper", "KeeperPass123!", Some("Keeper"), Some("keeper@octo.local"))
+        .bootstrap_owner(
+            "keeper",
+            "KeeperPass123!",
+            Some("Keeper"),
+            Some("keeper@octo.local"),
+        )
         .await
         .expect("the owner");
     assert!(

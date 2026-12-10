@@ -868,10 +868,7 @@ async fn a_smart_playlist_a_rule_names_holds_the_songs_its_owner_sees() {
     .await
     .expect("binds");
     held.sort();
-    assert_eq!(
-        held, shown,
-        "the rule sees exactly the songs the playlist shows"
-    );
+    assert_eq!(held, shown, "the rule sees exactly the songs the playlist shows");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -913,7 +910,11 @@ async fn a_public_smart_playlist_a_rule_names_holds_what_it_shows_the_viewer() {
     let shown = matching_ids(&as_sam, &inner_rules, Some(&inner.id))
         .await
         .expect("the playlist reads");
-    assert_eq!(shown, ids(&["n1", "n3"]), "sam sees amy's playlist in library 1 only");
+    assert_eq!(
+        shown,
+        ids(&["n1", "n3"]),
+        "sam sees amy's playlist in library 1 only"
+    );
     let sams_own = SmartRead {
         owner: "sam",
         ..as_sam

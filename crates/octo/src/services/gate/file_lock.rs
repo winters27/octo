@@ -267,7 +267,8 @@ impl FileLocks {
         if limit.is_zero() {
             return Err(StreamWait::TimedOut);
         }
-        let held = block_on_wait(write_when_released(&slot, limit, cancel)).unwrap_or(Err(StreamWait::TimedOut))?;
+        let held =
+            block_on_wait(write_when_released(&slot, limit, cancel)).unwrap_or(Err(StreamWait::TimedOut))?;
         Ok(FileWriteGuard {
             held: Some(held),
             slot,

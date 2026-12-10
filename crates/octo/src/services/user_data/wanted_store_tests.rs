@@ -401,7 +401,10 @@ async fn a_match_is_written_only_over_the_state_it_was_made_from() {
         .await
         .expect("writes");
     assert!(!stale, "a request that moved on is left as it is");
-    assert!(fresh, "a request still in the state the match was made from takes it");
+    assert!(
+        fresh,
+        "a request still in the state the match was made from takes it"
+    );
     assert_eq!(row.map(|r| r.state), Some(WantedState::Getting));
 }
 
@@ -549,7 +552,11 @@ async fn merges_keep_one_row_per_artist_when_both_ids_already_list_a_group() {
         .expect("writes");
     assert_eq!(artist_rows.len(), 1, "the merged artist lists the group once");
     let groups: Vec<&str> = group_rows.iter().map(|f| f.rg_mbid.as_str()).collect();
-    assert_eq!(groups, vec![RG_NEW], "the merged group is listed once, under its new id");
+    assert_eq!(
+        groups,
+        vec![RG_NEW],
+        "the merged group is listed once, under its new id"
+    );
 }
 
 #[tokio::test]

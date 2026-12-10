@@ -251,7 +251,11 @@ fn a_stop_before_a_full_save_refuses_it_even_with_room() {
     assert!(result.is_err(), "a stopped run starts no full save, room or not");
     assert_eq!(guard.short(), Some(MemShort::Stopped));
     assert_eq!(clock.waits.load(Ordering::SeqCst), 0);
-    assert_eq!(std::fs::read(&tight).expect("read"), bytes, "the file is untouched");
+    assert_eq!(
+        std::fs::read(&tight).expect("read"),
+        bytes,
+        "the file is untouched"
+    );
 }
 
 #[test]

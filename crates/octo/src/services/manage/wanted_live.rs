@@ -425,7 +425,9 @@ pub fn settle_after_call(state: &AppState, user: &str, parameters: &Parameters, 
         let mut refused = matches!(settled, Ok(PersonSettle { refused: true, .. }));
         // The same sign-in, refused for Wanted, is not tried again for the hearts.
         if !refused {
-            refused = super::wanted_hearts::settle_hearts(&state, search.as_ref(), &user).await.refused;
+            refused = super::wanted_hearts::settle_hearts(&state, search.as_ref(), &user)
+                .await
+                .refused;
         }
         state.wanted_wake.person_asks.end_settle(&user, previous, refused);
         if let Err(error) = settled {

@@ -373,7 +373,8 @@ async fn an_unjudged_pass_leaves_a_moved_file_to_its_own_absence_not_a_missing_s
         "A/01 Song.mp3",
         "title=Song;album=Alpha;artist=Drake;track=1;dur=200",
     );
-    let flac = "title=Song;album=Alpha;artist=Drake;track=1;dur=200.4;mbz=6f1d2c3b-4a5e-4f60-8b7c-9d0e1f2a3b4c";
+    let flac =
+        "title=Song;album=Alpha;artist=Drake;track=1;dur=200.4;mbz=6f1d2c3b-4a5e-4f60-8b7c-9d0e1f2a3b4c";
     kit.fs.put("A/Old/01 Song.flac", flac);
     let fill = |i: u32, extra: &str| {
         (
@@ -391,10 +392,7 @@ async fn an_unjudged_pass_leaves_a_moved_file_to_its_own_absence_not_a_missing_s
     );
     kit.whole_pass().await;
     let mp3_id = kit.id_at("A/01 Song.mp3").await.expect("the mp3 row");
-    let flac_id = kit
-        .id_at("A/Old/01 Song.flac")
-        .await
-        .expect("the flac row");
+    let flac_id = kit.id_at("A/Old/01 Song.flac").await.expect("the flac row");
     kit.fs.remove("A/01 Song.mp3");
     let judged = kit.whole_pass().await;
     assert_eq!(judged.marked, 1, "the mp3 is judged missing");

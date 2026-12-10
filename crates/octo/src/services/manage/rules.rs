@@ -596,9 +596,7 @@ impl Rules {
                 .div_ceil(100)
                 .clamp(1, MAX_SMART_LIMIT);
         }
-        self.limit
-            .unwrap_or(MAX_SMART_LIMIT)
-            .clamp(1, MAX_SMART_LIMIT)
+        self.limit.unwrap_or(MAX_SMART_LIMIT).clamp(1, MAX_SMART_LIMIT)
     }
 }
 

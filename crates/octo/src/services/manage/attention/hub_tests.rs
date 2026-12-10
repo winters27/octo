@@ -1276,7 +1276,10 @@ async fn a_library_read_that_fails_says_try_again_not_not_open() {
     let host = planted();
     host.world.lock().unread = true;
     let hub = AttentionHub::new();
-    let refused = hub.list(&host, None, None, 10).await.expect_err("the read failed");
+    let refused = hub
+        .list(&host, None, None, 10)
+        .await
+        .expect_err("the read failed");
     assert_eq!(
         (refused.code, refused.octo_code, refused.words.as_str()),
         (0, octo_codes::FAILED, words::TRY_AGAIN),
@@ -1321,7 +1324,11 @@ async fn find_lyrics_batches_rebuild_only_when_the_library_moves() {
     );
     host.moved();
     hub.list(&host, None, None, 1).await.expect("the list");
-    assert_eq!(host.gathers(), 2, "the lyrics write moves the key and the list rebuilds");
+    assert_eq!(
+        host.gathers(),
+        2,
+        "the lyrics write moves the key and the list rebuilds"
+    );
 }
 
 #[test]

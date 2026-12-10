@@ -49,7 +49,11 @@ fn refusals_carry_wanteds_words() {
 fn failures_that_cannot_be_read_answer_try_again() {
     let refused = failure_rows(Err(WantedError::Store)).expect_err("a failed read is not an empty list");
     assert_eq!(refused.words, words::TRY_AGAIN);
-    assert!(failure_rows(Ok(Vec::new())).expect("an empty list reads").is_empty());
+    assert!(
+        failure_rows(Ok(Vec::new()))
+            .expect("an empty list reads")
+            .is_empty()
+    );
 }
 
 #[test]

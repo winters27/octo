@@ -1118,7 +1118,8 @@ pub fn convert_navidrome_smart_rules(raw: &str, ctx: &NdRulesContext<'_>) -> Opt
     if let Some(limit) = nd_number(top, "limit").filter(|limit| *limit > 0) {
         let most = crate::services::user_data::MAX_SMART_LIMIT as u64;
         out.insert("limit".to_string(), json!(limit.min(most)));
-    } else if let Some(percent) = nd_number(top, "limitPercent").filter(|percent| (1..=100).contains(percent)) {
+    } else if let Some(percent) = nd_number(top, "limitPercent").filter(|percent| (1..=100).contains(percent))
+    {
         out.insert("limitPercent".to_string(), json!(percent));
     }
     let out = Value::Object(out);

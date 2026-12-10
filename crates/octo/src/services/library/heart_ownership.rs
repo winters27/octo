@@ -102,7 +102,12 @@ impl HeartOwnership {
     /// answer their call gave decides (every song there: theirs; else fetch); with none the chain
     /// holds the heart for their next call, never downloading blind. Elsewhere, or with nobody
     /// named, the library's own check stands ([`Self::find_whole_album`]).
-    pub async fn check_album_heart(&self, provider: &str, album_id: &str, user: Option<&str>) -> AlbumHeartCheck {
+    pub async fn check_album_heart(
+        &self,
+        provider: &str,
+        album_id: &str,
+        user: Option<&str>,
+    ) -> AlbumHeartCheck {
         if !self.settings.current().subsonic.skip_owned_songs {
             return AlbumHeartCheck::Fetch(None);
         }

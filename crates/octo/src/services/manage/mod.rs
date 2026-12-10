@@ -1,10 +1,10 @@
 //! Manage: the library lists and edits an admin or listener works through, and the rules
 //! language smart playlists share with them.
 
+pub mod attention;
 pub mod counts;
 pub mod paging;
 pub mod rules;
-pub mod attention;
 pub mod rules_sql;
 
 pub mod errors;

@@ -435,7 +435,16 @@ async fn a_settle_passes_on_only_the_calls_sign_in() {
     assert_eq!(pinged["status"], "ok", "{pinged}");
     row_once(&state, "sam", WantedState::Here).await;
     let allowed = [
-        "u", "t", "s", "v", "c", "f", "query", "songCount", "artistCount", "albumCount",
+        "u",
+        "t",
+        "s",
+        "v",
+        "c",
+        "f",
+        "query",
+        "songCount",
+        "artistCount",
+        "albumCount",
     ];
     let searches: Vec<Vec<String>> = navidrome
         .received_requests()
@@ -480,7 +489,10 @@ async fn another_persons_call_leaves_the_request_alone() {
     let pinged = ask(&app, "sam", "good", "ping", "").await;
     assert_eq!(pinged["status"], "ok", "{pinged}");
     let settled = row_once(&state, "sam", WantedState::Here).await;
-    assert!(settled.ask_person_utc.is_none(), "sam's own call still has its turn");
+    assert!(
+        settled.ask_person_utc.is_none(),
+        "sam's own call still has its turn"
+    );
     assert_eq!(
         search_users(&navidrome).await,
         vec!["sam".to_string()],
@@ -505,7 +517,10 @@ async fn a_call_without_a_secret_spends_no_turn() {
         .filter(|r| r.url.path().ends_with("/rest/search3"))
         .map(|r| {
             let query = query_of(r);
-            (query.get("u").cloned().unwrap_or_default(), query.get("t").cloned())
+            (
+                query.get("u").cloned().unwrap_or_default(),
+                query.get("t").cloned(),
+            )
         })
         .collect();
     assert_eq!(

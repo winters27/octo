@@ -463,7 +463,11 @@ impl MusicBrainzClient {
 
     /// Releases by album title and artist, for a Fix match an admin asked for: up to 10, in
     /// MusicBrainz's order. Kept as long as a recording search.
-    pub async fn search_releases(&self, artist: &str, album: &str) -> Result<Option<Value>, MusicBrainzError> {
+    pub async fn search_releases(
+        &self,
+        artist: &str,
+        album: &str,
+    ) -> Result<Option<Value>, MusicBrainzError> {
         if dotnet::is_blank(album) {
             return Ok(None);
         }

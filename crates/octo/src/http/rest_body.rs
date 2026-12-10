@@ -81,7 +81,10 @@ pub async fn read_capped(parts: &Parts, body: Body, limit: usize) -> Result<Byte
 }
 
 /// [`read_capped`], with a refusal as the whole answer.
-#[allow(clippy::result_large_err, reason = "the error is the answer itself, sent at once")]
+#[allow(
+    clippy::result_large_err,
+    reason = "the error is the answer itself, sent at once"
+)]
 pub async fn read_rest_body(
     state: &AppState,
     parts: &Parts,

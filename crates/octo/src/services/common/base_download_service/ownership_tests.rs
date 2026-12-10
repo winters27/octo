@@ -140,31 +140,31 @@ fn build_owned_with(
     let mut ids = HashMap::new();
     let songs: Vec<Song> = tracks
         .iter()
-    .enumerate()
-    .map(|(i, (track, title, seconds))| {
-        let id = registry.register(SoulseekRouting {
-            kind: RoutingKind::Song,
-            artist: Some("Drake".into()),
-            title: Some(title.to_string()),
-            album: Some("NWTS".into()),
-            duration: Some(*seconds),
-            catalog_seconds: Some(*seconds),
-            catalog_seconds_from: Some(CatalogSource::Deezer),
-            ..Default::default()
-        });
-        ids.insert(track.to_string(), id.clone());
-        Song {
-            external_provider: Some("test".into()),
-            external_id: Some(id),
-            title: title.to_string(),
-            artist: "Drake".into(),
-            album: "NWTS".into(),
-            duration: Some(*seconds),
-            track: Some(i as i32 + 1),
-            ..Default::default()
-        }
-    })
-    .collect();
+        .enumerate()
+        .map(|(i, (track, title, seconds))| {
+            let id = registry.register(SoulseekRouting {
+                kind: RoutingKind::Song,
+                artist: Some("Drake".into()),
+                title: Some(title.to_string()),
+                album: Some("NWTS".into()),
+                duration: Some(*seconds),
+                catalog_seconds: Some(*seconds),
+                catalog_seconds_from: Some(CatalogSource::Deezer),
+                ..Default::default()
+            });
+            ids.insert(track.to_string(), id.clone());
+            Song {
+                external_provider: Some("test".into()),
+                external_id: Some(id),
+                title: title.to_string(),
+                artist: "Drake".into(),
+                album: "NWTS".into(),
+                duration: Some(*seconds),
+                track: Some(i as i32 + 1),
+                ..Default::default()
+            }
+        })
+        .collect();
     let metadata = FakeMetadata::default();
     for song in &songs {
         metadata.songs.lock().insert(
@@ -611,7 +611,11 @@ async fn a_walk_leaves_out_the_songs_the_person_already_has() {
         None,
     );
 
-    assert!(PERSON_OWNED.scope(the_persons_two(&owned), owned.album("album-1")).await);
+    assert!(
+        PERSON_OWNED
+            .scope(the_persons_two(&owned), owned.album("album-1"))
+            .await
+    );
     // Intro, Started and Connect: three starts, none for the person's two. Intro starts too:
     // the per-track check of the scan account's view is off for this walk.
     assert_eq!(owned.harness.backend.transfers(), 3);
@@ -619,13 +623,15 @@ async fn a_walk_leaves_out_the_songs_the_person_already_has() {
 
 /// Two downloads at once, so the walk runs each track on its own spawned task.
 fn two_at_once() -> Arc<DownloadConcurrency> {
-    let concurrency = Arc::new(DownloadConcurrency::new(Arc::new(SettingsStore::for_tests(AppSettings {
-        soulseek: octo_core::settings::SoulseekSettings {
-            parallel_downloads: 2,
+    let concurrency = Arc::new(DownloadConcurrency::new(Arc::new(SettingsStore::for_tests(
+        AppSettings {
+            soulseek: octo_core::settings::SoulseekSettings {
+                parallel_downloads: 2,
+                ..Default::default()
+            },
             ..Default::default()
         },
-        ..Default::default()
-    }))));
+    ))));
     concurrency.prove();
     concurrency
 }
@@ -641,7 +647,11 @@ async fn a_parallel_walk_still_fetches_a_song_only_another_folder_has() {
         Some(two_at_once()),
     );
 
-    assert!(PERSON_OWNED.scope(the_persons_two(&owned), owned.album("album-1")).await);
+    assert!(
+        PERSON_OWNED
+            .scope(the_persons_two(&owned), owned.album("album-1"))
+            .await
+    );
     assert_eq!(owned.harness.backend.transfers(), 3);
 }
 
@@ -664,17 +674,28 @@ async fn a_parallel_walk_without_the_persons_songs_still_skips_what_the_scan_acc
 async fn without_the_persons_songs_the_walk_skips_as_today() {
     let owned = build_owned_with(
         &NWTS_FIVE,
-        vec![flac("nd-2", "Drake", "Hold On", 200), flac("nd-4", "Drake", "Too Much", 260)],
+        vec![
+            flac("nd-2", "Drake", "Hold On", 200),
+            flac("nd-4", "Drake", "Too Much", 260),
+        ],
         DownloadSource::Soulseek,
         false,
         None,
     );
 
     assert!(owned.album("album-1").await);
-    assert_eq!(owned.harness.backend.transfers(), 3, "the scan account's view skips its two");
+    assert_eq!(
+        owned.harness.backend.transfers(),
+        3,
+        "the scan account's view skips its two"
+    );
     assert_eq!(
         owned.harness.backend.prepared_for.lock().clone(),
-        vec![vec!["Intro".to_string(), "Started".to_string(), "Connect".to_string()]],
+        vec![vec![
+            "Intro".to_string(),
+            "Started".to_string(),
+            "Connect".to_string()
+        ]],
         "only the songs the library lacks are looked for by folder"
     );
 }
@@ -735,7 +756,11 @@ async fn a_walk_fetches_the_second_of_two_songs_named_alike_when_the_person_has_
         panic!("the person has one of the three songs");
     };
 
-    assert!(PERSON_OWNED.scope(Arc::clone(&theirs), owned.album("album-1")).await);
+    assert!(
+        PERSON_OWNED
+            .scope(Arc::clone(&theirs), owned.album("album-1"))
+            .await
+    );
     assert_eq!(
         owned.harness.backend.transfers(),
         2,

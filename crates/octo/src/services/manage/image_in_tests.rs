@@ -55,9 +55,13 @@ fn jpeg(width: u32, height: u32) -> Vec<u8> {
 
 fn encoded(format: ImageFormat) -> Vec<u8> {
     let mut out = Cursor::new(Vec::new());
-    DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(4, 4, image::Rgba([30, 160, 90, 255])))
-        .write_to(&mut out, format)
-        .expect("a picture");
+    DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+        4,
+        4,
+        image::Rgba([30, 160, 90, 255]),
+    ))
+    .write_to(&mut out, format)
+    .expect("a picture");
     out.into_inner()
 }
 
@@ -234,10 +238,7 @@ async fn heic_and_avif_get_the_heic_words() {
 async fn a_picture_that_will_not_decode_gets_its_own_words() {
     let mut cut = jpeg(64, 64);
     cut.truncate(20);
-    assert_eq!(
-        sniff(&cut).expect("a JPEG by its first bytes"),
-        ImageFormat::Jpeg
-    );
+    assert_eq!(sniff(&cut).expect("a JPEG by its first bytes"), ImageFormat::Jpeg);
     let error = prepare(Bytes::from(cut), 3000, 90)
         .await
         .expect_err("not decodable");

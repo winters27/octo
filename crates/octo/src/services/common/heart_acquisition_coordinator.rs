@@ -44,6 +44,7 @@ use super::{
     AcquisitionHeld, AcquisitionState, AcquisitionTarget, AcquisitionTracker, HeldAcquisition, HeldFiles,
     HeldKind, SoulseekHoldStore, StarOnArrival,
 };
+use crate::services::common::base_download_service::{PERSON_OWNED, PersonOwned};
 use crate::services::family::{FamilyPool, LibraryScope, LibraryWriteGate, WriteDecision};
 use crate::services::fingerprint::MusicBrainzClient;
 use crate::services::fingerprint::acoust_id_rate_limiter::{AcoustIdRateLimiter, LookupClass};
@@ -62,7 +63,6 @@ use crate::services::gate::{
 use crate::services::i_download_service::IDownloadService;
 use crate::services::i_music_metadata_service::IMusicMetadataService;
 use crate::services::imports::trickle_worker::{TrickleCheckLater, WAITING_FOR_ANSWER};
-use crate::services::common::base_download_service::{PERSON_OWNED, PersonOwned};
 use crate::services::library::heart_ownership::{AlbumHeartCheck, PersonAlbum};
 use crate::services::library::{HeartOwnership, OwnedCopy};
 use crate::services::lidarr::{ILidarrHeartAcquisitionService, LidarrWaits, NOT_BROUGHT_YET, StillFetched};
@@ -1248,7 +1248,13 @@ impl HeartAcquisitionCoordinator {
     /// takes that answer. A parked saved heart starts; an unsaved one (the album that follows
     /// hearted songs) is hearted again for them. Started only when a chain started; a saved heart
     /// not parked (its chain still runs) is NotYet, so the settle keeps it held.
-    pub(crate) fn start_held_album(self: &Arc<Self>, user: &str, provider: &str, album_id: &str, saved: bool) -> HeldStart {
+    pub(crate) fn start_held_album(
+        self: &Arc<Self>,
+        user: &str,
+        provider: &str,
+        album_id: &str,
+        saved: bool,
+    ) -> HeldStart {
         let HeartTarget::Library(target) = self.target_for(user) else {
             return HeldStart::Gone;
         };

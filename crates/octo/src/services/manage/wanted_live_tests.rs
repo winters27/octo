@@ -108,7 +108,13 @@ async fn only_a_call_carrying_a_secret_can_ask_as_its_person() {
     assert!(
         !signed(
             "sam",
-            &[("u", "sam"), ("s", "salt"), ("v", "1.16.1"), ("c", "forged"), ("f", "json")]
+            &[
+                ("u", "sam"),
+                ("s", "salt"),
+                ("v", "1.16.1"),
+                ("c", "forged"),
+                ("f", "json")
+            ]
         ),
         "a bare user name with a salt, version and client asks nothing"
     );

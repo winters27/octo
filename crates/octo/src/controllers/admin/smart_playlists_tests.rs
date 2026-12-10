@@ -274,7 +274,8 @@ async fn rules_without_a_limit_show_and_play_the_same_count_from_every_surface()
     let fixture = Fixture::start().await;
     let lib = fixture.add_library("main").await;
     let rule = json!([{ "field": "year", "op": "gt", "value": 2014 }]);
-    let builder = json!({ "matchMode": "all", "rules": rule, "sort": [{ "field": "title", "order": "asc" }] });
+    let builder =
+        json!({ "matchMode": "all", "rules": rule, "sort": [{ "field": "title", "order": "asc" }] });
     let editor = json!({ "matchMode": "all", "rules": rule, "sort": "title", "order": "asc" });
     let none = HashMap::new();
     let migrated = convert_navidrome_smart_rules(
@@ -313,7 +314,8 @@ async fn rules_without_a_limit_show_and_play_the_same_count_from_every_surface()
     fixture.state.user_data.playlists_changed();
 
     add_songs(&fixture, lib, 1, 250).await;
-    for (surface, shown, plays, played) in counts_on_every_surface(&fixture, &builder, &editor, "first").await {
+    for (surface, shown, plays, played) in counts_on_every_surface(&fixture, &builder, &editor, "first").await
+    {
         assert_eq!(
             (shown, plays, played),
             (json!(250), json!(250), json!(250)),
@@ -322,7 +324,9 @@ async fn rules_without_a_limit_show_and_play_the_same_count_from_every_surface()
     }
 
     add_songs(&fixture, lib, 251, 2_050).await;
-    for (surface, shown, plays, played) in counts_on_every_surface(&fixture, &builder, &editor, "second").await {
+    for (surface, shown, plays, played) in
+        counts_on_every_surface(&fixture, &builder, &editor, "second").await
+    {
         assert_eq!(
             (shown, plays, played),
             (json!(2_050), json!(2_000), json!(2_000)),

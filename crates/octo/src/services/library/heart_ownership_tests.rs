@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::FutureExt;
-use serde_json::{Value, json};
 use indexmap::IndexMap;
 use octo_core::common::Clock;
 use octo_core::models::domain::{Album, Song};
@@ -18,22 +17,25 @@ use octo_core::settings::{
 };
 use octo_subsonic::SubsonicCredential;
 use parking_lot::Mutex;
+use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::*;
+use crate::services::common::AcquisitionTarget;
 use crate::services::common::album_heart_store::AlbumHeartStore;
 use crate::services::common::base_download_service::{PERSON_OWNED, PersonOwned};
 use crate::services::common::heart_acquisition_coordinator::HeldStart;
 use crate::services::common::test_fakes::{FakeDownloads, FakeLidarr, FakeMetadata, OfflineLink, until};
-use crate::services::common::AcquisitionTarget;
-use crate::services::manage::wanted::{Asked, HereAnswer, PERSON_WAIT, PersonSearch};
-use crate::services::manage::wanted_hearts::{AlbumAnswer, HeartSettle, ask_album, person_album, settle_held};
 use crate::services::common::{
     AcquisitionState, AcquisitionTracker, HeartAcquisitionCoordinator, HeartCoordinatorExtras, StarOnArrival,
     TrackAcquisitionQueue,
 };
 use crate::services::library::library_ownership::Candidate;
 use crate::services::local::test_support::FakeLocalLibrary;
+use crate::services::manage::wanted::{Asked, HereAnswer, PERSON_WAIT, PersonSearch};
+use crate::services::manage::wanted_hearts::{
+    AlbumAnswer, HeartSettle, ask_album, person_album, settle_held,
+};
 use crate::services::soulseek::ISoulseekLink;
 
 type Calls = Arc<Mutex<Vec<(String, IndexMap<String, String>)>>>;
@@ -554,18 +556,24 @@ impl PersonAlbums for FakePerson {
     }
 
     fn note(&self, user: &str, provider: &str, album_id: &str, answer: PersonAlbum) {
-        self.answers.lock().insert((user.into(), provider.into(), album_id.into()), answer);
+        self.answers
+            .lock()
+            .insert((user.into(), provider.into(), album_id.into()), answer);
     }
 
     fn take(&self, user: &str, provider: &str, album_id: &str) -> Option<PersonAlbum> {
         if let Some(hook) = self.on_take.lock().as_ref() {
             hook(self);
         }
-        self.answers.lock().remove(&(user.into(), provider.into(), album_id.into()))
+        self.answers
+            .lock()
+            .remove(&(user.into(), provider.into(), album_id.into()))
     }
 
     fn hold(&self, user: &str, provider: &str, album_id: &str, saved: bool) {
-        self.held.lock().push((user.into(), provider.into(), album_id.into(), saved));
+        self.held
+            .lock()
+            .push((user.into(), provider.into(), album_id.into(), saved));
     }
 
     fn held_of(&self, user: &str) -> Vec<(String, String, bool)> {
@@ -586,7 +594,10 @@ impl PersonAlbums for FakePerson {
 
 impl Fixture {
     fn asking(&self, only_they_can_say: bool) -> Arc<FakePerson> {
-        let person = Arc::new(FakePerson { only_they_can_say, ..Default::default() });
+        let person = Arc::new(FakePerson {
+            only_they_can_say,
+            ..Default::default()
+        });
         *self.person.lock() = Some(person.clone());
         person
     }
@@ -675,7 +686,10 @@ async fn album_heart(coordinator: &Arc<HeartAcquisitionCoordinator>) {
 }
 
 fn both() -> Vec<Candidate> {
-    vec![owned("nd-1", "Angel", "flac", 1000), owned("nd-3", "Teardrop", "flac", 1000)]
+    vec![
+        owned("nd-1", "Angel", "flac", 1000),
+        owned("nd-3", "Teardrop", "flac", 1000),
+    ]
 }
 
 #[tokio::test]
@@ -691,8 +705,15 @@ async fn a_fully_owned_album_downloads_nothing_after_two_calls_as_the_person() {
     album_heart(&coordinator).await;
 
     until(|| f.stars_sent().iter().any(|call| call.contains_key("albumId"))).await;
-    assert!(f.downloads.album_calls.lock().is_empty(), "the scan account saw nothing, alice's own sign-in saw it all");
-    assert_eq!(navidrome.calls(), vec!["search3".to_string(), "getAlbum".to_string()], "exactly two calls");
+    assert!(
+        f.downloads.album_calls.lock().is_empty(),
+        "the scan account saw nothing, alice's own sign-in saw it all"
+    );
+    assert_eq!(
+        navidrome.calls(),
+        vec!["search3".to_string(), "getAlbum".to_string()],
+        "exactly two calls"
+    );
     assert!(person.held.lock().is_empty());
 }
 
@@ -705,7 +726,10 @@ async fn an_owned_thirty_song_album_is_whole_with_one_search() {
         Album {
             title: "Thirty".into(),
             artist: "Massive Attack".into(),
-            songs: titles.iter().map(|title| song(title, &title.to_lowercase(), 200)).collect(),
+            songs: titles
+                .iter()
+                .map(|title| song(title, &title.to_lowercase(), 200))
+                .collect(),
             ..Default::default()
         },
     );
@@ -715,7 +739,11 @@ async fn an_owned_thirty_song_album_is_whole_with_one_search() {
     let navidrome = AlicesNavidrome::holding("Thirty", &listed);
     let answer = ask_album(&f.built(), &navidrome, "deezer", "thirty").await;
     assert!(matches!(answer, AlbumAnswer::Answer(PersonAlbum::Whole(_, songs)) if songs.len() == 30));
-    assert_eq!(navidrome.calls(), vec!["search3".to_string(), "getAlbum".to_string()], "one search3, never one per song");
+    assert_eq!(
+        navidrome.calls(),
+        vec!["search3".to_string(), "getAlbum".to_string()],
+        "one search3, never one per song"
+    );
 }
 
 struct ListedNavidrome {
@@ -769,7 +797,10 @@ async fn the_album_heart_opens_the_listed_album_by_its_artist_not_the_first() {
         Album {
             title: "Thirty".into(),
             artist: "Massive Attack".into(),
-            songs: titles.iter().map(|title| song(title, &title.to_lowercase(), 200)).collect(),
+            songs: titles
+                .iter()
+                .map(|title| song(title, &title.to_lowercase(), 200))
+                .collect(),
             ..Default::default()
         },
     );
@@ -780,7 +811,10 @@ async fn the_album_heart_opens_the_listed_album_by_its_artist_not_the_first() {
             json!({"id": "nd-album", "name": "Thirty", "artist": "Massive Attack", "songCount": 30}),
         ],
         songs: HashMap::from([
-            ("nd-tribute".to_string(), vec!["Part 1".to_string(), "Part 2".to_string()]),
+            (
+                "nd-tribute".to_string(),
+                vec!["Part 1".to_string(), "Part 2".to_string()],
+            ),
             ("nd-album".to_string(), titles.clone()),
         ]),
         asked: Mutex::new(Vec::new()),
@@ -853,7 +887,11 @@ async fn an_album_only_in_another_persons_folder_downloads_after_one_call() {
     album_heart(&coordinator).await;
 
     assert_eq!(f.downloads.album_calls.lock().len(), 1, "the download starts");
-    assert_eq!(navidrome.calls(), vec!["search3".to_string()], "no match, no getAlbum");
+    assert_eq!(
+        navidrome.calls(),
+        vec!["search3".to_string()],
+        "no match, no getAlbum"
+    );
 }
 
 #[test]
@@ -870,21 +908,42 @@ fn a_catalog_album_without_songs_counts_navidromes_song_count() {
     ];
     let whole = person_album(album(2), &listed, Some(2));
     assert!(matches!(&whole, PersonAlbum::Whole(_, songs) if songs.len() == 2 && songs[1].1.lossless));
-    assert!(matches!(person_album(album(11), &listed, Some(2)), PersonAlbum::Missing), "fewer than the catalog's count");
-    assert!(matches!(person_album(album(2), &listed, None), PersonAlbum::Missing), "no count to go by");
+    assert!(
+        matches!(person_album(album(11), &listed, Some(2)), PersonAlbum::Missing),
+        "fewer than the catalog's count"
+    );
+    assert!(
+        matches!(person_album(album(2), &listed, None), PersonAlbum::Missing),
+        "no count to go by"
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_person_call_that_hangs_gives_no_answer_within_person_wait() {
     let f = Fixture::new();
     let _coordinator = f.soulseek_only();
-    let hangs = AlicesNavidrome { hangs: true, ..Default::default() };
+    let hangs = AlicesNavidrome {
+        hangs: true,
+        ..Default::default()
+    };
     let started = tokio::time::Instant::now();
-    assert!(matches!(ask_album(&f.built(), &hangs, "deezer", "mezzanine").await, AlbumAnswer::NoAnswer));
+    assert!(matches!(
+        ask_album(&f.built(), &hangs, "deezer", "mezzanine").await,
+        AlbumAnswer::NoAnswer
+    ));
     let waited = started.elapsed();
-    assert!(waited >= PERSON_WAIT && waited < PERSON_WAIT * 2, "one wait, then no answer: {waited:?}");
-    let refuses = AlicesNavidrome { refuses: true, ..Default::default() };
-    assert!(matches!(ask_album(&f.built(), &refuses, "deezer", "mezzanine").await, AlbumAnswer::Refused));
+    assert!(
+        waited >= PERSON_WAIT && waited < PERSON_WAIT * 2,
+        "one wait, then no answer: {waited:?}"
+    );
+    let refuses = AlicesNavidrome {
+        refuses: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        ask_album(&f.built(), &refuses, "deezer", "mezzanine").await,
+        AlbumAnswer::Refused
+    ));
 }
 
 #[tokio::test]
@@ -896,11 +955,22 @@ async fn a_heart_with_no_answer_is_held_and_nothing_downloads() {
 
     album_heart(&coordinator).await;
 
-    assert!(f.downloads.album_calls.lock().is_empty(), "never downloaded blind");
-    assert!(f.stars_sent().is_empty(), "nor taken as owned from the scan account's view");
+    assert!(
+        f.downloads.album_calls.lock().is_empty(),
+        "never downloaded blind"
+    );
+    assert!(
+        f.stars_sent().is_empty(),
+        "nor taken as owned from the scan account's view"
+    );
     assert_eq!(
         *person.held.lock(),
-        vec![("alice".to_string(), "deezer".to_string(), "mezzanine".to_string(), false)]
+        vec![(
+            "alice".to_string(),
+            "deezer".to_string(),
+            "mezzanine".to_string(),
+            false
+        )]
     );
 }
 
@@ -916,7 +986,13 @@ async fn a_held_heart_is_settled_by_the_persons_next_call() {
     let navidrome = AlicesNavidrome::holding("Mezzanine", &["Angel", "Teardrop"]);
     let settled = settle_held(&f.built(), &coordinator, person.as_ref(), &navidrome, "alice").await;
 
-    assert_eq!(settled, HeartSettle { started: 1, refused: false });
+    assert_eq!(
+        settled,
+        HeartSettle {
+            started: 1,
+            refused: false
+        }
+    );
     assert!(person.held_of("alice").is_empty());
     until(|| f.stars_sent().iter().any(|call| call.contains_key("albumId"))).await;
     assert!(f.downloads.album_calls.lock().is_empty());
@@ -949,7 +1025,10 @@ async fn a_call_landing_mid_check_still_ends_with_the_heart_started() {
     *person.on_take.lock() = None;
     let navidrome = AlicesNavidrome::holding("Mezzanine", &["Angel", "Teardrop"]);
     let settled = settle_held(&f.built(), &coordinator, person.as_ref(), &navidrome, "alice").await;
-    assert_eq!(settled.started, 1, "held only once parked, so the next call starts it");
+    assert_eq!(
+        settled.started, 1,
+        "held only once parked, so the next call starts it"
+    );
     until(|| f.stars_sent().iter().any(|call| call.contains_key("albumId"))).await;
     until(|| !coordinator.has_album_heart("deezer", "mezzanine")).await;
     assert!(f.downloads.album_calls.lock().is_empty());
@@ -964,7 +1043,10 @@ async fn a_wanted_download_the_person_lacks_starts_and_is_never_held() {
     coordinator.queue_missing_album_for("deezer", "mezzanine", "alice", AcquisitionTarget::Shared);
 
     until(|| f.downloads.album_calls.lock().len() == 1).await;
-    assert!(person.held.lock().is_empty(), "Wanted already asked; the chain does not wait on alice");
+    assert!(
+        person.held.lock().is_empty(),
+        "Wanted already asked; the chain does not wait on alice"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -974,14 +1056,32 @@ async fn a_held_heart_with_no_answer_moves_to_the_back_and_ends_the_settle() {
     let coordinator = f.soulseek_only();
     person.hold("alice", "deezer", "mezzanine", false);
     person.hold("alice", "deezer", "teardrop-single", false);
-    let hangs = AlicesNavidrome { hangs: true, ..Default::default() };
+    let hangs = AlicesNavidrome {
+        hangs: true,
+        ..Default::default()
+    };
 
     let settled = settle_held(&f.built(), &coordinator, person.as_ref(), &hangs, "alice").await;
 
-    assert_eq!(settled, HeartSettle::default(), "a timeout is not a refusal: the turn is kept");
-    assert_eq!(hangs.calls(), vec!["search3".to_string()], "the settle ends at the first heart with no answer");
-    let order: Vec<String> = person.held_of("alice").into_iter().map(|(_, album, _)| album).collect();
-    assert_eq!(order, vec!["teardrop-single".to_string(), "mezzanine".to_string()]);
+    assert_eq!(
+        settled,
+        HeartSettle::default(),
+        "a timeout is not a refusal: the turn is kept"
+    );
+    assert_eq!(
+        hangs.calls(),
+        vec!["search3".to_string()],
+        "the settle ends at the first heart with no answer"
+    );
+    let order: Vec<String> = person
+        .held_of("alice")
+        .into_iter()
+        .map(|(_, album, _)| album)
+        .collect();
+    assert_eq!(
+        order,
+        vec!["teardrop-single".to_string(), "mezzanine".to_string()]
+    );
 }
 
 #[tokio::test]
@@ -990,11 +1090,20 @@ async fn a_refused_sign_in_ends_the_heart_settle_as_it_stands() {
     let person = f.asking(true);
     let coordinator = f.soulseek_only();
     person.hold("alice", "deezer", "mezzanine", false);
-    let refuses = AlicesNavidrome { refuses: true, ..Default::default() };
+    let refuses = AlicesNavidrome {
+        refuses: true,
+        ..Default::default()
+    };
 
     let settled = settle_held(&f.built(), &coordinator, person.as_ref(), &refuses, "alice").await;
 
-    assert_eq!(settled, HeartSettle { started: 0, refused: true });
+    assert_eq!(
+        settled,
+        HeartSettle {
+            started: 0,
+            refused: true
+        }
+    );
     assert_eq!(person.held_of("alice").len(), 1);
 }
 
