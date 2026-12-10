@@ -5117,22 +5117,30 @@ html[data-theme="daylight"] .songs-col-btn .sort-ic {
   display: none;
 }
 
-@media (max-width: 1020px) {
+@media (max-width: 1120px) {
   .songs-col-plays,
   .track-plays {
     display: none;
   }
   .songs-col-head,
   .track-row.has-cols {
-    grid-template-columns: 26px 42px minmax(220px, 2.2fr) minmax(120px, 1fr) 178px 48px;
+    grid-template-columns: 26px 42px minmax(0, 2.2fr) minmax(0, 1fr) 178px 48px;
+    column-gap: 12px;
   }
 }
 
 @media (max-width: 860px) {
+  .songs-col-album,
+  .track-album-col {
+    display: none;
+  }
   .songs-col-head,
   .track-row.has-cols {
-    grid-template-columns: 26px 42px minmax(160px, 2.2fr) minmax(90px, 1fr) 178px 48px;
+    grid-template-columns: 26px 42px minmax(0, 1fr) 178px 48px;
     column-gap: 10px;
+  }
+  .track-sub-album {
+    display: inline;
   }
 }
 
