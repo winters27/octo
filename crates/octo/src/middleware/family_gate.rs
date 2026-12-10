@@ -184,6 +184,7 @@ fn under(path: &str, prefix: &str) -> bool {
 fn skipped(path: &str) -> bool {
     admin_guard::is_admin_path(path)
         || under(path, "/admin")
+        || under(path, "/dashboard")
         || under(path, "/family")
         || under(path, "/api/family")
         || under(path, "/assets")

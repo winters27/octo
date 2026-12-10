@@ -36,7 +36,7 @@ pub fn refuse(path: &str, local_port: Option<u16>, admin_port: u16) -> Option<Re
         let mut res = Response::new(Body::empty());
         *res.status_mut() = StatusCode::FOUND;
         res.headers_mut()
-            .insert(header::LOCATION, HeaderValue::from_static("/admin/index.html"));
+            .insert(header::LOCATION, HeaderValue::from_static("/admin/"));
         return Some(res);
     }
     let allowed = if on_admin_port {
@@ -112,14 +112,16 @@ mod tests {
 
     #[test]
     fn the_admin_port_serves_only_the_dashboard() {
-        let cases: [(u16, &str, u16); 12] = [
+        let cases: [(u16, &str, u16); 14] = [
             (8080, "/admin/index.html", 404),
+            (8080, "/dashboard", 404),
             (8080, "/api/admin/status", 404),
             (8080, "/rest/ping", 0),
             (5275, "/rest/ping", 404),
             (5275, "/", 302),
             (5275, "/api/admin/status", 0),
             (5275, "/admin/index.html", 0),
+            (5275, "/dashboard", 0),
             (5275, "/Assets/octo_logo.png", 0),
             (5275, "/fonts/inter.css", 0),
             (8080, "/fonts/InterVariable.woff2", 0),
@@ -132,7 +134,7 @@ mod tests {
             if let Some(res) = refused {
                 assert_eq!(res.status().as_u16(), answered, "{local_port} {path}");
                 if answered == 302 {
-                    assert_eq!(res.headers()[header::LOCATION], "/admin/index.html");
+                    assert_eq!(res.headers()[header::LOCATION], "/admin/");
                 }
             }
         }

@@ -781,15 +781,34 @@ fn the_web_pages_load_nothing_from_another_host() {
 async fn admin_redirects_to_the_dashboard_page() {
     for uri in ["/admin", "/admin/", "/ADMIN/"] {
         let r = get_(uri, &[]).await;
-        assert_eq!(r.status, StatusCode::FOUND, "{uri}");
-        assert_eq!(r.header("location"), Some("/admin/index.html"));
-        assert_eq!(r.header("content-length"), Some("0"));
-        assert!(r.body.is_empty());
+        assert_eq!(r.status, StatusCode::OK, "{uri}");
+        assert_eq!(r.header("content-type"), Some("text/html"), "{uri}");
+        assert_eq!(r.body, b"<!doctype html><p>hi</p>", "{uri}");
+
+        let head = send(Method::HEAD, uri, &[]).await;
+        assert_eq!(head.status, StatusCode::OK, "HEAD {uri}");
+        assert_eq!(head.header("content-type"), Some("text/html"), "HEAD {uri}");
+        assert!(head.body.is_empty(), "HEAD {uri}");
     }
-    for method in [Method::HEAD, Method::POST] {
-        let r = send(method.clone(), "/admin", &[]).await;
-        assert_eq!(r.status, StatusCode::NOT_FOUND, "{method} /admin");
+    let r = send(Method::POST, "/admin", &[]).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "POST /admin");
+
+    for uri in ["/dashboard", "/dashboard/", "/DASHBOARD/"] {
+        for method in [Method::GET, Method::HEAD] {
+            let r = send(method.clone(), uri, &[]).await;
+            assert_eq!(r.status, StatusCode::FOUND, "{method} {uri}");
+            assert_eq!(r.header("location"), Some("/admin/"), "{method} {uri}");
+            assert_eq!(r.header("content-length"), Some("0"), "{method} {uri}");
+            assert!(r.body.is_empty(), "{method} {uri}");
+            assert_eq!(
+                r.header("x-frame-options"),
+                Some("SAMEORIGIN"),
+                "{method} {uri}"
+            );
+        }
     }
+    let r = send(Method::POST, "/dashboard", &[]).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "POST /dashboard");
 }
 
 /// #80: the bare address sends to Navidrome's web app, relative, so a
@@ -841,6 +860,7 @@ async fn octo_owned_paths_are_problem_404s() {
         "/favicon.ico",
         "/admin/nope.js",
         "/administrator",
+        "/dashboard/nope",
         "/api/admin/unknown",
         "/assets/nope.png",
         "/Assets/nope.png",

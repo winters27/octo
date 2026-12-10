@@ -46,7 +46,7 @@ pub type App = BoxCloneSyncService<Request, Response, Infallible>;
 pub fn app_routes(assets: &StaticAssets) -> RouteSet {
     RouteSet::new()
         .merge(assets.routes())
-        .merge(admin_root::routes())
+        .merge(admin_root::routes(assets))
         .merge(player_root::routes(assets))
         .merge(crate::controllers::subsonic::routes())
         .merge(crate::controllers::admin::routes())

@@ -48,6 +48,7 @@ pub const EXCLUDED: &[(&str, &str)] = &[
 /// Paths with no song rows, or a sign-in of their own.
 const LEFT_OUT: &[&str] = &[
     "/admin",
+    "/dashboard",
     "/api/admin",
     "/family",
     "/api/family",

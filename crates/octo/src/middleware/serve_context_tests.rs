@@ -32,6 +32,7 @@ fn covered_paths_are_the_song_answers() {
         "/rest/scrobble.view",
         "/rest/importFile",
         "/admin/index.html",
+        "/dashboard",
         "/api/admin/settings",
         "/family",
         "/radio/stream/token",
@@ -366,6 +367,7 @@ fn the_exclusion_list_is_the_reviewed_one() {
         LEFT_OUT,
         [
             "/admin",
+            "/dashboard",
             "/api/admin",
             "/family",
             "/api/family",

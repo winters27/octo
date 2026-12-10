@@ -218,6 +218,8 @@ pub fn is_octo_owned(endpoint: &str) -> bool {
         || lower.starts_with("api/family/")
         || lower == "player"
         || lower.starts_with("player/")
+        || lower == "dashboard"
+        || lower.starts_with("dashboard/")
 }
 
 /// The answer to a faithful relay: the upstream status, the allowlisted headers (the last value

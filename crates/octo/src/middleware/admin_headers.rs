@@ -10,12 +10,14 @@ use axum::response::Response;
 
 use super::admin_guard::is_admin_path;
 
-/// Whether a path is `/admin` or below it: case-insensitive, and only at a segment boundary.
+/// Whether a path is `/admin` or `/dashboard` (or below either): case-insensitive, and only at
+/// a segment boundary.
 pub fn is_dashboard_path(path: &str) -> bool {
-    let prefix = "/admin";
-    path.len() >= prefix.len()
-        && path[..prefix.len()].eq_ignore_ascii_case(prefix)
-        && (path.len() == prefix.len() || path.as_bytes()[prefix.len()] == b'/')
+    ["/admin", "/dashboard"].iter().any(|prefix| {
+        path.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            && (path.len() == prefix.len() || path.as_bytes()[prefix.len()] == b'/')
+    })
 }
 
 pub async fn admin_security_headers(req: Request, next: Next) -> Response {
@@ -50,7 +52,10 @@ mod tests {
     fn dashboard_paths_match_at_segment_boundaries_ignoring_case() {
         assert!(is_dashboard_path("/admin"));
         assert!(is_dashboard_path("/Admin/index.html"));
+        assert!(is_dashboard_path("/dashboard"));
+        assert!(is_dashboard_path("/Dashboard/"));
         assert!(!is_dashboard_path("/administrator"));
+        assert!(!is_dashboard_path("/dashboardx"));
         assert!(!is_dashboard_path("/api/admin"));
     }
 }
