@@ -18,7 +18,7 @@ use wiremock::matchers::any;
 use wiremock::{Mock, MockServer, Request as MockRequest, Respond, ResponseTemplate};
 
 use super::caller_checks::is_first_byte_request;
-use super::media::draws_its_own_marks_in;
+use super::media::{draws_its_own_marks_in, wants_plain_cover_in};
 use super::test_app::*;
 use crate::services::common::listening_plays::ListeningPlays;
 use crate::services::fingerprint::music_brainz_client::MusicBrainzClient;
@@ -830,6 +830,29 @@ fn a_request_without_a_client_name_keeps_the_badge() {
     assert!(!draws_its_own_marks_in(&parameters(&[("id", "abc")])));
 }
 
+#[test]
+fn octo_and_octo_web_get_plain_covers() {
+    for (client, plain) in [
+        ("Octo", true),
+        ("octo", true),
+        (" Octo ", true),
+        ("OctoWeb", true),
+        ("octoweb", true),
+        (" OctoWeb ", true),
+        ("Symfonium", false),
+        ("Feishin", false),
+        ("OctoPlayer", false),
+        ("", false),
+    ] {
+        assert_eq!(
+            wants_plain_cover_in(&parameters(&[("id", "abc"), ("c", client)])),
+            plain,
+            "{client:?}"
+        );
+    }
+    assert!(!wants_plain_cover_in(&parameters(&[("id", "abc")])));
+}
+
 // ---- getCoverArt -------------------------------------------------------------------------
 
 /// A library with 40 Rock songs, and a cover for each.
@@ -1190,6 +1213,40 @@ async fn with_the_badge_off_outside_covers_go_out_plain() {
     state.settings.set(on);
     let badged = get(&app, &format!("/rest/getCoverArt?id={id}&size=300&c=Symfonium")).await;
     assert_eq!(badged.body.as_ref(), b"badged earlier");
+}
+
+#[tokio::test]
+async fn octo_web_gets_unbadged_outside_cover_and_404_when_missing() {
+    let navidrome = MockServer::start().await;
+    let mut on = settings(&navidrome.uri());
+    on.subsonic.cover_badge = true;
+    let state = badging_state(on);
+    let id = state.external_id_registry.register(SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("Artist".into()),
+        title: Some("Title".into()),
+        ..Default::default()
+    });
+    let app = app(&state);
+    let key = state.cover_art_service.badged_key(&id);
+    state
+        .cover_art_service
+        .keep_badged(key, b"badged earlier");
+
+    let reply = get(&app, &format!("/rest/getCoverArt?id={id}&size=300&c=OctoWeb")).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.body.as_ref(), one_picture().await.as_slice());
+
+    let third_party = get(&app, &format!("/rest/getCoverArt?id={id}&size=300&c=Symfonium")).await;
+    assert_eq!(third_party.status, StatusCode::OK);
+    assert_eq!(third_party.body.as_ref(), b"badged earlier");
+
+    let missing_web = get(&app, "/rest/getCoverArt?id=ext-album-unknown&c=OctoWeb").await;
+    assert_eq!(missing_web.status, StatusCode::NOT_FOUND);
+
+    let missing_third_party = get(&app, "/rest/getCoverArt?id=ext-album-unknown&c=Symfonium").await;
+    assert_eq!(missing_third_party.status, StatusCode::OK);
+    assert!(image::load_from_memory(&missing_third_party.body).is_ok());
 }
 
 /// Navidrome's own web UI asks for `mf-<id>`, `al-<id>` and `ar-<id>` whatever id it was given.

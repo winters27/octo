@@ -2036,7 +2036,7 @@ pub async fn get_cover_art(State(state): State<AppState>, req: Request) -> AppRe
     // client keeps the badge, the only sign it gets that a song came from Octo's search.
     // With the badge turned off, every client gets the plain picture; a missing cover is still
     // the drawn placeholder for apps that do not draw their own.
-    let plain = draws_its_own_marks(&call);
+    let plain = wants_plain_cover(&call);
     let unbadged = plain || !state.settings.current().subsonic.cover_badge;
     let badged_key = state.cover_art_service.badged_key(&id);
     if state.external_id_registry.lookup(&id).is_none()
@@ -2726,6 +2726,15 @@ pub(crate) fn draws_its_own_marks_in(parameters: &octo_subsonic::Parameters) -> 
         .map_or("", String::as_str)
         .trim()
         .eq_ignore_ascii_case("Octo")
+}
+
+pub(crate) fn wants_plain_cover(call: &SubsonicCall) -> bool {
+    wants_plain_cover_in(&call.parameters)
+}
+
+pub(crate) fn wants_plain_cover_in(parameters: &octo_subsonic::Parameters) -> bool {
+    let client = parameters.get("c").map_or("", String::as_str).trim();
+    client.eq_ignore_ascii_case("Octo") || client.eq_ignore_ascii_case("OctoWeb")
 }
 
 /// Returns a 200 response with the Octo placeholder JPEG. Used in every code path that

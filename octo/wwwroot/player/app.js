@@ -542,9 +542,42 @@
     return { name: 'home' };
   }
 
+  const DEFAULT_ART_FALLBACK = '<svg class="ic" aria-hidden="true"><use href="#pi-note"/></svg>';
+  const PLAYLIST_ART_FALLBACK = '<svg class="ic" aria-hidden="true"><use href="#pi-playlist"/></svg>';
+
+  function buildArtHtml(url, fallbackHtml = DEFAULT_ART_FALLBACK, { lazy = true } = {}) {
+    const fallback = `<span class="art-fallback" aria-hidden="true">${fallbackHtml}</span>`;
+    if (!url) return fallback;
+    const loadingAttrs = lazy ? ' loading="lazy" decoding="async"' : ' decoding="async"';
+    return `${fallback}<img src="${esc(url)}" alt="" data-art-img="1"${loadingAttrs} />`;
+  }
+
+  function bindArtImageListeners(doc) {
+    if (!doc || typeof doc.addEventListener !== 'function') return;
+    doc.addEventListener('load', ev => {
+      const img = ev.target;
+      if (!img || String(img.tagName || '').toUpperCase() !== 'IMG' || img.dataset?.artImg !== '1') return;
+      const parent = img.parentElement;
+      parent?.querySelector?.('.art-fallback')?.remove();
+      if (parent && parent.id === 'imm-art') {
+        doc.getElementById('imm-bg-art')?.classList.add('has-art');
+      }
+    }, true);
+    doc.addEventListener('error', ev => {
+      const img = ev.target;
+      if (!img || String(img.tagName || '').toUpperCase() !== 'IMG' || img.dataset?.artImg !== '1') return;
+      const parent = img.parentElement;
+      img.remove();
+      if (parent && parent.id === 'imm-art') {
+        doc.getElementById('imm-bg-art')?.classList.remove('has-art');
+      }
+    }, true);
+  }
+
   function boot() {
     const doc = document;
     const $ = id => doc.getElementById(id);
+    bindArtImageListeners(doc);
 
     const client = root.OctoSubsonic.createClient({
       storage: window.localStorage,
@@ -1075,7 +1108,10 @@
         img.className = 'toast-art';
         img.loading = 'eager';
         img.decoding = 'async';
-        img.addEventListener('error', () => img.remove());
+        img.addEventListener('error', () => {
+          img.remove();
+          el.classList.remove('has-art');
+        });
         el.appendChild(img);
       }
       const span = doc.createElement('span');
@@ -1439,10 +1475,9 @@
     }
 
     // ── Art helpers ───────────────────────────────────────────────────
-    function artImgTag(coverId, size = 300) {
+    function artImgTag(coverId, size = 300, fallbackHtml = DEFAULT_ART_FALLBACK) {
       const url = client.coverArtUrl(coverId, size);
-      if (!url) return '<svg class="ic"><use href="#pi-note"/></svg>';
-      return `<img src="${esc(url)}" alt="" loading="lazy" decoding="async" onerror="this.remove()" />`;
+      return buildArtHtml(url, fallbackHtml, { lazy: true });
     }
 
     function renderStarButtons(songId, currentRating) {
@@ -1649,11 +1684,11 @@
       if (artUrl) {
         if (dockArt.dataset.artUrl !== artUrl) {
           dockArt.dataset.artUrl = artUrl;
-          dockArt.innerHTML = `<img src="${esc(artUrl)}" alt="" onerror="this.remove()" />`;
+          dockArt.innerHTML = buildArtHtml(artUrl, DEFAULT_ART_FALLBACK, { lazy: false });
         }
       } else if (dockArt.dataset.artUrl) {
         dockArt.dataset.artUrl = '';
-        dockArt.innerHTML = '<svg class="ic"><use href="#pi-note"/></svg>';
+        dockArt.innerHTML = buildArtHtml('', DEFAULT_ART_FALLBACK, { lazy: false });
       }
 
       // Heart in dock
@@ -1779,11 +1814,10 @@
       // Now Playing's backdrop is the cover's normalized light (CSS), never the blurred cover
       if (bigArtUrl && immArt.dataset.artUrl !== bigArtUrl) {
         immArt.dataset.artUrl = bigArtUrl;
-        immArt.innerHTML = `<img src="${esc(bigArtUrl)}" alt="" onerror="this.remove()" />`;
-        if (immBgArt) immBgArt.classList.add('has-art');
+        immArt.innerHTML = buildArtHtml(bigArtUrl, DEFAULT_ART_FALLBACK, { lazy: false });
       } else if (!bigArtUrl && immArt.dataset.artUrl) {
         immArt.dataset.artUrl = '';
-        immArt.innerHTML = '<svg class="ic"><use href="#pi-note"/></svg>';
+        immArt.innerHTML = buildArtHtml('', DEFAULT_ART_FALLBACK, { lazy: false });
         if (immBgArt) immBgArt.classList.remove('has-art');
       }
 
@@ -1965,7 +1999,7 @@
       const count = Number(artist.albumCount || 0);
       return `
         <article class="artist-card" data-open-artist="${esc(artist.id)}" tabindex="0" role="button">
-          <div class="artist-avatar">${artist.coverArt ? artImgTag(artist.coverArt, 240) : esc(initials(artist.name))}</div>
+          <div class="artist-avatar">${artImgTag(artist.coverArt, 240, esc(initials(artist.name)))}</div>
           <div class="album-card-title">${esc(artist.name)}</div>
           ${showAlbumCount && artist.albumCount !== undefined ? `<div class="album-card-sub">${esc(count)} ${count === 1 ? 'album' : 'albums'}</div>` : ''}
         </article>`;
@@ -2517,9 +2551,10 @@
       }
       box.innerHTML = list.map(pl => {
         const coverUrl = pl.coverArt ? client.coverArtUrl(pl.coverArt, 64) : '';
+        const coverFallback = '<span class="art-fallback" aria-hidden="true"><svg class="ic" aria-hidden="true"><use href="#pi-playlist"/></svg></span>';
         const cover = coverUrl
-          ? `<img src="${esc(coverUrl)}" alt="" loading="lazy" decoding="async" onerror="this.remove()" />`
-          : '<svg class="ic"><use href="#pi-playlist"/></svg>';
+          ? `${coverFallback}<img src="${esc(coverUrl)}" alt="" data-art-img="1" loading="lazy" decoding="async" />`
+          : coverFallback;
         const count = Number(pl.songCount || 0);
         const isActive = ui.view === 'playlist' && String(pl.id) === String(ui.activePlaylistId || '');
         return `
@@ -4141,7 +4176,7 @@
           <button type="button" class="back-btn" data-go-back="artists"><svg class="ic"><use href="#pi-back"/></svg>Back</button>
           <section class="detail-hero">
             ${artistHeroBg}
-            <div class="detail-art is-round">${artist.coverArt ? artImgTag(artist.coverArt, 400) : `<span class="detail-art-initials">${esc(initials(artist.name))}</span>`}</div>
+            <div class="detail-art is-round">${artImgTag(artist.coverArt, 400, `<span class="detail-art-initials">${esc(initials(artist.name))}</span>`)}</div>
             <div class="detail-info">
               <div class="detail-eyebrow">Artist</div>
               <h1>${esc(artist.name)}</h1>
@@ -4193,7 +4228,7 @@
                 const sub = [`${n} ${n === 1 ? 'song' : 'songs'}`, Number(pl.duration) > 0 ? fmtTotalDuration(pl.duration) : ''].filter(Boolean).join(' · ');
                 return `
                 <article class="album-card" data-open-playlist="${esc(pl.id)}" tabindex="0" role="button">
-                  <div class="album-art-box">${pl.coverArt ? artImgTag(pl.coverArt, 320) : '<svg class="ic"><use href="#pi-playlist"/></svg>'}</div>
+                  <div class="album-art-box">${artImgTag(pl.coverArt, 320, PLAYLIST_ART_FALLBACK)}</div>
                   <div class="album-card-title">${esc(pl.name)}</div>
                   <div class="album-card-sub">${esc(sub)}</div>
                 </article>`;
@@ -4255,7 +4290,7 @@
           <button type="button" class="back-btn" data-go-back="playlists"><svg class="ic"><use href="#pi-back"/></svg>Back</button>
           <section class="detail-hero">
             ${plHeroBg}
-            <div class="detail-art">${pl.coverArt ? artImgTag(pl.coverArt, 400) : '<svg class="ic"><use href="#pi-playlist"/></svg>'}</div>
+            <div class="detail-art">${artImgTag(pl.coverArt, 400, PLAYLIST_ART_FALLBACK)}</div>
             <div class="detail-info">
               <div class="detail-eyebrow">Playlist${pl.owner ? ` · ${esc(pl.owner)}` : ''}</div>
               <h1>${esc(pl.name)}</h1>
@@ -6794,6 +6829,10 @@
     artLightFromPixels,
     applyNowPlayingLight,
     clearNowPlayingLight,
+    DEFAULT_ART_FALLBACK,
+    PLAYLIST_ART_FALLBACK,
+    buildArtHtml,
+    bindArtImageListeners,
     publishLiveState,
     updateDynamicFavicon,
     boot,

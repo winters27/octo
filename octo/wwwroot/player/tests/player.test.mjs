@@ -1200,7 +1200,7 @@ test('undecorated play/heart/back controls, Firefox-proof overlay keyframes, sli
   assert.match(playerCss, /\.nav-list\.has-thumb\s+\.nav-item\.active\s*\{[^}]*background:\s*transparent/);
 
   assert.match(indexHtml, /<a class="sidebar-dashboard-card" id="btn-topbar-admin" href="\/admin" aria-label="Return to server dashboard" title="Return to server dashboard" hidden>/);
-  assert.match(indexHtml, /class="sidebar-dashboard-emblem"[\s\S]*?#pi-sliders[\s\S]*?class="sidebar-dashboard-title">Server dashboard<[\s\S]*?class="sidebar-dashboard-sub">Return to admin<[\s\S]*?class="sidebar-dashboard-arrow"[\s\S]*?#pi-back/);
+  assert.match(indexHtml, /class="sidebar-dashboard-emblem"[\s\S]*?#pi-sliders[\s\S]*?class="sidebar-dashboard-title">Server dashboard<[\s\S]*?class="sidebar-dashboard-sub">Return to server<[\s\S]*?class="sidebar-dashboard-arrow"[\s\S]*?#pi-back/);
   assert.match(playerCss, /\.sidebar-dashboard-card\s*\{/);
   assert.match(playerCss, /body\.sidebar-rail \.sidebar-dashboard-card\s*\{[^}]*width:\s*40px;[^}]*height:\s*40px/);
   assert.match(playerCss, /\.drawer-backdrop\.is-closing\s*\{[^}]*animation:\s*backdropOut 210ms/);
@@ -1695,4 +1695,117 @@ test('Desktop shell visual polish, sidebar playlists reachability, filter-menu E
   assert.match(appSrc, /if \(ui\.closeSongsFilterMenu === closeThis\) ui\.closeSongsFilterMenu = null;/);
   assert.match(appSrc, /if \(trigger === \$\('sidebar-account'\) && winW > 768\)/);
   assert.doesNotMatch(appSrc, /songs-fav-only|songs-genre-select/);
+});
+
+test('Mobile search placeholder fits narrow screens and cover art slots recover cleanly from 404 errors', () => {
+  assert.match(indexHtml, /id="mobile-search"[\s\S]*?placeholder="Search library"/);
+  assert.doesNotMatch(indexHtml, /placeholder="Search your library"/);
+  assert.doesNotMatch(appSrc, /onerror="this\.remove\(\)"/);
+  assert.match(appSrc, /bindArtImageListeners\(doc\)/);
+  assert.match(appSrc, /dockArt\.innerHTML = buildArtHtml\(artUrl, DEFAULT_ART_FALLBACK, \{ lazy: false \}\)/);
+  assert.match(appSrc, /immArt\.innerHTML = buildArtHtml\(bigArtUrl, DEFAULT_ART_FALLBACK, \{ lazy: false \}\)/);
+  assert.match(appSrc, /artImgTag\(artist\.coverArt, 240, esc\(initials\(artist\.name\)\)\)/);
+  assert.match(appSrc, /artImgTag\(artist\.coverArt, 400, `<span class="detail-art-initials">\$\{esc\(initials\(artist\.name\)\)\}<\/span>`\)/);
+  assert.match(appSrc, /const coverFallback = '<span class="art-fallback" aria-hidden="true"><svg class="ic" aria-hidden="true"><use href="#pi-playlist"\/><\/svg><\/span>'/);
+  assert.match(appSrc, /artImgTag\(pl\.coverArt, 320, PLAYLIST_ART_FALLBACK\)/);
+  assert.match(appSrc, /artImgTag\(pl\.coverArt, 400, PLAYLIST_ART_FALLBACK\)/);
+
+  const lazyMarkup = App.buildArtHtml('/rest/getCoverArt?id=al-1&size=300');
+  assert.match(lazyMarkup, /^<span class="art-fallback" aria-hidden="true"><svg class="ic" aria-hidden="true"><use href="#pi-note"\/><\/svg><\/span><img src="\/rest\/getCoverArt\?id=al-1&amp;size=300" alt="" data-art-img="1" loading="lazy" decoding="async" \/>$/);
+
+  const eagerMarkup = App.buildArtHtml('/rest/getCoverArt?id=al-1&size=600', App.PLAYLIST_ART_FALLBACK, { lazy: false });
+  assert.match(eagerMarkup, /#pi-playlist/);
+  assert.match(eagerMarkup, /data-art-img="1" decoding="async" \/>$/);
+  assert.doesNotMatch(eagerMarkup, /loading="lazy"/);
+  assert.doesNotMatch(eagerMarkup, /onerror=/);
+
+  const emptyMarkup = App.buildArtHtml('', 'BC');
+  assert.equal(emptyMarkup, '<span class="art-fallback" aria-hidden="true">BC</span>');
+
+  const handlers = new Map();
+  const immBgClasses = new Set();
+  const fakeDoc = {
+    addEventListener(type, fn, capture) {
+      handlers.set(type, { fn, capture });
+    },
+    getElementById(id) {
+      if (id === 'imm-bg-art') {
+        return {
+          classList: {
+            add(cls) { immBgClasses.add(cls); },
+            remove(cls) { immBgClasses.delete(cls); },
+          },
+        };
+      }
+      return null;
+    },
+  };
+  App.bindArtImageListeners(fakeDoc);
+  assert.equal(handlers.get('load')?.capture, true);
+  assert.equal(handlers.get('error')?.capture, true);
+
+  let fallbackRemoved = false;
+  let imgRemoved = false;
+  const makeParent = id => ({
+    id,
+    querySelector(sel) {
+      if (sel === '.art-fallback') {
+        return { remove() { fallbackRemoved = true; } };
+      }
+      return null;
+    },
+  });
+
+  const loadedImmImg = {
+    tagName: 'IMG',
+    dataset: { artImg: '1' },
+    parentElement: makeParent('imm-art'),
+    remove() { imgRemoved = true; },
+  };
+  handlers.get('load').fn({ target: loadedImmImg });
+  assert.equal(fallbackRemoved, true);
+  assert.equal(imgRemoved, false);
+  assert.equal(immBgClasses.has('has-art'), true);
+
+  fallbackRemoved = false;
+  imgRemoved = false;
+  const failedImmImg = {
+    tagName: 'IMG',
+    dataset: { artImg: '1' },
+    parentElement: makeParent('imm-art'),
+    remove() { imgRemoved = true; },
+  };
+  handlers.get('error').fn({ target: failedImmImg });
+  assert.equal(imgRemoved, true);
+  assert.equal(fallbackRemoved, false);
+  assert.equal(immBgClasses.has('has-art'), false);
+
+  fallbackRemoved = false;
+  imgRemoved = false;
+  const failedCardImg = {
+    tagName: 'IMG',
+    dataset: { artImg: '1' },
+    parentElement: makeParent(''),
+    remove() { imgRemoved = true; },
+  };
+  handlers.get('error').fn({ target: failedCardImg });
+  assert.equal(imgRemoved, true);
+  assert.equal(fallbackRemoved, false);
+
+  let unrelatedRemoved = false;
+  const unrelatedImg = {
+    tagName: 'IMG',
+    dataset: {},
+    parentElement: makeParent('imm-art'),
+    remove() { unrelatedRemoved = true; },
+  };
+  handlers.get('error').fn({ target: unrelatedImg });
+  assert.equal(unrelatedRemoved, false);
+
+  assert.match(playerCss, /\.art-fallback\s*\{[^}]*display:\s*grid;[^}]*place-items:\s*center/);
+  assert.match(playerCss, /img\[data-art-img\]\s*\{[^}]*position:\s*absolute;[^}]*inset:\s*0;[^}]*z-index:\s*1/);
+  assert.match(playerCss, /\.sidebar-pl-cover\s*\{[^}]*position:\s*relative/);
+  assert.match(playerCss, /\.imm-art-frame\s*\{[^}]*position:\s*relative/);
+  assert.match(playerCss, /\.album-art-scrim\s*\{[^}]*z-index:\s*2/);
+  assert.match(playerCss, /\.album-card-play,\s*\.feature-play\s*\{[^}]*z-index:\s*3/);
 });

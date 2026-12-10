@@ -1194,7 +1194,27 @@ html[data-theme="daylight"] .nav-badge.lib-tab-count { color: var(--accent); }
   background: transparent;
   box-shadow: none;
 }
+.art-fallback {
+  position: relative;
+  z-index: 0;
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+img[data-art-img] {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  z-index: 1;
+}
+
 .sidebar-pl-cover {
+  position: relative;
   width: 24px;
   height: 24px;
   border-radius: 5px;
@@ -2081,7 +2101,8 @@ html[data-theme="daylight"] .topbar-actions .btn-round.active {
   color: var(--ink-3);
   transition: transform var(--t-slow) var(--ease), box-shadow var(--t-slow) var(--ease);
 }
-.album-art-box > .ic { width: 38px; height: 38px; opacity: 0.8; }
+.album-art-box > .ic,
+.album-art-box .art-fallback .ic { width: 38px; height: 38px; opacity: 0.8; }
 .album-art-box img {
   position: absolute;
   inset: 0;
@@ -2095,6 +2116,7 @@ html[data-theme="daylight"] .topbar-actions .btn-round.active {
   content: '';
   position: absolute;
   inset: 0;
+  z-index: 2;
   border-radius: inherit;
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.10), inset 0 1px 0 rgba(255, 255, 255, 0.1);
   pointer-events: none;
@@ -2105,6 +2127,7 @@ html[data-theme="oled"] .album-art-box::after {
 .album-art-scrim {
   position: absolute;
   inset: 0;
+  z-index: 2;
   background: linear-gradient(180deg, transparent 50%, rgba(0, 0, 0, 0.38) 100%);
   opacity: 0;
   transition: opacity var(--t-mid) ease;
@@ -2127,7 +2150,7 @@ html[data-theme="daylight"] .album-card:focus-visible .album-art-box {
   position: absolute;
   right: 10px;
   bottom: 10px;
-  z-index: 2;
+  z-index: 3;
   width: 42px;
   height: 42px;
   border-radius: 50%;
@@ -2227,6 +2250,7 @@ html[data-theme="daylight"] .album-card:focus-visible .album-art-box {
   color: var(--ink-3);
   transition: transform var(--t-slow) var(--ease), box-shadow var(--t-slow) var(--ease);
 }
+.feature-art .ic { width: 22px; height: 22px; opacity: 0.8; }
 .feature-art img { width: 100%; height: 100%; object-fit: cover; display: block; transition: transform 260ms var(--ease); }
 .feature-text { min-width: 0; flex: 1 1 auto; }
 .feature-title {
@@ -2350,7 +2374,8 @@ html[data-theme="daylight"] .detail-hero-bg { opacity: 0.7; }
 }
 html[data-theme="daylight"] .detail-art { box-shadow: 0 28px 50px -28px rgba(24, 32, 38, 0.55), 0 4px 12px rgba(24, 32, 38, 0.12); }
 .detail-art img { width: 100%; height: 100%; object-fit: cover; display: block; }
-.detail-art > .ic { width: 56px; height: 56px; }
+.detail-art > .ic,
+.detail-art .art-fallback .ic { width: 56px; height: 56px; }
 .detail-art.is-round { border-radius: 50%; }
 .detail-art-initials { font-size: 64px; font-weight: 650; letter-spacing: -0.03em; color: var(--ink-1); }
 .detail-info {
@@ -2820,6 +2845,7 @@ body:not(.has-track) .bottom-scrim { background: linear-gradient(180deg, transpa
   content: '';
   position: absolute;
   inset: 0;
+  z-index: 2;
   border-radius: inherit;
   box-shadow: inset 0 0 0 0.5px rgb(255 255 255 / 0.16), inset 0 1px 0 rgb(255 255 255 / 0.12);
   pointer-events: none;
@@ -3613,6 +3639,7 @@ button.imm-quality-badge { cursor: pointer; }
   gap: 0;
 }
 .imm-art-frame {
+  position: relative;
   width: 100%;
   aspect-ratio: 1 / 1;
   border-radius: 14px;
