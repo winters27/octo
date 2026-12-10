@@ -53,6 +53,14 @@ fn jpeg(width: u32, height: u32) -> Vec<u8> {
     out.into_inner()
 }
 
+fn encoded(format: ImageFormat) -> Vec<u8> {
+    let mut out = Cursor::new(Vec::new());
+    DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(4, 4, image::Rgba([30, 160, 90, 255])))
+        .write_to(&mut out, format)
+        .expect("a picture");
+    out.into_inner()
+}
+
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for byte in bytes {
@@ -211,10 +219,15 @@ async fn heic_and_avif_get_the_heic_words() {
         assert_eq!(error.message, NOT_READABLE, "{}", String::from_utf8_lossy(brand));
         assert_eq!(error.octo_code, octo_code::PICTURE_TYPE);
     }
-    let error = prepare(Bytes::from_static(b"GIF89a......"), 3000, 90)
-        .await
-        .expect_err("gif");
-    assert_eq!(error.message, NOT_READABLE);
+    for format in [ImageFormat::Gif, ImageFormat::Bmp] {
+        let bytes = encoded(format);
+        assert_eq!(image::guess_format(&bytes).expect("named by its bytes"), format);
+        let error = prepare(Bytes::from(bytes), 3000, 90)
+            .await
+            .expect_err("only a JPEG, PNG or WebP is taken, whatever its header said");
+        assert_eq!(error.message, NOT_READABLE, "{format:?}");
+        assert_eq!(error.octo_code, octo_code::PICTURE_TYPE);
+    }
 }
 
 #[tokio::test]
