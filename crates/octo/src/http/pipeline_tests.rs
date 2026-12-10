@@ -1028,3 +1028,69 @@ fn every_rest_route_has_a_family_class() {
         .collect();
     assert!(missing.is_empty(), "no family class: {missing:?}");
 }
+
+async fn send_on_port(
+    app: &App,
+    method: Method,
+    uri: &str,
+    headers: &[(&str, &str)],
+    port: Option<u16>,
+) -> Reply {
+    let mut builder = Request::builder().method(method).uri(uri);
+    for (k, v) in headers {
+        builder = builder.header(*k, *v);
+    }
+    let mut req = builder.body(Body::empty()).expect("request");
+    if let Some(port) = port {
+        req.extensions_mut()
+            .insert(crate::middleware::admin_port_split::LocalPort(port));
+    }
+    let res = app.clone().oneshot(req).await.expect("infallible");
+    let (parts, body) = res.into_parts();
+    let body = body.collect().await.expect("body").to_bytes().to_vec();
+    Reply {
+        status: parts.status,
+        headers: parts.headers,
+        body,
+    }
+}
+
+#[tokio::test]
+async fn double_slash_admin_and_dashboard_paths_do_not_bypass_headers_or_routing() {
+    let origin = [("Origin", "http://evil.example")];
+    for uri in ["///admin", "///dashboard", "/api//admin/settings"] {
+        let r = get_(uri, &origin).await;
+        assert_eq!(r.header("x-frame-options"), Some("SAMEORIGIN"), "{uri}");
+        assert_problem_404(&r, uri);
+    }
+
+    let api_get = get_("/api//admin/settings", &origin).await;
+    assert!(!api_get.has_cors());
+    assert_eq!(api_get.header("cache-control"), Some("no-store"));
+
+    let api_post = send(Method::POST, "/api//admin/settings", &origin).await;
+    assert_eq!(api_post.status, StatusCode::FORBIDDEN);
+    assert!(!api_post.has_cors());
+    assert_eq!(api_post.header("x-frame-options"), Some("SAMEORIGIN"));
+}
+
+#[tokio::test]
+async fn double_slash_admin_and_dashboard_paths_are_refused_on_split_public_port() {
+    let a = assets();
+    let app = AppState::for_tests(AppSettings::default())
+        .map(|state| build_with_port(state, app_routes(&a).merge(dummy_routes()), 5275));
+
+    for port in [None, Some(8080)] {
+        for uri in ["///admin", "///dashboard", "/api//admin/settings"] {
+            let r = send_on_port(&app, Method::GET, uri, &[], port).await;
+            assert_eq!(r.status, StatusCode::NOT_FOUND, "{port:?} {uri}");
+        }
+    }
+
+    let triple_slash = send_on_port(&app, Method::GET, "///", &[], Some(5275)).await;
+    assert_eq!(triple_slash.status, StatusCode::NOT_FOUND);
+
+    let root = send_on_port(&app, Method::GET, "/", &[], Some(5275)).await;
+    assert_eq!(root.status, StatusCode::FOUND);
+    assert_eq!(root.header("location"), Some("/admin/"));
+}

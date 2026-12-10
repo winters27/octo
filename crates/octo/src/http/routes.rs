@@ -166,6 +166,9 @@ impl PathCanon {
     /// The canonical spelling of `path`, or `None` when no template matches (the path then
     /// reaches the catch-all as sent).
     pub fn canonical(&self, path: &str) -> Option<String> {
+        if path.contains("//") {
+            return None;
+        }
         let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
         // Templates with only literals win over ones with parameters.
         let literal_first = self
@@ -237,5 +240,20 @@ mod tests {
             c.canonical("/api/admin/settings").as_deref(),
             Some("/api/admin/Settings")
         );
+    }
+
+    #[test]
+    fn repeated_slashes_are_never_canonicalized() {
+        let c = canon(&["/api/admin/settings", "/admin", "/dashboard"]);
+        assert_eq!(
+            c.canonical("/api/admin/settings").as_deref(),
+            Some("/api/admin/settings")
+        );
+        assert_eq!(c.canonical("/admin/").as_deref(), Some("/admin"));
+        assert_eq!(c.canonical("/api//admin/settings"), None);
+        assert_eq!(c.canonical("///api///admin/settings"), None);
+        assert_eq!(c.canonical("///admin"), None);
+        assert_eq!(c.canonical("///dashboard"), None);
+        assert_eq!(c.canonical("/admin//"), None);
     }
 }

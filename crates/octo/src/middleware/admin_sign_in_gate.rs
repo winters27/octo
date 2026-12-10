@@ -125,14 +125,17 @@ pub const LIBRARY_FILE_ROUTES: &[(&str, bool, &str)] = &[
 /// What a recovery-code session is answered on a library-file route, or None when the path is
 /// not one.
 pub fn library_file_refusal(path: &str) -> Option<&'static str> {
-    let path = path.trim_end_matches('/');
     LIBRARY_FILE_ROUTES.iter().find_map(|(route, prefix, words)| {
-        let head = path.get(..route.len())?;
-        if !head.eq_ignore_ascii_case(route) {
-            return None;
-        }
-        let rest = &path[route.len()..];
-        (rest.is_empty() || (*prefix && rest.starts_with('/'))).then_some(*words)
+        let mut path_segments = path.split('/').filter(|segment| !segment.is_empty());
+        let matches_prefix = route
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .all(|expected| {
+                path_segments
+                    .next()
+                    .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+            });
+        (matches_prefix && (*prefix || path_segments.next().is_none())).then_some(*words)
     })
 }
 
@@ -436,11 +439,13 @@ mod tests {
 
     #[test]
     fn library_file_routes_match_exactly_or_below_a_prefix() {
-        let cases: [(&str, Option<&str>); 17] = [
+        let cases: [(&str, Option<&str>); 19] = [
             ("/api/admin/browse", Some("Browse session required.")),
+            ("/api//admin/browse", Some("Browse session required.")),
             ("/api/admin/browse/session", None),
             ("/api/admin/browse/signout", None),
             ("/API/Admin/Explicit/Backfill", Some(SIGN_IN_FIRST)),
+            ("/api//admin//explicit/backfill", Some(SIGN_IN_FIRST)),
             ("/api/admin/explicit/backfill/cancel", Some(SIGN_IN_FIRST)),
             (
                 "/api/admin/imports/lists/x",

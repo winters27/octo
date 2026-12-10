@@ -22,6 +22,7 @@ use octo_subsonic::subsonic_request_parser::{Parameters, RequestParts, read_requ
 
 use super::client_address::ClientAddress;
 use super::family_gate::{GateReading, body_limit, gate_path};
+use super::has_path_prefix;
 use crate::app::AppState;
 use crate::controllers::subsonic::action_helpers::native_username;
 use crate::services::family::{FamilyCaller, family_caller};
@@ -189,11 +190,10 @@ pub fn covered(path: &str) -> bool {
     })
 }
 
-/// Whether `path` is `prefix` or below it, ignoring case, at a segment boundary.
+/// Whether `path` is `prefix` or below it, ignoring case and repeated slashes, at a segment
+/// boundary.
 fn under(path: &str, prefix: &str) -> bool {
-    path.get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-        && (path.len() == prefix.len() || path.as_bytes()[prefix.len()] == b'/')
+    has_path_prefix(path, prefix)
 }
 
 /// Middleware: the request's serve context, inside the family gate. The parameters are the

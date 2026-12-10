@@ -32,14 +32,20 @@ fn covered_paths_are_the_song_answers() {
         "/rest/scrobble.view",
         "/rest/importFile",
         "/admin/index.html",
+        "///admin",
         "/dashboard",
+        "///dashboard",
         "/api/admin/settings",
+        "/api//admin/settings",
         "/family",
+        "/api//family/settings",
         "/radio/stream/token",
         "/",
     ] {
         assert!(!covered(path), "{path}");
     }
+    assert!(under("/api//admin/settings", "/api/admin"));
+    assert!(!under("/api/administrator", "/api/admin"));
 }
 
 /// Every Subsonic route is covered unless it is on the exclusion list, and every name on the list

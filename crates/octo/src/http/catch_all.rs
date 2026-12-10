@@ -208,7 +208,7 @@ fn find_encoded_slash(text: &str) -> Option<usize> {
 /// Paths Octo answers itself and never relays.
 pub fn is_octo_owned(endpoint: &str) -> bool {
     let lower = octo_core::common::dotnet::to_lower_invariant(endpoint);
-    lower.starts_with("admin")
+    if lower.starts_with("admin")
         || lower.starts_with("api/admin")
         || lower.starts_with("assets/")
         || lower == "favicon.ico"
@@ -220,6 +220,24 @@ pub fn is_octo_owned(endpoint: &str) -> bool {
         || lower.starts_with("player/")
         || lower == "dashboard"
         || lower.starts_with("dashboard/")
+    {
+        return true;
+    }
+    let mut segments = lower.split('/').filter(|segment| !segment.is_empty());
+    let Some(first) = segments.next() else {
+        return false;
+    };
+    let second = segments.next();
+    match (first, second) {
+        (first, _) if first.starts_with("admin") => true,
+        ("api", Some(second)) if second.starts_with("admin") => true,
+        ("api", Some("family")) => true,
+        ("dashboard" | "family" | "player", _) => true,
+        ("assets", Some(_)) => true,
+        ("assets", None) => lower.contains('/'),
+        ("favicon.ico", None) => true,
+        _ => false,
+    }
 }
 
 /// The answer to a faithful relay: the upstream status, the allowlisted headers (the last value

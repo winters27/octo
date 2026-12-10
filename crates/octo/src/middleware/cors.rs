@@ -24,6 +24,8 @@ use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::Response;
 
+use super::has_segment_prefix;
+
 /// The exposed headers on standard Subsonic API routes, comma-joined without spaces.
 pub const EXPOSED_HEADERS: &str = "X-Content-Duration,X-Total-Count,X-Nd-Authorization";
 
@@ -43,13 +45,10 @@ pub fn is_media_or_cover_path(path: &str) -> bool {
     ) || lower.starts_with("/share/")
 }
 
-/// Whether a path is `/api/family` or below it (ignoring case, at a segment boundary): the
-/// Family page's own API, which no other website may read or call.
+/// Whether a path is `/api/family` or below it (ignoring case and repeated slashes, at a segment
+/// boundary): the Family page's own API, which no other website may read or call.
 pub fn is_family_api_path(path: &str) -> bool {
-    let prefix = "/api/family";
-    path.get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-        && (path.len() == prefix.len() || path.as_bytes()[prefix.len()] == b'/')
+    has_segment_prefix(path, &["api", "family"])
 }
 
 pub async fn cors(req: Request, next: Next) -> Response {
@@ -134,5 +133,15 @@ mod tests {
         assert!(is_media_or_cover_path("/share/abc123/stream/s1"));
         assert!(!is_media_or_cover_path("/rest/testPing"));
         assert!(!is_media_or_cover_path("/rest/getAlbumList2"));
+    }
+
+    #[test]
+    fn family_api_paths_match_ignoring_case_and_repeated_slashes() {
+        assert!(is_family_api_path("/api/family"));
+        assert!(is_family_api_path("/API/Family/settings"));
+        assert!(is_family_api_path("/api//family/settings"));
+        assert!(is_family_api_path("///api///family"));
+        assert!(!is_family_api_path("/api/familyx"));
+        assert!(!is_family_api_path("/api/admin"));
     }
 }

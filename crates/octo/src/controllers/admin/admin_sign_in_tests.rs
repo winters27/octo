@@ -1852,3 +1852,41 @@ async fn status_names_the_running_mode_and_a_mode_waiting_on_a_restart() {
     assert!(anyone.get("startupMode").is_none(), "{anyone}");
     assert!(anyone.get("pendingMode").is_none(), "{anyone}");
 }
+
+#[tokio::test]
+async fn double_slash_admin_paths_stay_behind_guard_and_sign_in_gate() {
+    let factory = SignInFactory::new().await;
+    let origin = [("Origin", "http://evil.example")];
+
+    let refused_write = send(
+        &factory.app,
+        Method::POST,
+        "/api//admin/settings",
+        &origin,
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(refused_write.status, StatusCode::FORBIDDEN);
+    assert!(!refused_write.has_cors());
+    assert_eq!(refused_write.header("x-frame-options"), Some("SAMEORIGIN"));
+
+    let refused_read = send(&factory.app, Method::GET, "/api//admin/settings", &origin, None).await;
+    assert_eq!(refused_read.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(refused_read.json()["signIn"], true);
+    assert!(!refused_read.has_cors());
+    assert_eq!(refused_read.header("x-frame-options"), Some("SAMEORIGIN"));
+
+    for uri in ["///api///admin///settings", "/api//admin/status"] {
+        let reply = get(&factory.app, uri).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{uri}");
+        assert_eq!(reply.json()["signIn"], true, "{uri}");
+    }
+
+    let cookie = cookie_of(&factory.sign_in("admin", "pw").await);
+    let signed_in_double_slash = get_cookie(&factory.app, "/api//admin/settings", &cookie).await;
+    assert_eq!(signed_in_double_slash.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        signed_in_double_slash.header("x-frame-options"),
+        Some("SAMEORIGIN")
+    );
+}

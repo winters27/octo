@@ -67,6 +67,18 @@ fn octo_owned_paths_are_matched_as_the_controller_matched_them() {
         ("player", true),
         ("player/nope.js", true),
         ("PLAYER/foo", true),
+        ("//admin", true),
+        ("//administrator", true),
+        ("//dashboard", true),
+        ("api//admin/settings", true),
+        ("//api///admin/settings", true),
+        ("api//family/settings", true),
+        ("//family", true),
+        ("//player", true),
+        ("//assets/x.png", true),
+        ("//assets", true),
+        ("//favicon.ico", true),
+        ("//favicon.ico/x", false),
         ("rest/ping", false),
         ("api/song", false),
     ] {
@@ -233,6 +245,13 @@ async fn octo_owned_paths_and_the_root_are_never_relayed() {
         send(&app, Method::POST, "/%61dmin/x", &[], "").await.status,
         StatusCode::NOT_FOUND
     );
+    for uri in ["///admin", "///dashboard", "/api//admin/settings", "/api//family/settings"] {
+        assert_eq!(
+            send(&app, Method::GET, uri, &[], "").await.status,
+            StatusCode::NOT_FOUND,
+            "{uri}"
+        );
+    }
     for method in [Method::GET, Method::HEAD] {
         assert_eq!(
             send(&app, method.clone(), "/", &[], "").await.status,

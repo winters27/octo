@@ -11,6 +11,7 @@ use axum::response::Response;
 
 use super::admin_guard::is_admin_path;
 use super::admin_headers::is_dashboard_path;
+use super::has_segment_prefix;
 
 /// The port a request came in on, put on each request by the listener that took it. A request
 /// without one (a test calling the app directly) came in on the main port.
@@ -20,11 +21,7 @@ pub struct LocalPort(pub u16);
 /// Whether a path is the logo under `/Assets` or the pages' font under `/fonts`, which both
 /// ports serve: the dashboard and the Family pages draw with them.
 fn is_shared_path(path: &str) -> bool {
-    ["/Assets", "/fonts"].iter().any(|prefix| {
-        path.len() >= prefix.len()
-            && path[..prefix.len()].eq_ignore_ascii_case(prefix)
-            && (path.len() == prefix.len() || path.as_bytes()[prefix.len()] == b'/')
-    })
+    has_segment_prefix(path, &["assets"]) || has_segment_prefix(path, &["fonts"])
 }
 
 /// The answer when the request is on the wrong port for its path: a redirect to the dashboard,
@@ -112,20 +109,28 @@ mod tests {
 
     #[test]
     fn the_admin_port_serves_only_the_dashboard() {
-        let cases: [(u16, &str, u16); 14] = [
+        let cases: [(u16, &str, u16); 22] = [
             (8080, "/admin/index.html", 404),
             (8080, "/dashboard", 404),
             (8080, "/api/admin/status", 404),
+            (8080, "///admin", 404),
+            (8080, "///dashboard", 404),
+            (8080, "/api//admin/settings", 404),
             (8080, "/rest/ping", 0),
             (5275, "/rest/ping", 404),
             (5275, "/", 302),
+            (5275, "///", 404),
             (5275, "/api/admin/status", 0),
+            (5275, "/api//admin/settings", 0),
             (5275, "/admin/index.html", 0),
+            (5275, "///admin", 0),
             (5275, "/dashboard", 0),
+            (5275, "///dashboard", 0),
             (5275, "/Assets/octo_logo.png", 0),
             (5275, "/fonts/inter.css", 0),
             (8080, "/fonts/InterVariable.woff2", 0),
             (5275, "/fontsx/inter.css", 404),
+            (5275, "//fontsx/inter.css", 404),
             (5275, "/family/index.html", 404),
         ];
         for (local_port, path, answered) in cases {

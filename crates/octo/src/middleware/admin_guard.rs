@@ -16,16 +16,15 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
+use super::has_segment_prefix;
 use crate::http::error::json_relaxed_response;
 
 pub const HEADER_NAME: &str = "X-Octo-Admin";
 
-/// Whether a path is `/api/admin` or below it: case-insensitive, and only at a segment boundary.
+/// Whether a path is `/api/admin` or below it: case-insensitive, at a segment boundary,
+/// ignoring repeated slashes.
 pub fn is_admin_path(path: &str) -> bool {
-    let prefix = "/api/admin";
-    path.len() >= prefix.len()
-        && path[..prefix.len()].eq_ignore_ascii_case(prefix)
-        && (path.len() == prefix.len() || path.as_bytes()[prefix.len()] == b'/')
+    has_segment_prefix(path, &["api", "admin"])
 }
 
 /// Runs outside the CORS layer, so it sees (and strips) the headers CORS added on the way out.
@@ -76,7 +75,11 @@ mod tests {
     fn admin_paths_match_at_segment_boundaries_ignoring_case() {
         assert!(is_admin_path("/api/admin"));
         assert!(is_admin_path("/API/Admin/settings"));
+        assert!(is_admin_path("/api//admin/settings"));
+        assert!(is_admin_path("///api///admin"));
+        assert!(is_admin_path("///API///Admin///settings"));
         assert!(!is_admin_path("/api/administrator"));
+        assert!(!is_admin_path("/api//administrator"));
         assert!(!is_admin_path("/rest/ping"));
     }
 }

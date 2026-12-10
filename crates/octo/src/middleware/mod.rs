@@ -52,3 +52,33 @@ pub mod heart_marks;
 pub mod request_log;
 pub mod serve_context;
 pub mod size_flag;
+
+/// Whether `path`'s non-empty `/`-separated segments start with `prefix`, ignoring ASCII case.
+pub(crate) fn has_segment_prefix(path: &str, prefix: &[&str]) -> bool {
+    if prefix.is_empty() {
+        return false;
+    }
+    let mut segments = path.split('/').filter(|segment| !segment.is_empty());
+    prefix.iter().all(|expected| {
+        segments
+            .next()
+            .is_some_and(|segment| segment.eq_ignore_ascii_case(expected))
+    })
+}
+
+/// Whether `path`'s non-empty `/`-separated segments start with `prefix`'s non-empty segments,
+/// ignoring ASCII case.
+pub(crate) fn has_path_prefix(path: &str, prefix: &str) -> bool {
+    let mut path_segments = path.split('/').filter(|segment| !segment.is_empty());
+    let mut prefix_segments = prefix.split('/').filter(|segment| !segment.is_empty());
+    let Some(first) = prefix_segments.next() else {
+        return false;
+    };
+    std::iter::once(first)
+        .chain(prefix_segments)
+        .all(|expected| {
+            path_segments
+                .next()
+                .is_some_and(|segment| segment.eq_ignore_ascii_case(expected))
+        })
+}

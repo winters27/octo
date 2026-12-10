@@ -1934,6 +1934,27 @@ fn the_gate_reads_a_path_as_an_upstream_server_may() {
 }
 
 #[test]
+fn skipped_and_under_match_segment_prefixes_with_repeated_slashes() {
+    for path in [
+        "/admin",
+        "///admin",
+        "///dashboard",
+        "/api/admin/settings",
+        "/api//admin/settings",
+        "/api//family/settings",
+        "///assets/logo.png",
+    ] {
+        assert!(skipped(path), "{path}");
+    }
+    for path in ["/administrator", "///dashboardx", "/api/familyx", "/rest/ping"] {
+        assert!(!skipped(path), "{path}");
+    }
+    assert!(under("/api//family/settings", "/api/family"));
+    assert!(under("///admin/index.html", "/admin"));
+    assert!(!under("/api/familyx", "/api/family"));
+}
+
+#[test]
 fn an_import_file_may_carry_a_whole_export_and_everything_else_keeps_the_usual_limit() {
     assert!(body_limit("/rest/importFile.view") > 64 * 1024 * 1024);
     assert_eq!(body_limit("/REST/importfile"), IMPORT_FILE_BODY);

@@ -64,8 +64,8 @@ use tracing::{info, warn};
 
 use crate::app::AppState;
 use crate::http::error::json_relaxed_response;
-use crate::middleware::admin_guard;
 use crate::middleware::client_address::{ClientAddress, forwarded_for};
+use crate::middleware::{admin_guard, has_path_prefix};
 use crate::services::family::audio_gate;
 use crate::services::family::device_registry::detected_device_id;
 use crate::services::family::member_bridge::{self, MAX_FAILURES, Rewritten, SignIn, TryKeys, Verdict};
@@ -172,11 +172,10 @@ pub(crate) fn gate_path(sent: &str) -> String {
     out
 }
 
-/// Whether `path` is `prefix` or below it, ignoring case, at a segment boundary.
+/// Whether `path` is `prefix` or below it, ignoring case and repeated slashes, at a segment
+/// boundary.
 fn under(path: &str, prefix: &str) -> bool {
-    path.get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-        && (path.len() == prefix.len() || path.as_bytes()[prefix.len()] == b'/')
+    has_path_prefix(path, prefix)
 }
 
 /// Paths with their own sign-in, or none: the dashboard, the family page and its API, and
