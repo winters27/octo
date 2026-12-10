@@ -31,6 +31,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use futures::stream::{self, StreamExt, TryStreamExt};
 use indexmap::IndexMap;
 use octo_core::settings::SettingsStore;
 use tracing::warn;
@@ -41,7 +42,7 @@ use crate::services::accounts::{
 };
 use crate::services::i_download_service::DirectStreamInfo;
 use crate::services::manage::service::{ManageClock, SystemClock};
-use crate::services::manage::smart::{SmartRead, matching_ids};
+use crate::services::manage::smart::{SmartRead, duration_of, matching};
 use crate::services::own_library::service::OwnLibraryService;
 use crate::services::soulseek::ExternalIdRegistry;
 use crate::services::subsonic::subsonic_proxy_service::{
@@ -1444,10 +1445,7 @@ impl LibraryServer {
         Ok((view, songs))
     }
 
-    /// The song ids of a smart playlist as `scope` sees it: the owner's rules, stars and plays,
-    /// in the libraries both the owner and the viewer see. A playlist whose rules can't be read
-    /// or run holds no songs, and the reason goes to the log.
-    async fn smart_playlist_ids(&self, pl: &PlaylistRecord, scope: &LibraryScope) -> Vec<String> {
+    async fn smart_playlist_matches(&self, pl: &PlaylistRecord, scope: &LibraryScope) -> Vec<(i64, String)> {
         let Some(store) = self.own_library.live_store() else {
             return Vec::new();
         };
@@ -1476,13 +1474,75 @@ impl LibraryServer {
             unrated_is_explicit: false,
             now_ms: SystemClock.now_ms(),
         };
-        match matching_ids(&read, &rules, Some(&pl.id)).await {
-            Ok(ids) => ids,
+        match matching(&read, &rules, Some(&pl.id)).await {
+            Ok(pairs) => pairs,
             Err(error) => {
                 warn!("smart playlist {} could not be read: {}", pl.id, error.message);
                 Vec::new()
             }
         }
+    }
+
+    async fn smart_playlist_ids(&self, pl: &PlaylistRecord, scope: &LibraryScope) -> Vec<String> {
+        self.smart_playlist_matches(pl, scope)
+            .await
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect()
+    }
+
+    async fn summarize_smart_playlist(
+        &self,
+        pl: &PlaylistRecord,
+        scope: &LibraryScope,
+    ) -> Result<PlaylistView, QueryError> {
+        let (song_count, duration, cover_art) =
+            if let (Some(query), Some(store)) = (self.query_engine(), self.own_library.live_store()) {
+                let pairs = self.smart_playlist_matches(pl, scope).await;
+                let song_count = pairs.len();
+                let duration = if pairs.is_empty() {
+                    0
+                } else {
+                    let keys: Vec<i64> = pairs.iter().map(|(sk, _)| *sk).collect();
+                    match duration_of(&store, keys).await {
+                        Ok(total) => total,
+                        Err(error) => {
+                            warn!(
+                                "smart playlist {} duration could not be read: {}",
+                                pl.id, error.message
+                            );
+                            0
+                        }
+                    }
+                };
+                let cover_art = if let Some((_, first_id)) = pairs.first() {
+                    let songs = query
+                        .get_songs_by_ids(vec![first_id.clone()], scope.clone())
+                        .await?;
+                    songs
+                        .first()
+                        .map(|s| s.cover_art.clone())
+                        .unwrap_or_else(|| format!("pl-{}", pl.id))
+                } else {
+                    format!("pl-{}", pl.id)
+                };
+                (song_count, duration, cover_art)
+            } else {
+                (0, 0, format!("pl-{}", pl.id))
+            };
+        Ok(PlaylistView {
+            id: pl.id.clone(),
+            name: pl.name.clone(),
+            comment: pl.comment.clone(),
+            owner: pl.owner.clone(),
+            public: pl.public,
+            song_count,
+            duration,
+            created: pl.created_utc.clone(),
+            changed: pl.updated_utc.clone(),
+            cover_art,
+            smart_rules: smart_rules_of(pl),
+        })
     }
 
     async fn handle_get_playlists(
@@ -1504,14 +1564,23 @@ impl LibraryServer {
             Ok(list) => list,
             Err(e) => return map_user_data_error(fmt, e),
         };
-        // A smart playlist is one indexed query, so each is read on its own.
-        let mut views = Vec::with_capacity(records.len());
-        for pl in &records {
-            match self.hydrate_playlist(pl, principal, scope).await {
-                Ok((view, _)) => views.push(view),
-                Err(e) => return map_query_error(fmt, e),
-            }
-        }
+        let views = match stream::iter(records)
+            .map(|pl| async move {
+                if pl.is_smart() {
+                    self.summarize_smart_playlist(&pl, scope).await
+                } else {
+                    self.hydrate_playlist(&pl, principal, scope)
+                        .await
+                        .map(|(view, _)| view)
+                }
+            })
+            .buffered(8)
+            .try_collect::<Vec<_>>()
+            .await
+        {
+            Ok(views) => views,
+            Err(e) => return map_query_error(fmt, e),
+        };
         response::playlists(fmt, &views)
     }
 

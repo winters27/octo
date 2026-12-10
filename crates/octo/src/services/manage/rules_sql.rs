@@ -29,6 +29,9 @@ const PRESENT: &str = "s.missing_since IS NULL AND s.outside_root = 0 AND s.rel_
 const GENRE_ROWS: &str =
     "SELECT 1 FROM song_genre sg JOIN genre g ON g.gk = sg.gk WHERE sg.sk = s.sk AND g.name <> ''";
 
+const GENRE_MATCH_SKS: &str =
+    "SELECT sg.sk FROM genre g CROSS JOIN song_genre sg ON sg.gk = g.gk WHERE g.name <> ''";
+
 /// A song's cover: embedded art or an image in its folder.
 const HAS_COVER: &str = "(s.has_cover_art = 1 OR EXISTS (SELECT 1 FROM folder f \
      WHERE f.fk = s.folder_fk AND json_array_length(f.images) > 0))";
@@ -698,8 +701,8 @@ fn genre_rule(op: Op, value: &Value, out: &mut Sql) {
         op if op.is_negative() => {
             out.push("(s.genre = '' OR ");
             text_op("s.genre", op, &needle, out);
-            out.push(") AND NOT EXISTS (");
-            out.push(GENRE_ROWS);
+            out.push(") AND s.sk NOT IN (");
+            out.push(GENRE_MATCH_SKS);
             out.push(" AND NOT (");
             text_op("g.name", op, &needle, out);
             out.push("))");
@@ -711,8 +714,8 @@ fn genre_rule(op: Op, value: &Value, out: &mut Sql) {
         op => {
             out.push("(s.genre <> '' AND ");
             text_op("s.genre", op, &needle, out);
-            out.push(") OR EXISTS (");
-            out.push(GENRE_ROWS);
+            out.push(") OR s.sk IN (");
+            out.push(GENRE_MATCH_SKS);
             out.push(" AND ");
             text_op("g.name", op, &needle, out);
             out.push(")");
@@ -952,7 +955,8 @@ fn date_range(value: &Value) -> Option<(NaiveDate, NaiveDate)> {
     Some(if low <= high { (low, high) } else { (high, low) })
 }
 
-const DATE_FIRST_DAY: &str = "(s.date || CASE length(s.date) WHEN 4 THEN '-01-01' WHEN 7 THEN '-01' ELSE '' END)";
+const DATE_FIRST_DAY: &str =
+    "(s.date || CASE length(s.date) WHEN 4 THEN '-01-01' WHEN 7 THEN '-01' ELSE '' END)";
 
 const DATE_LAST_DAY: &str = "(CASE length(s.date) WHEN 4 THEN s.date || '-12-31' \
      WHEN 7 THEN date(s.date || '-01', '+1 month', '-1 day') ELSE s.date END)";

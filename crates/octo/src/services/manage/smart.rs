@@ -151,7 +151,7 @@ pub async fn duration_of(store: &Store, keys: Vec<i64>) -> Result<i64, ManageErr
             let mut total = 0i64;
             for chunk in keys.chunks(500) {
                 let sql = format!(
-                    "SELECT coalesce(sum(CAST(round(duration) AS INTEGER)), 0) FROM song WHERE sk IN ({})",
+                    "SELECT coalesce(sum(MAX(CAST(round(duration) AS INTEGER), 0)), 0) FROM song WHERE sk IN ({})",
                     placeholders(chunk.len())
                 );
                 total += conn.query_row(&sql, params_from_iter(chunk.iter()), |row| row.get::<_, i64>(0))?;
@@ -309,7 +309,15 @@ impl ManageService {
                     .map(|name| name.trim().to_string())
                     .filter(|name| !name.is_empty())
                     .ok_or_else(ManageError::missing)?;
-                bind_playlists(ctx, &viewer.user, &save.rules, None, viewer.scope.libs.as_deref(), now_ms).await?;
+                bind_playlists(
+                    ctx,
+                    &viewer.user,
+                    &save.rules,
+                    None,
+                    viewer.scope.libs.as_deref(),
+                    now_ms,
+                )
+                .await?;
                 user_data
                     .create_smart_playlist_rules(
                         &viewer.user,

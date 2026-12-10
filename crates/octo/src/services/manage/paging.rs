@@ -14,8 +14,8 @@ use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, Row, params_from_iter};
 use serde::{Deserialize, Serialize};
 
-use crate::services::user_data::rule_fns::{AnnCache, AnnRow, AnnScope, SetScope};
 use crate::services::accounts::AccountService;
+use crate::services::user_data::rule_fns::{AnnCache, AnnRow, AnnScope, SetScope};
 use crate::services::user_data::{
     AnnColumn, AnnGroup, AnnValue, AnnotationVersion, ItemType, PlaylistRecord, UserDataError,
     UserDataService,
@@ -443,24 +443,61 @@ pub async fn read_page_with(
     Ok(Page { items, next })
 }
 
-/// Every row of `compiled` up to `cap`, page by page.
+/// Every row of `compiled` up to `cap`, in order.
 pub async fn read_all(
     ctx: ListCtx<'_>,
     owner: &str,
     compiled: &Arc<Compiled>,
     cap: usize,
 ) -> Result<Vec<Hit>, ListError> {
-    let (_, ann) = annotations_for(ctx, owner, compiled).await?;
-    let mut out = Vec::new();
-    let mut cursor: Option<String> = None;
-    loop {
-        let page = read_page_with(ctx, compiled, Arc::clone(&ann), cursor.as_deref(), MAX_PAGE, cap).await?;
-        out.extend(page.items);
-        match page.next {
-            Some(next) => cursor = Some(next),
-            None => return Ok(out),
-        }
+    if cap == 0 {
+        return Ok(Vec::new());
     }
+    let (_, ann) = annotations_for(ctx, owner, compiled).await?;
+    let compiled = Arc::clone(compiled);
+    let hits = ctx
+        .library
+        .read(move |conn| {
+            let _ann = AnnScope::set(ann);
+            let _sets = SetScope::set(Arc::clone(&compiled.sets));
+            let sql = read_all_sql(&compiled, cap);
+            let mut stmt = conn.prepare_cached(&sql.text)?;
+            stmt.query_map(params_from_iter(sql.params.iter()), |row| {
+                Ok(Hit {
+                    row: row.get(0)?,
+                    id: row.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .await?;
+    Ok(hits)
+}
+
+fn read_all_sql(compiled: &Compiled, cap: usize) -> Sql {
+    let kind = compiled.kind;
+    let id_expr = kind.id_expr();
+    let mut sql = Sql::default();
+    sql.push("SELECT ");
+    sql.push(kind.row_expr());
+    sql.push(", ");
+    sql.push(id_expr);
+    sql.push(" FROM ");
+    sql.push(kind.from_sql());
+    sql.push(" WHERE (");
+    sql.append(&compiled.filter);
+    sql.push(") ORDER BY ");
+    for key in &compiled.keys {
+        sql.push(&key.sql);
+        sql.push(if key.desc { " DESC, " } else { " ASC, " });
+    }
+    sql.push(id_expr);
+    sql.push(if compiled.id_desc { " DESC" } else { " ASC" });
+    if cap != usize::MAX {
+        sql.push(" LIMIT ");
+        sql.bind(i64::try_from(cap).unwrap_or(i64::MAX));
+    }
+    sql
 }
 
 /// What one library walk is asked to do.
@@ -1056,7 +1093,8 @@ pub async fn bind_playlists(
                     let songs = manual_ids(ctx, &inner_id).await?;
                     inner_bindings.manual.insert(inner_id, songs);
                 }
-                let songs = evaluate_in(ctx, &playlist.owner, &inner, &inner_bindings, viewer_libs, now_ms).await?;
+                let songs =
+                    evaluate_in(ctx, &playlist.owner, &inner, &inner_bindings, viewer_libs, now_ms).await?;
                 bindings.smart.insert(id, songs);
             }
         }

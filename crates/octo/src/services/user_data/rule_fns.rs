@@ -137,7 +137,13 @@ fn fold(ctx: &Context<'_>) -> rusqlite::Result<Option<String>> {
     Ok(match ctx.get_raw(0) {
         ValueRef::Null => None,
         ValueRef::Text(bytes) | ValueRef::Blob(bytes) => {
-            Some(String::from_utf8_lossy(bytes).trim().to_lowercase())
+            if let Ok(text) = std::str::from_utf8(bytes)
+                && text.is_ascii()
+            {
+                Some(text.trim().to_ascii_lowercase())
+            } else {
+                Some(String::from_utf8_lossy(bytes).trim().to_lowercase())
+            }
         }
         ValueRef::Integer(n) => Some(n.to_string()),
         ValueRef::Real(x) => Some(x.to_string()),

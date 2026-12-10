@@ -1590,3 +1590,320 @@ async fn an_uploaded_artist_picture_is_served_from_the_config_folder_only_to_cal
     }
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn smart_playlist_summary_matches_detail_for_non_empty_empty_and_unparseable_rules() {
+    let harness = OctoHarness::start().await;
+    let app = &harness.app;
+    let admin_hdr = &[("X-Octo-Admin", "1")];
+
+    let create_non_empty = send_json(
+        app,
+        Method::POST,
+        "/api/admin/smart-playlists",
+        admin_hdr,
+        &json!({
+            "name": "Synthwave Hits",
+            "comment": "Matches two songs",
+            "public": true,
+            "rules": {
+                "matchMode": "all",
+                "rules": [
+                    { "field": "genre", "op": "contains", "value": "Synthwave" }
+                ],
+                "sort": "title",
+                "order": "asc",
+                "limit": 50
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        create_non_empty.status,
+        StatusCode::OK,
+        "{}",
+        create_non_empty.text()
+    );
+    let non_empty_id = create_non_empty.json()["playlist"]["id"]
+        .as_str()
+        .expect("non-empty smart playlist id")
+        .to_string();
+
+    let create_empty = send_json(
+        app,
+        Method::POST,
+        "/api/admin/smart-playlists",
+        admin_hdr,
+        &json!({
+            "name": "Empty Smart",
+            "comment": "Matches nothing",
+            "public": true,
+            "rules": {
+                "matchMode": "all",
+                "rules": [
+                    { "field": "genre", "op": "is", "value": "NoSuchGenre" }
+                ],
+                "sort": "title",
+                "order": "asc",
+                "limit": 50
+            }
+        }),
+    )
+    .await;
+    assert_eq!(create_empty.status, StatusCode::OK, "{}", create_empty.text());
+    let empty_id = create_empty.json()["playlist"]["id"]
+        .as_str()
+        .expect("empty smart playlist id")
+        .to_string();
+
+    let bad_id = "broken-smart-playlist".to_string();
+    harness.state.user_data.open_store().await.expect("userdata.db");
+    let ud_conn = rusqlite::Connection::open(harness.state.user_data.db_path()).expect("open userdata.db");
+    ud_conn
+        .execute(
+            "INSERT INTO playlist (id, owner, name, comment, public, rules_json, created_utc, updated_utc)
+             VALUES (?1, 'owner', 'Broken Smart', '', 1, '{\"matchMode\":\"bogus\",\"rules\":[{\"field\":\"unknown\",\"op\":\"is\",\"value\":1}]}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [&bad_id],
+        )
+        .expect("insert unparseable smart playlist");
+    drop(ud_conn);
+
+    let list_resp = get(app, &format!("/rest/getPlaylists?{OWNER_AUTH}&f=json")).await;
+    assert_eq!(list_resp.status, StatusCode::OK, "{}", list_resp.text());
+    let rows = list_resp.envelope()["playlists"]["playlist"]
+        .as_array()
+        .expect("playlists array");
+
+    for id in [&non_empty_id, &empty_id, &bad_id] {
+        let summary = rows
+            .iter()
+            .find(|p| p["id"] == id.as_str())
+            .unwrap_or_else(|| panic!("missing playlist {id} in getPlaylists"));
+        let detail_resp = get(app, &format!("/rest/getPlaylist?{OWNER_AUTH}&f=json&id={id}")).await;
+        assert_eq!(detail_resp.status, StatusCode::OK, "{}", detail_resp.text());
+        let detail = &detail_resp.envelope()["playlist"];
+        assert_eq!(summary["songCount"], detail["songCount"], "songCount for {id}");
+        assert_eq!(summary["duration"], detail["duration"], "duration for {id}");
+        assert_eq!(summary["coverArt"], detail["coverArt"], "coverArt for {id}");
+        assert_eq!(summary["octoSmart"], detail["octoSmart"], "octoSmart for {id}");
+        assert_eq!(summary["octoRules"], detail["octoRules"], "octoRules for {id}");
+    }
+
+    let non_empty_row = rows.iter().find(|p| p["id"] == non_empty_id.as_str()).unwrap();
+    assert_eq!(non_empty_row["songCount"], 2);
+    assert_eq!(non_empty_row["octoSmart"], true);
+    assert_ne!(non_empty_row["coverArt"], format!("pl-{non_empty_id}"));
+
+    let empty_row = rows.iter().find(|p| p["id"] == empty_id.as_str()).unwrap();
+    assert_eq!(empty_row["songCount"], 0);
+    assert_eq!(empty_row["duration"], 0);
+    assert_eq!(empty_row["coverArt"], format!("pl-{empty_id}"));
+    assert_eq!(empty_row["octoSmart"], true);
+
+    let bad_row = rows.iter().find(|p| p["id"] == bad_id.as_str()).unwrap();
+    assert_eq!(bad_row["songCount"], 0);
+    assert_eq!(bad_row["duration"], 0);
+    assert_eq!(bad_row["coverArt"], format!("pl-{bad_id}"));
+    assert_eq!(bad_row["octoSmart"], true);
+
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scale run: cargo test --release -p octo --lib s1_get_playlists_200k_scale -- --ignored --nocapture"]
+async fn s1_get_playlists_200k_scale() {
+    let harness = OctoHarness::start().await;
+    let app = &harness.app;
+    let admin_hdr = &[("X-Octo-Admin", "1")];
+    let store = harness
+        .state
+        .own_library
+        .live_store()
+        .expect("live library.db store");
+
+    store
+        .write(|tx| {
+            let mut rare_gks = Vec::with_capacity(5);
+            for idx in 0..5usize {
+                tx.execute(
+                    "INSERT INTO genre (id, name) VALUES (?1, ?2)",
+                    rusqlite::params![format!("scale-rare-genre-{idx}"), format!("RareJazz{idx}")],
+                )?;
+                rare_gks.push(tx.last_insert_rowid());
+            }
+            let mut common_gks = Vec::with_capacity(20);
+            for idx in 0..20usize {
+                tx.execute(
+                    "INSERT INTO genre (id, name) VALUES (?1, ?2)",
+                    rusqlite::params![format!("scale-common-genre-{idx}"), format!("Genre{idx}")],
+                )?;
+                common_gks.push(tx.last_insert_rowid());
+            }
+            let mut song_stmt = tx.prepare(
+                "INSERT INTO song (
+                    id, id_source, lib, rel_path, last_rel_path,
+                    birth_utc, created_utc, created_source, updated_utc,
+                    title, album, artist, album_artist, year, duration, genre, order_title
+                 ) VALUES (
+                    ?1, 'minted', 1, ?2, ?2,
+                    1700000000000, 1700000000000, 'first-sight', 1700000000000,
+                    ?3, 'Scale Album', 'Scale Artist', 'Scale Artist', ?4, 180.0, ?5, ?6
+                 )",
+            )?;
+            let mut sg_stmt = tx.prepare("INSERT INTO song_genre (sk, gk, position) VALUES (?1, ?2, 0)")?;
+            for i in 0usize..200_000 {
+                let (genre_name, gk) = if i % 400 == 0 {
+                    let idx = (i / 400) % 5;
+                    (format!("RareJazz{idx}"), rare_gks[idx])
+                } else {
+                    let idx = i % 20;
+                    (format!("Genre{idx}"), common_gks[idx])
+                };
+                let year: i64 = if i % 4 == 0 { 2022 } else { 2010 };
+                let shuffled = (i * 7919) % 200_000;
+                let title = format!("Track {shuffled:06}");
+                let order_title = format!("track {shuffled:06}");
+                let id = format!("scale-song-{i:06}");
+                let rel_path = format!("scale/s-{i:06}.mp3");
+                song_stmt.execute(rusqlite::params![
+                    id,
+                    rel_path.as_bytes(),
+                    title,
+                    year,
+                    genre_name,
+                    order_title
+                ])?;
+                let sk = tx.last_insert_rowid();
+                sg_stmt.execute(rusqlite::params![sk, gk])?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("seed 200k scale songs");
+
+    let mut run_a_ids = Vec::with_capacity(5);
+    for idx in 0..5usize {
+        let resp = send_json(
+            app,
+            Method::POST,
+            "/api/admin/smart-playlists",
+            admin_hdr,
+            &json!({
+                "name": format!("Rare Jazz {idx}"),
+                "comment": "",
+                "public": true,
+                "rules": {
+                    "matchMode": "all",
+                    "rules": [
+                        { "field": "genre", "op": "is", "value": format!("RareJazz{idx}") }
+                    ],
+                    "sort": "title",
+                    "order": "asc",
+                    "limit": 200
+                }
+            }),
+        )
+        .await;
+        assert_eq!(resp.status, StatusCode::OK, "{}", resp.text());
+        run_a_ids.push(
+            resp.json()["playlist"]["id"]
+                .as_str()
+                .expect("run A playlist id")
+                .to_string(),
+        );
+    }
+
+    let uri = format!("/rest/getPlaylists?{OWNER_AUTH}&f=json");
+    let t0 = std::time::Instant::now();
+    let cold_a = get(app, &uri).await;
+    let cold_a_ms = t0.elapsed().as_millis();
+    assert_eq!(cold_a.status, StatusCode::OK, "{}", cold_a.text());
+
+    let t1 = std::time::Instant::now();
+    let second_a = get(app, &uri).await;
+    let second_a_ms = t1.elapsed().as_millis();
+    assert_eq!(second_a.status, StatusCode::OK, "{}", second_a.text());
+
+    let t2 = std::time::Instant::now();
+    let warm_a = get(app, &uri).await;
+    let warm_a_ms = t2.elapsed().as_millis();
+    assert_eq!(warm_a.status, StatusCode::OK, "{}", warm_a.text());
+
+    let list_a = warm_a.envelope()["playlists"]["playlist"]
+        .as_array()
+        .expect("run A playlists");
+    assert!(list_a.len() >= 5);
+    for id in &run_a_ids {
+        let row = list_a.iter().find(|p| p["id"] == id.as_str()).expect("run A row");
+        assert_eq!(row["songCount"], 100);
+        assert_eq!(row["duration"], 18000);
+    }
+    println!("SPIKE RUN_A cold_ms={cold_a_ms} second_ms={second_a_ms} warm_ms={warm_a_ms}");
+    assert!(warm_a_ms < 1000, "Run A warm_ms={warm_a_ms} exceeded 1000ms gate");
+
+    for id in &run_a_ids {
+        let del = send(
+            app,
+            Method::DELETE,
+            &format!("/api/admin/smart-playlists/{id}"),
+            admin_hdr,
+        )
+        .await;
+        assert_eq!(del.status, StatusCode::OK, "{}", del.text());
+    }
+
+    let mut run_b_ids = Vec::with_capacity(5);
+    for idx in 0..5usize {
+        let resp = send_json(
+            app,
+            Method::POST,
+            "/api/admin/smart-playlists",
+            admin_hdr,
+            &json!({
+                "name": format!("Recent Years {idx}"),
+                "comment": "",
+                "public": true,
+                "rules": {
+                    "matchMode": "all",
+                    "rules": [
+                        { "field": "year", "op": "gte", "value": 2020 }
+                    ],
+                    "sort": "title",
+                    "order": "asc"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(resp.status, StatusCode::OK, "{}", resp.text());
+        run_b_ids.push(
+            resp.json()["playlist"]["id"]
+                .as_str()
+                .expect("run B playlist id")
+                .to_string(),
+        );
+    }
+
+    let t3 = std::time::Instant::now();
+    let cold_b = get(app, &uri).await;
+    let cold_b_ms = t3.elapsed().as_millis();
+    assert_eq!(cold_b.status, StatusCode::OK, "{}", cold_b.text());
+
+    let t4 = std::time::Instant::now();
+    let warm_b = get(app, &uri).await;
+    let warm_b_ms = t4.elapsed().as_millis();
+    assert_eq!(warm_b.status, StatusCode::OK, "{}", warm_b.text());
+
+    let list_b = warm_b.envelope()["playlists"]["playlist"]
+        .as_array()
+        .expect("run B playlists");
+    assert!(list_b.len() >= 5);
+    for id in &run_b_ids {
+        let row = list_b.iter().find(|p| p["id"] == id.as_str()).expect("run B row");
+        assert_eq!(row["songCount"], 2000);
+        assert_eq!(row["duration"], 360000);
+    }
+    println!("SPIKE RUN_B cold_ms={cold_b_ms} warm_ms={warm_b_ms}");
+    assert!(warm_b_ms < 1000, "Run B warm_ms={warm_b_ms} exceeded 1000ms gate");
+
+    harness.shutdown().await;
+}
