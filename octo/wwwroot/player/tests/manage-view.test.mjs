@@ -9,7 +9,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const playerDir = path.resolve(here, '..');
 
 function load() {
-  const sandbox = { window: {}, console, AbortController, setTimeout, clearTimeout };
+  const sandbox = { window: {}, console, AbortController, setTimeout, clearTimeout, TextEncoder, TextDecoder, btoa, atob };
   vm.createContext(sandbox);
   for (const file of ['manage-core.js', 'manage.js']) {
     vm.runInContext(readFileSync(path.join(playerDir, file), 'utf8'), sandbox, { filename: file });
@@ -580,5 +580,312 @@ test('a change that ends clears a select-all selection, says so once, and offers
   const said = page.announced.slice(before);
   assert.equal(said.length, 1, `${said}`);
   assert.match(said[0], /^Changed .+\. The list changed, so the selection was cleared\.$/);
+  page.manage.destroy();
+});
+
+test('outer check cell carries data-m-check and clicking it selects without playing', async () => {
+  let played = 0;
+  const page = listPage({
+    list: songPages(3),
+    rowHeight: () => 48,
+    deps: { playTracks: () => { played += 1; } },
+  });
+  page.manage.renderRoute({ name: 'songs' });
+  await flush();
+  const rowChunk = page.spacer.children[0].chunk;
+  assert.match(rowChunk, /<div class="m-cell m-c-check" role="gridcell" data-m-check><span class="m-check"/);
+  const grid = page.parts['[data-m-grid]'];
+  const outerCell = {
+    dataset: { mIndex: '0' },
+    closest: sel => (sel === '[data-m-check]' || sel === '[data-m-index]' ? outerCell : null),
+  };
+  for (const fn of grid.listeners.get('click')) fn({ target: outerCell });
+  assert.equal(page.manage.selectionCount(), 1);
+  assert.equal(played, 0);
+  page.manage.destroy();
+});
+
+test('destructive confirmAsk focuses Cancel instead of danger button', async () => {
+  const focused = [];
+  let mounted = null;
+  const page = listPage({
+    list: songPages(2),
+    rowHeight: () => 48,
+    deps: {
+      openModal: (_title, _html, onMount) => { mounted = onMount; },
+    },
+  });
+  page.manage.setCapabilities({ octoMode: true, canManage: true });
+  page.manage.renderRoute({ name: 'songs' });
+  await flush();
+  const grid = page.parts['[data-m-grid]'];
+  const outerCell = {
+    dataset: { mIndex: '0' },
+    closest: sel => (sel === '[data-m-check]' || sel === '[data-m-index]' ? outerCell : null),
+  };
+  for (const fn of grid.listeners.get('click')) fn({ target: outerCell });
+  const bar = page.hosts.bar.children[0];
+  for (const fn of bar.listeners.get('click')) {
+    fn({ target: { closest: s => (s === '[data-m-bar]' ? { dataset: { mBar: 'remove' } } : null) } });
+  }
+  assert.equal(typeof mounted, 'function');
+  const cancelBtn = { focus: () => focused.push('cancel') };
+  const dangerBtn = { focus: () => focused.push('danger') };
+  const modalBox = fakeElement('div');
+  const bodyEl = {
+    querySelector: sel => {
+      if (sel === '.m-modal') return modalBox;
+      if (sel === '[data-m-ask="cancel"]') return cancelBtn;
+      if (sel === '[data-m-ask].btn-primary, [data-m-ask].btn-danger') return dangerBtn;
+      return null;
+    },
+  };
+  mounted(bodyEl);
+  assert.deepEqual(focused, ['cancel']);
+  page.manage.destroy();
+});
+
+test('Escape clears active selection from .m-bar, .m-controls, and doc.body', async () => {
+  const page = listPage({ list: songPages(3), rowHeight: () => 48 });
+  page.manage.renderRoute({ name: 'songs' });
+  await flush();
+  const grid = page.parts['[data-m-grid]'];
+  const selectFirst = () => {
+    const cell = {
+      dataset: { mIndex: '0' },
+      closest: sel => (sel === '[data-m-check]' || sel === '[data-m-index]' ? cell : null),
+    };
+    for (const fn of grid.listeners.get('click')) fn({ target: cell });
+  };
+
+  selectFirst();
+  assert.equal(page.manage.selectionCount(), 1);
+  const bar = page.hosts.bar.children[0];
+  const barDone = fakeElement('button');
+  bar.contains = node => node === barDone;
+  page.doc.activeElement = barDone;
+  assert.equal(page.manage.handleEscape({ key: 'Escape' }), true);
+  assert.equal(page.manage.selectionCount(), 0);
+
+  selectFirst();
+  page.doc.activeElement = page.doc.body;
+  assert.equal(page.manage.handleEscape({ key: 'Escape' }), true);
+  assert.equal(page.manage.selectionCount(), 0);
+
+  selectFirst();
+  const ctrlChild = fakeElement('button');
+  page.parts['[data-m-controls]'].contains = node => node === ctrlChild;
+  page.doc.activeElement = ctrlChild;
+  assert.equal(page.manage.handleEscape({ key: 'Escape' }), true);
+  assert.equal(page.manage.selectionCount(), 0);
+
+  selectFirst();
+  page.doc.activeElement = fakeElement('button');
+  assert.equal(page.manage.handleEscape({ key: 'Escape' }), false);
+  assert.equal(page.manage.selectionCount(), 1);
+  page.manage.destroy();
+});
+
+test('popover traps Tab, restores anchor focus on outside click, and closes via manage.closePop()', async () => {
+  const page = listPage({ list: songPages(2), rowHeight: () => 48 });
+  page.manage.renderRoute({ name: 'songs' });
+  await flush();
+  let anchorFocused = 0;
+  const anchor = fakeElement('button');
+  anchor.dataset = { mOpen: 'more' };
+  anchor.focus = () => { anchorFocused += 1; };
+  anchor.closest = sel => (sel === '[data-m-open]' ? anchor : null);
+  const controls = page.parts['[data-m-controls]'];
+  for (const fn of controls.listeners.get('click')) fn({ target: anchor });
+  assert.equal(page.hosts.pop.children.length, 1);
+
+  const popEl = page.hosts.pop.children[0];
+  const focused = [];
+  const firstBtn = { hidden: false, style: {}, focus: () => { page.doc.activeElement = firstBtn; focused.push('first'); } };
+  const lastBtn = { hidden: false, style: {}, focus: () => { page.doc.activeElement = lastBtn; focused.push('last'); } };
+  popEl.querySelectorAll = () => [firstBtn, lastBtn];
+  popEl.contains = node => node === firstBtn || node === lastBtn;
+
+  page.doc.activeElement = lastBtn;
+  let prevented = false;
+  for (const fn of popEl.listeners.get('keydown')) fn({ key: 'Tab', shiftKey: false, preventDefault: () => { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(focused.at(-1), 'first');
+
+  prevented = false;
+  for (const fn of popEl.listeners.get('keydown')) fn({ key: 'Tab', shiftKey: true, preventDefault: () => { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(focused.at(-1), 'last');
+
+  for (const fn of page.doc.listeners.get('pointerdown')) fn({ target: fakeElement('div') });
+  assert.equal(page.hosts.pop.children.length, 0);
+  assert.equal(anchorFocused, 1);
+
+  for (const fn of controls.listeners.get('click')) fn({ target: anchor });
+  assert.equal(page.hosts.pop.children.length, 1);
+  page.manage.closePop();
+  assert.equal(page.hosts.pop.children.length, 0);
+  assert.equal(anchorFocused, 1);
+  page.manage.destroy();
+});
+
+test('Filters popover Clear all enables live after typing and changeFilter announces selection cleared', async () => {
+  const page = listPage({ list: songPages(2), rowHeight: () => 48 });
+  page.manage.renderRoute({ name: 'songs' });
+  await flush();
+  const grid = page.parts['[data-m-grid]'];
+  const cell = {
+    dataset: { mIndex: '0' },
+    closest: sel => (sel === '[data-m-check]' || sel === '[data-m-index]' ? cell : null),
+  };
+  for (const fn of grid.listeners.get('click')) fn({ target: cell });
+  assert.equal(page.manage.selectionCount(), 1);
+
+  const anchor = fakeElement('button');
+  anchor.dataset = { mOpen: 'filters' };
+  anchor.closest = sel => (sel === '[data-m-open]' ? anchor : null);
+  const controls = page.parts['[data-m-controls]'];
+  for (const fn of controls.listeners.get('click')) fn({ target: anchor });
+
+  const popEl = page.hosts.pop.children[0];
+  const clearBtn = { disabled: true };
+  popEl.querySelector = sel => (sel === '[data-m-clear-filters]' ? clearBtn : null);
+  const beforeAnnounced = page.announced.length;
+  for (const fn of popEl.listeners.get('input')) fn({ target: { dataset: { mPopText: '' }, value: 'jazz' } });
+  await page.timers.runAll();
+  assert.equal(clearBtn.disabled, false);
+  assert.ok(page.announced.slice(beforeAnnounced).includes('Selection cleared'));
+  page.manage.destroy();
+});
+
+test('header search preserves caret position across changeFilter rerender', async () => {
+  const page = listPage({ list: songPages(2), rowHeight: () => 48 });
+  page.manage.renderRoute({ name: 'songs' });
+  await flush();
+  const controls = page.parts['[data-m-controls]'];
+  const ranges = [];
+  const beforeInput = { value: 'live 98', selectionStart: 1, selectionEnd: 1 };
+  const afterInput = {
+    value: 'live 98',
+    focus() { page.doc.activeElement = afterInput; },
+    setSelectionRange: (s, e) => ranges.push([s, e]),
+  };
+  let calls = 0;
+  controls.querySelector = sel => {
+    if (sel !== '[data-m-text]') return null;
+    calls += 1;
+    return calls === 1 ? beforeInput : afterInput;
+  };
+  page.doc.activeElement = beforeInput;
+  for (const fn of controls.listeners.get('input')) fn({ target: { dataset: { mText: '' }, value: 'live 98' } });
+  await page.timers.runAll();
+  assert.deepEqual(ranges, [[1, 1]]);
+  page.manage.destroy();
+});
+
+test('run toast pauses 10s dismiss on hover or focus and resumes with at least 3s grace', async () => {
+  const page = listPage({
+    list: songPages(2),
+    rowHeight: () => 48,
+    answers: {
+      getManageRun: { manageRun: { state: 'done', total: 2, done: 2, changed: 2, undoable: true } },
+    },
+  });
+  page.manage.startRun('r1', { total: 2 });
+  await page.timers.runAll();
+  const toastEl = page.hosts.toast.children.find(c => c.dataset.mRun === 'r1');
+  assert.ok(toastEl);
+  assert.equal(page.timers.pending.size, 1);
+
+  for (const fn of toastEl.listeners.get('focusin')) fn({});
+  assert.equal(page.timers.pending.size, 0);
+
+  for (const fn of toastEl.listeners.get('focusout')) fn({ relatedTarget: null });
+  assert.equal(page.timers.pending.size, 1);
+  const resumed = [...page.timers.pending.values()][0];
+  assert.ok(resumed.ms >= 3000);
+  page.manage.destroy();
+});
+
+test('run toast re-syncs focus after innerHTML replacement so 10s dismiss still arms', async () => {
+  let step = 0;
+  const page = listPage({
+    list: songPages(2),
+    rowHeight: () => 48,
+    answers: {
+      getManageRun: () => {
+        step += 1;
+        return Promise.resolve(step === 1
+          ? { manageRun: { state: 'running', total: 2, done: 1, changed: 1 } }
+          : { manageRun: { state: 'done', total: 2, done: 2, changed: 2, undoable: true } });
+      },
+    },
+  });
+  page.manage.startRun('r2', { total: 2 });
+  await page.timers.runAll();
+  const toastEl = page.hosts.toast.children.find(c => c.dataset.mRun === 'r2');
+  const stopBtn = fakeElement('button');
+  page.doc.activeElement = stopBtn;
+  toastEl.contains = () => false;
+  for (const fn of toastEl.listeners.get('focusin')) fn({});
+
+  await page.timers.runAll();
+  assert.equal(page.timers.pending.size, 1);
+  const dismiss = [...page.timers.pending.values()][0];
+  assert.equal(dismiss.ms, 10000);
+  page.manage.destroy();
+});
+
+test('popover outside click skips anchor focus restore on interactive targets and passes preventScroll on neutral clicks', async () => {
+  const page = listPage({ list: songPages(2), rowHeight: () => 48 });
+  page.manage.renderRoute({ name: 'songs' });
+  await flush();
+  const focusCalls = [];
+  const anchor = fakeElement('button');
+  anchor.dataset = { mOpen: 'more' };
+  anchor.focus = opts => focusCalls.push(opts);
+  anchor.closest = sel => (sel === '[data-m-open]' ? anchor : null);
+  const controls = page.parts['[data-m-controls]'];
+
+  for (const fn of controls.listeners.get('click')) fn({ target: anchor });
+  let popEl = page.hosts.pop.children[0];
+  const insideBtn = fakeElement('button');
+  popEl.contains = node => node === insideBtn;
+  page.doc.activeElement = insideBtn;
+  const otherBtn = fakeElement('button');
+  otherBtn.closest = sel => (sel.includes('button') ? otherBtn : null);
+  for (const fn of page.doc.listeners.get('pointerdown')) fn({ target: otherBtn });
+  assert.equal(page.hosts.pop.children.length, 0);
+  assert.equal(focusCalls.length, 0);
+
+  for (const fn of controls.listeners.get('click')) fn({ target: anchor });
+  popEl = page.hosts.pop.children[0];
+  popEl.contains = node => node === insideBtn;
+  page.doc.activeElement = insideBtn;
+  for (const fn of page.doc.listeners.get('pointerdown')) fn({ target: fakeElement('div') });
+  assert.equal(page.hosts.pop.children.length, 0);
+  assert.deepEqual(JSON.parse(JSON.stringify(focusCalls)), [{ preventScroll: true }]);
+  page.manage.destroy();
+});
+
+test('Escape does not clear selection when focus is inside an input, select, textarea, or contenteditable control', async () => {
+  const page = listPage({ list: songPages(2), rowHeight: () => 48 });
+  page.manage.renderRoute({ name: 'songs' });
+  await flush();
+  const grid = page.parts['[data-m-grid]'];
+  const cell = {
+    dataset: { mIndex: '0' },
+    closest: sel => (sel === '[data-m-check]' || sel === '[data-m-index]' ? cell : null),
+  };
+  for (const fn of grid.listeners.get('click')) fn({ target: cell });
+  assert.equal(page.manage.selectionCount(), 1);
+
+  const controls = page.parts['[data-m-controls]'];
+  for (const el of [fakeElement('input'), fakeElement('select'), fakeElement('textarea'), Object.assign(fakeElement('div'), { isContentEditable: true })]) {
+    controls.contains = node => node === el;
+    page.doc.activeElement = el;
+    assert.equal(page.manage.handleEscape({ key: 'Escape' }), false);
+    assert.equal(page.manage.selectionCount(), 1);
+  }
   page.manage.destroy();
 });

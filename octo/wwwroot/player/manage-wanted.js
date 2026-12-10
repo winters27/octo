@@ -103,7 +103,7 @@
     let picker = null;
     // "Give to..." for one former name: closed (null) or { from, to } ('' until an account is chosen).
     let giving = null;
-    const page = root.document || null;
+    const page = el.ownerDocument || root.document || null;
 
     const alive = () => !disposed && !(signal && signal.aborted);
     const opts = () => ({ signal, timeoutMs: TIMEOUT_MS });
@@ -195,7 +195,19 @@
         if (!alive() || err?.aborted || !picker || mine !== searchSeq) return;
         picker = { ...picker, state: 'error', error: core.errorWords(err) };
       }
+      const active = page ? page.activeElement : null;
+      const inPicker = !active || active === page?.body || Boolean(el.querySelector?.('.w-picker')?.contains?.(active));
       paint();
+      if (inPicker) {
+        if (picker.results.length) {
+          el.querySelector?.('[data-w="pick"]')?.focus?.();
+        } else {
+          const target = el.querySelector?.('[data-w-empty], .w-picker .w-error')
+            || el.querySelector?.('[data-w-search]')
+            || el.querySelector?.('[data-w-query]');
+          target?.focus?.();
+        }
+      }
     }
 
     async function watchChosen() {
@@ -215,7 +227,7 @@
       const choice = await confirmAsk(
         `Stop watching ${name}?`,
         "Requests Octo made on its own that haven't started go away. Requests you made stay.",
-        [{ id: 'go', label: 'Stop watching', primary: true }, { id: 'cancel', label: 'Cancel' }],
+        [{ id: 'go', label: 'Stop watching', danger: true }, { id: 'cancel', label: 'Cancel' }],
         'cancel',
       );
       if (!alive() || choice !== 'go') return;
@@ -229,7 +241,7 @@
           release.state === 'getting'
             ? 'Octo stops getting it for you. Anyone else who asked for it still gets it.'
             : 'Your Family request for it is withdrawn.',
-          [{ id: 'go', label: 'Remove', primary: true }, { id: 'cancel', label: 'Keep it' }],
+          [{ id: 'go', label: 'Remove', danger: true }, { id: 'cancel', label: 'Keep it' }],
           'cancel',
         );
         if (!alive() || choice !== 'go') return;
@@ -246,7 +258,7 @@
       const choice = await confirmAsk(
         `Give ${from}'s items to ${to}?`,
         `Their watched artists, release requests and failed downloads move to ${to}. This can't be undone.`,
-        [{ id: 'go', label: 'Give', primary: true }, { id: 'cancel', label: 'Cancel' }],
+        [{ id: 'go', label: 'Give', danger: true }, { id: 'cancel', label: 'Cancel' }],
         'cancel',
       );
       if (!alive() || choice !== 'go') return;
@@ -350,7 +362,9 @@
       const input = ev.target;
       if (!input || typeof input.hasAttribute !== 'function') return;
       if (giving && input.hasAttribute('data-w-give-to')) {
-        giving = { ...giving, to: String(input.value || '') };
+        const next = String(input.value || '');
+        if (next === giving.to) return;
+        giving = { ...giving, to: next };
         paint();
         return;
       }
@@ -358,17 +372,104 @@
       picker = { ...picker, query: String(input.value || '') };
     }
 
-    function typingInPicker() {
-      const active = page ? page.activeElement : null;
-      return Boolean(picker && active && typeof active.hasAttribute === 'function' && active.hasAttribute('data-w-query'));
+    function attrEscape(value) {
+      return String(value)
+        .replace(/\\/g, '\\\\')
+        .replace(/"/g, '\\"')
+        .replace(/\n/g, '\\a ')
+        .replace(/\r/g, '\\d ')
+        .replace(/\f/g, '\\c ');
     }
 
-    function refocusPicker() {
-      const input = el.querySelector('[data-w-query]');
-      if (!input || typeof input.focus !== 'function') return;
-      input.focus();
-      const end = String(input.value || '').length;
-      if (typeof input.setSelectionRange === 'function') input.setSelectionRange(end, end);
+    function onKeydown(ev) {
+      if (!alive()) return;
+      if (ev.key === 'Escape') {
+        if (page?.querySelector?.('#account-menu:not([hidden]), #modal-backdrop:not([hidden]), #immersive-view:not([hidden]), #queue-drawer-backdrop:not([hidden])')) return;
+        if (picker) {
+          ev.preventDefault?.();
+          ev.stopPropagation?.();
+          closePicker();
+          paint();
+          el.querySelector?.('[data-w="watch-open"]')?.focus?.();
+          return;
+        }
+        if (giving) {
+          const from = giving.from;
+          ev.preventDefault?.();
+          ev.stopPropagation?.();
+          giving = null;
+          paint();
+          el.querySelector?.(`[data-w="give-open"][data-from="${attrEscape(from)}"]`)?.focus?.();
+          return;
+        }
+        return;
+      }
+      if ((ev.key === 'ArrowDown' || ev.key === 'ArrowUp') && picker && picker.results.length) {
+        const target = ev.target && typeof ev.target.closest === 'function' ? ev.target.closest('[data-w="pick"]') : null;
+        if (!target) return;
+        const mbid = target.getAttribute('data-mbid') || '';
+        const idx = picker.results.findIndex(a => a.mbid === mbid);
+        if (idx < 0) return;
+        ev.preventDefault?.();
+        const delta = ev.key === 'ArrowDown' ? 1 : -1;
+        const nextIdx = (idx + delta + picker.results.length) % picker.results.length;
+        const chosen = picker.results[nextIdx];
+        picker = { ...picker, chosen };
+        paint();
+        el.querySelector?.(`[data-w="pick"][data-mbid="${attrEscape(chosen.mbid)}"]`)?.focus?.();
+      }
+    }
+
+    function captureFocus() {
+      const active = page ? page.activeElement : null;
+      if (!active || (typeof el.contains === 'function' && !el.contains(active))) return null;
+      if (typeof active.hasAttribute !== 'function') return null;
+      if (active.hasAttribute('data-w-query')) {
+        return {
+          kind: 'query',
+          start: typeof active.selectionStart === 'number' ? active.selectionStart : null,
+          end: typeof active.selectionEnd === 'number' ? active.selectionEnd : null,
+        };
+      }
+      if (active.hasAttribute('data-w-give-to')) return { kind: 'give-to' };
+      if (active.hasAttribute('data-w-search')) return { kind: 'search' };
+      const w = active.getAttribute('data-w');
+      if (!w) return null;
+      const attrs = { 'data-w': w };
+      for (const name of ['data-key', 'data-user', 'data-rg', 'data-mbid', 'data-v', 'data-from']) {
+        const val = active.getAttribute(name);
+        if (val !== null && val !== '') attrs[name] = val;
+      }
+      return { kind: 'control', attrs };
+    }
+
+    function restoreFocus(saved) {
+      if (!saved || typeof el.querySelector !== 'function') return;
+      if (saved.kind === 'query') {
+        const input = el.querySelector('[data-w-query]');
+        if (!input || typeof input.focus !== 'function') return;
+        input.focus();
+        const len = String(input.value || '').length;
+        const start = saved.start === null ? len : Math.min(saved.start, len);
+        const end = saved.end === null ? start : Math.min(saved.end, len);
+        if (typeof input.setSelectionRange === 'function') {
+          try { input.setSelectionRange(start, end); } catch { }
+        }
+        return;
+      }
+      if (saved.kind === 'give-to') {
+        el.querySelector('[data-w-give-to]')?.focus?.();
+        return;
+      }
+      if (saved.kind === 'search') {
+        el.querySelector('[data-w-search]')?.focus?.();
+        return;
+      }
+      if (saved.kind === 'control') {
+        const sel = Object.entries(saved.attrs).map(([k, v]) => `[${k}="${attrEscape(v)}"]`).join('');
+        const next = el.querySelector(sel);
+        if (next && !next.disabled && typeof next.focus === 'function') next.focus();
+      }
     }
 
     function forLine(item) {
@@ -538,20 +639,20 @@
       const results = picker.state === 'searching'
         ? '<p class="m-quiet">Searching MusicBrainz</p>'
         : picker.state === 'error'
-          ? `<p class="w-error" role="alert">${esc(picker.error)}</p>`
+          ? `<p class="w-error" role="alert" tabindex="-1">${esc(picker.error)}</p>`
           : picker.results.length
             ? `<ul class="w-picks" role="radiogroup" aria-label="Artists">${picker.results.map(a => `
                 <li><button class="w-pick${picker.chosen?.mbid === a.mbid ? ' is-on' : ''}" role="radio" aria-checked="${picker.chosen?.mbid === a.mbid ? 'true' : 'false'}" data-w="pick" data-mbid="${esc(a.mbid)}">
                   <span class="w-name">${esc(a.name)}</span>
                   <span class="w-sub">${esc([a.disambiguation, a.kind, a.country].filter(Boolean).join(', '))}</span>
                 </button></li>`).join('')}</ul>`
-            : picker.query ? '<p class="m-quiet">No artists by that name on MusicBrainz.</p>' : '';
+            : picker.query ? '<p class="m-quiet" data-w-empty tabindex="-1">No artists by that name on MusicBrainz.</p>' : '';
       const chosen = Boolean(picker.chosen);
       return `
         <div class="w-picker glaze">
           <form class="w-find" data-w-form="find">
             <input class="w-input" data-w-query type="search" value="${esc(picker.query)}" placeholder="Artist name" aria-label="Artist name" autocomplete="off" />
-            <button class="btn btn-sm" type="submit">Search</button>
+            <button class="btn btn-sm" type="submit" data-w-search>Search</button>
           </form>
           ${results}
           <div class="w-picker-foot">
@@ -572,14 +673,14 @@
 
     function paint() {
       if (!alive()) return;
+      const savedFocus = captureFocus();
       if (!doc) {
-        // The Mine and Everyone switch stays put while the other list loads.
         el.innerHTML = `<div class="w-view">${scopeHtml()}${loadError
           ? `<div class="state-card is-error"><h3>Couldn't open Wanted</h3><p>${esc(loadError)}</p></div>`
           : '<div class="w-loading m-quiet" aria-busy="true">Loading Wanted</div>'}</div>`;
+        restoreFocus(savedFocus);
         return;
       }
-      const typing = typingInPicker();
       const sections = heartsHtml() + failedHtml() + releasesHtml() + formerHtml();
       const empty = !sections && !asArray(doc.artists).length && !picker && !doc.someHidden;
       el.innerHTML = `
@@ -591,10 +692,9 @@
           ${doc.someHidden ? `<p class="w-hidden">${esc(SOME_HIDDEN)}</p>` : ''}
           ${artistsHtml()}
         </div>`;
-      if (typing) refocusPicker();
+      restoreFocus(savedFocus);
     }
 
-    // Leaving the page aborts the signal and runs this too; it is safe to run twice.
     function cleanup() {
       if (disposed) return;
       disposed = true;
@@ -606,12 +706,16 @@
       el.removeEventListener('click', onClick);
       el.removeEventListener('submit', onSubmit);
       el.removeEventListener('input', onInput);
+      el.removeEventListener('change', onInput);
+      el.removeEventListener('keydown', onKeydown);
       if (signal && typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', cleanup);
     }
 
     el.addEventListener('click', onClick);
     el.addEventListener('submit', onSubmit);
     el.addEventListener('input', onInput);
+    el.addEventListener('change', onInput);
+    el.addEventListener('keydown', onKeydown);
     if (signal && typeof signal.addEventListener === 'function') signal.addEventListener('abort', cleanup, { once: true });
     if (signal && signal.aborted) {
       cleanup();

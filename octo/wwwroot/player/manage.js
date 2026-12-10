@@ -100,8 +100,11 @@
             finish(b.dataset.mAsk);
             closeModal();
           });
-          const main = bodyEl.querySelector('[data-m-ask].btn-primary, [data-m-ask].btn-danger');
-          if (main) main.focus();
+          const preferCancel = fallback === 'cancel' || buttons.some(b => b.danger);
+          const target = (preferCancel && bodyEl.querySelector('[data-m-ask="cancel"]'))
+            || bodyEl.querySelector('[data-m-ask].btn-primary, [data-m-ask].btn-danger')
+            || bodyEl.querySelector('[data-m-ask]');
+          if (target) target.focus();
         }, { onClose: () => finish(fallback) });
       });
     }
@@ -209,7 +212,9 @@
     function onDocPointer(ev) {
       if (!pop) return;
       if (pop.el.contains(ev.target) || pop.anchor?.contains?.(ev.target)) return;
-      closePop();
+      const restoreFocus = Boolean(pop.el.contains?.(doc.activeElement))
+        && !ev.target?.closest?.('a[href], button, input, select, textarea, summary, label, [tabindex], [role="button"], [role="option"], [data-m-index]');
+      closePop(restoreFocus);
     }
 
     function wire() {
@@ -393,6 +398,22 @@
 
     // ── Popovers ────────────────────────────────────────────────────
     // onMount may answer a cleanup, run once when the popover closes (a pending timer, say)
+    function isFocusableVisible(n) {
+      if (n.hidden || n.closest?.('[hidden]')) return false;
+      if (n.style?.display === 'none' || n.style?.visibility === 'hidden') return false;
+      const closed = n.closest?.('details:not([open])');
+      if (closed && !(n.matches?.('summary') && n.parentElement === closed)) return false;
+      return true;
+    }
+
+    function focusablesIn(container) {
+      const raw = Array.from(container.querySelectorAll(
+        'a[href], button:not([disabled]), input:not([disabled]):not([hidden]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])'
+      )).filter(isFocusableVisible);
+      const hasLayout = raw.some(n => n.offsetParent !== null && n.offsetParent !== undefined);
+      return hasLayout ? raw.filter(n => n.offsetParent !== null) : raw;
+    }
+
     function openPop(kind, anchor, html, onMount) {
       closePop();
       if (!hosts.pop) return;
@@ -401,6 +422,21 @@
       el.setAttribute('role', 'dialog');
       el.setAttribute('aria-label', { filters: 'Filters', columns: 'Columns', more: 'More', bar: 'More actions' }[kind] || 'Options');
       el.innerHTML = html;
+      el.addEventListener('keydown', ev => {
+        if (ev.key !== 'Tab') return;
+        const nodes = focusablesIn(el);
+        if (!nodes.length) return;
+        const first = nodes[0];
+        const last = nodes[nodes.length - 1];
+        const inside = el.contains(doc.activeElement);
+        if (ev.shiftKey && (doc.activeElement === first || !inside)) {
+          ev.preventDefault();
+          last.focus();
+        } else if (!ev.shiftKey && (doc.activeElement === last || !inside)) {
+          ev.preventDefault();
+          first.focus();
+        }
+      });
       hosts.pop.appendChild(el);
       pop = { el, kind, anchor };
       if (anchor?.setAttribute) anchor.setAttribute('aria-expanded', 'true');
@@ -419,17 +455,18 @@
       }
       const cleanup = onMount ? onMount(el) : null;
       if (typeof cleanup === 'function') pop.cleanup = cleanup;
-      const first = el.querySelector('input, button');
+      const first = focusablesIn(el)[0] || el.querySelector('input, button');
       if (first) first.focus();
     }
 
-    function closePop() {
+    function closePop(restoreFocus = false) {
       if (!pop) return;
       const p = pop;
       pop = null;
       if (typeof p.cleanup === 'function') p.cleanup();
       if (p.anchor?.setAttribute) p.anchor.setAttribute('aria-expanded', 'false');
       p.el.remove();
+      if (restoreFocus && p.anchor?.focus && p.anchor.isConnected !== false) p.anchor.focus({ preventScroll: true });
     }
 
     // ── Action bar ──────────────────────────────────────────────────
@@ -485,7 +522,18 @@
       if (!id || destroyed) return;
       if (runs.has(id)) return;
       wire();
-      const entry = { state: core.initialRun(id, { total, noun, mine }), timer: null, ctl: null, toastEl: null, endTimer: null, misses: 0 };
+      const entry = {
+        state: core.initialRun(id, { total, noun, mine }),
+        timer: null,
+        ctl: null,
+        toastEl: null,
+        endTimer: null,
+        endRemaining: 10000,
+        endStartedAt: 0,
+        hovered: false,
+        focused: false,
+        misses: 0,
+      };
       runs.set(id, entry);
       if (mine) myRuns.push(id);
       renderRunToast(entry);
@@ -537,6 +585,35 @@
       }
     }
 
+    const TOAST_DISMISS_MS = 10000;
+    const TOAST_GRACE_MS = 3000;
+
+    function clearRunEndTimer(entry) {
+      if (entry.endTimer !== null && entry.endTimer !== undefined) clearT(entry.endTimer);
+      entry.endTimer = null;
+    }
+
+    function armRunEndTimer(entry, ms) {
+      clearRunEndTimer(entry);
+      if (destroyed || !entry.toastEl || core.runView(entry.state).busy) return;
+      entry.endRemaining = ms;
+      entry.endStartedAt = Date.now();
+      entry.endTimer = setT(() => dropRunToast(entry), ms);
+    }
+
+    function pauseRunEndTimer(entry) {
+      if (entry.endTimer === null || entry.endTimer === undefined) return;
+      const elapsed = Math.max(0, Date.now() - entry.endStartedAt);
+      entry.endRemaining = Math.max(TOAST_GRACE_MS, entry.endRemaining - elapsed);
+      clearRunEndTimer(entry);
+    }
+
+    function resumeRunEndTimer(entry) {
+      if (entry.hovered || entry.focused || entry.endTimer !== null) return;
+      if (destroyed || !entry.toastEl || core.runView(entry.state).busy) return;
+      armRunEndTimer(entry, Math.max(TOAST_GRACE_MS, entry.endRemaining));
+    }
+
     function renderRunToast(entry) {
       const host = hosts.toast;
       if (!host || destroyed) return;
@@ -546,19 +623,41 @@
         el.className = 'toast m-run-toast';
         el.dataset.pinned = 'true';
         el.dataset.mRun = entry.state.runId;
+        el.addEventListener('pointerenter', () => {
+          entry.hovered = true;
+          pauseRunEndTimer(entry);
+        });
+        el.addEventListener('pointerleave', () => {
+          entry.hovered = false;
+          resumeRunEndTimer(entry);
+        });
+        el.addEventListener('focusin', () => {
+          entry.focused = true;
+          pauseRunEndTimer(entry);
+        });
+        el.addEventListener('focusout', ev => {
+          if (ev?.relatedTarget && el.contains?.(ev.relatedTarget)) return;
+          entry.focused = false;
+          resumeRunEndTimer(entry);
+        });
         entry.toastEl = el;
         host.appendChild(el);
       }
       const el = entry.toastEl;
       el.classList.toggle('error', Boolean(view.error));
       el.innerHTML = `<span class="toast-msg">${esc(view.text)}</span>${view.actions.map(a => `<button type="button" class="toast-action" data-m-run-act="${esc(a.id)}">${esc(a.label)}</button>`).join('')}`;
-      if (entry.endTimer !== null && entry.endTimer !== undefined) clearT(entry.endTimer);
-      entry.endTimer = null;
-      if (!view.busy) entry.endTimer = setT(() => dropRunToast(entry), 10000);
+      entry.focused = Boolean(el.contains?.(doc.activeElement));
+      clearRunEndTimer(entry);
+      if (!view.busy) {
+        entry.endRemaining = TOAST_DISMISS_MS;
+        if (!entry.hovered && !entry.focused) armRunEndTimer(entry, TOAST_DISMISS_MS);
+      }
     }
 
     function dropRunToast(entry) {
       entry.endTimer = null;
+      entry.hovered = false;
+      entry.focused = false;
       if (entry.toastEl) entry.toastEl.remove();
       entry.toastEl = null;
     }
@@ -980,7 +1079,7 @@
         const on = sel.has(id);
         const title = cellText('title', item);
         const cls = `m-row${on ? ' is-selected' : ''}${i === active ? ' is-active' : ''}${item.missing ? ' is-missing' : ''}`;
-        const check = `<div class="m-cell m-c-check" role="gridcell"><span class="m-check${on ? ' is-on' : ''}" data-m-check aria-hidden="true"><svg class="ic"><use href="#pi-check"/></svg></span></div>`;
+        const check = `<div class="m-cell m-c-check" role="gridcell" data-m-check><span class="m-check${on ? ' is-on' : ''}" aria-hidden="true"><svg class="ic"><use href="#pi-check"/></svg></span></div>`;
         const play = `<div class="m-cell m-c-act" role="gridcell"><button type="button" class="icon-btn icon-btn-sm m-play" data-m-play="${i}" tabindex="-1" aria-label="Play ${esc(title)}"><svg class="ic" aria-hidden="true"><use href="#pi-play"/></svg></button></div>`;
         if (isPhone()) {
           return `<div class="${cls} is-two" role="row" id="${rowId(i)}" aria-rowindex="${i + 2}" aria-selected="${on}" data-m-index="${i}" data-m-id="${esc(id)}" data-m-measure style="transform:translateY(${top}px)">
@@ -1696,11 +1795,13 @@
       // ── Controls ──────────────────────────────────────────────────
       function changeFilter(mutate) {
         guardSelection(() => {
+          const hadSelection = sel.count() > 0;
           mutate();
           sel.clear();
           offerAll = false;
           selectMode = false;
           syncBar();
+          if (hadSelection) announceCount();
           restart();
         });
       }
@@ -1712,8 +1813,10 @@
         textTimer = setT(() => {
           textTimer = null;
           if (value === state.text) return;
-          // With unsaved tags the filter waits on the Save question; the box gets focus back
-          // only when the filter applied now, so the question keeps it
+          const current = controlsEl.querySelector('[data-m-text]');
+          const hadFocus = Boolean(current && doc.activeElement === current);
+          const start = typeof current?.selectionStart === 'number' ? current.selectionStart : null;
+          const end = typeof current?.selectionEnd === 'number' ? current.selectionEnd : start;
           let applied = false;
           changeFilter(() => {
             state.text = value;
@@ -1721,9 +1824,14 @@
           });
           if (!applied) return;
           const again = controlsEl.querySelector('[data-m-text]');
-          if (again && doc.activeElement !== again) {
-            again.focus();
-            again.setSelectionRange?.(again.value.length, again.value.length);
+          if (again && hadFocus) {
+            if (doc.activeElement !== again) again.focus();
+            const len = String(again.value || '').length;
+            const s = start === null ? len : Math.min(start, len);
+            const e = end === null ? s : Math.min(end, len);
+            if (typeof again.setSelectionRange === 'function') {
+              try { again.setSelectionRange(s, e); } catch { }
+            }
           }
         }, TEXT_DEBOUNCE_MS);
       }
@@ -1802,7 +1910,11 @@
             if (timer !== null) clearT(timer);
             timer = setT(() => {
               timer = null;
-              changeFilter(() => { state.text = value; });
+              changeFilter(() => {
+                state.text = value;
+                const clearBtn = el.querySelector('[data-m-clear-filters]');
+                if (clearBtn) clearBtn.disabled = !core.filterCount(state);
+              });
             }, TEXT_DEBOUNCE_MS);
           });
           el.addEventListener('click', ev => {
@@ -1975,7 +2087,19 @@
         barAction,
         clearSelection,
         selectionCount: () => sel.count(),
-        hasFocus: () => Boolean(gridEl.contains(doc.activeElement)),
+        hasFocus: () => {
+          const ae = doc.activeElement;
+          const tag = String(ae?.tagName || '').toLowerCase();
+          if (tag === 'input' || tag === 'select' || tag === 'textarea' || ae?.isContentEditable) return false;
+          return Boolean(
+            ae === gridEl
+            || gridEl.contains(ae)
+            || ae === controlsEl
+            || controlsEl.contains?.(ae)
+            || (barEl && (ae === barEl || barEl.contains?.(ae)))
+            || (ae && ae === doc.body)
+          );
+        },
         memory: () => ({ scrollY: win.scrollY || 0, selection: sel.save(), active }),
         teardown() {
           alive = false;
@@ -2000,9 +2124,7 @@
     function handleEscape(ev) {
       if (destroyed) return false;
       if (pop) {
-        const anchor = pop.anchor;
-        closePop();
-        if (anchor?.focus) anchor.focus();
+        closePop(true);
         return true;
       }
       if (smart?.isOpen()) return smart.handleEscape(ev);
@@ -2084,6 +2206,7 @@
       routeChanged,
       holdsRoute,
       handleEscape,
+      closePop: () => closePop(false),
       handleUndoKey,
       ownsKeys,
       startRun,

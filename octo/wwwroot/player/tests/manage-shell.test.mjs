@@ -553,3 +553,33 @@ test('Escape closes the top layer first and the library tools last', () => {
   assert.ok(keys.indexOf('manage.handleUndoKey(ev)') < keys.indexOf('runUndo()'));
   assert.match(keys, /manage\.ownsKeys\(ev\.target\)/);
 });
+
+test('opening modal, immersive player, or queue drawer auto-closes open manage popover and card check has 44px hit box', () => {
+  for (const name of ['openModal', 'toggleQueueDrawer', 'setImmersiveOpen']) {
+    const fnSrc = appFunction(name);
+    assert.match(fnSrc, /manage\?\.closePop\)\s*manage\.closePop\(\)/, `${name} closes open popover`);
+  }
+  const toastSrc = appFunction('toast');
+  assert.match(toastSrc, /pointerenter/);
+  assert.match(toastSrc, /focusin/);
+  assert.match(toastSrc, /graceMs = 3000/);
+  assert.match(manageCss, /\.m-card-art \.m-check::before\s*\{[^}]*width:\s*44px[^}]*height:\s*44px/);
+  assert.match(manageCss, /\.m-c-check\[data-m-check\]\s*\{\s*cursor:\s*pointer;\s*\}/);
+});
+
+test('paused Undo toast still runs after 10s expiry while Ctrl+Z keeps the expiry check', () => {
+  let restored = 0;
+  const toasts = [];
+  const scope = {
+    ui: { lastUndo: { label: 'cleared queue', restore: () => { restored += 1; }, expiresAt: Date.now() - 5000 } },
+    toast: msg => toasts.push(msg),
+  };
+  const { runUndo } = runApp(['runUndo'], scope);
+  assert.equal(runUndo(), false);
+  assert.equal(restored, 0);
+  assert.equal(runUndo({ ignoreExpiry: true }), true);
+  assert.equal(restored, 1);
+  assert.deepEqual(toasts, ['Restored cleared queue.']);
+  const matches = appSrc.match(/onAction:\s*\(\)\s*=>\s*runUndo\(\{\s*ignoreExpiry:\s*true\s*\}\)/g) || [];
+  assert.equal(matches.length, 3);
+});

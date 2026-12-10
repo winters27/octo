@@ -556,9 +556,10 @@
           </div>
           ${source ? `<p class="m-cover-size">${esc(source)}</p>` : ''}
           <div class="m-cover-actions">
-            <label class="btn btn-sm m-file-btn">Choose image<input type="file" accept="image/jpeg,image/png,image/webp" data-m-cover-file hidden /></label>
-            ${canFind ? '<button type="button" class="btn btn-sm" data-m-cover-find>Find covers</button>' : ''}
-            ${art ? `<button type="button" class="btn btn-ghost btn-sm" data-m-cover-remove>${esc(removeLabel)}</button>` : ''}
+            <button type="button" class="btn btn-sm" data-m-cover-choose${cover.busy ? ' disabled' : ''}>Choose image</button>
+            <input type="file" accept="image/jpeg,image/png,image/webp" data-m-cover-file hidden />
+            ${canFind ? `<button type="button" class="btn btn-sm" data-m-cover-find${cover.busy ? ' disabled' : ''}>Find covers</button>` : ''}
+            ${art ? `<button type="button" class="btn btn-ghost btn-sm" data-m-cover-remove${cover.busy ? ' disabled' : ''}>${esc(removeLabel)}</button>` : ''}
           </div>`;
       }
       const err = cover.error ? `
@@ -792,8 +793,20 @@
       if (ev.key === 'Tab' && el && !docked()) trapTab(ev);
     }
 
+    function isTabVisible(n) {
+      if (n.hidden || n.closest?.('[hidden]')) return false;
+      if (n.style?.display === 'none' || n.style?.visibility === 'hidden') return false;
+      const closed = n.closest?.('details:not([open])');
+      if (closed && !(n.matches?.('summary') && n.parentElement === closed)) return false;
+      return true;
+    }
+
     function trapTab(ev) {
-      const list = Array.from(el.querySelectorAll('button:not([disabled]), input:not([disabled]):not([hidden]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex="0"]'));
+      const raw = Array.from(el.querySelectorAll(
+        'a[href], button:not([disabled]), input:not([disabled]):not([hidden]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex="0"]'
+      )).filter(isTabVisible);
+      const hasLayout = raw.some(n => n.offsetParent !== null && n.offsetParent !== undefined);
+      const list = hasLayout ? raw.filter(n => n.offsetParent !== null) : raw;
       if (!list.length) return;
       const first = list[0];
       const last = list[list.length - 1];
@@ -1055,7 +1068,7 @@
     }
 
     async function removePicture() {
-      if (!target) return;
+      if (!target || cover.busy) return;
       const mine = session;
       const isArtist = target.kind === 'artist';
       const id = isArtist ? String(target.ids[0]) : coverIdFor();
@@ -1066,13 +1079,19 @@
         [{ id: 'go', label: 'Remove', danger: true }, { id: 'cancel', label: 'Cancel' }],
         'cancel',
       );
-      if (choice !== 'go' || mine !== session || !el) return;
+      if (choice !== 'go' || mine !== session || !el || cover.busy) return;
+      cover = { ...cover, busy: true, error: '' };
+      render();
       try {
         const runId = isArtist ? await api.removeArtistImage(id) : await api.removeCover(id);
+        if (mine === session && el) {
+          cover = idleCover();
+          render();
+        }
         startedOrSaved(runId, isArtist ? 'Picture removed.' : 'Cover removed.');
       } catch (err) {
         if (mine !== session || !el) return;
-        cover = { ...cover, error: core.errorWords(err) };
+        cover = { ...cover, busy: false, error: core.errorWords(err) };
         render();
       }
     }
@@ -1141,6 +1160,10 @@
       }
       if (t.closest('[data-m-tokens]') && !t.closest('button')) {
         t.closest('[data-m-tokens]').querySelector('input')?.focus();
+        return;
+      }
+      if (t.closest('[data-m-cover-choose]')) {
+        el.querySelector('[data-m-cover-file]')?.click();
         return;
       }
       if (t.closest('[data-m-cover-use]')) { useFile(); return; }

@@ -651,3 +651,73 @@ test('the builder sends no limit once Limit to is off, the payload the server te
   assert.match(builder, /api\.previewSmart\(\{ rules: s\.rules \}/, 'the preview sends the same rules');
   assert.match(builder, /core\.smartCountLine\(s\.total, s\.plays\)/);
 });
+
+test('smart builder clears name error on input, focuses Cancel while loading, and tracks preview aria-busy', async () => {
+  if (!sandbox.window.OctoManageSmart) vm.runInContext(read('../manage-smart.js'), sandbox);
+  const focused = [];
+  const statusEl = { textContent: '' };
+  const previewAttrs = {};
+  const previewEl = {
+    innerHTML: '',
+    querySelector: () => null,
+    setAttribute: (k, v) => { previewAttrs[k] = v; },
+    removeAttribute: k => { delete previewAttrs[k]; },
+  };
+  const controls = {
+    '.m-sheet-status': statusEl,
+    '.m-smart-preview': previewEl,
+    '[data-m-smart-cancel]': { focus: () => focused.push('cancel') },
+    '[data-m-smart-name]': { focus: () => focused.push('name') },
+  };
+  const on = {};
+  const sheet = {
+    className: '',
+    innerHTML: '',
+    addEventListener: (type, fn) => { on[type] = fn; },
+    querySelector: sel => controls[sel] || null,
+    querySelectorAll: () => [],
+    remove() {},
+    contains: () => false,
+  };
+  const timers = [];
+  let resolveGet;
+  let resolvePreview;
+  const builder = sandbox.window.OctoManageSmart.createSmartBuilder({
+    doc: { activeElement: null, createElement: () => sheet, contains: () => false },
+    win: {},
+    api: {
+      getSmart: () => new Promise(r => { resolveGet = r; }),
+      previewSmart: () => new Promise(r => { resolvePreview = r; }),
+      saveSmart: async () => ({}),
+      deleteSmart: async () => {},
+    },
+    host: { appendChild() {} },
+    esc: v => String(v ?? ''),
+    toast() {},
+    isAdmin: () => true,
+    playlists: () => [],
+    confirmAsk: async () => 'discard',
+    timers: { setTimeout: fn => { timers.push(fn); return timers.length; }, clearTimeout() {} },
+  });
+
+  const opening = builder.open({ id: 'sp1' });
+  assert.deepEqual(focused, ['cancel']);
+
+  resolveGet({ name: '', rules: { matchMode: 'all', rules: [{ field: 'year', op: 'gt', value: 2014 }], sort: [{ field: 'title', order: 'asc' }] } });
+  await opening;
+  assert.equal(focused.at(-1), 'name');
+  assert.equal(previewAttrs['aria-busy'], 'true');
+
+  timers.at(-1)();
+  assert.equal(previewAttrs['aria-busy'], 'true');
+  resolvePreview({ items: [], total: 0, plays: 0 });
+  await new Promise(r => setImmediate(r));
+  assert.equal(previewAttrs['aria-busy'], undefined);
+
+  on.submit({ preventDefault() {} });
+  assert.match(sheet.innerHTML, /Give this playlist a name\./);
+  statusEl.textContent = 'Give this playlist a name.';
+  on.input({ target: { dataset: { mSmartName: '' }, value: 'Chill Mix' } });
+  assert.equal(statusEl.textContent, '');
+  await builder.close({ ask: false });
+});

@@ -765,3 +765,85 @@ test('the view never touches the address and keeps to the player words', () => {
   assert.ok(!SOURCE.includes(String.fromCharCode(0x2014)), 'no long dash');
   assert.match(SOURCE, /registerView\('attention', \{ render \}\)/);
 });
+
+test('markedFine updates group count, pauses Undo timer on hover/focus, and restores focus on last row drop', async () => {
+  const scheduled = [];
+  let nextId = 1;
+  sandbox.window.setTimeout = (fn, ms) => {
+    const id = nextId;
+    nextId += 1;
+    scheduled.push({ id, fn, ms, cleared: false });
+    return id;
+  };
+  sandbox.window.clearTimeout = id => {
+    const hit = scheduled.find(x => x.id === id);
+    if (hit) hit.cleared = true;
+  };
+  try {
+    const t = await loaded({ name: 'attention' }, list([ITEM], { missing: 1 }));
+    const rowListeners = new Map();
+    const activeChipFocused = [];
+    const activeChip = {
+      matches: () => true,
+      hasAttribute: () => false,
+      focus: () => activeChipFocused.push('chip'),
+    };
+    const badge = { textContent: '1' };
+    const groupNode = {
+      removed: false,
+      nextElementSibling: null,
+      previousElementSibling: null,
+      getAttribute: n => (n === 'data-ma-group' ? 'missing' : null),
+      querySelector: sel => (sel === '.ma-group-n' ? badge : null),
+      remove() { this.removed = true; },
+    };
+    const undoBtn = {};
+    const ownerDocument = { activeElement: undoBtn };
+    const liveRow = {
+      removed: false,
+      ownerDocument,
+      nextElementSibling: null,
+      previousElementSibling: null,
+      getAttribute: n => (n === 'data-ma-row' ? 'missing|song:s1' : null),
+      setAttribute() {},
+      closest: sel => (sel === '.ma-group' ? groupNode : null),
+      contains: node => node === undoBtn,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener: (type, fn) => rowListeners.set(type, fn),
+      set outerHTML(_html) {},
+      remove() { this.removed = true; },
+    };
+    t.el.querySelector = sel => (sel === '.ma-chip.is-on' ? activeChip : null);
+    t.el.querySelectorAll = sel => {
+      if (sel === '[data-ma-row]') return liveRow.removed ? [] : [liveRow];
+      if (sel === '[data-ma-group]') return [groupNode];
+      return [];
+    };
+
+    fix(t, 'dismiss');
+    await flush();
+    t.posts[0].d.resolve({ attentionAction: { done: true, words: 'Marked as fine.', state: 'fixed' } });
+    await flush();
+
+    assert.equal(badge.textContent, '0');
+    assert.equal(scheduled.length, 1);
+    assert.equal(scheduled[0].ms, 10000);
+
+    rowListeners.get('focusin')();
+    assert.equal(scheduled[0].cleared, true);
+
+    rowListeners.get('focusout')({ relatedTarget: null });
+    assert.equal(scheduled.length, 2);
+    assert.ok(scheduled[1].ms >= 3000);
+
+    scheduled[1].fn();
+    assert.equal(liveRow.removed, true);
+    assert.equal(groupNode.removed, true);
+    assert.deepEqual(activeChipFocused, ['chip']);
+    t.cleanup();
+  } finally {
+    delete sandbox.window.setTimeout;
+    delete sandbox.window.clearTimeout;
+  }
+});

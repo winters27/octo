@@ -367,20 +367,73 @@
       span.className = 'toast-msg';
       span.textContent = text;
       el.appendChild(span);
-      if (opts.actionLabel && typeof opts.onAction === 'function') {
+      const hasAction = Boolean(opts.actionLabel && typeof opts.onAction === 'function');
+      let timer = null;
+      if (hasAction) {
         const btn = doc.createElement('button');
         btn.type = 'button';
         btn.className = 'toast-action';
         btn.textContent = opts.actionLabel;
         btn.addEventListener('click', () => {
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
           opts.onAction();
           el.remove();
         });
         el.appendChild(btn);
       }
       host.appendChild(el);
-      const duration = opts.duration || (opts.actionLabel ? 5200 : 3200);
-      setTimeout(() => el.remove(), duration);
+      const duration = opts.duration || (hasAction ? 5200 : 3200);
+      if (!hasAction) {
+        setTimeout(() => el.remove(), duration);
+        return;
+      }
+      const graceMs = 3000;
+      let remaining = duration;
+      let startedAt = 0;
+      let hovered = false;
+      let focused = false;
+      const dismiss = () => {
+        timer = null;
+        el.remove();
+      };
+      const arm = ms => {
+        if (timer !== null) clearTimeout(timer);
+        remaining = ms;
+        startedAt = Date.now();
+        timer = setTimeout(dismiss, ms);
+      };
+      const pause = () => {
+        if (timer === null) return;
+        const elapsed = Math.max(0, Date.now() - startedAt);
+        remaining = Math.max(graceMs, remaining - elapsed);
+        clearTimeout(timer);
+        timer = null;
+      };
+      const resume = () => {
+        if (hovered || focused || timer !== null || el.isConnected === false) return;
+        arm(Math.max(graceMs, remaining));
+      };
+      el.addEventListener('pointerenter', () => {
+        hovered = true;
+        pause();
+      });
+      el.addEventListener('pointerleave', () => {
+        hovered = false;
+        resume();
+      });
+      el.addEventListener('focusin', () => {
+        focused = true;
+        pause();
+      });
+      el.addEventListener('focusout', ev => {
+        if (ev?.relatedTarget && el.contains?.(ev.relatedTarget)) return;
+        focused = false;
+        resume();
+      });
+      arm(duration);
     }
 
     function recordUndo(label, restoreFn) {
@@ -391,8 +444,8 @@
       };
     }
 
-    function runUndo() {
-      if (!ui.lastUndo || Date.now() > ui.lastUndo.expiresAt) return false;
+    function runUndo({ ignoreExpiry = false } = {}) {
+      if (!ui.lastUndo || (!ignoreExpiry && Date.now() > ui.lastUndo.expiresAt)) return false;
       const entry = ui.lastUndo;
       ui.lastUndo = null;
       entry.restore();
@@ -426,7 +479,7 @@
           toast(opts.toastMessage || 'Queue replaced.', 'info', {
             track: activeTrack,
             actionLabel: 'Undo',
-            onAction: () => runUndo(),
+            onAction: () => runUndo({ ignoreExpiry: true }),
           });
           return true;
         }
@@ -442,7 +495,7 @@
         recordUndo('cleared queue', () => engine.restoreQueueState(prev));
         toast('Queue cleared.', 'info', {
           actionLabel: 'Undo',
-          onAction: () => runUndo(),
+          onAction: () => runUndo({ ignoreExpiry: true }),
         });
       }
     }
@@ -466,6 +519,7 @@
     // onClose runs once when this modal goes away, however it closes (a button, Escape, the
     // backdrop, or another modal taking its place)
     function openModal(title, html, onMount, { wide = false, onClose = null } = {}) {
+      if (typeof manage !== 'undefined' && manage?.closePop) manage.closePop();
       if ($('modal-backdrop').hidden) {
         ui.lastModalTrigger = doc.activeElement;
       }
@@ -2696,7 +2750,7 @@
               recordUndo('device settings', () => prefs.restoreDevice(prev));
               toast('Device settings reset to defaults.', 'info', {
                 actionLabel: 'Undo',
-                onAction: () => runUndo(),
+                onAction: () => runUndo({ ignoreExpiry: true }),
               });
               pane.innerHTML = renderTabContent(activeTab);
             }
@@ -3333,6 +3387,7 @@
     function toggleQueueDrawer(forceState) {
       const bd = $('queue-drawer-backdrop');
       const open = forceState !== undefined ? forceState : bd.hidden;
+      if (open && typeof manage !== 'undefined' && manage?.closePop) manage.closePop();
       bd.hidden = !open;
       doc.body.classList.toggle('queue-open', open);
       syncOverlayScrollLock();
@@ -3433,6 +3488,7 @@
       view.hidden = !open;
       syncOverlayScrollLock();
       if (open) {
+        if (typeof manage !== 'undefined' && manage?.closePop) manage.closePop();
         if (!wasOpen) ui.immReturnFocus = doc.activeElement;
         ui.lastQueueSig = '';
         renderPlayerChrome(engine.getSnapshot());

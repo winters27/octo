@@ -346,3 +346,97 @@ test('the Save question names what was chosen: songs, or albums', async () => {
   assert.equal(t.asked[0].text, 'You changed 1 field on 2 albums.');
   t.inspector.destroy();
 });
+
+test('sheet trapTab skips collapsed details descendants, keeps direct summary, and sets aria-modal', async () => {
+  const t = setup({ width: 640 });
+  t.inspector.open(songs(1));
+  await flush();
+  const el = t.el();
+  assert.equal(el.attrs['aria-modal'], 'true');
+  assert.equal(el.classList.contains('is-sheet'), true);
+
+  const focused = [];
+  const closedDetails = { tagName: 'DETAILS' };
+  const closeBtn = {
+    hidden: false,
+    style: {},
+    closest: () => null,
+    matches: () => false,
+    focus: () => { t.doc.activeElement = closeBtn; focused.push('close'); },
+  };
+  const summaryBtn = {
+    hidden: false,
+    style: {},
+    parentElement: closedDetails,
+    closest: sel => (sel === 'details:not([open])' ? closedDetails : null),
+    matches: sel => sel === 'summary',
+    focus: () => { t.doc.activeElement = summaryBtn; focused.push('summary'); },
+  };
+  const hiddenComment = {
+    hidden: false,
+    style: {},
+    parentElement: {},
+    closest: sel => (sel === 'details:not([open])' ? closedDetails : null),
+    matches: () => false,
+    focus: () => { t.doc.activeElement = hiddenComment; focused.push('comment'); },
+  };
+  el.querySelectorAll = () => [closeBtn, summaryBtn, hiddenComment];
+
+  t.doc.activeElement = summaryBtn;
+  let prevented = false;
+  el.fire('keydown', { key: 'Tab', shiftKey: false, preventDefault: () => { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.deepEqual(focused, ['close']);
+  t.inspector.destroy();
+});
+
+test('Choose image is a focusable button wired to the hidden file input', async () => {
+  const t = setup({
+    api: {
+      item: () => Promise.resolve({ id: 'a1', tags: { album: 'Record' }, coverArt: 'al-a1' }),
+    },
+  });
+  t.inspector.open({ kind: 'album', ids: ['a1'], items: [{ id: 'a1', coverArt: 'al-a1' }], count: 1, selection: { mode: 'ids', ids: ['a1'], stamps: {} } });
+  await flush();
+  const el = t.el();
+  assert.match(el.innerHTML, /<button type="button" class="btn btn-sm" data-m-cover-choose>Choose image<\/button>/);
+  assert.match(el.innerHTML, /<input type="file" accept="image\/jpeg,image\/png,image\/webp" data-m-cover-file hidden \/>/);
+  assert.doesNotMatch(el.innerHTML, /m-file-btn/);
+
+  let inputClicked = 0;
+  el.found['[data-m-cover-file]'] = { click: () => { inputClicked += 1; } };
+  el.fire('click', { target: { closest: sel => (sel === '[data-m-cover-choose]' ? {} : null) } });
+  assert.equal(inputClicked, 1);
+  t.inspector.destroy();
+});
+
+test('removePicture marks cover busy before awaiting removeCover and blocks duplicate calls', async () => {
+  const pending = deferred();
+  const t = setup({
+    ask: 'go',
+    api: {
+      item: () => Promise.resolve({ id: 'a1', tags: { album: 'Record' }, coverArt: 'al-a1' }),
+      removeCover: () => pending.promise,
+    },
+  });
+  t.inspector.open({ kind: 'album', ids: ['a1'], items: [{ id: 'a1', coverArt: 'al-a1' }], count: 1, selection: { mode: 'ids', ids: ['a1'], stamps: {} } });
+  await flush();
+  const el = t.el();
+  const clickRemove = () => el.fire('click', { target: { closest: sel => (sel === '[data-m-cover-remove]' ? {} : null) } });
+
+  clickRemove();
+  await flush();
+  assert.match(el.innerHTML, /aria-busy="true"/);
+  assert.match(el.innerHTML, /data-m-cover-remove disabled/);
+  assert.equal(t.asked.length, 1);
+
+  clickRemove();
+  await flush();
+  assert.equal(t.asked.length, 1);
+
+  pending.resolve('run-9');
+  await flush();
+  assert.doesNotMatch(el.innerHTML, /aria-busy="true"/);
+  assert.equal(t.runs.at(-1).runId, 'run-9');
+  t.inspector.destroy();
+});

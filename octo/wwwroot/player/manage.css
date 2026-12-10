@@ -210,6 +210,7 @@ button.m-colhead:hover { color: var(--ink); }
 }
 .m-cell.is-num { text-align: right; font-variant-numeric: tabular-nums; color: var(--ink-2); }
 .m-c-check, .m-c-act { display: grid; place-items: center; padding: 0; overflow: visible; -webkit-mask-image: none; mask-image: none; }
+.m-c-check[data-m-check] { cursor: pointer; }
 .m-check {
   display: grid;
   place-items: center;
@@ -316,6 +317,15 @@ button.m-colhead:hover { color: var(--ink); }
   border-color: rgb(255 255 255 / 0.7);
   border-radius: 50%;
   background: rgb(0 0 0 / 0.32);
+}
+.m-card-art .m-check::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 44px;
+  height: 44px;
+  transform: translate(-50%, -50%);
 }
 .m-card-art .m-check.is-on { border-color: transparent; background: var(--accent); }
 .m-card.is-selected .m-card-art { box-shadow: 0 0 0 3px var(--accent), var(--art-depth); }

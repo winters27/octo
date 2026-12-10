@@ -361,3 +361,150 @@ test("an admin sees a former name's rows under Not a current account and gives t
     ctl.abort();
   }
 });
+
+test('5s active poll preserves focus on Retry across paint', async () => {
+  const timers = [];
+  const focused = [];
+  const retryBtn = {
+    disabled: false,
+    hasAttribute: () => false,
+    getAttribute: n => ({ 'data-w': 'retry', 'data-key': 'acq:k1' })[n] ?? null,
+    focus: () => focused.push('retry'),
+  };
+  const page = { activeElement: retryBtn };
+  const { W } = load({
+    document: page,
+    setTimeout: fn => timers.push(fn),
+    clearTimeout: id => { if (id) timers[id - 1] = null; },
+  });
+  const el = fakeEl();
+  el.contains = node => node === retryBtn;
+  el.querySelector = sel => (sel === '[data-w="retry"][data-key="acq:k1"]' ? retryBtn : null);
+  const doc = wanted({
+    hearts: [{ title: 'Track', artist: 'A', album: 'B', state: 'downloading', progress: 0.4 }],
+    failed: [{ key: 'acq:k1', title: 'Miss', artist: 'A', album: 'B', why: 'Gone' }],
+  });
+  const client = { call: async () => doc, post: async () => doc };
+  const { ctx, ctl } = ctxWith(el, client);
+  W.render(ctx);
+  try {
+    await settle();
+    focused.length = 0;
+    const poll = timers.findLast(Boolean);
+    assert.ok(poll);
+    poll();
+    await settle();
+    assert.deepEqual(focused, ['retry']);
+  } finally {
+    ctl.abort();
+  }
+});
+
+test('Wanted supports change on give-to, danger confirm buttons, radiogroup arrows, picker search focus, and Escape', async () => {
+  const { W } = load();
+  const focused = [];
+  const el = fakeEl();
+  const focusNodes = {
+    '[data-w="pick"]': { focus: () => focused.push('first-pick') },
+    '[data-w="pick"][data-mbid="a2"]': { focus: () => focused.push('pick-a2') },
+    '[data-w="watch-open"]': { focus: () => focused.push('watch-open') },
+    '[data-w="give-open"][data-from="oldsam"]': { focus: () => focused.push('give-open') },
+  };
+  el.querySelector = sel => focusNodes[sel] || null;
+  const asks = [];
+  const doc = wanted({
+    isAdmin: true,
+    everyone: true,
+    formerUsers: ['oldsam'],
+    accounts: ['sam'],
+    artists: [{ mbid: 'm1', name: 'Band', autoGet: false, upcoming: [], recent: [] }],
+    releases: [{ rgMbid: 'r1', title: 'Album', artist: 'Band', date: '2026-12-08', precision: 'day', primaryType: 'Album', secondaryTypes: [], state: 'getting', detail: '' }],
+  });
+  const client = {
+    call: async () => doc,
+    post: async endpoint => {
+      if (endpoint === 'findArtistForWatch') {
+        return { wantedArtists: { artist: [{ mbid: 'a1', name: 'One' }, { mbid: 'a2', name: 'Two' }] } };
+      }
+      return doc;
+    },
+  };
+  const { ctx, ctl } = ctxWith(el, client);
+  ctx.confirmAsk = async (title, _body, buttons) => { asks.push({ title, buttons }); return 'cancel'; };
+  W.render(ctx);
+  try {
+    await settle();
+    const click = attrs => el.listeners.get('click')({ target: { closest: () => ({ getAttribute: n => attrs[n] ?? null }) } });
+
+    click({ 'data-w': 'unwatch', 'data-mbid': 'm1' });
+    click({ 'data-w': 'cancel', 'data-rg': 'r1' });
+    await settle();
+    assert.equal(asks[0].buttons[0].danger, true);
+    assert.equal(asks[1].buttons[0].danger, true);
+
+    click({ 'data-w': 'watch-open' });
+    el.listeners.get('input')({ target: { value: 'One', hasAttribute: n => n === 'data-w-query' } });
+    el.listeners.get('submit')({ target: { getAttribute: n => (n === 'data-w-form' ? 'find' : null) }, preventDefault() {} });
+    await settle();
+    assert.equal(focused.at(-1), 'first-pick');
+
+    el.listeners.get('keydown')({
+      key: 'ArrowDown',
+      target: { closest: sel => (sel === '[data-w="pick"]' ? { getAttribute: n => (n === 'data-mbid' ? 'a1' : null) } : null) },
+      preventDefault() {},
+    });
+    assert.equal(focused.at(-1), 'pick-a2');
+    assert.match(el.innerHTML, /data-w="pick" data-mbid="a2"/);
+
+    el.listeners.get('keydown')({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+    assert.equal(focused.at(-1), 'watch-open');
+    assert.doesNotMatch(el.innerHTML, /class="w-picker/);
+
+    click({ 'data-w': 'scope', 'data-v': 'everyone' });
+    await settle();
+    click({ 'data-w': 'give-open', 'data-from': 'oldsam' });
+    assert.match(el.innerHTML, /data-w="give-go" disabled/);
+    el.listeners.get('change')({ target: { value: 'sam', hasAttribute: n => n === 'data-w-give-to' } });
+    assert.doesNotMatch(el.innerHTML, /data-w="give-go" disabled/);
+
+    click({ 'data-w': 'give-go' });
+    await settle();
+    assert.equal(asks[2].buttons[0].danger, true);
+
+    el.listeners.get('keydown')({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+    assert.equal(focused.at(-1), 'give-open');
+    assert.doesNotMatch(el.innerHTML, /class="w-give"/);
+  } finally {
+    ctl.abort();
+  }
+});
+
+test('Wanted Escape ignores keydown when a higher global overlay is open', async () => {
+  let modalOpen = true;
+  const page = {
+    querySelector: sel => (modalOpen && sel.includes('#modal-backdrop:not([hidden])') ? {} : null),
+    activeElement: null,
+  };
+  const { W } = load({ document: page });
+  const el = fakeEl();
+  const client = { call: async () => wanted(), post: async () => wanted() };
+  const { ctx, ctl } = ctxWith(el, client);
+  W.render(ctx);
+  try {
+    await settle();
+    el.listeners.get('click')({ target: { closest: () => ({ getAttribute: n => (n === 'data-w' ? 'watch-open' : null) }) } });
+    assert.match(el.innerHTML, /class="w-picker/);
+
+    let stopped = false;
+    el.listeners.get('keydown')({ key: 'Escape', preventDefault() {}, stopPropagation() { stopped = true; } });
+    assert.equal(stopped, false);
+    assert.match(el.innerHTML, /class="w-picker/);
+
+    modalOpen = false;
+    el.listeners.get('keydown')({ key: 'Escape', preventDefault() {}, stopPropagation() { stopped = true; } });
+    assert.equal(stopped, true);
+    assert.doesNotMatch(el.innerHTML, /class="w-picker/);
+  } finally {
+    ctl.abort();
+  }
+});

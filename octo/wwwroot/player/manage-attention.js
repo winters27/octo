@@ -31,6 +31,7 @@
   const ALIASES = { covers: 'no-cover', lyrics: 'no-lyrics' };
   const PAGE = 100;
   const UNDO_MS = 10000;
+  const UNDO_GRACE_MS = 3000;
   // The most items of one kind the server lists, and the Find lyrics batch and list page sizes
   const KIND_CAP = 5000;
   const LYRICS_BATCH = 50;
@@ -263,6 +264,13 @@
     function later(fn, ms) {
       const id = setT(() => { timers.delete(id); if (alive()) fn(); }, ms);
       timers.add(id);
+      return id;
+    }
+
+    function cancelTimer(id) {
+      if (id === null || id === undefined) return;
+      clearT(id);
+      timers.delete(id);
     }
 
     function clearTimers() {
@@ -327,6 +335,13 @@
         span.textContent = n ? fmtCount(n) : '';
         const chip = span.closest('.ma-chip');
         if (chip && KINDS.includes(id) && id !== active) chip.hidden = !(n > 0);
+      });
+      el.querySelectorAll('[data-ma-group]').forEach(group => {
+        const k = group.getAttribute('data-ma-group');
+        const badge = group.querySelector?.('.ma-group-n');
+        if (!badge || !k) return;
+        const n = Number(c[k]) || 0;
+        badge.textContent = s.capped.includes(k) ? `${fmtCount(KIND_CAP)}+` : fmtCount(n);
       });
     }
 
@@ -512,31 +527,125 @@
       }
     }
 
+    function focusTargetForDrop(row) {
+      let cur = row.nextElementSibling;
+      while (cur) {
+        if (!cur.matches || cur.matches('[data-ma-row]')) {
+          const b = cur.querySelector?.('button:not([disabled])') || cur.querySelector?.('button');
+          if (b) return b;
+        }
+        cur = cur.nextElementSibling;
+      }
+      cur = row.previousElementSibling;
+      while (cur) {
+        if (!cur.matches || cur.matches('[data-ma-row]')) {
+          const b = cur.querySelector?.('button:not([disabled])') || cur.querySelector?.('button');
+          if (b) return b;
+        }
+        cur = cur.previousElementSibling;
+      }
+      const group = row.closest ? row.closest('.ma-group') : null;
+      if (group) {
+        let g = group.nextElementSibling;
+        while (g) {
+          if (!g.matches || g.matches('.ma-group')) {
+            const b = g.querySelector?.('[data-ma-row] button:not([disabled])') || g.querySelector?.('button:not([disabled])') || g.querySelector?.('button');
+            if (b) return b;
+          }
+          g = g.nextElementSibling;
+        }
+        g = group.previousElementSibling;
+        while (g) {
+          if (!g.matches || g.matches('.ma-group')) {
+            const b = g.querySelector?.('[data-ma-row] button:not([disabled])') || g.querySelector?.('button:not([disabled])') || g.querySelector?.('button');
+            if (b) return b;
+          }
+          g = g.previousElementSibling;
+        }
+      }
+      return el.querySelector?.('.ma-chip.is-on')
+        || el.querySelector?.('.ma-chip:not([hidden])')
+        || el.querySelector?.('.ma-head')
+        || row.ownerDocument?.querySelector?.('.ma-head, .m-head h1')
+        || null;
+    }
+
+    function dropRowWithFocus(row) {
+      const holdsFocus = Boolean(row.contains?.(row.ownerDocument?.activeElement));
+      const fallback = holdsFocus ? focusTargetForDrop(row) : null;
+      dropRow(row);
+      if (holdsFocus && fallback) {
+        if (!fallback.hasAttribute?.('tabindex') && !fallback.matches?.('button, a[href], input, select, textarea')) {
+          fallback.setAttribute?.('tabindex', '-1');
+        }
+        fallback.focus?.();
+      }
+    }
+
     function markedFine(item, words) {
       const id = rowId(item.kind, item.key);
       const at = forget(item);
       s.busy.delete(id);
       swapRow(id, settledHtml(item, words, { fixed: true, undo: 'undo' }, esc));
       ctx.announce(`${item.title || ''} ${words}`.trim());
-      s.undo.set(id, { item, at });
+      const entry = { item, at, timer: null, remaining: UNDO_MS, startedAt: 0, hovered: false, focused: false };
+      s.undo.set(id, entry);
       if (s.counts && Number(s.counts[item.kind]) > 0) s.counts[item.kind] = Number(s.counts[item.kind]) - 1;
       patchCounts();
-      later(() => {
-        if (!s.undo.has(id)) return;
+      const finish = () => {
+        entry.timer = null;
+        if (!s.undo.has(id) || s.busy.has(id)) return;
         s.undo.delete(id);
         const row = rowEl(id);
         if (!row) return;
-        const holdsFocus = row.contains?.(row.ownerDocument?.activeElement);
-        const next = row.nextElementSibling;
-        dropRow(row);
-        if (holdsFocus) next?.querySelector?.('button')?.focus();
-      }, UNDO_MS);
+        dropRowWithFocus(row);
+      };
+      const arm = ms => {
+        cancelTimer(entry.timer);
+        entry.startedAt = Date.now();
+        entry.remaining = ms;
+        entry.timer = later(finish, ms);
+      };
+      const pause = () => {
+        if (entry.timer === null) return;
+        const elapsed = Math.max(0, Date.now() - entry.startedAt);
+        entry.remaining = Math.max(UNDO_GRACE_MS, entry.remaining - elapsed);
+        cancelTimer(entry.timer);
+        entry.timer = null;
+      };
+      const maybeResume = () => {
+        if (!alive() || !s.undo.has(id) || s.busy.has(id) || entry.hovered || entry.focused || entry.timer !== null) return;
+        arm(Math.max(UNDO_GRACE_MS, entry.remaining));
+      };
+      const settledRow = rowEl(id);
+      if (settledRow && typeof settledRow.addEventListener === 'function') {
+        settledRow.addEventListener('pointerenter', () => {
+          entry.hovered = true;
+          pause();
+        });
+        settledRow.addEventListener('pointerleave', () => {
+          entry.hovered = false;
+          maybeResume();
+        });
+        settledRow.addEventListener('focusin', () => {
+          entry.focused = true;
+          pause();
+        });
+        settledRow.addEventListener('focusout', ev => {
+          if (ev?.relatedTarget && settledRow.contains?.(ev.relatedTarget)) return;
+          entry.focused = false;
+          maybeResume();
+        });
+      }
+      arm(UNDO_MS);
       refreshCounts();
     }
 
     async function undoFine(id) {
       const kept = s.undo.get(id);
       if (!kept || s.busy.has(id)) return;
+      cancelTimer(kept.timer);
+      kept.timer = null;
       setBusy(id, true);
       try {
         await client.post('attentionAction', { kind: kept.item.kind, key: kept.item.key, action: 'undismiss' }, opts());

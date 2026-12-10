@@ -41,6 +41,7 @@
         plays: null,
         items: [],
         previewError: '',
+        previewBusy: false,
         seeing: false,
       };
     }
@@ -70,6 +71,7 @@
         s.id = String(id);
         s.loading = true;
         render();
+        el.querySelector('[data-m-smart-cancel]')?.focus();
         try {
           const pl = await api.getSmart(s.id);
           if (!el || s !== mine) return;
@@ -86,7 +88,7 @@
       }
       render();
       schedulePreview(0);
-      el.querySelector('[data-m-smart-name]')?.focus();
+      (el.querySelector('[data-m-smart-name]') || el.querySelector('[data-m-smart-cancel]'))?.focus();
     }
 
     async function close({ saved = false, ask = true } = {}) {
@@ -273,7 +275,7 @@
                 ${countShort ? '<button type="button" class="m-link" data-m-smart-see>See them</button>' : ''}
               </div>
             </div>
-            <aside class="m-smart-preview" aria-label="Songs that match" aria-live="polite">
+            <aside class="m-smart-preview" aria-label="Songs that match" aria-live="polite"${s.previewBusy ? ' aria-busy="true"' : ''}>
               <div class="m-smart-preview-head">
                 <button type="button" class="icon-btn icon-btn-sm m-phone-only" data-m-smart-back aria-label="Back to the rules"><svg class="ic" aria-hidden="true"><use href="#pi-back"/></svg></button>
                 <span class="m-smart-count">${esc(countShort)}</span>
@@ -316,24 +318,44 @@
     }
 
     // ── Preview ─────────────────────────────────────────────────────
+    function setPreviewBusy(busy) {
+      if (!s) return;
+      s.previewBusy = Boolean(busy);
+      const box = el?.querySelector('.m-smart-preview');
+      if (!box) return;
+      if (s.previewBusy) box.setAttribute?.('aria-busy', 'true');
+      else box.removeAttribute?.('aria-busy');
+    }
+
     function schedulePreview(delay = DEBOUNCE_MS) {
       if (previewTimer !== null) clearT(previewTimer);
+      previewSeq += 1;
+      if (previewCtl) {
+        previewCtl.abort();
+        previewCtl = null;
+      }
+      setPreviewBusy(true);
       previewTimer = setT(runPreview, delay);
     }
 
     async function runPreview() {
       previewTimer = null;
-      if (!s || s.loading || s.error) return;
+      if (!s || s.loading || s.error) {
+        setPreviewBusy(false);
+        return;
+      }
       const problem = core.validateRules(s.rules);
       if (problem) {
         s.previewError = problem;
         s.total = null;
+        setPreviewBusy(false);
         refreshPreview();
         return;
       }
       const mine = ++previewSeq;
       if (previewCtl) previewCtl.abort();
       previewCtl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      setPreviewBusy(true);
       try {
         const page = await api.previewSmart({ rules: s.rules }, { signal: previewCtl ? previewCtl.signal : null });
         if (!s || mine !== previewSeq) return;
@@ -342,9 +364,14 @@
         s.items = page.items.slice(0, 100);
         s.previewError = '';
       } catch (err) {
-        if (!s || mine !== previewSeq || err?.aborted) return;
+        if (!s || mine !== previewSeq) return;
+        if (err?.aborted) {
+          setPreviewBusy(false);
+          return;
+        }
         s.previewError = core.errorWords(err);
       }
+      setPreviewBusy(false);
       refreshPreview();
     }
 
@@ -391,6 +418,11 @@
       if (t.dataset.mSmartName !== undefined) {
         s.name = t.value;
         s.dirty = true;
+        if (s.saveError && s.name.trim()) {
+          s.saveError = '';
+          const status = el.querySelector('.m-sheet-status');
+          if (status) status.textContent = '';
+        }
         return;
       }
       if (t.dataset.mRuleValue !== undefined) {
