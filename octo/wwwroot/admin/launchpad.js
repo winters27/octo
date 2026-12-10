@@ -72,6 +72,57 @@
   }
 
   const DISMISS_UPGRADE_KEY = 'octo.admin.dismissMoveToOcto';
+  const LIVE_STATE_KEY = 'octo.player.liveState.v1';
+  const LIVE_CHANNEL_NAME = 'octo-live-playback';
+  const LIVE_STATE_MAX_AGE_MS = 6 * 60 * 60 * 1000;
+
+  let lastApplyState = null;
+  let liveListenersWired = false;
+
+  function sanitizeLivePlayback(raw, nowMs) {
+    let parsed = raw;
+    if (typeof parsed === 'string') {
+      try {
+        parsed = JSON.parse(parsed);
+      } catch (_) {
+        return null;
+      }
+    }
+    if (!parsed || typeof parsed !== 'object') return null;
+    const title = String(parsed.title || '').trim();
+    if (!title) return null;
+    const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    if (parsed.updatedAt !== undefined && parsed.updatedAt !== null) {
+      const ts = Number(parsed.updatedAt);
+      if (!Number.isFinite(ts) || now - ts > LIVE_STATE_MAX_AGE_MS || ts > now + 5 * 60 * 1000) {
+        return null;
+      }
+    }
+    const rawCover = String(parsed.coverUrl || '').trim();
+    const coverUrl = rawCover ? (safeLaunchUrl(rawCover) || '') : '';
+    return {
+      title,
+      artist: String(parsed.artist || '').trim(),
+      coverUrl,
+      playing: Boolean(parsed.playing),
+      isRadio: Boolean(parsed.isRadio),
+    };
+  }
+
+  function readLivePlayback(opts) {
+    if (opts && Object.prototype.hasOwnProperty.call(opts, 'livePlayback')) {
+      return sanitizeLivePlayback(opts.livePlayback, opts.nowMs);
+    }
+    try {
+      const store = opts?.storage || root.localStorage;
+      if (!store || typeof store.getItem !== 'function') return null;
+      const raw = store.getItem(LIVE_STATE_KEY);
+      if (!raw) return null;
+      return sanitizeLivePlayback(raw, opts?.nowMs);
+    } catch (_) {
+      return null;
+    }
+  }
 
   function isUpgradeDismissed(storage) {
     try {
@@ -219,15 +270,26 @@
       stats,
       showMoveShortcut: isOcto && tracks === 0,
       showUpgradeCard: !isOcto && !isUpgradeDismissed(opts?.storage),
+      livePlayback: readLivePlayback(opts),
     };
   }
 
-  function renderEmblem(kind, sizeClass) {
+  function renderEmblem(kind, sizeClass, coverUrl) {
     if (kind === 'octo') {
+      if (coverUrl) {
+        return `<span class="lp-emblem ${sizeClass} is-octo is-cover" aria-hidden="true"><img src="${esc(coverUrl)}" alt="" class="lp-emblem-cover" onerror="this.onerror=null;this.className='lp-emblem-img';this.src='/Assets/octo_logo.png'" /></span>`;
+      }
       return `<span class="lp-emblem ${sizeClass} is-octo" aria-hidden="true"><img src="/Assets/octo_logo.png" alt="" class="lp-emblem-img" /></span>`;
     }
     const symbolId = kind === 'navidrome' ? 'b-navidrome' : 'b-mig-opensubsonic';
     return `<span class="lp-emblem ${sizeClass} is-${esc(kind)}" aria-hidden="true"><svg class="lp-emblem-svg"><use href="#${symbolId}"/></svg></span>`;
+  }
+
+  function renderLiveIndicator(live) {
+    if (live && live.playing) {
+      return '<span class="lp-live-eq" aria-hidden="true"><i></i><i></i><i></i></span>';
+    }
+    return '<span class="lp-live-paused" aria-hidden="true"></span>';
   }
 
   function renderArrowIcon(isExternal) {
@@ -237,16 +299,40 @@
     return '<svg class="lp-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>';
   }
 
-  function renderSidebarMarkup(model) {
-    if (model.isOcto) {
-      const ariaLabel = `${model.sidebarTitle} (${model.statusLabel}) - ${model.quickLine}`;
+  function renderWebPlayerSideCard(model) {
+    const live = model.livePlayback;
+    if (live) {
+      const statusPrefix = live.playing ? 'Now playing' : 'Paused';
+      const tooltip = `Web Player - ${statusPrefix}: ${live.title}${live.artist ? ` by ${live.artist}` : ''}`;
+      const metaText = live.playing
+        ? (live.artist || 'Playing in Web Player')
+        : `Paused · ${live.artist || 'Web Player'}`;
+      const liveClass = live.playing ? ' is-live-playing' : ' is-live-paused';
       return `
+      <a class="lp-side-card is-octo is-state-${esc(model.statusKind)}${liveClass}" href="${esc(model.playerUrl)}" aria-label="${esc(tooltip)}" title="${esc(tooltip)}">
+        <div class="lp-side-top">
+          ${renderEmblem('octo', 'lp-emblem-sm', live.coverUrl)}
+          <div class="lp-side-head">
+            <div class="lp-side-title-row">
+              <span class="lp-side-title">${esc(live.title)}</span>
+              ${renderLiveIndicator(live)}
+            </div>
+            <div class="lp-side-meta">${esc(metaText)}</div>
+          </div>
+          <span class="lp-side-launch" aria-hidden="true">${renderArrowIcon(false)}</span>
+        </div>
+      </a>`;
+    }
+
+    const title = model.isOcto ? model.sidebarTitle : 'Web Player';
+    const ariaLabel = `${title} (${model.statusLabel}) - ${model.quickLine}`;
+    return `
       <a class="lp-side-card is-octo is-state-${esc(model.statusKind)}" href="${esc(model.playerUrl)}" aria-label="${esc(ariaLabel)}" title="${esc(ariaLabel)}">
         <div class="lp-side-top">
           ${renderEmblem('octo', 'lp-emblem-sm')}
           <div class="lp-side-head">
             <div class="lp-side-title-row">
-              <span class="lp-side-title">${esc(model.sidebarTitle)}</span>
+              <span class="lp-side-title">${esc(title)}</span>
               <span class="lp-dot is-${esc(model.statusKind)}" aria-hidden="true"></span>
             </div>
             <div class="lp-side-meta">${esc(model.quickLine)}</div>
@@ -254,9 +340,14 @@
           <span class="lp-side-launch" aria-hidden="true">${renderArrowIcon(false)}</span>
         </div>
       </a>`;
+  }
+
+  function renderSidebarMarkup(model) {
+    const primaryCard = renderWebPlayerSideCard(model);
+    if (model.isOcto) {
+      return primaryCard;
     }
 
-    const playerAria = `Web Player (${model.statusLabel}) - ${model.quickLine}`;
     const extTag = model.canLaunch ? 'a' : 'button';
     const extAttrs = model.canLaunch
       ? `href="${esc(model.webUrl)}" target="_blank" rel="noopener noreferrer"`
@@ -264,20 +355,7 @@
     const extAria = `${model.serverName} (${model.statusLabel}) - ${model.quickLine}`;
     const extIcon = model.canLaunch ? renderArrowIcon(true) : renderGearIcon();
 
-    return `
-      <a class="lp-side-card is-octo is-state-${esc(model.statusKind)}" href="${esc(model.playerUrl)}" aria-label="${esc(playerAria)}" title="${esc(playerAria)}">
-        <div class="lp-side-top">
-          ${renderEmblem('octo', 'lp-emblem-sm')}
-          <div class="lp-side-head">
-            <div class="lp-side-title-row">
-              <span class="lp-side-title">Web Player</span>
-              <span class="lp-dot is-${esc(model.statusKind)}" aria-hidden="true"></span>
-            </div>
-            <div class="lp-side-meta">${esc(model.quickLine)}</div>
-          </div>
-          <span class="lp-side-launch" aria-hidden="true">${renderArrowIcon(false)}</span>
-        </div>
-      </a>
+    return `${primaryCard}
       <${extTag} class="lp-side-card is-${esc(model.kind)} is-compact is-state-${esc(model.statusKind)}" ${extAttrs} aria-label="${esc(extAria)}" title="${esc(extAria)}">
         <div class="lp-side-top">
           ${renderEmblem(model.kind, 'lp-emblem-xs')}
@@ -459,18 +537,28 @@
     });
   }
 
-  function renderMobilePillMarkup(model) {
-    if (model.isOcto) {
-      const ariaLabel = `${model.sidebarTitle} (${model.statusLabel}) - ${model.quickLine}`;
-      return `
-      <a class="lp-mobile-pill is-octo is-state-${esc(model.statusKind)}" href="${esc(model.playerUrl)}" aria-label="${esc(ariaLabel)}" title="${esc(ariaLabel)}">
-        ${renderEmblem('octo', 'lp-emblem-xs')}
+  function renderWebPlayerMobilePill(model) {
+    const live = model.livePlayback;
+    const title = model.isOcto ? model.sidebarTitle : 'Web Player';
+    const ariaLabel = live
+      ? `Web Player - ${live.playing ? 'Now playing' : 'Paused'}: ${live.title}${live.artist ? ` by ${live.artist}` : ''}`
+      : `${title} (${model.statusLabel}) - ${model.quickLine}`;
+    const liveClass = live ? (live.playing ? ' is-live-playing' : ' is-live-paused') : '';
+    const badge = live ? renderLiveIndicator(live) : `<span class="lp-dot is-${esc(model.statusKind)}" aria-hidden="true"></span>`;
+    return `
+      <a class="lp-mobile-pill is-octo is-state-${esc(model.statusKind)}${liveClass}" href="${esc(model.playerUrl)}" aria-label="${esc(ariaLabel)}" title="${esc(ariaLabel)}">
+        ${renderEmblem('octo', 'lp-emblem-xs', live ? live.coverUrl : '')}
         <span class="lp-mobile-label">Player</span>
-        <span class="lp-dot is-${esc(model.statusKind)}" aria-hidden="true"></span>
+        ${badge}
       </a>`;
+  }
+
+  function renderMobilePillMarkup(model) {
+    const playerPill = renderWebPlayerMobilePill(model);
+    if (model.isOcto) {
+      return playerPill;
     }
 
-    const playerAria = `Web Player (${model.statusLabel}) - ${model.quickLine}`;
     const extTag = model.canLaunch ? 'a' : 'button';
     const extAttrs = model.canLaunch
       ? `href="${esc(model.webUrl)}" target="_blank" rel="noopener noreferrer"`
@@ -480,20 +568,71 @@
       : (model.rawName && model.rawName.length <= 12 ? model.rawName : 'Server');
     const extAria = `${model.serverName} (${model.statusLabel}) - ${model.quickLine}`;
 
-    return `
-      <a class="lp-mobile-pill is-octo is-state-${esc(model.statusKind)}" href="${esc(model.playerUrl)}" aria-label="${esc(playerAria)}" title="${esc(playerAria)}">
-        ${renderEmblem('octo', 'lp-emblem-xs')}
-        <span class="lp-mobile-label">Player</span>
-        <span class="lp-dot is-${esc(model.statusKind)}" aria-hidden="true"></span>
-      </a>
+    return `${playerPill}
       <${extTag} class="lp-mobile-pill is-${esc(model.kind)} is-secondary is-state-${esc(model.statusKind)}" ${extAttrs} aria-label="${esc(extAria)}" title="${esc(extAria)}">
         ${renderEmblem(model.kind, 'lp-emblem-xs')}
         <span class="lp-mobile-label">${esc(shortLabel)}</span>
       </${extTag}>`;
   }
 
+  function rerenderLiveSlots(overrideLive) {
+    if (!lastApplyState || !lastApplyState.doc) return;
+    const { doc, statusData, currentSettings, opts } = lastApplyState;
+    const nextOpts = overrideLive !== undefined
+      ? Object.assign({}, opts || {}, { livePlayback: overrideLive })
+      : opts;
+    const model = normalizeBackend(statusData, currentSettings, nextOpts);
+    const onOpenTab = opts?.onOpenTab;
+    const storage = opts?.storage;
+
+    const sideSlot = doc.getElementById('sidebar-player-launchpad');
+    if (sideSlot) {
+      sideSlot.innerHTML = renderSidebarMarkup(model);
+      sideSlot.hidden = false;
+      wireOpenTabDelegation(sideSlot, onOpenTab, doc, storage);
+    }
+
+    const mobileSlot = doc.getElementById('mobile-player-launchpad');
+    if (mobileSlot) {
+      mobileSlot.innerHTML = renderMobilePillMarkup(model);
+      mobileSlot.hidden = false;
+      wireOpenTabDelegation(mobileSlot, onOpenTab, doc, storage);
+    }
+  }
+
+  function ensureLiveListeners() {
+    if (liveListenersWired) return;
+    liveListenersWired = true;
+    const BC = typeof root.BroadcastChannel === 'function'
+      ? root.BroadcastChannel
+      : (typeof BroadcastChannel === 'function' ? BroadcastChannel : null);
+    if (BC) {
+      try {
+        const ch = new BC(LIVE_CHANNEL_NAME);
+        ch.onmessage = (ev) => {
+          const data = ev && ev.data;
+          if (data && data.type === 'liveState') {
+            rerenderLiveSlots(data.state ?? null);
+          }
+        };
+      } catch (_) {}
+    }
+    if (typeof root.addEventListener === 'function') {
+      try {
+        root.addEventListener('storage', (ev) => {
+          if (ev && ev.key === LIVE_STATE_KEY) {
+            rerenderLiveSlots(undefined);
+          }
+        });
+      } catch (_) {}
+    }
+  }
+
   function apply(doc, statusData, currentSettings, opts) {
     if (!doc) return null;
+    lastApplyState = { doc, statusData, currentSettings, opts };
+    ensureLiveListeners();
+
     const model = normalizeBackend(statusData, currentSettings, opts);
     const onOpenTab = opts?.onOpenTab;
     const storage = opts?.storage;
@@ -523,8 +662,10 @@
   }
 
   root.OctoLaunchpad = {
+    LIVE_STATE_KEY,
     normalizeBackend,
     safeLaunchUrl,
+    sanitizeLivePlayback,
     renderSidebarMarkup,
     renderMobilePillMarkup,
     renderHeroMarkup,

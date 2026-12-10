@@ -640,7 +640,12 @@ test('subsonic avoids lossy-to-lossy transcoding and PWA manifest + SW obey zero
   assert.match(indexHtml, /id="sr-announcer"/);
   assert.match(indexHtml, /id="btn-open-settings"/);
 
-  // Zero external HTTP(S) URLs anywhere in player assets
+  const allowedAppUrls = new Set([
+    'https://github.com/winters27/octo/releases',
+    'https://winters27.github.io/octo/fdroid/',
+    'https://winters27.github.io/octo/fdroid/repo?fingerprint=9DA5F294A0CB806FF4DD9F0F333F06D77173229800B45325CB13E31E41B671B3',
+    'https://github.com/winters27/octo-player',
+  ]);
   for (const [name, src] of [
     ['index.html', indexHtml],
     ['player.css', playerCss],
@@ -648,11 +653,15 @@ test('subsonic avoids lossy-to-lossy transcoding and PWA manifest + SW obey zero
     ['dsp.js', dspSrc],
     ['subsonic.js', subsonicSrc],
     ['engine.js', engineSrc],
-    ['app.js', appSrc],
     ['manifest.webmanifest', manifestSrc],
     ['sw.js', swSrc],
   ]) {
     assert.doesNotMatch(src, /https?:\/\//, `${name} must not contain external URLs`);
+  }
+  const appUrls = appSrc.match(/https?:\/\/[^\s'"<>]+/g) || [];
+  assert.ok(appUrls.length >= 4, 'app.js includes official Octo app URLs');
+  for (const url of appUrls) {
+    assert.ok(allowedAppUrls.has(url), `unexpected external URL in app.js: ${url}`);
   }
 });
 
@@ -946,4 +955,96 @@ test('Octo desktop glass dock and full player alignment: face-value scrubber, cl
   assert.match(playerCss, /\.imm-right\s*\{[^}]*border-radius:\s*20px/);
   assert.match(playerCss, /\.immersive\.is-centered\s+\.imm-grid\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
   assert.match(playerCss, /\.immersive\.is-centered\s+\.imm-right\s*\{[^}]*display:\s*none/);
+});
+
+test('Full-page settings routing, topbar Settings access, live playback broadcast, dynamic favicon, and verified Octo Apps showcase', () => {
+  assert.deepEqual({ ...App.parseRouteHash('#/settings') }, { name: 'settings', tab: 'playback' });
+  assert.deepEqual({ ...App.parseRouteHash('#/settings/apps') }, { name: 'settings', tab: 'apps' });
+  assert.deepEqual({ ...App.parseRouteHash('#/settings/eq') }, { name: 'settings', tab: 'eq' });
+  assert.deepEqual({ ...App.parseRouteHash('#/settings/shortcuts') }, { name: 'settings', tab: 'shortcuts' });
+  assert.deepEqual({ ...App.parseRouteHash('#/settings/unknown') }, { name: 'settings', tab: 'playback' });
+
+  assert.match(indexHtml, /id="btn-topbar-settings"[^>]*data-view="settings"/);
+  assert.match(indexHtml, /id="btn-open-apps"/);
+  assert.match(indexHtml, /id="pi-device"/);
+
+  assert.equal(App.LIVE_STATE_KEY, 'octo.player.liveState.v1');
+  const store = new Map();
+  const storage = {
+    getItem: k => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: k => store.delete(k),
+  };
+  const posted = [];
+  const channel = { postMessage: msg => posted.push(msg) };
+  const sampleState = { title: 'Test Song', artist: 'Test Artist', coverUrl: '/rest/getCoverArt?id=1', playing: true, updatedAt: 1234 };
+  App.publishLiveState(sampleState, storage, channel);
+  assert.deepEqual(JSON.parse(store.get(App.LIVE_STATE_KEY)), sampleState);
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].type, 'liveState');
+  assert.equal(posted[0].state.title, 'Test Song');
+
+  App.publishLiveState(null, storage, channel);
+  assert.equal(store.has(App.LIVE_STATE_KEY), false);
+  assert.equal(posted[1].state, null);
+
+  let lastImg = null;
+  class FakeImage {
+    constructor() {
+      this.crossOrigin = '';
+      this.naturalWidth = 100;
+      this.naturalHeight = 100;
+      this.onload = null;
+      this.onerror = null;
+      lastImg = this;
+    }
+    set src(val) {
+      this._src = val;
+    }
+    get src() {
+      return this._src;
+    }
+  }
+  const fakeLink = { href: '/Assets/octo_logo.png' };
+  const fakeDoc = {
+    defaultView: { Image: FakeImage },
+    querySelector: sel => (sel === 'link[rel="icon"]' ? fakeLink : null),
+    createElement: tag => {
+      if (tag !== 'canvas') return {};
+      return {
+        width: 0,
+        height: 0,
+        getContext: () => ({
+          beginPath() {},
+          moveTo() {},
+          lineTo() {},
+          quadraticCurveTo() {},
+          closePath() {},
+          clip() {},
+          drawImage() {},
+        }),
+        toDataURL: () => 'data:image/png;base64,FAVICON',
+      };
+    },
+  };
+  const favState = { lastUrl: null, seq: 0 };
+  assert.equal(App.updateDynamicFavicon(fakeDoc, '/rest/getCoverArt?id=a1', favState), true);
+  assert.equal(lastImg.crossOrigin, 'anonymous');
+  lastImg.onload();
+  assert.equal(fakeLink.href, 'data:image/png;base64,FAVICON');
+  assert.equal(App.updateDynamicFavicon(fakeDoc, '/rest/getCoverArt?id=a1', favState), false);
+  assert.equal(App.updateDynamicFavicon(fakeDoc, '/rest/getCoverArt?id=broken', favState), true);
+  lastImg.onerror();
+  assert.equal(fakeLink.href, '/Assets/octo_logo.png');
+  assert.equal(App.updateDynamicFavicon(fakeDoc, '', favState), true);
+  assert.equal(fakeLink.href, '/Assets/octo_logo.png');
+
+  assert.equal(App.OCTO_APP_URLS.releases, 'https://github.com/winters27/octo/releases');
+  assert.equal(App.OCTO_APP_URLS.fdroid, 'https://winters27.github.io/octo/fdroid/');
+  assert.equal(App.OCTO_APP_URLS.fdroidRepo, 'https://winters27.github.io/octo/fdroid/repo?fingerprint=9DA5F294A0CB806FF4DD9F0F333F06D77173229800B45325CB13E31E41B671B3');
+  assert.equal(App.OCTO_APP_URLS.source, 'https://github.com/winters27/octo-player');
+  assert.match(appSrc, /function showSettings\(/);
+  assert.match(appSrc, /data-copy-fdroid="1"/);
+  assert.match(playerCss, /\.settings-page-shell\s*\{/);
+  assert.match(playerCss, /\.apps-showcase-grid\s*\{/);
 });

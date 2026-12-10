@@ -96,10 +96,23 @@ test('library tools never reuse the classic rows or their click hooks', () => {
 test('brand guards hold in every player script and the library stylesheet', () => {
   const scripts = readdirSync(dir).filter(f => f.endsWith('.js'));
   assert.ok(manageFiles.every(f => scripts.includes(f)));
+  const allowedAppUrls = new Set([
+    'https://github.com/winters27/octo/releases',
+    'https://winters27.github.io/octo/fdroid/',
+    'https://winters27.github.io/octo/fdroid/repo?fingerprint=9DA5F294A0CB806FF4DD9F0F333F06D77173229800B45325CB13E31E41B671B3',
+    'https://github.com/winters27/octo-player',
+  ]);
   for (const name of [...scripts, 'manage.css', 'index.html']) {
     const src = read(name);
     assert.equal(src.includes(String.fromCharCode(0x2014)), false, `${name} has an em dash`);
-    assert.doesNotMatch(src, /https?:\/\//, `${name} loads from outside`);
+    if (name === 'app.js') {
+      const urls = src.match(/https?:\/\/[^\s'"<>]+/g) || [];
+      for (const url of urls) {
+        assert.ok(allowedAppUrls.has(url), `${name} has unverified external URL: ${url}`);
+      }
+    } else {
+      assert.doesNotMatch(src, /https?:\/\//, `${name} loads from outside`);
+    }
     assert.doesNotMatch(src, /\bteal\b|#14b8a6|#2dd4bf/i, `${name} uses teal`);
   }
   // The word guard covers the library tools' own files only (manage*.js and manage.css); the

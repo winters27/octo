@@ -459,3 +459,175 @@ test('Admin HTML, CSS, and JS wire Launchpad cleanly with valid icons.svg symbol
   assert.equal(bigModel.stats[0].value, '14,820');
   assert.equal(bigModel.stats[1].value, '1,204');
 });
+
+test('Live playback updates Web Player launchpad card in both Octo and external modes, rejects unsafe covers and stale state, and reacts to BroadcastChannel', () => {
+  const channels = [];
+  const storageListeners = [];
+  const store = new Map();
+  const storage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k),
+  };
+  class FakeBroadcastChannel {
+    constructor(name) {
+      this.name = name;
+      this.onmessage = null;
+      channels.push(this);
+    }
+    postMessage(data) {
+      for (const ch of channels) {
+        if (ch.name === this.name && typeof ch.onmessage === 'function') {
+          ch.onmessage({ data });
+        }
+      }
+    }
+  }
+  const win = {
+    localStorage: storage,
+    BroadcastChannel: FakeBroadcastChannel,
+    addEventListener(type, fn) {
+      if (type === 'storage') storageListeners.push(fn);
+    },
+  };
+  const ctx = { window: win, URL, BroadcastChannel: FakeBroadcastChannel };
+  ctx.globalThis = ctx;
+  vm.runInNewContext(launchpadSrc, ctx);
+  const L = ctx.window.OctoLaunchpad;
+
+  const now = 1_700_000_000_000;
+  const sideSlot = makeSlot('sidebar-player-launchpad');
+  const mobileSlot = makeSlot('mobile-player-launchpad');
+  const heroSlot = makeSlot('status-player-hero');
+  const doc = {
+    getElementById: (id) => (
+      id === 'sidebar-player-launchpad'
+        ? sideSlot
+        : id === 'mobile-player-launchpad'
+          ? mobileSlot
+          : id === 'status-player-hero'
+            ? heroSlot
+            : null
+    ),
+  };
+
+  const octoStatus = {
+    serverMode: 'Octo',
+    musicBackend: {
+      kind: 'octo',
+      name: 'Octo',
+      connected: true,
+      configured: true,
+      webUrl: '/player/',
+      tracks: 512,
+      albums: 44,
+    },
+  };
+
+  const playingModel = L.apply(doc, octoStatus, null, {
+    storage,
+    nowMs: now,
+    livePlayback: {
+      title: 'Midnight City',
+      artist: 'M83',
+      coverUrl: '/rest/getCoverArt?id=al-9&size=160',
+      playing: true,
+      updatedAt: now - 10_000,
+    },
+  });
+
+  assert.equal(playingModel.livePlayback.title, 'Midnight City');
+  assert.equal(playingModel.livePlayback.coverUrl, '/rest/getCoverArt?id=al-9&size=160');
+  assert.match(sideSlot.innerHTML, /is-live-playing/);
+  assert.match(sideSlot.innerHTML, /lp-emblem-cover/);
+  assert.match(sideSlot.innerHTML, /\/rest\/getCoverArt\?id=al-9&amp;size=160/);
+  assert.match(sideSlot.innerHTML, /lp-live-eq/);
+  assert.match(sideSlot.innerHTML, /Midnight City/);
+  assert.match(sideSlot.innerHTML, /M83/);
+  assert.match(mobileSlot.innerHTML, /lp-live-eq/);
+
+  const pausedModel = L.normalizeBackend(
+    {
+      serverMode: 'Navidrome',
+      musicBackend: { kind: 'navidrome', name: 'Navidrome', connected: true, configured: true, webUrl: 'http://music.lan:4533', tracks: 900 },
+    },
+    null,
+    {
+      nowMs: now,
+      livePlayback: {
+        title: 'Dayvan Cowboy',
+        artist: 'Boards of Canada',
+        coverUrl: 'javascript:alert(1)',
+        playing: false,
+        updatedAt: now - 20_000,
+      },
+    },
+  );
+  assert.equal(pausedModel.livePlayback.coverUrl, '');
+  const pausedHtml = L.renderSidebarMarkup(pausedModel);
+  assert.match(pausedHtml, /Dayvan Cowboy/);
+  assert.match(pausedHtml, /Paused · Boards of Canada/);
+  assert.match(pausedHtml, /lp-live-paused/);
+  assert.doesNotMatch(pausedHtml, /javascript:/);
+  assert.match(pausedHtml, /octo_logo\.png/);
+  assert.match(pausedHtml, /Navidrome/);
+
+  const staleModel = L.normalizeBackend(octoStatus, null, {
+    nowMs: now,
+    livePlayback: {
+      title: 'Old Song',
+      artist: 'Old Artist',
+      coverUrl: '/rest/getCoverArt?id=old',
+      playing: true,
+      updatedAt: now - (7 * 60 * 60 * 1000),
+    },
+  });
+  assert.equal(staleModel.livePlayback, null);
+  assert.match(L.renderSidebarMarkup(staleModel), /Web Player/);
+  assert.match(L.renderSidebarMarkup(staleModel), /512 tracks · 44 albums/);
+
+  const sender = new FakeBroadcastChannel('octo-live-playback');
+  sender.postMessage({
+    type: 'liveState',
+    state: {
+      title: 'Broadcast Track',
+      artist: 'Live Artist',
+      coverUrl: '/rest/getCoverArt?id=bc-1',
+      playing: true,
+      updatedAt: now,
+    },
+  });
+  assert.match(sideSlot.innerHTML, /Broadcast Track/);
+  assert.match(sideSlot.innerHTML, /Live Artist/);
+
+  sender.postMessage({ type: 'liveState', state: null });
+  assert.match(sideSlot.innerHTML, /Web Player/);
+  assert.match(sideSlot.innerHTML, /512 tracks · 44 albums/);
+  assert.doesNotMatch(sideSlot.innerHTML, /lp-live-eq/);
+
+  store.set(L.LIVE_STATE_KEY, JSON.stringify({
+    title: 'Storage Sync Track',
+    artist: 'Sync Artist',
+    coverUrl: '/rest/getCoverArt?id=st-2',
+    playing: false,
+    updatedAt: Date.now(),
+  }));
+  L.apply(doc, octoStatus, null, { storage });
+  assert.match(sideSlot.innerHTML, /Storage Sync Track/);
+  assert.match(sideSlot.innerHTML, /Paused · Sync Artist/);
+  assert.ok(storageListeners.length >= 1);
+});
+
+test('Admin Status callout includes Octo native apps showcase with verified URLs and F-Droid repo copy button', () => {
+  assert.match(indexHtml, /id="octo-apps-promo"/);
+  assert.match(indexHtml, /id="copy-fdroid-repo"/);
+  assert.match(indexHtml, /href="https:\/\/github\.com\/winters27\/octo\/releases"/);
+  assert.match(indexHtml, /href="https:\/\/winters27\.github\.io\/octo\/fdroid\/"/);
+  assert.match(indexHtml, /href="https:\/\/github\.com\/winters27\/octo-player"/);
+  assert.match(adminJs, /https:\/\/winters27\.github\.io\/octo\/fdroid\/repo\?fingerprint=9DA5F294A0CB806FF4DD9F0F333F06D77173229800B45325CB13E31E41B671B3/);
+  assert.match(adminJs, /bindCopy\('copy-fdroid-repo'/);
+  assert.match(adminCss, /\.lp-emblem-cover\s*\{/);
+  assert.match(adminCss, /\.lp-live-eq\s*\{/);
+  assert.match(adminCss, /\.lp-side-card\.is-live-playing\s*\{/);
+  assert.match(adminCss, /\.apps-promo-grid\s*\{/);
+});

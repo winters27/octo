@@ -6,6 +6,93 @@
 
   const ALBUMS_PAGE_SIZE = 60;
   const SONGS_PAGE_SIZE = 200;
+  const LIVE_STATE_KEY = 'octo.player.liveState.v1';
+  const LIVE_CHANNEL_NAME = 'octo-live-playback';
+  const DEFAULT_FAVICON_URL = '/Assets/octo_logo.png';
+  const SETTINGS_TABS = ['playback', 'eq', 'appearance', 'lyrics', 'apps', 'shortcuts'];
+  const OCTO_APP_URLS = Object.freeze({
+    releases: 'https://github.com/winters27/octo/releases',
+    fdroid: 'https://winters27.github.io/octo/fdroid/',
+    fdroidRepo: 'https://winters27.github.io/octo/fdroid/repo?fingerprint=9DA5F294A0CB806FF4DD9F0F333F06D77173229800B45325CB13E31E41B671B3',
+    source: 'https://github.com/winters27/octo-player',
+  });
+
+  function publishLiveState(state, storage, channel) {
+    try {
+      if (storage) {
+        if (state) storage.setItem(LIVE_STATE_KEY, JSON.stringify(state));
+        else storage.removeItem(LIVE_STATE_KEY);
+      }
+    } catch {}
+    try {
+      if (channel && typeof channel.postMessage === 'function') {
+        channel.postMessage({ type: 'liveState', state: state || null });
+      }
+    } catch {}
+  }
+
+  function updateDynamicFavicon(doc, coverUrl, stateRef) {
+    const state = stateRef || { lastUrl: null, seq: 0 };
+    const nextUrl = String(coverUrl || '').trim();
+    if (nextUrl === state.lastUrl) return false;
+    state.lastUrl = nextUrl;
+    const seq = ++state.seq;
+    const link = doc?.querySelector?.('link[rel="icon"]');
+    if (!link) return false;
+    if (!nextUrl) {
+      link.href = DEFAULT_FAVICON_URL;
+      return true;
+    }
+    const ImgCtor = typeof Image === 'function' ? Image : doc?.defaultView?.Image;
+    if (typeof ImgCtor !== 'function') {
+      link.href = DEFAULT_FAVICON_URL;
+      return false;
+    }
+    const img = new ImgCtor();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      if (seq !== state.seq) return;
+      try {
+        const size = 64;
+        const radius = 14;
+        const canvas = doc.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          link.href = DEFAULT_FAVICON_URL;
+          return;
+        }
+        ctx.beginPath();
+        ctx.moveTo(radius, 0);
+        ctx.lineTo(size - radius, 0);
+        ctx.quadraticCurveTo(size, 0, size, radius);
+        ctx.lineTo(size, size - radius);
+        ctx.quadraticCurveTo(size, size, size - radius, size);
+        ctx.lineTo(radius, size);
+        ctx.quadraticCurveTo(0, size, 0, size - radius);
+        ctx.lineTo(0, radius);
+        ctx.quadraticCurveTo(0, 0, radius, 0);
+        ctx.closePath();
+        ctx.clip();
+        const iw = img.naturalWidth || img.width || size;
+        const ih = img.naturalHeight || img.height || size;
+        const side = Math.min(iw, ih);
+        const sx = Math.max(0, (iw - side) / 2);
+        const sy = Math.max(0, (ih - side) / 2);
+        ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
+        link.href = canvas.toDataURL('image/png');
+      } catch {
+        link.href = DEFAULT_FAVICON_URL;
+      }
+    };
+    img.onerror = () => {
+      if (seq !== state.seq) return;
+      link.href = DEFAULT_FAVICON_URL;
+    };
+    img.src = nextUrl;
+    return true;
+  }
 
   function esc(value) {
     return String(value ?? '')
@@ -307,6 +394,10 @@
     if (head === 'explore') return { name: 'explore' };
     if (head === 'genre' && segs[1]) return { name: 'genre', genre: segs[1] };
     if (head === 'search') return { name: 'search', q: params.get('q') || '' };
+    if (head === 'settings') {
+      const tab = SETTINGS_TABS.includes(segs[1]) ? segs[1] : 'playback';
+      return { name: 'settings', tab };
+    }
     return { name: 'home' };
   }
 
@@ -332,6 +423,15 @@
           deckB: $('audio-deck-b'),
         })
       : null;
+
+    let liveChannel = null;
+    if (typeof BroadcastChannel === 'function') {
+      try {
+        liveChannel = new BroadcastChannel(LIVE_CHANNEL_NAME);
+      } catch {}
+    }
+    const faviconState = { lastUrl: null, seq: 0 };
+    let lastLiveSig = null;
 
     const ui = {
       view: 'home', // home | albums | album | artists | artist | playlists | playlist | favorites | explore | genre | search
@@ -877,6 +977,7 @@
       if (r.name === 'favorites') return showFavorites(r.tab || ui.favTab, opts);
       if (r.name === 'explore') return showExplore(opts);
       if (r.name === 'genre' && r.genre) return showGenreDetail(r.genre, opts);
+      if (r.name === 'settings') return showSettings(r.tab || 'playback', opts);
       if (r.name === 'search' && r.q) {
         // Typing reaches here too: the box keeps what is typed (a space before the next word)
         if ($('global-search') && $('global-search').value.trim() !== r.q) $('global-search').value = r.q;
@@ -1055,6 +1156,38 @@
         : (track ? [track.artist, track.album].filter(Boolean).join(' · ') : 'Pick an album or press Shuffle library');
 
       const artUrl = artId ? client.coverArtUrl(artId, 160) : '';
+      const liveSig = radio
+        ? `radio|${radio.name || ''}|${Boolean(snap.playing)}`
+        : (track
+          ? `track|${track.title || ''}|${track.artist || ''}|${track.album || ''}|${artId}|${Boolean(snap.playing)}`
+          : 'idle');
+      if (liveSig !== lastLiveSig) {
+        lastLiveSig = liveSig;
+        const livePayload = radio
+          ? {
+              title: String(radio.name || 'Live Radio'),
+              artist: 'Live Internet Radio',
+              album: '',
+              coverUrl: '',
+              playing: Boolean(snap.playing),
+              isRadio: true,
+              updatedAt: Date.now(),
+            }
+          : (track
+            ? {
+                title: String(track.title || 'Unknown Track'),
+                artist: String(track.artist || ''),
+                album: String(track.album || ''),
+                coverUrl: artUrl || '',
+                playing: Boolean(snap.playing),
+                isRadio: false,
+                updatedAt: Date.now(),
+              }
+            : null);
+        publishLiveState(livePayload, window.localStorage, liveChannel);
+      }
+      updateDynamicFavicon(doc, artUrl || '', faviconState);
+
       const dockArt = $('dock-art');
       if (artUrl) {
         if (dockArt.dataset.artUrl !== artUrl) {
@@ -1443,13 +1576,22 @@
     const MANAGE_ONLY = new Set(['wanted', 'attention', 'trash']);
     function setNavActive(viewName) {
       doc.querySelectorAll('.sidebar-pl-btn.active').forEach(b => b.classList.remove('active'));
-      if (viewName === 'search') {
-        doc.querySelectorAll('.nav-item, .mobile-tab').forEach(btn => btn.classList.remove('active'));
+      const settingsBtn = $('btn-topbar-settings');
+      const isSettings = viewName === 'settings';
+      if (settingsBtn) {
+        settingsBtn.classList.toggle('active', isSettings);
+        if (isSettings) settingsBtn.setAttribute('aria-current', 'page');
+        else settingsBtn.removeAttribute('aria-current');
+      }
+      if (viewName === 'search' || isSettings) {
+        doc.querySelectorAll('.nav-item, .mobile-tab').forEach(btn => {
+          btn.classList.remove('active');
+          btn.removeAttribute('aria-current');
+        });
         return;
       }
       const topLevel = ['home', ...LIBRARY_VIEWS, 'favorites', 'explore'].includes(viewName)
         ? viewName : ui.view;
-      // Albums, artists and playlists are one place: Library, with its own tabs
       const inLibrary = LIBRARY_VIEWS.includes(topLevel);
       doc.querySelectorAll('.nav-item, .mobile-tab').forEach(btn => {
         const on = btn.dataset.view === topLevel || (inLibrary && btn.dataset.group === 'library');
@@ -3151,30 +3293,47 @@
       });
     }
 
+    function copyPlainText(text) {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        return navigator.clipboard.writeText(text);
+      }
+      const ta = doc.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      doc.body.appendChild(ta);
+      ta.select();
+      const ok = doc.execCommand('copy');
+      ta.remove();
+      return ok ? Promise.resolve() : Promise.reject(new Error('copy_failed'));
+    }
+
+    const KEYBOARD_SHORTCUTS = [
+      ['Space / K', 'Play or pause'],
+      ['Left / Right', 'Seek backward / forward 10s'],
+      ['Shift + Left / Right', 'Previous / next track'],
+      ['N / P', 'Next / previous track'],
+      ['S', 'Toggle shuffle'],
+      ['R', 'Cycle repeat mode'],
+      ['M', 'Mute or unmute'],
+      ['L', 'Love current track'],
+      ['Q', 'Open or close queue'],
+      ['F', 'Full-screen Now Playing'],
+      ['I', 'Inspect Signal Path'],
+      ['/', 'Focus search'],
+      [',', 'Open Settings'],
+      ['?', 'Show keyboard shortcuts'],
+      ['Alt + Up / Down', 'Reorder focused queue track'],
+      ['Ctrl / Cmd + Z', 'Undo queue change or reset'],
+    ];
+
     function openShortcutsModal() {
-      const shortcuts = [
-        ['Space / K', 'Play or pause'],
-        ['Left / Right', 'Seek backward / forward 10s'],
-        ['Shift + Left / Right', 'Previous / next track'],
-        ['N / P', 'Next / previous track'],
-        ['S', 'Toggle shuffle'],
-        ['R', 'Cycle repeat mode'],
-        ['M', 'Mute or unmute'],
-        ['L', 'Love current track'],
-        ['Q', 'Open or close queue'],
-        ['F', 'Full-screen Now Playing'],
-        ['I', 'Inspect Signal Path'],
-        ['/', 'Focus search'],
-        [',', 'Open Settings'],
-        ['?', 'Show keyboard shortcuts'],
-        ['Alt + Up / Down', 'Reorder focused queue track'],
-        ['Ctrl / Cmd + Z', 'Undo queue change or reset'],
-      ];
       const enabled = prefs?.getDevice?.().singleKeyShortcuts !== false;
       openModal('Keyboard Shortcuts', `
         <p style="margin:0;color:var(--ink-2)">Single-key shortcuts are currently <strong>${enabled ? 'enabled' : 'disabled'}</strong>. You can toggle them in Settings &rarr; Shortcuts &amp; Account.</p>
         <div class="shortcut-grid">
-          ${shortcuts.map(([k, desc]) => `
+          ${KEYBOARD_SHORTCUTS.map(([k, desc]) => `
             <div class="shortcut-row">
               <span>${esc(desc)}</span>
               <span class="kbd-chip">${esc(k)}</span>
@@ -3183,16 +3342,36 @@
     }
 
     function openSettingsModal(initialTab = 'playback') {
+      setAccountMenuOpen(false);
+      if (isOverlayActive($('modal-backdrop'))) closeModal();
       if (!prefs) {
         openSignalPathModal();
         return;
       }
-      let activeTab = initialTab;
+      const tab = SETTINGS_TABS.includes(initialTab) ? initialTab : 'playback';
+      navigateRoute({ name: 'settings', tab });
+    }
+
+    function showSettings(initialTab = 'playback', { updateHash = true } = {}) {
+      if (!prefs) {
+        openSignalPathModal();
+        return;
+      }
+      setAccountMenuOpen(false);
+      if (isOverlayActive($('modal-backdrop'))) closeModal();
+      const isEntering = ui.view !== 'settings';
+      let activeTab = SETTINGS_TABS.includes(initialTab) ? initialTab : 'playback';
+      ++ui.viewNonce;
+      ui.view = 'settings';
+      setNavActive('settings');
+      if (updateHash) pushHash(`#/settings/${activeTab}`);
+
       const tabs = [
         { key: 'playback', label: 'Playback & Audio', icon: 'pi-volume' },
         { key: 'eq', label: 'Equalizer & Sound', icon: 'pi-sliders' },
         { key: 'appearance', label: 'Appearance', icon: 'pi-moon' },
         { key: 'lyrics', label: 'Lyrics & Stage', icon: 'pi-lyrics' },
+        { key: 'apps', label: 'Octo Apps', icon: 'pi-device' },
         { key: 'shortcuts', label: 'Shortcuts & Account', icon: 'pi-keyboard' },
       ];
 
@@ -3532,7 +3711,54 @@
             </div>`;
         }
 
-        // shortcuts & account
+        if (tabKey === 'apps') {
+          return `
+            <div class="settings-group">
+              <div class="apps-showcase-hero">
+                <div class="apps-showcase-kicker">Native Octo Apps</div>
+                <h2 class="apps-showcase-title">Enhance your listening with the Octo apps</h2>
+                <p class="apps-showcase-sub">The web player is great for quick listening anywhere. When you want offline downloads, a dedicated Rust audio engine, gapless playback, global media keys, and synced queues, Octo's native apps take it further.</p>
+              </div>
+              <div class="apps-showcase-grid">
+                <article class="apps-showcase-card">
+                  <div class="apps-showcase-card-head">
+                    <div class="apps-showcase-name">Octo for Desktop</div>
+                    <span class="apps-showcase-badge">Windows · macOS · Linux</span>
+                  </div>
+                  <ul class="apps-feature-list">
+                    <li>Custom Rust audio engine</li>
+                    <li>Ctrl+K command palette</li>
+                    <li>Mini player &amp; media keys</li>
+                    <li>Synced queues &amp; live lists</li>
+                  </ul>
+                  <div class="apps-card-actions">
+                    <a class="btn btn-primary" href="${esc(OCTO_APP_URLS.releases)}" target="_blank" rel="noopener noreferrer">Download Desktop App</a>
+                    <a class="btn btn-ghost" href="${esc(OCTO_APP_URLS.source)}" target="_blank" rel="noopener noreferrer">Source on GitHub</a>
+                  </div>
+                </article>
+                <article class="apps-showcase-card">
+                  <div class="apps-showcase-card-head">
+                    <div class="apps-showcase-name">Octo for Android</div>
+                    <span class="apps-showcase-badge">Android 10+ · F-Droid</span>
+                  </div>
+                  <ul class="apps-feature-list">
+                    <li>Offline downloads</li>
+                    <li>Wi-Fi &amp; mobile quality profiles</li>
+                    <li>Lock screen &amp; widgets</li>
+                    <li>Automatic updates via F-Droid</li>
+                  </ul>
+                  <div class="apps-card-actions">
+                    <a class="btn btn-primary" href="${esc(OCTO_APP_URLS.fdroid)}" target="_blank" rel="noopener noreferrer">Get on F-Droid</a>
+                    <a class="btn btn-ghost" href="${esc(OCTO_APP_URLS.releases)}" target="_blank" rel="noopener noreferrer">Direct APK</a>
+                  </div>
+                  <div class="apps-card-foot">
+                    <button type="button" class="btn btn-ghost btn-sm" data-copy-fdroid="1">Copy F-Droid repo link</button>
+                  </div>
+                </article>
+              </div>
+            </div>`;
+        }
+
         const userName = client.getSession()?.username || 'Listener';
         const prof = ui.userProfile;
         const chips = [];
@@ -3573,6 +3799,19 @@
           </div>
 
           <div class="settings-group">
+            <div class="settings-group-title">Keyboard Shortcuts</div>
+            <div class="settings-card settings-shortcuts-card">
+              <div class="shortcut-grid">
+                ${KEYBOARD_SHORTCUTS.map(([k, desc]) => `
+                  <div class="shortcut-row">
+                    <span>${esc(desc)}</span>
+                    <span class="kbd-chip">${esc(k)}</span>
+                  </div>`).join('')}
+              </div>
+            </div>
+          </div>
+
+          <div class="settings-group">
             <div class="settings-group-title">Signed-in Account</div>
             <div class="settings-card">
               <div class="settings-row">
@@ -3600,143 +3839,157 @@
             const label = dev.label || (id === 'default' ? 'System Default' : `Audio Output ${idx + 1}`);
             return `<option value="${esc(id)}"${id === curSink ? ' selected' : ''}>${esc(label)}</option>`;
           }).join('');
-        } catch { /* permission or unsupported */ }
+        } catch {}
       }
 
-      function mountSettings() {
-        const html = `
-          <div class="settings-shell">
-            <nav class="settings-rail" role="tablist" aria-label="Settings categories">
-              ${tabs.map(t => `<button type="button" class="settings-tab${t.key === activeTab ? ' active' : ''}" data-settings-tab="${t.key}" role="tab" aria-selected="${t.key === activeTab}"><svg class="ic" aria-hidden="true"><use href="#${t.icon}"/></svg><span>${esc(t.label)}</span></button>`).join('')}
-            </nav>
-            <div class="settings-pane" id="settings-pane">${renderTabContent(activeTab)}</div>
-          </div>`;
-        openModal('Settings', html, body => {
-          const pane = body.querySelector('#settings-pane');
+      const stage = $('main-stage');
+      stage.innerHTML = `
+        <header class="page-head settings-page-head">
+          <h1>Settings</h1>
+          <p class="settings-page-sub">Tune playback, sound, appearance, and connect Octo's native apps.</p>
+        </header>
+        <div class="settings-page-shell" id="settings-page-root">
+          <nav class="settings-page-nav glaze frosted" role="tablist" aria-label="Settings categories">
+            ${tabs.map(t => `<button type="button" class="settings-tab${t.key === activeTab ? ' active' : ''}" data-settings-tab="${t.key}" role="tab" aria-selected="${t.key === activeTab}"><svg class="ic" aria-hidden="true"><use href="#${t.icon}"/></svg><span>${esc(t.label)}</span></button>`).join('')}
+          </nav>
+          <div class="settings-page-content settings-pane" id="settings-pane">${renderTabContent(activeTab)}</div>
+        </div>`;
+
+      if (isEntering) animateStage();
+
+      const rootEl = stage.querySelector('#settings-page-root');
+      const pane = rootEl?.querySelector('#settings-pane');
+      if (activeTab === 'playback') hydrateOutputDevices(pane);
+
+      rootEl?.addEventListener('click', ev => {
+        const tabBtn = ev.target.closest('[data-settings-tab]');
+        if (tabBtn) {
+          const nextTab = tabBtn.dataset.settingsTab;
+          if (!SETTINGS_TABS.includes(nextTab)) return;
+          activeTab = nextTab;
+          rootEl.querySelectorAll('[data-settings-tab]').forEach(b => {
+            const on = b === tabBtn;
+            b.classList.toggle('active', on);
+            b.setAttribute('aria-selected', String(on));
+          });
+          pushHash(`#/settings/${activeTab}`);
+          pane.innerHTML = renderTabContent(activeTab);
           if (activeTab === 'playback') hydrateOutputDevices(pane);
-
-          body.addEventListener('click', ev => {
-            const tabBtn = ev.target.closest('[data-settings-tab]');
-            if (tabBtn) {
-              activeTab = tabBtn.dataset.settingsTab;
-              body.querySelectorAll('[data-settings-tab]').forEach(b => {
-                const on = b === tabBtn;
-                b.classList.toggle('active', on);
-                b.setAttribute('aria-selected', String(on));
-              });
-              pane.innerHTML = renderTabContent(activeTab);
-              if (activeTab === 'playback') hydrateOutputDevices(pane);
-              return;
-            }
-            const themeBtn = ev.target.closest('[data-device-theme]');
-            if (themeBtn) {
-              prefs.setDevice({ theme: themeBtn.dataset.deviceTheme });
-              body.querySelectorAll('[data-device-theme]').forEach(b => b.classList.toggle('active', b === themeBtn));
-              return;
-            }
-            const presetBtn = ev.target.closest('[data-eq-preset]');
-            if (presetBtn && root.OctoPlayerDsp) {
-              const name = presetBtn.dataset.eqPreset;
-              const bands = root.OctoPlayerDsp.EQ_PRESETS[name];
-              if (bands) {
-                prefs.setUser({ eqEnabled: true, eqPreset: name, eqBands: bands.slice() });
-                pane.innerHTML = renderTabContent('eq');
-              }
-              return;
-            }
-            if (ev.target.closest('[data-eq-reset]') && root.OctoPlayerDsp) {
-              prefs.setUser({ eqPreset: 'Flat', eqBands: root.OctoPlayerDsp.EQ_PRESETS.Flat.slice() });
-              pane.innerHTML = renderTabContent('eq');
-              return;
-            }
-            if (ev.target.closest('[data-reset-balance]')) {
-              prefs.setUser({ balance: 0 });
-              pane.innerHTML = renderTabContent('eq');
-              return;
-            }
-            if (ev.target.closest('#settings-open-shortcuts')) {
-              openShortcutsModal();
-              return;
-            }
-            if (ev.target.closest('#settings-reset-device')) {
-              const prev = prefs.resetDevice();
-              recordUndo('device settings', () => prefs.restoreDevice(prev));
-              toast('Device settings reset to defaults.', 'info', {
-                actionLabel: 'Undo',
-                onAction: () => runUndo({ ignoreExpiry: true }),
-              });
-              pane.innerHTML = renderTabContent(activeTab);
-            }
+          return;
+        }
+        const copyBtn = ev.target.closest('[data-copy-fdroid]');
+        if (copyBtn) {
+          copyPlainText(OCTO_APP_URLS.fdroidRepo).then(
+            () => toast('F-Droid repo link copied.'),
+            () => toast('Could not copy F-Droid repo link.', 'error'),
+          );
+          return;
+        }
+        const themeBtn = ev.target.closest('[data-device-theme]');
+        if (themeBtn) {
+          prefs.setDevice({ theme: themeBtn.dataset.deviceTheme });
+          rootEl.querySelectorAll('[data-device-theme]').forEach(b => b.classList.toggle('active', b === themeBtn));
+          return;
+        }
+        const presetBtn = ev.target.closest('[data-eq-preset]');
+        if (presetBtn && root.OctoPlayerDsp) {
+          const name = presetBtn.dataset.eqPreset;
+          const bands = root.OctoPlayerDsp.EQ_PRESETS[name];
+          if (bands) {
+            prefs.setUser({ eqEnabled: true, eqPreset: name, eqBands: bands.slice() });
+            pane.innerHTML = renderTabContent('eq');
+          }
+          return;
+        }
+        if (ev.target.closest('[data-eq-reset]') && root.OctoPlayerDsp) {
+          prefs.setUser({ eqPreset: 'Flat', eqBands: root.OctoPlayerDsp.EQ_PRESETS.Flat.slice() });
+          pane.innerHTML = renderTabContent('eq');
+          return;
+        }
+        if (ev.target.closest('[data-reset-balance]')) {
+          prefs.setUser({ balance: 0 });
+          pane.innerHTML = renderTabContent('eq');
+          return;
+        }
+        if (ev.target.closest('#settings-open-shortcuts')) {
+          openShortcutsModal();
+          return;
+        }
+        if (ev.target.closest('#settings-reset-device')) {
+          const prev = prefs.resetDevice();
+          recordUndo('device settings', () => prefs.restoreDevice(prev));
+          toast('Device settings reset to defaults.', 'info', {
+            actionLabel: 'Undo',
+            onAction: () => runUndo({ ignoreExpiry: true }),
           });
+          pane.innerHTML = renderTabContent(activeTab);
+        }
+      });
 
-          body.addEventListener('change', ev => {
-            const el = ev.target;
-            if (el.matches('[data-set-quality]')) {
-              engine.setQuality(el.value);
-              toast(`Quality set to ${client.getQuality().shortLabel}.`);
-            } else if (el.matches('[data-sleep-select]')) {
-              engine.setSleepTimer(el.value);
-              const label = el.options[el.selectedIndex]?.text || el.value;
-              toast(el.value === 'off' ? 'Sleep timer cancelled.' : `Sleep timer set: ${label}.`);
-              announce(el.value === 'off' ? 'Sleep timer off' : `Sleep timer set to ${label}`);
-            } else if (el.matches('[data-rate-select]')) {
-              engine.setPlaybackRate(Number(el.value));
-            } else if (el.matches('[data-user-toggle]')) {
-              const key = el.dataset.userToggle;
-              prefs.setUser({ [key]: el.checked });
-              if (key === 'eqEnabled') {
-                body.querySelector('#settings-eq-grid')?.classList.toggle('is-disabled', !el.checked);
-              }
-            } else if (el.matches('[data-user-select]')) {
-              prefs.setUser({ [el.dataset.userSelect]: el.value });
-            } else if (el.matches('[data-device-toggle]')) {
-              prefs.setDevice({ [el.dataset.deviceToggle]: el.checked });
-            } else if (el.matches('[data-device-select]')) {
-              prefs.setDevice({ [el.dataset.deviceSelect]: el.value });
-            } else if (el.id === 'settings-sink-select') {
-              const label = el.options[el.selectedIndex]?.text || 'System Default';
-              engine.setOutputDevice(el.value, label);
-              toast(`Audio output switched to ${label}.`);
+      rootEl?.addEventListener('change', ev => {
+        const el = ev.target;
+        if (el.matches('[data-set-quality]')) {
+          engine.setQuality(el.value);
+          toast(`Quality set to ${client.getQuality().shortLabel}.`);
+        } else if (el.matches('[data-sleep-select]')) {
+          engine.setSleepTimer(el.value);
+          const label = el.options[el.selectedIndex]?.text || el.value;
+          toast(el.value === 'off' ? 'Sleep timer cancelled.' : `Sleep timer set: ${label}.`);
+          announce(el.value === 'off' ? 'Sleep timer off' : `Sleep timer set to ${label}`);
+        } else if (el.matches('[data-rate-select]')) {
+          engine.setPlaybackRate(Number(el.value));
+        } else if (el.matches('[data-user-toggle]')) {
+          const key = el.dataset.userToggle;
+          prefs.setUser({ [key]: el.checked });
+          if (key === 'eqEnabled') {
+            rootEl.querySelector('#settings-eq-grid')?.classList.toggle('is-disabled', !el.checked);
+          }
+        } else if (el.matches('[data-user-select]')) {
+          prefs.setUser({ [el.dataset.userSelect]: el.value });
+        } else if (el.matches('[data-device-toggle]')) {
+          prefs.setDevice({ [el.dataset.deviceToggle]: el.checked });
+        } else if (el.matches('[data-device-select]')) {
+          prefs.setDevice({ [el.dataset.deviceSelect]: el.value });
+        } else if (el.id === 'settings-sink-select') {
+          const label = el.options[el.selectedIndex]?.text || 'System Default';
+          engine.setOutputDevice(el.value, label);
+          toast(`Audio output switched to ${label}.`);
+        }
+      });
+
+      rootEl?.addEventListener('input', ev => {
+        const el = ev.target;
+        if (el.matches('[data-user-range]')) {
+          const key = el.dataset.userRange;
+          const val = Number(el.value);
+          const min = Number(el.min);
+          const max = Number(el.max);
+          el.style.setProperty('--range-pct', `${((val - min) / (max - min)) * 100}%`);
+          prefs.setUser({ [key]: val });
+          const out = rootEl.querySelector(`[data-val-for="${key}"]`);
+          if (out) {
+            if (key === 'crossfadeSec') out.textContent = val > 0 ? `${val}s` : 'Off';
+            else if (key === 'balance') {
+              out.textContent = Math.abs(val) < 0.02 ? 'Center' : `${val > 0 ? 'R' : 'L'} ${Math.round(Math.abs(val) * 100)}%`;
+              const resetBtn = rootEl.querySelector('[data-reset-balance]');
+              if (resetBtn) resetBtn.disabled = Math.abs(val) < 0.02;
             }
-          });
-
-          body.addEventListener('input', ev => {
-            const el = ev.target;
-            if (el.matches('[data-user-range]')) {
-              const key = el.dataset.userRange;
-              const val = Number(el.value);
-              const min = Number(el.min);
-              const max = Number(el.max);
-              el.style.setProperty('--range-pct', `${((val - min) / (max - min)) * 100}%`);
-              prefs.setUser({ [key]: val });
-              const out = body.querySelector(`[data-val-for="${key}"]`);
-              if (out) {
-                if (key === 'crossfadeSec') out.textContent = val > 0 ? `${val}s` : 'Off';
-                else if (key === 'balance') {
-                  out.textContent = Math.abs(val) < 0.02 ? 'Center' : `${val > 0 ? 'R' : 'L'} ${Math.round(Math.abs(val) * 100)}%`;
-                  const resetBtn = body.querySelector('[data-reset-balance]');
-                  if (resetBtn) resetBtn.disabled = Math.abs(val) < 0.02;
-                }
-                else out.textContent = `${val > 0 ? '+' : ''}${val} dB`;
-              }
-            } else if (el.matches('[data-eq-band]')) {
-              const idx = Number(el.dataset.eqBand);
-              const val = Number(el.value);
-              const bands = prefs.getUser().eqBands.slice();
-              bands[idx] = val;
-              prefs.setUser({ eqEnabled: true, eqPreset: 'Custom', eqBands: bands });
-              const out = body.querySelector(`[data-eq-val="${idx}"]`);
-              if (out) out.textContent = val > 0 ? `+${val}` : String(val);
-              body.querySelector('#settings-eq-grid')?.classList.remove('is-disabled');
-              const eqToggle = body.querySelector('[data-user-toggle="eqEnabled"]');
-              if (eqToggle) eqToggle.checked = true;
-              body.querySelectorAll('[data-eq-preset]').forEach(b => b.classList.remove('active'));
-            }
-          });
-        }, { wide: true });
-      }
-
-      mountSettings();
+            else out.textContent = `${val > 0 ? '+' : ''}${val} dB`;
+          }
+        } else if (el.matches('[data-eq-band]')) {
+          const idx = Number(el.dataset.eqBand);
+          const val = Number(el.value);
+          const bands = prefs.getUser().eqBands.slice();
+          bands[idx] = val;
+          prefs.setUser({ eqEnabled: true, eqPreset: 'Custom', eqBands: bands });
+          const out = rootEl.querySelector(`[data-eq-val="${idx}"]`);
+          if (out) out.textContent = val > 0 ? `+${val}` : String(val);
+          rootEl.querySelector('#settings-eq-grid')?.classList.remove('is-disabled');
+          const eqToggle = rootEl.querySelector('[data-user-toggle="eqEnabled"]');
+          if (eqToggle) eqToggle.checked = true;
+          rootEl.querySelectorAll('[data-eq-preset]').forEach(b => b.classList.remove('active'));
+        }
+      });
     }
 
     function openMobileMoreModal() {
@@ -3750,6 +4003,7 @@
           <button type="button" class="modal-option" data-mob-action="queue"><span>Up next queue</span><span>${qCount}</span></button>
           <button type="button" class="modal-option" data-mob-action="signal"><span>Signal Path &amp; Quality</span><span>${esc(qLabel)}</span></button>
           <button type="button" class="modal-option" data-mob-action="settings"><span>Settings &amp; Equalizer</span><span>Audio &amp; Theme</span></button>
+          <button type="button" class="modal-option" data-mob-action="apps"><span>Get Octo apps</span><span>Desktop &amp; Android</span></button>
           <button type="button" class="modal-option" data-mob-action="shuffle"><span>Shuffle library</span><span>50 tracks</span></button>
           ${isAdmin ? '<a class="modal-option" href="/admin" style="text-decoration:none"><span>Admin Dashboard</span><span>Server</span></a>' : ''}
           <button type="button" class="modal-option" data-mob-action="signout" style="color:#fecaca"><span>Sign out</span><span>Account</span></button>
@@ -3763,6 +4017,7 @@
           else if (act === 'queue') toggleQueueDrawer(true);
           else if (act === 'signal') openSignalPathModal();
           else if (act === 'settings') openSettingsModal('playback');
+          else if (act === 'apps') openSettingsModal('apps');
           else if (act === 'shuffle') triggerQuickShuffle();
           else if (act === 'signout') signOutUser();
         });
@@ -3830,6 +4085,9 @@
       if (capabilities) capabilities.reset();
       ui.userProfile = null;
       ui.profilePromise = null;
+      lastLiveSig = 'idle';
+      publishLiveState(null, window.localStorage, liveChannel);
+      updateDynamicFavicon(doc, '', faviconState);
       engine.clearQueue();
       client.signOut();
       showAuthScreen();
@@ -4002,8 +4260,10 @@
       if (!$('account-menu')?.hidden) setAccountMenuOpen(false);
     });
 
+    $('btn-topbar-settings')?.addEventListener('click', () => openSettingsModal('playback'));
     $('btn-open-settings')?.addEventListener('click', () => openSettingsModal('playback'));
-    $('btn-open-shortcuts')?.addEventListener('click', () => openShortcutsModal());
+    $('btn-open-apps')?.addEventListener('click', () => openSettingsModal('apps'));
+    $('btn-open-shortcuts')?.addEventListener('click', () => openSettingsModal('shortcuts'));
     $('btn-sign-out')?.addEventListener('click', signOutUser);
     $('btn-mobile-more')?.addEventListener('click', openMobileMoreModal);
 
@@ -4616,7 +4876,7 @@
         $('global-search')?.focus();
       } else if (ev.key === '?') {
         ev.preventDefault();
-        openShortcutsModal();
+        openSettingsModal('shortcuts');
       } else if (ev.key === ',') {
         ev.preventDefault();
         openSettingsModal('playback');
@@ -4680,6 +4940,8 @@
   }
 
   root.OctoWebPlayer = {
+    LIVE_STATE_KEY,
+    OCTO_APP_URLS,
     fmtTime,
     fmtTotalDuration,
     fmtCompactDuration,
@@ -4691,6 +4953,8 @@
     isSubsonicAuthError,
     parseRouteHash,
     artLightFromPixels,
+    publishLiveState,
+    updateDynamicFavicon,
     boot,
   };
 

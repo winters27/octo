@@ -8318,19 +8318,41 @@ function normalizeAddress(raw) {
   return /^https?:\/\//i.test(v) ? v : `https://${v}`;
 }
 
-function bindCopy(buttonId, getAddress) {
+const OCTO_FDROID_REPO_URL = 'https://winters27.github.io/octo/fdroid/repo?fingerprint=9DA5F294A0CB806FF4DD9F0F333F06D77173229800B45325CB13E31E41B671B3';
+
+function copyPlainText(text) {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    return navigator.clipboard.writeText(text);
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  const ok = document.execCommand('copy');
+  ta.remove();
+  return ok ? Promise.resolve() : Promise.reject(new Error('copy_failed'));
+}
+
+function bindCopy(buttonId, getAddress, opts = {}) {
   document.getElementById(buttonId)?.addEventListener('click', async () => {
     const addr = getAddress();
     if (!addr) return;
     try {
-      await navigator.clipboard.writeText(addr);
+      await copyPlainText(addr);
       const button = document.getElementById(buttonId);
       const label = button?.querySelector('span');
+      const fallbackText = opts.defaultLabel || 'Copy';
       if (label) {
         label.textContent = 'Copied';
-        setTimeout(() => { label.textContent = 'Copy'; }, 1600);
+        setTimeout(() => { label.textContent = fallbackText; }, 1600);
       }
-    } catch { /* clipboard blocked; user can select manually */ }
+      if (opts.copiedToast) toast(opts.copiedToast, 'ok');
+    } catch {
+      if (opts.copiedToast) toast('Copy blocked by browser', 'error');
+    }
   });
 }
 
@@ -8363,6 +8385,10 @@ bindCopy('copy-octo-address', localOctoAddress);
 bindCopy('copy-lidarr-webhook-address', lidarrWebhookAddress);
 bindCopy('copy-octo-public-address',
   () => normalizeAddress(currentSettings?.Server?.PublicUrl));
+bindCopy('copy-fdroid-repo', () => OCTO_FDROID_REPO_URL, {
+  defaultLabel: 'Copy repo',
+  copiedToast: 'F-Droid repo link copied',
+});
 renderOctoAddresses();
 
 // ────────────────────────────────────────────────────────────────
