@@ -1145,3 +1145,59 @@ test('buffering clears on pause, clearQueue, removeAt empty, and signOut; showSe
   assert.match(appSrc, /renderQueueList\(queuePanel,\s*engine\.getSnapshot\(\),\s*true\)/);
   assert.match(appSrc, /renderQueueList\(\$\('imm-queue-panel'\),\s*engine\.getSnapshot\(\),\s*true\)/);
 });
+
+test('undecorated play/heart/back controls, Firefox-proof overlay keyframes, sliding nav thumb, and dashboard shortcut', () => {
+  const immCloseTag = indexHtml.match(/<button[^>]*id="imm-close"[^>]*>/)?.[0] || '';
+  const immHeartTag = indexHtml.match(/<button[^>]*id="imm-heart"[^>]*>/)?.[0] || '';
+  const immPlayTag = indexHtml.match(/<button[^>]*id="imm-play"[^>]*>/)?.[0] || '';
+  assert.ok(immCloseTag && immHeartTag && immPlayTag);
+  for (const tag of [immCloseTag, immHeartTag, immPlayTag]) {
+    assert.doesNotMatch(tag, /\b(glaze|frosted|lit)\b/);
+  }
+  assert.match(immCloseTag, /class="icon-btn"/);
+  assert.match(immHeartTag, /class="icon-btn"/);
+  assert.match(immPlayTag, /class="play-pill play-pill-lg"/);
+
+  assert.match(playerCss, /\.play-pill\s*\{[^}]*background-color:\s*transparent;[^}]*box-shadow:\s*none/);
+  assert.doesNotMatch(playerCss, /\.play-pill-lg\.glaze\b/);
+  assert.match(playerCss, /\.play-pill-lg\s*\{[^}]*width:\s*60px;[^}]*height:\s*60px;[^}]*background-color:\s*transparent;[^}]*box-shadow:\s*none/);
+  assert.match(playerCss, /\.imm-head #imm-heart\s*\{[^}]*background:\s*transparent;[^}]*box-shadow:\s*none/);
+  assert.match(playerCss, /\.imm-top #imm-close\s*\{[^}]*background:\s*transparent;[^}]*box-shadow:\s*none/);
+
+  for (const kf of [
+    'immOverlayIn',
+    'immOverlayOut',
+    'immArtEnter',
+    'backdropIn',
+    'backdropOut',
+    'drawerSlideIn',
+    'drawerSlideOut',
+    'drawerSheetIn',
+    'drawerSheetOut',
+    'modalCardIn',
+    'modalCardOut',
+    'menuOut',
+    'nudgeLeft',
+    'nudgeRight',
+  ]) {
+    assert.match(playerCss, new RegExp(`@keyframes ${kf}\\s*\\{`), `missing @keyframes ${kf}`);
+  }
+  assert.match(appSrc, /el\.addEventListener\('animationend',\s*onEnd\)/);
+  assert.match(appSrc, /el\.removeEventListener\('animationend',\s*entry\.onEnd\)/);
+  assert.match(appSrc, /closeOverlay\(menu,\s*160\)/);
+  assert.match(appSrc, /function syncSlidingThumb\(/);
+  assert.match(appSrc, /function triggerNudge\(/);
+
+  assert.match(indexHtml, /<nav class="nav-list glaze frosted">\s*<span class="nav-pill-thumb" id="nav-pill-thumb" aria-hidden="true"><\/span>/);
+  assert.match(indexHtml, /id="queue-tabs-thumb"/);
+  assert.match(indexHtml, /id="imm-tabs-thumb"/);
+  assert.match(playerCss, /\.nav-pill-thumb\s*\{/);
+  assert.match(playerCss, /\.nav-list\.has-thumb\s+\.nav-item\.active\s*\{[^}]*background:\s*transparent/);
+
+  assert.match(indexHtml, /<a class="btn btn-round" id="btn-topbar-admin" href="\/admin" aria-label="Server dashboard" title="Server dashboard" hidden>/);
+  assert.match(indexHtml, /id="sidebar-admin-link" href="\/admin" role="menuitem">[\s\S]*?<span>Server dashboard<\/span>/);
+  assert.doesNotMatch(indexHtml, /<span>Server admin<\/span>/);
+  assert.match(appSrc, /const topbarAdmin = \$\('btn-topbar-admin'\);\s*if \(topbarAdmin\) topbarAdmin\.hidden = prof\.adminRole === false;/);
+  assert.match(appSrc, /\/admin#migration/);
+  assert.doesNotMatch(appSrc, /\/admin#subsonic\/move-to-octo-hub/);
+});

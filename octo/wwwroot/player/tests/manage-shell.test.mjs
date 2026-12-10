@@ -823,12 +823,13 @@ test('inspector .m-field > select preserves custom chevron and shrinks inside ha
 test('external-server Move to Octo upgrade promo wires home and library slots, dismissal key, deep link, and all themes', () => {
   assert.match(appSrc, /octo-upgrade-slot/);
   assert.match(appSrc, /octo\.player\.dismissMoveToOcto/);
-  assert.match(appSrc, /\/admin#subsonic\/move-to-octo-hub/);
+  assert.match(appSrc, /\/admin#migration/);
+  assert.doesNotMatch(appSrc, /\/admin#subsonic\/move-to-octo-hub/);
   assert.match(appFunction('showHome'), /id="octo-upgrade-slot" data-upgrade-variant="home"/);
   assert.match(appFunction('showSongs'), /id="octo-upgrade-slot" data-upgrade-variant="compact"/);
   assert.match(appFunction('showAlbums'), /id="octo-upgrade-slot" data-upgrade-variant="compact"/);
   assert.match(appFunction('showArtists'), /id="octo-upgrade-slot" data-upgrade-variant="compact"/);
-  assert.match(appFunction('manageTakesRoute'), /\/admin#subsonic\/move-to-octo-hub/);
+  assert.match(appFunction('manageTakesRoute'), /\/admin#migration/);
 
   assert.match(playerCss, /\.octo-upgrade-card\s*\{/);
   assert.match(playerCss, /\.octo-upgrade-strip\s*\{/);
@@ -858,7 +859,7 @@ test('external-server Move to Octo upgrade promo wires home and library slots, d
   syncUpgradePromo();
   assert.equal(slot.hidden, false);
   assert.match(slot.innerHTML, /Unlock full library control in Octo/);
-  assert.match(slot.innerHTML, /\/admin#subsonic\/move-to-octo-hub/);
+  assert.match(slot.innerHTML, /\/admin#migration/);
 
   slot.dataset.upgradeVariant = 'compact';
   syncUpgradePromo();
@@ -1259,4 +1260,122 @@ test('SWR view cache serves Home immediately across Home -> Settings -> Home, re
   assert.equal(viewCache.playlists, null);
   assert.equal(viewCache.favorites, null);
   assert.equal(signedIn, false);
+});
+
+test('closeOverlay finishes on animationend, syncSlidingThumb tracks active nav item, and topbar admin button respects adminRole and signOut', async () => {
+  const listeners = new Map();
+  const overlay = fakeEl('div');
+  overlay.id = 'immersive-view';
+  overlay.hidden = false;
+  overlay.offsetWidth = 100;
+  overlay.addEventListener = (type, fn) => {
+    if (!listeners.has(type)) listeners.set(type, new Set());
+    listeners.get(type).add(fn);
+  };
+  overlay.removeEventListener = (type, fn) => {
+    listeners.get(type)?.delete(fn);
+  };
+  const emitOverlay = (type, target) => {
+    for (const fn of [...(listeners.get(type) || [])]) fn({ target });
+  };
+
+  let motion = 'full';
+  const ui = { overlayTimers: new Map(), userProfile: null, profilePromise: null };
+  const adminLink = { hidden: false };
+  const topbarAdmin = { hidden: true };
+  const roleEl = { textContent: '' };
+  const immShare = { hidden: false };
+  const els = new Map([
+    ['sidebar-admin-link', adminLink],
+    ['btn-topbar-admin', topbarAdmin],
+    ['sidebar-role', roleEl],
+    ['imm-share', immShare],
+  ]);
+  let profileReply = { adminRole: true, shareRole: true };
+  const scope = {
+    ui,
+    doc: { documentElement: { dataset: { get motion() { return motion; } } } },
+    window: { matchMedia: () => ({ matches: false }), localStorage: null },
+    setTimeout,
+    clearTimeout,
+    $: id => els.get(id) || null,
+    prefs: { setActiveUser() {} },
+    manage: null,
+    capabilities: { reset() {} },
+    lastLiveSig: '',
+    liveChannel: null,
+    faviconState: { lastUrl: null, seq: 0 },
+    publishLiveState: () => {},
+    updateDynamicFavicon: () => {},
+    syncBufferingVisual: () => {},
+    syncUpgradePromo: () => {},
+    showAuthScreen: () => {},
+    engine: { clearQueue() {} },
+    client: {
+      getSession: () => ({ username: 'brandon' }),
+      getUser: async () => profileReply,
+      signOut: () => {},
+    },
+  };
+  const { closeOverlay, syncSlidingThumb, hydrateUserProfile, signOutUser } = runApp(
+    ['prefersReducedMotion', 'clearOverlayTimer', 'closeOverlay', 'syncSlidingThumb', 'hydrateUserProfile', 'signOutUser'],
+    scope,
+  );
+
+  let closed = 0;
+  closeOverlay(overlay, 230, () => { closed += 1; });
+  assert.equal(overlay.classList.contains('is-closing'), true);
+  assert.equal(listeners.get('animationend')?.size, 1);
+  assert.equal(listeners.get('transitionend')?.size, 1);
+  emitOverlay('animationend', {});
+  assert.equal(closed, 0);
+  assert.equal(overlay.hidden, false);
+  emitOverlay('animationend', overlay);
+  assert.equal(closed, 1);
+  assert.equal(overlay.hidden, true);
+  assert.equal(overlay.classList.contains('is-closing'), false);
+  assert.equal(listeners.get('animationend')?.size, 0);
+  assert.equal(listeners.get('transitionend')?.size, 0);
+
+  let activeItem = { offsetLeft: 96, offsetWidth: 84 };
+  const nav = fakeEl('nav');
+  nav.querySelector = () => activeItem;
+  const thumb = fakeEl('span');
+  thumb.offsetWidth = 84;
+
+  syncSlidingThumb(nav, thumb, '.nav-item.active', false);
+  assert.equal(nav.classList.contains('has-thumb'), true);
+  assert.equal(thumb.style.opacity, '1');
+  assert.equal(thumb.style.width, '84px');
+  assert.equal(thumb.style.transform, 'translateX(96px)');
+
+  activeItem = { offsetLeft: 184, offsetWidth: 102 };
+  syncSlidingThumb(nav, thumb, '.nav-item.active', false);
+  assert.equal(thumb.style.width, '102px');
+  assert.equal(thumb.style.transform, 'translateX(184px)');
+
+  activeItem = null;
+  syncSlidingThumb(nav, thumb, '.nav-item.active', false);
+  assert.equal(thumb.style.opacity, '0');
+
+  motion = 'reduced';
+  activeItem = { offsetLeft: 5, offsetWidth: 80 };
+  syncSlidingThumb(nav, thumb, '.nav-item.active', false);
+  assert.equal(nav.classList.contains('has-thumb'), false);
+  assert.equal(thumb.style.opacity, '0');
+
+  await hydrateUserProfile();
+  assert.equal(adminLink.hidden, false);
+  assert.equal(topbarAdmin.hidden, false);
+
+  profileReply = { adminRole: false, shareRole: false };
+  await hydrateUserProfile();
+  assert.equal(adminLink.hidden, true);
+  assert.equal(topbarAdmin.hidden, true);
+
+  profileReply = { adminRole: true, shareRole: true };
+  await hydrateUserProfile();
+  assert.equal(topbarAdmin.hidden, false);
+  signOutUser();
+  assert.equal(topbarAdmin.hidden, true);
 });

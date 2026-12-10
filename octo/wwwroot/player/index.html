@@ -128,6 +128,7 @@
     <header class="topbar">
       <aside class="sidebar" aria-label="Library navigation">
         <nav class="nav-list glaze frosted">
+          <span class="nav-pill-thumb" id="nav-pill-thumb" aria-hidden="true"></span>
           <button type="button" class="nav-item active" data-view="home">
             <svg class="ic" aria-hidden="true"><use href="#pi-home"/></svg>
             <span>Home</span>
@@ -184,6 +185,10 @@
             <svg class="ic" aria-hidden="true"><use href="#pi-gear"/></svg>
             <span class="sr-only">Settings</span>
           </button>
+          <a class="btn btn-round" id="btn-topbar-admin" href="/admin" aria-label="Server dashboard" title="Server dashboard" hidden>
+            <svg class="ic" aria-hidden="true"><use href="#pi-sliders"/></svg>
+            <span class="sr-only">Server dashboard</span>
+          </a>
           <button type="button" class="icon-btn" id="btn-mobile-more" aria-label="Library menu and settings" title="Menu" hidden>
             <svg class="ic" aria-hidden="true"><use href="#pi-dots"/></svg>
           </button>
@@ -235,7 +240,7 @@
       </button>
       <a class="menu-item foot-link" id="sidebar-admin-link" href="/admin" role="menuitem">
         <svg class="ic" aria-hidden="true"><use href="#pi-sliders"/></svg>
-        <span>Server admin</span>
+        <span>Server dashboard</span>
       </a>
     </div>
     <div class="menu-sep" role="separator"></div>
@@ -383,6 +388,7 @@
         </div>
       </header>
       <div class="queue-tabs" role="tablist" aria-label="Queue view">
+        <span class="tab-pill-thumb" id="queue-tabs-thumb" aria-hidden="true"></span>
         <button type="button" class="queue-tab active" data-queue-tab="upnext" role="tab" aria-selected="true">Up Next</button>
         <button type="button" class="queue-tab" data-queue-tab="history" role="tab" aria-selected="false">History</button>
       </div>
@@ -406,11 +412,12 @@
     <div class="imm-bg-glow" aria-hidden="true"></div>
     <header class="imm-top">
       <span class="imm-grabber" aria-hidden="true"></span>
-      <button type="button" class="icon-btn glaze" id="imm-close" aria-label="Back" title="Back (Esc)">
+      <button type="button" class="icon-btn" id="imm-close" aria-label="Back" title="Back (Esc)">
         <svg class="ic" aria-hidden="true"><use href="#pi-back"/></svg>
       </button>
       <button type="button" class="imm-quality-badge glaze" id="imm-codec-badge" hidden title="Inspect audio signal path (I)"></button>
       <div class="imm-tabs glaze frosted" role="tablist">
+        <span class="tab-pill-thumb" id="imm-tabs-thumb" aria-hidden="true"></span>
         <button type="button" class="imm-tab active" data-imm-tab="lyrics" role="tab" aria-selected="true">Lyrics</button>
         <button type="button" class="imm-tab" data-imm-tab="queue" role="tab" aria-selected="false">Up Next</button>
       </div>
@@ -426,7 +433,7 @@
             <h2 class="imm-title" id="imm-title">Nothing playing</h2>
             <p class="imm-artist" id="imm-artist"></p>
           </div>
-          <button type="button" class="icon-btn glaze" id="imm-heart" aria-label="Love track" aria-pressed="false">
+          <button type="button" class="icon-btn" id="imm-heart" aria-label="Love track" aria-pressed="false">
             <svg class="ic" aria-hidden="true"><use href="#pi-heart"/></svg>
           </button>
         </div>
@@ -443,7 +450,7 @@
         <div class="imm-transport">
           <button type="button" class="icon-btn" id="imm-shuffle" aria-label="Shuffle" aria-pressed="false"><svg class="ic"><use href="#pi-shuffle"/></svg></button>
           <button type="button" class="icon-btn" id="imm-prev" aria-label="Previous"><svg class="ic"><use href="#pi-prev"/></svg></button>
-          <button type="button" class="play-pill play-pill-lg glaze frosted lit" id="imm-play" data-icon="pi-play" data-playing="false" aria-label="Play">
+          <button type="button" class="play-pill play-pill-lg" id="imm-play" data-icon="pi-play" data-playing="false" aria-label="Play">
             <span class="play-icon-stack" aria-hidden="true">
               <svg class="ic ic-play"><use href="#pi-play"/></svg>
               <svg class="ic ic-pause"><use href="#pi-pause"/></svg>

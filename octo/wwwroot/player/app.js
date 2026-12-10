@@ -592,6 +592,7 @@
       if (!entry) return;
       clearTimeout(entry.timer);
       if (entry.onEnd && typeof el.removeEventListener === 'function') {
+        el.removeEventListener('animationend', entry.onEnd);
         el.removeEventListener('transitionend', entry.onEnd);
       }
       ui.overlayTimers.delete(key);
@@ -599,13 +600,15 @@
 
     function openOverlay(el) {
       if (!el) return;
+      const alreadyOpen = !el.hidden && el.classList.contains('is-open') && !el.classList.contains('is-closing');
       clearOverlayTimer(el);
       el.classList.remove('is-closing');
       el.hidden = false;
-      if (prefersReducedMotion()) {
+      if (prefersReducedMotion() || alreadyOpen) {
         el.classList.add('is-open');
         return;
       }
+      el.classList.remove('is-open');
       void el.offsetWidth;
       el.classList.add('is-open');
     }
@@ -643,9 +646,10 @@
         finish();
       };
       if (typeof el.addEventListener === 'function') {
+        el.addEventListener('animationend', onEnd);
         el.addEventListener('transitionend', onEnd);
       }
-      const timer = setTimeout(finish, durationMs + 50);
+      const timer = setTimeout(finish, durationMs + 60);
       ui.overlayTimers.set(el.id || el, { timer, onEnd });
     }
 
@@ -664,6 +668,19 @@
       stage.addEventListener('animationend', onEnd);
     }
 
+    function animatePanelIn(panelEl) {
+      if (!panelEl || prefersReducedMotion()) return;
+      panelEl.classList.remove('is-panel-in');
+      void panelEl.offsetWidth;
+      panelEl.classList.add('is-panel-in');
+      const onEnd = ev => {
+        if (ev && ev.target !== panelEl) return;
+        panelEl.classList.remove('is-panel-in');
+        panelEl.removeEventListener('animationend', onEnd);
+      };
+      panelEl.addEventListener('animationend', onEnd);
+    }
+
     function triggerPop(el) {
       if (!el || prefersReducedMotion()) return;
       el.classList.remove('is-popping');
@@ -674,6 +691,66 @@
         el.removeEventListener('animationend', onEnd);
       };
       el.addEventListener('animationend', onEnd);
+    }
+
+    function triggerNudge(el, dir) {
+      if (!el || prefersReducedMotion()) return;
+      const cls = dir === 'left' ? 'is-nudging-left' : 'is-nudging-right';
+      el.classList.remove('is-nudging-left', 'is-nudging-right');
+      void el.offsetWidth;
+      el.classList.add(cls);
+      const onEnd = () => {
+        el.classList.remove(cls);
+        el.removeEventListener('animationend', onEnd);
+      };
+      el.addEventListener('animationend', onEnd);
+    }
+
+    function syncSlidingThumb(container, thumbEl, activeSelector, instant = false) {
+      if (!container || !thumbEl) return;
+      if (prefersReducedMotion()) {
+        container.classList.remove('has-thumb');
+        thumbEl.style.opacity = '0';
+        return;
+      }
+      const active = container.querySelector(activeSelector);
+      if (!active) {
+        thumbEl.style.opacity = '0';
+        return;
+      }
+      const width = active.offsetWidth || 0;
+      if (width <= 0) {
+        container.classList.remove('has-thumb');
+        thumbEl.style.opacity = '0';
+        return;
+      }
+      const left = active.offsetLeft || 0;
+      const wasVisible = thumbEl.style.opacity === '1' && container.classList.contains('has-thumb');
+      if (instant || !wasVisible) {
+        const prevTransition = thumbEl.style.transition;
+        thumbEl.style.transition = 'none';
+        thumbEl.style.width = `${width}px`;
+        thumbEl.style.transform = `translateX(${left}px)`;
+        void thumbEl.offsetWidth;
+        thumbEl.style.transition = prevTransition || '';
+      } else {
+        thumbEl.style.width = `${width}px`;
+        thumbEl.style.transform = `translateX(${left}px)`;
+      }
+      container.classList.add('has-thumb');
+      thumbEl.style.opacity = '1';
+    }
+
+    function syncNavThumb(instant = false) {
+      syncSlidingThumb(doc.querySelector('.nav-list'), $('nav-pill-thumb'), '.nav-item.active', instant);
+    }
+
+    function syncImmTabThumb(instant = false) {
+      syncSlidingThumb(doc.querySelector('.imm-tabs'), $('imm-tabs-thumb'), '.imm-tab.active', instant);
+    }
+
+    function syncQueueTabThumb(instant = false) {
+      syncSlidingThumb(doc.querySelector('.queue-tabs'), $('queue-tabs-thumb'), '.queue-tab.active', instant);
     }
 
     function setBufferingState(active) {
@@ -754,6 +831,9 @@
           resolvedTheme === 'daylight' ? '#f5f3ef' : (resolvedTheme === 'oled' ? '#000000' : '#0c0c0d'),
         );
       }
+      syncNavThumb(true);
+      syncImmTabThumb(true);
+      syncQueueTabThumb(true);
     }
 
     applyAppearancePrefs();
@@ -1681,6 +1761,7 @@
           btn.classList.remove('active');
           btn.removeAttribute('aria-current');
         });
+        syncNavThumb();
         return;
       }
       const topLevel = ['home', ...LIBRARY_VIEWS, 'favorites', 'explore'].includes(viewName)
@@ -1692,6 +1773,7 @@
         if (on) btn.setAttribute('aria-current', 'page');
         else btn.removeAttribute('aria-current');
       });
+      syncNavThumb();
     }
 
     // Library's tabs. With an Octo server Songs leads. Wanted joins for everyone signed in once
@@ -1771,7 +1853,7 @@
               </div>
             </div>
             <div class="octo-upgrade-strip-right">
-              <a class="btn btn-primary octo-upgrade-strip-cta" href="/admin#subsonic/move-to-octo-hub">Move to Octo</a>
+              <a class="btn btn-primary octo-upgrade-strip-cta" href="/admin#migration">Move to Octo</a>
               <button type="button" class="octo-upgrade-dismiss is-inline" data-dismiss-upgrade aria-label="Dismiss Move to Octo banner" title="Dismiss">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
               </button>
@@ -1815,7 +1897,7 @@
             </div>
           </div>
           <div class="octo-upgrade-actions">
-            <a class="btn btn-primary octo-upgrade-cta" href="/admin#subsonic/move-to-octo-hub">
+            <a class="btn btn-primary octo-upgrade-cta" href="/admin#migration">
               <span>Move to Octo</span>
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
             </a>
@@ -1905,7 +1987,7 @@
           ? `${core.WORDS.navidromeLine} Switch to Octo's built-in server to edit tags and artwork, run Needs attention, and build live smart playlists.`
           : core.WORDS.navidromeLine;
         const action = canAdmin
-          ? '<a class="btn btn-primary" href="/admin#subsonic/move-to-octo-hub">Move to Octo</a>'
+          ? '<a class="btn btn-primary" href="/admin#migration">Move to Octo</a>'
           : '';
         showToolsCard(route, updateHash, 'Library tools', body, action);
         return true;
@@ -4633,6 +4715,7 @@
           });
           pushHash(`#/settings/${activeTab}`);
           pane.innerHTML = renderTabContent(activeTab);
+          animatePanelIn(pane);
           if (activeTab === 'playback') hydrateOutputDevices(pane);
           return;
         }
@@ -4872,6 +4955,8 @@
       if (capabilities) capabilities.reset();
       ui.userProfile = null;
       ui.profilePromise = null;
+      const topbarAdmin = $('btn-topbar-admin');
+      if (topbarAdmin) topbarAdmin.hidden = true;
       lastLiveSig = 'idle';
       publishLiveState(null, window.localStorage, liveChannel);
       updateDynamicFavicon(doc, '', faviconState);
@@ -4906,6 +4991,11 @@
       const roleEl = $('sidebar-role');
       if (roleEl) roleEl.textContent = 'Listener';
       renderPlayerChrome(engine.getSnapshot());
+      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        window.requestAnimationFrame(() => syncNavThumb(true));
+      } else {
+        syncNavThumb(true);
+      }
     }
 
     // Resolves to the signed-in profile, or null when it couldn't be read within 10 seconds
@@ -4919,6 +5009,8 @@
       ui.userProfile = prof;
       const adminLink = $('sidebar-admin-link');
       if (adminLink) adminLink.hidden = prof.adminRole === false;
+      const topbarAdmin = $('btn-topbar-admin');
+      if (topbarAdmin) topbarAdmin.hidden = prof.adminRole === false;
       const roleEl = $('sidebar-role');
       if (roleEl) roleEl.textContent = prof.adminRole === false ? 'Listener' : 'Owner';
       const immShare = $('imm-share');
@@ -5006,7 +5098,6 @@
       const menu = $('account-menu');
       const trigger = $('sidebar-account');
       if (!menu || !trigger) return;
-      menu.hidden = !open;
       trigger.setAttribute('aria-expanded', String(open));
       if (open) {
         const nameEl = $('account-menu-name');
@@ -5015,6 +5106,7 @@
         if (roleEl) roleEl.textContent = $('sidebar-role')?.textContent || 'Listener';
         const avEl = $('account-menu-avatar');
         if (avEl) avEl.textContent = $('sidebar-avatar')?.textContent || '';
+        openOverlay(menu);
         const r = trigger.getBoundingClientRect();
         menu.style.left = '';
         menu.style.bottom = '';
@@ -5023,11 +5115,13 @@
         menu.style.right = `${Math.max(8, Math.round(window.innerWidth - r.right))}px`;
         const first = menu.querySelector('.menu-item:not([hidden])');
         if (first) first.focus();
+      } else {
+        closeOverlay(menu, 160);
       }
     }
     $('sidebar-account')?.addEventListener('click', ev => {
       ev.stopPropagation();
-      setAccountMenuOpen($('account-menu').hidden);
+      setAccountMenuOpen(!isOverlayActive($('account-menu')));
     });
     $('account-menu')?.addEventListener('click', ev => {
       if (ev.target.closest('.menu-item')) setAccountMenuOpen(false);
@@ -5042,10 +5136,13 @@
     });
     doc.addEventListener('click', ev => {
       const menu = $('account-menu');
-      if (menu && !menu.hidden && !menu.contains(ev.target)) setAccountMenuOpen(false);
+      if (menu && isOverlayActive(menu) && !menu.contains(ev.target)) setAccountMenuOpen(false);
     });
     window.addEventListener('resize', () => {
-      if (!$('account-menu')?.hidden) setAccountMenuOpen(false);
+      if (isOverlayActive($('account-menu'))) setAccountMenuOpen(false);
+      syncNavThumb(true);
+      syncImmTabThumb(true);
+      syncQueueTabThumb(true);
     });
 
     $('btn-topbar-settings')?.addEventListener('click', () => openSettingsModal('playback'));
@@ -5323,8 +5420,8 @@
 
     // Dock controls
     $('dock-play')?.addEventListener('click', () => engine.togglePlay());
-    $('dock-prev')?.addEventListener('click', () => engine.prev());
-    $('dock-next')?.addEventListener('click', () => engine.next());
+    $('dock-prev')?.addEventListener('click', () => { triggerNudge($('dock-prev'), 'left'); engine.prev(); });
+    $('dock-next')?.addEventListener('click', () => { triggerNudge($('dock-next'), 'right'); engine.next(); });
     $('dock-shuffle')?.addEventListener('click', () => engine.toggleShuffle());
     $('dock-repeat')?.addEventListener('click', () => engine.cycleRepeat());
     $('dock-mute')?.addEventListener('click', () => engine.toggleMute());
@@ -5382,6 +5479,7 @@
         doc.body.classList.add('queue-open');
         syncOverlayScrollLock();
         renderQueueList($('queue-drawer-list'), engine.getSnapshot());
+        window.requestAnimationFrame?.(() => syncQueueTabThumb(true));
       } else {
         doc.body.classList.remove('queue-open');
         closeOverlay(bd, 230, syncOverlayScrollLock);
@@ -5408,6 +5506,7 @@
           b.classList.toggle('active', active);
           b.setAttribute('aria-selected', String(active));
         });
+        syncQueueTabThumb();
         renderQueueList($('queue-drawer-list'), engine.getSnapshot());
       });
     });
@@ -5481,6 +5580,7 @@
         b.classList.toggle('active', active);
         b.setAttribute('aria-selected', String(active));
       });
+      syncImmTabThumb();
       const lyricsPanel = $('imm-lyrics-panel');
       const queuePanel = $('imm-queue-panel');
       lyricsPanel.hidden = ui.immPanelHidden || ui.immTab !== 'lyrics';
@@ -5488,17 +5588,7 @@
       if (!ui.immPanelHidden && ui.immTab === 'queue') renderQueueList(queuePanel, engine.getSnapshot(), true);
       if (!ui.immPanelHidden) {
         const activePanel = ui.immTab === 'queue' ? queuePanel : lyricsPanel;
-        if (activePanel && !prefersReducedMotion()) {
-          activePanel.classList.remove('is-panel-in');
-          void activePanel.offsetWidth;
-          activePanel.classList.add('is-panel-in');
-          const onEnd = ev => {
-            if (ev && ev.target !== activePanel) return;
-            activePanel.classList.remove('is-panel-in');
-            activePanel.removeEventListener('animationend', onEnd);
-          };
-          activePanel.addEventListener('animationend', onEnd);
-        }
+        animatePanelIn(activePanel);
       }
       if (view && !view.hidden) window.requestAnimationFrame(() => fitTitles(view));
     }
@@ -5513,7 +5603,10 @@
         ui.lastQueueSig = '';
         renderPlayerChrome(engine.getSnapshot());
         if (ui.immTab === 'queue') renderQueueList($('imm-queue-panel'), engine.getSnapshot(), true);
-        window.requestAnimationFrame(() => fitTitles(view));
+        window.requestAnimationFrame(() => {
+          fitTitles(view);
+          syncImmTabThumb(true);
+        });
         if (!wasOpen) $('imm-close')?.focus();
       } else {
         closeOverlay(view, 230, syncOverlayScrollLock);
@@ -5539,8 +5632,8 @@
     $('dock-expand')?.addEventListener('click', () => setImmersiveOpen(true));
     $('imm-close')?.addEventListener('click', () => setImmersiveOpen(false));
     $('imm-play')?.addEventListener('click', () => engine.togglePlay());
-    $('imm-prev')?.addEventListener('click', () => engine.prev());
-    $('imm-next')?.addEventListener('click', () => engine.next());
+    $('imm-prev')?.addEventListener('click', () => { triggerNudge($('imm-prev'), 'left'); engine.prev(); });
+    $('imm-next')?.addEventListener('click', () => { triggerNudge($('imm-next'), 'right'); engine.next(); });
     $('imm-shuffle')?.addEventListener('click', () => engine.toggleShuffle());
     $('imm-repeat')?.addEventListener('click', () => engine.cycleRepeat());
     $('imm-quality')?.addEventListener('click', () => openSignalPathModal());
@@ -5631,7 +5724,7 @@
       }
 
       if (ev.key === 'Escape') {
-        if (!$('account-menu').hidden) { setAccountMenuOpen(false); $('sidebar-account')?.focus(); return; }
+        if (!$('account-menu').hidden && !$('account-menu').classList.contains('is-closing')) { setAccountMenuOpen(false); $('sidebar-account')?.focus(); return; }
         if (!$('modal-backdrop').hidden && !$('modal-backdrop').classList.contains('is-closing')) closeModal();
         else if (!$('immersive-view').hidden && !$('immersive-view').classList.contains('is-closing')) setImmersiveOpen(false);
         else if (!$('queue-drawer-backdrop').hidden && !$('queue-drawer-backdrop').classList.contains('is-closing')) toggleQueueDrawer(false);
