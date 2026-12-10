@@ -583,3 +583,18 @@ test('paused Undo toast still runs after 10s expiry while Ctrl+Z keeps the expir
   const matches = appSrc.match(/onAction:\s*\(\)\s*=>\s*runUndo\(\{\s*ignoreExpiry:\s*true\s*\}\)/g) || [];
   assert.equal(matches.length, 3);
 });
+
+test('phone selection bar wraps cleanly when .m-bar-all or non-empty status is present', () => {
+  assert.match(manageCss, /\.slab\s*>\s*\.m-bar:has\([^)]*\.m-bar-status:not\(:empty\)[^)]*\.m-bar-all[^)]*\)\s*\{[^}]*flex-wrap:\s*wrap/);
+  assert.match(manageCss, /\.slab\s*>\s*\.m-bar\s+\.m-bar-all\s*\{[^}]*flex-basis:\s*100%/);
+});
+
+test('inspector .m-field > select preserves custom chevron and shrinks inside half-columns', () => {
+  const blocks = [...manageCss.matchAll(/([^{}]*\.m-field\s*>\s*select[^{}]*)\{([^}]*)\}/g)];
+  assert.ok(blocks.length >= 1);
+  for (const [, , body] of blocks) {
+    assert.doesNotMatch(body, /(?:^|[;\s])background\s*:/);
+  }
+  assert.ok(blocks.some(([, , body]) => /min-width:\s*0\b/.test(body)));
+  assert.ok(blocks.some(([, , body]) => /padding:\s*0\s+32px\s+0\s+12px/.test(body)));
+});
