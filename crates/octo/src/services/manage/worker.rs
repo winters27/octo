@@ -416,9 +416,6 @@ impl RunEngine {
             Ok(checked) => checked,
             Err(end) => {
                 self.end_item(pk, end).await;
-                if item.role == role::POOL {
-                    self.fail_copies(pk).await;
-                }
                 return Step::Worked;
             }
         };
@@ -694,9 +691,7 @@ impl RunEngine {
         let now = self.clock.now_ms();
         let ends = vec![(pk, end)];
         let recording = ends.clone();
-        let ended = self
-            .write(move |conn| close_items(conn, &recording, now))
-            .await;
+        let ended = self.write(move |conn| close_items(conn, &recording, now)).await;
         if let Err(error) = ended {
             tracing::warn!("Octo could not record edit item {pk}: {}", error.message);
             self.unrecorded.lock().extend(ends);

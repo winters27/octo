@@ -1221,6 +1221,37 @@ async fn a_failed_pool_file_leaves_every_copy_as_it_is() {
 }
 
 #[tokio::test]
+async fn a_pool_file_whose_write_fails_fails_its_copies_in_the_same_step_so_a_stop_never_counts_them() {
+    let rig = Rig::new(1).await;
+    let run = pooled(&rig, false, true).await;
+    assert_eq!(rig.engine.step().await, Step::Worked);
+    assert_eq!(
+        rig.io.writes.load(Ordering::SeqCst),
+        1,
+        "the pool file's write was tried and refused"
+    );
+    assert_eq!(
+        rig.item_states(&run).await,
+        ["failed", "failed", "failed"],
+        "the copies fail with their pool file, before the worker reaches them"
+    );
+    assert_eq!(
+        rig.engine.cancel(&run).await.expect("stops"),
+        0,
+        "no copy is left for a Stop to count as stopped"
+    );
+    let view = rig.engine.view(&run).await.expect("view");
+    assert_eq!((view.changed, view.failed_count, view.cancelled_count), (0, 3, 0));
+    for copy in [1, 2] {
+        assert_eq!(view.failed[copy]["message"], json!(words::POOL_FAILED));
+    }
+    drain(&rig.engine).await;
+    assert_eq!(rig.io.writes.load(Ordering::SeqCst), 1, "no copy was written");
+    assert_eq!([rig.io.album_at(ALICE), rig.io.album_at(BOB)], ["Alpha", "Alpha"]);
+    rig.kit.close().await;
+}
+
+#[tokio::test]
 async fn a_song_changed_since_it_was_listed_is_left_as_it_is() {
     let rig = Rig::new(3).await;
     let ids = rig.ids(1..=3).await;
@@ -2047,7 +2078,11 @@ fn a_file_saved_before_the_library_took_the_change_is_done() {
         )
         .ok()
     };
-    assert_eq!(end(None, false), done, "the file holds the change, and the run keeps its values");
+    assert_eq!(
+        end(None, false),
+        done,
+        "the file holds the change, and the run keeps its values"
+    );
     assert_eq!(
         end(Some(MemShort::NoRoom), true),
         done,

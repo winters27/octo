@@ -2143,6 +2143,21 @@ mod uploads {
         assert_eq!(r.body, "open");
     }
 
+    #[tokio::test]
+    async fn artist_image_link_reaches_its_route_whatever_sign_in_a_members_app_adds() {
+        let f = family(true).await;
+        let app = build_with((*f.state).clone(), upload_routes());
+        for uri in [
+            "/rest/getArtistImage?id=abc&v=00ff&size=300&sig=00&u=alex",
+            "/rest/getArtistImage?id=abc&v=00ff&size=300&sig=00&u=alex&p=wrong&f=json",
+            "/rest/getArtistImage.view?id=abc&v=00ff&size=300&sig=00&u=alex&t=abc&s=def&c=app",
+        ] {
+            let r = send(&app, Method::GET, uri, &[], "").await;
+            assert_eq!(r.body, "open", "{uri}");
+            assert_eq!(r.status, StatusCode::OK, "{uri}");
+        }
+    }
+
     /// Octo mode with Manage and Family on, through the real upload routes: the owner `owner`,
     /// and the member `alex`, whose account (an admin when `admin` is) takes the hidden password
     /// the gate signs the member in with.

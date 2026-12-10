@@ -342,6 +342,51 @@ fn the_snapshot_index_orders_groups_and_ids_like_the_annotation_index() {
     assert_eq!(index.group_ids(&two, None, false, 1), vec!["a".to_string()]);
 }
 
+#[test]
+fn the_snapshot_index_sorts_annotations_whatever_order_the_snapshot_holds() {
+    let rating_of = |i: i64| 10 - i / 3;
+    let mut cache = AnnCache::default();
+    for i in 0..30 {
+        cache.songs.insert(
+            format!("s{i:02}"),
+            crate::services::user_data::rule_fns::AnnRow {
+                rating: rating_of(i),
+                ..Default::default()
+            },
+        );
+    }
+    let index = AnnIndex::of(
+        &cache,
+        ItemType::Song,
+        crate::services::user_data::AnnColumn::Rating,
+    );
+    let value = crate::services::user_data::AnnValue::Int;
+    let expected: Vec<(crate::services::user_data::AnnValue, String)> = (1..=10)
+        .flat_map(|rating: i64| {
+            (0..3).map(move |k| (value(rating), format!("s{:02}", 3 * (10 - rating) + k)))
+        })
+        .collect();
+    assert_eq!(
+        index.ids(&value(1), &value(10)),
+        expected,
+        "every item by value then id, whatever order the snapshot holds them in"
+    );
+    let asc: Vec<(_, u64)> = index
+        .groups(false, None, false, 20)
+        .into_iter()
+        .map(|g| (g.value, g.count))
+        .collect();
+    assert_eq!(
+        asc,
+        (1..=10).map(|rating| (value(rating), 3)).collect::<Vec<_>>(),
+        "one group per value, each whole"
+    );
+    assert_eq!(
+        index.group_ids(&value(10), None, false, 10),
+        vec!["s00".to_string(), "s01".to_string(), "s02".to_string()]
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn big_tie_groups_walk_by_id_in_bounded_chunks() {
     let lib = TestLib::new().await;

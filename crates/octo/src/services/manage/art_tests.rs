@@ -461,6 +461,22 @@ fn the_prune_never_touches_what_a_remove_run_trashed() {
 }
 
 #[test]
+fn the_prune_takes_only_covers_from_an_old_cover_runs_folder() {
+    let data = tempfile::tempdir().expect("a temp dir");
+    let covers = covers_dir(data.path(), "cv-1");
+    std::fs::create_dir_all(&covers).expect("a folder");
+    std::fs::write(covers.join("1.json"), b"[]").expect("written");
+    let backup = data.path().join("edit-runs").join("cv-1").join("f7.orig");
+    std::fs::write(&backup, b"the file before the cover").expect("written");
+    prune_saved(data.path(), SystemTime::now() + Duration::from_secs(31 * 86_400));
+    assert!(!covers.exists(), "the old run's saved pictures went");
+    assert!(
+        backup.is_file(),
+        "a crash backup of the run stays for its recovery"
+    );
+}
+
+#[test]
 fn a_put_back_whose_saved_pictures_were_pruned_answers_gone() {
     let data = tempfile::tempdir().expect("a temp dir");
     let cover = ArtPlan::Cover {
