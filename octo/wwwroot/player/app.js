@@ -1227,7 +1227,7 @@
         immPlay.setAttribute('aria-label', playLabel);
       }
       $('immersive-view')?.setAttribute('data-playing', playingStr);
-      syncBufferingVisual(Boolean(snap.loading));
+      syncBufferingVisual(Boolean(snap.loading && (track || radio)));
 
       // Shuffle & repeat
       $('dock-shuffle').setAttribute('aria-pressed', String(snap.shuffle));
@@ -2293,7 +2293,7 @@
               </div>
               <button type="button" class="songs-filter-pill" id="songs-fav-only" aria-pressed="false"><svg class="ic" aria-hidden="true"><use href="#pi-heart"/></svg><span>Favorites</span></button>
               <label class="sort-wrap"><span class="sr-only">Filter by genre</span><select class="sort-select songs-genre-select" id="songs-genre-select" hidden><option value="">All genres</option></select></label>
-              <input type="search" id="songs-filter-input" class="inline-filter" placeholder="Filter songs, artists, albums, genres…" aria-label="Filter songs" autocomplete="off" />
+              <input type="search" id="songs-filter-input" class="inline-filter" placeholder="Filter songs…" aria-label="Filter songs" autocomplete="off" />
               <button type="button" class="btn btn-ghost btn-sm" id="songs-clear-filters" hidden>Clear filters</button>` : ''}
               <span class="spacer"></span>
               <span class="page-count" id="songs-count"></span>
@@ -3359,6 +3359,8 @@
       }
       setAccountMenuOpen(false);
       if (isOverlayActive($('modal-backdrop'))) closeModal();
+      if (isOverlayActive($('immersive-view'))) setImmersiveOpen(false);
+      if (isOverlayActive($('queue-drawer-backdrop'))) toggleQueueDrawer(false);
       const isEntering = ui.view !== 'settings';
       let activeTab = SETTINGS_TABS.includes(initialTab) ? initialTab : 'playback';
       ++ui.viewNonce;
@@ -4088,6 +4090,7 @@
       lastLiveSig = 'idle';
       publishLiveState(null, window.localStorage, liveChannel);
       updateDynamicFavicon(doc, '', faviconState);
+      syncBufferingVisual(false);
       engine.clearQueue();
       client.signOut();
       showAuthScreen();
@@ -4690,7 +4693,7 @@
       const queuePanel = $('imm-queue-panel');
       lyricsPanel.hidden = ui.immPanelHidden || ui.immTab !== 'lyrics';
       queuePanel.hidden = ui.immPanelHidden || ui.immTab !== 'queue';
-      if (!ui.immPanelHidden && ui.immTab === 'queue') renderQueueList(queuePanel, engine.getSnapshot());
+      if (!ui.immPanelHidden && ui.immTab === 'queue') renderQueueList(queuePanel, engine.getSnapshot(), true);
       if (!ui.immPanelHidden) {
         const activePanel = ui.immTab === 'queue' ? queuePanel : lyricsPanel;
         if (activePanel && !prefersReducedMotion()) {
@@ -4717,7 +4720,7 @@
         syncOverlayScrollLock();
         ui.lastQueueSig = '';
         renderPlayerChrome(engine.getSnapshot());
-        if (ui.immTab === 'queue') renderQueueList($('imm-queue-panel'), engine.getSnapshot());
+        if (ui.immTab === 'queue') renderQueueList($('imm-queue-panel'), engine.getSnapshot(), true);
         window.requestAnimationFrame(() => fitTitles(view));
         if (!wasOpen) $('imm-close')?.focus();
       } else {

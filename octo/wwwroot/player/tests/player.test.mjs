@@ -1048,3 +1048,73 @@ test('Full-page settings routing, topbar Settings access, live playback broadcas
   assert.match(playerCss, /\.settings-page-shell\s*\{/);
   assert.match(playerCss, /\.apps-showcase-grid\s*\{/);
 });
+
+test('buffering clears on pause, clearQueue, removeAt empty, and signOut; showSettings dismisses overlays; immersive queue forces Up Next', () => {
+  const makeAudio = () => {
+    const listeners = new Map();
+    return {
+      src: '',
+      volume: 1,
+      paused: true,
+      currentTime: 0,
+      duration: 180,
+      playbackRate: 1,
+      addEventListener(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      removeEventListener(ev, fn) {
+        listeners.set(ev, (listeners.get(ev) || []).filter(f => f !== fn));
+      },
+      emit(ev) {
+        for (const fn of [...(listeners.get(ev) || [])]) fn();
+      },
+      load() {},
+      removeAttribute(name) { if (name === 'src') this.src = ''; },
+      play() { this.paused = false; this.emit('play'); return Promise.resolve(); },
+      pause() { this.paused = true; this.emit('pause'); },
+    };
+  };
+  const deckA = makeAudio();
+  const deckB = makeAudio();
+  const radio = makeAudio();
+  const client = {
+    streamUrl: id => `/rest/stream?id=${id}`,
+    isSignedIn: () => false,
+    getQuality: () => ({ key: 'original', shortLabel: 'Original' }),
+  };
+  const eng = Eng.createEngine({ client, audio: deckA, audioB: deckB, radioAudio: radio });
+
+  eng.playTracks([{ id: 't1', title: 'Track 1', duration: 180 }], 0);
+  deckA.emit('playing');
+  assert.equal(eng.getSnapshot().loading, false);
+
+  deckA.emit('waiting');
+  assert.equal(eng.getSnapshot().loading, true);
+  deckA.emit('pause');
+  assert.equal(eng.getSnapshot().playing, false);
+  assert.equal(eng.getSnapshot().loading, false);
+
+  deckA.emit('waiting');
+  assert.equal(eng.getSnapshot().loading, true);
+  eng.clearQueue();
+  assert.equal(eng.getSnapshot().loading, false);
+
+  eng.playTracks([{ id: 't2', title: 'Track 2', duration: 200 }], 0);
+  deckA.emit('waiting');
+  assert.equal(eng.getSnapshot().loading, true);
+  eng.removeAt(0);
+  assert.equal(eng.getSnapshot().loading, false);
+
+  eng.playRadio({ name: 'Jazz FM', streamUrl: 'https://radio.example/stream' });
+  radio.emit('waiting');
+  assert.equal(eng.getSnapshot().loading, true);
+  radio.emit('pause');
+  assert.equal(eng.getSnapshot().loading, false);
+
+  assert.match(appSrc, /syncBufferingVisual\(Boolean\(snap\.loading && \(track \|\| radio\)\)\)/);
+  assert.match(appSrc, /function signOutUser\(\)[\s\S]*?syncBufferingVisual\(false\)/);
+  assert.match(appSrc, /function showSettings\([\s\S]*?if \(isOverlayActive\(\$\('immersive-view'\)\)\) setImmersiveOpen\(false\);[\s\S]*?if \(isOverlayActive\(\$\('queue-drawer-backdrop'\)\)\) toggleQueueDrawer\(false\);/);
+  assert.match(appSrc, /renderQueueList\(queuePanel,\s*engine\.getSnapshot\(\),\s*true\)/);
+  assert.match(appSrc, /renderQueueList\(\$\('imm-queue-panel'\),\s*engine\.getSnapshot\(\),\s*true\)/);
+});

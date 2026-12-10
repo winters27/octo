@@ -821,6 +821,7 @@
         state.originalQueue = [];
         state.index = -1;
         state.playing = false;
+        state.loading = false;
         detachAllAudio();
       } else if (wasCurrent) {
         state.index = Math.min(idx, state.queue.length - 1);
@@ -838,6 +839,7 @@
       state.index = -1;
       state.activeRadio = null;
       state.playing = false;
+      state.loading = false;
       state.currentTime = 0;
       state.duration = 0;
       state.streamBaseOffset = 0;
@@ -1200,6 +1202,7 @@
       el.addEventListener('pause', () => {
         if (!isPrimary()) return;
         state.playing = false;
+        state.loading = false;
         syncMediaSession();
         notify();
       });
@@ -1282,6 +1285,7 @@
       radioEl.addEventListener('pause', () => {
         if (!state.activeRadio) return;
         state.playing = false;
+        state.loading = false;
         syncMediaSession();
         notify();
       });
