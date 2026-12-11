@@ -1373,7 +1373,7 @@
           }
           const meta = acq.albumMeta.get(albumId);
           if (!meta) continue;
-          const prior = meta.priorTrackIds;
+          const prior = meta.priorTrackPhases;
           const exactRows = [];
           const freshTrackRows = [];
           const priorTrackRows = [];
@@ -1382,7 +1382,13 @@
               exactRows.push(item.mapped);
             } else if (item.mapped.kind !== 'album' && sameAlbumKey(item.row.album, item.row.artist, meta)) {
               if (prior && prior.has(item.rowId)) {
-                priorTrackRows.push(item.mapped);
+                const priorPhase = prior.get(item.rowId);
+                if (!isInFlightPhase(priorPhase) && item.mapped.phase !== priorPhase) {
+                  prior.delete(item.rowId);
+                  freshTrackRows.push(item.mapped);
+                } else {
+                  priorTrackRows.push(item.mapped);
+                }
               } else {
                 freshTrackRows.push(item.mapped);
               }
@@ -1391,7 +1397,7 @@
           const albumMatched = exactRows.length > 0
             ? exactRows
             : (freshTrackRows.length > 0
-              ? freshTrackRows.concat(priorTrackRows.filter(e => isInFlightPhase(e.phase)))
+              ? freshTrackRows.concat(priorTrackRows.filter(e => isInFlightPhase(e.phase) || e.phase === 'failed'))
               : priorTrackRows.filter(e => isInFlightPhase(e.phase)));
           if (albumMatched.length > 0) {
             const agg = aggregateAlbumEntries(albumMatched);
@@ -1647,11 +1653,11 @@
         const meta = {
           name: String(albumName || ''),
           artist: String(albumArtist || ''),
-          priorTrackIds: new Set(),
+          priorTrackPhases: new Map(),
         };
         for (const [entryId, entry] of acq.phases.entries()) {
-          if (entryId !== id && entry.kind !== 'album' && sameAlbumKey(entry.album, entry.artist, meta)) {
-            meta.priorTrackIds.add(entryId);
+          if (entryId !== id && entry.kind !== 'album' && (!entry.album || sameAlbumKey(entry.album, entry.artist, meta))) {
+            meta.priorTrackPhases.set(entryId, entry.phase);
           }
         }
         acq.albumMeta.set(id, meta);
