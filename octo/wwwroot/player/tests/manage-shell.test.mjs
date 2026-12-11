@@ -2826,3 +2826,290 @@ test('live capability refresh upgrades open player tabs on BroadcastChannel and 
   for (const fn of winListeners.get('pagehide') || []) fn();
   assert.equal(channels[0].closed, true);
 });
+
+test('multi-selected artist context menu omits Change artist picture and empty Octo library section, and menu enforces short-viewport scroll safety', () => {
+  assert.match(
+    playerCss,
+    /\.item-context-menu\s*\{[^}]*max-height:\s*calc\(100vh - 24px\);[^}]*overflow-y:\s*auto;[^}]*overscroll-behavior:\s*contain;/,
+  );
+  const menu = fakeEl('div');
+  menu.id = 'item-context-menu';
+  menu.hidden = true;
+  menu.offsetWidth = 260;
+  menu.offsetHeight = 320;
+  const scope = {
+    root: { OctoManageCore: { MAX_ENTRIES: 5000 } },
+    window: { innerWidth: 1000, innerHeight: 640 },
+    capabilities: { current: () => ({ state: 'ok', octoMode: true, canManage: true }) },
+    manage: {
+      closePop: () => {},
+      buildSingleTarget: (kind, item) => ({ kind, ids: [String(item.id)], items: [item], count: 1, selection: { mode: 'ids', ids: [String(item.id)], stamps: {} } }),
+      openInspector: () => {},
+      splitTarget: () => {},
+      removeTarget: () => {},
+    },
+    ui: { closeSongsFilterMenu: null },
+    client: { coverArtUrl: (id, size) => `/art/${id}?size=${size}` },
+    isExternalLive: () => false,
+    esc: s => String(s ?? ''),
+    openOverlay: el => { el.hidden = false; },
+    closeOverlay: el => { el.hidden = true; },
+    isOverlayActive: el => Boolean(el && !el.hidden),
+    setAccountMenuOpen: () => {},
+    playTracksWithUndo: () => {},
+    playManagedItems: () => {},
+    playNextItems: () => {},
+    enqueueItems: () => {},
+    addItemsToPlaylist: () => {},
+    toggleStarEntity: () => {},
+    requestAddSong: () => {},
+    requestAddAlbum: () => {},
+    navigateRoute: () => {},
+    $: id => (id === 'item-context-menu' ? menu : null),
+    itemMenuState: null,
+  };
+  const { openItemContextMenu } = runApp(['isItemContextMenuOpen', 'closeItemContextMenu', 'openItemContextMenu'], scope);
+
+  openItemContextMenu({
+    kind: 'artist',
+    items: [
+      { id: 'ar-1', name: 'Daft Punk' },
+      { id: 'ar-2', name: 'Justice' },
+    ],
+    count: 2,
+    isMultiSelection: true,
+    canSelectMultiple: true,
+    onSelectRow: () => {},
+    anchor: { x: 40, y: 50 },
+  });
+  assert.doesNotMatch(menu.innerHTML, /Change artist picture/);
+  assert.doesNotMatch(menu.innerHTML, /Select multiple/);
+  assert.doesNotMatch(menu.innerHTML, /Octo library/);
+  assert.doesNotMatch(menu.innerHTML, /menu-section-label/);
+
+  openItemContextMenu({
+    kind: 'artist',
+    item: { id: 'ar-1', name: 'Daft Punk' },
+    count: 1,
+    isMultiSelection: false,
+    anchor: { x: 40, y: 50 },
+  });
+  assert.match(menu.innerHTML, /Octo library/);
+  assert.match(menu.innerHTML, /Change artist picture/);
+});
+
+test('completed standalone manage run invalidates viewCache and silently refreshes non-list routes without reloading active list routes', async () => {
+  const sandbox = { window: {}, console, AbortController, setTimeout, clearTimeout, TextEncoder, TextDecoder };
+  vm.createContext(sandbox);
+  for (const file of ['manage-core.js', 'manage.js']) {
+    vm.runInContext(read(file), sandbox, { filename: file });
+  }
+  const App = loadApp();
+  const body = fakeEl('body');
+  const doc = fakeEl('document');
+  doc.body = body;
+  doc.createElement = tag => fakeEl(tag);
+  const stage = fakeEl('main');
+  const parts = {};
+  for (const sel of ['[data-m-list]', '[data-m-grid]', '[data-m-headrow]', '[data-m-spacer]', '[data-m-status]', '[data-m-empty]', '[data-m-controls]', '[data-m-mount]']) {
+    parts[sel] = fakeEl();
+  }
+  stage.querySelector = sel => parts[sel] || null;
+  const hosts = {
+    'manage-bar-host': fakeEl(),
+    'manage-inspector-host': fakeEl(),
+    'manage-sheet-host': fakeEl(),
+    'manage-pop-host': fakeEl(),
+    'player-slab': fakeEl(),
+    'toast-host': fakeEl(),
+    'main-stage': stage,
+  };
+  const win = fakeEl('window');
+  Object.assign(win, {
+    innerHeight: 800,
+    innerWidth: 1280,
+    scrollY: 0,
+    location: { hash: '#/album/al-42', href: 'http://octo/player/#/album/al-42' },
+    history: { state: null, replaceState() {} },
+  });
+  let cacheClears = 0;
+  const openedRoutes = [];
+  const client = {
+    getOpenSubsonicExtensions: async () => [],
+    getSession: () => ({ username: 'sam' }),
+    coverArtUrl: () => '',
+    call: async endpoint => {
+      if (endpoint === 'getManageRun') return { manageRun: { state: 'done', total: 1, done: 1, changed: 1 } };
+      if (endpoint === 'getLibraryList') return { libraryList: { total: 1, items: [{ id: 's1', title: 'Track 1' }], next: null } };
+      return {};
+    },
+    post: async () => ({}),
+    callRules: async () => ({}),
+    upload: async () => ({}),
+    restUrl: e => `/rest/${e}`,
+  };
+  const ui = { view: 'album', playlists: [], profilePromise: Promise.resolve({}) };
+  let createdManage = null;
+  const rawCreateManage = sandbox.window.OctoManage.createManage;
+  const wrappedRoot = {
+    OctoManageCore: sandbox.window.OctoManageCore,
+    OctoManage: {
+      ...sandbox.window.OctoManage,
+      createManage: deps => {
+        createdManage = rawCreateManage(deps);
+        return createdManage;
+      },
+    },
+  };
+  const scope = {
+    root: wrappedRoot,
+    doc,
+    window: win,
+    client,
+    ui,
+    manage: null,
+    capabilities: null,
+    esc: s => String(s ?? ''),
+    fmtTime: s => String(s),
+    toast: () => {},
+    announce: () => {},
+    openModal: () => {},
+    closeModal: () => {},
+    libraryTabs: () => '',
+    playTracksWithUndo: () => {},
+    playManagedItems: () => {},
+    playNextItems: () => {},
+    enqueueItems: () => {},
+    openItemContextMenu: () => {},
+    navigateRoute: () => {},
+    parseRouteHash: App.parseRouteHash,
+    openRoute: (route, opts) => openedRoutes.push({ route, opts }),
+    showPlaylists: () => {},
+    refreshSidebarPlaylists: () => {},
+    syncOverlayScrollLock: () => {},
+    clearViewCache: () => { cacheClears += 1; },
+    loadCapabilities: () => {},
+    $: id => hosts[id] || null,
+  };
+  const { startLibraryTools } = runApp(['startLibraryTools'], scope);
+  startLibraryTools();
+
+  createdManage.startRun('run-101', { total: 1, noun: 'songs', mine: true });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  await settle();
+
+  assert.equal(cacheClears, 1);
+  assert.equal(openedRoutes.length, 1);
+  assert.deepEqual(plain(openedRoutes[0]), { route: { name: 'album', id: 'al-42' }, opts: { updateHash: false } });
+
+  createdManage.renderRoute({ name: 'songs' });
+  await settle();
+  ui.view = 'album';
+  createdManage.startRun('run-102', { total: 1, noun: 'songs', mine: true });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  await settle();
+
+  assert.equal(cacheClears, 2);
+  assert.equal(openedRoutes.length, 1);
+  createdManage.destroy();
+});
+
+test('toggleStarSong returns honest status and toggleStarEntity skips mutation when starring fails', async () => {
+  let failStar = true;
+  const toasts = [];
+  const scope = {
+    doc: { querySelectorAll: () => [] },
+    CSS: { escape: s => String(s) },
+    ui: { detailSongs: [] },
+    viewCache: { songs: null, songsInFlight: null, favorites: { stale: true }, albums: new Map([['starred', { items: [{ id: 'a1' }], ts: 1 }]]) },
+    engine: { getSnapshot: () => ({ track: null }), updateTrackMetadata: () => {} },
+    client: {
+      star: async () => {
+        if (failStar) throw new Error('network down');
+      },
+      unstar: async () => {},
+    },
+    resolveLandedSongId: id => id,
+    relatedTrackIds: id => new Set([id]),
+    triggerPop: () => {},
+    toast: (msg, kind) => toasts.push({ msg, kind }),
+    $: () => null,
+  };
+  const { toggleStarSong, toggleStarEntity } = runApp(['toggleStarSong', 'toggleStarEntity'], scope);
+
+  const item = { id: 's-1', starred: undefined };
+  let changed = 0;
+  await toggleStarEntity('song', item, () => { changed += 1; });
+  assert.equal(item.starred, undefined);
+  assert.equal(changed, 0);
+  assert.equal(toasts.length, 1);
+  assert.equal(toasts[0].kind, 'error');
+
+  failStar = false;
+  assert.equal(await toggleStarSong('s-1', false), true);
+  await toggleStarEntity('song', item, () => { changed += 1; });
+  assert.equal(typeof item.starred, 'string');
+  assert.equal(changed, 1);
+});
+
+test('showAlbums and showArtists never serve or store empty arrays in viewCache', async () => {
+  const stage = fakeEl('main');
+  const viewCache = {
+    albums: new Map([['newest', { items: [], hasMore: false, ts: Date.now() }]]),
+    artists: { items: [], ts: Date.now() },
+  };
+  let albumBatch = [];
+  let artistBatch = [];
+  let albumCalls = 0;
+  let artistCalls = 0;
+  const scope = {
+    ALBUMS_PAGE_SIZE: 60,
+    ALBUMS_CACHE_CAP: 500,
+    CACHE_TTL: { albums: 60000, artists: 60000 },
+    viewCache,
+    ui: { viewNonce: 0, view: '', albumSort: 'newest', artistSort: 'az', albumOffset: 0, albumsLoaded: [], albumsFilter: '' },
+    manageTakesRoute: () => false,
+    beginViewLoad: () => null,
+    pushHash: () => {},
+    setNavActive: () => {},
+    setLoading: () => {},
+    setError: () => {},
+    libraryTabs: () => '',
+    stateCard: title => `<div>${title}</div>`,
+    albumCardHtml: a => `<div>${a.name}</div>`,
+    artistCardHtml: a => `<div>${a.name}</div>`,
+    esc: s => String(s ?? ''),
+    $: id => (id === 'main-stage' ? stage : null),
+    client: {
+      isSignedIn: () => true,
+      getAlbumList2: async () => {
+        albumCalls += 1;
+        return albumBatch;
+      },
+      getArtists: async () => {
+        artistCalls += 1;
+        return artistBatch;
+      },
+      getScanStatus: async () => ({ scanning: false }),
+    },
+  };
+  const { showAlbums, showArtists } = runApp(['showAlbums', 'showArtists'], scope);
+
+  await showAlbums('newest', { updateHash: false });
+  assert.equal(albumCalls, 1);
+  assert.equal(viewCache.albums.has('newest'), false);
+
+  albumBatch = [{ id: 'al-1', name: 'Discovery' }];
+  await showAlbums('newest', { updateHash: false });
+  assert.equal(albumCalls, 2);
+  assert.equal(viewCache.albums.get('newest')?.items.length, 1);
+
+  await showArtists({ updateHash: false });
+  assert.equal(artistCalls, 1);
+  assert.equal(viewCache.artists, null);
+
+  artistBatch = [{ id: 'ar-1', name: 'Daft Punk' }];
+  await showArtists({ updateHash: false });
+  assert.equal(artistCalls, 2);
+  assert.equal(viewCache.artists?.items.length, 1);
+});

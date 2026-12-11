@@ -400,6 +400,7 @@ h1[tabindex="-1"]:focus-visible { outline-offset: 4px; border-radius: var(--r-ro
   flex: 0 0 auto;
 }
 .sidebar-nav-item .icon { width: 18px; height: 18px; color: var(--text-secondary); }
+.sidebar-nav-icon .octo-mode-icon { width: 22px; height: 22px; margin: -2px; }
 .sidebar-nav-item:hover { background: var(--hover); color: var(--ink); }
 .sidebar-nav-item:active { transform: scale(0.985); }
 .sidebar-nav-item.active {
@@ -492,6 +493,7 @@ section[data-pane].active { display: block; animation: pane-in 250ms cubic-bezie
   margin-top: 0;
 }
 .page-icon .icon { width: 20px; height: 20px; }
+.page-icon .octo-mode-icon { width: 22px; height: 22px; }
 
 /* ────────────────────────────────────────────────────────────── */
 /*  Buttons                                                       */
@@ -3274,6 +3276,7 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
     position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap;
   }
   .sidebar-nav-item .icon { width: 20px; height: 20px; }
+  .sidebar-nav-icon .octo-mode-icon { width: 24px; height: 24px; margin: -2px; }
   .sidebar-nav-badge, .nav-flag, .sidebar-nav-item.has-unsaved::after {
     position: absolute; top: 4px; right: 6px; margin: 0;
   }

@@ -440,3 +440,31 @@ test('removePicture marks cover busy before awaiting removeCover and blocks dupl
   assert.equal(t.runs.at(-1).runId, 'run-9');
   t.inspector.destroy();
 });
+
+test('opening an artist inspector never calls api.item and renders cleanly without an error banner', async () => {
+  const itemCalls = [];
+  const t = setup({
+    api: {
+      item: (...args) => {
+        itemCalls.push(args);
+        return Promise.reject(new Error('kind must be song or album'));
+      },
+    },
+  });
+  t.inspector.open({
+    kind: 'artist',
+    ids: ['ar-1'],
+    items: [{ id: 'ar-1', name: 'Daft Punk', coverArt: 'ar-art-1' }],
+    count: 1,
+    focus: 'picture',
+    selection: { mode: 'ids', ids: ['ar-1'], stamps: {} },
+  });
+  await flush();
+  const el = t.el();
+  assert.equal(itemCalls.length, 0);
+  assert.doesNotMatch(el.innerHTML, /m-insp-loading/);
+  assert.doesNotMatch(el.innerHTML, /m-insp-error/);
+  assert.match(el.innerHTML, /Daft Punk/);
+  assert.match(el.innerHTML, /data-m-cover-drop/);
+  t.inspector.destroy();
+});

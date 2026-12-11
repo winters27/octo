@@ -1533,3 +1533,53 @@ test('Handoff tracker cleans up polling timers immediately when navigating away 
   assert.equal(result, null);
   assert.equal(statusPolls, pollsAtCancel);
 });
+
+test('Retry check does not falsely declare Octo is live when status still reports startupMode navidrome', async () => {
+  const M = loadMigration();
+  const doc = makeFakeDoc();
+  const body = makeFakeElement('body', 'body');
+  const migPane = makeFakeElement('mig-pane', 'section');
+  migPane.classList.add('active');
+  doc.body = body;
+  doc.querySelector = (sel) => (sel === 'section[data-pane="migration"]' ? migPane : null);
+  for (const id of ['mig-done-cta-row', 'mig-done-handoff', 'mig-done-headline']) {
+    doc.elements.set(id, makeFakeElement(id));
+  }
+
+  let restartPosts = 0;
+  let statusPolls = 0;
+  const phases = [];
+  const toasts = [];
+  const api = async (url) => {
+    if (url === '/api/admin/restart') {
+      restartPosts += 1;
+      return { ok: true, json: async () => ({}) };
+    }
+    if (url === '/api/admin/status') {
+      statusPolls += 1;
+      return { ok: true, json: async () => ({ startupMode: 'navidrome', serverMode: 'Octo' }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+
+  const ctrl = M.mount({
+    document: doc,
+    api,
+    toast: (msg, kind) => toasts.push({ msg, kind }),
+    onRestartAndTrack: ev => phases.push(ev.phase),
+    restartPollMs: 5,
+    restartGraceMs: 0,
+    restartTimeoutMs: 35,
+    scanPollMs: 5,
+  });
+
+  const result = await ctrl.startRestartHandoff('navidrome', { skipRestartPost: true });
+  assert.equal(result, null);
+  assert.equal(restartPosts, 0);
+  assert.ok(statusPolls >= 2);
+  assert.equal(phases.includes('active'), false);
+  assert.notEqual(doc.elements.get('mig-done-headline').textContent, 'Octo is live');
+  assert.match(doc.elements.get('mig-done-handoff').innerHTML, /Still waiting for Octo to restart/);
+  assert.match(doc.elements.get('mig-done-handoff').innerHTML, /Timed out/);
+  assert.equal(toasts.some(t => t.kind === 'error'), true);
+});

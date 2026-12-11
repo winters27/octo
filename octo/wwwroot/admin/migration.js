@@ -931,7 +931,7 @@
           const data = await res.json();
           const runningMode = typeof data?.startupMode === 'string' ? data.startupMode.trim().toLowerCase() : '';
           const isOctoRunning = runningMode === 'octo';
-          const returnedAfterDrop = sawDisconnect && elapsed >= restartGraceMs;
+          const returnedAfterDrop = !runningMode && sawDisconnect && elapsed >= restartGraceMs;
           if (isOctoRunning || returnedAfterDrop) {
             initialStatus = data;
             break;

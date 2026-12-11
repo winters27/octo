@@ -8543,7 +8543,7 @@ renderOctoAddresses();
 function decoratePageHeaders() {
   navItems.forEach(item => {
     const header = document.querySelector(`section[data-pane="${item.dataset.tab}"] .page-header`);
-    const glyph = item.querySelector('svg.icon');
+    const glyph = item.querySelector('svg.icon, img.icon');
     if (!header || !glyph || header.querySelector('.page-icon')) return;
     const tile = document.createElement('span');
     tile.className = 'page-icon';
@@ -8551,7 +8551,7 @@ function decoratePageHeaders() {
     tile.appendChild(glyph.cloneNode(true));
     header.prepend(tile);
     // A folded sidebar shows icons only, so each keeps its name as a tooltip.
-    const label = item.querySelector('span')?.textContent.trim();
+    const label = item.querySelector('span:not(.sidebar-nav-badge):not(.nav-flag):not(.sidebar-nav-icon)')?.textContent.trim();
     if (label) item.title = label;
   });
 

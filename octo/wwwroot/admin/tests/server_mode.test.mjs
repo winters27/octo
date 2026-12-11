@@ -104,12 +104,13 @@ test('admin HTML and admin.js wire Server.Mode segmented control and server-mode
   assert.match(adminJs, /if \(!currentSettings\.Server\) currentSettings\.Server = \{\};/);
 });
 
-test('applyStatusMode swaps Status card mark and sidebar Music server icon between Octo octopus and Navidrome', () => {
+test('applyStatusMode swaps Status card mark, sidebar Music server icon, and Music server page header icon between Octo octopus and Navidrome', () => {
   const adminCss = read('../admin.css');
   const mark = { innerHTML: '<svg class="icon brand" aria-hidden="true"><use href="#b-navidrome"/></svg>' };
   const title = { textContent: 'Navidrome' };
   const foot = { textContent: 'Your music library' };
   const navIcon = { innerHTML: '<svg class="icon brand" aria-hidden="true"><use href="#b-navidrome"/></svg>' };
+  const pageIcon = { innerHTML: '<svg class="icon brand" aria-hidden="true"><use href="#b-navidrome"/></svg>' };
   const lead = { innerHTML: '' };
   const fine = { textContent: '' };
   const doc = {
@@ -132,6 +133,9 @@ test('applyStatusMode swaps Status card mark and sidebar Music server icon betwe
           querySelector: sub => (sub === '.sidebar-nav-icon' ? navIcon : null),
         };
       }
+      if (sel === 'section[data-pane="subsonic"] .page-header .page-icon') {
+        return pageIcon;
+      }
       return null;
     },
     getElementById: id => ({
@@ -146,6 +150,8 @@ test('applyStatusMode swaps Status card mark and sidebar Music server icon betwe
   assert.match(mark.innerHTML, /class="icon brand octo-mode-icon"/);
   assert.match(navIcon.innerHTML, /src="\/Assets\/octo_logo\.png"/);
   assert.match(navIcon.innerHTML, /class="icon brand octo-mode-icon"/);
+  assert.match(pageIcon.innerHTML, /src="\/Assets\/octo_logo\.png"/);
+  assert.match(pageIcon.innerHTML, /class="icon brand octo-mode-icon"/);
   assert.equal(title.textContent, 'Octo library');
 
   M.applyStatusMode(doc, 'navidrome');
@@ -153,9 +159,19 @@ test('applyStatusMode swaps Status card mark and sidebar Music server icon betwe
   assert.doesNotMatch(mark.innerHTML, /octo_logo\.png/);
   assert.match(navIcon.innerHTML, /href="#b-navidrome"/);
   assert.doesNotMatch(navIcon.innerHTML, /octo_logo\.png/);
+  assert.match(pageIcon.innerHTML, /href="#b-navidrome"/);
+  assert.doesNotMatch(pageIcon.innerHTML, /octo_logo\.png/);
   assert.equal(title.textContent, 'Navidrome');
 
   assert.match(adminCss, /\.octo-mode-icon\s*\{[^}]*width:\s*18px;[^}]*height:\s*18px;/);
+  assert.match(adminCss, /\.sidebar-nav-icon\s+\.octo-mode-icon\s*\{[^}]*width:\s*22px;[^}]*height:\s*22px;/);
+  assert.match(adminCss, /\.page-icon\s+\.octo-mode-icon\s*\{[^}]*width:\s*22px;[^}]*height:\s*22px;/);
   assert.match(adminCss, /\.status-card-mark\s+\.octo-mode-icon\s*\{[^}]*width:\s*20px;[^}]*height:\s*20px;/);
   assert.match(adminCss, /:not\(\.sidebar-nav-icon\)/);
+
+  const fnStart = adminJs.indexOf('function decoratePageHeaders()');
+  const fnEnd = adminJs.indexOf('function buildHints()', fnStart);
+  const decorateSrc = adminJs.slice(fnStart, fnEnd);
+  assert.match(decorateSrc, /item\.querySelector\('svg\.icon, img\.icon'\)/);
+  assert.match(decorateSrc, /item\.querySelector\('span:not\(\.sidebar-nav-badge\):not\(\.nav-flag\):not\(\.sidebar-nav-icon\)'\)/);
 });

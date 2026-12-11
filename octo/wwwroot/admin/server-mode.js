@@ -38,6 +38,11 @@
       }
     }
 
+    const pageIcon = doc.querySelector?.('section[data-pane="subsonic"] .page-header .page-icon');
+    if (pageIcon) {
+      pageIcon.innerHTML = iconHtml;
+    }
+
     const lead = doc.getElementById?.('point-at-octo-lead');
     if (lead) {
       lead.innerHTML = isOcto

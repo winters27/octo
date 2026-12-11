@@ -664,6 +664,7 @@
       if (entry.state.toastSeq !== before.toastSeq) {
         if (inspector) inspector.refresh();
         const cleared = list ? list.reload() : false;
+        deps.onRunCompleted?.({ hasList: Boolean(list), state: entry.state });
         const said = core.runView(entry.state).text;
         announce(cleared ? `${said} The list changed, so the selection was cleared.` : said);
       } else if (entry.state.waiting && entry.state.waiting !== before.waiting) {

@@ -185,10 +185,13 @@
         if (win?.addEventListener) win.addEventListener('resize', onResize);
       }
       setLayout();
+      const hadFocusTarget = Boolean(pendingFocus);
       render();
       load();
-      const first = el.querySelector('[data-m-insp-close]');
-      if (first) first.focus();
+      if (!hadFocusTarget || loading) {
+        const first = el.querySelector('[data-m-insp-close]');
+        if (first) first.focus();
+      }
     }
 
     // Follows a new selection while nothing is changed; once a field changes, the songs are
@@ -254,6 +257,14 @@
       if (loadCtl) loadCtl.abort();
       loadCtl = typeof AbortController !== 'undefined' ? new AbortController() : null;
       const signal = loadCtl ? loadCtl.signal : null;
+      if (target.kind === 'artist') {
+        loading = false;
+        items = Array.isArray(target.items) ? target.items.slice() : [];
+        base = {};
+        render();
+        revealFocus();
+        return;
+      }
       loading = true;
       items = [];
       base = {};

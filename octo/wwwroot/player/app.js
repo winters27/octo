@@ -3698,6 +3698,13 @@
         refreshPlaylists: () => refreshSidebarPlaylists(),
         username: () => client.getSession()?.username || '',
         onOverlayChange: syncOverlayScrollLock,
+        onRunCompleted: ({ hasList }) => {
+          if (typeof clearViewCache === 'function') clearViewCache();
+          const refreshableViews = new Set(['album', 'artist', 'playlist', 'favorites', 'home', 'search', 'recent', 'genre']);
+          if (!hasList && refreshableViews.has(ui.view)) {
+            openRoute(parseRouteHash(window.location?.hash || ''), { updateHash: false });
+          }
+        },
       });
       loadCapabilities();
     }
@@ -5170,6 +5177,10 @@
       const reqOpts = signal ? { signal } : {};
       const storeAlbumCache = (items, hasMore) => {
         if (!cacheMap || (typeof client.isSignedIn === 'function' && !client.isSignedIn())) return;
+        if (!Array.isArray(items) || items.length === 0) {
+          cacheMap.delete(sortKey);
+          return;
+        }
         const capped = items.length > maxCachedAlbums ? items.slice(0, maxCachedAlbums) : items;
         cacheMap.set(sortKey, {
           items: capped,
@@ -5286,7 +5297,8 @@
         ui.albumsFilter = '';
         if (updateHash) pushHash(`#/albums?sort=${encodeURIComponent(sortKey)}`);
         setNavActive('albums');
-        const cached = cacheMap ? cacheMap.get(sortKey) : null;
+        const rawCached = cacheMap ? cacheMap.get(sortKey) : null;
+        const cached = rawCached && Array.isArray(rawCached.items) && rawCached.items.length > 0 ? rawCached : null;
         if (cached) {
           mountAlbumsStage(cached.items || [], cached.hasMore, true);
           if (Date.now() - cached.ts > ttl) {
@@ -5327,7 +5339,7 @@
           if (nonce !== ui.viewNonce) return;
           if (st?.scanning) initialScanStatus = st;
         }
-        if (initialScanStatus?.scanning) {
+        if (initialScanStatus?.scanning || nextItems.length === 0) {
           if (cacheMap) cacheMap.delete(sortKey);
         } else {
           storeAlbumCache(nextItems, nextHasMore);
@@ -5598,7 +5610,7 @@
         if (animate && typeof animateStage === 'function') animateStage();
       };
 
-      const cached = cache?.artists || null;
+      const cached = cache?.artists && Array.isArray(cache.artists.items) && cache.artists.items.length > 0 ? cache.artists : null;
       if (cached) {
         mountArtistsStage(cached.items, true);
         if (Date.now() - cached.ts > ttl) {
@@ -5606,7 +5618,7 @@
           const prevCount = (cached.items || []).length;
           client.getArtists(reqOpts).then(fresh => {
             if (cache && (typeof client.isSignedIn !== 'function' || client.isSignedIn())) {
-              cache.artists = { items: fresh, ts: Date.now() };
+              cache.artists = Array.isArray(fresh) && fresh.length > 0 ? { items: fresh, ts: Date.now() } : null;
             }
             if (nonce !== ui.viewNonce) return;
             if (artistsSig(fresh) !== prevSig) {
@@ -5633,7 +5645,7 @@
           if (st?.scanning) initialScanStatus = st;
         }
         if (cache) {
-          if (initialScanStatus?.scanning) {
+          if (initialScanStatus?.scanning || !Array.isArray(fresh) || fresh.length === 0) {
             cache.artists = null;
           } else if (typeof client.isSignedIn !== 'function' || client.isSignedIn()) {
             cache.artists = { items: fresh, ts: Date.now() };
@@ -7230,8 +7242,10 @@
           triggerPop($('dock-heart'));
           triggerPop($('imm-heart'));
         }
+        return true;
       } catch (err) {
         toast(err.message, 'error');
+        return false;
       }
     }
 
@@ -7239,7 +7253,7 @@
       if (!item || item.id === undefined || item.id === null) return;
       if (kind === 'song') {
         const wasStarred = Boolean(item.starred);
-        await toggleStarSong(item.id, wasStarred);
+        if (!(await toggleStarSong(item.id, wasStarred))) return;
         item.starred = wasStarred ? undefined : new Date().toISOString();
         if (typeof onChanged === 'function') onChanged();
         return;
@@ -7805,30 +7819,41 @@
       }
 
       if (canManage) {
-        rows.push('<div class="menu-sep" role="separator"></div><div class="menu-section-label">Octo library</div>');
+        const manageItems = [];
+        const addManageItem = (id, label, icon, handler, itemOpts) => {
+          manageItems.push([id, label, icon, handler, itemOpts]);
+        };
         if (kind === 'song') {
-          addItem('edit-tags', 'Edit tags & info', 'pi-pencil', () => runInspect('tags'));
-          addItem('fix-cover', 'Fix cover art', 'pi-image', () => runInspect('cover'));
-          addItem('lookup', 'Look up metadata', 'pi-search', () => runInspect('lookup'));
+          addManageItem('edit-tags', 'Edit tags & info', 'pi-pencil', () => runInspect('tags'));
+          addManageItem('fix-cover', 'Fix cover art', 'pi-image', () => runInspect('cover'));
+          addManageItem('lookup', 'Look up metadata', 'pi-search', () => runInspect('lookup'));
           if (opts.selection?.mode !== 'all' && count <= maxEntries) {
-            addItem('split', 'Split artist', 'pi-merge', () => runSplit());
+            addManageItem('split', 'Split artist', 'pi-merge', () => runSplit());
           }
           if (opts.canSelectMultiple && !isMulti && typeof opts.onSelectRow === 'function') {
-            addItem('select-multi', 'Select multiple', 'pi-check', () => opts.onSelectRow());
+            addManageItem('select-multi', 'Select multiple', 'pi-check', () => opts.onSelectRow());
           }
-          addItem('trash', 'Move to Trash', 'pi-trash', () => runRemove(), { danger: true });
+          addManageItem('trash', 'Move to Trash', 'pi-trash', () => runRemove(), { danger: true });
         } else if (kind === 'album') {
-          addItem('edit-tags', 'Edit album tags', 'pi-pencil', () => runInspect('tags'));
-          addItem('fix-cover', 'Fix album cover', 'pi-image', () => runInspect('cover'));
-          addItem('lookup', 'Look up album', 'pi-search', () => runInspect('lookup'));
+          addManageItem('edit-tags', 'Edit album tags', 'pi-pencil', () => runInspect('tags'));
+          addManageItem('fix-cover', 'Fix album cover', 'pi-image', () => runInspect('cover'));
+          addManageItem('lookup', 'Look up album', 'pi-search', () => runInspect('lookup'));
           if (opts.canSelectMultiple && !isMulti && typeof opts.onSelectRow === 'function') {
-            addItem('select-multi', 'Select multiple', 'pi-check', () => opts.onSelectRow());
+            addManageItem('select-multi', 'Select multiple', 'pi-check', () => opts.onSelectRow());
           }
-          addItem('trash', 'Move album to Trash', 'pi-trash', () => runRemove(), { danger: true });
+          addManageItem('trash', 'Move album to Trash', 'pi-trash', () => runRemove(), { danger: true });
         } else if (kind === 'artist') {
-          addItem('edit-pic', 'Change artist picture', 'pi-image', () => runInspect('picture'));
+          if (!isMulti) {
+            addManageItem('edit-pic', 'Change artist picture', 'pi-image', () => runInspect('picture'));
+          }
           if (opts.canSelectMultiple && !isMulti && typeof opts.onSelectRow === 'function') {
-            addItem('select-multi', 'Select multiple', 'pi-check', () => opts.onSelectRow());
+            addManageItem('select-multi', 'Select multiple', 'pi-check', () => opts.onSelectRow());
+          }
+        }
+        if (manageItems.length > 0) {
+          rows.push('<div class="menu-sep" role="separator"></div><div class="menu-section-label">Octo library</div>');
+          for (const [id, label, icon, handler, itemOpts] of manageItems) {
+            addItem(id, label, icon, handler, itemOpts);
           }
         }
       }

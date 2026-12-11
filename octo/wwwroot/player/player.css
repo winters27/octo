@@ -1743,7 +1743,7 @@ html[data-theme="daylight"] .menu-item.is-danger:focus-visible .ic {
 .item-context-menu {
   min-width: 248px;
   max-width: min(312px, calc(100vw - 20px));
-  max-height: calc(100vh - 20px);
+  max-height: calc(100vh - 24px);
   overflow-y: auto;
   overscroll-behavior: contain;
 }
