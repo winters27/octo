@@ -1837,3 +1837,50 @@ async fn playlists_kept_ready_are_each_persons_and_hidden_while_the_sign_in_is_o
     assert_eq!(refused.status, StatusCode::FORBIDDEN);
     assert!(refused.text().contains("dashboard sign-in"), "{}", refused.text());
 }
+
+#[tokio::test]
+async fn doubled_slashes_never_open_the_dashboard() {
+    let factory = SignInFactory::new().await;
+    let before = factory.state.settings.current().subsonic.explicit_filter;
+    for path in [
+        "http://octo.test//api/admin/settings",
+        "http://octo.test/api//admin/settings",
+        "http://octo.test/api/admin//settings",
+        "http://octo.test//API//Admin/Settings",
+        "http://octo.test//admin//index.html",
+    ] {
+        let read = get(&factory.app, path).await;
+        assert_ne!(read.status, StatusCode::OK, "{path}");
+        let saved = post_json(
+            &factory.app,
+            path,
+            &json!({ "Subsonic": { "ExplicitFilter": "CleanOnly" } }),
+            &[],
+        )
+        .await;
+        assert_ne!(saved.status, StatusCode::OK, "{path}");
+    }
+    assert_eq!(
+        get(&factory.app, "http://octo.test//api/admin/settings")
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(factory.state.settings.current().subsonic.explicit_filter, before);
+}
+
+#[tokio::test]
+async fn a_dot_segment_is_refused_before_anything_answers() {
+    let factory = SignInFactory::new().await;
+    for path in [
+        "http://octo.test/rest/%2e%2e/api/admin/settings",
+        "http://octo.test/rest/%2e%2e/app/",
+        "http://octo.test/rest/..%2Fapp/",
+    ] {
+        assert_eq!(
+            get(&factory.app, path).await.status,
+            StatusCode::BAD_REQUEST,
+            "{path}"
+        );
+    }
+}
