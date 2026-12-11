@@ -442,3 +442,31 @@ async fn a_kept_rating_is_named_after_the_reply() {
     assert_eq!(kept.artist.as_deref(), Some("Massive Attack"));
     assert_eq!(state.library_action_rating_worker.ignored().len(), 1);
 }
+
+#[tokio::test]
+async fn under_stream_only_a_rating_that_would_fetch_a_new_copy_is_kept_with_the_words() {
+    use crate::services::outside_music::{STREAM_ONLY_SAVES, set_outside_music};
+    use octo_core::settings::OutsideMusic;
+
+    let navidrome = ok_navidrome().await;
+    let mut settings = rating_settings(&navidrome.uri(), LibraryRatingScope::Global);
+    settings.library_actions.actions = vec![LibraryActionDefinition {
+        action: LibraryAction::WrongVersion,
+        enabled: true,
+        rating: Some(1),
+        ..Default::default()
+    }];
+    settings.subsonic.outside_music = OutsideMusic::StreamOnly;
+    let state = state_with(settings, |_| {});
+    let app = app(&state);
+
+    assert!(get(&app, &rate("nd-1")).await.status.is_success());
+    assert_eq!(state.library_action_rating_worker.pending(), 0);
+    let kept = state.library_action_rating_worker.ignored();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].reason, STREAM_ONLY_SAVES);
+
+    set_outside_music(&state.settings, OutsideMusic::StreamAndSave);
+    assert!(get(&app, &rate("nd-2")).await.status.is_success());
+    assert_eq!(state.library_action_rating_worker.pending(), 1);
+}

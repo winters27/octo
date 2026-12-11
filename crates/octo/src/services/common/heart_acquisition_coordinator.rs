@@ -3260,6 +3260,8 @@ impl HeartAcquisitionCoordinator {
         claims: Vec<String>,
         work: impl std::future::Future<Output = ()> + Send + 'static,
     ) {
+        #[cfg(test)]
+        crate::services::outside_music::counted::admit();
         let coordinator = Arc::clone(self);
         let taken: ChainClaims = Arc::new(Mutex::new(
             claims

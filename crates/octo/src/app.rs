@@ -1571,6 +1571,7 @@ impl Acquisition {
             lidarr_indexers.on_still_fetched(heart_acquisition_coordinator.still_fetched_hook());
             // A turn withdrawn after the chain that failed has gone asks the same of the tracker.
             acquisition_tracker.use_fetches(heart_acquisition_coordinator.still_fetched_hook());
+            acquisition_tracker.use_settings(settings.clone());
             // A held song streamed again brings a new heard source to the holds that wait on one.
             let coordinator = Arc::downgrade(&heart_acquisition_coordinator);
             stores.external_id_registry.on_heard(Arc::new(

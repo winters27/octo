@@ -17,6 +17,7 @@ use octo_core::common::Clock;
 use octo_core::common::acquisition_tracker::{fraction_of, user_safe};
 use octo_core::common::dotnet::{self, compare_ordinal_ignore_case, eq_ignore_case, to_lower_invariant};
 use octo_core::models::download::{AcquisitionCandidate, AcquisitionEvent, AcquisitionHeard};
+use octo_core::settings::SettingsStore;
 use octo_media::tags::TagFile;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -26,6 +27,7 @@ use super::SoulseekHoldStore;
 use crate::services::framework::DotnetDictionary;
 use crate::services::library::NavidromeSongPathResolver;
 use crate::services::local::ILocalLibraryService;
+use crate::services::outside_music::{SAVES_OFF_WAITING, outside_saves};
 use crate::services::subsonic::NavidromeIdentityService;
 
 /// Where one acquisition has got to. Sent to clients in lower case.
@@ -510,6 +512,7 @@ pub struct AcquisitionTracker {
     /// Whether anything still fetches a song for a person, asked when a withdrawn turn lets go of
     /// the last claim on a want whose failure was left unheard; None answers no.
     fetches: Mutex<Option<Fetches>>,
+    saves: Mutex<Option<Arc<SettingsStore>>>,
 }
 
 thread_local! {
@@ -702,6 +705,7 @@ impl AcquisitionTracker {
             stamp: std::sync::atomic::AtomicI64::new(0),
             visibility: Mutex::new(None),
             fetches: Mutex::new(None),
+            saves: Mutex::new(None),
         }
     }
 
@@ -709,6 +713,19 @@ impl AcquisitionTracker {
     /// after the chain that failed has gone asks it, so the want it held does not wait for nothing.
     pub fn use_fetches(&self, fetches: Fetches) {
         *self.fetches.lock() = Some(fetches);
+    }
+
+    /// The settings whose Outside music mode the rows read: while this server does not save songs
+    /// found online, a row still waiting says so.
+    pub fn use_settings(&self, settings: Arc<SettingsStore>) {
+        *self.saves.lock() = Some(settings);
+    }
+
+    fn saves_off(&self) -> bool {
+        self.saves
+            .lock()
+            .as_ref()
+            .is_some_and(|settings| outside_saves(&settings.current()).is_err())
     }
 
     /// Which libraries a person sees. A file that landed in a library shows up as that person's
@@ -2373,6 +2390,7 @@ impl AcquisitionTracker {
 
     /// One row with its whole log, when this user may see it (or anyone, for None).
     pub fn detail(&self, key: &str, username: Option<&str>) -> Option<AcquisitionSnapshot> {
+        let saves_off = self.saves_off();
         let state = self.state.lock();
         let entry = state.entries.get(key)?;
         if let Some(username) = username
@@ -2389,6 +2407,9 @@ impl AcquisitionTracker {
         let mut shown = snapshot(entry, ahead_of(entry, &running), true);
         if let Some(username) = username {
             as_wanted_by(&mut shown, entry, username);
+        }
+        if saves_off && waits_for_saves(entry, &shown) {
+            shown.note = Some(SAVES_OFF_WAITING.to_string());
         }
         Some(shown)
     }
@@ -2463,6 +2484,7 @@ impl AcquisitionTracker {
     }
 
     fn read(&self, username: Option<&str>) -> Vec<AcquisitionSnapshot> {
+        let saves_off = self.saves_off();
         let now = self.now();
         let mut state = self.state.lock();
         prune(&mut state, now);
@@ -2484,6 +2506,9 @@ impl AcquisitionTracker {
                 let mut shown = snapshot(entry, ahead_of(entry, &running), false);
                 if let Some(username) = username {
                     as_wanted_by(&mut shown, entry, username);
+                }
+                if saves_off && waits_for_saves(entry, &shown) {
+                    shown.note = Some(SAVES_OFF_WAITING.to_string());
                 }
                 shown
             })
@@ -3390,6 +3415,11 @@ fn snapshot(entry: &Entry, ahead: Option<i32>, with_events: bool) -> Acquisition
         waits_aside: entry.aside,
         removable: false,
     }
+}
+
+fn waits_for_saves(entry: &Entry, shown: &AcquisitionSnapshot) -> bool {
+    (entry.held || matches!(entry.state, AcquisitionState::Queued))
+        && !matches!(shown.state, AcquisitionState::Done | AcquisitionState::Failed)
 }
 
 /// The row as `person` sees it: where their own want stands, not the row's. A want that landed

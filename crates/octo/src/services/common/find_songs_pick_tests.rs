@@ -1143,3 +1143,32 @@ async fn a_library_songs_look_is_only_for_the_people_who_may_replace_it() {
         find_states::SEARCHING
     );
 }
+
+#[tokio::test]
+async fn under_stream_only_a_look_fails_with_the_words_and_no_pick_is_fetched() {
+    use crate::services::outside_music::{STREAM_ONLY_SAVES, set_outside_music};
+    use octo_core::settings::OutsideMusic;
+
+    let server = build(owned_flac(), None);
+    let look = look(&server.finder, "alice").await;
+    set_outside_music(&server.settings, OutsideMusic::StreamOnly);
+
+    for anyway in [None, Some(false), Some(true)] {
+        let picked = server
+            .finder
+            .app_pick_copy(&look.id, &look.copies[0].id, "alice", anyway)
+            .await;
+        assert_eq!(picked.state, library_action_states::SKIPPED, "{anyway:?}");
+        assert_eq!(picked.detail, STREAM_ONLY_SAVES, "{anyway:?}");
+    }
+    assert!(server.queue.snapshot().is_empty());
+
+    let refused = server
+        .finder
+        .app_start("nd-1", "alice", &CancellationToken::new())
+        .await
+        .expect("a look");
+    assert_eq!(refused.state, find_states::FAILED);
+    assert_eq!(refused.error.as_deref(), Some(STREAM_ONLY_SAVES));
+    assert!(refused.sources.is_empty(), "no source was asked");
+}

@@ -71,6 +71,8 @@ mod merged_browsing_tests;
 #[cfg(test)]
 mod outside_off_tests;
 #[cfg(test)]
+mod outside_music_tests;
+#[cfg(test)]
 pub(crate) mod places_tests;
 #[cfg(test)]
 mod prefetch_stream_tests;

@@ -1115,3 +1115,29 @@ async fn quality_upgrades_keep_to_the_shared_library() {
     let walked = worker_with(false, &[]).list_songs().await;
     assert_eq!(walked.songs.len(), 2);
 }
+
+#[tokio::test]
+async fn while_saves_are_off_the_weekly_upgrade_takes_nothing_and_says_why() {
+    use crate::services::outside_music::set_outside_music;
+    use octo_core::settings::OutsideMusic;
+
+    let (worker, calls) = worker(7, true, None);
+    set_outside_music(&worker.settings, OutsideMusic::StreamOnly);
+
+    assert_eq!(worker.tick().await, Tick::Off);
+    assert_eq!(calls.list.load(Ordering::SeqCst), 0);
+    let status = worker.status();
+    assert_eq!(
+        status.off.as_deref(),
+        Some("Outside music is Stream only, so this server doesn't save songs found online.")
+    );
+    assert_eq!(status.off_tab.as_deref(), Some("search/outside-music"));
+    set_outside_music(&worker.settings, OutsideMusic::Off);
+    assert_eq!(
+        worker.status().off.as_deref(),
+        Some("Outside music is off, so this server doesn't save songs found online.")
+    );
+
+    set_outside_music(&worker.settings, OutsideMusic::StreamAndSave);
+    assert_ne!(worker.tick().await, Tick::Off);
+}

@@ -507,3 +507,49 @@ async fn an_album_you_have_partly_goes_to_fetch_the_rest() {
     );
     assert_eq!(calls[0].2, DownloadSource::Soulseek);
 }
+
+#[tokio::test]
+async fn under_stream_only_an_owned_mp3_is_not_queued_for_better_quality() {
+    use crate::services::library::{LibraryOwnership, OwnedCopy, UpgradeSources};
+    use crate::services::outside_music::set_outside_music;
+    use octo_core::settings::OutsideMusic;
+
+    let f = Fixture::new();
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings {
+        soulseek: SoulseekSettings {
+            base_url: Some("http://slskd:5030".into()),
+            username: Some("u".into()),
+            password: Some("p".into()),
+            ..Default::default()
+        },
+        library_actions: upgrades_on(),
+        ..Default::default()
+    }));
+    let hearts = HeartOwnership::new(
+        Arc::new(LibraryOwnership::new(
+            settings.clone(),
+            None,
+            Arc::new(FakeLocalLibrary::default()),
+        )),
+        f.metadata.clone(),
+        settings.clone(),
+        Some(f.upgrades.clone()),
+        Some(Arc::new(UpgradeSources::new(settings.clone(), None))),
+    );
+    let owned = OwnedCopy {
+        navidrome_id: Some("nd-9".into()),
+        absolute_path: "/music/Massive Attack/Mezzanine/03 - Teardrop.mp3".into(),
+        suffix: "mp3".into(),
+        bit_rate: 320,
+        lossless: false,
+    };
+    let teardrop = song("Teardrop", "teardrop", 330);
+    set_outside_music(&settings, OutsideMusic::StreamOnly);
+
+    assert!(!hearts.queue_upgrade_if_wanted(&owned, &teardrop, Some("alice")));
+    assert!(f.upgrades.snapshot().is_empty());
+
+    set_outside_music(&settings, OutsideMusic::StreamAndSave);
+    assert!(hearts.queue_upgrade_if_wanted(&owned, &teardrop, Some("alice")));
+    assert_eq!(f.upgrades.snapshot().len(), 1);
+}

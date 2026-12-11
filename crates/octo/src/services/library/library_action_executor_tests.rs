@@ -884,3 +884,60 @@ async fn no_answer_from_navidrome_leaves_the_replacements_entry_as_it_was() {
     assert_eq!(answered, Some(true));
     assert_eq!(identity_entry(&journal).history_kept, Some(true));
 }
+
+#[tokio::test]
+async fn under_stream_only_the_actions_that_fetch_a_new_copy_are_skipped_with_the_words() {
+    use crate::services::outside_music::{STREAM_ONLY_SAVES, set_outside_music};
+    use octo_core::settings::{
+        AppSettings, LibraryAction, LibraryActionDefinition, LibraryActionSettings, OutsideMusic,
+    };
+
+    let fetching = [
+        LibraryAction::WrongSong,
+        LibraryAction::WrongVersion,
+        LibraryAction::BetterQuality,
+    ];
+    let journal = Arc::new(LibraryActionJournal::new());
+    let settings = store(AppSettings {
+        library_actions: LibraryActionSettings {
+            enabled: true,
+            dry_run: false,
+            allowed_users: vec!["alice".into()],
+            actions: fetching
+                .iter()
+                .map(|action| LibraryActionDefinition {
+                    action: *action,
+                    enabled: true,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    set_outside_music(&settings, OutsideMusic::StreamOnly);
+    let executor = executor(
+        &settings,
+        Extras {
+            journal: Some(journal.clone()),
+            ..Default::default()
+        },
+    );
+
+    for action in fetching {
+        let outcome = executor
+            .apply_app(LibraryActionRequest::app(action, "nd-1", "alice"))
+            .await
+            .expect("an outcome");
+        assert_eq!(outcome.state, LibraryActionState::Skipped, "{action:?}");
+        assert_eq!(outcome.detail.as_deref(), Some(STREAM_ONLY_SAVES), "{action:?}");
+    }
+    assert!(journal.recent(200).is_empty());
+
+    set_outside_music(&settings, OutsideMusic::StreamAndSave);
+    let outcome = executor
+        .apply_app(LibraryActionRequest::app(LibraryAction::BetterQuality, "nd-1", "alice"))
+        .await
+        .expect("an outcome");
+    assert_ne!(outcome.detail.as_deref(), Some(STREAM_ONLY_SAVES));
+}

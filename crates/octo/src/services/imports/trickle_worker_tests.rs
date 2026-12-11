@@ -1203,3 +1203,24 @@ fn every_state_has_words_and_an_unknown_one_reads_as_work() {
     );
     assert_eq!(label("somethingNew", false), "Working on it");
 }
+
+#[tokio::test]
+async fn while_saves_are_off_the_trickle_takes_nothing_stamps_nothing_and_says_why() {
+    use crate::services::outside_music::{SAVES_OFF_WAITING, set_outside_music};
+    use octo_core::settings::OutsideMusic;
+
+    let rig = rig();
+    rig.add(&["a"]);
+    set_outside_music(&rig.settings, OutsideMusic::StreamOnly);
+
+    assert!(!rig.tick().await);
+    assert!(rig.started.lock().is_empty());
+    assert!(rig.queue.last_start_utc().is_none(), "no turn was stamped");
+    let status = rig.worker.status_for("alice");
+    assert_eq!(status.state, trickle_states::SAVES_OFF);
+    assert_eq!(trickle_states::label(status.state, false), SAVES_OFF_WAITING);
+
+    set_outside_music(&rig.settings, OutsideMusic::StreamAndSave);
+    assert!(rig.tick().await);
+    assert_eq!(*rig.started.lock(), ["a"]);
+}

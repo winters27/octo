@@ -514,3 +514,30 @@ async fn remove_acquisition_takes_the_callers_heart_back_and_answers_70_when_not
         .collect();
     assert_eq!(left, ["soulseek:angel"], "no album row, not even a Done one");
 }
+
+#[tokio::test]
+async fn under_stream_only_keep_anyway_is_refused_with_the_words_and_nothing_is_kept() {
+    use crate::services::outside_music::{STREAM_ONLY_SAVES, set_outside_music};
+    use octo_core::settings::OutsideMusic;
+
+    let t = KeepApp::new().await;
+    let song = t.hold_song();
+    set_outside_music(&t.state.settings, OutsideMusic::StreamOnly);
+
+    assert_eq!(
+        error_of(&t.keep("alice", "key=soulseek:help").await),
+        (50, STREAM_ONLY_SAVES.to_string())
+    );
+    assert!(
+        t.state
+            .soulseek_holds
+            .get(&song.key())
+            .expect("still held")
+            .keep_requested
+            .is_empty()
+    );
+    assert!(!t.state.track_acquisition_queue.is_in_flight("soulseek", "help"));
+
+    set_outside_music(&t.state.settings, OutsideMusic::StreamAndSave);
+    assert_eq!(t.keep("alice", "key=soulseek:help").await["status"], "ok");
+}

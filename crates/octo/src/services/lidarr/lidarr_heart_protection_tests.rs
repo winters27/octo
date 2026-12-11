@@ -2089,3 +2089,58 @@ mod fetcher;
 
 #[path = "lidarr_health_tests.rs"]
 mod health;
+
+#[tokio::test]
+async fn while_saves_are_off_a_lidarr_heart_waits_and_asks_lidarr_nothing() {
+    use crate::services::outside_music::{counted, set_outside_music};
+    use octo_core::settings::OutsideMusic;
+
+    let f = Fixture::new().await;
+    f.grabs_at_once("dl-1", &[(1, "Angel", "FLAC"), (3, "Teardrop", "FLAC")]);
+    let service = f.service(None, 30);
+    set_outside_music(&f.settings(), OutsideMusic::StreamOnly);
+    let heart = service.try_acquire_album(
+        "soulseek",
+        "mezzanine",
+        true,
+        Some("alice"),
+        AcquisitionOrigin::AlbumHeart,
+        &[],
+    );
+    tokio::pin!(heart);
+    tokio::select! {
+        biased;
+        _ = &mut heart => panic!("the heart ran while saves were off"),
+        () = until(|| counted::waited() == 1) => {}
+    }
+    assert_eq!(f.lidarr.searches(), 0);
+    assert!(f.searched_albums().is_empty());
+
+    set_outside_music(&f.settings(), OutsideMusic::StreamAndSave);
+    assert!(within(heart).await);
+}
+
+#[tokio::test]
+async fn a_replacement_through_lidarr_never_waits_for_saves() {
+    use crate::services::outside_music::{counted, set_outside_music};
+    use octo_core::settings::OutsideMusic;
+
+    let f = Fixture::new().await;
+    let service = f.service(None, 30);
+    set_outside_music(&f.settings(), OutsideMusic::StreamOnly);
+
+    let _ = tokio::time::timeout(
+        Duration::from_secs(20),
+        service.try_acquire_track(
+            "soulseek",
+            "gone",
+            true,
+            Some("alice"),
+            AcquisitionOrigin::Replacement,
+            &[],
+        ),
+    )
+    .await
+    .expect("a replacement never waits");
+    assert_eq!(counted::waited(), 0);
+}

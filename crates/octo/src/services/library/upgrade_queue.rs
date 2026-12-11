@@ -376,6 +376,8 @@ impl UpgradeQueue {
         origin: &str,
         via: Option<&DashboardAdmin>,
     ) -> (Vec<UpgradeJob>, Option<String>) {
+        #[cfg(test)]
+        crate::services::outside_music::counted::admit();
         let mut jobs = self.jobs.lock();
         let now = self.clock.now();
         let mut open = jobs

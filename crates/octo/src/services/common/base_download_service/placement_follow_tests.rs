@@ -1021,3 +1021,46 @@ async fn drop_held_copy_takes_the_download_lock_first() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn while_saves_are_off_a_held_copy_is_left_for_later_and_nothing_moves() {
+    use crate::services::outside_music::set_outside_music;
+    use octo_core::settings::OutsideMusic;
+
+    let rig = Rig::new();
+    rig.follow("rg-mezzanine", "Massive Attack", "Mezzanine", false);
+    rig.tracker.begin(
+        "soulseek",
+        "teardrop",
+        None,
+        Some("alice"),
+        Some("Massive Attack"),
+        Some("Teardrop"),
+        Some("Mezzanine"),
+    );
+    let placement = rig
+        .place(&kept_teardrop(), &teardrop_request(), DownloadSource::YouTube)
+        .await;
+    let target = format!("{}/Massive Attack/Mezzanine/03 - Teardrop.flac", rig.root());
+    assert!(rig.pending.request_end("rg-mezzanine", FollowEnd::Done));
+    let free = rig.pending.release("rg-mezzanine");
+    assert_eq!(free.len(), 1);
+    let settings = rig.harness.service.settings().clone();
+    set_outside_music(&settings, OutsideMusic::StreamOnly);
+
+    assert!(matches!(
+        rig.harness.service.place_held_file(&free[0]).await,
+        HeldEnd::Later
+    ));
+    assert!(
+        Path::new(&placement.path).is_file(),
+        "it plays from where it waits"
+    );
+    assert!(!Path::new(&target).exists());
+
+    set_outside_music(&settings, OutsideMusic::StreamAndSave);
+    let HeldEnd::Placed(placed) = rig.harness.service.place_held_file(&free[0]).await else {
+        panic!("placed");
+    };
+    assert_eq!(slashed(&placed), slashed(&target));
+}

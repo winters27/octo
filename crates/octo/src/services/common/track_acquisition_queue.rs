@@ -1509,6 +1509,8 @@ impl TrackAcquisitionQueue {
         upgrade_search: bool,
         keep: bool,
     ) -> (Completion, bool) {
+        #[cfg(test)]
+        crate::services::outside_music::counted::admit();
         let (provider, external_id) = (request.provider.clone(), request.external_id.clone());
         let (is_star, notify_on_failure) = (request.is_star, request.notify_on_failure);
         request.keep_anyway = keep;
@@ -1621,6 +1623,8 @@ impl TrackAcquisitionQueue {
         gates: Vec<HeartGate>,
         lossless_member: Option<LosslessMember>,
     ) -> Option<Arc<AcquisitionRequest>> {
+        #[cfg(test)]
+        crate::services::outside_music::counted::admit();
         let request = Arc::new(
             AcquisitionRequest::new(
                 provider,

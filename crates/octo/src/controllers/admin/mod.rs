@@ -274,6 +274,10 @@ mod download_checks_tests;
 mod held_downloads_tests;
 
 #[cfg(test)]
+#[path = "outside_music_tests.rs"]
+mod outside_music_tests;
+
+#[cfg(test)]
 #[path = "settings_file_tests.rs"]
 mod settings_file_tests;
 

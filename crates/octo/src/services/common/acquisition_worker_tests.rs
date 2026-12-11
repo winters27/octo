@@ -104,6 +104,7 @@ struct Running {
     release: watch::Sender<bool>,
     stopping: CancellationToken,
     worker: tokio::task::JoinHandle<anyhow::Result<()>>,
+    settings: Arc<SettingsStore>,
 }
 
 fn start_worker(width: i32) -> Running {
@@ -130,7 +131,7 @@ fn start_worker(width: i32) -> Running {
         Arc::new(ExternalIdRegistry::in_memory()),
         Arc::new(NotificationService::new(Vec::new(), Arc::clone(&settings), None)),
         Some(concurrency),
-        settings,
+        Arc::clone(&settings),
     ));
     let stopping = CancellationToken::new();
     let worker = tokio::spawn(worker.run(stopping.clone()));
@@ -140,6 +141,7 @@ fn start_worker(width: i32) -> Running {
         release,
         stopping,
         worker,
+        settings,
     }
 }
 
@@ -419,4 +421,36 @@ async fn a_failed_downloads_push_names_who_asked_only_while_show_who_asked_is_on
     settings.set(off);
     let unnamed = worker.failed_event(&request, &failure).expect("a push");
     assert_eq!(unnamed.requested_by, None);
+}
+
+#[tokio::test]
+async fn the_worker_takes_nothing_while_saves_are_off_and_runs_both_after() {
+    use crate::services::outside_music::{counted, set_outside_music};
+    use octo_core::settings::OutsideMusic;
+
+    let running = start_worker(1);
+    set_outside_music(&running.settings, OutsideMusic::StreamOnly);
+    running.release.send_replace(true);
+    let queued: Vec<_> = ["song-0", "song-1"]
+        .iter()
+        .map(|id| {
+            running
+                .queue
+                .enqueue("soulseek", id, true, false, true, None, true, None, false, None)
+        })
+        .collect();
+
+    until(|| counted::waited() == 1).await;
+    assert_eq!(running.downloads.started.load(Ordering::SeqCst), 0);
+    assert!(running.queue.is_in_flight("soulseek", "song-0"), "still queued, row honest");
+
+    set_outside_music(&running.settings, OutsideMusic::StreamAndSave);
+    for completion in &queued {
+        tokio::time::timeout(Duration::from_secs(10), completion.wait())
+            .await
+            .expect("in time")
+            .expect("the request succeeded");
+    }
+    assert_eq!(running.downloads.started.load(Ordering::SeqCst), 2);
+    running.stopping.cancel();
 }

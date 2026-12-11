@@ -1051,3 +1051,49 @@ async fn the_status_says_the_room_and_what_it_comes_from() {
         )
     );
 }
+
+#[tokio::test]
+async fn under_stream_only_a_member_still_gets_the_songs_coming_up_ahead() {
+    use octo_core::settings::OutsideMusic;
+
+    let members = tempfile::tempdir().expect("a temp dir");
+    let path = members.path().to_string_lossy().into_owned();
+    let w = world(move |s| {
+        s.family.enabled = true;
+        s.family.members_path = path;
+        s.subsonic.outside_music = OutsideMusic::StreamOnly;
+    });
+    w.state.family_store.set_owner("winters");
+    w.state
+        .family_store
+        .upsert_member(member("alex", Preset::Member, 3));
+    let alex = FamilyCaller::member("alex", Preset::Member, Abilities::preset(Preset::Member));
+
+    assert!(w.service.may_keep_copies("alex", Some(&alex)));
+    w.save_queue("alex", 0);
+    play(&w, "alex", &w.ids[0], Some(&alex)).await;
+    w.run_jobs().await;
+    assert!(!w.asked().is_empty());
+}
+
+#[tokio::test]
+async fn under_stream_only_download_on_play_fetches_ahead_instead_of_queueing_plays() {
+    use octo_core::settings::OutsideMusic;
+
+    let w = world(|s| {
+        s.subsonic.download_on_play = true;
+        s.subsonic.wait_for_lossless_on_play = true;
+        you_tube_first(s);
+        s.prefetch.count = 2;
+        s.soulseek.acoust_id_api_key = "user-key".into();
+        s.subsonic.outside_music = OutsideMusic::StreamOnly;
+    });
+    w.save_queue("alice", 0);
+    play(&w, "alice", &w.ids[0], None).await;
+    w.run_jobs().await;
+
+    let queue = &w.state.track_acquisition_queue;
+    assert!(!queue.is_in_flight("soulseek", &w.ids[1]));
+    assert!(!queue.is_in_flight("soulseek", &w.ids[2]));
+    assert!(!w.asked().is_empty(), "the songs coming up go into the prefetch folder");
+}
