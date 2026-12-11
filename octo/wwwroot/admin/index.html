@@ -53,6 +53,14 @@
       <!-- Prioritized Web Player / Music Library Launchpad (hydrated post-auth by launchpad.js) -->
       <div class="sidebar-launchpad-slot" id="sidebar-player-launchpad" hidden></div>
 
+      <div class="sidebar-search-slot">
+        <button type="button" class="sidebar-search-btn" id="admin-quick-search-btn" title="Jump to setting (Ctrl+K)" aria-label="Search settings and pages" aria-keyshortcuts="Control+K Meta+K">
+          <svg class="icon" aria-hidden="true"><use href="#i-magnifying-glass"/></svg>
+          <span class="sidebar-search-label">Jump to setting...</span>
+          <kbd class="sidebar-search-kbd">Ctrl K</kbd>
+        </button>
+      </div>
+
       <nav class="sidebar-nav" aria-label="Sections">
         <div class="sidebar-nav-section">
           <div class="sidebar-nav-label">Overview</div>
@@ -235,6 +243,24 @@
           <button type="button" class="btn btn-primary" id="update-banner-go">Update</button>
           <button type="button" class="btn btn-ghost" id="update-banner-later">Later</button>
         </span>
+      </div>
+
+      <div class="admin-work-pill-wrap" id="admin-work-pill-wrap" hidden>
+        <div class="admin-work-anchor">
+          <button type="button" class="admin-work-pill is-idle" id="admin-work-pill" aria-haspopup="dialog" aria-expanded="false" aria-controls="admin-work-popover">
+            <span class="admin-work-dot" aria-hidden="true"></span>
+            <span class="admin-work-label" id="admin-work-label">All quiet</span>
+            <span class="admin-work-count" id="admin-work-count" hidden>0</span>
+            <svg class="icon admin-work-caret" aria-hidden="true"><use href="#i-caret-down"/></svg>
+          </button>
+          <div class="admin-work-popover" id="admin-work-popover" role="dialog" aria-label="Background work" hidden>
+            <div class="admin-work-pop-head">
+              <span class="admin-work-pop-title">Background work</span>
+              <span class="admin-work-pop-meta" id="admin-work-pop-meta">All quiet</span>
+            </div>
+            <div class="admin-work-pop-list" id="admin-work-pop-list"></div>
+          </div>
+        </div>
       </div>
 
       <!-- ─── LISTENING: drawn by /admin/listening.js ────────────── -->
@@ -579,6 +605,21 @@
             <div class="now-covers" id="latest-covers" role="group" aria-labelledby="latest-covers-label"></div>
             <a class="now-all" href="#fetched">All fetched songs</a>
           </div>
+        </section>
+
+        <section class="set-card setup-guide" id="status-setup-guide" aria-label="Setup guide" hidden>
+          <div class="setup-guide-head">
+            <div class="setup-guide-copy">
+              <span class="setup-guide-kicker">Getting started</span>
+              <div class="setup-guide-title-row">
+                <h2 class="setup-guide-title" id="setup-guide-title">Finish setting up Octo</h2>
+                <span class="setup-guide-progress" id="setup-guide-progress">0 of 4 done</span>
+              </div>
+              <div class="setup-guide-bar" aria-hidden="true"><span id="setup-guide-bar-fill"></span></div>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm setup-guide-dismiss" id="setup-guide-dismiss" aria-label="Dismiss setup guide">Dismiss</button>
+          </div>
+          <ol class="setup-guide-steps" id="setup-guide-steps"></ol>
         </section>
 
         <details class="set-card setup-checklist" id="setup-checklist-wrap">
@@ -4617,6 +4658,22 @@
         <button type="submit" class="btn btn-primary" id="sp-submit">Create playlist</button>
       </div>
     </form>
+  </div>
+
+  <div class="admin-cmd-backdrop" id="admin-cmd-palette" hidden>
+    <div class="admin-cmd-dialog" role="dialog" aria-modal="true" aria-label="Search settings and pages">
+      <div class="admin-cmd-search">
+        <svg class="icon" aria-hidden="true"><use href="#i-magnifying-glass"/></svg>
+        <input type="search" id="admin-cmd-input" class="admin-cmd-input" role="combobox" placeholder="Search settings, pages, or tools..." autocomplete="off" spellcheck="false" aria-autocomplete="list" aria-controls="admin-cmd-list" aria-expanded="true" />
+        <button type="button" class="admin-cmd-close" id="admin-cmd-close" aria-label="Close search"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
+      </div>
+      <div class="admin-cmd-list" id="admin-cmd-list" role="listbox" aria-label="Matching settings and pages"></div>
+      <div class="admin-cmd-foot">
+        <span><kbd>↑</kbd><kbd>↓</kbd> Move</span>
+        <span><kbd>Enter</kbd> Jump</span>
+        <span><kbd>Esc</kbd> Close</span>
+      </div>
+    </div>
   </div>
 
   <script src="/admin/listening.js"></script>

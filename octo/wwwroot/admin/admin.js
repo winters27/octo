@@ -91,6 +91,7 @@ function signInGate(opts = {}) {
     };
     if (app) app.inert = true;
     gate.hidden = false;
+    window.OctoAdminQuickJump?.onGateChange?.(true);
     err.textContent = '';
     show();
     toggle.onclick = () => { useCode = !useCode; err.textContent = ''; show(); };
@@ -140,6 +141,7 @@ function signInGate(opts = {}) {
       if (bootConfirm) bootConfirm.value = '';
       gate.hidden = true;
       if (app) app.inert = false;
+      window.OctoAdminQuickJump?.onGateChange?.(false);
       const signedName = typeof data.user === 'string' ? data.user : data.user?.username;
       showSignedIn(signedName || kept.user, data.recovery);
       gatePromise = null;
@@ -181,8 +183,15 @@ async function ensureSignedIn() {
   }
   window.OctoServerMode?.applyManageLinks?.(document, managePlayerUrl);
   document.getElementById('signin-off-banner').hidden = !body.signInOff;
-  if (body.signedIn) { showSignedIn(body.user, body.recovery); return; }
-  if (body.signInOff) return;
+  if (body.signedIn) {
+    showSignedIn(body.user, body.recovery);
+    window.OctoAdminQuickJump?.onGateChange?.(false);
+    return;
+  }
+  if (body.signInOff) {
+    window.OctoAdminQuickJump?.onGateChange?.(false);
+    return;
+  }
   await signInGate({ serverMode: body.serverMode, needsBootstrap: body.needsBootstrap });
 }
 const ready = ensureSignedIn();
@@ -280,6 +289,7 @@ mobileNavClose?.addEventListener('click', () => setMobileDrawer(false));
 mobileDrawerBackdrop?.addEventListener('click', () => setMobileDrawer(false));
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && document.body.classList.contains('drawer-open')) {
+    if (document.querySelector('#admin-cmd-palette:not([hidden]), #admin-work-popover:not([hidden]), .modal-backdrop:not([hidden])')) return;
     setMobileDrawer(false);
     mobileNavToggle?.focus();
   }
@@ -548,6 +558,7 @@ function activityRemove(key) {
 }
 
 function renderActivity(items) {
+  window.OctoAdminQuickJump?.updateActivity?.(items);
   if (!activityCards) return;
   const now = Date.now();
   const live = new Set();
@@ -827,6 +838,7 @@ async function refreshStatus() {
       statusLastChecked.textContent = new Date().toLocaleTimeString();
     }
     renderSetupChecklist();
+    window.OctoAdminQuickJump?.updateStatus?.(data, currentSettings);
     detectFamily();
     const isScanning = Boolean(data?.library?.scanning || data?.musicBackend?.scanning);
     if (isScanning && !lastStatusScanning && typeof activityKick === 'function') {
@@ -1638,7 +1650,7 @@ function ensureSaveBar(form) {
 document.addEventListener('keydown', event => {
   if (!(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== 's') return;
   event.preventDefault();
-  if (document.querySelector('.modal-backdrop:not([hidden])')) return;
+  if (document.querySelector('.modal-backdrop:not([hidden])') || document.querySelector('#admin-cmd-palette:not([hidden])')) return;
   const pane = document.querySelector('section[data-pane].active');
   let form = document.activeElement?.closest('form[data-section], #raw-form');
   if (!form) {
@@ -8761,6 +8773,10 @@ function renderSetupChecklist() {
   // Open when something required is missing; otherwise stay out of the way, unless the user
   // opened it themselves.
   if (!wrap.dataset.userToggled) wrap.open = missing.length > 0;
+  const guideVisible = window.OctoAdminQuickJump?.renderSetupGuide?.(lastStatus, currentSettings, { playerUrl: managePlayerUrl });
+  if (typeof guideVisible === 'boolean') {
+    wrap.hidden = guideVisible && missing.length === 0;
+  }
 }
 // Once the user opens or closes it themselves, stop opening and closing it for them.
 document.getElementById('setup-summary')?.addEventListener('click', () => {
@@ -12570,6 +12586,16 @@ async function loadFamily() {
 // Boot
 // ────────────────────────────────────────────────────────────────
 ready.then(() => {
+  window.OctoAdminQuickJump?.mount?.({
+    document,
+    openTab,
+    getPlayerUrl: () => managePlayerUrl,
+    onDismissSetupGuide: () => renderSetupChecklist(),
+    closeMobileDrawer: () => {
+      if (document.body.classList.contains('drawer-open')) setMobileDrawer(false);
+    },
+  });
+  window.OctoAdminQuickJump?.onGateChange?.(false);
   if (location.hash) followHash();
   requestAnimationFrame(() => syncSidebarIndicator(true));
   document.fonts?.ready?.then?.(() => syncSidebarIndicator(true));
@@ -12736,6 +12762,8 @@ function ensureMigrationController() {
         statusCards(event.status).forEach(([k, v]) => setStatusCard(k, v));
         window.OctoLaunchpad?.apply(document, event.status, currentSettings, { onOpenTab: openTab, playerUrl: managePlayerUrl });
         updateStatusBadge(event.status, lastOwnLibraryStatus);
+        window.OctoAdminQuickJump?.updateStatus?.(event.status, currentSettings);
+        renderSetupChecklist();
       } else if (event?.phase === 'ready') {
         await refreshStatus();
       }
@@ -12827,3 +12855,1080 @@ document.getElementById('art-wall')?.addEventListener('click', async event => {
   }).catch(() => null);
   if (response?.ok) loadAnimatedArt();
 });
+
+;(function initOctoAdminQuickJump(root) {
+  'use strict';
+
+  const DISMISS_SETUP_GUIDE_KEY = 'octo.admin.dismissSetupGuide';
+
+  const TAB_KEYWORDS = {
+    status: 'overview dashboard health services address connect apps server status setup',
+    fetched: 'downloaded songs recent history queue failed heart acquisitions',
+    listening: 'history plays stats charts scrobble activity',
+    subsonic: 'server mode octo navidrome url proxy trusted opensubsonic connection',
+    migration: 'navidrome plex jellyfin emby spotify apple tidal qobuz pcloud import move migrate transfer',
+    library: 'music folder download path scan layout organize folders storage',
+    users: 'accounts passwords admin roles api keys subsonic permissions',
+    family: 'members household sharing invitations requests devices',
+    notifications: 'ntfy discord webhook alerts push failed',
+    downloads: 'bitrate quality stream flac heart prefetch youtube transcode sources',
+    soulseek: 'soulseek p2p sharing acoustid fingerprint downloads',
+    spotiflac: 'mornye spotiflac flac check pass fallback',
+    lidarr: 'albums artist root folder quality profile arr',
+    imports: 'playlists spotify m3u csv import sync',
+    lastfm: 'scrobble radio discovery similar artists stations sonic',
+    mixes: 'daily mix playlist radio discovery personalized',
+    listenbrainz: 'scrobble stats recommendations discovery',
+    smartplaylists: 'rules dynamic auto playlists caps limits',
+    health: 'duplicates broken split albums missing tags audit check',
+    lossy: 'upgrade flac mp3 bitrate quality replace better copy',
+    tags: 'genres mappings blocklist explicit tidy metadata musicbrainz',
+    covers: 'artwork album art animated canvas upgrade images',
+    lyrics: 'lrc lrclib synced kugou netease text',
+    libraryactions: 'trash removed review duplicates delete retention cleanup',
+    backup: 'restore snapshot export passphrase archive disaster recovery',
+    crashes: 'logs diagnostics errors reports bug github',
+    about: 'version update release notes changelog github',
+    raw: 'settings json config file editor manual',
+    sources: 'env environment variables precedence effective config',
+  };
+
+  const ACTIVE_WORK_STATES = new Set(['running', 'active', 'scanning', 'downloading', 'checking']);
+  const WARN_WORK_STATES = new Set(['waiting', 'warn', 'warning', 'failed', 'error', 'paused']);
+  const DONE_WORK_STATES = new Set(['done', 'completed', 'finished', 'stopped']);
+
+  function escHtml(value) {
+    return String(value ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function fmtNum(n) {
+    const num = Number(n);
+    if (!Number.isFinite(num)) return '0';
+    return num.toLocaleString('en-US');
+  }
+
+  function numOrNull(v) {
+    if (v === null || v === undefined || v === '') return null;
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  }
+
+  function safePlayerHref(raw) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return '/player/';
+    if (trimmed.startsWith('/') && !trimmed.startsWith('/\\') && trimmed.slice(0, 2) !== '/' + '/') {
+      return trimmed;
+    }
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.href;
+      }
+    } catch (_) {
+      return '/player/';
+    }
+    return '/player/';
+  }
+
+  function isHiddenNode(el, stopAt) {
+    let cur = el;
+    while (cur) {
+      if (cur.hidden === true) return true;
+      if (typeof cur.hasAttribute === 'function') {
+        if (cur.hasAttribute('hidden') || cur.hasAttribute('data-manage-hidden')) return true;
+      }
+      if (cur === stopAt) break;
+      cur = cur.parentElement || cur.parentNode || null;
+    }
+    return false;
+  }
+
+  function getAttr(el, name) {
+    if (!el) return '';
+    if (typeof el.getAttribute === 'function') {
+      const v = el.getAttribute(name);
+      if (v !== null && v !== undefined) return String(v);
+    }
+    if (name.startsWith('data-') && el.dataset) {
+      const key = name.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+      if (el.dataset[key] !== undefined) return String(el.dataset[key]);
+    }
+    return '';
+  }
+
+  function cleanText(node) {
+    return String(node?.textContent || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function extractNavLabel(btn) {
+    const labelSpan = btn.querySelector?.('span:not(.sidebar-nav-badge):not(.nav-flag):not(.sidebar-nav-icon):not(.visually-hidden)');
+    if (labelSpan) return cleanText(labelSpan);
+    return cleanText(btn);
+  }
+
+  function extractNavGroup(btn) {
+    const section = typeof btn.closest === 'function' ? btn.closest('.sidebar-nav-section') : btn.parentElement;
+    const label = section?.querySelector?.('.sidebar-nav-label');
+    return cleanText(label) || 'Pages';
+  }
+
+  function extractNavIcon(btn) {
+    if (btn.querySelector?.('.octo-mode-icon')) return '__octo__';
+    const useEl = btn.querySelector?.('use');
+    const href = getAttr(useEl, 'href');
+    if (href && /^#[ib]-[a-z0-9-]+$/i.test(href)) return href;
+    return '#i-pulse';
+  }
+
+  function indexAdminSearchTargets(doc) {
+    if (!doc || typeof doc.querySelectorAll !== 'function') return [];
+    const targets = [];
+    const tabMeta = new Map();
+    const hiddenTabs = new Set();
+    const paneByTab = new Map();
+
+    const allPanes = Array.from(doc.querySelectorAll('section[data-pane]') || []);
+    for (const pane of allPanes) {
+      const paneTab = getAttr(pane, 'data-pane');
+      if (!paneTab) continue;
+      paneByTab.set(paneTab, pane);
+      if (isHiddenNode(pane, pane)) hiddenTabs.add(paneTab);
+    }
+
+    const navButtons = Array.from(doc.querySelectorAll('button.sidebar-nav-item[data-tab]') || []);
+    for (const btn of navButtons) {
+      const tab = getAttr(btn, 'data-tab');
+      if (!tab) continue;
+      if (isHiddenNode(btn, btn) || hiddenTabs.has(tab)) {
+        hiddenTabs.add(tab);
+        continue;
+      }
+      const title = extractNavLabel(btn) || tab;
+      const group = extractNavGroup(btn);
+      const iconHref = extractNavIcon(btn);
+      const keywords = TAB_KEYWORDS[tab] || '';
+      const meta = { tabLabel: title, group, iconHref, keywords };
+      tabMeta.set(tab, meta);
+      targets.push({
+        id: `tab:${tab}`,
+        kind: 'tab',
+        tab,
+        tabLabel: title,
+        group,
+        title,
+        description: `${group} · ${title}`,
+        keywords,
+        iconHref,
+        element: null,
+      });
+    }
+
+    const seenKeys = new Set();
+
+    for (const pane of allPanes) {
+      const tab = getAttr(pane, 'data-pane');
+      if (!tab || hiddenTabs.has(tab) || isHiddenNode(pane, pane)) continue;
+      const meta = tabMeta.get(tab) || {
+        tabLabel: tab,
+        group: 'Pages',
+        iconHref: '#i-sliders-horizontal',
+        keywords: TAB_KEYWORDS[tab] || '',
+      };
+
+      const sectionTitles = Array.from(pane.querySelectorAll?.('.set-title') || []);
+      let sectionIdx = 0;
+      for (const titleEl of sectionTitles) {
+        if (isHiddenNode(titleEl, pane)) continue;
+        const headingText = cleanText(titleEl);
+        if (!headingText) continue;
+        const container = typeof titleEl.closest === 'function'
+          ? (titleEl.closest('.set-section') || titleEl.closest('.set-head') || titleEl)
+          : titleEl;
+        const descEl = (typeof titleEl.closest === 'function' ? titleEl.closest('.set-head') : null)?.querySelector?.('.set-desc');
+        const descText = cleanText(descEl);
+        const dedupeKey = `section:${tab}:${headingText.toLowerCase()}`;
+        if (seenKeys.has(dedupeKey)) continue;
+        seenKeys.add(dedupeKey);
+        targets.push({
+          id: `section:${tab}:${sectionIdx++}`,
+          kind: 'section',
+          tab,
+          tabLabel: meta.tabLabel,
+          group: meta.group,
+          title: headingText,
+          description: descText || `${meta.tabLabel} section`,
+          keywords: meta.keywords,
+          iconHref: meta.iconHref,
+          element: container,
+        });
+      }
+
+      const rows = Array.from(pane.querySelectorAll?.('.set-row') || []);
+      let rowIdx = 0;
+      for (const rowEl of rows) {
+        if (isHiddenNode(rowEl, pane)) continue;
+        const titleNode = rowEl.querySelector?.('.set-info-t');
+        const rowTitle = cleanText(titleNode);
+        if (!rowTitle) continue;
+        const descNode = rowEl.querySelector?.('.set-info-d');
+        const rowDesc = cleanText(descNode);
+        const dedupeKey = `setting:${tab}:${rowTitle.toLowerCase()}`;
+        if (seenKeys.has(dedupeKey)) continue;
+        seenKeys.add(dedupeKey);
+        targets.push({
+          id: `setting:${tab}:${rowIdx++}`,
+          kind: 'setting',
+          tab,
+          tabLabel: meta.tabLabel,
+          group: meta.group,
+          title: rowTitle,
+          description: rowDesc || meta.tabLabel,
+          keywords: meta.keywords,
+          iconHref: meta.iconHref,
+          element: rowEl,
+        });
+      }
+    }
+
+    return targets;
+  }
+
+  function hasWordStart(text, token) {
+    if (!text || !token) return false;
+    const idx = text.indexOf(token);
+    if (idx < 0) return false;
+    if (idx === 0) return true;
+    return /[\s.,:;/()_-]/.test(text[idx - 1]);
+  }
+
+  function filterAdminSearchTargets(targets, query, limit = 16) {
+    const list = Array.isArray(targets) ? targets : [];
+    const cap = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.floor(Number(limit)) : 16;
+    const normalized = String(query || '').trim().toLowerCase();
+    if (!normalized) {
+      const tabs = list.filter(t => t.kind === 'tab');
+      return (tabs.length ? tabs : list).slice(0, cap);
+    }
+
+    const tokens = normalized.split(/\s+/).filter(Boolean);
+    const scored = [];
+
+    for (let i = 0; i < list.length; i += 1) {
+      const item = list[i];
+      const titleL = String(item.title || '').toLowerCase();
+      const tabL = String(item.tabLabel || item.tab || '').toLowerCase();
+      const tabIdL = String(item.tab || '').toLowerCase();
+      const groupL = String(item.group || '').toLowerCase();
+      const descL = String(item.description || '').toLowerCase();
+      const kwL = String(item.keywords || '').toLowerCase();
+      const haystack = `${titleL} ${tabL} ${tabIdL} ${groupL} ${descL} ${kwL}`;
+
+      let allMatch = true;
+      for (const tok of tokens) {
+        if (!haystack.includes(tok)) {
+          allMatch = false;
+          break;
+        }
+      }
+      if (!allMatch) continue;
+
+      let score = 0;
+      if (titleL === normalized) score += 140;
+      else if (titleL.startsWith(normalized)) score += 95;
+      else if (titleL.includes(normalized)) score += 65;
+
+      if (tabL === normalized || tabIdL === normalized) score += 80;
+      else if (tabL.startsWith(normalized)) score += 45;
+
+      let directTitleHits = 0;
+      let keywordHits = 0;
+      for (const tok of tokens) {
+        if (titleL.includes(tok)) {
+          directTitleHits += 1;
+          score += hasWordStart(titleL, tok) ? 28 : 16;
+        }
+        if (kwL.includes(tok)) {
+          keywordHits += 1;
+          score += hasWordStart(kwL, tok) ? 26 : 14;
+        }
+        if (tabL.includes(tok) || tabIdL.includes(tok)) {
+          score += hasWordStart(tabL, tok) ? 18 : 10;
+        }
+        if (descL.includes(tok)) {
+          score += 12;
+        }
+        if (groupL.includes(tok)) {
+          score += 8;
+        }
+      }
+
+      if (item.kind === 'tab' && (keywordHits > 0 || tabL.includes(normalized) || tabIdL.includes(normalized))) {
+        score += 22;
+      } else if (item.kind === 'setting' && directTitleHits === tokens.length) {
+        score += 20;
+      } else if (item.kind === 'section' && directTitleHits === tokens.length) {
+        score += 12;
+      }
+
+      scored.push({ item, score, index: i });
+    }
+
+    scored.sort((a, b) => (b.score - a.score) || (a.index - b.index));
+    return scored.slice(0, cap).map(entry => entry.item);
+  }
+
+  function resolveActivityTab(item) {
+    const page = String(item?.page || item?.tab || '').trim();
+    if (page) return page;
+    const kind = String(item?.kind || '').trim().toLowerCase();
+    if (kind === 'scan') return 'status';
+    if (kind === 'downloads' || kind === 'heart' || kind === 'prefetch') return 'downloads';
+    if (kind === 'fetched') return 'fetched';
+    if (kind === 'health' || kind === 'duplicates') return 'health';
+    if (kind === 'lossy' || kind === 'upgrade') return 'lossy';
+    if (kind === 'tags' || kind === 'genres' || kind === 'tidy') return 'tags';
+    if (kind === 'covers') return 'covers';
+    if (kind === 'lyrics') return 'lyrics';
+    if (kind === 'migration' || kind === 'import') return 'migration';
+    return 'status';
+  }
+
+  function formatActivityDetail(item) {
+    const parts = [];
+    const total = numOrNull(item?.total);
+    const done = numOrNull(item?.done);
+    const unit = String(item?.unit || '').trim();
+    if (total !== null && total > 0 && done !== null) {
+      parts.push(`${fmtNum(done)} / ${fmtNum(total)}${unit ? ` ${unit}` : ''}`);
+    } else if (done !== null && unit) {
+      parts.push(`${fmtNum(done)} ${unit}`);
+    }
+    const detail = String(item?.detail || item?.error || '').trim();
+    if (detail) parts.push(detail);
+    return parts.join(' · ') || 'In progress';
+  }
+
+  function summarizeBackgroundWork(statusData, activityItems) {
+    const lib = statusData?.library || {};
+    const mb = statusData?.musicBackend || {};
+    const isScanning = Boolean(lib.scanning || mb.scanning);
+    const scanRead = numOrNull(lib.scanRead ?? mb.scanRead);
+    const scanTotal = numOrNull(lib.scanTotal ?? mb.scanTotal);
+    const scanListed = numOrNull(lib.scanListed ?? mb.scanListed);
+    const songCount = numOrNull(lib.tracks ?? lib.songs ?? mb.tracks);
+    const scanPhase = String(lib.scanPhase ?? mb.scanPhase ?? '').trim();
+
+    const activeEntries = [];
+    const warnEntries = [];
+    const recentItems = [];
+
+    let scanLabel = '';
+    if (isScanning) {
+      let scanDetail = '';
+      if (scanTotal !== null && scanTotal > 0) {
+        scanLabel = `Scanning · ${fmtNum(scanRead ?? 0)} / ${fmtNum(scanTotal)}`;
+        scanDetail = scanPhase
+          ? `${scanPhase} · ${fmtNum(scanRead ?? 0)} / ${fmtNum(scanTotal)}`
+          : `${fmtNum(scanRead ?? 0)} of ${fmtNum(scanTotal)} songs`;
+      } else if (scanListed !== null && scanListed > 0) {
+        scanLabel = `Scanning · ${fmtNum(scanListed)} files`;
+        scanDetail = scanPhase || `${fmtNum(scanListed)} files found`;
+      } else if (songCount !== null && songCount > 0) {
+        scanLabel = `Scanning · ${fmtNum(songCount)} ${songCount === 1 ? 'song' : 'songs'}`;
+        scanDetail = scanPhase || `${fmtNum(songCount)} ${songCount === 1 ? 'song' : 'songs'} indexed`;
+      } else {
+        scanLabel = 'Scanning library';
+        scanDetail = scanPhase || 'Indexing music library';
+      }
+      activeEntries.push({
+        title: 'Library scan',
+        detail: scanDetail,
+        tab: 'status',
+        state: 'active',
+        pillLabel: scanLabel,
+      });
+    }
+
+    const list = Array.isArray(activityItems) ? activityItems : [];
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
+      const rawState = String(item.state || '').trim().toLowerCase();
+      const kind = String(item.kind || '').trim().toLowerCase();
+      const isScanItem = kind === 'scan' || item.id === 'octo-scan';
+      if (isScanning && isScanItem && ACTIVE_WORK_STATES.has(rawState)) {
+        if (item.page && activeEntries[0]) activeEntries[0].tab = resolveActivityTab(item);
+        continue;
+      }
+
+      const title = String(item.title || item.kind || 'Background task').trim();
+      const detail = formatActivityDetail(item);
+      const tab = resolveActivityTab(item);
+
+      if (ACTIVE_WORK_STATES.has(rawState)) {
+        activeEntries.push({ title, detail, tab, state: 'active', pillLabel: title });
+      } else if (WARN_WORK_STATES.has(rawState)) {
+        warnEntries.push({ title, detail, tab, state: 'warn', pillLabel: title });
+      } else if (DONE_WORK_STATES.has(rawState)) {
+        recentItems.push({ title, detail, tab, state: 'done' });
+      }
+    }
+
+    const combined = [...activeEntries, ...warnEntries];
+    const items = combined.map(({ title, detail, tab, state }) => ({ title, detail, tab, state }));
+
+    if (activeEntries.length > 0) {
+      const label = warnEntries.length > 0
+        ? `${activeEntries.length} running, ${warnEntries.length} ${warnEntries.length === 1 ? 'needs attention' : 'need attention'}`
+        : activeEntries.length === 1
+          ? (activeEntries[0].pillLabel || activeEntries[0].title)
+          : `${activeEntries.length} tasks running`;
+      return {
+        state: 'active',
+        label,
+        count: combined.length,
+        items,
+        recentItems: recentItems.slice(0, 4),
+      };
+    }
+
+    if (warnEntries.length > 0) {
+      const label = warnEntries.length === 1
+        ? warnEntries[0].title
+        : `${warnEntries.length} tasks need attention`;
+      return {
+        state: 'warn',
+        label,
+        count: warnEntries.length,
+        items,
+        recentItems: recentItems.slice(0, 4),
+      };
+    }
+
+    return {
+      state: 'idle',
+      label: 'All quiet',
+      count: 0,
+      items: [],
+      recentItems: recentItems.slice(0, 4),
+    };
+  }
+
+  function isDownloadProbeReady(probe) {
+    return Boolean(probe && probe.ok === true && probe.configured !== false && !probe.warning);
+  }
+
+  function buildSetupGuideSteps(statusData, settingsData, opts = {}) {
+    const rawMode = String(
+      statusData?.startupMode ||
+      statusData?.serverMode ||
+      statusData?.musicBackend?.kind ||
+      settingsData?.Server?.Mode ||
+      'navidrome'
+    ).trim().toLowerCase();
+    const isOcto = rawMode === 'octo';
+    const services = statusData?.services || {};
+    const navProbe = services.navidrome;
+    const mb = statusData?.musicBackend || {};
+    const lib = statusData?.library || {};
+    const dismissed = Boolean(opts?.dismissed);
+
+    const serverDone = Boolean(statusData) && (
+      isOcto
+        ? (navProbe ? navProbe.ok !== false : statusData?.octo?.ok !== false) && (mb.connected !== false)
+        : Boolean(navProbe?.ok === true || mb.connected === true)
+    );
+
+    const tracksKnown = numOrNull(lib.tracks ?? lib.songs ?? mb.tracks);
+    const scanning = Boolean(lib.scanning || mb.scanning);
+    const scanRead = numOrNull(lib.scanRead ?? mb.scanRead);
+    const scanTotal = numOrNull(lib.scanTotal ?? mb.scanTotal);
+
+    const navLibraryReady = !isOcto && serverDone && (tracksKnown === null || tracksKnown > 0);
+    const hasSongs = tracksKnown !== null && tracksKnown > 0;
+    const libraryDone = hasSongs || navLibraryReady;
+    const libraryState = scanning ? 'active' : libraryDone ? 'done' : 'todo';
+    let libraryDetail = isOcto
+      ? 'Choose your music folder so Octo can scan and index your songs.'
+      : serverDone
+        ? 'Navidrome has no songs indexed yet. Add music in Navidrome or check your library folder.'
+        : 'Connect Navidrome to read its library, or switch to Octo mode to scan a local music folder.';
+    if (scanning) {
+      if (scanTotal !== null && scanTotal > 0) {
+        libraryDetail = `Scanning · ${fmtNum(scanRead ?? 0)} / ${fmtNum(scanTotal)} songs`;
+      } else if (hasSongs) {
+        libraryDetail = `Scanning · ${fmtNum(tracksKnown)} ${tracksKnown === 1 ? 'song' : 'songs'} indexed so far`;
+      } else {
+        libraryDetail = 'Scanning your music library...';
+      }
+    } else if (hasSongs) {
+      libraryDetail = isOcto
+        ? `${fmtNum(tracksKnown)} ${tracksKnown === 1 ? 'song' : 'songs'} indexed and ready.`
+        : `${fmtNum(tracksKnown)} ${tracksKnown === 1 ? 'song' : 'songs'} ready in Navidrome.`;
+    } else if (navLibraryReady) {
+      libraryDetail = 'Navidrome is serving your music library. Set your download folder if you fetch new songs.';
+    }
+
+    const playerDone = libraryDone || dismissed;
+    const playerHref = safePlayerHref(opts?.playerUrl || statusData?.playerUrl);
+
+    const readySources = [];
+    if (isDownloadProbeReady(services.slskd)) readySources.push('Soulseek');
+    if (services.lidarr && services.lidarr.ok === true && services.lidarr.configured !== false) readySources.push('Lidarr');
+    if (isDownloadProbeReady(services.mornye)) readySources.push('Mornye');
+    const downloadsDone = readySources.length > 0;
+
+    const steps = [
+      {
+        id: 'server',
+        title: 'Music server ready',
+        detail: isOcto
+          ? (serverDone ? 'Octo is serving your library directly over OpenSubsonic.' : (navProbe?.detail || 'Review Music server settings to finish setup.'))
+          : (serverDone ? 'Navidrome is connected. Move to Octo mode anytime.' : (navProbe?.detail || 'Connect Navidrome or switch to built-in Octo mode.')),
+        state: serverDone ? 'done' : 'todo',
+        optional: false,
+        tab: !isOcto && serverDone ? 'migration' : 'subsonic',
+        href: null,
+        actionLabel: !isOcto && serverDone ? 'Move to Octo' : (serverDone ? 'Music server' : 'Set up server'),
+      },
+      {
+        id: 'library',
+        title: isOcto ? 'Library indexed' : 'Music library',
+        detail: libraryDetail,
+        state: libraryState,
+        optional: false,
+        tab: 'library',
+        href: null,
+        actionLabel: scanning ? 'View folder' : (libraryDone ? 'Library folder' : (isOcto ? 'Set folder' : 'Library folder')),
+      },
+      {
+        id: 'player',
+        title: 'Open player or apps',
+        detail: playerDone
+          ? 'Open the web player now, or connect Octo Desktop, Android, or any OpenSubsonic app.'
+          : 'Launch the web player or connect your music apps once songs appear.',
+        state: playerDone ? 'done' : 'todo',
+        optional: false,
+        tab: null,
+        href: playerHref,
+        actionLabel: 'Open player',
+      },
+      {
+        id: 'downloads',
+        title: 'Download sources (optional)',
+        detail: downloadsDone
+          ? `${readySources.join(', ')} connected for downloads on heart.`
+          : 'Connect Soulseek, Lidarr, or Mornye to download hearted songs.',
+        state: downloadsDone ? 'done' : 'optional',
+        optional: true,
+        tab: 'soulseek',
+        href: null,
+        actionLabel: downloadsDone ? 'Manage' : 'Set up Soulseek',
+      },
+    ];
+
+    const completedCount = steps.filter(s => s.state === 'done').length;
+    const allCoreDone = steps.filter(s => !s.optional).every(s => s.state === 'done');
+    const visible = Boolean(statusData) && !dismissed && (!allCoreDone || scanning);
+
+    return {
+      visible,
+      allCoreDone,
+      completedCount,
+      totalCount: steps.length,
+      steps,
+    };
+  }
+
+  let mountedDoc = null;
+  let openTabFn = null;
+  let getPlayerUrlFn = () => '/player/';
+  let onDismissSetupGuideFn = null;
+  let closeMobileDrawerFn = null;
+  let listenersBound = false;
+  let gateOpen = false;
+  let lastStatusData = null;
+  let lastSettingsData = null;
+  let lastActivityData = [];
+  let cachedTargets = [];
+  let currentMatches = [];
+  let selectedIndex = 0;
+  let lastFocusedEl = null;
+  let pulseEl = null;
+  let pulseTimer = null;
+
+  function readDismissedGuide(storage) {
+    try {
+      const store = storage || root.localStorage;
+      return Boolean(store && store.getItem(DISMISS_SETUP_GUIDE_KEY) === '1');
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function writeDismissedGuide(storage) {
+    try {
+      const store = storage || root.localStorage;
+      store?.setItem?.(DISMISS_SETUP_GUIDE_KEY, '1');
+    } catch (_) {
+    }
+  }
+
+  function isSignInGateVisible(doc) {
+    if (gateOpen) return true;
+    const gate = doc?.getElementById?.('signin-gate');
+    return Boolean(gate && gate.hidden === false);
+  }
+
+  function isModalBackdropVisible(doc) {
+    return Boolean(doc?.querySelector?.('.modal-backdrop:not([hidden])'));
+  }
+
+  function syncActiveDescendant() {
+    if (!mountedDoc) return;
+    const input = mountedDoc.getElementById('admin-cmd-input');
+    if (!input) return;
+    if (!currentMatches.length) {
+      input.removeAttribute?.('aria-activedescendant');
+      return;
+    }
+    input.setAttribute?.('aria-activedescendant', `admin-cmd-opt-${selectedIndex}`);
+  }
+
+  function renderPaletteIcon(href) {
+    if (href === '__octo__') {
+      return '<img src="/Assets/octo_logo.png" alt="" class="icon brand octo-mode-icon" />';
+    }
+    const safe = /^#[ib]-[a-z0-9-]+$/i.test(String(href || '')) ? href : '#i-sliders-horizontal';
+    const cls = safe.startsWith('#b-') ? 'icon brand' : 'icon';
+    return `<svg class="${cls}" aria-hidden="true"><use href="${escHtml(safe)}"/></svg>`;
+  }
+
+  function renderPaletteList() {
+    if (!mountedDoc) return;
+    const listEl = mountedDoc.getElementById('admin-cmd-list');
+    if (!listEl) return;
+    if (!currentMatches.length) {
+      listEl.innerHTML = '<div class="admin-cmd-empty">No matching settings or pages.</div>';
+      syncActiveDescendant();
+      return;
+    }
+    if (selectedIndex < 0) selectedIndex = 0;
+    if (selectedIndex >= currentMatches.length) selectedIndex = currentMatches.length - 1;
+    listEl.innerHTML = currentMatches.map((item, idx) => {
+      const active = idx === selectedIndex;
+      const badge = item.kind === 'tab' ? item.group : item.tabLabel;
+      return `<button type="button" class="admin-cmd-item" role="option" id="admin-cmd-opt-${idx}" data-cmd-idx="${idx}" aria-selected="${active ? 'true' : 'false'}">
+        <span class="admin-cmd-icon" aria-hidden="true">${renderPaletteIcon(item.iconHref)}</span>
+        <span class="admin-cmd-copy">
+          <span class="admin-cmd-title">${escHtml(item.title)}</span>
+          <span class="admin-cmd-desc">${escHtml(item.description)}</span>
+        </span>
+        <span class="admin-cmd-tag">${escHtml(badge)}</span>
+      </button>`;
+    }).join('');
+    syncActiveDescendant();
+    const activeBtn = listEl.querySelector?.(`[data-cmd-idx="${selectedIndex}"]`);
+    activeBtn?.scrollIntoView?.({ block: 'nearest' });
+  }
+
+  function openPalette() {
+    if (!mountedDoc || isSignInGateVisible(mountedDoc) || isModalBackdropVisible(mountedDoc)) return;
+    const palette = mountedDoc.getElementById('admin-cmd-palette');
+    const input = mountedDoc.getElementById('admin-cmd-input');
+    if (!palette || !input) return;
+    closeWorkPopover(false);
+    if (typeof closeMobileDrawerFn === 'function') {
+      closeMobileDrawerFn();
+    } else if (mountedDoc.body?.classList?.contains?.('drawer-open')) {
+      mountedDoc.body.classList.remove('drawer-open');
+      mountedDoc.getElementById('mobile-nav-toggle')?.setAttribute?.('aria-expanded', 'false');
+      const mobileBackdrop = mountedDoc.getElementById('mobile-drawer-backdrop');
+      if (mobileBackdrop) mobileBackdrop.hidden = true;
+    }
+    lastFocusedEl = mountedDoc.activeElement || null;
+    cachedTargets = indexAdminSearchTargets(mountedDoc);
+    input.value = '';
+    selectedIndex = 0;
+    currentMatches = filterAdminSearchTargets(cachedTargets, '', 16);
+    renderPaletteList();
+    palette.hidden = false;
+    input.focus();
+  }
+
+  function closePalette(restoreFocus = false) {
+    if (!mountedDoc) return;
+    const palette = mountedDoc.getElementById('admin-cmd-palette');
+    if (!palette || palette.hidden) return;
+    palette.hidden = true;
+    mountedDoc.getElementById('admin-cmd-input')?.removeAttribute?.('aria-activedescendant');
+    if (restoreFocus && lastFocusedEl && typeof lastFocusedEl.focus === 'function') {
+      lastFocusedEl.focus();
+    }
+    lastFocusedEl = null;
+  }
+
+  function highlightTargetElement(el) {
+    if (!el) return;
+    if (pulseEl) pulseEl.classList?.remove?.('search-hit-pulse');
+    clearTimeout(pulseTimer);
+    let ancestor = el.parentElement;
+    while (ancestor) {
+      if (ancestor.tagName === 'DETAILS' && !ancestor.open) {
+        ancestor.open = true;
+      }
+      ancestor = ancestor.parentElement;
+    }
+    el.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+    el.classList?.add?.('search-hit-pulse');
+    pulseEl = el;
+    pulseTimer = setTimeout(() => {
+      if (pulseEl === el) {
+        el.classList?.remove?.('search-hit-pulse');
+        pulseEl = null;
+      }
+    }, 2200);
+  }
+
+  function executePaletteItem(idx) {
+    const item = currentMatches[idx];
+    if (!item) return;
+    closePalette(false);
+    if (typeof openTabFn === 'function') openTabFn(item.tab);
+    if (item.element) {
+      const reveal = () => highlightTargetElement(item.element);
+      if (typeof root.requestAnimationFrame === 'function') {
+        root.requestAnimationFrame(reveal);
+      } else {
+        reveal();
+      }
+    }
+  }
+
+  function movePaletteSelection(delta) {
+    if (!currentMatches.length) return;
+    selectedIndex = (selectedIndex + delta + currentMatches.length) % currentMatches.length;
+    renderPaletteList();
+  }
+
+  function closeWorkPopover(restoreFocus = false) {
+    if (!mountedDoc) return;
+    const popover = mountedDoc.getElementById('admin-work-popover');
+    const pill = mountedDoc.getElementById('admin-work-pill');
+    if (popover && !popover.hidden) popover.hidden = true;
+    if (pill) {
+      pill.setAttribute('aria-expanded', 'false');
+      if (restoreFocus && typeof pill.focus === 'function') pill.focus();
+    }
+  }
+
+  function renderWorkPill() {
+    if (!mountedDoc) return;
+    const wrap = mountedDoc.getElementById('admin-work-pill-wrap');
+    const pill = mountedDoc.getElementById('admin-work-pill');
+    const labelEl = mountedDoc.getElementById('admin-work-label');
+    const countEl = mountedDoc.getElementById('admin-work-count');
+    const popMeta = mountedDoc.getElementById('admin-work-pop-meta');
+    const popList = mountedDoc.getElementById('admin-work-pop-list');
+    if (!wrap || !pill || !labelEl || !popList) return;
+
+    const summary = summarizeBackgroundWork(lastStatusData, lastActivityData);
+    pill.classList.toggle('is-active', summary.state === 'active');
+    pill.classList.toggle('is-warn', summary.state === 'warn');
+    pill.classList.toggle('is-idle', summary.state === 'idle');
+    labelEl.textContent = summary.label;
+
+    if (countEl) {
+      countEl.hidden = summary.count <= 1;
+      countEl.textContent = String(summary.count);
+    }
+    if (popMeta) {
+      popMeta.textContent = summary.count > 0
+        ? `${summary.count} ${summary.count === 1 ? 'task' : 'tasks'}`
+        : 'All quiet';
+    }
+
+    if (summary.items.length > 0) {
+      popList.innerHTML = summary.items.map(item => `
+        <button type="button" class="admin-work-item ${item.state === 'warn' ? 'is-warn' : 'is-active'}" data-work-tab="${escHtml(item.tab)}">
+          <span class="admin-work-item-dot" aria-hidden="true"></span>
+          <span class="admin-work-item-copy">
+            <span class="admin-work-item-title">${escHtml(item.title)}</span>
+            <span class="admin-work-item-detail">${escHtml(item.detail)}</span>
+          </span>
+          <svg class="icon" aria-hidden="true"><use href="#i-caret-right"/></svg>
+        </button>`).join('');
+    } else if (summary.recentItems.length > 0) {
+      popList.innerHTML = summary.recentItems.map(item => `
+        <button type="button" class="admin-work-item is-done" data-work-tab="${escHtml(item.tab)}">
+          <span class="admin-work-item-dot" aria-hidden="true"></span>
+          <span class="admin-work-item-copy">
+            <span class="admin-work-item-title">${escHtml(item.title)}</span>
+            <span class="admin-work-item-detail">${escHtml(item.detail)}</span>
+          </span>
+          <svg class="icon" aria-hidden="true"><use href="#i-caret-right"/></svg>
+        </button>`).join('');
+    } else {
+      popList.innerHTML = `<div class="admin-work-empty">No background scans or downloads running right now.</div>
+        <div class="admin-work-shortcuts">
+          <button type="button" class="btn btn-ghost btn-sm" data-work-tab="status">Status</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-work-tab="fetched">Fetched songs</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-work-tab="health">Library health</button>
+        </div>`;
+    }
+  }
+
+  function renderSetupGuide(statusData, settingsData, opts = {}) {
+    const doc = opts.document || mountedDoc || root.document || null;
+    if (!doc) return false;
+    const guideEl = doc.getElementById('status-setup-guide');
+    const stepsEl = doc.getElementById('setup-guide-steps');
+    const titleEl = doc.getElementById('setup-guide-title');
+    const progressEl = doc.getElementById('setup-guide-progress');
+    const barFill = doc.getElementById('setup-guide-bar-fill');
+    if (!guideEl || !stepsEl) return false;
+
+    const guide = buildSetupGuideSteps(statusData, settingsData, {
+      dismissed: readDismissedGuide(opts.storage),
+      playerUrl: opts.playerUrl || getPlayerUrlFn(),
+    });
+
+    guideEl.hidden = !guide.visible;
+    guideEl.classList.toggle('is-core-done', guide.allCoreDone);
+    if (!guide.visible) return false;
+
+    const scanningStep = guide.steps.find(step => step.state === 'active');
+    if (titleEl) {
+      titleEl.textContent = scanningStep ? 'Indexing your music library' : 'Finish setting up Octo';
+    }
+    if (progressEl) {
+      progressEl.textContent = `${guide.completedCount} of ${guide.totalCount} done`;
+    }
+    if (barFill) {
+      barFill.style.width = `${Math.round((100 * guide.completedCount) / Math.max(1, guide.totalCount))}%`;
+    }
+
+    let highlightedNext = false;
+    const markup = guide.steps.map(step => {
+      const isNextCore = !highlightedNext && !step.optional && step.state !== 'done';
+      if (isNextCore) highlightedNext = true;
+      const markIcon = step.state === 'done'
+        ? '<svg class="icon" aria-hidden="true"><use href="#i-check"/></svg>'
+        : step.state === 'active'
+          ? '<svg class="icon" aria-hidden="true"><use href="#i-circle-notch"/></svg>'
+          : '';
+      const btnCls = isNextCore ? 'btn btn-primary btn-sm setup-guide-step-action' : 'btn btn-ghost btn-sm setup-guide-step-action';
+      const actionHtml = step.href
+        ? `<a class="${btnCls}" href="${escHtml(step.href)}" target="_blank" rel="noopener"><span>${escHtml(step.actionLabel)}</span><svg class="icon" aria-hidden="true"><use href="#i-arrow-square-out"/></svg></a>`
+        : `<button type="button" class="${btnCls}" data-open-tab="${escHtml(step.tab)}"><span>${escHtml(step.actionLabel)}</span><svg class="icon" aria-hidden="true"><use href="#i-caret-right"/></svg></button>`;
+      return `<li class="setup-guide-step is-${escHtml(step.state)}">
+        <span class="setup-guide-mark" aria-hidden="true">${markIcon}</span>
+        <span class="setup-guide-step-copy">
+          <span class="setup-guide-step-title">${escHtml(step.title)}</span>
+          <span class="setup-guide-step-detail">${escHtml(step.detail)}</span>
+        </span>
+        ${actionHtml}
+      </li>`;
+    }).join('');
+
+    if (stepsEl.dataset.rendered !== markup) {
+      stepsEl.innerHTML = markup;
+      stepsEl.dataset.rendered = markup;
+    }
+    return true;
+  }
+
+  function syncPillVisibility() {
+    if (!mountedDoc) return;
+    const wrap = mountedDoc.getElementById('admin-work-pill-wrap');
+    if (!wrap) return;
+    const hide = isSignInGateVisible(mountedDoc);
+    wrap.hidden = hide;
+    if (hide) {
+      closePalette(false);
+      closeWorkPopover(false);
+    }
+  }
+
+  function onGateChange(isOpen) {
+    gateOpen = Boolean(isOpen);
+    syncPillVisibility();
+    if (!gateOpen) renderWorkPill();
+  }
+
+  function updateStatus(statusData, settingsData) {
+    lastStatusData = statusData || null;
+    if (settingsData !== undefined) lastSettingsData = settingsData;
+    renderWorkPill();
+  }
+
+  function updateActivity(items) {
+    lastActivityData = Array.isArray(items) ? items : [];
+    renderWorkPill();
+  }
+
+  function mount(opts = {}) {
+    mountedDoc = opts.document || root.document || null;
+    if (typeof opts.openTab === 'function') openTabFn = opts.openTab;
+    if (typeof opts.getPlayerUrl === 'function') getPlayerUrlFn = opts.getPlayerUrl;
+    if (typeof opts.onDismissSetupGuide === 'function') onDismissSetupGuideFn = opts.onDismissSetupGuide;
+    if (typeof opts.closeMobileDrawer === 'function') closeMobileDrawerFn = opts.closeMobileDrawer;
+    if (!mountedDoc) return;
+
+    if (!listenersBound) {
+      listenersBound = true;
+
+      const searchBtn = mountedDoc.getElementById('admin-quick-search-btn');
+      searchBtn?.addEventListener('click', () => openPalette());
+
+      const palette = mountedDoc.getElementById('admin-cmd-palette');
+      const input = mountedDoc.getElementById('admin-cmd-input');
+      const listEl = mountedDoc.getElementById('admin-cmd-list');
+      const closeBtn = mountedDoc.getElementById('admin-cmd-close');
+
+      palette?.addEventListener('click', (e) => {
+        if (e.target === palette) closePalette(true);
+      });
+      closeBtn?.addEventListener('click', () => closePalette(true));
+
+      input?.addEventListener('input', () => {
+        selectedIndex = 0;
+        currentMatches = filterAdminSearchTargets(cachedTargets, input.value, 16);
+        renderPaletteList();
+      });
+
+      listEl?.addEventListener('click', (e) => {
+        const btn = e.target?.closest?.('[data-cmd-idx]');
+        if (!btn) return;
+        const idx = Number(btn.dataset?.cmdIdx ?? btn.getAttribute?.('data-cmd-idx'));
+        if (Number.isInteger(idx)) executePaletteItem(idx);
+      });
+
+      listEl?.addEventListener('mousemove', (e) => {
+        const btn = e.target?.closest?.('[data-cmd-idx]');
+        if (!btn) return;
+        const idx = Number(btn.dataset?.cmdIdx ?? btn.getAttribute?.('data-cmd-idx'));
+        if (Number.isInteger(idx) && idx !== selectedIndex) {
+          selectedIndex = idx;
+          listEl.querySelectorAll?.('.admin-cmd-item').forEach((node, nodeIdx) => {
+            node.setAttribute('aria-selected', nodeIdx === selectedIndex ? 'true' : 'false');
+          });
+          syncActiveDescendant();
+        }
+      });
+
+      const pill = mountedDoc.getElementById('admin-work-pill');
+      const popover = mountedDoc.getElementById('admin-work-popover');
+      const popList = mountedDoc.getElementById('admin-work-pop-list');
+      const pillWrap = mountedDoc.getElementById('admin-work-pill-wrap');
+
+      pill?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (!popover) return;
+        const nextOpen = popover.hidden;
+        if (nextOpen) renderWorkPill();
+        popover.hidden = !nextOpen;
+        pill.setAttribute('aria-expanded', String(nextOpen));
+      });
+
+      popList?.addEventListener('click', (e) => {
+        const btn = e.target?.closest?.('[data-work-tab]');
+        if (!btn) return;
+        const tab = btn.dataset?.workTab || btn.getAttribute?.('data-work-tab');
+        closeWorkPopover(false);
+        if (tab && typeof openTabFn === 'function') openTabFn(tab);
+      });
+
+      const dismissBtn = mountedDoc.getElementById('setup-guide-dismiss');
+      dismissBtn?.addEventListener('click', () => {
+        writeDismissedGuide(opts.storage);
+        renderSetupGuide(lastStatusData, lastSettingsData, { storage: opts.storage });
+        onDismissSetupGuideFn?.();
+      });
+
+      mountedDoc.addEventListener('click', (e) => {
+        if (popover && !popover.hidden && pillWrap && !pillWrap.contains?.(e.target)) {
+          closeWorkPopover(false);
+        }
+      });
+
+      mountedDoc.addEventListener('keydown', (e) => {
+        const key = String(e.key || '');
+        const lower = key.toLowerCase();
+        if ((e.ctrlKey || e.metaKey) && !e.altKey && lower === 'k') {
+          if (isSignInGateVisible(mountedDoc)) return;
+          const isOpen = Boolean(palette && !palette.hidden);
+          if (!isOpen && isModalBackdropVisible(mountedDoc)) return;
+          e.preventDefault();
+          if (isOpen) closePalette(true);
+          else openPalette();
+          return;
+        }
+
+        if (palette && !palette.hidden) {
+          if (key === 'Escape') {
+            e.preventDefault();
+            e.stopImmediatePropagation?.();
+            closePalette(true);
+          } else if (key === 'ArrowDown') {
+            e.preventDefault();
+            movePaletteSelection(1);
+          } else if (key === 'ArrowUp') {
+            e.preventDefault();
+            movePaletteSelection(-1);
+          } else if (key === 'Enter') {
+            if (e.target === closeBtn) return;
+            e.preventDefault();
+            executePaletteItem(selectedIndex);
+          } else if (key === 'Tab') {
+            e.preventDefault();
+            if (input && closeBtn) {
+              const active = mountedDoc.activeElement;
+              if (e.shiftKey) {
+                (active === closeBtn ? input : closeBtn).focus();
+              } else {
+                (active === input ? closeBtn : input).focus();
+              }
+            } else {
+              input?.focus?.();
+            }
+          }
+          return;
+        }
+
+        if (key === 'Escape' && popover && !popover.hidden) {
+          if (isModalBackdropVisible(mountedDoc)) return;
+          e.preventDefault();
+          e.stopImmediatePropagation?.();
+          closeWorkPopover(true);
+        }
+      });
+    }
+
+    syncPillVisibility();
+    renderWorkPill();
+    if (lastStatusData) {
+      renderSetupGuide(lastStatusData, lastSettingsData);
+    }
+  }
+
+  root.OctoAdminQuickJump = {
+    DISMISS_SETUP_GUIDE_KEY,
+    TAB_KEYWORDS,
+    indexAdminSearchTargets,
+    filterAdminSearchTargets,
+    summarizeBackgroundWork,
+    buildSetupGuideSteps,
+    mount,
+    openPalette,
+    closePalette,
+    updateStatus,
+    updateActivity,
+    renderSetupGuide,
+    onGateChange,
+  };
+})(typeof window !== 'undefined' ? window : globalThis);
