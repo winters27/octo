@@ -24,7 +24,11 @@
       var data = null;
       var text = await res.text();
       if (text) {
-        try { data = JSON.parse(text); } catch (e) { data = { error: text }; }
+        try { data = JSON.parse(text); } catch (e) {
+          data = { error: res.status >= 500 || /^\s*</.test(text)
+            ? 'Octo didn’t answer. If it is updating, try again in a minute.'
+            : text };
+        }
       }
       return { ok: res.ok, status: res.status, data: data };
     } catch (e) {

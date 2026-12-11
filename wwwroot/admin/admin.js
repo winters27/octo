@@ -6858,12 +6858,15 @@ document.getElementById('restart-btn').addEventListener('click', async () => {
   try { await api('/api/admin/restart', { method: 'POST' }); }
   catch { /* expected: the connection drops */ }
 
-  const deadline = Date.now() + 60_000;
+  const startedWaiting = Date.now();
+  const deadline = startedWaiting + 60_000;
+  let sawItGo = false;
   while (Date.now() < deadline) {
-    await new Promise(r => setTimeout(r, 1500));
+    await new Promise(r => setTimeout(r, 1000));
     try {
       const r = await api('/api/admin/status', { cache: 'no-store' });
-      if (r.ok) {
+      const waitedForExit = Date.now() - startedWaiting > 15_000;
+      if (r.ok && (sawItGo || waitedForExit)) {
         toast('Octo is back online.', 'ok');
         btn.disabled = false;
         if (label) label.textContent = 'Restart';
@@ -6871,9 +6874,10 @@ document.getElementById('restart-btn').addEventListener('click', async () => {
         await refreshStatus();
         return;
       }
-    } catch { /* keep polling */ }
+      if (!r.ok) sawItGo = true;
+    } catch { sawItGo = true; }
   }
-  toast('Service did not come back within 60s.', 'error');
+  toast("Octo hasn't come back after a minute. Its log on the server says why.", 'error');
   btn.disabled = false;
   if (label) label.textContent = 'Restart';
 });

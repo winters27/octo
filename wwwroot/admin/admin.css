@@ -1225,8 +1225,16 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
   text-align: left;
 }
 .state .icon { width: 18px; height: 18px; flex-shrink: 0; margin-top: 1px; }
-.state-error { color: var(--bad-ink); }
-.state-error .icon { color: var(--bad); }
+.state-error {
+  color: var(--ink);
+  width: auto;
+  margin: 0;
+  padding: var(--s-xl) var(--s-2xl);
+  border-radius: var(--r-field);
+  background: var(--bad-wash);
+  box-shadow: inset 0 0 0 1px var(--bad-line);
+}
+.state-error .icon { color: var(--bad-ink); }
 .config-loading { padding: 0; }
 .detect-pick.is-picked { box-shadow: var(--glaze-lifted), inset 0 0 0 1px var(--accent-line); }
 
@@ -2865,7 +2873,6 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
   color: var(--bad-ink);
   border-radius: var(--r-control);
   font-size: var(--t-meta);
-  font-family: var(--mono);
   box-shadow: inset 0 0 0 1px var(--bad-line);
 }
 
