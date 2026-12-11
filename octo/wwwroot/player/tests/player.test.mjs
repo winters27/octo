@@ -1559,7 +1559,7 @@ test('OctoWash highp pixel-locked grain, initial muted prefs, clearNowPlayingLig
   assert.match(Wash.FRAGMENT_SHADER_SRC, /#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif/);
   assert.match(Wash.FRAGMENT_SHADER_SRC, /vec3 hash32\(vec2 p\)/);
   assert.match(Wash.FRAGMENT_SHADER_SRC, /h\.y < 0\.62/);
-  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v4';/);
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v5';/);
 
   assert.match(playerCss, /\.ambient-wash\.is-ready\s*\{\s*opacity:\s*1;\s*\}/);
   assert.match(playerCss, /html\[data-theme="oled"\]\s+\.ambient-wash\.is-ready\s*\{\s*opacity:\s*0\.92;\s*\}/);
@@ -2084,7 +2084,7 @@ test('Add-to-library controls wire all 4 UI surfaces, polling lifecycle, and Pho
   assert.match(indexHtml, /<symbol id="pi-alert" viewBox="0 0 256 256">/);
   assert.match(indexHtml, /<symbol id="pi-playlist-add" viewBox="0 0 256 256">/);
   assert.match(indexHtml, /id="imm-add-pl"[\s\S]*?<use href="#pi-playlist-add"\/>/);
-  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v4';/);
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v5';/);
 
   assert.match(appSrc, /const MAX_ACQ_ENTRIES = 500;/);
   assert.match(appSrc, /const ACQ_POLL_MS = 2000;/);
@@ -3114,4 +3114,49 @@ test('OctoWash selects vibrant bottom-quadrant accents, keeps monochrome covers 
   assert.deepEqual([...nanSafePair[1]], [0.1, 0.8, 0.9]);
   const allNanPair = Wash.selectAccentPair([[NaN, NaN, NaN], [Infinity, 0, 0]]);
   assert.ok(allNanPair[0].every(Number.isFinite) && allNanPair[1].every(Number.isFinite));
+});
+
+test('Smoked frosted glass surface tokens cover Dark, OLED, and Daylight across settings, song lists, reading cards, and manage tables', () => {
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v5';/);
+
+  const rootBlock = sliceBlock(playerCss, ':root {', 'html[data-theme="oled"] {');
+  const oledBlock = sliceBlock(playerCss, 'html[data-theme="oled"] {', 'html[data-theme="daylight"] {');
+  const daylightBlock = sliceBlock(playerCss, 'html[data-theme="daylight"] {', 'html[data-glow="off"]');
+
+  for (const [label, block] of [['Dark', rootBlock], ['OLED', oledBlock], ['Daylight', daylightBlock]]) {
+    for (const token of ['--surface-glass-bg:', '--list-glass-bg:', '--surface-glass-blur:', '--surface-glass-depth:']) {
+      assert.ok(block.includes(token), `${label} theme defines ${token}`);
+    }
+  }
+  assert.match(rootBlock, /--inset:\s*rgba\(0,\s*0,\s*0,\s*0\.38\)/);
+
+  assert.match(playerCss, /\.settings-card\s*\{[^}]*background:\s*var\(--surface-glass-bg\);[^}]*backdrop-filter:\s*var\(--surface-glass-blur\);[^}]*box-shadow:\s*var\(--surface-glass-depth\);/);
+  assert.match(playerCss, /\.settings-disclosure\s*\{[^}]*background:\s*var\(--surface-glass-bg\);[^}]*backdrop-filter:\s*var\(--surface-glass-blur\);[^}]*box-shadow:\s*var\(--surface-glass-depth\);/);
+  assert.match(playerCss, /\.settings-page-nav,\s*\.settings-page-nav\.glaze\.frosted\s*\{[^}]*background:\s*var\(--surface-glass-bg\);[^}]*backdrop-filter:\s*var\(--surface-glass-blur\);[^}]*box-shadow:\s*var\(--surface-glass-depth\);/);
+  assert.match(playerCss, /\.apps-showcase-card\s*\{[^}]*background:\s*var\(--surface-glass-bg\);[^}]*backdrop-filter:\s*var\(--surface-glass-blur\);[^}]*box-shadow:\s*var\(--surface-glass-depth\);/);
+  assert.match(playerCss, /\.apps-showcase-hero\s*\{[^}]*var\(--surface-glass-bg\);[^}]*backdrop-filter:\s*var\(--surface-glass-blur\);[^}]*box-shadow:\s*var\(--surface-glass-depth\);/);
+  assert.match(playerCss, /\.settings-group-title\s*\{[^}]*text-shadow:\s*0 1px 10px rgba\(0,\s*0,\s*0,\s*0\.45\)/);
+  assert.match(playerCss, /html\[data-theme="daylight"\]\s+\.settings-group-title\s*\{\s*text-shadow:\s*none;\s*\}/);
+
+  assert.match(appSrc, /<div class="songs-sheet">\s*<div class="songs-col-head" id="songs-col-head" hidden><\/div>\s*<section class="track-table" id="songs-table"><\/section>\s*<\/div>/);
+  assert.match(playerCss, /\.songs-sheet\s*\{[^}]*background:\s*var\(--list-glass-bg\);[^}]*backdrop-filter:\s*var\(--surface-glass-blur\);[^}]*box-shadow:\s*var\(--surface-glass-depth\);/);
+  assert.match(playerCss, /\.songs-sheet:has\(>\s*\.state-card:only-child\)[\s\S]*?background:\s*none;[\s\S]*?backdrop-filter:\s*none;[\s\S]*?box-shadow:\s*none;[\s\S]*?padding:\s*0;/);
+  assert.match(playerCss, /\.track-table:where\(:not\(\.songs-sheet \.track-table\):not\(:empty\):not\(:has\(>\s*\.state-card:only-child\)\)\)\s*\{[^}]*background:\s*var\(--list-glass-bg\);[^}]*backdrop-filter:\s*var\(--surface-glass-blur\);[^}]*box-shadow:\s*var\(--surface-glass-depth\);/);
+
+  assert.match(playerCss, /\.feature-tile\s*\{[^}]*background:\s*var\(--surface-glass-bg\);[^}]*backdrop-filter:\s*var\(--surface-glass-blur\);[^}]*box-shadow:\s*var\(--surface-glass-depth\);/);
+  assert.match(playerCss, /\.colophon\s*\{[^}]*background:\s*var\(--list-glass-bg\);[^}]*backdrop-filter:\s*var\(--surface-glass-blur\);[^}]*box-shadow:\s*var\(--surface-glass-depth\);/);
+  assert.match(playerCss, /\.state-card\s*\{[^}]*background:\s*var\(--surface-glass-bg\);[^}]*backdrop-filter:\s*var\(--surface-glass-blur\);[^}]*box-shadow:\s*var\(--surface-glass-depth\);/);
+  assert.match(playerCss, /\.imm-panel > \.state-card\s*\{[^}]*background:\s*none;[^}]*backdrop-filter:\s*none;[^}]*box-shadow:\s*none;/);
+
+  const manageCss = read('../manage.css');
+  const mGridRule = (manageCss.match(/\.m-grid\s*\{([^}]*)\}/) || [])[1] || '';
+  assert.doesNotMatch(mGridRule, /overflow:\s*hidden/);
+  const mListGridMatch = manageCss.match(/\.m-list\[data-m-kind="songs"\]\s+\.m-grid,\s*\.m-grid:has\(\.m-headrow:not\(\[hidden\]\)\)\s*\{([^}]*)\}/);
+  assert.ok(mListGridMatch, 'manage.css styles list-mode .m-grid with frosted glass');
+  const mListGridBody = mListGridMatch[1];
+  assert.match(mListGridBody, /padding:\s*6px;/);
+  assert.match(mListGridBody, /background:\s*var\(--list-glass-bg\);/);
+  assert.match(mListGridBody, /backdrop-filter:\s*var\(--surface-glass-blur\);/);
+  assert.match(mListGridBody, /box-shadow:\s*var\(--surface-glass-depth\);/);
+  assert.doesNotMatch(mListGridBody, /overflow:\s*hidden/);
 });

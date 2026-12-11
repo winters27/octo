@@ -4529,8 +4529,10 @@
             </div>` : ''}
           </header>
           <div id="octo-upgrade-slot" data-upgrade-variant="compact" hidden></div>
-          <div class="songs-col-head" id="songs-col-head" hidden></div>
-          <section class="track-table" id="songs-table"></section>
+          <div class="songs-sheet">
+            <div class="songs-col-head" id="songs-col-head" hidden></div>
+            <section class="track-table" id="songs-table"></section>
+          </div>
           <div class="load-more" id="songs-load-more"></div>`;
 
         renderList();
