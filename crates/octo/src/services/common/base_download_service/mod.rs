@@ -12,7 +12,7 @@
 //! bookkeeping; `placement` where a file goes; `tagging` what it is and what is written to it.
 
 mod library_sibling;
-mod placement;
+pub(crate) mod placement;
 mod tagging;
 
 #[cfg(test)]

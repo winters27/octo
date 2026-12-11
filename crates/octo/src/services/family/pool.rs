@@ -1013,6 +1013,14 @@ impl FamilyPool {
         format!("{}/{}", self.members_root(), folder_of(&self.member_name(user)))
     }
 
+    pub fn member_roots(&self) -> Vec<String> {
+        self.family
+            .members()
+            .into_iter()
+            .map(|member| self.member_root(&member.username))
+            .collect()
+    }
+
     /// A pool file's path inside the pool (`Artist/Album/01 Song.flac`).
     pub fn relative_in_pool(&self, path: &str) -> Option<String> {
         relative_under(&self.pool_root_path(), path)
@@ -1029,6 +1037,368 @@ impl FamilyPool {
         let root = self.member_root(user);
         let relative = link.strip_prefix(&root)?.strip_prefix('/')?;
         (!relative.is_empty()).then(|| format!("{}/{relative}", self.pool_root_path()))
+    }
+
+    pub fn is_pooled_for(&self, user: &str, path: &str) -> Option<String> {
+        let pool_path = self.pool_path_of_link(user, path)?;
+        if is_symlink_to_pool(Path::new(path), &pool_path) {
+            return Some(pool_path);
+        }
+        let canonical_user = self.member_name(user);
+        if self
+            .store
+            .get(&pool_path)
+            .is_some_and(|entry| entry.refs.iter().any(|r| eq_ignore_case(r, &canonical_user)))
+        {
+            return Some(pool_path);
+        }
+        None
+    }
+
+    pub fn is_pooled_for_with_pass(
+        &self,
+        passes: &PassSet,
+        user: &str,
+        path: &str,
+    ) -> Result<Option<String>, GatedFsError> {
+        let Some(pool_path) = self.pool_path_of_link(user, path) else {
+            return Ok(None);
+        };
+        if is_symlink_to_pool_with_pass(passes, Path::new(path), &pool_path)? {
+            return Ok(Some(pool_path));
+        }
+        let canonical_user = self.member_name(user);
+        if self
+            .store
+            .get(&pool_path)
+            .is_some_and(|entry| entry.refs.iter().any(|r| eq_ignore_case(r, &canonical_user)))
+        {
+            return Ok(Some(pool_path));
+        }
+        Ok(None)
+    }
+
+    pub fn pooled_owner_of(&self, path: &str) -> Option<(String, String)> {
+        for member in self.family.members() {
+            if let Some(pool_path) = self.is_pooled_for(&member.username, path) {
+                return Some((member.username, pool_path));
+            }
+        }
+        None
+    }
+
+    pub fn pooled_owner_of_with_pass(
+        &self,
+        passes: &PassSet,
+        path: &str,
+    ) -> Result<Option<(String, String)>, GatedFsError> {
+        for member in self.family.members() {
+            if let Some(pool_path) = self.is_pooled_for_with_pass(passes, &member.username, path)? {
+                return Ok(Some((member.username, pool_path)));
+            }
+        }
+        Ok(None)
+    }
+
+    pub async fn trigger_library_scan_of(&self, library_id: i64) {
+        self.library.trigger_library_scan_of(library_id).await;
+    }
+
+    pub async fn detach_for_edit(&self, pool_path: &str, user: &str) -> Result<bool, PoolError> {
+        let parts = self.gate_parts();
+        parts
+            .gate
+            .run_root(|mut unlocked| async move {
+                flatten_pool_result(
+                    self.detach_for_edit_unlocked(&mut unlocked, &GateCancel::none(), pool_path, user)
+                        .await,
+                )
+            })
+            .await
+    }
+
+    pub async fn detach_for_edit_unlocked(
+        &self,
+        unlocked: &mut Unlocked,
+        cancel: &GateCancel,
+        pool_path: &str,
+        user: &str,
+    ) -> PoolMoveOutcome<Result<bool, PoolError>> {
+        let Some(pool_arc) = self.arc() else {
+            return PoolMoveOutcome::GateCancelled;
+        };
+        let parts = self.gate_parts();
+        let outcome = parts
+            .gate
+            .outer_loop(
+                unlocked,
+                TargetSet::both(),
+                cancel,
+                &mut (),
+                |locks, passes, ()| {
+                    let pool_arc = Arc::clone(&pool_arc);
+                    let pool_path = pool_path.to_string();
+                    let user = user.to_string();
+                    Box::pin(async move {
+                        pool_arc
+                            .whole_child(locks, passes, move |pool, lock_only, child_passes| async move {
+                                let lref = LocksRef::from_lock_only(&lock_only);
+                                pool.detach_for_edit_in_part(lref, &child_passes, &pool_path, &user)
+                                    .await
+                                    .map(Ok)
+                            })
+                            .await
+                    })
+                },
+            )
+            .await;
+        outcome_of_result(outcome)
+    }
+
+    pub async fn detach_for_edit_in_part(
+        &self,
+        locks: LocksRef<'_>,
+        passes: &PassSet,
+        pool_path: &str,
+        user: &str,
+    ) -> Result<bool, Exit> {
+        let member_name = self.member_name(user);
+        let Some(link) = self.link_path(pool_path, &member_name) else {
+            return Ok(false);
+        };
+        let _claim = locks.pool_claim(&[pool_path]).await;
+        let places = self.places();
+        let Some(relative) = places.relative(pool_path) else {
+            return Ok(false);
+        };
+        let other_names: Vec<String> = self
+            .family
+            .members()
+            .into_iter()
+            .map(|m| m.username)
+            .filter(|name| !eq_ignore_case(name, &member_name) && has_valid_folder(name))
+            .collect();
+        let entry = {
+            let _records = self.records.lock();
+            self.store.get(pool_path)
+        };
+        let store_has_other = entry
+            .as_ref()
+            .is_some_and(|e| e.refs.iter().any(|r| !eq_ignore_case(r, &member_name)));
+        let store_has_user = entry
+            .as_ref()
+            .is_some_and(|e| e.refs.iter().any(|r| eq_ignore_case(r, &member_name)));
+
+        let pool_owned = pool_path.to_string();
+        let link_owned = link.clone();
+        let member_owned = member_name.clone();
+        let pause = self.copy_pause();
+        let child_passes = passes.for_child();
+        let outcome = on_disk(move || -> Result<DetachedKind, GatedFsError> {
+            let link_path = Path::new(&link_owned);
+            let pool_file = Path::new(&pool_owned);
+            if is_symlink_to_pool_with_pass(&child_passes, link_path, &pool_owned)? {
+                let mut disk_has_other = false;
+                for name in &other_names {
+                    let other_link = places.under(name, &relative);
+                    if is_symlink_to_pool_with_pass(&child_passes, Path::new(&other_link), &pool_owned)? {
+                        disk_has_other = true;
+                        break;
+                    }
+                }
+                let sole_owner = !store_has_other && !disk_has_other;
+                let source_mtime = match gated_fs::stat(&child_passes, pool_file) {
+                    Ok(st) => st.modified_system_time(),
+                    Err(err @ (GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))) => return Err(err),
+                    Err(err) if is_lost_disk(&err) => return Err(err),
+                    Err(_) => None,
+                };
+                let sidecars = LibraryActionQuarantine::sidecars_of_with_pass(&child_passes, &pool_owned)?;
+                let member_dir = link_path.parent().map(Path::to_path_buf);
+                let norm_pool_root = gated_fs::normalize_lexical(Path::new(&places.pool)).path;
+                let norm_pool_root_str = norm_pool_root.to_string_lossy().into_owned();
+
+                let mut cover_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
+                if let Some(dir) = member_dir.as_deref() {
+                    for cover in covers_in_with_pass(&child_passes, dir)? {
+                        let cover_path = PathBuf::from(&cover);
+                        if !is_symlink_with_pass(&child_passes, &cover_path)? {
+                            continue;
+                        }
+                        let raw_target = match gated_fs::read_link(&child_passes, &cover_path) {
+                            Ok(t) => t,
+                            Err(err @ (GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))) => return Err(err),
+                            Err(err) if is_lost_disk(&err) => return Err(err),
+                            Err(_) => continue,
+                        };
+                        let resolved = if raw_target.is_absolute() {
+                            raw_target
+                        } else {
+                            cover_path.parent().unwrap_or(Path::new("/")).join(raw_target)
+                        };
+                        let target = gated_fs::normalize_lexical(&resolved).path;
+                        if gated_fs::is_file(&child_passes, &target)?
+                            && crate::services::library::navidrome_song_path_resolver::is_inside(
+                                &target.to_string_lossy(),
+                                &norm_pool_root_str,
+                            )
+                        {
+                            cover_symlinks.push((target, cover_path));
+                        }
+                    }
+                }
+
+                wait_before_copy(pause);
+
+                if sole_owner {
+                    for (cover_target, cover_link) in &cover_symlinks {
+                        if let Err(err) =
+                            copy_staged_with_pass(&child_passes, &places.staging, cover_target, cover_link)
+                            && (matches!(err, GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))
+                                || is_lost_disk(&err))
+                        {
+                            return Err(err);
+                        }
+                    }
+                    move_pool_file_with_pass(&child_passes, &places.staging, pool_file, link_path)?;
+                    if let Some(mtime) = source_mtime
+                        && let Err(err) = gated_fs::set_modified(&child_passes, link_path, mtime)
+                        && (matches!(err, GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))
+                            || is_lost_disk(&err))
+                    {
+                        return Err(err);
+                    }
+                    for sidecar in &sidecars {
+                        if let Some(sidecar_rel) = places.relative(sidecar) {
+                            let member_sidecar = PathBuf::from(places.under(&member_owned, &sidecar_rel));
+                            if is_symlink_to_pool_with_pass(&child_passes, &member_sidecar, sidecar)?
+                                && let Err(err) = move_file_with_pass(
+                                    &child_passes,
+                                    &places.staging,
+                                    Path::new(sidecar),
+                                    &member_sidecar,
+                                )
+                                && (matches!(err, GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))
+                                    || is_lost_disk(&err))
+                            {
+                                return Err(err);
+                            }
+                        }
+                    }
+                    if let Some(folder) = pool_file.parent() {
+                        remove_lonely_covers_with_pass(&child_passes, folder)?;
+                        prune_empty_with_pass(&child_passes, folder, Path::new(&places.pool))?;
+                    }
+                    return Ok(DetachedKind::SoleOwner);
+                }
+
+                copy_staged_with_pass(&child_passes, &places.staging, pool_file, link_path)?;
+                if let Some(mtime) = source_mtime
+                    && let Err(err) = gated_fs::set_modified(&child_passes, link_path, mtime)
+                    && (matches!(err, GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))
+                        || is_lost_disk(&err))
+                {
+                    return Err(err);
+                }
+                for sidecar in &sidecars {
+                    if let Some(sidecar_rel) = places.relative(sidecar) {
+                        let member_sidecar = PathBuf::from(places.under(&member_owned, &sidecar_rel));
+                        if is_symlink_to_pool_with_pass(&child_passes, &member_sidecar, sidecar)?
+                            && let Err(err) = copy_staged_with_pass(
+                                &child_passes,
+                                &places.staging,
+                                Path::new(sidecar),
+                                &member_sidecar,
+                            )
+                            && (matches!(err, GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))
+                                || is_lost_disk(&err))
+                        {
+                            return Err(err);
+                        }
+                    }
+                }
+                for (cover_target, cover_link) in &cover_symlinks {
+                    if let Err(err) =
+                        copy_staged_with_pass(&child_passes, &places.staging, cover_target, cover_link)
+                        && (matches!(err, GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))
+                            || is_lost_disk(&err))
+                    {
+                        return Err(err);
+                    }
+                }
+                return Ok(DetachedKind::SharedCopy);
+            }
+
+            if store_has_user {
+                match gated_fs::lstat(&child_passes, link_path) {
+                    Ok(st) if st.is_file() => return Ok(DetachedKind::CopyMode),
+                    Ok(_) => {}
+                    Err(err) if err.is_not_found() => {}
+                    Err(err) => return Err(err),
+                }
+            }
+
+            Ok(DetachedKind::Noop)
+        })
+        .await
+        .map_err(|err| Exit::Judge(err.into()))?
+        .map_err(Exit::from)?;
+
+        match outcome {
+            DetachedKind::SoleOwner => {
+                {
+                    let _records = self.records.lock();
+                    self.store.remove(pool_path);
+                }
+                match self.library.forget_mapping_with_pass(pool_path, passes).await {
+                    Ok(mappings) if !mappings.is_empty() => {
+                        if let Err(e) = self
+                            .library
+                            .restore_mappings_with_pass(&mappings, &link, passes)
+                            .await
+                        {
+                            if let Some(fs_err) = e.downcast_ref::<GatedFsError>()
+                                && matches!(fs_err, GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))
+                            {
+                                return Err(exit_from_anyhow(e));
+                            }
+                            warn!("FAMILY could not re-point mapping after detach of {link}: {e}");
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        if let Some(fs_err) = e.downcast_ref::<GatedFsError>()
+                            && matches!(fs_err, GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))
+                        {
+                            return Err(exit_from_anyhow(e));
+                        }
+                        warn!("FAMILY could not forget mapping after detach of {pool_path}: {e}");
+                    }
+                }
+                info!("FAMILY detached sole-owner {link} from pool {pool_path}");
+                Ok(true)
+            }
+            DetachedKind::SharedCopy => {
+                {
+                    let _records = self.records.lock();
+                    self.store.remove_ref(pool_path, &member_name);
+                }
+                info!("FAMILY copied pooled {pool_path} to {link} for {member_name}");
+                Ok(true)
+            }
+            DetachedKind::CopyMode => {
+                let left = {
+                    let _records = self.records.lock();
+                    self.store.remove_ref(pool_path, &member_name)
+                };
+                if left.is_none_or(|n| n == 0) {
+                    let _ = self.gc_claimed_in_part(passes, pool_path).await?;
+                }
+                info!("FAMILY dropped pool ref for copy-mode {link} ({member_name})");
+                Ok(true)
+            }
+            DetachedKind::Noop => Ok(false),
+        }
     }
 
     /// How members' libraries get pool songs now.
@@ -5012,6 +5382,59 @@ fn is_symlink_with_pass(passes: &PassSet, path: &Path) -> Result<bool, GatedFsEr
     }
 }
 
+fn is_symlink_to_pool(link: &Path, pool_path: &str) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(link) else {
+        return false;
+    };
+    if !meta.file_type().is_symlink() {
+        return false;
+    }
+    if let (Ok(canon_link), Ok(canon_pool)) = (std::fs::canonicalize(link), std::fs::canonicalize(pool_path))
+    {
+        return canon_link == canon_pool;
+    }
+    let Ok(raw_target) = std::fs::read_link(link) else {
+        return false;
+    };
+    let resolved = if raw_target.is_absolute() {
+        raw_target
+    } else {
+        link.parent().unwrap_or(Path::new("/")).join(raw_target)
+    };
+    crate::services::library::navidrome_song_path_resolver::get_full_path(&resolved.to_string_lossy())
+        == crate::services::library::navidrome_song_path_resolver::get_full_path(pool_path)
+}
+
+fn is_symlink_to_pool_with_pass(
+    passes: &PassSet,
+    link: &Path,
+    pool_path: &str,
+) -> Result<bool, GatedFsError> {
+    if !is_symlink_with_pass(passes, link)? {
+        return Ok(false);
+    }
+    let raw_target = match gated_fs::read_link(passes, link) {
+        Ok(target) => target,
+        Err(err) if err.is_not_found() => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let resolved = if raw_target.is_absolute() {
+        raw_target
+    } else {
+        link.parent().unwrap_or(Path::new("/")).join(raw_target)
+    };
+    let norm_resolved = gated_fs::normalize_lexical(&resolved).path;
+    let norm_pool = gated_fs::normalize_lexical(Path::new(pool_path)).path;
+    Ok(norm_resolved == norm_pool)
+}
+
+enum DetachedKind {
+    SoleOwner,
+    SharedCopy,
+    CopyMode,
+    Noop,
+}
+
 /// What became of a pool file on its way to the trash.
 enum Trashing {
     /// Members' libraries still have it on disk, so it stays: these members, and its size.
@@ -6212,3 +6635,74 @@ mod property_tests;
 #[cfg(test)]
 #[path = "pool_known_tests.rs"]
 mod known_tests;
+
+#[cfg(test)]
+mod detach_tests {
+    use std::path::Path;
+
+    use crate::services::family::test_support::World;
+
+    #[tokio::test]
+    async fn detach_for_edit_sole_owner_moves_file_and_clears_pool_entry() {
+        let world = World::new(None);
+        let song = "Artist/Album/01 Track.flac";
+        let pooled = world.pool_file(song, 128);
+        let alex = world.pool.link(&pooled, "alex").await.expect("linked");
+
+        assert_eq!(
+            world.pool.is_pooled_for("alex", &alex).as_deref(),
+            Some(pooled.as_str())
+        );
+        assert_eq!(
+            world.pool.pooled_owner_of(&alex),
+            Some(("alex".to_string(), pooled.clone()))
+        );
+
+        let detached = world
+            .pool
+            .detach_for_edit(&pooled, "alex")
+            .await
+            .expect("detached");
+        assert!(detached);
+        assert!(Path::new(&alex).is_file());
+        assert!(
+            !std::fs::symlink_metadata(&alex)
+                .expect("lstat")
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!Path::new(&pooled).exists());
+        assert!(world.pool.is_pooled_for("alex", &alex).is_none());
+        assert!(world.pool.store.get(&pooled).is_none());
+    }
+
+    #[tokio::test]
+    async fn detach_for_edit_multi_owner_copies_member_and_preserves_other_link() {
+        let world = World::new(None);
+        let song = "Artist/Album/02 Shared.flac";
+        let pooled = world.pool_file(song, 256);
+        let alex = world.pool.link(&pooled, "alex").await.expect("linked alex");
+        let sam = world.pool.link(&pooled, "sam").await.expect("linked sam");
+
+        let detached = world
+            .pool
+            .detach_for_edit(&pooled, "alex")
+            .await
+            .expect("detached");
+        assert!(detached);
+        assert!(Path::new(&alex).is_file());
+        assert!(
+            !std::fs::symlink_metadata(&alex)
+                .expect("lstat alex")
+                .file_type()
+                .is_symlink()
+        );
+        assert!(Path::new(&pooled).is_file());
+        assert!(Path::new(&sam).is_file());
+        assert!(world.pool.is_pooled_for("alex", &alex).is_none());
+        assert_eq!(
+            world.pool.is_pooled_for("sam", &sam).as_deref(),
+            Some(pooled.as_str())
+        );
+    }
+}

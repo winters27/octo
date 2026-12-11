@@ -39,6 +39,7 @@ use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use super::bad_copy_registry::{BadCopyRegistry, BadCopyScope};
 use super::duplicate_fixer::DuplicateFixer;
 use super::library_action_journal::{
     DeniedSource, KEEP_MARKS_MARK, LibraryActionEntry, LibraryActionJournal, LibraryActionState, PICK_SUFFIX,
@@ -50,13 +51,17 @@ use super::library_action_quarantine::{
     LibraryActionQuarantine, QuarantineManifest, QuarantineResult, combine, get_relative_path,
 };
 use super::library_api::LibraryApi;
-use super::library_edit_service::LibraryRescan;
+use super::library_edit_service::{
+    EditScope, LibraryRescan, OWNER_ONLY_SHARED, check_canonical_personal_scope,
+};
 use super::navidrome_song_path_resolver::{get_full_path, is_inside};
 use super::notice_queue::NoticeQueue;
 use super::rejections::RejectionStore;
 use super::replacement_handoff::{
-    BeforeReveal, BeforeRevealWithPass, MarkRevealing, OnRevealed, ReplacementHandoff,
-    ReplacementRejectedException,
+    ActiveCandidateContext, BeforeReveal, BeforeRevealWithLocks, BeforeRevealWithPass, CandidateCheckDeps,
+    CandidateCheckOutcome, FixSpec, FixSpecStore, MarkRevealing, OnRevealed, ReplacementHandoff,
+    ReplacementRejectedException, active_fix_specs, evaluate_better_quality_vocal_guard,
+    evaluate_fix_candidate,
 };
 use super::stamp_written::{StampTarget, Stamper, same_second, time_of_with_pass};
 use super::upgrade_queue::{KEPT_BUSY, KeptFor, KeptRechecks, MornyeHold, OriginalSound};
@@ -66,18 +71,20 @@ use crate::services::common::MusicFolder;
 use crate::services::common::download_picks::AnywaySong;
 use crate::services::common::{SoundDeny, StarOnArrival, TrackAcquisitionQueue};
 use crate::services::cover_art::{CoverUpgradeWorker, RejectedCovers};
+use crate::services::family::FamilyPool;
 use crate::services::fingerprint::acoust_id_rate_limiter::LookupClass;
 use crate::services::fingerprint::heard_master_check::{HeardAudio, HeardMasterCheck};
 use crate::services::gate::library_read::{read_kept_identity_handle, while_child_reads};
 use crate::services::gate::{
-    EntryKind, Exit, GateCancel, GateParts, GatedFsError, Locks, LoopOutcome, PassSet, PlacementGate,
-    RootFileError, Target, TargetSet, Unlocked, gated_fs,
+    EntryKind, Exit, GateCancel, GateParts, GatedFsError, LockOnly, Locks, LocksRef, LoopOutcome, PassSet,
+    PlacementGate, RootFileError, Target, TargetSet, Unlocked, gated_fs,
 };
 use crate::services::library::library_tag_edits::{self, song_tag_fields};
 use crate::services::library::replacement_handoff::ArrivedTags;
 use crate::services::local::{ILocalLibraryService, LocalSongMapping};
 use crate::services::lyrics::{LyricsChoiceService, LyricsService, LyricsSidecarWriter};
-use crate::services::own_library::service::{KnownReplace, KnownReplacements};
+use crate::services::own_library::report::fs_stat;
+use crate::services::own_library::service::{KnownReplace, KnownReplacements, OwnLibraryService};
 use crate::services::soulseek::soulseek_link::{OFFLINE_TEXT, SoulseekLinkState};
 use crate::services::soulseek::{
     ExternalIdRegistry, ISoulseekLink, RejectedPeerRegistry, SoulseekMetadataService,
@@ -509,6 +516,8 @@ pub struct LibraryActionRequest {
     /// trash and the apps' getLibraryTrash read it). The allowlist and every other gate still
     /// read `username`.
     pub journal_name: JournalName,
+    pub fix_spec: Option<Arc<FixSpec>>,
+    pub edit_scope: Option<EditScope>,
 }
 
 impl LibraryActionRequest {
@@ -528,6 +537,8 @@ impl LibraryActionRequest {
             patience: None,
             by_person: false,
             journal_name: JournalName::Asker,
+            fix_spec: None,
+            edit_scope: None,
         }
     }
 
@@ -559,6 +570,16 @@ impl LibraryActionRequest {
 
     pub fn with_by_person(mut self, by_person: bool) -> Self {
         self.by_person = by_person;
+        self
+    }
+
+    pub fn with_fix_spec(mut self, fix_spec: Option<Arc<FixSpec>>) -> Self {
+        self.fix_spec = fix_spec;
+        self
+    }
+
+    pub fn with_edit_scope(mut self, edit_scope: Option<EditScope>) -> Self {
+        self.edit_scope = edit_scope;
         self
     }
 }
@@ -919,6 +940,11 @@ pub struct LibraryActionExecutor {
     edit_written: OnceLock<Arc<EditWritten>>,
     /// The library's scan asks: a removal's writes fold into one scan at its end.
     rescan: OnceLock<Arc<LibraryRescan>>,
+    pool: OnceLock<Arc<FamilyPool>>,
+    bad_copies: OnceLock<Arc<BadCopyRegistry>>,
+    own_library: OnceLock<Arc<OwnLibraryService>>,
+    fix_specs: OnceLock<Arc<FixSpecStore>>,
+    candidate_deps: OnceLock<Arc<CandidateCheckDeps>>,
     /// What the last Check version requests found, newest first.
     version_checks: Mutex<std::collections::VecDeque<String>>,
 }
@@ -1205,9 +1231,48 @@ impl LibraryActionExecutor {
             identities: OnceLock::new(),
             edit_written: OnceLock::new(),
             rescan: OnceLock::new(),
+            pool: OnceLock::new(),
+            bad_copies: OnceLock::new(),
+            own_library: OnceLock::new(),
+            fix_specs: OnceLock::new(),
+            candidate_deps: OnceLock::new(),
             version_checks: Mutex::new(std::collections::VecDeque::new()),
             seams: Mutex::new(ExecutorSeams::default()),
         }
+    }
+
+    pub fn use_family_pool(&self, pool: Arc<FamilyPool>) {
+        let _ = self.pool.set(pool);
+    }
+
+    pub fn use_bad_copy_registry(&self, registry: Arc<BadCopyRegistry>) {
+        let _ = self.bad_copies.set(registry);
+    }
+
+    pub fn use_own_library(&self, own_library: Arc<OwnLibraryService>) {
+        let _ = self.own_library.set(own_library);
+    }
+
+    pub fn use_fix_specs(&self, store: Arc<FixSpecStore>) {
+        let _ = self.fix_specs.set(store);
+    }
+
+    pub fn use_candidate_deps(&self, deps: Arc<CandidateCheckDeps>) {
+        let _ = self.candidate_deps.set(deps);
+    }
+
+    fn fix_specs_store(&self) -> Arc<FixSpecStore> {
+        self.fix_specs
+            .get()
+            .cloned()
+            .unwrap_or_else(active_fix_specs)
+    }
+
+    fn candidate_deps(&self) -> Arc<CandidateCheckDeps> {
+        self.candidate_deps
+            .get()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(CandidateCheckDeps::new()))
     }
 
     /// Starts the supervised re-run desk and the startup adoption task on the active Tokio
@@ -2955,6 +3020,39 @@ impl LibraryActionExecutor {
         let key = LibraryActionJournal::make_key(request.action, &request.navidrome_id, &fingerprint);
         let facts = resolved_facts(&key, &resolved);
 
+        if let Some(EditScope::PersonalOnly { user, library_id, root }) = &request.edit_scope {
+            let full = get_full_path(&resolved.absolute_path);
+            let library_ok = resolved.library_id.is_none_or(|lib| lib == *library_id);
+            let lexical_ok = is_inside(&full, root);
+            let canonical_ok = if library_ok && lexical_ok {
+                let full_owned = full.clone();
+                let user_owned = user.clone();
+                let root_owned = root.clone();
+                let pool = self.pool.get().cloned();
+                tokio::task::spawn_blocking(move || {
+                    check_canonical_personal_scope(&full_owned, &user_owned, &root_owned, pool.as_deref())
+                })
+                .await
+                .unwrap_or(Err(OWNER_ONLY_SHARED))
+                .is_ok()
+            } else {
+                false
+            };
+            if !canonical_ok {
+                let outcome = LibraryActionOutcome::said(LibraryActionState::Skipped, OWNER_ONLY_SHARED);
+                self.send_driver_event(
+                    &inbox,
+                    worker_id,
+                    ActionEvent::Done {
+                        outcome: outcome_to_driver(&outcome),
+                        finish: Finish::Forget,
+                        at_ms: Some(utc_to_ledger_time(Utc::now())),
+                    },
+                );
+                return;
+            }
+        }
+
         if dry_run {
             let detail = format!(
                 "Dry run: would {} {}",
@@ -3079,7 +3177,38 @@ impl LibraryActionExecutor {
         #[cfg(test)]
         self.run_stage_hook("worker_after_touch").await;
 
-        let music_root = self.resolver.music_root();
+        if let Some(spec) = &request.fix_spec {
+            self.journal
+                .set_fix_id(&key, Some(action_id.as_str()), &spec.fix_id);
+        }
+
+        let (music_root, targets) = match &request.edit_scope {
+            Some(EditScope::PersonalOnly { root, .. }) => (root.clone(), TargetSet::both()),
+            _ => {
+                let resolved_root = self
+                    .pool
+                    .get()
+                    .and_then(|pool| {
+                        let full = get_full_path(&resolved.absolute_path);
+                        pool.member_roots()
+                            .into_iter()
+                            .find(|member| is_inside(&full, member))
+                    })
+                    .unwrap_or_else(|| self.resolver.music_root());
+                let resolved_targets = if self
+                    .pool
+                    .get()
+                    .is_some_and(|pool| {
+                        let members = pool.members_root();
+                        !members.is_empty() && is_inside(&get_full_path(&resolved.absolute_path), &members)
+                    }) {
+                    TargetSet::both()
+                } else {
+                    targets
+                };
+                (resolved_root, resolved_targets)
+            }
+        };
         let outcome;
         let mut replaced: Option<Replaced> = None;
         let quarantine_path: Option<String>;
@@ -4111,11 +4240,15 @@ impl LibraryActionExecutor {
         // is, is refused again. A Wrong version AcoustID cannot tell apart from another mix, or
         // does not know at all, downloads nothing; the person picks the copy they want in Find
         // songs.
+        let fix_spec = request.fix_spec.as_ref();
+        let bypass_sound_deny =
+            fix_spec.is_some_and(|spec| spec.issue.bypasses_sound_deny_recordings(spec.mismatch));
         let mut deny = None;
         if matches!(
             request.action,
             LibraryAction::WrongSong | LibraryAction::WrongVersion
         ) && !request.picked
+            && !bypass_sound_deny
         {
             match self.original_sound(request, original).await {
                 OriginalSound::Clear(recording) => deny = Some(SoundDeny::Recordings(recording)),
@@ -4125,7 +4258,7 @@ impl LibraryActionExecutor {
                     deny = Some(SoundDeny::Song { recordings, song });
                 }
                 OriginalSound::Ambiguous { .. } | OriginalSound::Unknown | OriginalSound::Empty
-                    if request.action == LibraryAction::WrongVersion =>
+                    if request.action == LibraryAction::WrongVersion && fix_spec.is_none() =>
                 {
                     info!(
                         "Library action {}: AcoustID cannot tell '{} - {}' apart from another version; nothing is downloaded",
@@ -4143,7 +4276,6 @@ impl LibraryActionExecutor {
                         arrived: None,
                     };
                 }
-                // Not answered is not an answer: the action stays open for its next try.
                 OriginalSound::Busy => {
                     return Replaced {
                         outcome: LibraryActionOutcome::said(LibraryActionState::Failed, KEPT_BUSY),
@@ -4155,15 +4287,15 @@ impl LibraryActionExecutor {
                 _ => {}
             }
         }
-        // Better quality is held to the original's own recording when its sound reads clear.
-        let original_clear = if request.action == LibraryAction::BetterQuality && kept_gate.is_none() {
-            match self.original_sound(request, original).await {
-                OriginalSound::Clear(recording) => Some(recording),
-                _ => None,
-            }
-        } else {
-            None
-        };
+        let original_clear =
+            if request.action == LibraryAction::BetterQuality && kept_gate.is_none() && fix_spec.is_none() {
+                match self.original_sound(request, original).await {
+                    OriginalSound::Clear(recording) => Some(recording),
+                    _ => None,
+                }
+            } else {
+                None
+            };
 
         // The replacement's song, minted before anything is refused for it or judged: its id is
         // what a refusal of the original's source and every candidate's check are for. Replaced
@@ -4221,10 +4353,9 @@ impl LibraryActionExecutor {
             )
             .await;
 
-        if request.action == LibraryAction::WrongSong
+        if (request.action == LibraryAction::WrongSong || fix_spec.is_some())
             && let Some(denied) = self.blacklist_source(original, request, &scope).await
         {
-            // Kept on the action's entry via the driver, so Put back lifts exactly this denial.
             self.send_driver_event(
                 inbox,
                 worker_id,
@@ -4234,6 +4365,26 @@ impl LibraryActionExecutor {
                 },
             );
         }
+
+        let bad_copy_scope = match (fix_spec, &request.edit_scope) {
+            (Some(spec), _) => spec.scope.normalized(),
+            (None, Some(EditScope::PersonalOnly { user, .. })) => BadCopyScope::personal(user),
+            (None, _) => BadCopyScope::Shared,
+        };
+        let _fix_pin = self.fix_specs_store().pin(
+            external_id.clone(),
+            ActiveCandidateContext::new(
+                original.navidrome_id.clone(),
+                request.fix_spec.clone(),
+                request.anyway.is_some(),
+                Some(original.absolute_path.clone()),
+                original.title.clone(),
+                original.album.clone(),
+                original.duration_seconds.map(f64::from),
+                bad_copy_scope,
+                self.bad_copies.get().cloned(),
+            ),
+        );
 
         // Read while the original is in place through gated_fs: Navidrome built this song's ids
         // from these tags.
@@ -4283,6 +4434,9 @@ impl LibraryActionExecutor {
             forgotten: Mutex::new(Vec::new()),
             picked: request.picked,
             known: KnownSwap::default(),
+            fix_spec: request.fix_spec.clone(),
+            edit_scope: request.edit_scope.clone(),
+            candidate_deps: self.candidate_deps(),
         });
         // What each source tried before the last one said, for the words when all of them miss.
         let mut misses: Vec<String> = Vec::new();
@@ -4351,7 +4505,13 @@ impl LibraryActionExecutor {
             // In order, and on to the next when one finds nothing or its copy fails the checks:
             // Soulseek first, then Lidarr, for Better quality with both set up.
             let sources = self.sources_for(request.action, request.only_source).await;
-            let upgrade_search = request.action == LibraryAction::BetterQuality;
+            let upgrade_search = request.action == LibraryAction::BetterQuality && fix_spec.is_none();
+            let acquisition_target = match &request.edit_scope {
+                Some(EditScope::PersonalOnly { user, .. }) => {
+                    crate::services::common::AcquisitionTarget::Member(user.clone())
+                }
+                _ => crate::services::common::AcquisitionTarget::Shared,
+            };
             let requested_by = (!octo_core::common::dotnet::is_blank(&request.username))
                 .then_some(request.username.as_str());
             let mut attempt = 0;
@@ -4384,7 +4544,7 @@ impl LibraryActionExecutor {
                         std::mem::take(&mut waiting),
                         std::mem::take(&mut waiting_lidarr),
                     ),
-                    &crate::services::common::AcquisitionTarget::Shared,
+                    &acquisition_target,
                     false,
                     SoulseekMetadataService::PROVIDER_NAME,
                     &external_id,
@@ -4707,6 +4867,9 @@ impl LibraryActionExecutor {
             }
         }
         let quarantined = quarantine_path();
+        if handoff.is_none() {
+            self.ids.record_library_change(&original.navidrome_id);
+        }
         self.settle_original_unlocked(unlocked, targets, driver, quarantined.as_deref(), &replacement)
             .await;
         Replaced {
@@ -5254,6 +5417,7 @@ impl LibraryActionExecutor {
         path: &str,
         original: &ResolvedSongFile,
         any_quality: bool,
+        has_fix_spec: bool,
     ) -> Result<Option<String>, GatedFsError> {
         if path.is_empty() {
             return Ok(Some("never arrived".into()));
@@ -5268,7 +5432,7 @@ impl LibraryActionExecutor {
         if length == 0 {
             return Ok(Some("was empty".into()));
         }
-        if action != LibraryAction::BetterQuality || any_quality {
+        if action != LibraryAction::BetterQuality || any_quality || has_fix_spec {
             return Ok(None);
         }
         const LOSSLESS: [&str; 6] = [".flac", ".wav", ".aiff", ".aif", ".alac", ".ape"];
@@ -5680,6 +5844,8 @@ pub(crate) fn rebuild_rerun_request(entry: &LibraryActionEntry) -> LibraryAction
         patience: None,
         by_person: entry.by_person,
         journal_name,
+        fix_spec: None,
+        edit_scope: None,
     }
 }
 
@@ -5993,13 +6159,14 @@ struct Admission {
     picked: bool,
     /// The known replacement recorded before the swap.
     known: KnownSwap,
+    fix_spec: Option<Arc<FixSpec>>,
+    edit_scope: Option<EditScope>,
+    candidate_deps: Arc<CandidateCheckDeps>,
 }
 
 impl Admission {
     /// The handoff over this admission's check and note.
     fn handoff(self: Arc<Self>, identity: KeptIdentity) -> ReplacementHandoff {
-        // Every handoff carries the gated admission below; a download that reaches this one has
-        // no pass, so it is refused and the original stays where it is.
         let admit: BeforeReveal = Arc::new(move |_candidate: String| {
             async move { Some(crate::services::gate::tag_commit::words::NOT_SAFE.to_string()) }.boxed()
         });
@@ -6008,22 +6175,45 @@ impl Admission {
             let admission = admitting_gated.clone();
             async move { admission.admit_with_pass(&passes, &candidate).await }.boxed()
         });
+        let admitting_locks = self.clone();
+        let admit_locks: BeforeRevealWithLocks =
+            Arc::new(move |lock_only: LockOnly, passes: PassSet, candidate: String| {
+                let admission = admitting_locks.clone();
+                async move {
+                    let lref = LocksRef::from_lock_only(&lock_only);
+                    admission.admit_with_locks(Some(lref), &passes, &candidate).await
+                }
+                .boxed()
+            });
         let quarantine = Arc::clone(&self.executor.quarantine);
         let mark_revealing: MarkRevealing = Arc::new(move |passes: &PassSet, qpath: &str, target: &str| {
             quarantine.write_revealing_to_with_pass(passes, qpath, target)
         });
         let revealing = self.clone();
         let revealed: OnRevealed = Arc::new(move |path: &str| revealing.revealed(path));
-        LibraryActionExecutor::handoff_for(&self.original, identity, admit, Some(revealed))
+        let mut handoff = LibraryActionExecutor::handoff_for(&self.original, identity, admit, Some(revealed))
             .with_gated_admit(admit_gated)
-            .with_mark_revealing(mark_revealing)
+            .with_gated_admit_locks(admit_locks)
+            .with_mark_revealing(mark_revealing);
+        if let Some(own_library) = self.executor.own_library.get() {
+            handoff = handoff.with_own_library(Arc::clone(own_library));
+        }
+        if let Some(spec) = &self.fix_spec {
+            handoff = handoff.with_fix_spec(Arc::clone(spec));
+        }
+        handoff
     }
 
-    /// Judges the new file and, only when it passes, moves the original out, just before the
-    /// replacement moves in, so a scan never sees the song missing for the length of a download.
-    /// Runs directly on the replacement download's active `passes` without invoking
-    /// `PlacementGate::outer_loop` under the download permit.
     async fn admit_with_pass(&self, passes: &PassSet, candidate: &str) -> Result<Option<String>, Exit> {
+        self.admit_with_locks(None, passes, candidate).await
+    }
+
+    async fn admit_with_locks(
+        &self,
+        locks: Option<LocksRef<'_>>,
+        passes: &PassSet,
+        candidate: &str,
+    ) -> Result<Option<String>, Exit> {
         let executor = &self.executor;
         let mut problem = LibraryActionExecutor::unacceptable_with_pass(
             passes,
@@ -6031,13 +6221,62 @@ impl Admission {
             candidate,
             &self.original,
             self.any_quality,
+            self.fix_spec.is_some(),
         )
         .map_err(gated_to_exit)?;
-        if problem.is_none() && self.action == LibraryAction::BetterQuality && !self.any_quality {
+        if problem.is_none()
+            && self.action == LibraryAction::BetterQuality
+            && !self.any_quality
+            && self.fix_spec.is_none()
+        {
             problem = LibraryActionExecutor::not_really_lossless(&executor.spectrum_of(candidate).await);
         }
         if problem.is_some() {
             return Ok(problem);
+        }
+        if let Some(spec) = &self.fix_spec {
+            let song = octo_core::models::domain::Song {
+                id: self.original.navidrome_id.clone(),
+                title: self.original.title.clone(),
+                artist: self.original.artist.clone(),
+                album: self.original.album.clone(),
+                duration: self.original.duration_seconds,
+                ..Default::default()
+            };
+            let duration_s = f64::from(self.original.duration_seconds.unwrap_or(0).max(0));
+            if let CandidateCheckOutcome::Reject(rejection) = evaluate_fix_candidate(
+                spec,
+                Path::new(candidate),
+                &song,
+                None,
+                None,
+                duration_s,
+                None,
+                executor.bad_copies.get().map(Arc::as_ref),
+                &self.candidate_deps,
+            )
+            .await
+            {
+                return Ok(Some(rejection.reason));
+            }
+        } else if self.action == LibraryAction::BetterQuality && !self.any_quality {
+            let duration_s = f64::from(self.original.duration_seconds.unwrap_or(0).max(0));
+            if let CandidateCheckOutcome::Reject(rejection) = evaluate_better_quality_vocal_guard(
+                self.any_quality,
+                Path::new(&self.original.absolute_path),
+                &self.original.title,
+                &self.original.album,
+                duration_s,
+                Path::new(candidate),
+                duration_s,
+                None,
+                None,
+                &self.candidate_deps,
+            )
+            .await
+            {
+                return Ok(Some(rejection.reason));
+            }
         }
         if self.picked
             && executor
@@ -6047,7 +6286,7 @@ impl Admission {
         {
             return Ok(Some(LibraryActionExecutor::SAME_AS_REJECTED.to_string()));
         }
-        let changed = {
+        let (changed, mut before_stat) = {
             let child = passes.for_child();
             let orig_path = self.original.absolute_path.clone();
             let expected_size = self.original.size_bytes;
@@ -6058,10 +6297,11 @@ impl Admission {
                         .modified_system_time()
                         .map(|m| dotnet_ticks(chrono::DateTime::<Utc>::from(m)))
                         .unwrap_or(MISSING_TICKS);
-                    Ok(stat.len() as i64 != expected_size || !same_second(ticks, started_ticks))
+                    let changed = stat.len() as i64 != expected_size || !same_second(ticks, started_ticks);
+                    Ok((changed, Some(fs_stat(&stat))))
                 }
-                Ok(_) => Ok(true),
-                Err(err) if err.is_not_found() => Ok(true),
+                Ok(_) => Ok((true, None)),
+                Err(err) if err.is_not_found() => Ok((true, None)),
                 Err(err) => Err(err),
             })
             .await
@@ -6070,11 +6310,52 @@ impl Admission {
         if changed {
             return Ok(Some("found the original changed while it was downloading".into()));
         }
+        if let (Some(pool), Some(lref)) = (executor.pool.get(), locks) {
+            let pool_clone = Arc::clone(pool);
+            let child = passes.for_child();
+            let orig_path = self.original.absolute_path.clone();
+            let personal_user = match &self.edit_scope {
+                Some(EditScope::PersonalOnly { user, .. }) => Some(user.clone()),
+                _ => None,
+            };
+            let pooled = gated_fs::run_blocking(move || match personal_user.as_deref() {
+                Some(user) => pool_clone
+                    .is_pooled_for_with_pass(&child, user, &orig_path)
+                    .map(|p| p.map(|pool_path| (user.to_string(), pool_path))),
+                None => pool_clone.pooled_owner_of_with_pass(&child, &orig_path),
+            })
+            .await
+            .map_err(gated_to_exit)?;
+            if let Some((owner, pool_path)) = pooled {
+                let _ = pool
+                    .detach_for_edit_in_part(lref, passes, &pool_path, &owner)
+                    .await?;
+                let child = passes.for_child();
+                let orig_path = self.original.absolute_path.clone();
+                if let Some(detached_stat) =
+                    gated_fs::run_blocking(move || match gated_fs::stat(&child, &orig_path) {
+                        Ok(st) if st.is_file() => Ok(Some(fs_stat(&st))),
+                        Ok(_) => Ok(None),
+                        Err(err) if err.is_not_found() => Ok(None),
+                        Err(err) => Err(err),
+                    })
+                    .await
+                    .map_err(gated_to_exit)?
+                {
+                    before_stat = Some(detached_stat);
+                }
+            }
+        }
         if let Some(handoff) = self.handoff.get().and_then(Weak::upgrade) {
-            let target = KnownSwap::target_with_pass(&handoff, passes, candidate).await;
-            self.known
-                .begin(executor.known.get(), &self.original.absolute_path, target)
-                .await;
+            if let Some(before) = before_stat {
+                handoff.set_before_stat(before);
+            }
+            if handoff.own_library().is_none() {
+                let target = KnownSwap::target_with_pass(&handoff, passes, candidate).await;
+                self.known
+                    .begin(executor.known.get(), &self.original.absolute_path, target)
+                    .await;
+            }
         }
         let moved = {
             let quarantine = Arc::clone(&executor.quarantine);
@@ -6083,15 +6364,18 @@ impl Admission {
             let action = self.action;
             let username = self.username.clone();
             let action_id = self.action_id.as_str().to_string();
+            let fix_id = self.fix_spec.as_ref().map(|spec| spec.fix_id.clone());
             let child = passes.for_child();
             gated_fs::run_blocking(move || {
-                quarantine.move_file_with_pass(
+                quarantine.move_file_with_fix_id_with_pass(
                     &child,
                     &original,
                     &music_root,
                     action,
                     &username,
+                    false,
                     Some(action_id.as_str()),
+                    fix_id.as_deref(),
                 )
             })
             .await
@@ -6180,11 +6464,11 @@ impl Admission {
                 unlocked,
                 targets,
                 Some((&self.driver_inbox, self.worker_id)),
-                |_locks, passes| {
+                |locks, passes| {
                     let admission = Arc::clone(self);
                     let candidate = candidate.to_string();
                     let child = passes.for_child();
-                    Box::pin(async move { admission.admit_with_pass(&child, &candidate).await })
+                    Box::pin(async move { admission.admit_with_locks(Some(locks), &child, &candidate).await })
                 },
             )
             .await
@@ -6193,6 +6477,7 @@ impl Admission {
     /// Recorded asynchronously the moment the replacement is in the original's place, never
     /// blocking the placement callback.
     fn revealed(&self, path: &str) {
+        self.executor.ids.record_library_change(&self.original.navidrome_id);
         self.executor.send_driver_event(
             &self.driver_inbox,
             self.worker_id,

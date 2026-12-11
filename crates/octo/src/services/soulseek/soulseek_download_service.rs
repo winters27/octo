@@ -79,8 +79,15 @@ use crate::services::gate::{
     gated_fs,
 };
 use crate::services::i_download_service::{AudioStream, DirectStreamInfo, StreamPlay};
+use crate::services::library::bad_copy_registry::{
+    BadCopyEntry, BadCopyRegistry, BadCopyRole, BadCopyScope, FingerprintRule,
+};
 use crate::services::library::library_review_sweep_worker::LibraryReviewSweepWorker;
 use crate::services::library::navidrome_song_path_resolver::get_full_path;
+use crate::services::library::replacement_handoff::{
+    ActiveCandidateContext, CandidateCheckDeps, CandidateCheckOutcome, CandidateRejection, FixSpecStore,
+    active_fix_specs, evaluate_better_quality_vocal_guard, evaluate_fix_candidate, sha256_file,
+};
 use crate::services::library::upgrade_queue::AudioSummary;
 use crate::services::lidarr::{ILidarrTrackFetcher, LidarrImport, LidarrImportHandoff, LidarrTrackRequest};
 use crate::services::prefetch::PreviewCopies;
@@ -330,6 +337,9 @@ pub struct SoulseekDownloadService {
 
     // Where a play's own pick is registered, so a settle of the same song joins it.
     pick_flights: std::sync::OnceLock<Arc<crate::services::you_tube::PickFlights>>,
+    bad_copies: std::sync::OnceLock<Arc<BadCopyRegistry>>,
+    fix_specs: std::sync::OnceLock<Arc<FixSpecStore>>,
+    candidate_deps: std::sync::OnceLock<Arc<CandidateCheckDeps>>,
 }
 
 impl SoulseekDownloadService {
@@ -362,12 +372,179 @@ impl SoulseekDownloadService {
             learned_roots: Mutex::new(Vec::new()),
             album_batches: Mutex::new(HashMap::new()),
             pick_flights: std::sync::OnceLock::new(),
+            bad_copies: std::sync::OnceLock::new(),
+            fix_specs: std::sync::OnceLock::new(),
+            candidate_deps: std::sync::OnceLock::new(),
         }
     }
 
     /// Gives the service the pick flights a play's own pick registers with. Once only.
     pub fn use_pick_flights(&self, flights: Arc<crate::services::you_tube::PickFlights>) {
         let _ = self.pick_flights.set(flights);
+    }
+
+    pub fn use_bad_copy_registry(&self, registry: Arc<BadCopyRegistry>) {
+        let _ = self.bad_copies.set(registry);
+    }
+
+    pub fn use_fix_specs(&self, store: Arc<FixSpecStore>) {
+        let _ = self.fix_specs.set(store);
+    }
+
+    pub fn use_candidate_deps(&self, deps: Arc<CandidateCheckDeps>) {
+        let _ = self.candidate_deps.set(deps);
+    }
+
+    fn candidate_context(&self, download: &TrackDownload) -> Option<ActiveCandidateContext> {
+        let store = self.fix_specs.get().cloned().unwrap_or_else(active_fix_specs);
+        store.get(&download.track_id)
+    }
+
+    fn candidate_deps(&self) -> Arc<CandidateCheckDeps> {
+        self.candidate_deps
+            .get()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(CandidateCheckDeps::new()))
+    }
+
+    fn bad_copy_registry(&self, ctx: Option<&ActiveCandidateContext>) -> Option<Arc<BadCopyRegistry>> {
+        ctx.and_then(|c| c.bad_copies.clone())
+            .or_else(|| self.bad_copies.get().cloned())
+    }
+
+    fn record_candidate_rejection(
+        &self,
+        ctx: Option<&ActiveCandidateContext>,
+        download: &TrackDownload,
+        rejection: &CandidateRejection,
+        peer: Option<&str>,
+        filename: Option<&str>,
+    ) {
+        let Some(registry) = self.bad_copy_registry(ctx) else {
+            return;
+        };
+        let scope = ctx
+            .and_then(|c| c.fix_spec.as_ref().map(|s| s.scope.clone()))
+            .or_else(|| ctx.map(|c| c.scope.clone()))
+            .unwrap_or(BadCopyScope::Shared);
+        let fix_id = ctx
+            .and_then(|c| c.fix_spec.as_ref().map(|s| s.fix_id.clone()))
+            .unwrap_or_default();
+        let song_id = ctx
+            .map(|c| c.song_id.clone())
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| download.song.id.clone());
+        registry.record(BadCopyEntry {
+            sha256: rejection.sha256.clone(),
+            song_id,
+            scope,
+            role: BadCopyRole::RejectedCandidate,
+            fix_id,
+            issue: rejection.issue.clone(),
+            fingerprint_rule: rejection.fingerprint_rule.clone(),
+            peer: peer.map(str::to_string),
+            filename: filename.map(str::to_string),
+            recorded_utc: Utc::now(),
+        });
+    }
+
+    fn reject_soulseek_peer(
+        &self,
+        hit: &SoulseekFileHit,
+        scope: &SongScope,
+        routing: &SoulseekRouting,
+        reason: &str,
+    ) {
+        self.deny_candidate(hit, scope, routing, reason);
+        if !self.verification.remembers_rejections() {
+            let (artist, title) = names(routing);
+            self.rejected_peers.deny_for_song(
+                scope,
+                Some(&hit.username),
+                Some(&hit.filename),
+                reason,
+                &format!("{artist} - {title}"),
+            );
+        }
+    }
+
+    async fn evaluate_downloaded_candidate(
+        &self,
+        routing: &SoulseekRouting,
+        download: &TrackDownload,
+        local_path: &str,
+        source_file: Option<&str>,
+        verdict: &VerificationResult,
+        actual_secs: i32,
+    ) -> CandidateCheckOutcome {
+        let ctx = self.candidate_context(download);
+        let deps = self.candidate_deps();
+        let bad_copies = self.bad_copy_registry(ctx.as_ref());
+        let candidate_duration_s = if actual_secs > 0 {
+            f64::from(actual_secs)
+        } else if verdict.duration_seconds > 0 {
+            f64::from(verdict.duration_seconds)
+        } else {
+            f64::from(routing.duration.or(download.song.duration).unwrap_or(0).max(0))
+        };
+
+        if let Some(spec) = ctx.as_ref().and_then(|c| c.fix_spec.as_ref()) {
+            return evaluate_fix_candidate(
+                spec,
+                Path::new(local_path),
+                &download.song,
+                source_file,
+                verdict.matched_title.as_deref(),
+                candidate_duration_s,
+                verdict.fingerprint.as_deref(),
+                bad_copies.as_deref(),
+                &deps,
+            )
+            .await;
+        }
+
+        let is_auto_upgrade = download.upgrade_search
+            || ctx
+                .as_ref()
+                .is_some_and(|c| c.fix_spec.is_none() && !c.any_quality && c.original_path.is_some());
+        if is_auto_upgrade {
+            let original_path = ctx
+                .as_ref()
+                .and_then(|c| c.original_path.as_deref())
+                .or(download.replacing_path.as_deref());
+            let any_quality = ctx.as_ref().is_some_and(|c| c.any_quality);
+            if let Some(orig_path) = original_path {
+                let orig_title = ctx
+                    .as_ref()
+                    .map(|c| c.original_title.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(download.song.title.as_str());
+                let orig_album = ctx
+                    .as_ref()
+                    .map(|c| c.original_album.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(download.song.album.as_str());
+                let orig_dur = ctx
+                    .as_ref()
+                    .and_then(|c| c.original_duration_s)
+                    .unwrap_or(candidate_duration_s);
+                return evaluate_better_quality_vocal_guard(
+                    any_quality,
+                    Path::new(orig_path),
+                    orig_title,
+                    orig_album,
+                    orig_dur,
+                    Path::new(local_path),
+                    candidate_duration_s,
+                    None,
+                    ctx.as_ref().map(ActiveCandidateContext::vocal_cache),
+                    &deps,
+                )
+                .await;
+            }
+        }
+
+        CandidateCheckOutcome::Accept
     }
 
     /// The download service as the app registers it (`AddSingleton<IDownloadService,
@@ -465,6 +642,31 @@ impl SoulseekDownloadService {
                         gate.origin,
                         octo_core::fingerprint::heart_gate::Acceptance::Sound,
                     );
+                }
+                if let CandidateCheckOutcome::Reject(rejection) = self
+                    .evaluate_downloaded_candidate(
+                        routing,
+                        download,
+                        &local,
+                        Some(file_name(&local)),
+                        &filed,
+                        filed.duration_seconds,
+                    )
+                    .await
+                {
+                    give_back_or_remove_with_pass(download.passes.as_ref(), &local, refused_to.as_deref());
+                    let ctx = self.candidate_context(download);
+                    self.record_candidate_rejection(
+                        ctx.as_ref(),
+                        download,
+                        &rejection,
+                        Some("Lidarr"),
+                        Some(file_name(&local)),
+                    );
+                    return Err(file_not_found(format!(
+                        "Lidarr's file for '{artist} - {title}' was rejected: {}",
+                        rejection.reason
+                    )));
                 }
                 self.mark_transcode(routing, download, &local).await;
                 *filed
@@ -569,6 +771,36 @@ impl SoulseekDownloadService {
                 )));
             }
         };
+        let actual_secs = if verdict.duration_seconds > 0 {
+            verdict.duration_seconds
+        } else {
+            open_tags(local).ok().map_or(0, |file| file.duration_seconds())
+        };
+        if let CandidateCheckOutcome::Reject(rejection) = self
+            .evaluate_downloaded_candidate(
+                routing,
+                download,
+                local,
+                Some(file_name(local)),
+                &verdict,
+                actual_secs,
+            )
+            .await
+        {
+            give_back_or_remove_with_pass(download.passes.as_ref(), local, refused_to);
+            let ctx = self.candidate_context(download);
+            self.record_candidate_rejection(
+                ctx.as_ref(),
+                download,
+                &rejection,
+                Some("Lidarr"),
+                Some(file_name(local)),
+            );
+            return Err(file_not_found(format!(
+                "Lidarr's file for '{artist} - {title}' was rejected: {}",
+                rejection.reason
+            )));
+        }
         if !gated(download)
             && let Some(said) = verdict.acoust_id_text()
         {
@@ -2140,6 +2372,11 @@ impl SoulseekDownloadService {
                         Some(&why),
                     )
                 });
+                if let Some(ctx) = self.candidate_context(download)
+                    && let Some(spec) = &ctx.fix_spec
+                {
+                    spec.emit_progress(attempt_idx, slsk.ranked.len(), "searching");
+                }
 
                 let from_album = slsk.ranked_is_prepared;
                 let album_copy = slsk.prepared.as_ref().filter(|_| from_album);
@@ -2409,6 +2646,42 @@ impl SoulseekDownloadService {
 
                 if let Some(mut local_path) = local_path {
                     base.track(|t| t.stage(&provider, &track_key, AcquisitionState::Verifying, None, None));
+                    if let Some(ctx) = self.candidate_context(download)
+                        && let Some(spec) = &ctx.fix_spec
+                    {
+                        spec.emit_progress(attempt_idx, slsk.ranked.len(), "checking");
+                        if !spec.bad_sha256.is_empty()
+                            && let Ok(hash) = sha256_file(Path::new(&local_path)).await
+                            && hash.eq_ignore_ascii_case(&spec.bad_sha256)
+                        {
+                            let rejection = CandidateRejection {
+                                reason: "This copy is identical to the file being replaced.".to_string(),
+                                sha256: hash,
+                                fingerprint_rule: FingerprintRule::HashOnly,
+                                issue: spec.issue.as_str().to_string(),
+                            };
+                            discard_rejected_download_with_pass(
+                                download.passes.as_ref(),
+                                &local_path,
+                                attempt_started_utc,
+                            );
+                            self.reject_soulseek_peer(&hit, &scope, routing, &rejection.reason);
+                            self.record_candidate_rejection(
+                                Some(&ctx),
+                                download,
+                                &rejection,
+                                Some(&hit.username),
+                                Some(&hit.filename),
+                            );
+                            slsk.last_refusal = Some((rejection.reason.clone(), rejection.reason.clone()));
+                            slsk.last_error = Some(rejection.reason);
+                            slsk.next_index = index + 1;
+                            if caller_gave_up {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
 
                     let (matches, actual_secs) = downloaded_duration_matches(&local_path, routing.duration);
                     if !matches {
@@ -2645,6 +2918,44 @@ impl SoulseekDownloadService {
                             continue;
                         }
                     };
+
+                    if let CandidateCheckOutcome::Reject(rejection) = self
+                        .evaluate_downloaded_candidate(
+                            routing,
+                            download,
+                            &local_path,
+                            Some(&hit.filename),
+                            &verdict,
+                            actual_secs,
+                        )
+                        .await
+                    {
+                        warn!(
+                            "Soulseek attempt {attempt_idx} for '{artist} - {title}' failed candidate gate: {}; advancing",
+                            rejection.reason
+                        );
+                        discard_rejected_download_with_pass(
+                            download.passes.as_ref(),
+                            &local_path,
+                            attempt_started_utc,
+                        );
+                        self.reject_soulseek_peer(&hit, &scope, routing, &rejection.reason);
+                        let ctx = self.candidate_context(download);
+                        self.record_candidate_rejection(
+                            ctx.as_ref(),
+                            download,
+                            &rejection,
+                            Some(&hit.username),
+                            Some(&hit.filename),
+                        );
+                        slsk.last_refusal = Some((rejection.reason.clone(), rejection.reason.clone()));
+                        slsk.last_error = Some(rejection.reason);
+                        slsk.next_index = index + 1;
+                        if caller_gave_up {
+                            break;
+                        }
+                        continue;
+                    }
 
                     let spectrum = self
                         .verification
@@ -5510,3 +5821,1026 @@ pub(crate) mod download_matching_tests;
 #[cfg(test)]
 #[path = "source_gate_tests.rs"]
 mod source_gate_tests;
+
+#[cfg(test)]
+mod card13_candidate_tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use futures::FutureExt;
+    use octo_core::fingerprint::heart_gate::ExpectedSeconds;
+    use octo_core::settings::{AppSettings, SettingsStore, SubsonicSettings};
+    use octo_media::audio::{
+        AudioFingerprinter, IntegrityVerdict, VocalProfile, VocalVerdict, WindowSource,
+    };
+    use serde_json::{Value, json};
+    use sha2::Digest;
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    use super::*;
+    use crate::services::common::test_fakes::FakeMetadata;
+    use crate::services::common::{DownloadConcurrency, DownloadCore, DownloadServices, SharedGates};
+    use crate::services::fingerprint::{AcoustIdClient, AcoustIdRateLimitHandler, AcoustIdRateLimiter};
+    use crate::services::library::replacement_handoff::{
+        FixIssue, FixSpec, WrongVersionKind, is_explicit_instrumental_song,
+    };
+    use crate::services::local::DownloadHistoryService;
+    use crate::services::local::test_support::FakeLocalLibrary;
+    use crate::services::notifications::NotificationService;
+    use crate::services::soulseek::soulseek_client::Timings;
+    use crate::services::subsonic::NavidromeIdentityService;
+
+    fn make_tagged_flac(seconds: u64, seed: u8, comments: &[(&str, &str)]) -> Vec<u8> {
+        let mut bytes = b"fLaC".to_vec();
+        let streaminfo_header = if comments.is_empty() { 0x80 } else { 0x00 };
+        bytes.extend_from_slice(&[streaminfo_header, 0x00, 0x00, 0x22]);
+        bytes.extend_from_slice(&[0x10, 0x00, 0x10, 0x00]);
+        bytes.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        let (sample_rate, channels_minus_one, bits_minus_one): (u64, u64, u64) = (44100, 1, 15);
+        let total_samples = 44100u64 * seconds;
+        let packed = (sample_rate << 44)
+            | (channels_minus_one << 41)
+            | (bits_minus_one << 36)
+            | total_samples;
+        bytes.extend_from_slice(&packed.to_be_bytes());
+        bytes.extend_from_slice(&[seed; 16]);
+
+        if !comments.is_empty() {
+            let mut body = Vec::new();
+            let vendor = b"octo";
+            body.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+            body.extend_from_slice(vendor);
+            body.extend_from_slice(&(comments.len() as u32).to_le_bytes());
+            for (key, value) in comments {
+                let entry = format!("{key}={value}");
+                body.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+                body.extend_from_slice(entry.as_bytes());
+            }
+            let len = body.len();
+            bytes.push(0x84);
+            bytes.push(((len >> 16) & 0xFF) as u8);
+            bytes.push(((len >> 8) & 0xFF) as u8);
+            bytes.push((len & 0xFF) as u8);
+            bytes.extend_from_slice(&body);
+        }
+        bytes
+    }
+
+    fn vocal_profile(score: f64, mod_3_8: f64) -> VocalProfile {
+        VocalProfile {
+            score,
+            mod_3_8,
+            formant_flux: 0.4,
+            mid_excess: 0.3,
+            voiced_ratio: 0.5,
+            bass_norm_db: -2.0,
+            is_mono: false,
+            window_source: WindowSource::Body,
+        }
+    }
+
+    fn compress_test_print(items: &[u32]) -> String {
+        const MAX_NORMAL: u8 = 7;
+        let mut steps: Vec<u8> = Vec::new();
+        let mut exceptions: Vec<u8> = Vec::new();
+        for (at, item) in items.iter().enumerate() {
+            let mut x = if at == 0 { *item } else { item ^ items[at - 1] };
+            let (mut bit, mut last) = (1u8, 0u8);
+            while x != 0 {
+                if x & 1 == 1 {
+                    let step = bit - last;
+                    if step >= MAX_NORMAL {
+                        steps.push(MAX_NORMAL);
+                        exceptions.push(step - MAX_NORMAL);
+                    } else {
+                        steps.push(step);
+                    }
+                    last = bit;
+                }
+                x >>= 1;
+                bit += 1;
+            }
+            steps.push(0);
+        }
+        let pack = |values: &[u8], width: usize| -> Vec<u8> {
+            let mut out = vec![0u8; (values.len() * width).div_ceil(8)];
+            for (index, value) in values.iter().enumerate() {
+                for offset in 0..width {
+                    if (value >> offset) & 1 == 1 {
+                        let at = index * width + offset;
+                        out[at / 8] |= 1 << (at % 8);
+                    }
+                }
+            }
+            out
+        };
+        let count = items.len();
+        let mut bytes = vec![1, (count >> 16) as u8, (count >> 8) as u8, count as u8];
+        bytes.extend(pack(&steps, 3));
+        bytes.extend(pack(&exceptions, 5));
+        URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    fn synthetic_print(seed_init: u32, len: usize) -> Vec<u32> {
+        let mut seed = seed_init;
+        (0..len)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed
+            })
+            .collect()
+    }
+
+    #[derive(Clone)]
+    struct PeerSpec {
+        username: String,
+        filename: String,
+        upload_speed: i64,
+        bytes: Vec<u8>,
+        seconds: i32,
+    }
+
+    #[derive(Clone)]
+    struct MiniSlskd {
+        root: PathBuf,
+        peers: Vec<PeerSpec>,
+        state: Arc<Mutex<MiniSlskdState>>,
+    }
+
+    #[derive(Default)]
+    struct MiniSlskdState {
+        ids: usize,
+        requested: Vec<(String, String)>,
+        transfers: HashMap<String, Vec<Value>>,
+    }
+
+    impl Respond for MiniSlskd {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let path = request.url.path().to_string();
+            let segments: Vec<&str> = path.split('/').collect();
+            let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+            let method = request.method.as_str();
+            let json_ok = |val: Value, status: u16| {
+                ResponseTemplate::new(status)
+                    .set_body_raw(val.to_string().into_bytes(), "application/json")
+            };
+            if path == "/api/v0/session" {
+                return json_ok(json!({"token": "jwt", "expires": 4102444800i64}), 200);
+            }
+            if path == "/api/v0/options" {
+                return json_ok(
+                    json!({
+                        "directories": {
+                            "downloads": self.root.to_string_lossy(),
+                            "incomplete": "/app/incomplete"
+                        }
+                    }),
+                    200,
+                );
+            }
+            if path == "/api/v0/searches" && method == "POST" {
+                return json_ok(json!({}), 200);
+            }
+            if path.starts_with("/api/v0/searches/") && path.ends_with("/responses") {
+                let responses: Vec<Value> = self
+                    .peers
+                    .iter()
+                    .map(|peer| {
+                        json!({
+                            "username": peer.username,
+                            "uploadSpeed": peer.upload_speed,
+                            "queueLength": 0,
+                            "hasFreeUploadSlot": true,
+                            "files": [{
+                                "filename": peer.filename,
+                                "size": peer.bytes.len() as i64,
+                                "length": peer.seconds,
+                                "extension": "flac",
+                            }]
+                        })
+                    })
+                    .collect();
+                return json_ok(Value::Array(responses), 200);
+            }
+            if path.starts_with("/api/v0/searches/") {
+                return json_ok(
+                    json!({
+                        "state": "Completed, ResponseLimitReached",
+                        "endedAt": "2026-12-10T12:00:00Z",
+                        "responseCount": self.peers.len()
+                    }),
+                    200,
+                );
+            }
+            if path == "/api/v0/transfers/downloads/batches" && method == "POST" {
+                let user = body["username"].as_str().unwrap_or_default().to_string();
+                let destination = body["options"]["destination"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let files: Vec<String> = body["files"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|f| f["filename"].as_str().unwrap_or_default().to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut state = self.state.lock();
+                let mut queued = Vec::new();
+                for file in files {
+                    state.requested.push((user.clone(), file.clone()));
+                    let bytes = self
+                        .peers
+                        .iter()
+                        .find(|p| p.username == user && p.filename == file)
+                        .map(|p| p.bytes.clone())
+                        .unwrap_or_default();
+                    let leaf = file
+                        .replace('\\', "/")
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or_default()
+                        .to_string();
+                    let local = self.root.join(&destination).join(&leaf);
+                    std::fs::create_dir_all(local.parent().expect("parent")).expect("mkdir");
+                    std::fs::write(&local, &bytes).expect("write");
+                    state.ids += 1;
+                    let transfer = json!({
+                        "id": format!("tr-{}", state.ids),
+                        "filename": file,
+                        "state": "Completed, Succeeded",
+                        "size": bytes.len() as i64,
+                        "bytesTransferred": bytes.len() as i64,
+                        "percentComplete": 100.0
+                    });
+                    state
+                        .transfers
+                        .entry(user.clone())
+                        .or_default()
+                        .push(transfer.clone());
+                    queued.push(transfer);
+                }
+                return json_ok(
+                    json!({"batch": {"username": user, "transfers": queued}, "failures": []}),
+                    201,
+                );
+            }
+            if path.starts_with("/api/v0/transfers/downloads/") && method == "GET" {
+                let user = segments.get(5).copied().unwrap_or_default();
+                let transfers = self
+                    .state
+                    .lock()
+                    .transfers
+                    .get(user)
+                    .cloned()
+                    .unwrap_or_default();
+                return json_ok(json!({"username": user, "directories": [{"files": transfers}]}), 200);
+            }
+            if path.starts_with("/api/v0/transfers/downloads/") && method == "DELETE" {
+                return ResponseTemplate::new(204);
+            }
+            ResponseTemplate::new(404)
+        }
+    }
+
+    struct CandidateRig {
+        _dir: tempfile::TempDir,
+        _server: MockServer,
+        base: Arc<BaseDownloadService>,
+        backend: Arc<SoulseekDownloadService>,
+        rejected: Arc<RejectedPeerRegistry>,
+        bad_copies: Arc<BadCopyRegistry>,
+        fix_specs: Arc<FixSpecStore>,
+        slskd_state: Arc<Mutex<MiniSlskdState>>,
+        downloads_root: PathBuf,
+    }
+
+    async fn build_candidate_rig(peers: Vec<PeerSpec>, deps: CandidateCheckDeps) -> CandidateRig {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let downloads_root = dir.path().join("slskd-downloads");
+        let music_root = dir.path().join("music");
+        std::fs::create_dir_all(&downloads_root).expect("mkdir slskd");
+        std::fs::create_dir_all(&music_root).expect("mkdir music");
+
+        let server = MockServer::start().await;
+        let slskd_state = Arc::new(Mutex::new(MiniSlskdState::default()));
+        Mock::given(any())
+            .respond_with(MiniSlskd {
+                root: downloads_root.clone(),
+                peers,
+                state: Arc::clone(&slskd_state),
+            })
+            .mount(&server)
+            .await;
+
+        let soulseek = SoulseekSettings {
+            enabled: true,
+            base_url: Some(server.uri()),
+            username: Some("user".into()),
+            password: Some("pass".into()),
+            min_file_size_bytes: 0,
+            detect_transcodes: false,
+            verify_downloads: false,
+            download_timeout_seconds: 30,
+            ..Default::default()
+        };
+        let settings = Arc::new(SettingsStore::for_tests(AppSettings {
+            soulseek: soulseek.clone(),
+            subsonic: SubsonicSettings {
+                auto_detect_download_path: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        settings.set_raw("Library:DownloadPath", Some(&music_root.to_string_lossy()));
+
+        let client = SoulseekClient::with_timings(
+            &soulseek,
+            Timings {
+                search_poll_interval: Duration::from_millis(5),
+                poll_interval: Duration::from_millis(5),
+                min_search_spacing: Duration::ZERO,
+                ..Default::default()
+            },
+        );
+        let registry = Arc::new(ExternalIdRegistry::in_memory());
+        let rejected = Arc::new(RejectedPeerRegistry::in_memory());
+        let bad_copies = Arc::new(BadCopyRegistry::in_memory());
+        let fix_specs = Arc::new(FixSpecStore::new());
+
+        let core = DownloadCore {
+            settings: Arc::clone(&settings),
+            local_library: Arc::new(FakeLocalLibrary::default()),
+            metadata: Arc::new(FakeMetadata::default()),
+            navidrome_identity: NavidromeIdentityService::new(Arc::clone(&settings), reqwest::Client::new()),
+            history: Arc::new(DownloadHistoryService::new(dir.path().join("history.json"))),
+            notifications: Arc::new(NotificationService::new(Vec::new(), Arc::clone(&settings), None)),
+        };
+        let services = DownloadServices {
+            concurrency: Some(Arc::new(DownloadConcurrency::new(Arc::clone(&settings)))),
+            id_registry: Some(Arc::clone(&registry)),
+            ..Default::default()
+        };
+        let acoust_id = url::Url::parse(&format!("{}/", server.uri())).expect("url");
+        let verification = Arc::new(DownloadVerificationService::new(
+            Arc::new(AudioFingerprinter::new()),
+            Arc::new(AcoustIdClient::new(
+                Arc::new(AcoustIdRateLimitHandler::with_base_url(
+                    Arc::new(AcoustIdRateLimiter::new()),
+                    acoust_id,
+                )),
+                Arc::clone(&settings),
+            )),
+            Arc::clone(&settings),
+            None,
+            None,
+        ));
+        let parts = SoulseekDownloadParts {
+            slskd: client,
+            rejected_peers: Arc::clone(&rejected),
+            verification,
+            youtube: Arc::new(YouTubeResolver::with_base_url(Some(&server.uri()))),
+            id_registry: Arc::clone(&registry),
+            soulseek_link: None,
+            lidarr_imports: None,
+            lidarr_fetcher: None,
+            spotiflac: None,
+            preview_copies: None,
+        };
+        let (base, backend) = SoulseekDownloadService::build(core, services, parts);
+        backend.use_bad_copy_registry(Arc::clone(&bad_copies));
+        backend.use_fix_specs(Arc::clone(&fix_specs));
+        backend.use_candidate_deps(Arc::new(deps));
+
+        CandidateRig {
+            _dir: dir,
+            _server: server,
+            base,
+            backend,
+            rejected,
+            bad_copies,
+            fix_specs,
+            slskd_state,
+            downloads_root,
+        }
+    }
+
+    fn test_profile() -> SearchProfile {
+        SearchProfile::new("test", 5, 5_000, 100, 500)
+    }
+
+    fn make_download(
+        track_id: &str,
+        artist: &str,
+        title: &str,
+        album: &str,
+        duration: i32,
+        upgrade_search: bool,
+        replacing_path: Option<String>,
+    ) -> (SoulseekRouting, TrackDownload) {
+        let routing = SoulseekRouting {
+            kind: RoutingKind::Song,
+            artist: Some(artist.to_string()),
+            title: Some(title.to_string()),
+            album: Some(album.to_string()),
+            duration: Some(duration),
+            replaces_library_file: true,
+            ..Default::default()
+        };
+        let song = Song {
+            id: format!("song-{track_id}"),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album: album.to_string(),
+            duration: Some(duration),
+            external_provider: Some("soulseek".to_string()),
+            external_id: Some(track_id.to_string()),
+            ..Default::default()
+        };
+        let download = TrackDownload {
+            track_id: track_id.to_string(),
+            song,
+            suppress_notify: true,
+            source_override: None,
+            upgrade_search,
+            replacing_path,
+            fetched_from: None,
+            fetched_video: None,
+            muted: false,
+            flac_only: false,
+            ahead: false,
+            held_files: Vec::new(),
+            held_lidarr: Vec::new(),
+            origin: None,
+            gates: Vec::new(),
+            live_gates: SharedGates::of(Vec::new()),
+            acquisition_key: String::new(),
+            ledger: Default::default(),
+            requested_by: Vec::new(),
+            deny: None,
+            keep_anyway: false,
+            keep_for: Vec::new(),
+            held_for_others: false,
+            artist_free: false,
+            import_rule: false,
+            names_rerun: false,
+            expected_seconds: ExpectedSeconds::None,
+            lengths: None,
+            judged: None,
+            passes: None,
+            source_state: None,
+            pending_candidate: false,
+        };
+        (routing, download)
+    }
+
+    #[tokio::test]
+    async fn t_s4_instrumental_fix_rejects_instrumental_peer_and_lidarr_and_accepts_vocal_peer() {
+        let inst_bytes = make_tagged_flac(180, 1, &[]);
+        let vocal_bytes = make_tagged_flac(180, 2, &[]);
+        let inst_hash = hex::encode(sha2::Sha256::digest(&inst_bytes));
+        let vocal_hash = hex::encode(sha2::Sha256::digest(&vocal_bytes));
+        let inst_hash_cb = inst_hash.clone();
+
+        let mut deps = CandidateCheckDeps::new();
+        deps.vocal_override = Some(Arc::new(move |path, _dur, _lrc| {
+            let inst_hash = inst_hash_cb.clone();
+            async move {
+                let hash = sha256_file(&path).await.unwrap_or_default();
+                if hash == inst_hash {
+                    VocalVerdict::Absent(vocal_profile(0.24, 0.05))
+                } else {
+                    VocalVerdict::Present(vocal_profile(0.74, 0.32))
+                }
+            }
+            .boxed()
+        }));
+
+        let rig = build_candidate_rig(
+            vec![
+                PeerSpec {
+                    username: "peer-inst".into(),
+                    filename: "Music\\Artist\\01 - Song.flac".into(),
+                    upload_speed: 3_000_000,
+                    bytes: inst_bytes.clone(),
+                    seconds: 180,
+                },
+                PeerSpec {
+                    username: "peer-vocal".into(),
+                    filename: "Music\\Artist\\01 - Song.flac".into(),
+                    upload_speed: 1_000_000,
+                    bytes: vocal_bytes.clone(),
+                    seconds: 180,
+                },
+            ],
+            deps,
+        )
+        .await;
+
+        let progress_events = Arc::new(Mutex::new(Vec::<(usize, usize, String)>::new()));
+        let progress_sink = Arc::clone(&progress_events);
+        let spec = Arc::new(FixSpec {
+            fix_id: "fix-s4".into(),
+            issue: FixIssue::Instrumental,
+            mismatch: None,
+            scope: BadCopyScope::Shared,
+            bad_sha256: "0000".into(),
+            old_vocal_profile: Some(vocal_profile(0.25, 0.05)),
+            lrc_text: None,
+            expected_duration_s: Some(180.0),
+            progress_cb: Some(Arc::new(move |idx, total, stage| {
+                progress_sink.lock().push((idx, total, stage.to_string()));
+            })),
+        });
+        let _pin = rig.fix_specs.pin(
+            "ext-s4",
+            ActiveCandidateContext::new(
+                "song-ext-s4",
+                Some(spec),
+                false,
+                None,
+                "Song",
+                "Album",
+                Some(180.0),
+                BadCopyScope::Shared,
+                Some(Arc::clone(&rig.bad_copies)),
+            ),
+        );
+
+        let (routing, mut download) = make_download("ext-s4", "Artist", "Song", "Album", 180, false, None);
+        let ct = CancellationToken::new();
+        let landed = rig
+            .backend
+            .download_via_soulseek(&rig.base, &routing, &mut download, &test_profile(), &ct)
+            .await
+            .expect("peer 2 vocal copy succeeds");
+
+        let landed_hash = sha256_file(Path::new(&landed)).await.expect("hash");
+        assert_eq!(landed_hash, vocal_hash);
+        assert_eq!(download.song.source_peer.as_deref(), Some("peer-vocal"));
+        assert!(
+            rig.bad_copies
+                .is_rejected(&BadCopyScope::Shared, &inst_hash, None)
+                .is_some()
+        );
+        let scope = SongScope::of_routing("soulseek", "ext-s4", &routing);
+        assert!(rig.rejected.is_denied_for_song(
+            Some(&scope),
+            Some("peer-inst"),
+            Some("Music\\Artist\\01 - Song.flac"),
+        ));
+        let events = progress_events.lock().clone();
+        assert!(events.contains(&(1, 2, "searching".into())));
+        assert!(events.contains(&(1, 2, "checking".into())));
+        assert!(events.contains(&(2, 2, "searching".into())));
+        assert!(events.contains(&(2, 2, "checking".into())));
+
+        let lidarr_file = rig.downloads_root.join("lidarr-inst.flac");
+        std::fs::write(&lidarr_file, &inst_bytes).expect("write lidarr inst");
+        let lidarr_path = lidarr_file.to_string_lossy().into_owned();
+        let lidarr_res = rig
+            .backend
+            .check_lidarr_file(
+                &rig.base,
+                &routing,
+                &mut download,
+                &lidarr_path,
+                LabelSource::TheFile,
+                None,
+            )
+            .await;
+        assert!(lidarr_res.is_err());
+        assert!(!lidarr_file.exists());
+    }
+
+    #[tokio::test]
+    async fn t_s5_clean_fix_rejects_clean_peer_and_accepts_explicit_peer() {
+        let clean_bytes = make_tagged_flac(180, 10, &[("TITLE", "Song"), ("ITUNESADVISORY", "2")]);
+        let explicit_bytes = make_tagged_flac(180, 11, &[("TITLE", "Song"), ("ITUNESADVISORY", "1")]);
+        let clean_hash = hex::encode(sha2::Sha256::digest(&clean_bytes));
+        let explicit_hash = hex::encode(sha2::Sha256::digest(&explicit_bytes));
+
+        let rig = build_candidate_rig(
+            vec![
+                PeerSpec {
+                    username: "peer-clean".into(),
+                    filename: "Music\\Artist\\01 - Song.flac".into(),
+                    upload_speed: 3_000_000,
+                    bytes: clean_bytes,
+                    seconds: 180,
+                },
+                PeerSpec {
+                    username: "peer-explicit".into(),
+                    filename: "Music\\Artist\\01 - Song.flac".into(),
+                    upload_speed: 1_000_000,
+                    bytes: explicit_bytes,
+                    seconds: 180,
+                },
+            ],
+            CandidateCheckDeps::new(),
+        )
+        .await;
+
+        let spec = Arc::new(FixSpec {
+            fix_id: "fix-s5".into(),
+            issue: FixIssue::WrongVersion,
+            mismatch: Some(WrongVersionKind::Clean),
+            scope: BadCopyScope::Shared,
+            bad_sha256: "0000".into(),
+            old_vocal_profile: None,
+            lrc_text: None,
+            expected_duration_s: Some(180.0),
+            progress_cb: None,
+        });
+        let _pin = rig.fix_specs.pin(
+            "ext-s5",
+            ActiveCandidateContext::new(
+                "song-ext-s5",
+                Some(spec),
+                false,
+                None,
+                "Song",
+                "Album",
+                Some(180.0),
+                BadCopyScope::Shared,
+                Some(Arc::clone(&rig.bad_copies)),
+            ),
+        );
+
+        let (routing, mut download) = make_download("ext-s5", "Artist", "Song", "Album", 180, false, None);
+        let ct = CancellationToken::new();
+        let landed = rig
+            .backend
+            .download_via_soulseek(&rig.base, &routing, &mut download, &test_profile(), &ct)
+            .await
+            .expect("explicit peer accepted");
+
+        assert_eq!(sha256_file(Path::new(&landed)).await.expect("hash"), explicit_hash);
+        assert_eq!(download.song.source_peer.as_deref(), Some("peer-explicit"));
+        assert!(
+            rig.bad_copies
+                .is_rejected(&BadCopyScope::Shared, &clean_hash, None)
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn t_s6_quality_glitch_rejects_corrupt_peer_and_lidarr_and_accepts_clean_peer() {
+        let corrupt_bytes = make_tagged_flac(180, 20, &[]);
+        let clean_bytes = make_tagged_flac(180, 21, &[]);
+        let corrupt_hash = hex::encode(sha2::Sha256::digest(&corrupt_bytes));
+        let clean_hash = hex::encode(sha2::Sha256::digest(&clean_bytes));
+        let corrupt_hash_cb = corrupt_hash.clone();
+
+        let mut deps = CandidateCheckDeps::new();
+        deps.integrity_override = Some(Arc::new(move |path, _expected| {
+            let corrupt_hash = corrupt_hash_cb.clone();
+            async move {
+                let hash = sha256_file(&path).await.unwrap_or_default();
+                if hash == corrupt_hash {
+                    IntegrityVerdict::Corrupt {
+                        reason: "CRC mismatch".into(),
+                        decode_errors: 3,
+                        decoded_seconds: 95.0,
+                    }
+                } else {
+                    IntegrityVerdict::Clean {
+                        decoded_seconds: 180.0,
+                        elapsed_ms: 15,
+                    }
+                }
+            }
+            .boxed()
+        }));
+
+        let rig = build_candidate_rig(
+            vec![
+                PeerSpec {
+                    username: "peer-corrupt".into(),
+                    filename: "Music\\Artist\\01 - Song.flac".into(),
+                    upload_speed: 3_000_000,
+                    bytes: corrupt_bytes.clone(),
+                    seconds: 180,
+                },
+                PeerSpec {
+                    username: "peer-clean".into(),
+                    filename: "Music\\Artist\\01 - Song.flac".into(),
+                    upload_speed: 1_000_000,
+                    bytes: clean_bytes,
+                    seconds: 180,
+                },
+            ],
+            deps,
+        )
+        .await;
+
+        let spec = Arc::new(FixSpec {
+            fix_id: "fix-s6".into(),
+            issue: FixIssue::QualityGlitch,
+            mismatch: None,
+            scope: BadCopyScope::Shared,
+            bad_sha256: "0000".into(),
+            old_vocal_profile: None,
+            lrc_text: None,
+            expected_duration_s: Some(180.0),
+            progress_cb: None,
+        });
+        let _pin = rig.fix_specs.pin(
+            "ext-s6",
+            ActiveCandidateContext::new(
+                "song-ext-s6",
+                Some(spec),
+                false,
+                None,
+                "Song",
+                "Album",
+                Some(180.0),
+                BadCopyScope::Shared,
+                Some(Arc::clone(&rig.bad_copies)),
+            ),
+        );
+
+        let (routing, mut download) = make_download("ext-s6", "Artist", "Song", "Album", 180, false, None);
+        let ct = CancellationToken::new();
+        let landed = rig
+            .backend
+            .download_via_soulseek(&rig.base, &routing, &mut download, &test_profile(), &ct)
+            .await
+            .expect("clean peer accepted");
+
+        assert_eq!(sha256_file(Path::new(&landed)).await.expect("hash"), clean_hash);
+        assert!(
+            rig.bad_copies
+                .is_rejected(&BadCopyScope::Shared, &corrupt_hash, None)
+                .is_some()
+        );
+
+        let lidarr_corrupt = rig.downloads_root.join("lidarr-corrupt.flac");
+        std::fs::write(&lidarr_corrupt, &corrupt_bytes).expect("write lidarr corrupt");
+        let lidarr_path = lidarr_corrupt.to_string_lossy().into_owned();
+        let lidarr_res = rig
+            .backend
+            .check_lidarr_file(
+                &rig.base,
+                &routing,
+                &mut download,
+                &lidarr_path,
+                LabelSource::TheFile,
+                None,
+            )
+            .await;
+        assert!(lidarr_res.is_err());
+        assert!(!lidarr_corrupt.exists());
+    }
+
+    #[tokio::test]
+    async fn t_s7_wrong_version_rejects_exact_master_and_live_and_accepts_studio() {
+        let same_master_bytes = make_tagged_flac(180, 30, &[("TITLE", "Song")]);
+        let live_bytes = make_tagged_flac(180, 31, &[("TITLE", "Song (Live)")]);
+        let studio_bytes = make_tagged_flac(180, 32, &[("TITLE", "Song")]);
+        let same_master_hash = hex::encode(sha2::Sha256::digest(&same_master_bytes));
+        let live_hash = hex::encode(sha2::Sha256::digest(&live_bytes));
+        let studio_hash = hex::encode(sha2::Sha256::digest(&studio_bytes));
+
+        let bad_raw = synthetic_print(0xDEAD_BEEF, 260);
+        let good_raw = synthetic_print(0x1357_9BDF, 260);
+        let compressed_bad = compress_test_print(&bad_raw);
+
+        let same_master_hash_cb = same_master_hash.clone();
+        let bad_raw_cb = bad_raw.clone();
+        let good_raw_cb = good_raw.clone();
+
+        let mut deps = CandidateCheckDeps::new();
+        deps.raw_print_override = Some(Arc::new(move |path| {
+            let same_master_hash = same_master_hash_cb.clone();
+            let bad_raw = bad_raw_cb.clone();
+            let good_raw = good_raw_cb.clone();
+            async move {
+                let hash = sha256_file(&path).await.unwrap_or_default();
+                if hash == same_master_hash {
+                    Some(bad_raw)
+                } else {
+                    Some(good_raw)
+                }
+            }
+            .boxed()
+        }));
+
+        let rig = build_candidate_rig(
+            vec![
+                PeerSpec {
+                    username: "peer-master".into(),
+                    filename: "Music\\Artist\\01 - Song.flac".into(),
+                    upload_speed: 3_000_000,
+                    bytes: same_master_bytes,
+                    seconds: 180,
+                },
+                PeerSpec {
+                    username: "peer-live".into(),
+                    filename: "Music\\Artist\\01 - Song.flac".into(),
+                    upload_speed: 2_000_000,
+                    bytes: live_bytes,
+                    seconds: 180,
+                },
+                PeerSpec {
+                    username: "peer-studio".into(),
+                    filename: "Music\\Artist\\01 - Song.flac".into(),
+                    upload_speed: 1_000_000,
+                    bytes: studio_bytes,
+                    seconds: 180,
+                },
+            ],
+            deps,
+        )
+        .await;
+
+        rig.bad_copies.record(BadCopyEntry {
+            sha256: "9999999999999999999999999999999999999999999999999999999999999999".into(),
+            song_id: "song-ext-s7".into(),
+            scope: BadCopyScope::Shared,
+            role: BadCopyRole::FlaggedOriginal,
+            fix_id: "fix-s7".into(),
+            issue: "wrongVersion".into(),
+            fingerprint_rule: FingerprintRule::ExactMasterOnly(compressed_bad),
+            peer: None,
+            filename: None,
+            recorded_utc: Utc::now(),
+        });
+
+        let spec = Arc::new(FixSpec {
+            fix_id: "fix-s7".into(),
+            issue: FixIssue::WrongVersion,
+            mismatch: Some(WrongVersionKind::LiveOrAcoustic),
+            scope: BadCopyScope::Shared,
+            bad_sha256: "9999999999999999999999999999999999999999999999999999999999999999".into(),
+            old_vocal_profile: None,
+            lrc_text: None,
+            expected_duration_s: Some(180.0),
+            progress_cb: None,
+        });
+        let _pin = rig.fix_specs.pin(
+            "ext-s7",
+            ActiveCandidateContext::new(
+                "song-ext-s7",
+                Some(spec),
+                false,
+                None,
+                "Song",
+                "Album",
+                Some(180.0),
+                BadCopyScope::Shared,
+                Some(Arc::clone(&rig.bad_copies)),
+            ),
+        );
+
+        let (routing, mut download) = make_download("ext-s7", "Artist", "Song", "Album", 180, false, None);
+        let ct = CancellationToken::new();
+        let landed = rig
+            .backend
+            .download_via_soulseek(&rig.base, &routing, &mut download, &test_profile(), &ct)
+            .await
+            .expect("studio peer accepted after master and live rejected");
+
+        assert_eq!(sha256_file(Path::new(&landed)).await.expect("hash"), studio_hash);
+        assert_eq!(download.song.source_peer.as_deref(), Some("peer-studio"));
+        assert!(
+            rig.bad_copies
+                .is_rejected(&BadCopyScope::Shared, &same_master_hash, None)
+                .is_some()
+        );
+        assert!(
+            rig.bad_copies
+                .is_rejected(&BadCopyScope::Shared, &live_hash, None)
+                .is_some()
+        );
+        let requested = rig.slskd_state.lock().requested.clone();
+        assert_eq!(requested.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn t_s8_better_quality_vocal_drop_guard_rejects_instrumental_and_skips_intentional_instrumentals() {
+        let orig_bytes = make_tagged_flac(180, 40, &[]);
+        let drop_bytes = make_tagged_flac(180, 41, &[]);
+        let good_bytes = make_tagged_flac(180, 42, &[]);
+        let drop_hash = hex::encode(sha2::Sha256::digest(&drop_bytes));
+        let good_hash = hex::encode(sha2::Sha256::digest(&good_bytes));
+        let drop_hash_cb = drop_hash.clone();
+        let vocal_calls = Arc::new(AtomicUsize::new(0));
+        let vocal_calls_cb = Arc::clone(&vocal_calls);
+
+        let mut deps = CandidateCheckDeps::new();
+        deps.vocal_override = Some(Arc::new(move |path, _dur, _lrc| {
+            let drop_hash = drop_hash_cb.clone();
+            let calls = Arc::clone(&vocal_calls_cb);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let hash = sha256_file(&path).await.unwrap_or_default();
+                if hash == drop_hash {
+                    VocalVerdict::Absent(vocal_profile(0.22, 0.04))
+                } else {
+                    VocalVerdict::Present(vocal_profile(0.72, 0.30))
+                }
+            }
+            .boxed()
+        }));
+
+        let rig = build_candidate_rig(
+            vec![
+                PeerSpec {
+                    username: "peer-inst-upgrade".into(),
+                    filename: "Music\\Artist\\01 - Song.flac".into(),
+                    upload_speed: 3_000_000,
+                    bytes: drop_bytes.clone(),
+                    seconds: 180,
+                },
+                PeerSpec {
+                    username: "peer-vocal-upgrade".into(),
+                    filename: "Music\\Artist\\01 - Song.flac".into(),
+                    upload_speed: 1_000_000,
+                    bytes: good_bytes,
+                    seconds: 180,
+                },
+            ],
+            deps.clone(),
+        )
+        .await;
+
+        let orig_path = rig.downloads_root.join("existing-original.flac");
+        std::fs::write(&orig_path, &orig_bytes).expect("write original");
+        let orig_str = orig_path.to_string_lossy().into_owned();
+
+        let _pin = rig.fix_specs.pin(
+            "ext-s8",
+            ActiveCandidateContext::new(
+                "song-ext-s8",
+                None,
+                false,
+                Some(orig_str.clone()),
+                "Song",
+                "Album",
+                Some(180.0),
+                BadCopyScope::Shared,
+                Some(Arc::clone(&rig.bad_copies)),
+            ),
+        );
+
+        let (routing, mut download) =
+            make_download("ext-s8", "Artist", "Song", "Album", 180, true, Some(orig_str.clone()));
+        let ct = CancellationToken::new();
+        let landed = rig
+            .backend
+            .download_via_soulseek(&rig.base, &routing, &mut download, &test_profile(), &ct)
+            .await
+            .expect("vocal replacement accepted");
+
+        assert_eq!(sha256_file(Path::new(&landed)).await.expect("hash"), good_hash);
+        assert_eq!(download.song.source_peer.as_deref(), Some("peer-vocal-upgrade"));
+        assert!(
+            rig.bad_copies
+                .is_rejected(&BadCopyScope::Shared, &drop_hash, None)
+                .is_some()
+        );
+
+        assert!(is_explicit_instrumental_song("Midnight (Instrumental)", "Album"));
+        let calls_before = vocal_calls.load(Ordering::SeqCst);
+        let drop_file = rig.downloads_root.join("drop-cand.flac");
+        std::fs::write(&drop_file, &drop_bytes).expect("write drop");
+        let intentional_inst = evaluate_better_quality_vocal_guard(
+            false,
+            &orig_path,
+            "Midnight (Instrumental)",
+            "Album",
+            180.0,
+            &drop_file,
+            180.0,
+            None,
+            None,
+            &deps,
+        )
+        .await;
+        assert_eq!(intentional_inst, CandidateCheckOutcome::Accept);
+        assert_eq!(vocal_calls.load(Ordering::SeqCst), calls_before);
+
+        let any_quality_outcome = evaluate_better_quality_vocal_guard(
+            true,
+            &orig_path,
+            "Song",
+            "Album",
+            180.0,
+            &drop_file,
+            180.0,
+            None,
+            None,
+            &deps,
+        )
+        .await;
+        assert_eq!(any_quality_outcome, CandidateCheckOutcome::Accept);
+        assert_eq!(vocal_calls.load(Ordering::SeqCst), calls_before);
+    }
+}

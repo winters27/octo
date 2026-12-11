@@ -21,12 +21,15 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
+use super::bad_copy_registry::{BadCopyScope, truncate_to_100ns};
 use super::library_action_executor::{
     JournalName, LibraryActionCodes, LibraryActionExecutor, LibraryActionRequest,
 };
 use super::library_api::LibraryApi;
 use super::quality_upgrade_worker::{QualityUpgradeAttempt, QualityUpgradeStore};
+use super::replacement_handoff::{FixIssue, FixSpec, WrongVersionKind};
 use super::{LibraryActionOutcome, LibraryActionState, ResolvedSongFile, UpgradeSources};
+use octo_media::audio::VocalProfile;
 use crate::services::common::acquisition_tracker::{Attempt, acquisition_event_kinds, acquisition_kinds};
 use crate::services::common::download_picks::{DownloadPicks, PickedCopy};
 use crate::services::common::shown_names::shown_one;
@@ -138,6 +141,47 @@ pub struct UpgradeJob {
     /// does not send a second one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mornye_scout: bool,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<PersistedFixJob>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct PersistedFixJob {
+    pub fix_id: String,
+    pub issue: FixIssue,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mismatch: Option<WrongVersionKind>,
+    pub scope: BadCopyScope,
+    #[serde(default, deserialize_with = "state_file::null_as_default")]
+    pub requested_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_vocal_profile: Option<VocalProfile>,
+    #[serde(default, deserialize_with = "state_file::null_as_default")]
+    pub bad_sha256: String,
+    #[serde(default = "datetime::min_value", with = "datetime::utc")]
+    pub started_utc: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lrc_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_duration_s: Option<f64>,
+}
+
+impl PersistedFixJob {
+    pub fn to_fix_spec(&self) -> FixSpec {
+        FixSpec {
+            fix_id: self.fix_id.clone(),
+            issue: self.issue,
+            mismatch: self.mismatch,
+            scope: self.scope.normalized(),
+            bad_sha256: self.bad_sha256.trim().to_ascii_lowercase(),
+            old_vocal_profile: self.old_vocal_profile.clone(),
+            lrc_text: self.lrc_text.clone(),
+            expected_duration_s: self.expected_duration_s,
+            progress_cb: None,
+        }
+    }
 }
 
 /// The Mornye pause a job waits on: it goes back once the pause ends (one job at a time, the
@@ -236,6 +280,7 @@ impl Default for UpgradeJob {
             wait: None,
             mornye_hold: None,
             mornye_scout: false,
+            fix: None,
         }
     }
 }
@@ -419,6 +464,104 @@ impl UpgradeQueue {
         (answer, refused)
     }
 
+    pub fn promote_or_enqueue_fix(
+        &self,
+        ask: UpgradeAsk,
+        mut fix: PersistedFixJob,
+    ) -> Result<UpgradeJob, String> {
+        if dotnet::is_blank(&ask.navidrome_id) {
+            return Err("Song id is required.".to_string());
+        }
+        fix.scope = fix.scope.normalized();
+        fix.bad_sha256 = fix.bad_sha256.trim().to_ascii_lowercase();
+        fix.started_utc = truncate_to_100ns(fix.started_utc);
+
+        let mut jobs = self.jobs.lock();
+        let now = truncate_to_100ns(self.clock.now());
+        if let Some(existing) = jobs.get_mut(&ask.navidrome_id) {
+            match existing.state.as_str() {
+                UpgradeStates::QUEUED | UpgradeStates::WAITING => {
+                    existing.state = UpgradeStates::QUEUED.to_string();
+                    existing.wait = None;
+                    existing.mornye_hold = None;
+                    existing.mornye_scout = false;
+                    existing.detail = None;
+                    existing.requested_by = fix.requested_by.clone();
+                    existing.origin = "fix".to_string();
+                    if existing.title.is_none() {
+                        existing.title = ask.title;
+                    }
+                    if existing.artist.is_none() {
+                        existing.artist = ask.artist;
+                    }
+                    if existing.album.is_none() {
+                        existing.album = ask.album;
+                    }
+                    if existing.suffix.is_none() {
+                        existing.suffix = ask.suffix;
+                    }
+                    existing.fix = Some(fix);
+                    existing.updated_utc = now;
+                    let promoted = existing.clone();
+                    self.save(&jobs);
+                    return Ok(promoted);
+                }
+                UpgradeStates::WORKING => {
+                    if existing.fix.is_some() {
+                        return Ok(existing.clone());
+                    }
+                    return Err(
+                        "An upgrade is already running for this song. Try again in a moment.".to_string(),
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        let open = jobs
+            .values()
+            .filter(|job| UpgradeStates::open(&job.state))
+            .count();
+        if open >= Self::MAX_OPEN_JOBS {
+            return Err(format!(
+                "Could not queue this fix: {} jobs are already waiting.",
+                Self::MAX_OPEN_JOBS
+            ));
+        }
+
+        let job = UpgradeJob {
+            navidrome_id: ask.navidrome_id,
+            title: ask.title,
+            artist: ask.artist,
+            album: ask.album,
+            suffix: ask.suffix,
+            attempt_key: ask.attempt_key,
+            pick: ask.pick,
+            requested_by: fix.requested_by.clone(),
+            origin: "fix".to_string(),
+            state: UpgradeStates::QUEUED.to_string(),
+            queued_utc: now,
+            updated_utc: now,
+            fix: Some(fix),
+            ..Default::default()
+        };
+        jobs.set(job.navidrome_id.clone(), job.clone());
+        self.save(&jobs);
+        Ok(job)
+    }
+
+    pub fn job_for_song(&self, navidrome_id: &str) -> Option<UpgradeJob> {
+        self.jobs.lock().get(navidrome_id).cloned()
+    }
+
+    pub fn job_by_fix_id(&self, fix_id: &str) -> Option<UpgradeJob> {
+        self.jobs
+            .lock()
+            .values()
+            .find(|job| job.fix.as_ref().is_some_and(|fix| fix.fix_id == fix_id))
+            .cloned()
+    }
+
     /// Puts another picked copy on a job that has not started, for the person who asked for it.
     /// Answers the job as it now stands, or None when it has started or is someone else's: the
     /// copy it fetches is settled then.
@@ -504,10 +647,17 @@ impl UpgradeQueue {
         let next = jobs
             .values()
             .filter(|job| job.state == UpgradeStates::QUEUED)
-            // The earliest queued, the first of equals.
             .fold(None::<&UpgradeJob>, |best, job| match best {
-                Some(best) if best.queued_utc <= job.queued_utc => Some(best),
-                _ => Some(job),
+                Some(best) => {
+                    let best_key = (best.fix.is_none(), best.queued_utc);
+                    let job_key = (job.fix.is_none(), job.queued_utc);
+                    if best_key <= job_key {
+                        Some(best)
+                    } else {
+                        Some(job)
+                    }
+                }
+                None => Some(job),
             })?
             .navidrome_id
             .clone();
@@ -1055,16 +1205,16 @@ impl UpgradeWorker {
         // A copy picked for a song the person said is the wrong version replaces it as Wrong
         // version does; every other job is Better quality.
         let wrong_version = pick.as_ref().is_some_and(|pick| pick.wrong_version);
-        let mut request = LibraryActionRequest::new(
-            if wrong_version {
-                LibraryAction::WrongVersion
-            } else {
-                LibraryAction::BetterQuality
-            },
-            &job.navidrome_id,
-            &job.requested_by,
-        );
+        let action = if let Some(fix) = &job.fix {
+            fix.issue.library_action()
+        } else if wrong_version {
+            LibraryAction::WrongVersion
+        } else {
+            LibraryAction::BetterQuality
+        };
+        let mut request = LibraryActionRequest::new(action, &job.navidrome_id, &job.requested_by);
         request.picked = wrong_version;
+        request.fix_spec = job.fix.as_ref().map(|fix| Arc::new(fix.to_fix_spec()));
         // A replacement Octo started after someone's download (a heart's, a recheck's, a family
         // request's) names them on its record only as Show who asked shows them. A job the person
         // queued, and a copy they picked themselves, is their own act and keeps their name, as
@@ -1193,6 +1343,9 @@ impl UpgradeWorker {
                 if job.pick.is_some() =>
             {
                 Some(Self::pick_not_taken(outcome.detail.as_deref()))
+            }
+            UpgradeStates::NOT_FOUND if job.fix.is_some() => {
+                Some("Could not find a working replacement copy right now. Your copy is unchanged.".to_string())
             }
             UpgradeStates::NOT_FOUND => Some(format!(
                 "No lossless copy of this song on {} right now. Your copy is unchanged.",
@@ -2242,3 +2395,98 @@ mod kept_pool_tests;
 #[cfg(test)]
 #[path = "kept_anyway_rechecks_tests.rs"]
 mod kept_anyway_rechecks_tests;
+
+#[cfg(test)]
+mod fix_queue_tests {
+    use chrono::TimeZone;
+
+    use super::*;
+
+    fn sample_fix(fix_id: &str, user: &str, started: DateTime<Utc>) -> PersistedFixJob {
+        PersistedFixJob {
+            fix_id: fix_id.to_string(),
+            issue: FixIssue::Instrumental,
+            mismatch: None,
+            scope: BadCopyScope::Shared,
+            requested_by: user.to_string(),
+            old_vocal_profile: None,
+            bad_sha256: "ABCDEF0123456789".to_string(),
+            started_utc: started,
+            lrc_text: None,
+            expected_duration_s: Some(210.0),
+        }
+    }
+
+    #[test]
+    fn promote_or_enqueue_fix_promotes_waiting_plain_upgrade_with_interactive_priority() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("upgrades.json");
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap();
+        let queue = UpgradeQueue::with_path(Some(path.clone())).with_clock(Clock::fixed(t0));
+
+        let (added, refused) = queue.add(
+            vec![UpgradeAsk::new("song-trickle"), UpgradeAsk::new("song-target")],
+            "system",
+            "weekly",
+        );
+        assert!(refused.is_none());
+        assert_eq!(added.len(), 2);
+
+        queue.update("song-target", |job| {
+            job.state = UpgradeStates::WAITING.to_string();
+            job.wait = Some(LibraryActionCodes::MORNYE_KEPT.to_string());
+        });
+
+        let fix_started = t0 + TimeDelta::nanoseconds(123_456_789);
+        let promoted = queue
+            .promote_or_enqueue_fix(
+                UpgradeAsk::new("song-target"),
+                sample_fix("fix-100", "brandon", fix_started),
+            )
+            .expect("promoted");
+
+        assert_eq!(promoted.state, UpgradeStates::QUEUED);
+        assert!(promoted.wait.is_none());
+        assert_eq!(promoted.origin, "fix");
+        assert_eq!(promoted.requested_by, "brandon");
+        let fix = promoted.fix.as_ref().expect("fix attached");
+        assert_eq!(fix.fix_id, "fix-100");
+        assert_eq!(fix.bad_sha256, "abcdef0123456789");
+
+        let next = queue.take_next().expect("interactive fix takes priority");
+        assert_eq!(next.navidrome_id, "song-target");
+        assert_eq!(
+            next.fix.as_ref().map(|f| f.fix_id.as_str()),
+            Some("fix-100")
+        );
+
+        let reloaded = UpgradeQueue::with_path(Some(path));
+        let restored = reloaded.job_by_fix_id("fix-100").expect("fix persisted");
+        assert_eq!(restored.navidrome_id, "song-target");
+        assert_eq!(restored.state, UpgradeStates::QUEUED);
+        assert_eq!(
+            restored.fix.as_ref().map(|f| f.started_utc),
+            Some(truncate_to_100ns(fix_started))
+        );
+    }
+
+    #[test]
+    fn promote_or_enqueue_fix_enqueues_ahead_of_older_background_upgrades() {
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap();
+        let queue = UpgradeQueue::new().with_clock(Clock::fixed(t0));
+        queue.add(vec![UpgradeAsk::new("bg-1")], "system", "weekly");
+
+        let fix_job = queue
+            .promote_or_enqueue_fix(
+                UpgradeAsk::new("fix-song"),
+                sample_fix("fix-200", "alice", t0 + TimeDelta::seconds(30)),
+            )
+            .expect("enqueued");
+        assert_eq!(fix_job.navidrome_id, "fix-song");
+
+        let first = queue.take_next().expect("first");
+        assert_eq!(first.navidrome_id, "fix-song");
+        let second = queue.take_next().expect("second");
+        assert_eq!(second.navidrome_id, "bg-1");
+    }
+}

@@ -42,12 +42,15 @@ use crate::services::gate::outer_loop::{Exit, LoopOutcome};
 use crate::services::gate::tag_commit::StagedCommitter;
 use crate::services::i_download_service::HeldEnd;
 use crate::services::library::navidrome_song_path_resolver::get_full_path;
-use crate::services::library::replacement_handoff::ArrivedTags;
+use crate::services::library::replacement_handoff::{ArrivedTags, PendingIngestReplace};
 use crate::services::library::tidy::layout_pass::tag_values;
 use crate::services::library::{ReplacementHandoff, ReplacementRejectedException};
 use crate::services::lidarr::{FollowEnd, HELD_FOR_LIDARR, HeldPlacement};
 use crate::services::local::{LoadState, LocalSongMapping};
 use crate::services::lyrics::lyrics_sidecar_writer::LyricsJob;
+use crate::services::own_library::report::fs_stat;
+use crate::services::own_library::seam_types::FsStat;
+use crate::services::own_library::service::OwnLibraryService;
 use crate::services::soulseek::soulseek_download_service::INCOMING_FOLDER_NAME;
 
 /// What a download's path is built from.
@@ -1748,45 +1751,83 @@ impl BaseDownloadService {
         staged: &str,
         handoff: &ReplacementHandoff,
     ) -> Result<Placement, Exit> {
+        let mut pending = handoff.take_pending_replace();
+        let outcome = self
+            .reveal_replacement_inner(locks, passes, song, requested, staged, handoff, &mut pending)
+            .await;
+        if let Some(remaining) = pending {
+            handoff.store_pending_replace(remaining);
+        }
+        outcome
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn reveal_replacement_inner<'l>(
+        &self,
+        locks: LocksRef<'l>,
+        passes: &PassSet,
+        song: &Song,
+        requested: &RequestedIdentity,
+        staged: &str,
+        handoff: &ReplacementHandoff,
+        pending_slot: &mut Option<PendingIngestReplace>,
+    ) -> Result<Placement, Exit> {
         if let Some(stale) = first_stale_in(passes) {
             return Err(Exit::Stale(stale));
         }
 
         let revealed: Result<Placement, Exit> = async {
-            let arrived = {
+            if handoff.before_stat().is_none() {
                 let child = passes.for_child();
-                let staged_path = std::path::PathBuf::from(staged);
-                let identity = handoff.identity.clone();
-                let (arrived, applied) = gated_fs::run_blocking(move || {
-                    let arrived = match gated_fs::open_read(&child, &staged_path) {
-                        Ok(mut reader) => {
-                            open_tags_handle(&staged_path, &mut reader)
-                                .ok()
-                                .map(|file| ArrivedTags {
-                                    title: file.title(),
-                                    album: file.album(),
-                                })
-                        }
-                        Err(err) if is_gate_or_lost_disk(&err) => return Err(err),
-                        Err(_) => None,
-                    };
-                    let applied = KeptIdentityTags::apply(&StagedCommitter(&child), &staged_path, &identity);
-                    Ok((arrived, applied))
+                let original_path = PathBuf::from(&handoff.original_path);
+                let stat = gated_fs::run_blocking(move || match gated_fs::stat(&child, &original_path) {
+                    Ok(st) => Ok(Some(fs_stat(&st))),
+                    Err(err) if err.is_not_found() => Ok(None),
+                    Err(err) => Err(err),
                 })
                 .await
                 .map_err(Exit::from)?;
-                applied.map_err(|e| Exit::Judge(anyhow::Error::from(e)))?;
-                arrived
-            };
-            if let Some(arrived) = arrived {
-                handoff.set_arrived(arrived);
-            }
-            if let Some(problem) = handoff.admit_with_pass(passes, staged).await? {
-                return Err(Exit::Judge(ReplacementRejectedException::new(problem).into()));
+                if let Some(before) = stat {
+                    handoff.set_before_stat(before);
+                }
             }
 
-            // Never while a library job moves folders, from here until the replacement is in its
-            // place. Taken only now because the checks above can take a long time.
+            if !handoff.is_admitted() {
+                let arrived = {
+                    let child = passes.for_child();
+                    let staged_path = std::path::PathBuf::from(staged);
+                    let identity = handoff.identity.clone();
+                    let (arrived, applied) = gated_fs::run_blocking(move || {
+                        let arrived = match gated_fs::open_read(&child, &staged_path) {
+                            Ok(mut reader) => {
+                                open_tags_handle(&staged_path, &mut reader)
+                                    .ok()
+                                    .map(|file| ArrivedTags {
+                                        title: file.title(),
+                                        album: file.album(),
+                                    })
+                            }
+                            Err(err) if is_gate_or_lost_disk(&err) => return Err(err),
+                            Err(_) => None,
+                        };
+                        let applied =
+                            KeptIdentityTags::apply(&StagedCommitter(&child), &staged_path, &identity);
+                        Ok((arrived, applied))
+                    })
+                    .await
+                    .map_err(Exit::from)?;
+                    applied.map_err(|e| Exit::Judge(anyhow::Error::from(e)))?;
+                    arrived
+                };
+                if let Some(arrived) = arrived {
+                    handoff.set_arrived(arrived);
+                }
+                if let Some(problem) = handoff.admit_with_locks(locks, passes, staged).await? {
+                    return Err(Exit::Judge(ReplacementRejectedException::new(problem).into()));
+                }
+                handoff.mark_admitted();
+            }
+
             let share = locks.write_share().await;
             if let Some(stale) = first_stale_in(passes) {
                 return Err(Exit::Stale(stale));
@@ -1816,7 +1857,6 @@ impl BaseDownloadService {
                     None => None,
                 };
                 let (target, made) = match preferred_unique {
-                    // The original's own name, free by every spelling: Navidrome updates the song.
                     Some(target) => {
                         let made = if let Some(dir) = get_directory_name(&target).filter(|d| !d.is_empty()) {
                             let child = passes.for_child();
@@ -1827,8 +1867,6 @@ impl BaseDownloadService {
                         };
                         (target, made)
                     }
-                    // Else filed by the layout, joining the album's folder by any name, beside
-                    // whatever is already there and never over it.
                     None => {
                         let root = self.download_path();
                         let values = Self::layout_values(song, requested, self.name_from_match());
@@ -1849,6 +1887,9 @@ impl BaseDownloadService {
                         (target, made)
                     }
                 };
+                if let Some(own_library) = handoff.own_library() {
+                    prepare_pending_replace(own_library, &handoff.original_path, &target, pending_slot).await;
+                }
                 if let Some(qpath) = handoff.quarantine_path() {
                     handoff
                         .mark_revealing_with_pass_async(passes, &qpath, &target)
@@ -1860,6 +1901,7 @@ impl BaseDownloadService {
                         queue_leftover_folders(&self.gate_parts.gate, &made);
                     } else {
                         remove_made_or_queue(&self.gate_parts.gate, &made);
+                        abandon_pending_replace(pending_slot).await;
                     }
                     return Err(Exit::from(err));
                 }
@@ -1870,6 +1912,16 @@ impl BaseDownloadService {
                 target
             };
             drop(share);
+            if let Some(own_library) = handoff.own_library() {
+                commit_own_library_replace(
+                    own_library,
+                    &handoff.original_path,
+                    &target,
+                    handoff.before_stat(),
+                    pending_slot,
+                )
+                .await;
+            }
             info!("Placed the replacement where the original was: {target}");
             let in_pool = self
                 .services
@@ -1896,11 +1948,13 @@ impl BaseDownloadService {
                 })
                 .is_some_and(RootFileError::is_lost_disk),
         };
-        if should_delete_staged
-            && handoff.revealed_path().is_none()
-            && gated_fs::is_file(passes, Path::new(staged)).unwrap_or(false)
-        {
-            let _ = gated_fs::remove_file(passes, Path::new(staged));
+        if should_delete_staged {
+            abandon_pending_replace(pending_slot).await;
+            if handoff.revealed_path().is_none()
+                && gated_fs::is_file(passes, Path::new(staged)).unwrap_or(false)
+            {
+                let _ = gated_fs::remove_file(passes, Path::new(staged));
+            }
         }
         revealed
     }
@@ -1928,15 +1982,16 @@ impl BaseDownloadService {
             .gate_parts
             .gate
             .run_root(|mut unlocked| async move {
-                let mut state = (self, song, requested, staged, handoff);
-                self.gate_parts
+                let mut state = (self, song, requested, staged, handoff, None::<PendingIngestReplace>);
+                let result = self
+                    .gate_parts
                     .gate
                     .outer_loop(
                         &mut unlocked,
                         targets,
                         &GateCancel::none(),
                         &mut state,
-                        |locks, passes, (this, song, requested, staged, handoff)| {
+                        |locks, passes, (this, song, requested, staged, handoff, pending)| {
                             let this = *this;
                             let song = *song;
                             let requested = *requested;
@@ -1946,21 +2001,25 @@ impl BaseDownloadService {
                                 let extras =
                                     unrooted_extras_for_compat(passes, staged, Some(&handoff.original_path));
                                 if extras.is_empty() {
-                                    this.reveal_replacement_with_pass(
-                                        locks, passes, song, requested, staged, handoff,
+                                    this.reveal_replacement_inner(
+                                        locks, passes, song, requested, staged, handoff, pending,
                                     )
                                     .await
                                 } else {
                                     let scoped = passes.for_child().with_unrooted_paths(extras);
-                                    this.reveal_replacement_with_pass(
-                                        locks, &scoped, song, requested, staged, handoff,
+                                    this.reveal_replacement_inner(
+                                        locks, &scoped, song, requested, staged, handoff, pending,
                                     )
                                     .await
                                 }
                             })
                         },
                     )
-                    .await
+                    .await;
+                if !matches!(result, LoopOutcome::Done(_)) {
+                    abandon_pending_replace(&mut state.5).await;
+                }
+                result
             })
             .await;
 
@@ -4186,3 +4245,244 @@ fn find_file(dir: &Path, prefix: &str) -> std::io::Result<Option<String>> {
 #[cfg(test)]
 #[path = "placement_follow_tests.rs"]
 mod follow_tests;
+
+pub(crate) async fn prepare_pending_replace(
+    own_library: &OwnLibraryService,
+    old_abs: &str,
+    new_abs: &str,
+    pending_slot: &mut Option<PendingIngestReplace>,
+) {
+    let Some((old_ingest, old_rel)) = own_library.ingest_for_path(Path::new(old_abs)) else {
+        return;
+    };
+    let Some((_, new_rel)) = own_library.ingest_for_path(Path::new(new_abs)) else {
+        return;
+    };
+    if old_rel == new_rel {
+        return;
+    }
+    if pending_slot
+        .as_ref()
+        .is_some_and(|existing| existing.target_rel == new_rel)
+    {
+        return;
+    }
+    abandon_pending_replace(pending_slot).await;
+    match old_ingest.begin_replace(&old_rel, &new_rel).await {
+        Ok(pending) => {
+            *pending_slot = Some(PendingIngestReplace {
+                ingest: old_ingest,
+                target_rel: new_rel,
+                pending,
+            });
+        }
+        Err(err) => {
+            warn!(
+                "own library begin_replace failed for {} -> {}: {err}",
+                old_rel.display(),
+                new_rel.display()
+            );
+        }
+    }
+}
+
+pub(crate) async fn commit_own_library_replace(
+    own_library: &OwnLibraryService,
+    old_abs: &str,
+    new_abs: &str,
+    before_stat: Option<FsStat>,
+    pending_slot: &mut Option<PendingIngestReplace>,
+) {
+    if let Some(pending) = pending_slot.take() {
+        if let Err(err) = pending.ingest.replaced_by(pending.pending).await {
+            warn!(
+                "own library replaced_by failed for {}: {err}",
+                pending.target_rel.display()
+            );
+        }
+        return;
+    }
+    let Some((new_ingest, new_rel)) = own_library.ingest_for_path(Path::new(new_abs)) else {
+        return;
+    };
+    let same_path = own_library
+        .ingest_for_path(Path::new(old_abs))
+        .is_some_and(|(_, old_rel)| old_rel == new_rel);
+    if same_path && let Some(before) = before_stat {
+        if let Err(err) = new_ingest.replaced(&new_rel, before).await {
+            warn!(
+                "own library replaced failed for {}: {err}",
+                new_rel.display()
+            );
+        }
+    } else if let Err(err) = new_ingest.ingest(&new_rel).await {
+        warn!("own library ingest failed for {}: {err}", new_rel.display());
+    }
+}
+
+pub(crate) async fn abandon_pending_replace(pending_slot: &mut Option<PendingIngestReplace>) {
+    if let Some(pending) = pending_slot.take()
+        && let Err(err) = pending.ingest.abandon(pending.pending).await
+    {
+        warn!(
+            "own library abandon failed for {}: {err}",
+            pending.target_rel.display()
+        );
+    }
+}
+
+#[cfg(test)]
+mod own_library_replace_tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::services::own_library::seam_types::FsKind;
+    use crate::services::own_library::service::service_kit::{ServiceKit, Setup};
+    use crate::services::own_library::test_kit::song;
+
+    fn disk_fs_stat(path: &Path) -> FsStat {
+        let meta = std::fs::metadata(path).expect("stat");
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos() as i64);
+        FsStat {
+            kind: FsKind::File,
+            size: meta.len(),
+            mtime_ns: mtime,
+            ctime_ns: mtime,
+            birth_ns: None,
+            dev: 0,
+            ino: 0,
+        }
+    }
+
+    async fn pending_move_count(kit: &ServiceKit) -> i64 {
+        kit.store()
+            .read(|conn| conn.query_row("SELECT COUNT(*) FROM pending_move", [], |row| row.get(0)))
+            .await
+            .expect("count pending_move")
+    }
+
+    #[tokio::test]
+    async fn same_path_replace_commits_synchronously_and_preserves_song_id() {
+        let dir = tempfile::tempdir().expect("music dir");
+        let music_root = dir.path().to_path_buf();
+        let track_rel = "Artist/Album/01 Song.flac";
+        let track_abs = music_root.join(track_rel);
+        std::fs::create_dir_all(track_abs.parent().unwrap()).expect("mkdir");
+        std::fs::write(&track_abs, song("Song", "Album", "Artist", 1)).expect("write original");
+
+        let kit = ServiceKit::start(Setup {
+            music_root: Some(music_root.clone()),
+            use_disk_fs: true,
+            ..Setup::default()
+        })
+        .await;
+        kit.apply().await;
+        kit.wholes(1).await;
+
+        let before_ids = kit.ids().await;
+        assert_eq!(before_ids.len(), 1);
+        let original_id = before_ids[0].0.clone();
+        let before = disk_fs_stat(&track_abs);
+
+        let replacement_body = format!("{};dur=245", song("Song", "Album", "Artist", 1));
+        std::fs::write(&track_abs, &replacement_body).expect("overwrite");
+
+        let mut pending = None;
+        let abs_str = track_abs.to_string_lossy().into_owned();
+        prepare_pending_replace(&kit.service, &abs_str, &abs_str, &mut pending).await;
+        assert!(pending.is_none());
+        commit_own_library_replace(&kit.service, &abs_str, &abs_str, Some(before), &mut pending).await;
+
+        let after_ids = kit.ids().await;
+        assert_eq!(after_ids, vec![(original_id, Some(track_rel.to_string()))]);
+        kit.stop().await;
+    }
+
+    #[tokio::test]
+    async fn cross_extension_replace_reuses_pending_across_stale_retries_and_preserves_song_id() {
+        let dir = tempfile::tempdir().expect("music dir");
+        let music_root = dir.path().to_path_buf();
+        let old_rel = "Artist/Album/01 Song.mp3";
+        let new_rel = "Artist/Album/01 Song.flac";
+        let old_abs = music_root.join(old_rel);
+        let new_abs = music_root.join(new_rel);
+        std::fs::create_dir_all(old_abs.parent().unwrap()).expect("mkdir");
+        std::fs::write(&old_abs, song("Song", "Album", "Artist", 1)).expect("write mp3");
+
+        let kit = ServiceKit::start(Setup {
+            music_root: Some(music_root.clone()),
+            use_disk_fs: true,
+            ..Setup::default()
+        })
+        .await;
+        kit.apply().await;
+        kit.wholes(1).await;
+
+        let before_ids = kit.ids().await;
+        assert_eq!(before_ids.len(), 1);
+        let original_id = before_ids[0].0.clone();
+
+        let old_str = old_abs.to_string_lossy().into_owned();
+        let new_str = new_abs.to_string_lossy().into_owned();
+        let mut pending = None;
+
+        prepare_pending_replace(&kit.service, &old_str, &new_str, &mut pending).await;
+        assert!(pending.is_some());
+        assert_eq!(pending_move_count(&kit).await, 1);
+        let first_pk = pending.as_ref().expect("pending").pending.intent().pk;
+
+        prepare_pending_replace(&kit.service, &old_str, &new_str, &mut pending).await;
+        assert_eq!(pending_move_count(&kit).await, 1);
+        assert_eq!(
+            pending.as_ref().expect("pending").pending.intent().pk,
+            first_pk
+        );
+
+        std::fs::remove_file(&old_abs).expect("remove old");
+        std::fs::write(&new_abs, song("Song", "Album", "Artist", 1)).expect("write flac");
+
+        commit_own_library_replace(&kit.service, &old_str, &new_str, None, &mut pending).await;
+        assert!(pending.is_none());
+        assert_eq!(pending_move_count(&kit).await, 0);
+
+        let after_ids = kit.ids().await;
+        assert_eq!(after_ids, vec![(original_id, Some(new_rel.to_string()))]);
+        kit.stop().await;
+    }
+
+    #[tokio::test]
+    async fn terminal_failure_abandons_pending_replace_without_stale_row() {
+        let dir = tempfile::tempdir().expect("music dir");
+        let music_root: PathBuf = dir.path().to_path_buf();
+        let old_abs = music_root.join("Artist/Album/02 Track.mp3");
+        let new_abs = music_root.join("Artist/Album/02 Track.flac");
+        std::fs::create_dir_all(old_abs.parent().unwrap()).expect("mkdir");
+        std::fs::write(&old_abs, song("Track", "Album", "Artist", 2)).expect("write mp3");
+
+        let kit = ServiceKit::start(Setup {
+            music_root: Some(music_root.clone()),
+            use_disk_fs: true,
+            ..Setup::default()
+        })
+        .await;
+        kit.apply().await;
+        kit.wholes(1).await;
+
+        let old_str = old_abs.to_string_lossy().into_owned();
+        let new_str = new_abs.to_string_lossy().into_owned();
+        let mut pending = None;
+
+        prepare_pending_replace(&kit.service, &old_str, &new_str, &mut pending).await;
+        assert!(pending.is_some());
+        assert_eq!(pending_move_count(&kit).await, 1);
+
+        abandon_pending_replace(&mut pending).await;
+        assert!(pending.is_none());
+        assert_eq!(pending_move_count(&kit).await, 0);
+        kit.stop().await;
+    }
+}

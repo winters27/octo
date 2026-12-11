@@ -110,6 +110,7 @@ pub async fn serve_library_file(
         header::HeaderName::from_static("x-octo-stream-mode"),
         HeaderValue::from_static("direct"),
     );
+    out.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
     if let Ok(val) = HeaderValue::from_str(&etag) {
         out.insert(header::ETAG, val);
     }
@@ -279,6 +280,7 @@ fn range_not_satisfiable(
         header::CONTENT_TYPE,
         HeaderValue::from_str(content_type).unwrap_or(HeaderValue::from_static("application/octet-stream")),
     );
+    out.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
     if let Ok(val) = HeaderValue::from_str(etag) {
         out.insert(header::ETAG, val);
     }
@@ -373,5 +375,50 @@ mod tests {
         assert_eq!(parts.middle_from, MAX_LOCKED_SPAN_BYTES);
         assert!(parts.middle_to > parts.middle_from);
         assert!(parts.tail.len() <= 128);
+    }
+
+    #[tokio::test]
+    async fn serve_library_file_emits_private_no_cache_with_etag_and_last_modified() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("track.mp3");
+        std::fs::write(&path, b"ID3\x03\x00\x00\x00\x00\x00\x00audio-bytes-here").expect("write mp3");
+
+        let resp = serve_library_file(&path, &HeaderMap::new(), false, None)
+            .await
+            .expect("serve ok");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-cache")
+        );
+        assert!(resp.headers().get(header::ETAG).is_some());
+        assert!(resp.headers().get(header::LAST_MODIFIED).is_some());
+
+        let head = serve_library_file(&path, &HeaderMap::new(), true, None)
+            .await
+            .expect("head ok");
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(
+            head.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-cache")
+        );
+
+        let mut range_headers = HeaderMap::new();
+        range_headers.insert(header::RANGE, HeaderValue::from_static("bytes=0-3"));
+        let partial = serve_library_file(&path, &range_headers, false, None)
+            .await
+            .expect("range ok");
+        assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            partial
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-cache")
+        );
     }
 }

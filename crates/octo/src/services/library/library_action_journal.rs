@@ -1,6 +1,6 @@
 //! The write-ahead ledger for library actions, `<config>/library-actions.json`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -296,6 +296,8 @@ pub struct LibraryActionEntry {
     /// Provider and external id of the replacement download queued for this action.
     #[serde(default)]
     pub queued: Option<QueuedActionDownload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_id: Option<String>,
 }
 
 impl Default for LibraryActionEntry {
@@ -331,6 +333,7 @@ impl Default for LibraryActionEntry {
             picked: false,
             picked_id: None,
             queued: None,
+            fix_id: None,
         }
     }
 }
@@ -422,6 +425,8 @@ impl Serialize for LibraryActionEntry {
             picked_id: &'a Option<String>,
             #[serde(skip_serializing_if = "Option::is_none")]
             queued: &'a Option<QueuedActionDownload>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            fix_id: &'a Option<String>,
         }
         Written {
             key: &self.key,
@@ -455,6 +460,7 @@ impl Serialize for LibraryActionEntry {
             picked: self.picked,
             picked_id: &self.picked_id,
             queued: &self.queued,
+            fix_id: &self.fix_id,
         }
         .serialize(serializer)
     }
@@ -727,6 +733,50 @@ pub fn ledger_to_entry(entry: LedgerEntry) -> LibraryActionEntry {
             provider: q.provider,
             id: q.id,
         }),
+        fix_id: None,
+    }
+}
+
+#[derive(Default)]
+struct FixIdMap {
+    by_action_id: HashMap<String, String>,
+    by_key: HashMap<String, String>,
+}
+
+impl FixIdMap {
+    fn record_entry(&mut self, entry: &LibraryActionEntry) {
+        let Some(fix_id) = entry.fix_id.as_deref().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        self.insert(Some(entry.key.as_str()), entry.action_id.as_deref(), fix_id);
+    }
+
+    fn insert(&mut self, key: Option<&str>, action_id: Option<&str>, fix_id: &str) {
+        if fix_id.is_empty() {
+            return;
+        }
+        if let Some(id) = action_id.filter(|id| !id.is_empty()) {
+            self.by_action_id.insert(id.to_string(), fix_id.to_string());
+        }
+        if let Some(k) = key.filter(|k| !k.is_empty()) {
+            self.by_key.insert(k.to_string(), fix_id.to_string());
+        }
+    }
+
+    fn attach(&self, entry: &mut LibraryActionEntry) {
+        if entry.fix_id.is_some() {
+            return;
+        }
+        entry.fix_id = entry
+            .action_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .and_then(|id| self.by_action_id.get(id).cloned())
+            .or_else(|| {
+                (!entry.key.is_empty())
+                    .then(|| self.by_key.get(&entry.key).cloned())
+                    .flatten()
+            });
     }
 }
 
@@ -910,6 +960,7 @@ struct FlusherContext {
     shutdown_requested: Arc<AtomicBool>,
     flush_lock: Arc<StdMutex<()>>,
     control: Arc<FlushControl>,
+    fix_ids: Arc<Mutex<FixIdMap>>,
     #[cfg(test)]
     seam: Option<Arc<FlusherSaveSeam>>,
 }
@@ -1078,8 +1129,14 @@ fn flusher_turn(ctx: &FlusherContext) {
     }
 }
 
-fn serialize_snapshot(snap: &Snapshot) -> (String, String) {
-    let entries: Vec<LibraryActionEntry> = snap.entries.iter().cloned().map(ledger_to_entry).collect();
+fn serialize_snapshot(snap: &Snapshot, fix_ids: &Mutex<FixIdMap>) -> (String, String) {
+    let mut entries: Vec<LibraryActionEntry> = snap.entries.iter().cloned().map(ledger_to_entry).collect();
+    {
+        let map = fix_ids.lock();
+        for entry in &mut entries {
+            map.attach(entry);
+        }
+    }
     let (answers, shared): (Vec<_>, Vec<_>) =
         entries.iter().partition(|entry| entry.action.leaves_the_audio());
     (
@@ -1098,7 +1155,7 @@ fn flusher_turn_inner(ctx: &FlusherContext) {
         if let Some(seam) = &ctx.seam {
             seam.maybe_panic_serialize();
         }
-        let (shared, answers) = serialize_snapshot(&snap);
+        let (shared, answers) = serialize_snapshot(&snap, &ctx.fix_ids);
 
         let landed = write_snapshot(ctx, &snap, &shared, &answers);
         match landed {
@@ -1229,6 +1286,7 @@ pub struct LibraryActionJournal {
     control: Arc<FlushControl>,
     flusher_join: StdMutex<Option<JoinHandle<()>>>,
     watchdog: Duration,
+    fix_ids: Arc<Mutex<FixIdMap>>,
     #[cfg(test)]
     seam: Option<Arc<FlusherSaveSeam>>,
 }
@@ -1295,6 +1353,7 @@ impl LibraryActionJournal {
         let flush_wake = Arc::new(AtomicU64::new(0));
         let shutdown_requested = Arc::new(AtomicBool::new(false));
         let control = Arc::new(FlushControl::new());
+        let fix_ids = Arc::new(Mutex::new(FixIdMap::default()));
 
         if let Some(shared_path) = path.as_deref() {
             let mut loaded = read_entries_from(shared_path, answers_path.as_deref(), &needs_rewrite);
@@ -1308,6 +1367,12 @@ impl LibraryActionJournal {
             }
             if merged_answers {
                 loaded.sort_by_key(|entry| entry.at_utc);
+            }
+            {
+                let mut map = fix_ids.lock();
+                for entry in &loaded {
+                    map.record_entry(entry);
+                }
             }
             let converted: Vec<LedgerEntry> = loaded.iter().map(entry_to_ledger).collect();
             let count = converted.len();
@@ -1331,6 +1396,7 @@ impl LibraryActionJournal {
                 shutdown_requested: Arc::clone(&shutdown_requested),
                 flush_lock: Arc::new(StdMutex::new(())),
                 control: Arc::clone(&control),
+                fix_ids: Arc::clone(&fix_ids),
                 #[cfg(test)]
                 seam: seam.clone(),
             };
@@ -1366,6 +1432,7 @@ impl LibraryActionJournal {
             control,
             flusher_join: StdMutex::new(flusher_join),
             watchdog,
+            fix_ids,
             #[cfg(test)]
             seam,
         }
@@ -1409,7 +1476,31 @@ impl LibraryActionJournal {
 
     /// Atomically opens a new action entry and open-action row, or joins an already open row.
     pub fn open(&self, key: OpenKey, entry: LibraryActionEntry, row: OpenRow) -> OpenResult {
+        if entry.fix_id.is_some() {
+            self.fix_ids.lock().record_entry(&entry);
+        }
         self.ledger.open(key, entry_to_ledger(&entry), row)
+    }
+
+    pub fn set_fix_id(&self, key: &str, action_id: Option<&str>, fix_id: &str) {
+        if fix_id.is_empty() {
+            return;
+        }
+        self.fix_ids.lock().insert(Some(key), action_id, fix_id);
+        self.needs_rewrite.store(true, Ordering::Release);
+        self.flush_wake.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn hydrate_fix_id(&self, entry: &mut LibraryActionEntry) {
+        self.fix_ids.lock().attach(entry);
+    }
+
+    pub fn fix_id_for(&self, key: &str, action_id: Option<&str>) -> Option<String> {
+        let map = self.fix_ids.lock();
+        action_id
+            .filter(|id| !id.is_empty())
+            .and_then(|id| map.by_action_id.get(id).cloned())
+            .or_else(|| (!key.is_empty()).then(|| map.by_key.get(key).cloned()).flatten())
     }
 
     /// Applies one closed [`Edit`] to the ledger under one short mutex hold.
@@ -1493,6 +1584,9 @@ impl LibraryActionJournal {
     }
 
     pub fn record(&self, entry: LibraryActionEntry) {
+        if entry.fix_id.is_some() {
+            self.fix_ids.lock().record_entry(&entry);
+        }
         self.ledger.apply(Edit::Record {
             entry: entry_to_ledger(&entry),
         });
@@ -1573,7 +1667,14 @@ impl LibraryActionJournal {
 
     pub fn pending(&self) -> Vec<LibraryActionEntry> {
         match self.ledger.query(Query::Pending) {
-            Answer::Entries(entries) => entries.into_iter().map(ledger_to_entry).collect(),
+            Answer::Entries(entries) => {
+                let mut out: Vec<LibraryActionEntry> = entries.into_iter().map(ledger_to_entry).collect();
+                let map = self.fix_ids.lock();
+                for entry in &mut out {
+                    map.attach(entry);
+                }
+                out
+            }
             _ => Vec::new(),
         }
     }
@@ -1581,7 +1682,14 @@ impl LibraryActionJournal {
     /// Newest first, at most `limit`.
     pub fn recent(&self, limit: usize) -> Vec<LibraryActionEntry> {
         match self.ledger.query(Query::Recent { limit }) {
-            Answer::Entries(entries) => entries.into_iter().map(ledger_to_entry).collect(),
+            Answer::Entries(entries) => {
+                let mut out: Vec<LibraryActionEntry> = entries.into_iter().map(ledger_to_entry).collect();
+                let map = self.fix_ids.lock();
+                for entry in &mut out {
+                    map.attach(entry);
+                }
+                out
+            }
             _ => Vec::new(),
         }
     }

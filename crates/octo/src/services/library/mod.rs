@@ -86,7 +86,8 @@ pub use library_action_rating_worker::{
     IgnoredRating, LibraryActionRatingWorker, RatingActionRequest, RatingIgnored,
 };
 pub use library_edit_service::{
-    LibraryEditOutcome, LibraryEditService, LibraryRescan, SongLookup, TrashedSong,
+    EditScope, LibraryEditOutcome, LibraryEditService, LibraryRescan, OWNER_ONLY_SHARED, RestorableCopy,
+    SongLookup, TrashedSong,
 };
 pub use library_identity_sweep::{
     EditServiceSweepEdits, IdentitySweepStatus, IdentitySweepStore, LibraryIdentitySweep,
@@ -113,9 +114,14 @@ pub use quality_upgrade_worker::{
     QualityUpgradeWorker,
 };
 pub use rejections::RejectionStore;
-pub use replacement_handoff::{ReplacementHandoff, ReplacementRejectedException};
+pub use replacement_handoff::{
+    ActiveCandidateContext, BeforeRevealWithLocks, CandidateCheckDeps, CandidateCheckOutcome,
+    CandidateRejection, FixIssue, FixProgressCallback, FixSpec, FixSpecPin, FixSpecStore,
+    PendingIngestReplace, ReplacementHandoff, ReplacementRejectedException, WrongVersionKind,
+    active_fix_specs, is_explicit_instrumental_song,
+};
 pub use upgrade_queue::{
-    AudioSummary, UpgradeAsk, UpgradeJob, UpgradeQueue, UpgradeResult, UpgradeStates, UpgradeWorker,
-    UpgradeWorkerParts, UpgradeWorkerSeams,
+    AudioSummary, PersistedFixJob, UpgradeAsk, UpgradeJob, UpgradeQueue, UpgradeResult, UpgradeStates,
+    UpgradeWorker, UpgradeWorkerParts, UpgradeWorkerSeams,
 };
 pub use upgrade_sources::UpgradeSources;

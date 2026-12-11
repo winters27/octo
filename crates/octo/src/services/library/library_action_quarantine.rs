@@ -121,6 +121,8 @@ pub struct QuarantineManifest {
     /// restart before the journal records `RevealedPath` still recognizes the completed swap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revealing_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_id: Option<String>,
     /// Every field this build does not know, written back as it was read.
     #[serde(flatten)]
     pub other: serde_json::Map<String, serde_json::Value>,
@@ -220,6 +222,7 @@ pub struct TrashedNote {
     pub has_carry: bool,
     pub has_move: bool,
     pub has_aside: bool,
+    pub fix_id: Option<String>,
     /// The note file's size and modified time when this entry was read from it.
     note_stamp: Option<(u64, SystemTime)>,
 }
@@ -240,6 +243,7 @@ impl TrashedNote {
             has_carry: note.kept_carry.is_some(),
             has_move: note.kept_move.is_some(),
             has_aside: note.kept_aside.is_some(),
+            fix_id: note.fix_id.clone(),
             note_stamp: None,
         }
     }
@@ -562,6 +566,41 @@ impl LibraryActionQuarantine {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn move_file_with_fix_id_with_pass(
+        &self,
+        passes: &PassSet,
+        file: &ResolvedSongFile,
+        music_root: &str,
+        action: LibraryAction,
+        username: &str,
+        with_sidecars: bool,
+        action_id: Option<&str>,
+        fix_id: Option<&str>,
+    ) -> Result<QuarantineResult, GatedFsError> {
+        match self.try_move_with_pass(
+            passes,
+            file,
+            music_root,
+            action,
+            username,
+            with_sidecars,
+            None,
+            action_id,
+            fix_id,
+        ) {
+            Ok(result) => Ok(result),
+            Err(err) if is_gate_or_lost_disk(&err) => Err(err),
+            Err(err) => {
+                warn!(
+                    "Library action could not quarantine {}: {err}",
+                    file.absolute_path
+                );
+                Ok(QuarantineResult::refused(err.to_string()))
+            }
+        }
+    }
+
     /// Pass-gated [`Self::move_file_with_part`]. Stale passes, missing target passes, and
     /// lost-disk errors propagate as `Err(GatedFsError)`; disk-answered errors return
     /// `Ok(QuarantineResult::refused(...))`.
@@ -586,6 +625,7 @@ impl LibraryActionQuarantine {
             with_sidecars,
             part,
             action_id,
+            None,
         ) {
             Ok(result) => Ok(result),
             Err(err) if is_gate_or_lost_disk(&err) => Err(err),
@@ -650,6 +690,7 @@ impl LibraryActionQuarantine {
         with_sidecars: bool,
         part: Option<NotePart>,
         action_id: Option<&str>,
+        fix_id: Option<&str>,
     ) -> Result<QuarantineResult, GatedFsError> {
         if let Some(refused) = self.outside_with_pass(passes, &file.absolute_path, music_root)? {
             return Ok(QuarantineResult::refused(refused));
@@ -713,6 +754,7 @@ impl LibraryActionQuarantine {
             artist: file.artist.clone(),
             album: file.album.clone(),
             action_id: action_id.map(str::to_string),
+            fix_id: fix_id.map(str::to_string),
             ..Default::default()
         };
         match part {

@@ -852,6 +852,7 @@ fn new_fields_round_trip_and_defaults_match_existing_fixture_and_numbers() {
             provider: "soulseek".into(),
             id: "dl-99".into(),
         }),
+        fix_id: Some("fix-42".into()),
     };
     let refused_entry = LibraryActionEntry {
         key: LibraryActionJournal::make_key(LibraryAction::Delete, "nd-refused", "10:21:refuse"),
