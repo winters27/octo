@@ -194,3 +194,23 @@ test('no lint still has a pending line', () => {
     assert.deepEqual(entries, [], `${file} still lists pending lines`);
   }
 });
+
+// ---- no store artwork or badge wording ----------------------------------------------------------
+// The same guard as the octoplayer.app build: Octo is a TestFlight beta and sits in its own
+// F-Droid repo, not F-Droid's catalog, so no Apple, TestFlight or F-Droid artwork and no store
+// badge wording may reach a dashboard or Family page.
+
+test('no page or script shows Apple, TestFlight or F-Droid artwork, or store badge wording', () => {
+  const files = [
+    '../index.html', '../admin.js', '../crashes.js', '../listening.js', '../icons.svg',
+    '../../apps.js', '../../family/common.js', '../../family/family.js', '../../family/join.js',
+    '../../family/join.html', '../../family/signin.html',
+  ];
+  const found = [];
+  for (const file of files) {
+    const text = read(file);
+    if (/\b(brand-|b-|i-)(apple|testflight|fdroid|f-droid)\b|apple-logo|\b(apple|testflight|fdroid): \{/i.test(text)) found.push(`${file}: artwork`);
+    if (/Get it on F-Droid|Download on the App Store|Add to F-Droid/i.test(text)) found.push(`${file}: badge wording`);
+  }
+  assert.deepEqual(found, []);
+});
