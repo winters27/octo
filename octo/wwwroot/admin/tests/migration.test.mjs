@@ -133,12 +133,16 @@ test('migration.js buildPayload trims fields and omits empty optional secrets', 
     adminPassword: 'pw',
     lastFmApiKey: 'lfm-k',
     lastFmSecret: 'lfm-s',
+    pathPrefixFrom: '  /data/media/music  ',
+    pathPrefixTo: '',
     switchToOctoMode: false,
   });
   assert.equal(full.passwordKey, 'custom-key');
   assert.equal(full.adminUsername, 'alice');
   assert.equal(full.lastFmApiKey, 'lfm-k');
   assert.equal(full.lastFmSecret, 'lfm-s');
+  assert.equal(full.pathPrefixFrom, '/data/media/music');
+  assert.equal(full.pathPrefixTo, '');
   assert.equal(full.switchToOctoMode, false);
 });
 
@@ -1582,4 +1586,769 @@ test('Retry check does not falsely declare Octo is live when status still report
   assert.match(doc.elements.get('mig-done-handoff').innerHTML, /Still waiting for Octo to restart/);
   assert.match(doc.elements.get('mig-done-handoff').innerHTML, /Timed out/);
   assert.equal(toasts.some(t => t.kind === 'error'), true);
+});
+
+test('renderMusicFilesPreflightMarkup renders all 6 statuses, safety callout, multi-library list, read-only badge, and escapes untrusted text', () => {
+  const M = loadMigration();
+  const iconsSvg = fs.readFileSync(path.join(__dirname, '..', 'icons.svg'), 'utf8');
+
+  assert.equal(M.renderMusicFilesPreflightMarkup(null, {}), '');
+  assert.equal(M.renderMusicFilesPreflightMarkup(undefined, {}), '');
+  assert.equal(M.renderMusicFilesPreflightMarkup({ status: 'not_applicable' }, {}), '');
+
+  const verifiedHtml = M.renderMusicFilesPreflightMarkup(
+    {
+      status: 'verified',
+      octoMusicFolder: '/music',
+      octoFolderExists: true,
+      octoFolderEmpty: false,
+      octoFolderReadOnly: true,
+      sampledCount: 25,
+      foundCount: 25,
+      foundViaRemapCount: 0,
+      suggestedPrefixFrom: null,
+      suggestedPrefixTo: null,
+      libraries: [{ name: 'Main Music', sourcePath: '/music', sampled: 25, found: 25, status: 'verified' }],
+      summary: 'All 25 sampled tracks exist in /music.',
+      guidance: ['Your mount is read-only, so Octo can scan and play files but will not write downloads there.'],
+      doNotDeleteSourceWarning: false,
+    },
+    { sourceName: 'Navidrome', isServer: true, recheckBtnId: 'mig-files-recheck-btn' },
+  );
+  assert.match(verifiedHtml, /mig-files-card is-verified/);
+  assert.match(verifiedHtml, /#i-check-circle/);
+  assert.match(verifiedHtml, /Music files verified in place/);
+  assert.match(verifiedHtml, /25 \/ 25 verified/);
+  assert.match(verifiedHtml, /<code>\/music<\/code>/);
+  assert.match(verifiedHtml, /Read-only mount/);
+  assert.match(verifiedHtml, /id="mig-files-recheck-btn"/);
+  assert.doesNotMatch(verifiedHtml, /mig-files-safety-note/);
+  assert.doesNotMatch(verifiedHtml, /mig-files-libs/);
+  assert.match(verifiedHtml, /<details class="mig-files-guide">\s*<summary>Storage notes<\/summary>/);
+
+  const remapHtml = M.renderMusicFilesPreflightMarkup(
+    {
+      status: 'remap_suggested',
+      octoMusicFolder: '/music',
+      octoFolderExists: true,
+      octoFolderEmpty: false,
+      octoFolderReadOnly: false,
+      sampledCount: 25,
+      foundCount: 25,
+      foundViaRemapCount: 25,
+      suggestedPrefixFrom: '/data/media/music',
+      suggestedPrefixTo: '',
+      libraries: [{ name: 'Music', sourcePath: '/data/media/music', sampled: 25, found: 25, status: 'remap_suggested' }],
+      summary: 'Found all 25 sampled tracks after remapping /data/media/music to /music.',
+      guidance: ['Apply the suggested path mapping to bind tracks immediately.'],
+      doNotDeleteSourceWarning: false,
+    },
+    {
+      sourceName: 'Plex / Plexamp',
+      isServer: true,
+      recheckBtnId: 'umig-files-recheck-btn',
+      applyRemapBtnId: 'umig-files-apply-remap-btn',
+    },
+  );
+  assert.match(remapHtml, /mig-files-card is-remap/);
+  assert.match(remapHtml, /#i-folder/);
+  assert.match(remapHtml, /Music files found under a different folder path/);
+  assert.match(remapHtml, /25 \/ 25 matched via remap/);
+  assert.match(remapHtml, /<code>\/data\/media\/music<\/code>\s*->\s*<code>\/music<\/code>/);
+  assert.match(remapHtml, /id="umig-files-apply-remap-btn"/);
+  assert.match(remapHtml, /data-prefix-from="\/data\/media\/music"/);
+  assert.match(remapHtml, /data-prefix-to=""/);
+  assert.match(remapHtml, /Apply path mapping &amp; re-check/);
+  assert.doesNotMatch(remapHtml, /Read-only mount/);
+
+  const partialHtml = M.renderMusicFilesPreflightMarkup(
+    {
+      status: 'partial',
+      octoMusicFolder: '/music',
+      octoFolderExists: true,
+      octoFolderEmpty: false,
+      octoFolderReadOnly: false,
+      sampledCount: 25,
+      foundCount: 12,
+      foundViaRemapCount: 0,
+      suggestedPrefixFrom: null,
+      suggestedPrefixTo: null,
+      libraries: [
+        { name: 'FLAC Archive', sourcePath: '/music/flac', sampled: 12, found: 12, status: 'verified' },
+        { name: 'Soundtracks', sourcePath: '/mnt/ost', sampled: 13, found: 0, status: 'not_visible' },
+      ],
+      summary: '12 of 25 sampled tracks are visible to Octo.',
+      guidance: ['Mount /mnt/ost inside Octo and click Re-check folder.'],
+      doNotDeleteSourceWarning: true,
+    },
+    { sourceName: 'Jellyfin', isServer: true, recheckBtnId: 'umig-files-recheck-btn' },
+  );
+  assert.match(partialHtml, /mig-files-card is-warn/);
+  assert.match(partialHtml, /#i-warning/);
+  assert.match(partialHtml, /Some music libraries are not visible to Octo yet/);
+  assert.match(partialHtml, /12 \/ 25 found/);
+  assert.match(partialHtml, /mig-files-safety-note/);
+  assert.match(partialHtml, /<strong>Do not delete your old server or container yet\.<\/strong>/);
+  assert.match(partialHtml, /mig-files-libs/);
+  assert.match(partialHtml, /FLAC Archive/);
+  assert.match(partialHtml, /<code>\/music\/flac<\/code>|mig-files-lib-path">\/music\/flac<\/code>/);
+  assert.match(partialHtml, /12 \/ 12 verified/);
+  assert.match(partialHtml, /Soundtracks/);
+  assert.match(partialHtml, /0 \/ 13 not visible/);
+  assert.match(partialHtml, /<details class="mig-files-guide">\s*<summary>How to make your music files visible to Octo<\/summary>/);
+
+  const notVisibleHtml = M.renderMusicFilesPreflightMarkup(
+    {
+      status: 'not_visible',
+      octoMusicFolder: '/music',
+      octoFolderExists: true,
+      octoFolderEmpty: true,
+      octoFolderReadOnly: false,
+      sampledCount: 25,
+      foundCount: 0,
+      foundViaRemapCount: 0,
+      suggestedPrefixFrom: null,
+      suggestedPrefixTo: null,
+      libraries: [{ name: 'Music <script>x</script>', sourcePath: '/srv/audio', sampled: 25, found: 0, status: 'not_visible' }],
+      summary: 'Octo checked /music but found 0 of 25 sampled tracks. <img onerror=alert(1)>',
+      guidance: ['Bind-mount your music volume to /music.'],
+      doNotDeleteSourceWarning: true,
+    },
+    { sourceName: 'Navidrome', isServer: true, recheckBtnId: 'mig-files-recheck-btn' },
+  );
+  assert.match(notVisibleHtml, /mig-files-card is-alert is-danger/);
+  assert.match(notVisibleHtml, /Octo cannot see your music files yet/);
+  assert.match(notVisibleHtml, /0 \/ 25 found/);
+  assert.match(notVisibleHtml, /mig-files-safety-note/);
+  assert.match(notVisibleHtml, /mig-files-libs/);
+  assert.match(notVisibleHtml, /<details class="mig-files-guide" open>/);
+  assert.doesNotMatch(notVisibleHtml, /<script>x<\/script>/);
+  assert.doesNotMatch(notVisibleHtml, /<img onerror=alert\(1\)>/);
+
+  const missingHtml = M.renderMusicFilesPreflightMarkup(
+    {
+      status: 'folder_missing',
+      octoMusicFolder: '/music',
+      octoFolderExists: false,
+      octoFolderEmpty: true,
+      octoFolderReadOnly: false,
+      sampledCount: 0,
+      foundCount: 0,
+      foundViaRemapCount: 0,
+      suggestedPrefixFrom: null,
+      suggestedPrefixTo: null,
+      libraries: [],
+      summary: 'The configured music folder /music does not exist inside the container.',
+      guidance: ['Add a /music volume mount in docker-compose.yml.'],
+      doNotDeleteSourceWarning: false,
+    },
+    { sourceName: 'Navidrome', isServer: true, recheckBtnId: 'mig-files-recheck-btn' },
+  );
+  assert.match(missingHtml, /mig-files-card is-alert"/);
+  assert.doesNotMatch(missingHtml, /is-danger/);
+  assert.match(missingHtml, /Octo&#39;s music folder is not mounted/);
+  assert.doesNotMatch(missingHtml, /mig-files-counter/);
+  assert.doesNotMatch(missingHtml, /mig-files-safety-note/);
+  assert.match(missingHtml, /<details class="mig-files-guide" open>/);
+
+  for (const sym of ['i-check-circle', 'i-folder', 'i-warning']) {
+    assert.match(iconsSvg, new RegExp(`id="${sym}"`), `missing icon symbol ${sym}`);
+  }
+  const migCss = fs.readFileSync(path.join(__dirname, '..', 'migration.css'), 'utf8');
+  assert.doesNotMatch(migrationSrc, /[\u2013\u2014]/);
+  assert.doesNotMatch(migCss, /[\u2013\u2014]/);
+});
+
+test('Navidrome preview renders musicFiles preflight card, badges, and Re-check folder triggers /api/admin/migration/inspect', async () => {
+  const M = loadMigration();
+  const kpiIdx = indexHtml.indexOf('id="mig-review-kpis"');
+  const filesIdx = indexHtml.indexOf('id="mig-review-files"');
+  const warnIdx = indexHtml.indexOf('id="mig-review-warn"');
+  assert.ok(kpiIdx > 0 && filesIdx > kpiIdx && warnIdx > filesIdx, 'mig-review-files sits between mig-review-kpis and mig-review-warn');
+
+  const doc = makeFakeDoc();
+  doc.elements.set('mig-review-files', makeFakeElement('mig-review-files'));
+  doc.elements.set('mig-files-recheck-btn', makeFakeElement('mig-files-recheck-btn', 'button'));
+
+  const toasts = [];
+  let inspectCalls = 0;
+  let releaseSecondInspect = null;
+  const basePreview = {
+    dbPath: '/navidrome/navidrome.db',
+    schemaVersion: 20250601000000,
+    counts: {
+      users: 2, libraries: 1, userLibraryGrants: 2, songs: 500, albums: 40,
+      annotations: 80, playlists: 3, smartPlaylists: 1, playQueues: 0,
+      bookmarks: 0, shares: 0, internetRadios: 0, playerCaps: 0,
+      listenBrainzTokens: 0, lastFmSessions: 0,
+    },
+    customPasswordKeyRequired: false,
+    passwordKeyVerified: true,
+    needsLastFmKeys: false,
+    warnings: [],
+    rollbackNotes: ['Octo never writes to navidrome.db.'],
+  };
+
+  const api = async (url) => {
+    assert.equal(url, '/api/admin/migration/inspect');
+    inspectCalls += 1;
+    if (inspectCalls === 1) {
+      return {
+        ok: true,
+        json: async () => ({
+          ...basePreview,
+          musicFiles: {
+            status: 'not_visible',
+            octoMusicFolder: '/music',
+            octoFolderExists: true,
+            octoFolderEmpty: true,
+            octoFolderReadOnly: false,
+            sampledCount: 25,
+            foundCount: 0,
+            foundViaRemapCount: 0,
+            suggestedPrefixFrom: null,
+            suggestedPrefixTo: null,
+            libraries: [{ name: 'Music', sourcePath: '/music', sampled: 25, found: 0, status: 'not_visible' }],
+            summary: 'Octo cannot find any of the 25 sampled songs in /music.',
+            guidance: ['Mount your Navidrome music folder into Octo at /music.'],
+            doNotDeleteSourceWarning: true,
+          },
+        }),
+      };
+    }
+    await new Promise((resolve) => { releaseSecondInspect = resolve; });
+    return {
+      ok: true,
+      json: async () => ({
+        ...basePreview,
+        musicFiles: {
+          status: 'verified',
+          octoMusicFolder: '/music',
+          octoFolderExists: true,
+          octoFolderEmpty: false,
+          octoFolderReadOnly: false,
+          sampledCount: 25,
+          foundCount: 25,
+          foundViaRemapCount: 0,
+          suggestedPrefixFrom: null,
+          suggestedPrefixTo: null,
+          libraries: [{ name: 'Music', sourcePath: '/music', sampled: 25, found: 25, status: 'verified' }],
+          summary: 'All 25 sampled songs are visible in /music.',
+          guidance: [],
+          doNotDeleteSourceWarning: false,
+        },
+      }),
+    };
+  };
+
+  const ctrl = M.mount({ document: doc, api, toast: (m, t) => toasts.push({ m, t }) });
+  doc.elements.get('mig-db-path').value = '/navidrome/navidrome.db';
+
+  await ctrl.runInspect();
+  assert.equal(inspectCalls, 1);
+  assert.equal(doc.elements.get('mig-review-files').hidden, false);
+  assert.match(doc.elements.get('mig-review-files').innerHTML, /mig-files-card is-alert is-danger/);
+  assert.match(doc.elements.get('mig-review-files').innerHTML, /id="mig-files-recheck-btn"/);
+  assert.match(doc.elements.get('mig-review-badges').innerHTML, /Music folder check/);
+
+  doc.elements.get('navidrome-migration-section').dispatch('click', {
+    target: { closest: (sel) => (sel === '#mig-files-recheck-btn' ? {} : null) },
+  });
+  assert.equal(doc.elements.get('mig-files-recheck-btn').disabled, true);
+
+  releaseSecondInspect();
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.equal(inspectCalls, 2);
+  assert.equal(doc.elements.get('mig-files-recheck-btn').disabled, false);
+  assert.match(doc.elements.get('mig-review-files').innerHTML, /mig-files-card is-verified/);
+  assert.match(doc.elements.get('mig-review-badges').innerHTML, /Files verified/);
+  assert.equal(toasts.length, 1);
+  assert.match(toasts[0].m, /Music files verified in place/);
+
+  ctrl.renderPreview({ ...basePreview, musicFiles: { status: 'not_applicable' } });
+  assert.equal(doc.elements.get('mig-review-files').hidden, true);
+  assert.equal(doc.elements.get('mig-review-files').innerHTML, '');
+});
+
+test('Universal Hub preview wires Apply path mapping & re-check, Re-check folder, pre-scan own-server reassurance, and prefix reset', async () => {
+  const M = loadMigration();
+  const doc = makeFakeDoc();
+  for (const id of [
+    'move-to-octo-hub', 'mig-navidrome-card', 'mig-back-to-hub-btn', 'umig-error',
+    'umig-pill-1', 'umig-pill-2', 'umig-pill-3', 'umig-pill-4',
+    'umig-step-1', 'umig-step-2', 'umig-step-3', 'umig-step-4',
+    'umig-source-groups', 'umig-hybrid-strip', 'umig-hybrid-meta',
+    'umig-hybrid-owned-bar', 'umig-hybrid-stream-bar', 'umig-reconcile-btn',
+    'umig-files-recheck-btn', 'umig-files-apply-remap-btn', 'umig-run-btn',
+  ]) {
+    const el = makeFakeElement(id);
+    el.style = {};
+    doc.elements.set(id, el);
+  }
+
+  const inspectBodies = [];
+  const toasts = [];
+  const api = async (url, init = {}) => {
+    if (url === '/api/admin/migration/sources') {
+      return {
+        ok: true,
+        json: async () => ({
+          sources: M.DEFAULT_SOURCES,
+          detectedPaths: [],
+          ownServerMode: false,
+          librarySongCount: 0,
+          tricklePerHour: 12,
+          users: ['brandon'],
+        }),
+      };
+    }
+    if (url === '/api/admin/migration/progress') {
+      return { ok: true, json: async () => ({ hybrid: { ownedCount: 0, streamingCount: 0 }, jobs: [] }) };
+    }
+    if (url === '/api/admin/migration/universal/inspect') {
+      const body = JSON.parse(init.body);
+      inspectBodies.push(body);
+      if (body.pathPrefixFrom === '/data/plex-music' && body.pathPrefixTo === '') {
+        return {
+          ok: true,
+          json: async () => ({
+            sessionId: 'sess-plex-verified',
+            sourceKind: 'plex',
+            sourceLabel: 'Plex / Plexamp',
+            onboardingMode: 'collector_diff',
+            librarySongCount: 0,
+            matchSummary: { total: 40, matchedTotal: 0, ambiguous: 0, unmatched: 40, matchPct: 0, elapsedMs: 6 },
+            playlists: [{ id: 'p1', name: 'Favorites', trackCount: 40, matchedCount: 0, isSmart: false }],
+            annotationsCount: 40,
+            playEventsCount: 120,
+            radiosCount: 0,
+            sourceUsers: [],
+            ambiguousSamples: [],
+            warnings: [],
+            rollbackNotes: [],
+            tricklePerHour: 12,
+            musicFiles: {
+              status: 'verified',
+              octoMusicFolder: '/music',
+              octoFolderExists: true,
+              octoFolderEmpty: false,
+              octoFolderReadOnly: false,
+              sampledCount: 25,
+              foundCount: 25,
+              foundViaRemapCount: 0,
+              suggestedPrefixFrom: null,
+              suggestedPrefixTo: null,
+              libraries: [{ name: 'Music', sourcePath: '/data/plex-music', sampled: 25, found: 25, status: 'verified' }],
+              summary: 'All 25 sampled tracks verified in /music.',
+              guidance: [],
+              doNotDeleteSourceWarning: false,
+            },
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          sessionId: 'sess-plex-remap',
+          sourceKind: 'plex',
+          sourceLabel: 'Plex / Plexamp',
+          onboardingMode: 'collector_diff',
+          librarySongCount: 0,
+          matchSummary: { total: 40, matchedTotal: 0, ambiguous: 0, unmatched: 40, matchPct: 0, elapsedMs: 6 },
+          playlists: [{ id: 'p1', name: 'Favorites', trackCount: 40, matchedCount: 0, isSmart: false }],
+          annotationsCount: 40,
+          playEventsCount: 120,
+          radiosCount: 0,
+          sourceUsers: [],
+          ambiguousSamples: [],
+          warnings: [],
+          rollbackNotes: [],
+          tricklePerHour: 12,
+          musicFiles: {
+            status: 'remap_suggested',
+            octoMusicFolder: '/music',
+            octoFolderExists: true,
+            octoFolderEmpty: false,
+            octoFolderReadOnly: false,
+            sampledCount: 25,
+            foundCount: 25,
+            foundViaRemapCount: 25,
+            suggestedPrefixFrom: '/data/plex-music',
+            suggestedPrefixTo: '',
+            libraries: [{ name: 'Music', sourcePath: '/data/plex-music', sampled: 25, found: 25, status: 'remap_suggested' }],
+            summary: 'Plex paths start with /data/plex-music, which maps cleanly to /music in Octo.',
+            guidance: ['Click Apply path mapping & re-check to verify tracks in place.'],
+            doNotDeleteSourceWarning: false,
+          },
+        }),
+      };
+    }
+    throw new Error(`unexpected url ${url}`);
+  };
+
+  const ctrl = M.mount({ document: doc, api, toast: (m, t) => toasts.push({ m, t }) });
+  await new Promise((r) => setTimeout(r, 10));
+
+  ctrl.hub.openSourceStep2(M.DEFAULT_SOURCES.find((s) => s.kind === 'plex'));
+  await ctrl.hub.runUniversalInspect();
+
+  assert.equal(inspectBodies.length, 1);
+  assert.equal('pathPrefixFrom' in inspectBodies[0], false);
+  const remapStep3Html = doc.elements.get('umig-step-3').innerHTML;
+  const barIdx = remapStep3Html.indexOf('mig-hybrid-bar-card');
+  const cardIdx = remapStep3Html.indexOf('mig-files-card is-remap');
+  const kpiIdx = remapStep3Html.indexOf('mig-kpi-grid');
+  assert.ok(barIdx > 0 && cardIdx > barIdx && kpiIdx > cardIdx, 'music files card sits after hybrid bar card and before KPIs');
+  assert.match(remapStep3Html, /25 \/ 25 matched via remap/);
+  assert.match(remapStep3Html, /<code>\/data\/plex-music<\/code>\s*->\s*<code>\/music<\/code>/);
+  assert.match(remapStep3Html, /id="umig-files-apply-remap-btn"/);
+  assert.match(remapStep3Html, /data-prefix-from="\/data\/plex-music"/);
+  assert.match(remapStep3Html, /data-prefix-to=""/);
+
+  const fakeRemapBtn = makeFakeElement('umig-files-apply-remap-btn', 'button');
+  fakeRemapBtn.setAttribute('data-prefix-from', '/data/plex-music');
+  fakeRemapBtn.setAttribute('data-prefix-to', '');
+  doc.elements.get('move-to-octo-hub').dispatch('click', {
+    target: { closest: (sel) => (sel === '#umig-files-apply-remap-btn' ? fakeRemapBtn : null) },
+  });
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.equal(inspectBodies.length, 2);
+  assert.equal(inspectBodies[1].pathPrefixFrom, '/data/plex-music');
+  assert.equal(inspectBodies[1].pathPrefixTo, '');
+  assert.equal(ctrl.hub.getHubState().pathPrefixFrom, '/data/plex-music');
+  assert.equal(ctrl.hub.getHubState().pathPrefixTo, '');
+  assert.equal(ctrl.hub.getHubState().acquireMissing, false);
+
+  const verifiedStep3Html = doc.elements.get('umig-step-3').innerHTML;
+  assert.match(verifiedStep3Html, /mig-files-card is-verified/);
+  assert.match(verifiedStep3Html, /Files verified on disk/);
+  assert.match(verifiedStep3Html, /bind automatically as soon as Octo finishes its first scan after restart/);
+  assert.doesNotMatch(verifiedStep3Html, /0% owned/);
+  assert.doesNotMatch(verifiedStep3Html, /streaming \/ missing/);
+  assert.equal(toasts.length, 1);
+  assert.match(toasts[0].m, /Music files verified in place/);
+
+  doc.elements.get('move-to-octo-hub').dispatch('click', {
+    target: { closest: (sel) => (sel === '#umig-files-recheck-btn' ? {} : null) },
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(inspectBodies.length, 3);
+  assert.equal(inspectBodies[2].pathPrefixFrom, '/data/plex-music');
+  assert.equal(inspectBodies[2].pathPrefixTo, '');
+
+  doc.elements.get('move-to-octo-hub').dispatch('click', {
+    target: { closest: (sel) => (sel === '#umig-change-input' ? {} : null) },
+  });
+  assert.equal(ctrl.hub.getHubState().pathPrefixFrom, '');
+  assert.equal(ctrl.hub.getHubState().pathPrefixTo, '');
+});
+
+test('Navidrome remap_suggested renders matched via remap, sends pathPrefixFrom/To on inspect and run, and resets on file change or new dbPath', async () => {
+  const M = loadMigration();
+  const doc = makeFakeDoc();
+  doc.elements.set('mig-review-files', makeFakeElement('mig-review-files'));
+  doc.elements.set('mig-files-recheck-btn', makeFakeElement('mig-files-recheck-btn', 'button'));
+  doc.elements.set('mig-files-apply-remap-btn', makeFakeElement('mig-files-apply-remap-btn', 'button'));
+
+  const inspectBodies = [];
+  const runBodies = [];
+  const toasts = [];
+  let releaseRemapInspect = null;
+  const basePreview = {
+    dbPath: '/navidrome/navidrome.db',
+    schemaVersion: 20250601000000,
+    counts: {
+      users: 2, libraries: 1, userLibraryGrants: 2, songs: 500, albums: 40,
+      annotations: 80, playlists: 3, smartPlaylists: 1, playQueues: 0,
+      bookmarks: 0, shares: 0, internetRadios: 0, playerCaps: 0,
+      listenBrainzTokens: 0, lastFmSessions: 0,
+    },
+    customPasswordKeyRequired: false,
+    passwordKeyVerified: true,
+    needsLastFmKeys: false,
+    warnings: [],
+    rollbackNotes: ['Octo never writes to navidrome.db.'],
+  };
+
+  const api = async (url, init = {}) => {
+    const body = JSON.parse(init.body);
+    if (url === '/api/admin/migration/inspect') {
+      inspectBodies.push(body);
+      if (body.pathPrefixFrom === '/data/media/music' && body.pathPrefixTo === '') {
+        await new Promise((resolve) => { releaseRemapInspect = resolve; });
+        return {
+          ok: true,
+          json: async () => ({
+            ...basePreview,
+            dbPath: body.dbPath,
+            musicFiles: {
+              status: 'verified',
+              octoMusicFolder: '/music',
+              octoFolderExists: true,
+              octoFolderEmpty: false,
+              octoFolderReadOnly: false,
+              sampledCount: 25,
+              foundCount: 25,
+              foundViaRemapCount: 0,
+              suggestedPrefixFrom: null,
+              suggestedPrefixTo: null,
+              libraries: [{ name: 'Music', sourcePath: '/data/media/music', sampled: 25, found: 25, status: 'verified' }],
+              summary: 'All 25 sampled tracks verified in /music.',
+              guidance: [],
+              doNotDeleteSourceWarning: false,
+            },
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          ...basePreview,
+          dbPath: body.dbPath,
+          musicFiles: {
+            status: 'remap_suggested',
+            octoMusicFolder: '/music',
+            octoFolderExists: true,
+            octoFolderEmpty: false,
+            octoFolderReadOnly: false,
+            sampledCount: 25,
+            foundCount: 25,
+            foundViaRemapCount: 25,
+            suggestedPrefixFrom: '/data/media/music',
+            suggestedPrefixTo: '',
+            libraries: [{ name: 'Music', sourcePath: '/data/media/music', sampled: 25, found: 25, status: 'remap_suggested' }],
+            summary: 'Found all 25 sampled tracks under /data/media/music.',
+            guidance: ['Click Apply path mapping & re-check to verify tracks in place.'],
+            doNotDeleteSourceWarning: false,
+          },
+        }),
+      };
+    }
+    if (url === '/api/admin/migration/run') {
+      runBodies.push(body);
+      return {
+        ok: true,
+        json: async () => ({
+          dbPath: body.dbPath,
+          schemaVersion: 20250601000000,
+          preSnapshotTaken: true,
+          librariesImported: 1,
+          usersCreated: 2,
+          usersUpdated: 0,
+          aliasesRecorded: 500,
+          annotationsImported: 80,
+          playlistsImported: 3,
+          smartPlaylistsImported: 1,
+          playQueuesImported: 0,
+          bookmarksImported: 0,
+          sharesImported: 0,
+          internetRadiosImported: 0,
+          playerCapsImported: 0,
+          lastFmSessionsImported: 0,
+          listenBrainzTokensImported: 0,
+          usersNeedingPasswordReset: [],
+          lastFmUsersToRelink: [],
+          switchedToOctoMode: true,
+          rollbackNotes: [],
+        }),
+      };
+    }
+    throw new Error(`unexpected url ${url}`);
+  };
+
+  const ctrl = M.mount({ document: doc, api, toast: (m, t) => toasts.push({ m, t }) });
+  doc.elements.get('mig-db-path').value = '/navidrome/navidrome.db';
+
+  await ctrl.runInspect();
+  assert.equal(inspectBodies.length, 1);
+  assert.equal('pathPrefixFrom' in inspectBodies[0], false);
+  const remapHtml = doc.elements.get('mig-review-files').innerHTML;
+  assert.match(remapHtml, /mig-files-card is-remap/);
+  assert.match(remapHtml, /25 \/ 25 matched via remap/);
+  assert.match(remapHtml, /<code>\/data\/media\/music<\/code>\s*->\s*<code>\/music<\/code>/);
+  assert.match(remapHtml, /id="mig-files-apply-remap-btn"/);
+  assert.match(remapHtml, /data-prefix-from="\/data\/media\/music"/);
+  assert.match(remapHtml, /data-prefix-to=""/);
+
+  const remapBtn = doc.elements.get('mig-files-apply-remap-btn');
+  remapBtn.setAttribute('data-prefix-from', '/data/media/music');
+  remapBtn.setAttribute('data-prefix-to', '');
+  doc.elements.get('navidrome-migration-section').dispatch('click', {
+    target: { closest: (sel) => (sel === '#mig-files-apply-remap-btn' ? remapBtn : null) },
+  });
+  assert.equal(remapBtn.disabled, true);
+  assert.equal(ctrl.getState().pathPrefixFrom, '/data/media/music');
+  assert.equal(ctrl.getState().pathPrefixTo, '');
+
+  releaseRemapInspect();
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.equal(remapBtn.disabled, false);
+  assert.equal(inspectBodies.length, 2);
+  assert.equal(inspectBodies[1].pathPrefixFrom, '/data/media/music');
+  assert.equal(inspectBodies[1].pathPrefixTo, '');
+  assert.match(doc.elements.get('mig-review-files').innerHTML, /mig-files-card is-verified/);
+  assert.match(toasts[0].m, /Music files verified in place/);
+
+  await ctrl.runImport();
+  assert.equal(runBodies.length, 1);
+  assert.equal(runBodies[0].pathPrefixFrom, '/data/media/music');
+  assert.equal(runBodies[0].pathPrefixTo, '');
+
+  doc.elements.get('mig-db-path').value = '/other/navidrome.db';
+  await ctrl.runInspect();
+  assert.equal(inspectBodies.length, 3);
+  assert.equal('pathPrefixFrom' in inspectBodies[2], false);
+  assert.equal(ctrl.getState().pathPrefixFrom, '');
+  assert.equal(ctrl.getState().pathPrefixTo, '');
+
+  remapBtn.setAttribute('data-prefix-from', '/data/media/music');
+  remapBtn.setAttribute('data-prefix-to', '');
+  doc.elements.get('navidrome-migration-section').dispatch('click', {
+    target: { closest: (sel) => (sel === '#mig-files-apply-remap-btn' ? remapBtn : null) },
+  });
+  releaseRemapInspect();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(ctrl.getState().pathPrefixFrom, '/data/media/music');
+
+  doc.elements.get('mig-change-file-btn').dispatch('click');
+  assert.equal(ctrl.getState().pathPrefixFrom, '');
+  assert.equal(ctrl.getState().pathPrefixTo, '');
+});
+
+test('renderMusicFilesPreflightMarkup renders multi-library folder_missing without 0 / 0 and remap_suggested via remap badge', () => {
+  const M = loadMigration();
+  const multiMissingHtml = M.renderMusicFilesPreflightMarkup(
+    {
+      status: 'folder_missing',
+      octoMusicFolder: '/music',
+      octoFolderExists: false,
+      octoFolderEmpty: true,
+      octoFolderReadOnly: false,
+      sampledCount: 0,
+      foundCount: 0,
+      foundViaRemapCount: 0,
+      suggestedPrefixFrom: null,
+      suggestedPrefixTo: null,
+      libraries: [
+        { name: 'FLAC Archive', sourcePath: '/srv/flac', sampled: 0, found: 0, status: 'folder_missing' },
+        { name: 'Soundtracks', sourcePath: '/srv/ost', sampled: 0, found: 0, status: 'folder_missing' },
+      ],
+      summary: 'Octo music folder /music does not exist.',
+      guidance: ['Mount your music folder at /music.'],
+      doNotDeleteSourceWarning: true,
+    },
+    { sourceName: 'Navidrome', isServer: true, recheckBtnId: 'mig-files-recheck-btn' },
+  );
+  assert.match(multiMissingHtml, /mig-files-libs/);
+  assert.match(multiMissingHtml, /<span class="mig-badge bad mig-files-lib-badge">folder missing<\/span>/);
+  assert.doesNotMatch(multiMissingHtml, /0 \/ 0/);
+  assert.doesNotMatch(multiMissingHtml, /not visible/);
+
+  const multiRemapHtml = M.renderMusicFilesPreflightMarkup(
+    {
+      status: 'remap_suggested',
+      octoMusicFolder: '/music',
+      octoFolderExists: true,
+      octoFolderEmpty: false,
+      octoFolderReadOnly: false,
+      sampledCount: 25,
+      foundCount: 25,
+      foundViaRemapCount: 25,
+      suggestedPrefixFrom: '/data/media',
+      suggestedPrefixTo: '',
+      libraries: [
+        { name: 'Main Music', sourcePath: '/data/media/main', sampled: 15, found: 15, status: 'remap_suggested' },
+        { name: 'Vinyl Rips', sourcePath: '/data/media/vinyl', sampled: 10, found: 10, status: 'remap_suggested' },
+      ],
+      summary: 'Found all 25 sampled tracks after remapping /data/media.',
+      guidance: ['Apply path mapping.'],
+      doNotDeleteSourceWarning: false,
+    },
+    { sourceName: 'Navidrome', isServer: true, recheckBtnId: 'mig-files-recheck-btn', applyRemapBtnId: 'mig-files-apply-remap-btn' },
+  );
+  assert.match(multiRemapHtml, /25 \/ 25 matched via remap/);
+  assert.match(multiRemapHtml, /<span class="mig-badge info mig-files-lib-badge">15 \/ 15 via remap<\/span>/);
+  assert.match(multiRemapHtml, /<span class="mig-badge info mig-files-lib-badge">10 \/ 10 via remap<\/span>/);
+});
+
+test('Manual reconcile button toast surfaces aliasesBound alone, both upgraded and aliasesBound, upgraded alone, and up to date', async () => {
+  const M = loadMigration();
+  const doc = makeFakeDoc();
+  for (const id of [
+    'move-to-octo-hub', 'mig-navidrome-card', 'mig-back-to-hub-btn', 'umig-error',
+    'umig-pill-1', 'umig-pill-2', 'umig-pill-3', 'umig-pill-4',
+    'umig-step-1', 'umig-step-2', 'umig-step-3', 'umig-step-4',
+    'umig-source-groups', 'umig-hybrid-strip', 'umig-hybrid-meta',
+    'umig-hybrid-owned-bar', 'umig-hybrid-stream-bar', 'umig-reconcile-btn',
+  ]) {
+    const el = makeFakeElement(id);
+    el.style = {};
+    doc.elements.set(id, el);
+  }
+
+  const responses = [
+    {
+      upgraded: 0,
+      aliasesBound: 14,
+      annotationsRekeyed: 8,
+      playlistsRekeyed: 3,
+      hybrid: { ownedCount: 0, streamingCount: 0, totalTracked: 0, pendingFavorites: 0 },
+    },
+    {
+      upgraded: 3,
+      aliasesBound: 5,
+      annotationsRekeyed: 2,
+      playlistsRekeyed: 1,
+      hybrid: { ownedCount: 3, streamingCount: 2, totalTracked: 5, pendingFavorites: 0 },
+    },
+    {
+      upgraded: 1,
+      aliasesBound: 0,
+      annotationsRekeyed: 0,
+      playlistsRekeyed: 0,
+      hybrid: { ownedCount: 4, streamingCount: 1, totalTracked: 5, pendingFavorites: 0 },
+    },
+    {
+      upgraded: 0,
+      aliasesBound: 0,
+      annotationsRekeyed: 0,
+      playlistsRekeyed: 0,
+      hybrid: { ownedCount: 4, streamingCount: 1, totalTracked: 5, pendingFavorites: 0 },
+    },
+  ];
+  let idx = 0;
+  const toasts = [];
+  const api = async (url) => {
+    if (url === '/api/admin/migration/sources') {
+      return { ok: true, json: async () => ({ sources: M.DEFAULT_SOURCES, detectedPaths: [], users: ['brandon'] }) };
+    }
+    if (url === '/api/admin/migration/progress') {
+      return { ok: true, json: async () => ({ hybrid: { ownedCount: 0, streamingCount: 0, totalTracked: 0, pendingFavorites: 0 }, jobs: [] }) };
+    }
+    if (url === '/api/admin/migration/reconcile') {
+      const payload = responses[idx];
+      idx += 1;
+      return { ok: true, json: async () => payload };
+    }
+    throw new Error(`unexpected url ${url}`);
+  };
+
+  M.mount({ document: doc, api, toast: (m, opts) => toasts.push({ m, opts }) });
+  await new Promise((r) => setTimeout(r, 10));
+
+  const btn = doc.elements.get('umig-reconcile-btn');
+  for (let i = 0; i < responses.length; i += 1) {
+    btn.dispatch('click');
+    await new Promise((r) => setTimeout(r, 10));
+  }
+
+  assert.equal(toasts.length, 4);
+  assert.match(toasts[0].m, /Bound 14 migrated library items to local files\./);
+  assert.doesNotMatch(toasts[0].m, /already up to date/);
+  assert.match(toasts[1].m, /Upgraded 3 streaming tracks to owned local files and bound 5 migrated library items\./);
+  assert.match(toasts[2].m, /Upgraded 1 streaming track to owned local files\./);
+  assert.equal(toasts[3].m, 'Checked library: all landed files are already up to date.');
 });

@@ -31,6 +31,11 @@
     if (lfmKey) payload.lastFmApiKey = lfmKey;
     const lfmSecret = String(fields.lastFmSecret || '').trim();
     if (lfmSecret) payload.lastFmSecret = lfmSecret;
+    const prefixFrom = String(fields.pathPrefixFrom || '').trim();
+    if (prefixFrom) {
+      payload.pathPrefixFrom = prefixFrom;
+      payload.pathPrefixTo = String(fields.pathPrefixTo || '').trim();
+    }
     return payload;
   }
 
@@ -187,6 +192,163 @@
           </div>
         </div>
       </details>`;
+  }
+
+  function renderMusicFilesPreflightMarkup(musicFiles, opts) {
+    if (!musicFiles || !musicFiles.status || musicFiles.status === 'not_applicable') {
+      return '';
+    }
+    const o = opts || {};
+    const status = String(musicFiles.status);
+    const hasDanger = Boolean(musicFiles.doNotDeleteSourceWarning);
+    const sampledCount = Number(musicFiles.sampledCount || 0);
+    const foundCount = Number(musicFiles.foundCount || 0);
+    const foundViaRemapCount = Number(musicFiles.foundViaRemapCount || 0);
+    const octoFolder = String(musicFiles.octoMusicFolder || '').trim();
+    const readOnly = Boolean(musicFiles.octoFolderReadOnly);
+    const summary = String(musicFiles.summary || '').trim();
+    const recheckBtnId = String(o.recheckBtnId || '').trim();
+    const applyRemapBtnId = String(o.applyRemapBtnId || '').trim();
+
+    let modClass = 'is-warn';
+    let iconId = 'i-warning';
+    let title = 'Music folder check';
+    let counterBadgeClass = 'warn';
+    if (status === 'verified') {
+      modClass = 'is-verified';
+      iconId = 'i-check-circle';
+      title = 'Music files verified in place';
+      counterBadgeClass = 'ok';
+    } else if (status === 'remap_suggested') {
+      modClass = 'is-remap';
+      iconId = 'i-folder';
+      title = 'Music files found under a different folder path';
+      counterBadgeClass = 'info';
+    } else if (status === 'partial') {
+      modClass = 'is-warn';
+      iconId = 'i-warning';
+      title = 'Some music libraries are not visible to Octo yet';
+      counterBadgeClass = 'warn';
+    } else if (status === 'not_visible') {
+      modClass = hasDanger ? 'is-alert is-danger' : 'is-alert';
+      iconId = 'i-warning';
+      title = 'Octo cannot see your music files yet';
+      counterBadgeClass = hasDanger ? 'bad' : 'warn';
+    } else if (status === 'folder_missing') {
+      modClass = hasDanger ? 'is-alert is-danger' : 'is-alert';
+      iconId = 'i-warning';
+      title = "Octo's music folder is not mounted";
+      counterBadgeClass = hasDanger ? 'bad' : 'warn';
+    }
+
+    const metaPills = [];
+    if (sampledCount > 0) {
+      let counterText = `${fmtNum(foundCount)} / ${fmtNum(sampledCount)} found`;
+      if (status === 'verified') {
+        counterText = `${fmtNum(foundCount)} / ${fmtNum(sampledCount)} verified`;
+      } else if (status === 'remap_suggested' && foundViaRemapCount > 0) {
+        counterText = `${fmtNum(foundViaRemapCount)} / ${fmtNum(sampledCount)} matched via remap`;
+      }
+      metaPills.push(`<span class="mig-badge ${counterBadgeClass} mig-files-counter">${esc(counterText)}</span>`);
+    }
+    if (octoFolder) {
+      metaPills.push(`<span class="mig-badge mig-files-folder-pill"><code>${esc(octoFolder)}</code></span>`);
+    }
+    if (readOnly) {
+      metaPills.push('<span class="mig-badge mig-files-ro-badge">Read-only mount</span>');
+    }
+
+    const recheckBtnHtml = `<button type="button" class="btn btn-ghost btn-sm mig-files-recheck"${recheckBtnId ? ` id="${esc(recheckBtnId)}"` : ''}>Re-check folder</button>`;
+
+    const safetyHtml = hasDanger
+      ? `<div class="mig-files-safety-note" role="alert">
+          <svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg>
+          <span><strong>Do not delete your old server or container yet.</strong> Migration imports your database (playlists, favorites, history, and accounts), not your audio files.</span>
+        </div>`
+      : '';
+
+    const suggestedFrom = String(musicFiles.suggestedPrefixFrom || '').trim();
+    const suggestedTo = String(musicFiles.suggestedPrefixTo || '').trim();
+    const suggestedToDisplay = suggestedTo || octoFolder;
+    const showRemapStrip = Boolean(suggestedFrom) && (status === 'remap_suggested' || Boolean(applyRemapBtnId));
+    const remapHtml = showRemapStrip
+      ? `<div class="mig-files-remap-bar">
+          <span class="mig-files-remap-paths">
+            <code>${esc(suggestedFrom)}</code> -> <code>${esc(suggestedToDisplay)}</code>
+          </span>
+          ${applyRemapBtnId ? `<button type="button" class="btn btn-primary btn-sm" id="${esc(applyRemapBtnId)}" data-prefix-from="${esc(suggestedFrom)}" data-prefix-to="${esc(suggestedTo)}">Apply path mapping &amp; re-check</button>` : ''}
+        </div>`
+      : '';
+
+    const libs = Array.isArray(musicFiles.libraries) ? musicFiles.libraries : [];
+    const showLibs = libs.length > 1 || libs.some((lib) => lib && (lib.status === 'not_visible' || lib.status === 'partial'));
+    const libsHtml = showLibs
+      ? `<div class="mig-files-libs">
+          ${libs.map((lib) => {
+            const libStatus = String(lib?.status || 'not_visible');
+            const libFound = Number(lib?.found || 0);
+            const libSampled = Number(lib?.sampled || 0);
+            let badgeCls = 'bad';
+            let badgeText = `${fmtNum(libFound)} / ${fmtNum(libSampled)} not visible`;
+            if (libStatus === 'verified') {
+              badgeCls = 'ok';
+              badgeText = `${fmtNum(libFound)} / ${fmtNum(libSampled)} verified`;
+            } else if (libStatus === 'partial') {
+              badgeCls = 'warn';
+              badgeText = `${fmtNum(libFound)} / ${fmtNum(libSampled)} partial`;
+            } else if (libStatus === 'remap_suggested') {
+              badgeCls = 'info';
+              badgeText = `${fmtNum(libFound)} / ${fmtNum(libSampled)} via remap`;
+            } else if (libStatus === 'folder_missing') {
+              badgeCls = 'bad';
+              badgeText = libSampled > 0 ? `${fmtNum(libFound)} / ${fmtNum(libSampled)} folder missing` : 'folder missing';
+            } else if (libStatus === 'not_applicable' && libSampled === 0) {
+              badgeCls = '';
+              badgeText = 'no tracks sampled';
+            }
+            const libPath = String(lib?.sourcePath || '').trim();
+            return `<div class="mig-files-lib-row" data-lib-status="${esc(libStatus)}">
+              <div class="mig-files-lib-info">
+                <span class="mig-files-lib-name">${esc(lib?.name || 'Music library')}</span>
+                ${libPath ? `<code class="mig-files-lib-path">${esc(libPath)}</code>` : ''}
+              </div>
+              <span class="mig-badge${badgeCls ? ` ${badgeCls}` : ''} mig-files-lib-badge">${esc(badgeText)}</span>
+            </div>`;
+          }).join('')}
+        </div>`
+      : '';
+
+    const guidance = Array.isArray(musicFiles.guidance)
+      ? musicFiles.guidance.map((g) => String(g ?? '').trim()).filter(Boolean)
+      : [];
+    const openGuide = status === 'not_visible' || status === 'folder_missing';
+    const guideSummary = status === 'verified' ? 'Storage notes' : 'How to make your music files visible to Octo';
+    const guideHtml = guidance.length > 0
+      ? `<details class="mig-files-guide"${openGuide ? ' open' : ''}>
+          <summary>${esc(guideSummary)}</summary>
+          <ul class="mig-bullet-list mig-files-guide-list">
+            ${guidance.map((line) => `<li>${esc(line)}</li>`).join('')}
+          </ul>
+        </details>`
+      : '';
+
+    return `<div class="mig-files-card ${modClass}" data-music-files-status="${esc(status)}">
+      <div class="mig-files-head">
+        <div class="mig-files-head-main">
+          <div class="mig-files-title-row">
+            <svg class="icon mig-files-icon" aria-hidden="true"><use href="#${iconId}"/></svg>
+            <span class="mig-files-title">${esc(title)}</span>
+          </div>
+          ${metaPills.length ? `<div class="mig-files-meta">${metaPills.join('')}</div>` : ''}
+        </div>
+        ${recheckBtnHtml}
+      </div>
+      ${summary ? `<p class="mig-files-summary">${esc(summary)}</p>` : ''}
+      ${safetyHtml}
+      ${remapHtml}
+      ${libsHtml}
+      ${guideHtml}
+    </div>`;
   }
 
   function shouldAnimateSteps() {
@@ -386,6 +548,7 @@
     const reviewPathEl = doc.getElementById('mig-review-path');
     const reviewBadgesEl = doc.getElementById('mig-review-badges');
     const reviewKpisEl = doc.getElementById('mig-review-kpis');
+    const reviewFilesEl = doc.getElementById('mig-review-files');
     const reviewWarnBox = doc.getElementById('mig-review-warn');
     const reviewWarnTitle = doc.getElementById('mig-review-warn-title');
     const reviewWarnIcon = doc.getElementById('mig-review-warn-icon');
@@ -529,6 +692,10 @@
       preview: null,
       report: null,
       hadWalWarning: false,
+      lastMusicFilesStatus: null,
+      lastDbPath: '',
+      pathPrefixFrom: '',
+      pathPrefixTo: '',
     };
 
     function isMigrationPaneActive() {
@@ -647,6 +814,10 @@
       if (reviewKeyRecheckBtn) reviewKeyRecheckBtn.disabled = busy;
       const walReinspectBtn = doc.getElementById('mig-wal-reinspect-btn');
       if (walReinspectBtn) walReinspectBtn.disabled = busy;
+      const filesRecheckBtn = doc.getElementById('mig-files-recheck-btn');
+      if (filesRecheckBtn) filesRecheckBtn.disabled = busy;
+      const filesRemapBtn = doc.getElementById('mig-files-apply-remap-btn');
+      if (filesRemapBtn) filesRemapBtn.disabled = busy;
       if (inspectStatus) inspectStatus.textContent = busy && state.step === 1 ? message || '' : '';
       if (runStatus) runStatus.textContent = busy && state.step === 2 ? message || '' : '';
     }
@@ -662,6 +833,8 @@
         adminPassword: adminPassInput ? adminPassInput.value : '',
         lastFmApiKey: reviewLfmKeyInput ? reviewLfmKeyInput.value : '',
         lastFmSecret: reviewLfmSecretInput ? reviewLfmSecretInput.value : '',
+        pathPrefixFrom: state.pathPrefixFrom,
+        pathPrefixTo: state.pathPrefixTo,
         switchToOctoMode: switchModeInput ? !!switchModeInput.checked : true,
       };
     }
@@ -673,6 +846,14 @@
       const walResolved = state.hadWalWarning && !hasWal;
       state.hadWalWarning = hasWal;
 
+      const mfStatus = preview.musicFiles?.status || null;
+      const filesJustVerified =
+        Boolean(state.lastMusicFilesStatus) &&
+        state.lastMusicFilesStatus !== 'verified' &&
+        state.lastMusicFilesStatus !== 'not_applicable' &&
+        mfStatus === 'verified';
+      state.lastMusicFilesStatus = mfStatus;
+
       if (reviewPathEl) reviewPathEl.textContent = preview.dbPath || '';
       if (reviewBadgesEl) {
         const badges = [
@@ -683,6 +864,11 @@
         } else if (preview.passwordKeyVerified) {
           badges.push('<span class="mig-badge ok">Passwords verified</span>');
         }
+        if (mfStatus === 'verified') {
+          badges.push('<span class="mig-badge ok">Files verified</span>');
+        } else if (preview.musicFiles?.doNotDeleteSourceWarning) {
+          badges.push('<span class="mig-badge warn">Music folder check</span>');
+        }
         if (walResolved) {
           badges.push('<span class="mig-badge ok">Flushed and ready</span>');
         }
@@ -691,8 +877,21 @@
       if (walResolved) {
         toast('Navidrome is paused and flushed. Ready for a clean import.', 'ok');
       }
+      if (filesJustVerified) {
+        toast('Music files verified in place. Ready to import.', 'ok');
+      }
       if (reviewKpisEl) {
         reviewKpisEl.innerHTML = renderKpiTiles(summarizePreviewKpis(preview));
+      }
+      if (reviewFilesEl) {
+        const filesHtml = renderMusicFilesPreflightMarkup(preview.musicFiles, {
+          sourceName: 'Navidrome',
+          isServer: true,
+          recheckBtnId: 'mig-files-recheck-btn',
+          applyRemapBtnId: 'mig-files-apply-remap-btn',
+        });
+        reviewFilesEl.innerHTML = filesHtml;
+        reviewFilesEl.hidden = !filesHtml;
       }
 
       const needKey = !!preview.customPasswordKeyRequired;
@@ -1065,12 +1264,19 @@
     }
 
     async function runInspect() {
+      const nextDbPath = String(dbPathInput ? dbPathInput.value : '').trim();
+      if (state.lastDbPath && nextDbPath && nextDbPath !== state.lastDbPath) {
+        state.pathPrefixFrom = '';
+        state.pathPrefixTo = '';
+        state.lastMusicFilesStatus = null;
+      }
       const payload = buildPayload(collectFields());
       if (!payload.dbPath) {
         setError('Enter the path to your navidrome.db file first.');
         dbPathInput?.focus();
         return null;
       }
+      state.lastDbPath = payload.dbPath;
       setError('');
       setBusy(true, 'Inspecting navidrome.db read-only...');
       try {
@@ -1164,11 +1370,28 @@
       runInspect();
     });
 
+    function resetNavPreflightState() {
+      state.hadWalWarning = false;
+      state.lastMusicFilesStatus = null;
+      state.lastDbPath = '';
+      state.pathPrefixFrom = '';
+      state.pathPrefixTo = '';
+    }
+
+    dbPathInput?.addEventListener('input', () => {
+      const nextDbPath = String(dbPathInput.value || '').trim();
+      if (nextDbPath !== state.lastDbPath) {
+        state.pathPrefixFrom = '';
+        state.pathPrefixTo = '';
+        state.lastMusicFilesStatus = null;
+      }
+    });
+
     changeFileBtn?.addEventListener('click', () => {
       cancelHandoff();
       cancelProgress();
       setError('');
-      state.hadWalWarning = false;
+      resetNavPreflightState();
       setStep(1);
     });
 
@@ -1176,7 +1399,7 @@
       cancelHandoff();
       cancelProgress();
       setError('');
-      state.hadWalWarning = false;
+      resetNavPreflightState();
       setStep(1);
     });
 
@@ -1190,8 +1413,12 @@
       setError('');
       state.preview = null;
       state.report = null;
-      state.hadWalWarning = false;
+      resetNavPreflightState();
       setStep(1);
+    });
+
+    doc.getElementById('mig-back-to-hub-btn')?.addEventListener('click', () => {
+      resetNavPreflightState();
     });
 
     rootEl.addEventListener('click', (ev) => {
@@ -1203,6 +1430,21 @@
       }
       if (ev.target?.closest?.('#mig-wal-reinspect-btn')) {
         runInspect();
+        return;
+      }
+      if (ev.target?.closest?.('#mig-files-recheck-btn')) {
+        runInspect();
+        return;
+      }
+      const applyRemapBtn = ev.target?.closest?.('#mig-files-apply-remap-btn');
+      if (applyRemapBtn) {
+        if (state.busy) return;
+        state.pathPrefixFrom = applyRemapBtn.getAttribute?.('data-prefix-from') ?? applyRemapBtn.dataset?.prefixFrom ?? '';
+        state.pathPrefixTo = applyRemapBtn.getAttribute?.('data-prefix-to') ?? applyRemapBtn.dataset?.prefixTo ?? '';
+        applyRemapBtn.disabled = true;
+        runInspect().finally(() => {
+          applyRemapBtn.disabled = false;
+        });
         return;
       }
       if (ev.target?.closest?.('#mig-restart-now-btn')) {
@@ -1218,7 +1460,7 @@
       cancelHandoff();
       cancelProgress();
       setError('');
-      state.hadWalWarning = false;
+      resetNavPreflightState();
       if (navCardEl) navCardEl.hidden = true;
       if (hub) {
         hub.returnToSourcePicker();
@@ -1371,12 +1613,17 @@
     return btoa(binary);
   }
 
-  function summarizeUniversalPreviewKpis(preview) {
+  function summarizeUniversalPreviewKpis(preview, opts) {
     const ms = preview?.matchSummary || {};
     const plCount = (preview?.playlists || []).length;
+    const preScanVerified = Boolean(opts?.preScanVerified);
     return [
-      { label: 'Matched in library', value: fmtNum(ms.matchedTotal), sub: `${Number(ms.matchPct || 0).toFixed(1)}% of ${fmtNum(ms.total)} tracks` },
-      { label: 'Not on disk yet', value: fmtNum(ms.unmatched), sub: ms.unmatched > 0 ? 'Playable immediately via YouTube' : 'Every track already owned' },
+      preScanVerified
+        ? { label: 'Ready to bind', value: fmtNum(ms.total), sub: 'Verified on disk, binds after first scan' }
+        : { label: 'Matched in library', value: fmtNum(ms.matchedTotal), sub: `${Number(ms.matchPct || 0).toFixed(1)}% of ${fmtNum(ms.total)} tracks` },
+      preScanVerified
+        ? { label: 'Not on disk yet', value: '0', sub: 'Verified in Octo music folder' }
+        : { label: 'Not on disk yet', value: fmtNum(ms.unmatched), sub: ms.unmatched > 0 ? 'Playable immediately via YouTube' : 'Every track already owned' },
       { label: 'Close matches', value: fmtNum(ms.ambiguous), sub: ms.ambiguous > 0 ? 'Flagged for quick review' : 'Zero ambiguous tracks' },
       { label: 'Playlists', value: fmtNum(plCount), sub: plCount === 1 ? '1 playlist ready' : `${fmtNum(plCount)} playlists ready` },
       { label: 'Favorites & ratings', value: fmtNum(preview?.annotationsCount), sub: 'Hearts, stars, and play counts' },
@@ -1451,6 +1698,9 @@
       acquireMissing: false,
       hybridStream: true,
       hadWalWarning: false,
+      pathPrefixFrom: '',
+      pathPrefixTo: '',
+      lastMusicFilesStatus: null,
       handoffView: null,
       handoffActiveMode: false,
       handoffReady: false,
@@ -1547,6 +1797,9 @@
       hState.selectedSource = source;
       hState.uploadedFiles = [];
       hState.hadWalWarning = false;
+      hState.pathPrefixFrom = '';
+      hState.pathPrefixTo = '';
+      hState.lastMusicFilesStatus = null;
       setHubError('');
 
       if (source.kind === 'navidrome') {
@@ -1712,6 +1965,11 @@
 
     async function addBrowserFiles(fileList) {
       const arr = Array.from(fileList || []);
+      if (arr.length > 0) {
+        hState.pathPrefixFrom = '';
+        hState.pathPrefixTo = '';
+        hState.lastMusicFilesStatus = null;
+      }
       let totalSize = hState.uploadedFiles.reduce((acc, f) => acc + Number(f.size || 0), 0);
       for (const file of arr) {
         if (totalSize + Number(file.size || 0) > MAX_CLIENT_UPLOAD_BYTES) {
@@ -1747,13 +2005,42 @@
       const hasNotOwned = notOwnedCount > 0;
       const estHours = Math.max(1, Math.ceil(notOwnedCount / Math.max(1, p.tricklePerHour || 12)));
       const ambigSamples = Array.isArray(p.ambiguousSamples) ? p.ambiguousSamples : [];
+      const isPreScanVerified = Boolean(
+        s.isServer &&
+        Number(p.librarySongCount) === 0 &&
+        p.musicFiles?.status === 'verified',
+      );
 
-      hState.hybridStream = true;
-      hState.acquireMissing = p.onboardingMode === 'collector_diff' && hasNotOwned;
+      const mfStatus = p.musicFiles?.status || null;
+      const filesJustVerified =
+        Boolean(hState.lastMusicFilesStatus) &&
+        hState.lastMusicFilesStatus !== 'verified' &&
+        hState.lastMusicFilesStatus !== 'not_applicable' &&
+        mfStatus === 'verified';
+      hState.lastMusicFilesStatus = mfStatus;
+      if (filesJustVerified) {
+        toast('Music files verified in place. Ready to import.', 'ok');
+      }
 
-      const onboardingHtml = !hasNotOwned
-        ? ''
-        : p.onboardingMode === 'streaming_zero_local'
+      const musicFilesHtml = renderMusicFilesPreflightMarkup(p.musicFiles, {
+        sourceName: s.name,
+        isServer: Boolean(s.isServer),
+        recheckBtnId: 'umig-files-recheck-btn',
+        applyRemapBtnId: 'umig-files-apply-remap-btn',
+      });
+
+      hState.hybridStream = !isPreScanVerified;
+      hState.acquireMissing = !isPreScanVerified && p.onboardingMode === 'collector_diff' && hasNotOwned;
+
+      const onboardingHtml = isPreScanVerified
+        ? `
+            <div class="mig-reassurance is-verified-prescan">
+              <svg class="icon" aria-hidden="true"><use href="#i-check-circle"/></svg>
+              <span id="umig-reassure-text">Your music files are verified on disk and will bind automatically as soon as Octo finishes its first scan after restart.</span>
+            </div>`
+        : !hasNotOwned
+          ? ''
+          : p.onboardingMode === 'streaming_zero_local'
           ? `
             <div class="mig-group">
               <div class="mig-group-title">Zero-Wait Onboarding (0 local files needed)</div>
@@ -1839,9 +2126,19 @@
         : '';
 
       const matchedCount = Number(ms.matchedTotal || 0);
-      const matchedBadgeHtml = p.onboardingMode === 'streaming_zero_local' && matchedCount === 0
-        ? `<span class="mig-badge" id="umig-matched-badge">Zero-Wait ready · ${fmtNum(ms.total)} tracks</span>`
-        : `<span class="mig-badge${matchedCount > 0 ? ' ok' : ''}" id="umig-matched-badge">Matched ${fmtNum(matchedCount)} / ${fmtNum(ms.total)} in ${fmtNum(ms.elapsedMs)} ms</span>`;
+      const matchedBadgeHtml = isPreScanVerified
+        ? `<span class="mig-badge ok" id="umig-matched-badge">Files verified on disk · ${fmtNum(ms.total)} tracks</span>`
+        : p.onboardingMode === 'streaming_zero_local' && matchedCount === 0
+          ? `<span class="mig-badge" id="umig-matched-badge">Zero-Wait ready · ${fmtNum(ms.total)} tracks</span>`
+          : `<span class="mig-badge${matchedCount > 0 ? ' ok' : ''}" id="umig-matched-badge">Matched ${fmtNum(matchedCount)} / ${fmtNum(ms.total)} in ${fmtNum(ms.elapsedMs)} ms</span>`;
+
+      const filesHeaderBadgeHtml = isPreScanVerified
+        ? '<span class="mig-badge">Binds on first scan</span>'
+        : mfStatus === 'verified'
+          ? '<span class="mig-badge ok">Files verified</span>'
+          : p.musicFiles?.doNotDeleteSourceWarning
+            ? '<span class="mig-badge warn">Music folder check</span>'
+            : '';
 
       const { walWarnings, otherWarnings } = classifyMigrationWarnings(p.warnings);
       const hasWal = walWarnings.length > 0;
@@ -1878,7 +2175,8 @@
               <div style="font-size:15px;font-weight:650;color:var(--ink)">${esc(p.sourceLabel)}</div>
               <div class="mig-review-badges" style="margin-top:4px">
                 ${matchedBadgeHtml}
-                ${notOwnedCount > 0 ? `<span class="mig-badge" id="umig-not-owned-badge">${fmtNum(notOwnedCount)} streaming / missing</span>` : ''}
+                ${!isPreScanVerified && notOwnedCount > 0 ? `<span class="mig-badge" id="umig-not-owned-badge">${fmtNum(notOwnedCount)} streaming / missing</span>` : ''}
+                ${filesHeaderBadgeHtml}
                 ${walResolved ? '<span class="mig-badge ok">Flushed and ready</span>' : ''}
               </div>
             </div>
@@ -1887,21 +2185,30 @@
         </div>
 
         <div class="mig-hybrid-bar-card">
-          <div class="mig-hybrid-head">
-            <span class="mig-hybrid-title">Library match accuracy</span>
-            <span class="mig-hybrid-meta">${matchedPct}% owned · ${ambigPct}% close · ${unmPct}% not on disk</span>
-          </div>
-          <div class="mig-seg-bar">
-            <div class="mig-seg-good" style="width:${matchedPct}%"></div>
-            <div class="mig-seg-warn" style="width:${ambigPct}%"></div>
-            <div class="mig-seg-accent" style="width:${unmPct}%"></div>
-          </div>
+          ${isPreScanVerified ? `
+            <div class="mig-hybrid-head">
+              <span class="mig-hybrid-title">Music library ready for first scan</span>
+              <span class="mig-hybrid-meta">Files verified on disk · binds automatically after restart</span>
+            </div>
+            <div class="mig-seg-bar">
+              <div class="mig-seg-good" style="width:100%"></div>
+            </div>` : `
+            <div class="mig-hybrid-head">
+              <span class="mig-hybrid-title">Library match accuracy</span>
+              <span class="mig-hybrid-meta">${matchedPct}% owned · ${ambigPct}% close · ${unmPct}% not on disk</span>
+            </div>
+            <div class="mig-seg-bar">
+              <div class="mig-seg-good" style="width:${matchedPct}%"></div>
+              <div class="mig-seg-warn" style="width:${ambigPct}%"></div>
+              <div class="mig-seg-accent" style="width:${unmPct}%"></div>
+            </div>`}
         </div>
 
+        ${musicFilesHtml}
         ${onboardingHtml}
         ${ambigReviewHtml}
 
-        <div class="mig-kpi-grid">${renderKpiTiles(summarizeUniversalPreviewKpis(p))}</div>
+        <div class="mig-kpi-grid">${renderKpiTiles(summarizeUniversalPreviewKpis(p, { preScanVerified: isPreScanVerified }))}</div>
 
         ${warningsHtml}
 
@@ -1915,7 +2222,7 @@
                     <input type="checkbox" data-umig-pl="${esc(pl.id)}" checked />
                     <span class="mig-pl-name">${esc(pl.name)}${pl.owner ? ` <span class="mig-pl-owner">(${esc(pl.owner)})</span>` : ''}</span>
                   </span>
-                  <span class="mig-pl-counts">${fmtNum(pl.matchedCount)} / ${fmtNum(pl.trackCount)} owned</span>
+                  <span class="mig-pl-counts">${isPreScanVerified ? `${fmtNum(pl.trackCount)} ${Number(pl.trackCount) === 1 ? 'track' : 'tracks'} · binds on scan` : `${fmtNum(pl.matchedCount)} / ${fmtNum(pl.trackCount)} owned`}</span>
                 </label>`).join('')}
             </div>
           </div>` : ''}
@@ -2154,9 +2461,13 @@
       const prevStep3Status = step3StatusEl ? step3StatusEl.textContent : '';
       const btn = doc.getElementById('umig-scan-btn');
       const walReinspectBtn = doc.getElementById('umig-wal-reinspect-btn');
+      const filesRecheckBtn = doc.getElementById('umig-files-recheck-btn');
+      const filesRemapBtn = doc.getElementById('umig-files-apply-remap-btn');
       const runBtn = doc.getElementById('umig-run-btn');
       if (btn) btn.disabled = true;
       if (walReinspectBtn) walReinspectBtn.disabled = true;
+      if (filesRecheckBtn) filesRecheckBtn.disabled = true;
+      if (filesRemapBtn) filesRemapBtn.disabled = true;
       if (runBtn) runBtn.disabled = true;
       if (statusEl) statusEl.textContent = `Scanning ${s.name} and matching against your library…`;
       if (step3StatusEl) step3StatusEl.textContent = `Re-inspecting ${s.name}…`;
@@ -2179,6 +2490,10 @@
           treatHighRatingsAsLoved: Boolean(doc.getElementById('umig-plex-love')?.checked),
           files: hState.uploadedFiles.map((f) => ({ name: f.name, contentBase64: f.contentBase64 })),
         };
+        if (hState.pathPrefixFrom) {
+          payload.pathPrefixFrom = hState.pathPrefixFrom;
+          payload.pathPrefixTo = hState.pathPrefixTo || '';
+        }
         const res = await api('/api/admin/migration/universal/inspect', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -2198,6 +2513,8 @@
       } finally {
         if (btn) btn.disabled = false;
         if (walReinspectBtn) walReinspectBtn.disabled = false;
+        if (filesRecheckBtn) filesRecheckBtn.disabled = false;
+        if (filesRemapBtn) filesRemapBtn.disabled = false;
         if (runBtn) runBtn.disabled = false;
         if (statusEl) statusEl.textContent = '';
         if (step3StatusEl) step3StatusEl.textContent = prevStep3Status;
@@ -2306,11 +2623,17 @@
       const modeBtn = ev.target.closest('[data-umig-mode]');
       if (modeBtn) {
         hState.inputMode = modeBtn.dataset.umigMode;
+        hState.pathPrefixFrom = '';
+        hState.pathPrefixTo = '';
+        hState.lastMusicFilesStatus = null;
         renderStep2();
         return;
       }
       const fillDb = ev.target.closest('[data-fill-db]');
       if (fillDb) {
+        hState.pathPrefixFrom = '';
+        hState.pathPrefixTo = '';
+        hState.lastMusicFilesStatus = null;
         const inp = doc.getElementById('umig-db-path');
         if (inp) inp.value = fillDb.dataset.fillDb;
         return;
@@ -2318,6 +2641,9 @@
       const rmFile = ev.target.closest('[data-rm-file]');
       if (rmFile) {
         hState.uploadedFiles.splice(Number(rmFile.dataset.rmFile), 1);
+        hState.pathPrefixFrom = '';
+        hState.pathPrefixTo = '';
+        hState.lastMusicFilesStatus = null;
         renderFileChips();
         return;
       }
@@ -2338,10 +2664,24 @@
         setHubError('');
         hState.preview = null;
         hState.hadWalWarning = false;
+        hState.pathPrefixFrom = '';
+        hState.pathPrefixTo = '';
+        hState.lastMusicFilesStatus = null;
         setHubStep(2);
         return;
       }
       if (ev.target.closest('#umig-wal-reinspect-btn')) {
+        runUniversalInspect();
+        return;
+      }
+      if (ev.target.closest('#umig-files-recheck-btn')) {
+        runUniversalInspect();
+        return;
+      }
+      const applyRemapBtn = ev.target.closest('#umig-files-apply-remap-btn');
+      if (applyRemapBtn) {
+        hState.pathPrefixFrom = applyRemapBtn.getAttribute?.('data-prefix-from') ?? applyRemapBtn.dataset?.prefixFrom ?? '';
+        hState.pathPrefixTo = applyRemapBtn.getAttribute?.('data-prefix-to') ?? applyRemapBtn.dataset?.prefixTo ?? '';
         runUniversalInspect();
         return;
       }
@@ -2402,6 +2742,9 @@
     function updateMatchReviewCounts() {
       const p = hState.preview;
       if (!p || !step3El) return;
+      if (hState.selectedSource?.isServer && Number(p.librarySongCount) === 0 && p.musicFiles?.status === 'verified') {
+        return;
+      }
       const ms = p.matchSummary || {};
       const resolvedOverrides = Array.from(step3El.querySelectorAll('[data-umig-override]'))
         .filter((sel) => (sel.value || '').trim().length > 0).length;
@@ -2482,6 +2825,9 @@
       hState.uploadedFiles = [];
       hState.selectedSource = null;
       hState.hadWalWarning = false;
+      hState.pathPrefixFrom = '';
+      hState.pathPrefixTo = '';
+      hState.lastMusicFilesStatus = null;
       hState.handoffView = null;
       hState.handoffActiveMode = false;
       hState.handoffReady = false;
@@ -2505,12 +2851,17 @@
         }
         const data = await res.json();
         renderHybridStrip(data.hybrid);
-        toast(
-          data.upgraded > 0
-            ? `Upgraded ${data.upgraded} streaming ${data.upgraded === 1 ? 'track' : 'tracks'} to owned local files.`
-            : 'Checked library: all landed files are already up to date.',
-          { source: 'octo' },
-        );
+        const upgraded = Number(data.upgraded || 0);
+        const aliasesBound = Number(data.aliasesBound || 0);
+        let msg = 'Checked library: all landed files are already up to date.';
+        if (upgraded > 0 && aliasesBound > 0) {
+          msg = `Upgraded ${fmtNum(upgraded)} streaming ${upgraded === 1 ? 'track' : 'tracks'} to owned local files and bound ${fmtNum(aliasesBound)} migrated library ${aliasesBound === 1 ? 'item' : 'items'}.`;
+        } else if (upgraded > 0) {
+          msg = `Upgraded ${fmtNum(upgraded)} streaming ${upgraded === 1 ? 'track' : 'tracks'} to owned local files.`;
+        } else if (aliasesBound > 0) {
+          msg = `Bound ${fmtNum(aliasesBound)} migrated library ${aliasesBound === 1 ? 'item' : 'items'} to local files.`;
+        }
+        toast(msg, { source: 'octo' });
       } catch (err) {
         toast(err?.message || 'Could not reach Octo to check library.');
       } finally {
@@ -2541,6 +2892,7 @@
     buildPayload,
     classifyMigrationWarnings,
     readScanProgress,
+    renderMusicFilesPreflightMarkup,
     renderPauseServerHelpMarkup,
     summarizePreviewKpis,
     summarizeReportKpis,
