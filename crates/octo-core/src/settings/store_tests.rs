@@ -974,15 +974,18 @@ fn outside_music_binds_its_names_numbers_and_spelled_out_words() {
         ("3", OutsideMusic::StreamAndSave, false),
         ("Sideways", OutsideMusic::StreamAndSave, false),
     ];
-    for (value, expected, clean) in cases {
+    for (value, expected, readable) in cases {
         let store = SettingsStore::from_env(env(&[("Subsonic__OutsideMusic", value)]), None);
         let (settings, warnings) = AppSettings::bind(&store.tree());
         assert_eq!(settings.subsonic.outside_music, expected, "{value}");
-        assert_eq!(warnings.is_empty(), clean, "{value}: {warnings:?}");
+        assert!(
+            warnings.is_empty(),
+            "{value}: an unreadable env value falls to appsettings.json's: {warnings:?}"
+        );
         assert_eq!(
             OutsideMusic::from_setting(value),
-            clean.then_some(expected),
-            "{value}: the dashboard accepts exactly what a restart reads"
+            readable.then_some(expected),
+            "{value}: the dashboard saves exactly what a restart reads"
         );
     }
     let store = SettingsStore::from_env(env(&[("Subsonic__ExplicitFilter", "clean-only")]), None);
