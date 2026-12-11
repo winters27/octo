@@ -1559,7 +1559,7 @@ test('OctoWash highp pixel-locked grain, initial muted prefs, clearNowPlayingLig
   assert.match(Wash.FRAGMENT_SHADER_SRC, /#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif/);
   assert.match(Wash.FRAGMENT_SHADER_SRC, /vec3 hash32\(vec2 p\)/);
   assert.match(Wash.FRAGMENT_SHADER_SRC, /h\.y < 0\.62/);
-  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v3';/);
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v4';/);
 
   assert.match(playerCss, /\.ambient-wash\.is-ready\s*\{\s*opacity:\s*1;\s*\}/);
   assert.match(playerCss, /html\[data-theme="oled"\]\s+\.ambient-wash\.is-ready\s*\{\s*opacity:\s*0\.92;\s*\}/);
@@ -2084,7 +2084,7 @@ test('Add-to-library controls wire all 4 UI surfaces, polling lifecycle, and Pho
   assert.match(indexHtml, /<symbol id="pi-alert" viewBox="0 0 256 256">/);
   assert.match(indexHtml, /<symbol id="pi-playlist-add" viewBox="0 0 256 256">/);
   assert.match(indexHtml, /id="imm-add-pl"[\s\S]*?<use href="#pi-playlist-add"\/>/);
-  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v3';/);
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v4';/);
 
   assert.match(appSrc, /const MAX_ACQ_ENTRIES = 500;/);
   assert.match(appSrc, /const ACQ_POLL_MS = 2000;/);
@@ -3026,4 +3026,54 @@ test('Album acquisition scoping, partial-album eviction, missing album guard, an
   assert.equal(modalBody.onclick, null);
   modalBody.clickTarget('#sp-toggle-rg');
   assert.equal(prefsSetCalls.length, 2);
+});
+
+test('OctoWash selects vibrant bottom-quadrant accents, keeps monochrome covers neutral, and wires flowing album-reactive grain', () => {
+  assert.match(Wash.FRAGMENT_SHADER_SRC, /float smoothDust\(vec2 p\)/);
+  assert.match(Wash.FRAGMENT_SHADER_SRC, /float grainFlow =/);
+  assert.match(Wash.FRAGMENT_SHADER_SRC, /vec3 albumGrainHue =/);
+  assert.match(Wash.FRAGMENT_SHADER_SRC, /vec2 driftPos = gl_FragCoord\.xy \* 0\.42 - tanDir \* \(t \* 24\.0\);/);
+
+  const bottomVibrant = new Uint8ClampedArray(24 * 24 * 4);
+  for (let y = 0; y < 24; y += 1) {
+    for (let x = 0; x < 24; x += 1) {
+      const idx = (y * 24 + x) * 4;
+      if (y < 12) {
+        bottomVibrant[idx] = 24;
+        bottomVibrant[idx + 1] = 24;
+        bottomVibrant[idx + 2] = 26;
+      } else if (x < 12) {
+        bottomVibrant[idx] = 215;
+        bottomVibrant[idx + 1] = 28;
+        bottomVibrant[idx + 2] = 48;
+      } else {
+        bottomVibrant[idx] = 240;
+        bottomVibrant[idx + 1] = 138;
+        bottomVibrant[idx + 2] = 42;
+      }
+      bottomVibrant[idx + 3] = 255;
+    }
+  }
+  const bottomPal = Wash.paletteFromPixels(bottomVibrant, 24, 24);
+  const [accent0, accent1] = Wash.selectAccentPair(bottomPal);
+  assert.ok(accent0[0] > 0.85 && accent0[0] - Math.min(accent0[1], accent0[2]) > 0.55);
+  assert.ok(accent1[0] > 0.85 && accent1[0] - Math.min(accent1[1], accent1[2]) > 0.55);
+  assert.ok(Math.hypot(accent1[0] - accent0[0], accent1[1] - accent0[1], accent1[2] - accent0[2]) > 0.25);
+
+  const directPair = Wash.selectAccentPair([
+    [0.09, 0.09, 0.10],
+    [0.12, 0.12, 0.13],
+    [0.15, 0.82, 0.96],
+    [0.74, 0.36, 0.96],
+  ]);
+  assert.deepEqual([...directPair[0]], [0.15, 0.82, 0.96]);
+  assert.deepEqual([...directPair[1]], [0.74, 0.36, 0.96]);
+
+  const monoPal = Wash.paletteFromPixels(flatCover(128, 130, 129), 24, 24);
+  for (const sw of monoPal) {
+    assert.deepEqual([...sw], [0.76, 0.78, 0.82]);
+  }
+  const monoPair = Wash.selectAccentPair(monoPal);
+  assert.deepEqual([...monoPair[0]], [0.76, 0.78, 0.82]);
+  assert.deepEqual([...monoPair[1]], [0.76, 0.78, 0.82]);
 });

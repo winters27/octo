@@ -2,7 +2,7 @@
   'use strict';
 
   const TWO_PI = Math.PI * 2;
-  const TIME_WRAP = 40 * Math.PI;
+  const TIME_WRAP = 200 * Math.PI;
   const DEFAULT_WIDTH = 960;
   const DEFAULT_HEIGHT = 540;
   const MIN_WIDTH = 320;
@@ -31,22 +31,22 @@
     dark: Object.freeze({
       base: [9 / 255, 9 / 255, 11 / 255],
       peak: 0.29,
-      chroma: 0.27,
-      grain: 0.070,
+      chroma: 0.34,
+      grain: 0.090,
       isLight: 0.0,
     }),
     oled: Object.freeze({
       base: [0, 0, 0],
       peak: 0.22,
-      chroma: 0.21,
-      grain: 0.060,
+      chroma: 0.28,
+      grain: 0.078,
       isLight: 0.0,
     }),
     daylight: Object.freeze({
       base: [239 / 255, 238 / 255, 234 / 255],
       peak: 0.16,
-      chroma: 0.18,
-      grain: 0.038,
+      chroma: 0.24,
+      grain: 0.048,
       isLight: 1.0,
     }),
   });
@@ -88,6 +88,17 @@
     '}',
     'float safePow(float x, float p) {',
     '  return x > 0.00001 ? pow(x, p) : 0.0;',
+    '}',
+    'float smoothDust(vec2 p) {',
+    '  vec2 i = floor(p);',
+    '  vec2 f = fract(p);',
+    '  vec2 w = f * f * (3.0 - 2.0 * f);',
+    '  float a = hash32(i).x;',
+    '  float b = hash32(i + vec2(1.0, 0.0)).x;',
+    '  float c = hash32(i + vec2(0.0, 1.0)).x;',
+    '  float d = hash32(i + vec2(1.0, 1.0)).x;',
+    '  float v = mix(mix(a, b, w.x), mix(c, d, w.x), w.y);',
+    '  return safePow(smoothstep(0.60, 0.95, v), 1.65);',
     '}',
     'float curveY(float x, float t) {',
     '  float cx = clamp(x, 0.0, 1.0);',
@@ -134,10 +145,11 @@
     '  vec3 warmHue = mix(vec3(1.0, 0.769, 0.420), vec3(0.910, 0.722, 0.604), smoothstep(0.15, 0.85, x));',
     '  vec3 pal0 = mix(uColorA0, uColorB0, uFade);',
     '  vec3 pal1 = mix(uColorA1, uColorB1, uFade);',
-    '  float coverMix = mix(uCoverMixA, uCoverMixB, uFade) * 0.28;',
+    '  float coverAmt = mix(uCoverMixA, uCoverMixB, uFade);',
+    '  float coverMix = coverAmt * 0.56;',
     '  vec3 coolCol = mix(iceHue, pal0, coverMix);',
     '  vec3 warmCol = mix(warmHue, pal1, coverMix);',
-    '  vec3 coreCol = vec3(0.93, 0.945, 0.97);',
+    '  vec3 coreCol = mix(vec3(0.93, 0.945, 0.97), mix(vec3(0.95, 0.955, 0.97), mix(pal0, pal1, 0.5), 0.32), coverAmt * 0.55);',
     '  vec3 penumbra = (coolCol * coolBand * 1.05 + warmCol * warmBand * 0.82) * uChroma;',
     '  float lightMask = safePow(smoothstep(0.02, 0.72, lightField), 1.35);',
     '  vec3 h = hash32(floor(gl_FragCoord.xy));',
@@ -145,7 +157,21 @@
     '  float speckHit = step(h.x, speckProb);',
     '  float polarity = h.y < 0.62 ? 1.0 : -0.78;',
     '  float speckStrength = (0.34 + 0.66 * h.z) * speckHit;',
-    '  float grainVal = polarity * speckStrength * lightMask * uGrain;',
+    '  float flowCurrentA = 0.5 + 0.5 * sin(x * 5.8 - t * 3.0 + 1.1 * sin(d * 10.0 + x * 2.2 - t * 1.4));',
+    '  float flowCurrentB = 0.5 + 0.5 * sin(x * 11.4 + d * 18.0 - t * 4.2 + h.z * 6.28318);',
+    '  float grainFlow = mix(0.60, 1.38, flowCurrentA * 0.56 + flowCurrentB * 0.44);',
+    '  float huePos = clamp(x * 0.72 + (h.z - 0.5) * 0.44 + 0.14 * sin(x * 4.0 - t * 1.5 + d * 9.0), 0.0, 1.0);',
+    '  vec3 albumGrainHue = mix(pal0, pal1, huePos);',
+    '  vec3 posGrainTint = mix(vec3(0.95, 0.96, 0.98), clamp(albumGrainHue * 1.24 + vec3(0.14), 0.0, 1.0), coverAmt * 0.88);',
+    '  vec3 negGrainTint = mix(vec3(0.90, 0.91, 0.94), albumGrainHue * 0.65 + vec3(0.35), coverAmt * 0.25);',
+    '  vec3 grainRgb = polarity > 0.0',
+    '    ? posGrainTint * (speckStrength * lightMask * uGrain * grainFlow * 1.15)',
+    '    : -negGrainTint * (0.72 * speckStrength * lightMask * uGrain);',
+    '  vec2 tanDir = vec2(1.0, sl) * invNorm;',
+    '  vec2 driftPos = gl_FragCoord.xy * 0.42 - tanDir * (t * 24.0);',
+    '  float driftSpark = smoothDust(driftPos);',
+    '  vec3 dustTint = mix(vec3(0.92, 0.94, 0.98), clamp(albumGrainHue * 1.32 + vec3(0.10), 0.0, 1.0), coverAmt * 0.92);',
+    '  vec3 dustRgb = dustTint * (driftSpark * lightMask * uGrain * (0.45 + 0.75 * coverAmt));',
     '  vec3 col;',
     '  if (uIsLight > 0.5) {',
     '    vec3 slateVeil = vec3(0.68, 0.73, 0.77);',
@@ -153,10 +179,10 @@
     '    col = mix(uBase, tintedVeil, lightField * uPeak);',
     '    col += vec3(tightRidge * envX * 0.045);',
     '    col += (penumbra - vec3(0.5) * (coolBand + warmBand) * uChroma * 0.35) * 0.14;',
-    '    col += vec3(grainVal * 0.65);',
+    '    col += grainRgb * 0.52 + dustRgb * 0.35;',
     '  } else {',
     '    vec3 sheet = coreCol * (lightField * uPeak) + penumbra * (uPeak * 1.45);',
-    '    col = uBase + sheet + vec3(grainVal);',
+    '    col = uBase + sheet + grainRgb + dustRgb;',
     '  }',
     '  gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);',
     '}',
@@ -202,16 +228,55 @@
     const mx = Math.max(r, g, b);
     const mn = Math.min(r, g, b);
     const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-    if (mx - mn < 0.03 && lum < 0.06) return fallback.slice();
+    if (mx - mn < 0.035) {
+      if (lum < 0.06) return fallback.slice();
+      return [0.76, 0.78, 0.82];
+    }
     const avg = (r + g + b) / 3;
-    const satBoost = 1.18;
-    const sr = avg + (r - avg) * satBoost;
-    const sg = avg + (g - avg) * satBoost;
-    const sb = avg + (b - avg) * satBoost;
+    const satBoost = 1.30;
+    const sr = Math.max(0, avg + (r - avg) * satBoost);
+    const sg = Math.max(0, avg + (g - avg) * satBoost);
+    const sb = Math.max(0, avg + (b - avg) * satBoost);
     const curLum = Math.max(0.001, 0.299 * sr + 0.587 * sg + 0.114 * sb);
-    const targetLum = Math.min(0.76, Math.max(0.32, curLum));
+    const targetLum = Math.min(0.82, Math.max(0.44, curLum));
     const gain = targetLum / curLum;
     return [clamp01(sr * gain), clamp01(sg * gain), clamp01(sb * gain)];
+  }
+
+  function swatchChroma(c) {
+    if (!Array.isArray(c) || c.length < 3) return 0;
+    return Math.max(c[0], c[1], c[2]) - Math.min(c[0], c[1], c[2]);
+  }
+
+  function selectAccentPair(palette) {
+    const list = Array.isArray(palette) && palette.length
+      ? palette.filter(c => Array.isArray(c) && c.length >= 3)
+      : [];
+    if (!list.length) return [IDLE_PALETTE[0], IDLE_PALETTE[1]];
+    if (list.length === 1) return [list[0], list[0]];
+    const chromas = list.map(swatchChroma);
+    let firstIdx = 0;
+    let firstChroma = -1;
+    for (let i = 0; i < list.length; i += 1) {
+      if (chromas[i] > firstChroma) {
+        firstChroma = chromas[i];
+        firstIdx = i;
+      }
+    }
+    const first = list[firstIdx];
+    let secondIdx = firstIdx === 0 ? 1 : 0;
+    let bestScore = -1;
+    for (let i = 0; i < list.length; i += 1) {
+      if (i === firstIdx) continue;
+      const c = list[i];
+      const dist = Math.hypot(c[0] - first[0], c[1] - first[1], c[2] - first[2]);
+      const score = chromas[i] * (0.45 + dist);
+      if (score > bestScore) {
+        bestScore = score;
+        secondIdx = i;
+      }
+    }
+    return [first, list[secondIdx]];
   }
 
   function paletteFromPixels(data, width = 24, height = 24) {
@@ -248,7 +313,7 @@
     for (const q of buckets) totalW += q.w;
     if (totalW <= 0) return IDLE_PALETTE.map(c => c.slice());
     return buckets.map((q, i) => {
-      if (q.w <= 0) return IDLE_PALETTE[i].slice();
+      if (q.w <= 0) return [0.76, 0.78, 0.82];
       return shapeSwatch(q.r / q.w, q.g / q.w, q.b / q.w, IDLE_PALETTE[i]);
     });
   }
@@ -279,9 +344,9 @@
       return 1 + 0.055 * Math.sin(state.breathPhase);
     }
 
-    function step(dtSec, speed = 0.025) {
+    function step(dtSec, speed = 0.038) {
       const clampedDt = Math.min(0.12, Math.max(0.004, Number(dtSec) || 0.016));
-      const rate = Math.max(0.005, Number(speed) || 0.025);
+      const rate = Math.max(0.005, Number(speed) || 0.038);
       state.time = (state.time + clampedDt * rate) % TIME_WRAP;
       state.breathPhase = (state.breathPhase + clampedDt * rate * 0.42) % TWO_PI;
       return state;
@@ -471,10 +536,8 @@
       gl.uniform1f(uniforms.uIsLight, cfg.isLight);
       gl.uniform3f(uniforms.uBase, cfg.base[0], cfg.base[1], cfg.base[2]);
 
-      const a0 = colorsA[0] || IDLE_PALETTE[0];
-      const a1 = colorsA[1] || colorsA[2] || IDLE_PALETTE[1];
-      const b0 = colorsB[0] || IDLE_PALETTE[0];
-      const b1 = colorsB[1] || colorsB[2] || IDLE_PALETTE[1];
+      const [a0, a1] = selectAccentPair(colorsA);
+      const [b0, b1] = selectAccentPair(colorsB);
       gl.uniform3f(uniforms.uColorA[0], a0[0], a0[1], a0[2]);
       gl.uniform3f(uniforms.uColorA[1], a1[0], a1[1], a1[2]);
       gl.uniform3f(uniforms.uColorB[0], b0[0], b0[1], b0[2]);
@@ -505,7 +568,7 @@
       if (!lastFrameMs || ts - lastFrameMs >= minIntervalMs) {
         const dtSec = lastFrameMs ? (ts - lastFrameMs) / 1000 : 1 / loopFps;
         lastFrameMs = ts;
-        if (playing) motion.step(dtSec, 0.025);
+        if (playing) motion.step(dtSec, 0.038);
         drawFrame(ts);
       }
       if (activeLoopFps() > 0 && gWin && typeof gWin.requestAnimationFrame === 'function') {
@@ -761,6 +824,7 @@
     computeCanvasSize,
     parseRgbTriplet,
     paletteFromPixels,
+    selectAccentPair,
     computeTargetFps,
     createWashMotion,
     createWashController,
