@@ -5,15 +5,24 @@
 //! degrades to "no opinion" when it is, latching the fact after one warning.
 
 pub mod audio_fingerprinter;
+pub mod integrity;
 pub mod loudness_meter;
 pub mod spectrum_analyzer;
+pub mod vocal_detector;
 
+pub(crate) mod dsp;
 pub(crate) mod net_format;
 mod tool;
 
 pub use audio_fingerprinter::{AudioFingerprinter, FingerprintOutcome, FingerprintResult, RawFingerprint};
+pub use integrity::{AudioIntegrity, IntegrityVerdict};
 pub use loudness_meter::{ILoudnessMeter, Loudness, LoudnessMeter, ReplayGainTags};
 pub use spectrum_analyzer::{SpectrumAnalyzer, SpectrumReport, SpectrumVerdict};
+pub use vocal_detector::{
+    BASS_NORM_TOLERANCE_DB, VOCAL_ABSENT_MAX, VOCAL_DROP_MIN, VOCAL_GAIN_MIN, VOCAL_MOD_DROP_RATIO,
+    VOCAL_PRESENT_MIN, VOCAL_STRONG_MIN, VocalDetector, VocalDropComparison, VocalProfile, VocalVerdict,
+    VocalWindow, WindowSource, analyze_stereo_pcm_windows, detect_vocal_drop, select_windows, verify_vocals,
+};
 
 #[cfg(test)]
 pub(crate) mod test_support {

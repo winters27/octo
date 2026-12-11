@@ -8,6 +8,8 @@ use std::time::Duration;
 use lofty::file::AudioFile;
 use tracing::{debug, warn};
 
+use super::dsp;
+pub(crate) use super::dsp::{blackman_harris, fft};
 use super::net_format;
 use super::tool;
 
@@ -294,13 +296,16 @@ impl SpectrumAnalyzer {
             }
         };
 
-        let run = match tool::collect(&mut child, true).await {
-            Ok(run) => run,
-            Err(error) => {
-                tool::kill(&mut child).await;
-                return Err(DecodeError::Io(error));
-            }
-        };
+        let run =
+            match tool::collect_capped(&mut child, stdout_cap_bytes(sample_rate), tool::MAX_STDERR_BYTES)
+                .await
+            {
+                Ok(run) => run,
+                Err(error) => {
+                    tool::kill(&mut child).await;
+                    return Err(DecodeError::Io(error));
+                }
+            };
 
         if run.exit_code != 0 || run.stdout.len() < 4 {
             debug!(
@@ -312,13 +317,7 @@ impl SpectrumAnalyzer {
             return Ok(None);
         }
 
-        let samples = run
-            .stdout
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|bytes| f32::from_le_bytes(*bytes))
-            .collect();
+        let samples = dsp::decode_f32le(&run.stdout);
         Ok(Some(samples))
     }
 }
@@ -516,64 +515,34 @@ pub(crate) fn estimate_for(cutoff_hz: f64) -> &'static str {
     }
 }
 
-/// The 4-term Blackman-Harris window. Its side lobes sit about 92 dB down, so the loud
-/// midrange does not leak into the empty band above a cutoff and fill in the cliff.
-pub(crate) fn blackman_harris(size: usize) -> Vec<f64> {
-    (0..size)
-        .map(|i| {
-            let x = 2.0 * std::f64::consts::PI * i as f64 / (size as f64 - 1.0);
-            0.35875 - 0.48829 * x.cos() + 0.14128 * (2.0 * x).cos() - 0.01168 * (3.0 * x).cos()
-        })
-        .collect()
-}
-
-/// In-place iterative radix-2 FFT. The length must be a power of two; anything else panics.
-pub(crate) fn fft(re: &mut [f64], im: &mut [f64]) {
-    let n = re.len();
-    assert!(n != 0 && n.is_power_of_two(), "the length must be a power of two");
-
-    // Bit-reversal permutation.
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-
-    let mut length = 2;
-    while length <= n {
-        let angle = -2.0 * std::f64::consts::PI / length as f64;
-        let step_re = angle.cos();
-        let step_im = angle.sin();
-        let mut i = 0;
-        while i < n {
-            let (mut w_re, mut w_im) = (1f64, 0f64);
-            for k in 0..length / 2 {
-                let a = i + k;
-                let b = a + length / 2;
-                let t_re = re[b] * w_re - im[b] * w_im;
-                let t_im = re[b] * w_im + im[b] * w_re;
-                re[b] = re[a] - t_re;
-                im[b] = im[a] - t_im;
-                re[a] += t_re;
-                im[a] += t_im;
-                let next = w_re * step_re - w_im * step_im;
-                w_im = w_re * step_im + w_im * step_re;
-                w_re = next;
-            }
-            i += length;
-        }
-        length <<= 1;
-    }
+pub(crate) fn stdout_cap_bytes(sample_rate: i32) -> usize {
+    let rate = sample_rate.max(0) as usize;
+    rate.saturating_mul(6)
+        .saturating_mul(4)
+        .saturating_add(65_536)
+        .min(16 * 1024 * 1024)
 }
 
 #[cfg(test)]
 #[path = "spectrum_analyzer_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod cap_tests {
+    use super::stdout_cap_bytes;
+
+    #[test]
+    fn hi_res_cap_16mib() {
+        let cap_352 = stdout_cap_bytes(352_800);
+        let cap_384 = stdout_cap_bytes(384_000);
+        let cap_768 = stdout_cap_bytes(768_000);
+        assert_eq!(cap_352, 352_800 * 6 * 4 + 65_536);
+        assert_eq!(cap_384, 384_000 * 6 * 4 + 65_536);
+        assert!(cap_352 > 8 * 1024 * 1024);
+        assert!(cap_384 > 8 * 1024 * 1024);
+        assert!(cap_384 <= 16 * 1024 * 1024);
+        assert_eq!(cap_768, 16 * 1024 * 1024);
+        assert_eq!(stdout_cap_bytes(44_100), 44_100 * 6 * 4 + 65_536);
+        assert_eq!(stdout_cap_bytes(-1), 65_536);
+    }
+}
