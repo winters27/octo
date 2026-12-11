@@ -346,6 +346,12 @@ const CONFIG_SOURCE_KEYS: &[&str] = &[
     "Backup:SnapshotEnabled",
     "Backup:SnapshotIntervalHours",
     "Backup:KeepSnapshots",
+    "RadioSources:OpenMusicGraph",
+    "RadioSources:OpenMusicGraphWeight",
+    "RadioSources:OpenMusicGraphSchedule",
+    "RadioSources:OpenMusicGraphQuietStart",
+    "RadioSources:OpenMusicGraphQuietEnd",
+    "RadioSources:OpenMusicGraphUrl",
 ];
 
 /// Whether a config-sources key names a secret: a password, an API key, a secret, a token

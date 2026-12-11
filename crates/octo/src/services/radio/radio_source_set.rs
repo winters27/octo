@@ -9,7 +9,9 @@ use chrono::{DateTime, TimeDelta, Utc};
 use indexmap::IndexMap;
 use octo_core::json::datetime;
 use octo_core::radio::radio_blend::{RadioWeights, SOUNDS_ALIKE_WHEN_UNKNOWN};
-use octo_core::radio::radio_provider::{LAST_FM, LIBRARY, LISTEN_BRAINZ, SOUNDS_ALIKE, YOU_TUBE_MUSIC};
+use octo_core::radio::radio_provider::{
+    LAST_FM, LIBRARY, LISTEN_BRAINZ, OPEN_MUSIC_GRAPH, SOUNDS_ALIKE, YOU_TUBE_MUSIC,
+};
 use octo_core::radio::{RadioAnswer, RadioSeed};
 use octo_core::settings::{RadioSourceSettings, SettingsStore};
 use parking_lot::Mutex;
@@ -122,6 +124,13 @@ impl RadioSourceSet {
                 weigh(
                     LISTEN_BRAINZ,
                     RadioSourceSettings::effective_weight(current.listen_brainz_weight),
+                ),
+            ),
+            (
+                OPEN_MUSIC_GRAPH.to_string(),
+                weigh(
+                    OPEN_MUSIC_GRAPH,
+                    RadioSourceSettings::effective_weight(current.open_music_graph_weight),
                 ),
             ),
             (SOUNDS_ALIKE.to_string(), weigh(SOUNDS_ALIKE, sound)),
@@ -364,6 +373,7 @@ mod tests {
         assert_eq!(weights[YOU_TUBE_MUSIC], 1.0);
         assert_eq!(weights[LAST_FM], 0.9);
         assert_eq!(weights[LISTEN_BRAINZ], 0.7);
+        assert_eq!(weights[OPEN_MUSIC_GRAPH], 1.0);
         assert_eq!(weights[SOUNDS_ALIKE], 0.4);
         assert_eq!(weights[LIBRARY], 1.0);
     }

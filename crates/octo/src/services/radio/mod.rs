@@ -4,6 +4,8 @@
 
 pub mod last_fm_radio_source;
 pub mod listen_brainz_radio_source;
+pub mod open_music_graph_radio_source;
+pub mod open_music_graph_store;
 pub mod radio_outcome_store;
 pub mod radio_source;
 pub mod radio_source_set;
@@ -13,6 +15,12 @@ pub mod you_tube_music_radio_source;
 
 pub use last_fm_radio_source::LastFmRadioSource;
 pub use listen_brainz_radio_source::ListenBrainzRadioSource;
+pub use open_music_graph_radio_source::{
+    OpenMusicGraphRadioSource, OpenMusicGraphUpdater, build_graph_http_client,
+};
+pub use open_music_graph_store::{
+    GraphDeltaPayload, GraphTrackHit, OpenMusicGraphStatus, OpenMusicGraphStore,
+};
 pub use radio_outcome_store::{OutcomeCounts, OutcomeState, ProviderOutcome, RadioOutcomeStore};
 pub use radio_source::IRadioSource;
 pub use radio_source_set::RadioSourceSet;

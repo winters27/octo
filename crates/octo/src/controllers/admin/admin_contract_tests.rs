@@ -1356,7 +1356,7 @@ async fn config_sources_masks_secrets_and_lists_lists_as_empty() {
     // Subsonic:FolderStructure: Subsonic:FolderTemplate, :FolderTemplateSingles and
     // :FolderTemplateCompilations, Subsonic:DownloadOnPlayAfterSeconds beside
     // Subsonic:DownloadOnPlay, and Subsonic:YouTubeDownloadFormat beside Subsonic:DownloadSource.
-    assert_eq!(rows.len(), 231);
+    assert_eq!(rows.len(), 237);
     assert!(!rows.iter().any(|r| {
         r["Key"]
             .as_str()
@@ -1381,6 +1381,12 @@ async fn config_sources_masks_secrets_and_lists_lists_as_empty() {
         "Backup:SnapshotEnabled",
         "Backup:SnapshotIntervalHours",
         "Backup:KeepSnapshots",
+        "RadioSources:OpenMusicGraph",
+        "RadioSources:OpenMusicGraphWeight",
+        "RadioSources:OpenMusicGraphSchedule",
+        "RadioSources:OpenMusicGraphQuietStart",
+        "RadioSources:OpenMusicGraphQuietEnd",
+        "RadioSources:OpenMusicGraphUrl",
     ] {
         assert_eq!(row(key)["IsSecret"], false, "{key}");
     }

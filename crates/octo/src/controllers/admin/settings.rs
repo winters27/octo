@@ -16,8 +16,8 @@ use octo_core::json::dom::Node;
 use octo_core::settings::{
     AnimatedArtMode, BackupSettings, FamilySettings, FolderStructure, GateSettings, GenreMatchMode,
     JsonObject, LastFmUserSession, LibraryAction, LibraryActionSettings, ListeningSettings, LyricsSaveTo,
-    OwnLibrarySettings, PrefetchScope, PrefetchSettings, ServerMode, SettingsWriteError, SpotiflacSettings,
-    SubsonicSettings,
+    OwnLibrarySettings, PrefetchScope, PrefetchSettings, RadioSourceSettings, ServerMode,
+    SettingsWriteError, SpotiflacSettings, SubsonicSettings,
 };
 use std::collections::HashSet;
 use tracing::{error, info, warn};
@@ -358,6 +358,25 @@ pub fn effective_document(state: &AppState, raw_config: bool) -> JsonObject {
             ("ListenBrainzWeight", n_num(radio.listen_brainz_weight)),
             ("SoundsAlikeWeight", n_num(radio.sounds_alike_weight)),
             ("LearnFromListening", Node::Bool(radio.learn_from_listening)),
+            ("OpenMusicGraph", Node::Bool(radio.open_music_graph)),
+            ("OpenMusicGraphWeight", n_num(radio.open_music_graph_weight)),
+            (
+                "OpenMusicGraphSchedule",
+                n_str(radio.effective_open_music_graph_schedule()),
+            ),
+            (
+                "OpenMusicGraphQuietStart",
+                n_num(RadioSourceSettings::effective_quiet_hour(
+                    radio.open_music_graph_quiet_start,
+                )),
+            ),
+            (
+                "OpenMusicGraphQuietEnd",
+                n_num(RadioSourceSettings::effective_quiet_hour(
+                    radio.open_music_graph_quiet_end,
+                )),
+            ),
+            ("OpenMusicGraphUrl", n_str(&radio.open_music_graph_url)),
         ]),
     );
     let discovery_stations = if raw_config {
@@ -1280,6 +1299,82 @@ pub fn validate_backup(patch: &JsonObject) -> Result<Option<String>, AppError> {
     Ok(None)
 }
 
+pub fn validate_radio_sources(patch: &JsonObject) -> Result<Option<String>, AppError> {
+    if let Some(key) = key_of(patch, "OpenMusicGraphWeight")
+        && let Some(node) = patch.get(&key)
+        && !matches!(node, Node::Null)
+    {
+        let valid = match node {
+            Node::Number(text) => text
+                .parse::<f64>()
+                .ok()
+                .is_some_and(|w| w.is_finite() && (0.0..=3.0).contains(&w)),
+            _ => false,
+        };
+        if !valid {
+            return Ok(Some(
+                "Octo Music Graph weight must be a number from 0 to 3.".to_string(),
+            ));
+        }
+    }
+    if let Some(key) = key_of(patch, "OpenMusicGraphSchedule")
+        && let Some(node) = patch.get(&key)
+        && !matches!(node, Node::Null)
+    {
+        let valid = match node {
+            Node::String(schedule) => {
+                let trimmed = schedule.trim();
+                ["off", "daily", "weekly", "monthly"]
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(trimmed))
+            }
+            _ => false,
+        };
+        if !valid {
+            return Ok(Some(
+                "Automatic update schedule must be off, daily, weekly, or monthly.".to_string(),
+            ));
+        }
+    }
+    for (name, label) in [
+        ("OpenMusicGraphQuietStart", "Quiet hours start"),
+        ("OpenMusicGraphQuietEnd", "Quiet hours end"),
+    ] {
+        if let Some(key) = key_of(patch, name)
+            && let Some(node) = patch.get(&key)
+            && !matches!(node, Node::Null)
+        {
+            let valid = match node {
+                Node::Number(text) => text
+                    .parse::<i32>()
+                    .ok()
+                    .is_some_and(|hour| (0..=23).contains(&hour)),
+                _ => false,
+            };
+            if !valid {
+                return Ok(Some(format!("{label} must be from 0 to 23.")));
+            }
+        }
+    }
+    if let Some(key) = key_of(patch, "OpenMusicGraphUrl")
+        && let Some(node) = patch.get(&key)
+        && !matches!(node, Node::Null)
+    {
+        let Node::String(raw_url) = node else {
+            return Ok(Some(
+                "Catalog update address must be blank or a valid web address.".to_string(),
+            ));
+        };
+        if !is_blank(raw_url)
+            && let Err(message) =
+                crate::services::radio::open_music_graph_radio_source::validate_graph_url(raw_url)
+        {
+            return Ok(Some(message));
+        }
+    }
+    Ok(None)
+}
+
 /// A path with its `.` and `..` parts worked out, without reading the disk.
 fn lexical(path: &std::path::Path) -> std::path::PathBuf {
     let mut out = std::path::PathBuf::new();
@@ -1430,6 +1525,11 @@ pub async fn save_settings(
     }
     if let Some(backup_patch) = child(&patch, "Backup")
         && let Some(message) = validate_backup(backup_patch)?
+    {
+        return Ok(error_json(StatusCode::BAD_REQUEST, &message));
+    }
+    if let Some(radio_patch) = child(&patch, "RadioSources")
+        && let Some(message) = validate_radio_sources(radio_patch)?
     {
         return Ok(error_json(StatusCode::BAD_REQUEST, &message));
     }
@@ -1797,6 +1897,139 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn validate_radio_sources_checks_open_music_graph_schedule_quiet_hours_weight_and_url() {
+        assert_eq!(
+            validate_radio_sources(&obj(
+                r#"{"OpenMusicGraphWeight":1.5,"OpenMusicGraphSchedule":"weekly","OpenMusicGraphQuietStart":0,"OpenMusicGraphQuietEnd":23,"OpenMusicGraphUrl":"https://graph.example.org/v1.octograph"}"#
+            ))
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_radio_sources(&obj(
+                r#"{"OpenMusicGraphWeight":0,"OpenMusicGraphSchedule":"OFF","OpenMusicGraphUrl":""}"#
+            ))
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_radio_sources(&obj(
+                r#"{"OpenMusicGraphWeight":3.0,"OpenMusicGraphUrl":null}"#
+            ))
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_radio_sources(&obj(r#"{"OpenMusicGraphWeight":null}"#)).unwrap(),
+            None
+        );
+
+        for bad_weight in [
+            r#"{"OpenMusicGraphWeight":-0.1}"#,
+            r#"{"OpenMusicGraphWeight":3.1}"#,
+            r#"{"OpenMusicGraphWeight":"1.5"}"#,
+            r#"{"OpenMusicGraphWeight":true}"#,
+            r#"{"OpenMusicGraphWeight":1e500}"#,
+        ] {
+            assert_eq!(
+                validate_radio_sources(&obj(bad_weight)).unwrap().as_deref(),
+                Some("Octo Music Graph weight must be a number from 0 to 3."),
+                "{bad_weight}"
+            );
+        }
+
+        assert_eq!(
+            validate_radio_sources(&obj(r#"{"OpenMusicGraphSchedule":"hourly"}"#))
+                .unwrap()
+                .as_deref(),
+            Some("Automatic update schedule must be off, daily, weekly, or monthly.")
+        );
+        assert_eq!(
+            validate_radio_sources(&obj(r#"{"OpenMusicGraphQuietStart":-1}"#))
+                .unwrap()
+                .as_deref(),
+            Some("Quiet hours start must be from 0 to 23.")
+        );
+        assert_eq!(
+            validate_radio_sources(&obj(r#"{"OpenMusicGraphQuietEnd":24}"#))
+                .unwrap()
+                .as_deref(),
+            Some("Quiet hours end must be from 0 to 23.")
+        );
+
+        for bad_url in [
+            r#"{"OpenMusicGraphUrl":"ftp://example.org/graph.octograph"}"#,
+            r#"{"OpenMusicGraphUrl":"file:///etc/passwd"}"#,
+            r#"{"OpenMusicGraphUrl":"not-a-url"}"#,
+            r#"{"OpenMusicGraphUrl":"http://169.254.169.254/latest/meta-data/"}"#,
+            r#"{"OpenMusicGraphUrl":"http://metadata.google.internal/computeMetadata/v1/"}"#,
+            r#"{"OpenMusicGraphUrl":"http://[fd00:ec2::254]/latest/meta-data/"}"#,
+            r#"{"OpenMusicGraphUrl":"http://0.0.0.0/graph.octograph"}"#,
+            r#"{"OpenMusicGraphUrl":"http://user:pass@example.org/graph.octograph"}"#,
+        ] {
+            let msg = validate_radio_sources(&obj(bad_url))
+                .unwrap()
+                .expect("bad url rejected");
+            let lower = msg.to_ascii_lowercase();
+            assert!(!lower.contains("openmusicgraph"), "{bad_url}: {msg}");
+            assert!(!lower.contains("http"), "{bad_url}: {msg}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_and_post_settings_normalize_and_validate_open_music_graph() {
+        use super::super::test_app::{admin_write, app, get};
+        use axum::http::Method;
+
+        let mut settings = octo_core::settings::AppSettings::default();
+        settings.radio_sources.open_music_graph_schedule = "  DAILY ".to_string();
+        settings.radio_sources.open_music_graph_quiet_start = 99;
+        settings.radio_sources.open_music_graph_quiet_end = 24;
+        let state = AppState::for_tests(settings);
+        let router = app((*state).clone());
+
+        let reply = get(&router, "/api/admin/settings").await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        let doc = reply.json();
+        let radio = &doc["RadioSources"];
+        assert_eq!(radio["OpenMusicGraphSchedule"], "daily");
+        assert_eq!(radio["OpenMusicGraphQuietStart"], 23);
+        assert_eq!(radio["OpenMusicGraphQuietEnd"], 23);
+
+        let mut invalid_sched = octo_core::settings::AppSettings::default();
+        invalid_sched.radio_sources.open_music_graph_schedule = "hourly".to_string();
+        let state2 = AppState::for_tests(invalid_sched);
+        let reply2 = get(&app((*state2).clone()), "/api/admin/settings").await;
+        assert_eq!(reply2.json()["RadioSources"]["OpenMusicGraphSchedule"], "weekly");
+
+        let bad_weight = admin_write(
+            &router,
+            Method::POST,
+            "/api/admin/settings",
+            Some(r#"{"RadioSources":{"OpenMusicGraphWeight":4.5}}"#),
+        )
+        .await;
+        assert_eq!(bad_weight.status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            bad_weight.json()["error"],
+            "Octo Music Graph weight must be a number from 0 to 3."
+        );
+
+        let bad_url = admin_write(
+            &router,
+            Method::POST,
+            "/api/admin/settings",
+            Some(r#"{"RadioSources":{"OpenMusicGraphUrl":"http://169.254.169.254/latest/meta-data/"}}"#),
+        )
+        .await;
+        assert_eq!(bad_url.status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            bad_url.json()["error"],
+            "That catalog update address is not allowed."
+        );
     }
 
     #[test]

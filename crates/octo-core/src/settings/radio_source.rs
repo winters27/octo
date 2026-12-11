@@ -48,6 +48,12 @@ pub struct RadioSourceSettings {
     /// Let each listener's plays and skips move these weights (0.3 to 1.5).
     /// RADIO_LEARN_FROM_LISTENING.
     pub learn_from_listening: bool,
+    pub open_music_graph: bool,
+    pub open_music_graph_weight: f64,
+    pub open_music_graph_schedule: String,
+    pub open_music_graph_quiet_start: u8,
+    pub open_music_graph_quiet_end: u8,
+    pub open_music_graph_url: String,
 }
 
 impl Default for RadioSourceSettings {
@@ -66,6 +72,12 @@ impl Default for RadioSourceSettings {
             listen_brainz_weight: 0.7,
             sounds_alike_weight: 0.4,
             learn_from_listening: true,
+            open_music_graph: true,
+            open_music_graph_weight: 1.0,
+            open_music_graph_schedule: "weekly".to_string(),
+            open_music_graph_quiet_start: 2,
+            open_music_graph_quiet_end: 6,
+            open_music_graph_url: String::new(),
         }
     }
 }
@@ -91,6 +103,18 @@ impl RadioSourceSettings {
         } else {
             1.0
         }
+    }
+
+    pub fn effective_open_music_graph_schedule(&self) -> &'static str {
+        let schedule = self.open_music_graph_schedule.trim();
+        ["off", "daily", "weekly", "monthly"]
+            .into_iter()
+            .find(|known| known.eq_ignore_ascii_case(schedule))
+            .unwrap_or("weekly")
+    }
+
+    pub fn effective_quiet_hour(hour: u8) -> u8 {
+        hour.min(23)
     }
 }
 
@@ -153,5 +177,79 @@ mod tests {
         assert!(!bound.you_tube_music);
         assert_eq!(bound.you_tube_music_weight, 2.5);
         assert_eq!(bound.sonic_url, "http://sonic:9000");
+    }
+
+    #[test]
+    fn open_music_graph_defaults_deserialize_and_normalize() {
+        let defaults = RadioSourceSettings::default();
+        assert!(defaults.open_music_graph);
+        assert_eq!(defaults.open_music_graph_weight, 1.0);
+        assert_eq!(defaults.open_music_graph_schedule, "weekly");
+        assert_eq!(defaults.open_music_graph_quiet_start, 2);
+        assert_eq!(defaults.open_music_graph_quiet_end, 6);
+        assert!(defaults.open_music_graph_url.is_empty());
+        assert_eq!(defaults.effective_open_music_graph_schedule(), "weekly");
+
+        let parsed: RadioSourceSettings = serde_json::from_str(
+            r#"{
+                "OpenMusicGraph": false,
+                "OpenMusicGraphWeight": 1.75,
+                "OpenMusicGraphSchedule": "Monthly",
+                "OpenMusicGraphQuietStart": 22,
+                "OpenMusicGraphQuietEnd": 5,
+                "OpenMusicGraphUrl": "https://graph.example.com/v1.octograph.br"
+            }"#,
+        )
+        .expect("deserializes");
+        assert!(!parsed.open_music_graph);
+        assert_eq!(parsed.open_music_graph_weight, 1.75);
+        assert_eq!(parsed.effective_open_music_graph_schedule(), "monthly");
+        assert_eq!(parsed.open_music_graph_quiet_start, 22);
+        assert_eq!(parsed.open_music_graph_quiet_end, 5);
+        assert_eq!(
+            parsed.open_music_graph_url,
+            "https://graph.example.com/v1.octograph.br"
+        );
+
+        for (raw, expected) in [
+            ("off", "off"),
+            (" OFF ", "off"),
+            ("daily", "daily"),
+            ("DAILY", "daily"),
+            ("weekly", "weekly"),
+            ("Monthly", "monthly"),
+            ("hourly", "weekly"),
+            ("", "weekly"),
+        ] {
+            let s = RadioSourceSettings {
+                open_music_graph_schedule: raw.to_string(),
+                ..Default::default()
+            };
+            assert_eq!(s.effective_open_music_graph_schedule(), expected, "{raw}");
+        }
+
+        assert_eq!(RadioSourceSettings::effective_quiet_hour(0), 0);
+        assert_eq!(RadioSourceSettings::effective_quiet_hour(23), 23);
+        assert_eq!(RadioSourceSettings::effective_quiet_hour(24), 23);
+        assert_eq!(RadioSourceSettings::effective_quiet_hour(255), 23);
+
+        let mut tree = crate::config::ConfigTree::new();
+        tree.set("RadioSources:OpenMusicGraph", Some("false".into()));
+        tree.set("RadioSources:OpenMusicGraphWeight", Some("2.25".into()));
+        tree.set("RadioSources:OpenMusicGraphSchedule", Some("daily".into()));
+        tree.set("RadioSources:OpenMusicGraphQuietStart", Some("1".into()));
+        tree.set("RadioSources:OpenMusicGraphQuietEnd", Some("4".into()));
+        tree.set(
+            "RadioSources:OpenMusicGraphUrl",
+            Some("https://example.org/graph.octograph".into()),
+        );
+        let (bound, warnings) = crate::config::bind::<RadioSourceSettings>(&tree.section("RadioSources"));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!bound.open_music_graph);
+        assert_eq!(bound.open_music_graph_weight, 2.25);
+        assert_eq!(bound.effective_open_music_graph_schedule(), "daily");
+        assert_eq!(bound.open_music_graph_quiet_start, 1);
+        assert_eq!(bound.open_music_graph_quiet_end, 4);
+        assert_eq!(bound.open_music_graph_url, "https://example.org/graph.octograph");
     }
 }

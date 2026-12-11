@@ -192,8 +192,9 @@ use crate::services::prefetch::{
     PrefetchService, PrefetchStore, PrefetchedFiles, PreviewCopies,
 };
 use crate::services::radio::{
-    IRadioSource, LastFmRadioSource, ListenBrainzRadioSource, RadioOutcomeStore, RadioSourceSet,
-    SongRadioService, SoundsAlikeRadioSource, YouTubeMusicRadioSource,
+    IRadioSource, LastFmRadioSource, ListenBrainzRadioSource, OpenMusicGraphRadioSource,
+    OpenMusicGraphStore, OpenMusicGraphUpdater, RadioOutcomeStore, RadioSourceSet, SongRadioService,
+    SoundsAlikeRadioSource, YouTubeMusicRadioSource, build_graph_http_client,
 };
 use crate::services::sonic::{
     BackfillOn, BackfillPace, ISonicClient, NavidromeSonicLibrary, SonicAnalysisWorker, SonicClient,
@@ -566,6 +567,7 @@ pub struct AppInner {
     pub last_fm_radio_refresh_worker: Arc<LastFmRadioRefreshWorker>,
     /// `RadioSourceSet`: every radio source (`IRadioSource`), asked together.
     pub radio_sources: Arc<RadioSourceSet>,
+    pub music_graph: Arc<OpenMusicGraphUpdater>,
     /// `SongRadioService`: getSimilarSongs over the sources; each request hands it its own
     /// resolver.
     pub song_radio: Arc<SongRadioService>,
@@ -3243,6 +3245,7 @@ struct Radio {
     refresh_worker: Arc<LastFmRadioRefreshWorker>,
     generated_playlists: Arc<GeneratedPlaylistService>,
     sources: Arc<RadioSourceSet>,
+    music_graph: Arc<OpenMusicGraphUpdater>,
     song_radio: Arc<SongRadioService>,
     outcomes: Arc<RadioOutcomeStore>,
     sonic_store: Arc<SonicStore>,
@@ -3313,6 +3316,12 @@ impl Radio {
                 .with_pacing(std::time::Duration::ZERO, ListenBrainzRadioClient::MAX_QUEUE_WAIT),
             None => ListenBrainzRadioClient::new(settings.clone()),
         });
+        let music_graph_store = Arc::new(OpenMusicGraphStore::new(config_dir));
+        let music_graph = Arc::new(OpenMusicGraphUpdater::new(
+            music_graph_store.clone(),
+            settings.clone(),
+            build_graph_http_client(),
+        ));
         let source_list: Vec<Arc<dyn IRadioSource>> = vec![
             Arc::new(LastFmRadioSource::new(integrations.last_fm.clone())),
             Arc::new(YouTubeMusicRadioSource::new(
@@ -3320,6 +3329,10 @@ impl Radio {
                 settings.clone(),
             )),
             Arc::new(ListenBrainzRadioSource::new(listen_brainz, settings.clone())),
+            Arc::new(OpenMusicGraphRadioSource::new(
+                music_graph_store,
+                settings.clone(),
+            )),
             Arc::new(SoundsAlikeRadioSource::new(sonic_store.clone(), settings.clone())),
         ];
         let sources = Arc::new(RadioSourceSet::new(
@@ -3444,6 +3457,7 @@ impl Radio {
             refresh_worker,
             generated_playlists,
             sources,
+            music_graph,
             song_radio,
             outcomes,
             sonic_store,
@@ -3480,6 +3494,10 @@ impl Radio {
         let outcomes = self.outcomes.clone();
         workers.register("RadioOutcomeStore", move |stopping| {
             outcomes.clone().run_flusher(stopping)
+        });
+        let music_graph = self.music_graph.clone();
+        workers.register("OpenMusicGraphUpdater", move |stopping| {
+            music_graph.clone().run_scheduler(stopping)
         });
     }
 }
@@ -5281,6 +5299,7 @@ impl AppState {
             last_fm_radio_warmup: radio.warmup,
             last_fm_radio_refresh_worker: radio.refresh_worker,
             radio_sources: radio.sources,
+            music_graph: radio.music_graph,
             song_radio: radio.song_radio,
             radio_outcomes: radio.outcomes,
             sonic_store: radio.sonic_store,
@@ -6140,6 +6159,7 @@ impl AppState {
             last_fm_radio_warmup: radio.warmup,
             last_fm_radio_refresh_worker: radio.refresh_worker,
             radio_sources: radio.sources,
+            music_graph: radio.music_graph,
             song_radio: radio.song_radio,
             radio_outcomes: radio.outcomes,
             sonic_store: radio.sonic_store,
@@ -6625,6 +6645,7 @@ mod tests {
             "SonicAnalysisWorker",
             "TransitionBpmBackfill",
             "RadioOutcomeStore",
+            "OpenMusicGraphUpdater",
         ] {
             assert!(names.iter().any(|n| n == name), "{name} in {names:?}");
         }
@@ -6646,7 +6667,7 @@ mod tests {
         assert!(state.sonic_store.path().ends_with("sonic-features.json"));
         assert!(state.sonic_worker.transitions().stamps_ids());
         assert_eq!(state.sonic_worker.status().state, "Waiting");
-        assert_eq!(state.radio_sources.weights(None, false).len(), 5);
+        assert_eq!(state.radio_sources.weights(None, false).len(), 6);
         let token = state
             .last_fm_radio_stream_sessions
             .issue("alice", "or1", [("u", "alice")], None);
