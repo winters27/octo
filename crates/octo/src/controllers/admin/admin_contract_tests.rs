@@ -1381,18 +1381,22 @@ async fn config_sources_masks_secrets_and_shows_lists() {
     );
     assert_eq!(row("ListenBrainz:SubmitLibraryPlays")["IsSecret"], false);
     assert_eq!(row("Metadata:LyricsBesideDownloads")["IsSecret"], false);
-    assert_eq!(rows[202]["Key"], "GeneratedPlaylists:Years");
-    assert_eq!(rows[205]["Key"], "GeneratedPlaylists:ArtistCount");
-    assert_eq!(rows[206]["Key"], "LibraryActions:ReviewSweepAutoReplace");
-    assert_eq!(rows[207]["Key"], "LibraryActions:ReviewSweepAutoReplacePerDay");
-    assert_eq!(rows[208]["Key"], "LibraryActions:KeepRatedCopies");
-    assert_eq!(rows[209]["Key"], "Subsonic:DownloadAlbumOnSongStar");
-    assert_eq!(rows[210]["Key"], "Metadata:AnimatedArt");
-    assert_eq!(rows[211]["Key"], "Subsonic:CoverBadge");
-    assert_eq!(rows[212]["Key"], "LibraryActions:YoutubeCheckPerHour");
+    assert_eq!(rows[203]["Key"], "GeneratedPlaylists:Years");
+    assert_eq!(rows[206]["Key"], "GeneratedPlaylists:ArtistCount");
+    assert_eq!(rows[207]["Key"], "LibraryActions:ReviewSweepAutoReplace");
+    assert_eq!(rows[208]["Key"], "LibraryActions:ReviewSweepAutoReplacePerDay");
+    assert_eq!(rows[209]["Key"], "LibraryActions:KeepRatedCopies");
+    assert_eq!(rows[210]["Key"], "Subsonic:DownloadAlbumOnSongStar");
+    assert_eq!(rows[211]["Key"], "Metadata:AnimatedArt");
+    assert_eq!(rows[212]["Key"], "Subsonic:CoverBadge");
+    assert_eq!(rows[213]["Key"], "LibraryActions:YoutubeCheckPerHour");
     assert_eq!(row("LibraryActions:YoutubeCheckPerHour")["IsSecret"], false);
-    assert_eq!(rows[213]["Key"], "LibraryActions:ReviewSweepAutoReplacePreview");
-    assert_eq!(rows[214]["Key"], "Notifications:NotifyMornyeCheck");
+    assert_eq!(rows[214]["Key"], "LibraryActions:ReviewSweepAutoReplacePreview");
+    assert_eq!(rows[215]["Key"], "Notifications:NotifyMornyeCheck");
+    assert_eq!(
+        at("Subsonic:OutsideMusic"),
+        at("Subsonic:ExplicitFilter").map(|i| i + 1)
+    );
     assert_eq!(row("Notifications:NotifyMornyeCheck")["IsSecret"], false);
     assert_eq!(row("Subsonic:FolderTemplate")["IsSecret"], false);
     assert_eq!(row("Subsonic:FolderTemplateSingles")["IsSecret"], false);
