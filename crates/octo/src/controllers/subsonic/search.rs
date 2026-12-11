@@ -40,10 +40,12 @@ use crate::services::subsonic::{
 /// sync, where a catalog that misses one sync is simply on the next.
 const SYNC_CATALOG_WAIT: Duration = Duration::from_secs(15);
 
-/// The longest a search waits for its outside suggestions, counted from when it began. Past it
-/// the page goes out with the library's results; the outside work carries on and fills the
-/// shared caches for the next search.
-const DISCOVERY_WAIT: Duration = Duration::from_millis(2500);
+/// The longest a search waits for its outside suggestions, counted from when it began: Deezer's
+/// head start before Apple is asked, and time for Apple to answer. Past it the page goes out with
+/// the library's results; the outside work carries on and fills the shared caches for the next
+/// search.
+const DISCOVERY_WAIT: Duration = crate::services::metadata::DeezerRateLimitHandler::HEAD_START
+    .saturating_add(Duration::from_secs(2));
 
 /// `work`'s answer if it comes by `deadline`; a task left behind keeps running.
 async fn by<T>(deadline: tokio::time::Instant, work: impl std::future::Future<Output = T>) -> Option<T> {
@@ -252,7 +254,9 @@ pub async fn search3(State(state): State<AppState>, req: Request) -> Result<Resp
             Some(Err(_)) => (Arc::new(Vec::new()), None),
             None => {
                 missed_outside = true;
-                debug!("outside songs for '{clean_query}' missed the search's wait; the library answers alone");
+                debug!(
+                    "outside songs for '{clean_query}' missed the search's wait; the library answers alone"
+                );
                 (Arc::new(Vec::new()), None)
             }
         },
@@ -299,7 +303,9 @@ pub async fn search3(State(state): State<AppState>, req: Request) -> Result<Resp
     let playlists: Vec<ExternalPlaylist> = if subsonic.enable_external_playlists && album_offset <= 0 {
         let found = by(
             discovery_by,
-            state.metadata_service.search_playlists(&clean_query, requested_albums),
+            state
+                .metadata_service
+                .search_playlists(&clean_query, requested_albums),
         )
         .await;
         missed_outside |= found.is_none();
@@ -534,8 +540,8 @@ async fn search_later_song_page(
         let prefix_songs = mapper
             .parse_search_response(&prefix.body, prefix.content_type.as_deref())
             .0;
-        let discovery_by = tokio::time::Instant::now()
-            + state.outside_wait.budget(DISCOVERY_WAIT, Instant::now());
+        let discovery_by =
+            tokio::time::Instant::now() + state.outside_wait.budget(DISCOVERY_WAIT, Instant::now());
         let Some(built) = by(discovery_by, built_task).await else {
             state.outside_wait.missed(Instant::now());
             return Ok(None);

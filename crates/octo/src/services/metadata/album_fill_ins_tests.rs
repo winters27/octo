@@ -95,7 +95,11 @@ async fn pages_opened_while_a_lookup_runs_answer_at_once_and_start_no_other() {
         open(fill_ins.clone(), looks.clone()),
         open(fill_ins.clone(), looks.clone()),
     );
-    assert_eq!(title(&a).as_deref(), Some("Mr. Morale"), "the page that started it waited for it");
+    assert_eq!(
+        title(&a).as_deref(),
+        Some("Mr. Morale"),
+        "the page that started it waited for it"
+    );
     assert!(matches!(b, FillIn::Pending) && matches!(c, FillIn::Pending));
     assert_eq!(looks.load(Ordering::SeqCst), 1);
     assert!(started.elapsed() < Duration::from_secs(1));
