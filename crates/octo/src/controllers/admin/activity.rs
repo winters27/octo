@@ -1167,7 +1167,6 @@ pub fn library_scan_activity(
             PassPhase::Reconciling => {
                 item.detail = Some("Finishing library scan".to_owned());
                 item.done = i32::try_from(state.live_present_count()).ok();
-                item.total = i32::try_from(pass.to_read).ok().filter(|&n| n > 0);
                 item.unit = Some("songs");
             }
         }

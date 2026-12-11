@@ -1184,8 +1184,31 @@ fn library_scan_activity_reports_octo_phases_and_idle() {
     assert_eq!(reconciling.id, "octo-scan");
     assert_eq!(reconciling.detail.as_deref(), Some("Finishing library scan"));
     assert_eq!(reconciling.done, Some(2827));
-    assert_eq!(reconciling.total, Some(2827));
+    assert_eq!(reconciling.total, None);
     assert_eq!(reconciling.unit, Some("songs"));
+
+    let incremental_reconciling_state = LibraryState {
+        counts: Counts {
+            present: 2827,
+            ..Counts::default()
+        },
+        pass: Some(PassNow {
+            lib: 1,
+            pass: 2,
+            kind: PassKind::Whole,
+            phase: PassPhase::Reconciling,
+            started_ms: 2_000,
+            listed: 2832,
+            to_read: 5,
+            read: 5,
+        }),
+        ..LibraryState::default()
+    };
+    let incremental = library_scan_activity(true, Some(&incremental_reconciling_state), None)
+        .expect("incremental reconciling item");
+    assert_eq!(incremental.done, Some(2827));
+    assert_eq!(incremental.total, None);
+    assert_eq!(incremental.unit, Some("songs"));
 
     let idle_state = LibraryState {
         counts: Counts {
