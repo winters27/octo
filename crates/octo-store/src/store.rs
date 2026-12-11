@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::{Mutex, RwLock};
 use rusqlite::ffi::ErrorCode;
@@ -282,6 +283,12 @@ pub(crate) struct Shared {
     pub(crate) session: RwLock<Option<SessionHandle>>,
     /// Ends the keeper's current bounded wait at once, for the close.
     pub(crate) abort_wait: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Writes committed so far.
+    pub(crate) writes: AtomicU64,
+    /// The write count the write-ahead log was last folded into the file at.
+    pub(crate) folded: AtomicU64,
+    /// When the last write committed, on the host's boot clock.
+    pub(crate) last_write_ms: AtomicU64,
 }
 
 impl Shared {
@@ -326,6 +333,8 @@ impl Shared {
 
     /// A write committed: a failed state clears.
     pub(crate) fn write_ok(&self) {
+        self.last_write_ms.store(self.host.boot_ms(), Ordering::SeqCst);
+        self.writes.fetch_add(1, Ordering::SeqCst);
         self.state.send_if_modified(|state| {
             if matches!(state, StoreState::WriteFailed { .. }) {
                 *state = StoreState::Open;
@@ -494,6 +503,9 @@ impl Store {
             cancel: CancellationToken::new(),
             session: RwLock::new(None),
             abort_wait: Mutex::new(None),
+            writes: AtomicU64::new(0),
+            folded: AtomicU64::new(0),
+            last_write_ms: AtomicU64::new(0),
         });
         let prober = Prober::start(Arc::clone(&shared.host))?;
         let keeper_shared = Arc::clone(&shared);

@@ -482,6 +482,26 @@ fn build_fts5_query(raw: &str) -> Option<String> {
     }
 }
 
+/// `album_count` for an artist row `ar`: the albums it is the album artist of, together with the
+/// albums holding a song it sings on, each counted once. Two indexed halves joined by `UNION`, so
+/// an artist's count reads only its own albums and songs, never every album in the library.
+pub(crate) fn artist_album_count_sql(a_lib: &str, s_lib: &str) -> String {
+    format!(
+        "(SELECT COUNT(*) FROM (
+             SELECT a.ak FROM album a
+             WHERE a.album_artist_id = ar.id AND a.missing_since IS NULL AND {a_lib}
+             UNION
+             SELECT a.ak FROM song_artist sa
+             JOIN song s ON s.sk = sa.sk
+             JOIN album a ON a.ak = s.album_fk
+             WHERE sa.rk = ar.rk AND sa.role IN ('albumartist', 'artist')
+               AND s.missing_since IS NULL AND s.outside_root = 0
+               AND s.rel_path IS NOT NULL AND {s_lib}
+               AND a.missing_since IS NULL AND {a_lib}
+         )) AS album_count"
+    )
+}
+
 /// Escapes `%`, `_`, and `\` for a SQLite `LIKE ... ESCAPE '\'` pattern.
 fn like_contains(raw: &str) -> String {
     let mut escaped = String::with_capacity(raw.len() + 2);
@@ -1184,21 +1204,12 @@ impl LibraryQuery {
                 let song_limit = q.song_count.min(500) as i64;
                 let song_offset = q.song_offset as i64;
 
+                let album_count = artist_album_count_sql(&a_lib, &s_lib);
                 if clean.is_empty() {
                     let artists = if artist_limit > 0 {
                         let sql = format!(
                             "SELECT ar.id, ar.name, ar.sort_artist_name, ar.order_artist_name, ar.mbz_artist_id,
-                                    (SELECT COUNT(DISTINCT a.ak)
-                                     FROM album a
-                                     WHERE a.missing_since IS NULL AND {a_lib}
-                                       AND (a.album_artist_id = ar.id OR EXISTS (
-                                           SELECT 1 FROM song s
-                                           JOIN song_artist sa ON sa.sk = s.sk
-                                           WHERE s.album_fk = a.ak AND sa.rk = ar.rk
-                                             AND sa.role IN ('albumartist', 'artist')
-                                             AND s.missing_since IS NULL AND s.outside_root = 0
-                                             AND s.rel_path IS NOT NULL AND {s_lib}
-                                       ))) AS album_count
+                                    {album_count}
                              FROM artist ar
                              WHERE ar.missing_since IS NULL
                                AND EXISTS (
@@ -1256,17 +1267,7 @@ impl LibraryQuery {
                 let artists = if artist_limit > 0 {
                     let sql = format!(
                         "SELECT ar.id, ar.name, ar.sort_artist_name, ar.order_artist_name, ar.mbz_artist_id,
-                                (SELECT COUNT(DISTINCT a.ak)
-                                 FROM album a
-                                 WHERE a.missing_since IS NULL AND {a_lib}
-                                   AND (a.album_artist_id = ar.id OR EXISTS (
-                                       SELECT 1 FROM song s
-                                       JOIN song_artist sa ON sa.sk = s.sk
-                                       WHERE s.album_fk = a.ak AND sa.rk = ar.rk
-                                         AND sa.role IN ('albumartist', 'artist')
-                                         AND s.missing_since IS NULL AND s.outside_root = 0
-                                         AND s.rel_path IS NOT NULL AND {s_lib}
-                                   ))) AS album_count
+                                {album_count}
                          FROM artist ar
                          WHERE ar.missing_since IS NULL
                            AND (LOWER(ar.name) LIKE LOWER(?1) ESCAPE '\\'

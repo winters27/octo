@@ -405,6 +405,8 @@ pub struct AppInner {
     /// The lists a listener opened that are not radio lists, which the next songs after a play
     /// are read from too.
     pub next_up_lists: Arc<crate::services::soulseek::next_up_lists::NextUpLists>,
+    /// The catalog albums that fill in library albums' missing songs, remembered per album.
+    pub album_fill_ins: crate::services::metadata::AlbumFillIns,
     /// `LocalCoverCache`: library covers kept on disk in `<config>/cover-cache/`, each size cut
     /// from one copy.
     pub local_cover_cache: Arc<LocalCoverCache>,
@@ -5203,6 +5205,7 @@ impl AppState {
             held_files: std::sync::OnceLock::new(),
             list_changed: stores.list_changed.clone(),
             next_up_lists: Arc::new(crate::services::soulseek::next_up_lists::NextUpLists::new()),
+            album_fill_ins: crate::services::metadata::AlbumFillIns::new(),
             local_cover_cache: stores.local_cover_cache,
             radio_queues: stores.radio_queues,
             prefetch,
@@ -6063,6 +6066,7 @@ impl AppState {
             held_files: std::sync::OnceLock::new(),
             list_changed: stores.list_changed.clone(),
             next_up_lists: Arc::new(crate::services::soulseek::next_up_lists::NextUpLists::new()),
+            album_fill_ins: crate::services::metadata::AlbumFillIns::new(),
             local_cover_cache: stores.local_cover_cache,
             radio_queues: stores.radio_queues,
             prefetch,

@@ -73,6 +73,31 @@ fn a_constraint_error_drops_only_its_row_and_the_rest_commits() {
 }
 
 #[test]
+fn a_quiet_heartbeat_folds_the_write_ahead_log_into_the_file() {
+    let rt = rt();
+    let dir = tempfile::tempdir().unwrap();
+    let (host, store) = open_local(&rt, dir.path());
+    let rows: Vec<String> = (0..2000).map(|i| format!("row-{i}")).collect();
+    block(
+        &rt,
+        store.write_rows(rows, |sp, row| {
+            sp.execute("INSERT INTO t (id) VALUES (?1)", [row])?;
+            Ok(())
+        }),
+    )
+    .unwrap();
+    let wal = dir.path().join("library.db-wal");
+    let wal_bytes = || std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+    assert!(wal_bytes() > 0, "the writes went to the log first");
+    host.ticker.tick();
+    host.ticker.tick();
+    until("the log is folded into the file", || wal_bytes() == 0);
+    assert_eq!(count(&rt, &store), 2000);
+    block(&rt, store.close());
+    dir.close().unwrap();
+}
+
+#[test]
 fn a_full_disk_commits_nothing_of_the_batch_and_the_next_write_clears_the_state() {
     let rt = rt();
     let dir = tempfile::tempdir().unwrap();

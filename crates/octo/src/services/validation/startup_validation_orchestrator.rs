@@ -3,9 +3,9 @@ use std::sync::Arc;
 use octo_core::validation::IStartupValidator;
 use tokio_util::sync::CancellationToken;
 
-/// Orchestrates startup validation for all configured services. The checks finish before the
-/// server starts listening: [`crate::host::run`] awaits [`StartupValidationOrchestrator::start`]
-/// before it binds.
+/// Orchestrates startup validation for all configured services: a console report only. It runs
+/// beside the server, so a service that is slow to answer (an slskd still starting) never holds
+/// back the first request.
 pub struct StartupValidationOrchestrator {
     validators: Vec<Arc<dyn IStartupValidator>>,
 }

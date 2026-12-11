@@ -1222,7 +1222,29 @@ impl Keeper {
                 Ok(true) => self.clean_leftovers(Some(self.live_gen)),
                 Ok(false) => {}
             }
+            self.fold_log_when_quiet();
             self.update_file_bytes();
+        }
+    }
+
+    /// After a full heartbeat with no write, the writer folds the write-ahead log into the file, so
+    /// the log does not sit at its checkpoint size on disk between bursts of writes.
+    fn fold_log_when_quiet(&self) {
+        let shared = &self.shared;
+        let written = shared.writes.load(Ordering::SeqCst);
+        if written == shared.folded.load(Ordering::SeqCst) {
+            return;
+        }
+        let quiet = shared
+            .host
+            .boot_ms()
+            .saturating_sub(shared.last_write_ms.load(Ordering::SeqCst));
+        if quiet < shared.times.heartbeat_ms {
+            return;
+        }
+        let writer = shared.session.read().as_ref().map(|session| session.writer.clone());
+        if let Some(writer) = writer {
+            let _ = writer.try_send(Box::new(move |core: &mut writer::WriterCore| core.fold_log(written)));
         }
     }
 

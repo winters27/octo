@@ -3,7 +3,7 @@
 
 use octo_store::{Migration, Schema};
 
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 pub const MIN_READER_VERSION: u32 = 1;
 
 /// Version 1. Times are milliseconds since the Unix epoch, file times nanoseconds, paths the raw
@@ -581,6 +581,11 @@ CREATE TABLE attention_dismissed (
 ) STRICT, WITHOUT ROWID;
 "#;
 
+/// Version 5: an artist's albums by album artist, read by every artist's album count.
+pub const SCHEMA_V5: &str = r#"
+CREATE INDEX album_album_artist ON album(album_artist_id);
+"#;
+
 /// The schema the store opens the library database with.
 pub fn schema() -> Schema {
     Schema {
@@ -602,6 +607,10 @@ pub fn schema() -> Schema {
             Migration {
                 to_version: 4,
                 sql: SCHEMA_V4,
+            },
+            Migration {
+                to_version: 5,
+                sql: SCHEMA_V5,
             },
         ],
     }

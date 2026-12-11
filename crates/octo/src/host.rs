@@ -217,8 +217,10 @@ pub async fn run() -> anyhow::Result<()> {
     // First-run automation, in the background while the host starts.
     tokio::spawn(first_run(state.clone()));
 
-    // The startup validation, awaited before the server starts listening.
-    state.startup_validation.start().await;
+    tokio::spawn({
+        let validation = state.startup_validation.clone();
+        async move { validation.start().await }
+    });
 
     let addr = bind_address(urls.as_deref());
     let listener = tokio::net::TcpListener::bind(addr)

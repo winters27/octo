@@ -13,6 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use rusqlite::ffi::ErrorCode;
 use rusqlite::{Connection, Savepoint, Transaction, TransactionBehavior};
@@ -152,6 +153,23 @@ impl WriterCore {
             Err(e) => {
                 warn!("could not fold the library database's write-ahead log in at close: {e}");
             }
+        }
+    }
+
+    /// Folds the write-ahead log into the file and truncates it, without waiting on a reader: a
+    /// reader still in a query leaves it for the next quiet heartbeat. `written` is the write
+    /// count it covers.
+    pub(crate) fn fold_log(&self, written: u64) {
+        if self.ready().is_err() {
+            return;
+        }
+        let _ = self.conn.busy_timeout(Duration::ZERO);
+        let folded = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get::<_, i64>(0));
+        let _ = self.conn.busy_timeout(conn::BUSY);
+        if matches!(folded, Ok(0)) {
+            self.shared.folded.fetch_max(written, Ordering::SeqCst);
         }
     }
 

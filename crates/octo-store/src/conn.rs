@@ -9,7 +9,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, Transactio
 
 use crate::store::StoreError;
 
-const BUSY: Duration = Duration::from_secs(5);
+pub(crate) const BUSY: Duration = Duration::from_secs(5);
 const DETAIL_CHARS: usize = 500;
 
 /// The table the store keeps its versions in, made before any migration.
