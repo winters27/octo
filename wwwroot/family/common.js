@@ -370,17 +370,23 @@
   // ── Copying ──────────────────────────────────────────────────────────────────────────
   // Copies `text`. A quiet copy leaves the feedback to the button that asked.
   F.copy = async function (text, quiet) {
+    var copied = false;
     try {
-      await navigator.clipboard.writeText(text);
-    } catch (e) {
+      if (window.isSecureContext && navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
+    } catch (e) { copied = false; }
+    if (!copied) {
       var area = F.el('textarea', { class: 'visually-hidden' });
       area.value = text;
       document.body.appendChild(area);
       area.select();
-      try { document.execCommand('copy'); } catch (ignored) { /* nothing more to try */ }
+      try { copied = document.execCommand('copy') === true; } catch (ignored) { copied = false; }
       area.remove();
     }
-    if (!quiet) F.toast('Copied');
+    if (!quiet) F.toast(copied ? 'Copied' : 'Couldn’t copy. Select the text and press Ctrl+C.');
+    return copied;
   };
 
   // An icon button that copies `text`. Its icon turns to a check with "Copied" for 2 seconds.
@@ -391,7 +397,10 @@
       glyph, F.el('span', { class: 'fam-copy-done', 'aria-hidden': 'true' }, 'Copied'));
     button.addEventListener('click', async function () {
       if (button.disabled) return;
-      await F.copy(text, true);
+      if (!(await F.copy(text, true))) {
+        F.toast('Couldn’t copy. Select the text and press Ctrl+C.');
+        return;
+      }
       button.classList.add('copied');
       F.clear(glyph).appendChild(F.icon('check'));
       F.announce(button, 'Copied');

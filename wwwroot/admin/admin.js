@@ -10309,19 +10309,54 @@ function normalizeAddress(raw) {
   return /^https?:\/\//i.test(v) ? v : `https://${v}`;
 }
 
+// Browsers give the clipboard API only to https pages and localhost, and a home server is opened
+// at http://192.168.x.x, so the copy falls back to a hidden field and the browser's own copy.
+async function copyText(text) {
+  try {
+    if (window.isSecureContext && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch { /* try the field next */ }
+  const field = document.createElement('textarea');
+  field.value = text;
+  field.readOnly = true;
+  field.setAttribute('aria-hidden', 'true');
+  Object.assign(field.style, { position: 'fixed', top: '0', left: '0', width: '1px', height: '1px', opacity: '0' });
+  const before = document.activeElement;
+  document.body.appendChild(field);
+  let ok = false;
+  try {
+    field.focus();
+    field.select();
+    field.setSelectionRange(0, text.length);
+    ok = document.execCommand('copy') === true;
+  } catch { ok = false; }
+  field.remove();
+  if (before && typeof before.focus === 'function') before.focus();
+  return ok;
+}
+
 function bindCopy(buttonId, getAddress) {
   document.getElementById(buttonId)?.addEventListener('click', async () => {
     const addr = getAddress();
     if (!addr) return;
-    try {
-      await navigator.clipboard.writeText(addr);
-      const button = document.getElementById(buttonId);
-      const label = button?.querySelector('span');
-      if (label) {
-        label.textContent = 'Copied';
-        setTimeout(() => { label.textContent = 'Copy'; }, 1600);
+    const label = document.getElementById(buttonId)?.querySelector('span');
+    const copied = await copyText(addr);
+    if (!copied) {
+      const shown = document.getElementById(buttonId)?.closest('.callout-address, .app-signin')?.querySelector('code');
+      if (shown && window.getSelection) {
+        const range = document.createRange();
+        range.selectNodeContents(shown);
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
       }
-    } catch { /* clipboard blocked; user can select manually */ }
+    }
+    if (label) {
+      label.textContent = copied ? 'Copied' : 'Press Ctrl+C';
+      setTimeout(() => { label.textContent = 'Copy'; }, copied ? 1600 : 3200);
+    }
   });
 }
 

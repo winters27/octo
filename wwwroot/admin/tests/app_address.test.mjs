@@ -19,15 +19,27 @@ const IDS = ['octo-address', 'octo-address-words', 'copy-octo-address', 'octo-ad
   'copy-lidarr-webhook-address', 'octo-public-address-row', 'octo-public-address', 'octo-public-address-words',
   'octo-public-address-set', 'copy-octo-public-address'];
 
-function page({ url, status = null, settings = null }) {
+function page({ url, status = null, settings = null, secure = true, fieldCopy = true }) {
   const here = new URL(url);
   const elements = Object.fromEntries(IDS.map(id => [id, { hidden: false, textContent: '', listeners: {},
-    addEventListener(kind, fn) { this.listeners[kind] = fn; }, querySelector: () => null }]));
+    addEventListener(kind, fn) { this.listeners[kind] = fn; }, querySelector: () => null,
+    closest: () => null }]));
   const copied = [];
+  const field = { style: {}, setAttribute() {}, focus() {}, select() {}, setSelectionRange() {}, remove() {} };
   const context = {
     location: { protocol: here.protocol, hostname: here.hostname, port: here.port, origin: here.origin },
-    document: { getElementById: id => elements[id] ?? null },
-    navigator: { clipboard: { writeText: async text => { copied.push(text); } } },
+    window: { isSecureContext: secure },
+    document: {
+      getElementById: id => elements[id] ?? null,
+      createElement: () => field,
+      body: { appendChild(el) { Object.defineProperty(el, 'copiedFromField', { value: el.value, configurable: true }); } },
+      activeElement: null,
+      execCommand: () => {
+        if (fieldCopy) copied.push(field.value);
+        return fieldCopy;
+      },
+    },
+    navigator: secure ? { clipboard: { writeText: async text => { copied.push(text); } } } : {},
     setTimeout: () => 0,
     lastStatus: status,
     currentSettings: settings,
@@ -145,4 +157,24 @@ test('the outside-address form is on Music server, not Status', () => {
   assert.ok(!status.includes('id="f-public-url"'));
   assert.ok(music.includes('id="f-public-url"') && music.includes('data-spot="public-address"'));
   assert.ok(status.includes('data-open-tab="subsonic/public-address"'));
+});
+
+test('on a plain http home address Copy still copies, through the page field', async () => {
+  const one = page({ url: 'http://192.168.1.5:5274/admin/', status: {}, secure: false });
+  one.context.renderOctoAddresses();
+  const label = { textContent: 'Copy' };
+  one.elements['copy-octo-address'].querySelector = () => label;
+  await one.elements['copy-octo-address'].listeners.click();
+  assert.deepEqual(one.copied, ['http://192.168.1.5:5274']);
+  assert.equal(label.textContent, 'Copied');
+});
+
+test('when nothing can copy, the button says to press Ctrl+C instead of saying nothing', async () => {
+  const one = page({ url: 'http://192.168.1.5:5274/admin/', status: {}, secure: false, fieldCopy: false });
+  one.context.renderOctoAddresses();
+  const label = { textContent: 'Copy' };
+  one.elements['copy-octo-address'].querySelector = () => label;
+  await one.elements['copy-octo-address'].listeners.click();
+  assert.deepEqual(one.copied, []);
+  assert.equal(label.textContent, 'Press Ctrl+C');
 });
