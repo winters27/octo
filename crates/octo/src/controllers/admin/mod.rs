@@ -104,6 +104,7 @@ pub fn admin_controller_routes() -> RouteSet {
         .route("/api/admin/acoustid/link/clear", post(acoustid::clear))
         .route("/api/admin/discover-servers", get(system::discover_servers))
         .route("/api/admin/library-status", get(system::library_status))
+        .route("/api/admin/library-scan", get(system::library_scan))
         .route("/api/admin/browse/auth", post(browse::browse_auth))
         .route("/api/admin/auth/recovery", post(browse::recovery_sign_in))
         .route("/api/admin/browse", get(browse::browse))

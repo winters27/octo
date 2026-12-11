@@ -322,6 +322,7 @@ pub fn probe_music_files_preflight(input: &PreflightInput<'_>) -> MusicFilesPref
         octo_folder_empty,
         octo_folder_read_only,
         sampled_count,
+        non_empty_tracks.len(),
         found_count,
         found_via_remap_count,
         suggested_prefix_from.as_deref(),
@@ -813,6 +814,23 @@ fn build_not_visible_guidance(
     guidance
 }
 
+/// "25 songs sampled across all 2,827 in the library", or "the library's 12 songs" when every one
+/// was checked.
+fn sample_words(sampled: usize, total: usize) -> String {
+    let count = |n: usize| crate::services::health::health_words::n0(i64::try_from(n).unwrap_or(i64::MAX));
+    let songs = |n: usize| if n == 1 { "song" } else { "songs" };
+    if total > sampled {
+        format!(
+            "{} {} sampled across all {} in the library",
+            count(sampled),
+            songs(sampled),
+            count(total)
+        )
+    } else {
+        format!("the library's {} {}", count(sampled), songs(sampled))
+    }
+}
+
 fn build_messages(
     source_kind: SourceKind,
     is_server: bool,
@@ -821,16 +839,18 @@ fn build_messages(
     octo_folder_empty: bool,
     octo_folder_read_only: bool,
     sampled_count: usize,
+    total_tracks: usize,
     found_count: usize,
     found_via_remap_count: usize,
     suggested_prefix_from: Option<&str>,
     libraries: &[LibraryRootPreflight],
 ) -> (String, Vec<String>) {
     let source_name = source_kind.display_name();
+    let sample = sample_words(sampled_count, total_tracks);
     match status {
         MusicFilesStatus::Verified => {
             let summary = format!(
-                "Verified {found_count} of {sampled_count} sampled tracks in '{folder_display}'. Octo can read your audio files directly in place."
+                "Opened {found_count} of {sample} at the paths {source_name} recorded, under '{folder_display}'. This is a spot check that the folder is mounted and the paths line up; Octo reads every song when it indexes."
             );
             let mut guidance = vec![
                 "Octo reads your existing music files in place with zero copying or moving."
@@ -849,7 +869,7 @@ fn build_messages(
         MusicFilesStatus::RemapSuggested => {
             let pfx = suggested_prefix_from.unwrap_or_default();
             let summary = format!(
-                "Found all {found_count} sampled tracks after remapping '{pfx}' to '{folder_display}'. Apply this path mapping to bind files in place."
+                "Opened {found_count} of {sample} once '{pfx}' is read as '{folder_display}': {source_name} recorded a different folder path than Octo sees. Apply this path mapping to bind files in place."
             );
             let mut guidance = vec![
                 format!(
@@ -865,7 +885,7 @@ fn build_messages(
         }
         MusicFilesStatus::Partial => {
             let summary = format!(
-                "Found {found_count} of {sampled_count} sampled tracks in '{folder_display}'. Some library folders are not visible to Octo yet."
+                "Opened {found_count} of {sample} under '{folder_display}'. Some library folders are not visible to Octo yet."
             );
             let mut guidance = Vec::new();
             let missing_libs: Vec<String> = libraries
@@ -911,7 +931,7 @@ fn build_messages(
                 ""
             };
             let summary = format!(
-                "Octo checked {sampled_count} sampled tracks in '{folder_display}' and found none of them.{empty_note}"
+                "Octo tried {sample} under '{folder_display}' and could open none of them.{empty_note}"
             );
             let guidance = build_not_visible_guidance(source_kind, is_server, octo_folder_read_only);
             (summary, guidance)
@@ -935,6 +955,14 @@ fn build_messages(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sample_says_how_much_of_the_library_it_covers() {
+        assert_eq!(sample_words(25, 2827), "25 songs sampled across all 2,827 in the library");
+        assert_eq!(sample_words(12, 12), "the library's 12 songs");
+        assert_eq!(sample_words(1, 1), "the library's 1 song");
+        assert_eq!(sample_words(1, 3), "1 song sampled across all 3 in the library");
+    }
 
     fn write_audio_file(root: &Path, rel: &str) {
         let full = root.join(rel);
@@ -1356,6 +1384,17 @@ mod tests {
         assert_eq!(out.status, MusicFilesStatus::Verified);
         assert_eq!(out.sampled_count, MAX_SAMPLE_FILES);
         assert_eq!(out.found_count, MAX_SAMPLE_FILES);
+        assert!(
+            out.summary
+                .starts_with("Opened 25 of 25 songs sampled across all 60 in the library at the paths "),
+            "{}",
+            out.summary
+        );
+        assert!(
+            out.summary.ends_with("Octo reads every song when it indexes."),
+            "{}",
+            out.summary
+        );
         for lib in &out.libraries {
             assert!(
                 lib.sampled >= 2,

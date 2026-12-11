@@ -12,6 +12,26 @@ fn every_update_moves_the_generation() {
     assert_eq!(state.mounted, Mounted::Proven);
 }
 
+#[test]
+fn finished_reads_count_per_pass_and_library_without_waking_waiters() {
+    let cell = LibraryStateCell::new();
+    let seen = cell.subscribe();
+    assert_eq!(cell.reads_finished(1, 7), 0);
+    for _ in 0..3 {
+        cell.note_read_finished(1, 7);
+    }
+    let other = cell.clone();
+    other.note_read_finished(1, 7);
+    assert_eq!(cell.reads_finished(1, 7), 4, "clones share one count");
+    assert_eq!(cell.reads_finished(1, 6), 0, "an earlier pass reads nothing");
+    assert_eq!(cell.reads_finished(2, 7), 0, "another library reads nothing");
+    cell.note_read_finished(1, 8);
+    assert_eq!(cell.reads_finished(1, 8), 1, "a new pass starts again from its first read");
+    assert_eq!(cell.reads_finished(1, 7), 0);
+    assert!(!seen.has_changed().expect("open"), "counting reads wakes no one");
+    assert_eq!(cell.get().generation, 0);
+}
+
 #[tokio::test]
 async fn a_waiter_wakes_on_the_update_it_waits_for() {
     let cell = LibraryStateCell::new();

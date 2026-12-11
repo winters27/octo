@@ -2362,6 +2362,7 @@ impl Scanner {
                         Ok(stat) => queue.push_back((index, ReadJob { stat, ..job })),
                         Err(error) if is_not_found(&error) || matches!(error, SeamError::Io(_)) => {
                             finished.insert(index, (job, Err(ReadFailure::Unstable)));
+                            self.inner.state.note_read_finished(self.inner.lib, pass);
                         }
                         Err(error) => {
                             stop.get_or_insert(error);
@@ -2370,6 +2371,7 @@ impl Scanner {
                 }
                 result => {
                     finished.insert(index, (job, result));
+                    self.inner.state.note_read_finished(self.inner.lib, pass);
                 }
             }
             let ready = (next_commit..total)

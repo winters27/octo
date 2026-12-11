@@ -696,26 +696,7 @@ pub async fn get_status(
         &headers
     ));
     if state.settings.startup_mode().is_octo() {
-        let lib_state = state.own_library.state().get();
-        let live_songs = lib_state.live_present_count();
-        let pass = lib_state.pass.as_ref();
-        let scan_phase = pass.map(|p| match p.phase {
-            PassPhase::Listing => "listing",
-            PassPhase::Reading => "reading",
-            PassPhase::Reconciling => "reconciling",
-        });
-        let scan_listed = pass.map(|p| p.listed);
-        let scan_read = pass.map(|p| p.read);
-        let scan_total = pass.map(|p| p.to_read);
-        let scan_kind = pass.map(|p| p.kind.name());
-        let scan_elapsed_ms = pass.map(|p| (Utc::now().timestamp_millis() - p.started_ms).max(0));
-        let (albums, artists) = match state.own_library.live_store() {
-            Some(store) => crate::services::library_server::query::LibraryQuery::new(store)
-                .album_and_artist_counts()
-                .await
-                .unwrap_or((0, 0)),
-            None => (0, 0),
-        };
+        let library = own_library_json(&state).await;
         let streaming_tracks = state
             .user_data
             .hybrid_progress()
@@ -728,35 +709,24 @@ pub async fn get_status(
             .and_then(|v| v.get("detail"))
             .and_then(|v| v.as_str())
             .unwrap_or("Octo built-in library");
-        body["library"] = json!({
-            "songs": live_songs,
-            "albums": albums,
-            "artists": artists,
-            "scanning": pass.is_some(),
-            "scanPhase": scan_phase,
-            "scanKind": scan_kind,
-            "scanListed": scan_listed,
-            "scanRead": scan_read,
-            "scanTotal": scan_total,
-            "scanElapsedMs": scan_elapsed_ms,
-        });
         body["musicBackend"] = json!({
             "kind": "octo",
             "name": "Octo Web Player",
             "connected": true,
             "configured": true,
-            "scanning": pass.is_some(),
-            "scanPhase": scan_phase,
-            "scanListed": scan_listed,
-            "scanRead": scan_read,
-            "scanTotal": scan_total,
+            "scanning": library["scanning"],
+            "scanPhase": library["scanPhase"],
+            "scanListed": library["scanListed"],
+            "scanRead": library["scanRead"],
+            "scanTotal": library["scanTotal"],
             "webUrl": "/player/",
-            "tracks": live_songs,
-            "albums": albums,
-            "artists": artists,
+            "tracks": library["songs"],
+            "albums": library["albums"],
+            "artists": library["artists"],
             "streamingTracks": streaming_tracks,
             "detail": detail,
         });
+        body["library"] = library;
         body["rescanAuthenticated"] = json!(true);
     } else {
         body["musicBackend"] = external_music_backend_json(&state, services.get("navidrome")).await;
@@ -765,6 +735,55 @@ pub async fn get_status(
     // answer, so a broken store never takes the status page down.
     if let Some(crashes) = crate::controllers::crash_reports::admin::status_crashes(&state).await {
         body["crashes"] = crashes;
+    }
+    json_ok(&body)
+}
+
+/// Octo's own library and its scan as the status names them. `scanRead` counts reads as they
+/// finish, ahead of the committed `songs`, so a scan can be followed song by song.
+async fn own_library_json(state: &AppState) -> serde_json::Value {
+    let lib_cell = state.own_library.state();
+    let lib_state = lib_cell.get();
+    let pass = lib_state.pass.as_ref();
+    let (albums, artists) = match state.own_library.live_store() {
+        Some(store) => crate::services::library_server::query::LibraryQuery::new(store)
+            .album_and_artist_counts()
+            .await
+            .unwrap_or((0, 0)),
+        None => (0, 0),
+    };
+    json!({
+        "songs": lib_state.live_present_count(),
+        "albums": albums,
+        "artists": artists,
+        "scanning": pass.is_some(),
+        "scanPhase": pass.map(|p| match p.phase {
+            PassPhase::Listing => "listing",
+            PassPhase::Reading => "reading",
+            PassPhase::Reconciling => "reconciling",
+        }),
+        "scanKind": pass.map(|p| p.kind.name()),
+        "scanListed": pass.map(|p| p.listed),
+        "scanRead": pass.map(|p| p.read.max(lib_cell.reads_finished(p.lib, p.pass)).min(p.to_read.max(p.read))),
+        "scanTotal": pass.map(|p| p.to_read),
+        "scanElapsedMs": pass.map(|p| (Utc::now().timestamp_millis() - p.started_ms).max(0)),
+    })
+}
+
+/// `GET /api/admin/library-scan`: the running mode, the player's address and, in Octo mode, Octo's
+/// own library with its scan. It probes no service, so the Library scan page can ask twice a second.
+pub async fn library_scan(
+    State(state): State<AppState>,
+    local_port: Option<Extension<LocalPort>>,
+    scheme: Option<Extension<RequestScheme>>,
+    headers: HeaderMap,
+) -> Response {
+    let mut body = json!({
+        "startupMode": state.settings.startup_mode().mode().as_str(),
+        "playerUrl": player_url_for(&state, local_port.as_deref(), scheme.as_deref(), &headers),
+    });
+    if state.settings.startup_mode().is_octo() {
+        body["library"] = own_library_json(&state).await;
     }
     json_ok(&body)
 }

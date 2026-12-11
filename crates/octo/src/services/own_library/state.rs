@@ -7,6 +7,7 @@
 )]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use serde::Serialize;
 use tokio::sync::watch;
@@ -156,10 +157,19 @@ impl<T: Clone> WatchCell<T> {
     }
 }
 
+/// Reads a pass has finished, counted as each ends rather than when its batch commits.
+#[derive(Default)]
+struct ReadsFinished {
+    lib: AtomicI64,
+    pass: AtomicI64,
+    count: AtomicU64,
+}
+
 /// The library's state; every update moves its generation.
 #[derive(Clone)]
 pub struct LibraryStateCell {
     cell: WatchCell<LibraryState>,
+    reads: Arc<ReadsFinished>,
 }
 
 impl Default for LibraryStateCell {
@@ -172,6 +182,25 @@ impl LibraryStateCell {
     pub fn new() -> LibraryStateCell {
         LibraryStateCell {
             cell: WatchCell::new(LibraryState::default()),
+            reads: Arc::new(ReadsFinished::default()),
+        }
+    }
+
+    pub fn note_read_finished(&self, lib: i64, pass: i64) {
+        let same_lib = self.reads.lib.swap(lib, Ordering::AcqRel) == lib;
+        let same_pass = self.reads.pass.swap(pass, Ordering::AcqRel) == pass;
+        if !(same_lib && same_pass) {
+            self.reads.count.store(0, Ordering::Release);
+        }
+        self.reads.count.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Reads finished so far in `pass` of `lib`, or 0 when none of its reads has ended yet.
+    pub fn reads_finished(&self, lib: i64, pass: i64) -> u64 {
+        if self.reads.lib.load(Ordering::Acquire) == lib && self.reads.pass.load(Ordering::Acquire) == pass {
+            self.reads.count.load(Ordering::Acquire)
+        } else {
+            0
         }
     }
 

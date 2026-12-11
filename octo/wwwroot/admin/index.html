@@ -1546,7 +1546,7 @@
               <span class="mig-step-pill is-active" id="umig-pill-1"><span class="mig-step-num">1</span><span>Source</span></span>
               <span class="mig-step-pill" id="umig-pill-2"><span class="mig-step-num">2</span><span>Connect</span></span>
               <span class="mig-step-pill" id="umig-pill-3"><span class="mig-step-num">3</span><span>Preview</span></span>
-              <span class="mig-step-pill" id="umig-pill-4"><span class="mig-step-num">4</span><span>Done</span></span>
+              <span class="mig-step-pill" id="umig-pill-4"><span class="mig-step-num">4</span><span>Import</span></span>
             </div>
 
             <div class="mig-error" id="umig-error" role="alert" hidden></div>
@@ -1596,7 +1596,7 @@
               <span class="mig-step-sep" aria-hidden="true"></span>
               <span class="mig-step-pill" id="mig-pill-2"><span class="mig-step-num">2</span><span>Review &amp; confirm</span></span>
               <span class="mig-step-sep" aria-hidden="true"></span>
-              <span class="mig-step-pill" id="mig-pill-3"><span class="mig-step-num">3</span><span>Complete</span></span>
+              <span class="mig-step-pill" id="mig-pill-3"><span class="mig-step-num">3</span><span>Import</span></span>
             </div>
 
             <div class="mig-error" id="mig-error" role="alert" hidden></div>
@@ -1704,8 +1704,8 @@
 
               <div class="mig-switch-row">
                 <div class="mig-switch-text">
-                  <div class="mig-switch-title">Switch Octo to built-in Music Server mode after import</div>
-                  <div class="mig-switch-desc">Saves Server.Mode = Octo automatically so Octo serves your library directly after restart.</div>
+                  <div class="mig-switch-title">Switch Octo to its own music server after the import</div>
+                  <div class="mig-switch-desc">Octo then serves your library, accounts and playlists itself over OpenSubsonic, with no other music server needed. After Import: one restart (5 to 10 seconds) applies it, then Octo indexes every song with live progress on its own page. Saves Server.Mode = "Octo" to settings.json.</div>
                 </div>
                 <label class="switch">
                   <input type="checkbox" id="mig-switch-mode" checked />

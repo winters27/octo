@@ -16,6 +16,10 @@
     return Number(n || 0).toLocaleString();
   }
 
+  function countOf(n, one, many) {
+    return `${fmtNum(n)} ${Number(n || 0) === 1 ? one : many}`;
+  }
+
   function buildPayload(fields) {
     const payload = {
       dbPath: String(fields.dbPath || '').trim(),
@@ -49,12 +53,12 @@
       {
         label: 'Accounts',
         value: fmtNum(c.users),
-        sub: `${fmtNum(c.libraries)} ${Number(c.libraries) === 1 ? 'library' : 'libraries'} · ${fmtNum(c.userLibraryGrants)} grants`,
+        sub: `${countOf(c.libraries, 'library', 'libraries')} · ${countOf(c.userLibraryGrants, 'per-user library grant', 'per-user library grants')}`,
       },
       {
         label: 'Stars & plays',
         value: fmtNum(c.annotations),
-        sub: `${fmtNum(c.songs)} songs · ${fmtNum(c.albums)} albums`,
+        sub: `across ${countOf(c.songs, 'song', 'songs')} · ${countOf(c.albums, 'album', 'albums')}`,
       },
       {
         label: 'Playlists',
@@ -64,17 +68,17 @@
       {
         label: 'Queues & shares',
         value: fmtNum(queuesAndShares),
-        sub: `${fmtNum(c.playQueues)} queues · ${fmtNum(c.bookmarks)} bookmarks · ${fmtNum(c.shares)} shares`,
+        sub: `${countOf(c.playQueues, 'play queue', 'play queues')} · ${countOf(c.bookmarks, 'bookmark', 'bookmarks')} · ${countOf(c.shares, 'share', 'shares')}`,
       },
       {
         label: 'Radio & caps',
         value: fmtNum(radioAndCaps),
-        sub: `${fmtNum(c.internetRadios)} stations · ${fmtNum(c.playerCaps)} player caps`,
+        sub: `${countOf(c.internetRadios, 'radio station', 'radio stations')} · ${countOf(c.playerCaps, 'player bitrate cap', 'player bitrate caps')}`,
       },
       {
         label: 'Scrobblers',
         value: fmtNum(scrobblers),
-        sub: `${fmtNum(c.listenBrainzTokens)} ListenBrainz · ${fmtNum(c.lastFmSessions)} Last.fm`,
+        sub: `${countOf(c.listenBrainzTokens, 'ListenBrainz token', 'ListenBrainz tokens')} · ${countOf(c.lastFmSessions, 'Last.fm session', 'Last.fm sessions')}`,
       },
     ];
   }
@@ -100,7 +104,7 @@
       {
         label: 'Libraries & IDs',
         value: fmtNum(r.librariesImported),
-        sub: `${fmtNum(r.aliasesRecorded)} legacy ID aliases kept`,
+        sub: `${countOf(r.aliasesRecorded, 'Navidrome ID kept as an alias', 'Navidrome IDs kept as aliases')}, so old links resolve`,
       },
       {
         label: 'Stars & plays',
@@ -115,12 +119,12 @@
       {
         label: 'Queues & shares',
         value: fmtNum(totalExtras),
-        sub: `${fmtNum(r.playQueuesImported)} queues · ${fmtNum(r.bookmarksImported)} bookmarks · ${fmtNum(r.sharesImported)} shares`,
+        sub: `${countOf(r.playQueuesImported, 'play queue', 'play queues')} · ${countOf(r.bookmarksImported, 'bookmark', 'bookmarks')} · ${countOf(r.sharesImported, 'share', 'shares')}`,
       },
       {
         label: 'Scrobblers & caps',
         value: fmtNum(totalScrobblers + totalRadioCaps),
-        sub: `${fmtNum(r.listenBrainzTokensImported)} LB · ${fmtNum(r.lastFmSessionsImported)} Last.fm · ${fmtNum(r.internetRadiosImported)} radio`,
+        sub: `${fmtNum(r.listenBrainzTokensImported)} ListenBrainz · ${fmtNum(r.lastFmSessionsImported)} Last.fm · ${countOf(r.internetRadiosImported, 'radio station', 'radio stations')}`,
       },
     ];
   }
@@ -489,6 +493,7 @@
   }
 
   const SWITCH_STEPS = ['Import', 'Restart', 'Index your music', 'Play'];
+  const SWITCH_ROW_DESC = 'Octo then serves your library, accounts and playlists itself over OpenSubsonic, with no other music server needed. After Import: one restart (5 to 10 seconds) applies it, then Octo indexes every song with live progress on its own page. Saves Server.Mode = "Octo" to settings.json.';
   const SWITCH_HEADLINE = 'Imported. One step left';
   const SWITCH_BADGE = 'Restart to switch to Octo';
 
@@ -888,7 +893,7 @@
       if (reviewPathEl) reviewPathEl.textContent = preview.dbPath || '';
       if (reviewBadgesEl) {
         const badges = [
-          `<span class="mig-badge ok">Schema ${esc(preview.schemaVersion)}</span>`,
+          `<span class="mig-badge ok">navidrome.db schema ${esc(preview.schemaVersion)}</span>`,
         ];
         if (preview.customPasswordKeyRequired) {
           badges.push('<span class="mig-badge warn">Password key needed</span>');
@@ -896,7 +901,7 @@
           badges.push('<span class="mig-badge ok">Passwords verified</span>');
         }
         if (mfStatus === 'verified') {
-          badges.push('<span class="mig-badge ok">Files verified</span>');
+          badges.push('<span class="mig-badge ok">Sample files found</span>');
         } else if (preview.musicFiles?.doNotDeleteSourceWarning) {
           badges.push('<span class="mig-badge warn">Music folder check</span>');
         }
@@ -2168,8 +2173,8 @@
         ? `
           <div class="mig-switch-row">
             <div class="mig-switch-text">
-              <div class="mig-switch-title">Switch Octo to Own Server mode after importing</div>
-              <div class="mig-switch-desc">Serves your music library, playlists, and accounts directly from Octo.</div>
+              <div class="mig-switch-title">Switch Octo to its own music server after the import</div>
+              <div class="mig-switch-desc">${esc(SWITCH_ROW_DESC)}</div>
             </div>
             <label class="switch"><input type="checkbox" id="umig-switch-octo" checked /><span class="sw-track"></span><span class="sw-thumb"></span></label>
           </div>`

@@ -1,19 +1,25 @@
 // The Library scan page: one full page that follows a switch to Octo's own library from the
-// restart through finding and reading every song to ready, and any later scan. Everything it
-// shows comes from GET /api/admin/status; a switch in flight is kept in sessionStorage, so a
-// reload or a restart from any button lands back on the same page at the right step.
+// restart through finding and reading every song to ready, and any later scan. It follows the
+// scan twice a second on GET /api/admin/library-scan (which probes no service) and hands the full
+// GET /api/admin/status to the rest of the dashboard every few seconds. Numbers count up between
+// answers and the page is patched in place, so it moves song by song. A switch in flight is kept
+// in sessionStorage, so a reload or a restart from any button lands back here at the right step.
 (function (root) {
   'use strict';
 
   const SWITCH_KEY = 'octo.libscan.switch';
   const SWITCH_MAX_AGE_MS = 15 * 60_000;
-  const POLL_MS = 1500;
-  const IDLE_POLL_FACTOR = 8;
+  const POLL_MS = 500;
+  const IDLE_POLL_FACTOR = 20;
+  const FULL_STATUS_MS = 5000;
   const RESTART_TIMEOUT_MS = 60_000;
   const RESTART_GRACE_MS = 4000;
-  const START_GRACE_POLLS = 2;
-  const RATE_WINDOW_MS = 20_000;
+  const START_GRACE_POLLS = 4;
+  const RATE_WINDOW_MS = 15_000;
   const RATE_MIN_SPAN_MS = 3000;
+  const RATE_EASE = 0.2;
+  const TWEEN_MS = 600;
+  const COUNT_TWEEN_MS = 1200;
 
   function esc(value) {
     return String(value ?? '')
@@ -49,12 +55,25 @@
 
   function songsPerSecond(samples) {
     if (!Array.isArray(samples) || samples.length < 2) return null;
-    const first = samples[0];
-    const last = samples[samples.length - 1];
-    const span = last.at - first.at;
-    const moved = last.read - first.read;
-    if (span < RATE_MIN_SPAN_MS || moved <= 0) return null;
-    return moved / (span / 1000);
+    const span = samples[samples.length - 1].at - samples[0].at;
+    if (span < RATE_MIN_SPAN_MS) return null;
+    const n = samples.length;
+    const meanAt = samples.reduce((sum, s) => sum + s.at, 0) / n;
+    const meanRead = samples.reduce((sum, s) => sum + s.read, 0) / n;
+    let lean = 0;
+    let spread = 0;
+    for (const s of samples) {
+      lean += (s.at - meanAt) * (s.read - meanRead);
+      spread += (s.at - meanAt) ** 2;
+    }
+    const perMs = spread > 0 ? lean / spread : 0;
+    return perMs > 0 ? perMs * 1000 : null;
+  }
+
+  function easeRate(previous, next) {
+    if (!(next > 0)) return previous ?? null;
+    if (!(previous > 0)) return next;
+    return previous + (next - previous) * RATE_EASE;
   }
 
   function timeLeftWords(seconds) {
@@ -161,19 +180,19 @@
         view.steps = stepList(switching, 'find', { ...restartDetail, find: found > 0 ? `${plural(found, 'file', 'files')} found` : 'Starting' });
         view.title = whole ? 'Finding your music' : 'Checking for changes';
         view.lead = 'Octo is going through your music folder to see what is there.';
-        view.meter = { indeterminate: true, value: found > 0 ? fmtNum(found) : '', unit: found > 0 ? (found === 1 ? 'file found' : 'files found') : '', caption: found > 0 ? '' : 'Looking through folders' };
+        view.meter = { indeterminate: true, count: found, value: found > 0 ? fmtNum(found) : '', unit: found > 0 ? (found === 1 ? 'file found' : 'files found') : '', caption: found > 0 ? '' : 'Looking through folders' };
       } else if (lib.phase === 'reconciling') {
         view.steps = stepList(switching, 'read', { ...restartDetail, find: plural(lib.total ?? lib.songs, 'song', 'songs'), read: 'Tidying up albums and artists' });
         view.title = 'Almost done';
         view.lead = 'Every song is read. Octo is putting albums and artists together.';
-        view.meter = { value: fmtNum(lib.total ?? lib.songs), of: '', unit: 'songs read', percent: 100, settling: true };
+        view.meter = { count: lib.total ?? lib.songs, value: fmtNum(lib.total ?? lib.songs), of: '', unit: 'songs read', percent: 100, settling: true };
       } else {
         const read = Math.min(lib.read ?? 0, lib.total);
         const percent = Math.max(1, Math.min(99, Math.floor((read / lib.total) * 100)));
         view.steps = stepList(switching, 'read', { ...restartDetail, find: plural(lib.total, 'song', 'songs') });
         view.title = whole ? 'Indexing your music' : 'Updating your library';
         view.lead = 'Octo is reading every song: its tags, artwork and length. You can leave this page; indexing carries on.';
-        view.meter = { value: fmtNum(read), of: fmtNum(lib.total), unit: lib.total === 1 ? 'song' : 'songs', percent };
+        view.meter = { count: read, value: fmtNum(read), of: fmtNum(lib.total), unit: lib.total === 1 ? 'song' : 'songs', percent };
         const left = rate ? timeLeftWords((lib.total - read) / rate) : 'Working out the time left';
         view.pace = [left, rate ? rateWords(rate) : '', lib.elapsedMs !== null ? `${clockWords(lib.elapsedMs)} so far` : '']
           .filter(Boolean)
@@ -202,9 +221,9 @@
     if (!view.eyebrow) view.eyebrow = view.steps.length ? eyebrowFor(view.steps) : '';
     if (lib.running === 'octo' && ['starting', 'scanning', 'ready'].includes(stage)) {
       view.counts = [
-        { id: 'songs', label: 'Songs', value: fmtNum(lib.songs), icon: 'i-music-notes' },
-        { id: 'albums', label: 'Albums', value: fmtNum(lib.albums), icon: 'i-stack' },
-        { id: 'artists', label: 'Artists', value: fmtNum(lib.artists), icon: 'i-microphone-stage' },
+        { id: 'songs', label: 'Songs in library', count: lib.songs, value: fmtNum(lib.songs), icon: 'i-music-notes' },
+        { id: 'albums', label: 'Albums', count: lib.albums, value: fmtNum(lib.albums), icon: 'i-stack' },
+        { id: 'artists', label: 'Artists', count: lib.artists, value: fmtNum(lib.artists), icon: 'i-microphone-stage' },
       ];
     }
     return view;
@@ -216,19 +235,27 @@
     return '<span class="ls-step-dot" aria-hidden="true"></span>';
   }
 
+  function meterLabel(meter) {
+    return meter.value
+      ? `${meter.value}${meter.of ? ` of ${meter.of}` : ''} ${meter.unit || ''}`.trim()
+      : (meter.caption || 'Working');
+  }
+
+  function meterUnitWords(meter) {
+    return `${meter.of ? `of ${meter.of} ` : ''}${meter.unit || ''}`;
+  }
+
   function meterHtml(meter) {
     if (!meter) return '';
     const known = typeof meter.percent === 'number';
     const aria = known
       ? ` aria-valuemin="0" aria-valuemax="100" aria-valuenow="${meter.percent}"`
       : '';
-    const label = meter.value
-      ? `${meter.value}${meter.of ? ` of ${meter.of}` : ''} ${meter.unit || ''}`.trim()
-      : (meter.caption || 'Working');
+    const label = meterLabel(meter);
     const top = meter.value
       ? `<div class="ls-meter-top">
           <span class="ls-meter-value">${esc(meter.value)}</span>
-          <span class="ls-meter-of">${meter.of ? `of ${esc(meter.of)} ` : ''}${esc(meter.unit || '')}</span>
+          <span class="ls-meter-of">${esc(meterUnitWords(meter))}</span>
           ${known ? `<span class="ls-meter-pct">${esc(meter.percent)}%</span>` : ''}
         </div>`
       : `<div class="ls-meter-top"><span class="ls-meter-caption">${esc(meter.caption || '')}</span></div>`;
@@ -300,6 +327,24 @@
     </div>`;
   }
 
+  function layoutKey(view) {
+    const meter = view.meter
+      ? [Boolean(view.meter.value), typeof view.meter.percent === 'number', Boolean(view.meter.indeterminate), Boolean(view.meter.settling), Boolean(view.meter.of)]
+      : null;
+    return JSON.stringify([
+      view.stage,
+      view.tone,
+      view.eyebrow,
+      view.title,
+      view.steps.map(step => `${step.id}:${step.state}`),
+      meter,
+      Boolean(view.pace),
+      view.counts ? view.counts.map(c => c.id) : null,
+      view.actions.map(action => `${action.id}:${action.href || ''}`),
+      Boolean(view.early),
+    ]);
+  }
+
   function mount(opts) {
     const doc = opts.document;
     const api = opts.api;
@@ -339,11 +384,20 @@
       graceLeft: START_GRACE_POLLS,
       samples: [],
       passKey: '',
+      rate: null,
+      lastFullAt: -Infinity,
       timer: null,
       polling: false,
       shown: false,
       lastView: null,
+      lastLayout: '',
+      tweens: new Map(),
     };
+
+    const raf = typeof root.requestAnimationFrame === 'function' ? root.requestAnimationFrame.bind(root) : null;
+    const caf = typeof root.cancelAnimationFrame === 'function' ? root.cancelAnimationFrame.bind(root) : () => {};
+    const clock = () => (root.performance && typeof root.performance.now === 'function' ? root.performance.now() : Date.now());
+    const calm = () => Boolean(root.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
 
     function saveSwitch() {
       try {
@@ -370,6 +424,7 @@
       state.graceLeft = START_GRACE_POLLS;
       state.samples = [];
       state.passKey = '';
+      state.rate = null;
     }
 
     function noteSample(lib) {
@@ -377,16 +432,88 @@
       if (!lib.scanning || lib.phase !== 'reading' || key !== state.passKey) {
         state.samples = [];
         state.passKey = key;
+        state.rate = null;
       }
       if (lib.scanning && lib.phase === 'reading' && lib.read !== null) {
         const at = now();
         state.samples.push({ at, read: lib.read });
         while (state.samples.length > 2 && at - state.samples[0].at > RATE_WINDOW_MS) state.samples.shift();
+        state.rate = easeRate(state.rate, songsPerSecond(state.samples));
+      }
+    }
+
+    function showNumber(key, el, target, ms) {
+      if (!el || !Number.isFinite(target)) return;
+      const entry = state.tweens.get(key) || { shown: target, frame: null };
+      state.tweens.set(key, entry);
+      if (entry.frame !== null) caf(entry.frame);
+      entry.frame = null;
+      const from = entry.shown;
+      if (from === target || !raf || calm()) {
+        entry.shown = target;
+        el.textContent = fmtNum(target);
+        return;
+      }
+      const began = clock();
+      const step = () => {
+        const t = Math.min(1, (clock() - began) / ms);
+        entry.shown = Math.round(from + (target - from) * t);
+        el.textContent = fmtNum(entry.shown);
+        entry.frame = t < 1 ? raf(step) : null;
+      };
+      entry.frame = raf(step);
+    }
+
+    function settleNumbers(view) {
+      for (const entry of state.tweens.values()) {
+        if (entry.frame !== null) caf(entry.frame);
+      }
+      state.tweens.clear();
+      if (Number.isFinite(view.meter?.count)) state.tweens.set('meter', { shown: view.meter.count, frame: null });
+      for (const c of view.counts || []) {
+        if (Number.isFinite(c.count)) state.tweens.set(`count:${c.id}`, { shown: c.count, frame: null });
+      }
+    }
+
+    function setText(el, text) {
+      if (el && el.textContent !== text) el.textContent = text;
+    }
+
+    function patch(view) {
+      const q = selector => bodyEl.querySelector(selector);
+      setText(q('.ls-lead'), view.lead);
+      if (view.meter) {
+        showNumber('meter', q('.ls-meter-value'), view.meter.count, TWEEN_MS);
+        setText(q('.ls-meter-of'), meterUnitWords(view.meter));
+        setText(q('.ls-meter-caption'), view.meter.caption || '');
+        const meterEl = q('.ls-meter');
+        meterEl?.setAttribute('aria-label', meterLabel(view.meter));
+        if (typeof view.meter.percent === 'number') {
+          setText(q('.ls-meter-pct'), `${view.meter.percent}%`);
+          meterEl?.setAttribute('aria-valuenow', String(view.meter.percent));
+          const fill = q('.ls-bar > span');
+          if (fill) fill.style.width = `${view.meter.percent}%`;
+        }
+      }
+      setText(q('.ls-pace'), view.pace);
+      for (const step of view.steps) setText(q(`[data-step="${step.id}"] .ls-step-detail`), step.detail);
+      for (const c of view.counts || []) showNumber(`count:${c.id}`, q(`[data-count="${c.id}"] dd`), c.count, COUNT_TWEEN_MS);
+      const early = q('.ls-early a');
+      if (early && view.early) {
+        setText(early, view.early.label);
+        if (early.getAttribute('href') !== view.early.href) early.setAttribute('href', view.early.href);
       }
     }
 
     function draw(view) {
       state.lastView = view;
+      const layout = layoutKey(view);
+      if (layout === state.lastLayout && typeof bodyEl.querySelector === 'function') {
+        patch(view);
+        return;
+      }
+      state.lastLayout = layout;
+      settleNumbers(view);
       bodyEl.innerHTML = renderView(view);
     }
 
@@ -401,14 +528,30 @@
       state.timer = setTimeout(tick, delay);
     }
 
-    async function readStatus() {
+    async function readJson(url) {
       try {
-        const res = await api('/api/admin/status', { cache: 'no-store' });
-        if (!res || !res.ok) return null;
-        return await res.json();
+        const res = await api(url, { cache: 'no-store' });
+        if (!res) return { body: null, missing: false };
+        if (res.status === 404) return { body: null, missing: true };
+        if (!res.ok) return { body: null, missing: false };
+        return { body: await res.json(), missing: false };
       } catch (_) {
-        return null;
+        return { body: null, missing: false };
       }
+    }
+
+    async function readScan() {
+      const light = await readJson('/api/admin/library-scan');
+      if (!light.missing) return light.body;
+      return (await readJson('/api/admin/status')).body;
+    }
+
+    function shareFullStatus() {
+      if (now() - state.lastFullAt < FULL_STATUS_MS) return;
+      state.lastFullAt = now();
+      readJson('/api/admin/status').then(full => {
+        if (full.body) onProgress(full.body);
+      });
     }
 
     function stageFor(status, lib) {
@@ -442,7 +585,7 @@
       if (state.polling) return;
       state.polling = true;
       try {
-        const status = await readStatus();
+        const status = await readScan();
         const lib = readLibrary(status);
         const stage = stageFor(status, lib);
         if (status && lib.running === 'octo') {
@@ -450,7 +593,7 @@
             state.modeAnnounced = true;
             await onModeActive(status);
           }
-          await onProgress(status);
+          shareFullStatus();
         }
         noteSample(lib);
         if (stage === 'scanning' && !state.switching) state.finished = null;
@@ -467,7 +610,7 @@
           lib,
           switching: wasSwitching,
           fromMigration,
-          rate: songsPerSecond(state.samples),
+          rate: state.rate,
           playerHref: (status && typeof status.playerUrl === 'string' && status.playerUrl.trim()) || getPlayerUrl() || '/player/',
         }));
         if (stage === 'ready' && !state.readyAnnounced) {
@@ -574,6 +717,8 @@
     SWITCH_KEY,
     readLibrary,
     songsPerSecond,
+    easeRate,
+    layoutKey,
     timeLeftWords,
     rateWords,
     clockWords,

@@ -1929,6 +1929,25 @@ async fn octo_status_reports_live_scan_counts_and_phase_fields() {
         "Octo built-in library: scanning (120 of 2827 songs)"
     );
 
+    for _ in 0..300 {
+        factory.state.own_library.state().note_read_finished(1, 1);
+    }
+    let live = factory.get_with_token("/api/admin/status", &token).await.json();
+    assert_eq!(live["library"]["scanRead"], 300, "reads count as they finish, not per batch");
+    assert_eq!(live["musicBackend"]["scanRead"], 300);
+    assert_eq!(live["library"]["songs"], 120, "songs stay what the library has committed");
+
+    let light = factory.get_with_token("/api/admin/library-scan", &token).await.json();
+    assert_eq!(light["startupMode"], "octo");
+    for field in ["songs", "scanning", "scanPhase", "scanKind", "scanListed", "scanRead", "scanTotal"] {
+        assert_eq!(light["library"][field], live["library"][field], "{field}");
+    }
+    assert!(light.get("services").is_none(), "it probes no service: {light}");
+    assert_eq!(
+        get(&factory.app, "/api/admin/library-scan").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+
     factory.state.own_library.state().update(|state| {
         state.counts.present = 2827;
         state.pass = None;

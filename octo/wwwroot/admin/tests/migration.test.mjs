@@ -190,7 +190,16 @@ test('migration.js summarizePreviewKpis and summarizeReportKpis format 6 balance
   });
   assert.equal(reportKpis.length, 6);
   assert.equal(reportKpis[0].value, '4');
-  assert.match(reportKpis[1].sub, /1,350 legacy ID aliases/);
+  assert.equal(reportKpis[1].sub, '1,350 Navidrome IDs kept as aliases, so old links resolve');
+  assert.equal(reportKpis[4].sub, '2 play queues · 1 bookmark · 4 shares');
+  assert.equal(previewKpis[0].sub, '2 libraries · 6 per-user library grants');
+  assert.equal(previewKpis[3].sub, '2 play queues · 1 bookmark · 4 shares');
+  assert.equal(previewKpis[4].sub, '5 radio stations · 2 player bitrate caps');
+
+  const one = M.summarizePreviewKpis({ counts: { libraries: 1, userLibraryGrants: 1, playQueues: 1, bookmarks: 3, shares: 1, songs: 1, albums: 1 } });
+  assert.equal(one[0].sub, '1 library · 1 per-user library grant');
+  assert.equal(one[1].sub, 'across 1 song · 1 album');
+  assert.equal(one[3].sub, '1 play queue · 3 bookmarks · 1 share');
 });
 
 test('migration.js full 3-step inspect -> review -> import workflow updates DOM and mode callback', async () => {
@@ -1865,7 +1874,8 @@ test('Navidrome preview renders musicFiles preflight card, badges, and Re-check 
   assert.equal(inspectCalls, 2);
   assert.equal(doc.elements.get('mig-files-recheck-btn').disabled, false);
   assert.match(doc.elements.get('mig-review-files').innerHTML, /mig-files-card is-verified/);
-  assert.match(doc.elements.get('mig-review-badges').innerHTML, /Files verified/);
+  assert.match(doc.elements.get('mig-review-badges').innerHTML, /Sample files found/);
+  assert.match(doc.elements.get('mig-review-badges').innerHTML, /navidrome\.db schema /);
   assert.equal(toasts.length, 1);
   assert.match(toasts[0].m, /Music files verified in place/);
 

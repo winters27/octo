@@ -63,7 +63,7 @@ function makePage() {
 const mounted = [];
 after(() => mounted.forEach(entry => entry.stop()));
 
-function mountWith({ statuses, storage = makeStorage(), stepMs = 4000, extra = {} }) {
+function mountWith({ statuses, storage = makeStorage(), stepMs = 4000, extra = {}, lightMissing = false }) {
   const page = makePage();
   let clock = 1_000_000;
   const calls = [];
@@ -71,16 +71,26 @@ function mountWith({ statuses, storage = makeStorage(), stepMs = 4000, extra = {
   const opened = [];
   const queue = [...statuses];
   let ctrl = null;
+  const answerNext = async () => {
+    const stage = ctrl?.getView()?.stage;
+    if (stage) seenStages.push(stage);
+    clock += stepMs;
+    const next = queue.length > 1 ? queue.shift() : queue[0];
+    if (next === 'down') throw new Error('ECONNREFUSED');
+    return { ok: true, status: 200, json: async () => structuredClone(next) };
+  };
   const api = async (url, init = {}) => {
     calls.push(`${init.method || 'GET'} ${url}`);
     if (url === '/api/admin/restart') return { ok: true, json: async () => ({}) };
+    if (url === '/api/admin/library-scan') {
+      if (lightMissing) return { ok: false, status: 404, json: async () => ({}) };
+      return answerNext();
+    }
     if (url === '/api/admin/status') {
-      const stage = ctrl?.getView()?.stage;
-      if (stage) seenStages.push(stage);
-      clock += stepMs;
-      const next = queue.length > 1 ? queue.shift() : queue[0];
-      if (next === 'down') throw new Error('ECONNREFUSED');
-      return { ok: true, json: async () => structuredClone(next) };
+      if (lightMissing) return answerNext();
+      const current = queue[0];
+      if (current === 'down') throw new Error('ECONNREFUSED');
+      return { ok: true, status: 200, json: async () => ({ ...structuredClone(current), services: {} }) };
     }
     throw new Error(`unexpected ${url}`);
   };
@@ -143,7 +153,11 @@ test('a whole switch: restart, down, back in Octo, find, read with pace, tidy, r
   assert.equal(run.calls.filter(c => c === 'POST /api/admin/restart').length, 1);
   assert.deepEqual(modeEvents, ['octo'], 'Octo mode is adopted once');
   assert.deepEqual(readyEvents, [1000]);
-  assert.ok(progress.includes(600), 'the rest of the dashboard hears every reading');
+  assert.ok(progress.length > 0, 'the rest of the dashboard hears the full status');
+  assert.ok(run.calls.includes('GET /api/admin/library-scan'), 'it follows the scan on the light endpoint');
+  const lightCalls = run.calls.filter(c => c === 'GET /api/admin/library-scan').length;
+  const fullCalls = run.calls.filter(c => c === 'GET /api/admin/status').length;
+  assert.ok(fullCalls < lightCalls, `the full status is asked less often (${fullCalls} vs ${lightCalls})`);
   assert.equal(run.storage.getItem(S.SWITCH_KEY), null);
 
   for (const stage of ['restarting', 'scanning']) assert.ok(run.seenStages.includes(stage), `saw ${stage}`);
@@ -279,6 +293,36 @@ test('every stage has words that say what is happening and what to do', () => {
 
   const one = S.buildView({ stage: 'ready', lib: S.readLibrary(octoStatus({ scanning: false, songs: 1, albums: 1, artists: 1 })) });
   assert.equal(one.lead, '1 song, 1 album and 1 artist are in Octo.');
+});
+
+test('a server without the light endpoint is followed on the full status', async () => {
+  const run = mountWith({
+    lightMissing: true,
+    statuses: [octoStatus({ scanning: true, scanPhase: 'reading', scanRead: 2, scanTotal: 4, songs: 2 }), octoStatus({ scanning: false, songs: 4, albums: 1, artists: 1 })],
+  });
+  run.ctrl.shown();
+  await until(() => run.ctrl.getView()?.stage === 'ready', 'ready on the full status');
+  assert.ok(run.calls.includes('GET /api/admin/library-scan'));
+  assert.ok(run.calls.includes('GET /api/admin/status'));
+  run.ctrl.hidden();
+});
+
+test('the speed is steadied: a sudden burst moves it a fifth of the way, not all of it', () => {
+  assert.equal(S.easeRate(null, 50), 50);
+  assert.equal(S.easeRate(50, 150), 70);
+  assert.equal(S.easeRate(70, null), 70, 'a window with no answer keeps the speed shown');
+  const steady = [0, 500, 1000, 1500, 2000, 2500, 3000, 3500].map((at, i) => ({ at, read: i * 25 + (i % 2 ? 6 : -6) }));
+  const rate = S.songsPerSecond(steady);
+  assert.ok(rate > 45 && rate < 55, `a fit through jittery counts stays near 50 a second, got ${rate}`);
+});
+
+test('only a change of layout redraws the page; new numbers are patched in place', () => {
+  const at = read => S.buildView({ stage: 'scanning', lib: S.readLibrary(octoStatus({ scanning: true, scanPhase: 'reading', scanRead: read, scanTotal: 2827, scanElapsedMs: read * 20, songs: read, albums: 3, artists: 2 })), rate: 50 });
+  assert.equal(S.layoutKey(at(100)), S.layoutKey(at(1400)), 'counts, percent and pace never redraw');
+  const done = S.buildView({ stage: 'ready', lib: S.readLibrary(octoStatus({ scanning: false, songs: 2827, albums: 84, artists: 67 })) });
+  assert.notEqual(S.layoutKey(at(1400)), S.layoutKey(done));
+  assert.equal(at(1400).meter.count, 1400);
+  assert.equal(at(1400).counts.find(c => c.id === 'songs').count, 1400);
 });
 
 test('time, pace and clock words read naturally', () => {

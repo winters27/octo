@@ -198,7 +198,7 @@ section[data-pane="libscan"].active {
   inset: 0 auto 0 0;
   border-radius: inherit;
   background: linear-gradient(90deg, var(--accent-line), var(--accent));
-  transition: width 700ms var(--ease);
+  transition: width 600ms linear;
 }
 
 .ls-bar > span::after {
