@@ -324,6 +324,7 @@ function activateTab(name, { focus = false } = {}) {
     }
   });
   if (typeof syncSidebarIndicator === 'function') syncSidebarIndicator(false);
+  if (!activeLabel && name === 'libscan') activeLabel = 'Your library';
   if (typeof mobileTopbarTitle !== 'undefined' && mobileTopbarTitle && activeLabel) {
     mobileTopbarTitle.textContent = activeLabel;
   }

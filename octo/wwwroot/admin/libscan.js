@@ -170,7 +170,7 @@
       } else {
         const read = Math.min(lib.read ?? 0, lib.total);
         const percent = Math.max(1, Math.min(99, Math.floor((read / lib.total) * 100)));
-        view.steps = stepList(switching, 'read', { ...restartDetail, find: plural(lib.total, 'song', 'songs'), read: `${percent}%` });
+        view.steps = stepList(switching, 'read', { ...restartDetail, find: plural(lib.total, 'song', 'songs') });
         view.title = whole ? 'Indexing your music' : 'Updating your library';
         view.lead = 'Octo is reading every song: its tags, artwork and length. You can leave this page; indexing carries on.';
         view.meter = { value: fmtNum(read), of: fmtNum(lib.total), unit: lib.total === 1 ? 'song' : 'songs', percent };
@@ -182,7 +182,7 @@
       if (lib.songs > 0) view.early = { label: `Start listening now: ${plural(lib.songs, 'song is', 'songs are')} ready`, href: playerHref };
     } else if (stage === 'ready') {
       view.tone = 'done';
-      view.steps = stepList(switching, 'done', switching ? { restart: 'Octo is back' } : {});
+      view.steps = stepList(switching, 'done');
       if (lib.songs > 0) {
         view.title = 'Your library is ready';
         view.lead = `${plural(lib.songs, 'song', 'songs')}, ${plural(lib.albums, 'album', 'albums')} and ${plural(lib.artists, 'artist', 'artists')} are in Octo.`
@@ -314,7 +314,16 @@
     const restartGraceMs = typeof opts.restartGraceMs === 'number' ? opts.restartGraceMs : RESTART_GRACE_MS;
     const openTab = typeof opts.openTab === 'function' ? opts.openTab : () => {};
     const getPlayerUrl = typeof opts.getPlayerUrl === 'function' ? opts.getPlayerUrl : () => '/player/';
-    const hook = name => (typeof opts[name] === 'function' ? opts[name] : () => {});
+    const hook = name => {
+      const fn = typeof opts[name] === 'function' ? opts[name] : null;
+      return async (...args) => {
+        if (!fn) return;
+        try {
+          await fn(...args);
+        } catch (_) {
+        }
+      };
+    };
     const onModeActive = hook('onModeActive');
     const onProgress = hook('onProgress');
     const onReady = hook('onReady');
@@ -441,7 +450,7 @@
             state.modeAnnounced = true;
             await onModeActive(status);
           }
-          onProgress(status);
+          await onProgress(status);
         }
         noteSample(lib);
         if (stage === 'scanning' && !state.switching) state.finished = null;

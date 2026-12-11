@@ -999,6 +999,8 @@
         doneHeadlineEl.textContent = report.switchedToOctoMode ? SWITCH_HEADLINE : 'Migration complete';
       }
       doneBannerEl?.classList?.toggle?.('is-next', Boolean(report.switchedToOctoMode));
+      doneBannerEl?.querySelector?.('.mig-done-medallion use')
+        ?.setAttribute?.('href', report.switchedToOctoMode ? '#i-arrows-clockwise' : '#i-check-circle');
       if (doneBadgesEl) {
         const badges = [];
         if (report.preSnapshotTaken) {
@@ -1091,6 +1093,7 @@
       }
       if (ready) {
         doneBannerEl?.classList?.remove?.('is-next');
+        doneBannerEl?.querySelector?.('.mig-done-medallion use')?.setAttribute?.('href', '#i-check-circle');
         if (doneHeadlineEl) doneHeadlineEl.textContent = 'Octo is live';
         if (doneSummaryEl && readySummary) doneSummaryEl.textContent = readySummary;
         renderNavDoneCta(false, playerHref);
@@ -2377,7 +2380,7 @@
           <div class="mig-done-head">
             <div class="mig-done-title">
               <span class="mig-done-medallion" aria-hidden="true">
-                <svg class="icon" aria-hidden="true"><use href="#${hasErrors ? 'i-warning' : 'i-check-circle'}"/></svg>
+                <svg class="icon" aria-hidden="true"><use href="#${hasErrors ? 'i-warning' : needsRestart ? 'i-arrows-clockwise' : 'i-check-circle'}"/></svg>
               </span>
               <span id="umig-done-headline">${esc(headline)}</span>
             </div>

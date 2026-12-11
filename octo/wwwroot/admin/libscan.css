@@ -17,6 +17,19 @@ section[data-pane="libscan"] {
   --ls-pad: clamp(var(--s-xl), 4vw, var(--s-wide));
 }
 
+section[data-pane="libscan"].active {
+  display: flex;
+  flex-direction: column;
+  min-height: calc(100dvh - 2 * var(--s-section));
+}
+
+#ls-body {
+  flex: 1;
+  display: grid;
+  align-content: center;
+  padding-bottom: var(--s-section);
+}
+
 .ls-topbar {
   display: flex;
   align-items: center;
@@ -67,8 +80,8 @@ section[data-pane="libscan"] {
 }
 
 .ls-mark img {
-  width: 40px;
-  height: 40px;
+  width: 54px;
+  height: 54px;
   object-fit: contain;
 }
 
@@ -423,8 +436,8 @@ section[data-pane="libscan"] {
     height: 56px;
   }
   .ls-mark img {
-    width: 32px;
-    height: 32px;
+    width: 42px;
+    height: 42px;
   }
   .ls-title {
     font-size: 28px;
@@ -434,7 +447,13 @@ section[data-pane="libscan"] {
   }
   .ls-step {
     flex-direction: row;
-    align-items: center;
+    align-items: flex-start;
+  }
+  .ls-step-copy {
+    padding-top: 5px;
+  }
+  .ls-step-detail:empty {
+    display: none;
   }
   .ls-step:not(:last-child)::after {
     display: none;

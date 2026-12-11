@@ -175,6 +175,23 @@ test('a whole switch: restart, down, back in Octo, find, read with pace, tidy, r
   run.ctrl.hidden();
 });
 
+test('a dashboard listener that throws never stops the page', async () => {
+  const run = mountWith({
+    statuses: [
+      octoStatus({ scanning: true, scanPhase: 'reading', scanRead: 1, scanTotal: 4, songs: 1 }),
+      octoStatus({ scanning: false, songs: 4, albums: 1, artists: 1 }),
+    ],
+    extra: {
+      onProgress: () => { throw new Error('a card broke'); },
+      onReady: () => { throw new Error('so did this'); },
+    },
+  });
+  run.ctrl.shown();
+  await until(() => run.ctrl.getView()?.stage === 'ready', 'ready despite throwing listeners');
+  assert.equal(run.ctrl.getView().title, 'Your library is ready');
+  run.ctrl.hidden();
+});
+
 test('a reload in the middle of a switch comes back to the page and finishes it', async () => {
   const storage = makeStorage({ [S.SWITCH_KEY]: JSON.stringify({ at: 1_000_000 - 5000, fromMigration: false }) });
   const run = mountWith({ statuses: [octoStatus({ scanning: false, songs: 12, albums: 2, artists: 1 })], storage });
