@@ -73,3 +73,9 @@ test('the dashboard and both Family pages load the table, and the About row foll
   assert.match(admin, /bindCopy\('copy-apps-signin-address'/);
   assert.doesNotMatch(read('../../family/common.js'), /ask whoever runs this server for the TestFlight/);
 });
+
+test("the apps are drawn with plain glyphs: no brand artwork and no brand colors", () => {
+  const source = readFileSync(new URL("../../apps.js", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /fill: "#|fill="#|\b(apple|windows|ubuntu|fedora|arch|testflight|fdroid): \{/);
+  for (const row of apps.data.rows) assert.match(row.icon, /^(phone|android|desktop|laptop|terminal)$/);
+});

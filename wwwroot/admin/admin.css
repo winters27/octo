@@ -3960,13 +3960,6 @@ a.app-tile:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px;
 .app-row-main { display: flex; align-items: center; gap: var(--s-xl); min-width: 0; }
 .app-row-ico { flex: 0 0 auto; display: grid; place-items: center; width: 36px; height: 36px; border-radius: var(--r-control); background: var(--nest); box-shadow: var(--nest-rim); color: var(--ink); }
 .app-row-ico .app-ico { width: 20px; height: 20px; }
-.app-ico-cluster { display: inline-flex; align-items: center; gap: 3px; margin-bottom: var(--s-m); }
-.app-ico-cluster .app-ico { width: 14px; height: 14px; margin: 0; }
-.app-row-ico .app-ico-cluster { display: grid; grid-template-columns: repeat(2, 12px); gap: 3px; justify-content: center; margin: 0; }
-.app-row-ico .app-ico-cluster .app-ico { width: 12px; height: 12px; }
-.app-row-ico .app-ico-cluster .app-ico:last-child { grid-column: 1 / -1; justify-self: center; }
-.app-tile .app-ico-cluster { height: 22px; }
-.app-tile .app-ico-cluster .app-ico { margin-bottom: 0; }
 .app-row-actions { display: flex; flex-wrap: wrap; gap: var(--s-s); flex: 0 0 auto; }
 .app-tag { font-size: var(--t-meta); color: var(--text-secondary); padding: 3px 10px; border-radius: var(--r-pill); background: var(--nest); box-shadow: var(--nest-rim); }
 .app-tag-here { margin-left: var(--s-s); color: var(--accent); }
@@ -3987,9 +3980,6 @@ a.app-tile:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px;
   .app-tiles { grid-template-columns: 1fr; gap: var(--s-s); }
   .app-tile { display: grid; grid-template-columns: 28px 1fr 14px; grid-template-areas: "i n g" "i s g"; column-gap: var(--s-l); align-items: center; padding: var(--s-l) var(--s-xl); }
   .app-tile .app-ico { grid-area: i; margin: 0; }
-  .app-tile .app-ico-cluster { grid-area: i; display: grid; grid-template-columns: repeat(2, 12px); gap: 3px; justify-content: center; height: auto; }
-  .app-tile .app-ico-cluster .app-ico { grid-area: auto; width: 12px; height: 12px; }
-  .app-tile .app-ico-cluster .app-ico:last-child { grid-column: 1 / -1; justify-self: center; }
   .app-tile-name { grid-area: n; }
   .app-tile-note { grid-area: s; }
   .app-tile-go { position: static; grid-area: g; }
