@@ -15,8 +15,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use octo_core::common::Clock;
 use octo_core::common::dotnet::eq_ignore_case;
-use octo_core::family::abilities::RequestQuality;
 use octo_core::family::abilities::{Abilities, Preset, Role};
+use octo_core::family::abilities::{AddToLibrary, RequestQuality};
 use octo_core::family::codes::{hidden_password, token};
 use octo_core::family::device::{DEVICE_NAME_LIMIT, Device, NetworkPlace};
 use octo_core::family::quality::DeviceQualityMode;
@@ -794,6 +794,10 @@ impl FamilyService {
         if abilities.storage_limit_bytes().is_none() {
             shown["storageLimitGb"] = json!(0);
         }
+        let outside_music = state.settings.current().subsonic.outside_music;
+        if !outside_music.saves_outside() {
+            shown["addToLibrary"] = json!(AddToLibrary::SaveOnly);
+        }
         json!({
             "username": member.as_ref().map_or(user.to_string(), |m| m.username.clone()),
             "displayName": member.as_ref().map_or(user.to_string(), |m| m.shown_name().to_string()),
@@ -805,6 +809,7 @@ impl FamilyService {
             "place": place,
             "deviceId": if member.is_some() { device_id } else { None },
             "quality": quality_json(&preference, &abilities),
+            "outsideMusic": outside_music,
         })
     }
 

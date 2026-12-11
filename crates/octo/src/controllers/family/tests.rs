@@ -4551,3 +4551,32 @@ async fn suspend_and_remove_member_revoke_radio_sessions_and_handovers() {
         "removing a member must cancel pending Family sign-in handovers"
     );
 }
+
+#[tokio::test]
+async fn me_reports_save_only_and_the_mode_while_saves_are_off() {
+    use octo_core::family::abilities::AddToLibrary;
+    use octo_core::settings::OutsideMusic;
+    let f = fam().await;
+    for (mode, word, add) in [
+        (OutsideMusic::StreamAndSave, "StreamAndSave", "Request"),
+        (OutsideMusic::StreamOnly, "StreamOnly", "SaveOnly"),
+        (OutsideMusic::Off, "Off", "SaveOnly"),
+    ] {
+        let mut settings = (*f.state.settings.current()).clone();
+        settings.subsonic.outside_music = mode;
+        f.state.settings.set(settings);
+        let me = f.get("/api/family/me", Some(&f.alex())).await.json();
+        assert_eq!(me["abilities"]["addToLibrary"], add, "{word}");
+        assert_eq!(me["outsideMusic"], word);
+        assert_eq!(
+            f.state
+                .family_store
+                .member("alex")
+                .expect("alex")
+                .abilities()
+                .add_to_library,
+            AddToLibrary::Request,
+            "{word}: the stored choice is kept"
+        );
+    }
+}

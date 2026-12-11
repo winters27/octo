@@ -31,9 +31,11 @@ use super::held;
 use super::playlists::{family_action_of, held_outside_ids, held_row, run_family_action, to_node};
 use crate::app::AppState;
 use crate::http::error::AppError;
+use crate::middleware::outside_off::is_outside_id;
 use crate::services::family::audio_gate::ExplicitMark;
 use crate::services::family::hooks::caller_for;
 use crate::services::family::{FamilyCaller, kid_filter};
+use crate::services::outside_music::OUTSIDE_OFF;
 use crate::services::playlists::entries::Built;
 use crate::services::playlists::held_playlists::{
     self, HeldCaller, HeldError, Pick, RelayAnswer, ServedView, UpdateOutcome, UpdateRequest,
@@ -81,6 +83,10 @@ pub async fn answer(state: &AppState, request: &NativeRequest<'_>) -> Result<Opt
         ));
     }
 
+    if !state.settings.current().subsonic.outside_music.shows_outside() {
+        return Ok(outside_off_native(state, request));
+    }
+
     // Navidrome-native single-song detail for an external id. Native clients
     // load the now-playing view via GET /api/song/{id}; the id lives in the
     // path, not the query, so the check above (query-only) misses it and a
@@ -123,6 +129,18 @@ pub async fn answer(state: &AppState, request: &NativeRequest<'_>) -> Result<Opt
     // the parameter is snake_case, so the safety net (which checks "albumId") never
     // intercepts it and this handler gets its chance.
     Ok(try_serve_native_album_songs(state, request).await)
+}
+
+fn outside_off_native(state: &AppState, request: &NativeRequest<'_>) -> Option<Response> {
+    let in_path = ["api/song/", "api/album/", "api/artist/"]
+        .iter()
+        .filter_map(|prefix| leaf_id(request.endpoint, prefix))
+        .any(|id| is_outside_id(state, &id));
+    let in_query = ["album_id", "artist_id"]
+        .iter()
+        .filter_map(|key| request.parameters.get(*key))
+        .any(|id| is_outside_id(state, id));
+    (in_path || in_query).then(|| error_object(StatusCode::NOT_FOUND, OUTSIDE_OFF))
 }
 
 /// True if any id-shaped parameter is one of Octo's external ids.

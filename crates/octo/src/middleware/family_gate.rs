@@ -1,7 +1,10 @@
 //! The family gate: one layer every request passes while Family is on. It works out who is
 //! asking, signs members in to Navidrome with their hidden passwords, and puts a
 //! [`FamilyCaller`] on the request for the handlers and the family rules. With Family off it
-//! hands every request on untouched before looking at anything.
+//! hands every request on untouched before looking at anything, except under Outside music Off,
+//! when a `/rest` call meets only [`outside_off`]'s refusal and answer rule. Under Off, with
+//! Family on, the refusal runs first for every `/rest` call and an answer with no caller still
+//! goes through the outside-off rule.
 //!
 //! - **One reading**: the gate reads each request once, query and body, and puts what it read
 //!   on the request as a [`GateReading`]: the parameters every handler reads, which sign-in
@@ -66,11 +69,14 @@ use crate::app::AppState;
 use crate::http::error::json_relaxed_response;
 use crate::middleware::admin_guard;
 use crate::middleware::client_address::{ClientAddress, forwarded_for};
+use crate::middleware::outside_off::{self, OUTSIDE_OFF_RULE};
 use crate::services::family::audio_gate;
 use crate::services::family::device_registry::detected_device_id;
 use crate::services::family::member_bridge::{self, MAX_FAILURES, Rewritten, SignIn, TryKeys, Verdict};
 use crate::services::family::web_session::{self, WebClaims};
-use crate::services::family::{AnswerContext, FamilyCaller, Member, Sighting, passwords, request_rules};
+use crate::services::family::{
+    AnswerContext, AnswerRule, FamilyCaller, Member, Sighting, passwords, request_rules,
+};
 use crate::services::subsonic::IncomingRequest;
 
 mod reading;
@@ -114,7 +120,10 @@ const WEB_DEVICE_NAME: &str = "Navidrome in a browser";
 
 pub async fn family_gate(State(state): State<AppState>, req: Request, next: Next) -> Response {
     if !state.settings.current().family.enabled {
-        return next.run(req).await;
+        if state.settings.current().subsonic.outside_music.shows_outside() {
+            return next.run(req).await;
+        }
+        return outside_off_only(&state, req, next).await;
     }
     let sent_path = req.uri().path().to_string();
     let path = gate_path(&sent_path);
@@ -132,6 +141,42 @@ pub async fn family_gate(State(state): State<AppState>, req: Request, next: Next
         return web_sign_in(state, req, next, whereabouts).await;
     }
     native(state, req, next, whereabouts, &path).await
+}
+
+async fn outside_off_only(state: &AppState, req: Request, next: Next) -> Response {
+    let path = gate_path(req.uri().path());
+    let Some(endpoint) = rest_endpoint_name(&path).map(str::to_string) else {
+        return next.run(req).await;
+    };
+    let (mut parts, body) = req.into_parts();
+    let Ok(body) = axum::body::to_bytes(body, body_limit(&path)).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let content_type = header_text(&parts.headers, "content-type");
+    let reading = read_once(parts.uri.query(), content_type.as_deref(), &body);
+    if reading.unreadable() {
+        return next.run(Request::from_parts(parts, Body::from(body))).await;
+    }
+    let parameters = reading.parameters();
+    if let Some(refused) = outside_off::refusal(state, &endpoint, &parameters) {
+        return refused;
+    }
+    if !state.family_answer_rules.has(&endpoint) {
+        return next.run(Request::from_parts(parts, Body::from(body))).await;
+    }
+    without_partial_answers(&mut parts.headers);
+    let method = parts.method.clone();
+    let sent_path = parts.uri.path().to_string();
+    let response = next.run(Request::from_parts(parts, Body::from(body))).await;
+    let nobody = FamilyCaller::unmanaged("", false);
+    let asked = Asked {
+        caller: &nobody,
+        method: &method,
+        endpoint: &endpoint,
+        path: &sent_path,
+        parameters: &parameters,
+    };
+    apply_rules(state, response, vec![OUTSIDE_OFF_RULE.clone()], &asked).await
 }
 
 /// A request path as an upstream server may end up reading it once Octo relays it, which is
@@ -484,13 +529,38 @@ async fn apply_answer_rules(
     parameters: &Parameters,
 ) -> Response {
     let rules = state.family_answer_rules.for_endpoint(endpoint);
+    let asked = Asked {
+        caller,
+        method,
+        endpoint,
+        path,
+        parameters,
+    };
+    apply_rules(state, response, rules, &asked).await
+}
+
+struct Asked<'a> {
+    caller: &'a FamilyCaller,
+    method: &'a Method,
+    endpoint: &'a str,
+    path: &'a str,
+    parameters: &'a Parameters,
+}
+
+async fn apply_rules(
+    state: &AppState,
+    response: Response,
+    rules: Vec<AnswerRule>,
+    asked: &Asked<'_>,
+) -> Response {
     if rules.is_empty() {
         return response;
     }
+    let endpoint = asked.endpoint;
     let (mut parts, body) = response.into_parts();
     // A HEAD answer has no body for a rule to read, and its length would be the length of the
     // answer before the rules, so neither goes out.
-    if method == Method::HEAD {
+    if asked.method == Method::HEAD {
         parts.headers.remove(header::CONTENT_LENGTH);
         parts.headers.remove(header::TRANSFER_ENCODING);
         parts.headers.remove(header::CONTENT_ENCODING);
@@ -530,10 +600,10 @@ async fn apply_answer_rules(
         .map(str::to_string);
     let context = AnswerContext {
         state,
-        caller,
+        caller: asked.caller,
         endpoint,
-        path,
-        parameters,
+        path: asked.path,
+        parameters: asked.parameters,
         content_type: content_type.as_deref(),
     };
     let apply = async move {
@@ -663,6 +733,9 @@ async fn rest(state: AppState, req: Request, next: Next, at: Whereabouts, gate_p
     // and the handlers each guessing at it differently.
     if request.reading.unreadable() {
         return subsonic_error(&state, &request.format, 0, UNREADABLE);
+    }
+    if let Some(refused) = outside_off::refusal(&state, &request.endpoint, &request.parameters) {
+        return refused;
     }
     // A new device redeeming a sign-in hand-over has no sign-in yet, so nobody is named.
     if ["redeemFamilySignIn", "getFamilySignInRedeem"]
@@ -802,10 +875,32 @@ async fn pass_rest(state: &AppState, request: RestRequest, next: Next, caller: O
     let method = parts.method.clone();
     let client = ClientAddress::of(&parts.extensions);
     let Some(caller) = caller else {
+        let off = !state.settings.current().subsonic.outside_music.shows_outside()
+            && state.family_answer_rules.has(&endpoint);
+        if off {
+            without_partial_answers(&mut parts.headers);
+        }
         parts.extensions.insert(GateReading::unchecked(
-            reading, parameters, None, None, seen, client,
+            reading,
+            parameters.clone(),
+            None,
+            None,
+            seen,
+            client,
         ));
-        return next.run(Request::from_parts(parts, Body::from(body))).await;
+        let response = next.run(Request::from_parts(parts, Body::from(body))).await;
+        if !off {
+            return response;
+        }
+        let nobody = FamilyCaller::unmanaged("", false);
+        let asked = Asked {
+            caller: &nobody,
+            method: &method,
+            endpoint: &endpoint,
+            path: &path,
+            parameters: &parameters,
+        };
+        return apply_rules(state, response, vec![OUTSIDE_OFF_RULE.clone()], &asked).await;
     };
     let (caller, credential, checked) = match caller {
         Caller::Checked(caller) => (caller, None, true),

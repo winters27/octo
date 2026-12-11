@@ -1255,18 +1255,18 @@ impl GeneratedPlaylistService {
         cancellation_token: &CancellationToken,
     ) -> anyhow::Result<Vec<Node>> {
         if for_you_lists::is_for_you(&playlist.kind) {
-            return Ok(self.stored_for_you(username, &playlist.kind));
+            return Ok(self.shown(self.stored_for_you(username, &playlist.kind)));
         }
         if playlist.key.starts_with(ARTIST_PREFIX) {
-            return Ok(self.stored_artist_mix(username, &playlist.key));
+            return Ok(self.shown(self.stored_artist_mix(username, &playlist.key)));
         }
         if let Some(kept) = self.kept_draw(username, playlist) {
-            return Ok(kept.songs.as_ref().clone());
+            return Ok(self.shown(kept.songs.as_ref().clone()));
         }
         let draw = self.draw(username, playlist, auth);
         tokio::select! {
             drawn = draw => drawn
-                .map(|songs| songs.as_ref().clone())
+                .map(|songs| self.shown(songs.as_ref().clone()))
                 .map_err(|error| anyhow::anyhow!("{error:#}")),
             () = cancellation_token.cancelled() => Err(OperationCanceled.into()),
         }
@@ -1441,13 +1441,22 @@ impl GeneratedPlaylistService {
     /// None. Never fetches.
     pub fn drawn(&self, username: &str, playlist: &GeneratedPlaylist) -> Option<Vec<Node>> {
         if for_you_lists::is_for_you(&playlist.kind) {
-            return Some(self.stored_for_you(username, &playlist.kind));
+            return Some(self.shown(self.stored_for_you(username, &playlist.kind)));
         }
         if playlist.key.starts_with(ARTIST_PREFIX) {
-            return Some(self.stored_artist_mix(username, &playlist.key));
+            return Some(self.shown(self.stored_artist_mix(username, &playlist.key)));
         }
         self.kept_draw(username, playlist)
-            .map(|drawn| drawn.songs.as_ref().clone())
+            .map(|drawn| self.shown(drawn.songs.as_ref().clone()))
+    }
+
+    fn shown(&self, rows: Vec<Node>) -> Vec<Node> {
+        if self.settings.current().subsonic.outside_music.shows_outside() {
+            return rows;
+        }
+        rows.into_iter()
+            .filter(|row| !matches!(row.get("isExternal"), Some(Node::Bool(true))))
+            .collect()
     }
 
     /// The draw kept for `playlist`'s mix, when it is of the playlist's period or a newer one.

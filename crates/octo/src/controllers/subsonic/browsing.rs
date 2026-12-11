@@ -248,13 +248,16 @@ pub async fn get_artist(State(state): State<AppState>, req: Request) -> AppResul
     // When Navidrome gives a MusicBrainz artist id, use it to break namesake ties: first via
     // a direct Deezer URL relation, otherwise by combining MusicBrainz release-group titles
     // with the library's own albums and refusing to fall back to an unverified namesake.
-    let mb_links = if !artist_mbid.is_empty() {
+    let shows_outside = state.settings.current().subsonic.outside_music.shows_outside();
+    let mb_links = if shows_outside && !artist_mbid.is_empty() {
         state.music_brainz.artist_catalog_links(&artist_mbid).await
     } else {
         None
     };
 
-    let mut deezer_albums: Vec<Album> = if let Some(deezer_id) = mb_links
+    let mut deezer_albums: Vec<Album> = if !shows_outside {
+        Vec::new()
+    } else if let Some(deezer_id) = mb_links
         .as_ref()
         .and_then(|links| links.deezer_artist_id.as_deref())
     {
@@ -509,7 +512,12 @@ pub async fn get_album(State(state): State<AppState>, req: Request) -> AppResult
     // On a server Deezer does not serve, Deezer still answers a song by its ISRC, and that
     // song's album is Deezer's with every song's ISRC: those albums are tried first. The name
     // search, answered from Apple there, comes after.
-    let isrcs = AlbumFillIn::isrcs(&library, FILL_IN_ISRCS);
+    let shows_outside = state.settings.current().subsonic.outside_music.shows_outside();
+    let isrcs = if shows_outside {
+        AlbumFillIn::isrcs(&library, FILL_IN_ISRCS)
+    } else {
+        Vec::new()
+    };
     let closed = || {
         state
             .deezer_reach
@@ -523,7 +531,7 @@ pub async fn get_album(State(state): State<AppState>, req: Request) -> AppResult
         deezer_album = album_holding(&library, metadata.catalog_albums_by_isrc(&isrcs).await);
     }
     let search_query = format!("{artist_name} {album_name}");
-    let deezer_albums = if deezer_album.is_none() {
+    let deezer_albums = if deezer_album.is_none() && shows_outside {
         metadata.search_albums(&search_query, 5).await
     } else {
         Vec::new()

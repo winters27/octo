@@ -279,3 +279,60 @@ async fn a_full_library_saves_and_asks_for_a_copy() {
             .is_none()
     );
 }
+
+/// A managed member's saved link reaches their getStarred2 once: through the family rule, never
+/// also through getStarred's own join.
+#[tokio::test]
+async fn a_members_saved_link_joins_their_starred_list_once() {
+    let f = Fixture::new(true).await;
+    Mock::given(wiremock::matchers::path_regex(r"^/rest/getStarred2(\.view)?$"))
+        .respond_with(navidrome_json(
+            r#"{"subsonic-response":{"status":"ok","version":"1.16.1","starred2":{}}}"#,
+        ))
+        .mount(&f._navidrome)
+        .await;
+    f.state.family_saved.add(
+        "sam",
+        crate::services::family::SavedSong {
+            id: f.song.clone(),
+            title: "Teardrop".into(),
+            artist: "Massive Attack".into(),
+            album: "Mezzanine".into(),
+            cover_art: f.song.clone(),
+            duration: 330,
+            explicit: 0,
+            saved: chrono::Utc::now(),
+        },
+    );
+    let sam = caller("sam", Preset::Listener);
+    let mut request = Request::builder()
+        .uri("/rest/getStarred2.view?u=sam&t=tok&s=salt&v=1.16.1&c=test&f=json")
+        .body(Body::empty())
+        .expect("a request");
+    request.extensions_mut().insert(sam.clone());
+    let response = get_starred(State(f.state.clone()), request).await;
+    let mut answer = response.into_body().collect().await.expect("read").to_bytes();
+    let mut parameters = octo_subsonic::subsonic_request_parser::Parameters::new();
+    parameters.insert("f".into(), "json".into());
+    let context = crate::services::family::rules::AnswerContext {
+        state: &f.state,
+        caller: &sam,
+        endpoint: "getStarred2",
+        path: "/rest/getStarred2",
+        parameters: &parameters,
+        content_type: Some("application/json"),
+    };
+    for rule in f.state.family_answer_rules.for_endpoint("getStarred2") {
+        answer = rule(&context, answer);
+    }
+    let out: serde_json::Value = serde_json::from_slice(&answer).expect("JSON");
+    let songs = out["subsonic-response"]["starred2"]["song"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        songs.iter().filter(|song| song["id"] == f.song.as_str()).count(),
+        1,
+        "{out}"
+    );
+}

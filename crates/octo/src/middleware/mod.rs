@@ -20,7 +20,8 @@
 //! 11. Path canonicalization.
 //! 12. [`family_gate`]: with Family on, who is asking, members signed in to Navidrome with
 //!     their hidden passwords, and the family rules. With Family off it hands every request
-//!     on untouched.
+//!     on untouched, except under Outside music Off, when a `/rest` call meets only
+//!     [`outside_off`]: its refusal of outside ids and its answer rule.
 //! 13. [`serve_context`]: who is asking and Octo's held files, read once for every row an
 //!     answer lists (what each outside song's next play serves this caller).
 //! 14. [`heart_marks`]: the outside songs a caller hearted read as their favorites, waiting
@@ -51,6 +52,7 @@ pub mod family_gate;
 mod family_reading_tests;
 pub mod forwarded;
 pub mod heart_marks;
+pub mod outside_off;
 pub mod path_canon;
 pub mod request_log;
 pub mod serve_context;

@@ -439,7 +439,10 @@ impl LastFmRadioStreamService {
     pub fn resolve(&self, session: &LastFmRadioStreamSession) -> Option<LastFmRadioStation> {
         let settings = self.shared.settings.current();
         let last_fm = &settings.last_fm;
-        if !last_fm.enable_radio || !last_fm.expose_radio_as_streams {
+        if !last_fm.enable_radio
+            || !last_fm.expose_radio_as_streams
+            || !settings.subsonic.outside_music.shows_outside()
+        {
             return None;
         }
         let station = self
@@ -836,6 +839,7 @@ impl LastFmRadioStreamService {
             .into_iter()
             .filter(|station| {
                 !station.tracks.is_empty()
+                    && settings.subsonic.outside_music.shows_outside()
                     && if station.personalized {
                         settings.last_fm.enable_personalized_stations
                     } else {

@@ -29,7 +29,8 @@
 //! never an admin role; `getNowPlaying` shows a member only their own entries (the owner and
 //! those who manage the family see everyone's); `getStarred` and `getStarred2` add the outside
 //! songs and albums a member saved; `getInternetRadioStations` notes which device opened each
-//! radio session, so its stream counts on that device.
+//! radio session, so its stream counts on that device. Last on every endpoint any rule names,
+//! `crate::middleware::outside_off` takes every outside row out while Outside music is Off.
 
 use std::sync::Arc;
 
@@ -41,6 +42,7 @@ use octo_core::common::dotnet::eq_ignore_case;
 use octo_core::family::abilities::Role;
 use octo_core::family::endpoints::{EndpointClass, classify_for};
 use octo_core::models::domain::{Album, Song};
+use octo_subsonic::SubsonicResponseBuilder;
 use octo_subsonic::subsonic_request_parser::Parameters;
 use octo_subsonic::subsonic_response_builder::AlbumShape;
 use octo_subsonic::xml::{XElement, XNode};
@@ -193,6 +195,7 @@ impl AnswerRules {
         // Registered after the saved songs join getStarred, so kid profiles, the owner's
         // privacy and the personal marks see the whole answer.
         super::list_rules::register(&rules);
+        crate::middleware::outside_off::register(&rules);
         rules
     }
 
@@ -209,6 +212,18 @@ impl AnswerRules {
             .filter(|(name, _)| name.eq_ignore_ascii_case(endpoint))
             .map(|(_, rule)| rule.clone())
             .collect()
+    }
+
+    /// Every endpoint with a rule, each once whatever its case, in the order its first rule was
+    /// added.
+    pub fn endpoints(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for (name, _) in self.rules.read().iter() {
+            if !names.iter().any(|known| known.eq_ignore_ascii_case(name)) {
+                names.push(name.clone());
+            }
+        }
+        names
     }
 
     /// Whether `endpoint` has any rule.
@@ -373,93 +388,119 @@ fn saved_in_starred(context: &AnswerContext<'_>, body: Bytes) -> Bytes {
     rewrite(
         context,
         body,
-        |response| {
-            if response.get("status").and_then(Value::as_str) != Some("ok") {
-                return false;
-            }
-            let holder = response
-                .entry(container)
-                .or_insert_with(|| Value::Object(Default::default()));
-            let Some(holder) = holder.as_object_mut() else {
-                return false;
-            };
-            let rows = |name: &str, holder: &mut serde_json::Map<String, Value>, add: Vec<Value>| {
-                let list = holder.entry(name).or_insert_with(|| Value::Array(Vec::new()));
-                if let Some(list) = list.as_array_mut() {
-                    let known: Vec<String> = list
-                        .iter()
-                        .filter_map(|v| v.get("id").and_then(Value::as_str).map(str::to_string))
-                        .collect();
-                    list.extend(add.into_iter().filter(|row| {
-                        row.get("id")
-                            .and_then(Value::as_str)
-                            .is_none_or(|id| !known.iter().any(|k| k == id))
-                    }));
-                }
-            };
-            let song_rows: Vec<Value> = songs
-                .iter()
-                .map(|s| {
-                    let mut fields = builder.convert_song_to_json(&saved_song(s));
-                    fields.insert("starred".into(), starred_time(&s.saved).into());
-                    Value::Object(fields)
-                })
-                .collect();
-            let album_rows: Vec<Value> = albums
-                .iter()
-                .map(|a| {
-                    let mut fields =
-                        builder.convert_album_to_json_as(&saved_album(a), AlbumShape::of_starred(container));
-                    fields.insert("starred".into(), starred_time(&a.saved).into());
-                    Value::Object(fields)
-                })
-                .collect();
-            if !album_rows.is_empty() {
-                rows("album", holder, album_rows);
-            }
-            if !song_rows.is_empty() {
-                rows("song", holder, song_rows);
-            }
-            true
-        },
-        |root| {
-            if root.attribute("status") != Some("ok") {
-                return false;
-            }
-            let ns = root.namespace.clone();
-            if !root.elements().any(|e| e.name == container) {
-                root.push(XElement::in_namespace(ns.as_deref(), container));
-            }
-            let Some(holder) = root.elements_mut().find(|e| e.name == container) else {
-                return false;
-            };
-            let known: Vec<String> = holder
-                .elements()
-                .filter_map(|e| e.attribute("id").map(str::to_string))
-                .collect();
-            for album in &albums {
-                if known.contains(&album.id) {
-                    continue;
-                }
-                let mut element = builder.convert_album_to_xml_as(
-                    &saved_album(album),
-                    ns.as_deref(),
-                    AlbumShape::of_starred(container),
-                );
-                element.set_attr("starred", starred_time(&album.saved));
-                holder.push(element);
-            }
-            for song in &songs {
-                if known.contains(&song.id) {
-                    continue;
-                }
-                let mut element = builder.convert_song_to_xml(&saved_song(song), ns.as_deref());
-                element.set_attr("starred", starred_time(&song.saved));
-                holder.push(element);
-            }
-            true
-        },
+        |response| join_saved_json(response, builder, container, &songs, &albums),
+        |root| join_saved_xml(root, builder, container, &songs, &albums),
     )
+}
+
+/// One person's saved songs and albums found online, joined to the `container` list of an ok
+/// starred answer in JSON as rows starred when they were saved; a row already listed is not added
+/// again. False when the answer is not ok or its list cannot be written.
+pub(crate) fn join_saved_json(
+    response: &mut Map<String, Value>,
+    builder: &SubsonicResponseBuilder,
+    container: &str,
+    songs: &[SavedSong],
+    albums: &[SavedAlbum],
+) -> bool {
+    if response.get("status").and_then(Value::as_str) != Some("ok") {
+        return false;
+    }
+    if songs.is_empty() && albums.is_empty() {
+        return true;
+    }
+    let holder = response
+        .entry(container)
+        .or_insert_with(|| Value::Object(Default::default()));
+    let Some(holder) = holder.as_object_mut() else {
+        return false;
+    };
+    let rows = |name: &str, holder: &mut serde_json::Map<String, Value>, add: Vec<Value>| {
+        let list = holder.entry(name).or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(list) = list.as_array_mut() {
+            let known: Vec<String> = list
+                .iter()
+                .filter_map(|v| v.get("id").and_then(Value::as_str).map(str::to_string))
+                .collect();
+            list.extend(add.into_iter().filter(|row| {
+                row.get("id")
+                    .and_then(Value::as_str)
+                    .is_none_or(|id| !known.iter().any(|k| k == id))
+            }));
+        }
+    };
+    let song_rows: Vec<Value> = songs
+        .iter()
+        .map(|s| {
+            let mut fields = builder.convert_song_to_json(&saved_song(s));
+            fields.insert("starred".into(), starred_time(&s.saved).into());
+            Value::Object(fields)
+        })
+        .collect();
+    let album_rows: Vec<Value> = albums
+        .iter()
+        .map(|a| {
+            let mut fields =
+                builder.convert_album_to_json_as(&saved_album(a), AlbumShape::of_starred(container));
+            fields.insert("starred".into(), starred_time(&a.saved).into());
+            Value::Object(fields)
+        })
+        .collect();
+    if !album_rows.is_empty() {
+        rows("album", holder, album_rows);
+    }
+    if !song_rows.is_empty() {
+        rows("song", holder, song_rows);
+    }
+    true
+}
+
+/// [`join_saved_json`] for an XML answer's root element.
+pub(crate) fn join_saved_xml(
+    root: &mut XElement,
+    builder: &SubsonicResponseBuilder,
+    container: &str,
+    songs: &[SavedSong],
+    albums: &[SavedAlbum],
+) -> bool {
+    if root.attribute("status") != Some("ok") {
+        return false;
+    }
+    if songs.is_empty() && albums.is_empty() {
+        return true;
+    }
+    let ns = root.namespace.clone();
+    if !root.elements().any(|e| e.name == container) {
+        root.push(XElement::in_namespace(ns.as_deref(), container));
+    }
+    let Some(holder) = root.elements_mut().find(|e| e.name == container) else {
+        return false;
+    };
+    let known: Vec<String> = holder
+        .elements()
+        .filter_map(|e| e.attribute("id").map(str::to_string))
+        .collect();
+    for album in albums {
+        if known.contains(&album.id) {
+            continue;
+        }
+        let mut element = builder.convert_album_to_xml_as(
+            &saved_album(album),
+            ns.as_deref(),
+            AlbumShape::of_starred(container),
+        );
+        element.set_attr("starred", starred_time(&album.saved));
+        holder.push(element);
+    }
+    for song in songs {
+        if known.contains(&song.id) {
+            continue;
+        }
+        let mut element = builder.convert_song_to_xml(&saved_song(song), ns.as_deref());
+        element.set_attr("starred", starred_time(&song.saved));
+        holder.push(element);
+    }
+    true
 }
 
 /// `getInternetRadioStations`: the radio sessions in the answer were opened by the caller's

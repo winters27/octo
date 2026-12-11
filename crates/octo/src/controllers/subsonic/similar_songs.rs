@@ -16,11 +16,10 @@ use octo_subsonic::xml::XElement;
 use serde_json::{Map, Value};
 use tracing::{debug, info, warn};
 
-use super::action_helpers::{
-    SubsonicCall, int_param, int_try_parse, is_successful_subsonic_response,
-};
+use super::action_helpers::{SubsonicCall, int_param, int_try_parse, is_successful_subsonic_response};
 use crate::app::AppState;
 use crate::services::last_fm::LastFmRadioTrackResolver;
+use crate::services::outside_music::OUTSIDE_OFF;
 
 /// The most songs Octo's own apps (`octoMix=client`) may ask one radio for.
 const MOST_FOR_OCTO_APPS: i32 = 100;
@@ -50,8 +49,10 @@ pub async fn get_similar_songs(State(state): State<AppState>, req: Request) -> R
     // for every other app this order is the radio, so outside songs are placed at random at the
     // radio's own mix (last_fm_radio_placement).
     let client_order = dotnet::eq_ignore_case(call.param_or("octoMix", ""), "client");
-    let discovery_target = parse_discovery_target(&call);
-    let outside_only = discovery_target == Some(100);
+    let asked_target = parse_discovery_target(&call);
+    let outside_only = asked_target == Some(100);
+    let shows_outside = settings.subsonic.outside_music.shows_outside();
+    let discovery_target = radio_discovery(shows_outside, asked_target);
     // Octo's apps may ask for up to 100 songs, whatever RadioTrackCount is: at Lots and Mostly
     // new they need more outside songs than a 50-song answer holds. Every other app gets the
     // dashboard's count at most, as before.
@@ -76,6 +77,11 @@ pub async fn get_similar_songs(State(state): State<AppState>, req: Request) -> R
     if dotnet::is_blank(&id) {
         return builder
             .create_error(format, 10, "Missing id parameter")
+            .into_response();
+    }
+    if !shows_outside && outside_only {
+        return builder
+            .create_empty_radio_response(format, response_key, Some(OUTSIDE_OFF))
             .into_response();
     }
 
@@ -270,6 +276,12 @@ pub async fn get_similar_songs(State(state): State<AppState>, req: Request) -> R
     }
 
     build_similar_songs_response(&state, format, &resolved_songs, response_key)
+}
+
+/// The discovery share a radio is built with: the one asked for, or none found online at all
+/// (library picks only) while Outside music is Off.
+pub(crate) fn radio_discovery(shows_outside: bool, asked: Option<i32>) -> Option<i32> {
+    if shows_outside { asked } else { Some(0) }
 }
 
 /// Plain-language reason why song radio is currently inactive on this server.
