@@ -1095,5 +1095,8 @@ async fn under_stream_only_download_on_play_fetches_ahead_instead_of_queueing_pl
     let queue = &w.state.track_acquisition_queue;
     assert!(!queue.is_in_flight("soulseek", &w.ids[1]));
     assert!(!queue.is_in_flight("soulseek", &w.ids[2]));
-    assert!(!w.asked().is_empty(), "the songs coming up go into the prefetch folder");
+    assert!(
+        !w.asked().is_empty(),
+        "the songs coming up go into the prefetch folder"
+    );
 }

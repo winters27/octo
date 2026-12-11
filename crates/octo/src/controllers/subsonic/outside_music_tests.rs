@@ -150,6 +150,8 @@ fn ok(answer: &Value) {
 #[tokio::test]
 async fn under_stream_only_a_heart_saves_links_for_a_song_and_an_album_and_admits_nothing() {
     let hearts = Hearts::new(OutsideMusic::StreamOnly, |_| {}).await;
+    settle().await;
+    let background_waits = counted::waited();
 
     ok(&hearts.star(&format!("id={}", hearts.song), None).await);
     ok(&hearts.star(&format!("albumId={}", hearts.album), None).await);
@@ -161,7 +163,11 @@ async fn under_stream_only_a_heart_saves_links_for_a_song_and_an_album_and_admit
     assert_eq!(hearts.state.family_saved.albums("winters").len(), 1);
     assert!(hearts.state.track_acquisition_queue.is_idle());
     assert_eq!(counted::admitted(), 0, "nothing entered the saving path");
-    assert_eq!(counted::waited(), 0, "and nothing had to wait at its gate");
+    assert_eq!(
+        counted::waited(),
+        background_waits,
+        "and no heart had to wait at a gate, beside the start-up tasks that wait for saves"
+    );
 }
 
 #[tokio::test]

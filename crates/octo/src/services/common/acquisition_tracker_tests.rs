@@ -1942,7 +1942,10 @@ async fn while_saves_are_off_a_queued_row_says_it_waits_for_them() {
 
     set_outside_music(&settings, OutsideMusic::StreamOnly);
     assert_eq!(note(tracker.all()).as_deref(), Some(SAVES_OFF_WAITING));
-    assert_eq!(note(tracker.for_user("alice")).as_deref(), Some(SAVES_OFF_WAITING));
+    assert_eq!(
+        note(tracker.for_user("alice")).as_deref(),
+        Some(SAVES_OFF_WAITING)
+    );
     assert_eq!(
         tracker
             .detail("soulseek:t1", None)

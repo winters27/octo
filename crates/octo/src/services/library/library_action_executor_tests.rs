@@ -936,7 +936,11 @@ async fn under_stream_only_the_actions_that_fetch_a_new_copy_are_skipped_with_th
 
     set_outside_music(&settings, OutsideMusic::StreamAndSave);
     let outcome = executor
-        .apply_app(LibraryActionRequest::app(LibraryAction::BetterQuality, "nd-1", "alice"))
+        .apply_app(LibraryActionRequest::app(
+            LibraryAction::BetterQuality,
+            "nd-1",
+            "alice",
+        ))
         .await
         .expect("an outcome");
     assert_ne!(outcome.detail.as_deref(), Some(STREAM_ONLY_SAVES));

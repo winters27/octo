@@ -1739,7 +1739,11 @@ async fn under_stream_only_requests_are_refused_and_a_waiting_one_stays_waiting(
     assert_eq!((approve.code, approve.message.as_str()), (50, STREAM_ONLY_SAVES));
     assert_eq!(state_of(&setup, &waiting.id), RequestState::Pending);
     assert!(setup.fetcher.asked.lock().is_empty());
-    assert_eq!(setup.service.requests_of("sam").len(), 1, "only the one made before");
+    assert_eq!(
+        setup.service.requests_of("sam").len(),
+        1,
+        "only the one made before"
+    );
 
     set_outside_music(&setup.world.settings, OutsideMusic::StreamAndSave);
     let approved = setup

@@ -450,12 +450,19 @@ async fn under_stream_only_a_rating_that_would_fetch_a_new_copy_is_kept_with_the
 
     let navidrome = ok_navidrome().await;
     let mut settings = rating_settings(&navidrome.uri(), LibraryRatingScope::Global);
-    settings.library_actions.actions = vec![LibraryActionDefinition {
-        action: LibraryAction::WrongVersion,
-        enabled: true,
-        rating: Some(1),
-        ..Default::default()
-    }];
+    settings.library_actions.actions = vec![
+        LibraryActionDefinition {
+            action: LibraryAction::Delete,
+            rating: Some(0),
+            ..Default::default()
+        },
+        LibraryActionDefinition {
+            action: LibraryAction::WrongVersion,
+            enabled: true,
+            rating: Some(1),
+            ..Default::default()
+        },
+    ];
     settings.subsonic.outside_music = OutsideMusic::StreamOnly;
     let state = state_with(settings, |_| {});
     let app = app(&state);

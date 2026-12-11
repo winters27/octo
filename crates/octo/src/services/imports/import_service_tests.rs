@@ -1128,13 +1128,19 @@ async fn under_stream_only_getting_missing_songs_is_refused_and_streaming_still_
     let chosen = rig.service.get_songs("alice", &road, &missing);
     assert!(!chosen.ok);
     assert_eq!(chosen.message, STREAM_ONLY_SAVES);
-    for answer in [rig.service.retry("alice", None), rig.service.pause("alice", false)] {
+    for answer in [
+        rig.service.retry("alice", None),
+        rig.service.pause("alice", false),
+    ] {
         assert!(!answer.ok);
         assert_eq!(answer.message, STREAM_ONLY_SAVES);
     }
     assert!(rig.service.pause("alice", true).ok, "pausing is always fine");
     assert!(rig.queue.snapshot(None).is_empty());
-    assert!(rig.service.set_streaming("alice", &road, true).ok, "streaming keeps working");
+    assert!(
+        rig.service.set_streaming("alice", &road, true).ok,
+        "streaming keeps working"
+    );
 
     set_outside_music(&rig.service.settings, OutsideMusic::StreamAndSave);
     assert!(rig.service.set_get_missing("alice", &road, true).ok);
@@ -1154,5 +1160,8 @@ async fn under_off_a_list_cannot_become_a_streaming_playlist() {
     let answer = rig.service.set_streaming("alice", &road, true);
     assert!(!answer.ok);
     assert_eq!(answer.message, OUTSIDE_OFF);
-    assert!(rig.service.set_streaming("alice", &road, false).ok, "turning it off is fine");
+    assert!(
+        rig.service.set_streaming("alice", &road, false).ok,
+        "turning it off is fine"
+    );
 }

@@ -1226,7 +1226,10 @@ async fn while_saves_are_off_a_settle_judges_hands_on_and_deletes_nothing() {
         f.pending.clone(),
     ));
 
-    inner.clone().settle(job.clone(), ALBUM_ID.to_string(), true).await;
+    inner
+        .clone()
+        .settle(job.clone(), ALBUM_ID.to_string(), true)
+        .await;
     assert!(held.is_file(), "the held track stays on disk");
     assert_eq!(
         f.pending.get(ALBUM_ID).expect("listed").held_tracks.len(),

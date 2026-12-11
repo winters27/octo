@@ -442,7 +442,10 @@ async fn the_worker_takes_nothing_while_saves_are_off_and_runs_both_after() {
 
     until(|| counted::waited() == 1).await;
     assert_eq!(running.downloads.started.load(Ordering::SeqCst), 0);
-    assert!(running.queue.is_in_flight("soulseek", "song-0"), "still queued, row honest");
+    assert!(
+        running.queue.is_in_flight("soulseek", "song-0"),
+        "still queued, row honest"
+    );
 
     set_outside_music(&running.settings, OutsideMusic::StreamAndSave);
     for completion in &queued {
