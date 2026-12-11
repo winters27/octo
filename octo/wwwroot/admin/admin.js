@@ -311,7 +311,7 @@ const paneRoutes = {
 // focus: true when the user chose the pane, so keyboard and screen-reader focus follows them
 // to its heading instead of being left on a sidebar button that no longer describes the page.
 function activateTab(name, { focus = false } = {}) {
-  if (name !== 'migration' && typeof lastNonMigrationTab !== 'undefined') lastNonMigrationTab = name;
+  if (name !== 'migration' && name !== 'libscan' && typeof lastNonMigrationTab !== 'undefined') lastNonMigrationTab = name;
   let activeLabel = '';
   navItems.forEach(b => {
     const on = b.dataset.tab === name;
@@ -366,6 +366,8 @@ function activateTab(name, { focus = false } = {}) {
       migrationController.syncFocusMode?.();
     }
   }
+  if (name === 'libscan' && typeof ensureLibScan === 'function') ensureLibScan()?.shown();
+  else if (typeof libScanController !== 'undefined' && libScanController) libScanController.hidden();
   if (name === 'soulseek' && typeof loadSharing === 'function') loadSharing();
   if (name === 'family' && typeof loadFamily === 'function') loadFamily();
   if (name === 'downloads' && typeof loadPrefetch === 'function') loadPrefetch();
@@ -5777,6 +5779,10 @@ document.getElementById('restart-btn').addEventListener('click', async () => {
     ? `\n\nYou have unsaved changes on ${unsavedCards} card${unsavedCards === 1 ? '' : 's'}; restarting discards them.`
     : '';
   if (!(await askConfirm('Restart Octo?', `Requests in flight are dropped, and Octo is back in 5 to 10 seconds.${unsavedNote}`, 'Restart', true))) return;
+  if (restartSwitchesToOcto() && ensureLibScan()) {
+    ensureLibScan().beginSwitch({ fromMigration: false });
+    return;
+  }
   const btn = document.getElementById('restart-btn');
   const label = btn.querySelector('span');
   btn.disabled = true;
@@ -12900,6 +12906,7 @@ ready.then(() => {
   loadUpdate();
   loadBackup();
   ensureMigrationController();
+  ensureLibScan()?.resume();
   loadMusicGraph();
   setInterval(() => { if (document.visibilityState === 'visible') loadMusicGraph(); }, 30000);
   loadSonic();
@@ -13041,31 +13048,65 @@ function ensureMigrationController() {
       refreshAfterModeSwitch(mode);
       if (typeof showRestart === 'function') showRestart();
     },
+    onSwitchRequested: () => ensureLibScan()?.beginSwitch({ fromMigration: true }),
     onRestartAndTrack: async (event) => {
-      if (event?.phase === 'active') {
-        startupMode = 'octo';
-        syncServerModeCopy('octo');
-        window.OctoServerMode?.applyStatusMode?.(document, 'octo');
-        window.OctoServerMode?.applyManagePanes?.(document, 'octo');
-        await Promise.allSettled([loadSettings(), refreshStatus(), loadBackup()]);
-        broadcastServerModeChange('octo');
-        window.OctoServerMode?.applyStatusMode?.(document, 'octo');
-        window.OctoServerMode?.applyManagePanes?.(document, 'octo');
-        renderRestartPending();
-        if (typeof activityKick === 'function') activityKick();
-      } else if (event?.phase === 'scanning' && event.status) {
-        lastStatus = event.status;
-        statusCards(event.status).forEach(([k, v]) => setStatusCard(k, v));
-        window.OctoLaunchpad?.apply(document, event.status, currentSettings, { onOpenTab: openTab, playerUrl: managePlayerUrl });
-        updateStatusBadge(event.status, lastOwnLibraryStatus);
-        window.OctoAdminQuickJump?.updateStatus?.(event.status, currentSettings);
-        renderSetupChecklist();
-      } else if (event?.phase === 'ready') {
-        await refreshStatus();
-      }
+      if (event?.phase === 'active') await adoptOctoMode();
+      else if (event?.phase === 'scanning' && event.status) applyLiveLibraryStatus(event.status);
+      else if (event?.phase === 'ready') await refreshStatus();
     },
   });
   return migrationController;
+}
+
+async function adoptOctoMode() {
+  startupMode = 'octo';
+  syncServerModeCopy('octo');
+  window.OctoServerMode?.applyStatusMode?.(document, 'octo');
+  window.OctoServerMode?.applyManagePanes?.(document, 'octo');
+  await Promise.allSettled([loadSettings(), refreshStatus(), loadBackup()]);
+  broadcastServerModeChange('octo');
+  window.OctoServerMode?.applyStatusMode?.(document, 'octo');
+  window.OctoServerMode?.applyManagePanes?.(document, 'octo');
+  renderRestartPending();
+  if (typeof activityKick === 'function') activityKick();
+}
+
+function applyLiveLibraryStatus(status) {
+  lastStatus = status;
+  statusCards(status).forEach(([k, v]) => setStatusCard(k, v));
+  window.OctoLaunchpad?.apply(document, status, currentSettings, { onOpenTab: openTab, playerUrl: managePlayerUrl });
+  updateStatusBadge(status, lastOwnLibraryStatus);
+  window.OctoAdminQuickJump?.updateStatus?.(status, currentSettings);
+  renderSetupChecklist();
+}
+
+let libScanController = null;
+function ensureLibScan() {
+  if (libScanController || !window.OctoLibScan) return libScanController;
+  libScanController = window.OctoLibScan.mount({
+    document,
+    api,
+    openTab,
+    getPlayerUrl: () => managePlayerUrl || '/player/',
+    onModeActive: async () => {
+      await adoptOctoMode();
+      migrationController?.markSwitched?.();
+    },
+    onProgress: applyLiveLibraryStatus,
+    onReady: () => refreshStatus(),
+    onBack: () => openTab(lastNonMigrationTab || 'status'),
+    onConnectApps: () => { location.hash = '#status/point-at-octo'; },
+    onFocusChange: (focused) => {
+      if (!focused) requestAnimationFrame(() => syncSidebarIndicator(true));
+    },
+  });
+  return libScanController;
+}
+
+function restartSwitchesToOcto() {
+  const running = typeof lastStatus?.startupMode === 'string' ? lastStatus.startupMode.toLowerCase() : '';
+  const saved = typeof currentSettings?.Server?.Mode === 'string' ? currentSettings.Server.Mode.toLowerCase() : '';
+  return Boolean(running) && running !== 'octo' && saved === 'octo';
 }
 
 // ── Animated art: what is known, the library sweep, and hiding a cover ──────────────────────
@@ -13541,10 +13582,11 @@ document.getElementById('art-wall')?.addEventListener('click', async event => {
         scanLabel = 'Scanning library';
         scanDetail = scanPhase || 'Indexing music library';
       }
+      const ownLibrary = String(statusData?.startupMode || '').toLowerCase() === 'octo';
       activeEntries.push({
         title: 'Library scan',
         detail: scanDetail,
-        tab: 'status',
+        tab: ownLibrary ? 'libscan' : 'status',
         state: 'active',
         pillLabel: scanLabel,
       });
@@ -13697,9 +13739,9 @@ document.getElementById('art-wall')?.addEventListener('click', async event => {
         detail: libraryDetail,
         state: libraryState,
         optional: false,
-        tab: 'library',
+        tab: scanning && isOcto ? 'libscan' : 'library',
         href: null,
-        actionLabel: scanning ? 'View folder' : (libraryDone ? 'Library folder' : (isOcto ? 'Set folder' : 'Library folder')),
+        actionLabel: scanning ? (isOcto ? 'Watch progress' : 'View folder') : (libraryDone ? 'Library folder' : (isOcto ? 'Set folder' : 'Library folder')),
       },
       {
         id: 'player',

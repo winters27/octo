@@ -1910,6 +1910,13 @@ async fn octo_status_reports_live_scan_counts_and_phase_fields() {
     assert_eq!(scanning["library"]["scanListed"], 2827);
     assert_eq!(scanning["library"]["scanRead"], 120);
     assert_eq!(scanning["library"]["scanTotal"], 2827);
+    assert_eq!(scanning["library"]["scanKind"], "whole");
+    assert!(
+        scanning["library"]["scanElapsedMs"]
+            .as_i64()
+            .is_some_and(|ms| ms >= 0),
+        "{scanning}"
+    );
     assert_eq!(scanning["musicBackend"]["kind"], "octo");
     assert_eq!(scanning["musicBackend"]["tracks"], 120);
     assert_eq!(scanning["musicBackend"]["scanning"], true);
@@ -1934,6 +1941,8 @@ async fn octo_status_reports_live_scan_counts_and_phase_fields() {
     assert_eq!(idle["library"]["scanListed"], Value::Null);
     assert_eq!(idle["library"]["scanRead"], Value::Null);
     assert_eq!(idle["library"]["scanTotal"], Value::Null);
+    assert_eq!(idle["library"]["scanKind"], Value::Null);
+    assert_eq!(idle["library"]["scanElapsedMs"], Value::Null);
     assert_eq!(idle["musicBackend"]["tracks"], 2827);
     assert_eq!(idle["musicBackend"]["scanning"], false);
     assert_eq!(idle["musicBackend"]["scanPhase"], Value::Null);

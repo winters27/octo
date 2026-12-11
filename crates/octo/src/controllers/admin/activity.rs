@@ -1148,7 +1148,7 @@ pub fn library_scan_activity(
         let mut item = ActivityItem::new(
             "octo-scan",
             "scan",
-            "library",
+            "libscan",
             "Octo is scanning your library",
             "running",
         );

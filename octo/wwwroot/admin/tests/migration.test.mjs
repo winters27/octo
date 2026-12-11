@@ -1484,7 +1484,10 @@ test('Universal Hub Step 4 renders Restart Octo now primary CTA when switchedToO
   assert.match(beforeRestartHtml, /id="umig-restart-now-btn"/);
   assert.match(beforeRestartHtml, /Restart Octo now/);
   assert.doesNotMatch(beforeRestartHtml, /Open Web Player/);
-  assert.match(beforeRestartHtml, /Octo mode enabled \(restart to apply\)/);
+  assert.match(beforeRestartHtml, /mig-badge is-next">Restart to switch to Octo</);
+  assert.match(beforeRestartHtml, /Imported\. One step left/);
+  assert.match(beforeRestartHtml, /mig-done-banner is-next/);
+  assert.doesNotMatch(beforeRestartHtml, /Open Web Player/);
   assert.match(beforeRestartHtml, /Restart Octo now to switch over/);
 
   await ctrl.hub.startRestartHandoff();
@@ -2351,4 +2354,47 @@ test('Manual reconcile button toast surfaces aliasesBound alone, both upgraded a
   assert.match(toasts[1].m, /Upgraded 3 streaming tracks to owned local files and bound 5 migrated library items\./);
   assert.match(toasts[2].m, /Upgraded 1 streaming track to owned local files\./);
   assert.equal(toasts[3].m, 'Checked library: all landed files are already up to date.');
+});
+
+test('a switched import says one step is left, offers no player, and hands Restart to the Library scan page', async () => {
+  const M = loadMigration();
+  const doc = makeFakeDoc();
+  for (const id of ['mig-run-progress', 'mig-done-banner', 'mig-done-headline', 'mig-done-cta-row', 'mig-done-handoff']) {
+    doc.elements.set(id, makeFakeElement(id));
+  }
+  const calls = [];
+  const switches = [];
+  const api = async (url, init = {}) => {
+    calls.push(`${init.method || 'GET'} ${url}`);
+    if (url === '/api/admin/migration/run') {
+      return { ok: true, status: 200, json: async () => ({ preSnapshotTaken: true, usersCreated: 1, annotationsImported: 1395, playlistsImported: 3, switchedToOctoMode: true }) };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+  const ctrl = M.mount({ document: doc, api, toast: () => {}, onSwitchRequested: (ev) => switches.push(ev) });
+  doc.elements.get('mig-db-path').value = '/navidrome-data/navidrome.db';
+  await ctrl.runImport();
+
+  const cta = doc.elements.get('mig-done-cta-row').innerHTML;
+  assert.equal(doc.elements.get('mig-done-headline').textContent, 'Imported. One step left');
+  assert.ok(doc.elements.get('mig-done-banner').classList.contains('is-next'));
+  assert.match(cta, /class="mig-next-track"/);
+  assert.match(cta, /class="is-next" aria-current="step"><span class="mig-next-num">2<\/span><span>Restart<\/span>/);
+  assert.match(cta, /btn btn-primary mig-next-cta" id="mig-restart-now-btn"/);
+  assert.equal((cta.match(/btn-primary/g) || []).length, 1);
+  assert.doesNotMatch(cta, /Open Web Player/);
+  assert.match(doc.elements.get('mig-done-badges').innerHTML, /Restart to switch to Octo/);
+
+  doc.elements.get('navidrome-migration-section').dispatch('click', {
+    target: { closest: (sel) => (sel === '#mig-restart-now-btn' ? {} : null) },
+  });
+  assert.equal(JSON.stringify(switches), '[{"flow":"navidrome"}]');
+  assert.ok(!calls.some((c) => c.includes('/api/admin/restart')), 'the page itself never restarts Octo');
+
+  ctrl.markSwitched();
+  assert.equal(doc.elements.get('mig-done-headline').textContent, 'Octo is live');
+  assert.ok(!doc.elements.get('mig-done-banner').classList.contains('is-next'));
+  assert.match(doc.elements.get('mig-done-cta-row').innerHTML, /Open Web Player/);
+  assert.doesNotMatch(doc.elements.get('mig-done-cta-row').innerHTML, /mig-restart-now-btn/);
+  assert.equal(doc.elements.get('mig-done-handoff').hidden, true);
 });

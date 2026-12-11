@@ -707,6 +707,8 @@ pub async fn get_status(
         let scan_listed = pass.map(|p| p.listed);
         let scan_read = pass.map(|p| p.read);
         let scan_total = pass.map(|p| p.to_read);
+        let scan_kind = pass.map(|p| p.kind.name());
+        let scan_elapsed_ms = pass.map(|p| (Utc::now().timestamp_millis() - p.started_ms).max(0));
         let (albums, artists) = match state.own_library.live_store() {
             Some(store) => crate::services::library_server::query::LibraryQuery::new(store)
                 .album_and_artist_counts()
@@ -732,9 +734,11 @@ pub async fn get_status(
             "artists": artists,
             "scanning": pass.is_some(),
             "scanPhase": scan_phase,
+            "scanKind": scan_kind,
             "scanListed": scan_listed,
             "scanRead": scan_read,
             "scanTotal": scan_total,
+            "scanElapsedMs": scan_elapsed_ms,
         });
         body["musicBackend"] = json!({
             "kind": "octo",

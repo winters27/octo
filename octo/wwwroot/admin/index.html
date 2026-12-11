@@ -15,6 +15,7 @@
   <link rel="stylesheet" href="/admin/users.css" />
   <link rel="stylesheet" href="/admin/smart-playlists.css" />
   <link rel="stylesheet" href="/admin/migration.css" />
+  <link rel="stylesheet" href="/admin/libscan.css" />
   <link rel="icon" type="image/png" href="/Assets/octo_logo.png" />
   <link rel="stylesheet" href="/fonts/inter.css" />
 </head>
@@ -642,7 +643,7 @@
           <div class="set-card" id="download-checks-list" aria-live="polite"></div>
         </div>
 
-        <div class="callout callout-accent" id="point-at-octo">
+        <div class="callout callout-accent" id="point-at-octo" data-spot="point-at-octo">
           <div class="callout-title">Point your music apps here</div>
           <p id="point-at-octo-lead">In your Subsonic app, set the <strong>server address</strong> to Octo rather than to Navidrome.</p>
           <div class="callout-address">
@@ -1763,6 +1764,17 @@
             </div>
           </div>
         </div>
+      </section>
+
+      <section data-pane="libscan" aria-labelledby="ls-title">
+        <div class="ls-topbar">
+          <button type="button" class="btn btn-ghost btn-sm" id="ls-back-btn">
+            <svg class="icon ls-back-icon" aria-hidden="true"><use href="#i-caret-right"/></svg>
+            <span>Back to Admin</span>
+          </button>
+          <span class="ls-topbar-crumb">Your Octo library</span>
+        </div>
+        <div id="ls-body"></div>
       </section>
 
       <!-- ─── LAST.FM ────────────────────────────────────────── -->
@@ -4800,6 +4812,7 @@
   <script src="/admin/server-mode.js"></script>
   <script src="/admin/launchpad.js"></script>
   <script src="/admin/migration.js"></script>
+  <script src="/admin/libscan.js"></script>
   <script src="/admin/admin.js"></script>
 </body>
 </html>

@@ -488,6 +488,35 @@
       </div>`;
   }
 
+  const SWITCH_STEPS = ['Import', 'Restart', 'Index your music', 'Play'];
+  const SWITCH_HEADLINE = 'Imported. One step left';
+  const SWITCH_BADGE = 'Restart to switch to Octo';
+
+  function switchSummaryTail() {
+    return 'Restart Octo now to switch over to its own library. It is back in 5 to 10 seconds, then indexes your music with progress on its own page.';
+  }
+
+  function renderSwitchNextStepHtml(btnId, moreHtml) {
+    const track = SWITCH_STEPS.map((label, i) => {
+      const cls = i === 0 ? 'is-done' : i === 1 ? 'is-next' : '';
+      const mark = i === 0
+        ? '<svg class="icon" aria-hidden="true"><use href="#i-check"/></svg>'
+        : String(i + 1);
+      return `<li class="${cls}"${i === 1 ? ' aria-current="step"' : ''}><span class="mig-next-num">${mark}</span><span>${esc(label)}</span></li>`;
+    }).join('');
+    return `<div class="mig-next-step">
+      <ol class="mig-next-track" aria-label="Moving to Octo">${track}</ol>
+      <div class="mig-next-row">
+        <button type="button" class="btn btn-primary mig-next-cta" id="${esc(btnId)}">
+          <svg class="icon" aria-hidden="true"><use href="#i-arrows-clockwise"/></svg>
+          <span>Restart Octo now</span>
+        </button>
+        <span class="mig-next-note">Switches to Octo's own library. Indexing follows on its own page.</span>
+      </div>
+      ${moreHtml ? `<div class="mig-next-more">${moreHtml}</div>` : ''}
+    </div>`;
+  }
+
   async function readErrorMessage(response, fallback) {
     try {
       const data = await response.json();
@@ -510,6 +539,7 @@
     const onExitFocus = opts.onExitFocus || (() => {});
     const onFocusChange = opts.onFocusChange || (() => {});
     const onRestartAndTrack = typeof opts.onRestartAndTrack === 'function' ? opts.onRestartAndTrack : null;
+    const onSwitchRequested = typeof opts.onSwitchRequested === 'function' ? opts.onSwitchRequested : null;
     const getPlayerUrl = typeof opts.getPlayerUrl === 'function' ? opts.getPlayerUrl : null;
     const nowFn = typeof opts.now === 'function' ? opts.now : () => Date.now();
     const restartPollMs = typeof opts.restartPollMs === 'number' ? opts.restartPollMs : 1500;
@@ -568,6 +598,7 @@
     const runStatus = doc.getElementById('mig-run-status');
     const runProgressEl = doc.getElementById('mig-run-progress');
 
+    const doneBannerEl = doc.getElementById('mig-done-banner');
     const doneHeadlineEl = doc.getElementById('mig-done-headline');
     const doneBadgesEl = doc.getElementById('mig-done-badges');
     const doneSummaryEl = doc.getElementById('mig-done-summary');
@@ -949,13 +980,10 @@
       if (!doneCtaRowEl) return;
       doneCtaRowEl.hidden = false;
       if (switchedToOcto) {
-        doneCtaRowEl.innerHTML = `<div class="mig-actions-group">
-          <button type="button" class="btn btn-primary" id="mig-restart-now-btn">
-            <svg class="icon" aria-hidden="true"><use href="#i-arrows-clockwise"/></svg>
-            <span>Restart Octo now</span>
-          </button>
-          <button type="button" class="btn btn-ghost" data-open-tab="users">Open Users</button>
-        </div>`;
+        doneCtaRowEl.innerHTML = renderSwitchNextStepHtml(
+          'mig-restart-now-btn',
+          '<button type="button" class="btn btn-ghost btn-sm" data-open-tab="users">Open Users</button>'
+        );
       } else {
         doneCtaRowEl.innerHTML = `<div class="mig-actions-group">
           <a class="btn btn-primary" href="${esc(playerHref || resolvePlayerUrl())}" target="_blank" rel="noopener">Open Web Player</a>
@@ -968,15 +996,16 @@
       cancelHandoff();
       state.report = report;
       if (doneHeadlineEl) {
-        doneHeadlineEl.textContent = 'Migration complete';
+        doneHeadlineEl.textContent = report.switchedToOctoMode ? SWITCH_HEADLINE : 'Migration complete';
       }
+      doneBannerEl?.classList?.toggle?.('is-next', Boolean(report.switchedToOctoMode));
       if (doneBadgesEl) {
         const badges = [];
         if (report.preSnapshotTaken) {
           badges.push('<span class="mig-badge ok">Safety snapshot saved</span>');
         }
         if (report.switchedToOctoMode) {
-          badges.push('<span class="mig-badge ok">Octo mode enabled (restart to apply)</span>');
+          badges.push(`<span class="mig-badge is-next">${SWITCH_BADGE}</span>`);
         } else {
           badges.push('<span class="mig-badge">Server mode unchanged</span>');
         }
@@ -986,7 +1015,7 @@
         if (report.switchedToOctoMode) {
           const importedLine = summarizeImportProgressDetail(report, false);
           const snapLine = report.preSnapshotTaken ? ' A safety snapshot was saved first.' : '';
-          doneSummaryEl.textContent = `Imported ${importedLine} into Octo.${snapLine} Restart Octo now to switch over. Restarting takes 5 to 10 seconds, and Octo will automatically scan your music folder with live progress right here.`;
+          doneSummaryEl.textContent = `Imported ${importedLine} into Octo.${snapLine} ${switchSummaryTail()}`;
         } else {
           doneSummaryEl.textContent = 'Your Navidrome accounts, stars, playlists, queues, and shares have been imported into Octo. Switch Library backend to Octo (built-in) above whenever you are ready.';
         }
@@ -1061,6 +1090,7 @@
         doneBadgesEl.innerHTML = badges.join('');
       }
       if (ready) {
+        doneBannerEl?.classList?.remove?.('is-next');
         if (doneHeadlineEl) doneHeadlineEl.textContent = 'Octo is live';
         if (doneSummaryEl && readySummary) doneSummaryEl.textContent = readySummary;
         renderNavDoneCta(false, playerHref);
@@ -1448,7 +1478,8 @@
         return;
       }
       if (ev.target?.closest?.('#mig-restart-now-btn')) {
-        startRestartHandoff('navidrome');
+        if (onSwitchRequested) onSwitchRequested({ flow: 'navidrome' });
+        else startRestartHandoff('navidrome');
         return;
       }
       if (ev.target?.closest?.('#mig-handoff-retry-btn')) {
@@ -1494,12 +1525,26 @@
       dbPathInput,
       beginLiveMigrationProgress,
       startRestartHandoff,
+      onSwitchRequested,
       cancelHandoff,
       cancelProgress,
       resolvePlayerUrl,
     });
 
     syncFocusMode();
+
+    function markSwitched() {
+      cancelHandoff();
+      const liveSummary = 'Octo now serves your library itself. Your accounts, playlists and listening history are in the Web Player.';
+      if (state.report?.switchedToOctoMode) {
+        applyHandoffRender('navidrome', { phase: 'ready', title: '', stages: [] }, { ready: true, activeMode: true, readySummary: liveSummary });
+        if (doneHandoffEl) {
+          doneHandoffEl.hidden = true;
+          doneHandoffEl.innerHTML = '';
+        }
+      }
+      hub?.markSwitched?.(liveSummary);
+    }
 
     return {
       getState: () => ({ ...state }),
@@ -1511,6 +1556,7 @@
       syncFocusMode,
       startRestartHandoff,
       cancelHandoff,
+      markSwitched,
       hub,
     };
   }
@@ -1654,6 +1700,7 @@
     dbPathInput,
     beginLiveMigrationProgress,
     startRestartHandoff,
+    onSwitchRequested,
     cancelHandoff,
     cancelProgress,
     resolvePlayerUrl,
@@ -2273,7 +2320,7 @@
       const modeBadge = r.switchedToOctoMode
         ? (activeMode
           ? '<span class="mig-badge ok">Octo mode active</span>'
-          : '<span class="mig-badge ok">Octo mode enabled (restart to apply)</span>')
+          : `<span class="mig-badge is-next">${SWITCH_BADGE}</span>`)
         : '';
       return `
         ${r.preSnapshotTaken ? '<span class="mig-badge ok">Safety snapshot saved</span>' : ''}
@@ -2287,15 +2334,10 @@
         ? `<button type="button" class="btn btn-ghost btn-sm" id="umig-download-csv" data-umig-csv-job="${esc(r.jobId)}">Download unmatched.csv</button>`
         : '';
       if (needsRestart) {
-        return `<div class="mig-actions-group">
-          <button type="button" class="btn btn-primary" id="umig-restart-now-btn">
-            <svg class="icon" aria-hidden="true"><use href="#i-arrows-clockwise"/></svg>
-            <span>Restart Octo now</span>
-          </button>
+        return renderSwitchNextStepHtml('umig-restart-now-btn', `
           <button type="button" class="btn btn-ghost btn-sm" data-open-tab="users">Open Users</button>
           <button type="button" class="btn btn-ghost btn-sm" id="umig-import-another">Import another source</button>
-          ${csvBtn}
-        </div>`;
+          ${csvBtn}`);
       }
       return `<div class="mig-actions-group">
         <a class="btn btn-primary" href="${esc(playerHref || resolvePlayerUrl())}" target="_blank" rel="noopener">Open Web Player</a>
@@ -2316,7 +2358,9 @@
         ? 'Octo is live'
         : hasErrors
           ? `Migration finished with ${(r.itemErrors || []).length || 'some'} items skipped`
-          : `All set! Your ${s.name} music is now in Octo.`;
+          : needsRestart
+            ? SWITCH_HEADLINE
+            : `All set! Your ${s.name} music is now in Octo.`;
       const notesHtml = (r.notes || []).map((n) => esc(n)).join(' ');
       let summaryHtml = `Imported for account <strong>${esc(r.targetUsername)}</strong>.${notesHtml ? ` ${notesHtml}` : ''}`;
       if (hState.handoffReady && hState.handoffReadySummary) {
@@ -2324,12 +2368,12 @@
       } else if (needsRestart) {
         const detailText = summarizeImportProgressDetail(r, true);
         const snapText = r.preSnapshotTaken ? ' A safety snapshot was saved first.' : '';
-        summaryHtml = `Imported ${esc(detailText)} for account <strong>${esc(r.targetUsername)}</strong>.${snapText}${notesHtml ? ` ${notesHtml}` : ''} Restart Octo now to switch over. Restarting takes 5 to 10 seconds, and Octo will automatically scan your music folder with live progress right here.`;
+        summaryHtml = `Imported ${esc(detailText)} for account <strong>${esc(r.targetUsername)}</strong>.${snapText}${notesHtml ? ` ${notesHtml}` : ''} ${esc(switchSummaryTail())}`;
       }
       const handoffHtml = hState.handoffView ? renderHandoffMarkup(hState.handoffView) : '';
 
       step4El.innerHTML = `
-        <div class="mig-done-banner${hasErrors ? ' is-warn' : ''}">
+        <div class="mig-done-banner${hasErrors ? ' is-warn' : needsRestart ? ' is-next' : ''}">
           <div class="mig-done-head">
             <div class="mig-done-title">
               <span class="mig-done-medallion" aria-hidden="true">
@@ -2703,7 +2747,8 @@
         return;
       }
       if (ev.target.closest('#umig-restart-now-btn')) {
-        startRestartHandoff('universal');
+        if (onSwitchRequested) onSwitchRequested({ flow: 'universal' });
+        else startRestartHandoff('universal');
         return;
       }
       if (ev.target.closest('#umig-handoff-retry-btn')) {
@@ -2884,6 +2929,14 @@
       setHubStep,
       applyHandoffState,
       startRestartHandoff: () => startRestartHandoff('universal'),
+      markSwitched: (summary) => {
+        if (!hState.report?.switchedToOctoMode) return;
+        hState.handoffView = null;
+        hState.handoffActiveMode = true;
+        hState.handoffReady = true;
+        hState.handoffReadySummary = summary;
+        renderStep4();
+      },
     };
   }
 

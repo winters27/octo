@@ -1127,7 +1127,7 @@ fn library_scan_activity_reports_octo_phases_and_idle() {
     let listing = library_scan_activity(true, Some(&listing_state), None).expect("listing item");
     assert_eq!(listing.id, "octo-scan");
     assert_eq!(listing.kind, "scan");
-    assert_eq!(listing.page, "library");
+    assert_eq!(listing.page, "libscan");
     assert_eq!(listing.title, "Octo is scanning your library");
     assert_eq!(listing.state, "running");
     assert_eq!(
