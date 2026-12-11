@@ -667,10 +667,12 @@ async fn crash_reports_download_checks_id() {
     let braced = sig_url(SIG_A, &format!("/reports/%7B{id}%7D"));
     assert_eq!(get(&c.app, &braced).await.status, StatusCode::OK);
 
-    for bad in ["not-a-uuid", "..", "0000", "index.json"] {
+    for bad in ["not-a-uuid", "0000", "index.json"] {
         let reply = get(&c.app, &sig_url(SIG_A, &format!("/reports/{bad}"))).await;
         assert_eq!(reply.status, StatusCode::NOT_FOUND, "{bad}");
     }
+    let dots = get(&c.app, &sig_url(SIG_A, "/reports/..")).await;
+    assert_eq!(dots.status, StatusCode::BAD_REQUEST, "a dot segment never reaches the handler");
     let other = get(&c.app, &sig_url(SIG_A, &format!("/reports/{}", uuid(0xb2)))).await;
     assert_eq!(other.status, StatusCode::NOT_FOUND, "another group's report");
     let unknown = get(&c.app, &sig_url("ffffffffffffffff", &format!("/reports/{id}"))).await;

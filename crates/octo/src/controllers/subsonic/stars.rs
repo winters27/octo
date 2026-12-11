@@ -1025,7 +1025,7 @@ pub async fn unstar(State(state): State<AppState>, req: Request) -> axum::respon
             None
         };
         match refused {
-            Some(refused) if today_asks => return refused,
+            Some(refused) if today_asks || saver.is_some() => return refused,
             // Only a running heart was named: the request goes where it always went.
             Some(_) => {}
             None => {
