@@ -3076,4 +3076,42 @@ test('OctoWash selects vibrant bottom-quadrant accents, keeps monochrome covers 
   const monoPair = Wash.selectAccentPair(monoPal);
   assert.deepEqual([...monoPair[0]], [0.76, 0.78, 0.82]);
   assert.deepEqual([...monoPair[1]], [0.76, 0.78, 0.82]);
+
+  for (const rgb of [[0, 0, 0], [12, 12, 12], [255, 255, 255]]) {
+    const pal = Wash.paletteFromPixels(flatCover(rgb[0], rgb[1], rgb[2]), 24, 24);
+    for (const sw of pal) assert.deepEqual([...sw], [0.76, 0.78, 0.82]);
+    const pair = Wash.selectAccentPair(pal);
+    assert.deepEqual([...pair[0]], [0.76, 0.78, 0.82]);
+    assert.deepEqual([...pair[1]], [0.76, 0.78, 0.82]);
+  }
+
+  const charcoalBottomMuted = new Uint8ClampedArray(24 * 24 * 4);
+  for (let y = 0; y < 24; y += 1) {
+    for (let x = 0; x < 24; x += 1) {
+      const idx = (y * 24 + x) * 4;
+      if (y < 12) {
+        charcoalBottomMuted[idx] = 12;
+        charcoalBottomMuted[idx + 1] = 12;
+        charcoalBottomMuted[idx + 2] = 12;
+      } else if (x < 12) {
+        charcoalBottomMuted[idx] = 40;
+        charcoalBottomMuted[idx + 1] = 85;
+        charcoalBottomMuted[idx + 2] = 95;
+      } else {
+        charcoalBottomMuted[idx] = 85;
+        charcoalBottomMuted[idx + 1] = 45;
+        charcoalBottomMuted[idx + 2] = 80;
+      }
+      charcoalBottomMuted[idx + 3] = 255;
+    }
+  }
+  const charcoalPair = Wash.selectAccentPair(Wash.paletteFromPixels(charcoalBottomMuted, 24, 24));
+  assert.ok(charcoalPair[0][2] > charcoalPair[0][0] + 0.3);
+  assert.ok(charcoalPair[1][0] > charcoalPair[1][1] + 0.25 && charcoalPair[1][2] > charcoalPair[1][1] + 0.25);
+
+  const nanSafePair = Wash.selectAccentPair([[NaN, 0.5, 0.5], [0.1, 0.8, 0.9]]);
+  assert.deepEqual([...nanSafePair[0]], [0.1, 0.8, 0.9]);
+  assert.deepEqual([...nanSafePair[1]], [0.1, 0.8, 0.9]);
+  const allNanPair = Wash.selectAccentPair([[NaN, NaN, NaN], [Infinity, 0, 0]]);
+  assert.ok(allNanPair[0].every(Number.isFinite) && allNanPair[1].every(Number.isFinite));
 });

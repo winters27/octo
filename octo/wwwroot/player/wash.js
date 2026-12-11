@@ -224,13 +224,13 @@
     return [clamp01(parts[0] / 255), clamp01(parts[1] / 255), clamp01(parts[2] / 255)];
   }
 
-  function shapeSwatch(r, g, b, fallback) {
+  const NEUTRAL_SWATCH = Object.freeze([0.76, 0.78, 0.82]);
+
+  function shapeSwatch(r, g, b) {
     const mx = Math.max(r, g, b);
     const mn = Math.min(r, g, b);
-    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
     if (mx - mn < 0.035) {
-      if (lum < 0.06) return fallback.slice();
-      return [0.76, 0.78, 0.82];
+      return NEUTRAL_SWATCH.slice();
     }
     const avg = (r + g + b) / 3;
     const satBoost = 1.30;
@@ -250,7 +250,7 @@
 
   function selectAccentPair(palette) {
     const list = Array.isArray(palette) && palette.length
-      ? palette.filter(c => Array.isArray(c) && c.length >= 3)
+      ? palette.filter(c => Array.isArray(c) && c.length >= 3 && Number.isFinite(c[0]) && Number.isFinite(c[1]) && Number.isFinite(c[2]))
       : [];
     if (!list.length) return [IDLE_PALETTE[0], IDLE_PALETTE[1]];
     if (list.length === 1) return [list[0], list[0]];
@@ -311,10 +311,10 @@
     }
     let totalW = 0;
     for (const q of buckets) totalW += q.w;
-    if (totalW <= 0) return IDLE_PALETTE.map(c => c.slice());
-    return buckets.map((q, i) => {
-      if (q.w <= 0) return [0.76, 0.78, 0.82];
-      return shapeSwatch(q.r / q.w, q.g / q.w, q.b / q.w, IDLE_PALETTE[i]);
+    if (totalW <= 0) return buckets.map(() => NEUTRAL_SWATCH.slice());
+    return buckets.map(q => {
+      if (q.w <= 0) return NEUTRAL_SWATCH.slice();
+      return shapeSwatch(q.r / q.w, q.g / q.w, q.b / q.w);
     });
   }
 
