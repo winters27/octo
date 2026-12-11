@@ -292,6 +292,8 @@ pub(super) struct ServiceProbe {
     pub(super) fix: Option<ProbeFix>,
     #[serde(rename = "pendingRestart", skip_serializing_if = "Option::is_none")]
     pub(super) pending_restart: Option<bool>,
+    #[serde(rename = "blocksDownloads", skip_serializing_if = "std::ops::Not::not")]
+    pub(super) cannot_download: bool,
 }
 
 impl ServiceProbe {
@@ -307,7 +309,14 @@ impl ServiceProbe {
             state: if ok { ProbeState::Ok } else { ProbeState::Bad },
             fix: None,
             pending_restart: None,
+            cannot_download: false,
         }
+    }
+
+    /// The service answers but a heart cannot download through it yet.
+    fn blocks_downloads(mut self) -> Self {
+        self.cannot_download = true;
+        self
     }
 
     /// A card that works but has something to say turns from ok to warn.
@@ -497,9 +506,10 @@ pub(super) fn slskd_row(
             }
             SoulseekLinkState::NotLoggedIn => ServiceProbe::new(
                 true,
-                "Not logged in to the Soulseek network. Check SLSKD_SOULSEEK_USERNAME and SLSKD_SOULSEEK_PASSWORD in .env.",
+                "Not signed in to the Soulseek network, so hearts can't download from it. Your Soulseek username and password go in the .env file beside docker-compose.yml (SLSKD_SOULSEEK_USERNAME and SLSKD_SOULSEEK_PASSWORD). Then restart Octo.",
             )
             .warning(true)
+            .blocks_downloads()
             .fix(SOULSEEK_TAB),
             SoulseekLinkState::Unknown => ServiceProbe::new(true, "Connected."),
         },
@@ -918,11 +928,9 @@ fn catalog_probe(reach: Option<Reach>) -> ServiceProbe {
                 if country.is_empty() { "this server's country" } else { country.as_str() }
             ),
         ),
-        Reach::Unreachable { error } => ServiceProbe::new(
+        Reach::Unreachable { .. } => ServiceProbe::new(
             true,
-            format!(
-                "Octo cannot reach Deezer ({error}), so albums, artists and song details come from Apple Music's catalog."
-            ),
+            "Octo can't reach Deezer right now, so albums, artists and song details come from Apple Music's catalog. It tries again on its own.",
         )
         .warning(true),
     }
@@ -1492,18 +1500,34 @@ pub(super) fn download_source_row(in_use: &[HeartDownloadSource], services: &ser
     let answering: Vec<HeartDownloadSource> = in_use
         .iter()
         .copied()
-        .filter(|source| services[service_of(*source)]["ok"] == true)
+        .filter(|source| {
+            let card = &services[service_of(*source)];
+            card["ok"] == true && card["blocksDownloads"] != true
+        })
         .collect();
     if answering.is_empty() {
-        let (is, isnt) = if in_use.len() == 1 {
-            ("is", "isn't")
-        } else {
-            ("are", "aren't")
-        };
-        return row(
-            SetupState::Bad,
-            format!("{} {is} switched on but {isnt} answering.", names(in_use)),
-        );
+        let (signed_out, silent): (Vec<HeartDownloadSource>, Vec<HeartDownloadSource>) = in_use
+            .iter()
+            .copied()
+            .partition(|source| services[service_of(*source)]["blocksDownloads"] == true);
+        let mut text = String::new();
+        if !signed_out.is_empty() {
+            text.push_str(
+                "Soulseek is switched on but isn't signed in to the Soulseek network, so hearts can't download from it.",
+            );
+        }
+        if !silent.is_empty() {
+            let (is, isnt) = if silent.len() == 1 {
+                ("is", "isn't")
+            } else {
+                ("are", "aren't")
+            };
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(&format!("{} {is} switched on but {isnt} answering.", names(&silent)));
+        }
+        return row(SetupState::Bad, text);
     }
     let is = if answering.len() == 1 { "is" } else { "are" };
     row(
@@ -2158,10 +2182,13 @@ mod tests {
             error: "connection refused".into(),
         }));
         assert!(unreachable.ok && unreachable.warning);
+        assert_eq!(
+            unreachable.detail,
+            "Octo can't reach Deezer right now, so albums, artists and song details come from Apple Music's catalog. It tries again on its own."
+        );
         assert!(
-            unreachable
-                .detail
-                .starts_with("Octo cannot reach Deezer (connection refused)")
+            !unreachable.detail.contains("connection refused"),
+            "the engine's own error stays in the log"
         );
     }
 }

@@ -357,7 +357,7 @@ fn every_card_reads_as_its_cause() {
         ("ok", "Connected.", None),
         (
             "warn",
-            "Not logged in to the Soulseek network. Check SLSKD_SOULSEEK_USERNAME and SLSKD_SOULSEEK_PASSWORD in .env.",
+            "Not signed in to the Soulseek network, so hearts can't download from it. Your Soulseek username and password go in the .env file beside docker-compose.yml (SLSKD_SOULSEEK_USERNAME and SLSKD_SOULSEEK_PASSWORD). Then restart Octo.",
             fix("soulseek"),
         ),
         ("ok", "Connected.", None),
@@ -707,6 +707,33 @@ fn the_download_source_row_names_who_answers() {
         "ok",
         true,
         "Hearting a song in your app downloads it. Soulseek and Mornye are answering.",
+        open,
+        None,
+    );
+    // Up but not signed in to the Soulseek network: it answers, yet a heart cannot download.
+    let signed_out = json!({"slskd": {"ok": true, "state": "warn", "blocksDownloads": true}});
+    assert_row(
+        download_source_row(&[Soulseek], &signed_out),
+        "bad",
+        true,
+        "Soulseek is switched on but isn't signed in to the Soulseek network, so hearts can't download from it.",
+        fix,
+        None,
+    );
+    assert_row(
+        download_source_row(&[Soulseek, Mornye], &signed_out),
+        "bad",
+        true,
+        "Soulseek is switched on but isn't signed in to the Soulseek network, so hearts can't download from it. Mornye is switched on but isn't answering.",
+        fix,
+        None,
+    );
+    let with_mornye = json!({"slskd": {"ok": true, "blocksDownloads": true}, "mornye": {"ok": true}});
+    assert_row(
+        download_source_row(&[Soulseek, Mornye], &with_mornye),
+        "ok",
+        true,
+        "Hearting a song in your app downloads it. Mornye is answering.",
         open,
         None,
     );
