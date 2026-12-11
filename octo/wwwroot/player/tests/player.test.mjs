@@ -3146,12 +3146,13 @@ test('Smoked frosted glass surface tokens cover Dark, OLED, and Daylight across 
   assert.match(playerCss, /\.feature-tile\s*\{[^}]*background:\s*var\(--surface-glass-bg\);[^}]*backdrop-filter:\s*var\(--surface-glass-blur\);[^}]*box-shadow:\s*var\(--surface-glass-depth\);/);
   assert.match(playerCss, /\.colophon\s*\{[^}]*background:\s*var\(--list-glass-bg\);[^}]*backdrop-filter:\s*var\(--surface-glass-blur\);[^}]*box-shadow:\s*var\(--surface-glass-depth\);/);
   assert.match(playerCss, /\.state-card\s*\{[^}]*background:\s*var\(--surface-glass-bg\);[^}]*backdrop-filter:\s*var\(--surface-glass-blur\);[^}]*box-shadow:\s*var\(--surface-glass-depth\);/);
-  assert.match(playerCss, /\.imm-panel > \.state-card\s*\{[^}]*background:\s*none;[^}]*backdrop-filter:\s*none;[^}]*box-shadow:\s*none;/);
+  assert.match(playerCss, /\.imm-panel > \.state-card,\s*\.modal-body > \.state-card\s*\{[^}]*background:\s*none;[^}]*backdrop-filter:\s*none;[^}]*box-shadow:\s*none;/);
+  assert.match(playerCss, /\.modal-body \.settings-card\s*\{[^}]*background:\s*var\(--card-bg\);[^}]*backdrop-filter:\s*none;/);
 
   const manageCss = read('../manage.css');
   const mGridRule = (manageCss.match(/\.m-grid\s*\{([^}]*)\}/) || [])[1] || '';
   assert.doesNotMatch(mGridRule, /overflow:\s*hidden/);
-  const mListGridMatch = manageCss.match(/\.m-list\[data-m-kind="songs"\]\s+\.m-grid,\s*\.m-grid:has\(\.m-headrow:not\(\[hidden\]\)\)\s*\{([^}]*)\}/);
+  const mListGridMatch = manageCss.match(/\.m-list\[data-m-view="table"\]\s+\.m-grid,\s*\.m-grid:has\(\.m-headrow:not\(\[hidden\]\)\)\s*\{([^}]*)\}/);
   assert.ok(mListGridMatch, 'manage.css styles list-mode .m-grid with frosted glass');
   const mListGridBody = mListGridMatch[1];
   assert.match(mListGridBody, /padding:\s*6px;/);
@@ -3159,4 +3160,6 @@ test('Smoked frosted glass surface tokens cover Dark, OLED, and Daylight across 
   assert.match(mListGridBody, /backdrop-filter:\s*var\(--surface-glass-blur\);/);
   assert.match(mListGridBody, /box-shadow:\s*var\(--surface-glass-depth\);/);
   assert.doesNotMatch(mListGridBody, /overflow:\s*hidden/);
+  const mHeadRowBody = (manageCss.match(/\.m-headrow\s*\{([^}]*)\}/) || [])[1] || '';
+  assert.doesNotMatch(mHeadRowBody, /backdrop-filter:/);
 });

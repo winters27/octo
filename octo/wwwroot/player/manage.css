@@ -133,7 +133,7 @@
 /* ── The list: one scroll (the page's), rows painted near the view ─────── */
 .m-list { --m-row-h: 48px; position: relative; }
 .m-grid { position: relative; outline: none; border-radius: var(--r-lg); }
-.m-list[data-m-kind="songs"] .m-grid,
+.m-list[data-m-view="table"] .m-grid,
 .m-grid:has(.m-headrow:not([hidden])) {
   padding: 6px;
   background: var(--list-glass-bg);
@@ -142,7 +142,7 @@
   box-shadow: var(--surface-glass-depth);
 }
 .m-grid:focus-visible { box-shadow: 0 0 0 2px var(--accent-rim); }
-.m-list[data-m-kind="songs"] .m-grid:focus-visible,
+.m-list[data-m-view="table"] .m-grid:focus-visible,
 .m-grid:has(.m-headrow:not([hidden])):focus-visible {
   box-shadow: var(--surface-glass-depth), 0 0 0 2px var(--accent-rim);
 }
@@ -156,9 +156,7 @@
   height: 36px;
   margin-bottom: 4px;
   border-radius: var(--r-ctl);
-  background: var(--sheet-bg);
-  backdrop-filter: blur(24px) saturate(150%);
-  -webkit-backdrop-filter: blur(24px) saturate(150%);
+  background: var(--surface-strong);
 }
 .m-headrow[hidden] { display: none; }
 .m-colhead {

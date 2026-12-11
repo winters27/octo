@@ -2883,7 +2883,8 @@ html[data-theme="daylight"] .star-btn.filled { color: var(--accent); }
 }
 .track-table > .state-card { margin: 24px auto; }
 .drawer-body > .state-card,
-.imm-panel > .state-card {
+.imm-panel > .state-card,
+.modal-body > .state-card {
   margin: 24px auto;
   background: none;
   backdrop-filter: none;
@@ -4601,6 +4602,12 @@ html[data-theme="daylight"] .settings-group-title {
   -webkit-backdrop-filter: var(--surface-glass-blur);
   box-shadow: var(--surface-glass-depth);
   overflow: hidden;
+}
+.modal-body .settings-card {
+  background: var(--card-bg);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: inset 0 0 0 1px var(--hairline);
 }
 .settings-row {
   display: flex;
