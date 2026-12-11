@@ -436,10 +436,8 @@ async fn fixture(change: impl FnOnce(&mut AppSettings)) -> Fixture {
     let state = AppState::for_tests_with(
         settings,
         TestServices {
-            metadata: Some(
-                Arc::clone(&metadata)
-                    as Arc<dyn crate::services::i_music_metadata_service::IMusicMetadataService>,
-            ),
+            metadata: Some(Arc::clone(&metadata)
+                as Arc<dyn crate::services::i_music_metadata_service::IMusicMetadataService>),
             last_fm_base_url: Some(format!("{}/2.0/", server.uri())),
             config_dir: Some(dir.path().to_path_buf()),
             raw_settings: vec![
@@ -1134,7 +1132,10 @@ async fn octo_discovery_params_clamp_fallback_and_work_without_client_order() {
     .await;
     let low_ids: Vec<String> = songs(&low).into_iter().map(|(id, _)| id).collect();
     assert!(!low_ids.is_empty());
-    assert!(low_ids.iter().all(|id| id.starts_with("lib-")), "clamped 0% must return local only: {low_ids:?}");
+    assert!(
+        low_ids.iter().all(|id| id.starts_with("lib-")),
+        "clamped 0% must return local only: {low_ids:?}"
+    );
 
     let high = get_string(
         &f.app,
@@ -1143,7 +1144,10 @@ async fn octo_discovery_params_clamp_fallback_and_work_without_client_order() {
     .await;
     let high_ids: Vec<String> = songs(&high).into_iter().map(|(id, _)| id).collect();
     assert!(!high_ids.is_empty());
-    assert!(high_ids.iter().all(|id| id.starts_with("ext-")), "clamped 100% must return outside only: {high_ids:?}");
+    assert!(
+        high_ids.iter().all(|id| id.starts_with("ext-")),
+        "clamped 100% must return outside only: {high_ids:?}"
+    );
 
     let override_out = get_string(
         &f.app,
@@ -1152,7 +1156,10 @@ async fn octo_discovery_params_clamp_fallback_and_work_without_client_order() {
     .await;
     let override_ids: Vec<String> = songs(&override_out).into_iter().map(|(id, _)| id).collect();
     assert!(!override_ids.is_empty());
-    assert!(override_ids.iter().all(|id| id.starts_with("ext-")), "octoOutsideOnly=true must win: {override_ids:?}");
+    assert!(
+        override_ids.iter().all(|id| id.starts_with("ext-")),
+        "octoOutsideOnly=true must win: {override_ids:?}"
+    );
 
     let bad = get_string(
         &f.app,
@@ -1224,7 +1231,10 @@ async fn discovery_zero_route_returns_local_only_and_skips_prewarm() {
     .await;
     let ids: Vec<String> = songs(&body).into_iter().map(|(id, _)| id).collect();
     assert_eq!(ids.len(), 10);
-    assert!(ids.iter().all(|id| id.starts_with("lib-")), "all songs must be local: {ids:?}");
+    assert!(
+        ids.iter().all(|id| id.starts_with("lib-")),
+        "all songs must be local: {ids:?}"
+    );
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(
         f.metadata.prewarms.lock().is_empty(),

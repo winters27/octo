@@ -687,13 +687,9 @@ async fn similar_artist_tracks_scales_to_150_with_bounded_concurrency() {
             async move {
                 match params.get("method").map(String::as_str).unwrap_or("") {
                     "artist.getsimilar" => {
-                        let artists: Vec<String> = (1..=10)
-                            .map(|i| format!(r#"{{"name":"Sim{i}"}}"#))
-                            .collect();
-                        format!(
-                            r#"{{"similarartists":{{"artist":[{}]}}}}"#,
-                            artists.join(",")
-                        )
+                        let artists: Vec<String> =
+                            (1..=10).map(|i| format!(r#"{{"name":"Sim{i}"}}"#)).collect();
+                        format!(r#"{{"similarartists":{{"artist":[{}]}}}}"#, artists.join(","))
                     }
                     "artist.gettoptracks" => {
                         let now = active.fetch_add(1, Ordering::SeqCst) + 1;
@@ -718,10 +714,7 @@ async fn similar_artist_tracks_scales_to_150_with_bounded_concurrency() {
         let _ = axum::serve(listener, app).await;
     });
 
-    let last_fm = LastFmService::with_base_url(
-        store("test-key", true, "en"),
-        &format!("http://{addr}/"),
-    );
+    let last_fm = LastFmService::with_base_url(store("test-key", true, "en"), &format!("http://{addr}/"));
 
     let wide = last_fm.get_similar_artist_tracks("WideSeed", 150).await;
     assert_eq!(wide.len(), 150, "expected 10 artists x 15 tracks");

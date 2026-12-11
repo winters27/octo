@@ -730,7 +730,11 @@ impl LastFmService {
         artist: &str,
         limit: i32,
     ) -> anyhow::Result<(Vec<SimilarTrack>, bool)> {
-        let (artist_cap, per_artist_cap) = if limit > 50 { (10usize, 15usize) } else { (5usize, 10usize) };
+        let (artist_cap, per_artist_cap) = if limit > 50 {
+            (10usize, 15usize)
+        } else {
+            (5usize, 10usize)
+        };
 
         // Get similar artists
         let artist_url = format!(
