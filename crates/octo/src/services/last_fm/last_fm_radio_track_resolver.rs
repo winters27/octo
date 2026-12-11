@@ -32,6 +32,14 @@ pub struct ScrobbleDetails {
     pub cover_art: Option<String>,
 }
 
+/// Outcome of checking whether the listener already owns a recording in Navidrome.
+#[derive(Debug)]
+pub enum LocalLookup {
+    Owned(Song),
+    NotOwned,
+    Failed,
+}
+
 #[derive(Clone)]
 pub struct LastFmRadioTrackResolver {
     proxy: SubsonicProxyService,
@@ -169,6 +177,53 @@ impl LastFmRadioTrackResolver {
         {
             return Some(local);
         }
+        self.resolve_external(artist, title, duration, catalog, you_tube)
+            .await
+    }
+
+    /// The library's copy of the recording when owned; never mints an external placeholder.
+    pub async fn resolve_local_only(
+        &self,
+        artist: &str,
+        title: &str,
+        authenticated_parameters: &IndexMap<String, String>,
+    ) -> Option<Song> {
+        self.try_find_local_match(artist, title, authenticated_parameters)
+            .await
+    }
+
+    /// An external placeholder only when Navidrome confirms the recording is not in the library.
+    /// Fails closed (returns None) when the recording is owned or the library lookup fails or
+    /// returns an unreadable match.
+    pub async fn resolve_outside_only(
+        &self,
+        artist: &str,
+        title: &str,
+        duration: Option<i32>,
+        catalog: Option<(i32, CatalogSource)>,
+        authenticated_parameters: &IndexMap<String, String>,
+        you_tube: Option<(&str, Option<i32>)>,
+    ) -> Option<Song> {
+        match self
+            .try_find_local_match_checked(artist, title, authenticated_parameters)
+            .await
+        {
+            LocalLookup::Owned(_) | LocalLookup::Failed => None,
+            LocalLookup::NotOwned => {
+                self.resolve_external(artist, title, duration, catalog, you_tube)
+                    .await
+            }
+        }
+    }
+
+    async fn resolve_external(
+        &self,
+        artist: &str,
+        title: &str,
+        duration: Option<i32>,
+        catalog: Option<(i32, CatalogSource)>,
+        you_tube: Option<(&str, Option<i32>)>,
+    ) -> Option<Song> {
         let hit = self
             .metadata
             .search_songs_by_artist_title(artist, title, 1, duration, catalog)
@@ -202,6 +257,46 @@ impl LastFmRadioTrackResolver {
         Some(hit)
     }
 
+    /// Three-state local ownership lookup against Navidrome: distinguishes a confirmed miss
+    /// (`NotOwned`) from a network/HTTP/parse failure or unreadable matching row (`Failed`).
+    pub async fn try_find_local_match_checked(
+        &self,
+        artist: &str,
+        title: &str,
+        authenticated_parameters: &IndexMap<String, String>,
+    ) -> LocalLookup {
+        // Navidrome wants every word it is given, so a joined credit ("Kordhell, Scarlxrd") or a
+        // video title ("... (Official Video)") would find nothing: the main artist and the core
+        // title find the candidates, and is_same_recording still decides the version.
+        let query = library_query(artist, title);
+        let Some(hits) = self
+            .library_songs(&query, LIBRARY_SONGS, authenticated_parameters)
+            .await
+        else {
+            return LocalLookup::Failed;
+        };
+        if let Some(found) = self.local_copy(artist, title, &hits) {
+            return match found {
+                Some(song) => LocalLookup::Owned(song),
+                None => LocalLookup::Failed,
+            };
+        }
+        let Some(by_title) = library_title_retry(artist, title, &hits) else {
+            return LocalLookup::NotOwned;
+        };
+        let Some(hits) = self
+            .library_songs(&by_title, LIBRARY_TITLE_SONGS, authenticated_parameters)
+            .await
+        else {
+            return LocalLookup::Failed;
+        };
+        match self.local_copy(artist, title, &hits) {
+            Some(Some(song)) => LocalLookup::Owned(song),
+            Some(None) => LocalLookup::Failed,
+            None => LocalLookup::NotOwned,
+        }
+    }
+
     /// Navidrome's search for the artist and title, as the listener; the first hit that is the
     /// same recording. With none, the bare title is searched once more where that can find a copy
     /// (`library_title_retry`: a library may file the artist under another name, "Ye" for "Kanye
@@ -212,21 +307,13 @@ impl LastFmRadioTrackResolver {
         title: &str,
         authenticated_parameters: &IndexMap<String, String>,
     ) -> Option<Song> {
-        // Navidrome wants every word it is given, so a joined credit ("Kordhell, Scarlxrd") or a
-        // video title ("... (Official Video)") would find nothing: the main artist and the core
-        // title find the candidates, and is_same_recording still decides the version.
-        let query = library_query(artist, title);
-        let hits = self
-            .library_songs(&query, LIBRARY_SONGS, authenticated_parameters)
-            .await?;
-        if let Some(found) = self.local_copy(artist, title, &hits) {
-            return found;
+        match self
+            .try_find_local_match_checked(artist, title, authenticated_parameters)
+            .await
+        {
+            LocalLookup::Owned(song) => Some(song),
+            LocalLookup::NotOwned | LocalLookup::Failed => None,
         }
-        let by_title = library_title_retry(artist, title, &hits)?;
-        let hits = self
-            .library_songs(&by_title, LIBRARY_TITLE_SONGS, authenticated_parameters)
-            .await?;
-        self.local_copy(artist, title, &hits).flatten()
     }
 
     /// Up to `songs` of Navidrome's songs for a query, as the listener; None when it gave no

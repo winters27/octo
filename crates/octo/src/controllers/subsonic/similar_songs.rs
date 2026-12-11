@@ -16,13 +16,26 @@ use octo_subsonic::xml::XElement;
 use serde_json::{Map, Value};
 use tracing::{debug, info, warn};
 
-use super::action_helpers::{SubsonicCall, int_param, is_successful_subsonic_response};
+use super::action_helpers::{
+    SubsonicCall, int_param, int_try_parse, is_successful_subsonic_response,
+};
 use crate::app::AppState;
 use crate::services::last_fm::LastFmRadioTrackResolver;
 
-/// The most songs Octo's own apps (`octoMix=client`) may ask one radio for. The sources are
-/// asked for at most 100 too (`SongRadioService::build`).
+/// The most songs Octo's own apps (`octoMix=client`) may ask one radio for.
 const MOST_FOR_OCTO_APPS: i32 = 100;
+
+/// Parses `octoOutsideOnly` and `octoDiscovery` into an optional `0..=100` discovery target.
+fn parse_discovery_target(call: &SubsonicCall) -> Option<i32> {
+    let outside_raw = call.param_or("octoOutsideOnly", "").trim();
+    if outside_raw.eq_ignore_ascii_case("true") || outside_raw == "1" {
+        return Some(100);
+    }
+    call.parameters
+        .get("octoDiscovery")
+        .and_then(|raw| int_try_parse(raw))
+        .map(|pct| pct.clamp(0, 100))
+}
 
 pub async fn get_similar_songs(State(state): State<AppState>, req: Request) -> Response {
     let call = match SubsonicCall::read(&state, req).await {
@@ -37,6 +50,8 @@ pub async fn get_similar_songs(State(state): State<AppState>, req: Request) -> R
     // for every other app this order is the radio, so outside songs are placed at random at the
     // radio's own mix (last_fm_radio_placement).
     let client_order = dotnet::eq_ignore_case(call.param_or("octoMix", ""), "client");
+    let discovery_target = parse_discovery_target(&call);
+    let outside_only = discovery_target == Some(100);
     // Octo's apps may ask for up to 100 songs, whatever RadioTrackCount is: at Lots and Mostly
     // new they need more outside songs than a 50-song answer holds. Every other app gets the
     // dashboard's count at most, as before.
@@ -66,8 +81,9 @@ pub async fn get_similar_songs(State(state): State<AppState>, req: Request) -> R
 
     // Check if radio is configured and enabled
     if !state.song_radio.enabled() {
-        // Navidrome has never seen an outside id, so it would only answer "not found".
-        if state.local_library.parse_song_id(&id).0 {
+        // Navidrome has never seen an outside id, and pure outside discovery must never leak
+        // library songs from upstream Navidrome.
+        if outside_only || state.local_library.parse_song_id(&id).0 {
             return builder.create_response(format, response_key).into_response();
         }
         debug!("Last.fm radio not configured, relaying to upstream server");
@@ -182,12 +198,14 @@ pub async fn get_similar_songs(State(state): State<AppState>, req: Request) -> R
             &bans,
             &resolver,
             client_order,
+            discovery_target,
         )
         .await;
     if resolved_songs.is_empty() {
         // Nothing from Octo's sources (no Last.fm key, say, and an artist none of the others
-        // knows): Navidrome's own agents may still answer, as they did before Octo's radio.
-        if !is_external
+        // knows): Navidrome's own agents may still answer, unless the caller requested outside-only.
+        if !outside_only
+            && !is_external
             && let Some(upstream) = call.proxy.relay_safe(&endpoint, &call.parameters).await
             && !upstream.body.is_empty()
             && is_successful_subsonic_response(&upstream.body, format)
@@ -203,7 +221,7 @@ pub async fn get_similar_songs(State(state): State<AppState>, req: Request) -> R
 
     let local_count = resolved_songs.iter().filter(|song| song.is_local).count();
     info!(
-        "Radio for '{artist_name} - {track_title}' -> {} songs ({local_count} local, {} external)",
+        "Radio for '{artist_name} - {track_title}' (discovery={discovery_target:?}) -> {} songs ({local_count} local, {} external)",
         resolved_songs.len(),
         resolved_songs.len() - local_count
     );
@@ -234,12 +252,11 @@ pub async fn get_similar_songs(State(state): State<AppState>, req: Request) -> R
         );
     }
 
-    // Fire-and-forget prewarm for the top of the queue so the first few taps don't pay the
-    // full cold yt-dlp resolve. Local songs are skipped by the prewarmer (they have no
-    // registry entry).
-    let metadata = Arc::clone(&state.metadata_service);
-    let prewarm = resolved_songs.clone();
-    tokio::spawn(async move { metadata.prewarm_you_tube_ids(&prewarm, 8).await });
+    if resolved_songs.iter().any(|song| !song.is_local) {
+        let metadata = Arc::clone(&state.metadata_service);
+        let prewarm = resolved_songs.clone();
+        tokio::spawn(async move { metadata.prewarm_you_tube_ids(&prewarm, 8).await });
+    }
 
     build_similar_songs_response(&state, format, &resolved_songs, response_key)
 }

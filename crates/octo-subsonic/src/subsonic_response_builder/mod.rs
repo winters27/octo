@@ -107,6 +107,7 @@ pub const OWN_EXTENSIONS: &[(&str, &[i32])] = &[
     (TOP_SONGS_EXTENSION, &[1, 2, TOP_SONGS_EXTENSION_VERSION]),
     (IMPORTS_EXTENSION, &[1, IMPORTS_EXTENSION_VERSION]),
     (RADIO_SOURCES_EXTENSION, &[RADIO_SOURCES_EXTENSION_VERSION]),
+    (RADIO_DISCOVERY_EXTENSION, &[RADIO_DISCOVERY_EXTENSION_VERSION]),
     (LISTS_EXTENSION, &[1, LISTS_EXTENSION_VERSION]),
     (TRANSITIONS_EXTENSION, &[TRANSITIONS_EXTENSION_VERSION]),
     (STATIONS_EXTENSION, &[STATIONS_EXTENSION_VERSION]),
@@ -123,6 +124,11 @@ pub const IMPORTS_EXTENSION_VERSION: i32 = 2;
 /// Music, ListenBrainz, Sounds alike or Your library.
 pub const RADIO_SOURCES_EXTENSION: &str = "octoRadioSources";
 pub const RADIO_SOURCES_EXTENSION_VERSION: i32 = 1;
+
+/// Octo's song radio honors `octoDiscovery` (0..100) and `octoOutsideOnly=true` on
+/// `getSimilarSongs` and `getSimilarSongs2`.
+pub const RADIO_DISCOVERY_EXTENSION: &str = "octoRadioDiscovery";
+pub const RADIO_DISCOVERY_EXTENSION_VERSION: i32 = 1;
 
 /// octoLists v1: Made for you (New Releases, Rediscover, Deep Cuts) are read-only playlists whose
 /// entry in getPlaylists and getPlaylist carries `octoList`, the list's kind (and Liked Songs
@@ -1151,7 +1157,10 @@ impl SubsonicResponseBuilder {
             .filter(|(name, _)| lyrics_choices || *name != LYRICS_EXTENSION)
             .filter(|(name, _)| library_actions || *name != LIBRARY_ACTIONS_EXTENSION)
             .filter(|(name, _)| top_songs || *name != TOP_SONGS_EXTENSION)
-            .filter(|(name, _)| radio_sources || *name != RADIO_SOURCES_EXTENSION)
+            .filter(|(name, _)| {
+                radio_sources
+                    || (*name != RADIO_SOURCES_EXTENSION && *name != RADIO_DISCOVERY_EXTENSION)
+            })
             .filter(|(name, _)| transitions || *name != TRANSITIONS_EXTENSION)
             .filter(|(name, _)| stations || *name != STATIONS_EXTENSION)
             .filter(|(name, _)| places || *name != PLACES_EXTENSION)

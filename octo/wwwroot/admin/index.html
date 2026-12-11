@@ -1963,8 +1963,17 @@
               <input class="set-input" name="LastFm.GenreStationCount" type="number" min="0" max="5" />
             </div>
             <div class="set-row stack">
-              <div class="set-info"><div class="set-info-t">Discovery balance</div><div class="set-info-d">Percentage of Your Radio reserved for less-familiar recommendations. Discovery Radio keeps the same share of songs from your library.</div></div>
-              <input class="set-input" name="LastFm.DiscoveryPercent" type="number" min="0" max="100" />
+              <div class="set-info"><div class="set-info-t">Discovery balance <span class="discovery-value" id="discovery-percent-value">35%</span></div><div class="set-info-d">Percentage of Your Radio reserved for less-familiar recommendations. Discovery Radio keeps the same share of songs from your library.</div></div>
+              <div class="discovery-slider-wrap">
+                <input class="discovery-range" id="f-lastfm-discovery-percent" name="LastFm.DiscoveryPercent" type="range" min="0" max="100" step="1" value="35" data-number="true" aria-label="Discovery balance percentage" />
+                <div class="discovery-pills" role="group" aria-label="Discovery presets">
+                  <button type="button" class="discovery-pill" data-discovery-pill="0" data-held-too aria-pressed="false">Library</button>
+                  <button type="button" class="discovery-pill" data-discovery-pill="50" data-held-too aria-pressed="false">Balanced</button>
+                  <button type="button" class="discovery-pill" data-discovery-pill="75" data-held-too aria-pressed="false">Discovery</button>
+                  <button type="button" class="discovery-pill" data-discovery-pill="100" data-held-too aria-pressed="false">All New</button>
+                </div>
+                <div class="discovery-ratio" id="discovery-ratio-copy" aria-live="polite"></div>
+              </div>
             </div>
             <details class="radio-advanced">
               <summary>Personalization threshold and history</summary>

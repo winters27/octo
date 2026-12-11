@@ -668,6 +668,81 @@ async fn similar_artist_songs_skip_an_unanswered_artist_and_are_kept_only_when_w
     );
 }
 
+#[tokio::test]
+async fn similar_artist_tracks_scales_to_150_with_bounded_concurrency() {
+    use axum::{Router, extract::Query, routing::get};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let active_clone = Arc::clone(&active);
+    let max_clone = Arc::clone(&max_active);
+
+    let app = Router::new().route(
+        "/",
+        get(move |Query(params): Query<HashMap<String, String>>| {
+            let active = Arc::clone(&active_clone);
+            let max_active = Arc::clone(&max_clone);
+            async move {
+                match params.get("method").map(String::as_str).unwrap_or("") {
+                    "artist.getsimilar" => {
+                        let artists: Vec<String> = (1..=10)
+                            .map(|i| format!(r#"{{"name":"Sim{i}"}}"#))
+                            .collect();
+                        format!(
+                            r#"{{"similarartists":{{"artist":[{}]}}}}"#,
+                            artists.join(",")
+                        )
+                    }
+                    "artist.gettoptracks" => {
+                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_active.fetch_max(now, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        let artist = params.get("artist").cloned().unwrap_or_default();
+                        let tracks: Vec<String> = (1..=15)
+                            .map(|j| format!(r#"{{"name":"{artist}-Track{j}"}}"#))
+                            .collect();
+                        format!(r#"{{"toptracks":{{"track":[{}]}}}}"#, tracks.join(","))
+                    }
+                    _ => "{}".to_string(),
+                }
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let last_fm = LastFmService::with_base_url(
+        store("test-key", true, "en"),
+        &format!("http://{addr}/"),
+    );
+
+    let wide = last_fm.get_similar_artist_tracks("WideSeed", 150).await;
+    assert_eq!(wide.len(), 150, "expected 10 artists x 15 tracks");
+    assert_eq!(wide[0].artist, "Sim1");
+    assert_eq!(wide[0].title, "Sim1-Track1");
+    assert_eq!(wide[149].artist, "Sim10");
+    assert_eq!(wide[149].title, "Sim10-Track15");
+    let peak = max_active.load(Ordering::SeqCst);
+    assert!(
+        (2..=4).contains(&peak),
+        "concurrency must be concurrent (>= 2) and capped at <= 4, saw {peak}"
+    );
+
+    let narrow = last_fm.get_similar_artist_tracks("NarrowSeed", 50).await;
+    assert_eq!(narrow.len(), 50);
+    assert_eq!(narrow[49].artist, "Sim5");
+    assert_eq!(narrow[49].title, "Sim5-Track10");
+
+    server_task.abort();
+}
+
 /// A key Last.fm refuses is remembered for that key only: nothing more is sent with it, a new key
 /// is asked at once, and only the probe's clean answer clears the mark.
 #[tokio::test]
