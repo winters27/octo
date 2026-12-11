@@ -244,3 +244,45 @@ test('read helpers forward AbortSignal to fetch and reject with aborted when can
   assert.equal(seenSignals.length, cases.length);
   assert.ok(seenSignals.every(s => s.signal && s.signal.aborted === true));
 });
+
+test('getScanStatus() parses OpenSubsonic scanStatus and forwards AbortSignal', async () => {
+  const seen = [];
+  const client = signedClient(async (url, init) => {
+    seen.push({ url, init });
+    if (seen.length === 1) {
+      return okResponse({ scanStatus: { scanning: true, count: 142, folderCount: 9, lastScan: '2026-12-10T18:00:00Z' } });
+    }
+    if (seen.length === 2) {
+      return okResponse({ scanStatus: { scanning: false } });
+    }
+    return okResponse({});
+  });
+
+  const active = await client.getScanStatus();
+  assert.match(seen[0].url, /\/rest\/getScanStatus\?/);
+  assert.deepEqual({ ...active }, {
+    scanning: true,
+    count: 142,
+    folderCount: 9,
+    lastScan: '2026-12-10T18:00:00Z',
+  });
+
+  const idle = await client.getScanStatus();
+  assert.deepEqual({ ...idle }, {
+    scanning: false,
+    count: 0,
+    folderCount: 0,
+    lastScan: null,
+  });
+
+  const missing = await client.getScanStatus();
+  assert.equal(missing, null);
+
+  const ctl = new AbortController();
+  const abortClient = signedClient((_url, init) => new Promise((_resolve, reject) => {
+    init.signal.addEventListener('abort', () => reject(new Error('aborted')));
+  }));
+  const pending = abortClient.getScanStatus({ signal: ctl.signal });
+  ctl.abort();
+  await assert.rejects(pending, err => err.aborted === true);
+});

@@ -145,6 +145,67 @@
       return inspector;
     }
 
+    function buildSingleTarget(kind, item) {
+      if (!item || item.id === undefined || item.id === null) return null;
+      const id = String(item.id);
+      return {
+        kind,
+        ids: [id],
+        items: [item],
+        count: 1,
+        selection: { mode: 'ids', ids: [id], stamps: item?.stamp ? { [id]: item.stamp } : {} },
+      };
+    }
+
+    function openInspectorFor(target, focus) {
+      if (destroyed || !caps.canManage || !target) return false;
+      wire();
+      const i = getInspector();
+      if (!i) return false;
+      const next = focus ? { ...target, focus } : { ...target };
+      i.open(next);
+      return true;
+    }
+
+    function splitTarget(target) {
+      if (destroyed || !caps.canManage || !target) return false;
+      wire();
+      const ids = Array.isArray(target.ids) && target.ids.length
+        ? target.ids.map(String)
+        : (Array.isArray(target.selection?.ids) ? target.selection.ids.map(String) : []);
+      if (!ids.length) return false;
+      const i = getInspector();
+      if (!i) return false;
+      i.openSplit(ids);
+      return true;
+    }
+
+    async function removeTarget(target, { onPart = null, onDone = null } = {}) {
+      if (destroyed || !caps.canManage || !target || !target.selection) return false;
+      const k = target.kind === 'album' ? 'album' : 'song';
+      const targetNouns = NOUNS[k] || NOUNS.song;
+      const count = Number(target.count) || (Array.isArray(target.ids) ? target.ids.length : 1);
+      const atLeast = Boolean(target.atLeast);
+      const choice = await confirmAsk(
+        `Move ${core.countWords(count, atLeast, targetNouns[0], targetNouns[1])} to the library's trash?`,
+        'You can put them back from Needs attention, Trash.',
+        [{ id: 'go', label: 'Move to trash', danger: true }, { id: 'cancel', label: 'Cancel' }],
+        'cancel',
+      );
+      if (choice !== 'go' || destroyed) return false;
+      const plan = core.planSelection(target.selection);
+      try {
+        const opts = onPart ? { stagedKey: 'runId', onPart } : { stagedKey: 'runId' };
+        const runId = await core.runWithSelection(api, plan, (f, o) => api.remove({ kind: k, ...f }, o), opts);
+        if (onDone) onDone();
+        startRun(runId, { total: k === 'song' ? count : 0, noun: 'songs', mine: true });
+        return true;
+      } catch (err) {
+        toast(core.errorWords(err), 'error');
+        return false;
+      }
+    }
+
     function getSmart() {
       if (!smart && root.OctoManageSmart) {
         smart = root.OctoManageSmart.createSmartBuilder({
@@ -1007,6 +1068,7 @@
             </select>
           </label>
           ${state.view === 'table' ? '<button type="button" class="m-ctl m-desk-only" data-m-open="columns" aria-haspopup="dialog" aria-expanded="false"><svg class="ic" aria-hidden="true"><use href="#pi-columns"/></svg>Columns</button>' : ''}
+          ${caps.canManage ? `<button type="button" class="m-ctl${selectMode || sel.count() > 0 ? ' is-active' : ''}" data-m-toggle-select aria-pressed="${selectMode || sel.count() > 0}"><svg class="ic" aria-hidden="true"><use href="#pi-check"/></svg>Select</button>` : ''}
           <button type="button" class="icon-btn icon-btn-sm m-ctl-more" data-m-open="more" aria-haspopup="dialog" aria-expanded="false" aria-label="More"><svg class="ic" aria-hidden="true"><use href="#pi-dots"/></svg></button>
           <div class="m-switch" role="radiogroup" aria-label="View">
             ${['grid', 'table'].map(v => `<button type="button" role="radio" class="m-switch-opt${state.view === v ? ' is-on' : ''}" aria-checked="${state.view === v}" data-m-view="${v}" aria-label="${v === 'grid' ? 'Grid' : 'Table'}"><svg class="ic m-switch-check" aria-hidden="true"><use href="#pi-check"/></svg><svg class="ic" aria-hidden="true"><use href="#${v === 'grid' ? 'pi-grid' : 'pi-rows'}"/></svg></button>`).join('')}
@@ -1127,7 +1189,7 @@
         const title = cellText('title', item);
         const cls = `m-row${on ? ' is-selected' : ''}${i === active ? ' is-active' : ''}${item.missing ? ' is-missing' : ''}`;
         const check = `<div class="m-cell m-c-check" role="gridcell" data-m-check><span class="m-check${on ? ' is-on' : ''}" aria-hidden="true"><svg class="ic"><use href="#pi-check"/></svg></span></div>`;
-        const play = `<div class="m-cell m-c-act" role="gridcell"><button type="button" class="icon-btn icon-btn-sm m-play" data-m-play="${i}" tabindex="-1" aria-label="Play ${esc(title)}"><svg class="ic" aria-hidden="true"><use href="#pi-play"/></svg></button></div>`;
+        const play = `<div class="m-cell m-c-act" role="gridcell"><button type="button" class="icon-btn icon-btn-sm m-play" data-m-play="${i}" tabindex="-1" aria-label="Play ${esc(title)}"><svg class="ic" aria-hidden="true"><use href="#pi-play"/></svg></button><button type="button" class="icon-btn icon-btn-sm m-row-menu" data-m-row-menu="${i}" tabindex="-1" aria-label="More actions for ${esc(title)}" title="More actions"><svg class="ic" aria-hidden="true"><use href="#pi-dots"/></svg></button></div>`;
         if (isPhone()) {
           return `<div class="${cls} is-two" role="row" id="${rowId(i)}" aria-rowindex="${i + 2}" aria-selected="${on}" data-m-index="${i}" data-m-id="${esc(id)}" data-m-measure style="transform:translateY(${top}px)">
             ${check}
@@ -1155,6 +1217,7 @@
         return `<div class="m-card${on ? ' is-selected' : ''}${i === active ? ' is-active' : ''}" role="gridcell" id="${rowId(i)}" aria-selected="${on}" data-m-index="${i}" data-m-id="${esc(id)}">
           <div class="m-card-art${kind === 'artist' ? ' is-round' : ''}">${thumbHtml(item, 320)}
             <span class="m-check${on ? ' is-on' : ''}" data-m-check aria-hidden="true"><svg class="ic"><use href="#pi-check"/></svg></span>
+            <button type="button" class="m-card-menu" data-m-row-menu="${i}" tabindex="-1" aria-label="More actions for ${esc(title)}" title="More actions"><svg class="ic" aria-hidden="true"><use href="#pi-dots"/></svg></button>
             <button type="button" class="m-card-play" data-m-play="${i}" tabindex="-1" aria-label="Play ${esc(title)}"><svg class="ic" aria-hidden="true"><use href="#pi-play"/></svg></button>
           </div>
           <div class="m-card-title">${esc(title)}${flagsHtml(item)}</div>
@@ -1211,7 +1274,7 @@
         listEl.dataset.mView = state.view;
         listEl.classList.toggle('is-select-mode', selectMode || sel.count() > 0);
         const cols = columns().map(c => c.width).join(' ');
-        listEl.style.setProperty('--m-cols', `44px ${cols} 44px`);
+        listEl.style.setProperty('--m-cols', `44px ${cols} 76px`);
         readRowHeight();
       }
 
@@ -1378,9 +1441,18 @@
         announce(n ? `${core.fmtCount(n)} selected` : 'Selection cleared');
       }
 
+      function syncSelectButton() {
+        const btn = controlsEl.querySelector('[data-m-toggle-select]');
+        if (!btn) return;
+        const activeSelect = selectMode || sel.count() > 0;
+        btn.classList.toggle('is-active', activeSelect);
+        btn.setAttribute('aria-pressed', String(activeSelect));
+      }
+
       function selectionChanged() {
         version += 1;
         listEl.classList.toggle('is-select-mode', selectMode || sel.count() > 0);
+        syncSelectButton();
         renderHeadRow();
         renderStatus();
         paint(true);
@@ -1709,26 +1781,79 @@
       }
 
       async function removeSelection() {
-        const n = sel.count();
-        const choice = await confirmAsk(
-          `Move ${core.countWords(n, sel.atLeast(), nouns[0], nouns[1])} to the library's trash?`,
-          'You can put them back from Needs attention, Trash.',
-          [{ id: 'go', label: 'Move to trash', danger: true }, { id: 'cancel', label: 'Cancel' }],
-          'cancel',
-        );
-        if (choice !== 'go') return;
-        const plan = core.planSelection(sel.snapshot());
+        const target = { ...selectionTarget(), atLeast: sel.atLeast() };
         try {
-          const runId = await core.runWithSelection(api, plan, (f, o) => api.remove({ kind, ...f }, o), { stagedKey: 'runId', onPart: preparingWords });
+          await removeTarget(target, {
+            onPart: preparingWords,
+            onDone: () => {
+              barStatus('');
+              clearSelection();
+            },
+          });
+        } finally {
           barStatus('');
-          // A run counts the songs it moves, whatever kind was selected; the server's count
-          // arrives with the first answer
-          startRun(runId, { total: kind === 'song' ? n : 0, noun: 'songs', mine: true });
-          clearSelection();
-        } catch (err) {
-          barStatus('');
-          toast(core.errorWords(err), 'error');
         }
+      }
+
+      function openContextMenuForIndex(i, anchor, triggerEl = null) {
+        const item = model.itemAt(i);
+        if (!item || typeof deps.openItemMenu !== 'function') return;
+        const id = String(item.id);
+        const isMultiSelection = sel.count() > 1 && sel.has(id);
+        const target = isMultiSelection
+          ? { ...selectionTarget(), atLeast: sel.atLeast() }
+          : buildSingleTarget(kind, item);
+        if (!target) return;
+        const menuItems = target.items && target.items.length ? target.items : [item];
+        const removeOpts = isMultiSelection
+          ? {
+            onPart: preparingWords,
+            onDone: () => {
+              barStatus('');
+              clearSelection();
+            },
+          }
+          : {};
+        deps.openItemMenu({
+          kind,
+          item,
+          items: menuItems,
+          ids: target.ids,
+          selection: target.selection,
+          count: target.count,
+          isMultiSelection,
+          anchor,
+          triggerEl,
+          canSelectMultiple: true,
+          onSelectRow: () => pick(i, { toggle: true }),
+          onPlay: () => (isMultiSelection ? playSelection() : playAt(i)),
+          onPlayNext: () => deps.playNextItems?.(kind, isMultiSelection ? menuItems : [item]),
+          onAddToQueue: () => deps.enqueueItems?.(kind, isMultiSelection ? menuItems : [item]),
+          onAddToPlaylist: isMultiSelection ? () => addToPlaylist() : undefined,
+          onToggleFavorite: isMultiSelection ? () => heartSelection() : undefined,
+          onFavoriteChanged: () => {
+            version += 1;
+            paint(true);
+            syncBar();
+          },
+          onInspect: focus => openInspectorFor(target, focus),
+          onSplit: () => splitTarget(target),
+          onRemove: async () => {
+            try {
+              await removeTarget(target, removeOpts);
+            } finally {
+              if (isMultiSelection) barStatus('');
+            }
+          },
+        });
+      }
+
+      function onGridContextMenu(ev) {
+        if (ev.shiftKey) return;
+        const cell = ev.target?.closest?.('[data-m-index]');
+        if (!cell) return;
+        ev.preventDefault();
+        openContextMenuForIndex(Number(cell.dataset.mIndex), { x: ev.clientX || 0, y: ev.clientY || 0 }, cell);
       }
 
       // ── Keys and pointer ──────────────────────────────────────────
@@ -1818,6 +1943,15 @@
           restart();
           return;
         }
+        const menuBtn = ev.target.closest('[data-m-row-menu]');
+        if (menuBtn) {
+          ev.stopPropagation();
+          const rect = typeof menuBtn.getBoundingClientRect === 'function'
+            ? menuBtn.getBoundingClientRect()
+            : { x: ev.clientX || 0, y: ev.clientY || 0 };
+          openContextMenuForIndex(Number(menuBtn.dataset.mRowMenu), rect, menuBtn);
+          return;
+        }
         const playBtn = ev.target.closest('[data-m-play]');
         if (playBtn) {
           playAt(Number(playBtn.dataset.mPlay));
@@ -1898,6 +2032,18 @@
         }
         if (ev.target.closest('[data-m-rules-off]')) {
           changeFilter(() => { state.rules = null; });
+          return;
+        }
+        if (ev.target.closest('[data-m-toggle-select]')) {
+          if (selectMode || sel.count() > 0) {
+            clearSelection();
+          } else {
+            selectMode = true;
+            listEl.classList.add('is-select-mode');
+            syncSelectButton();
+            renderStatus();
+            gridEl.focus();
+          }
           return;
         }
         const viewBtn = ev.target.closest('[data-m-view]');
@@ -2044,6 +2190,7 @@
             if (b.dataset.mMore === 'select') {
               selectMode = true;
               listEl.classList.add('is-select-mode');
+              syncSelectButton();
               renderStatus();
               gridEl.focus();
             } else if (b.dataset.mMore === 'smart') saveAsSmart();
@@ -2068,6 +2215,7 @@
         if (ev.target.closest('[data-m-select-mode]')) {
           selectMode = true;
           listEl.classList.add('is-select-mode');
+          syncSelectButton();
           renderStatus();
           gridEl.focus();
         }
@@ -2095,6 +2243,7 @@
       controlsEl.addEventListener('click', onControlsClick);
       gridEl.addEventListener('keydown', onGridKey);
       gridEl.addEventListener('click', onGridClick);
+      gridEl.addEventListener('contextmenu', onGridContextMenu);
       statusEl.addEventListener('click', onStatusClick);
       emptyEl.addEventListener('click', onEmptyClick);
 
@@ -2259,6 +2408,10 @@
       handleUndoKey,
       ownsKeys,
       startRun,
+      openInspector: (target, focus) => openInspectorFor(target, focus),
+      removeTarget,
+      splitTarget,
+      buildSingleTarget,
       decoratePlaylistDetail,
       isSheetOpen: () => Boolean(inspector?.isSheetOpen() || smart?.isOpen()),
       hasUnsaved: () => Boolean(inspector?.hasUnsaved() || smart?.hasUnsaved()),

@@ -936,3 +936,198 @@ test('perHash list memory acts as a 16-entry LRU evicting the least recently use
   assert.equal(page.manage.selectionCount(), 0);
   page.manage.destroy();
 });
+
+test('manage rows and cards expose per-item menu triggers, contextmenu opens single and multi-selection menus, and Shift+Right-Click passes through', async () => {
+  const opened = [];
+  const playNextCalls = [];
+  const enqueueCalls = [];
+  const page = listPage({
+    list: songPages(4),
+    rowHeight: () => 48,
+    deps: {
+      openItemMenu: opts => opened.push(opts),
+      playNextItems: (kind, items) => playNextCalls.push({ kind, ids: items.map(x => x.id) }),
+      enqueueItems: (kind, items) => enqueueCalls.push({ kind, ids: items.map(x => x.id) }),
+    },
+  });
+  page.manage.setCapabilities({ state: 'ok', octoMode: true, canManage: true, hasWanted: false, isAdmin: true });
+  page.manage.renderRoute({ name: 'songs' });
+  await flush();
+
+  assert.match(page.parts['[data-m-list]'].style['--m-cols'], /\s76px$/);
+  assert.match(page.spacer.innerHTML, /class="icon-btn icon-btn-sm m-row-menu" data-m-row-menu="0"/);
+
+  const grid = page.parts['[data-m-grid]'];
+  const row0 = {
+    dataset: { mIndex: '0' },
+    closest: sel => (sel === '[data-m-index]' ? row0 : null),
+  };
+  let prevented = false;
+  for (const fn of grid.listeners.get('contextmenu')) {
+    fn({ shiftKey: true, target: row0, clientX: 50, clientY: 60, preventDefault: () => { prevented = true; } });
+  }
+  assert.equal(prevented, false);
+  assert.equal(opened.length, 0);
+
+  for (const fn of grid.listeners.get('contextmenu')) {
+    fn({ shiftKey: false, target: row0, clientX: 120, clientY: 140, preventDefault: () => { prevented = true; } });
+  }
+  assert.equal(prevented, true);
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].kind, 'song');
+  assert.equal(opened[0].item.id, 's0');
+  assert.equal(opened[0].isMultiSelection, false);
+  assert.deepEqual(JSON.parse(JSON.stringify(opened[0].anchor)), { x: 120, y: 140 });
+  opened[0].onPlayNext();
+  opened[0].onAddToQueue();
+  assert.deepEqual(JSON.parse(JSON.stringify(playNextCalls)), [{ kind: 'song', ids: ['s0'] }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(enqueueCalls)), [{ kind: 'song', ids: ['s0'] }]);
+
+  const menuBtn = {
+    dataset: { mRowMenu: '1' },
+    getBoundingClientRect: () => ({ left: 400, top: 90, right: 432, bottom: 122, width: 32, height: 32 }),
+    closest: sel => (sel === '[data-m-row-menu]' ? menuBtn : null),
+  };
+  let stopped = false;
+  for (const fn of grid.listeners.get('click')) {
+    fn({ target: menuBtn, stopPropagation: () => { stopped = true; } });
+  }
+  assert.equal(stopped, true);
+  assert.equal(opened.length, 2);
+  assert.equal(opened[1].item.id, 's1');
+  assert.equal(opened[1].anchor.left, 400);
+
+  const pickRow = idx => {
+    const c = {
+      dataset: { mIndex: String(idx) },
+      closest: sel => (sel === '[data-m-check]' || sel === '[data-m-index]' ? c : null),
+    };
+    for (const fn of grid.listeners.get('click')) fn({ target: c });
+  };
+  pickRow(0);
+  pickRow(1);
+  assert.equal(page.manage.selectionCount(), 2);
+
+  for (const fn of grid.listeners.get('contextmenu')) {
+    fn({ shiftKey: false, target: row0, clientX: 200, clientY: 210, preventDefault: () => {} });
+  }
+  assert.equal(opened.length, 3);
+  assert.equal(opened[2].isMultiSelection, true);
+  assert.equal(opened[2].count, 2);
+  assert.deepEqual(JSON.parse(JSON.stringify(opened[2].ids)), ['s0', 's1']);
+
+  const row2 = {
+    dataset: { mIndex: '2' },
+    closest: sel => (sel === '[data-m-index]' ? row2 : null),
+  };
+  for (const fn of grid.listeners.get('contextmenu')) {
+    fn({ shiftKey: false, target: row2, clientX: 220, clientY: 230, preventDefault: () => {} });
+  }
+  assert.equal(opened.length, 4);
+  assert.equal(opened[3].isMultiSelection, false);
+  assert.equal(opened[3].item.id, 's2');
+  assert.equal(page.manage.selectionCount(), 2);
+
+  const controls = page.parts['[data-m-controls]'];
+  const gridBtn = {
+    dataset: { mView: 'grid' },
+    closest: sel => (sel === '[data-m-view]' ? gridBtn : null),
+  };
+  for (const fn of controls.listeners.get('click')) fn({ target: gridBtn });
+  assert.match(page.spacer.innerHTML, /class="m-card-menu" data-m-row-menu="0"/);
+  page.manage.destroy();
+});
+
+test('toolbar Select button renders for managers, toggles select mode, and clears active selection', async () => {
+  const page = listPage({ list: songPages(3), rowHeight: () => 48 });
+  page.manage.setCapabilities({ state: 'ok', octoMode: true, canManage: false, hasWanted: false, isAdmin: false });
+  page.manage.renderRoute({ name: 'songs' });
+  await flush();
+  const controls = page.parts['[data-m-controls]'];
+  assert.doesNotMatch(controls.innerHTML, /data-m-toggle-select/);
+
+  page.manage.setCapabilities({ state: 'ok', octoMode: true, canManage: true, hasWanted: false, isAdmin: true });
+  page.manage.renderRoute({ name: 'songs' });
+  await flush();
+  assert.match(controls.innerHTML, /data-m-toggle-select/);
+
+  const listEl = page.parts['[data-m-list]'];
+  const selectBtn = fakeElement('button');
+  selectBtn.closest = sel => (sel === '[data-m-toggle-select]' ? selectBtn : null);
+  controls.querySelector = sel => (sel === '[data-m-toggle-select]' ? selectBtn : null);
+
+  for (const fn of controls.listeners.get('click')) fn({ target: selectBtn });
+  assert.equal(listEl.classList.contains('is-select-mode'), true);
+  assert.equal(selectBtn.classList.contains('is-active'), true);
+  assert.equal(selectBtn.attrs['aria-pressed'], 'true');
+
+  for (const fn of controls.listeners.get('click')) fn({ target: selectBtn });
+  assert.equal(listEl.classList.contains('is-select-mode'), false);
+  assert.equal(selectBtn.classList.contains('is-active'), false);
+  assert.equal(selectBtn.attrs['aria-pressed'], 'false');
+  page.manage.destroy();
+});
+
+test('exported buildSingleTarget, openInspector, splitTarget, and removeTarget operate standalone outside list views', async () => {
+  const inspectorCalls = [];
+  const modalActions = [];
+  const t = setup({
+    answers: {
+      manageRemove: { manageRun: { runId: 'run-trash-1' } },
+      getManageRun: { manageRun: { state: 'done', total: 1, done: 1, changed: 1, undoable: true } },
+    },
+    deps: {
+      openModal: (title, html, onMount) => {
+        modalActions.push({ title, html });
+        const bodyEl = fakeElement('div');
+        const modalWrap = fakeElement('div');
+        bodyEl.querySelector = sel => (sel === '.m-modal' ? modalWrap : null);
+        if (onMount) onMount(bodyEl);
+        const goBtn = { dataset: { mAsk: 'go' }, closest: s => (s === '[data-m-ask]' ? goBtn : null) };
+        for (const fn of modalWrap.listeners.get('click') || []) fn({ target: goBtn });
+      },
+    },
+  });
+  t.win.OctoManageInspector = {
+    createInspector: () => ({
+      open: target => inspectorCalls.push({ op: 'open', target }),
+      openSplit: ids => inspectorCalls.push({ op: 'split', ids }),
+      openMerge: () => {},
+      close: () => {},
+      refresh: () => {},
+      isOpen: () => false,
+      isSheetOpen: () => false,
+      hasUnsaved: () => false,
+      handleEscape: () => false,
+      destroy: () => {},
+    }),
+  };
+
+  const target = t.manage.buildSingleTarget('song', { id: 's-99', title: 'Glass', stamp: 'st-1' });
+  assert.deepEqual(JSON.parse(JSON.stringify(target)), {
+    kind: 'song',
+    ids: ['s-99'],
+    items: [{ id: 's-99', title: 'Glass', stamp: 'st-1' }],
+    count: 1,
+    selection: { mode: 'ids', ids: ['s-99'], stamps: { 's-99': 'st-1' } },
+  });
+
+  assert.equal(t.manage.openInspector(target), false);
+  assert.equal(t.manage.splitTarget(target), false);
+  assert.equal(await t.manage.removeTarget(target), false);
+
+  t.manage.setCapabilities({ state: 'ok', octoMode: true, canManage: true, hasWanted: false, isAdmin: true });
+  assert.equal(t.manage.openInspector({ ...target, focus: 'cover' }), true);
+  assert.equal(inspectorCalls[0].op, 'open');
+  assert.equal(inspectorCalls[0].target.focus, 'cover');
+
+  assert.equal(t.manage.splitTarget(target), true);
+  assert.deepEqual(JSON.parse(JSON.stringify(inspectorCalls[1])), { op: 'split', ids: ['s-99'] });
+
+  assert.equal(await t.manage.removeTarget(target), true);
+  assert.equal(modalActions.length, 1);
+  assert.match(modalActions[0].title, /Move 1 song to the library's trash\?/);
+  assert.equal(t.calls.some(c => c.endpoint === 'manageRemove' && c.params.kind === 'song'), true);
+  assert.equal(t.hosts.toast.children.length, 1);
+  t.manage.destroy();
+});

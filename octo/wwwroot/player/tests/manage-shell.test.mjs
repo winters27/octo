@@ -140,7 +140,7 @@ test('list rows grow with a wrapped title; no title is clamped, clipped or cut w
 });
 
 test('the shell cache holds every library file and moved to a new name', () => {
-  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v5';/);
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v6';/);
   for (const f of [...manageFiles, 'manage.css']) assert.match(swSrc, new RegExp(`'/player/${f.replace('.', '\\.')}'`));
   for (const m of indexHtml.matchAll(/<script src="([^"]+)"/g)) assert.ok(swSrc.includes(`'${m[1]}'`), `${m[1]} is cached`);
   const order = ['subsonic.js', 'manage-core.js', 'manage-inspector.js', 'manage-smart.js', 'manage.js', 'app.js']
@@ -2092,6 +2092,24 @@ test('setAccountMenuOpen anchors above sidebar-account without overlapping playe
   assert.equal(menu.style.left, '');
   assert.equal(menu.style.top, '62px');
   assert.equal(menu.style.right, '12px');
+
+  bodyClasses.clear();
+  win.innerWidth = 1440;
+  win.innerHeight = 900;
+  sidebarAccount.getBoundingClientRect = () => ({ left: 10, top: 56, right: 222, bottom: 100, width: 212, height: 44 });
+  setAccountMenuOpen(true, sidebarAccount);
+  assert.equal(menu.style.left, '12px');
+  assert.equal(menu.style.top, '106px');
+  assert.equal(menu.style.bottom, 'auto');
+  assert.equal(menu.style.transformOrigin, 'top left');
+
+  bodyClasses.add('sidebar-rail');
+  sidebarAccount.getBoundingClientRect = () => ({ left: 12, top: 60, right: 52, bottom: 100, width: 40, height: 40 });
+  setAccountMenuOpen(true, sidebarAccount);
+  assert.equal(menu.style.left, '72px');
+  assert.equal(menu.style.top, '60px');
+  assert.equal(menu.style.bottom, 'auto');
+  assert.equal(menu.style.transformOrigin, 'top left');
 });
 
 test('syncSidebarManageItems shows Wanted in Classic/Navidrome mode when hasWanted is true', () => {
@@ -2272,4 +2290,539 @@ test('renderSidebarPlaylists preserves active playlist highlight and signOutUser
   assert.equal(attNav.hidden, true);
   assert.equal(wantNav.hidden, true);
   assert.equal(lightCleared, 1);
+});
+
+test('showHome and showSongs render live initial-scan card, update count in place, auto-reload on finish, and cancel timers cleanly', async () => {
+  const stage = fakeEl('main');
+  const liveCountEl = fakeEl('p');
+  const showNowBtn = fakeEl('button');
+  showNowBtn.hidden = true;
+  const songsTable = fakeEl('section');
+  const songsCount = fakeEl('span');
+  const songsLoadMore = fakeEl('div');
+  const songsColHead = fakeEl('div');
+  const pendingTimers = new Map();
+  let nextTimerId = 1;
+  let scanStatus = { scanning: true, count: 0, folderCount: 0, lastScan: null };
+  let albums = [];
+  let songs = [];
+  const docObj = { hidden: false };
+  const ui = { viewNonce: 0, view: '', detailSongs: [], scanWatch: null, viewAbort: null, songsObserver: null };
+  const viewCache = {
+    home: null,
+    songs: null,
+    albums: new Map(),
+    artists: null,
+    playlists: null,
+    favorites: null,
+    songsInFlight: null,
+    homePrewarmTimer: null,
+  };
+  const App = loadApp();
+  const scope = {
+    INITIAL_SCAN_POLL_MS: 3000,
+    SONGS_PAGE_SIZE: 500,
+    SONGS_MAX_CATALOG: 50000,
+    SONGS_RENDER_STEP: 150,
+    CACHE_TTL: { home: 45000, songs: 180000 },
+    AbortController,
+    setTimeout: (fn, ms) => {
+      const id = nextTimerId++;
+      pendingTimers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimeout: id => {
+      pendingTimers.delete(id);
+    },
+    ui,
+    viewCache,
+    doc: docObj,
+    manageTakesRoute: () => false,
+    esc: s => String(s ?? ''),
+    greetingForHour: () => 'Good evening',
+    artImgTag: id => `<img data-art="${id}" />`,
+    albumCardHtml: a => `<article data-album="${a.id}">${a.name}</article>`,
+    trackRowHtml: s => `<div data-song="${s.id}">${s.title}</div>`,
+    libraryTabs: active => `<nav data-active="${active}"></nav>`,
+    sortClassicSongs: App.sortClassicSongs,
+    fmtCompactDuration: App.fmtCompactDuration,
+    stateCard: title => `<div class="state-card">${title}</div>`,
+    pushHash: () => {},
+    setNavActive: () => {},
+    setLoading: () => {},
+    setError: () => {},
+    syncUpgradePromo: () => {},
+    animateStage: () => {},
+    isSubsonicAuthError: () => false,
+    $: id => {
+      if (id === 'main-stage') return stage;
+      if (id === 'scan-live-count') return liveCountEl;
+      if (id === 'btn-scan-show-now') return showNowBtn;
+      if (id === 'songs-table') return songsTable;
+      if (id === 'songs-count') return songsCount;
+      if (id === 'songs-load-more') return songsLoadMore;
+      if (id === 'songs-col-head') return songsColHead;
+      return null;
+    },
+    client: {
+      isSignedIn: () => true,
+      getSession: () => ({ username: 'brandon' }),
+      getAlbumList2: async type => (type === 'newest' ? albums : []),
+      getScanStatus: async () => scanStatus,
+      search3: async () => ({ songs, albums: [], artists: [] }),
+      getRandomSongs: async () => [],
+    },
+  };
+
+  const {
+    beginViewLoad,
+    stopInitialLibraryScanWatch,
+    pauseInitialLibraryScanWatch,
+    resumeInitialLibraryScanWatch,
+    watchInitialLibraryScan,
+    loadClassicSongsCatalog,
+    showHome,
+    showSongs,
+  } = runApp([
+    'formatScanningLibraryMessage',
+    'renderScanningLibraryCard',
+    'stopInitialLibraryScanWatch',
+    'pauseInitialLibraryScanWatch',
+    'resumeInitialLibraryScanWatch',
+    'watchInitialLibraryScan',
+    'beginViewLoad',
+    'loadClassicSongsCatalog',
+    'showHome',
+    'showSongs',
+  ], scope);
+
+  const scanTimers = () => [...pendingTimers.values()].filter(t => t.ms === 3000);
+
+  await showHome({ updateHash: false });
+  assert.match(stage.innerHTML, /class="state-card is-scanning"/);
+  assert.match(stage.innerHTML, /Octo is scanning your library/);
+  assert.doesNotMatch(stage.innerHTML, /No music here yet/);
+  assert.equal(viewCache.home, null);
+  assert.equal(scanTimers().length, 1);
+
+  scanStatus = { scanning: true, count: 24, folderCount: 2, lastScan: null };
+  const [firstId, firstTimer] = [...pendingTimers.entries()][0];
+  pendingTimers.delete(firstId);
+  assert.equal(firstTimer.ms, 3000);
+  await firstTimer.fn();
+  await new Promise(r => setImmediate(r));
+  assert.match(liveCountEl.textContent, /Indexed 24 songs so far/);
+  assert.equal(showNowBtn.hidden, false);
+  assert.equal(scanTimers().length, 1);
+
+  docObj.hidden = true;
+  pauseInitialLibraryScanWatch();
+  assert.equal(scanTimers().length, 0);
+
+  docObj.hidden = false;
+  scanStatus = { scanning: false, count: 40, folderCount: 3, lastScan: '2026-12-10T19:00:00Z' };
+  albums = [{ id: 'al-1', name: 'Afterglow', artist: 'Octo' }];
+  resumeInitialLibraryScanWatch();
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.match(stage.innerHTML, /Afterglow/);
+  assert.equal(ui.scanWatch, null);
+  assert.equal(scanTimers().length, 0);
+
+  albums = [];
+  songs = [];
+  scanStatus = { scanning: true, count: 12, folderCount: 1, lastScan: null };
+  await showSongs({ updateHash: false, forceRefresh: true });
+  assert.match(songsTable.innerHTML, /Octo is scanning your library/);
+  assert.match(songsTable.innerHTML, /Indexed 12 songs so far/);
+  assert.doesNotMatch(songsTable.innerHTML, /No songs yet/);
+  assert.equal(scanTimers().length, 1);
+
+  beginViewLoad();
+  assert.equal(scanTimers().length, 0);
+  stopInitialLibraryScanWatch();
+  assert.equal(ui.scanWatch, null);
+});
+
+test('item context menu renders Octo library tools for managers, hides them for non-managers or external items, clamps viewport, and respects Shift+Right-Click', () => {
+  const indexHtml = read('index.html');
+  assert.match(indexHtml, /<div class="menu item-context-menu" id="item-context-menu" role="menu" aria-label="Item actions" hidden><\/div>/);
+  assert.match(playerCss, /\.item-context-menu\s*\{/);
+  assert.match(playerCss, /\.menu-section-label\s*\{/);
+  assert.match(playerCss, /\.menu-item\.is-danger:hover/);
+  assert.match(manageCss, /\.m-row-menu\s*\{/);
+  assert.match(manageCss, /\.m-card-menu\s*\{/);
+  assert.match(manageCss, /\.m-ctl\.is-active\s*\{/);
+
+  const menu = fakeEl('div');
+  menu.id = 'item-context-menu';
+  menu.hidden = true;
+  menu.offsetWidth = 260;
+  menu.offsetHeight = 360;
+  let caps = { state: 'ok', octoMode: true, canManage: true };
+  let itemMenuState = null;
+  const inspected = [];
+  const splits = [];
+  const removed = [];
+  const scope = {
+    root: { OctoManageCore: { MAX_ENTRIES: 5000 } },
+    window: { innerWidth: 1000, innerHeight: 700 },
+    capabilities: { current: () => caps },
+    manage: {
+      closePop: () => {},
+      buildSingleTarget: (kind, item) => ({ kind, ids: [String(item.id)], items: [item], count: 1, selection: { mode: 'ids', ids: [String(item.id)], stamps: {} } }),
+      openInspector: target => inspected.push(target),
+      splitTarget: target => splits.push(target),
+      removeTarget: target => removed.push(target),
+    },
+    ui: { closeSongsFilterMenu: null, stageTracks: new Map(), stageAlbums: new Map(), stageArtists: new Map(), detailSongs: [] },
+    client: { coverArtUrl: (id, size) => `/art/${id}?size=${size}` },
+    isExternalLive: item => Boolean(item?.external),
+    esc: s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+    openOverlay: el => { el.hidden = false; },
+    closeOverlay: el => { el.hidden = true; },
+    isOverlayActive: el => Boolean(el && !el.hidden),
+    setAccountMenuOpen: () => {},
+    playTracksWithUndo: () => {},
+    playManagedItems: () => {},
+    playNextItems: () => {},
+    enqueueItems: () => {},
+    addItemsToPlaylist: () => {},
+    toggleStarEntity: () => {},
+    requestAddSong: () => {},
+    requestAddAlbum: () => {},
+    navigateRoute: () => {},
+    $: id => (id === 'item-context-menu' ? menu : null),
+    itemMenuState,
+  };
+  const { openItemContextMenu, closeItemContextMenu, onStageContextMenu } = runApp(
+    ['isItemContextMenuOpen', 'closeItemContextMenu', 'openItemContextMenu', 'onStageContextMenu'],
+    scope,
+  );
+
+  openItemContextMenu({
+    kind: 'song',
+    item: { id: 's-1', title: 'Starlight', artist: 'Muse', album: 'Black Holes', albumId: 'al-1', artistId: 'ar-1', coverArt: 'cov-1' },
+    anchor: { x: 950, y: 650 },
+    canSelectMultiple: true,
+    onSelectRow: () => {},
+  });
+  assert.equal(menu.hidden, false);
+  assert.match(menu.innerHTML, /Octo library/);
+  assert.match(menu.innerHTML, /Edit tags &amp; info/);
+  assert.match(menu.innerHTML, /Fix cover art/);
+  assert.match(menu.innerHTML, /Look up metadata/);
+  assert.match(menu.innerHTML, /Split artist/);
+  assert.match(menu.innerHTML, /Select multiple/);
+  assert.match(menu.innerHTML, /Move to Trash/);
+  assert.match(menu.innerHTML, /is-danger/);
+  assert.equal(menu.style.left, '730px');
+  assert.equal(menu.style.top, '330px');
+
+  openItemContextMenu({
+    kind: 'album',
+    item: { id: 'al-1', name: 'Black Holes', artist: 'Muse', year: 2006, artistId: 'ar-1' },
+    anchor: { x: 40, y: 50 },
+  });
+  assert.match(menu.innerHTML, /Edit album tags/);
+  assert.match(menu.innerHTML, /Fix album cover/);
+  assert.match(menu.innerHTML, /Look up album/);
+  assert.match(menu.innerHTML, /Move album to Trash/);
+
+  openItemContextMenu({
+    kind: 'artist',
+    item: { id: 'ar-1', name: 'Muse', albumCount: 4 },
+    anchor: { x: 40, y: 50 },
+  });
+  assert.match(menu.innerHTML, /Change artist picture/);
+  assert.doesNotMatch(menu.innerHTML, /Move to Trash/);
+
+  caps = { state: 'ok', octoMode: true, canManage: false };
+  openItemContextMenu({
+    kind: 'song',
+    item: { id: 's-1', title: 'Starlight', artist: 'Muse' },
+    anchor: { x: 40, y: 50 },
+  });
+  assert.doesNotMatch(menu.innerHTML, /Octo library/);
+  assert.doesNotMatch(menu.innerHTML, /Edit tags/);
+  assert.doesNotMatch(menu.innerHTML, /Move to Trash/);
+
+  caps = { state: 'ok', octoMode: true, canManage: true };
+  openItemContextMenu({
+    kind: 'song',
+    item: { id: 'ext-1', title: 'Remote Song', external: true },
+    anchor: { x: 40, y: 50 },
+  });
+  assert.match(menu.innerHTML, /Add to library/);
+  assert.doesNotMatch(menu.innerHTML, /Octo library/);
+
+  closeItemContextMenu();
+  assert.equal(menu.hidden, true);
+
+  scope.ui.stageTracks.set('s-2', { id: 's-2', title: 'Hysteria', artist: 'Muse' });
+  const trackRow = {
+    dataset: { songId: 's-2', songIdx: '0' },
+    closest: sel => (sel === '.track-row' ? trackRow : null),
+  };
+  let prevented = false;
+  onStageContextMenu({ shiftKey: true, target: trackRow, clientX: 80, clientY: 90, preventDefault: () => { prevented = true; } });
+  assert.equal(prevented, false);
+  assert.equal(menu.hidden, true);
+
+  onStageContextMenu({ shiftKey: false, target: trackRow, clientX: 80, clientY: 90, preventDefault: () => { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(menu.hidden, false);
+  assert.match(menu.innerHTML, /Hysteria/);
+});
+
+test('Album Detail, Artist Detail, and track rows expose direct Octo edit triggers only when canManage is true on local items', async () => {
+  const stage = fakeEl('main');
+  let caps = { state: 'ok', octoMode: true, canManage: true };
+  const ui = {
+    viewNonce: 0,
+    view: '',
+    detailSongs: [],
+    detailAlbum: null,
+    detailArtist: null,
+    stageTracks: new Map(),
+    stageAlbums: new Map(),
+    stageArtists: new Map(),
+    userProfile: { shareRole: true },
+  };
+  const acq = { phases: new Map(), albumTracks: new Map(), landed: new Map() };
+  const scope = {
+    ui,
+    acq,
+    doc: {},
+    capabilities: { current: () => caps },
+    engine: { getSnapshot: () => ({ track: null, playing: false }) },
+    esc: s => String(s ?? ''),
+    fmtTime: s => String(s || 0),
+    fmtTotalDuration: s => `${s}s`,
+    formatCodecBadge: () => 'FLAC',
+    initials: s => String(s || 'A').slice(0, 2).toUpperCase(),
+    artImgTag: () => '<img />',
+    albumCardHtml: a => `<article class="album-card" data-open-album="${a.id}">${a.name}</article>`,
+    renderStarButtons: () => '',
+    isExternalLive: item => Boolean(item?.external),
+    albumNeedsLibraryAdd: () => false,
+    findAlbumAcquisition: () => null,
+    phaseLabel: () => '',
+    isInFlightPhase: () => false,
+    renderAddButtonInner: () => '',
+    renderDetailAddAlbumContent: () => '',
+    resolveLandedSongId: id => id,
+    applyPageLight: () => {},
+    stateCard: t => `<div>${t}</div>`,
+    pushHash: () => {},
+    setLoading: () => {},
+    setError: () => {},
+    animateStage: () => {},
+    beginViewLoad: () => null,
+    $: id => (id === 'main-stage' ? stage : null),
+    client: {
+      coverArtUrl: () => '',
+      getAlbum: async id => ({
+        id,
+        name: 'Discovery',
+        artist: 'Daft Punk',
+        artistId: 'ar-dp',
+        year: 2001,
+        song: [{ id: 's-1', title: 'One More Time', artist: 'Daft Punk', duration: 320 }],
+      }),
+      getArtist: async id => ({
+        id,
+        name: 'Daft Punk',
+        album: [{ id: 'al-1', name: 'Discovery', artist: 'Daft Punk' }],
+      }),
+    },
+  };
+  const { showAlbumDetail, showArtistDetail } = runApp(['trackRowHtml', 'showAlbumDetail', 'showArtistDetail'], scope);
+
+  await showAlbumDetail('al-1', { updateHash: false });
+  assert.match(stage.innerHTML, /data-edit-album-tags="al-1"/);
+  assert.match(stage.innerHTML, /data-edit-album-cover="al-1"/);
+  assert.match(stage.innerHTML, /data-track-menu="0"/);
+
+  await showArtistDetail('ar-dp', { updateHash: false });
+  assert.match(stage.innerHTML, /data-edit-artist-pic="ar-dp"/);
+
+  caps = { state: 'ok', octoMode: false, canManage: false };
+  await showAlbumDetail('al-1', { updateHash: false });
+  assert.doesNotMatch(stage.innerHTML, /data-edit-album-tags/);
+  assert.doesNotMatch(stage.innerHTML, /data-edit-album-cover/);
+
+  await showArtistDetail('ar-dp', { updateHash: false });
+  assert.doesNotMatch(stage.innerHTML, /data-edit-artist-pic/);
+});
+
+test('sidebar Trash item and dismissible Octo power-tools banner activate in Octo manage mode and hide cleanly on dismiss or sign-out', () => {
+  const indexHtml = read('index.html');
+  assert.match(indexHtml, /id="sidebar-nav-trash"[^>]*data-view="trash"[^>]*hidden/);
+  assert.match(playerCss, /\.octo-tools-banner\s*\{/);
+  assert.match(playerCss, /html\[data-theme="oled"\]\s+\.octo-tools-banner\s*\{/);
+  assert.match(playerCss, /html\[data-theme="daylight"\]\s+\.octo-tools-banner\s*\{/);
+
+  const tools = libraryTools();
+  tools.win.OctoManage.registerView('attention', { render: () => () => {} });
+  const attBtn = { hidden: true };
+  const attBadge = { textContent: '' };
+  const trashBtn = { hidden: true };
+  const wantBtn = { hidden: true };
+  const slot = { innerHTML: '', hidden: true, dataset: { upgradeVariant: 'home' } };
+  const store = new Map();
+  let caps = { state: 'ok', octoMode: false, canManage: false, hasWanted: false };
+  const scope = {
+    PLAYER_UPGRADE_DISMISS_KEY: 'octo.player.dismissMoveToOcto',
+    OCTO_TOOLS_HINT_DISMISS_KEY: 'octo.player.dismissOctoToolsHint',
+    manage: tools.manage,
+    capabilities: { current: () => caps },
+    ui: { userProfile: { adminRole: true } },
+    window: {
+      localStorage: {
+        getItem: k => (store.has(k) ? store.get(k) : null),
+        setItem: (k, v) => store.set(k, String(v)),
+      },
+    },
+    syncNavThumb: () => {},
+    $: id => {
+      if (id === 'sidebar-nav-attention') return attBtn;
+      if (id === 'sidebar-attention-badge') return attBadge;
+      if (id === 'sidebar-nav-trash') return trashBtn;
+      if (id === 'sidebar-nav-wanted') return wantBtn;
+      if (id === 'octo-upgrade-slot') return slot;
+      return null;
+    },
+  };
+  const { syncSidebarManageItems, syncUpgradePromo } = runApp([
+    'wantedOffered',
+    'syncSidebarManageItems',
+    'isPlayerUpgradeDismissed',
+    'shouldShowUpgradePromo',
+    'renderUpgradePromoMarkup',
+    'isOctoToolsHintDismissed',
+    'shouldShowOctoToolsBanner',
+    'renderOctoToolsBannerMarkup',
+    'syncUpgradePromo',
+  ], scope);
+
+  syncSidebarManageItems();
+  assert.equal(trashBtn.hidden, true);
+
+  caps = { state: 'ok', octoMode: true, canManage: true, hasWanted: false };
+  syncSidebarManageItems();
+  assert.equal(trashBtn.hidden, false);
+
+  syncUpgradePromo();
+  assert.equal(slot.hidden, false);
+  assert.match(slot.innerHTML, /octo-tools-banner/);
+  assert.match(slot.innerHTML, /Octo built-in library tools are unlocked/);
+  assert.match(slot.innerHTML, /href="#\/songs"/);
+  assert.match(slot.innerHTML, /href="#\/attention"/);
+  assert.match(slot.innerHTML, /data-dismiss-octo-tools/);
+
+  store.set('octo.player.dismissOctoToolsHint', '1');
+  syncUpgradePromo();
+  assert.equal(slot.hidden, true);
+  assert.equal(slot.innerHTML, '');
+  tools.manage.destroy();
+});
+
+test('live capability refresh upgrades open player tabs on BroadcastChannel and storage events, and admin.js broadcasts mode changes', async () => {
+  const adminSrc = read('../admin/admin.js');
+  assert.match(adminSrc, /function broadcastServerModeChange\(/);
+  assert.match(adminSrc, /BroadcastChannel\('octo-server-mode'\)/);
+  assert.match(adminSrc, /octo\.server\.modeChangedAt/);
+
+  const channels = [];
+  class FakeBroadcastChannel {
+    constructor(name) {
+      this.name = name;
+      this.onmessage = null;
+      this.closed = false;
+      channels.push(this);
+    }
+    close() { this.closed = true; }
+  }
+  const winListeners = new Map();
+  const win = {
+    location: { hash: '#/songs' },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+  };
+  let curCaps = { state: 'ok', octoMode: false, canManage: false, hasWanted: false };
+  let nextCaps = { state: 'ok', octoMode: true, canManage: true, hasWanted: true };
+  let startCount = 0;
+  let clearedCache = 0;
+  let syncedChrome = 0;
+  let refreshedPl = 0;
+  const setCapsCalls = [];
+  const toasts = [];
+  const openedRoutes = [];
+  const App = loadApp();
+  const scope = {
+    BroadcastChannel: FakeBroadcastChannel,
+    window: win,
+    lastCapsRefreshAt: 0,
+    capsRefreshInFlight: null,
+    serverModeChannel: null,
+    ui: { profilePromise: null },
+    client: { isSignedIn: () => true },
+    manage: { setCapabilities: c => setCapsCalls.push(c) },
+    capabilities: {
+      current: () => curCaps,
+      status: () => 'ready',
+      start: async () => {
+        startCount += 1;
+        curCaps = nextCaps;
+        return curCaps;
+      },
+    },
+    hydrateUserProfile: () => Promise.resolve({ adminRole: true }),
+    clearViewCache: () => { clearedCache += 1; },
+    syncManageChrome: () => { syncedChrome += 1; },
+    refreshSidebarPlaylists: () => { refreshedPl += 1; },
+    toast: msg => toasts.push(msg),
+    parseRouteHash: App.parseRouteHash,
+    openRoute: (route, opts) => openedRoutes.push({ route, opts }),
+  };
+  const { refreshCapabilitiesAndUpgrade, bindServerModeRefreshListeners } = runApp(
+    ['refreshCapabilitiesAndUpgrade', 'bindServerModeRefreshListeners'],
+    scope,
+  );
+
+  bindServerModeRefreshListeners();
+  assert.equal(channels.length, 1);
+  assert.equal(channels[0].name, 'octo-server-mode');
+
+  channels[0].onmessage({ data: { mode: 'octo', at: Date.now() } });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.equal(startCount, 1);
+  assert.equal(setCapsCalls.length, 1);
+  assert.equal(setCapsCalls[0].octoMode, true);
+  assert.equal(clearedCache, 1);
+  assert.equal(syncedChrome, 1);
+  assert.equal(refreshedPl, 1);
+  assert.deepEqual(toasts, ['Octo built-in library tools are now active.']);
+  assert.equal(openedRoutes.length, 1);
+  assert.equal(openedRoutes[0].route.name, 'songs');
+  assert.equal(openedRoutes[0].opts.updateHash, false);
+
+  nextCaps = { state: 'ok', octoMode: true, canManage: false, hasWanted: true };
+  for (const fn of winListeners.get('storage') || []) fn({ key: 'octo.server.modeChangedAt' });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.equal(startCount, 2);
+  assert.equal(setCapsCalls.length, 2);
+  assert.equal(setCapsCalls[1].canManage, false);
+  assert.equal(toasts.length, 1);
+
+  assert.equal(await refreshCapabilitiesAndUpgrade({ force: false }), null);
+  assert.equal(startCount, 2);
+
+  for (const fn of winListeners.get('pagehide') || []) fn();
+  assert.equal(channels[0].closed, true);
 });

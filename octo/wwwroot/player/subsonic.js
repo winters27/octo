@@ -526,6 +526,17 @@
       getCodecCaps: () => ({ ...caps }),
 
       ping: () => call('ping'),
+      getScanStatus: (opts = {}) =>
+        call('getScanStatus', {}, null, opts).then(e => {
+          const s = e.scanStatus;
+          if (!s || typeof s !== 'object') return null;
+          return {
+            scanning: Boolean(s.scanning),
+            count: Number(s.count || 0),
+            folderCount: Number(s.folderCount || 0),
+            lastScan: s.lastScan || null,
+          };
+        }),
       tokenInfo: () => call('tokenInfo').then(e => e.tokenInfo || null),
       getUser: (username, opts = {}) =>
         call('getUser', username ? { username } : {}, null, opts).then(e => e.user || null),

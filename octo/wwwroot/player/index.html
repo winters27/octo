@@ -141,6 +141,32 @@
         </button>
       </div>
 
+      <div class="sidebar-top-meta">
+        <div class="sidebar-foot">
+          <button type="button" class="sidebar-account" id="sidebar-account" aria-haspopup="menu" aria-expanded="false" aria-controls="account-menu" title="Account">
+            <span class="sidebar-account-id">
+              <span class="sidebar-avatar" id="sidebar-avatar" aria-hidden="true">O</span>
+              <span class="sidebar-account-meta">
+                <span class="sidebar-account-name" id="sidebar-user">Listener</span>
+                <span class="sidebar-account-role" id="sidebar-role">Listener</span>
+              </span>
+            </span>
+          </button>
+        </div>
+        <a class="sidebar-dashboard-card" id="btn-topbar-admin" href="/admin" aria-label="Return to server dashboard" title="Return to server dashboard" hidden>
+          <span class="sidebar-dashboard-emblem" aria-hidden="true">
+            <svg class="ic"><use href="#pi-sliders"/></svg>
+          </span>
+          <span class="sidebar-dashboard-meta">
+            <span class="sidebar-dashboard-title">Server dashboard</span>
+            <span class="sidebar-dashboard-sub">Return to server</span>
+          </span>
+          <span class="sidebar-dashboard-arrow" aria-hidden="true">
+            <svg class="ic"><use href="#pi-back"/></svg>
+          </span>
+        </a>
+      </div>
+
       <div class="sidebar-search">
         <div class="search-wrap glaze frosted" id="sidebar-search-wrap">
           <button type="button" class="search-rail-trigger" id="btn-sidebar-search-rail" aria-label="Search library" title="Search (Ctrl+K)">
@@ -202,6 +228,10 @@
               <span class="nav-label">Needs attention</span>
               <span class="nav-badge lib-tab-count" id="sidebar-attention-badge"></span>
             </button>
+            <button type="button" class="nav-item" id="sidebar-nav-trash" data-view="trash" data-lib-view="trash" title="Trash" hidden>
+              <svg class="ic" aria-hidden="true"><use href="#pi-trash"/></svg>
+              <span class="nav-label">Trash</span>
+            </button>
             <button type="button" class="nav-item" id="sidebar-nav-wanted" data-view="wanted" title="Wanted" hidden>
               <svg class="ic" aria-hidden="true"><use href="#pi-signal"/></svg>
               <span class="nav-label">Wanted</span>
@@ -250,33 +280,10 @@
 
       <div class="sidebar-footer">
         <div class="sidebar-sep" aria-hidden="true"></div>
-        <a class="sidebar-dashboard-card" id="btn-topbar-admin" href="/admin" aria-label="Return to server dashboard" title="Return to server dashboard" hidden>
-          <span class="sidebar-dashboard-emblem" aria-hidden="true">
-            <svg class="ic"><use href="#pi-sliders"/></svg>
-          </span>
-          <span class="sidebar-dashboard-meta">
-            <span class="sidebar-dashboard-title">Server dashboard</span>
-            <span class="sidebar-dashboard-sub">Return to server</span>
-          </span>
-          <span class="sidebar-dashboard-arrow" aria-hidden="true">
-            <svg class="ic"><use href="#pi-back"/></svg>
-          </span>
-        </a>
         <button type="button" class="sidebar-foot-item" id="btn-topbar-settings" data-view="settings" aria-label="Settings" title="Settings (,)">
           <svg class="ic" aria-hidden="true"><use href="#pi-gear"/></svg>
           <span class="nav-label">Settings</span>
         </button>
-        <div class="sidebar-foot">
-          <button type="button" class="sidebar-account" id="sidebar-account" aria-haspopup="menu" aria-expanded="false" aria-controls="account-menu" title="Account">
-            <span class="sidebar-account-id">
-              <span class="sidebar-avatar" id="sidebar-avatar" aria-hidden="true">O</span>
-              <span class="sidebar-account-meta">
-                <span class="sidebar-account-name" id="sidebar-user">Listener</span>
-                <span class="sidebar-account-role" id="sidebar-role">Listener</span>
-              </span>
-            </span>
-          </button>
-        </div>
       </div>
     </aside>
 
@@ -361,6 +368,7 @@
       <span>Sign out</span>
     </button>
   </div>
+  <div class="menu item-context-menu" id="item-context-menu" role="menu" aria-label="Item actions" hidden></div>
 
   <!-- The playing cover's light pooling under the dock, and the fade that keeps the canvas off it -->
   <div class="bottom-scrim" id="bottom-scrim" aria-hidden="true"></div>

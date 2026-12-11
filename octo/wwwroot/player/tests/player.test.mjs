@@ -1559,7 +1559,7 @@ test('OctoWash highp pixel-locked grain, initial muted prefs, clearNowPlayingLig
   assert.match(Wash.FRAGMENT_SHADER_SRC, /#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif/);
   assert.match(Wash.FRAGMENT_SHADER_SRC, /vec3 hash32\(vec2 p\)/);
   assert.match(Wash.FRAGMENT_SHADER_SRC, /h\.y < 0\.62/);
-  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v5';/);
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v6';/);
 
   assert.match(playerCss, /\.ambient-wash\.is-ready\s*\{\s*opacity:\s*1;\s*\}/);
   assert.match(playerCss, /html\[data-theme="oled"\]\s+\.ambient-wash\.is-ready\s*\{\s*opacity:\s*0\.92;\s*\}/);
@@ -2084,7 +2084,7 @@ test('Add-to-library controls wire all 4 UI surfaces, polling lifecycle, and Pho
   assert.match(indexHtml, /<symbol id="pi-alert" viewBox="0 0 256 256">/);
   assert.match(indexHtml, /<symbol id="pi-playlist-add" viewBox="0 0 256 256">/);
   assert.match(indexHtml, /id="imm-add-pl"[\s\S]*?<use href="#pi-playlist-add"\/>/);
-  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v5';/);
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v6';/);
 
   assert.match(appSrc, /const MAX_ACQ_ENTRIES = 500;/);
   assert.match(appSrc, /const ACQ_POLL_MS = 2000;/);
@@ -3117,7 +3117,7 @@ test('OctoWash selects vibrant bottom-quadrant accents, keeps monochrome covers 
 });
 
 test('Smoked frosted glass surface tokens cover Dark, OLED, and Daylight across settings, song lists, reading cards, and manage tables', () => {
-  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v5';/);
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v6';/);
 
   const rootBlock = sliceBlock(playerCss, ':root {', 'html[data-theme="oled"] {');
   const oledBlock = sliceBlock(playerCss, 'html[data-theme="oled"] {', 'html[data-theme="daylight"] {');
@@ -3162,4 +3162,47 @@ test('Smoked frosted glass surface tokens cover Dark, OLED, and Daylight across 
   assert.doesNotMatch(mListGridBody, /overflow:\s*hidden/);
   const mHeadRowBody = (manageCss.match(/\.m-headrow\s*\{([^}]*)\}/) || [])[1] || '';
   assert.doesNotMatch(mHeadRowBody, /backdrop-filter:/);
+});
+
+test('Sidebar places owner account and Server dashboard in top-left meta above search while keeping Settings in bottom footer, and scanning card renders live state', () => {
+  const topEnd = indexHtml.indexOf('<div class="sidebar-top-meta">');
+  const searchAt = indexHtml.indexOf('<div class="sidebar-search">');
+  const navAt = indexHtml.indexOf('<nav class="nav-list"');
+  const footerAt = indexHtml.indexOf('<div class="sidebar-footer">');
+  assert.ok(topEnd > indexHtml.indexOf('<div class="sidebar-top">'));
+  assert.ok(searchAt > topEnd);
+  assert.ok(navAt > searchAt);
+  assert.ok(footerAt > navAt);
+
+  const topMetaBlock = indexHtml.slice(topEnd, searchAt);
+  assert.match(topMetaBlock, /id="sidebar-account"/);
+  assert.match(topMetaBlock, /id="sidebar-avatar"/);
+  assert.match(topMetaBlock, /id="sidebar-user"/);
+  assert.match(topMetaBlock, /id="sidebar-role"/);
+  assert.match(topMetaBlock, /id="btn-topbar-admin"/);
+  assert.ok(topMetaBlock.indexOf('id="sidebar-account"') < topMetaBlock.indexOf('id="btn-topbar-admin"'));
+
+  const footerBlock = indexHtml.slice(footerAt, indexHtml.indexOf('</aside>', footerAt));
+  assert.match(footerBlock, /id="btn-topbar-settings"/);
+  assert.doesNotMatch(footerBlock, /id="sidebar-account"/);
+  assert.doesNotMatch(footerBlock, /id="btn-topbar-admin"/);
+
+  assert.match(playerCss, /\.sidebar-top-meta\s*\{[^}]*display:\s*flex;[^}]*flex-direction:\s*column/);
+  assert.match(playerCss, /body\.sidebar-rail \.sidebar-top-meta\s*\{[^}]*align-items:\s*center/);
+  assert.match(playerCss, /body\.sidebar-rail \.sidebar \.sidebar-account\s*\{[^}]*width:\s*40px;[^}]*height:\s*40px/);
+  assert.match(playerCss, /\.state-card\.is-scanning \.state-mark\s*\{/);
+
+  const zeroCard = App.renderScanningLibraryCard({ scanning: true, count: 0 });
+  assert.match(zeroCard, /class="state-card is-scanning"/);
+  assert.match(zeroCard, /Octo is scanning your library/);
+  assert.match(zeroCard, /Finding and indexing songs in your music folder/);
+  assert.match(zeroCard, /id="btn-scan-show-now"[^>]*hidden/);
+
+  const oneCard = App.renderScanningLibraryCard({ scanning: true, count: 1 });
+  assert.match(oneCard, /Indexed 1 song so far\./);
+  assert.doesNotMatch(oneCard, /id="btn-scan-show-now"[^>]*hidden/);
+
+  const manyCard = App.renderScanningLibraryCard({ scanning: true, count: 1234 });
+  assert.match(manyCard, /Indexed 1,234 songs so far\./);
+  assert.doesNotMatch(manyCard, /No music here yet/);
 });
