@@ -5529,3 +5529,181 @@ textarea.set-input.layout-template {
   min-height: 2.6em;
   color: var(--text-muted);
 }
+
+.music-graph-status-row {
+  align-items: flex-start;
+}
+.music-graph-status-row.sub::before {
+  background: color-mix(in srgb, var(--ink) 12%, transparent);
+}
+.music-graph-status-row .set-info {
+  flex: 1 1 auto;
+}
+.music-graph-status-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--s-m);
+}
+.music-graph-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px;
+  border-radius: var(--r-pill);
+  font-size: var(--t-label);
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: 0.01em;
+  font-variant-numeric: tabular-nums;
+  background: var(--nest);
+  color: var(--text-secondary);
+  box-shadow: var(--nest-rim);
+}
+.music-graph-pill::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+.music-graph-pill.is-ok {
+  background: var(--good-wash);
+  color: var(--ink);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--good) 32%, transparent);
+}
+.music-graph-pill.is-ok::before {
+  background: var(--good);
+}
+.music-graph-pill.is-busy {
+  background: var(--accent-wash);
+  color: var(--ink);
+  box-shadow: inset 0 0 0 1px var(--accent-line);
+}
+.music-graph-pill.is-busy::before {
+  background: var(--accent);
+  animation: pulse 1.4s ease-in-out infinite;
+}
+.music-graph-pill.is-warn {
+  background: var(--warn-wash);
+  color: var(--ink);
+  box-shadow: inset 0 0 0 1px var(--warn-line);
+}
+.music-graph-pill.is-warn::before {
+  background: var(--warn);
+}
+.music-graph-pill.is-bad {
+  background: var(--bad-wash);
+  color: var(--ink);
+  box-shadow: inset 0 0 0 1px var(--bad-line);
+}
+.music-graph-pill.is-bad::before {
+  background: var(--bad);
+}
+.music-graph-pill.is-off {
+  background: var(--nest);
+  color: var(--text-muted);
+  box-shadow: var(--nest-rim);
+}
+.music-graph-pill.is-off::before {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--text-muted);
+}
+.music-graph-status-copy {
+  min-height: 1.5em;
+  font-variant-numeric: tabular-nums;
+}
+.music-graph-metrics {
+  margin-top: var(--s-xs);
+  font-size: var(--t-label);
+  line-height: 1.45;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.music-graph-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  padding-top: 2px;
+}
+.music-graph-actions .btn.is-busy .icon {
+  animation: spin 0.9s linear infinite;
+}
+.music-graph-details > summary {
+  list-style: none;
+  user-select: none;
+}
+.music-graph-details > summary::-webkit-details-marker {
+  display: none;
+}
+.music-graph-details > summary::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  margin: 0 3px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform var(--t-swap) var(--ease);
+}
+.music-graph-details[open] > summary::before {
+  transform: rotate(45deg);
+}
+.music-graph-quiet-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(132px, 180px));
+  gap: var(--s-l);
+  max-width: 100%;
+}
+.music-graph-quiet-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-xs);
+  min-width: 0;
+}
+.music-graph-quiet-label {
+  font-size: var(--t-label);
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+.music-graph-quiet-field .set-input {
+  width: 100%;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+@container (max-width: 480px) {
+  .music-graph-status-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--s-l);
+  }
+  .music-graph-actions {
+    justify-content: flex-start;
+    padding-top: 0;
+  }
+  .music-graph-quiet-pair {
+    grid-template-columns: 1fr;
+  }
+}
+@media (max-width: 760px) {
+  .music-graph-status-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--s-l);
+  }
+  .music-graph-actions {
+    justify-content: flex-start;
+  }
+  .music-graph-quiet-pair {
+    grid-template-columns: 1fr;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .music-graph-pill.is-busy::before,
+  .music-graph-actions .btn.is-busy .icon {
+    animation: none;
+  }
+  .music-graph-details > summary::before {
+    transition: none;
+  }
+}

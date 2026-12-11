@@ -345,6 +345,7 @@ function activateTab(name, { focus = false } = {}) {
   if (name === 'raw' && typeof loadRawConfig === 'function') loadRawConfig();
   if (name === 'sources' && typeof loadConfigSources === 'function') loadConfigSources();
   if (name === 'lastfm' && typeof loadRadioStatus === 'function') loadRadioStatus();
+  if (name === 'lastfm' && typeof loadMusicGraph === 'function') loadMusicGraph();
   if (name === 'lastfm' && typeof loadSonic === 'function') loadSonic();
   if (name === 'lastfm' && typeof loadRadioOutcomes === 'function') loadRadioOutcomes();
   if (name === 'lastfm' && typeof loadLastFmScrobbling === 'function') loadLastFmScrobbling();
@@ -1391,6 +1392,7 @@ async function loadSettings() {
   syncServerModeSettings();
   updateStreamSettings();
   updateRadioPublicationSettings();
+  syncMusicGraphQuietHours();
   updateDownloadOnPlaySettings();
   renderHeartSourceOrder(currentSettings?.Subsonic?.HeartDownloadSources);
   updateYouTubeFormat();
@@ -1563,6 +1565,7 @@ function revertForm(form) {
   updateStreamSettings();
   updateYouTubeFormat();
   updateRadioPublicationSettings();
+  syncMusicGraphQuietHours();
   updateDownloadOnPlaySettings();
   syncGenreUnknownRow();
   updateDiscoveryBanner();
@@ -1804,6 +1807,7 @@ document.querySelectorAll('form[data-section]').forEach(form => {
       if (form.id === 'trusted-proxies-form') renderTrustedProxies();
       // The scrobbling card reads the running settings, which catch up with the file a moment later.
       if (form.dataset.section?.startsWith('lastfm')) setTimeout(loadLastFmScrobbling, 700);
+      if (form.dataset.section === 'radio-sources') setTimeout(loadMusicGraph, 700);
       if (form.dataset.section === 'animated-art') setTimeout(loadAnimatedArt, 700);
       if (form.dataset.section === 'prefetch') setTimeout(loadPrefetch, 700);
       if (form.dataset.section === 'own-library') setTimeout(() => ownLibraryCard()?.refresh(), 700);
@@ -4472,6 +4476,182 @@ document.getElementById('tag-check-reset')?.addEventListener('click', event => {
 });
 ready.then(loadTagCheck);
 setInterval(() => { if (document.visibilityState === 'visible' && !gatePromise) loadTagCheck(); }, 30000);
+
+let musicGraphUpdatePending = false;
+
+function musicGraphCount(n, one, many = `${one}s`) {
+  const num = Number(n || 0);
+  const safe = Number.isFinite(num) ? num : 0;
+  return `${safe.toLocaleString('en-US')} ${safe === 1 ? one : many}`;
+}
+
+function musicGraphFormatSize(bytes) {
+  const num = Number(bytes);
+  if (!Number.isFinite(num) || num <= 0) return '';
+  if (num >= 1073741824) return `${(num / 1073741824).toFixed(2)} GB`;
+  if (num >= 1048576) return `${(num / 1048576).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(num / 1024))} KB`;
+}
+
+function musicGraphFormatTime(iso) {
+  if (!iso) return '';
+  const at = new Date(iso);
+  if (Number.isNaN(at.getTime())) return '';
+  return at.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
+
+function musicGraphErrorLine(err) {
+  const text = String(err || '').trim();
+  if (!text) return '';
+  const ended = /[.!?]$/.test(text) ? text : `${text}.`;
+  return `Last update issue: ${ended}`;
+}
+
+function musicGraphStatusText(status) {
+  if (!status || typeof status !== 'object') return 'Not loaded yet.';
+  if (status.updating) return 'Updating catalog now...';
+  const parts = [];
+  if (status.mounted) {
+    const artists = musicGraphCount(status.artists, 'artist');
+    const songs = musicGraphCount(status.recordings, 'song');
+    const styles = musicGraphCount(status.tags, 'style');
+    const size = musicGraphFormatSize(status.sizeBytes);
+    parts.push(`${artists}, ${songs}, and ${styles}${size ? ` (${size})` : ''}.`);
+    if (Number(status.overlayEntries) > 0) {
+      parts.push(`Learned ${musicGraphCount(status.overlayEntries, 'fresh release link')}.`);
+    }
+    const schedule = String(status.schedule || '').toLowerCase();
+    if (schedule && schedule !== 'off' && status.nextScheduledUtc) {
+      const next = musicGraphFormatTime(status.nextScheduledUtc);
+      if (next) parts.push(`Next automatic check: ${next}.`);
+    }
+  } else {
+    parts.push('No catalog loaded yet. Place a catalog file in your server config folder or set an update address, then click Update now.');
+  }
+  const err = musicGraphErrorLine(status.lastError);
+  if (err) parts.push(err);
+  return parts.join(' ');
+}
+
+function musicGraphPillState(status) {
+  if (!status || typeof status !== 'object') return null;
+  if (status.updating) return { label: 'Updating', tone: 'busy' };
+  if (status.lastError && !status.mounted) return { label: 'Needs attention', tone: 'bad' };
+  if (status.mounted && status.lastError) return { label: 'Ready with note', tone: 'warn' };
+  if (status.mounted && status.enabled === false) return { label: 'Paused', tone: 'off' };
+  if (status.mounted) return { label: 'Ready', tone: 'ok' };
+  return { label: 'Not loaded', tone: 'off' };
+}
+
+function musicGraphMetricsText(status) {
+  if (!status || typeof status !== 'object' || !status.mounted || status.updating) return '';
+  const items = [];
+  if (Number(status.artistEdges) > 0) items.push(musicGraphCount(status.artistEdges, 'artist link'));
+  if (Number(status.recordingEdges) > 0) items.push(musicGraphCount(status.recordingEdges, 'song link'));
+  if (status.lastUpdatedUtc) {
+    const updated = musicGraphFormatTime(status.lastUpdatedUtc);
+    if (updated) items.push(`Updated ${updated}`);
+  }
+  return items.join(' · ');
+}
+
+function syncMusicGraphQuietHours() {
+  const schedule = document.getElementById('f-music-graph-schedule');
+  const row = document.getElementById('music-graph-quiet-row');
+  const start = document.getElementById('f-music-graph-quiet-start');
+  const end = document.getElementById('f-music-graph-quiet-end');
+  if (!schedule) return;
+  const isOff = String(schedule.value || '').toLowerCase() === 'off';
+  if (row) {
+    row.hidden = isOff;
+    row.classList.toggle('is-disabled', isOff);
+  }
+  if (start) start.disabled = isOff;
+  if (end) end.disabled = isOff;
+}
+
+function applyMusicGraphStatus(status) {
+  const statusEl = document.getElementById('music-graph-status');
+  if (statusEl) statusEl.textContent = musicGraphStatusText(status);
+  const pill = document.getElementById('music-graph-pill');
+  if (pill) {
+    const state = musicGraphPillState(status);
+    pill.hidden = !state;
+    if (state) {
+      pill.textContent = state.label;
+      pill.className = `music-graph-pill is-${state.tone}`;
+    }
+  }
+  const metrics = document.getElementById('music-graph-metrics');
+  if (metrics) {
+    const line = musicGraphMetricsText(status);
+    metrics.textContent = line;
+    metrics.hidden = !line;
+  }
+  const button = document.getElementById('music-graph-update');
+  if (button) {
+    const busy = Boolean(status?.updating) || musicGraphUpdatePending;
+    button.disabled = busy;
+    button.classList?.toggle?.('is-busy', busy);
+    const label = button.querySelector?.('span');
+    if (label) label.textContent = busy ? 'Updating...' : 'Update now';
+  }
+}
+
+async function loadMusicGraph() {
+  const statusEl = document.getElementById('music-graph-status');
+  if (!statusEl) return;
+  try {
+    const response = await api('/api/admin/music-graph/status');
+    if (!response.ok) throw new Error('Could not load catalog status right now.');
+    const s = await response.json();
+    applyMusicGraphStatus(s);
+  } catch (error) {
+    statusEl.textContent = error?.message || 'Could not load catalog status right now.';
+    const pill = document.getElementById('music-graph-pill');
+    if (pill) pill.hidden = true;
+    const metrics = document.getElementById('music-graph-metrics');
+    if (metrics) metrics.hidden = true;
+  }
+}
+
+async function triggerMusicGraphUpdate(button) {
+  if (!button || musicGraphUpdatePending) return;
+  musicGraphUpdatePending = true;
+  button.disabled = true;
+  button.classList?.add?.('is-busy');
+  const label = button.querySelector?.('span');
+  if (label) label.textContent = 'Updating...';
+  try {
+    const response = await api('/api/admin/music-graph/update', { method: 'POST' });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(body.error || 'Could not update the catalog right now.');
+    applyMusicGraphStatus(body);
+    if (body.lastError) note(button, body.lastError, 'error');
+    else if (body.updating) note(button, 'Catalog update started.', 'info');
+    else if (body.mounted) note(button, 'Catalog updated.');
+    else note(button, 'No catalog file found yet.', 'info');
+  } catch (error) {
+    note(button, error?.message || 'Could not update the catalog right now.', 'error');
+  } finally {
+    musicGraphUpdatePending = false;
+    button.disabled = false;
+    button.classList?.remove?.('is-busy');
+    if (label) label.textContent = 'Update now';
+    await loadMusicGraph();
+  }
+}
+
+document.getElementById('music-graph-update')?.addEventListener('click', (event) => {
+  triggerMusicGraphUpdate(event.currentTarget);
+});
+document.getElementById('f-music-graph-schedule')?.addEventListener('change', syncMusicGraphQuietHours);
+syncMusicGraphQuietHours();
 
 // octo-sonic's analysis of every song (how it sounds, and its transition profile), on the radio page.
 const sonicStates = { Off: 'Off', Paused: 'Paused', Waiting: 'Waiting', Running: 'Analyzing', Done: 'Up to date' };
@@ -12720,6 +12900,8 @@ ready.then(() => {
   loadUpdate();
   loadBackup();
   ensureMigrationController();
+  loadMusicGraph();
+  setInterval(() => { if (document.visibilityState === 'visible') loadMusicGraph(); }, 30000);
   loadSonic();
   setInterval(() => { if (document.visibilityState === 'visible') loadSonic(); }, 30000);
   loadRadioOutcomes();
@@ -12990,7 +13172,7 @@ document.getElementById('art-wall')?.addEventListener('click', async event => {
     spotiflac: 'mornye spotiflac flac check pass fallback',
     lidarr: 'albums artist root folder quality profile arr',
     imports: 'playlists spotify m3u csv import sync',
-    lastfm: 'scrobble radio discovery similar artists stations sonic',
+    lastfm: 'scrobble radio discovery similar artists stations sonic music graph catalog',
     mixes: 'daily mix playlist radio discovery personalized',
     listenbrainz: 'scrobble stats recommendations discovery',
     smartplaylists: 'rules dynamic auto playlists caps limits',
