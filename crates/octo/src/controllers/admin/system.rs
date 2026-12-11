@@ -1525,7 +1525,10 @@ pub(super) fn download_source_row(in_use: &[HeartDownloadSource], services: &ser
             if !text.is_empty() {
                 text.push(' ');
             }
-            text.push_str(&format!("{} {is} switched on but {isnt} answering.", names(&silent)));
+            text.push_str(&format!(
+                "{} {is} switched on but {isnt} answering.",
+                names(&silent)
+            ));
         }
         return row(SetupState::Bad, text);
     }
