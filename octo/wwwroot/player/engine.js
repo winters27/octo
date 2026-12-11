@@ -174,6 +174,7 @@
       balance: 0,
       playbackRate: 1.0,
       autoRadio: false,
+      radioDiscoveryPercent: 50,
       scrobbleEnabled: true,
       resumeOnReload: true,
     });
@@ -215,6 +216,8 @@
       streamSpec: { format: 'raw', maxBitRate: 0, isTranscoded: false, label: 'Original' },
       decodeRetryCount: 0,
       activeRadio: null,
+      radioSession: null,
+      radioRetuning: false,
       scrobbledCurrent: false,
       playedSeconds: 0,
       lastTickTime: 0,
@@ -237,6 +240,11 @@
     let saveQueueTimer = null;
     let sleepTickTimer = null;
     let pendingMeta = null; // { deck, fn }
+    let pendingAfterCrossfade = [];
+    let nextRadioSessionId = 0;
+    let radioGeneration = 0;
+    let autoRadioDoneForId = '';
+    let lastObservedDiscoveryPercent = getUserPrefs().radioDiscoveryPercent ?? 50;
 
     const activeDeck = () => decks[state.activeDeckIdx] || audio || null;
     const stagingDeck = () => (hasDualDeck ? decks[1 - state.activeDeckIdx] : null);
@@ -295,11 +303,36 @@
     }
 
     function detachAllAudio() {
+      pendingAfterCrossfade = [];
       clearPendingMeta();
       precisionTimer.stop();
       clearStagedDeck();
       for (const el of decks) detachElement(el);
       if (radioEl && !decks.includes(radioEl)) detachElement(radioEl);
+    }
+
+    function runWhenNotCrossfading(fn) {
+      if (!state.crossfading) {
+        fn();
+      } else {
+        pendingAfterCrossfade.push(fn);
+      }
+    }
+
+    function drainAfterCrossfade() {
+      if (state.crossfading || pendingAfterCrossfade.length === 0) return;
+      const writes = pendingAfterCrossfade;
+      pendingAfterCrossfade = [];
+      for (const write of writes) {
+        try { write(); } catch {}
+      }
+    }
+
+    function clearRadioSession() {
+      radioGeneration += 1;
+      state.radioSession = null;
+      state.radioRetuning = false;
+      autoRadioDoneForId = '';
     }
 
     function currentTrack() {
@@ -359,12 +392,28 @@
     }
 
     function getSnapshot() {
+      const u = getUserPrefs();
+      const mix = root.OctoRadioMix;
+      const effectiveRadioPercent = state.radioSession && mix
+        ? mix.effectiveDiscoveryPercent(u.radioDiscoveryPercent ?? 50, state.radioSession.overridePercent)
+        : null;
       return {
         queue: state.queue,
         history: state.history,
         index: state.index,
         track: currentTrack(),
         activeRadio: state.activeRadio,
+        radioSession: state.radioSession
+          ? {
+            id: state.radioSession.id,
+            kind: state.radioSession.kind,
+            sourceName: state.radioSession.sourceName,
+            overridePercent: state.radioSession.overridePercent,
+            effectivePercent: effectiveRadioPercent,
+            notice: state.radioSession.notice || null,
+          }
+          : null,
+        radioRetuning: state.radioRetuning,
         playing: state.playing,
         loading: state.loading,
         shuffle: state.shuffle,
@@ -407,6 +456,7 @@
 
     function restoreQueueState(snap) {
       if (!snap || !Array.isArray(snap.queue)) return;
+      clearRadioSession();
       clearStagedDeck();
       state.queue = snap.queue.map(t => ({ ...t }));
       state.originalQueue = Array.isArray(snap.originalQueue) ? snap.originalQueue.map(t => ({ ...t })) : [];
@@ -551,6 +601,7 @@
           if (state.activeDeckIdx === nextDeckIdx) {
             state.crossfading = false;
             detachElement(outgoing);
+            drainAfterCrossfade();
           }
         }, Math.ceil(fadeDuration * 1000) + 120);
       } else {
@@ -633,30 +684,100 @@
 
     async function maybePrefetchAutoRadio() {
       const u = getUserPrefs();
-      if (!u.autoRadio || state.repeat !== 'off' || state.activeRadio || state.autoRadioFetching) return;
+      if (!u.autoRadio || state.repeat !== 'off' || state.activeRadio || state.autoRadioFetching || state.radioRetuning) return;
       if (state.queue.length === 0 || state.index < state.queue.length - 1) return;
       const seedTrack = currentTrack();
-      if (!seedTrack) return;
+      if (!seedTrack || autoRadioDoneForId === seedTrack.id) return;
+
+      const mix = root.OctoRadioMix;
+      const override = state.radioSession?.overridePercent ?? null;
+      const effective = mix
+        ? mix.effectiveDiscoveryPercent(u.radioDiscoveryPercent ?? 50, override)
+        : 50;
+      const requestCount = effective >= 50 ? 50 : 24;
+      const startNonce = state.playNonce;
+      const startGen = radioGeneration;
+      const startSessionId = state.radioSession?.id ?? null;
 
       state.autoRadioFetching = true;
       try {
         let candidates = [];
         if (typeof client?.getSimilarSongs2 === 'function') {
-          candidates = await client.getSimilarSongs2(seedTrack.id, 16).catch(() => []);
+          candidates = await client.getSimilarSongs2(seedTrack.id, requestCount, { discoveryPercent: effective }).catch(() => []);
         }
-        if (!candidates.length && typeof client?.getRandomSongs === 'function') {
+        if (!candidates.length && effective < 100 && typeof client?.getRandomSongs === 'function') {
           candidates = await client.getRandomSongs(16).catch(() => []);
         }
+        if (
+          state.playNonce !== startNonce
+          || radioGeneration !== startGen
+          || (state.radioSession?.id ?? null) !== startSessionId
+          || currentTrack()?.id !== seedTrack.id
+          || state.index < state.queue.length - 1
+          || state.activeRadio
+        ) {
+          return;
+        }
+        autoRadioDoneForId = seedTrack.id;
+
         const seen = new Set([
           ...state.queue.slice(-30).map(t => t.id),
           ...state.history.slice(0, 20).map(t => t.id),
         ]);
-        const fresh = candidates.filter(s => s && s.id && !seen.has(s.id)).slice(0, 12);
-        if (fresh.length > 0) {
-          state.queue.push(...fresh.map(t => ({ ...t, autoRadio: true })));
-          scheduleQueueSave();
-          notify();
+        const buckets = mix
+          ? mix.splitCandidateBuckets(candidates, state.radioSession?.cache || null)
+          : { libraryPool: candidates, outsidePool: [] };
+        const beforeOutside = mix ? state.queue.slice(-30).map(mix.isOutsideTrack) : [];
+        const picked = mix
+          ? mix.mixRadio({
+            libraryPool: buckets.libraryPool,
+            outsidePool: buckets.outsidePool,
+            discoveryPercent: effective,
+            count: 12,
+            excludeIds: seen,
+            beforeOutside,
+            lastArtist: seedTrack.artist || '',
+          })
+          : candidates.filter(s => s && s.id && !seen.has(s.id)).slice(0, 12);
+
+        const outsideCount = mix ? picked.filter(mix.isOutsideTrack).length : 0;
+        const notice = mix ? mix.radioShortfallNotice(effective, picked.length, 12, outsideCount) : null;
+        const nextCache = {
+          ...buckets,
+          libraryFetched: Boolean(state.radioSession?.cache?.libraryFetched || effective < 100),
+          outsideFetchedAt: Math.max(Number(state.radioSession?.cache?.outsideFetchedAt) || 0, effective),
+          outsideFetchedHigh: Boolean(state.radioSession?.cache?.outsideFetchedHigh || effective >= 50),
+          outsideFetchedPure: Boolean(state.radioSession?.cache?.outsideFetchedPure || effective === 100),
+        };
+        if (!state.radioSession) {
+          nextRadioSessionId += 1;
+          state.radioSession = {
+            id: nextRadioSessionId,
+            kind: 'autoplayRadio',
+            sourceName: 'Auto-Radio',
+            seedTrack,
+            similarSeedId: seedTrack.id,
+            overridePercent: override,
+            notice,
+            cache: nextCache,
+          };
+        } else {
+          state.radioSession.seedTrack = seedTrack;
+          state.radioSession.similarSeedId = seedTrack.id;
+          state.radioSession.notice = notice;
+          state.radioSession.cache = nextCache;
         }
+
+        const sessionId = state.radioSession.id;
+        if (picked.length > 0) {
+          const tagged = picked.map(t => ({ ...t, autoRadio: true, userQueued: false, radioSessionId: sessionId }));
+          state.queue.push(...tagged);
+          if (state.originalQueue.length > 0) {
+            state.originalQueue.push(...tagged.map(t => ({ ...t })));
+          }
+          scheduleQueueSave();
+        }
+        notify();
       } finally {
         state.autoRadioFetching = false;
       }
@@ -750,8 +871,9 @@
       maybePrefetchAutoRadio();
     }
 
-    function playTracks(tracks, startIndex = 0) {
+    function playTracks(tracks, startIndex = 0, { keepRadioSession = false } = {}) {
       if (!Array.isArray(tracks) || tracks.length === 0) return;
+      if (!keepRadioSession) clearRadioSession();
       pushHistory(currentTrack());
       state.activeRadio = null;
       const clean = tracks.map(t => ({ ...t }));
@@ -770,20 +892,24 @@
 
     function playNext(track) {
       if (!track) return;
+      const marked = { ...track, userQueued: true, autoRadio: false, radioSessionId: null };
       if (state.queue.length === 0) {
-        playTracks([track], 0);
+        playTracks([marked], 0);
         return;
       }
       clearStagedDeck();
       const insertAt = Math.min(state.queue.length, Math.max(0, state.index + 1));
-      state.queue.splice(insertAt, 0, { ...track });
+      state.queue.splice(insertAt, 0, marked);
+      if (state.originalQueue.length > 0) {
+        state.originalQueue.push({ ...marked });
+      }
       scheduleQueueSave();
       notify();
     }
 
     function enqueue(tracks) {
       const list = Array.isArray(tracks) ? tracks : [tracks];
-      const valid = list.filter(Boolean).map(t => ({ ...t }));
+      const valid = list.filter(Boolean).map(t => ({ ...t, userQueued: true, autoRadio: false, radioSessionId: null }));
       if (!valid.length) return;
       if (state.queue.length === 0) {
         playTracks(valid, 0);
@@ -791,8 +917,280 @@
       }
       clearStagedDeck();
       state.queue.push(...valid);
+      if (state.originalQueue.length > 0) {
+        state.originalQueue.push(...valid.map(t => ({ ...t })));
+      }
       scheduleQueueSave();
       notify();
+    }
+
+    function replaceUpcomingRadio(replacement, { sessionId, kind, gen = radioGeneration }) {
+      const applySplice = () => {
+        if (gen !== radioGeneration || !state.radioSession || state.radioSession.id !== sessionId) return;
+        if (state.index < 0 || state.index >= state.queue.length) return;
+        const mix = root.OctoRadioMix;
+        const isReplaceable = t => Boolean(
+          t && !t.userQueued && (
+            t.radioSessionId === sessionId
+            || (kind === 'autoplayRadio' && t.autoRadio === true)
+          )
+        );
+        const prevNextIdx = nextQueueIndex();
+        const prevNextId = prevNextIdx >= 0 ? state.queue[prevNextIdx]?.id : '';
+        const wasAtEndPaused = !state.playing && state.index === state.queue.length - 1;
+        const upcoming = state.queue.slice(state.index + 1);
+        const part = mix
+          ? mix.partitionUpcomingForRetune(upcoming, isReplaceable)
+          : { leadingPinned: [], replaceable: upcoming, trailingPinned: [] };
+        const tagged = (replacement || []).map(t => ({
+          ...t,
+          userQueued: false,
+          radioSessionId: sessionId,
+          autoRadio: kind === 'autoplayRadio',
+        }));
+        const head = state.queue.slice(0, state.index + 1);
+        state.queue = [...head, ...part.leadingPinned, ...tagged, ...part.trailingPinned];
+        if (state.originalQueue.length > 0) {
+          state.originalQueue = state.queue.map(t => ({ ...t }));
+        }
+        const newNextIdx = nextQueueIndex();
+        const newNextId = newNextIdx >= 0 ? state.queue[newNextIdx]?.id : '';
+        if (!state.crossfading && prevNextId !== newNextId) {
+          if (state.stagedNextIndex >= 0) clearStagedDeck();
+          checkTransitionWindow();
+        }
+        scheduleQueueSave();
+        const curDur = state.duration || currentTrack()?.duration || 0;
+        if (wasAtEndPaused && tagged.length > 0 && curDur > 0 && state.currentTime >= curDur - 0.5) {
+          next(false);
+          return;
+        }
+        notify();
+      };
+      runWhenNotCrossfading(applySplice);
+    }
+
+    async function startSongRadio({ seed, similarSeedId = '', sourceName = '', overridePercent = null, count = 30 } = {}) {
+      if (!seed || !seed.id) return null;
+      const mix = root.OctoRadioMix;
+      const u = getUserPrefs();
+      const defPct = u.radioDiscoveryPercent ?? 50;
+      const clampedOverride = (overridePercent !== null && overridePercent !== undefined)
+        ? (mix ? mix.clampDiscoveryPercent(overridePercent) : Number(overridePercent))
+        : null;
+      const effective = mix ? mix.effectiveDiscoveryPercent(defPct, clampedOverride) : defPct;
+      const title = sourceName || `${seed.title || 'Song'} radio`;
+      const querySeedId = similarSeedId || seed.id;
+
+      clearRadioSession();
+      nextRadioSessionId += 1;
+      const sessionId = nextRadioSessionId;
+      const gen = radioGeneration;
+      state.radioSession = {
+        id: sessionId,
+        kind: 'explicitRadio',
+        sourceName: title,
+        seedTrack: { ...seed },
+        similarSeedId: querySeedId,
+        overridePercent: clampedOverride !== null && clampedOverride !== defPct ? clampedOverride : null,
+        notice: null,
+        cache: {
+          libraryPool: [],
+          outsidePool: [],
+          libraryFetched: false,
+          outsideFetchedAt: 0,
+          outsideFetchedHigh: false,
+          outsideFetchedPure: false,
+        },
+      };
+      state.radioRetuning = true;
+      playTracks([{ ...seed, userQueued: false, radioSessionId: sessionId }], 0, { keepRadioSession: true });
+
+      try {
+        const requestCount = effective >= 50 ? 100 : 50;
+        const raw = typeof client?.getSimilarSongs2 === 'function'
+          ? await client.getSimilarSongs2(querySeedId, requestCount, { discoveryPercent: effective }).catch(() => [])
+          : [];
+        if (gen !== radioGeneration || state.radioSession?.id !== sessionId) return null;
+
+        const buckets = mix
+          ? mix.splitCandidateBuckets(raw)
+          : { libraryPool: raw, outsidePool: [] };
+        const exclude = new Set([seed.id]);
+        const picked = mix
+          ? mix.mixRadio({
+            libraryPool: buckets.libraryPool,
+            outsidePool: buckets.outsidePool,
+            discoveryPercent: effective,
+            count,
+            excludeIds: exclude,
+            beforeOutside: [mix.isOutsideTrack(seed)],
+            lastArtist: seed.artist || '',
+          })
+          : raw.filter(t => t && t.id && t.id !== seed.id).slice(0, count);
+
+        const outsideCount = mix ? picked.filter(mix.isOutsideTrack).length : 0;
+        const notice = mix ? mix.radioShortfallNotice(effective, picked.length, count, outsideCount) : null;
+        state.radioSession.cache = {
+          ...buckets,
+          libraryFetched: effective < 100,
+          outsideFetchedAt: effective,
+          outsideFetchedHigh: effective >= 50,
+          outsideFetchedPure: effective === 100,
+        };
+        state.radioSession.notice = notice;
+        state.radioRetuning = false;
+
+        if (picked.length > 0) {
+          replaceUpcomingRadio(picked, { sessionId, kind: 'explicitRadio', gen });
+        } else {
+          notify();
+        }
+        return { sessionId, pickedCount: picked.length, effectivePercent: effective, notice };
+      } catch {
+        if (gen === radioGeneration) {
+          state.radioRetuning = false;
+          notify();
+        }
+        return null;
+      }
+    }
+
+    async function retuneRadioSession(rawPercent, { clearOverride = false } = {}) {
+      if (!state.radioSession) return null;
+      const mix = root.OctoRadioMix;
+      const u = getUserPrefs();
+      const defPct = u.radioDiscoveryPercent ?? 50;
+      const target = mix
+        ? mix.clampDiscoveryPercent(rawPercent)
+        : (Number.isFinite(Number(rawPercent)) ? Math.max(0, Math.min(100, Math.round(Number(rawPercent)))) : 50);
+      const effective = mix
+        ? mix.effectiveDiscoveryPercent(defPct, clearOverride ? null : target)
+        : target;
+
+      radioGeneration += 1;
+      const gen = radioGeneration;
+      const session = state.radioSession;
+      const sessionId = session.id;
+      session.overridePercent = (clearOverride || target === defPct) ? null : target;
+      autoRadioDoneForId = '';
+
+      const head = state.queue.slice(0, Math.max(0, state.index + 1));
+      const upcoming = state.queue.slice(Math.max(0, state.index + 1));
+      const isReplaceable = t => Boolean(
+        t && !t.userQueued && (
+          t.radioSessionId === sessionId
+          || (session.kind === 'autoplayRadio' && t.autoRadio === true)
+        )
+      );
+      const part = mix
+        ? mix.partitionUpcomingForRetune(upcoming, isReplaceable)
+        : { leadingPinned: [], replaceable: upcoming, trailingPinned: [] };
+      const exclude = new Set([
+        ...head.map(t => t.id),
+        ...part.leadingPinned.map(t => t.id),
+        ...part.trailingPinned.map(t => t.id),
+        ...(state.history || []).slice(0, 20).map(t => t.id),
+      ]);
+
+      const targetCount = session.kind === 'autoplayRadio' ? 12 : 30;
+      const cache = session.cache || {
+        libraryPool: [], outsidePool: [], libraryFetched: false, outsideFetchedAt: 0, outsideFetchedHigh: false, outsideFetchedPure: false,
+      };
+      const unexcludedLibraryCount = cache.libraryPool.filter(t => t && t.id && !exclude.has(t.id)).length;
+      const needOutsideFetch = (
+        (effective === 100 && !cache.outsideFetchedPure)
+        || (effective >= 50 && !cache.outsideFetchedHigh)
+        || (effective > 0 && cache.outsidePool.length === 0 && !cache.outsideFetchedHigh)
+      );
+      const desiredLib = Math.ceil(targetCount * (100 - effective) / 100);
+      const needLibraryFetch = effective < 100 && !cache.libraryFetched && unexcludedLibraryCount < desiredLib;
+
+      state.radioRetuning = needOutsideFetch || needLibraryFetch;
+      notify();
+
+      let nextCache = {
+        libraryPool: cache.libraryPool.slice(),
+        outsidePool: cache.outsidePool.slice(),
+        libraryFetched: Boolean(cache.libraryFetched),
+        outsideFetchedAt: Number(cache.outsideFetchedAt) || 0,
+        outsideFetchedHigh: Boolean(cache.outsideFetchedHigh),
+        outsideFetchedPure: Boolean(cache.outsideFetchedPure),
+      };
+
+      const querySeedId = session.similarSeedId || session.seedTrack?.id || '';
+      if (needOutsideFetch && querySeedId && typeof client?.getSimilarSongs2 === 'function') {
+        const requestCount = effective >= 50 ? 100 : 50;
+        const fetched = await client.getSimilarSongs2(querySeedId, requestCount, { discoveryPercent: effective }).catch(() => []);
+        if (gen !== radioGeneration || state.radioSession?.id !== sessionId) return null;
+        const merged = mix ? mix.splitCandidateBuckets(fetched, nextCache) : nextCache;
+        nextCache = {
+          ...nextCache,
+          ...merged,
+          libraryFetched: Boolean(nextCache.libraryFetched || effective < 100),
+          outsideFetchedAt: Math.max(nextCache.outsideFetchedAt, effective),
+          outsideFetchedHigh: Boolean(nextCache.outsideFetchedHigh || effective >= 50),
+          outsideFetchedPure: Boolean(nextCache.outsideFetchedPure || effective === 100),
+        };
+      }
+
+      if (needLibraryFetch && querySeedId && typeof client?.getSimilarSongs2 === 'function') {
+        const fetchedLib = await client.getSimilarSongs2(querySeedId, 50, { discoveryPercent: 0 }).catch(() => []);
+        if (gen !== radioGeneration || state.radioSession?.id !== sessionId) return null;
+        const mergedLib = mix ? mix.splitCandidateBuckets(fetchedLib, nextCache) : nextCache;
+        nextCache = { ...nextCache, ...mergedLib, libraryFetched: true };
+
+        const nowLibCount = nextCache.libraryPool.filter(t => t && t.id && !exclude.has(t.id)).length;
+        const seedGenre = String(session.seedTrack?.genre || '').trim();
+        if (nowLibCount < desiredLib && seedGenre && typeof client?.getSongsByGenre === 'function') {
+          const byGenre = await client.getSongsByGenre(seedGenre, 50).catch(() => []);
+          if (gen !== radioGeneration || state.radioSession?.id !== sessionId) return null;
+          const mergedGenre = mix ? mix.splitCandidateBuckets(byGenre, nextCache) : nextCache;
+          nextCache = { ...nextCache, ...mergedGenre, libraryFetched: true };
+        }
+      }
+
+      if (gen !== radioGeneration || state.radioSession?.id !== sessionId) return null;
+      const beforeOutside = mix ? head.slice(-30).map(mix.isOutsideTrack) : [];
+      const curArtist = head.length > 0 ? (head[head.length - 1]?.artist || '') : '';
+      const picked = mix
+        ? mix.mixRadio({
+          libraryPool: nextCache.libraryPool,
+          outsidePool: nextCache.outsidePool,
+          discoveryPercent: effective,
+          count: targetCount,
+          excludeIds: exclude,
+          beforeOutside,
+          lastArtist: curArtist,
+        })
+        : [];
+      const outsideCount = mix ? picked.filter(mix.isOutsideTrack).length : 0;
+      const notice = mix ? mix.radioShortfallNotice(effective, picked.length, targetCount, outsideCount) : null;
+      session.cache = nextCache;
+      session.notice = notice;
+      state.radioRetuning = false;
+
+      replaceUpcomingRadio(picked, { sessionId, kind: session.kind, gen });
+      return { sessionId, pickedCount: picked.length, effectivePercent: effective, notice };
+    }
+
+    function saveRadioSessionAsDefault() {
+      if (!state.radioSession || !prefs?.setUser) return null;
+      const mix = root.OctoRadioMix;
+      const pct = mix
+        ? mix.effectiveDiscoveryPercent(getUserPrefs().radioDiscoveryPercent ?? 50, state.radioSession.overridePercent)
+        : 50;
+      state.radioSession.overridePercent = null;
+      lastObservedDiscoveryPercent = pct;
+      prefs.setUser({ radioDiscoveryPercent: pct });
+      notify();
+      return pct;
+    }
+
+    function applyGlobalRadioDefaultNow() {
+      if (!state.radioSession) return Promise.resolve(null);
+      const def = getUserPrefs().radioDiscoveryPercent ?? 50;
+      return retuneRadioSession(def, { clearOverride: true });
     }
 
     function moveTrack(fromIdx, toIdx) {
@@ -821,6 +1219,7 @@
       const wasCurrent = idx === state.index;
       state.queue.splice(idx, 1);
       if (state.queue.length === 0) {
+        clearRadioSession();
         state.originalQueue = [];
         state.index = -1;
         state.playing = false;
@@ -837,6 +1236,7 @@
     }
 
     function clearQueue() {
+      clearRadioSession();
       state.queue = [];
       state.originalQueue = [];
       state.index = -1;
@@ -1129,6 +1529,7 @@
 
     function playRadio(station) {
       if (!station?.streamUrl || !radioEl) return;
+      clearRadioSession();
       clearPendingMeta();
       precisionTimer.stop();
       clearStagedDeck();
@@ -1173,6 +1574,7 @@
       }
       const entries = saved?.entry || [];
       if (!Array.isArray(entries) || entries.length === 0) return;
+      clearRadioSession();
       state.queue = entries.map(e => ({ ...e }));
       state.originalQueue = entries.map(e => ({ ...e }));
       let idx = 0;
@@ -1314,6 +1716,14 @@
 
     if (prefs?.subscribe) {
       prefs.subscribe(() => {
+        const nextDiscovery = getUserPrefs().radioDiscoveryPercent ?? 50;
+        if (nextDiscovery !== lastObservedDiscoveryPercent) {
+          lastObservedDiscoveryPercent = nextDiscovery;
+          autoRadioDoneForId = '';
+          if (state.radioSession && state.radioSession.overridePercent === null) {
+            retuneRadioSession(nextDiscovery, { clearOverride: true });
+          }
+        }
         refreshDsp();
         notify();
       });
@@ -1359,9 +1769,19 @@
       setSleepTimer,
       setOutputDevice,
       playRadio,
+      startSongRadio,
+      retuneRadioSession,
+      replaceUpcomingRadio,
+      saveRadioSessionAsDefault,
+      applyGlobalRadioDefaultNow,
+      clearRadioSession,
       updateTrackMetadata,
       restoreSavedQueue,
       refreshDsp,
+      _setCrossfadingForTest(active) {
+        state.crossfading = Boolean(active);
+        if (!state.crossfading) drainAfterCrossfade();
+      },
     };
   }
 

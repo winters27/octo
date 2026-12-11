@@ -11,6 +11,7 @@ const read = rel => readFileSync(here(rel), 'utf8');
 const prefsSrc = read('../prefs.js');
 const dspSrc = read('../dsp.js');
 const subsonicSrc = read('../subsonic.js');
+const radioMixSrc = read('../radio_mix.js');
 const engineSrc = read('../engine.js');
 const washSrc = read('../wash.js');
 const appSrc = read('../app.js');
@@ -33,6 +34,7 @@ vm.createContext(sandbox);
 vm.runInContext(prefsSrc, sandbox);
 vm.runInContext(dspSrc, sandbox);
 vm.runInContext(subsonicSrc, sandbox);
+vm.runInContext(radioMixSrc, sandbox);
 vm.runInContext(engineSrc, sandbox);
 vm.runInContext(washSrc, sandbox);
 vm.runInContext(appSrc, sandbox);
@@ -40,6 +42,7 @@ vm.runInContext(appSrc, sandbox);
 const Prefs = sandbox.window.OctoPlayerPrefs;
 const Dsp = sandbox.window.OctoPlayerDsp;
 const Sub = sandbox.window.OctoSubsonic;
+const RadioMix = sandbox.window.OctoRadioMix;
 const Eng = sandbox.window.OctoPlayerEngine;
 const Wash = sandbox.window.OctoWash;
 const App = sandbox.window.OctoWebPlayer;
@@ -655,6 +658,7 @@ test('subsonic avoids lossy-to-lossy transcoding and PWA manifest + SW obey zero
     ['prefs.js', prefsSrc],
     ['dsp.js', dspSrc],
     ['subsonic.js', subsonicSrc],
+    ['radio_mix.js', radioMixSrc],
     ['engine.js', engineSrc],
     ['wash.js', washSrc],
     ['manifest.webmanifest', manifestSrc],
@@ -714,6 +718,7 @@ test('Afterglow visual polish invariants stay enforced across mobile, Daylight, 
     ['prefs.js', prefsSrc],
     ['dsp.js', dspSrc],
     ['subsonic.js', subsonicSrc],
+    ['radio_mix.js', radioMixSrc],
     ['engine.js', engineSrc],
   ]) {
     assert.doesNotMatch(src, tealRe, `${name} must use Winters Glass palette instead of teal/cyan`);
@@ -1486,7 +1491,7 @@ test('OctoWash Afterglow 3-light ambient handles cover updates, neutral monochro
 });
 
 test('OctoWash Afterglow CSS tokens, initial muted prefs, clearNowPlayingLight race cancellation, Home pill sizing, and desktop Shuffle placement', () => {
-  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v7';/);
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v8';/);
 
   assert.match(playerCss, /--amb-1:\s*rgb\(42,\s*62,\s*84\);/);
   assert.match(playerCss, /--amb-2:\s*rgb\(30,\s*44,\s*62\);/);
@@ -1992,7 +1997,7 @@ test('Add-to-library controls wire all 4 UI surfaces, polling lifecycle, and Pho
   assert.match(indexHtml, /<symbol id="pi-alert" viewBox="0 0 256 256">/);
   assert.match(indexHtml, /<symbol id="pi-playlist-add" viewBox="0 0 256 256">/);
   assert.match(indexHtml, /id="imm-add-pl"[\s\S]*?<use href="#pi-playlist-add"\/>/);
-  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v7';/);
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v8';/);
 
   assert.match(appSrc, /const MAX_ACQ_ENTRIES = 500;/);
   assert.match(appSrc, /const ACQ_POLL_MS = 2000;/);
@@ -3033,7 +3038,7 @@ test('OctoWash selects vibrant bottom-quadrant accents, keeps monochrome covers 
 });
 
 test('Smoked frosted glass surface tokens cover Dark, OLED, and Daylight across settings, song lists, reading cards, and manage tables', () => {
-  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v7';/);
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v8';/);
 
   const rootBlock = sliceBlock(playerCss, ':root {', 'html[data-theme="oled"] {');
   const oledBlock = sliceBlock(playerCss, 'html[data-theme="oled"] {', 'html[data-theme="daylight"] {');
@@ -3676,4 +3681,658 @@ test('OctoWash renders crisp 1:1 repeating 256px grain tile, Daylight --ink-3 me
   assert.equal(canvasStyle.backgroundImage, '');
   assert.equal(canvasStyle.backgroundRepeat, '');
   assert.equal(canvasStyle.backgroundSize, '');
+});
+
+test('OctoRadioMix enforces SHARE_SLACK=1.5 inclusive 50% caps, filler/1-star filtering, artist spacing, 20-bucket copy, and locked notices', () => {
+  assert.equal(RadioMix.DEFAULT_RADIO_DISCOVERY_PERCENT, 50);
+  assert.equal(RadioMix.SHARE_SLACK, 1.5);
+  assert.doesNotMatch(radioMixSrc, /\/\/|\/\*/);
+  assert.doesNotMatch(radioMixSrc, /[\u2013\u2014]/);
+  assert.equal(RadioMix.clampDiscoveryPercent(null), 50);
+  assert.equal(RadioMix.clampDiscoveryPercent(undefined), 50);
+  assert.equal(RadioMix.clampDiscoveryPercent(''), 50);
+  assert.equal(RadioMix.clampDiscoveryPercent(false), 50);
+  assert.equal(RadioMix.discoveryQuickStartPercent(0), 75);
+  assert.equal(RadioMix.discoveryQuickStartPercent(50), 75);
+  assert.equal(RadioMix.discoveryQuickStartPercent(75), 100);
+  assert.equal(RadioMix.discoveryQuickStartPercent(100), 100);
+
+  const rng = RadioMix.createRng(42);
+  assert.equal(RadioMix.outsideDue(0.5, 4, 2, 2, rng), false);
+  assert.equal(RadioMix.outsideDue(0.5, 4, 2, -2, rng), true);
+  assert.equal(RadioMix.outsideDue(0.0, 4, 0, -4, rng), false);
+  assert.equal(RadioMix.outsideDue(1.0, 4, 4, 4, rng), true);
+
+  for (let p = 0; p <= 100; p += 5) {
+    const text = RadioMix.discoveryRatioCopy(p);
+    assert.ok(text.length > 0 && !text.includes('\u2014') && !text.includes('\u2013'), `unexpected copy at ${p}: ${text}`);
+  }
+  assert.equal(RadioMix.discoveryRatioCopy(0), 'Only songs already in your library');
+  assert.equal(RadioMix.discoveryRatioCopy(50), 'About 1 of every 2 songs will be new to you');
+  assert.equal(RadioMix.discoveryRatioCopy(75), 'About 3 of every 4 songs will be new to you');
+  assert.equal(RadioMix.discoveryRatioCopy(100), 'Only songs you do not own yet');
+
+  assert.equal(RadioMix.radioShortfallNotice(100, 0, 30, 0), "Couldn't find new songs outside your library for this seed");
+  assert.equal(RadioMix.radioShortfallNotice(100, 4, 30, 4), 'Found 4 new songs outside your library (no more matches from providers)');
+  assert.equal(RadioMix.radioShortfallNotice(80, 20, 20, 6), 'Fewer new matches were available for this seed, so your mix includes more library songs');
+
+  const lib = [
+    { id: 'skit', title: 'Album Intro', artist: 'A', duration: 60, isExternal: false },
+    { id: 'bad', title: 'Skip Me', artist: 'B', duration: 200, userRating: 1, isExternal: false },
+    { id: 'a1', title: 'Song A1', artist: 'SameArtist', duration: 200, isExternal: false },
+    { id: 'a2', title: 'Song A2', artist: 'SameArtist', duration: 200, isExternal: false },
+    { id: 'b1', title: 'Song B1', artist: 'OtherArtist', duration: 200, isExternal: false },
+  ];
+  const spaced = RadioMix.mixRadio({ libraryPool: lib, outsidePool: [], discoveryPercent: 0, count: 5, rng: RadioMix.createRng(1) });
+  assert.deepEqual([...spaced.map(t => t.id)], ['a1', 'b1', 'a2']);
+
+  const libMany = Array.from({ length: 20 }, (_, i) => ({ id: `lib-${i}`, title: `Lib ${i}`, artist: `LA-${i}`, duration: 200, isExternal: false }));
+  const extMany = Array.from({ length: 20 }, (_, i) => ({ id: `ext-${i}`, title: `Ext ${i}`, artist: `EA-${i}`, duration: 200, isExternal: true }));
+  assert.ok(RadioMix.mixRadio({ libraryPool: libMany, outsidePool: extMany, discoveryPercent: 0, count: 10, rng: RadioMix.createRng(7) }).every(t => !t.isExternal));
+  assert.ok(RadioMix.mixRadio({ libraryPool: libMany, outsidePool: extMany, discoveryPercent: 100, count: 10, rng: RadioMix.createRng(7) }).every(t => t.isExternal));
+  assert.deepEqual([...RadioMix.mixRadio({ libraryPool: libMany, outsidePool: [], discoveryPercent: 100, count: 10, rng: RadioMix.createRng(7) })], []);
+  for (let seed = 1; seed <= 100; seed += 1) {
+    const picked = RadioMix.mixRadio({ libraryPool: libMany, outsidePool: extMany, discoveryPercent: 50, count: 20, rng: RadioMix.createRng(seed) });
+    const pattern = picked.map(t => (t.isExternal ? 'O' : 'L')).join('');
+    assert.ok(!pattern.includes('OOO') && !pattern.includes('LLL'), `streak violation at seed ${seed}: ${pattern}`);
+  }
+});
+
+test('prefs edge sanitization, subsonic getSimilarSongs2 params, Navidrome gating, and body-portaled popover wiring hold', async () => {
+  assert.equal(Prefs.sanitizeUser({ radioDiscoveryPercent: null }).radioDiscoveryPercent, 50);
+  assert.equal(Prefs.sanitizeUser({ radioDiscoveryPercent: undefined }).radioDiscoveryPercent, 50);
+  assert.equal(Prefs.sanitizeUser({ radioDiscoveryPercent: '' }).radioDiscoveryPercent, 50);
+  assert.equal(Prefs.sanitizeUser({ radioDiscoveryPercent: false }).radioDiscoveryPercent, 50);
+  const store = Prefs.createPrefsStore();
+  assert.equal(store.getUser().radioDiscoveryPercent, 50);
+  store.setUser({ radioDiscoveryPercent: 140 });
+  assert.equal(store.getUser().radioDiscoveryPercent, 100);
+  store.setUser({ radioDiscoveryPercent: -5 });
+  assert.equal(store.getUser().radioDiscoveryPercent, 0);
+
+  assert.equal(App.hasRadioDiscoveryExtension([{ name: 'octoRadioDiscovery', versions: [1] }]), true);
+  assert.equal(App.hasRadioDiscoveryExtension([{ name: 'octoRadioSources', versions: [1] }]), true);
+  assert.equal(App.hasRadioDiscoveryExtension([{ name: 'songLyrics', versions: [1] }]), false);
+  assert.equal(App.hasRadioDiscoveryExtension(null), false);
+
+  const urls = [];
+  const client = Sub.createClient({
+    fetchImpl: async url => {
+      urls.push(String(url));
+      if (String(url).includes('/rest/tokenInfo?')) {
+        return { ok: true, status: 200, async json() { return { 'subsonic-response': { status: 'ok', tokenInfo: { username: 'listener1' } } }; } };
+      }
+      return { ok: true, status: 200, async json() { return { 'subsonic-response': { status: 'ok', similarSongs2: { song: [] } } }; } };
+    },
+  });
+  await client.signIn({ mode: 'apiKey', apiKey: 'octo_secret_key' });
+  await client.getSimilarSongs2('s1', 50, { discoveryPercent: 75 });
+  await client.getSimilarSongs2('s1', 100, { discoveryPercent: 100 });
+  assert.match(urls[urls.length - 2], /octoMix=client/);
+  assert.match(urls[urls.length - 2], /octoDiscovery=75/);
+  assert.doesNotMatch(urls[urls.length - 2], /octoOutsideOnly/);
+  assert.match(urls[urls.length - 1], /octoDiscovery=100/);
+  assert.match(urls[urls.length - 1], /octoOutsideOnly=true/);
+
+  assert.match(indexHtml, /src="\/player\/radio_mix\.js"/);
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v8'/);
+  assert.match(swSrc, /\/player\/radio_mix\.js/);
+  assert.match(indexHtml, /id="radio-mix-popover"/);
+  assert.match(indexHtml, /id="track-action-menu"/);
+  assert.match(indexHtml, /id="queue-radio-mix-bar"/);
+  assert.doesNotMatch(indexHtml.slice(indexHtml.indexOf('class="imm-top"'), indexHtml.indexOf('class="imm-grid"')), /imm-radio-mix-pill/);
+  assert.match(playerCss, /\.radio-mix-popover\s*\{[^}]*position:\s*fixed;[^}]*z-index:\s*var\(--z-menu\)/s);
+  assert.match(playerCss, /\.radio-mode-pill\.active\s*\{[^}]*color:\s*#ffffff/s);
+  assert.equal((appSrc.match(/renderQueueList\((?:\$\('imm-queue-panel'\)|queuePanel),\s*engine\.getSnapshot\(\),\s*true\)/g) || []).length, 2);
+  const popPos = indexHtml.indexOf('id="radio-mix-popover"');
+  const trackMenuPos = indexHtml.indexOf('id="track-action-menu"');
+  const drawerPos = indexHtml.indexOf('id="queue-drawer-backdrop"');
+  const immPos = indexHtml.indexOf('id="immersive-view"');
+  assert.ok(popPos > 0 && popPos < drawerPos && popPos < immPos);
+  assert.ok(trackMenuPos > 0 && trackMenuPos < drawerPos && trackMenuPos < immPos);
+
+  const openCmdBlock = sliceBlock(appSrc, 'function openCommandPalette()', 'function toggleCommandPalette()');
+  assert.match(openCmdBlock, /setRadioMixPopoverOpen\(false\)/);
+  assert.match(openCmdBlock, /setTrackMenuOpen\(false\)/);
+  const openRouteBlock = sliceBlock(appSrc, 'function openRoute(', 'function artImgTag(');
+  assert.match(openRouteBlock, /setRadioMixPopoverOpen\(false\)/);
+  assert.match(openRouteBlock, /setTrackMenuOpen\(false\)/);
+  const escBlock = sliceBlock(appSrc, "if (ev.key === 'Escape') {\n        if (isCommandPaletteOpen()) {", 'if (typing) return;');
+  assert.ok(escBlock.indexOf('isCommandPaletteOpen()') >= 0);
+  assert.ok(escBlock.indexOf("$('radio-mix-popover')") > escBlock.indexOf('isCommandPaletteOpen()'));
+  assert.ok(escBlock.indexOf("$('radio-mix-popover')") < escBlock.indexOf("$('account-menu')"));
+  assert.ok(escBlock.indexOf("$('track-action-menu')") > escBlock.indexOf("$('radio-mix-popover')"));
+  assert.ok(escBlock.indexOf("$('track-action-menu')") < escBlock.indexOf("$('account-menu')"));
+});
+
+test('engine handles single-fetch startSongRadio, 100%->0%/50% dial-down, mid-crossfade deferral, stale retune cancellation, originalQueue sync, and 100% Auto-Radio non-fallback', async () => {
+  const makeAudio = () => {
+    const map = new Map();
+    return {
+      src: '', paused: true, volume: 1, muted: false, currentTime: 0, duration: 200, playbackRate: 1,
+      addEventListener(type, fn) { if (!map.has(type)) map.set(type, []); map.get(type).push(fn); },
+      removeEventListener() {},
+      removeAttribute(a) { if (a === 'src') this.src = ''; },
+      emit(type) { for (const fn of [...(map.get(type) || [])]) fn(); },
+      load() {},
+      play() { this.paused = false; this.emit('play'); return Promise.resolve(); },
+      pause() { this.paused = true; this.emit('pause'); },
+    };
+  };
+
+  const deckA = makeAudio();
+  const deckB = makeAudio();
+  const prefs = Prefs.createPrefsStore();
+  let similarCalls = 0;
+  let randomCalls = 0;
+  const similarLog = [];
+
+  const client = {
+    isSignedIn: () => true,
+    getQuality: () => ({ key: 'original', shortLabel: 'Original', format: 'raw', maxBitRate: 0 }),
+    streamUrl: id => `/rest/stream?id=${id}`,
+    coverArtUrl: id => `/rest/getCoverArt?id=${id}`,
+    getSimilarSongs2: async (id, _count, opts = {}) => {
+      similarCalls += 1;
+      similarLog.push({ id, pct: opts.discoveryPercent });
+      if (id === 'empty-seed' && opts.discoveryPercent === 100) return [];
+      if (opts.discoveryPercent === 100) {
+        return [
+          { id: 'ext-1', title: 'Ext 1', artist: 'EA1', duration: 180, isExternal: true },
+          { id: 'ext-2', title: 'Ext 2', artist: 'EA2', duration: 180, isExternal: true },
+        ];
+      }
+      return [
+        { id: 'lib-1', title: 'Lib 1', artist: 'LA1', duration: 180, isExternal: false },
+        { id: 'lib-2', title: 'Lib 2', artist: 'LA2', duration: 180, isExternal: false },
+        { id: 'ext-1', title: 'Ext 1', artist: 'EA1', duration: 180, isExternal: true },
+        { id: 'ext-2', title: 'Ext 2', artist: 'EA2', duration: 180, isExternal: true },
+      ];
+    },
+    getRandomSongs: async () => {
+      randomCalls += 1;
+      return [{ id: 'rand-lib', title: 'Random Owned', artist: 'RL', duration: 180, isExternal: false }];
+    },
+    savePlayQueueByIndex: () => Promise.resolve(),
+    scrobble: () => Promise.resolve(),
+  };
+
+  const eng = Eng.createEngine({ audio: deckA, audioB: deckB, client, prefs });
+
+  await eng.startSongRadio({ seed: { id: 'seed-1', title: 'Seed', artist: 'SA', duration: 200 }, overridePercent: 100 });
+  assert.equal(similarCalls, 1);
+  assert.ok(eng.getSnapshot().queue.slice(1).every(t => t.isExternal));
+
+  await eng.retuneRadioSession(0);
+  assert.ok(similarLog.some(e => e.pct === 0));
+  assert.ok(eng.getSnapshot().queue.slice(1).some(t => t.id === 'lib-1'));
+  assert.ok(eng.getSnapshot().queue.slice(1).every(t => !t.isExternal));
+
+  await eng.retuneRadioSession(50);
+  assert.equal(eng.getSnapshot().radioSession.overridePercent, null);
+  assert.ok(eng.getSnapshot().queue.slice(1).some(t => t.isExternal));
+  assert.ok(eng.getSnapshot().queue.slice(1).some(t => !t.isExternal));
+
+  eng.playNext({ id: 'pin-next', title: 'Pinned Next', artist: 'PN', duration: 180 });
+  eng.enqueue([{ id: 'pin-tail', title: 'Pinned Tail', artist: 'PT', duration: 180 }]);
+  deckB.src = '/rest/stream?id=outgoing-fade';
+  eng._setCrossfadingForTest(true);
+  const stale = eng.retuneRadioSession(0);
+  const latest = eng.retuneRadioSession(100);
+  await Promise.all([stale, latest]);
+  assert.equal(deckB.src, '/rest/stream?id=outgoing-fade');
+  eng._setCrossfadingForTest(false);
+  const idsAfter = eng.getSnapshot().queue.map(t => t.id);
+  assert.equal(idsAfter[0], 'seed-1');
+  assert.equal(idsAfter[1], 'pin-next');
+  assert.equal(idsAfter[idsAfter.length - 1], 'pin-tail');
+  assert.ok(idsAfter.includes('ext-1') && !idsAfter.includes('lib-1'));
+
+  prefs.setUser({ autoRadio: true, radioDiscoveryPercent: 100 });
+  eng.playTracks([{ id: 'empty-seed', title: 'Empty', artist: 'EM', duration: 180 }], 0);
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(randomCalls, 0);
+  assert.equal(eng.getSnapshot().queue.length, 1);
+  assert.equal(eng.getSnapshot().radioSession?.notice, RadioMix.ALL_NEW_EMPTY_NOTICE);
+  assert.equal(eng.captureQueueState().originalQueue.length, 1);
+});
+
+test('radio mix popover patches in place without losing focus, guards drag and keyboard debounce, re-clamps on height change, and CSS uses 2x2 pills', async () => {
+  assert.match(playerCss, /\.radio-mix-popover\s+\.radio-mode-pills\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/s);
+  assert.match(playerCss, /@media\s*\(max-width:\s*520px\)\s*\{[^}]*\.radio-mode-pills\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/s);
+
+  const makeStyle = () => {
+    const props = new Map();
+    return {
+      width: '',
+      left: '',
+      top: '',
+      setProperty(k, v) { props.set(k, String(v)); },
+      getPropertyValue(k) { return props.get(k) || ''; },
+    };
+  };
+
+  const makeNode = (tagName, attrsObj = {}) => {
+    const classes = new Set((attrsObj.className || '').split(/\s+/).filter(Boolean));
+    const attrs = new Map();
+    const dataset = { ...(attrsObj.dataset || {}) };
+    const listeners = new Map();
+    const node = {
+      tagName,
+      hidden: Boolean(attrsObj.hidden),
+      value: attrsObj.value !== undefined ? String(attrsObj.value) : '',
+      textContent: attrsObj.textContent || '',
+      dataset,
+      style: makeStyle(),
+      offsetHeight: 220,
+      classList: {
+        add(...cs) { for (const c of cs) classes.add(c); },
+        remove(...cs) { for (const c of cs) classes.delete(c); },
+        contains(c) { return classes.has(c); },
+        toggle(c, on) { if (on) classes.add(c); else classes.delete(c); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      matches(sel) {
+        if (sel === '[data-rmp-slider]') return Boolean(attrsObj.isSlider);
+        if (sel === '[data-rmp-mode]') return attrsObj.mode !== undefined;
+        if (sel === '[data-rmp-close]') return Boolean(attrsObj.isClose);
+        if (sel === '[data-rmp-save-default]') return Boolean(attrsObj.isSave);
+        return false;
+      },
+      closest(sel) { return node.matches(sel) ? node : null; },
+      focus() { doc.activeElement = node; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      emit(type, ev = {}) {
+        for (const fn of listeners.get(type) || []) fn(ev);
+      },
+    };
+    return node;
+  };
+
+  const doc = { activeElement: null };
+  const winListeners = new Map();
+  const winObj = {
+    innerWidth: 1024,
+    innerHeight: 600,
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    emit(type, ev = {}) {
+      for (const fn of winListeners.get(type) || []) fn(ev);
+    },
+  };
+
+  let innerHtmlWrites = 0;
+  let clampRectCalls = 0;
+  let shellNodes = null;
+  const popListeners = new Map();
+  const pop = {
+    hidden: true,
+    dataset: {},
+    style: makeStyle(),
+    get offsetHeight() {
+      let h = 220;
+      if (shellNodes?.notice && !shellNodes.notice.hidden) h += 56;
+      if (shellNodes?.save && !shellNodes.save.hidden) h += 44;
+      return h;
+    },
+    get innerHTML() { return this._html || ''; },
+    set innerHTML(val) {
+      innerHtmlWrites += 1;
+      this._html = String(val);
+      const valMatch = this._html.match(/data-rmp-slider="1"[^>]*|value="(\d+)"/);
+      const initPct = (this._html.match(/data-rmp-val="1">(\d+)%/) || [, '50'])[1];
+      const noticeHidden = /data-rmp-notice="1"[^>]*hidden/.test(this._html);
+      const saveHidden = /data-rmp-save-default="1"[^>]*hidden/.test(this._html);
+      const titleMatch = this._html.match(/data-rmp-title="1">([^<]*)</);
+      const ratioMatch = this._html.match(/data-rmp-ratio="1">([^<]*)</);
+      const noticeMatch = this._html.match(/data-rmp-notice="1"[^>]*>([^<]*)</);
+      const saveMatch = this._html.match(/data-rmp-save-default="1"[^>]*>([^<]*)</);
+      shellNodes = {
+        title: makeNode('DIV', { textContent: titleMatch ? titleMatch[1] : '' }),
+        val: makeNode('STRONG', { textContent: `${initPct}%` }),
+        slider: makeNode('INPUT', { isSlider: true, value: initPct }),
+        ratio: makeNode('DIV', { textContent: ratioMatch ? ratioMatch[1] : '' }),
+        notice: makeNode('DIV', { hidden: noticeHidden, textContent: noticeMatch ? noticeMatch[1] : '' }),
+        save: makeNode('BUTTON', { isSave: true, hidden: saveHidden, textContent: saveMatch ? saveMatch[1] : '' }),
+        modes: RadioMix.RADIO_DISCOVERY_MODES.map(m => makeNode('BUTTON', {
+          mode: m.percent,
+          dataset: { rmpMode: String(m.percent) },
+          className: m.percent === Number(initPct) ? 'radio-mode-pill active' : 'radio-mode-pill',
+        })),
+      };
+      shellNodes.slider.style.setProperty('--range-pct', `${initPct}%`);
+      if (valMatch) shellNodes.slider.value = String(initPct);
+    },
+    querySelector(sel) {
+      if (!shellNodes) return null;
+      if (sel === '[data-rmp-title]') return shellNodes.title;
+      if (sel === '[data-rmp-val]') return shellNodes.val;
+      if (sel === '[data-rmp-slider]') return shellNodes.slider;
+      if (sel === '[data-rmp-ratio]') return shellNodes.ratio;
+      if (sel === '[data-rmp-notice]') return shellNodes.notice;
+      if (sel === '[data-rmp-save-default]') return shellNodes.save;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (!shellNodes) return [];
+      if (sel === '[data-rmp-mode]') return shellNodes.modes;
+      return [];
+    },
+    addEventListener(type, fn) {
+      if (!popListeners.has(type)) popListeners.set(type, []);
+      popListeners.get(type).push(fn);
+    },
+    emit(type, ev = {}) {
+      for (const fn of popListeners.get(type) || []) fn(ev);
+    },
+  };
+
+  const triggerBtn = makeNode('BUTTON');
+  triggerBtn.getBoundingClientRect = () => {
+    clampRectCalls += 1;
+    return { left: 700, right: 860, top: 260, bottom: 292, width: 160, height: 32 };
+  };
+
+  const makeAudio = () => ({
+    src: '', paused: true, volume: 1, muted: false, currentTime: 0, duration: 200, playbackRate: 1,
+    addEventListener() {}, removeEventListener() {}, removeAttribute() {}, load() {},
+    play() { this.paused = false; return Promise.resolve(); },
+    pause() { this.paused = true; },
+  });
+  const prefs = Prefs.createPrefsStore();
+  const client = {
+    isSignedIn: () => true,
+    getQuality: () => ({ key: 'original', shortLabel: 'Original', format: 'raw', maxBitRate: 0 }),
+    streamUrl: id => `/rest/stream?id=${id}`,
+    coverArtUrl: id => `/rest/getCoverArt?id=${id}`,
+    getSimilarSongs2: async (id, _count, opts = {}) => {
+      if (id === 'seed-empty' && opts.discoveryPercent === 100) return [];
+      return [
+        { id: 'l1', title: 'Lib 1', artist: 'LA1', duration: 180, isExternal: false },
+        { id: 'e1', title: 'Ext 1', artist: 'EA1', duration: 180, isExternal: true },
+      ];
+    },
+    savePlayQueueByIndex: () => Promise.resolve(),
+    scrobble: () => Promise.resolve(),
+  };
+  let onEngineChange = null;
+  const eng = Eng.createEngine({
+    audio: makeAudio(),
+    audioB: makeAudio(),
+    client,
+    prefs,
+    onChange: snap => { if (onEngineChange) onEngineChange(snap); },
+  });
+
+  let retuneSpies = [];
+  const origRetune = eng.retuneRadioSession;
+  eng.retuneRadioSession = (...args) => {
+    retuneSpies.push(args[0]);
+    return origRetune(...args);
+  };
+
+  const pendingTimers = new Map();
+  let timerSeq = 0;
+  const toasts = [];
+  const popBlock = sliceBlock(appSrc, 'let radioMixTriggerEl = null;', "$('track-action-menu')?.addEventListener('click', ev => {");
+  const ctx = {
+    root: { OctoRadioMix: RadioMix },
+    window: winObj,
+    doc,
+    $: id => {
+      if (id === 'radio-mix-popover') return pop;
+      if (id === 'queue-radio-mix-pill') return triggerBtn;
+      return null;
+    },
+    esc: s => String(s ?? ''),
+    prefs,
+    engine: eng,
+    ui: { detailSongs: [], supportsRadioDiscovery: true },
+    toast: msg => toasts.push(msg),
+    isOverlayActive: () => false,
+    setTimeout: (fn, ms) => {
+      timerSeq += 1;
+      pendingTimers.set(timerSeq, { fn, ms });
+      return timerSeq;
+    },
+    clearTimeout: id => { pendingTimers.delete(id); },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(
+    `${popBlock}\nthis.api = { setRadioMixPopoverOpen, renderRadioMixPopoverContent };`,
+    ctx,
+  );
+  const { api } = ctx;
+
+  onEngineChange = snap => {
+    if (!pop.hidden && snap.radioSession) api.renderRadioMixPopoverContent(snap);
+  };
+
+  await eng.startSongRadio({ seed: { id: 'seed-empty', title: 'Seed', artist: 'SA', duration: 200 } });
+  api.setRadioMixPopoverOpen(true, triggerBtn, 'queue');
+  assert.equal(innerHtmlWrites, 1);
+  assert.equal(pop.hidden, false);
+  const sliderBefore = pop.querySelector('[data-rmp-slider]');
+  const pillBefore = pop.querySelectorAll('[data-rmp-mode]')[2];
+  assert.equal(doc.activeElement, sliderBefore);
+  assert.equal(pop.querySelector('[data-rmp-save-default]').hidden, true);
+  const clampsAfterOpen = clampRectCalls;
+
+  await eng.retuneRadioSession(75);
+  assert.equal(innerHtmlWrites, 1);
+  assert.equal(pop.querySelector('[data-rmp-slider]'), sliderBefore);
+  assert.equal(pop.querySelectorAll('[data-rmp-mode]')[2], pillBefore);
+  assert.equal(doc.activeElement, sliderBefore);
+  assert.equal(sliderBefore.value, '75');
+  assert.equal(sliderBefore.style.getPropertyValue('--range-pct'), '75%');
+  assert.equal(pop.querySelector('[data-rmp-val]').textContent, '75%');
+  assert.equal(pop.querySelector('[data-rmp-save-default]').hidden, false);
+  assert.equal(pop.querySelector('[data-rmp-save-default]').textContent, 'Save as default (75%)');
+  assert.ok(clampRectCalls > clampsAfterOpen);
+
+  const clampsBeforeNotice = clampRectCalls;
+  await eng.retuneRadioSession(100);
+  assert.equal(innerHtmlWrites, 1);
+  assert.equal(pop.querySelector('[data-rmp-slider]'), sliderBefore);
+  assert.equal(pop.querySelector('[data-rmp-notice]').hidden, false);
+  assert.equal(pop.querySelector('[data-rmp-notice]').textContent, 'Found 1 new song outside your library (no more matches from providers)');
+  assert.ok(clampRectCalls > clampsBeforeNotice);
+
+  pop.emit('pointerdown', { target: sliderBefore });
+  sliderBefore.value = '30';
+  pop.emit('input', { target: sliderBefore });
+  api.renderRadioMixPopoverContent(eng.getSnapshot());
+  assert.equal(sliderBefore.value, '30');
+  assert.equal(pop.querySelector('[data-rmp-val]').textContent, '30%');
+  winObj.emit('pointerup', {});
+  api.renderRadioMixPopoverContent(eng.getSnapshot());
+  assert.equal(sliderBefore.value, '100');
+  assert.equal(pop.querySelector('[data-rmp-val]').textContent, '100%');
+
+  retuneSpies = [];
+  for (const nextVal of ['95', '90', '85', '80', '75']) {
+    pop.emit('keydown', { key: 'ArrowLeft', target: sliderBefore });
+    sliderBefore.value = nextVal;
+    pop.emit('input', { target: sliderBefore });
+    pop.emit('change', { target: sliderBefore });
+  }
+  assert.equal(retuneSpies.length, 0);
+  api.renderRadioMixPopoverContent(eng.getSnapshot());
+  assert.equal(sliderBefore.value, '75');
+  assert.equal(pendingTimers.size, 1);
+  const [rmpTimer] = [...pendingTimers.values()];
+  assert.equal(rmpTimer.ms, 250);
+  pendingTimers.clear();
+  rmpTimer.fn();
+  await new Promise(r => setTimeout(r, 10));
+  assert.deepEqual(retuneSpies, [75]);
+  assert.equal(innerHtmlWrites, 1);
+  assert.equal(pop.querySelector('[data-rmp-slider]'), sliderBefore);
+  assert.equal(doc.activeElement, sliderBefore);
+
+  await eng.startSongRadio({ seed: { id: 'seed-2', title: 'Second', artist: 'SB', duration: 200 } });
+  assert.equal(innerHtmlWrites, 2);
+  assert.equal(pop.dataset.sessionId, String(eng.getSnapshot().radioSession.id));
+});
+
+test('Settings Apply now guards stale async repaint and Settings discovery slider debounces keyboard steps cleanly', async () => {
+  const settingsHandlersBlock = sliceBlock(appSrc, 'let discoveryKeyTimer = null;', 'function openMobileMoreModal()');
+  const trimmedBlock = settingsHandlersBlock.replace(/\n\s*\}\s*$/, '');
+
+  const listeners = new Map();
+  const rootEl = {
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    emit(type, ev = {}) {
+      for (const fn of listeners.get(type) || []) fn(ev);
+    },
+  };
+  const pane = { innerHTML: 'initial', isConnected: true };
+  let activeTab = 'playback';
+  let hydrateCalls = 0;
+  let applyResolvers = [];
+  const setUserCalls = [];
+  const toasts = [];
+  const pendingTimers = new Map();
+  let timerSeq = 0;
+
+  const ctx = {
+    root: { OctoRadioMix: RadioMix },
+    rootEl,
+    pane,
+    SETTINGS_TABS: ['playback', 'eq', 'appearance', 'shortcuts', 'apps'],
+    OCTO_APP_URLS: App.OCTO_APP_URLS,
+    get activeTab() { return activeTab; },
+    set activeTab(v) { activeTab = v; },
+    renderTabContent: tab => `rendered:${tab}`,
+    hydrateOutputDevices: () => { hydrateCalls += 1; },
+    animatePanelIn() {},
+    pushHash() {},
+    toast: msg => toasts.push(msg),
+    announce() {},
+    openShortcutsModal() {},
+    recordUndo() {},
+    runUndo() {},
+    copyPlainText: () => Promise.resolve(),
+    prefs: {
+      setUser: patch => setUserCalls.push(patch),
+      setDevice() {},
+      getUser: () => ({ eqBands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }),
+      resetDevice: () => ({}),
+      restoreDevice() {},
+    },
+    client: { getQuality: () => ({ shortLabel: 'Original' }) },
+    engine: {
+      getSnapshot: () => ({ radioSession: { id: 1, overridePercent: 75, effectivePercent: 75 } }),
+      applyGlobalRadioDefaultNow: () => new Promise(resolve => applyResolvers.push(resolve)),
+    },
+    setTimeout: (fn, ms) => {
+      timerSeq += 1;
+      pendingTimers.set(timerSeq, { fn, ms });
+      return timerSeq;
+    },
+    clearTimeout: id => { pendingTimers.delete(id); },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(trimmedBlock, ctx);
+
+  const applyBtnTarget = { closest: sel => (sel === '[data-apply-radio-default]' ? {} : null) };
+  rootEl.emit('click', { target: applyBtnTarget });
+  activeTab = 'eq';
+  applyResolvers.shift()({ notice: 'Applied' });
+  await Promise.resolve();
+  assert.equal(pane.innerHTML, 'initial');
+  assert.equal(hydrateCalls, 0);
+  assert.equal(toasts[toasts.length - 1], 'Applied');
+
+  activeTab = 'playback';
+  rootEl.emit('click', { target: applyBtnTarget });
+  pane.isConnected = false;
+  applyResolvers.shift()({ notice: null });
+  await Promise.resolve();
+  assert.equal(pane.innerHTML, 'initial');
+  assert.equal(hydrateCalls, 0);
+
+  pane.isConnected = true;
+  rootEl.emit('click', { target: applyBtnTarget });
+  applyResolvers.shift()({ notice: null });
+  await Promise.resolve();
+  assert.equal(pane.innerHTML, 'rendered:playback');
+  assert.equal(hydrateCalls, 1);
+
+  const rangeEl = {
+    value: '50',
+    matches: sel => sel === '[data-discovery-range]',
+    closest: sel => (sel === '[data-discovery-range]' ? rangeEl : null),
+    style: { setProperty() {} },
+  };
+  for (const val of ['55', '60', '65', '70', '75']) {
+    rootEl.emit('keydown', { key: 'ArrowRight', target: rangeEl });
+    rangeEl.value = val;
+    rootEl.emit('change', { target: rangeEl });
+  }
+  assert.equal(setUserCalls.length, 0);
+  assert.equal(pendingTimers.size, 1);
+  const [settingsTimer] = [...pendingTimers.values()];
+  assert.equal(settingsTimer.ms, 250);
+  pendingTimers.clear();
+  settingsTimer.fn();
+  assert.equal(setUserCalls.length, 1);
+  assert.equal(setUserCalls[0].radioDiscoveryPercent, 75);
+
+  rootEl.emit('keydown', { key: 'ArrowLeft', target: rangeEl });
+  rootEl.emit('pointerdown', { target: rangeEl });
+  rangeEl.value = '25';
+  rootEl.emit('change', { target: rangeEl });
+  assert.equal(setUserCalls.length, 2);
+  assert.equal(setUserCalls[1].radioDiscoveryPercent, 25);
+});
+
+test('engine removeAt clears radioSession when emptying queue and retuneRadioSession(0) works without OctoRadioMix', async () => {
+  const makeAudio = () => ({
+    src: '', paused: true, volume: 1, muted: false, currentTime: 0, duration: 200, playbackRate: 1,
+    addEventListener() {}, removeEventListener() {}, removeAttribute() {}, load() {},
+    play() { this.paused = false; return Promise.resolve(); },
+    pause() { this.paused = true; },
+  });
+  const prefs = Prefs.createPrefsStore();
+  const client = {
+    isSignedIn: () => true,
+    getQuality: () => ({ key: 'original', shortLabel: 'Original', format: 'raw', maxBitRate: 0 }),
+    streamUrl: id => `/rest/stream?id=${id}`,
+    coverArtUrl: id => `/rest/getCoverArt?id=${id}`,
+    getSimilarSongs2: async () => [],
+    savePlayQueueByIndex: () => Promise.resolve(),
+    scrobble: () => Promise.resolve(),
+  };
+  const eng = Eng.createEngine({ audio: makeAudio(), audioB: makeAudio(), client, prefs });
+
+  await eng.startSongRadio({ seed: { id: 'solo-seed', title: 'Solo', artist: 'S', duration: 200 }, overridePercent: 100 });
+  assert.equal(eng.getSnapshot().queue.length, 1);
+  assert.ok(eng.getSnapshot().radioSession !== null);
+
+  eng.removeAt(0);
+  assert.equal(eng.getSnapshot().queue.length, 0);
+  assert.equal(eng.getSnapshot().radioSession, null);
+
+  await eng.startSongRadio({ seed: { id: 'zero-seed', title: 'Zero', artist: 'Z', duration: 200 } });
+  const savedMix = sandbox.window.OctoRadioMix;
+  try {
+    sandbox.window.OctoRadioMix = undefined;
+    const res = await eng.retuneRadioSession(0);
+    assert.equal(res.effectivePercent, 0);
+    assert.equal(eng.getSnapshot().radioSession.overridePercent, 0);
+  } finally {
+    sandbox.window.OctoRadioMix = savedMix;
+  }
 });

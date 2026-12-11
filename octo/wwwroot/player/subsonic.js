@@ -587,8 +587,19 @@
         call('getSongsByGenre', { genre, count, offset }, null, opts).then(e => e.songsByGenre?.song || []),
       getRandomSongs: (size = 50, opts = {}) =>
         call('getRandomSongs', { size }, null, opts).then(e => e.randomSongs?.song || []),
-      getSimilarSongs2: (id, count = 20) =>
-        call('getSimilarSongs2', { id, count, octoMix: 'client' }).then(e => e.similarSongs2?.song || []),
+      getSimilarSongs2: (id, count = 20, opts = {}) => {
+        const params = { id, count, octoMix: 'client' };
+        if (opts && opts.discoveryPercent !== undefined && opts.discoveryPercent !== null && typeof opts.discoveryPercent !== 'boolean') {
+          const raw = typeof opts.discoveryPercent === 'string' ? opts.discoveryPercent.trim() : opts.discoveryPercent;
+          const n = raw === '' ? NaN : Number(raw);
+          if (Number.isFinite(n)) {
+            const pct = Math.max(0, Math.min(100, Math.round(n)));
+            params.octoDiscovery = pct;
+            if (pct === 100) params.octoOutsideOnly = 'true';
+          }
+        }
+        return call('getSimilarSongs2', params, null, opts).then(e => e.similarSongs2?.song || []);
+      },
       getLyricsBySongId: id =>
         call('getLyricsBySongId', { id, enhanced: 'true' }).then(e => e.lyricsList?.structuredLyrics || []),
       scrobble: (id, submission = true) =>

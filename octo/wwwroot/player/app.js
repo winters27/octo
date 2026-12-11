@@ -345,6 +345,14 @@
     return code === 40 || code === 41 || code === 42 || code === 44;
   }
 
+  function hasRadioDiscoveryExtension(extensions) {
+    if (!Array.isArray(extensions)) return false;
+    return extensions.some(ext => {
+      const name = typeof ext === 'string' ? ext : ext?.name;
+      return name === 'octoRadioDiscovery' || name === 'octoRadioSources';
+    });
+  }
+
   const MAX_ACQ_ENTRIES = 500;
   const ACQ_POLL_MS = 2000;
   const ACQ_MISSING_GRACE_MS = 12000;
@@ -1133,6 +1141,7 @@
       stageArtists: new Map(),
       radioStations: new Map(),
       userProfile: null,
+      supportsRadioDiscovery: false,
       searchTimer: null,
       searchQuery: '',
       lastArtId: '',
@@ -2605,6 +2614,8 @@
     }
 
     function openModal(title, html, onMount, { wide = false, onClose = null } = {}) {
+      if (typeof setRadioMixPopoverOpen === 'function') setRadioMixPopoverOpen(false);
+      if (typeof setTrackMenuOpen === 'function') setTrackMenuOpen(false);
       if (typeof closeItemContextMenu === 'function') closeItemContextMenu();
       if (typeof manage !== 'undefined' && manage?.closePop) manage.closePop();
       const bd = $('modal-backdrop');
@@ -2781,6 +2792,8 @@
 
     function openRoute(route, opts = { updateHash: false }) {
       const r = route || { name: 'home' };
+      if (typeof setRadioMixPopoverOpen === 'function') setRadioMixPopoverOpen(false);
+      if (typeof setTrackMenuOpen === 'function') setTrackMenuOpen(false);
       if (typeof closeItemContextMenu === 'function') closeItemContextMenu();
       if (typeof ui.closeSongsFilterMenu === 'function') ui.closeSongsFilterMenu();
       if (manage && !opts?.preserveManage) manage.routeChanged(r);
@@ -3172,7 +3185,15 @@
         renderLyricsPanel();
       }
 
-      const queueSig = `${ui.queueTab}:${snap.index}:${snap.queue.length}:${snap.history?.length || 0}:${snap.queue.map(t => t.id).join(',')}`;
+      const rs = !snap.activeRadio ? snap.radioSession : null;
+      syncQueueRadioBar(snap);
+      if (!rs && $('radio-mix-popover') && !$('radio-mix-popover').hidden) {
+        setRadioMixPopoverOpen(false);
+      } else if (rs && $('radio-mix-popover') && !$('radio-mix-popover').hidden) {
+        renderRadioMixPopoverContent(snap);
+      }
+
+      const queueSig = `${ui.queueTab}:${snap.index}:${snap.queue.length}:${snap.history?.length || 0}:${rs?.id || 0}:${rs?.effectivePercent ?? ''}:${Boolean(snap.radioRetuning)}:${snap.queue.map(t => t.id).join(',')}`;
       if (queueSig !== ui.lastQueueSig) {
         ui.lastQueueSig = queueSig;
         if (isOverlayActive($('queue-drawer-backdrop'))) renderQueueList($('queue-drawer-list'), snap);
@@ -3245,6 +3266,22 @@
       });
     }
 
+    function syncQueueRadioBar(snap) {
+      const rs = snap && !snap.activeRadio ? snap.radioSession : null;
+      const bar = $('queue-radio-mix-bar');
+      const pill = $('queue-radio-mix-pill');
+      const label = $('queue-radio-mix-label');
+      if (!bar || !pill || !label) return;
+      const show = Boolean(rs && ui.queueTab === 'upnext');
+      bar.hidden = !show;
+      if (show) {
+        const mix = root.OctoRadioMix;
+        const modeText = mix ? mix.radioDiscoveryLabel(rs.effectivePercent) : `${rs.effectivePercent}%`;
+        label.textContent = `Radio mix · ${modeText} (${rs.effectivePercent}%)`;
+        pill.classList.toggle('is-retuning', Boolean(snap.radioRetuning));
+      }
+    }
+
     function renderQueueList(container, snap, forceUpNext = false) {
       const showHistory = !forceUpNext && ui.queueTab === 'history';
       if (!forceUpNext) {
@@ -3258,6 +3295,7 @@
         $('queue-drawer-sub').textContent = subText;
         const autoRadioBox = $('queue-autoradio-toggle');
         if (autoRadioBox) autoRadioBox.checked = prefs?.getUser?.().autoRadio !== false;
+        syncQueueRadioBar(snap);
       }
 
       if (showHistory) {
@@ -3282,7 +3320,19 @@
         container.innerHTML = '<div class="state-card"><h3>Queue is empty</h3><p>Start an album, playlist, or press Shuffle library.</p></div>';
         return;
       }
-      container.innerHTML = snap.queue.map((t, i) => `
+      const rs = !snap.activeRadio ? snap.radioSession : null;
+      const immBarHtml = forceUpNext && rs ? (() => {
+        const mix = root.OctoRadioMix;
+        const modeText = mix ? mix.radioDiscoveryLabel(rs.effectivePercent) : `${rs.effectivePercent}%`;
+        return `
+          <div class="imm-radio-mix-bar">
+            <button type="button" class="radio-mix-pill${snap.radioRetuning ? ' is-retuning' : ''}" id="imm-radio-mix-pill" data-open-radio-mix="imm" aria-haspopup="dialog" aria-expanded="${!$('radio-mix-popover')?.hidden}" aria-controls="radio-mix-popover" title="Tune radio discovery">
+              <svg class="ic" aria-hidden="true"><use href="#pi-radio"/></svg>
+              <span>Radio mix · ${esc(modeText)} (${rs.effectivePercent}%)</span>
+            </button>
+          </div>`;
+      })() : '';
+      container.innerHTML = immBarHtml + snap.queue.map((t, i) => `
         <div class="q-item${i === snap.index ? ' is-current' : ''}" data-q-jump="${i}" tabindex="0" role="button">
           <div class="track-thumb">${artImgTag(t.coverArt || t.albumId || t.id, 96)}</div>
           <div class="q-item-meta">
@@ -3435,7 +3485,7 @@
             <button type="button" class="icon-btn-sm" data-play-next="${idx}" aria-label="Play next" title="Play next">
               <svg class="ic"><use href="#pi-queue"/></svg>
             </button>
-            <button type="button" class="icon-btn-sm track-more-btn" data-track-menu="${idx}" aria-label="More actions" title="More actions">
+            <button type="button" class="icon-btn-sm track-more-btn" data-track-menu="${idx}" aria-haspopup="menu" aria-label="More actions" title="More actions">
               <svg class="ic"><use href="#pi-dots"/></svg>
             </button>
           </div>
@@ -5706,6 +5756,8 @@
                 <div class="detail-actions">
                   <button type="button" class="btn btn-primary" data-play-detail="0"><svg class="ic"><use href="#pi-play"/></svg>Play</button>
                   <button type="button" class="btn" data-shuffle-detail="1"><svg class="ic"><use href="#pi-shuffle"/></svg>Shuffle</button>
+                  <button type="button" class="btn" data-album-radio="${esc(album.name || album.title || 'Album')}"><svg class="ic"><use href="#pi-radio"/></svg>Start radio</button>
+                  ${ui.supportsRadioDiscovery ? `<button type="button" class="btn" data-album-discovery-radio="${esc(album.name || album.title || 'Album')}"><svg class="ic"><use href="#pi-signal"/></svg>Discovery radio</button>` : ''}
                   ${detailAddAlbumBtn}
                   ${albumManageBtns}
                   <button type="button" class="btn btn-icon-sm" data-enqueue-detail="1" aria-label="Add to queue" title="Add to queue"><svg class="ic"><use href="#pi-queue"/></svg><span class="btn-label">Add to queue</span></button>
@@ -5924,8 +5976,14 @@
         applyPageLight(doc, artist.coverArt ? client.coverArtUrl(artist.coverArt, 160) : '');
         const artistIsExternal = typeof isExternalLive === 'function' ? isExternalLive(artist) : false;
         const canManageArtist = Boolean(typeof capabilities !== 'undefined' && capabilities?.current?.()?.canManage && !artistIsExternal);
-        const artistEditAction = canManageArtist
-          ? `<div class="detail-actions"><button type="button" class="btn btn-ghost" data-edit-artist-pic="${esc(artist.id)}"><svg class="ic" aria-hidden="true"><use href="#pi-image"/></svg>Edit picture</button></div>`
+        const artistEditBtn = canManageArtist
+          ? `<button type="button" class="btn btn-ghost" data-edit-artist-pic="${esc(artist.id)}"><svg class="ic" aria-hidden="true"><use href="#pi-image"/></svg>Edit picture</button>`
+          : '';
+        const artistRadioBtns = albums.length
+          ? `<button type="button" class="btn" data-artist-radio="${esc(albums[0].id)}" data-artist-id="${esc(artist.id)}" data-artist-name="${esc(artist.name)}"><svg class="ic"><use href="#pi-radio"/></svg>Start radio</button>${ui.supportsRadioDiscovery ? `<button type="button" class="btn" data-artist-discovery-radio="${esc(albums[0].id)}" data-artist-id="${esc(artist.id)}" data-artist-name="${esc(artist.name)}"><svg class="ic"><use href="#pi-signal"/></svg>Discovery radio</button>` : ''}`
+          : '';
+        const artistEditAction = (artistRadioBtns || artistEditBtn)
+          ? `<div class="detail-actions">${artistRadioBtns}${artistEditBtn}</div>`
           : '';
         const artistHeroBg = '<div class="detail-hero-bg" aria-hidden="true"></div>';
         $('main-stage').innerHTML = `
@@ -6767,6 +6825,8 @@
 
     function openSettingsModal(initialTab = 'playback') {
       setAccountMenuOpen(false);
+      if (typeof setRadioMixPopoverOpen === 'function') setRadioMixPopoverOpen(false);
+      if (typeof setTrackMenuOpen === 'function') setTrackMenuOpen(false);
       if (isOverlayActive($('modal-backdrop'))) closeModal();
       if (!prefs) {
         openSignalPathModal();
@@ -6782,6 +6842,8 @@
         return;
       }
       setAccountMenuOpen(false);
+      if (typeof setRadioMixPopoverOpen === 'function') setRadioMixPopoverOpen(false);
+      if (typeof setTrackMenuOpen === 'function') setTrackMenuOpen(false);
       if (isOverlayActive($('modal-backdrop'))) closeModal();
       if (isOverlayActive($('immersive-view'))) setImmersiveOpen(false);
       if (isOverlayActive($('queue-drawer-backdrop'))) toggleQueueDrawer(false);
@@ -6839,10 +6901,35 @@
                 <div class="settings-row">
                   <div class="settings-label-wrap">
                     <div class="settings-label">Endless Auto-Radio</div>
-                    <div class="settings-note">Automatically queue similar library tracks when you reach the end</div>
+                    <div class="settings-note">Automatically queue similar tracks when your queue ends</div>
                   </div>
                   <label class="switch"><input type="checkbox" data-user-toggle="autoRadio"${u.autoRadio ? ' checked' : ''} /><span class="switch-track"></span></label>
                 </div>
+                ${(() => {
+                  const mix = root.OctoRadioMix;
+                  const pct = mix ? mix.clampDiscoveryPercent(u.radioDiscoveryPercent ?? 50) : 50;
+                  const ratioText = mix ? mix.discoveryRatioCopy(pct) : '';
+                  const modes = mix ? mix.RADIO_DISCOVERY_MODES : [];
+                  const conflict = mix ? mix.settingsDiscoveryConflict(pct, snap.radioSession) : null;
+                  return `
+                <div class="settings-row settings-row-stack">
+                  <div class="settings-label-wrap">
+                    <div class="settings-label">Radio discovery</div>
+                    <div class="settings-note radio-ratio-copy" data-radio-ratio-copy="1">${esc(ratioText)}</div>
+                  </div>
+                  <div class="settings-slider-row">
+                    <input type="range" class="range-bar" min="0" max="100" step="5" value="${pct}" data-discovery-range="1" style="--range-pct:${pct}%" aria-label="Radio discovery percentage" />
+                    <span class="settings-slider-val" data-val-for="radioDiscoveryPercent">${pct}%</span>
+                  </div>
+                  <div class="radio-mode-pills" role="group" aria-label="Radio discovery presets">
+                    ${modes.map(m => `<button type="button" class="radio-mode-pill${m.percent === pct ? ' active' : ''}" data-radio-mode="${m.percent}" aria-pressed="${m.percent === pct}">${esc(m.label)} ${m.percent}%</button>`).join('')}
+                  </div>
+                  <div class="radio-conflict-banner" data-radio-conflict="1"${conflict ? '' : ' hidden'}>
+                    <span data-radio-conflict-msg="1">${esc(conflict ? conflict.message : '')}</span>
+                    <button type="button" class="btn btn-ghost btn-sm" data-apply-radio-default="1">Apply now</button>
+                  </div>
+                </div>`;
+                })()}
                 <div class="settings-row">
                   <div class="settings-label-wrap">
                     <div class="settings-label">Resume queue on reload</div>
@@ -7288,6 +7375,28 @@
       const pane = rootEl?.querySelector('#settings-pane');
       if (activeTab === 'playback') hydrateOutputDevices(pane);
 
+      let discoveryKeyTimer = null;
+      let isKeyStepping = false;
+      function syncSettingsDiscoveryConflict(val) {
+        const mix = root.OctoRadioMix;
+        const conflictEl = rootEl?.querySelector('[data-radio-conflict]');
+        const msgEl = rootEl?.querySelector('[data-radio-conflict-msg]');
+        if (conflictEl && msgEl && mix) {
+          const conflict = mix.settingsDiscoveryConflict(val, engine.getSnapshot().radioSession);
+          conflictEl.hidden = !conflict;
+          msgEl.textContent = conflict ? conflict.message : '';
+        }
+      }
+      function commitDiscoveryDefault(pct) {
+        clearTimeout(discoveryKeyTimer);
+        discoveryKeyTimer = null;
+        isKeyStepping = false;
+        const mix = root.OctoRadioMix;
+        const clamped = mix ? mix.snapDiscoveryPercent(pct) : Number(pct);
+        prefs.setUser({ radioDiscoveryPercent: clamped });
+        syncSettingsDiscoveryConflict(clamped);
+      }
+
       rootEl?.addEventListener('click', ev => {
         const tabBtn = ev.target.closest('[data-settings-tab]');
         if (tabBtn) {
@@ -7334,6 +7443,24 @@
           pane.innerHTML = renderTabContent('eq');
           return;
         }
+        const modeBtn = ev.target.closest('[data-radio-mode]');
+        if (modeBtn) {
+          const pct = Number(modeBtn.dataset.radioMode);
+          commitDiscoveryDefault(pct);
+          pane.innerHTML = renderTabContent('playback');
+          hydrateOutputDevices(pane);
+          return;
+        }
+        if (ev.target.closest('[data-apply-radio-default]')) {
+          engine.applyGlobalRadioDefaultNow().then(res => {
+            if (res?.notice) toast(res.notice);
+            if (activeTab === 'playback' && pane && pane.isConnected) {
+              pane.innerHTML = renderTabContent('playback');
+              hydrateOutputDevices(pane);
+            }
+          });
+          return;
+        }
         if (ev.target.closest('[data-reset-balance]')) {
           prefs.setUser({ balance: 0 });
           pane.innerHTML = renderTabContent('eq');
@@ -7374,6 +7501,10 @@
           }
         } else if (el.matches('[data-user-select]')) {
           prefs.setUser({ [el.dataset.userSelect]: el.value });
+        } else if (el.matches('[data-discovery-range]')) {
+          if (isKeyStepping) return;
+          const pct = root.OctoRadioMix ? root.OctoRadioMix.snapDiscoveryPercent(el.value) : Number(el.value);
+          commitDiscoveryDefault(pct);
         } else if (el.matches('[data-device-toggle]')) {
           prefs.setDevice({ [el.dataset.deviceToggle]: el.checked });
         } else if (el.matches('[data-device-select]')) {
@@ -7387,6 +7518,22 @@
 
       rootEl?.addEventListener('input', ev => {
         const el = ev.target;
+        if (el.matches('[data-discovery-range]')) {
+          const mix = root.OctoRadioMix;
+          const val = mix ? mix.snapDiscoveryPercent(el.value) : Number(el.value);
+          el.style.setProperty('--range-pct', `${val}%`);
+          const out = rootEl.querySelector('[data-val-for="radioDiscoveryPercent"]');
+          if (out) out.textContent = `${val}%`;
+          const ratioEl = rootEl.querySelector('[data-radio-ratio-copy]');
+          if (ratioEl && mix) ratioEl.textContent = mix.discoveryRatioCopy(val);
+          rootEl.querySelectorAll('[data-radio-mode]').forEach(b => {
+            const active = Number(b.dataset.radioMode) === val;
+            b.classList.toggle('active', active);
+            b.setAttribute('aria-pressed', String(active));
+          });
+          syncSettingsDiscoveryConflict(val);
+          return;
+        }
         if (el.matches('[data-user-range]')) {
           const key = el.dataset.userRange;
           const val = Number(el.value);
@@ -7417,6 +7564,28 @@
           if (eqToggle) eqToggle.checked = true;
           rootEl.querySelectorAll('[data-eq-preset]').forEach(b => b.classList.remove('active'));
         }
+      });
+
+      rootEl?.addEventListener('pointerdown', ev => {
+        if (!ev.target.closest?.('[data-discovery-range]')) return;
+        clearTimeout(discoveryKeyTimer);
+        discoveryKeyTimer = null;
+        isKeyStepping = false;
+      });
+
+      rootEl?.addEventListener('keydown', ev => {
+        const el = ev.target;
+        if (!el.matches?.('[data-discovery-range]')) return;
+        if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+        if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'].includes(ev.key)) return;
+        isKeyStepping = true;
+        clearTimeout(discoveryKeyTimer);
+        discoveryKeyTimer = setTimeout(() => {
+          discoveryKeyTimer = null;
+          isKeyStepping = false;
+          const pct = root.OctoRadioMix ? root.OctoRadioMix.snapDiscoveryPercent(el.value) : Number(el.value);
+          commitDiscoveryDefault(pct);
+        }, 250);
       });
     }
 
@@ -7576,6 +7745,8 @@
     }
 
     function signOutUser() {
+      if (typeof setRadioMixPopoverOpen === 'function') setRadioMixPopoverOpen(false);
+      if (typeof setTrackMenuOpen === 'function') setTrackMenuOpen(false);
       if (typeof closeItemContextMenu === 'function') closeItemContextMenu();
       if (typeof stopInitialLibraryScanWatch === 'function') stopInitialLibraryScanWatch();
       if (typeof ui.closeSongsFilterMenu === 'function') ui.closeSongsFilterMenu();
@@ -7586,6 +7757,7 @@
       manage = null;
       if (capabilities) capabilities.reset();
       ui.userProfile = null;
+      ui.supportsRadioDiscovery = false;
       ui.profilePromise = null;
       ui.playlists = [];
       ui.activePlaylistId = '';
@@ -7632,6 +7804,8 @@
     }
 
     function showAuthScreen(errorMsg = '') {
+      if (typeof setRadioMixPopoverOpen === 'function') setRadioMixPopoverOpen(false);
+      if (typeof setTrackMenuOpen === 'function') setTrackMenuOpen(false);
       if (typeof closeCommandPalette === 'function') closeCommandPalette({ restoreFocus: false });
       $('app-shell').hidden = true;
       $('player-dock').hidden = true;
@@ -7671,10 +7845,16 @@
     async function hydrateUserProfile() {
       const username = client.getSession()?.username || '';
       if (username && prefs) prefs.setActiveUser(username);
-      if (typeof client.getUser !== 'function' || !username) return null;
-      const prof = await client.getUser(username, { timeoutMs: 10000 }).catch(() => null);
-      // A sign-out or another sign-in while this was on its way drops the answer
-      if (!prof || (client.getSession()?.username || '') !== username) return null;
+      const extPromise = typeof client.getOpenSubsonicExtensions === 'function'
+        ? client.getOpenSubsonicExtensions({ timeoutMs: 10000 }).catch(() => null)
+        : Promise.resolve(null);
+      const userPromise = (typeof client.getUser === 'function' && username)
+        ? client.getUser(username, { timeoutMs: 10000 }).catch(() => null)
+        : Promise.resolve(null);
+      const [exts, prof] = await Promise.all([extPromise, userPromise]);
+      if ((client.getSession()?.username || '') !== username) return null;
+      ui.supportsRadioDiscovery = typeof hasRadioDiscoveryExtension === 'function' ? hasRadioDiscoveryExtension(exts) : false;
+      if (!prof) return null;
       ui.userProfile = prof;
       const adminLink = $('sidebar-admin-link');
       if (adminLink) adminLink.hidden = prof.adminRole === false;
@@ -7796,6 +7976,8 @@
       $('sidebar-account')?.setAttribute('aria-expanded', String(open && trigger === $('sidebar-account')));
       $('btn-mobile-account')?.setAttribute('aria-expanded', String(open && trigger === $('btn-mobile-account')));
       if (open) {
+        if (typeof setRadioMixPopoverOpen === 'function') setRadioMixPopoverOpen(false);
+        if (typeof setTrackMenuOpen === 'function') setTrackMenuOpen(false);
         if (typeof closeItemContextMenu === 'function') closeItemContextMenu();
         const nameEl = $('account-menu-name');
         if (nameEl) nameEl.textContent = $('sidebar-user')?.textContent || 'Listener';
@@ -7893,6 +8075,15 @@
       if (menu && isOverlayActive(menu) && !menu.contains(ev.target)) setAccountMenuOpen(false);
       const ctxMenu = $('item-context-menu');
       if (ctxMenu && isOverlayActive(ctxMenu) && !ctxMenu.contains(ev.target)) closeItemContextMenu();
+      const pop = $('radio-mix-popover');
+      const liveTrigger = getRadioMixTrigger();
+      if (pop && !pop.hidden && !pop.contains(ev.target) && ev.target !== liveTrigger && !liveTrigger?.contains?.(ev.target)) {
+        setRadioMixPopoverOpen(false);
+      }
+      const tm = $('track-action-menu');
+      if (tm && !tm.hidden && !tm.contains(ev.target) && ev.target !== trackMenuTriggerEl && !trackMenuTriggerEl?.contains?.(ev.target)) {
+        setTrackMenuOpen(false);
+      }
     });
     doc.addEventListener('contextmenu', ev => {
       if (!ev.defaultPrevented && isItemContextMenuOpen()) closeItemContextMenu();
@@ -7920,6 +8111,8 @@
     function openItemContextMenu(opts) {
       const menu = $('item-context-menu');
       if (!menu || !opts) return;
+      if (typeof setRadioMixPopoverOpen === 'function') setRadioMixPopoverOpen(false);
+      if (typeof setTrackMenuOpen === 'function') setTrackMenuOpen(false);
       if (typeof setAccountMenuOpen === 'function' && isOverlayActive($('account-menu'))) {
         setAccountMenuOpen(false);
       }
@@ -8033,6 +8226,41 @@
           else if (kind === 'song') playTracksWithUndo(items, 0);
           else playManagedItems(kind, items);
         });
+        if (!isMulti && typeof startQuickRadio === 'function') {
+          const runEntityRadio = async isDiscovery => {
+            if (kind === 'song') {
+              startQuickRadio(item, `${item.title || 'Song'} radio`, isDiscovery);
+            } else if (kind === 'album' && item?.id) {
+              try {
+                const alb = await client.getAlbum(item.id);
+                const seed = (alb?.song || [])[0];
+                if (seed) startQuickRadio(seed, `${item.name || item.title || 'Album'} radio`, isDiscovery);
+                else toast('No songs found to start radio.', 'error');
+              } catch (err) {
+                toast(err.message || 'Could not start album radio.', 'error');
+              }
+            } else if (kind === 'artist' && item?.id) {
+              try {
+                const art = await client.getArtist(item.id);
+                const firstAlbumId = (art?.album || [])[0]?.id || '';
+                if (!firstAlbumId) {
+                  toast('No songs found to start radio.', 'error');
+                  return;
+                }
+                const alb = await client.getAlbum(firstAlbumId);
+                const seed = (alb?.song || [])[0];
+                if (seed) startQuickRadio(seed, `${item.name || 'Artist'} radio`, isDiscovery, String(item.id));
+                else toast('No songs found to start radio.', 'error');
+              } catch (err) {
+                toast(err.message || 'Could not start artist radio.', 'error');
+              }
+            }
+          };
+          addItem('start-radio', 'Start radio', 'pi-radio', () => { runEntityRadio(false); });
+          if (ui?.supportsRadioDiscovery) {
+            addItem('discovery-radio', 'Discovery radio', 'pi-signal', () => { runEntityRadio(true); });
+          }
+        }
         addItem('play-next', 'Play next', 'pi-queue', () => {
           if (typeof opts.onPlayNext === 'function') opts.onPlayNext();
           else playNextItems(kind, items);
@@ -8185,6 +8413,323 @@
       else if (ev.key === 'ArrowUp') next = (at - 1 + items.length) % items.length;
       else if (ev.key === 'End') next = items.length - 1;
       items[next]?.focus();
+    });
+
+    function startQuickRadio(seed, sourceName, isDiscovery = false, similarSeedId = '') {
+      if (!seed || !seed.id) return Promise.resolve(null);
+      const mix = root.OctoRadioMix;
+      const override = isDiscovery && mix
+        ? mix.discoveryQuickStartPercent(prefs?.getUser?.().radioDiscoveryPercent ?? 50)
+        : null;
+      return engine.startSongRadio({
+        seed,
+        similarSeedId,
+        sourceName: sourceName || `${seed.title || 'Song'} radio`,
+        overridePercent: override,
+      }).then(res => {
+        if (res?.notice) toast(res.notice);
+        return res;
+      });
+    }
+
+    let radioMixTriggerEl = null;
+    let radioMixTriggerSource = '';
+    let rmpDragging = false;
+    let rmpKeyStepping = false;
+    let rmpKeyTimer = null;
+    let trackMenuTriggerEl = null;
+    let trackMenuSongIdx = -1;
+    const RMP_STEP_KEYS = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'];
+
+    function getRadioMixTrigger() {
+      return (radioMixTriggerSource === 'imm' ? $('imm-radio-mix-pill') : $('queue-radio-mix-pill')) || radioMixTriggerEl;
+    }
+
+    function clampPopoverToViewport(el, trigger, widthPx) {
+      if (!el || !trigger) return;
+      const rect = trigger.getBoundingClientRect();
+      const popW = Math.min(widthPx, Math.max(220, window.innerWidth - 24));
+      el.style.width = `${popW}px`;
+      const left = Math.max(12, Math.min(window.innerWidth - popW - 12, Math.round(rect.right - popW)));
+      const estH = el.offsetHeight || 220;
+      const belowTop = Math.round(rect.bottom + 8);
+      const top = belowTop + estH <= window.innerHeight - 12
+        ? belowTop
+        : Math.max(12, Math.round(rect.top - estH - 8));
+      el.style.left = `${left}px`;
+      el.style.top = `${top}px`;
+    }
+
+    function buildRadioMixPopoverShell(pop, mix, rs, pct, differs) {
+      pop.dataset.sessionId = String(rs.id);
+      pop.innerHTML = `
+        <div class="radio-mix-head">
+          <div>
+            <div class="radio-mix-title" data-rmp-title="1">${esc(rs.sourceName || 'Radio mix')}</div>
+            <div class="radio-mix-sub">This radio: <strong data-rmp-val="1">${pct}%</strong></div>
+          </div>
+          <button type="button" class="icon-btn-sm" data-rmp-close="1" aria-label="Close">
+            <svg class="ic"><use href="#pi-close"/></svg>
+          </button>
+        </div>
+        <div class="settings-slider-row">
+          <input type="range" class="range-bar" min="0" max="100" step="5" value="${pct}" data-rmp-slider="1" style="--range-pct:${pct}%" aria-label="This radio discovery percentage" />
+        </div>
+        <div class="radio-mode-pills" role="group" aria-label="Radio discovery presets">
+          ${mix.RADIO_DISCOVERY_MODES.map(m => `<button type="button" class="radio-mode-pill${m.percent === pct ? ' active' : ''}" data-rmp-mode="${m.percent}" aria-pressed="${m.percent === pct}">${esc(m.label)} ${m.percent}%</button>`).join('')}
+        </div>
+        <div class="radio-ratio-copy" data-rmp-ratio="1">${esc(mix.discoveryRatioCopy(pct))}</div>
+        <div class="radio-shortfall-notice" role="status" data-rmp-notice="1"${rs.notice ? '' : ' hidden'}>${rs.notice ? esc(rs.notice) : ''}</div>
+        <button type="button" class="btn btn-sm radio-save-default-btn" data-rmp-save-default="1"${differs ? '' : ' hidden'}>Save as default (${pct}%)</button>`;
+    }
+
+    function renderRadioMixPopoverContent(snap) {
+      const pop = $('radio-mix-popover');
+      const mix = root.OctoRadioMix;
+      const rs = snap && !snap.activeRadio ? snap.radioSession : null;
+      if (!pop || !mix || !rs) return;
+      const defPct = prefs?.getUser?.().radioDiscoveryPercent ?? 50;
+      const pct = rs.effectivePercent ?? defPct;
+      const differs = pct !== defPct;
+      const sessionKey = String(rs.id);
+      const hasShell = Boolean(pop.querySelector('[data-rmp-slider]'));
+      if (!hasShell || pop.dataset.sessionId !== sessionKey) {
+        clearTimeout(rmpKeyTimer);
+        rmpKeyTimer = null;
+        rmpKeyStepping = false;
+        rmpDragging = false;
+        buildRadioMixPopoverShell(pop, mix, rs, pct, differs);
+        if (!pop.hidden) clampPopoverToViewport(pop, getRadioMixTrigger(), 320);
+        return;
+      }
+
+      const titleEl = pop.querySelector('[data-rmp-title]');
+      if (titleEl) titleEl.textContent = rs.sourceName || 'Radio mix';
+
+      if (!rmpDragging && !rmpKeyStepping) {
+        const slider = pop.querySelector('[data-rmp-slider]');
+        if (slider) {
+          slider.value = String(pct);
+          slider.style.setProperty('--range-pct', `${pct}%`);
+        }
+        const valEl = pop.querySelector('[data-rmp-val]');
+        if (valEl) valEl.textContent = `${pct}%`;
+        const ratioEl = pop.querySelector('[data-rmp-ratio]');
+        if (ratioEl) ratioEl.textContent = mix.discoveryRatioCopy(pct);
+        pop.querySelectorAll('[data-rmp-mode]').forEach(b => {
+          const active = Number(b.dataset.rmpMode) === pct;
+          b.classList.toggle('active', active);
+          b.setAttribute('aria-pressed', String(active));
+        });
+      }
+
+      let layoutChanged = false;
+      const noticeEl = pop.querySelector('[data-rmp-notice]');
+      if (noticeEl) {
+        const nextNoticeHidden = !rs.notice;
+        const nextNoticeText = rs.notice ? String(rs.notice) : '';
+        if (noticeEl.hidden !== nextNoticeHidden || noticeEl.textContent !== nextNoticeText) {
+          layoutChanged = true;
+        }
+        noticeEl.hidden = nextNoticeHidden;
+        noticeEl.textContent = nextNoticeText;
+      }
+      const saveBtn = pop.querySelector('[data-rmp-save-default]');
+      if (saveBtn) {
+        const nextSaveHidden = !differs;
+        if (saveBtn.hidden !== nextSaveHidden) layoutChanged = true;
+        saveBtn.hidden = nextSaveHidden;
+        saveBtn.textContent = `Save as default (${pct}%)`;
+      }
+      if (layoutChanged && !pop.hidden) {
+        clampPopoverToViewport(pop, getRadioMixTrigger(), 320);
+      }
+    }
+
+    function setRadioMixPopoverOpen(open, trigger = null, source = '') {
+      const pop = $('radio-mix-popover');
+      if (!pop) return;
+      if (open) {
+        const snap = engine.getSnapshot();
+        if (!snap.radioSession || snap.activeRadio) return;
+        setTrackMenuOpen(false);
+        if (typeof closeItemContextMenu === 'function') closeItemContextMenu();
+        if (typeof setAccountMenuOpen === 'function' && isOverlayActive($('account-menu'))) setAccountMenuOpen(false);
+        if (typeof manage !== 'undefined' && manage?.closePop) manage.closePop();
+        if (source) radioMixTriggerSource = source;
+        radioMixTriggerEl = trigger || getRadioMixTrigger();
+        const liveTrigger = getRadioMixTrigger();
+        renderRadioMixPopoverContent(snap);
+        pop.hidden = false;
+        clampPopoverToViewport(pop, liveTrigger, 320);
+        if (liveTrigger) liveTrigger.setAttribute('aria-expanded', 'true');
+        pop.querySelector('[data-rmp-slider]')?.focus();
+      } else {
+        clearTimeout(rmpKeyTimer);
+        rmpKeyTimer = null;
+        rmpKeyStepping = false;
+        rmpDragging = false;
+        const liveTrigger = getRadioMixTrigger();
+        pop.hidden = true;
+        if (liveTrigger) liveTrigger.setAttribute('aria-expanded', 'false');
+        radioMixTriggerSource = '';
+      }
+    }
+
+    function setTrackMenuOpen(open, trigger = null, songIdx = -1) {
+      const menu = $('track-action-menu');
+      if (!menu) return;
+      if (open && songIdx >= 0 && ui.detailSongs[songIdx]) {
+        setRadioMixPopoverOpen(false);
+        if (typeof closeItemContextMenu === 'function') closeItemContextMenu();
+        trackMenuTriggerEl = trigger;
+        trackMenuSongIdx = songIdx;
+        menu.innerHTML = `
+          <button type="button" class="menu-item" role="menuitem" data-tm-action="radio">
+            <svg class="ic" aria-hidden="true"><use href="#pi-radio"/></svg><span>Start radio</span>
+          </button>
+          ${ui.supportsRadioDiscovery ? `
+          <button type="button" class="menu-item" role="menuitem" data-tm-action="discoveryRadio">
+            <svg class="ic" aria-hidden="true"><use href="#pi-signal"/></svg><span>Discovery radio</span>
+          </button>` : ''}
+          <div class="menu-sep" role="separator"></div>
+          <button type="button" class="menu-item" role="menuitem" data-tm-action="playNext">
+            <svg class="ic" aria-hidden="true"><use href="#pi-queue"/></svg><span>Play next</span>
+          </button>
+          <button type="button" class="menu-item" role="menuitem" data-tm-action="enqueue">
+            <svg class="ic" aria-hidden="true"><use href="#pi-plus"/></svg><span>Add to queue</span>
+          </button>
+          <button type="button" class="menu-item" role="menuitem" data-tm-action="playlist">
+            <svg class="ic" aria-hidden="true"><use href="#pi-playlist"/></svg><span>Add to playlist</span>
+          </button>`;
+        menu.hidden = false;
+        clampPopoverToViewport(menu, trigger, 232);
+        menu.querySelector('.menu-item')?.focus();
+      } else {
+        menu.hidden = true;
+        trackMenuSongIdx = -1;
+      }
+    }
+
+    $('queue-radio-mix-pill')?.addEventListener('click', ev => {
+      ev.stopPropagation();
+      const pop = $('radio-mix-popover');
+      const opening = pop.hidden || radioMixTriggerSource !== 'queue';
+      setRadioMixPopoverOpen(opening, ev.currentTarget, 'queue');
+    });
+
+    $('imm-queue-panel')?.addEventListener('click', ev => {
+      const pill = ev.target.closest('[data-open-radio-mix="imm"]');
+      if (!pill) return;
+      ev.stopPropagation();
+      const pop = $('radio-mix-popover');
+      const opening = pop.hidden || radioMixTriggerSource !== 'imm';
+      setRadioMixPopoverOpen(opening, pill, 'imm');
+    });
+
+    $('radio-mix-popover')?.addEventListener('click', ev => {
+      ev.stopPropagation();
+      if (ev.target.closest('[data-rmp-close]')) {
+        const liveTrigger = getRadioMixTrigger();
+        setRadioMixPopoverOpen(false);
+        liveTrigger?.focus();
+        return;
+      }
+      const modeBtn = ev.target.closest('[data-rmp-mode]');
+      if (modeBtn) {
+        clearTimeout(rmpKeyTimer);
+        rmpKeyTimer = null;
+        rmpKeyStepping = false;
+        rmpDragging = false;
+        const pct = Number(modeBtn.dataset.rmpMode);
+        engine.retuneRadioSession(pct).then(res => { if (res?.notice) toast(res.notice); });
+        return;
+      }
+      if (ev.target.closest('[data-rmp-save-default]')) {
+        const saved = engine.saveRadioSessionAsDefault();
+        if (saved !== null) {
+          toast(`Saved ${saved}% as default radio discovery.`);
+          $('radio-mix-popover')?.querySelector('[data-rmp-slider]')?.focus();
+        }
+      }
+    });
+
+    $('radio-mix-popover')?.addEventListener('pointerdown', ev => {
+      if (!ev.target.closest('[data-rmp-slider]')) return;
+      rmpDragging = true;
+      if (rmpKeyStepping || rmpKeyTimer) {
+        clearTimeout(rmpKeyTimer);
+        rmpKeyTimer = null;
+        rmpKeyStepping = false;
+      }
+    });
+
+    const clearRmpDrag = () => { rmpDragging = false; };
+    window.addEventListener('pointerup', clearRmpDrag);
+    window.addEventListener('pointercancel', clearRmpDrag);
+
+    $('radio-mix-popover')?.addEventListener('keydown', ev => {
+      const slider = ev.target.closest('[data-rmp-slider]');
+      if (!slider || !root.OctoRadioMix) return;
+      if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+      if (!RMP_STEP_KEYS.includes(ev.key)) return;
+      rmpKeyStepping = true;
+      clearTimeout(rmpKeyTimer);
+      rmpKeyTimer = setTimeout(() => {
+        rmpKeyTimer = null;
+        rmpKeyStepping = false;
+        const pop = $('radio-mix-popover');
+        if (!pop || pop.hidden) return;
+        const pct = root.OctoRadioMix.snapDiscoveryPercent(slider.value);
+        engine.retuneRadioSession(pct).then(res => { if (res?.notice) toast(res.notice); });
+      }, 250);
+    });
+
+    $('radio-mix-popover')?.addEventListener('input', ev => {
+      const slider = ev.target.closest('[data-rmp-slider]');
+      if (!slider || !root.OctoRadioMix) return;
+      const pct = root.OctoRadioMix.snapDiscoveryPercent(slider.value);
+      slider.style.setProperty('--range-pct', `${pct}%`);
+      const pop = $('radio-mix-popover');
+      const valEl = pop.querySelector('[data-rmp-val]');
+      if (valEl) valEl.textContent = `${pct}%`;
+      const ratioEl = pop.querySelector('[data-rmp-ratio]');
+      if (ratioEl) ratioEl.textContent = root.OctoRadioMix.discoveryRatioCopy(pct);
+      pop.querySelectorAll('[data-rmp-mode]').forEach(b => {
+        const active = Number(b.dataset.rmpMode) === pct;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-pressed', String(active));
+      });
+    });
+
+    $('radio-mix-popover')?.addEventListener('change', ev => {
+      const slider = ev.target.closest('[data-rmp-slider]');
+      if (!slider || !root.OctoRadioMix) return;
+      if (rmpKeyStepping) return;
+      rmpDragging = false;
+      const pct = root.OctoRadioMix.snapDiscoveryPercent(slider.value);
+      engine.retuneRadioSession(pct).then(res => { if (res?.notice) toast(res.notice); });
+    });
+
+    $('track-action-menu')?.addEventListener('click', ev => {
+      ev.stopPropagation();
+      const item = ev.target.closest('[data-tm-action]');
+      if (!item) return;
+      const song = ui.detailSongs[trackMenuSongIdx];
+      const action = item.dataset.tmAction;
+      setTrackMenuOpen(false);
+      if (!song) return;
+      if (action === 'radio' || action === 'discoveryRadio') {
+        startQuickRadio(song, `${song.title} radio`, action === 'discoveryRadio');
+      } else if (action === 'playNext') {
+        engine.playNext(song);
+        toast(`Playing "${song.title}" next.`, 'info', { track: song });
+      } else if (action === 'enqueue') {
+        engine.enqueue([song]);
+        toast(`Added "${song.title}" to queue.`, 'info', { track: song });
+      } else if (action === 'playlist') {
+        openAddToPlaylistModal(song.id);
+      }
     });
 
     const SIDEBAR_RAIL_KEY = 'octo_player_sidebar_rail';
@@ -8417,6 +8962,8 @@
     function openCommandPalette() {
       const bd = $('command-palette');
       if (!bd || !canOpenCommandPalette()) return;
+      if (typeof setRadioMixPopoverOpen === 'function') setRadioMixPopoverOpen(false);
+      if (typeof setTrackMenuOpen === 'function') setTrackMenuOpen(false);
       if (typeof closeItemContextMenu === 'function') closeItemContextMenu();
       if (typeof ui.closeSongsFilterMenu === 'function') ui.closeSongsFilterMenu();
       if (isOverlayActive($('account-menu'))) setAccountMenuOpen(false);
@@ -8600,6 +9147,8 @@
     window.addEventListener('resize', () => {
       if (isOverlayActive($('account-menu'))) setAccountMenuOpen(false);
       if (isItemContextMenuOpen()) closeItemContextMenu();
+      if ($('radio-mix-popover') && !$('radio-mix-popover').hidden) clampPopoverToViewport($('radio-mix-popover'), getRadioMixTrigger(), 320);
+      if ($('track-action-menu') && !$('track-action-menu').hidden) setTrackMenuOpen(false);
       syncResponsiveSidebarRail();
       syncNavThumb(true);
       syncImmTabThumb(true);
@@ -8617,6 +9166,7 @@
     const syncScrolled = () => {
       doc.body.classList.toggle('is-scrolled', window.scrollY > 4);
       if (isItemContextMenuOpen()) closeItemContextMenu();
+      if ($('track-action-menu') && !$('track-action-menu').hidden) setTrackMenuOpen(false);
     };
     window.addEventListener('scroll', syncScrolled, { passive: true });
     syncScrolled();
@@ -8871,6 +9421,34 @@
         toast(`Added ${slice.length} tracks to queue.`);
         return;
       }
+      const albumRadioBtn = ev.target.closest('[data-album-radio], [data-album-discovery-radio]');
+      if (albumRadioBtn && ui.detailSongs.length) {
+        const isDiscovery = albumRadioBtn.hasAttribute('data-album-discovery-radio');
+        const label = albumRadioBtn.dataset.albumDiscoveryRadio || albumRadioBtn.dataset.albumRadio || 'Album';
+        startQuickRadio(ui.detailSongs[0], `${label} radio`, isDiscovery);
+        return;
+      }
+      const artistRadioBtn = ev.target.closest('[data-artist-radio], [data-artist-discovery-radio]');
+      if (artistRadioBtn) {
+        const isDiscovery = artistRadioBtn.hasAttribute('data-artist-discovery-radio');
+        const firstAlbumId = artistRadioBtn.dataset.artistDiscoveryRadio || artistRadioBtn.dataset.artistRadio || '';
+        const artistId = artistRadioBtn.dataset.artistId || '';
+        const artistName = artistRadioBtn.dataset.artistName || 'Artist';
+        if (firstAlbumId) {
+          try {
+            const alb = await client.getAlbum(firstAlbumId);
+            const seed = (alb?.song || [])[0];
+            if (seed) {
+              startQuickRadio(seed, `${artistName} radio`, isDiscovery, artistId);
+            } else {
+              toast('No songs found to start radio.', 'error');
+            }
+          } catch (err) {
+            toast(err.message || 'Could not start artist radio.', 'error');
+          }
+        }
+        return;
+      }
       const shareDetail = ev.target.closest('[data-share-detail]');
       if (shareDetail && ui.detailSongs.length) {
         openShareModal(ui.detailSongs.map(s => s.id), shareDetail.dataset.shareDetail);
@@ -9103,12 +9681,14 @@
       if (open && typeof closeItemContextMenu === 'function') closeItemContextMenu();
       if (open && typeof manage !== 'undefined' && manage?.closePop) manage.closePop();
       if (open) {
+        if (typeof setTrackMenuOpen === 'function') setTrackMenuOpen(false);
         openOverlay(bd);
         doc.body.classList.add('queue-open');
         syncOverlayScrollLock();
         renderQueueList($('queue-drawer-list'), engine.getSnapshot());
         window.requestAnimationFrame?.(() => syncQueueTabThumb(true));
       } else {
+        if (typeof setRadioMixPopoverOpen === 'function') setRadioMixPopoverOpen(false);
         doc.body.classList.remove('queue-open');
         closeOverlay(bd, 230, syncOverlayScrollLock);
         syncOverlayScrollLock();
@@ -9129,6 +9709,9 @@
     doc.querySelectorAll('.queue-tab').forEach(tabBtn => {
       tabBtn.addEventListener('click', () => {
         ui.queueTab = tabBtn.dataset.queueTab || 'upnext';
+        if (ui.queueTab !== 'upnext' && typeof setRadioMixPopoverOpen === 'function') {
+          setRadioMixPopoverOpen(false);
+        }
         doc.querySelectorAll('.queue-tab').forEach(b => {
           const active = b === tabBtn;
           b.classList.toggle('active', active);
@@ -9139,7 +9722,12 @@
       });
     });
     $('queue-drawer-backdrop')?.addEventListener('click', ev => {
-      if (ev.target === $('queue-drawer-backdrop')) toggleQueueDrawer(false);
+      if (ev.target !== $('queue-drawer-backdrop')) return;
+      if ($('radio-mix-popover') && !$('radio-mix-popover').hidden) {
+        setRadioMixPopoverOpen(false);
+        return;
+      }
+      toggleQueueDrawer(false);
     });
 
     function bindQueueListClicks(el) {
@@ -9213,6 +9801,9 @@
       const queuePanel = $('imm-queue-panel');
       lyricsPanel.hidden = ui.immPanelHidden || ui.immTab !== 'lyrics';
       queuePanel.hidden = ui.immPanelHidden || ui.immTab !== 'queue';
+      if ((ui.immPanelHidden || ui.immTab !== 'queue') && typeof setRadioMixPopoverOpen === 'function') {
+        setRadioMixPopoverOpen(false);
+      }
       if (!ui.immPanelHidden && ui.immTab === 'queue') renderQueueList(queuePanel, engine.getSnapshot(), true);
       if (!ui.immPanelHidden) {
         const activePanel = ui.immTab === 'queue' ? queuePanel : lyricsPanel;
@@ -9224,6 +9815,8 @@
       const view = $('immersive-view');
       const wasOpen = isOverlayActive(view);
       if (open) {
+        if (typeof setRadioMixPopoverOpen === 'function') setRadioMixPopoverOpen(false);
+        if (typeof setTrackMenuOpen === 'function') setTrackMenuOpen(false);
         if (typeof closeItemContextMenu === 'function') closeItemContextMenu();
         if (typeof manage !== 'undefined' && manage?.closePop) manage.closePop();
         if (!wasOpen) ui.immReturnFocus = doc.activeElement;
@@ -9238,6 +9831,7 @@
         });
         if (!wasOpen) $('imm-close')?.focus();
       } else {
+        if (typeof setRadioMixPopoverOpen === 'function') setRadioMixPopoverOpen(false);
         closeOverlay(view, 230, syncOverlayScrollLock);
         syncOverlayScrollLock();
         if (wasOpen && ui.immReturnFocus && typeof ui.immReturnFocus.focus === 'function') {
@@ -9364,6 +9958,20 @@
         if (isCommandPaletteOpen()) {
           ev.preventDefault();
           closeCommandPalette({ restoreFocus: true });
+          return;
+        }
+        if ($('radio-mix-popover') && !$('radio-mix-popover').hidden && typeof setRadioMixPopoverOpen === 'function') {
+          ev.preventDefault();
+          const liveTrigger = typeof getRadioMixTrigger === 'function' ? getRadioMixTrigger() : null;
+          setRadioMixPopoverOpen(false);
+          liveTrigger?.focus?.();
+          return;
+        }
+        if ($('track-action-menu') && !$('track-action-menu').hidden && typeof setTrackMenuOpen === 'function') {
+          ev.preventDefault();
+          const prevTrackTrigger = typeof trackMenuTriggerEl !== 'undefined' ? trackMenuTriggerEl : null;
+          setTrackMenuOpen(false);
+          prevTrackTrigger?.focus?.();
           return;
         }
         if (typeof ui.closeSongsFilterMenu === 'function') {
@@ -9526,6 +10134,7 @@
     formatCodecBadge,
     initials,
     isSubsonicAuthError,
+    hasRadioDiscoveryExtension,
     isExternalItem,
     mapAcquisitionRow,
     phaseLabel,

@@ -26,6 +26,7 @@
     version: 1,
     defaultTrackClick: 'playQueue', // 'playQueue' | 'playKeep' | 'playNext' | 'enqueue'
     autoRadio: true,
+    radioDiscoveryPercent: 50,
     resumeOnReload: true,
     gapless: true,
     crossfadeSec: 0, // 0..12
@@ -46,6 +47,8 @@
   });
 
   function clamp(num, min, max, fallback) {
+    if (num === null || num === undefined || typeof num === 'boolean') return fallback;
+    if (typeof num === 'string' && num.trim() === '') return fallback;
     const n = Number(num);
     if (!Number.isFinite(n)) return fallback;
     return Math.max(min, Math.min(max, n));
@@ -87,6 +90,7 @@
       version: 1,
       defaultTrackClick,
       autoRadio: src.autoRadio !== undefined ? Boolean(src.autoRadio) : DEFAULT_USER.autoRadio,
+      radioDiscoveryPercent: Math.round(clamp(src.radioDiscoveryPercent, 0, 100, DEFAULT_USER.radioDiscoveryPercent)),
       resumeOnReload: src.resumeOnReload !== undefined ? Boolean(src.resumeOnReload) : DEFAULT_USER.resumeOnReload,
       gapless: src.gapless !== undefined ? Boolean(src.gapless) : DEFAULT_USER.gapless,
       crossfadeSec: Math.round(clamp(src.crossfadeSec, 0, 12, DEFAULT_USER.crossfadeSec)),

@@ -373,6 +373,8 @@
     </button>
   </div>
   <div class="menu item-context-menu" id="item-context-menu" role="menu" aria-label="Item actions" hidden></div>
+  <div class="radio-mix-popover" id="radio-mix-popover" role="dialog" aria-label="Radio discovery mix" hidden></div>
+  <div class="menu" id="track-action-menu" role="menu" aria-label="Track actions" hidden></div>
 
   <!-- The playing cover's light pooling under the dock, and the fade that keeps the canvas off it -->
   <div class="bottom-scrim" id="bottom-scrim" aria-hidden="true"></div>
@@ -515,6 +517,12 @@
         <span class="tab-pill-thumb" id="queue-tabs-thumb" aria-hidden="true"></span>
         <button type="button" class="queue-tab active" data-queue-tab="upnext" role="tab" aria-selected="true">Up Next</button>
         <button type="button" class="queue-tab" data-queue-tab="history" role="tab" aria-selected="false">History</button>
+      </div>
+      <div class="queue-radio-mix-bar" id="queue-radio-mix-bar" hidden>
+        <button type="button" class="radio-mix-pill" id="queue-radio-mix-pill" aria-haspopup="dialog" aria-expanded="false" aria-controls="radio-mix-popover" title="Tune radio discovery">
+          <svg class="ic" aria-hidden="true"><use href="#pi-radio"/></svg>
+          <span id="queue-radio-mix-label">Radio mix · 50%</span>
+        </button>
       </div>
       <div class="drawer-body" id="queue-drawer-list"></div>
       <footer class="queue-footer">
@@ -672,6 +680,7 @@
   <script src="/player/prefs.js"></script>
   <script src="/player/dsp.js"></script>
   <script src="/player/subsonic.js"></script>
+  <script src="/player/radio_mix.js"></script>
   <script src="/player/engine.js"></script>
   <script src="/player/manage-core.js"></script>
   <script src="/player/manage-inspector.js"></script>
