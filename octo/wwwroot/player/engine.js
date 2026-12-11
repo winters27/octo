@@ -302,6 +302,20 @@
       }
     }
 
+    function clearStagedIfSong(songId) {
+      const target = String(songId || '');
+      if (!target) return false;
+      const stagedId = String(state.stagedTrackId || '');
+      const stagedQueueId = state.stagedNextIndex >= 0
+        ? String(state.queue[state.stagedNextIndex]?.id || '')
+        : '';
+      if (stagedId === target || stagedQueueId === target) {
+        clearStagedDeck();
+        return true;
+      }
+      return false;
+    }
+
     function detachAllAudio() {
       pendingAfterCrossfade = [];
       clearPendingMeta();
@@ -1552,15 +1566,47 @@
       });
     }
 
+    function reloadCurrent({ preservePosition = false } = {}) {
+      const track = currentTrack();
+      const deck = activeDeck();
+      if (!track || !deck || state.activeRadio) return false;
+      const wasPlaying = deck.paused === false;
+      const deckPos = Number(deck.currentTime) || 0;
+      const savedSec = deckPos > 0 ? (state.streamBaseOffset + deckPos) : (Number(state.currentTime) || 0);
+      clearStagedDeck();
+      if (!wasPlaying) {
+        state.playing = false;
+      }
+      loadCurrent(wasPlaying, {
+        startAt: preservePosition ? savedSec : 0,
+        preserveScrobble: true,
+      });
+      return true;
+    }
+
     function updateTrackMetadata(songId, patch) {
+      if (!songId || !patch || typeof patch !== 'object') return false;
+      const target = String(songId);
       let touched = false;
-      for (const t of state.queue) {
-        if (t.id === songId) {
-          Object.assign(t, patch);
-          touched = true;
+      for (const list of [state.queue, state.originalQueue, state.history]) {
+        for (const t of list) {
+          if (t && String(t.id) === target) {
+            Object.assign(t, patch);
+            touched = true;
+          }
         }
       }
-      if (touched) notify();
+      if (touched) {
+        const cur = currentTrack();
+        if (cur && String(cur.id) === target) {
+          if (typeof patch.duration === 'number' && patch.duration > 0) {
+            state.duration = patch.duration;
+          }
+          syncMediaSession();
+        }
+        notify();
+      }
+      return touched;
     }
 
     async function restoreSavedQueue() {
@@ -1775,6 +1821,8 @@
       saveRadioSessionAsDefault,
       applyGlobalRadioDefaultNow,
       clearRadioSession,
+      clearStagedIfSong,
+      reloadCurrent,
       updateTrackMetadata,
       restoreSavedQueue,
       refreshDsp,

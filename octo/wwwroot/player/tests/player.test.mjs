@@ -1491,7 +1491,7 @@ test('OctoWash Afterglow 3-light ambient handles cover updates, neutral monochro
 });
 
 test('OctoWash Afterglow CSS tokens, initial muted prefs, clearNowPlayingLight race cancellation, Home pill sizing, and desktop Shuffle placement', () => {
-  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v8';/);
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v9';/);
 
   assert.match(playerCss, /--amb-1:\s*rgb\(42,\s*62,\s*84\);/);
   assert.match(playerCss, /--amb-2:\s*rgb\(30,\s*44,\s*62\);/);
@@ -1997,7 +1997,7 @@ test('Add-to-library controls wire all 4 UI surfaces, polling lifecycle, and Pho
   assert.match(indexHtml, /<symbol id="pi-alert" viewBox="0 0 256 256">/);
   assert.match(indexHtml, /<symbol id="pi-playlist-add" viewBox="0 0 256 256">/);
   assert.match(indexHtml, /id="imm-add-pl"[\s\S]*?<use href="#pi-playlist-add"\/>/);
-  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v8';/);
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v9';/);
 
   assert.match(appSrc, /const MAX_ACQ_ENTRIES = 500;/);
   assert.match(appSrc, /const ACQ_POLL_MS = 2000;/);
@@ -3038,7 +3038,7 @@ test('OctoWash selects vibrant bottom-quadrant accents, keeps monochrome covers 
 });
 
 test('Smoked frosted glass surface tokens cover Dark, OLED, and Daylight across settings, song lists, reading cards, and manage tables', () => {
-  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v8';/);
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v9';/);
 
   const rootBlock = sliceBlock(playerCss, ':root {', 'html[data-theme="oled"] {');
   const oledBlock = sliceBlock(playerCss, 'html[data-theme="oled"] {', 'html[data-theme="daylight"] {');
@@ -3775,7 +3775,7 @@ test('prefs edge sanitization, subsonic getSimilarSongs2 params, Navidrome gatin
   assert.match(urls[urls.length - 1], /octoOutsideOnly=true/);
 
   assert.match(indexHtml, /src="\/player\/radio_mix\.js"/);
-  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v8'/);
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v9'/);
   assert.match(swSrc, /\/player\/radio_mix\.js/);
   assert.match(indexHtml, /id="radio-mix-popover"/);
   assert.match(indexHtml, /id="track-action-menu"/);
@@ -4335,4 +4335,1604 @@ test('engine removeAt clears radioSession when emptying queue and retuneRadioSes
   } finally {
     sandbox.window.OctoRadioMix = savedMix;
   }
+});
+
+function makeFixMemStorage() {
+  const map = new Map();
+  return {
+    getItem: k => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+    removeItem: k => map.delete(k),
+  };
+}
+
+test('T-W1a: subsonic postForm, octoSongFix APIs, streamRevisions, multi-key coverRevisions, and signOut clear', async () => {
+  const calls = [];
+  const originBase = 'http:' + '/' + '/localhost';
+  const fetchImpl = async (url, init = {}) => {
+    calls.push({ url, init });
+    const endpoint = String(url).split('/rest/')[1].split('?')[0];
+    const payloads = {
+      ping: {},
+      getSongFixOptions: { songFixOptions: { id: 's1', origin: 'library', canReplace: true } },
+      fixSong: { songFix: { fixId: 'fx-1', id: 's1', state: 'searching' } },
+      getSongFixStatus: { songFix: { fixId: 'fx-1', id: 's1', state: 'done', reloadMode: 'restart', revision: 7 } },
+      getStreamVersions: { streamVersions: { id: 'ext-1', version: [{ videoId: 'v1', title: 'Official' }] } },
+      setStreamVersion: { streamVersions: { id: 'ext-1', playing: { videoId: 'v1' }, ids: ['ext-1'] } },
+      findSongs: { foundSongs: { id: 'srch-1', state: 'searching', candidate: [] } },
+      getFoundSongs: { foundSongs: { id: 'srch-1', state: 'done', candidate: [{ id: 'c1', quality: 'FLAC' }] } },
+      pickFoundSong: { pick: { state: 'queued', detail: 'Started' } },
+      getLyricsCandidates: { lyricsCandidates: { id: 's1', choice: 'auto', candidate: [{ id: 'lrc:1', kind: 'line' }] } },
+      setLyricsChoice: { lyricsChoice: { id: 's1', choice: 'lrc:1' } },
+      libraryAction: { libraryAction: { id: 's1', action: 'cover-swap', state: 'applied', detail: 'Updated' } },
+    };
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ 'subsonic-response': { status: 'ok', version: '1.16.1', ...(payloads[endpoint] || {}) } }),
+    };
+  };
+
+  const client = Sub.createClient({ fetchImpl, storage: makeFixMemStorage(), baseOrigin: '' });
+  await client.signIn({ mode: 'token', username: 'brandon', password: 'pw', salt: 's123' });
+  calls.length = 0;
+
+  const opts = await client.getSongFixOptions('s1');
+  assert.equal(opts.id, 's1');
+  assert.equal(calls[0].init.method, undefined);
+  assert.match(calls[0].url, /\/rest\/getSongFixOptions\?/);
+
+  const started = await client.fixSong({ id: 's1', action: 'replace', issue: 'instrumental', manualPick: false });
+  assert.equal(started.fixId, 'fx-1');
+  assert.equal(calls[1].url, '/rest/fixSong');
+  assert.equal(calls[1].init.method, 'POST');
+  assert.equal(calls[1].init.headers['Content-Type'], 'application/x-www-form-urlencoded');
+  const fixBody = new URLSearchParams(calls[1].init.body);
+  assert.equal(fixBody.get('u'), 'brandon');
+  assert.equal(fixBody.get('s'), 's123');
+  assert.ok(fixBody.get('t'));
+  assert.equal(fixBody.get('f'), 'json');
+  assert.equal(fixBody.get('id'), 's1');
+  assert.equal(fixBody.get('action'), 'replace');
+  assert.equal(fixBody.get('issue'), 'instrumental');
+  assert.equal(fixBody.get('manualPick'), 'false');
+
+  const st = await client.getSongFixStatus({ fixId: 'fx-1', id: 's1' });
+  assert.equal(st.state, 'done');
+  assert.equal(new URL(calls[2].url, originBase).searchParams.get('fixId'), 'fx-1');
+
+  const sv = await client.getStreamVersions('ext-1');
+  assert.equal(sv.version.length, 1);
+  const svSet = await client.setStreamVersion({ id: 'ext-1', choice: 'v1' });
+  assert.equal(svSet.playing.videoId, 'v1');
+  assert.equal(calls[4].url, '/rest/setStreamVersion');
+  assert.equal(calls[4].init.method, 'POST');
+  assert.equal(new URLSearchParams(calls[4].init.body).get('video'), 'v1');
+  assert.equal(new URLSearchParams(calls[4].init.body).get('u'), 'brandon');
+
+  const f1 = await client.findSongs('s1');
+  assert.equal(f1.id, 'srch-1');
+  const f2 = await client.getFoundSongs('srch-1');
+  assert.equal(f2.candidate.length, 1);
+  const p1 = await client.pickFoundSong({ searchId: 'srch-1', index: 0 });
+  assert.equal(p1.state, 'queued');
+  assert.equal(calls[7].url, '/rest/pickFoundSong');
+  assert.equal(new URLSearchParams(calls[7].init.body).get('search'), 'srch-1');
+  assert.equal(new URLSearchParams(calls[7].init.body).get('candidate'), '0');
+
+  const lc = await client.getLyricsCandidates('s1');
+  assert.equal(lc.candidate.length, 1);
+  const ls = await client.setLyricsChoice({ id: 's1', choice: 'lrc:1' });
+  assert.equal(ls.choice, 'lrc:1');
+  assert.equal(calls[9].url, '/rest/setLyricsChoice');
+  assert.equal(new URLSearchParams(calls[9].init.body).get('candidate'), 'lrc:1');
+
+  const la = await client.libraryAction({ id: 's1', action: 'cover-swap' });
+  assert.equal(la.state, 'applied');
+  assert.equal(calls[10].url, '/rest/libraryAction');
+  assert.equal(new URLSearchParams(calls[10].init.body).get('action'), 'cover-swap');
+
+  assert.equal(new URL(client.streamUrl('s1'), originBase).searchParams.get('octoPlay'), null);
+  client.setStreamRevision('s1', 99);
+  assert.equal(new URL(client.streamUrl('s1'), originBase).searchParams.get('octoPlay'), '99');
+  assert.equal(new URL(client.streamUrl('s1', { timeOffset: 15 }), originBase).searchParams.get('octoPlay'), '99');
+  assert.equal(new URL(client.streamUrl('s2'), originBase).searchParams.get('octoPlay'), null);
+
+  const coverAliases = [...App.collectCoverAliasIds({ id: 's1', coverArt: 'mf-s1', albumId: 'a1' })].sort();
+  assert.deepEqual(coverAliases, ['a1', 'al-a1', 'mf-s1', 's1']);
+  client.setCoverRevision(coverAliases, 777);
+  for (const key of ['s1', 'mf-s1', 'a1', 'al-a1']) {
+    assert.equal(new URL(client.coverArtUrl(key, 400), originBase).searchParams.get('_cb'), '777');
+  }
+  assert.equal(new URL(client.coverArtUrl('other', 400), originBase).searchParams.get('_cb'), null);
+
+  client.signOut();
+  await client.signIn({ mode: 'apiKey', apiKey: 'key-xyz', username: 'brandon' });
+  assert.equal(new URL(client.streamUrl('s1'), originBase).searchParams.get('octoPlay'), null);
+  for (const key of ['s1', 'mf-s1', 'a1', 'al-a1']) {
+    assert.equal(new URL(client.coverArtUrl(key, 400), originBase).searchParams.get('_cb'), null);
+  }
+  await client.postForm('fixSong', { id: 's1', action: 'putBack' });
+  const keyBody = new URLSearchParams(calls[calls.length - 1].init.body);
+  assert.equal(keyBody.get('apiKey'), 'key-xyz');
+  assert.equal(keyBody.get('action'), 'putBack');
+});
+
+test('T-W1b: engine clearStagedIfSong evicts deck B, updateTrackMetadata patches queue+originalQueue+history, and reloadCurrent preserves wasPlaying', () => {
+  const makeAudio = () => {
+    const map = new Map();
+    return {
+      src: '', paused: true, volume: 1, muted: false, currentTime: 0, duration: 200, playbackRate: 1,
+      playCalls: 0, loadCalls: 0,
+      addEventListener(type, fn) { if (!map.has(type)) map.set(type, []); map.get(type).push(fn); },
+      removeEventListener(type, fn) {
+        const arr = map.get(type);
+        if (!arr) return;
+        const idx = arr.indexOf(fn);
+        if (idx >= 0) arr.splice(idx, 1);
+      },
+      removeAttribute(a) { if (a === 'src') this.src = ''; },
+      emit(type) { for (const fn of [...(map.get(type) || [])]) fn(); },
+      load() { this.loadCalls += 1; },
+      play() { this.playCalls += 1; this.paused = false; this.emit('play'); return Promise.resolve(); },
+      pause() { this.paused = true; this.emit('pause'); },
+    };
+  };
+
+  const deckA = makeAudio();
+  const deckB = makeAudio();
+  const prefs = Prefs.createPrefsStore();
+  prefs.setUser({ gapless: true, crossfadeSec: 0 });
+  const storage = makeFixMemStorage();
+  storage.setItem('octo.webplayer.session.v1', JSON.stringify({ mode: 'token', username: 'u', token: 't', salt: 's' }));
+  const authedClient = Sub.createClient({
+    fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ 'subsonic-response': { status: 'ok' } }) }),
+    storage,
+    baseOrigin: '',
+  });
+  const eng = Eng.createEngine({ audio: deckA, audioB: deckB, client: authedClient, prefs });
+  const s1 = { id: 's1', title: 'Wick Man', artist: 'Drake', album: 'For All The Dogs', duration: 200, suffix: 'mp3', bitRate: 128 };
+  const s2 = { id: 's2', title: 'Track Two', artist: 'Drake', album: 'For All The Dogs', duration: 180, suffix: 'flac', bitRate: 900 };
+  eng.playTracks([s1, s2], 0);
+
+  deckA.currentTime = 194;
+  deckA.emit('timeupdate');
+  assert.match(deckB.src, /id=s2/);
+  assert.equal(eng.clearStagedIfSong('other'), false);
+  assert.match(deckB.src, /id=s2/);
+  assert.equal(eng.clearStagedIfSong('s2'), true);
+  assert.equal(deckB.src, '');
+
+  eng.next(false);
+  assert.equal(eng.getSnapshot().track.id, 's2');
+  assert.equal(eng.getSnapshot().history[0].id, 's1');
+  eng.updateTrackMetadata('s1', { title: 'Wick Man (Vocal)', suffix: 'flac', bitRate: 1024 });
+  assert.equal(eng.getSnapshot().queue.find(t => t.id === 's1').title, 'Wick Man (Vocal)');
+  assert.equal(eng.captureQueueState().originalQueue.find(t => t.id === 's1').suffix, 'flac');
+  assert.equal(eng.getSnapshot().history.find(t => t.id === 's1').bitRate, 1024);
+
+  eng.jumpTo(0);
+  eng.pause();
+  assert.equal(deckA.paused, true);
+  const pausedPlayCallsBefore = deckA.playCalls;
+  authedClient.setStreamRevision('s1', 42);
+  deckA.currentTime = 48;
+  assert.equal(eng.reloadCurrent({ preservePosition: false }), true);
+  assert.match(deckA.src, /octoPlay=42/);
+  assert.equal(deckA.playCalls, pausedPlayCallsBefore);
+  assert.equal(eng.getSnapshot().playing, false);
+  assert.equal(eng.getSnapshot().currentTime, 0);
+
+  eng.play();
+  assert.equal(deckA.paused, false);
+  deckA.currentTime = 53;
+  const playingCallsBefore = deckA.playCalls;
+  authedClient.setStreamRevision('s1', 43);
+  assert.equal(eng.reloadCurrent({ preservePosition: true }), true);
+  assert.match(deckA.src, /octoPlay=43/);
+  assert.equal(deckA.playCalls, playingCallsBefore + 1);
+  deckA.emit('loadedmetadata');
+  assert.equal(deckA.currentTime, 53);
+
+  authedClient.setStreamRevision('s1', 44);
+  assert.equal(eng.reloadCurrent({ preservePosition: false }), true);
+  assert.match(deckA.src, /octoPlay=44/);
+  assert.equal(eng.getSnapshot().currentTime, 0);
+});
+
+test('T-W1c: sw.js v9 bump, Lens markup and layering, mobile imm-actions-bar preservation, and zero-allowlist SONG_FIX_WORDS sweep', () => {
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v9';/);
+
+  const immBarStart = indexHtml.indexOf('<div class="imm-actions-bar');
+  const immBarEnd = indexHtml.indexOf('</div>', indexHtml.indexOf('id="imm-more"'));
+  const immBarHtml = indexHtml.slice(immBarStart, immBarEnd + 6);
+  assert.match(immBarHtml, /id="imm-more"/);
+  assert.match(immBarHtml, /id="imm-share"/);
+  assert.match(immBarHtml, /id="imm-add-pl"/);
+  const mobileBlock = playerCss.slice(playerCss.indexOf('@media (max-width: 768px)'));
+  assert.match(mobileBlock, /\.imm-actions-bar #imm-share,\s*\.imm-actions-bar #imm-add-pl\s*\{\s*display:\s*none;\s*\}/);
+
+  assert.match(indexHtml, /<div class="menu track-menu" id="track-menu" role="menu" aria-label="Track options" hidden><\/div>/);
+  const trackMenuPos = indexHtml.indexOf('id="track-menu"');
+  const immPos = indexHtml.indexOf('id="immersive-view"');
+  assert.ok(trackMenuPos > 0 && trackMenuPos < immPos);
+  assert.match(playerCss, /--z-immersive:\s*50;/);
+  assert.match(playerCss, /--z-modal:\s*60;/);
+  assert.match(playerCss, /--z-menu:\s*65;/);
+  assert.match(playerCss, /\.modal-card\.modal-fix\s*\{[^}]*display:\s*flex;[^}]*flex-direction:\s*column;[^}]*background:\s*var\(--modal-bg\);/s);
+  assert.match(playerCss, /\.fix-footer\s*\{[^}]*position:\s*sticky;[^}]*bottom:\s*0;/s);
+  assert.match(playerCss, /\.fix-version-main\s*\{[^}]*flex:\s*1\s+1\s+auto;/s);
+  const fixBlock = sliceBlock(appSrc, '    let trackMenuState = null;', '    function openSettingsModal(');
+  assert.doesNotMatch(fixBlock, /glaze\s+frosted|frosted/);
+
+  assert.strictEqual(sandbox.window.OctoSongFixWords, App.SONG_FIX_WORDS);
+  const wordsEntries = Object.entries(App.SONG_FIX_WORDS);
+  assert.ok(wordsEntries.length >= 60);
+  const bannedPatterns = [
+    /\u2014|\u2013/,
+    /\bpreview\b/i,
+    /\bdry run\b/i,
+    /HTTP\s*\{/i,
+    /\bquarantine\b/i,
+    /\bslskd\b/i,
+    /\blossless\b/i,
+    /\b(favourite|colour|catalogue)\b/i,
+  ];
+  for (const [key, val] of wordsEntries) {
+    assert.equal(typeof val, 'string', `SONG_FIX_WORDS.${key} must be a string`);
+    assert.ok(val.trim().length > 0, `SONG_FIX_WORDS.${key} must be non-empty`);
+    for (const pat of bannedPatterns) {
+      assert.doesNotMatch(val, pat, `SONG_FIX_WORDS.${key} matched forbidden pattern ${pat}`);
+    }
+  }
+  assert.doesNotMatch(fixBlock, /\u2014|\u2013/);
+  for (const pat of [/\bpreview\b/i, /\bdry run\b/i, /HTTP\s*\{/i, /\bquarantine\b/i, /\bslskd\b/i, /\blossless\b/i]) {
+    assert.doesNotMatch(fixBlock, pat, `Fix flow code matched forbidden pattern ${pat}`);
+  }
+});
+
+test('T-W1d: extension hydration, #track-menu shareRole/fix gating, upward flip, returnFocusTo, Escape order, and modal shortcut suppression', async () => {
+  const helpersBlock = sliceBlock(appSrc, '  function esc(value)', '  function greetingForHour(');
+  const pureFixBlock = sliceBlock(appSrc, '  const SONG_FIX_POLL_MS = 1200;', '  const MAX_ACQ_ENTRIES = 500;');
+  const modalBlock = sliceBlock(appSrc, '    function openModal(', '    function syncHistoryButtons()');
+  const fixUiBlock = sliceBlock(appSrc, '    let trackMenuState = null;', '    function openSettingsModal(');
+  const hydrateBlock = sliceBlock(appSrc, '    async function hydrateUserProfile()', '    async function enterApp()');
+  const signOutBlock = sliceBlock(appSrc, '    function signOutUser()', '    function showAuthScreen(');
+  const keyBlock = sliceBlock(appSrc, "    doc.addEventListener('keydown', ev => {", '    async function bootSession() {');
+
+  const makeEl = (id = '') => {
+    const classes = new Set();
+    const attrs = new Map();
+    const listeners = new Map();
+    let focusedCount = 0;
+    const el = {
+      id,
+      innerHTML: '',
+      textContent: '',
+      hidden: true,
+      dataset: {},
+      style: {},
+      offsetWidth: 256,
+      offsetHeight: 280,
+      onclick: null,
+      classList: {
+        add(...cs) { for (const c of cs) classes.add(c); },
+        remove(...cs) { for (const c of cs) classes.delete(c); },
+        contains(c) { return classes.has(c); },
+        toggle(c, on) { if (on) classes.add(c); else classes.delete(c); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      contains() { return false; },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      focus() { focusedCount += 1; },
+      get focusedCount() { return focusedCount; },
+      addEventListener(t, fn) {
+        if (!listeners.has(t)) listeners.set(t, []);
+        listeners.get(t).push(fn);
+      },
+      emit(t, ev) { for (const fn of [...(listeners.get(t) || [])]) fn(ev); },
+    };
+    return el;
+  };
+
+  const docListeners = new Map();
+  const trackMenu = makeEl('track-menu');
+  const trackActionMenu = makeEl('track-action-menu');
+  const radioMixPop = makeEl('radio-mix-popover');
+  const accountMenu = makeEl('account-menu');
+  const modalBackdrop = makeEl('modal-backdrop');
+  const modalCard = makeEl('modal-card');
+  const modalTitle = makeEl('modal-title');
+  const modalBody = makeEl('modal-body');
+  const immView = makeEl('immersive-view');
+  const queueBackdrop = makeEl('queue-drawer-backdrop');
+  const immShare = makeEl('imm-share');
+  const els = new Map([
+    ['track-menu', trackMenu],
+    ['track-action-menu', trackActionMenu],
+    ['radio-mix-popover', radioMixPop],
+    ['account-menu', accountMenu],
+    ['modal-backdrop', modalBackdrop],
+    ['modal-card', modalCard],
+    ['modal-title', modalTitle],
+    ['modal-body', modalBody],
+    ['immersive-view', immView],
+    ['queue-drawer-backdrop', queueBackdrop],
+    ['imm-share', immShare],
+  ]);
+
+  let shortcutHits = 0;
+  let immClosed = 0;
+  let queueClosed = 0;
+  const ui = {
+    userProfile: null,
+    extensions: [],
+    supportsRadioDiscovery: false,
+    supportsSongFix: false,
+    supportsStreamVersions: false,
+    supportsManage: false,
+    supportsLyricsChoice: false,
+    lastModalTrigger: null,
+    modalOnClose: null,
+    modalSessionId: 0,
+    modalCardClass: '',
+    lastArtId: '',
+    stageTracks: new Map(),
+    detailSongs: [],
+  };
+  const doc = {
+    activeElement: null,
+    body: { classList: { toggle() {} } },
+    addEventListener(t, fn) {
+      if (!docListeners.has(t)) docListeners.set(t, []);
+      docListeners.get(t).push(fn);
+    },
+    emit(t, ev) { for (const fn of [...(docListeners.get(t) || [])]) fn(ev); },
+  };
+  let returnedExts = [
+    { name: 'octoSongFix', versions: [1] },
+    { name: 'octoStreamVersions', versions: [1] },
+    { name: 'octoManage', versions: [1] },
+  ];
+  let returnedUser = { username: 'brandon', adminRole: true, shareRole: true };
+
+  const ctx = {
+    window: { innerWidth: 1280, innerHeight: 720, localStorage: makeFixMemStorage() },
+    doc,
+    ui,
+    prefs: { setActiveUser() {}, getDevice: () => ({ singleKeyShortcuts: true }) },
+    manage: null,
+    capabilities: null,
+    liveChannel: null,
+    faviconState: { lastUrl: null, seq: 0 },
+    lastLiveSig: '',
+    publishLiveState() {},
+    updateDynamicFavicon() {},
+    syncBufferingVisual() {},
+    showAuthScreen() {},
+    isExternalItem: App.isExternalItem,
+    isExternalLive: item => App.isExternalItem(item),
+    hasRadioDiscoveryExtension: App.hasRadioDiscoveryExtension,
+    formatCodecBadge: App.formatCodecBadge,
+    buildArtHtml: url => `<img src="${url}" />`,
+    DEFAULT_ART_FALLBACK: '',
+    $: id => els.get(id) || null,
+    isOverlayActive: el => Boolean(el && !el.hidden && !el.classList.contains('is-closing')),
+    openOverlay: el => { el.hidden = false; el.classList.remove('is-closing'); },
+    closeOverlay: (el, _ms, cb) => { el.hidden = true; if (typeof cb === 'function') cb(); },
+    syncOverlayScrollLock() {},
+    getFocusable: () => [],
+    isCommandPaletteOpen: () => false,
+    canOpenCommandPalette: () => false,
+    closeCommandPalette() {},
+    isItemContextMenuOpen: () => false,
+    closeItemContextMenu() {},
+    setAccountMenuOpen: open => { accountMenu.hidden = !open; },
+    setImmersiveOpen: open => { immView.hidden = !open; if (!open) immClosed += 1; },
+    toggleQueueDrawer: open => { queueBackdrop.hidden = !open; if (!open) queueClosed += 1; },
+    focusGlobalSearch: () => { shortcutHits += 1; },
+    openSettingsModal: () => { shortcutHits += 1; },
+    openSignalPathModal: () => { shortcutHits += 1; },
+    runUndo: () => { shortcutHits += 1; return true; },
+    toast() {},
+    engine: {
+      getSnapshot: () => ({ track: { id: 's1', title: 'Wick Man' }, currentTime: 10 }),
+      togglePlay: () => { shortcutHits += 1; },
+      toggleMute: () => { shortcutHits += 1; },
+      toggleShuffle: () => { shortcutHits += 1; },
+      cycleRepeat: () => { shortcutHits += 1; },
+      next: () => { shortcutHits += 1; },
+      prev: () => { shortcutHits += 1; },
+      seek: () => { shortcutHits += 1; },
+      clearQueue() {},
+    },
+    client: {
+      getSession: () => ({ username: 'brandon' }),
+      getOpenSubsonicExtensions: async () => returnedExts,
+      getUser: async () => returnedUser,
+      coverArtUrl: (id, size) => `/rest/getCoverArt?id=${id}&size=${size}`,
+      signOut() {},
+    },
+    setTimeout,
+    clearTimeout,
+  };
+  vm.createContext(ctx);
+  vm.runInContext(
+    `${helpersBlock}\n${pureFixBlock}\n${modalBlock}\n${fixUiBlock}\n${hydrateBlock}\n${signOutBlock}\n${keyBlock}\nthis.api = { hydrateUserProfile, signOutUser, openTrackMenu, closeTrackMenu, openModal, closeModal, openSongFixModal };`,
+    ctx,
+  );
+  const { api } = ctx;
+
+  await api.hydrateUserProfile();
+  assert.equal(ui.supportsSongFix, true);
+  assert.equal(ui.supportsStreamVersions, true);
+  assert.equal(ui.supportsManage, true);
+
+  const bottomTrigger = makeEl('imm-more');
+  bottomTrigger.getBoundingClientRect = () => ({ left: 900, right: 940, top: 650, bottom: 690 });
+  api.openTrackMenu({ song: { id: 's1', title: 'Wick Man', artist: 'Drake' }, trigger: bottomTrigger, fromImmersive: true });
+  assert.equal(trackMenu.hidden, false);
+  assert.equal(trackMenu.dataset.flipped, 'up');
+  assert.ok(parseInt(trackMenu.style.top, 10) < 650);
+  assert.match(trackMenu.innerHTML, /Fix this song/);
+  assert.match(trackMenu.innerHTML, /Song details/);
+  assert.match(trackMenu.innerHTML, /Share link/);
+
+  ui.userProfile = { username: 'kid', shareRole: false };
+  api.openTrackMenu({ song: { id: 's1', title: 'Wick Man', artist: 'Drake' }, trigger: bottomTrigger });
+  assert.doesNotMatch(trackMenu.innerHTML, /Share link/);
+
+  api.openTrackMenu({ song: { id: 'radio:1', name: 'Jazz FM' }, trigger: bottomTrigger, isRadio: true });
+  assert.equal(trackMenu.hidden, true);
+  assert.doesNotMatch(trackMenu.innerHTML, /Fix this song/);
+
+  api.openTrackMenu({ song: { id: 'local:1', title: 'Disk Track', isLocal: true }, trigger: bottomTrigger });
+  assert.doesNotMatch(trackMenu.innerHTML, /Fix this song/);
+
+  ui.supportsSongFix = false;
+  ui.supportsStreamVersions = false;
+  api.openTrackMenu({ song: { id: 's1', title: 'Wick Man' }, trigger: bottomTrigger });
+  assert.doesNotMatch(trackMenu.innerHTML, /Fix this song/);
+
+  ui.supportsStreamVersions = true;
+  api.openTrackMenu({ song: { id: 'ext-9', title: 'Outside Hit', isExternal: true }, trigger: bottomTrigger });
+  assert.match(trackMenu.innerHTML, /Fix this song/);
+  assert.equal(bottomTrigger.getAttribute('aria-expanded'), 'true');
+
+  const otherTrigger = makeEl('row-more-2');
+  otherTrigger.getBoundingClientRect = () => ({ left: 400, right: 440, top: 200, bottom: 232 });
+  api.openTrackMenu({ song: { id: 'ext-9', title: 'Outside Hit', isExternal: true }, trigger: otherTrigger });
+  assert.equal(bottomTrigger.getAttribute('aria-expanded'), 'false');
+  assert.equal(otherTrigger.getAttribute('aria-expanded'), 'true');
+
+  api.openTrackMenu({ song: { id: 'ext-9', title: 'Outside Hit', isExternal: true }, trigger: bottomTrigger });
+  assert.equal(otherTrigger.getAttribute('aria-expanded'), 'false');
+  assert.equal(bottomTrigger.getAttribute('aria-expanded'), 'true');
+
+  api.closeTrackMenu({ restoreFocus: true });
+  assert.equal(trackMenu.hidden, true);
+  assert.equal(bottomTrigger.getAttribute('aria-expanded'), 'false');
+  assert.equal(bottomTrigger.focusedCount, 1);
+
+  api.openModal('Test Modal', '<p>Hi</p>');
+  const fireKey = key => doc.emit('keydown', { key, target: { tagName: 'BUTTON' }, preventDefault() {} });
+  for (const k of ['k', 'f', 'q', 'm', 's', 'r', 'n', 'p', 'l', 'i', '/', 'ArrowLeft', 'ArrowRight']) {
+    fireKey(k);
+  }
+  assert.equal(shortcutHits, 0);
+
+  queueBackdrop.hidden = false;
+  immView.hidden = false;
+  modalBackdrop.hidden = false;
+  api.openTrackMenu({ song: { id: 'ext-9', title: 'Outside Hit', isExternal: true }, trigger: bottomTrigger });
+  assert.equal(trackMenu.hidden, false);
+  fireKey('Escape');
+  assert.equal(trackMenu.hidden, true);
+  assert.equal(modalBackdrop.hidden, false);
+  fireKey('Escape');
+  assert.equal(modalBackdrop.hidden, true);
+  assert.equal(immView.hidden, false);
+  fireKey('Escape');
+  assert.equal(immView.hidden, true);
+  assert.equal(immClosed, 1);
+  assert.equal(queueBackdrop.hidden, false);
+  fireKey('Escape');
+  assert.equal(queueBackdrop.hidden, true);
+  assert.equal(queueClosed, 1);
+
+  api.signOutUser();
+  assert.equal(ui.supportsSongFix, false);
+  assert.equal(ui.supportsStreamVersions, false);
+  assert.equal(ui.supportsManage, false);
+});
+
+test('T-W1e: Fix modal session/poll teardown, non-interruption on track change, canOpenManage gating, Family flow, outside streams, and cover alias bust', async () => {
+  const helpersBlock = sliceBlock(appSrc, '  function esc(value)', '  function greetingForHour(');
+  const pureFixBlock = sliceBlock(appSrc, '  const SONG_FIX_POLL_MS = 1200;', '  const MAX_ACQ_ENTRIES = 500;');
+  const modalBlock = sliceBlock(appSrc, '    function openModal(', '    function syncHistoryButtons()');
+  const fixUiBlock = sliceBlock(appSrc, '    let trackMenuState = null;', '    function openSettingsModal(');
+
+  const makeEl = (id = '') => {
+    const classes = new Set();
+    const el = {
+      id,
+      innerHTML: '',
+      textContent: '',
+      hidden: true,
+      dataset: {},
+      style: {},
+      onclick: null,
+      classList: {
+        add(...cs) { for (const c of cs) classes.add(c); },
+        remove(...cs) { for (const c of cs) classes.delete(c); },
+        contains(c) { return classes.has(c); },
+        toggle(c, on) { if (on) classes.add(c); else classes.delete(c); },
+      },
+      setAttribute() {},
+      contains() { return false; },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      focus() {},
+    };
+    return el;
+  };
+
+  const modalBackdrop = makeEl('modal-backdrop');
+  const modalCard = makeEl('modal-card');
+  const modalTitle = makeEl('modal-title');
+  const modalBody = makeEl('modal-body');
+  const dockArt = makeEl('dock-art');
+  const immArt = makeEl('imm-art');
+  const els = new Map([
+    ['modal-backdrop', modalBackdrop],
+    ['modal-card', modalCard],
+    ['modal-title', modalTitle],
+    ['modal-body', modalBody],
+    ['dock-art', dockArt],
+    ['imm-art', immArt],
+  ]);
+
+  let timerSeq = 0;
+  const pendingTimers = new Map();
+  const streamRevs = new Map();
+  const coverRevs = new Map();
+  const stagedClears = [];
+  const metaPatches = [];
+  const reloads = [];
+  const toasts = [];
+  const lightCalls = [];
+  const fixPosts = [];
+  const streamVersionPosts = [];
+  let currentPlaying = { id: 's1', title: 'Wick Man', artist: 'Drake', album: 'FATD', coverArt: 'mf-s1', albumId: 'a1' };
+  let optionsAnswer = null;
+  let statusQueue = [];
+  let fixStartAnswer = { fixId: 'fx-99', id: 's1', state: 'searching', stageText: 'Looking for a better copy...' };
+  const ui = {
+    supportsSongFix: true,
+    supportsStreamVersions: true,
+    supportsManage: false,
+    supportsLyricsChoice: true,
+    lastModalTrigger: null,
+    modalOnClose: null,
+    modalSessionId: 0,
+    modalCardClass: '',
+    lastArtId: 'mf-s1',
+    stageTracks: new Map(),
+    detailSongs: [],
+  };
+
+  const ctx = {
+    window: { innerWidth: 1280, innerHeight: 800 },
+    navigator: { onLine: true },
+    doc: { activeElement: null, body: { classList: { toggle() {} } } },
+    ui,
+    manage: null,
+    wash: null,
+    isExternalItem: App.isExternalItem,
+    isExternalLive: item => App.isExternalItem(item),
+    formatCodecBadge: App.formatCodecBadge,
+    buildArtHtml: url => `<img src="${url}" />`,
+    DEFAULT_ART_FALLBACK: '',
+    applyNowPlayingLight: (_doc, url) => lightCalls.push(url),
+    clearViewCache() {},
+    $: id => els.get(id) || null,
+    isOverlayActive: el => Boolean(el && !el.hidden),
+    openOverlay: el => { el.hidden = false; },
+    closeOverlay: (el, _ms, cb) => { el.hidden = true; if (typeof cb === 'function') cb(); },
+    syncOverlayScrollLock() {},
+    getFocusable: () => [],
+    toast: (msg, kind, opts) => toasts.push({ msg, kind, opts }),
+    engine: {
+      getSnapshot: () => ({ track: currentPlaying }),
+      clearStagedIfSong: id => { stagedClears.push(id); return true; },
+      updateTrackMetadata: (id, patch) => { metaPatches.push({ id, patch }); return true; },
+      reloadCurrent: opts => { reloads.push(opts); return true; },
+    },
+    client: {
+      setStreamRevision: (id, rev) => streamRevs.set(String(id), String(rev)),
+      setCoverRevision: (ids, rev) => { for (const k of Array.isArray(ids) ? ids : [ids]) coverRevs.set(String(k), String(rev)); },
+      coverArtUrl: (id, size) => `/rest/getCoverArt?id=${id}&size=${size}${coverRevs.has(String(id)) ? `&_cb=${coverRevs.get(String(id))}` : ''}`,
+      getSong: async id => ({ id, title: 'Wick Man (Vocal)', suffix: 'flac', bitRate: 980 }),
+      getSongFixOptions: async () => optionsAnswer,
+      fixSong: async params => { fixPosts.push(params); return fixStartAnswer; },
+      getSongFixStatus: async () => {
+        const next = statusQueue.shift();
+        if (next instanceof Error) throw next;
+        return next;
+      },
+      getStreamVersions: async () => ({
+        id: 'ext-7',
+        playing: { videoId: 'v-old', title: 'Bad Upload', channel: 'Ch1', duration: 200, picked: 'person' },
+        version: [
+          { videoId: 'v-good', title: 'Official Audio', channel: 'Artist', duration: 202 },
+        ],
+      }),
+      setStreamVersion: async params => {
+        streamVersionPosts.push(params);
+        return {
+          id: params.id,
+          playing: { videoId: params.choice, title: 'Official Audio', channel: 'Artist', duration: 202, picked: 'person' },
+          ids: [params.id],
+          version: [],
+        };
+      },
+      libraryAction: async params => ({ id: params.id, action: params.action, state: 'applied', detail: 'Cover updated.' }),
+      getLyricsCandidates: async id => ({
+        id,
+        choice: 'auto',
+        candidate: [
+          { id: 'lrc:word', title: 'Wick Man (Word)', kind: 'word' },
+          { id: 'lrc:line', title: 'Wick Man (Line)', kind: 'line' },
+          { id: 'lrc:plain', title: 'Wick Man (Plain)', kind: 'plain' },
+          { id: 'lrc:inst', title: 'Wick Man (Inst)', kind: 'instrumental' },
+          { id: 'lrc:legacy', title: 'Wick Man (Legacy)', kind: 'synced' },
+        ],
+      }),
+      setLyricsChoice: async () => ({ id: 'ext-7', choice: 'lrc:42' }),
+    },
+    setTimeout: (fn, ms) => {
+      timerSeq += 1;
+      pendingTimers.set(timerSeq, { fn, ms });
+      return timerSeq;
+    },
+    clearTimeout: id => { pendingTimers.delete(id); },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(
+    `${helpersBlock}\n${pureFixBlock}\n${modalBlock}\n${fixUiBlock}\nthis.api = { openModal, closeModal, openSongDetailsModal, openSongFixModal, applyCoverArtFix };`,
+    ctx,
+  );
+  const { api } = ctx;
+  const flush = () => new Promise(r => setImmediate(r));
+
+  const clickBody = (attrName, attrVal = '1') => {
+    const node = { dataset: {} };
+    const camel = attrName.replace(/^data-/, '').replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+    node.dataset[camel] = attrVal;
+    const ev = {
+      target: {
+        closest: sel => (sel === `[${attrName}]` ? node : null),
+      },
+    };
+    modalBody.onclick(ev);
+  };
+
+  api.openSongDetailsModal(currentPlaying);
+  assert.match(modalBody.innerHTML, /Wick Man/);
+  assert.match(modalBody.innerHTML, /Fix this song/);
+
+  optionsAnswer = {
+    id: 's1',
+    origin: 'library',
+    canReplace: true,
+    canRequestFix: false,
+    canEditMetadata: true,
+    canPickManually: true,
+    canOpenManage: true,
+    putBack: { available: true, summary: 'FLAC replaced MP3 earlier today' },
+    metadataPaths: { canChooseLyrics: true, canLookupTags: true, canSwapCover: true, canOpenManage: true },
+  };
+  api.openSongFixModal(currentPlaying);
+  await flush();
+  assert.equal(modalCard.classList.contains('modal-fix'), true);
+  assert.match(modalBody.innerHTML, /Put back previous copy/);
+  assert.match(modalBody.innerHTML, /Instrumental or no vocals/);
+  assert.match(modalBody.innerHTML, /Wrong version/);
+  assert.match(modalBody.innerHTML, /Glitchy, cut off, or low quality/);
+  assert.match(modalBody.innerHTML, /Wrong tags, cover art, or lyrics/);
+
+  clickBody('data-fix-issue', 'metadata');
+  assert.doesNotMatch(modalBody.innerHTML, /Open in Manage/);
+  ui.supportsManage = true;
+  clickBody('data-fix-issue', 'metadata');
+  assert.match(modalBody.innerHTML, /Open in Manage/);
+
+  clickBody('data-fix-meta', 'cover');
+  await flush();
+  for (const key of ['s1', 'mf-s1', 'a1', 'al-a1']) {
+    assert.ok(coverRevs.has(key), `expected cover revision for alias ${key}`);
+  }
+  assert.match(dockArt.dataset.artUrl, /_cb=/);
+  assert.match(immArt.dataset.artUrl, /_cb=/);
+  assert.equal(lightCalls.length, 1);
+  assert.match(lightCalls[0], /_cb=/);
+
+  clickBody('data-fix-issue', 'wrongVersion');
+  assert.match(modalBody.innerHTML, /Clean instead of explicit/);
+  clickBody('data-fix-mismatch', 'clean');
+  statusQueue = [
+    new Error('network down'),
+    { fixId: 'fx-99', id: 's1', state: 'done', reloadMode: 'keepPosition', revision: 55, putBackAvailable: true },
+  ];
+  clickBody('data-fix-submit');
+  await flush();
+  assert.equal(fixPosts[0].action, 'replace');
+  assert.equal(fixPosts[0].issue, 'wrongVersion');
+  assert.equal(fixPosts[0].mismatch, 'clean');
+  assert.equal(pendingTimers.size, 1);
+  const firstTimer = [...pendingTimers.values()][0];
+  assert.equal(firstTimer.ms, 1200);
+  pendingTimers.clear();
+  await firstTimer.fn();
+  await flush();
+  assert.match(modalBody.innerHTML, /Lost connection to server\. Checking again\.\.\./);
+  assert.equal(pendingTimers.size, 1);
+
+  const secondTimer = [...pendingTimers.values()][0];
+  pendingTimers.clear();
+  await secondTimer.fn();
+  await flush();
+  assert.equal(streamRevs.get('s1'), '55');
+  assert.ok(stagedClears.includes('s1'));
+  assert.equal(metaPatches[0].id, 's1');
+  assert.equal(reloads.length, 1);
+  assert.equal(reloads[0].preservePosition, true);
+  assert.equal(toasts[toasts.length - 1].opts.actionLabel, 'Undo');
+
+  currentPlaying = { id: 's2', title: 'Other Track' };
+  statusQueue = [
+    { fixId: 'fx-99', id: 's1', state: 'done', reloadMode: 'restart', revision: 56, putBackAvailable: true },
+  ];
+  api.openSongFixModal({ id: 's1', title: 'Wick Man' });
+  await flush();
+  clickBody('data-fix-issue', 'instrumental');
+  clickBody('data-fix-submit');
+  await flush();
+  const trackSwitchTimer = [...pendingTimers.values()][0];
+  pendingTimers.clear();
+  await trackSwitchTimer.fn();
+  await flush();
+  assert.equal(streamRevs.get('s1'), '56');
+  assert.equal(reloads.length, 1);
+
+  statusQueue = [{ fixId: 'fx-99', id: 's1', state: 'checking' }];
+  api.openSongFixModal({ id: 's1', title: 'Wick Man' });
+  await flush();
+  clickBody('data-fix-issue', 'instrumental');
+  clickBody('data-fix-submit');
+  await flush();
+  assert.equal(pendingTimers.size, 1);
+  api.closeModal();
+  assert.equal(pendingTimers.size, 0);
+
+  statusQueue = [{ fixId: 'fx-99', id: 's1', state: 'checking' }];
+  const opened = api.openSongFixModal({ id: 's1', title: 'Wick Man' });
+  await flush();
+  clickBody('data-fix-issue', 'instrumental');
+  clickBody('data-fix-submit');
+  await flush();
+  assert.equal(pendingTimers.size, 1);
+  const replacedSid = api.openModal('Replacement Dialog', '<p>Replaced</p>');
+  assert.ok(replacedSid > opened.sessionId);
+  assert.equal(pendingTimers.size, 0);
+  assert.equal(opened.state.closed, true);
+
+  optionsAnswer = { id: 's1', origin: 'library', canReplace: false, canRequestFix: true, canOpenManage: false };
+  fixStartAnswer = { id: 's1', state: 'notFound', detail: 'Track was removed from the library.' };
+  const reqToastsBefore = toasts.length;
+  api.openSongFixModal({ id: 's1', title: 'Wick Man' });
+  await flush();
+  assert.match(modalBody.innerHTML, /Send fix request/);
+  clickBody('data-fix-issue', 'instrumental');
+  clickBody('data-fix-request-submit');
+  await flush();
+  assert.equal(toasts.length, reqToastsBefore);
+  assert.match(modalBody.innerHTML, /data-fix-error-banner="1"/);
+  assert.match(modalBody.innerHTML, /Track was removed from the library\./);
+  assert.doesNotMatch(modalBody.innerHTML, /Fix request sent/);
+
+  fixStartAnswer = { fixId: 'req-1', id: 's1', state: 'requested' };
+  clickBody('data-fix-request-submit');
+  await flush();
+  assert.equal(fixPosts[fixPosts.length - 1].action, 'requestFix');
+  assert.match(modalBody.innerHTML, /Fix request sent/);
+  assert.equal(toasts.length, reqToastsBefore + 1);
+
+  optionsAnswer = { id: 's1', origin: 'library', canReplace: false, canRequestFix: false, roleReason: 'Library actions are turned off.' };
+  api.openSongFixModal({ id: 's1', title: 'Wick Man' });
+  await flush();
+  assert.match(modalBody.innerHTML, /Library actions are turned off\./);
+
+  optionsAnswer = { id: 'ext-7', origin: 'stream', canReplace: false, canRequestFix: false, canPickStreamVersion: true };
+  currentPlaying = { id: 's2', title: 'Different Song' };
+  api.openSongFixModal({ id: 'ext-7', title: 'Outside Hit', isExternal: true });
+  await flush();
+  assert.match(modalBody.innerHTML, /Bad Upload/);
+  assert.match(modalBody.innerHTML, /Official Audio/);
+  assert.match(modalBody.innerHTML, /Wrong lyrics\?/);
+  const firstStreamRow = modalBody.innerHTML.match(/<button[^>]*data-fix-stream-video="([^"]+)"[^>]*>[\s\S]*?<\/button>/);
+  assert.ok(firstStreamRow, 'expected first stream version row');
+  assert.equal(firstStreamRow[1], 'v-old');
+  assert.match(firstStreamRow[0], /class="fix-version-row is-selected"/);
+  assert.match(firstStreamRow[0], /Playing now/);
+  assert.match(firstStreamRow[0], /#pi-check/);
+  assert.ok(modalBody.innerHTML.indexOf('data-fix-stream-video="v-old"') < modalBody.innerHTML.indexOf('data-fix-stream-video="v-good"'));
+  clickBody('data-fix-stream-video', 'v-good');
+  await flush();
+  assert.equal(streamVersionPosts[0].choice, 'v-good');
+  assert.ok(streamRevs.has('ext-7'));
+  assert.equal(reloads.length, 1);
+  const soleActiveRow = modalBody.innerHTML.match(/<button[^>]*data-fix-stream-video="([^"]+)"[^>]*>[\s\S]*?<\/button>/);
+  assert.ok(soleActiveRow, 'expected active row to remain rendered when sv.version is empty');
+  assert.equal(soleActiveRow[1], 'v-good');
+  assert.match(soleActiveRow[0], /class="fix-version-row is-selected"/);
+  assert.match(soleActiveRow[0], /Playing now/);
+
+  currentPlaying = { id: 'ext-7', title: 'Outside Hit', isExternal: true };
+  clickBody('data-fix-stream-reset');
+  await flush();
+  assert.equal(streamVersionPosts[1].choice, 'auto');
+  assert.equal(reloads.length, 2);
+
+  clickBody('data-fix-meta', 'lyrics');
+  await flush();
+  const extractLyricsRow = cid => {
+    const m = modalBody.innerHTML.match(new RegExp(`<button[^>]*data-fix-lyrics-choice="${cid}"[^>]*>[\\s\\S]*?<\\/button>`));
+    assert.ok(m, `expected lyrics row for ${cid}`);
+    return m[0];
+  };
+  assert.match(extractLyricsRow('lrc:word'), /<span class="fix-version-tag">Word-synced<\/span>/);
+  assert.match(extractLyricsRow('lrc:line'), /<span class="fix-version-tag">Synced<\/span>/);
+  assert.match(extractLyricsRow('lrc:plain'), /<span class="fix-version-tag">Plain<\/span>/);
+  assert.match(extractLyricsRow('lrc:inst'), /<span class="fix-version-tag">Instrumental<\/span>/);
+  assert.match(extractLyricsRow('lrc:legacy'), /<span class="fix-version-tag">Synced<\/span>/);
+});
+
+test('T-W1f: submitManualPick state matrix, metadata cover/lookup/retag/undo flows, and putBack/replace error guards', async () => {
+  const helpersBlock = sliceBlock(appSrc, '  function esc(value)', '  function greetingForHour(');
+  const pureFixBlock = sliceBlock(appSrc, '  const SONG_FIX_POLL_MS = 1200;', '  const MAX_ACQ_ENTRIES = 500;');
+  const modalBlock = sliceBlock(appSrc, '    function openModal(', '    function syncHistoryButtons()');
+  const fixUiBlock = sliceBlock(appSrc, '    let trackMenuState = null;', '    function openSettingsModal(');
+
+  const makeEl = (id = '') => {
+    const classes = new Set();
+    return {
+      id,
+      innerHTML: '',
+      textContent: '',
+      hidden: true,
+      dataset: {},
+      style: {},
+      onclick: null,
+      classList: {
+        add(...cs) { for (const c of cs) classes.add(c); },
+        remove(...cs) { for (const c of cs) classes.delete(c); },
+        contains(c) { return classes.has(c); },
+        toggle(c, on) { if (on) classes.add(c); else classes.delete(c); },
+      },
+      setAttribute() {},
+      contains() { return false; },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      focus() {},
+    };
+  };
+
+  const modalBackdrop = makeEl('modal-backdrop');
+  const modalCard = makeEl('modal-card');
+  const modalTitle = makeEl('modal-title');
+  const modalBody = makeEl('modal-body');
+  const dockArt = makeEl('dock-art');
+  const immArt = makeEl('imm-art');
+  const els = new Map([
+    ['modal-backdrop', modalBackdrop],
+    ['modal-card', modalCard],
+    ['modal-title', modalTitle],
+    ['modal-body', modalBody],
+    ['dock-art', dockArt],
+    ['imm-art', immArt],
+  ]);
+
+  let timerSeq = 0;
+  const pendingTimers = new Map();
+  const streamRevs = new Map();
+  const coverRevs = new Map();
+  const metaPatches = [];
+  const reloads = [];
+  const toasts = [];
+  const chromeRenders = [];
+  const libraryCalls = [];
+  const pickCalls = [];
+  const statusQueries = [];
+  let resumeAcqCount = 0;
+  let currentPlaying = { id: 's1', title: 'Old Title', artist: 'Drake', album: 'FATD', coverArt: 'mf-s1', albumId: 'a1' };
+  let pickAnswer = null;
+  let statusQueue = [];
+  let fixSongAnswer = null;
+  let libraryActionHandler = async () => null;
+
+  const ui = {
+    supportsSongFix: true,
+    supportsStreamVersions: true,
+    supportsManage: false,
+    supportsLyricsChoice: true,
+    lastModalTrigger: null,
+    modalOnClose: null,
+    modalSessionId: 0,
+    modalCardClass: '',
+    lastArtId: 'mf-s1',
+    stageTracks: new Map([['s1', { ...currentPlaying }]]),
+    detailSongs: [{ ...currentPlaying }],
+  };
+
+  const ctx = {
+    window: { innerWidth: 1280, innerHeight: 800 },
+    navigator: { onLine: true },
+    doc: { activeElement: null, body: { classList: { toggle() {} } } },
+    ui,
+    manage: null,
+    wash: null,
+    isExternalItem: App.isExternalItem,
+    isExternalLive: item => App.isExternalItem(item),
+    formatCodecBadge: App.formatCodecBadge,
+    buildArtHtml: url => `<img src="${url}" />`,
+    DEFAULT_ART_FALLBACK: '',
+    applyNowPlayingLight() {},
+    clearViewCache() {},
+    renderPlayerChrome: snap => { chromeRenders.push(snap); },
+    resumeAcquisitions: () => { resumeAcqCount += 1; },
+    $: id => els.get(id) || null,
+    isOverlayActive: el => Boolean(el && !el.hidden),
+    openOverlay: el => { el.hidden = false; },
+    closeOverlay: (el, _ms, cb) => { el.hidden = true; if (typeof cb === 'function') cb(); },
+    syncOverlayScrollLock() {},
+    getFocusable: () => [],
+    toast: (msg, kind, opts) => toasts.push({ msg, kind, opts }),
+    engine: {
+      getSnapshot: () => ({ track: currentPlaying }),
+      clearStagedIfSong: () => true,
+      updateTrackMetadata: (id, patch) => {
+        metaPatches.push({ id, patch });
+        if (String(currentPlaying.id) === String(id)) Object.assign(currentPlaying, patch);
+        return true;
+      },
+      reloadCurrent: opts => { reloads.push(opts); return true; },
+    },
+    client: {
+      setStreamRevision: (id, rev) => streamRevs.set(String(id), String(rev)),
+      setCoverRevision: (ids, rev) => { for (const k of Array.isArray(ids) ? ids : [ids]) coverRevs.set(String(k), String(rev)); },
+      coverArtUrl: (id, size) => `/rest/getCoverArt?id=${id}&size=${size}`,
+      getSong: async id => ({ id, title: 'Wick Man', artist: 'Drake', album: 'For All The Dogs' }),
+      getSongFixOptions: async () => ({
+        id: 's1',
+        origin: 'library',
+        canReplace: true,
+        canRequestFix: false,
+        canEditMetadata: true,
+        canPickManually: true,
+        canOpenManage: false,
+        putBack: { available: true, summary: 'FLAC replaced MP3' },
+        metadataPaths: { canChooseLyrics: true, canLookupTags: true, canSwapCover: true, canOpenManage: false },
+      }),
+      fixSong: async () => fixSongAnswer,
+      getSongFixStatus: async query => {
+        statusQueries.push(query);
+        return statusQueue.shift() || null;
+      },
+      findSongs: async () => ({
+        id: 'srch-1',
+        state: 'done',
+        candidate: [{ id: 'copy-a', title: 'Wick Man FLAC', format: 'flac', length: 181 }],
+      }),
+      getFoundSongs: async () => ({
+        id: 'srch-1',
+        state: 'done',
+        candidate: [{ id: 'copy-a', title: 'Wick Man FLAC', format: 'flac', length: 181 }],
+      }),
+      pickFoundSong: async params => {
+        pickCalls.push(params);
+        return pickAnswer;
+      },
+      libraryAction: async params => {
+        libraryCalls.push(params);
+        return libraryActionHandler(params);
+      },
+    },
+    setTimeout: (fn, ms) => {
+      timerSeq += 1;
+      pendingTimers.set(timerSeq, { fn, ms });
+      return timerSeq;
+    },
+    clearTimeout: id => { pendingTimers.delete(id); },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(
+    `${helpersBlock}\n${pureFixBlock}\n${modalBlock}\n${fixUiBlock}\nthis.api = { openModal, closeModal, openSongFixModal, triggerPutBackFromToast };`,
+    ctx,
+  );
+  const { api } = ctx;
+  const flush = () => new Promise(r => setImmediate(r));
+  const clickBody = (attrName, attrVal = '1', extraDataset = {}) => {
+    const node = { dataset: { ...extraDataset } };
+    const camel = attrName.replace(/^data-/, '').replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+    node.dataset[camel] = attrVal;
+    modalBody.onclick({ target: { closest: sel => (sel === `[${attrName}]` ? node : null) } });
+  };
+
+  api.openSongFixModal(currentPlaying);
+  await flush();
+  clickBody('data-fix-issue', 'instrumental');
+  fixSongAnswer = { searchId: 'srch-1' };
+  clickBody('data-fix-manual');
+  await flush();
+  assert.match(modalBody.innerHTML, /Wick Man FLAC/);
+
+  for (const badState of ['skipped', 'failed', 'error', 'notFound', 'cancelled']) {
+    const toastCountBefore = toasts.length;
+    pickAnswer = { state: badState, detail: `Pick ${badState} reason.` };
+    clickBody('data-fix-manual-pick', '0', { fixManualCopy: 'copy-a' });
+    await flush();
+    assert.equal(toasts.length, toastCountBefore, `state ${badState} must not toast`);
+    assert.match(modalBody.innerHTML, new RegExp(`Pick ${badState} reason\\.`));
+    assert.doesNotMatch(modalBody.innerHTML, /Song updated/);
+    assert.doesNotMatch(modalBody.innerHTML, /data-fix-outcome="done"/);
+  }
+
+  pickAnswer = { state: 'ready', detail: 'Higher quality copy fits your library.' };
+  clickBody('data-fix-manual-pick', '0', { fixManualCopy: 'copy-a' });
+  await flush();
+  assert.match(modalBody.innerHTML, /Higher quality copy fits your library\./);
+  assert.match(modalBody.innerHTML, /<button[^>]*data-fix-manual-confirm="1"[^>]*>Replace copy<\/button>/);
+  assert.doesNotMatch(modalBody.innerHTML, /Replace anyway/);
+  assert.doesNotMatch(modalBody.innerHTML, /fix-banner is-error/);
+
+  pickAnswer = { state: 'queued', detail: 'Queued ready replacement.', key: 'soulseek:copy-ready' };
+  statusQueue = [{ id: 's1', state: 'done', revision: 76, reloadMode: 'restart', putBackAvailable: true }];
+  clickBody('data-fix-manual-confirm');
+  await flush();
+  assert.equal(pickCalls[pickCalls.length - 1].anyway, true);
+  assert.match(modalBody.innerHTML, /data-fix-progress="1"/);
+  assert.match(modalBody.innerHTML, /Queued ready replacement\./);
+  const readyPoll = [...pendingTimers.values()][0];
+  pendingTimers.clear();
+  await readyPoll.fn();
+  await flush();
+  assert.match(modalBody.innerHTML, /data-fix-outcome="done"/);
+  assert.equal(streamRevs.get('s1'), '76');
+  assert.equal(reloads.length, 1);
+
+  api.openSongFixModal(currentPlaying);
+  await flush();
+  clickBody('data-fix-issue', 'instrumental');
+  fixSongAnswer = { searchId: 'srch-1' };
+  clickBody('data-fix-manual');
+  await flush();
+
+  pickAnswer = { state: 'confirm', detail: 'Same quality copy. Replace anyway?' };
+  clickBody('data-fix-manual-pick', '0', { fixManualCopy: 'copy-a' });
+  await flush();
+  assert.match(modalBody.innerHTML, /Same quality copy\. Replace anyway\?/);
+  assert.match(modalBody.innerHTML, /<button[^>]*data-fix-manual-confirm="1"[^>]*>Replace anyway<\/button>/);
+
+  pickAnswer = { state: 'queued', detail: 'Queued on Soulseek.', key: 'soulseek:copy-a' };
+  statusQueue = [{ id: 's1', state: 'done', revision: 77, reloadMode: 'restart', putBackAvailable: true }];
+  clickBody('data-fix-manual-confirm');
+  await flush();
+  assert.equal(pickCalls[pickCalls.length - 1].anyway, true);
+  assert.match(modalBody.innerHTML, /data-fix-progress="1"/);
+  assert.match(modalBody.innerHTML, /Queued on Soulseek\./);
+  assert.doesNotMatch(modalBody.innerHTML, /Song updated/);
+  assert.equal(resumeAcqCount, 2);
+  assert.equal(pendingTimers.size, 1);
+  const queuedPoll = [...pendingTimers.values()][0];
+  pendingTimers.clear();
+  await queuedPoll.fn();
+  await flush();
+  assert.equal(statusQueries[1].id, 's1');
+  assert.equal(statusQueries[1].fixId, undefined);
+  assert.match(modalBody.innerHTML, /data-fix-outcome="done"/);
+  assert.equal(streamRevs.get('s1'), '77');
+  assert.equal(reloads.length, 2);
+
+  api.openSongFixModal(currentPlaying);
+  await flush();
+  clickBody('data-fix-issue', 'instrumental');
+  fixSongAnswer = { searchId: 'srch-1' };
+  clickBody('data-fix-manual');
+  await flush();
+  pickAnswer = { state: 'done', detail: 'Replaced right away.', revision: 78, reloadMode: 'keepPosition', putBackAvailable: true };
+  clickBody('data-fix-manual-pick', '0', { fixManualCopy: 'copy-a' });
+  await flush();
+  assert.match(modalBody.innerHTML, /data-fix-outcome="done"/);
+  assert.equal(streamRevs.get('s1'), '78');
+  assert.equal(reloads.length, 3);
+
+  api.openSongFixModal(currentPlaying);
+  await flush();
+  clickBody('data-fix-issue', 'metadata');
+
+  libraryActionHandler = async () => ({ id: 's1', action: 'cover-swap', state: 'skipped', detail: 'No alternate cover available.' });
+  const coverToastBefore = toasts.length;
+  coverRevs.clear();
+  clickBody('data-fix-meta', 'cover');
+  await flush();
+  assert.equal(coverRevs.size, 0);
+  assert.equal(toasts.length, coverToastBefore);
+  assert.match(modalBody.innerHTML, /data-fix-error-banner="1"/);
+  assert.match(modalBody.innerHTML, /No alternate cover available\./);
+
+  libraryActionHandler = async () => ({ id: 's1', action: 'cover-swap', state: 'queued', detail: 'Queued cover download.' });
+  clickBody('data-fix-meta', 'cover');
+  await flush();
+  assert.equal(coverRevs.size, 0);
+  assert.equal(toasts.length, coverToastBefore);
+  assert.match(modalBody.innerHTML, /class="fix-banner" data-fix-meta-notice="1"/);
+  assert.match(modalBody.innerHTML, /Queued cover download\./);
+
+  libraryActionHandler = async () => ({ id: 's1', action: 'cover-swap', state: 'rehearsed', detail: 'Cover swap checked without writing.' });
+  clickBody('data-fix-meta', 'cover');
+  await flush();
+  assert.equal(coverRevs.size, 0);
+  assert.equal(toasts.length, coverToastBefore);
+  assert.match(modalBody.innerHTML, /class="fix-banner" data-fix-meta-notice="1"/);
+  assert.match(modalBody.innerHTML, /Cover swap checked without writing\./);
+  assert.doesNotMatch(modalBody.innerHTML, /data-fix-error-banner="1"/);
+
+  libraryActionHandler = async () => ({ id: 's1', action: 'cover-swap', state: 'applied', detail: 'Cover replaced.' });
+  clickBody('data-fix-meta', 'cover');
+  await flush();
+  assert.ok(coverRevs.has('s1'));
+  assert.match(modalBody.innerHTML, /class="fix-banner is-ok" data-fix-meta-notice="1"/);
+  assert.equal(toasts[toasts.length - 1].msg, 'Cover art updated.');
+
+  libraryActionHandler = async () => ({ id: 's1', action: 'lookup', state: 'rehearsed', detail: 'Lookup checked without writing.' });
+  clickBody('data-fix-meta', 'lookup');
+  await flush();
+  assert.match(modalBody.innerHTML, /class="fix-banner" data-fix-meta-notice="1"/);
+  assert.match(modalBody.innerHTML, /Lookup checked without writing\./);
+  assert.doesNotMatch(modalBody.innerHTML, /data-fix-error-banner="1"/);
+
+  libraryActionHandler = async () => ({ id: 's1', action: 'lookup', state: 'unresolved', detail: 'File not found on disk.' });
+  clickBody('data-fix-meta', 'lookup');
+  await flush();
+  assert.match(modalBody.innerHTML, /data-fix-error-banner="1"/);
+  assert.match(modalBody.innerHTML, /File not found on disk\./);
+  assert.doesNotMatch(modalBody.innerHTML, /data-fix-tag-suggestions/);
+
+  libraryActionHandler = async () => ({
+    id: 's1',
+    action: 'lookup',
+    state: 'found',
+    current: { title: 'Old Title', artist: 'Drake', album: 'FATD', year: '2023' },
+    suggested: { title: 'Old Title', artist: 'Drake', album: 'FATD', year: '2023' },
+  });
+  clickBody('data-fix-meta', 'lookup');
+  await flush();
+  assert.match(modalBody.innerHTML, /No tag changes suggested\./);
+  assert.doesNotMatch(modalBody.innerHTML, /data-fix-tag-suggestions/);
+
+  libraryActionHandler = async params => {
+    if (params.action === 'lookup') {
+      return {
+        id: 's1',
+        action: 'lookup',
+        state: 'found',
+        source: 'MusicBrainz',
+        current: { title: 'Old Title', artist: 'Drake', album: 'FATD', albumArtist: 'Drake', year: null, track: '1', disc: '1', genre: '' },
+        suggested: { title: 'Wick Man', artist: 'Drake', album: 'For All The Dogs', albumArtist: 'Drake', year: '2023', track: '2', disc: '1', genre: 'Hip-Hop' },
+      };
+    }
+    if (params.action === 'retag') {
+      return {
+        id: 's1',
+        action: 'retag',
+        state: 'applied',
+        detail: 'Tags saved.',
+        before: { title: 'Old Title', album: 'FATD', year: null, track: '1', genre: '' },
+        after: { title: 'Wick Man', album: 'For All The Dogs', year: '2023', track: '2', genre: 'Hip-Hop' },
+      };
+    }
+    if (params.action === 'undo') {
+      return {
+        id: 's1',
+        action: 'undo',
+        state: 'applied',
+        detail: 'Tags restored.',
+        after: { title: 'Old Title', album: 'FATD', year: null, track: '1', genre: '' },
+      };
+    }
+    return null;
+  };
+  clickBody('data-fix-meta', 'lookup');
+  await flush();
+  assert.match(modalBody.innerHTML, /data-fix-tag-suggestions="1"/);
+  assert.match(modalBody.innerHTML, /data-fix-tag-field="title"/);
+  assert.match(modalBody.innerHTML, /data-fix-tag-field="album"/);
+  assert.match(modalBody.innerHTML, /data-fix-tag-field="year"/);
+  assert.match(modalBody.innerHTML, /data-fix-tag-field="track"/);
+  assert.match(modalBody.innerHTML, /data-fix-tag-field="genre"/);
+  assert.doesNotMatch(modalBody.innerHTML, /data-fix-tag-field="artist"/);
+  assert.doesNotMatch(modalBody.innerHTML, /data-fix-tag-field="disc"/);
+  assert.match(modalBody.innerHTML, /Apply suggested tags/);
+
+  const chromeBeforeRetag = chromeRenders.length;
+  clickBody('data-fix-apply-tags');
+  await flush();
+  const retagReq = libraryCalls[libraryCalls.length - 1];
+  assert.equal(retagReq.action, 'retag');
+  assert.equal(retagReq.title, 'Wick Man');
+  assert.equal(retagReq.album, 'For All The Dogs');
+  assert.equal(retagReq.year, '2023');
+  assert.equal(retagReq.track, '2');
+  assert.equal(retagReq.genre, 'Hip-Hop');
+  assert.equal(retagReq.artist, undefined);
+  assert.equal(currentPlaying.title, 'Wick Man');
+  assert.equal(currentPlaying.album, 'For All The Dogs');
+  assert.equal(currentPlaying.year, 2023);
+  assert.ok(metaPatches.some(p => p.id === 's1' && p.patch.title === 'Wick Man'));
+  assert.ok(chromeRenders.length > chromeBeforeRetag);
+  assert.match(modalBody.innerHTML, /<div class="fix-track-title">Wick Man<\/div>/);
+  const retagToast = toasts[toasts.length - 1];
+  assert.equal(retagToast.opts.actionLabel, 'Undo');
+
+  await retagToast.opts.onAction();
+  await flush();
+  assert.equal(libraryCalls[libraryCalls.length - 1].action, 'undo');
+  assert.equal(currentPlaying.title, 'Old Title');
+  assert.equal(currentPlaying.album, 'FATD');
+  assert.match(modalBody.innerHTML, /<div class="fix-track-title">Old Title<\/div>/);
+
+  libraryActionHandler = async params => {
+    if (params.action === 'lookup') {
+      return {
+        id: 's1',
+        action: 'lookup',
+        state: 'found',
+        current: { title: 'Old Title' },
+        suggested: { title: 'Checked Title' },
+      };
+    }
+    if (params.action === 'retag') {
+      return { id: 's1', action: 'retag', state: 'rehearsed', detail: 'Tag update checked without writing.' };
+    }
+    return null;
+  };
+  clickBody('data-fix-meta', 'lookup');
+  await flush();
+  const toastsBeforeRehearsedRetag = toasts.length;
+  clickBody('data-fix-apply-tags');
+  await flush();
+  assert.equal(toasts.length, toastsBeforeRehearsedRetag);
+  assert.match(modalBody.innerHTML, /class="fix-banner" data-fix-meta-notice="1"/);
+  assert.match(modalBody.innerHTML, /Tag update checked without writing\./);
+  assert.doesNotMatch(modalBody.innerHTML, /data-fix-error-banner="1"/);
+
+  for (const badState of ['failed', 'error', 'notFound', 'cancelled', 'skipped']) {
+    const reloadsBefore = reloads.length;
+    const toastsBefore = toasts.length;
+    fixSongAnswer = { id: 's1', state: badState, detail: `Put back ${badState}.` };
+    clickBody('data-fix-put-back');
+    await flush();
+    assert.equal(reloads.length, reloadsBefore, `modal putBack ${badState} must not reload`);
+    assert.equal(toasts.length, toastsBefore, `modal putBack ${badState} must not toast success`);
+    assert.match(modalBody.innerHTML, /data-fix-error-banner="1"/);
+    assert.match(modalBody.innerHTML, new RegExp(`Put back ${badState}\\.`));
+    assert.doesNotMatch(modalBody.innerHTML, /data-fix-outcome="done"/);
+
+    await api.triggerPutBackFromToast(currentPlaying);
+    assert.equal(reloads.length, reloadsBefore, `toast putBack ${badState} must not reload`);
+    assert.equal(toasts[toasts.length - 1].kind, 'error');
+    assert.equal(toasts[toasts.length - 1].msg, `Put back ${badState}.`);
+    assert.notEqual(toasts[toasts.length - 1].msg, 'Put back previous copy.');
+  }
+
+  const reloadsBeforeOkPutBack = reloads.length;
+  fixSongAnswer = { id: 's1', state: 'done', revision: 81, reloadMode: 'restart', detail: 'Previous file restored.' };
+  await api.triggerPutBackFromToast(currentPlaying);
+  assert.equal(reloads.length, reloadsBeforeOkPutBack + 1);
+  assert.equal(toasts[toasts.length - 1].msg, 'Put back previous copy.');
+
+  fixSongAnswer = { id: 's1', state: 'skipped', detail: 'Replace disabled by policy.' };
+  clickBody('data-fix-issue', 'instrumental');
+  clickBody('data-fix-submit');
+  await flush();
+  assert.match(modalBody.innerHTML, /data-fix-outcome="failed"/);
+  assert.match(modalBody.innerHTML, /Replace disabled by policy\./);
+  assert.equal(pendingTimers.size, 0);
+});
+
+test('T-W1g: modal-fix class cleanup within 190ms, #imm-more radio visibility, #track-menu dismissals, and [data-track-menu] toggle', () => {
+  const helpersBlock = sliceBlock(appSrc, '  function esc(value)', '  function greetingForHour(');
+  const pureFixBlock = sliceBlock(appSrc, '  const SONG_FIX_POLL_MS = 1200;', '  const MAX_ACQ_ENTRIES = 500;');
+  const modalBlock = sliceBlock(appSrc, '    function openModal(', '    function syncHistoryButtons()');
+  const chromeBlock = sliceBlock(appSrc, '    function renderPlayerChrome(snap)', '    async function loadLyricsForTrack(');
+  const fixUiBlock = sliceBlock(appSrc, '    let trackMenuState = null;', '    function openSettingsModal(');
+  const radioPopBlock = sliceBlock(appSrc, '    function setRadioMixPopoverOpen(', '    $(');
+  const resizeScrollBlock = sliceBlock(appSrc, "    window.addEventListener('resize', () => {", "    if (typeof MutationObserver === 'function' && $('main-stage')) {");
+  const queueBlock = sliceBlock(appSrc, '    function toggleQueueDrawer(', "    $('dock-queue-btn')?.addEventListener");
+  const immOpenBlock = sliceBlock(appSrc, '    function setImmersiveOpen(', '    const openNowPlaying = () => {');
+
+  const makeEl = (id = '') => {
+    const classes = new Set();
+    const attrs = new Map();
+    let focusedCount = 0;
+    return {
+      id,
+      innerHTML: '',
+      textContent: '',
+      value: '',
+      disabled: false,
+      hidden: true,
+      dataset: {},
+      style: { setProperty() {} },
+      offsetWidth: 256,
+      offsetHeight: 240,
+      onclick: null,
+      classList: {
+        add(...cs) { for (const c of cs) classes.add(c); },
+        remove(...cs) { for (const c of cs) classes.delete(c); },
+        contains(c) { return classes.has(c); },
+        toggle(c, on) { if (on) classes.add(c); else classes.delete(c); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      contains() { return false; },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      getBoundingClientRect() { return { left: 100, right: 140, top: 80, bottom: 112 }; },
+      focus() { focusedCount += 1; },
+      get focusedCount() { return focusedCount; },
+      addEventListener() {},
+    };
+  };
+
+  const ids = [
+    'modal-backdrop', 'modal-card', 'modal-title', 'modal-body',
+    'track-menu', 'track-action-menu', 'radio-mix-popover', 'account-menu',
+    'immersive-view', 'queue-drawer-backdrop', 'queue-drawer-list', 'imm-queue-panel',
+    'ambient-art', 'dock-title', 'dock-sub', 'dock-art', 'dock-heart', 'dock-play',
+    'imm-play', 'dock-shuffle', 'imm-shuffle', 'dock-repeat', 'imm-repeat',
+    'dock-repeat-one', 'imm-repeat-one', 'dock-speed-pill', 'dock-volume', 'imm-volume',
+    'dock-mute', 'dock-quality-label', 'dock-quality', 'imm-quality', 'dock-signal-dot',
+    'dock-queue-count', 'imm-title', 'imm-artist', 'imm-codec-badge', 'imm-art',
+    'imm-bg-art', 'imm-heart', 'imm-more', 'imm-rating', 'imm-close',
+  ];
+  const els = new Map(ids.map(id => [id, makeEl(id)]));
+  const modalCard = els.get('modal-card');
+  const modalBackdrop = els.get('modal-backdrop');
+  const modalBody = els.get('modal-body');
+  const trackMenu = els.get('track-menu');
+  const immMore = els.get('imm-more');
+  const winListeners = new Map();
+  let pendingCloseCb = null;
+
+  const ui = {
+    supportsSongFix: true,
+    supportsStreamVersions: true,
+    supportsManage: false,
+    supportsRadioDiscovery: false,
+    userProfile: { shareRole: true },
+    lastModalTrigger: null,
+    modalOnClose: null,
+    modalSessionId: 0,
+    modalCardClass: '',
+    lastArtId: '',
+    lastAnnouncedTrackId: '',
+    lastRowPlayingSig: '',
+    lastRatingSig: '',
+    lastQueueSig: '',
+    lyricsSongId: '',
+    activeLyricIdx: -1,
+    lyrics: { synced: false, lines: [] },
+    immTab: 'lyrics',
+    immReturnFocus: null,
+    queueTab: 'upnext',
+    stageTracks: new Map(),
+    detailSongs: [],
+  };
+
+  let currentSnap = {
+    track: { id: 's1', title: 'Wick Man', artist: 'Drake', album: 'FATD' },
+    activeRadio: null,
+    radioSession: { id: 1, effectivePercent: 50 },
+    playing: true,
+    loading: false,
+    shuffle: false,
+    repeat: 'off',
+    playbackRate: 1,
+    muted: false,
+    volume: 1,
+    quality: { shortLabel: 'Original' },
+    queue: [],
+    history: [],
+    index: 0,
+  };
+
+  const ctx = {
+    window: {
+      innerWidth: 1280,
+      innerHeight: 800,
+      scrollY: 0,
+      localStorage: makeFixMemStorage(),
+      requestAnimationFrame: fn => fn(),
+      addEventListener(t, fn) {
+        if (!winListeners.has(t)) winListeners.set(t, []);
+        winListeners.get(t).push(fn);
+      },
+      emit(t, ev) { for (const fn of [...(winListeners.get(t) || [])]) fn(ev); },
+    },
+    doc: { title: '', activeElement: null, body: { classList: { toggle() {}, add() {}, remove() {} } } },
+    ui,
+    prefs: { getDevice: () => ({}) },
+    manage: null,
+    wash: null,
+    liveChannel: null,
+    faviconState: { lastUrl: null, seq: 0 },
+    lastLiveSig: '',
+    radioMixTriggerSource: '',
+    radioMixTriggerEl: null,
+    rmpKeyTimer: null,
+    rmpKeyStepping: false,
+    rmpDragging: false,
+    trackMenuTriggerEl: null,
+    trackMenuSongIdx: -1,
+    isExternalItem: App.isExternalItem,
+    isExternalLive: item => App.isExternalItem(item),
+    formatCodecBadge: () => '',
+    buildArtHtml: url => `<img src="${url}" />`,
+    DEFAULT_ART_FALLBACK: '',
+    announce() {},
+    applyNowPlayingLight() {},
+    clearNowPlayingLight() {},
+    publishLiveState() {},
+    updateDynamicFavicon() {},
+    syncTrackHeartOrAdd() {},
+    syncBufferingVisual() {},
+    renderPlaybackTick() {},
+    syncTrackRowIndicators() {},
+    renderStarButtons: () => '',
+    loadLyricsForTrack() {},
+    renderLyricsPanel() {},
+    syncQueueRadioBar() {},
+    renderRadioMixPopoverContent() {},
+    renderQueueList() {},
+    getRadioMixTrigger: () => null,
+    clampPopoverToViewport() {},
+    syncResponsiveSidebarRail() {},
+    syncNavThumb() {},
+    syncImmTabThumb() {},
+    syncQueueTabThumb() {},
+    openSettingsModal() {},
+    signOutUser() {},
+    openMobileMoreModal() {},
+    fitTitles() {},
+    isItemContextMenuOpen: () => false,
+    closeItemContextMenu() {},
+    setAccountMenuOpen() {},
+    toast() {},
+    $: id => els.get(id) || null,
+    isOverlayActive: el => Boolean(el && !el.hidden && !el.classList.contains('is-closing')),
+    openOverlay: el => {
+      if (el === modalBackdrop) pendingCloseCb = null;
+      el.hidden = false;
+      el.classList.remove('is-closing');
+    },
+    closeOverlay: (el, ms, cb) => {
+      if (el === modalBackdrop && ms === 190) {
+        el.classList.add('is-closing');
+        pendingCloseCb = () => {
+          el.hidden = true;
+          el.classList.remove('is-closing');
+          if (typeof cb === 'function') cb();
+        };
+        return;
+      }
+      el.hidden = true;
+      el.classList.remove('is-closing');
+      if (typeof cb === 'function') cb();
+    },
+    syncOverlayScrollLock() {},
+    getFocusable: () => [],
+    engine: { getSnapshot: () => currentSnap },
+    client: { coverArtUrl: (id, size) => `/rest/getCoverArt?id=${id}&size=${size}` },
+    setTimeout,
+    clearTimeout,
+  };
+  vm.createContext(ctx);
+  vm.runInContext(
+    `${helpersBlock}\n${pureFixBlock}\n${modalBlock}\n${chromeBlock}\n${fixUiBlock}\n${radioPopBlock}\n${resizeScrollBlock}\n${queueBlock}\n${immOpenBlock}\nthis.api = { openModal, closeModal, renderPlayerChrome, openTrackMenu, closeTrackMenu, isTrackMenuOpen, setRadioMixPopoverOpen, toggleQueueDrawer, setImmersiveOpen, getTrackMenuState: () => trackMenuState };`,
+    ctx,
+  );
+  const { api } = ctx;
+
+  api.openModal('Fix this song', '<p>Fix body</p>', null, { cardClass: 'modal-fix' });
+  assert.equal(modalCard.classList.contains('modal-fix'), true);
+  assert.equal(modalCard.dataset.modalCardClass, 'modal-fix');
+  api.closeModal();
+  const staleCloseCb = pendingCloseCb;
+  assert.equal(typeof staleCloseCb, 'function');
+  api.openModal('Standard Dialog', '<p>Standard body</p>');
+  assert.equal(modalCard.classList.contains('modal-fix'), false);
+  assert.equal(modalCard.dataset.modalCardClass, '');
+  assert.equal(modalBody.innerHTML, '<p>Standard body</p>');
+  staleCloseCb();
+  assert.equal(modalBody.innerHTML, '<p>Standard body</p>');
+
+  api.renderPlayerChrome(currentSnap);
+  assert.equal(immMore.hidden, false);
+  const triggerBtn = makeEl('row-menu-btn');
+  api.openTrackMenu({ song: currentSnap.track, trigger: triggerBtn });
+  assert.equal(trackMenu.hidden, false);
+
+  currentSnap = { ...currentSnap, track: null, activeRadio: { name: 'Jazz FM', streamUrl: 'https://radio.example/stream' } };
+  api.renderPlayerChrome(currentSnap);
+  assert.equal(immMore.hidden, true);
+  assert.equal(trackMenu.hidden, true);
+
+  currentSnap = { ...currentSnap, track: { id: 's1', title: 'Wick Man', artist: 'Drake', album: 'FATD' }, activeRadio: null };
+  api.renderPlayerChrome(currentSnap);
+  assert.equal(immMore.hidden, false);
+
+  const openMenu = () => {
+    api.openTrackMenu({ song: currentSnap.track, trigger: triggerBtn });
+    assert.equal(trackMenu.hidden, false);
+  };
+
+  openMenu();
+  ctx.window.emit('resize');
+  assert.equal(trackMenu.hidden, true);
+
+  openMenu();
+  ctx.window.scrollY = 40;
+  ctx.window.emit('scroll');
+  assert.equal(trackMenu.hidden, true);
+
+  openMenu();
+  api.setRadioMixPopoverOpen(true);
+  assert.equal(trackMenu.hidden, true);
+
+  openMenu();
+  api.toggleQueueDrawer(true);
+  assert.equal(trackMenu.hidden, true);
+
+  api.setImmersiveOpen(true);
+  openMenu();
+  api.setImmersiveOpen(false);
+  assert.equal(trackMenu.hidden, true);
+
+  const trackMenuClickSlice = sliceBlock(appSrc, '      const trackMenuBtn = ev.target.closest(\'[data-track-menu]\');', '      const row = ev.target.closest(\'.track-row[data-song-idx]\');');
+  assert.match(trackMenuClickSlice, /if \(typeof isTrackMenuOpen === 'function' && isTrackMenuOpen\(\) && trackMenuState\?\.triggerEl === trackMenuBtn\)/);
+  assert.match(trackMenuClickSlice, /closeTrackMenu\(\{ restoreFocus: true \}\);/);
+  const stageHandlerFn = vm.runInContext(
+    `(function(ev) {\n${trackMenuClickSlice}\n})`,
+    ctx,
+  );
+  ui.detailSongs = [currentSnap.track];
+  const fakeRow = { dataset: { songId: 's1' }, querySelector: () => null };
+  const fakeRowBtn = makeEl('row-btn-0');
+  fakeRowBtn.dataset.trackMenu = '0';
+  fakeRowBtn.closest = sel => (sel === '.track-row' ? fakeRow : null);
+  const fireTrackMenuBtnClick = () => stageHandlerFn({
+    stopPropagation() {},
+    target: { closest: sel => (sel === '[data-track-menu]' ? fakeRowBtn : null) },
+  });
+  fireTrackMenuBtnClick();
+  assert.equal(trackMenu.hidden, false);
+  assert.equal(api.getTrackMenuState()?.triggerEl, fakeRowBtn);
+  fireTrackMenuBtnClick();
+  assert.equal(trackMenu.hidden, true);
+  assert.equal(fakeRowBtn.focusedCount, 1);
 });

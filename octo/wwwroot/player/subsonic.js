@@ -255,6 +255,35 @@
     return out.toString();
   }
 
+  function buildFormPostBody(session, params = {}) {
+    const out = new URLSearchParams();
+    if (session?.mode === 'apiKey') {
+      out.set('apiKey', session.apiKey);
+    } else if (session?.mode === 'token') {
+      out.set('u', session.username);
+      out.set('t', session.token);
+      out.set('s', session.salt);
+    }
+    out.set('v', API_VERSION);
+    out.set('c', CLIENT_NAME);
+    out.set('f', 'json');
+    for (const [key, value] of Object.entries(params || {})) {
+      if (value === undefined || value === null || value === '' || BODY_SKIP_KEYS.has(key)) continue;
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          if (item !== undefined && item !== null && item !== '') {
+            out.append(key, typeof item === 'object' ? JSON.stringify(item) : String(item));
+          }
+        }
+      } else if (typeof value === 'object') {
+        out.append(key, JSON.stringify(value));
+      } else {
+        out.append(key, String(value));
+      }
+    }
+    return out.toString();
+  }
+
   // Lists and smart playlist previews move from GET to POST once their encoded rules pass this.
   const RULES_GET_LIMIT = 2048;
   const UPLOAD_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
@@ -265,6 +294,8 @@
     const startTimer = timers?.setTimeout || ((fn, ms) => setTimeout(fn, ms));
     const stopTimer = timers?.clearTimeout || (id => clearTimeout(id));
     const caps = codecCaps || detectBrowserCodecs();
+    const streamRevisions = new Map();
+    const coverRevisions = new Map();
     let session = null;
     let qualityKey = 'original';
 
@@ -308,6 +339,7 @@
       body = null,
       contentType = '',
       method = 'GET',
+      formPost = false,
       customSession = null,
       signal = null,
       timeoutMs = 0,
@@ -318,7 +350,8 @@
         err.code = 40;
         throw err;
       }
-      const url = buildRestUrl(baseOrigin, endpoint, active, query);
+      const prefix = baseOrigin ? String(baseOrigin).replace(/\/+$/, '') : '';
+      const url = formPost ? `${prefix}/rest/${endpoint}` : buildRestUrl(baseOrigin, endpoint, active, query);
       const init = { credentials: 'same-origin' };
       if (method !== 'GET') init.method = method;
       if (body !== null) init.body = body;
@@ -409,6 +442,24 @@
       });
     }
 
+    function postForm(endpoint, params = {}, opts = {}) {
+      const active = opts.customSession || session;
+      if (!active) {
+        const err = new Error('Sign in to access your library.');
+        err.code = 40;
+        return Promise.reject(err);
+      }
+      return send(endpoint, {
+        method: 'POST',
+        formPost: true,
+        body: buildFormPostBody(active, params),
+        contentType: 'application/x-www-form-urlencoded',
+        customSession: opts.customSession || null,
+        signal: opts.signal || null,
+        timeoutMs: opts.timeoutMs || 0,
+      });
+    }
+
     // GET while the rules are short, POST once they would make a long address
     function callRules(endpoint, params = {}, opts = {}) {
       const rules = params.rules === undefined || params.rules === null ? '' : JSON.stringify(params.rules);
@@ -467,12 +518,35 @@
     }
 
     function signOut() {
+      streamRevisions.clear();
+      coverRevisions.clear();
       persistSession(null);
+    }
+
+    function setStreamRevision(songId, rev) {
+      const key = String(songId || '').trim();
+      if (!key) return;
+      if (rev === null || rev === undefined || rev === '') streamRevisions.delete(key);
+      else streamRevisions.set(key, String(rev));
+    }
+
+    function setCoverRevision(ids, rev) {
+      const list = Array.isArray(ids) ? ids : [ids];
+      const clear = rev === null || rev === undefined || rev === '';
+      for (const raw of list) {
+        const key = String(raw || '').trim();
+        if (!key) continue;
+        if (clear) coverRevisions.delete(key);
+        else coverRevisions.set(key, String(rev));
+      }
     }
 
     function coverArtUrl(id, size = 400) {
       if (!id || !session) return '';
-      return buildRestUrl(baseOrigin, 'getCoverArt', session, { id, size });
+      const params = { id, size };
+      const rev = coverRevisions.get(String(id));
+      if (rev !== undefined) params._cb = rev;
+      return buildRestUrl(baseOrigin, 'getCoverArt', session, params);
     }
 
     function resolveStream(track = null, qualityOverride = null, forceFallback = false) {
@@ -499,6 +573,8 @@
       if (spec.format && spec.format !== 'raw') params.format = spec.format;
       if (spec.maxBitRate > 0) params.maxBitRate = spec.maxBitRate;
       if (timeOffset > 0) params.timeOffset = timeOffset;
+      const rev = streamRevisions.get(String(id));
+      if (rev !== undefined) params.octoPlay = rev;
       return buildRestUrl(baseOrigin, 'stream', session, params);
     }
 
@@ -516,9 +592,14 @@
       signOut,
       call,
       post,
+      postForm,
       callRules,
       upload,
       restUrl,
+      setStreamRevision,
+      setCoverRevision,
+      getStreamRevision: id => (id ? streamRevisions.get(String(id)) || '' : ''),
+      getCoverRevision: id => (id ? coverRevisions.get(String(id)) || '' : ''),
       coverArtUrl,
       streamUrl,
       downloadUrl,
@@ -627,6 +708,35 @@
         }).then(e => (e.shares?.share || [])[0] || null),
       getInternetRadioStations: (opts = {}) =>
         call('getInternetRadioStations', {}, null, opts).then(e => e.internetRadioStations?.internetRadioStation || []),
+      getSongFixOptions: (id, opts = {}) =>
+        call('getSongFixOptions', { id }, null, opts).then(e => e.songFixOptions || null),
+      fixSong: (params = {}, opts = {}) =>
+        postForm('fixSong', params, opts).then(e => e.songFix || null),
+      getSongFixStatus: (arg = {}, opts = {}) => {
+        const query = typeof arg === 'string' ? { fixId: arg } : { fixId: arg?.fixId, id: arg?.id };
+        return call('getSongFixStatus', query, null, opts).then(e => e.songFix || null);
+      },
+      getStreamVersions: (id, opts = {}) =>
+        call('getStreamVersions', { id }, null, opts).then(e => e.streamVersions || null),
+      setStreamVersion: ({ id, choice, video } = {}, opts = {}) =>
+        postForm('setStreamVersion', { id, video: video !== undefined ? video : choice }, opts).then(e => e.streamVersions || null),
+      findSongs: (id, opts = {}) =>
+        call('findSongs', { id }, null, opts).then(e => e.foundSongs || null),
+      getFoundSongs: (searchId, opts = {}) =>
+        call('getFoundSongs', { search: searchId }, null, opts).then(e => e.foundSongs || null),
+      pickFoundSong: ({ searchId, search, index, copy, anyway } = {}, opts = {}) =>
+        postForm('pickFoundSong', {
+          search: search !== undefined ? search : searchId,
+          copy,
+          candidate: index !== undefined && index !== null ? index : undefined,
+          anyway: typeof anyway === 'boolean' ? String(anyway) : undefined,
+        }, opts).then(e => e.pick || null),
+      getLyricsCandidates: (id, opts = {}) =>
+        call('getLyricsCandidates', { id }, null, opts).then(e => e.lyricsCandidates || null),
+      setLyricsChoice: ({ id, choice, candidate } = {}, opts = {}) =>
+        postForm('setLyricsChoice', { id, candidate: candidate !== undefined ? candidate : choice }, opts).then(e => e.lyricsChoice || null),
+      libraryAction: ({ id, action, ...rest } = {}, opts = {}) =>
+        postForm('libraryAction', { id, action, ...rest }, opts).then(e => e.libraryAction || null),
     };
   }
 
@@ -639,6 +749,7 @@
     buildAuthSession,
     buildRestUrl,
     encodeFormBody,
+    buildFormPostBody,
     RULES_GET_LIMIT,
     UPLOAD_TYPES,
     qualityByKey,

@@ -353,6 +353,286 @@
     });
   }
 
+  const SONG_FIX_POLL_MS = 1200;
+  const SONG_FIX_MAX_POLL_MS = 300000;
+  const SONG_FIX_ACTIVE_STATES = new Set([
+    'queued',
+    'searching',
+    'downloading',
+    'checking',
+    'verifying',
+    'replacing',
+    'importing',
+    'running',
+    'pending',
+    'started',
+    'restoring',
+  ]);
+
+  const SONG_FIX_WORDS = Object.freeze({
+    menuFix: 'Fix this song',
+    menuDetails: 'Song details',
+    menuPlayNext: 'Play next',
+    menuAddQueue: 'Add to queue',
+    menuAddPlaylist: 'Add to playlist',
+    menuShare: 'Share link',
+    menuStartRadio: 'Start radio',
+    menuDiscoveryRadio: 'Discovery radio',
+    menuGoAlbum: 'Go to album',
+    menuGoArtist: 'Go to artist',
+    menuFavorite: 'Favorite',
+    menuUnfavorite: 'Remove from favorites',
+    menuAddLibrary: 'Add to library',
+    modalTitle: 'Fix this song',
+    modalPrompt: 'What is wrong with this song?',
+    detailsTitle: 'Song details',
+    detailsFixButton: 'Fix this song',
+    detailsCloseButton: 'Close',
+    detailsUnknown: 'Unknown',
+    detailsOriginLibrary: 'In your library',
+    detailsOriginStream: 'Outside stream',
+    detailsLabelTitle: 'Title',
+    detailsLabelArtist: 'Artist',
+    detailsLabelAlbum: 'Album',
+    detailsLabelTrack: 'Track',
+    detailsLabelYear: 'Year',
+    detailsLabelGenre: 'Genre',
+    detailsLabelLength: 'Length',
+    detailsLabelFormat: 'Format',
+    detailsLabelSource: 'Source',
+    loadingOptions: 'Checking fix options...',
+    offlineNotice: 'Connect to your Octo server to fix this song.',
+    loadOptionsError: 'Could not load fix options for this song.',
+    lostConnection: 'Lost connection to server. Checking again...',
+    pollTimedOut: 'This is taking longer than expected. You can keep listening and check back shortly.',
+    unsupportedReason: 'This server does not support song fixes yet.',
+    noPermissionFallback: 'You do not have permission to change files for this song.',
+    retryButton: 'Try again',
+    cancelButton: 'Cancel',
+    doneButton: 'Done',
+    backButton: 'Back',
+    putBackTitle: 'Put back previous copy',
+    putBackAction: 'Put back',
+    putBackWorking: 'Putting back previous copy...',
+    putBackToast: 'Put back previous copy.',
+    putBackFallbackSummary: 'A previous copy of this song can be restored.',
+    issueInstrumentalTitle: 'Instrumental or no vocals',
+    issueInstrumentalSub: 'Plays a backing beat or karaoke track instead of the vocals.',
+    issueWrongVersionTitle: 'Wrong version',
+    issueWrongVersionSub: 'Clean edit, live take, remix, sped-up copy, or a different song.',
+    issueQualityTitle: 'Glitchy, cut off, or low quality',
+    issueQualitySub: 'Skips, cuts off early, distorts, or sounds rough.',
+    issueMetadataTitle: 'Wrong tags, cover art, or lyrics',
+    issueMetadataSub: 'Audio is right, but the title, artwork, or synced lyrics need fixing.',
+    mismatchPrompt: 'Which kind of mismatch?',
+    mismatchClean: 'Clean instead of explicit',
+    mismatchLive: 'Live or acoustic',
+    mismatchRemix: 'Remix or sped up',
+    mismatchDifferent: 'Different song',
+    findAndReplace: 'Find and replace',
+    pickManually: 'Pick a copy yourself',
+    startingFix: 'Starting fix...',
+    queuedStage: 'Queued for replacement...',
+    downloadingStage: 'Downloading replacement copy...',
+    searchingStage: 'Looking for a better copy...',
+    checkingStage: 'Checking candidate copy...',
+    replacingStage: 'Updating your library...',
+    candidateCounterPrefix: 'Checking copy ',
+    candidateCounterJoin: ' of ',
+    fixedHeadline: 'Song updated',
+    fixedDetail: 'Your library copy has been updated.',
+    notFoundHeadline: 'No matching replacement found',
+    notFoundDetail: 'Your original file was left untouched. You can pick a copy yourself instead.',
+    failedHeadline: 'Could not fix this song',
+    failedDetail: 'Your original file was left untouched.',
+    undoAction: 'Undo',
+    replacedToastPrefix: 'Replaced ',
+    requestHeading: 'Request a fix from the library owner',
+    requestSub: 'This song is in the shared library. Send a quick note so the owner can review and replace it.',
+    requestNoteLabel: 'Optional note',
+    requestNotePlaceholder: 'Describe what sounded wrong (optional)',
+    requestSubmit: 'Send fix request',
+    requestSending: 'Sending fix request...',
+    requestSentHeadline: 'Fix request sent',
+    requestSentDetail: 'The library owner will review this song and replace it.',
+    requestSentToast: 'Fix request sent to the library owner.',
+    metaChooseLyrics: 'Choose synced lyrics',
+    metaLookupTags: 'Look up tags',
+    metaFixCover: 'Fix cover art',
+    metaOpenManage: 'Open in Manage',
+    metaLookingUpTags: 'Looking up tags...',
+    metaTagsFound: 'Tag lookup complete.',
+    metaTagsNoMatch: 'No tag changes suggested.',
+    metaTagsSuggestHeading: 'Suggested tag updates',
+    metaTagsApplyButton: 'Apply suggested tags',
+    metaTagsApplying: 'Applying tags...',
+    metaTagsApplied: 'Tags updated.',
+    metaTagsQueued: 'Tag update queued.',
+    metaTagsApplyFailed: 'Could not update tags.',
+    metaTagsUndone: 'Tag changes undone.',
+    metaTagsUndoFailed: 'Could not undo tag changes.',
+    metaFixingCover: 'Updating cover art...',
+    metaCoverUpdated: 'Cover art updated.',
+    metaCoverQueued: 'Cover art update queued.',
+    metaCoverFailed: 'Could not update cover art.',
+    metaLookupFailed: 'Could not look up tags right now.',
+    lyricsHeading: 'Choose synced lyrics',
+    lyricsLoading: 'Looking for lyrics...',
+    lyricsEmpty: 'No alternate lyrics were found for this song.',
+    lyricsAuto: 'Use Octo automatic lyrics',
+    lyricsHide: 'Hide lyrics for this song',
+    lyricsWordSyncedTag: 'Word-synced',
+    lyricsSyncedTag: 'Synced',
+    lyricsPlainTag: 'Plain',
+    lyricsInstrumentalTag: 'Instrumental',
+    lyricsAppliedToast: 'Lyrics choice saved.',
+    lyricsApplyError: 'Could not save lyrics choice.',
+    manualHeading: 'Pick a copy yourself',
+    manualSearching: 'Searching sources for copies...',
+    manualEmpty: 'No copies found yet.',
+    manualPickButton: 'Use this copy',
+    manualReadyButton: 'Replace copy',
+    manualConfirmButton: 'Replace anyway',
+    manualQueuedToast: 'Replacement started.',
+    manualError: 'Could not load matching copies.',
+    streamHeading: 'Choose a stream version',
+    streamSub: 'Pick which recording plays for this song.',
+    streamLoading: 'Loading available versions...',
+    streamEmpty: 'No other stream versions were found for this song.',
+    streamCurrentBadge: 'Playing now',
+    streamResetPick: 'Go back to Octo\'s pick',
+    streamWrongLyrics: 'Wrong lyrics?',
+    streamUpdatedToast: 'Stream version updated.',
+    streamError: 'Could not load stream versions.',
+    streamPickError: 'Could not switch stream version.',
+  });
+
+  function hasOpenSubsonicExtension(extensions, name, minVersion = 1) {
+    if (!Array.isArray(extensions) || !name) return false;
+    return extensions.some(ext => {
+      if (typeof ext === 'string') return ext === name;
+      if (!ext || ext.name !== name) return false;
+      if (!Array.isArray(ext.versions) || ext.versions.length === 0) return minVersion <= 1;
+      return ext.versions.some(v => Number(v) >= minVersion);
+    });
+  }
+
+  function isLocalOrRadioSong(song, isRadio = false) {
+    if (isRadio || !song || !song.id) return true;
+    const id = String(song.id).trim();
+    if (!id) return true;
+    if (song.isLocal === true || song.localOnly === true || song.isRadio === true) return true;
+    return /^(local|file|radio):/i.test(id);
+  }
+
+  function canOfferSongFix(song, { supportsSongFix = false, supportsStreamVersions = false, isRadio = false } = {}) {
+    if (isLocalOrRadioSong(song, isRadio)) return false;
+    if (!supportsSongFix && !supportsStreamVersions) return false;
+    if (supportsSongFix) return true;
+    return isExternalItem(song);
+  }
+
+  function collectCoverAliasIds(song) {
+    if (!song || typeof song !== 'object') return [];
+    const id = String(song.id || '').trim();
+    const coverArt = String(song.coverArt || '').trim();
+    const albumId = String(song.albumId || '').trim();
+    const raw = [
+      id,
+      id && !id.startsWith('mf-') ? `mf-${id}` : '',
+      coverArt,
+      albumId,
+      albumId && !albumId.startsWith('al-') ? `al-${albumId}` : '',
+    ].filter(Boolean);
+    return Array.from(new Set(raw));
+  }
+
+  function isActiveFixState(state) {
+    return SONG_FIX_ACTIVE_STATES.has(String(state || '').trim().toLowerCase());
+  }
+
+  function classifyFixSongState(state) {
+    const st = String(state || '').trim().toLowerCase();
+    if (st === 'done') return 'done';
+    if (st === 'requested') return 'requested';
+    if (st === 'notfound') return 'notFound';
+    if (st === 'failed' || st === 'error' || st === 'cancelled' || st === 'skipped') return 'failed';
+    if (isActiveFixState(st)) return 'active';
+    return 'failed';
+  }
+
+  const SONG_FIX_TAG_FIELDS = Object.freeze([
+    ['title', 'Title'],
+    ['artist', 'Artist'],
+    ['album', 'Album'],
+    ['albumArtist', 'Album artist'],
+    ['year', 'Year'],
+    ['genre', 'Genre'],
+    ['track', 'Track'],
+    ['disc', 'Disc'],
+    ['isrc', 'ISRC'],
+  ]);
+
+  function diffSuggestedTags(current, suggested) {
+    if (!suggested || typeof suggested !== 'object') return [];
+    const cur = current && typeof current === 'object' ? current : {};
+    const diffs = [];
+    for (const [key, label] of SONG_FIX_TAG_FIELDS) {
+      if (!Object.prototype.hasOwnProperty.call(suggested, key)) continue;
+      const rawNext = suggested[key];
+      if (rawNext === null || rawNext === undefined) continue;
+      const nextVal = String(rawNext).trim();
+      if (!nextVal) continue;
+      const rawPrev = cur[key];
+      const prevVal = rawPrev === null || rawPrev === undefined ? '' : String(rawPrev).trim();
+      if (nextVal !== prevVal) {
+        diffs.push({ key, label, from: prevVal, to: nextVal });
+      }
+    }
+    return diffs;
+  }
+
+  function canShowOpenInManage(options, supportsManage) {
+    if (!supportsManage) return false;
+    if (!options || options.canOpenManage !== true) return false;
+    if (options.metadataPaths && options.metadataPaths.canOpenManage === false) return false;
+    return true;
+  }
+
+  function computeTrackMenuPosition(anchorRect, menuSize, viewport) {
+    const winW = Math.max(320, Number(viewport?.width) || 1280);
+    const winH = Math.max(320, Number(viewport?.height) || 800);
+    const pad = 12;
+    const rawW = Number(menuSize?.width) || 256;
+    const menuW = Math.min(284, Math.max(220, Math.min(rawW, winW - pad * 2)));
+    const menuH = Math.max(80, Number(menuSize?.height) || 260);
+    const leftAnchor = typeof anchorRect?.right === 'number'
+      ? Math.round(anchorRect.right - menuW)
+      : Math.round(Number(anchorRect?.x ?? anchorRect?.left ?? pad));
+    const maxLeft = Math.max(pad, winW - menuW - pad);
+    const left = Math.max(pad, Math.min(leftAnchor, maxLeft));
+    const bottomY = typeof anchorRect?.bottom === 'number'
+      ? Math.round(anchorRect.bottom + 8)
+      : Math.round(Number(anchorRect?.y ?? pad));
+    const topEdge = typeof anchorRect?.top === 'number'
+      ? anchorRect.top
+      : Number(anchorRect?.y ?? pad);
+    const fitsBelow = (bottomY + menuH) <= (winH - pad);
+    const aboveTop = Math.round(topEdge - menuH - 8);
+    const flippedUp = !fitsBelow && aboveTop >= pad;
+    const maxTop = Math.max(pad, winH - menuH - pad);
+    const top = flippedUp ? aboveTop : Math.max(pad, Math.min(bottomY, maxTop));
+    const originX = leftAnchor > maxLeft ? 'right' : 'left';
+    const originY = flippedUp ? 'bottom' : 'top';
+    return {
+      left,
+      top,
+      width: menuW,
+      flippedUp,
+      transformOrigin: `${originX} ${originY}`,
+    };
+  }
+
   const MAX_ACQ_ENTRIES = 500;
   const ACQ_POLL_MS = 2000;
   const ACQ_MISSING_GRACE_MS = 12000;
@@ -1141,7 +1421,12 @@
       stageArtists: new Map(),
       radioStations: new Map(),
       userProfile: null,
+      extensions: [],
       supportsRadioDiscovery: false,
+      supportsSongFix: false,
+      supportsStreamVersions: false,
+      supportsManage: false,
+      supportsLyricsChoice: false,
       searchTimer: null,
       searchQuery: '',
       lastArtId: '',
@@ -1164,6 +1449,8 @@
       lastRowPlayingSig: '',
       lastModalTrigger: null,
       modalOnClose: null,
+      modalSessionId: 0,
+      modalCardClass: '',
       profilePromise: null,
       lastUndo: null,
       showRemaining: (() => {
@@ -2613,30 +2900,53 @@
       )).filter(el => el.offsetParent !== null || el === doc.activeElement);
     }
 
-    function openModal(title, html, onMount, { wide = false, onClose = null } = {}) {
+    function openModal(title, html, onMount, { wide = false, onClose = null, cardClass = '', returnFocusTo = null } = {}) {
       if (typeof setRadioMixPopoverOpen === 'function') setRadioMixPopoverOpen(false);
       if (typeof setTrackMenuOpen === 'function') setTrackMenuOpen(false);
+      if (typeof closeTrackMenu === 'function') closeTrackMenu();
       if (typeof closeItemContextMenu === 'function') closeItemContextMenu();
       if (typeof manage !== 'undefined' && manage?.closePop) manage.closePop();
       const bd = $('modal-backdrop');
-      if (!isOverlayActive(bd)) {
+      if (returnFocusTo) {
+        ui.lastModalTrigger = returnFocusTo;
+      } else if (!isOverlayActive(bd)) {
         ui.lastModalTrigger = doc.activeElement;
       }
       const replaced = ui.modalOnClose;
       ui.modalOnClose = typeof onClose === 'function' ? onClose : null;
+      const sessionId = (Number(ui.modalSessionId) || 0) + 1;
+      ui.modalSessionId = sessionId;
       if (replaced) replaced();
-      $('modal-card')?.classList.toggle('modal-wide', Boolean(wide));
+      const card = $('modal-card');
+      if (card) {
+        const prevClass = String(card.dataset?.modalCardClass || ui.modalCardClass || '').trim();
+        if (prevClass) {
+          for (const cls of prevClass.split(/\s+/).filter(Boolean)) {
+            card.classList.remove(cls);
+          }
+        }
+        const nextClass = String(cardClass || '').trim();
+        ui.modalCardClass = nextClass;
+        if (card.dataset) card.dataset.modalCardClass = nextClass;
+        if (nextClass) {
+          for (const cls of nextClass.split(/\s+/).filter(Boolean)) {
+            card.classList.add(cls);
+          }
+        }
+        card.classList.toggle('modal-wide', Boolean(wide));
+      }
       $('modal-title').textContent = title;
       const body = $('modal-body');
       body.onclick = null;
       body.innerHTML = html;
       openOverlay(bd);
       syncOverlayScrollLock();
-      if (typeof onMount === 'function') onMount(body);
+      if (typeof onMount === 'function') onMount(body, sessionId);
       const focusables = getFocusable(bd);
       if (focusables.length && !bd.contains(doc.activeElement)) {
         focusables[0].focus();
       }
+      return sessionId;
     }
 
     function closeModal() {
@@ -2645,8 +2955,23 @@
       ui.lastModalTrigger = null;
       const onClose = ui.modalOnClose;
       ui.modalOnClose = null;
+      const activeCardClass = String($('modal-card')?.dataset?.modalCardClass || ui.modalCardClass || '').trim();
+      const closedSessionId = (Number(ui.modalSessionId) || 0) + 1;
+      ui.modalSessionId = closedSessionId;
+      if (onClose) onClose();
       closeOverlay(bd, 190, () => {
-        $('modal-card')?.classList.remove('modal-wide');
+        if (ui.modalSessionId !== closedSessionId) return;
+        const card = $('modal-card');
+        if (card) {
+          card.classList.remove('modal-wide');
+          if (activeCardClass) {
+            for (const cls of activeCardClass.split(/\s+/).filter(Boolean)) {
+              card.classList.remove(cls);
+            }
+          }
+          if (card.dataset) card.dataset.modalCardClass = '';
+        }
+        ui.modalCardClass = '';
         const body = $('modal-body');
         body.onclick = null;
         body.innerHTML = '';
@@ -2656,7 +2981,6 @@
       if (trigger && typeof trigger.focus === 'function') {
         try { trigger.focus(); } catch {}
       }
-      if (onClose) onClose();
     }
 
     function syncHistoryButtons() {
@@ -2794,6 +3118,7 @@
       const r = route || { name: 'home' };
       if (typeof setRadioMixPopoverOpen === 'function') setRadioMixPopoverOpen(false);
       if (typeof setTrackMenuOpen === 'function') setTrackMenuOpen(false);
+      if (typeof closeTrackMenu === 'function') closeTrackMenu();
       if (typeof closeItemContextMenu === 'function') closeItemContextMenu();
       if (typeof ui.closeSongsFilterMenu === 'function') ui.closeSongsFilterMenu();
       if (manage && !opts?.preserveManage) manage.routeChanged(r);
@@ -3166,6 +3491,14 @@
 
       // Only rebuild immersive heart & star rating DOM when track or rating actually changed
       syncTrackHeartOrAdd($('imm-heart'), track);
+      const immMore = $('imm-more');
+      if (immMore) {
+        const hideMore = Boolean(radio || !track);
+        immMore.hidden = hideMore;
+        if (hideMore && typeof isTrackMenuOpen === 'function' && isTrackMenuOpen()) {
+          closeTrackMenu();
+        }
+      }
       const ratingSig = track ? `${track.id}:${track.userRating || 0}` : '';
       if (ratingSig !== ui.lastRatingSig) {
         ui.lastRatingSig = ratingSig;
@@ -6823,10 +7156,1551 @@
         </div>`, null, { wide: true });
     }
 
+    let trackMenuState = null;
+
+    function isTrackMenuOpen() {
+      const menu = $('track-menu');
+      return Boolean(menu && isOverlayActive(menu));
+    }
+
+    function closeTrackMenu({ restoreFocus = false } = {}) {
+      const menu = $('track-menu');
+      const prev = trackMenuState;
+      trackMenuState = null;
+      if (prev?.triggerEl && typeof prev.triggerEl.setAttribute === 'function') {
+        prev.triggerEl.setAttribute('aria-expanded', 'false');
+      }
+      if (menu && !menu.hidden) {
+        closeOverlay(menu, 140, () => {
+          if (!trackMenuState && menu.hidden) menu.innerHTML = '';
+        });
+      }
+      if (restoreFocus && prev?.returnFocusTo && typeof prev.returnFocusTo.focus === 'function') {
+        try { prev.returnFocusTo.focus({ preventScroll: true }); } catch {}
+      }
+    }
+
+    function openTrackMenu({ song, trigger = null, isRadio = false, fromImmersive = false } = {}) {
+      const menu = $('track-menu');
+      if (!menu || !song) return;
+
+      const W = SONG_FIX_WORDS;
+      const returnFocusTo = trigger || doc.activeElement || null;
+      const actions = new Map();
+      const rows = [];
+      const addItem = (id, label, icon, handler) => {
+        actions.set(id, handler);
+        rows.push(
+          `<button type="button" class="menu-item" role="menuitem" data-track-menu-action="${esc(id)}"><svg class="ic" aria-hidden="true"><use href="#${esc(icon)}"/></svg><span>${esc(label)}</span></button>`,
+        );
+      };
+
+      const canFix = canOfferSongFix(song, {
+        supportsSongFix: Boolean(ui.supportsSongFix),
+        supportsStreamVersions: Boolean(ui.supportsStreamVersions),
+        isRadio: Boolean(isRadio),
+      });
+      if (canFix) {
+        addItem('fix', W.menuFix, 'pi-wrench', () => openSongFixModal(song, { trigger: returnFocusTo }));
+      }
+      if (!isRadio) {
+        addItem('details', W.menuDetails, 'pi-info', () => openSongDetailsModal(song, { trigger: returnFocusTo, isRadio }));
+      }
+
+      if (!isRadio) {
+        if (rows.length > 0) rows.push('<div class="menu-sep" role="separator"></div>');
+        if (!fromImmersive) {
+          addItem('playNext', W.menuPlayNext, 'pi-queue', () => {
+            engine.playNext(song);
+            toast(`Playing "${song.title}" next.`, 'info', { track: song });
+          });
+          addItem('enqueue', W.menuAddQueue, 'pi-plus', () => {
+            engine.enqueue([song]);
+            toast(`Added "${song.title}" to queue.`, 'info', { track: song });
+          });
+        }
+        addItem('playlist', W.menuAddPlaylist, 'pi-playlist-add', () => openAddToPlaylistModal(song.id));
+        if (ui.userProfile?.shareRole !== false) {
+          addItem('share', W.menuShare, 'pi-share', () => {
+            const label = `${song.title || 'Track'}${song.artist ? ` - ${song.artist}` : ''}`;
+            openShareModal([song.id], label);
+          });
+        }
+        if (typeof isExternalLive === 'function' && isExternalLive(song)) {
+          addItem('addLibrary', W.menuAddLibrary, 'pi-plus', () => requestAddSong(song.id, song.title || ''));
+        } else {
+          const loved = Boolean(song.starred);
+          addItem(
+            'favorite',
+            loved ? W.menuUnfavorite : W.menuFavorite,
+            loved ? 'pi-heart-fill' : 'pi-heart',
+            () => toggleStarSong(song.id, loved),
+          );
+        }
+        if (typeof startQuickRadio === 'function') {
+          rows.push('<div class="menu-sep" role="separator"></div>');
+          addItem('radio', W.menuStartRadio, 'pi-radio', () => startQuickRadio(song, `${song.title || 'Song'} radio`, false));
+          if (ui.supportsRadioDiscovery) {
+            addItem('discoveryRadio', W.menuDiscoveryRadio, 'pi-signal', () => startQuickRadio(song, `${song.title || 'Song'} radio`, true));
+          }
+        }
+        if (song.albumId) {
+          addItem('album', W.menuGoAlbum, 'pi-disc', () => {
+            if (isOverlayActive($('immersive-view'))) setImmersiveOpen(false);
+            navigateRoute({ name: 'album', id: String(song.albumId) });
+          });
+        }
+        if (song.artistId) {
+          addItem('artist', W.menuGoArtist, 'pi-users', () => {
+            if (isOverlayActive($('immersive-view'))) setImmersiveOpen(false);
+            navigateRoute({ name: 'artist', id: String(song.artistId) });
+          });
+        }
+      }
+
+      if (!rows.length) {
+        if (isTrackMenuOpen()) closeTrackMenu();
+        return;
+      }
+
+      if (typeof setRadioMixPopoverOpen === 'function') setRadioMixPopoverOpen(false);
+      if (typeof setTrackMenuOpen === 'function') setTrackMenuOpen(false);
+      if (typeof closeItemContextMenu === 'function') closeItemContextMenu();
+      if (typeof setAccountMenuOpen === 'function' && isOverlayActive($('account-menu'))) {
+        setAccountMenuOpen(false);
+      }
+      if (typeof manage !== 'undefined' && manage?.closePop) manage.closePop();
+      if (typeof ui.closeSongsFilterMenu === 'function') ui.closeSongsFilterMenu();
+
+      const headTitle = isRadio ? (song.name || 'Live Radio') : (song.title || 'Untitled');
+      const headSub = isRadio
+        ? 'Live Internet Radio'
+        : [song.artist, song.album].filter(Boolean).join(' · ');
+      const coverId = isRadio ? '' : (song.coverArt || song.albumId || song.id);
+      const artUrl = coverId && typeof client?.coverArtUrl === 'function' ? client.coverArtUrl(coverId, 96) : '';
+      const headArt = `<span class="item-menu-art" aria-hidden="true">${artUrl ? `<img src="${esc(artUrl)}" alt="" />` : `<svg class="ic"><use href="#${isRadio ? 'pi-radio' : 'pi-note'}"/></svg>`}</span>`;
+
+      menu.innerHTML = `
+        <div class="menu-head" aria-hidden="true">
+          ${headArt}
+          <span class="menu-head-text">
+            <span class="menu-head-name">${esc(headTitle)}</span>
+            ${headSub ? `<span class="menu-head-sub">${esc(headSub)}</span>` : ''}
+          </span>
+        </div>
+        ${rows.length ? `<div class="menu-sep" role="separator"></div><div class="track-menu-list">${rows.join('')}</div>` : ''}`;
+
+      if (trackMenuState?.triggerEl && trackMenuState.triggerEl !== trigger && typeof trackMenuState.triggerEl.setAttribute === 'function') {
+        trackMenuState.triggerEl.setAttribute('aria-expanded', 'false');
+      }
+      trackMenuState = { actions, returnFocusTo, triggerEl: trigger, song };
+      if (trigger && typeof trigger.setAttribute === 'function') {
+        trigger.setAttribute('aria-expanded', 'true');
+      }
+
+      openOverlay(menu);
+      const rect = trigger && typeof trigger.getBoundingClientRect === 'function'
+        ? trigger.getBoundingClientRect()
+        : { left: 16, right: 260, top: 16, bottom: 48 };
+      const pos = computeTrackMenuPosition(
+        rect,
+        { width: menu.offsetWidth || 256, height: menu.offsetHeight || 260 },
+        { width: window.innerWidth || 1280, height: window.innerHeight || 800 },
+      );
+      menu.style.right = '';
+      menu.style.bottom = '';
+      menu.style.width = `${pos.width}px`;
+      menu.style.left = `${pos.left}px`;
+      menu.style.top = `${pos.top}px`;
+      menu.style.transformOrigin = pos.transformOrigin;
+      menu.dataset.flipped = pos.flippedUp ? 'up' : 'down';
+
+      const firstItem = menu.querySelector('.menu-item:not([hidden])');
+      if (firstItem && typeof firstItem.focus === 'function') firstItem.focus({ preventScroll: true });
+    }
+
+    function applyCoverArtFix(song) {
+      const aliasIds = collectCoverAliasIds(song);
+      const rev = Date.now();
+      if (aliasIds.length && typeof client?.setCoverRevision === 'function') {
+        client.setCoverRevision(aliasIds, rev);
+      }
+      if (typeof clearViewCache === 'function') clearViewCache();
+      const snap = typeof engine?.getSnapshot === 'function' ? engine.getSnapshot() : null;
+      const playing = snap?.track || null;
+      if (playing) {
+        const playingAliases = new Set(collectCoverAliasIds(playing));
+        const touchesPlaying = aliasIds.some(id => playingAliases.has(id));
+        if (touchesPlaying) {
+          ui.lastArtId = '';
+          const artId = playing.coverArt || playing.albumId || playing.id;
+          if (typeof renderPlayerChrome === 'function') {
+            renderPlayerChrome(snap);
+          } else if (artId && typeof client?.coverArtUrl === 'function') {
+            const smallUrl = client.coverArtUrl(artId, 160);
+            const bigUrl = client.coverArtUrl(artId, 600);
+            const dockArt = $('dock-art');
+            if (dockArt && smallUrl) {
+              dockArt.dataset.artUrl = smallUrl;
+              dockArt.innerHTML = buildArtHtml(smallUrl, DEFAULT_ART_FALLBACK, { lazy: false });
+            }
+            const immArt = $('imm-art');
+            if (immArt && bigUrl) {
+              immArt.dataset.artUrl = bigUrl;
+              immArt.innerHTML = buildArtHtml(bigUrl, DEFAULT_ART_FALLBACK, { lazy: false });
+            }
+            if (smallUrl && typeof applyNowPlayingLight === 'function') {
+              applyNowPlayingLight(doc, smallUrl, typeof wash !== 'undefined' ? wash : null);
+            }
+          }
+        }
+      }
+      return { aliasIds, rev };
+    }
+
+    async function applySongFixCompletion(song, fixSnap, { action = 'replace' } = {}) {
+      if (!song || !song.id) return { reloaded: false };
+      const songId = String(song.id);
+      const rev = fixSnap?.revision || Date.now();
+      if (typeof client?.setStreamRevision === 'function') {
+        client.setStreamRevision(songId, rev);
+      }
+      if (typeof engine?.clearStagedIfSong === 'function') {
+        engine.clearStagedIfSong(songId);
+      }
+      let fresh = null;
+      if (typeof client?.getSong === 'function') {
+        fresh = await client.getSong(songId).catch(() => null);
+      }
+      const merged = fresh ? { ...song, ...fresh } : song;
+      if (fresh && typeof engine?.updateTrackMetadata === 'function') {
+        engine.updateTrackMetadata(songId, fresh);
+      }
+      if (fresh && ui.stageTracks?.has?.(songId)) {
+        ui.stageTracks.set(songId, { ...ui.stageTracks.get(songId), ...fresh });
+      }
+      if (fresh && Array.isArray(ui.detailSongs)) {
+        for (const row of ui.detailSongs) {
+          if (row && String(row.id) === songId) Object.assign(row, fresh);
+        }
+      }
+      if (typeof clearViewCache === 'function') clearViewCache();
+      const curTrack = typeof engine?.getSnapshot === 'function' ? engine.getSnapshot().track : null;
+      const isPlayingFixed = Boolean(curTrack && String(curTrack.id) === songId);
+      let reloaded = false;
+      if (isPlayingFixed && typeof engine?.reloadCurrent === 'function') {
+        const preservePosition = fixSnap?.reloadMode === 'keepPosition';
+        reloaded = Boolean(engine.reloadCurrent({ preservePosition }));
+      }
+      const W = SONG_FIX_WORDS;
+      if (typeof toast === 'function') {
+        if (action === 'putBack') {
+          toast(W.putBackToast, 'info', { track: merged });
+        } else {
+          const canUndo = fixSnap?.putBackAvailable !== false && typeof client?.fixSong === 'function';
+          toast(`${W.replacedToastPrefix}${merged.title || 'song'}.`, 'info', {
+            track: merged,
+            actionLabel: canUndo ? W.undoAction : '',
+            onAction: canUndo ? () => triggerPutBackFromToast(merged) : null,
+          });
+        }
+      }
+      return { reloaded, fresh: merged, rev };
+    }
+
+    async function triggerPutBackFromToast(song) {
+      if (!song || !song.id || typeof client?.fixSong !== 'function') return;
+      const W = SONG_FIX_WORDS;
+      try {
+        const res = await client.fixSong({ id: song.id, action: 'putBack' });
+        const outcome = classifyFixSongState(res?.state);
+        if (outcome === 'done') {
+          await applySongFixCompletion(song, res, { action: 'putBack' });
+          return;
+        }
+        if (outcome === 'active') {
+          toast(res?.detail || W.putBackWorking, 'info', { track: song });
+          return;
+        }
+        toast(res?.detail || W.failedDetail, 'error');
+      } catch (err) {
+        toast(err?.message || W.failedDetail, 'error');
+      }
+    }
+
+    function openSongDetailsModal(song, { trigger = null, isRadio = false } = {}) {
+      if (!song) return null;
+      const W = SONG_FIX_WORDS;
+      const coverId = song.coverArt || song.albumId || song.id;
+      const artUrl = coverId && typeof client?.coverArtUrl === 'function' ? client.coverArtUrl(coverId, 160) : '';
+      const isExt = typeof isExternalLive === 'function' ? isExternalLive(song) : isExternalItem(song);
+      const formatText = formatCodecBadge(song) || (song.suffix ? String(song.suffix).toUpperCase() : W.detailsUnknown);
+      const metaRows = [
+        [W.detailsLabelArtist, song.artist || W.detailsUnknown],
+        [W.detailsLabelAlbum, song.album || W.detailsUnknown],
+        ...(song.track ? [[W.detailsLabelTrack, String(song.track)]] : []),
+        ...(song.year ? [[W.detailsLabelYear, String(song.year)]] : []),
+        ...(song.genre ? [[W.detailsLabelGenre, String(song.genre)]] : []),
+        [W.detailsLabelLength, fmtTime(song.duration)],
+        [W.detailsLabelFormat, formatText],
+        [W.detailsLabelSource, isExt ? W.detailsOriginStream : W.detailsOriginLibrary],
+      ];
+      const canFix = canOfferSongFix(song, {
+        supportsSongFix: Boolean(ui.supportsSongFix),
+        supportsStreamVersions: Boolean(ui.supportsStreamVersions),
+        isRadio: Boolean(isRadio),
+      });
+      const html = `
+        <div class="song-details-head">
+          <div class="song-details-art">${artUrl ? buildArtHtml(artUrl, DEFAULT_ART_FALLBACK, { lazy: false }) : '<svg class="ic" aria-hidden="true"><use href="#pi-note"/></svg>'}</div>
+          <div class="song-details-meta">
+            <div class="song-details-title">${esc(song.title || W.detailsUnknown)}</div>
+            <div class="song-details-sub">${esc([song.artist, song.album].filter(Boolean).join(' · '))}</div>
+          </div>
+        </div>
+        <div class="song-details-grid">
+          ${metaRows.map(([k, v]) => `
+            <span class="song-details-key">${esc(k)}</span>
+            <span class="song-details-val">${esc(v)}</span>`).join('')}
+        </div>
+        <div class="song-details-actions">
+          ${canFix ? `<button type="button" class="btn btn-primary" data-details-fix="1">${esc(W.detailsFixButton)}</button>` : ''}
+          <button type="button" class="btn btn-ghost" data-close-modal="1">${esc(W.detailsCloseButton)}</button>
+        </div>`;
+      return openModal(W.detailsTitle, html, body => {
+        body.onclick = ev => {
+          if (ev.target.closest('[data-details-fix]')) {
+            openSongFixModal(song, { trigger });
+          }
+        };
+      }, { returnFocusTo: trigger });
+    }
+
+    function openSongFixModal(song, { trigger = null } = {}) {
+      if (!song || !song.id) return null;
+      const W = SONG_FIX_WORDS;
+      const fixState = {
+        sessionId: 0,
+        song: { ...song },
+        mode: 'loading',
+        backMode: 'choose',
+        options: null,
+        selectedIssue: '',
+        selectedMismatch: '',
+        requestNote: '',
+        errorBanner: '',
+        connBanner: '',
+        busyAction: '',
+        status: null,
+        pollTimer: null,
+        pollStartedAt: 0,
+        streamVersions: null,
+        streamLoading: false,
+        streamError: '',
+        lyricsData: null,
+        lyricsLoading: false,
+        lyricsError: '',
+        manualSearchId: '',
+        manualFound: null,
+        manualLoading: false,
+        manualError: '',
+        manualPollTimer: null,
+        manualConfirm: null,
+        metaNotice: '',
+        metaNoticeTone: 'ok',
+        metaSuggestions: null,
+        metaBusy: '',
+        closed: false,
+      };
+
+      const clearTimers = () => {
+        if (fixState.pollTimer !== null) {
+          clearTimeout(fixState.pollTimer);
+          fixState.pollTimer = null;
+        }
+        if (fixState.manualPollTimer !== null) {
+          clearTimeout(fixState.manualPollTimer);
+          fixState.manualPollTimer = null;
+        }
+      };
+
+      const isAlive = () => !fixState.closed && fixState.sessionId > 0 && fixState.sessionId === ui.modalSessionId;
+
+      const stageTextFor = snap => {
+        if (snap?.stageText) return String(snap.stageText);
+        const st = String(snap?.state || '').toLowerCase();
+        if (st === 'queued' || st === 'pending') return W.queuedStage;
+        if (st === 'downloading') return W.downloadingStage;
+        if (st === 'checking' || st === 'verifying') return W.checkingStage;
+        if (st === 'replacing' || st === 'importing') return W.replacingStage;
+        return W.searchingStage;
+      };
+
+      const renderTrackStrip = () => {
+        const coverId = fixState.song.coverArt || fixState.song.albumId || fixState.song.id;
+        const artUrl = coverId && typeof client?.coverArtUrl === 'function' ? client.coverArtUrl(coverId, 96) : '';
+        const sub = [fixState.song.artist, fixState.song.album].filter(Boolean).join(' · ');
+        return `
+          <div class="fix-track-strip">
+            <div class="fix-track-art">${artUrl ? buildArtHtml(artUrl, DEFAULT_ART_FALLBACK, { lazy: false }) : '<svg class="ic" aria-hidden="true"><use href="#pi-note"/></svg>'}</div>
+            <div class="fix-track-meta">
+              <div class="fix-track-title">${esc(fixState.song.title || W.detailsUnknown)}</div>
+              ${sub ? `<div class="fix-track-sub">${esc(sub)}</div>` : ''}
+            </div>
+          </div>`;
+      };
+
+      const renderMismatchChips = () => {
+        const chips = [
+          ['clean', W.mismatchClean],
+          ['liveOrAcoustic', W.mismatchLive],
+          ['remixOrSpeed', W.mismatchRemix],
+          ['differentSong', W.mismatchDifferent],
+        ];
+        return `
+          <div class="fix-subpanel" data-fix-mismatch-panel="1">
+            <div class="fix-subpanel-label">${esc(W.mismatchPrompt)}</div>
+            <div class="fix-chips">
+              ${chips.map(([key, label]) => {
+                const selected = fixState.selectedMismatch === key;
+                return `<button type="button" class="fix-chip${selected ? ' is-selected' : ''}" data-fix-mismatch="${esc(key)}" aria-pressed="${selected}">${selected ? '<svg class="ic" aria-hidden="true"><use href="#pi-check"/></svg>' : ''}<span>${esc(label)}</span></button>`;
+              }).join('')}
+            </div>
+          </div>`;
+      };
+
+      const renderMetadataActions = (opts) => {
+        const paths = opts?.metadataPaths || {};
+        const buttons = [];
+        if (paths.canChooseLyrics !== false && (paths.canChooseLyrics || ui.supportsLyricsChoice || opts?.canEditMetadata || opts?.canReplace || opts?.canRequestFix)) {
+          buttons.push(`<button type="button" class="fix-meta-btn" data-fix-meta="lyrics"${fixState.metaBusy ? ' disabled' : ''}><svg class="ic" aria-hidden="true"><use href="#pi-lyrics"/></svg><span>${esc(W.metaChooseLyrics)}</span></button>`);
+        }
+        if (paths.canLookupTags === true || (paths.canLookupTags !== false && opts?.canEditMetadata)) {
+          buttons.push(`<button type="button" class="fix-meta-btn" data-fix-meta="lookup"${fixState.metaBusy ? ' disabled' : ''}><svg class="ic" aria-hidden="true"><use href="#pi-tag"/></svg><span>${esc(fixState.metaBusy === 'lookup' ? W.metaLookingUpTags : W.metaLookupTags)}</span></button>`);
+        }
+        if (paths.canSwapCover === true || (paths.canSwapCover !== false && opts?.canEditMetadata)) {
+          buttons.push(`<button type="button" class="fix-meta-btn" data-fix-meta="cover"${fixState.metaBusy ? ' disabled' : ''}><svg class="ic" aria-hidden="true"><use href="#pi-image"/></svg><span>${esc(fixState.metaBusy === 'cover' ? W.metaFixingCover : W.metaFixCover)}</span></button>`);
+        }
+        if (canShowOpenInManage(opts, Boolean(ui.supportsManage))) {
+          buttons.push(`<button type="button" class="fix-meta-btn" data-fix-meta="manage"><svg class="ic" aria-hidden="true"><use href="#pi-sliders"/></svg><span>${esc(W.metaOpenManage)}</span></button>`);
+        }
+        const suggest = fixState.metaSuggestions;
+        const suggestHtml = suggest && Array.isArray(suggest.diffs) && suggest.diffs.length > 0
+          ? `
+            <div class="fix-meta-suggest" data-fix-tag-suggestions="1">
+              <div class="fix-meta-suggest-head">
+                <span class="fix-subpanel-label">${esc(W.metaTagsSuggestHeading)}</span>
+                ${suggest.source ? `<span class="fix-version-tag">${esc(suggest.source)}</span>` : ''}
+              </div>
+              <div class="fix-meta-diff-list">
+                ${suggest.diffs.map(d => `
+                  <div class="fix-meta-diff-row" data-fix-tag-field="${esc(d.key)}">
+                    <span class="fix-meta-diff-key">${esc(d.label)}</span>
+                    <span class="fix-meta-diff-vals">
+                      ${d.from ? `<span class="fix-meta-diff-from">${esc(d.from)}</span><span class="fix-meta-diff-arrow" aria-hidden="true">&#8594;</span>` : ''}
+                      <span class="fix-meta-diff-to">${esc(d.to)}</span>
+                    </span>
+                  </div>`).join('')}
+              </div>
+              <div class="fix-meta-suggest-actions">
+                <button type="button" class="btn btn-primary btn-sm" data-fix-apply-tags="1"${fixState.metaBusy ? ' disabled' : ''}>${esc(fixState.metaBusy === 'retag' ? W.metaTagsApplying : W.metaTagsApplyButton)}</button>
+              </div>
+            </div>`
+          : '';
+        if (!buttons.length && !fixState.metaNotice && !suggestHtml) return '';
+        const noticeClass = fixState.metaNoticeTone === 'ok' ? 'fix-banner is-ok' : 'fix-banner';
+        return `
+          <div class="fix-subpanel" data-fix-meta-panel="1">
+            ${buttons.length ? `<div class="fix-meta-actions">${buttons.join('')}</div>` : ''}
+            ${suggestHtml}
+            ${fixState.metaNotice ? `<div class="${noticeClass}" data-fix-meta-notice="1">${esc(fixState.metaNotice)}</div>` : ''}
+          </div>`;
+      };
+
+      const renderIssueCard = (key, title, sub, extraHtml = '') => {
+        const selected = fixState.selectedIssue === key;
+        return `
+          <button type="button" class="fix-option${selected ? ' is-selected' : ''}" data-fix-issue="${esc(key)}" aria-pressed="${selected}">
+            <span class="fix-option-copy">
+              <span class="fix-option-title">${esc(title)}</span>
+              <span class="fix-option-sub">${esc(sub)}</span>
+            </span>
+            <span class="fix-option-check" aria-hidden="true"><svg class="ic"><use href="#pi-check"/></svg></span>
+          </button>
+          ${selected ? extraHtml : ''}`;
+      };
+
+      const buildModalHtml = () => {
+        const opts = fixState.options;
+        let scrollHtml = renderTrackStrip();
+        let footerHtml = `<button type="button" class="btn btn-ghost" data-close-modal="1">${esc(W.cancelButton)}</button>`;
+
+        if (fixState.errorBanner) {
+          scrollHtml += `<div class="fix-banner is-error" role="alert" data-fix-error-banner="1">${esc(fixState.errorBanner)}</div>`;
+        }
+        if (fixState.connBanner) {
+          scrollHtml += `<div class="fix-banner is-warn" role="status" data-fix-conn-banner="1">${esc(fixState.connBanner)}</div>`;
+        }
+
+        if (fixState.mode === 'loading') {
+          scrollHtml += `
+            <div class="fix-progress-card">
+              <div class="fix-progress-head">
+                <span class="fix-spinner" aria-hidden="true"></span>
+                <span>${esc(W.loadingOptions)}</span>
+              </div>
+            </div>`;
+        } else if (fixState.mode === 'offline') {
+          scrollHtml += `<div class="fix-banner is-warn">${esc(W.offlineNotice)}</div>`;
+          footerHtml = `<button type="button" class="btn btn-primary" data-close-modal="1">${esc(W.doneButton)}</button>`;
+        } else if (fixState.mode === 'unsupported') {
+          scrollHtml += `<div class="fix-banner">${esc(W.unsupportedReason)}</div>`;
+          footerHtml = `<button type="button" class="btn btn-primary" data-close-modal="1">${esc(W.doneButton)}</button>`;
+        } else if (fixState.mode === 'loadError') {
+          scrollHtml += `<div class="fix-banner is-error">${esc(fixState.errorBanner || W.loadOptionsError)}</div>`;
+          footerHtml = `
+            <button type="button" class="btn btn-ghost" data-close-modal="1">${esc(W.cancelButton)}</button>
+            <button type="button" class="btn btn-primary" data-fix-retry-options="1">${esc(W.retryButton)}</button>`;
+        } else if (fixState.mode === 'choose') {
+          if (opts?.putBack?.available) {
+            const pbSummary = opts.putBack.summary
+              || [opts.putBack.wasSummary, opts.putBack.nowSummary].filter(Boolean).join(' -> ')
+              || W.putBackFallbackSummary;
+            scrollHtml += `
+              <div class="fix-putback-card" data-fix-putback-card="1">
+                <div class="fix-putback-copy">
+                  <span class="fix-putback-title"><svg class="ic" aria-hidden="true"><use href="#pi-undo"/></svg><span>${esc(W.putBackTitle)}</span></span>
+                  <span class="fix-putback-sub">${esc(pbSummary)}</span>
+                </div>
+                <button type="button" class="btn btn-primary btn-sm" data-fix-put-back="1"${fixState.busyAction ? ' disabled' : ''}>${esc(fixState.busyAction === 'putBack' ? W.putBackWorking : W.putBackAction)}</button>
+              </div>`;
+          }
+
+          if (opts?.canReplace) {
+            scrollHtml += `<p class="fix-prompt">${esc(W.modalPrompt)}</p>`;
+            scrollHtml += `<div class="fix-options">
+              ${renderIssueCard('instrumental', W.issueInstrumentalTitle, W.issueInstrumentalSub)}
+              ${renderIssueCard('wrongVersion', W.issueWrongVersionTitle, W.issueWrongVersionSub, renderMismatchChips())}
+              ${renderIssueCard('qualityGlitch', W.issueQualityTitle, W.issueQualitySub)}
+              ${renderIssueCard('metadata', W.issueMetadataTitle, W.issueMetadataSub, renderMetadataActions(opts))}
+            </div>`;
+            const audioPicked = fixState.selectedIssue === 'instrumental'
+              || fixState.selectedIssue === 'wrongVersion'
+              || fixState.selectedIssue === 'qualityGlitch';
+            footerHtml = `
+              <button type="button" class="btn btn-ghost fix-footer-spacer" data-close-modal="1">${esc(W.cancelButton)}</button>
+              ${audioPicked && opts.canPickManually !== false ? `<button type="button" class="btn btn-ghost" data-fix-manual="1"${fixState.busyAction ? ' disabled' : ''}>${esc(W.pickManually)}</button>` : ''}
+              ${audioPicked ? `<button type="button" class="btn btn-primary" data-fix-submit="1"${fixState.busyAction ? ' disabled' : ''}>${esc(fixState.busyAction === 'replace' ? W.startingFix : W.findAndReplace)}</button>` : ''}`;
+          } else if (opts?.canRequestFix && !opts?.canReplace) {
+            scrollHtml += `<p class="fix-prompt">${esc(W.requestHeading)}</p>`;
+            scrollHtml += `<p class="fix-muted">${esc(W.requestSub)}</p>`;
+            scrollHtml += `<div class="fix-options">
+              ${renderIssueCard('instrumental', W.issueInstrumentalTitle, W.issueInstrumentalSub)}
+              ${renderIssueCard('wrongVersion', W.issueWrongVersionTitle, W.issueWrongVersionSub, renderMismatchChips())}
+              ${renderIssueCard('qualityGlitch', W.issueQualityTitle, W.issueQualitySub)}
+            </div>`;
+            scrollHtml += `
+              <div class="fix-note-field">
+                <label for="fix-request-note">${esc(W.requestNoteLabel)}</label>
+                <textarea id="fix-request-note" data-fix-request-note="1" placeholder="${esc(W.requestNotePlaceholder)}">${esc(fixState.requestNote)}</textarea>
+              </div>`;
+            const extraMeta = renderMetadataActions({
+              ...opts,
+              canEditMetadata: false,
+              canOpenManage: false,
+              metadataPaths: { canChooseLyrics: Boolean(opts.metadataPaths?.canChooseLyrics) },
+            });
+            if (extraMeta) scrollHtml += extraMeta;
+            const canSubmitReq = Boolean(fixState.selectedIssue) && !fixState.busyAction;
+            footerHtml = `
+              <button type="button" class="btn btn-ghost fix-footer-spacer" data-close-modal="1">${esc(W.cancelButton)}</button>
+              <button type="button" class="btn btn-primary" data-fix-request-submit="1"${canSubmitReq ? '' : ' disabled'}>${esc(fixState.busyAction === 'requestFix' ? W.requestSending : W.requestSubmit)}</button>`;
+          } else {
+            scrollHtml += `<div class="fix-banner" data-fix-role-reason="1">${esc(opts?.roleReason || W.noPermissionFallback)}</div>`;
+            const allowedMeta = renderMetadataActions(opts);
+            if (allowedMeta) scrollHtml += allowedMeta;
+            footerHtml = `<button type="button" class="btn btn-primary" data-close-modal="1">${esc(W.doneButton)}</button>`;
+          }
+        } else if (fixState.mode === 'progress') {
+          const snap = fixState.status || {};
+          const idx = Number(snap.candidateIndex) || 0;
+          const total = Number(snap.candidateTotal) || 0;
+          const counter = idx > 0 && total > 0 ? `${W.candidateCounterPrefix}${idx}${W.candidateCounterJoin}${total}` : '';
+          scrollHtml += `
+            <div class="fix-progress-card" data-fix-progress="1">
+              <div class="fix-progress-head">
+                <span class="fix-spinner" aria-hidden="true"></span>
+                <span>${esc(stageTextFor(snap))}</span>
+              </div>
+              ${counter ? `<p class="fix-muted">${esc(counter)}</p>` : ''}
+              ${snap.detail ? `<p class="fix-muted">${esc(snap.detail)}</p>` : ''}
+            </div>`;
+          footerHtml = `<button type="button" class="btn btn-ghost" data-close-modal="1">${esc(W.doneButton)}</button>`;
+        } else if (fixState.mode === 'done') {
+          const snap = fixState.status || {};
+          scrollHtml += `
+            <div class="fix-outcome-card" data-fix-outcome="done">
+              <h4 class="fix-outcome-title">${esc(W.fixedHeadline)}</h4>
+              <p class="fix-muted">${esc(snap.detail || W.fixedDetail)}</p>
+            </div>`;
+          footerHtml = `
+            ${snap.putBackAvailable ? `<button type="button" class="btn btn-ghost fix-footer-spacer" data-fix-put-back="1"${fixState.busyAction ? ' disabled' : ''}>${esc(W.putBackAction)}</button>` : ''}
+            <button type="button" class="btn btn-primary" data-close-modal="1">${esc(W.doneButton)}</button>`;
+        } else if (fixState.mode === 'requested') {
+          const snap = fixState.status || {};
+          scrollHtml += `
+            <div class="fix-outcome-card" data-fix-outcome="requested">
+              <h4 class="fix-outcome-title">${esc(W.requestSentHeadline)}</h4>
+              <p class="fix-muted">${esc(snap.detail || W.requestSentDetail)}</p>
+            </div>`;
+          footerHtml = `<button type="button" class="btn btn-primary" data-close-modal="1">${esc(W.doneButton)}</button>`;
+        } else if (fixState.mode === 'notFound') {
+          const snap = fixState.status || {};
+          scrollHtml += `
+            <div class="fix-outcome-card" data-fix-outcome="notFound">
+              <h4 class="fix-outcome-title">${esc(W.notFoundHeadline)}</h4>
+              <p class="fix-muted">${esc(snap.detail || W.notFoundDetail)}</p>
+            </div>`;
+          footerHtml = `
+            <button type="button" class="btn btn-ghost fix-footer-spacer" data-close-modal="1">${esc(W.doneButton)}</button>
+            ${opts?.canPickManually !== false ? `<button type="button" class="btn btn-primary" data-fix-manual="1">${esc(W.pickManually)}</button>` : ''}`;
+        } else if (fixState.mode === 'failed') {
+          const snap = fixState.status || {};
+          scrollHtml += `
+            <div class="fix-outcome-card" data-fix-outcome="failed">
+              <h4 class="fix-outcome-title">${esc(W.failedHeadline)}</h4>
+              <p class="fix-muted">${esc(snap.detail || W.failedDetail)}</p>
+            </div>`;
+          footerHtml = `
+            <button type="button" class="btn btn-ghost fix-footer-spacer" data-fix-back="choose">${esc(W.backButton)}</button>
+            ${opts?.canPickManually !== false ? `<button type="button" class="btn btn-ghost" data-fix-manual="1">${esc(W.pickManually)}</button>` : ''}
+            <button type="button" class="btn btn-primary" data-close-modal="1">${esc(W.doneButton)}</button>`;
+        } else if (fixState.mode === 'stream') {
+          scrollHtml += `<p class="fix-prompt">${esc(W.streamHeading)}</p>`;
+          scrollHtml += `<p class="fix-muted">${esc(W.streamSub)}</p>`;
+          if (fixState.streamError) {
+            scrollHtml += `<div class="fix-banner is-error">${esc(fixState.streamError)}</div>`;
+          }
+          if (fixState.streamLoading) {
+            scrollHtml += `
+              <div class="fix-progress-card">
+                <div class="fix-progress-head">
+                  <span class="fix-spinner" aria-hidden="true"></span>
+                  <span>${esc(W.streamLoading)}</span>
+                </div>
+              </div>`;
+          } else {
+            const sv = fixState.streamVersions || {};
+            const currentVid = String(sv.playing?.videoId || '').trim();
+            const otherVersions = Array.isArray(sv.version) ? sv.version : [];
+            const hasPlayingInList = Boolean(currentVid && otherVersions.some(v => String(v?.videoId || '').trim() === currentVid));
+            const versions = currentVid && !hasPlayingInList
+              ? [sv.playing, ...otherVersions]
+              : otherVersions;
+            if (!versions.length) {
+              scrollHtml += `<div class="fix-banner">${esc(W.streamEmpty)}</div>`;
+            } else {
+              scrollHtml += `<div class="fix-version-list" data-fix-stream-list="1">
+                ${versions.map(v => {
+                  const vid = String(v?.videoId || '').trim();
+                  const active = Boolean(currentVid && vid === currentVid);
+                  const meta = [v?.channel, v?.duration ? fmtTime(v.duration) : ''].filter(Boolean).join(' · ');
+                  return `
+                    <button type="button" class="fix-version-row${active ? ' is-selected' : ''}" data-fix-stream-video="${esc(vid)}" aria-pressed="${active}"${fixState.busyAction ? ' disabled' : ''}>
+                      <span class="fix-version-main">
+                        <span class="fix-version-title">${esc(v?.title || vid)}</span>
+                        ${meta ? `<span class="fix-version-sub">${esc(meta)}</span>` : ''}
+                      </span>
+                      ${active ? `<span class="fix-version-tag">${esc(W.streamCurrentBadge)}</span>` : ''}
+                      <span class="fix-option-check" aria-hidden="true"><svg class="ic"><use href="#pi-check"/></svg></span>
+                    </button>`;
+                }).join('')}
+              </div>`;
+            }
+          }
+          footerHtml = `
+            <button type="button" class="fix-link-btn fix-footer-spacer" data-fix-meta="lyrics">${esc(W.streamWrongLyrics)}</button>
+            <button type="button" class="btn btn-ghost" data-fix-stream-reset="1"${fixState.busyAction ? ' disabled' : ''}>${esc(W.streamResetPick)}</button>
+            <button type="button" class="btn btn-primary" data-close-modal="1">${esc(W.doneButton)}</button>`;
+        } else if (fixState.mode === 'lyrics') {
+          scrollHtml += `<p class="fix-prompt">${esc(W.lyricsHeading)}</p>`;
+          if (fixState.lyricsError) {
+            scrollHtml += `<div class="fix-banner is-error">${esc(fixState.lyricsError)}</div>`;
+          }
+          if (fixState.lyricsLoading) {
+            scrollHtml += `
+              <div class="fix-progress-card">
+                <div class="fix-progress-head">
+                  <span class="fix-spinner" aria-hidden="true"></span>
+                  <span>${esc(W.lyricsLoading)}</span>
+                </div>
+              </div>`;
+          } else {
+            const ld = fixState.lyricsData || {};
+            const currentChoice = String(ld.choice || 'auto');
+            const list = Array.isArray(ld.candidate) ? ld.candidate : [];
+            scrollHtml += `<div class="fix-version-list" data-fix-lyrics-list="1">
+              <button type="button" class="fix-version-row${currentChoice === 'auto' ? ' is-selected' : ''}" data-fix-lyrics-choice="auto" aria-pressed="${currentChoice === 'auto'}"${fixState.busyAction ? ' disabled' : ''}>
+                <span class="fix-version-main"><span class="fix-version-title">${esc(W.lyricsAuto)}</span></span>
+                <span class="fix-option-check" aria-hidden="true"><svg class="ic"><use href="#pi-check"/></svg></span>
+              </button>
+              ${list.map(c => {
+                const cid = String(c.id || '');
+                const selected = Boolean(c.chosen || (cid && cid === currentChoice));
+                const sub = [c.artist, c.source, c.duration ? fmtTime(c.duration) : ''].filter(Boolean).join(' · ');
+                const kind = String(c.kind || '').toLowerCase();
+                const kindTag = kind === 'word'
+                  ? W.lyricsWordSyncedTag
+                  : (kind === 'line' || kind === 'synced')
+                    ? W.lyricsSyncedTag
+                    : kind === 'instrumental'
+                      ? W.lyricsInstrumentalTag
+                      : W.lyricsPlainTag;
+                return `
+                  <button type="button" class="fix-version-row${selected ? ' is-selected' : ''}" data-fix-lyrics-choice="${esc(cid)}" aria-pressed="${selected}"${fixState.busyAction ? ' disabled' : ''}>
+                    <span class="fix-version-main">
+                      <span class="fix-version-title">${esc(c.title || fixState.song.title || cid)}</span>
+                      ${sub ? `<span class="fix-version-sub">${esc(sub)}</span>` : ''}
+                    </span>
+                    <span class="fix-version-tag">${esc(kindTag)}</span>
+                    <span class="fix-option-check" aria-hidden="true"><svg class="ic"><use href="#pi-check"/></svg></span>
+                  </button>`;
+              }).join('')}
+              <button type="button" class="fix-version-row${currentChoice === 'none' ? ' is-selected' : ''}" data-fix-lyrics-choice="none" aria-pressed="${currentChoice === 'none'}"${fixState.busyAction ? ' disabled' : ''}>
+                <span class="fix-version-main"><span class="fix-version-title">${esc(W.lyricsHide)}</span></span>
+                <span class="fix-option-check" aria-hidden="true"><svg class="ic"><use href="#pi-check"/></svg></span>
+              </button>
+            </div>`;
+            if (!list.length) {
+              scrollHtml += `<p class="fix-muted">${esc(W.lyricsEmpty)}</p>`;
+            }
+          }
+          footerHtml = `
+            <button type="button" class="btn btn-ghost fix-footer-spacer" data-fix-back="${esc(fixState.backMode)}">${esc(W.backButton)}</button>
+            <button type="button" class="btn btn-primary" data-close-modal="1">${esc(W.doneButton)}</button>`;
+        } else if (fixState.mode === 'manual') {
+          scrollHtml += `<p class="fix-prompt">${esc(W.manualHeading)}</p>`;
+          if (fixState.manualError) {
+            scrollHtml += `<div class="fix-banner is-error">${esc(fixState.manualError)}</div>`;
+          }
+          if (fixState.manualConfirm) {
+            const confirmBtnLabel = fixState.manualConfirm.ready ? W.manualReadyButton : W.manualConfirmButton;
+            const confirmBannerClass = fixState.manualConfirm.ready ? 'fix-banner' : 'fix-banner is-warn';
+            scrollHtml += `
+              <div class="${confirmBannerClass}">
+                <div>${esc(fixState.manualConfirm.detail || W.manualHeading)}</div>
+                <div style="margin-top:8px">
+                  <button type="button" class="btn btn-primary btn-sm" data-fix-manual-confirm="1"${fixState.busyAction ? ' disabled' : ''}>${esc(confirmBtnLabel)}</button>
+                </div>
+              </div>`;
+          }
+          const found = fixState.manualFound || {};
+          const candidates = Array.isArray(found.candidate) ? found.candidate : [];
+          if (fixState.manualLoading && !candidates.length) {
+            scrollHtml += `
+              <div class="fix-progress-card">
+                <div class="fix-progress-head">
+                  <span class="fix-spinner" aria-hidden="true"></span>
+                  <span>${esc(W.manualSearching)}</span>
+                </div>
+              </div>`;
+          } else if (!candidates.length) {
+            scrollHtml += `<div class="fix-banner">${esc(W.manualEmpty)}</div>`;
+          } else {
+            scrollHtml += `<div class="fix-version-list" data-fix-manual-list="1">
+              ${candidates.map((c, idx) => {
+                const title = c.title || c.file || fixState.song.title || `Copy ${idx + 1}`;
+                const sub = [c.quality || c.format, c.length ? fmtTime(c.length) : '', c.source, c.peer].filter(Boolean).join(' · ');
+                return `
+                  <button type="button" class="fix-version-row" data-fix-manual-pick="${idx}" data-fix-manual-copy="${esc(c.id || c.copy || '')}"${fixState.busyAction ? ' disabled' : ''}>
+                    <span class="fix-version-main">
+                      <span class="fix-version-title">${esc(title)}</span>
+                      ${sub ? `<span class="fix-version-sub">${esc(sub)}</span>` : ''}
+                    </span>
+                    <span class="fix-version-tag">${esc(W.manualPickButton)}</span>
+                  </button>`;
+              }).join('')}
+            </div>`;
+          }
+          footerHtml = `
+            <button type="button" class="btn btn-ghost fix-footer-spacer" data-fix-back="choose">${esc(W.backButton)}</button>
+            <button type="button" class="btn btn-primary" data-close-modal="1">${esc(W.doneButton)}</button>`;
+        }
+
+        return `<div class="fix-scroll">${scrollHtml}</div><div class="fix-footer">${footerHtml}</div>`;
+      };
+
+      const render = () => {
+        if (!isAlive()) return;
+        const body = $('modal-body');
+        if (!body) return;
+        const noteEl = body.querySelector?.('[data-fix-request-note]');
+        const hadNoteFocus = Boolean(noteEl && doc.activeElement === noteEl);
+        const selStart = hadNoteFocus ? noteEl.selectionStart : null;
+        const selEnd = hadNoteFocus ? noteEl.selectionEnd : null;
+        body.innerHTML = buildModalHtml();
+        const nextNote = body.querySelector?.('[data-fix-request-note]');
+        if (nextNote) {
+          nextNote.addEventListener?.('input', ev => {
+            fixState.requestNote = String(ev.target.value || '');
+          });
+          if (hadNoteFocus && typeof nextNote.focus === 'function') {
+            nextNote.focus();
+            if (typeof selStart === 'number' && typeof nextNote.setSelectionRange === 'function') {
+              try { nextNote.setSelectionRange(selStart, selEnd ?? selStart); } catch {}
+            }
+          }
+        }
+      };
+
+      const startFixPolling = (fixId, { action = 'replace' } = {}) => {
+        clearTimers();
+        fixState.pollStartedAt = Date.now();
+        const schedule = () => {
+          if (!isAlive()) return;
+          fixState.pollTimer = setTimeout(async () => {
+            fixState.pollTimer = null;
+            if (!isAlive()) return;
+            if ((Date.now() - fixState.pollStartedAt) >= SONG_FIX_MAX_POLL_MS) {
+              fixState.connBanner = W.pollTimedOut;
+              render();
+              return;
+            }
+            try {
+              const snap = await client.getSongFixStatus({ fixId: fixId || undefined, id: fixState.song.id });
+              if (!isAlive()) return;
+              fixState.connBanner = '';
+              if (snap) {
+                fixState.status = snap;
+                const outcome = classifyFixSongState(snap.state);
+                if (outcome === 'done') {
+                  fixState.mode = 'done';
+                  render();
+                  await applySongFixCompletion(fixState.song, snap, { action });
+                  return;
+                }
+                if (outcome === 'notFound') {
+                  fixState.mode = 'notFound';
+                  render();
+                  return;
+                }
+                if (outcome === 'failed') {
+                  fixState.mode = 'failed';
+                  render();
+                  return;
+                }
+                if (outcome === 'requested') {
+                  fixState.mode = 'requested';
+                  render();
+                  return;
+                }
+              }
+              render();
+              schedule();
+            } catch {
+              if (!isAlive()) return;
+              fixState.connBanner = W.lostConnection;
+              render();
+              schedule();
+            }
+          }, SONG_FIX_POLL_MS);
+        };
+        schedule();
+      };
+
+      const loadStreamVersions = async () => {
+        fixState.streamLoading = true;
+        fixState.streamError = '';
+        render();
+        try {
+          const data = await client.getStreamVersions(fixState.song.id);
+          if (!isAlive()) return;
+          fixState.streamVersions = data;
+          fixState.streamLoading = false;
+          render();
+        } catch (err) {
+          if (!isAlive()) return;
+          fixState.streamLoading = false;
+          fixState.streamError = err?.message || W.streamError;
+          render();
+        }
+      };
+
+      const pickStreamVersion = async choice => {
+        if (!choice || fixState.busyAction) return;
+        fixState.busyAction = 'stream';
+        fixState.streamError = '';
+        render();
+        try {
+          const updated = await client.setStreamVersion({ id: fixState.song.id, choice });
+          if (!isAlive()) return;
+          fixState.busyAction = '';
+          if (updated) fixState.streamVersions = updated;
+          const rev = Date.now();
+          const allIds = Array.from(new Set([fixState.song.id, ...((updated?.ids) || [])].filter(Boolean)));
+          for (const aid of allIds) {
+            client.setStreamRevision?.(aid, rev);
+            engine.clearStagedIfSong?.(aid);
+          }
+          const curId = String(engine.getSnapshot?.()?.track?.id || '');
+          if (curId && allIds.some(aid => String(aid) === curId)) {
+            engine.reloadCurrent?.({ preservePosition: false });
+          }
+          toast(W.streamUpdatedToast, 'info', { track: fixState.song });
+          render();
+        } catch (err) {
+          if (!isAlive()) return;
+          fixState.busyAction = '';
+          fixState.streamError = err?.message || W.streamPickError;
+          render();
+        }
+      };
+
+      const loadLyricsChoices = async () => {
+        fixState.backMode = fixState.mode === 'stream' ? 'stream' : 'choose';
+        fixState.mode = 'lyrics';
+        fixState.lyricsLoading = true;
+        fixState.lyricsError = '';
+        render();
+        try {
+          const data = await client.getLyricsCandidates(fixState.song.id);
+          if (!isAlive()) return;
+          fixState.lyricsData = data;
+          fixState.lyricsLoading = false;
+          render();
+        } catch (err) {
+          if (!isAlive()) return;
+          fixState.lyricsLoading = false;
+          fixState.lyricsError = err?.message || W.lyricsApplyError;
+          render();
+        }
+      };
+
+      const pickLyricsChoice = async choice => {
+        if (!choice || fixState.busyAction) return;
+        fixState.busyAction = 'lyrics';
+        fixState.lyricsError = '';
+        render();
+        try {
+          await client.setLyricsChoice({ id: fixState.song.id, choice });
+          if (!isAlive()) return;
+          fixState.busyAction = '';
+          if (fixState.lyricsData) {
+            fixState.lyricsData = {
+              ...fixState.lyricsData,
+              choice,
+              candidate: (fixState.lyricsData.candidate || []).map(c => ({ ...c, chosen: String(c.id) === String(choice) })),
+            };
+          }
+          const curTrack = engine.getSnapshot?.()?.track;
+          if (curTrack && String(curTrack.id) === String(fixState.song.id) && typeof loadLyricsForTrack === 'function') {
+            loadLyricsForTrack(fixState.song.id);
+          }
+          toast(W.lyricsAppliedToast, 'info', { track: fixState.song });
+          render();
+        } catch (err) {
+          if (!isAlive()) return;
+          fixState.busyAction = '';
+          fixState.lyricsError = err?.message || W.lyricsApplyError;
+          render();
+        }
+      };
+
+      const pollManualSearch = searchId => {
+        if (fixState.manualPollTimer !== null) {
+          clearTimeout(fixState.manualPollTimer);
+          fixState.manualPollTimer = null;
+        }
+        fixState.manualPollTimer = setTimeout(async () => {
+          fixState.manualPollTimer = null;
+          if (!isAlive() || fixState.mode !== 'manual') return;
+          try {
+            const found = await client.getFoundSongs(searchId);
+            if (!isAlive() || fixState.mode !== 'manual') return;
+            fixState.manualFound = found;
+            const st = String(found?.state || '').toLowerCase();
+            if (st === 'searching' || st === 'running' || st === 'queued') {
+              fixState.manualLoading = true;
+              render();
+              pollManualSearch(searchId);
+            } else {
+              fixState.manualLoading = false;
+              render();
+            }
+          } catch (err) {
+            if (!isAlive() || fixState.mode !== 'manual') return;
+            fixState.manualLoading = false;
+            fixState.manualError = err?.message || W.manualError;
+            render();
+          }
+        }, SONG_FIX_POLL_MS);
+      };
+
+      const startManualPick = async () => {
+        if (fixState.busyAction) return;
+        clearTimers();
+        fixState.mode = 'manual';
+        fixState.manualLoading = true;
+        fixState.manualError = '';
+        fixState.manualConfirm = null;
+        fixState.manualFound = null;
+        render();
+        try {
+          let searchId = '';
+          if (fixState.selectedIssue && typeof client.fixSong === 'function') {
+            const res = await client.fixSong({
+              id: fixState.song.id,
+              action: 'replace',
+              issue: fixState.selectedIssue,
+              mismatch: fixState.selectedIssue === 'wrongVersion' ? fixState.selectedMismatch : undefined,
+              manualPick: true,
+            });
+            if (!isAlive()) return;
+            searchId = String(res?.searchId || '');
+          }
+          if (!searchId && typeof client.findSongs === 'function') {
+            const found = await client.findSongs(fixState.song.id);
+            if (!isAlive()) return;
+            fixState.manualFound = found;
+            searchId = String(found?.id || '');
+          }
+          fixState.manualSearchId = searchId;
+          if (searchId && typeof client.getFoundSongs === 'function') {
+            const snap = await client.getFoundSongs(searchId).catch(() => fixState.manualFound);
+            if (!isAlive()) return;
+            fixState.manualFound = snap;
+            const st = String(snap?.state || '').toLowerCase();
+            if (st === 'searching' || st === 'running' || st === 'queued') {
+              pollManualSearch(searchId);
+            } else {
+              fixState.manualLoading = false;
+            }
+          } else {
+            fixState.manualLoading = false;
+          }
+          render();
+        } catch (err) {
+          if (!isAlive()) return;
+          fixState.manualLoading = false;
+          fixState.manualError = err?.message || W.manualError;
+          render();
+        }
+      };
+
+      const submitManualPick = async (index, copy, anyway = false) => {
+        if (!fixState.manualSearchId || fixState.busyAction) return;
+        fixState.busyAction = 'manualPick';
+        fixState.manualError = '';
+        render();
+        try {
+          const pick = await client.pickFoundSong({
+            searchId: fixState.manualSearchId,
+            index,
+            copy: copy || undefined,
+            anyway,
+          });
+          if (!isAlive()) return;
+          fixState.busyAction = '';
+          const st = String(pick?.state || '').toLowerCase();
+          if (st === 'confirm' || st === 'ready') {
+            fixState.manualConfirm = { index, copy, detail: pick.detail || '', ready: st === 'ready' };
+            render();
+            return;
+          }
+          fixState.manualConfirm = null;
+          if (st === 'done' || st === 'applied') {
+            fixState.status = { ...pick, state: 'done', detail: pick?.detail || W.fixedDetail };
+            fixState.mode = 'done';
+            render();
+            await applySongFixCompletion(fixState.song, pick, { action: 'replace' });
+            return;
+          }
+          if (isActiveFixState(st)) {
+            toast(W.manualQueuedToast, 'info', { track: fixState.song });
+            fixState.status = {
+              fixId: pick?.fixId || '',
+              key: pick?.key || '',
+              state: st,
+              detail: pick?.detail || '',
+            };
+            fixState.mode = 'progress';
+            render();
+            if (pick?.fixId) {
+              startFixPolling(pick.fixId, { action: 'replace' });
+            } else {
+              if (typeof resumeAcquisitions === 'function') resumeAcquisitions();
+              if (typeof client?.getSongFixStatus === 'function') startFixPolling('', { action: 'replace' });
+            }
+            return;
+          }
+          fixState.manualError = pick?.detail || W.manualError;
+          render();
+        } catch (err) {
+          if (!isAlive()) return;
+          fixState.busyAction = '';
+          fixState.manualError = err?.message || W.manualError;
+          render();
+        }
+      };
+
+      const handleFixSongResponse = async (res, { action = 'replace' } = {}) => {
+        const outcome = classifyFixSongState(res?.state);
+        if (outcome === 'done') {
+          fixState.status = res;
+          fixState.mode = 'done';
+          render();
+          await applySongFixCompletion(fixState.song, res, { action });
+          return;
+        }
+        if (outcome === 'active') {
+          fixState.status = res;
+          fixState.mode = 'progress';
+          render();
+          startFixPolling(res?.fixId || '', { action });
+          return;
+        }
+        if (outcome === 'requested') {
+          fixState.status = res;
+          fixState.mode = 'requested';
+          render();
+          return;
+        }
+        if (action === 'putBack') {
+          fixState.errorBanner = res?.detail || W.failedDetail;
+          render();
+          return;
+        }
+        fixState.status = res || { state: 'failed', detail: W.failedDetail };
+        fixState.mode = outcome === 'notFound' ? 'notFound' : 'failed';
+        render();
+      };
+
+      const runPutBack = async () => {
+        if (fixState.busyAction) return;
+        fixState.busyAction = 'putBack';
+        fixState.errorBanner = '';
+        render();
+        try {
+          const res = await client.fixSong({ id: fixState.song.id, action: 'putBack' });
+          if (!isAlive()) return;
+          fixState.busyAction = '';
+          await handleFixSongResponse(res, { action: 'putBack' });
+        } catch (err) {
+          if (!isAlive()) return;
+          fixState.busyAction = '';
+          fixState.errorBanner = err?.message || W.failedDetail;
+          render();
+        }
+      };
+
+      const runReplace = async () => {
+        if (!fixState.selectedIssue || fixState.busyAction) return;
+        fixState.busyAction = 'replace';
+        fixState.errorBanner = '';
+        render();
+        try {
+          const res = await client.fixSong({
+            id: fixState.song.id,
+            action: 'replace',
+            issue: fixState.selectedIssue,
+            mismatch: fixState.selectedIssue === 'wrongVersion' ? (fixState.selectedMismatch || undefined) : undefined,
+          });
+          if (!isAlive()) return;
+          fixState.busyAction = '';
+          await handleFixSongResponse(res, { action: 'replace' });
+        } catch (err) {
+          if (!isAlive()) return;
+          fixState.busyAction = '';
+          fixState.errorBanner = err?.message || W.failedDetail;
+          render();
+        }
+      };
+
+      const runRequestFix = async () => {
+        if (!fixState.selectedIssue || fixState.busyAction) return;
+        fixState.busyAction = 'requestFix';
+        fixState.errorBanner = '';
+        render();
+        try {
+          const res = await client.fixSong({
+            id: fixState.song.id,
+            action: 'requestFix',
+            issue: fixState.selectedIssue,
+            mismatch: fixState.selectedIssue === 'wrongVersion' ? (fixState.selectedMismatch || undefined) : undefined,
+            note: fixState.requestNote.trim() || undefined,
+          });
+          if (!isAlive()) return;
+          fixState.busyAction = '';
+          const outcome = classifyFixSongState(res?.state);
+          if (outcome !== 'requested' && outcome !== 'done' && outcome !== 'active') {
+            fixState.errorBanner = res?.detail || W.failedDetail;
+            render();
+            return;
+          }
+          fixState.status = res;
+          fixState.mode = 'requested';
+          toast(W.requestSentToast, 'info', { track: fixState.song });
+          render();
+        } catch (err) {
+          if (!isAlive()) return;
+          fixState.busyAction = '';
+          fixState.errorBanner = err?.message || W.failedDetail;
+          render();
+        }
+      };
+
+      const tagValueToPatch = (key, rawVal) => {
+        const val = rawVal === null || rawVal === undefined ? '' : String(rawVal).trim();
+        if (key === 'year' || key === 'track') {
+          if (!val) return { [key]: undefined };
+          const num = Number(val);
+          return Number.isFinite(num) && num > 0 ? { [key]: num } : {};
+        }
+        if (key === 'disc') {
+          if (!val) return { discNumber: undefined };
+          const num = Number(val);
+          return Number.isFinite(num) && num > 0 ? { discNumber: num } : {};
+        }
+        if (key === 'title' || key === 'artist' || key === 'album' || key === 'albumArtist' || key === 'genre') {
+          return { [key]: val };
+        }
+        return {};
+      };
+
+      const applyTagPatch = (songId, patch) => {
+        if (!patch || !Object.keys(patch).length) return;
+        const sid = String(songId);
+        if (String(fixState.song.id) === sid) {
+          Object.assign(fixState.song, patch);
+        }
+        if (typeof engine?.updateTrackMetadata === 'function') {
+          engine.updateTrackMetadata(sid, patch);
+        }
+        if (ui.stageTracks?.has?.(sid)) {
+          ui.stageTracks.set(sid, { ...ui.stageTracks.get(sid), ...patch });
+        }
+        if (Array.isArray(ui.detailSongs)) {
+          for (const row of ui.detailSongs) {
+            if (row && String(row.id) === sid) Object.assign(row, patch);
+          }
+        }
+        if (typeof clearViewCache === 'function') clearViewCache();
+        const snap = typeof engine?.getSnapshot === 'function' ? engine.getSnapshot() : null;
+        if (snap?.track && String(snap.track.id) === sid && typeof renderPlayerChrome === 'function') {
+          renderPlayerChrome(snap);
+        }
+      };
+
+      const applySuggestedTags = async () => {
+        const suggest = fixState.metaSuggestions;
+        if (!suggest || !Array.isArray(suggest.diffs) || !suggest.diffs.length || fixState.metaBusy) return;
+        const songId = String(fixState.song.id);
+        const diffs = suggest.diffs.slice();
+        const retagParams = { id: songId, action: 'retag' };
+        for (const d of diffs) {
+          retagParams[d.key] = d.to;
+        }
+        fixState.metaBusy = 'retag';
+        fixState.metaNotice = '';
+        fixState.errorBanner = '';
+        render();
+        try {
+          const retagRes = await client.libraryAction(retagParams);
+          if (!isAlive()) return;
+          fixState.metaBusy = '';
+          const st = String(retagRes?.state || '').toLowerCase();
+          if (st === 'applied' || st === 'done') {
+            const appliedPatch = {};
+            const prevMap = {};
+            for (const d of diffs) {
+              const nextRaw = retagRes?.after && Object.prototype.hasOwnProperty.call(retagRes.after, d.key)
+                ? retagRes.after[d.key]
+                : d.to;
+              Object.assign(appliedPatch, tagValueToPatch(d.key, nextRaw));
+              prevMap[d.key] = retagRes?.before && Object.prototype.hasOwnProperty.call(retagRes.before, d.key)
+                ? retagRes.before[d.key]
+                : d.from;
+            }
+            applyTagPatch(songId, appliedPatch);
+            fixState.metaSuggestions = null;
+            fixState.metaNotice = retagRes?.detail || W.metaTagsApplied;
+            fixState.metaNoticeTone = 'ok';
+            render();
+            if (typeof toast === 'function') {
+              toast(retagRes?.detail || W.metaTagsApplied, 'info', {
+                track: { ...fixState.song },
+                actionLabel: W.undoAction,
+                onAction: async () => {
+                  try {
+                    const undoRes = await client.libraryAction({ id: songId, action: 'undo' });
+                    const undoSt = String(undoRes?.state || '').toLowerCase();
+                    if (undoSt === 'applied' || undoSt === 'done') {
+                      const restoredPatch = {};
+                      for (const d of diffs) {
+                        const backRaw = undoRes?.after && Object.prototype.hasOwnProperty.call(undoRes.after, d.key)
+                          ? undoRes.after[d.key]
+                          : prevMap[d.key];
+                        Object.assign(restoredPatch, tagValueToPatch(d.key, backRaw));
+                      }
+                      applyTagPatch(songId, restoredPatch);
+                      if (isAlive()) {
+                        fixState.metaNotice = undoRes?.detail || W.metaTagsUndone;
+                        fixState.metaNoticeTone = 'ok';
+                        render();
+                      }
+                      toast(undoRes?.detail || W.metaTagsUndone, 'info', { track: { ...fixState.song } });
+                    } else {
+                      toast(undoRes?.detail || W.metaTagsUndoFailed, 'error');
+                    }
+                  } catch (err) {
+                    toast(err?.message || W.metaTagsUndoFailed, 'error');
+                  }
+                },
+              });
+            }
+            return;
+          }
+          if (st === 'queued' || st === 'pending' || st === 'running' || st === 'dryrun' || st === 'rehearsed') {
+            fixState.metaSuggestions = null;
+            fixState.metaNotice = retagRes?.detail || W.metaTagsQueued;
+            fixState.metaNoticeTone = 'info';
+            render();
+            return;
+          }
+          fixState.errorBanner = retagRes?.detail || W.metaTagsApplyFailed;
+          render();
+        } catch (err) {
+          if (!isAlive()) return;
+          fixState.metaBusy = '';
+          fixState.errorBanner = err?.message || W.metaTagsApplyFailed;
+          render();
+        }
+      };
+
+      const runMetadataAction = async kind => {
+        if (kind === 'lyrics') {
+          await loadLyricsChoices();
+          return;
+        }
+        if (kind === 'manage') {
+          if (!canShowOpenInManage(fixState.options, Boolean(ui.supportsManage))) return;
+          closeModal();
+          if (isOverlayActive($('immersive-view'))) setImmersiveOpen(false);
+          if (manage?.openInspector && manage?.buildSingleTarget) {
+            manage.openInspector(manage.buildSingleTarget('song', fixState.song), 'tags');
+          } else {
+            navigateRoute({ name: 'songs' });
+          }
+          return;
+        }
+        if (fixState.metaBusy) return;
+        fixState.metaBusy = kind;
+        fixState.metaNotice = '';
+        fixState.metaNoticeTone = 'ok';
+        if (kind === 'lookup') fixState.metaSuggestions = null;
+        fixState.errorBanner = '';
+        render();
+        try {
+          if (kind === 'lookup') {
+            const res = await client.libraryAction({ id: fixState.song.id, action: 'lookup' });
+            if (!isAlive()) return;
+            fixState.metaBusy = '';
+            const st = String(res?.state || '').toLowerCase();
+            if (st === 'found') {
+              const baseline = res?.current && typeof res.current === 'object' ? res.current : fixState.song;
+              const diffs = diffSuggestedTags(baseline, res?.suggested);
+              if (!diffs.length) {
+                fixState.metaSuggestions = null;
+                fixState.metaNotice = W.metaTagsNoMatch;
+                fixState.metaNoticeTone = 'info';
+              } else {
+                fixState.metaSuggestions = {
+                  diffs,
+                  source: String(res?.source || ''),
+                  release: String(res?.release || ''),
+                };
+                fixState.metaNotice = '';
+              }
+            } else if (st === 'queued' || st === 'pending' || st === 'running' || st === 'dryrun' || st === 'rehearsed') {
+              fixState.metaSuggestions = null;
+              fixState.metaNotice = res?.detail || W.metaLookingUpTags;
+              fixState.metaNoticeTone = 'info';
+            } else {
+              fixState.metaSuggestions = null;
+              fixState.errorBanner = res?.detail || W.metaLookupFailed;
+            }
+            render();
+          } else if (kind === 'cover') {
+            const actionName = fixState.song.coverArt ? 'cover-swap' : 'cover';
+            const res = await client.libraryAction({ id: fixState.song.id, action: actionName });
+            if (!isAlive()) return;
+            fixState.metaBusy = '';
+            const st = String(res?.state || '').toLowerCase();
+            if (st === 'applied' || st === 'done') {
+              applyCoverArtFix(fixState.song);
+              fixState.metaNotice = res?.detail || W.metaCoverUpdated;
+              fixState.metaNoticeTone = 'ok';
+              toast(W.metaCoverUpdated, 'info', { track: fixState.song });
+            } else if (st === 'queued' || st === 'pending' || st === 'running' || st === 'dryrun' || st === 'rehearsed') {
+              fixState.metaNotice = res?.detail || W.metaCoverQueued;
+              fixState.metaNoticeTone = 'info';
+            } else {
+              fixState.errorBanner = res?.detail || W.metaCoverFailed;
+            }
+            render();
+          }
+        } catch (err) {
+          if (!isAlive()) return;
+          fixState.metaBusy = '';
+          fixState.errorBanner = err?.message || (kind === 'cover' ? W.metaCoverFailed : W.metaLookupFailed);
+          render();
+        }
+      };
+
+      const loadOptions = async () => {
+        fixState.mode = 'loading';
+        fixState.errorBanner = '';
+        fixState.connBanner = '';
+        render();
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          fixState.mode = 'offline';
+          render();
+          return;
+        }
+        if (!ui.supportsSongFix && ui.supportsStreamVersions && (typeof isExternalLive === 'function' ? isExternalLive(fixState.song) : isExternalItem(fixState.song))) {
+          fixState.options = { id: fixState.song.id, origin: 'stream', canPickStreamVersion: true, canReplace: false, canRequestFix: false, canOpenManage: false };
+          fixState.mode = 'stream';
+          await loadStreamVersions();
+          return;
+        }
+        if (!ui.supportsSongFix && !ui.supportsStreamVersions) {
+          fixState.mode = 'unsupported';
+          render();
+          return;
+        }
+        try {
+          const opts = await client.getSongFixOptions(fixState.song.id);
+          if (!isAlive()) return;
+          fixState.options = opts || {};
+          if (opts?.origin === 'stream' || (opts?.canPickStreamVersion && !opts?.canReplace && !opts?.canRequestFix)) {
+            fixState.mode = 'stream';
+            await loadStreamVersions();
+            return;
+          }
+          if (opts?.activeFix && isActiveFixState(opts.activeFix.state)) {
+            fixState.status = opts.activeFix;
+            fixState.mode = 'progress';
+            render();
+            startFixPolling(opts.activeFix.fixId || '');
+            return;
+          }
+          fixState.mode = 'choose';
+          render();
+        } catch (err) {
+          if (!isAlive()) return;
+          fixState.mode = 'loadError';
+          fixState.errorBanner = err?.message || W.loadOptionsError;
+          render();
+        }
+      };
+
+      const onMount = (body, sessionId) => {
+        fixState.sessionId = sessionId;
+        body.onclick = ev => {
+          const issueBtn = ev.target.closest?.('[data-fix-issue]');
+          if (issueBtn) {
+            fixState.selectedIssue = issueBtn.dataset.fixIssue || '';
+            fixState.errorBanner = '';
+            if (fixState.selectedIssue !== 'wrongVersion') fixState.selectedMismatch = '';
+            render();
+            return;
+          }
+          const mismatchBtn = ev.target.closest?.('[data-fix-mismatch]');
+          if (mismatchBtn) {
+            const val = mismatchBtn.dataset.fixMismatch || '';
+            fixState.selectedMismatch = fixState.selectedMismatch === val ? '' : val;
+            render();
+            return;
+          }
+          if (ev.target.closest?.('[data-fix-put-back]')) {
+            runPutBack();
+            return;
+          }
+          if (ev.target.closest?.('[data-fix-submit]')) {
+            runReplace();
+            return;
+          }
+          if (ev.target.closest?.('[data-fix-request-submit]')) {
+            runRequestFix();
+            return;
+          }
+          if (ev.target.closest?.('[data-fix-manual]')) {
+            startManualPick();
+            return;
+          }
+          if (ev.target.closest?.('[data-fix-retry-options]')) {
+            loadOptions();
+            return;
+          }
+          const metaBtn = ev.target.closest?.('[data-fix-meta]');
+          if (metaBtn) {
+            runMetadataAction(metaBtn.dataset.fixMeta || '');
+            return;
+          }
+          if (ev.target.closest?.('[data-fix-apply-tags]')) {
+            applySuggestedTags();
+            return;
+          }
+          const backBtn = ev.target.closest?.('[data-fix-back]');
+          if (backBtn) {
+            clearTimers();
+            fixState.mode = backBtn.dataset.fixBack || 'choose';
+            render();
+            return;
+          }
+          const streamBtn = ev.target.closest?.('[data-fix-stream-video]');
+          if (streamBtn) {
+            pickStreamVersion(streamBtn.dataset.fixStreamVideo || '');
+            return;
+          }
+          if (ev.target.closest?.('[data-fix-stream-reset]')) {
+            pickStreamVersion('auto');
+            return;
+          }
+          const lyricsBtn = ev.target.closest?.('[data-fix-lyrics-choice]');
+          if (lyricsBtn) {
+            pickLyricsChoice(lyricsBtn.dataset.fixLyricsChoice || '');
+            return;
+          }
+          const manualPickBtn = ev.target.closest?.('[data-fix-manual-pick]');
+          if (manualPickBtn) {
+            submitManualPick(Number(manualPickBtn.dataset.fixManualPick), manualPickBtn.dataset.fixManualCopy || '', false);
+            return;
+          }
+          if (ev.target.closest?.('[data-fix-manual-confirm]') && fixState.manualConfirm) {
+            const { index, copy } = fixState.manualConfirm;
+            submitManualPick(index, copy, true);
+          }
+        };
+        loadOptions();
+      };
+
+      const sid = openModal(W.modalTitle, buildModalHtml(), onMount, {
+        cardClass: 'modal-fix',
+        onClose: () => {
+          fixState.closed = true;
+          clearTimers();
+        },
+        returnFocusTo: trigger,
+      });
+      return { sessionId: sid, state: fixState };
+    }
+
     function openSettingsModal(initialTab = 'playback') {
       setAccountMenuOpen(false);
       if (typeof setRadioMixPopoverOpen === 'function') setRadioMixPopoverOpen(false);
       if (typeof setTrackMenuOpen === 'function') setTrackMenuOpen(false);
+      if (typeof closeTrackMenu === 'function') closeTrackMenu();
       if (isOverlayActive($('modal-backdrop'))) closeModal();
       if (!prefs) {
         openSignalPathModal();
@@ -6844,6 +8718,7 @@
       setAccountMenuOpen(false);
       if (typeof setRadioMixPopoverOpen === 'function') setRadioMixPopoverOpen(false);
       if (typeof setTrackMenuOpen === 'function') setTrackMenuOpen(false);
+      if (typeof closeTrackMenu === 'function') closeTrackMenu();
       if (isOverlayActive($('modal-backdrop'))) closeModal();
       if (isOverlayActive($('immersive-view'))) setImmersiveOpen(false);
       if (isOverlayActive($('queue-drawer-backdrop'))) toggleQueueDrawer(false);
@@ -7747,7 +9622,9 @@
     function signOutUser() {
       if (typeof setRadioMixPopoverOpen === 'function') setRadioMixPopoverOpen(false);
       if (typeof setTrackMenuOpen === 'function') setTrackMenuOpen(false);
+      if (typeof closeTrackMenu === 'function') closeTrackMenu();
       if (typeof closeItemContextMenu === 'function') closeItemContextMenu();
+      if (typeof closeModal === 'function' && typeof isOverlayActive === 'function' && isOverlayActive($('modal-backdrop'))) closeModal();
       if (typeof stopInitialLibraryScanWatch === 'function') stopInitialLibraryScanWatch();
       if (typeof ui.closeSongsFilterMenu === 'function') ui.closeSongsFilterMenu();
       if (typeof closeCommandPalette === 'function') closeCommandPalette({ restoreFocus: false });
@@ -7757,7 +9634,12 @@
       manage = null;
       if (capabilities) capabilities.reset();
       ui.userProfile = null;
+      ui.extensions = [];
       ui.supportsRadioDiscovery = false;
+      ui.supportsSongFix = false;
+      ui.supportsStreamVersions = false;
+      ui.supportsManage = false;
+      ui.supportsLyricsChoice = false;
       ui.profilePromise = null;
       ui.playlists = [];
       ui.activePlaylistId = '';
@@ -7806,6 +9688,7 @@
     function showAuthScreen(errorMsg = '') {
       if (typeof setRadioMixPopoverOpen === 'function') setRadioMixPopoverOpen(false);
       if (typeof setTrackMenuOpen === 'function') setTrackMenuOpen(false);
+      if (typeof closeTrackMenu === 'function') closeTrackMenu();
       if (typeof closeCommandPalette === 'function') closeCommandPalette({ restoreFocus: false });
       $('app-shell').hidden = true;
       $('player-dock').hidden = true;
@@ -7853,7 +9736,18 @@
         : Promise.resolve(null);
       const [exts, prof] = await Promise.all([extPromise, userPromise]);
       if ((client.getSession()?.username || '') !== username) return null;
-      ui.supportsRadioDiscovery = typeof hasRadioDiscoveryExtension === 'function' ? hasRadioDiscoveryExtension(exts) : false;
+      const extList = Array.isArray(exts) ? exts : [];
+      ui.extensions = extList;
+      ui.supportsRadioDiscovery = typeof hasRadioDiscoveryExtension === 'function' ? hasRadioDiscoveryExtension(extList) : false;
+      const hasExt = (name, ver = 1) => (
+        typeof hasOpenSubsonicExtension === 'function'
+          ? hasOpenSubsonicExtension(extList, name, ver)
+          : extList.some(e => (typeof e === 'string' ? e === name : (e?.name === name && (!Array.isArray(e.versions) || e.versions.some(v => Number(v) >= ver)))))
+      );
+      ui.supportsSongFix = hasExt('octoSongFix', 1);
+      ui.supportsStreamVersions = hasExt('octoStreamVersions', 1);
+      ui.supportsManage = hasExt('octoManage', 1);
+      ui.supportsLyricsChoice = hasExt('octoLyrics', 1);
       if (!prof) return null;
       ui.userProfile = prof;
       const adminLink = $('sidebar-admin-link');
@@ -7978,6 +9872,7 @@
       if (open) {
         if (typeof setRadioMixPopoverOpen === 'function') setRadioMixPopoverOpen(false);
         if (typeof setTrackMenuOpen === 'function') setTrackMenuOpen(false);
+        if (typeof closeTrackMenu === 'function') closeTrackMenu();
         if (typeof closeItemContextMenu === 'function') closeItemContextMenu();
         const nameEl = $('account-menu-name');
         if (nameEl) nameEl.textContent = $('sidebar-user')?.textContent || 'Listener';
@@ -8084,6 +9979,43 @@
       if (tm && !tm.hidden && !tm.contains(ev.target) && ev.target !== trackMenuTriggerEl && !trackMenuTriggerEl?.contains?.(ev.target)) {
         setTrackMenuOpen(false);
       }
+      const trackMenuEl = $('track-menu');
+      if (
+        trackMenuEl
+        && isOverlayActive(trackMenuEl)
+        && !trackMenuEl.contains(ev.target)
+        && ev.target !== trackMenuState?.triggerEl
+        && !trackMenuState?.triggerEl?.contains?.(ev.target)
+      ) {
+        closeTrackMenu();
+      }
+    });
+
+    $('track-menu')?.addEventListener('click', ev => {
+      const btn = ev.target?.closest?.('[data-track-menu-action]');
+      if (!btn) return;
+      ev.stopPropagation();
+      const handler = trackMenuState?.actions?.get(btn.dataset.trackMenuAction);
+      closeTrackMenu();
+      if (typeof handler === 'function') handler();
+    });
+
+    $('track-menu')?.addEventListener('keydown', ev => {
+      if (ev.key === 'Tab') {
+        closeTrackMenu({ restoreFocus: true });
+        return;
+      }
+      if (ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp' && ev.key !== 'Home' && ev.key !== 'End') return;
+      ev.preventDefault();
+      const menu = $('track-menu');
+      const items = Array.from(menu.querySelectorAll('.menu-item')).filter(el => !el.hidden);
+      if (!items.length) return;
+      const at = items.indexOf(doc.activeElement);
+      let next = 0;
+      if (ev.key === 'ArrowDown') next = (at + 1) % items.length;
+      else if (ev.key === 'ArrowUp') next = (at - 1 + items.length) % items.length;
+      else if (ev.key === 'End') next = items.length - 1;
+      items[next]?.focus();
     });
     doc.addEventListener('contextmenu', ev => {
       if (!ev.defaultPrevented && isItemContextMenuOpen()) closeItemContextMenu();
@@ -8113,6 +10045,7 @@
       if (!menu || !opts) return;
       if (typeof setRadioMixPopoverOpen === 'function') setRadioMixPopoverOpen(false);
       if (typeof setTrackMenuOpen === 'function') setTrackMenuOpen(false);
+      if (typeof closeTrackMenu === 'function') closeTrackMenu();
       if (typeof setAccountMenuOpen === 'function' && isOverlayActive($('account-menu'))) {
         setAccountMenuOpen(false);
       }
@@ -8299,6 +10232,23 @@
         }
         if (!isMulti && (kind === 'song' || kind === 'album') && item?.artistId) {
           addItem('go-artist', 'Go to artist', 'pi-users', () => navigateRoute({ name: 'artist', id: String(item.artistId) }));
+        }
+        if (!isMulti && kind === 'song') {
+          const words = typeof SONG_FIX_WORDS !== 'undefined' ? SONG_FIX_WORDS : { menuFix: 'Fix this song', menuDetails: 'Song details' };
+          if (typeof openSongDetailsModal === 'function') {
+            addItem('song-details', words.menuDetails, 'pi-info', () => openSongDetailsModal(item, { trigger: opts.triggerEl || null }));
+          }
+          if (
+            typeof canOfferSongFix === 'function'
+            && typeof openSongFixModal === 'function'
+            && canOfferSongFix(item, {
+              supportsSongFix: Boolean(ui?.supportsSongFix),
+              supportsStreamVersions: Boolean(ui?.supportsStreamVersions),
+              isRadio: false,
+            })
+          ) {
+            addItem('fix-song', words.menuFix, 'pi-wrench', () => openSongFixModal(item, { trigger: opts.triggerEl || null }));
+          }
         }
       }
 
@@ -8553,6 +10503,7 @@
         const snap = engine.getSnapshot();
         if (!snap.radioSession || snap.activeRadio) return;
         setTrackMenuOpen(false);
+        if (typeof closeTrackMenu === 'function') closeTrackMenu();
         if (typeof closeItemContextMenu === 'function') closeItemContextMenu();
         if (typeof setAccountMenuOpen === 'function' && isOverlayActive($('account-menu'))) setAccountMenuOpen(false);
         if (typeof manage !== 'undefined' && manage?.closePop) manage.closePop();
@@ -8581,6 +10532,7 @@
       if (!menu) return;
       if (open && songIdx >= 0 && ui.detailSongs[songIdx]) {
         setRadioMixPopoverOpen(false);
+        if (typeof closeTrackMenu === 'function') closeTrackMenu();
         if (typeof closeItemContextMenu === 'function') closeItemContextMenu();
         trackMenuTriggerEl = trigger;
         trackMenuSongIdx = songIdx;
@@ -8964,6 +10916,7 @@
       if (!bd || !canOpenCommandPalette()) return;
       if (typeof setRadioMixPopoverOpen === 'function') setRadioMixPopoverOpen(false);
       if (typeof setTrackMenuOpen === 'function') setTrackMenuOpen(false);
+      if (typeof closeTrackMenu === 'function') closeTrackMenu();
       if (typeof closeItemContextMenu === 'function') closeItemContextMenu();
       if (typeof ui.closeSongsFilterMenu === 'function') ui.closeSongsFilterMenu();
       if (isOverlayActive($('account-menu'))) setAccountMenuOpen(false);
@@ -9147,6 +11100,7 @@
     window.addEventListener('resize', () => {
       if (isOverlayActive($('account-menu'))) setAccountMenuOpen(false);
       if (isItemContextMenuOpen()) closeItemContextMenu();
+      if (typeof isTrackMenuOpen === 'function' && isTrackMenuOpen()) closeTrackMenu();
       if ($('radio-mix-popover') && !$('radio-mix-popover').hidden) clampPopoverToViewport($('radio-mix-popover'), getRadioMixTrigger(), 320);
       if ($('track-action-menu') && !$('track-action-menu').hidden) setTrackMenuOpen(false);
       syncResponsiveSidebarRail();
@@ -9166,6 +11120,7 @@
     const syncScrolled = () => {
       doc.body.classList.toggle('is-scrolled', window.scrollY > 4);
       if (isItemContextMenuOpen()) closeItemContextMenu();
+      if (typeof isTrackMenuOpen === 'function' && isTrackMenuOpen()) closeTrackMenu();
       if ($('track-action-menu') && !$('track-action-menu').hidden) setTrackMenuOpen(false);
     };
     window.addEventListener('scroll', syncScrolled, { passive: true });
@@ -9501,6 +11456,10 @@
       const trackMenuBtn = ev.target.closest('[data-track-menu]');
       if (trackMenuBtn) {
         ev.stopPropagation();
+        if (typeof isTrackMenuOpen === 'function' && isTrackMenuOpen() && trackMenuState?.triggerEl === trackMenuBtn) {
+          closeTrackMenu({ restoreFocus: true });
+          return;
+        }
         const rowEl = trackMenuBtn.closest('.track-row');
         const idx = Number(trackMenuBtn.dataset.trackMenu);
         const songId = rowEl?.dataset?.songId || '';
@@ -9508,10 +11467,14 @@
           || ui.detailSongs?.[idx]
           || (songId ? { id: songId, title: rowEl?.querySelector('.track-title')?.textContent?.trim() || 'Song' } : null);
         if (song) {
-          const rect = typeof trackMenuBtn.getBoundingClientRect === 'function'
-            ? trackMenuBtn.getBoundingClientRect()
-            : { x: ev.clientX || 0, y: ev.clientY || 0 };
-          openItemContextMenu({ kind: 'song', item: song, anchor: rect, triggerEl: trackMenuBtn });
+          if (typeof openTrackMenu === 'function') {
+            openTrackMenu({ song, trigger: trackMenuBtn });
+          } else {
+            const rect = typeof trackMenuBtn.getBoundingClientRect === 'function'
+              ? trackMenuBtn.getBoundingClientRect()
+              : { x: ev.clientX || 0, y: ev.clientY || 0 };
+            openItemContextMenu({ kind: 'song', item: song, anchor: rect, triggerEl: trackMenuBtn });
+          }
         }
         return;
       }
@@ -9682,6 +11645,7 @@
       if (open && typeof manage !== 'undefined' && manage?.closePop) manage.closePop();
       if (open) {
         if (typeof setTrackMenuOpen === 'function') setTrackMenuOpen(false);
+        if (typeof closeTrackMenu === 'function') closeTrackMenu();
         openOverlay(bd);
         doc.body.classList.add('queue-open');
         syncOverlayScrollLock();
@@ -9817,6 +11781,7 @@
       if (open) {
         if (typeof setRadioMixPopoverOpen === 'function') setRadioMixPopoverOpen(false);
         if (typeof setTrackMenuOpen === 'function') setTrackMenuOpen(false);
+        if (typeof closeTrackMenu === 'function') closeTrackMenu();
         if (typeof closeItemContextMenu === 'function') closeItemContextMenu();
         if (typeof manage !== 'undefined' && manage?.closePop) manage.closePop();
         if (!wasOpen) ui.immReturnFocus = doc.activeElement;
@@ -9832,6 +11797,7 @@
         if (!wasOpen) $('imm-close')?.focus();
       } else {
         if (typeof setRadioMixPopoverOpen === 'function') setRadioMixPopoverOpen(false);
+        if (typeof closeTrackMenu === 'function') closeTrackMenu();
         closeOverlay(view, 230, syncOverlayScrollLock);
         syncOverlayScrollLock();
         if (wasOpen && ui.immReturnFocus && typeof ui.immReturnFocus.focus === 'function') {
@@ -9912,6 +11878,21 @@
       const t = engine.getSnapshot().track;
       if (t) openAddToPlaylistModal(t.id);
     });
+    $('imm-more')?.addEventListener('click', ev => {
+      ev.stopPropagation();
+      const snap = engine.getSnapshot();
+      if (snap.activeRadio || !snap.track) return;
+      if (isTrackMenuOpen() && trackMenuState?.triggerEl === ev.currentTarget) {
+        closeTrackMenu({ restoreFocus: true });
+        return;
+      }
+      openTrackMenu({
+        song: snap.track,
+        trigger: ev.currentTarget,
+        isRadio: false,
+        fromImmersive: true,
+      });
+    });
     $('imm-lyrics-panel')?.addEventListener('click', ev => {
       if (prefs?.getUser?.().lyricsClickToSeek === false) return;
       const line = ev.target.closest('.lyric-line[data-lyric-time]');
@@ -9974,6 +11955,11 @@
           prevTrackTrigger?.focus?.();
           return;
         }
+        if ($('track-menu') && isOverlayActive($('track-menu')) && typeof closeTrackMenu === 'function') {
+          ev.preventDefault();
+          closeTrackMenu({ restoreFocus: true });
+          return;
+        }
         if (typeof ui.closeSongsFilterMenu === 'function') {
           ui.closeSongsFilterMenu();
           $('songs-add-filter')?.focus();
@@ -10018,6 +12004,8 @@
       }
 
       if (typing) return;
+
+      if (isOverlayActive($('modal-backdrop'))) return;
 
       // Cmd/Ctrl+Z puts back this tab's last library change from the library tools, else
       // triggers queue Undo when available
@@ -10135,6 +12123,17 @@
     initials,
     isSubsonicAuthError,
     hasRadioDiscoveryExtension,
+    SONG_FIX_WORDS,
+    SONG_FIX_POLL_MS,
+    SONG_FIX_MAX_POLL_MS,
+    hasOpenSubsonicExtension,
+    canOfferSongFix,
+    collectCoverAliasIds,
+    isActiveFixState,
+    classifyFixSongState,
+    diffSuggestedTags,
+    canShowOpenInManage,
+    computeTrackMenuPosition,
     isExternalItem,
     mapAcquisitionRow,
     phaseLabel,
@@ -10164,6 +12163,7 @@
     buildCommandPaletteItems,
     stepCommandPaletteIndex,
   };
+  root.OctoSongFixWords = SONG_FIX_WORDS;
 
   if (typeof document !== 'undefined') {
     if (document.readyState === 'loading') {
