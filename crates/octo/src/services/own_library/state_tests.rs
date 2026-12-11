@@ -26,7 +26,11 @@ fn finished_reads_count_per_pass_and_library_without_waking_waiters() {
     assert_eq!(cell.reads_finished(1, 6), 0, "an earlier pass reads nothing");
     assert_eq!(cell.reads_finished(2, 7), 0, "another library reads nothing");
     cell.note_read_finished(1, 8);
-    assert_eq!(cell.reads_finished(1, 8), 1, "a new pass starts again from its first read");
+    assert_eq!(
+        cell.reads_finished(1, 8),
+        1,
+        "a new pass starts again from its first read"
+    );
     assert_eq!(cell.reads_finished(1, 7), 0);
     assert!(!seen.has_changed().expect("open"), "counting reads wakes no one");
     assert_eq!(cell.get().generation, 0);

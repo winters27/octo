@@ -442,24 +442,34 @@
       }
     }
 
+    function tweenAt(entry, at) {
+      const t = entry.ms > 0 ? Math.min(1, Math.max(0, (at - entry.began) / entry.ms)) : 1;
+      return Math.round(entry.from + (entry.to - entry.from) * t);
+    }
+
+    function settled(value) {
+      return { from: value, to: value, began: 0, ms: 0, frame: null };
+    }
+
     function showNumber(key, el, target, ms) {
       if (!el || !Number.isFinite(target)) return;
-      const entry = state.tweens.get(key) || { shown: target, frame: null };
+      const entry = state.tweens.get(key) || settled(target);
       state.tweens.set(key, entry);
       if (entry.frame !== null) caf(entry.frame);
       entry.frame = null;
-      const from = entry.shown;
-      if (from === target || !raf || calm()) {
-        entry.shown = target;
+      const at = clock();
+      const current = tweenAt(entry, at);
+      el.textContent = fmtNum(current);
+      if (current === target || !raf || calm() || doc.hidden) {
+        Object.assign(entry, settled(target));
         el.textContent = fmtNum(target);
         return;
       }
-      const began = clock();
+      Object.assign(entry, { from: current, to: target, began: at, ms });
       const step = () => {
-        const t = Math.min(1, (clock() - began) / ms);
-        entry.shown = Math.round(from + (target - from) * t);
-        el.textContent = fmtNum(entry.shown);
-        entry.frame = t < 1 ? raf(step) : null;
+        const value = tweenAt(entry, clock());
+        el.textContent = fmtNum(value);
+        entry.frame = value === entry.to ? null : raf(step);
       };
       entry.frame = raf(step);
     }
@@ -469,9 +479,9 @@
         if (entry.frame !== null) caf(entry.frame);
       }
       state.tweens.clear();
-      if (Number.isFinite(view.meter?.count)) state.tweens.set('meter', { shown: view.meter.count, frame: null });
+      if (Number.isFinite(view.meter?.count)) state.tweens.set('meter', settled(view.meter.count));
       for (const c of view.counts || []) {
-        if (Number.isFinite(c.count)) state.tweens.set(`count:${c.id}`, { shown: c.count, frame: null });
+        if (Number.isFinite(c.count)) state.tweens.set(`count:${c.id}`, settled(c.count));
       }
     }
 
