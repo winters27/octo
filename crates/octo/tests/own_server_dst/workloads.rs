@@ -1110,6 +1110,8 @@ pub async fn run_navidrome_migration_crash_and_idempotency(seed: u64) {
         last_fm_api_key: None,
         last_fm_secret: None,
         switch_to_octo_mode: true,
+        path_prefix_from: None,
+        path_prefix_to: None,
     };
     if run_navidrome_migration(state, &bad_opts).await.is_ok() {
         trace.fail("migration accepted too-old Navidrome schema version");
@@ -1208,6 +1210,8 @@ pub async fn run_navidrome_migration_crash_and_idempotency(seed: u64) {
         last_fm_api_key: Some("lf-api-dst".to_string()),
         last_fm_secret: Some("lf-sec-dst".to_string()),
         switch_to_octo_mode: true,
+        path_prefix_from: None,
+        path_prefix_to: None,
     };
     let preview = inspect_navidrome_db(&opts)
         .unwrap_or_else(|e| trace.fail(format!("inspect_navidrome_db failed: {e}")));
