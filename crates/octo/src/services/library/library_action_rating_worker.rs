@@ -16,6 +16,7 @@ use super::library_action_executor::{LibraryActionExecutor, LibraryActionRequest
 use super::library_action_journal::action_name;
 use super::library_action_policy::{LibraryActionPolicy, RunCaller};
 use crate::services::family::MemberCredentials;
+use crate::services::outside_music::OutsideMusicRefused;
 use crate::services::subsonic::SubsonicProxyService;
 
 /// A rating that asked for an action, with the sign-in needed to clear it again.
@@ -51,6 +52,8 @@ pub enum RatingIgnored {
     QueueFull,
     /// Octo is shutting down.
     Stopping,
+    /// The action fetches a new copy, and this server does not save songs found online.
+    OutsideMusic(OutsideMusicRefused),
 }
 
 impl RatingIgnored {
@@ -80,6 +83,7 @@ impl RatingIgnored {
                 "Too many ratings were waiting, so this one was dropped. Rate the song again in a minute.".into()
             }
             RatingIgnored::Stopping => "Octo was stopping, so the rating was dropped. Rate the song again.".into(),
+            RatingIgnored::OutsideMusic(refused) => refused.words().into(),
         }
     }
 }

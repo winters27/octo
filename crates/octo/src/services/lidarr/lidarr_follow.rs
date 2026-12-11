@@ -62,6 +62,7 @@ use crate::services::lidarr::lidarr_pending_albums::{
     REPLACED_YOURS,
 };
 use crate::services::lidarr::lidarr_pick::{put_back_searched, restore_after_landing, retry_moved_records};
+use crate::services::outside_music::{until_saves, until_saves_stop};
 
 /// The commands inside which Lidarr writes a file and its row, holding its disk lock.
 const IMPORT_COMMANDS: [&str; 3] = [
@@ -1598,9 +1599,11 @@ impl Inner {
         if let Some(claims) = &self.claims {
             claims.heart_ended(key);
         }
-        warn!(
-            "Octo's follow of Lidarr's album {key} is over, but a held track of it cannot be told while its folder is not there; the album's end waits for the folder"
-        );
+        if self.settings.current().subsonic.outside_music.saves_outside() {
+            warn!(
+                "Octo's follow of Lidarr's album {key} is over, but a held track of it cannot be told while its folder is not there; the album's end waits for the folder"
+            );
+        }
         self.park_album(key);
     }
 
@@ -1626,6 +1629,15 @@ impl Inner {
 
     fn spawn_place_unfollowed(self: &Arc<Self>) {
         tokio::spawn(self.clone().place_unfollowed());
+    }
+
+    pub(super) async fn place_held_when_saves_return(self: Arc<Self>) {
+        while until_saves_stop(&self.settings, &self.stopping).await
+            && until_saves(&self.settings, &self.stopping, None).await
+        {
+            info!("This server saves songs found online again; placing the held copies that waited");
+            self.spawn_place_unfollowed();
+        }
     }
 
     /// Places every held file that waits for no follow that may still import.

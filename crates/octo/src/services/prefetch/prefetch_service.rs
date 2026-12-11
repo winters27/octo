@@ -419,7 +419,7 @@ impl PrefetchService {
             Some(caller) => caller.managed,
             None => self.parts.write_gate.is_member(Some(user)),
         };
-        !managed || self.parts.write_gate.play_target(Some(user)).is_some()
+        !managed || self.parts.write_gate.decide(Some(user)).target().is_some()
     }
 
     /// Radio offered these songs: with Scope RadioOnly, only such songs are fetched ahead.

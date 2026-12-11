@@ -623,7 +623,7 @@ impl SubsonicSettings {
     /// Whether DownloadOnPlay downloads a track as soon as it starts, so a song coming up can be
     /// started early as the play it will be.
     pub fn download_on_play_at_start(&self) -> bool {
-        self.download_on_play && self.download_on_play_wait().is_none()
+        self.download_on_play && self.download_on_play_wait().is_none() && self.outside_music.saves_outside()
     }
 
     /// How long a search, getSong or the song lookup waits for exact lengths: none while
@@ -998,6 +998,22 @@ mod tests {
             };
             assert_eq!(s.download_on_play_wait(), wait, "{on} {seconds}");
             assert_eq!(s.download_on_play_at_start(), at_start, "{on} {seconds}");
+        }
+    }
+
+    #[test]
+    fn download_on_play_never_starts_at_once_while_this_server_does_not_save() {
+        for (mode, at_start) in [
+            (OutsideMusic::StreamAndSave, true),
+            (OutsideMusic::StreamOnly, false),
+            (OutsideMusic::Off, false),
+        ] {
+            let s = SubsonicSettings {
+                download_on_play: true,
+                outside_music: mode,
+                ..Default::default()
+            };
+            assert_eq!(s.download_on_play_at_start(), at_start, "{mode:?}");
         }
     }
 }

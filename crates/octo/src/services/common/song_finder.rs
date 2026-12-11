@@ -38,6 +38,7 @@ use crate::services::library::upgrade_queue::{AudioSummary, UpgradeAsk, UpgradeQ
 use crate::services::library::{NavidromeSongPathResolver, UpgradeSources};
 use crate::services::lidarr::{LidarrArtistMusic, LidarrClient, LidarrTrackFetcher};
 use crate::services::local::ILocalLibraryService;
+use crate::services::outside_music::outside_saves;
 use crate::services::soulseek::rejected_peer_registry::{RejectedPeerRegistry, SongScope};
 use crate::services::soulseek::soulseek_candidates::{self, Judged};
 use crate::services::soulseek::soulseek_download_service::SoulseekDownloadService;
@@ -357,6 +358,13 @@ impl SongFinderServices {
         })
     }
 
+    fn outside_refusal(&self) -> Option<String> {
+        let settings = self.settings.as_ref()?;
+        outside_saves(&settings.current())
+            .err()
+            .map(|refused| refused.words().to_string())
+    }
+
     /// Why this person may not have a library song replaced right now, or None.
     fn upgrade_refusal(&self, user: &str, policy: &LibraryActionPolicy) -> Option<String> {
         UpgradeGate::refusal(
@@ -596,11 +604,13 @@ impl SongFinder {
         };
         // A library song's look leads only to replacing its file, which only the people on the
         // library actions allowed list may do: they hear why before a search is spent on it.
-        let refused = if target.library_id.is_some() {
-            self.services.upgrade_refusal(user, policy)
-        } else {
-            None
-        };
+        let refused = self.services.outside_refusal().or_else(|| {
+            target
+                .library_id
+                .is_some()
+                .then(|| self.services.upgrade_refusal(user, policy))
+                .flatten()
+        });
         let allowed = if refused.is_none() {
             let sources_for = self.seams.lock().sources_for.clone();
             sources_for(&target)
@@ -910,6 +920,9 @@ impl SongFinder {
         policy: &LibraryActionPolicy,
         via: Option<&DashboardAdmin>,
     ) -> PickOutcome {
+        if let Some(words) = self.services.outside_refusal() {
+            return PickOutcome::skipped(words);
+        }
         // Only someone whose music may be added now gets a copy: the routes ask for the song
         // instead for a member who must ask first, and nothing goes to the shared library for
         // one who reaches this anyway.

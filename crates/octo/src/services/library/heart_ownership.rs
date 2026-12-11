@@ -10,6 +10,7 @@ use super::upgrade_sources::UpgradeSources;
 use super::{LibraryOwnership, OwnedCopy};
 use crate::services::family::LibraryScope;
 use crate::services::i_music_metadata_service::IMusicMetadataService;
+use crate::services::outside_music::outside_saves;
 
 /// Whether a hearted outside song, or every song of a hearted outside album, is already in the
 /// library. Asked before a heart goes anywhere: a song you have is favorited, never downloaded
@@ -137,7 +138,7 @@ impl HeartOwnership {
         let (Some(navidrome_id), Some(upgrades)) = (&owned.navidrome_id, &self.upgrades) else {
             return false;
         };
-        if owned.lossless {
+        if owned.lossless || outside_saves(&self.settings.current()).is_err() {
             return false;
         }
         if self.sources.as_ref().is_some_and(|sources| !sources.ready()) {

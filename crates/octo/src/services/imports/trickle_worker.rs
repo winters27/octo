@@ -26,6 +26,7 @@ use crate::services::common::acquisition_tracker::{
 };
 use crate::services::common::{HeartAcquisitionCoordinator, TrackAcquisitionQueue};
 use crate::services::library::LibraryOwnership;
+use crate::services::outside_music::outside_saves;
 use crate::services::soulseek::{ExternalIdRegistry, ISoulseekLink, SoulseekMetadataService};
 use crate::services::spotiflac::SpotiflacClient;
 
@@ -85,6 +86,9 @@ pub mod trickle_states {
     pub const WAITING_FOR_MORNYE: &str = "waitingForMornye";
     /// MusicBrainz is not answering and every waiting song has an ISRC it has to check.
     pub const WAITING_FOR_MUSIC_DATABASE: &str = "waitingForMusicDatabase";
+    /// Outside music is Stream only or Off: this server saves nothing it finds online, so the
+    /// trickle waits.
+    pub const SAVES_OFF: &str = "savesOff";
 
     /// The trickle's state in the words a person reads, the dashboard and the apps alike.
     /// Running reads "Fetching" while a song downloads.
@@ -100,6 +104,7 @@ pub mod trickle_states {
             WAITING_FOR_MORNYE_CHECK => "Waiting for Mornye's check",
             WAITING_FOR_MORNYE => "Waiting for Mornye",
             WAITING_FOR_MUSIC_DATABASE => "Waiting for MusicBrainz",
+            SAVES_OFF => crate::services::outside_music::SAVES_OFF_WAITING,
             _ => "Working on it",
         }
     }
@@ -522,6 +527,13 @@ impl TrickleWorker {
                     per_hour,
                 };
             }
+            if outside_saves(&self.settings.current()).is_err() {
+                return TrickleStatus {
+                    state: trickle_states::SAVES_OFF,
+                    next_utc: None,
+                    per_hour,
+                };
+            }
             let waiting = *self.waiting_for.lock();
             if matches!(
                 waiting,
@@ -580,6 +592,9 @@ impl TrickleWorker {
         }
         let per_hour = self.settings.current().imports.effective_songs_per_hour();
         if per_hour == 0 {
+            return false;
+        }
+        if outside_saves(&self.settings.current()).is_err() {
             return false;
         }
         if self.next_start(per_hour).is_some_and(|next| next > self.now()) {

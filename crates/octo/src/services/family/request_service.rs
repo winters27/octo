@@ -61,6 +61,7 @@ use crate::services::i_music_metadata_service::IMusicMetadataService;
 use crate::services::imports::ImportService;
 use crate::services::library::{LibraryOwnership, OwnedCopy, UpgradeAsk, UpgradeQueue};
 use crate::services::local::ILocalLibraryService;
+use crate::services::outside_music::outside_saves;
 use crate::services::soulseek::{ExternalIdRegistry, SoulseekMetadataService};
 
 /// One change to a request, for whoever tells people about it.
@@ -414,6 +415,9 @@ impl RequestService {
             return Err(RequestError::new(10, "Required parameter is missing: id"));
         }
         let member = self.member(user)?;
+        if let Err(refused) = outside_saves(&self.settings.current()) {
+            return Err(RequestError::new(50, refused.words()));
+        }
         let abilities = member.abilities();
         if abilities.add_to_library == AddToLibrary::SaveOnly {
             return Err(RequestError::new(50, NO_REQUESTS_MESSAGE));
@@ -578,6 +582,9 @@ impl RequestService {
         facts: RequestFacts,
     ) -> Result<FamilyRequest, RequestError> {
         let member = self.member(user)?;
+        if let Err(refused) = outside_saves(&self.settings.current()) {
+            return Err(RequestError::new(50, refused.words()));
+        }
         if member.abilities().add_to_library == AddToLibrary::SaveOnly {
             return Err(RequestError::new(50, NO_REQUESTS_MESSAGE));
         }
@@ -915,6 +922,14 @@ impl RequestService {
     pub fn approve(&self, id: &str, by: &str, note: Option<&str>) -> Result<FamilyRequest, RequestError> {
         if !self.may_decide(by) {
             return Err(RequestError::new(50, "Only approvers decide requests."));
+        }
+        if let Err(refused) = outside_saves(&self.settings.current())
+            && self
+                .requests
+                .get(id)
+                .is_some_and(|request| request.kind != RequestKind::PlaylistAdd)
+        {
+            return Err(RequestError::new(50, refused.words()));
         }
         let decided = self
             .requests

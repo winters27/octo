@@ -53,6 +53,7 @@ use crate::services::library::library_tag_edits::{self, song_tag_fields};
 use crate::services::library::replacement_handoff::ArrivedTags;
 use crate::services::local::{ILocalLibraryService, LocalSongMapping};
 use crate::services::lyrics::{LyricsChoiceService, LyricsService, LyricsSidecarWriter};
+use crate::services::outside_music::{action_saves_outside, outside_saves};
 use crate::services::soulseek::soulseek_link::{OFFLINE_TEXT, SoulseekLinkState};
 use crate::services::soulseek::{
     ExternalIdRegistry, ISoulseekLink, RejectedPeerRegistry, SoulseekMetadataService,
@@ -871,6 +872,14 @@ impl LibraryActionExecutor {
             return Ok(LibraryActionOutcome::said(
                 LibraryActionState::Skipped,
                 "Library actions are off.",
+            ));
+        }
+        if action_saves_outside(request.action)
+            && let Err(refused) = outside_saves(&self.settings.current())
+        {
+            return Ok(LibraryActionOutcome::said(
+                LibraryActionState::Skipped,
+                refused.words(),
             ));
         }
 

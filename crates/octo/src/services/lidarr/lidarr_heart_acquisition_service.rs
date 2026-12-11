@@ -64,6 +64,7 @@ use crate::services::library::navidrome_song_path_resolver::get_full_path;
 use crate::services::library::{LibraryActionJournal, LibraryOwnership, OwnedCopy, UpgradeAsk, UpgradeQueue};
 use crate::services::metadata::DeezerMetadataService;
 use crate::services::notifications::NotificationService;
+use crate::services::outside_music::until_saves;
 use crate::services::soulseek::{ExternalIdRegistry, SoulseekMetadataService};
 use crate::services::subsonic::NavidromeIdentityService;
 
@@ -1241,6 +1242,7 @@ impl LidarrHeartAcquisitionService {
         let barrier = self.inner.restart.clone().try_write_owned().ok();
         let inner = self.inner.clone();
         runtime.spawn(async move { inner.resume_all(barrier).await });
+        runtime.spawn(self.inner.clone().place_held_when_saves_return());
     }
 
     /// The same, waited for, for tests.
@@ -1413,6 +1415,11 @@ impl Inner {
         origin: AcquisitionOrigin,
         gates: &[HeartGate],
     ) -> anyhow::Result<bool> {
+        if origin != AcquisitionOrigin::Replacement
+            && !until_saves(&self.settings, &self.stopping, None).await
+        {
+            return Ok(false);
+        }
         let song = self
             .metadata
             .get_song(provider, external_id)
@@ -2112,6 +2119,11 @@ impl Inner {
         origin: AcquisitionOrigin,
         gates: &[HeartGate],
     ) -> anyhow::Result<bool> {
+        if origin != AcquisitionOrigin::Replacement
+            && !until_saves(&self.settings, &self.stopping, None).await
+        {
+            return Ok(false);
+        }
         let album = self
             .metadata
             .get_album(provider, external_id)

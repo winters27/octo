@@ -54,6 +54,7 @@ use crate::services::i_download_service::DirectStreamInfo;
 use crate::services::i_download_service::StreamPlay;
 use crate::services::i_music_metadata_service::IMusicMetadataService;
 use crate::services::library::GeneratedPlaylist;
+use crate::services::outside_music::outside_saves;
 use crate::services::prefetch::convert_rules::{Ask, AskOf, GateClient};
 use crate::services::prefetch::held_files::{Candidate, Held, ServeInputs};
 use crate::services::prefetch::{Capture, FpcalcClass, Source, from_start, sample_cap, sample_id_of};
@@ -897,6 +898,13 @@ pub async fn download(State(state): State<AppState>, req: Request) -> AppResult 
     };
     let call = SubsonicCall::from_parts(&state, &parts, body.clone());
     let outside = state.local_library.parse_song_id(call.param("id")).0;
+    if outside && let Err(refused) = outside_saves(&state.settings.current()) {
+        let code = if refused.0.shows_outside() { 50 } else { 70 };
+        return Ok(state
+            .subsonic_response_builder
+            .create_error(&call.format(), code, refused.words())
+            .into_response());
+    }
     let req = Request::from_parts(parts, Body::from(body));
     if outside {
         serve_stream(state, req, false, None).await

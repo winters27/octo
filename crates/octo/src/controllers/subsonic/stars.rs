@@ -48,6 +48,7 @@ use crate::services::last_fm::last_fm_radio_track_resolver::ScrobbleDetails;
 use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
 use crate::services::library::{IgnoredRating, RatingActionRequest, RatingIgnored};
 use crate::services::listening::{self, AlbumLookup, Play as ListeningPlay};
+use crate::services::outside_music::{OUTSIDE_OFF, action_saves_outside, outside_saves};
 use crate::services::soulseek::SoulseekMetadataService;
 use crate::services::subsonic::RelayError;
 use octo_core::family::abilities::RequestQuality;
@@ -181,7 +182,7 @@ pub async fn star(State(state): State<AppState>, req: Request) -> AppResult {
 
     let sources = state.settings.current().heart_steps_in_use();
     // A saved link needs no download source.
-    let saves = matches!(heart, HeartOutcome::Save { .. });
+    let saves = heart.saves_link();
     let song_hearts = saves || sources.iter().any(|step| step.song_enabled == Some(true));
     let album_hearts = saves || sources.iter().any(|step| step.album_enabled == Some(true));
 
@@ -250,6 +251,12 @@ pub async fn star(State(state): State<AppState>, req: Request) -> AppResult {
             .create_error(&format, 70, ARTIST_NOT_IN_LIBRARY)
             .into_response());
     }
+    if (!albums.is_empty() || !songs.is_empty())
+        && !state.settings.current().subsonic.outside_music.shows_outside()
+    {
+        info!("A favorite of a song found online was refused: outside music is off");
+        return Ok(builder.create_error(&format, 70, OUTSIDE_OFF).into_response());
+    }
     if disabled_song_heart {
         info!("A favorite of an outside song was refused: song downloads on heart are off");
         return Ok(builder
@@ -281,9 +288,19 @@ pub async fn star(State(state): State<AppState>, req: Request) -> AppResult {
     // An outside song whose library copy Octo knows (its download landed, or a heart already
     // made the copy a favorite) is a heart on a song you have: Navidrome favorites the copy now
     // and nothing is fetched again.
+    let heart = match heart {
+        HeartOutcome::SaveLink if split => HeartOutcome::Save {
+            user: signed_in_user(&state, &call).await?,
+            request: None,
+        },
+        heart => heart,
+    };
     let holder = match (&heart, who.as_deref(), favorite_credential(&call)) {
         (HeartOutcome::Download(AcquisitionTarget::Shared), Some(who), Some(credential)) => {
             Some(StarOnArrival::holder_name(&credential, Some(who)))
+        }
+        (HeartOutcome::Save { user, .. }, _, Some(credential)) => {
+            Some(StarOnArrival::holder_name(&credential, Some(user.as_str())))
         }
         _ => None,
     };
@@ -570,7 +587,7 @@ async fn star_outside_album(
     // is never written anywhere.
     let target = match heart {
         HeartOutcome::Download(target) => target.clone(),
-        HeartOutcome::Save { .. } => AcquisitionTarget::Shared,
+        HeartOutcome::Save { .. } | HeartOutcome::SaveLink => AcquisitionTarget::Shared,
     };
     // Held before the download is queued, so one that finishes at once still finds it. A
     // member's album songs are starred for them one by one where they land.
@@ -620,7 +637,7 @@ async fn star_outside_song(
     };
     let target = match heart {
         HeartOutcome::Download(target) => target.clone(),
-        HeartOutcome::Save { .. } => AcquisitionTarget::Shared,
+        HeartOutcome::Save { .. } | HeartOutcome::SaveLink => AcquisitionTarget::Shared,
     };
 
     // No storage-mode gate any more. It used to exclude Permanent on the grounds
@@ -1514,6 +1531,9 @@ async fn act_on_rating(
     let worker = &state.library_action_rating_worker;
     let credential = SubsonicCredential::from(&call.parameters).map(|c| c.without_password());
     let queued = worker.check(rater).and_then(|()| {
+        if action_saves_outside(action) {
+            outside_saves(&state.settings.current()).map_err(RatingIgnored::OutsideMusic)?;
+        }
         let (Some(username), Some(credential)) = (rater, credential) else {
             return Err(RatingIgnored::UnknownUser);
         };

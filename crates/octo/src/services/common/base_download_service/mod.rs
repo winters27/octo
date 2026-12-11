@@ -43,6 +43,10 @@ mod parallel_lock_split_tests;
 mod family_tests;
 
 #[cfg(test)]
+#[path = "outside_music_wait_tests.rs"]
+mod outside_music_wait_tests;
+
+#[cfg(test)]
 #[path = "prefetch_tests.rs"]
 mod prefetch_tests;
 
@@ -133,6 +137,7 @@ use crate::services::local::{DownloadHistoryService, ILocalLibraryService, KeptH
 use crate::services::lyrics::LyricsSidecarWriter;
 use crate::services::metadata::DeezerMetadataService;
 use crate::services::notifications::NotificationService;
+use crate::services::outside_music::until_saves;
 use crate::services::prefetch::{AheadSidecar, PrefetchedFiles, write_sidecar};
 use crate::services::subsonic::NavidromeIdentityService;
 
@@ -1325,6 +1330,13 @@ impl BaseDownloadService {
         mut options: DownloadOptions,
         cancellation_token: &CancellationToken,
     ) -> anyhow::Result<String> {
+        if !options.prefetch
+            && !until_saves(&self.settings, cancellation_token, options.wait_stop.as_ref()).await
+        {
+            return Err(OperationCanceled.into());
+        }
+        #[cfg(test)]
+        crate::services::outside_music::counted::admit();
         if external_provider != self.provider_name() {
             anyhow::bail!("Provider '{external_provider}' is not supported");
         }
@@ -2941,6 +2953,9 @@ impl BaseDownloadService {
         requested_by: Option<Vec<String>>,
         lossless_member: Option<LosslessMember>,
     ) -> anyhow::Result<bool> {
+        if !until_saves(&self.settings, cancellation_token, None).await {
+            return Ok(false);
+        }
         let provider = self.provider_name().to_string();
         info!(
             "Starting background download for album {album_external_id} (excluding track {exclude_track_external_id})"

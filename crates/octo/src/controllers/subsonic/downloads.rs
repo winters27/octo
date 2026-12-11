@@ -21,6 +21,7 @@ use crate::services::common::heart_remove::{RemoveOutcome, key_songs, remove_hea
 use crate::services::common::song_finder::{PickOutcome, library_action_states};
 use crate::services::family::{WriteDecision, family_caller};
 use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
+use crate::services::outside_music::outside_saves;
 use crate::services::subsonic::SubsonicResponseBuilderExt;
 use octo_core::family::abilities::RequestQuality;
 use octo_core::family::request::RequestKind;
@@ -127,6 +128,9 @@ pub async fn keep_acquisition_anyway(State(state): State<AppState>, req: Request
         return Ok(builder
             .create_error(FORMAT, 50, "Sign in with a username to keep a download")
             .into_response());
+    }
+    if let Err(refused) = outside_saves(&state.settings.current()) {
+        return Ok(builder.create_error(FORMAT, 50, refused.words()).into_response());
     }
     let named = trimmed(&call, "user");
     let coordinator = &state.heart_acquisition_coordinator;

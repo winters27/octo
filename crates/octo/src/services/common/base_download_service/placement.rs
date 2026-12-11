@@ -470,6 +470,9 @@ impl BaseDownloadService {
     /// library job or a download is placing files: it waits for the download lock first, then the
     /// gate's share, as a download does.
     pub async fn place_held_file(&self, held: &HeldPlacement) -> HeldEnd {
+        if !self.settings.current().subsonic.outside_music.saves_outside() {
+            return HeldEnd::Later;
+        }
         let Ok(_permit) = self.download_lock.acquire().await else {
             return HeldEnd::Later;
         };

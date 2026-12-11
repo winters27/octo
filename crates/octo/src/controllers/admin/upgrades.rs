@@ -34,6 +34,7 @@ use crate::services::library::upgrade_queue::{
     UpgradeAsk, UpgradeJob, UpgradeQueue, UpgradeResult, UpgradeStates,
 };
 use crate::services::library::upgrade_sources::UpgradeSources;
+use crate::services::outside_music::outside_saves;
 use crate::services::soulseek::ISoulseekLink;
 
 pub fn routes() -> RouteSet {
@@ -517,6 +518,9 @@ async fn queue_upgrades(
             StatusCode::BAD_REQUEST,
             format!("At most {MAX_UPGRADES_PER_REQUEST} songs at a time."),
         ));
+    }
+    if let Err(refused) = outside_saves(&state.settings.current()) {
+        return browse.finish(error(StatusCode::CONFLICT, refused.words()));
     }
     // The dashboard's policy passes every Library actions gate; the check stays so a policy that
     // does not (a caller that is not a dashboard admin) is still refused here.

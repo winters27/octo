@@ -232,6 +232,12 @@ impl Inner {
         foreign_album_id: &str,
         last: bool,
     ) -> bool {
+        if !self.settings.current().subsonic.outside_music.saves_outside() {
+            if !last {
+                self.park_album(foreign_album_id);
+            }
+            return true;
+        }
         let _turn = job.settling.lock().await;
         while let Some(entry) = self.pending.get(foreign_album_id) {
             let Some((song, gates, track)) =
@@ -692,9 +698,15 @@ impl Inner {
                     .collect()
             })
             .unwrap_or_default();
-        warn!(
-            "The held tracks of Lidarr's album {foreign_album_id} cannot be told while their folder is not there; the album waits for it to come back"
-        );
+        if self.settings.current().subsonic.outside_music.saves_outside() {
+            warn!(
+                "The held tracks of Lidarr's album {foreign_album_id} cannot be told while their folder is not there; the album waits for it to come back"
+            );
+        } else {
+            info!(
+                "Lidarr's album {foreign_album_id} waits with its held tracks until this server saves songs found online again"
+            );
+        }
         let (me, key) = (Arc::downgrade(self), foreign_album_id.to_string());
         self.pending.folder().park(
             &format!(
@@ -702,7 +714,11 @@ impl Inner {
                 dotnet::ordinal_ignore_case_key(foreign_album_id)
             ),
             files,
-            Arc::new(move || me.upgrade().is_none_or(|me| me.wake_held(&key))),
+            Arc::new(move || {
+                me.upgrade().is_none_or(|me| {
+                    me.settings.current().subsonic.outside_music.saves_outside() && me.wake_held(&key)
+                })
+            }),
         );
     }
 

@@ -39,6 +39,7 @@ use crate::services::common::heart_remove::{RemoveOutcome, key_songs, remove_hea
 use crate::services::common::shown_names::shown_one;
 use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
 use crate::services::local::DownloadHistoryService;
+use crate::services::outside_music::outside_saves;
 use crate::services::soulseek::SoulseekMetadataService;
 use crate::services::subsonic::subsonic_response_builder::{
     acquisition_json, event_json, found_songs_json, pick_json,
@@ -253,6 +254,9 @@ pub async fn keep_anyway(State(state): State<AppState>, request: Request) -> Res
     let Some(admin) = admin(&state, &parts.headers) else {
         return sign_in();
     };
+    if let Err(refused) = outside_saves(&state.settings.current()) {
+        return error(StatusCode::CONFLICT, refused.words());
+    }
     let coordinator = &state.heart_acquisition_coordinator;
     let (key, user) = match held_request(request, NAME_THE_PERSON, |key| coordinator.keepers(key)) {
         Ok(named) => named,
@@ -332,6 +336,9 @@ pub async fn put_lidarr_back(State(state): State<AppState>, request: Request) ->
     let Some(admin) = admin(&state, &parts.headers) else {
         return sign_in();
     };
+    if let Err(refused) = outside_saves(&state.settings.current()) {
+        return error(StatusCode::CONFLICT, refused.words());
+    }
     let Some(follow) = request
         .and_then(|request| request.follow)
         .filter(|follow| !is_blank(follow))

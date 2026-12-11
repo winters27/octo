@@ -32,6 +32,7 @@ use crate::services::library::{
     EditScope, LibraryActionOutcome, LibraryActionRequest, LibraryActionState, LibraryEditOutcome,
     SongLookup, UpgradeAsk,
 };
+use crate::services::outside_music::outside_saves;
 use crate::services::subsonic::SubsonicResponseBuilderExt;
 
 /// The state of an upgrade job that is running.
@@ -879,6 +880,11 @@ pub(super) async fn caller_admin(call: &SubsonicCall, username: &str) -> CallerA
 /// answers "queued".
 fn queue_upgrade(state: &AppState, id: &str, username: Option<&str>) -> Response {
     let builder = &state.subsonic_response_builder;
+    if let Err(refused) = outside_saves(&state.settings.current()) {
+        return builder
+            .create_library_action_response(id, "skipped", Some(refused.words()), UPGRADE_ACTION)
+            .into_response();
+    }
     let username = username.filter(|u| !is_blank(u));
     let policy = LibraryActionPolicy::for_run(
         &RunCaller::App {
