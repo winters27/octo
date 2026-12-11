@@ -632,6 +632,8 @@
           </div>
         </header>
 
+        <div class="notice" id="outside-music-downloads" hidden><span data-outside-words></span> <button type="button" class="link-button" data-open-tab="search/outside-music">Change it under Search</button></div>
+
         <div class="set-section">
           <div class="set-head">
             <h3 class="set-title">Playing songs you don't own</h3>
@@ -1197,6 +1199,8 @@
             <p>Song radio (Start radio in an app) and your stations, in every app. Works without a Last.fm key.</p>
           </div>
         </header>
+
+        <div class="notice" id="outside-music-radio" hidden><span>Outside music is off, so radio plays only songs in your library and your stations don't show in any app.</span> <button type="button" class="link-button" data-open-tab="search/outside-music">Change it under Search</button></div>
 
         <div class="set-section">
           <div class="set-head">
@@ -1983,6 +1987,26 @@
             <p class="set-desc">What Octo adds to search results and to apps that keep a copy of your library.</p>
           </div>
           <form data-section="subsonic-behavior" class="set-card">
+            <div class="set-row" data-spot="outside-music">
+              <div class="set-info">
+                <div class="set-info-t">Outside music</div>
+                <div class="set-info-d"><span id="outside-music-line" aria-live="polite">Songs found online show and play, and hearts and your download settings save them into your library.</span></div>
+                <div class="set-info-more">Takes effect at once, with no restart. Leaving Stream and save deletes nothing: downloads already waiting stay waiting and go on once it is Stream and save again, and hearts made under Stream only stay links.</div>
+                <div class="set-info-d" id="outside-music-env" hidden></div>
+              </div>
+              <div class="set-ctrl">
+                <div class="seg" data-seg-for="f-outside-music"><span class="seg-thumb"></span></div>
+                <select id="f-outside-music" name="Subsonic.OutsideMusic" class="seg-src" hidden>
+                  <option value="Off">Off</option>
+                  <option value="StreamOnly">Stream only</option>
+                  <option value="StreamAndSave" selected>Stream and save</option>
+                </select>
+              </div>
+            </div>
+            <div class="set-group" data-depends-on="f-outside-music" data-depends-when="StreamOnly|StreamAndSave">
+            <div class="set-row" data-held-only hidden>
+              <div class="set-held-note">Outside music is off, so the settings below don't apply until it is Stream only or Stream and save.</div>
+            </div>
             <div class="set-row">
               <div class="set-info">
                 <div class="set-info-t"><svg class="icon brand" aria-hidden="true"><use href="#b-deezer"/></svg>Explicit content</div>
@@ -2062,6 +2086,7 @@
                 <input class="set-input" id="f-size-flag-clients" name="Subsonic.SizeFlagClients" placeholder="Amperfy" />
               </div>
             </details>
+            </div>
           </form>
         </div>
       </section>

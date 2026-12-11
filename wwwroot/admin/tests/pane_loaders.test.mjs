@@ -42,7 +42,7 @@ const EXPECTED = {
   spotiflac: ['refreshStatus', 'syncAsianScriptsHold', 'loadMornyeNow'],
   lidarr: ['refreshStatus'],
   checks: ['loadAcoustIdLink'],
-  search: [],
+  search: ['loadOutsideMusicSource'],
 };
 
 test('the loader lines are found and name the loaders they guard', () => {

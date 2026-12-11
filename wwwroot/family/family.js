@@ -33,6 +33,23 @@
     Kid: 'Hears clean songs only, and every request needs your approval.'
   };
 
+  var OUTSIDE_WORDS = {
+    StreamOnly: {
+      preset: 'While Outside music is Stream only, hearts save songs found online as links.',
+      editor: 'Outside music is Stream only, so hearts save songs found online as links. This choice applies again under Stream and save.',
+      requests: 'This server saves songs found online as links, without copies.',
+      inbox: 'Outside music is Stream only, so copies can’t be approved now. Waiting requests stay here until it is Stream and save.'
+    },
+    Off: {
+      preset: 'While Outside music is off, songs found online don’t show.',
+      editor: 'Outside music is off, so songs found online don’t show on this server. This choice applies again under Stream and save.',
+      requests: 'Songs found online are off on this server.',
+      inbox: 'Outside music is off, so copies can’t be approved now. Waiting requests stay here until it is Stream and save.',
+      plan: 'Songs found online are off on this server.',
+      saved: 'Saved songs found online are hidden while outside music is off. They show here again once it is on.'
+    }
+  };
+
   // Every preset's abilities, as the server's presets set them.
   var BASE = {
     addToLibrary: 'Direct', musicGoesTo: 'Own', requestQuality: 'Best', autoApprove: true, weeklyRequestLimit: 0, streamCap: 0,
@@ -151,11 +168,27 @@
         el('span', { style: 'width:' + pct + '%' })));
   }
 
+  function outsideWords(kind) {
+    var mode = session && session.outsideMusic;
+    return (Object.prototype.hasOwnProperty.call(OUTSIDE_WORDS, mode) && OUTSIDE_WORDS[mode][kind]) || '';
+  }
+
+  function outsideNote(kind) {
+    var words = outsideWords(kind);
+    return words ? el('div', { class: 'set-held-note' }, words) : null;
+  }
+
+  function presetWords(preset) {
+    return [PRESETS[preset], outsideWords('preset')].filter(Boolean).join(' ');
+  }
+
   // A member's abilities in plain words.
   function planLines(a) {
     var lines = [];
     var add = function (on, text) { lines.push(el('li', { class: on ? '' : 'off' }, text)); };
-    if (a.addToLibrary === 'Direct') add(true, 'A heart on a song from outside the library adds it to your library.');
+    var off = outsideWords('plan');
+    if (off) add(false, off);
+    else if (a.addToLibrary === 'Direct') add(true, 'A heart on a song from outside the library adds it to your library.');
     else if (a.addToLibrary === 'Request') add(true, 'A heart on a song from outside the library saves it, and you can ask for a copy.');
     else add(true, 'A heart on a song from outside the library saves it to play any time.');
     if (a.musicGoesTo === 'Shared' && a.addToLibrary !== 'SaveOnly') add(true, 'Songs added for you go to the shared library.');
@@ -421,6 +454,7 @@
     var replies = await Promise.all([api('GET', '/me'), api('GET', '/me/devices'), api('GET', '/me/requests'), api('GET', '/me/login')]);
     if (!replies[0].ok) return failed(main, replies[0]);
     var me = replies[0].data;
+    session.outsideMusic = me.outsideMusic;
     var a = me.abilities;
     var devices = replies[1].ok ? replies[1].data : [];
     var requests = replies[2].ok ? replies[2].data : [];
@@ -474,7 +508,7 @@
       el('div', { class: 'fam-grid three' },
         card('Your space', a.musicGoesTo === 'Shared' ? 'New songs go to the shared library.' : 'Songs added for you.', null, meter(me.storageUsedBytes, limit, 'Your library'),
           limit > 0 && me.storageUsedBytes >= limit ? el('p', { class: 'fam-help fam-gap' }, 'Full, so new songs become requests.') : null),
-        card('Requests this week', a.addToLibrary === 'SaveOnly' ? 'Your plan saves songs without asking for copies.' : 'Copies you asked for.', null,
+        card('Requests this week', a.addToLibrary === 'SaveOnly' ? outsideWords('requests') || 'Your plan saves songs without asking for copies.' : 'Copies you asked for.', null,
           a.addToLibrary !== 'SaveOnly' ? countMeter(me.requestsThisWeek, a.weeklyRequestLimit, 'This week') : null,
           statusBadges.length ? el('div', { class: 'fam-badges fam-gap' }, statusBadges) : null),
         card('Playing now', devices.length + (devices.length === 1 ? ' device' : ' devices') + ' signed in.', null, nowPlaying)),
@@ -742,6 +776,7 @@
     var reply = await api('GET', '/me/saved');
     if (!reply.ok) return failed(main, reply);
     var mayAsk = session.abilities && session.abilities.addToLibrary !== 'SaveOnly';
+    var hidden = outsideWords('saved');
     var songs = el('ul', { class: 'fam-list' });
     var saved = reply.data;
     saved.songs.forEach(function (song) {
@@ -775,8 +810,8 @@
     });
     F.clear(main);
     F.append(main, [
-      pageHeader('heart', 'Saved', 'Songs and albums you hearted from outside the library. They play from where Octo found them' + (mayAsk ? ', and you can ask for a copy of your own.' : '.')),
-      card(null, null, null, saved.songs.length || saved.albums.length ? songs
+      pageHeader('heart', 'Saved', 'Songs and albums you hearted from outside the library.' + (hidden ? '' : ' They play from where Octo found them' + (mayAsk ? ', and you can ask for a copy of your own.' : '.'))),
+      card(null, null, null, hidden ? empty('heart', hidden) : saved.songs.length || saved.albums.length ? songs
         : empty('heart', 'Nothing saved yet. Heart a song Octo found outside the library, in any app, and it shows up here.'))
     ]);
   }
@@ -1534,7 +1569,7 @@
     var preset = 'Listener';
     var username = el('input', { class: 'set-input', id: 'new-username', autocapitalize: 'none', spellcheck: 'false', autocomplete: 'off', placeholder: 'alex', required: true });
     var displayName = el('input', { class: 'set-input', id: 'new-name', autocomplete: 'off', placeholder: 'Alex' });
-    var presetHelp = el('p', { class: 'fam-help' }, PRESETS[preset]);
+    var presetHelp = el('p', { class: 'fam-help' }, presetWords(preset));
     var presets = [['Listener', 'Listener'], ['Member', 'Member'], ['Kid', 'Kid']];
     if (session.role === 'Owner') presets.push(['CoAdmin', 'Co-admin']);
     var away = switchControl(true, 'Allow listening away from home');
@@ -1569,7 +1604,7 @@
     el('div', { class: 'set-grid2' },
       el('label', { class: 'fam-label', for: 'new-name' }, 'Name', displayName, el('span', { class: 'fam-help' }, 'How the family sees them.')),
       el('label', { class: 'fam-label', for: 'new-username' }, 'Username', username, el('span', { class: 'fam-help' }, 'Lowercase letters, numbers, dots, dashes or underscores.'))),
-    el('div', { class: 'fam-label' }, 'What they can do', segmented(presets, preset, function (v) { preset = v; presetHelp.textContent = PRESETS[v]; }, 'Plan'), presetHelp),
+    el('div', { class: 'fam-label' }, 'What they can do', segmented(presets, preset, function (v) { preset = v; presetHelp.textContent = presetWords(v); }, 'Plan'), presetHelp),
     rowsCard([setRow('Allow listening away from home', 'On by default. Off keeps their links and apps to your home network.', away.node)]),
     el('div', { class: 'fam-label' }, 'Shared music they see', libraries),
     error);
@@ -1595,7 +1630,7 @@
       storage.input.disabled = shared;
       storage.help.textContent = shared ? 'Not used while their music goes to the shared library.' : storage.words;
     };
-    var presetHelp = el('p', { class: 'fam-help' }, PRESETS[preset]);
+    var presetHelp = el('p', { class: 'fam-help' }, presetWords(preset));
     var drawFields = function () {
       F.clear(fields);
       storage = null;
@@ -1614,6 +1649,7 @@
             control.value = values[f.key];
           }
           var row = setRow(f.title, f.help, control);
+          if (f.key === 'addToLibrary') F.append(row.querySelector('.set-info'), outsideNote('editor'));
           if (f.key === 'storageLimitGb') storage = { input: control, help: row.querySelector('.set-info-d'), words: f.help };
           return row;
         });
@@ -1649,7 +1685,7 @@
     el('label', { class: 'fam-label', for: 'edit-name' }, 'Name', display),
     el('div', { class: 'fam-label' }, 'Start from a plan', segmented(presets, preset, function (v) {
       preset = v;
-      presetHelp.textContent = PRESETS[v];
+      presetHelp.textContent = presetWords(v);
       values = Object.assign({}, PRESET_ABILITIES[v]);
       drawFields();
     }, 'Plan'), presetHelp),
@@ -1726,6 +1762,7 @@
     F.clear(main);
     F.append(main, [
       pageHeader('checkCircle', 'Requests to approve', 'Copies family members asked for. Approve or decline, with a note if you like; they hear what you decide.'),
+      outsideWords('inbox') ? el('p', { class: 'notice fam-gap', role: 'status' }, outsideWords('inbox')) : null,
       el('div', { class: 'fam-toolbar' }, filters),
       card(null, null, null, replies[0].data.length ? list
         : empty('checkCircle', filter === 'Pending' ? 'Nothing is waiting for you. New requests show up here, and in your notifications.' : 'Nothing here.'))
@@ -2145,7 +2182,10 @@
     session.pending = 0;
     if (session.familyEnabled) {
       var me = await api('GET', '/me');
-      if (me.ok) session.abilities = me.data.abilities;
+      if (me.ok) {
+        session.abilities = me.data.abilities;
+        session.outsideMusic = me.data.outsideMusic;
+      }
       if (session.approver) {
         var waiting = await api('GET', '/requests?state=Pending');
         if (waiting.ok) session.pending = waiting.data.length;

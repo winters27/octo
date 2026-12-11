@@ -284,6 +284,7 @@ function activateTab(name, { focus = false } = {}) {
   if (name === 'lastfm' && typeof loadLastFmScrobbling === 'function') loadLastFmScrobbling();
   if (name === 'lastfm' && typeof loadLastFmAccount === 'function') loadLastFmAccount();
   if (name === 'mixes' && typeof loadRadioKeyState === 'function') loadRadioKeyState();
+  if (name === 'search' && typeof loadOutsideMusicSource === 'function') loadOutsideMusicSource();
   if (name === 'listenbrainz' && typeof loadListenBrainzListeners === 'function') loadListenBrainzListeners();
   if (name === 'checks' && typeof loadAcoustIdLink === 'function') loadAcoustIdLink();
   if (name === 'about' && typeof loadUpdate === 'function') loadUpdate();
@@ -1523,6 +1524,8 @@ async function loadSettings() {
   syncAsianScriptsHold();
   renderSourceUse();
   syncAlbumHeartsWarning();
+  syncOutsideMusicLine();
+  syncOutsideMusicPages();
   // retry: false, so a page load never pops a sign-in prompt. Without a session the section
   // simply stays empty until the user asks for a preview.
   loadGenreBackfill();
@@ -1587,6 +1590,69 @@ function bindSecretPlaceholders() {
     input.addEventListener('focus', () => { if (input.value === placeholder) input.select(); });
   });
 }
+
+// ── Outside music
+const OUTSIDE_MUSIC_LINES = {
+  Off: 'Only your library shows. Songs found online stay out of search, radio, stations and charts, and nothing found online is saved.',
+  StreamOnly: 'Songs found online show and play, and nothing found online is saved. A heart on one keeps a link that plays from where it was found.',
+  StreamAndSave: 'Songs found online show and play, and hearts and your download settings save them into your library.',
+};
+const OUTSIDE_MUSIC_DOWNLOADS = {
+  Off: "Outside music is off, so songs found online don't show or play on this server, and nothing on this page saves a song into your library until it is Stream and save.",
+  StreamOnly: 'Outside music is Stream only, so songs found online play but are never saved: a heart keeps a link instead of a download, and nothing on this page saves a song into your library until it is Stream and save.',
+  StreamAndSave: 'Outside music is Stream and save, so hearts and the settings on this page save songs found online into your library.',
+};
+const OUTSIDE_MUSIC_SAYS = { Off: 'Outside music is off', StreamOnly: 'Outside music is Stream only' };
+const OUTSIDE_MUSIC_FIX = { tab: 'search/outside-music', label: 'Change it under Search' };
+
+function outsideMusicSaved() {
+  const mode = currentSettings?.Subsonic?.OutsideMusic;
+  return Object.hasOwn(OUTSIDE_MUSIC_LINES, mode) ? mode : 'StreamAndSave';
+}
+
+function outsideMusicSavesOff() {
+  return OUTSIDE_MUSIC_SAYS[outsideMusicSaved()] ?? '';
+}
+
+function syncOutsideMusicLine() {
+  const select = document.getElementById('f-outside-music');
+  const line = document.getElementById('outside-music-line');
+  if (!select || !line) return;
+  line.textContent = OUTSIDE_MUSIC_LINES[select.value] ?? OUTSIDE_MUSIC_LINES.StreamAndSave;
+}
+
+function syncOutsideMusicPages() {
+  const mode = outsideMusicSaved();
+  const downloads = document.getElementById('outside-music-downloads');
+  const words = downloads?.querySelector('[data-outside-words]');
+  if (words) {
+    words.textContent = OUTSIDE_MUSIC_DOWNLOADS[mode];
+    downloads.hidden = false;
+  }
+  const radio = document.getElementById('outside-music-radio');
+  if (radio) radio.hidden = mode !== 'Off';
+}
+
+async function loadOutsideMusicSource() {
+  const line = document.getElementById('outside-music-env');
+  if (!line) return;
+  const answer = await api('/api/admin/config-sources', { cache: 'no-store' })
+    .then(response => (response.ok ? response.json() : null))
+    .catch(() => null);
+  const row = (answer?.keys ?? []).find(entry => entry?.Key === 'Subsonic:OutsideMusic');
+  const overridden = row?.Source === 'file' && row.EnvSet === true && row.SameAsEnv === false;
+  line.hidden = !overridden;
+  if (!overridden) return;
+  const open = document.createElement('button');
+  open.type = 'button';
+  open.className = 'link-button';
+  open.dataset.openTab = 'raw/values';
+  open.textContent = 'Open Settings file';
+  line.replaceChildren(`This choice is saved on this page, so it is used instead of the one set ${configEnvWords(currentSettings?._meta).where}. `, open);
+}
+
+document.getElementById('f-outside-music')?.addEventListener('change', syncOutsideMusicLine);
+// ── end Outside music
 
 // ── Restart pending ─────────────────────────────────────────────────────────
 // Computed by Octo from what it started with, not remembered by this page, so it is right in
@@ -1862,6 +1928,7 @@ function revertForm(form) {
   updateYouTubeFormat();
   syncMinSizeMb();
   syncAlbumHeartsWarning();
+  if (typeof syncOutsideMusicLine === 'function') syncOutsideMusicLine();
   syncGenreUnknownRow();
   syncLibraryActionsNotice();
   syncLanguagePick();
@@ -2141,6 +2208,7 @@ async function saveFormRun(form) {
     if (form.dataset.section === 'library-actions-checks') setTimeout(loadYoutubeCheck, 700);
     if (form.dataset.section === 'library-actions-tags') setTimeout(loadTagCheck, 700);
     if (form.dataset.section?.startsWith('library-actions')) setTimeout(loadQualityUpgrade, 700);
+    if (form.dataset.section === 'subsonic-behavior') { syncOutsideMusicPages(); setTimeout(() => { loadQualityUpgrade(); loadOutsideMusicSource(); }, 700); }
     if (typeof syncLanguagePick === 'function' && form.querySelector('#f-tag-language-pick')) syncLanguagePick();
     form.querySelector('.form-actions')?.classList.remove('dirty');
     // A saved admin password is only ever shown as the placeholder; the typed value should not
@@ -9318,7 +9386,7 @@ function followReplacement(copyId, libraryId, plain) {
     if (['queued', 'waiting', 'working'].includes(state)) {
       const pct = typeof job?.progress === 'number' ? ` ${Math.round(job.progress * 100)}%` : '';
       const how = state === 'waiting' ? 'Waiting for Soulseek' : job?.note || (state === 'queued' ? 'Waiting its turn' : 'Getting it');
-      setFindStatus(copyId, { kind: 'busy', text: `Replacing...${pct} ${how}.` });
+      setFindStatus(copyId, { kind: 'busy', text: `Replacing...${pct} ${how.replace(/\.$/, '')}.` });
       setTimeout(step, 2000);
       return;
     }
@@ -11382,7 +11450,7 @@ function lossyStatus(row) {
     if (row.job.state === 'working') return lossyStage(row.job);
     const word = upgradeWords[row.job.state] ?? row.job.state;
     const tone = upgradeTone[row.job.state] ?? 'state';
-    const line = row.job.state === 'queued' ? '' : (row.job.detail ?? '');
+    const line = row.job.state === 'queued' ? (row.job.note ?? '') : (row.job.detail ?? '');
     return `<span class="dl-badge ${tone}">${esc(word)}</span>${line ? `<span class="lossy-detail">${esc(line)}</span>` : ''}`;
   }
   if (row.lastTried) {
@@ -11424,11 +11492,13 @@ function renderLossy() {
     sourceLine.hidden = !from.length;
   }
 
-  const closed = lossyGateClosed();
+  const shut = lossyGateClosed();
+  const savesOff = typeof outsideMusicSavesOff === 'function' ? outsideMusicSavesOff() : '';
+  const closed = shut || (savesOff ? `${savesOff}, so Octo doesn't download better copies of your songs now.` : null);
   const gate = document.getElementById('lossy-gate');
   gate.hidden = !closed;
   if (closed) {
-    const fixTabs = !lossy.viewError && Array.isArray(view?.gate?.fixTabs) ? view.gate.fixTabs : [];
+    const fixTabs = !shut ? [OUTSIDE_MUSIC_FIX] : !lossy.viewError && Array.isArray(view?.gate?.fixTabs) ? view.gate.fixTabs : [];
     const fixes = fixTabs.filter(fix => fix?.tab && fix?.label)
       .map(fix => ` <button type="button" class="link-button" data-open-tab="${esc(fix.tab)}">${esc(fix.label)}</button>`);
     gate.innerHTML = `${esc(closed)}${fixes.join('')}`;
@@ -13039,8 +13109,9 @@ function renderTrickle() {
     waitingForMornye: 'Waiting for Mornye',
     waitingForMornyeCheck: "Waiting for Mornye's check",
     waitingForMusicDatabase: 'Waiting for MusicBrainz',
+    savesOff: 'Waiting for Stream and save',
   };
-  impEl('imp-trickle-title').textContent = t.label || words[t.state] || t.state;
+  impEl('imp-trickle-title').textContent = (t.state === 'savesOff' ? words.savesOff : t.label) || words[t.state] || t.state;
   const parts = [];
   if (t.state === 'yielding') parts.push('Someone\'s own downloads come first; it goes on once they finish.');
   if (t.state === 'waitingForSoulseek') parts.push("Soulseek isn't logged in; it goes on once it is back.");
@@ -13048,6 +13119,7 @@ function renderTrickle() {
   if (t.state === 'waitingForMornyeCheck') parts.push("Mornye could not pass its check and Soulseek cannot be used; it goes on when Mornye may try its check again, or once you pass it on the Mornye page.");
   if (t.state === 'waitingForMusicDatabase') parts.push('MusicBrainz is not answering; songs it has to check go on once it is back.');
   if (t.state === 'off') parts.push(impOffLine());
+  else if (t.state === 'savesOff') parts.push(impSavesOffLine());
   else parts.push(`Up to ${t.perHour}\u00a0${t.perHour === 1 ? 'song' : 'songs'} an hour.`);
   if (t.state === 'running' && t.nextUtc && !t.downloading) parts.push(`Next song at ${impWhen(t.nextUtc)}.`);
   const tally = [[t.queued, 'waiting'], [t.downloading, 'fetching'], [t.done, 'fetched'], [t.notFound, 'not found'], [t.skipped, 'skipped']]
@@ -13059,7 +13131,7 @@ function renderTrickle() {
   const pause = impEl('imp-pause');
   pause.hidden = t.state === 'idle' && t.queued === 0;
   pause.textContent = t.state === 'paused' ? 'Go on' : 'Pause';
-  impEl('imp-retry').hidden = !t.notFound;
+  impEl('imp-retry').hidden = !t.notFound || t.state === 'savesOff';
   impEl('imp-clear').hidden = !(t.done + t.notFound + t.skipped);
 
   const row = (track, action = '') => {
@@ -13096,6 +13168,17 @@ function impOffLine() {
   button.textContent = 'Import settings';
   const line = document.createElement('span');
   line.append('Songs an hour is 0, so nothing starts. Change it in ', button, ' below.');
+  return line;
+}
+
+function impSavesOffLine() {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'link-button';
+  button.dataset.openTab = OUTSIDE_MUSIC_FIX.tab;
+  button.textContent = OUTSIDE_MUSIC_FIX.label;
+  const line = document.createElement('span');
+  line.append(`${outsideMusicSavesOff() || 'Outside music is not Stream and save'}, so this server doesn't save songs found online. The waiting songs are fetched once it is Stream and save. `, button);
   return line;
 }
 
