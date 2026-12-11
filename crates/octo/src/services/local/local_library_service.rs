@@ -2251,7 +2251,7 @@ impl ILocalLibraryService for LocalLibraryService {
                 .map(|p| crate::services::library_server::query::format_ms_utc(p.ended_ms));
             return Some(ScanStatus {
                 scanning: state.pass.is_some(),
-                count: i32::try_from(state.counts.present).ok(),
+                count: i32::try_from(state.live_present_count()).ok(),
                 last_scan,
                 elapsed_time: None,
                 folder_count: None,

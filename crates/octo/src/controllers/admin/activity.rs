@@ -17,6 +17,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use octo_core::json::datetime;
 use octo_core::library::generated_playlist_service::dotnet_ticks;
 use octo_core::lyrics::{LyricsLibraryMode, LyricsLibraryRun, LyricsLibraryStatus};
+use octo_core::models::subsonic::ScanStatus;
 use octo_core::soulseek::soulseek_sharing::SharingReport;
 use serde::Serialize;
 
@@ -36,6 +37,8 @@ use crate::services::library::tidy::{TidyMode, TidyRun, TidyStatus, TidyTask};
 use crate::services::library::upgrade_queue::{UpgradeJob, UpgradeStates};
 use crate::services::metadata::genre_backfill_state::{GenreBackfillRun, GenreBackfillStatus};
 use crate::services::own_library::card::held_for;
+use crate::services::own_library::kinds::PassPhase;
+use crate::services::own_library::state::LibraryState;
 
 pub fn routes() -> RouteSet {
     RouteSet::new().route("/api/admin/activity", get(get_activity))
@@ -195,18 +198,14 @@ async fn get_activity(State(state): State<AppState>, request: Request) -> Respon
         let report = state.soulseek_sharing.report(false, None).await;
         items.push(rescan(&RescanReport::from(&report), requested, now));
     }
-    if let Some(scan) = state.local_library.get_scan_status().await
-        && scan.scanning
-    {
-        let mut item = ActivityItem::new(
-            "navidrome-scan",
-            "scan",
-            "library",
-            "Navidrome is scanning your library",
-            "running",
-        );
-        item.done = scan.count;
-        item.unit = Some("songs");
+    let scan_item = if state.settings.startup_mode().is_octo() {
+        let own_state = state.own_library.state().get();
+        library_scan_activity(true, Some(&own_state), None)
+    } else {
+        let scan = state.local_library.get_scan_status().await;
+        library_scan_activity(false, None, scan.as_ref())
+    };
+    if let Some(item) = scan_item {
         items.push(item);
     }
 
@@ -1136,6 +1135,55 @@ pub fn rescan(report: &RescanReport, requested: DateTime<Utc>, now: DateTime<Utc
     // says done.
     ActivityItem::new(id, "share", "soulseek", "slskd rescanned your share", "done")
         .detail(report.files.map(|files| format!("{} files shared", n0(files))))
+}
+
+pub fn library_scan_activity(
+    is_octo: bool,
+    own_state: Option<&LibraryState>,
+    external_scan: Option<&ScanStatus>,
+) -> Option<ActivityItem> {
+    if is_octo {
+        let state = own_state?;
+        let pass = state.pass.as_ref()?;
+        let mut item = ActivityItem::new(
+            "octo-scan",
+            "scan",
+            "library",
+            "Octo is scanning your library",
+            "running",
+        );
+        match pass.phase {
+            PassPhase::Listing => {
+                item.detail = Some("Finding music files in your library folder".to_owned());
+                item.done = i32::try_from(pass.listed).ok();
+                item.unit = Some("files");
+            }
+            PassPhase::Reading => {
+                item.detail = Some("Indexing songs into Octo's library".to_owned());
+                item.done = i32::try_from(pass.read).ok();
+                item.total = i32::try_from(pass.to_read).ok().filter(|&n| n > 0);
+                item.unit = Some("songs");
+            }
+            PassPhase::Reconciling => {
+                item.detail = Some("Finishing library scan".to_owned());
+                item.done = i32::try_from(state.live_present_count()).ok();
+                item.total = i32::try_from(pass.to_read).ok().filter(|&n| n > 0);
+                item.unit = Some("songs");
+            }
+        }
+        return Some(item);
+    }
+    let scan = external_scan.filter(|scan| scan.scanning)?;
+    let mut item = ActivityItem::new(
+        "navidrome-scan",
+        "scan",
+        "library",
+        "Navidrome is scanning your library",
+        "running",
+    );
+    item.done = scan.count;
+    item.unit = Some("songs");
+    Some(item)
 }
 
 #[cfg(test)]

@@ -109,6 +109,15 @@ pub struct LibraryState {
     pub adoption: Adoption,
 }
 
+impl LibraryState {
+    pub fn live_present_count(&self) -> u64 {
+        match &self.pass {
+            Some(pass) => self.counts.present.max(pass.read),
+            None => self.counts.present,
+        }
+    }
+}
+
 /// A value on a watch channel that stays open as long as the cell lives.
 pub struct WatchCell<T> {
     sender: Arc<watch::Sender<T>>,

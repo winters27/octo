@@ -71,3 +71,54 @@ fn the_state_serializes_for_the_dashboard() {
     let notice = serde_json::to_string(&ScanNotice::default()).expect("serializes");
     assert!(notice.contains(r#""lastScan":null"#), "{notice}");
 }
+
+#[test]
+fn live_present_count_reflects_idle_initial_and_incremental_scans() {
+    let idle = LibraryState {
+        counts: Counts {
+            present: 42,
+            ..Counts::default()
+        },
+        pass: None,
+        ..LibraryState::default()
+    };
+    assert_eq!(idle.live_present_count(), 42);
+
+    let initial_scan = LibraryState {
+        counts: Counts {
+            present: 0,
+            ..Counts::default()
+        },
+        pass: Some(PassNow {
+            lib: 1,
+            pass: 1,
+            kind: PassKind::Whole,
+            phase: PassPhase::Reading,
+            started_ms: 1_000,
+            listed: 200,
+            to_read: 200,
+            read: 120,
+        }),
+        ..LibraryState::default()
+    };
+    assert_eq!(initial_scan.live_present_count(), 120);
+
+    let incremental_scan = LibraryState {
+        counts: Counts {
+            present: 2827,
+            ..Counts::default()
+        },
+        pass: Some(PassNow {
+            lib: 1,
+            pass: 2,
+            kind: PassKind::Watcher,
+            phase: PassPhase::Reading,
+            started_ms: 2_000,
+            listed: 5,
+            to_read: 5,
+            read: 5,
+        }),
+        ..LibraryState::default()
+    };
+    assert_eq!(incremental_scan.live_present_count(), 2827);
+}

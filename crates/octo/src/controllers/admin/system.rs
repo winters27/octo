@@ -42,6 +42,8 @@ use crate::services::http_client_factory::{connect_failure_message, timeout_mess
 use crate::services::last_fm::last_fm_key::{self, KeyVerdict};
 use crate::services::lidarr::{CANNOT_SEE, NO_INDEXER_SEARCHES};
 use crate::services::metadata::Reach;
+use crate::services::own_library::kinds::PassPhase;
+use crate::services::own_library::state::PassNow;
 use crate::services::soulseek::soulseek_link::ISoulseekLink;
 use crate::services::subsonic::subsonic_response_builder::acquisition_json;
 use crate::services::you_tube::you_tube_resolver::FRESH_HEADER;
@@ -332,22 +334,45 @@ async fn probe_get(state: &AppState, url: &str) -> Result<reqwest::StatusCode, S
         .map_err(|e| probe_failure(&e))
 }
 
+fn octo_library_scan_detail(pass: &PassNow, songs: u64) -> String {
+    match pass.phase {
+        PassPhase::Listing => {
+            format!(
+                "Octo built-in library: finding music files ({} found)",
+                pass.listed
+            )
+        }
+        PassPhase::Reading if pass.to_read > 0 => {
+            format!(
+                "Octo built-in library: scanning ({} of {} songs)",
+                pass.read, pass.to_read
+            )
+        }
+        PassPhase::Reading => format!("Octo built-in library: scanning ({songs} songs)"),
+        PassPhase::Reconciling => {
+            format!("Octo built-in library: finishing scan ({songs} songs)")
+        }
+    }
+}
+
 async fn probe_navidrome(state: &AppState) -> ServiceProbe {
-    if state.settings.startup_mode().mode() == octo_core::settings::ServerMode::Octo {
+    if state.settings.startup_mode().is_octo() {
         let lib_state = state.own_library.state().get();
-        let songs = lib_state.counts.present;
-        let albums = match state.own_library.live_store() {
-            Some(store) => crate::services::library_server::query::LibraryQuery::new(store)
-                .library_counts(crate::services::library_server::query::LibraryScope::All)
-                .await
-                .map(|(_, albums)| albums)
-                .unwrap_or(0),
-            None => 0,
+        let songs = lib_state.live_present_count();
+        let detail = if let Some(pass) = &lib_state.pass {
+            octo_library_scan_detail(pass, songs)
+        } else {
+            let albums = match state.own_library.live_store() {
+                Some(store) => crate::services::library_server::query::LibraryQuery::new(store)
+                    .library_counts(crate::services::library_server::query::LibraryScope::All)
+                    .await
+                    .map(|(_, albums)| albums)
+                    .unwrap_or(0),
+                None => 0,
+            };
+            format!("Octo built-in library ({songs} songs, {albums} albums)")
         };
-        return ServiceProbe::new(
-            true,
-            format!("Octo built-in library ({songs} songs, {albums} albums)"),
-        );
+        return ServiceProbe::new(true, detail);
     }
     let url = state.settings.current().subsonic.url.clone().unwrap_or_default();
     if is_blank(&url) {
@@ -670,8 +695,18 @@ pub async fn get_status(
         scheme.as_deref(),
         &headers
     ));
-    if mode == octo_core::settings::ServerMode::Octo {
+    if state.settings.startup_mode().is_octo() {
         let lib_state = state.own_library.state().get();
+        let live_songs = lib_state.live_present_count();
+        let pass = lib_state.pass.as_ref();
+        let scan_phase = pass.map(|p| match p.phase {
+            PassPhase::Listing => "listing",
+            PassPhase::Reading => "reading",
+            PassPhase::Reconciling => "reconciling",
+        });
+        let scan_listed = pass.map(|p| p.listed);
+        let scan_read = pass.map(|p| p.read);
+        let scan_total = pass.map(|p| p.to_read);
         let (albums, artists) = match state.own_library.live_store() {
             Some(store) => crate::services::library_server::query::LibraryQuery::new(store)
                 .album_and_artist_counts()
@@ -692,19 +727,27 @@ pub async fn get_status(
             .and_then(|v| v.as_str())
             .unwrap_or("Octo built-in library");
         body["library"] = json!({
-            "songs": lib_state.counts.present,
+            "songs": live_songs,
             "albums": albums,
             "artists": artists,
-            "scanning": lib_state.pass.is_some(),
+            "scanning": pass.is_some(),
+            "scanPhase": scan_phase,
+            "scanListed": scan_listed,
+            "scanRead": scan_read,
+            "scanTotal": scan_total,
         });
         body["musicBackend"] = json!({
             "kind": "octo",
             "name": "Octo Web Player",
             "connected": true,
             "configured": true,
-            "scanning": lib_state.pass.is_some(),
+            "scanning": pass.is_some(),
+            "scanPhase": scan_phase,
+            "scanListed": scan_listed,
+            "scanRead": scan_read,
+            "scanTotal": scan_total,
             "webUrl": "/player/",
-            "tracks": lib_state.counts.present,
+            "tracks": live_songs,
             "albums": albums,
             "artists": artists,
             "streamingTracks": streaming_tracks,
@@ -1710,6 +1753,62 @@ mod tests {
         assert_eq!(
             pending_mode_words(Some(ServerMode::Navidrome)),
             Some("Restart to finish moving back to Navidrome.")
+        );
+    }
+
+    #[test]
+    fn octo_library_scan_detail_formats_each_phase() {
+        use crate::services::own_library::kinds::PassKind;
+
+        let listing = PassNow {
+            lib: 1,
+            pass: 1,
+            kind: PassKind::Whole,
+            phase: PassPhase::Listing,
+            started_ms: 1_000,
+            listed: 512,
+            to_read: 0,
+            read: 0,
+        };
+        assert_eq!(
+            octo_library_scan_detail(&listing, 0),
+            "Octo built-in library: finding music files (512 found)"
+        );
+
+        let reading_with_total = PassNow {
+            phase: PassPhase::Reading,
+            listed: 2827,
+            to_read: 2827,
+            read: 120,
+            ..listing.clone()
+        };
+        assert_eq!(
+            octo_library_scan_detail(&reading_with_total, 120),
+            "Octo built-in library: scanning (120 of 2827 songs)"
+        );
+
+        let reading_without_total = PassNow {
+            phase: PassPhase::Reading,
+            listed: 0,
+            to_read: 0,
+            read: 85,
+            ..listing.clone()
+        };
+        assert_eq!(
+            octo_library_scan_detail(&reading_without_total, 85),
+            "Octo built-in library: scanning (85 songs)"
+        );
+
+        let reconciling = PassNow {
+            phase: PassPhase::Reconciling,
+            listed: 2827,
+            to_read: 2827,
+            read: 2827,
+            ..listing
+        };
+        assert_eq!(
+            octo_library_scan_detail(&reconciling, 2827),
+            "Octo built-in library: finishing scan (2827 songs)"
         );
     }
 }

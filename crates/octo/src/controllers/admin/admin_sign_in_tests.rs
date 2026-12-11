@@ -1816,6 +1816,8 @@ async fn status_names_the_running_mode_and_a_mode_waiting_on_a_restart() {
     assert_eq!(status["startupMode"], "navidrome");
     assert_eq!(status["pendingMode"], Value::Null);
     assert_eq!(status["playerUrl"], "/player/");
+    assert_eq!(status["musicBackend"]["kind"], "navidrome");
+    assert!(status.get("library").is_none(), "{status}");
     let session = get(&factory.app, "/api/admin/browse/session").await.json();
     assert_eq!(session["startupMode"], "navidrome");
     assert!(
@@ -1843,6 +1845,14 @@ async fn status_names_the_running_mode_and_a_mode_waiting_on_a_restart() {
         "Restart to finish moving to Octo's own library."
     );
     assert_eq!(
+        status["musicBackend"]["kind"], "navidrome",
+        "the running music backend stays navidrome until a restart"
+    );
+    assert!(
+        status.get("library").is_none(),
+        "the Octo library block waits for restart: {status}"
+    );
+    assert_eq!(
         get(&factory.app, "/api/admin/browse/session").await.json()["startupMode"],
         "navidrome"
     );
@@ -1851,6 +1861,89 @@ async fn status_names_the_running_mode_and_a_mode_waiting_on_a_restart() {
     let anyone = get(&factory.app, "/api/admin/status").await.json();
     assert!(anyone.get("startupMode").is_none(), "{anyone}");
     assert!(anyone.get("pendingMode").is_none(), "{anyone}");
+}
+
+#[tokio::test]
+async fn octo_status_reports_live_scan_counts_and_phase_fields() {
+    use crate::services::own_library::kinds::{PassKind, PassPhase};
+    use crate::services::own_library::state::PassNow;
+
+    let factory = SignInFactory::new().await;
+    let mut saved = (*factory.state.settings.current()).clone();
+    saved.server.mode = octo_core::settings::ServerMode::Octo;
+    factory.state.settings.set(saved);
+    factory.state.settings.fix_startup_mode();
+    factory
+        .state
+        .accounts
+        .create_user(crate::services::accounts::CreateUserInput {
+            username: "admin".to_string(),
+            password: "AdminPass123".to_string(),
+            display_name: "Admin".to_string(),
+            email: "admin@example.com".to_string(),
+            is_admin: true,
+            roles: crate::services::accounts::UserRoles::default(),
+            library_ids: vec![1],
+        })
+        .await
+        .expect("admin account");
+    let token = factory.state.browse_sessions.create("admin");
+
+    factory.state.own_library.state().update(|state| {
+        state.counts.present = 0;
+        state.pass = Some(PassNow {
+            lib: 1,
+            pass: 1,
+            kind: PassKind::Whole,
+            phase: PassPhase::Reading,
+            started_ms: 1_000,
+            listed: 2827,
+            to_read: 2827,
+            read: 120,
+        });
+    });
+
+    let scanning = factory.get_with_token("/api/admin/status", &token).await.json();
+    assert_eq!(scanning["library"]["songs"], 120);
+    assert_eq!(scanning["library"]["scanning"], true);
+    assert_eq!(scanning["library"]["scanPhase"], "reading");
+    assert_eq!(scanning["library"]["scanListed"], 2827);
+    assert_eq!(scanning["library"]["scanRead"], 120);
+    assert_eq!(scanning["library"]["scanTotal"], 2827);
+    assert_eq!(scanning["musicBackend"]["kind"], "octo");
+    assert_eq!(scanning["musicBackend"]["tracks"], 120);
+    assert_eq!(scanning["musicBackend"]["scanning"], true);
+    assert_eq!(scanning["musicBackend"]["scanPhase"], "reading");
+    assert_eq!(scanning["musicBackend"]["scanListed"], 2827);
+    assert_eq!(scanning["musicBackend"]["scanRead"], 120);
+    assert_eq!(scanning["musicBackend"]["scanTotal"], 2827);
+    assert_eq!(
+        scanning["services"]["navidrome"]["detail"],
+        "Octo built-in library: scanning (120 of 2827 songs)"
+    );
+
+    factory.state.own_library.state().update(|state| {
+        state.counts.present = 2827;
+        state.pass = None;
+    });
+
+    let idle = factory.get_with_token("/api/admin/status", &token).await.json();
+    assert_eq!(idle["library"]["songs"], 2827);
+    assert_eq!(idle["library"]["scanning"], false);
+    assert_eq!(idle["library"]["scanPhase"], Value::Null);
+    assert_eq!(idle["library"]["scanListed"], Value::Null);
+    assert_eq!(idle["library"]["scanRead"], Value::Null);
+    assert_eq!(idle["library"]["scanTotal"], Value::Null);
+    assert_eq!(idle["musicBackend"]["tracks"], 2827);
+    assert_eq!(idle["musicBackend"]["scanning"], false);
+    assert_eq!(idle["musicBackend"]["scanPhase"], Value::Null);
+    assert_eq!(idle["musicBackend"]["scanListed"], Value::Null);
+    assert_eq!(idle["musicBackend"]["scanRead"], Value::Null);
+    assert_eq!(idle["musicBackend"]["scanTotal"], Value::Null);
+    assert_eq!(
+        idle["services"]["navidrome"]["detail"],
+        "Octo built-in library (2827 songs, 0 albums)"
+    );
 }
 
 #[tokio::test]

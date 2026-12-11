@@ -2427,7 +2427,7 @@ impl LibraryServer {
     async fn handle_scan_status(&self, scope: &LibraryScope, fmt: &WireFormat) -> RenderedReply {
         let state = self.own_library.state().get();
         let scanning = state.pass.is_some();
-        let count = state.counts.present;
+        let count = state.live_present_count();
         let last_scan = state.last_pass.as_ref().map(|p| format_ms_utc(p.ended_ms));
         let folder_count = match self.query_engine() {
             Some(q) => q

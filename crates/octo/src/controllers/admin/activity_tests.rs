@@ -1105,3 +1105,122 @@ async fn own_library_status_includes_waiting_work_and_store_warnings() {
 
     state.lifetime.cancel();
 }
+
+#[test]
+fn library_scan_activity_reports_octo_phases_and_idle() {
+    use crate::services::own_library::kinds::PassKind;
+    use crate::services::own_library::state::{Counts, PassNow};
+
+    let listing_state = LibraryState {
+        pass: Some(PassNow {
+            lib: 1,
+            pass: 1,
+            kind: PassKind::Whole,
+            phase: PassPhase::Listing,
+            started_ms: 1_000,
+            listed: 512,
+            to_read: 0,
+            read: 0,
+        }),
+        ..LibraryState::default()
+    };
+    let listing = library_scan_activity(true, Some(&listing_state), None).expect("listing item");
+    assert_eq!(listing.id, "octo-scan");
+    assert_eq!(listing.kind, "scan");
+    assert_eq!(listing.page, "library");
+    assert_eq!(listing.title, "Octo is scanning your library");
+    assert_eq!(listing.state, "running");
+    assert_eq!(
+        listing.detail.as_deref(),
+        Some("Finding music files in your library folder")
+    );
+    assert_eq!(listing.done, Some(512));
+    assert_eq!(listing.total, None);
+    assert_eq!(listing.unit, Some("files"));
+
+    let reading_state = LibraryState {
+        pass: Some(PassNow {
+            lib: 1,
+            pass: 1,
+            kind: PassKind::Whole,
+            phase: PassPhase::Reading,
+            started_ms: 1_000,
+            listed: 2827,
+            to_read: 2827,
+            read: 120,
+        }),
+        ..LibraryState::default()
+    };
+    let reading = library_scan_activity(true, Some(&reading_state), None).expect("reading item");
+    assert_eq!(reading.id, "octo-scan");
+    assert_eq!(reading.title, "Octo is scanning your library");
+    assert_eq!(
+        reading.detail.as_deref(),
+        Some("Indexing songs into Octo's library")
+    );
+    assert_eq!(reading.done, Some(120));
+    assert_eq!(reading.total, Some(2827));
+    assert_eq!(reading.unit, Some("songs"));
+
+    let reconciling_state = LibraryState {
+        counts: Counts {
+            present: 0,
+            ..Counts::default()
+        },
+        pass: Some(PassNow {
+            lib: 1,
+            pass: 1,
+            kind: PassKind::Whole,
+            phase: PassPhase::Reconciling,
+            started_ms: 1_000,
+            listed: 2827,
+            to_read: 2827,
+            read: 2827,
+        }),
+        ..LibraryState::default()
+    };
+    let reconciling =
+        library_scan_activity(true, Some(&reconciling_state), None).expect("reconciling item");
+    assert_eq!(reconciling.id, "octo-scan");
+    assert_eq!(reconciling.detail.as_deref(), Some("Finishing library scan"));
+    assert_eq!(reconciling.done, Some(2827));
+    assert_eq!(reconciling.total, Some(2827));
+    assert_eq!(reconciling.unit, Some("songs"));
+
+    let idle_state = LibraryState {
+        counts: Counts {
+            present: 2827,
+            ..Counts::default()
+        },
+        pass: None,
+        ..LibraryState::default()
+    };
+    assert_eq!(library_scan_activity(true, Some(&idle_state), None), None);
+    assert_eq!(library_scan_activity(true, None, None), None);
+}
+
+#[test]
+fn library_scan_activity_keeps_navidrome_scan_shape() {
+    let scanning = ScanStatus {
+        scanning: true,
+        count: Some(430),
+        ..ScanStatus::default()
+    };
+    let item = library_scan_activity(false, None, Some(&scanning)).expect("navidrome scan item");
+    assert_eq!(item.id, "navidrome-scan");
+    assert_eq!(item.kind, "scan");
+    assert_eq!(item.page, "library");
+    assert_eq!(item.title, "Navidrome is scanning your library");
+    assert_eq!(item.state, "running");
+    assert_eq!(item.done, Some(430));
+    assert_eq!(item.total, None);
+    assert_eq!(item.unit, Some("songs"));
+
+    let idle = ScanStatus {
+        scanning: false,
+        count: Some(430),
+        ..ScanStatus::default()
+    };
+    assert_eq!(library_scan_activity(false, None, Some(&idle)), None);
+    assert_eq!(library_scan_activity(false, None, None), None);
+}
