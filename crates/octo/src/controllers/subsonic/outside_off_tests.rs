@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use axum::http::Method;
 use bytes::Bytes;
 use chrono::Utc;
 use octo_core::family::abilities::{Abilities, Preset};
@@ -17,7 +18,9 @@ use wiremock::matchers::any;
 use wiremock::{Mock, MockServer, Request as MockRequest, Respond, ResponseTemplate};
 
 use super::held::{ServedRow, visible_rows};
-use super::test_app::{NAVIDROME_OK, app, auth, get, navidrome_json, query_of, received_paths, settings};
+use super::test_app::{
+    NAVIDROME_OK, app, auth, get, navidrome_json, query_of, received_paths, send, settings,
+};
 use crate::app::{AppState, TestServices};
 use crate::http::pipeline::App;
 use crate::middleware::outside_off::{ALSO_FILTERED, OUTSIDE_OFF_RULE};
@@ -252,6 +255,76 @@ async fn a_lookup_of_an_outside_id_is_not_found_with_family_off_and_on() {
             OUTSIDE_OFF,
             "{}",
             shown.text()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_transcode_call_for_an_outside_media_id_is_not_found_with_family_off_and_on() {
+    let calls = [
+        ("getTranscodeStream", "&transcodeParams=octo1-mp3-128"),
+        ("getTranscodeDecision", ""),
+    ];
+    for family_on in [false, true] {
+        let off = Off::new(family_on).await;
+        for (endpoint, extra) in calls {
+            let reply = get(
+                &off.app,
+                &format!("/rest/{endpoint}.view?{}&f=json&mediaId={FOUND}{extra}", alice()),
+            )
+            .await;
+            let envelope = reply.envelope();
+            assert_eq!(
+                envelope["error"]["code"],
+                70,
+                "{endpoint}, family on: {family_on}: {}",
+                reply.text()
+            );
+            assert_eq!(envelope["error"]["message"], OUTSIDE_OFF, "{endpoint}");
+        }
+        for (endpoint, _) in calls {
+            let mut parameters = Parameters::new();
+            parameters.insert("mediaId".into(), FOUND.into());
+            parameters.insert("f".into(), "json".into());
+            assert!(
+                crate::middleware::outside_off::refusal(&off.state, endpoint, &parameters).is_some(),
+                "{endpoint} is refused at the gate under Off"
+            );
+            set_mode(&off.state, OutsideMusic::StreamOnly);
+            assert!(
+                crate::middleware::outside_off::refusal(&off.state, endpoint, &parameters).is_none(),
+                "{endpoint} passes the gate under Stream only"
+            );
+            set_mode(&off.state, OutsideMusic::Off);
+        }
+        assert_eq!(off.deezer_asked().await, 0, "family on: {family_on}");
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_body_under_off_with_family_off_is_refused_not_relayed() {
+    let off = Off::new(false).await;
+    let calls = [("stream", "id"), ("getTranscodeDecision", "mediaId")];
+    for (endpoint, name) in calls {
+        let reply = send(
+            &off.app,
+            Method::POST,
+            &format!("/rest/{endpoint}.view?{}&f=json&{name}={FOUND}", alice()),
+            &[("content-type", "application/json")],
+            "{",
+        )
+        .await;
+        let envelope = reply.envelope();
+        assert_eq!(envelope["error"]["code"], 70, "{endpoint}: {}", reply.text());
+        assert_eq!(envelope["error"]["message"], OUTSIDE_OFF, "{endpoint}");
+    }
+    for path in received_paths(&off.navidrome).await {
+        let path = path.trim_end_matches(".view");
+        assert!(
+            calls
+                .iter()
+                .all(|(endpoint, _)| !path.ends_with(&format!("/rest/{endpoint}"))),
+            "Navidrome was asked {path}"
         );
     }
 }

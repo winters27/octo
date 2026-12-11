@@ -34,7 +34,12 @@ pub const REFUSED_ENDPOINTS: &[&str] = &[
     "getStationSongs",
     "getSimilarSongs",
     "getSimilarSongs2",
+    "getTranscodeDecision",
+    "getTranscodeStream",
 ];
+
+/// The parameters a lookup names its item by: `id`, and `mediaId` for the transcode calls.
+const ID_PARAMETERS: [&str; 2] = ["id", "mediaId"];
 
 /// Octo's own lists that can carry outside rows, filtered beside every endpoint the other answer
 /// rules name.
@@ -76,9 +81,10 @@ pub fn refusal(state: &AppState, endpoint: &str, parameters: &Parameters) -> Opt
     {
         return None;
     }
-    parameters
-        .get("id")
-        .is_some_and(|id| is_outside_id(state, id))
+    ID_PARAMETERS
+        .iter()
+        .filter_map(|name| parameters.get(*name))
+        .any(|id| is_outside_id(state, id))
         .then(|| subsonic_refusal(state, parameters, 70, OUTSIDE_OFF))
 }
 

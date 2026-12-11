@@ -495,13 +495,20 @@ impl PrefetchService {
             settings.scope,
             |song| radio.is_radio(song),
         );
+        let outside_shown = self
+            .parts
+            .settings
+            .current()
+            .subsonic
+            .outside_music
+            .shows_outside();
         let mut wanted: Vec<(String, String, String)> = Vec::new();
         for song in upcoming {
             let (outside, provider, external_id) = self.parts.library.parse_song_id(&song);
             let (Some(provider), Some(external_id)) = (provider, external_id) else {
                 continue;
             };
-            if !outside {
+            if !outside || !outside_shown {
                 continue;
             }
             if self.wanted(&provider, &external_id).await {

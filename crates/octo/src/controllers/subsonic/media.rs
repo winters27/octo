@@ -132,6 +132,16 @@ async fn serve_stream(
     }
 
     let (is_external, provider, external_id) = state.local_library.parse_song_id(&id);
+    if (is_external || crate::middleware::outside_off::is_outside_id(&state, &id))
+        && !state.settings.current().subsonic.outside_music.shows_outside()
+    {
+        return Ok(crate::services::family::audio_gate::subsonic_refusal(
+            &state,
+            &call.parameters,
+            70,
+            crate::services::outside_music::OUTSIDE_OFF,
+        ));
+    }
 
     // Verbose entry log: every stream call gets a single line tagged with
     // the client + id + isExternal + Range + UA + key headers. Diagnostics

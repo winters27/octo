@@ -5,6 +5,7 @@
 //! saving path; the same doors admit as before under Stream and save.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -20,9 +21,11 @@ use serde_json::Value;
 use wiremock::matchers::any;
 use wiremock::{Mock, MockServer};
 
+use super::media::{download, get_transcode_stream, stream};
 use super::stars::star;
 use super::test_app::*;
 use crate::app::{AppState, TestServices};
+use crate::http::error::AppResult;
 use crate::services::common::test_fakes::{FakeMetadata, until};
 use crate::services::family::FamilyCaller;
 use crate::services::family::test_support::member;
@@ -268,6 +271,58 @@ async fn download_of_a_song_found_online_answers_with_the_words_unless_this_serv
         assert_eq!(envelope["error"]["message"], words, "{mode:?}");
         assert_eq!(counted::admitted(), 0);
     }
+}
+
+/// The handler's answer, read as JSON, once it answers within ten seconds.
+async fn handled(handler: impl Future<Output = AppResult>) -> Value {
+    let response = tokio::time::timeout(Duration::from_secs(10), handler)
+        .await
+        .expect("answered at once")
+        .expect("answered");
+    let body = response.into_body().collect().await.expect("read").to_bytes();
+    serde_json::from_slice(&body).unwrap_or_else(|_| panic!("not JSON: {}", String::from_utf8_lossy(&body)))
+}
+
+#[tokio::test]
+async fn under_off_the_stream_handlers_alone_answer_70_for_a_song_found_online() {
+    let hearts = Hearts::new(OutsideMusic::Off, |_| {}).await;
+    let request = |endpoint: &str, query: &str| {
+        Request::builder()
+            .uri(hearts.uri(endpoint, query))
+            .body(Body::empty())
+            .expect("a request")
+    };
+    let id = format!("id={}", hearts.song);
+    let media_id = format!("mediaId={}&transcodeParams=octo1-mp3-128", hearts.song);
+    let state = || State(hearts.state.clone());
+
+    let answers = [
+        ("stream", handled(stream(state(), request("stream", &id))).await),
+        (
+            "download",
+            handled(download(state(), request("download", &id))).await,
+        ),
+        (
+            "getTranscodeStream",
+            handled(get_transcode_stream(
+                state(),
+                request("getTranscodeStream", &media_id),
+            ))
+            .await,
+        ),
+    ];
+
+    for (endpoint, answer) in answers {
+        assert_eq!(
+            answer["subsonic-response"]["error"]["code"], 70,
+            "{endpoint}: {answer}"
+        );
+        assert_eq!(
+            answer["subsonic-response"]["error"]["message"], OUTSIDE_OFF,
+            "{endpoint}"
+        );
+    }
+    assert!(hearts.state.track_acquisition_queue.is_idle());
 }
 
 #[tokio::test]

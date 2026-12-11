@@ -1077,6 +1077,27 @@ async fn under_stream_only_a_member_still_gets_the_songs_coming_up_ahead() {
 }
 
 #[tokio::test]
+async fn under_off_a_library_play_queues_no_fetch_of_a_song_found_online_coming_up() {
+    use octo_core::settings::OutsideMusic;
+
+    for (mode, queued) in [(OutsideMusic::Off, 0), (OutsideMusic::StreamAndSave, 1)] {
+        let w = world(|s| {
+            s.prefetch.count = 1;
+            s.soulseek.parallel_downloads = 1;
+            s.subsonic.outside_music = mode;
+        });
+        w.service.saved_queue(
+            "alice",
+            vec!["nd-1".into(), "nd-2".into(), w.ids[2].clone(), w.ids[3].clone()],
+            Some("nd-1".into()),
+            Some(0),
+        );
+        play(&w, "alice", "nd-1", None).await;
+        assert_eq!(w.service.queued_ids().len(), queued, "{mode:?}");
+    }
+}
+
+#[tokio::test]
 async fn under_stream_only_download_on_play_fetches_ahead_instead_of_queueing_plays() {
     use octo_core::settings::OutsideMusic;
 

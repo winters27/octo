@@ -454,7 +454,11 @@ impl KeepReadyService {
     /// saved once.
     pub async fn pass(&self) {
         let _one = self.pass_lock.lock().await;
-        let settings = self.settings.current().prefetch.clone();
+        let current = self.settings.current();
+        if !current.subsonic.outside_music.shows_outside() {
+            return;
+        }
+        let settings = current.prefetch.clone();
         if !settings.enabled {
             return;
         }

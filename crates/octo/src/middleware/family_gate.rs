@@ -154,12 +154,12 @@ async fn outside_off_only(state: &AppState, req: Request, next: Next) -> Respons
     };
     let content_type = header_text(&parts.headers, "content-type");
     let reading = read_once(parts.uri.query(), content_type.as_deref(), &body);
-    if reading.unreadable() {
-        return next.run(Request::from_parts(parts, Body::from(body))).await;
-    }
     let parameters = reading.parameters();
     if let Some(refused) = outside_off::refusal(state, &endpoint, &parameters) {
         return refused;
+    }
+    if reading.unreadable() {
+        return next.run(Request::from_parts(parts, Body::from(body))).await;
     }
     if !state.family_answer_rules.has(&endpoint) {
         return next.run(Request::from_parts(parts, Body::from(body))).await;
