@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 use super::{ExternalIdRegistry, NextFrom, NextVideo, SharedRouting};
 use crate::services::family::store_file;
 use crate::services::i_download_service::StreamPlay;
-use crate::services::soulseek::stream_choices::{ChangeFeed, StreamChoice, StreamChoices};
+use crate::services::soulseek::stream_choices::{ChangeEntry, ChangeFeed, StreamChoice, StreamChoices};
 
 /// Which video choice holds a routing of a song.
 #[derive(Debug, Clone, PartialEq)]
@@ -890,31 +890,45 @@ impl ExternalIdRegistry {
         store_file::blocking(|| self.flush());
     }
 
+    pub fn record_library_change(&self, song_id: &str) -> u64 {
+        self.choices.record_library_change(song_id)
+    }
+
     /// The changes after `since` with each changed song's ids: its routings and played ids, and
     /// the ids its removed records named. Incomplete also when the played index lost ids and a
     /// changed song is not in it.
     pub fn changes_since(&self, epoch: Option<&str>, since: Option<u64>, limit: usize) -> ChangeFeed {
-        let page = self.choices.changes_since(epoch, since, limit);
+        let page = self.choices.change_entries_since(epoch, since, limit);
         let keys: Vec<(String, Option<StreamChoice>)> = page
             .changes
             .iter()
-            .map(|(_, key)| (key.clone(), self.choices.record_for_key(key)))
+            .filter_map(|(_, entry)| match entry {
+                ChangeEntry::StreamKey(key) => Some((key.clone(), self.choices.record_for_key(key))),
+                ChangeEntry::LibrarySong(_) => None,
+            })
             .collect();
         let ids = self.ids_for_keys(&keys);
         let lossy = self.choices.lossy();
         let mut complete = page.complete;
         let mut changes = Vec::with_capacity(page.changes.len());
-        for (seq, key) in page.changes {
-            let mut found = ids.get(&key).cloned().unwrap_or_default();
-            for id in self.choices.removed_ids(&key) {
-                if !found.contains(&id) {
-                    found.push(id);
+        for (seq, entry) in page.changes {
+            match entry {
+                ChangeEntry::StreamKey(key) => {
+                    let mut found = ids.get(&key).cloned().unwrap_or_default();
+                    for id in self.choices.removed_ids(&key) {
+                        if !found.contains(&id) {
+                            found.push(id);
+                        }
+                    }
+                    if lossy && !self.choices.knows_played(&key) {
+                        complete = false;
+                    }
+                    changes.push((seq, found));
+                }
+                ChangeEntry::LibrarySong(song_id) => {
+                    changes.push((seq, vec![song_id]));
                 }
             }
-            if lossy && !self.choices.knows_played(&key) {
-                complete = false;
-            }
-            changes.push((seq, found));
         }
         ChangeFeed {
             epoch: page.epoch,

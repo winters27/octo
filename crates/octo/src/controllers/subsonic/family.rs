@@ -417,7 +417,7 @@ pub async fn get_family_requests(State(state): State<AppState>, req: Request) ->
 /// Reads a request kind by name, any case.
 fn request_kind(text: &str) -> Option<RequestKind> {
     serde_json::from_value(Value::String(
-        ["Song", "Album", "Upgrade", "Import", "PlaylistAdd"]
+        ["Song", "Album", "Upgrade", "Import", "PlaylistAdd", "Fix"]
             .into_iter()
             .find(|k| k.eq_ignore_ascii_case(text.trim()))?
             .to_string(),
@@ -817,4 +817,57 @@ pub async fn get_family_sign_in_redeem(State(state): State<AppState>, req: Reque
     let format = format_of(&call);
     let fetched = state.family.handover.fetch(call.param("id").trim());
     octo_reply(&state, &format, Some(("familySignInRedeem", &json!(fetched))))
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+    use octo_core::family::request::{FamilyRequest, FixRequestSpec, RequestState};
+
+    use super::*;
+
+    #[test]
+    fn request_kind_parses_fix_case_insensitively() {
+        assert_eq!(request_kind("Fix"), Some(RequestKind::Fix));
+        assert_eq!(request_kind("fix"), Some(RequestKind::Fix));
+        assert_eq!(request_kind("  FIX "), Some(RequestKind::Fix));
+        assert_eq!(request_kind("unknown"), None);
+    }
+
+    #[test]
+    fn fix_request_serializes_in_json_and_xml_shapes() {
+        let req = FamilyRequest {
+            id: "r_fix1".into(),
+            username: "alex".into(),
+            kind: RequestKind::Fix,
+            target: "song-7".into(),
+            title: "Wick Man".into(),
+            artist: "Drake".into(),
+            album: "For All The Dogs".into(),
+            cover_art: "song-7".into(),
+            quality: RequestQuality::Best,
+            state: RequestState::Pending,
+            created: Utc::now(),
+            decided_by: None,
+            decided: None,
+            note: "No vocals".into(),
+            library_song_id: Some("song-7".into()),
+            failure: None,
+            outcome: None,
+            fix: Some(FixRequestSpec {
+                issue: "instrumental".into(),
+                mismatch: None,
+                song_id: Some("song-7".into()),
+            }),
+        };
+        let value = req.api_json("Alex");
+        assert_eq!(value["kind"], "Fix");
+        assert_eq!(value["fix"]["issue"], "instrumental");
+        assert_eq!(value["fix"]["songId"], "song-7");
+        assert!(value["fix"].get("mismatch").is_none());
+
+        let xml = json_shape_to_xml(Some(SUBSONIC_NAMESPACE), "familyRequest", &value).to_xml_string();
+        assert!(xml.contains("kind=\"Fix\""), "{xml}");
+        assert!(xml.contains("issue=\"instrumental\""), "{xml}");
+    }
 }

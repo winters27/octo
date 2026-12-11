@@ -265,6 +265,7 @@ fn request(user: &str, target: &str, quality: RequestQuality) -> FamilyRequest {
         library_song_id: None,
         failure: None,
         outcome: None,
+        fix: None,
     }
 }
 

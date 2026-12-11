@@ -41,7 +41,7 @@ use chrono::Utc;
 use octo_core::common::dotnet::eq_ignore_case;
 use octo_core::family::abilities::{AddToLibrary, MusicGoesTo, Preset, RequestQuality};
 use octo_core::family::policy::{self, RequestDecision, storage_full};
-use octo_core::family::request::{FamilyRequest, RequestKind, RequestOutcome, RequestState};
+use octo_core::family::request::{FamilyRequest, FixRequestSpec, RequestKind, RequestOutcome, RequestState};
 use octo_core::fingerprint::heart_gate::AcquisitionOrigin;
 use octo_core::models::domain::{Album, Song};
 use octo_core::settings::{DownloadSource, SettingsStore};
@@ -510,7 +510,46 @@ impl RequestService {
                 50,
                 "Add the song to the family playlist; the approvers see it there.",
             )),
+            RequestKind::Fix => Err(RequestError::new(50, "Ask for a song fix from Fix this song.")),
         }
+    }
+
+    pub fn create_fix_request(
+        &self,
+        user: &str,
+        song_id: &str,
+        mut spec: FixRequestSpec,
+        facts: RequestFacts,
+        note: Option<&str>,
+    ) -> Result<FamilyRequest, RequestError> {
+        let song_id = song_id.trim();
+        if song_id.is_empty() {
+            return Err(RequestError::new(10, "Required parameter is missing: id"));
+        }
+        let member = self.member(user)?;
+        let abilities = member.abilities();
+        if abilities.add_to_library == AddToLibrary::SaveOnly || member.preset == Preset::Kid {
+            return Err(RequestError::new(50, NO_REQUESTS_MESSAGE));
+        }
+        if spec.song_id.as_deref().is_none_or(|id| id.trim().is_empty()) {
+            spec.song_id = Some(song_id.to_string());
+        }
+        let mut request = self.new_request(
+            &member,
+            RequestKind::Fix,
+            song_id,
+            abilities.request_quality,
+            facts,
+        );
+        request.library_song_id = Some(song_id.to_string());
+        if request.cover_art.is_empty() {
+            request.cover_art = song_id.to_string();
+        }
+        if let Some(text) = note.map(str::trim).filter(|text| !text.is_empty()) {
+            request.note = text.to_string();
+        }
+        request.fix = Some(spec);
+        self.decide_new(&member, request, false)
     }
 
     /// A request for an addition to a family playlist that waits for approval: `song_id` was
@@ -676,6 +715,7 @@ impl RequestService {
             library_song_id: None,
             failure: None,
             outcome: None,
+            fix: None,
         }
     }
 
@@ -901,8 +941,7 @@ impl RequestService {
             |r| same_live_ask(r, &user, kind, &target, quality),
             |used, request| {
                 let slot_free = abilities.weekly_request_limit == 0 || used < abilities.weekly_request_limit;
-                // A playlist addition always waits for whoever decides on that playlist.
-                let decision = if request.kind == RequestKind::PlaylistAdd {
+                let decision = if matches!(request.kind, RequestKind::PlaylistAdd | RequestKind::Fix) {
                     RequestDecision::Pending
                 } else if reuse_slot && slot_free {
                     RequestDecision::AutoApprove
@@ -914,7 +953,9 @@ impl RequestService {
                     RequestDecision::AutoApprove => request.state = RequestState::Approved,
                     RequestDecision::Pending => {
                         request.state = RequestState::Pending;
-                        if let Some(full) = storage_full(&abilities, storage) {
+                        if !matches!(request.kind, RequestKind::PlaylistAdd | RequestKind::Fix)
+                            && let Some(full) = storage_full(&abilities, storage)
+                        {
                             request.note = full;
                         }
                     }
@@ -1093,7 +1134,10 @@ impl RequestService {
             .get(id)
             .filter(|r| eq_ignore_case(&r.username, by_member))
             .ok_or_else(|| RequestError::new(70, "There is no such request."))?;
-        if request.state != RequestState::Failed || request.quality != RequestQuality::Flac {
+        if request.state != RequestState::Failed
+            || request.quality != RequestQuality::Flac
+            || matches!(request.kind, RequestKind::PlaylistAdd | RequestKind::Fix)
+        {
             return Err(RequestError::new(
                 50,
                 "Only a FLAC request that failed can be tried from YouTube.",
@@ -1169,6 +1213,14 @@ impl RequestService {
                 }
                 None => self.failed(&request, "The song is no longer waiting in that playlist."),
             },
+            RequestKind::Fix => {
+                let song_id = request
+                    .fix
+                    .as_ref()
+                    .and_then(|spec| spec.song_id.clone())
+                    .or_else(|| Some(request.target.clone()));
+                self.done(&request, None, song_id);
+            }
         }
         self.clear_withdrawal(&request.id);
     }
@@ -1749,7 +1801,7 @@ fn same_live_ask(
     eq_ignore_case(&request.username, user)
         && request.kind == kind
         && request.target == target
-        && (request.quality == quality || kind == RequestKind::Import)
+        && (request.quality == quality || matches!(kind, RequestKind::Import | RequestKind::Fix))
         && matches!(request.state, RequestState::Pending | RequestState::Approved)
 }
 
@@ -2016,3 +2068,183 @@ impl RequestFetcher for LiveRequestFetcher {
 #[cfg(test)]
 #[path = "request_service_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod fix_request_tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::services::family::test_support::{World, eventually, member};
+
+    fn fix_facts() -> RequestFacts {
+        RequestFacts {
+            title: "Wick Man".into(),
+            artist: "Drake".into(),
+            album: "For All The Dogs".into(),
+            cover_art: "song-99".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn fix_request_is_always_pending_bypasses_auto_approve_quota_and_storage_note() {
+        let world = World::new(None);
+        let mut alex = member("alex", Preset::Member, 3);
+        alex.edits.insert("AutoApprove".into(), json!(true));
+        alex.edits.insert("WeeklyRequestLimit".into(), json!(1));
+        alex.edits.insert("StorageLimitGb".into(), json!(1));
+        world.family.upsert_member(alex);
+
+        world.index.note_placed(
+            3,
+            &format!("{}/alex/Big/Album/x.flac", world.members()),
+            2_000_000_000,
+        );
+
+        let (service, _) = world.list_requests();
+        service.store().create(
+            FamilyRequest {
+                id: String::new(),
+                username: "alex".into(),
+                kind: RequestKind::Song,
+                target: "ext-test-song-1".into(),
+                title: "Already Used".into(),
+                artist: "Artist".into(),
+                album: "Album".into(),
+                cover_art: String::new(),
+                quality: RequestQuality::Best,
+                state: RequestState::Done,
+                created: Utc::now(),
+                decided_by: None,
+                decided: None,
+                note: String::new(),
+                library_song_id: None,
+                failure: None,
+                outcome: Some(RequestOutcome::Downloaded),
+                fix: None,
+            },
+            Utc::now(),
+        );
+        assert_eq!(service.quota_used("alex"), 1);
+
+        let made = service
+            .create_fix_request(
+                "alex",
+                "song-99",
+                FixRequestSpec {
+                    issue: "instrumental".into(),
+                    mismatch: None,
+                    song_id: None,
+                },
+                fix_facts(),
+                Some("Vocals are missing"),
+            )
+            .expect("fix request created");
+
+        assert_eq!(made.kind, RequestKind::Fix);
+        assert_eq!(made.state, RequestState::Pending);
+        assert_eq!(made.note, "Vocals are missing");
+        assert_eq!(made.library_song_id.as_deref(), Some("song-99"));
+        assert_eq!(
+            made.fix,
+            Some(FixRequestSpec {
+                issue: "instrumental".into(),
+                mismatch: None,
+                song_id: Some("song-99".into()),
+            })
+        );
+        assert_eq!(service.quota_used("alex"), 1);
+
+        let duplicate = service
+            .create_fix_request(
+                "alex",
+                "song-99",
+                FixRequestSpec {
+                    issue: "instrumental".into(),
+                    mismatch: None,
+                    song_id: Some("song-99".into()),
+                },
+                fix_facts(),
+                None,
+            )
+            .expect("deduped");
+        assert_eq!(duplicate.id, made.id);
+
+        let listed = service.pending();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, made.id);
+
+        service
+            .approve(&made.id, "winters", Some("Checking it now"))
+            .expect("approved");
+        assert!(
+            eventually(|| service
+                .get(&made.id)
+                .is_some_and(|r| r.state == RequestState::Done))
+            .await
+        );
+        let finished = service.get(&made.id).expect("stored");
+        assert_eq!(finished.library_song_id.as_deref(), Some("song-99"));
+    }
+
+    #[tokio::test]
+    async fn fix_request_decline_and_role_guards_work() {
+        let world = World::new(None);
+        world.family.upsert_member(member("kim", Preset::Kid, 5));
+        let mut save_only = member("pat", Preset::Listener, 6);
+        save_only.edits.insert("AddToLibrary".into(), json!("SaveOnly"));
+        world.family.upsert_member(save_only);
+        let (service, _) = world.list_requests();
+
+        assert!(
+            service
+                .create_fix_request(
+                    "kim",
+                    "song-1",
+                    FixRequestSpec {
+                        issue: "instrumental".into(),
+                        mismatch: None,
+                        song_id: None,
+                    },
+                    fix_facts(),
+                    None,
+                )
+                .is_err()
+        );
+        assert!(
+            service
+                .create_fix_request(
+                    "pat",
+                    "song-1",
+                    FixRequestSpec {
+                        issue: "instrumental".into(),
+                        mismatch: None,
+                        song_id: None,
+                    },
+                    fix_facts(),
+                    None,
+                )
+                .is_err()
+        );
+
+        let sam_fix = service
+            .create_fix_request(
+                "sam",
+                "song-2",
+                FixRequestSpec {
+                    issue: "wrongVersion".into(),
+                    mismatch: Some("clean".into()),
+                    song_id: Some("song-2".into()),
+                },
+                fix_facts(),
+                None,
+            )
+            .expect("listener with Request can file fix request");
+        assert_eq!(sam_fix.state, RequestState::Pending);
+
+        let declined = service
+            .decline(&sam_fix.id, "winters", Some("Already explicit"))
+            .expect("declined");
+        assert_eq!(declined.state, RequestState::Declined);
+        assert_eq!(declined.note, "Already explicit");
+    }
+}

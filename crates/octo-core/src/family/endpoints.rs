@@ -140,6 +140,9 @@ pub const REST_ENDPOINTS: &[(&str, EndpointClass)] = &[
     // octoStreamVersions and octoStreamVersionChanges; setStreamVersion checks the caller's role.
     ("getStreamVersionChanges", Read),
     ("getStreamVersions", Read),
+    ("getSongFixOptions", Read),
+    ("fixSong", LibraryWrite),
+    ("getSongFixStatus", Read),
     ("getPlace", Read),
     ("getAnimatedArt", Read),
     ("getTopChart", Read),
@@ -573,5 +576,26 @@ mod tests {
             classify_for("/rest/removeAcquisition.view", &Method::GET, true),
             Read
         );
+    }
+
+    #[test]
+    fn song_fix_endpoints_classified() {
+        for (name, class) in [
+            ("getSongFixOptions", Read),
+            ("fixSong", LibraryWrite),
+            ("getSongFixStatus", Read),
+        ] {
+            assert_eq!(rest_class(name), Some(class), "{name}");
+            assert_eq!(
+                classify(&format!("/rest/{name}.view"), &Method::GET),
+                class,
+                "{name}"
+            );
+            assert_eq!(
+                classify_for(&format!("/rest/{name}.view"), &Method::POST, true),
+                class,
+                "{name}"
+            );
+        }
     }
 }

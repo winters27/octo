@@ -117,6 +117,22 @@
     return q === 'Flac' ? 'FLAC' : q === 'Mp3' ? 'MP3' : 'Best quality';
   }
 
+  function fixIssueLabel(fix) {
+    if (!fix || !fix.issue) return '';
+    if (fix.issue === 'instrumental') return 'Instrumental or no vocals';
+    if (fix.issue === 'qualityGlitch') return 'Glitchy, cut off, or low quality';
+    if (fix.issue === 'wrongVersion') {
+      var detail = {
+        clean: 'Clean instead of explicit',
+        liveOrAcoustic: 'Live or acoustic',
+        remixOrSpeed: 'Remix or speed change',
+        differentSong: 'Different song'
+      }[fix.mismatch];
+      return detail ? 'Wrong version · ' + detail : 'Wrong version';
+    }
+    return String(fix.issue);
+  }
+
   function badge(text, tone) {
     return el('span', { class: 'fam-badge' + (tone ? ' ' + tone : '') }, text);
   }
@@ -935,6 +951,8 @@
 
   function requestRow(request, options) {
     options = options || {};
+    var isFix = request.kind === 'Fix';
+    var fixLabel = isFix ? fixIssueLabel(request.fix) : '';
     var side = el('div', { class: 'fam-row-side' });
     var note = el('input', { class: 'set-input', placeholder: 'A note for them (optional)', 'aria-label': 'Note for ' + (request.displayName || request.username || 'them') });
     if (options.decide && request.state === 'Pending') {
@@ -944,19 +962,22 @@
     if (options.cancel && request.state === 'Pending') {
       side.appendChild(el('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: function () { options.cancel(request); } }, 'Cancel'));
     }
-    if (options.retry && request.state === 'Failed' && request.quality === 'Flac') {
+    if (options.retry && !isFix && request.state === 'Failed' && request.quality === 'Flac') {
       side.appendChild(el('button', { class: 'btn btn-sm', type: 'button', onclick: function () { options.retry(request); } }, 'Try MP3'));
     }
     var meta = [request.artist, request.album].filter(Boolean).join(' · ');
     var who = options.decide ? request.displayName + ' asked ' + F.ago(request.created).toLowerCase() : 'Asked ' + F.ago(request.created).toLowerCase();
-    var warning = options.fullFor && options.fullFor(request) ? el('div', { class: 'fam-row-meta fam-warn-text' }, options.fullFor(request)) : null;
+    var warning = !isFix && options.fullFor && options.fullFor(request) ? el('div', { class: 'fam-row-meta fam-warn-text' }, options.fullFor(request)) : null;
+    var badges = isFix
+      ? el('div', { class: 'fam-badges' }, stateBadge(request.state), badge('Song fix', 'accent'), fixLabel ? badge(fixLabel) : null)
+      : el('div', { class: 'fam-badges' }, stateBadge(request.state), badge(qualityWord(request.quality)));
     return el('li', { class: 'fam-row stack' },
       cover(request.coverArt, request.title),
       el('div', { class: 'fam-row-main' },
         el('div', { class: 'fam-row-title' }, request.title || request.target),
         meta ? el('div', { class: 'fam-row-meta' }, meta) : null,
         el('div', { class: 'fam-row-meta' }, who),
-        el('div', { class: 'fam-badges' }, stateBadge(request.state), badge(qualityWord(request.quality))),
+        badges,
         request.note ? el('div', { class: 'fam-row-meta' }, '“' + request.note + '”') : null,
         request.failure ? el('div', { class: 'fam-row-meta fam-bad-text' }, request.failure) : null,
         warning,

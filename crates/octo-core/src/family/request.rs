@@ -20,6 +20,17 @@ pub enum RequestKind {
     Import,
     /// An addition to a family playlist that needs approval.
     PlaylistAdd,
+    Fix,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FixRequestSpec {
+    pub issue: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mismatch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub song_id: Option<String>,
 }
 
 /// Where a request has got to.
@@ -79,12 +90,14 @@ pub struct FamilyRequest {
     pub failure: Option<String>,
     #[serde(default)]
     pub outcome: Option<RequestOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<FixRequestSpec>,
 }
 
 impl FamilyRequest {
     /// The request as `getFamilyRequests` and `/api/family/*` answer it.
     pub fn api_json(&self, display_name: &str) -> Value {
-        json!({
+        let mut value = json!({
             "id": self.id,
             "username": self.username,
             "displayName": display_name,
@@ -103,7 +116,13 @@ impl FamilyRequest {
             "failure": self.failure,
             "librarySongId": self.library_song_id,
             "outcome": self.outcome,
-        })
+        });
+        if let Some(fix) = &self.fix
+            && let Value::Object(map) = &mut value
+        {
+            map.insert("fix".to_string(), json!(fix));
+        }
+        value
     }
 
     /// Whether this request takes one of the member's weekly slots: asked for in the last 7
@@ -118,7 +137,7 @@ impl FamilyRequest {
             self.outcome,
             Some(RequestOutcome::AlreadyShared | RequestOutcome::AddedFromFamily)
         );
-        let copy = self.kind != RequestKind::PlaylistAdd;
+        let copy = !matches!(self.kind, RequestKind::PlaylistAdd | RequestKind::Fix);
         live && !free && copy && self.created > now - TimeDelta::days(7) && self.created <= now
     }
 }
@@ -160,6 +179,7 @@ mod tests {
             library_song_id: None,
             failure: None,
             outcome: None,
+            fix: None,
         }
     }
 
@@ -255,5 +275,48 @@ mod tests {
                 "outcome"
             ]
         );
+    }
+
+    #[test]
+    fn fix_requests_do_not_count_toward_quota() {
+        let mut fix_req = request("alex", RequestState::Pending, 0);
+        fix_req.kind = RequestKind::Fix;
+        let mut fix_done = request("alex", RequestState::Done, 0);
+        fix_done.kind = RequestKind::Fix;
+        let song_req = request("alex", RequestState::Pending, 0);
+        assert!(!fix_req.counts_toward_quota(now()));
+        assert!(!fix_done.counts_toward_quota(now()));
+        assert_eq!(quota_used(&[fix_req, fix_done, song_req], "alex", now()), 1);
+    }
+
+    #[test]
+    fn fix_request_round_trips_and_serializes_api_json() {
+        let mut r = request("alex", RequestState::Pending, 0);
+        r.kind = RequestKind::Fix;
+        r.target = "song-42".into();
+        r.fix = Some(FixRequestSpec {
+            issue: "wrongVersion".into(),
+            mismatch: Some("clean".into()),
+            song_id: Some("song-42".into()),
+        });
+
+        let stored = serde_json::to_value(&r).expect("serializes");
+        assert_eq!(stored["Kind"], "Fix");
+        assert_eq!(stored["Fix"]["issue"], "wrongVersion");
+        assert_eq!(stored["Fix"]["mismatch"], "clean");
+        assert_eq!(stored["Fix"]["songId"], "song-42");
+        let back: FamilyRequest = serde_json::from_value(stored).expect("reads back");
+        assert_eq!(back, r);
+
+        let api = r.api_json("Alex");
+        assert_eq!(api["kind"], "Fix");
+        assert_eq!(api["fix"]["issue"], "wrongVersion");
+        assert_eq!(api["fix"]["mismatch"], "clean");
+        assert_eq!(api["fix"]["songId"], "song-42");
+
+        let legacy_stored = serde_json::to_value(request("alex", RequestState::Pending, 0)).expect("legacy");
+        assert!(legacy_stored.get("Fix").is_none());
+        let legacy_back: FamilyRequest = serde_json::from_value(legacy_stored).expect("reads legacy");
+        assert_eq!(legacy_back.fix, None);
     }
 }

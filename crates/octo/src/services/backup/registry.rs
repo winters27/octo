@@ -20,6 +20,7 @@ pub const DEFAULT_BACKUP_FILES: &[&str] = &[
     "external-ids.json",
     "soulseek-holds.json",
     "rejected-peers.json",
+    "bad-copies.json",
     "downloads-history.json",
     "notice-queue.json",
     "recent-placements.json",
@@ -297,6 +298,7 @@ mod tests {
             assert!(!is_excluded_rel_path(&d), "default dir excluded: {d}");
         }
         assert!(reg.files().contains(&"settings.json".to_string()));
+        assert!(reg.files().contains(&"bad-copies.json".to_string()));
         assert!(reg.files().contains(&"family.key".to_string()));
         assert!(reg.dirs().contains(&"octo-playlists".to_string()));
         assert!(reg.dirs().contains(&"listening".to_string()));

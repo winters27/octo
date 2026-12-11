@@ -4,6 +4,7 @@
 pub mod album_ownership;
 pub mod album_rule;
 pub mod artist_country;
+pub mod bad_copy_registry;
 pub mod chart_playlist_service;
 pub mod duplicate_fixer;
 pub mod duplicate_scan_worker;
@@ -60,6 +61,7 @@ mod library_api_tests;
 
 pub use album_ownership::{AlbumOwnership, CatalogTrack, LibraryAlbum, LibraryAlbumIndex, Standing};
 pub use album_rule::{AlbumRuleReader, LibraryRule, RuleSource};
+pub use bad_copy_registry::{BadCopyEntry, BadCopyRegistry, BadCopyRole, BadCopyScope, FingerprintRule};
 pub use chart_playlist_service::{ChartCover, ChartPlaylistService};
 pub use duplicate_scan_worker::{DuplicateGroup, DuplicateScanResult, DuplicateScanWorker, LibraryTrack};
 pub use edit_written::EditWritten;

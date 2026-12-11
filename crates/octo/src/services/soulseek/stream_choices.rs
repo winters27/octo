@@ -82,6 +82,20 @@ pub struct ChangePage {
     pub changes: Vec<(u64, String)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ChangeEntry {
+    StreamKey(String),
+    LibrarySong(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChangeEntriesPage {
+    pub epoch: String,
+    pub seq: u64,
+    pub complete: bool,
+    pub changes: Vec<(u64, ChangeEntry)>,
+}
+
 /// [`ChangePage`] with the ids of each changed song, as the change feed answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeFeed {
@@ -124,6 +138,30 @@ struct Tombstone {
     ids: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+struct LibraryChange {
+    seq: u64,
+    song_id: String,
+    #[serde(with = "octo_core::json::datetime::utc")]
+    at: DateTime<Utc>,
+}
+
+impl Default for LibraryChange {
+    fn default() -> Self {
+        LibraryChange {
+            seq: 0,
+            song_id: String::new(),
+            at: octo_core::json::datetime::min_value(),
+        }
+    }
+}
+
+fn truncate_to_100ns(dt: DateTime<Utc>) -> DateTime<Utc> {
+    let rem = i64::from(dt.timestamp_subsec_nanos() % 100);
+    dt - chrono::TimeDelta::nanoseconds(rem)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 struct KeyedChoice {
@@ -141,6 +179,8 @@ struct ChoicesFile {
     floor: u64,
     records: Vec<KeyedChoice>,
     tombstones: Vec<Tombstone>,
+    #[serde(default)]
+    library_changes: Vec<LibraryChange>,
 }
 
 #[derive(Default)]
@@ -154,6 +194,7 @@ struct Choices {
     /// By song key, the least recently written first.
     records: IndexMap<String, StreamChoice>,
     tombstones: VecDeque<Tombstone>,
+    library_changes: VecDeque<LibraryChange>,
     /// A change not written yet (a save failed); the registry's flush writes it.
     dirty: bool,
 }
@@ -174,6 +215,7 @@ impl Choices {
                 })
                 .collect(),
             tombstones: self.tombstones.iter().cloned().collect(),
+            library_changes: self.library_changes.iter().cloned().collect(),
         }
     }
 
@@ -189,6 +231,22 @@ impl Choices {
                 self.floor = self.floor.max(dropped.seq);
             }
         }
+    }
+
+    fn record_library(&mut self, song_id: &str, at: DateTime<Utc>, cap: usize) -> u64 {
+        self.seq += 1;
+        let seq = self.seq;
+        self.library_changes.push_back(LibraryChange {
+            seq,
+            song_id: song_id.to_string(),
+            at: truncate_to_100ns(at),
+        });
+        while self.library_changes.len() > cap {
+            if let Some(dropped) = self.library_changes.pop_front() {
+                self.floor = self.floor.max(dropped.seq);
+            }
+        }
+        seq
     }
 }
 
@@ -304,8 +362,18 @@ impl StreamChoices {
                     .into_iter()
                     .filter(|tombstone| !tombstone.key.is_empty())
                     .collect();
+                c.library_changes = file
+                    .library_changes
+                    .into_iter()
+                    .filter(|change| !change.song_id.is_empty())
+                    .map(|mut change| {
+                        change.at = truncate_to_100ns(change.at);
+                        change
+                    })
+                    .collect();
                 let newest = c.tombstones.iter().map(|t| t.seq).max().unwrap_or(0);
-                c.seq = c.seq.max(newest);
+                let newest_library_change = c.library_changes.iter().map(|l| l.seq).max().unwrap_or(0);
+                c.seq = c.seq.max(newest).max(newest_library_change);
                 c.saved_seq = c.seq;
             }
         }
@@ -478,6 +546,20 @@ impl StreamChoices {
         self.save_choices();
     }
 
+    pub fn record_library_change(&self, song_id: &str) -> u64 {
+        let song_id = song_id.trim();
+        if song_id.is_empty() {
+            return self.state.lock().seq;
+        }
+        let caps = *self.caps.lock();
+        let seq = self
+            .state
+            .lock()
+            .record_library(song_id, Utc::now(), caps.tombstones);
+        self.save_choices();
+        seq
+    }
+
     /// The keys a song's records may be filed under by its names: its clean edit's and its own.
     pub(crate) fn keys_for_names(artist: &str, title: &str) -> Vec<String> {
         ExternalIdRegistry::song_key(artist, title)
@@ -488,25 +570,55 @@ impl StreamChoices {
     /// The changes after `since` (everything kept with no `since`), at most `limit`, never past
     /// the last saved change. Incomplete for another epoch, a cursor below the floor, or more
     /// than `limit` changes.
-    pub fn changes_since(&self, epoch: Option<&str>, since: Option<u64>, limit: usize) -> ChangePage {
+    pub(crate) fn change_entries_since(
+        &self,
+        epoch: Option<&str>,
+        since: Option<u64>,
+        limit: usize,
+    ) -> ChangeEntriesPage {
         let c = self.state.lock();
         let after = since.unwrap_or(0);
-        let mut changes: Vec<(u64, String)> = c
+        let mut changes: Vec<(u64, ChangeEntry)> = c
             .records
             .iter()
-            .map(|(key, record)| (record.seq, key.clone()))
-            .chain(c.tombstones.iter().map(|t| (t.seq, t.key.clone())))
+            .map(|(key, record)| (record.seq, ChangeEntry::StreamKey(key.clone())))
+            .chain(
+                c.tombstones
+                    .iter()
+                    .map(|t| (t.seq, ChangeEntry::StreamKey(t.key.clone()))),
+            )
+            .chain(
+                c.library_changes
+                    .iter()
+                    .map(|l| (l.seq, ChangeEntry::LibrarySong(l.song_id.clone()))),
+            )
             .filter(|(seq, _)| *seq > after && *seq <= c.saved_seq)
             .collect();
-        changes.sort_unstable();
+        changes.sort_unstable_by_key(|(seq, _)| *seq);
         let same_epoch = epoch.is_none_or(|asked| asked == c.epoch);
         let complete = same_epoch && after >= c.floor && changes.len() <= limit;
         changes.truncate(limit);
-        ChangePage {
+        ChangeEntriesPage {
             epoch: c.epoch.clone(),
             seq: c.saved_seq,
             complete,
             changes,
+        }
+    }
+
+    pub fn changes_since(&self, epoch: Option<&str>, since: Option<u64>, limit: usize) -> ChangePage {
+        let page = self.change_entries_since(epoch, since, limit);
+        ChangePage {
+            epoch: page.epoch,
+            seq: page.seq,
+            complete: page.complete,
+            changes: page
+                .changes
+                .into_iter()
+                .map(|(seq, entry)| match entry {
+                    ChangeEntry::StreamKey(key) | ChangeEntry::LibrarySong(key) => (seq, key),
+                })
+                .collect(),
         }
     }
 
@@ -944,5 +1056,105 @@ mod tests {
         // Stopped with no clean mark written (a crash).
         drop(clean);
         assert!(StreamChoices::open(Some(&path)).lossy());
+    }
+
+    #[test]
+    fn library_changes_persist_and_fold_newest_seq_on_load() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = registry_path(&dir);
+        let store = StreamChoices::open(Some(&path));
+        let epoch = store.epoch();
+        let s1 = store.record_library_change("lib-song-1");
+        let s2 = store.record_library_change("lib-song-2");
+        assert_eq!((s1, s2), (1, 2));
+        drop(store);
+
+        let reloaded = StreamChoices::open(Some(&path));
+        assert_eq!(reloaded.epoch(), epoch);
+        let page = reloaded.change_entries_since(Some(&epoch), Some(0), 500);
+        assert_eq!(page.seq, 2);
+        assert!(page.complete);
+        assert_eq!(
+            page.changes,
+            [
+                (1, ChangeEntry::LibrarySong("lib-song-1".to_string())),
+                (2, ChangeEntry::LibrarySong("lib-song-2".to_string())),
+            ]
+        );
+
+        let json_path = dir.path().join("stream-choices.json");
+        let mut raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&json_path).expect("read")).expect("json");
+        raw["Seq"] = serde_json::json!(1);
+        raw["SavedSeq"] = serde_json::json!(1);
+        std::fs::write(&json_path, serde_json::to_string(&raw).expect("encode")).expect("write");
+
+        let folded = StreamChoices::open(Some(&path));
+        let folded_page = folded.change_entries_since(Some(&epoch), Some(0), 500);
+        assert_eq!(folded_page.seq, 2);
+        assert_eq!(folded_page.changes.len(), 2);
+        assert_eq!(folded.record_library_change("lib-song-3"), 3);
+    }
+
+    #[test]
+    fn library_changes_eviction_advances_floor_and_merges_by_seq_before_limit() {
+        let store = StreamChoices::open_with(
+            None,
+            ChoiceCaps {
+                tombstones: 2,
+                ..ChoiceCaps::default()
+            },
+        );
+        let epoch = store.epoch();
+        store.put("a\nsong", chosen("v1", false));
+        let lib1 = store.record_library_change("lib-1");
+        store.remove("a\nsong", None, vec!["id-a".into()]);
+        let lib2 = store.record_library_change("lib-2");
+        let lib3 = store.record_library_change("lib-3");
+        assert_eq!((lib1, lib2, lib3), (2, 4, 5));
+
+        let below_floor = store.change_entries_since(Some(&epoch), Some(1), 500);
+        assert!(!below_floor.complete);
+
+        let at_floor = store.change_entries_since(Some(&epoch), Some(2), 500);
+        assert!(at_floor.complete);
+        assert_eq!(
+            at_floor.changes,
+            [
+                (3, ChangeEntry::StreamKey("a\nsong".to_string())),
+                (4, ChangeEntry::LibrarySong("lib-2".to_string())),
+                (5, ChangeEntry::LibrarySong("lib-3".to_string())),
+            ]
+        );
+
+        let limited = store.change_entries_since(Some(&epoch), Some(2), 2);
+        assert!(!limited.complete);
+        assert_eq!(
+            limited.changes,
+            [
+                (3, ChangeEntry::StreamKey("a\nsong".to_string())),
+                (4, ChangeEntry::LibrarySong("lib-2".to_string())),
+            ]
+        );
+    }
+
+    #[test]
+    fn library_changes_bypass_lossy_played_index_in_change_feed() {
+        let registry = ExternalIdRegistry::in_memory();
+        registry.choices().set_caps(ChoiceCaps {
+            songs: 1,
+            ..ChoiceCaps::default()
+        });
+        registry.choices().note_played("old\nsong", "ext-1", Some(200));
+        registry.choices().note_played("new\nsong", "ext-2", Some(200));
+        assert!(registry.choices().lossy());
+        assert!(!registry.choices().knows_played("lib-song-42"));
+
+        let epoch = registry.choices().epoch();
+        let seq = registry.record_library_change("lib-song-42");
+        let feed = registry.changes_since(Some(&epoch), Some(0), 500);
+        assert!(feed.complete);
+        assert_eq!(feed.seq, seq);
+        assert_eq!(feed.changes, [(seq, vec!["lib-song-42".to_string()])]);
     }
 }
