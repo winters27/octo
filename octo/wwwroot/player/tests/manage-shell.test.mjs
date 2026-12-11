@@ -2951,12 +2951,21 @@ test('completed standalone manage run invalidates viewCache and silently refresh
   const ui = { view: 'album', playlists: [], profilePromise: Promise.resolve({}) };
   let createdManage = null;
   const rawCreateManage = sandbox.window.OctoManage.createManage;
+  let inspectorOpen = true;
+  let routeChanges = 0;
+  let albumDetailRefreshes = 0;
   const wrappedRoot = {
     OctoManageCore: sandbox.window.OctoManageCore,
     OctoManage: {
       ...sandbox.window.OctoManage,
       createManage: deps => {
         createdManage = rawCreateManage(deps);
+        const origRouteChanged = createdManage.routeChanged.bind(createdManage);
+        createdManage.routeChanged = r => {
+          routeChanges += 1;
+          inspectorOpen = false;
+          return origRouteChanged(r);
+        };
         return createdManage;
       },
     },
@@ -2969,6 +2978,7 @@ test('completed standalone manage run invalidates viewCache and silently refresh
     ui,
     manage: null,
     capabilities: null,
+    MANAGE_ONLY: new Set(['wanted', 'attention', 'trash']),
     esc: s => String(s ?? ''),
     fmtTime: s => String(s),
     toast: () => {},
@@ -2981,17 +2991,36 @@ test('completed standalone manage run invalidates viewCache and silently refresh
     playNextItems: () => {},
     enqueueItems: () => {},
     openItemContextMenu: () => {},
+    closeItemContextMenu: () => {},
     navigateRoute: () => {},
     parseRouteHash: App.parseRouteHash,
-    openRoute: (route, opts) => openedRoutes.push({ route, opts }),
+    showAlbumDetail: (id, opts) => {
+      albumDetailRefreshes += 1;
+      openedRoutes.push({ route: { name: 'album', id }, opts });
+    },
+    showSongs: () => {},
+    showAlbums: () => {},
+    showArtists: () => {},
+    showGenres: () => {},
+    showRecent: () => {},
+    showManaged: () => {},
+    showSmart: () => {},
+    showArtistDetail: () => {},
     showPlaylists: () => {},
+    showPlaylistDetail: () => {},
+    showFavorites: () => {},
+    showExplore: () => {},
+    showGenreDetail: () => {},
+    showSettings: () => {},
+    showHome: () => {},
     refreshSidebarPlaylists: () => {},
     syncOverlayScrollLock: () => {},
     clearViewCache: () => { cacheClears += 1; },
     loadCapabilities: () => {},
     $: id => hosts[id] || null,
   };
-  const { startLibraryTools } = runApp(['startLibraryTools'], scope);
+  const { startLibraryTools, openRoute } = runApp(['startLibraryTools', 'openRoute'], scope);
+  scope.openRoute = openRoute;
   startLibraryTools();
 
   createdManage.startRun('run-101', { total: 1, noun: 'songs', mine: true });
@@ -2999,8 +3028,10 @@ test('completed standalone manage run invalidates viewCache and silently refresh
   await settle();
 
   assert.equal(cacheClears, 1);
-  assert.equal(openedRoutes.length, 1);
-  assert.deepEqual(plain(openedRoutes[0]), { route: { name: 'album', id: 'al-42' }, opts: { updateHash: false } });
+  assert.equal(albumDetailRefreshes, 1);
+  assert.equal(routeChanges, 0);
+  assert.equal(inspectorOpen, true);
+  assert.deepEqual(plain(openedRoutes[0]), { route: { name: 'album', id: 'al-42' }, opts: { updateHash: false, preserveManage: true } });
 
   createdManage.renderRoute({ name: 'songs' });
   await settle();

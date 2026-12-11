@@ -87,6 +87,7 @@
     let readCtl = null;
     // The part of the inspector the person asked for (Fix cover, Look up), shown once loaded
     let pendingFocus = '';
+    let syncFocused = false;
 
     const docked = () => (win?.innerWidth || 0) >= DOCK_MIN;
     const fields = () => TAG_FIELDS[target?.kind] || [];
@@ -185,10 +186,10 @@
         if (win?.addEventListener) win.addEventListener('resize', onResize);
       }
       setLayout();
-      const hadFocusTarget = Boolean(pendingFocus);
+      syncFocused = false;
       render();
       load();
-      if (!hadFocusTarget || loading) {
+      if (loading || !syncFocused) {
         const first = el.querySelector('[data-m-insp-close]');
         if (first) first.focus();
       }
@@ -262,7 +263,7 @@
         items = Array.isArray(target.items) ? target.items.slice() : [];
         base = {};
         render();
-        revealFocus();
+        syncFocused = revealFocus();
         return;
       }
       loading = true;
@@ -305,7 +306,7 @@
     function revealFocus() {
       const want = pendingFocus;
       pendingFocus = '';
-      if (!want || !el) return;
+      if (!want || !el) return false;
       const at = {
         cover: '[data-m-cover-drop]',
         picture: '[data-m-cover-drop]',
@@ -314,10 +315,11 @@
         tags: '[data-m-field], [data-m-token-in]',
       }[want];
       const control = at ? el.querySelector(at) : null;
-      if (!control) return;
+      if (!control) return false;
       const section = typeof control.closest === 'function' ? (control.closest('.m-insp-group') || control) : control;
       if (typeof section.scrollIntoView === 'function') section.scrollIntoView({ block: 'start' });
       if (typeof control.focus === 'function') control.focus({ preventScroll: true });
+      return true;
     }
 
     function computeBase() {

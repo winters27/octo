@@ -2546,7 +2546,7 @@
       const r = route || { name: 'home' };
       if (typeof closeItemContextMenu === 'function') closeItemContextMenu();
       if (typeof ui.closeSongsFilterMenu === 'function') ui.closeSongsFilterMenu();
-      if (manage) manage.routeChanged(r);
+      if (manage && !opts?.preserveManage) manage.routeChanged(r);
       if (r.name === 'songs') return showSongs({ ...opts, route: r });
       if (r.name === 'albums') return showAlbums(r.sort || ui.albumSort, { ...opts, route: r });
       if (r.name === 'album' && r.id) return showAlbumDetail(r.id, opts);
@@ -3702,7 +3702,7 @@
           if (typeof clearViewCache === 'function') clearViewCache();
           const refreshableViews = new Set(['album', 'artist', 'playlist', 'favorites', 'home', 'search', 'recent', 'genre']);
           if (!hasList && refreshableViews.has(ui.view)) {
-            openRoute(parseRouteHash(window.location?.hash || ''), { updateHash: false });
+            openRoute(parseRouteHash(window.location?.hash || ''), { updateHash: false, preserveManage: true });
           }
         },
       });
