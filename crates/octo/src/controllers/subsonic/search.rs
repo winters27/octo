@@ -44,8 +44,8 @@ const SYNC_CATALOG_WAIT: Duration = Duration::from_secs(15);
 /// head start before Apple is asked, and time for Apple to answer. Past it the page goes out with
 /// the library's results; the outside work carries on and fills the shared caches for the next
 /// search.
-const DISCOVERY_WAIT: Duration = crate::services::metadata::DeezerRateLimitHandler::HEAD_START
-    .saturating_add(Duration::from_secs(2));
+const DISCOVERY_WAIT: Duration =
+    crate::services::metadata::DeezerRateLimitHandler::HEAD_START.saturating_add(Duration::from_secs(2));
 
 /// `work`'s answer if it comes by `deadline`; a task left behind keeps running.
 async fn by<T>(deadline: tokio::time::Instant, work: impl std::future::Future<Output = T>) -> Option<T> {
