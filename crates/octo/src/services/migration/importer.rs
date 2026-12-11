@@ -1,7 +1,8 @@
 //! Atomic, idempotent importer that transfers a read-only [`NavidromeSnapshot`] into Octo's
 //! own `accounts.db`, `library.db`, and `userdata.db` stores.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use octo_core::common::Clock;
@@ -10,7 +11,9 @@ use octo_core::settings::JsonObject;
 use rusqlite::params;
 use serde::Serialize;
 use tracing::{info, warn};
+use unicode_normalization::UnicodeNormalization;
 
+use super::binder::reconcile_pending_source_aliases;
 use super::reader::{
     MigrationError, MigrationOptions, NavidromeSnapshot, NdRulesContext, convert_navidrome_smart_rules,
     nd_capped_line, nd_playlist_refs, read_navidrome_snapshot,
@@ -18,7 +21,7 @@ use super::reader::{
 use crate::app::AppState;
 use crate::services::accounts::{CreateUserInput, UpdateUserInput, UserRoles};
 use crate::services::backup::snapshot::SnapshotReason;
-use crate::services::user_data::{ItemType, PlayQueueRecord};
+use crate::services::user_data::{ItemType, PendingSourceAliasRecord, PlayQueueRecord};
 
 /// Detailed result returned after running `import_navidrome_db`.
 #[derive(Debug, Clone, Serialize)]
@@ -31,6 +34,7 @@ pub struct MigrationReport {
     pub users_created: usize,
     pub users_updated: usize,
     pub aliases_recorded: usize,
+    pub pending_aliases_queued: usize,
     pub annotations_imported: usize,
     pub playlists_imported: usize,
     pub smart_playlists_imported: usize,
@@ -55,6 +59,87 @@ pub struct MigrationReport {
 
 fn generate_fallback_password() -> String {
     format!("octo-reset-{}", uuid::Uuid::new_v4().simple())
+}
+
+fn strip_prefix_ascii_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    input
+        .get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &input[prefix.len()..])
+}
+
+fn split_normalized_segments(raw: &str) -> (Vec<String>, Vec<String>, bool) {
+    let trimmed = raw.trim();
+    let is_file_uri = trimmed
+        .get(..7)
+        .is_some_and(|head| head.eq_ignore_ascii_case("file://"));
+    let decoded: Cow<'_, str> = if is_file_uri {
+        let without_scheme = strip_prefix_ascii_ci(trimmed, "file://localhost/")
+            .or_else(|| strip_prefix_ascii_ci(trimmed, "file:///"))
+            .or_else(|| strip_prefix_ascii_ci(trimmed, "file://"))
+            .unwrap_or(trimmed);
+        percent_encoding::percent_decode_str(without_scheme).decode_utf8_lossy()
+    } else {
+        Cow::Borrowed(trimmed)
+    };
+    let looks_absolute = is_file_uri
+        || decoded.starts_with('/')
+        || decoded.starts_with('\\')
+        || decoded
+            .as_bytes()
+            .get(1)
+            .is_some_and(|&b| b == b':' && decoded.as_bytes()[0].is_ascii_alphabetic());
+    let without_ext = strip_prefix_ascii_ci(&decoded, r"\\?\UNC\")
+        .or_else(|| decoded.strip_prefix(r"\\?\"))
+        .unwrap_or(&decoded);
+
+    let mut raw_segs = Vec::new();
+    let mut norm_segs = Vec::new();
+    for seg in without_ext.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        let norm = if seg.is_ascii() {
+            seg.to_ascii_lowercase()
+        } else {
+            seg.nfc().collect::<String>().to_lowercase().nfc().collect()
+        };
+        raw_segs.push(seg.to_string());
+        norm_segs.push(norm);
+    }
+    (raw_segs, norm_segs, looks_absolute)
+}
+
+fn stage_navidrome_song_rel_path(
+    raw_path: &str,
+    explicit_from: Option<&[String]>,
+    explicit_to: &[String],
+    lib_root: Option<&(Vec<String>, bool)>,
+) -> String {
+    let (raw_segs, norm_segs, path_abs) = split_normalized_segments(raw_path);
+    if raw_segs.is_empty() {
+        return raw_path.to_string();
+    }
+    if let Some(from_segs) = explicit_from
+        && !from_segs.is_empty()
+        && norm_segs.len() > from_segs.len()
+        && norm_segs.starts_with(from_segs)
+    {
+        let tail = &raw_segs[from_segs.len()..];
+        let mut combined = Vec::with_capacity(explicit_to.len() + tail.len());
+        combined.extend(explicit_to.iter().cloned());
+        combined.extend(tail.iter().cloned());
+        return combined.join("/");
+    }
+    if let Some((lib_norm_segs, lib_abs)) = lib_root
+        && !lib_norm_segs.is_empty()
+        && (!*lib_abs || path_abs)
+        && norm_segs.len() > lib_norm_segs.len()
+        && norm_segs.starts_with(lib_norm_segs)
+    {
+        return raw_segs[lib_norm_segs.len()..].join("/");
+    }
+    raw_path.to_string()
 }
 
 /// Runs a complete, idempotent migration from `opts.db_path` into Octo's own stores.
@@ -104,16 +189,33 @@ pub async fn run_navidrome_migration(
     let now_ms = Clock::system().now().timestamp_millis();
     let now_utc = state.user_data.now_utc_str();
 
-    // 1. Libraries + ID aliases in library.db (if open)
+    let lib_roots_by_id: HashMap<i64, (Vec<String>, bool)> = snap
+        .libraries
+        .iter()
+        .map(|lib| {
+            let (_, norm_segs, is_abs) = split_normalized_segments(&lib.path);
+            (lib.id.max(1), (norm_segs, is_abs))
+        })
+        .collect();
+    let explicit_from_segs: Option<Vec<String>> = opts
+        .path_prefix_from
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| split_normalized_segments(raw).1)
+        .filter(|segs| !segs.is_empty());
+    let explicit_to_segs: Vec<String> = opts
+        .path_prefix_to
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| split_normalized_segments(raw).0)
+        .unwrap_or_default();
+
     let mut libraries_imported = 0usize;
-    let mut aliases_recorded = 0usize;
     if let Some(lib_store) = state.own_library.live_store() {
         let nd_libs = std::mem::take(&mut snap.libraries);
-        let nd_songs = std::mem::take(&mut snap.songs);
-        let nd_albums = std::mem::take(&mut snap.albums);
-        let nd_artists = std::mem::take(&mut snap.artists);
-
-        let (libs_count, alias_count) = lib_store
+        libraries_imported = lib_store
             .write(move |tx| {
                 let mut lib_added = 0usize;
                 for lib in &nd_libs {
@@ -132,85 +234,178 @@ pub async fn run_navidrome_migration(
                         lib_added += 1;
                     }
                 }
-
-                // Map existing Octo song/album/artist rows to Navidrome IDs via aliases when IDs differ.
-                let mut aliases = 0usize;
-                for song in &nd_songs {
-                    if song.id.is_empty() || song.path.is_empty() {
-                        continue;
-                    }
-                    let rel = song.path.replace('\\', "/");
-                    let rel_trimmed = rel.trim_start_matches('/');
-                    let target_lib = song.library_id.max(1);
-                    let found_sk: Option<(i64, String)> = tx
-                        .query_row(
-                            "SELECT sk, id FROM song WHERE lib = ?1 AND (rel_path = ?2 OR last_rel_path = ?2) LIMIT 1",
-                            params![target_lib, rel_trimmed.as_bytes()],
-                            |r| Ok((r.get(0)?, r.get(1)?)),
-                        )
-                        .ok();
-                    if let Some((sk, octo_id)) = found_sk
-                        && octo_id != song.id
-                    {
-                        let changed = tx.execute(
-                            "INSERT OR IGNORE INTO song_alias (id, sk) VALUES (?1, ?2)",
-                            params![song.id, sk],
-                        )?;
-                        aliases += changed;
-                    }
-                }
-
-                for album in &nd_albums {
-                    if album.id.is_empty() || album.name.is_empty() {
-                        continue;
-                    }
-                    let found_ak: Option<(i64, String)> = tx
-                        .query_row(
-                            "SELECT ak, id FROM album WHERE LOWER(name) = LOWER(?1) AND LOWER(album_artist) = LOWER(?2) LIMIT 1",
-                            params![album.name, album.album_artist],
-                            |r| Ok((r.get(0)?, r.get(1)?)),
-                        )
-                        .ok();
-                    if let Some((ak, octo_id)) = found_ak
-                        && octo_id != album.id
-                    {
-                        let changed = tx.execute(
-                            "INSERT OR IGNORE INTO album_alias (id, ak) VALUES (?1, ?2)",
-                            params![album.id, ak],
-                        )?;
-                        aliases += changed;
-                    }
-                }
-
-                for artist in &nd_artists {
-                    if artist.id.is_empty() || artist.name.is_empty() {
-                        continue;
-                    }
-                    let found_rk: Option<(i64, String)> = tx
-                        .query_row(
-                            "SELECT rk, id FROM artist WHERE LOWER(name) = LOWER(?1) LIMIT 1",
-                            params![artist.name],
-                            |r| Ok((r.get(0)?, r.get(1)?)),
-                        )
-                        .ok();
-                    if let Some((rk, octo_id)) = found_rk
-                        && octo_id != artist.id
-                    {
-                        let changed = tx.execute(
-                            "INSERT OR IGNORE INTO artist_alias (id, rk) VALUES (?1, ?2)",
-                            params![artist.id, rk],
-                        )?;
-                        aliases += changed;
-                    }
-                }
-
-                Ok((lib_added, aliases))
+                Ok(lib_added)
             })
             .await
             .map_err(|e| MigrationError::Failed(format!("Could not update library.db: {e}")))?;
+    }
 
-        libraries_imported = libs_count;
-        aliases_recorded = alias_count;
+    let mut album_libs: HashMap<&str, HashSet<i64>> = HashMap::new();
+    let mut artist_libs: HashMap<&str, HashSet<i64>> = HashMap::new();
+    for song in &snap.songs {
+        let lib_id = song.library_id.max(1);
+        if !song.album_id.is_empty() {
+            album_libs
+                .entry(song.album_id.as_str())
+                .or_default()
+                .insert(lib_id);
+        }
+        if !song.artist_id.is_empty() {
+            artist_libs
+                .entry(song.artist_id.as_str())
+                .or_default()
+                .insert(lib_id);
+        }
+    }
+
+    let mut pending_aliases: Vec<PendingSourceAliasRecord> =
+        Vec::with_capacity(snap.songs.len() + snap.albums.len() + snap.artists.len());
+    for song in &snap.songs {
+        if song.id.is_empty() {
+            continue;
+        }
+        let lib_id = song.library_id.max(1);
+        let staged_rel_path = stage_navidrome_song_rel_path(
+            &song.path,
+            explicit_from_segs.as_deref(),
+            &explicit_to_segs,
+            lib_roots_by_id.get(&lib_id),
+        );
+        pending_aliases.push(PendingSourceAliasRecord {
+            source_kind: "navidrome".to_string(),
+            item_type: ItemType::Song,
+            source_id: song.id.clone(),
+            library_id: lib_id,
+            rel_path: staged_rel_path,
+            title: song.title.clone(),
+            artist: song.artist.clone(),
+            album: song.album.clone(),
+            duration_secs: song.duration_secs,
+            bound_id: None,
+            bound_utc: None,
+            created_utc: now_utc.clone(),
+        });
+    }
+    for album in &snap.albums {
+        if album.id.is_empty() {
+            continue;
+        }
+        let library_id = album_libs
+            .get(album.id.as_str())
+            .filter(|libs| libs.len() == 1)
+            .and_then(|libs| libs.iter().next().copied())
+            .unwrap_or(1);
+        pending_aliases.push(PendingSourceAliasRecord {
+            source_kind: "navidrome".to_string(),
+            item_type: ItemType::Album,
+            source_id: album.id.clone(),
+            library_id,
+            rel_path: String::new(),
+            title: album.name.clone(),
+            artist: album.album_artist.clone(),
+            album: album.name.clone(),
+            duration_secs: None,
+            bound_id: None,
+            bound_utc: None,
+            created_utc: now_utc.clone(),
+        });
+    }
+    for artist in &snap.artists {
+        if artist.id.is_empty() {
+            continue;
+        }
+        let library_id = artist_libs
+            .get(artist.id.as_str())
+            .filter(|libs| libs.len() == 1)
+            .and_then(|libs| libs.iter().next().copied())
+            .unwrap_or(1);
+        pending_aliases.push(PendingSourceAliasRecord {
+            source_kind: "navidrome".to_string(),
+            item_type: ItemType::Artist,
+            source_id: artist.id.clone(),
+            library_id,
+            rel_path: String::new(),
+            title: String::new(),
+            artist: artist.name.clone(),
+            album: String::new(),
+            duration_secs: None,
+            bound_id: None,
+            bound_utc: None,
+            created_utc: now_utc.clone(),
+        });
+    }
+    let pending_aliases_queued = if pending_aliases.is_empty() {
+        0
+    } else {
+        state
+            .user_data
+            .upsert_pending_source_aliases(&pending_aliases)
+            .await
+            .map_err(|e| MigrationError::Failed(format!("Could not stage pending source aliases: {e}")))?
+    };
+
+    if let Some(ud_store) = state.user_data.live_store() {
+        let bound_rows: Vec<(String, String, String)> = ud_store
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT item_type, source_id, bound_id
+                     FROM pending_source_alias
+                     WHERE source_kind = 'navidrome' AND bound_id IS NOT NULL",
+                )?;
+                let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                mapped.collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .await
+            .map_err(|e| MigrationError::Failed(format!("Could not read bound aliases: {e}")))?;
+        if !bound_rows.is_empty() {
+            let mut bound_by_type: HashMap<(String, String), String> =
+                HashMap::with_capacity(bound_rows.len());
+            let mut bound_songs: HashMap<String, String> = HashMap::new();
+            let mut bound_any: HashMap<String, String> = HashMap::with_capacity(bound_rows.len());
+            for (kind, old_id, new_id) in bound_rows {
+                if kind == "song" {
+                    bound_songs.insert(old_id.clone(), new_id.clone());
+                }
+                bound_any.insert(old_id.clone(), new_id.clone());
+                bound_by_type.insert((kind, old_id), new_id);
+            }
+            for ann in &mut snap.annotations {
+                if let Some(mapped) = bound_by_type.get(&(ann.item_type.clone(), ann.item_id.clone())) {
+                    ann.item_id = mapped.clone();
+                }
+            }
+            for pl in &mut snap.playlists {
+                for sid in &mut pl.song_ids {
+                    if let Some(mapped) = bound_songs.get(sid.as_str()) {
+                        *sid = mapped.clone();
+                    }
+                }
+            }
+            for q in &mut snap.play_queues {
+                if let Some(cid) = &mut q.current_id
+                    && let Some(mapped) = bound_songs.get(cid.as_str())
+                {
+                    *cid = mapped.clone();
+                }
+                for sid in &mut q.song_ids {
+                    if let Some(mapped) = bound_songs.get(sid.as_str()) {
+                        *sid = mapped.clone();
+                    }
+                }
+            }
+            for bm in &mut snap.bookmarks {
+                if let Some(mapped) = bound_songs.get(bm.song_id.as_str()) {
+                    bm.song_id = mapped.clone();
+                }
+            }
+            for sh in &mut snap.shares {
+                for rid in &mut sh.resource_ids {
+                    if let Some(mapped) = bound_any.get(rid.as_str()) {
+                        *rid = mapped.clone();
+                    }
+                }
+            }
+        }
     }
 
     // 2. Users & library grants in accounts.db (idempotent by username)
@@ -633,8 +828,13 @@ pub async fn run_navidrome_migration(
         }
     }
 
-    // Silence unused-item warning on ItemType when compiled without tests.
-    let _ = ItemType::Song;
+    let reconcile_outcome = reconcile_pending_source_aliases(
+        &state.own_library,
+        &state.accounts,
+        &state.user_data,
+    )
+    .await?;
+    let aliases_recorded = reconcile_outcome.aliases_written;
 
     Ok(MigrationReport {
         db_path: db_path.to_string(),
@@ -644,6 +844,7 @@ pub async fn run_navidrome_migration(
         users_created,
         users_updated,
         aliases_recorded,
+        pending_aliases_queued,
         annotations_imported,
         playlists_imported,
         smart_playlists_imported,

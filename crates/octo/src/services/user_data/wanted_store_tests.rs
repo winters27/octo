@@ -60,8 +60,8 @@ async fn v4_creates_the_wanted_tables() {
     ] {
         assert!(names.iter().any(|n| n == table), "{table} exists");
     }
-    assert_eq!(USERDATA_SCHEMA.version, 5);
-    assert_eq!(USERDATA_SCHEMA.migrations.last().map(|m| m.to_version), Some(5));
+    assert_eq!(USERDATA_SCHEMA.version, 6);
+    assert_eq!(USERDATA_SCHEMA.migrations.last().map(|m| m.to_version), Some(6));
 }
 
 #[tokio::test]
@@ -668,4 +668,93 @@ async fn v5_gives_a_one_column_release_source_the_two_column_key_and_keeps_its_r
     assert_eq!(olds.len(), 1, "the row from before the upgrade is still there");
     assert_eq!(news.len(), 1, "a second artist of the same group has its own row");
     v5.close().await;
+}
+
+const V5: Schema = Schema {
+    version: 5,
+    min_reader_version: 1,
+    migrations: USERDATA_SCHEMA.migrations.split_at(5).0,
+};
+
+#[tokio::test]
+async fn v5_to_v6_adds_migration_columns_and_pending_source_alias_table() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join(USERDATA_DB);
+    let v5 = Store::open(&path, V5).expect("opens at v5");
+    v5.opened().await.expect("v5 is ready");
+    v5.write(|tx| {
+        tx.execute(
+            "INSERT INTO external_track (
+                 ext_id, track_key, title, artist, album, duration_secs,
+                 isrc, spotify_uri, youtube_video_id, source_kind,
+                 bound_song_id, bound_utc, created_utc
+             ) VALUES (
+                 'ext-pre-v6', 'k1', 'Track', 'Artist', 'Album', 200,
+                 NULL, NULL, NULL, 'plex', NULL, NULL, '2026-12-01T00:00:00Z'
+             )",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO pending_favorite (username, ext_id, starred, rating, starred_utc)
+             VALUES ('alice', 'ext-pre-v6', 1, 5, '2026-12-01T00:00:00Z')",
+            [],
+        )?;
+        Ok(())
+    })
+    .await
+    .expect("seeds v5 rows");
+    v5.close().await;
+
+    let v6 = Store::open(&path, USERDATA_SCHEMA).expect("opens at v6");
+    v6.opened().await.expect("v6 is ready");
+    assert_eq!(v6.status().migrated_from, Some(5), "migrated cleanly from v5");
+
+    let (source_path, play_count, last_played, has_alias_table, has_alias_index): (
+        Option<String>,
+        i64,
+        Option<String>,
+        bool,
+        bool,
+    ) = v6
+        .read(|conn| {
+            let source_path: Option<String> = conn.query_row(
+                "SELECT source_path FROM external_track WHERE ext_id = 'ext-pre-v6'",
+                [],
+                |r| r.get(0),
+            )?;
+            let (play_count, last_played): (i64, Option<String>) = conn.query_row(
+                "SELECT play_count, last_played_utc FROM pending_favorite
+                 WHERE username = 'alice' AND ext_id = 'ext-pre-v6'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let has_alias_table: bool = conn.query_row(
+                "SELECT COUNT(*) > 0 FROM sqlite_master
+                 WHERE type = 'table' AND name = 'pending_source_alias'",
+                [],
+                |r| r.get(0),
+            )?;
+            let has_alias_index: bool = conn.query_row(
+                "SELECT COUNT(*) > 0 FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_pending_source_alias_unbound'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((
+                source_path,
+                play_count,
+                last_played,
+                has_alias_table,
+                has_alias_index,
+            ))
+        })
+        .await
+        .expect("reads v6 schema");
+
+    assert_eq!(source_path, None);
+    assert_eq!(play_count, 0);
+    assert_eq!(last_played, None);
+    assert!(has_alias_table);
+    assert!(has_alias_index);
+    v6.close().await;
 }

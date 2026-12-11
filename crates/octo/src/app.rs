@@ -4955,49 +4955,15 @@ impl AppState {
                 let rec_user_data = Arc::clone(&rec_user_data);
                 let trickle_reconcile = Arc::clone(&trickle_reconcile);
                 async move {
-                    let mut scan_rx = rec_own.scan_notice().subscribe();
-                    loop {
-                        #[allow(
-                            clippy::disallowed_methods,
-                            reason = "background migration reconciler wake does not cross a write-gate root"
-                        )]
-                        let scan_changed = scan_rx.changed();
-                        #[allow(
-                            clippy::disallowed_methods,
-                            reason = "background migration reconciler wake does not cross a write-gate root"
-                        )]
-                        let trickle_ready = trickle_reconcile.notified();
-                        tokio::select! {
-                            () = stopping.cancelled() => break,
-                            res = scan_changed => {
-                                if res.is_err() {
-                                    break;
-                                }
-                            }
-                            () = trickle_ready => {}
-                        }
-                        tokio::select! {
-                            () = stopping.cancelled() => break,
-                            () = tokio::time::sleep(Duration::from_millis(1200)) => {}
-                        }
-                        match crate::services::migration::reconcile_unbound_tracks_with(
-                            &rec_own,
-                            &rec_accounts,
-                            &rec_user_data,
-                        )
-                        .await
-                        {
-                            Ok(n) if n > 0 => {
-                                tracing::info!(
-                                    "MIGRATION AUTO-RECONCILE upgraded {n} streaming tracks to owned local files"
-                                );
-                            }
-                            Ok(_) => {}
-                            Err(e) => {
-                                tracing::warn!("MIGRATION AUTO-RECONCILE skipped: {e}");
-                            }
-                        }
-                    }
+                    crate::services::migration::drive_migration_reconciler_loop(
+                        rec_own,
+                        rec_accounts,
+                        rec_user_data,
+                        trickle_reconcile,
+                        stopping,
+                        Duration::from_millis(400),
+                    )
+                    .await;
                     Ok(())
                 }
             });

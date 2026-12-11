@@ -11,6 +11,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::aes_gcm::{DEFAULT_NAVIDROME_KEY, decrypt_navidrome_password};
+use super::model::SourceKind;
+use super::preflight::{
+    MusicFilesPreflight, PreflightInput, PreflightLibraryRoot, PreflightSampleTrack,
+    probe_music_files_preflight,
+};
 use crate::services::manage::rules::{RULES_MAX_BYTES, RULES_MAX_DEPTH, RULES_MAX_ITEMS, Rules};
 use crate::services::own_library::card::grouped;
 
@@ -42,6 +47,8 @@ pub struct MigrationOptions {
     pub last_fm_api_key: Option<String>,
     pub last_fm_secret: Option<String>,
     pub switch_to_octo_mode: bool,
+    pub path_prefix_from: Option<String>,
+    pub path_prefix_to: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -80,6 +87,8 @@ pub struct MigrationPreview {
     pub listen_brainz_users: Vec<String>,
     pub warnings: Vec<String>,
     pub rollback_notes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub music_files: Option<MusicFilesPreflight>,
 }
 
 /// In-memory snapshot extracted read-only from `navidrome.db`.
@@ -133,6 +142,11 @@ pub struct NdMigSong {
     pub path: String,
     pub album_id: String,
     pub artist_id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration_secs: Option<i32>,
+    pub missing: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -495,14 +509,35 @@ pub fn read_navidrome_snapshot(
         } else {
             "1"
         };
-        let where_clause = if cols.contains("missing") {
-            "WHERE COALESCE(missing, 0) = 0"
+        let title_col = if cols.contains("title") {
+            "COALESCE(title, '')"
         } else {
-            ""
+            "''"
+        };
+        let artist_col = if cols.contains("artist") {
+            "COALESCE(artist, '')"
+        } else {
+            "''"
+        };
+        let album_col = if cols.contains("album") {
+            "COALESCE(album, '')"
+        } else {
+            "''"
+        };
+        let duration_col = if cols.contains("duration") {
+            "CAST(ROUND(duration) AS INTEGER)"
+        } else {
+            "NULL"
+        };
+        let missing_col = if cols.contains("missing") {
+            "COALESCE(missing, 0)"
+        } else {
+            "0"
         };
         let sql = format!(
-            "SELECT id, {lib_col}, COALESCE(path, ''), COALESCE(album_id, ''), COALESCE(artist_id, '')
-             FROM media_file {where_clause}"
+            "SELECT id, {lib_col}, COALESCE(path, ''), COALESCE(album_id, ''), COALESCE(artist_id, ''),
+                    {title_col}, {artist_col}, {album_col}, {duration_col}, {missing_col}
+             FROM media_file"
         );
         if let Ok(mut stmt) = conn.prepare(&sql)
             && let Ok(rows) = stmt.query_map([], |r| {
@@ -512,6 +547,11 @@ pub fn read_navidrome_snapshot(
                     path: r.get(2)?,
                     album_id: r.get(3)?,
                     artist_id: r.get(4)?,
+                    title: r.get(5)?,
+                    artist: r.get(6)?,
+                    album: r.get(7)?,
+                    duration_secs: r.get::<_, Option<i32>>(8)?.filter(|&d| d > 0),
+                    missing: r.get::<_, i64>(9)? != 0,
                 })
             })
         {
@@ -780,12 +820,12 @@ pub fn read_navidrome_snapshot(
                 let resource_ids = match res_type.trim().to_ascii_lowercase().as_str() {
                     "album" => songs
                         .iter()
-                        .filter(|s| raw_ids.iter().any(|aid| aid == &s.album_id))
+                        .filter(|s| !s.missing && raw_ids.iter().any(|aid| aid == &s.album_id))
                         .map(|s| s.id.clone())
                         .collect(),
                     "artist" => songs
                         .iter()
-                        .filter(|s| raw_ids.iter().any(|aid| aid == &s.artist_id))
+                        .filter(|s| !s.missing && raw_ids.iter().any(|aid| aid == &s.artist_id))
                         .map(|s| s.id.clone())
                         .collect(),
                     "playlist" => {
@@ -1327,6 +1367,21 @@ fn nd_number(object: &Map<String, Value>, key: &str) -> Option<u64> {
 
 /// Runs a read-only precheck over `navidrome.db` and returns an honest summary for the UI.
 pub fn inspect_navidrome_db(opts: &MigrationOptions) -> Result<MigrationPreview, MigrationError> {
+    inspect_navidrome_db_inner(opts, None, false)
+}
+
+pub fn inspect_navidrome_db_with_music_folder(
+    opts: &MigrationOptions,
+    octo_music_folder: Option<&Path>,
+) -> Result<MigrationPreview, MigrationError> {
+    inspect_navidrome_db_inner(opts, octo_music_folder, true)
+}
+
+fn inspect_navidrome_db_inner(
+    opts: &MigrationOptions,
+    octo_music_folder: Option<&Path>,
+    run_preflight: bool,
+) -> Result<MigrationPreview, MigrationError> {
     let db_path = opts.db_path.trim();
     if db_path.is_empty() {
         return Err(MigrationError::InvalidInput(
@@ -1468,6 +1523,37 @@ pub fn inspect_navidrome_db(opts: &MigrationOptions) -> Result<MigrationPreview,
         "If you later switch Server:Mode back to Navidrome, any new playlists, stars, ratings, shares, or account changes made inside Octo will not appear in Navidrome.".to_string(),
     ];
 
+    let music_files = if run_preflight {
+        let pf_libs: Vec<PreflightLibraryRoot> = snap
+            .libraries
+            .iter()
+            .map(|lib| PreflightLibraryRoot {
+                id: lib.id.max(1),
+                name: lib.name.clone(),
+                source_path: lib.path.clone(),
+            })
+            .collect();
+        let pf_tracks: Vec<PreflightSampleTrack> = snap
+            .songs
+            .iter()
+            .filter(|s| !s.missing && !s.path.trim().is_empty())
+            .map(|s| PreflightSampleTrack {
+                library_id: s.library_id.max(1),
+                path: s.path.clone(),
+            })
+            .collect();
+        Some(probe_music_files_preflight(&PreflightInput {
+            source_kind: SourceKind::Navidrome,
+            octo_music_folder,
+            libraries: &pf_libs,
+            sample_tracks: &pf_tracks,
+            path_prefix_from: opts.path_prefix_from.as_deref(),
+            path_prefix_to: opts.path_prefix_to.as_deref(),
+        }))
+    } else {
+        None
+    };
+
     Ok(MigrationPreview {
         db_path: db_path.to_string(),
         schema_version: snap.schema_version,
@@ -1476,7 +1562,7 @@ pub fn inspect_navidrome_db(opts: &MigrationOptions) -> Result<MigrationPreview,
             users: snap.users.len(),
             libraries: snap.libraries.len(),
             user_library_grants: snap.user_libraries.len(),
-            songs: snap.songs.len(),
+            songs: snap.songs.iter().filter(|s| !s.missing).count(),
             albums: snap.albums.len(),
             artists: snap.artists.len(),
             annotations: snap.annotations.len(),
@@ -1498,6 +1584,7 @@ pub fn inspect_navidrome_db(opts: &MigrationOptions) -> Result<MigrationPreview,
         listen_brainz_users,
         warnings,
         rollback_notes,
+        music_files,
     })
 }
 

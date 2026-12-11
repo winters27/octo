@@ -1942,6 +1942,10 @@ async fn get_playlists_summarizes_manual_local_and_external_playlists_matching_d
                 bound_song_id: None,
                 bound_utc: None,
                 created_utc: "2026-01-01T00:00:00Z".to_string(),
+                source_path: None,
+                source_roots_json: None,
+                path_prefix_from: None,
+                path_prefix_to: None,
             },
             crate::services::user_data::ExternalTrackRecord {
                 ext_id: ext_bound.clone(),
@@ -1957,6 +1961,10 @@ async fn get_playlists_summarizes_manual_local_and_external_playlists_matching_d
                 bound_song_id: Some(song_b.clone()),
                 bound_utc: Some("2026-01-02T00:00:00Z".to_string()),
                 created_utc: "2026-01-01T00:00:00Z".to_string(),
+                source_path: None,
+                source_roots_json: None,
+                path_prefix_from: None,
+                path_prefix_to: None,
             },
         ])
         .await

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::preflight::MusicFilesPreflight;
 use crate::services::user_data::SmartPlaylistRules;
 
 /// Supported migration source platforms across Servers, Streaming, and History/Files.
@@ -57,6 +58,25 @@ impl SourceKind {
             SourceKind::LastFm => "last-fm",
             SourceKind::ListenBrainz => "listen-brainz",
             SourceKind::PlaylistFiles => "playlist-files",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "navidrome" => Some(SourceKind::Navidrome),
+            "plex" => Some(SourceKind::Plex),
+            "jellyfin" => Some(SourceKind::Jellyfin),
+            "emby" => Some(SourceKind::Emby),
+            "open-subsonic" => Some(SourceKind::OpenSubsonic),
+            "youtube-music" => Some(SourceKind::YoutubeMusic),
+            "apple-music" => Some(SourceKind::AppleMusic),
+            "spotify" => Some(SourceKind::Spotify),
+            "tidal" => Some(SourceKind::Tidal),
+            "qobuz" => Some(SourceKind::Qobuz),
+            "last-fm" => Some(SourceKind::LastFm),
+            "listen-brainz" => Some(SourceKind::ListenBrainz),
+            "playlist-files" => Some(SourceKind::PlaylistFiles),
+            _ => None,
         }
     }
 
@@ -477,6 +497,8 @@ pub struct UniversalInspectResponse {
     pub warnings: Vec<String>,
     pub rollback_notes: Vec<String>,
     pub trickle_per_hour: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub music_files: Option<MusicFilesPreflight>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

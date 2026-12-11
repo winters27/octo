@@ -23,8 +23,9 @@ use crate::services::admin::{AdminCaller, AdminCallerKind};
 use crate::services::migration::{
     ConnectionProbeRequest, MigrationError, MigrationOptions, SourceKind, SourcesCatalogResponse,
     UniversalInspectRequest, UniversalRunRequest, detect_local_sources, get_unmatched_csv,
-    inspect_navidrome_db, inspect_universal, probe_connection, reconcile_unbound_tracks,
-    run_navidrome_migration, run_universal_migration,
+    inspect_navidrome_db_with_music_folder, inspect_universal, probe_connection,
+    reconcile_pending_source_aliases, reconcile_unbound_tracks, run_navidrome_migration,
+    run_universal_migration,
 };
 
 const MAX_INSPECT_BODY_BYTES: usize = 90 * 1024 * 1024;
@@ -90,7 +91,11 @@ fn migration_error(err: &MigrationError) -> Response {
     error_json(status, &err.to_string())
 }
 
-async fn inspect_migration(caller: Option<Extension<AdminCaller>>, body: Bytes) -> Response {
+async fn inspect_migration(
+    State(state): State<AppState>,
+    caller: Option<Extension<AdminCaller>>,
+    body: Bytes,
+) -> Response {
     if let Some(resp) = refuse_recovery(caller.as_ref()) {
         return resp;
     }
@@ -103,7 +108,12 @@ async fn inspect_migration(caller: Option<Extension<AdminCaller>>, body: Bytes) 
             );
         }
     };
-    let result = tokio::task::spawn_blocking(move || inspect_navidrome_db(&opts)).await;
+    let music_folder = state.music_folder.current();
+    let result = tokio::task::spawn_blocking(move || {
+        let folder = (!music_folder.as_os_str().is_empty()).then_some(music_folder.as_path());
+        inspect_navidrome_db_with_music_folder(&opts, folder)
+    })
+    .await;
     match result {
         Ok(Ok(preview)) => ok(&preview),
         Ok(Err(err)) => migration_error(&err),
@@ -296,6 +306,9 @@ async fn migration_progress(
 #[serde(rename_all = "camelCase")]
 struct ReconcilePayload {
     upgraded: usize,
+    aliases_bound: usize,
+    annotations_rekeyed: usize,
+    playlists_rekeyed: usize,
     hybrid: crate::services::user_data::HybridProgress,
 }
 
@@ -303,10 +316,28 @@ async fn reconcile_hybrid(State(state): State<AppState>, caller: Option<Extensio
     if let Some(resp) = refuse_recovery(caller.as_ref()) {
         return resp;
     }
+    let alias_outcome = match reconcile_pending_source_aliases(
+        &state.own_library,
+        &state.accounts,
+        &state.user_data,
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(err) => return migration_error(&err),
+    };
     match reconcile_unbound_tracks(&state).await {
         Ok(upgraded) => {
             let hybrid = state.user_data.hybrid_progress().await.unwrap_or_default();
-            ok(&ReconcilePayload { upgraded, hybrid })
+            ok(&ReconcilePayload {
+                upgraded,
+                aliases_bound: alias_outcome.songs_bound
+                    + alias_outcome.albums_bound
+                    + alias_outcome.artists_bound,
+                annotations_rekeyed: alias_outcome.rekey.annotations_rekeyed,
+                playlists_rekeyed: alias_outcome.rekey.playlist_entries_rekeyed,
+                hybrid,
+            })
         }
         Err(err) => migration_error(&err),
     }

@@ -17,7 +17,7 @@ use octo_core::common::version_gap::{self, Against};
 use octo_store::Store;
 
 use super::model::{MatchCandidate, MatchSummary, MatchTier, SourceKind, SourceTrack, TrackMatch};
-use super::normalizer::{clean_streaming_title, normalize_file_path, path_basename};
+use super::normalizer::{clean_streaming_title, normalize_file_path, path_basename, path_without_extension};
 
 const ARTIST_TOKEN_CAP: usize = 2_000;
 
@@ -58,6 +58,7 @@ pub struct MigrationLibraryIndex {
     pub rows: Vec<IndexedSong>,
     by_id: HashMap<String, u32>,
     by_rel_path: HashMap<String, Vec<u32>>,
+    by_stem: HashMap<String, Vec<u32>>,
     by_basename: HashMap<String, Vec<u32>>,
     by_isrc: HashMap<String, Vec<u32>>,
     by_mbz_id: HashMap<String, Vec<u32>>,
@@ -171,6 +172,10 @@ impl MigrationLibraryIndex {
                     .entry(row.rel_path_norm.clone())
                     .or_default()
                     .push(slot);
+                let stem = path_without_extension(&row.rel_path_norm);
+                if !stem.is_empty() {
+                    idx.by_stem.entry(stem.to_string()).or_default().push(slot);
+                }
                 let base = path_basename(&row.rel_path_norm);
                 if !base.is_empty() {
                     idx.by_basename.entry(base.to_string()).or_default().push(slot);
@@ -419,6 +424,32 @@ impl MigrationLibraryIndex {
                 && let Some(slots) = self.by_rel_path.get(stripped)
             {
                 return best_slot(&self.rows, slots, duration_secs);
+            }
+        }
+        let norm_stem = path_without_extension(&norm);
+        if !norm_stem.is_empty()
+            && let Some(slots) = self.by_stem.get(norm_stem)
+        {
+            return best_slot(&self.rows, slots, duration_secs);
+        }
+        if let Some(pfx) = learned_prefix
+            && let Some(stripped) = norm.strip_prefix(pfx)
+        {
+            let stem = path_without_extension(stripped);
+            if !stem.is_empty()
+                && let Some(slots) = self.by_stem.get(stem)
+            {
+                return best_slot(&self.rows, slots, duration_secs);
+            }
+        }
+        for root in norm_roots {
+            if let Some(stripped) = norm.strip_prefix(root.as_str()) {
+                let stem = path_without_extension(stripped);
+                if !stem.is_empty()
+                    && let Some(slots) = self.by_stem.get(stem)
+                {
+                    return best_slot(&self.rows, slots, duration_secs);
+                }
             }
         }
         let base = path_basename(&norm);
@@ -689,7 +720,7 @@ fn best_slot(rows: &[IndexedSong], slots: &[u32], want_dur: Option<i32>) -> Opti
     })
 }
 
-fn extract_isrcs_from_tags_json(raw: &str) -> Vec<String> {
+pub(crate) fn extract_isrcs_from_tags_json(raw: &str) -> Vec<String> {
     let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw) else {
         return Vec::new();
     };

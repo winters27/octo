@@ -28,9 +28,9 @@ pub use smart::{
 pub use store::{AnnColumn, AnnGroup, AnnValue, AnnotationVersion, PlaylistSummary, PlaylistVersion};
 pub use store::{
     BindExternalOutcome, BookmarkRecord, ExternalTrackRecord, HybridProgress, InternetRadioRecord, ItemType,
-    MigrationJobItemError, MigrationJobRecord, PendingFavoriteRecord, PlayQueueRecord, PlayerCapRecord,
-    PlaylistRecord, ShareRecord, USERDATA_DB, USERDATA_SCHEMA, UpdatePlaylistPatch, UserAnnotation,
-    UserDataStore, format_utc,
+    MigrationJobItemError, MigrationJobRecord, PendingFavoriteRecord, PendingSourceAliasRecord,
+    PlayQueueRecord, PlayerCapRecord, PlaylistRecord, RekeyOutcome, ShareRecord, USERDATA_DB,
+    USERDATA_SCHEMA, UpdatePlaylistPatch, UserAnnotation, UserDataStore, format_utc,
 };
 
 /// Leaves the album holds a removed person's release requests kept, as
@@ -599,6 +599,38 @@ impl UserDataService {
         self.store.list_unbound_external_tracks().await
     }
 
+    pub async fn upsert_pending_annotation(
+        &self,
+        username: &str,
+        ext_id: &str,
+        starred: bool,
+        rating: i32,
+        play_count: i64,
+        starred_utc: Option<&str>,
+        last_played_utc: Option<&str>,
+    ) -> Result<(), UserDataError> {
+        let fallback_ts;
+        let resolved_starred_utc = match starred_utc.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(ts) => Some(ts),
+            None if starred => {
+                fallback_ts = self.now_utc_str();
+                Some(fallback_ts.as_str())
+            }
+            None => None,
+        };
+        self.store
+            .upsert_pending_annotation(
+                username,
+                ext_id,
+                starred,
+                rating,
+                play_count,
+                resolved_starred_utc,
+                last_played_utc,
+            )
+            .await
+    }
+
     pub async fn upsert_pending_favorite(
         &self,
         username: &str,
@@ -692,5 +724,26 @@ impl UserDataService {
         events: &[(String, String)],
     ) -> Result<usize, UserDataError> {
         self.store.insert_scrobble_history_dedup(username, events).await
+    }
+
+    pub async fn upsert_pending_source_aliases(
+        &self,
+        aliases: &[PendingSourceAliasRecord],
+    ) -> Result<usize, UserDataError> {
+        self.store.upsert_pending_source_aliases(aliases).await
+    }
+
+    pub async fn list_unbound_source_aliases(
+        &self,
+    ) -> Result<Vec<PendingSourceAliasRecord>, UserDataError> {
+        self.store.list_unbound_source_aliases().await
+    }
+
+    pub async fn rekey_migrated_entities(
+        &self,
+        bindings: &[(String, ItemType, String, String)],
+        bound_utc: &str,
+    ) -> Result<RekeyOutcome, UserDataError> {
+        self.store.rekey_migrated_entities(bindings, bound_utc).await
     }
 }

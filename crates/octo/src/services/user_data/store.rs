@@ -205,16 +205,44 @@ const MIGRATIONS: &[Migration] = &[
         to_version: 5,
         sql: super::wanted_store::WANTED_V5_SQL,
     },
+    Migration {
+        to_version: 6,
+        sql: "
+        ALTER TABLE external_track ADD COLUMN source_path TEXT;
+        ALTER TABLE external_track ADD COLUMN source_roots_json TEXT;
+        ALTER TABLE external_track ADD COLUMN path_prefix_from TEXT;
+        ALTER TABLE external_track ADD COLUMN path_prefix_to TEXT;
+        ALTER TABLE pending_favorite ADD COLUMN play_count INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE pending_favorite ADD COLUMN last_played_utc TEXT;
+        CREATE TABLE pending_source_alias (
+            source_kind TEXT NOT NULL,
+            item_type TEXT NOT NULL CHECK (item_type IN ('song', 'album', 'artist')),
+            source_id TEXT NOT NULL,
+            library_id INTEGER NOT NULL DEFAULT 1,
+            rel_path TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL DEFAULT '',
+            artist TEXT NOT NULL DEFAULT '',
+            album TEXT NOT NULL DEFAULT '',
+            duration_secs INTEGER,
+            bound_id TEXT,
+            bound_utc TEXT,
+            created_utc TEXT NOT NULL,
+            PRIMARY KEY (source_kind, item_type, source_id)
+        );
+        CREATE INDEX idx_pending_source_alias_unbound ON pending_source_alias(item_type) WHERE bound_id IS NULL;
+    ",
+    },
 ];
 
 pub const USERDATA_SCHEMA: Schema = Schema {
-    version: 5,
+    version: 6,
     min_reader_version: 1,
     migrations: MIGRATIONS,
 };
 
 /// Entity type for rows in the `annotation` table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ItemType {
     Song,
     Album,
@@ -227,6 +255,15 @@ impl ItemType {
             ItemType::Song => "song",
             ItemType::Album => "album",
             ItemType::Artist => "artist",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "song" => Some(ItemType::Song),
+            "album" => Some(ItemType::Album),
+            "artist" => Some(ItemType::Artist),
+            _ => None,
         }
     }
 }
@@ -2741,14 +2778,32 @@ impl UserDataStore {
                     "INSERT INTO external_track (
                          ext_id, track_key, title, artist, album, duration_secs,
                          isrc, spotify_uri, youtube_video_id, source_kind,
-                         bound_song_id, bound_utc, created_utc
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                         bound_song_id, bound_utc, created_utc,
+                         source_path, source_roots_json, path_prefix_from, path_prefix_to
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
                      ON CONFLICT(ext_id) DO UPDATE SET
                          youtube_video_id = COALESCE(external_track.youtube_video_id, excluded.youtube_video_id),
                          isrc = COALESCE(external_track.isrc, excluded.isrc),
                          spotify_uri = COALESCE(external_track.spotify_uri, excluded.spotify_uri),
                          bound_song_id = COALESCE(external_track.bound_song_id, excluded.bound_song_id),
-                         bound_utc = COALESCE(external_track.bound_utc, excluded.bound_utc)",
+                         bound_utc = COALESCE(external_track.bound_utc, excluded.bound_utc),
+                         source_path = CASE
+                             WHEN external_track.bound_song_id IS NULL THEN COALESCE(excluded.source_path, external_track.source_path)
+                             ELSE COALESCE(external_track.source_path, excluded.source_path)
+                         END,
+                         source_roots_json = CASE
+                             WHEN external_track.bound_song_id IS NULL THEN COALESCE(excluded.source_roots_json, external_track.source_roots_json)
+                             ELSE COALESCE(external_track.source_roots_json, excluded.source_roots_json)
+                         END,
+                         path_prefix_from = CASE
+                             WHEN external_track.bound_song_id IS NULL THEN COALESCE(excluded.path_prefix_from, external_track.path_prefix_from)
+                             ELSE COALESCE(external_track.path_prefix_from, excluded.path_prefix_from)
+                         END,
+                         path_prefix_to = CASE
+                             WHEN external_track.bound_song_id IS NULL AND excluded.path_prefix_from IS NOT NULL THEN excluded.path_prefix_to
+                             WHEN external_track.bound_song_id IS NULL THEN external_track.path_prefix_to
+                             ELSE COALESCE(external_track.path_prefix_to, excluded.path_prefix_to)
+                         END",
                 )?;
                 let mut count = 0usize;
                 for tr in &batch {
@@ -2766,6 +2821,10 @@ impl UserDataStore {
                         tr.bound_song_id,
                         tr.bound_utc,
                         tr.created_utc,
+                        tr.source_path,
+                        tr.source_roots_json,
+                        tr.path_prefix_from,
+                        tr.path_prefix_to,
                     ])?;
                     count += 1;
                 }
@@ -2798,7 +2857,8 @@ impl UserDataStore {
                     let sql = format!(
                         "SELECT ext_id, track_key, title, artist, album, duration_secs,
                                 isrc, spotify_uri, youtube_video_id, source_kind,
-                                bound_song_id, bound_utc, created_utc
+                                bound_song_id, bound_utc, created_utc,
+                                source_path, source_roots_json, path_prefix_from, path_prefix_to
                          FROM external_track WHERE ext_id IN ({placeholders})"
                     );
                     let mut stmt = conn.prepare(&sql)?;
@@ -2829,7 +2889,8 @@ impl UserDataStore {
                 conn.query_row(
                     "SELECT ext_id, track_key, title, artist, album, duration_secs,
                             isrc, spotify_uri, youtube_video_id, source_kind,
-                            bound_song_id, bound_utc, created_utc
+                            bound_song_id, bound_utc, created_utc,
+                            source_path, source_roots_json, path_prefix_from, path_prefix_to
                      FROM external_track WHERE ext_id = ?1",
                     [&ext_id],
                     read_external_track_row,
@@ -2850,7 +2911,8 @@ impl UserDataStore {
                 let mut stmt = conn.prepare(
                     "SELECT ext_id, track_key, title, artist, album, duration_secs,
                             isrc, spotify_uri, youtube_video_id, source_kind,
-                            bound_song_id, bound_utc, created_utc
+                            bound_song_id, bound_utc, created_utc,
+                            source_path, source_roots_json, path_prefix_from, path_prefix_to
                      FROM external_track
                      WHERE bound_song_id IS NULL
                      ORDER BY created_utc ASC",
@@ -2864,27 +2926,62 @@ impl UserDataStore {
         Ok(rows)
     }
 
-    pub async fn upsert_pending_favorite(
+    pub async fn upsert_pending_annotation(
         &self,
         username: &str,
         ext_id: &str,
+        starred: bool,
         rating: i32,
-        starred_utc: &str,
+        play_count: i64,
+        starred_utc: Option<&str>,
+        last_played_utc: Option<&str>,
     ) -> Result<(), UserDataError> {
+        let rating = rating.clamp(0, 5);
+        let play_count = play_count.max(0);
+        let last_played = last_played_utc
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if !starred && rating == 0 && play_count == 0 && last_played.is_none() {
+            return Ok(());
+        }
         let store = self.ensure_open().await?;
         let username = username.trim().to_string();
         let ext_id = ext_id.trim().to_string();
-        let rating = rating.clamp(0, 5);
-        let ts = starred_utc.to_string();
+        let starred_flag: i64 = if starred { 1 } else { 0 };
+        let starred_ts = if starred {
+            starred_utc.map(str::trim).unwrap_or("").to_string()
+        } else {
+            String::new()
+        };
         store
             .write(move |tx| {
                 tx.execute(
-                    "INSERT INTO pending_favorite (username, ext_id, starred, rating, starred_utc)
-                     VALUES (?1, ?2, 1, ?3, ?4)
+                    "INSERT INTO pending_favorite (
+                         username, ext_id, starred, rating, starred_utc, play_count, last_played_utc
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                      ON CONFLICT(username, ext_id) DO UPDATE SET
-                         starred = 1,
-                         rating = CASE WHEN pending_favorite.rating > 0 THEN pending_favorite.rating ELSE excluded.rating END",
-                    params![username, ext_id, rating, ts],
+                         starred = MAX(pending_favorite.starred, excluded.starred),
+                         rating = CASE
+                             WHEN pending_favorite.rating > 0 THEN pending_favorite.rating
+                             ELSE excluded.rating
+                         END,
+                         play_count = MAX(pending_favorite.play_count, excluded.play_count),
+                         starred_utc = COALESCE(NULLIF(pending_favorite.starred_utc, ''), excluded.starred_utc),
+                         last_played_utc = COALESCE(
+                             MAX(pending_favorite.last_played_utc, excluded.last_played_utc),
+                             pending_favorite.last_played_utc,
+                             excluded.last_played_utc
+                         )",
+                    params![
+                        username,
+                        ext_id,
+                        starred_flag,
+                        rating,
+                        starred_ts,
+                        play_count,
+                        last_played,
+                    ],
                 )?;
                 Ok(())
             })
@@ -2892,8 +2989,19 @@ impl UserDataStore {
         Ok(())
     }
 
+    pub async fn upsert_pending_favorite(
+        &self,
+        username: &str,
+        ext_id: &str,
+        rating: i32,
+        starred_utc: &str,
+    ) -> Result<(), UserDataError> {
+        self.upsert_pending_annotation(username, ext_id, true, rating, 0, Some(starred_utc), None)
+            .await
+    }
+
     /// Clears `starred` on a pending favorite, deleting the row ONLY when it also has no rating
-    /// so star-independent 1-5 ratings survive unstarring until local acquisition lands.
+    /// or play count so ratings and play history survive unstarring until local acquisition lands.
     pub async fn unstar_pending_favorite(&self, username: &str, ext_id: &str) -> Result<bool, UserDataError> {
         if !self.exists_or_open() {
             return Ok(false);
@@ -2909,7 +3017,7 @@ impl UserDataStore {
                 )?;
                 tx.execute(
                     "DELETE FROM pending_favorite
-                     WHERE username = ?1 AND ext_id = ?2 AND starred = 0 AND rating = 0",
+                     WHERE username = ?1 AND ext_id = ?2 AND starred = 0 AND rating = 0 AND play_count = 0",
                     params![username, ext_id],
                 )?;
                 Ok(updated > 0)
@@ -2984,6 +3092,7 @@ impl UserDataStore {
                     "SELECT e.ext_id, e.track_key, e.title, e.artist, e.album, e.duration_secs,
                             e.isrc, e.spotify_uri, e.youtube_video_id, e.source_kind,
                             e.bound_song_id, e.bound_utc, e.created_utc,
+                            e.source_path, e.source_roots_json, e.path_prefix_from, e.path_prefix_to,
                             p.rating, p.starred_utc
                      FROM pending_favorite p
                      JOIN external_track e ON e.ext_id = p.ext_id
@@ -2994,8 +3103,8 @@ impl UserDataStore {
                     .query_map([&username], |r| {
                         Ok(PendingFavoriteRecord {
                             track: read_external_track_row(r)?,
-                            rating: r.get(13)?,
-                            starred_utc: r.get(14)?,
+                            rating: r.get(17)?,
+                            starred_utc: r.get(18)?,
                         })
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -3147,7 +3256,7 @@ impl UserDataStore {
                         tx.execute(&upgrade_sql, rusqlite::params_from_iter(up_params))?;
 
                     let pend_sql = format!(
-                        "SELECT username, starred, rating, starred_utc
+                        "SELECT username, starred, rating, starred_utc, play_count, last_played_utc
                          FROM pending_favorite
                          WHERE ext_id = ?1 AND username IN ({ph_from_2})"
                     );
@@ -3156,7 +3265,7 @@ impl UserDataStore {
                     for u in users {
                         pend_params.push(u);
                     }
-                    let pending_rows: Vec<(String, bool, i32, String)> = {
+                    let pending_rows: Vec<(String, bool, i32, String, i64, Option<String>)> = {
                         let mut stmt = tx.prepare(&pend_sql)?;
                         let mapped = stmt.query_map(rusqlite::params_from_iter(pend_params), |r| {
                             Ok((
@@ -3164,25 +3273,22 @@ impl UserDataStore {
                                 r.get::<_, i64>(1)? != 0,
                                 r.get::<_, i32>(2)?,
                                 r.get::<_, String>(3)?,
+                                r.get::<_, i64>(4)?,
+                                r.get::<_, Option<String>>(5)?,
                             ))
                         })?;
                         mapped.collect::<rusqlite::Result<Vec<_>>>()?
                     };
-                    for (user, starred, rating, starred_utc) in &pending_rows {
-                        tx.execute(
-                            "INSERT INTO annotation (username, item_type, item_id, starred, starred_utc, rating, play_count)
-                             VALUES (?1, 'song', ?2, ?3, ?4, ?5, 0)
-                             ON CONFLICT(username, item_type, item_id) DO UPDATE SET
-                                 starred = MAX(annotation.starred, excluded.starred),
-                                 starred_utc = COALESCE(annotation.starred_utc, excluded.starred_utc),
-                                 rating = CASE WHEN annotation.rating > 0 THEN annotation.rating ELSE excluded.rating END",
-                            params![
-                                user,
-                                song_id,
-                                if *starred { 1i64 } else { 0i64 },
-                                if *starred { Some(starred_utc.as_str()) } else { None },
-                                rating,
-                            ],
+                    for (user, starred, rating, starred_utc, play_count, last_played_utc) in &pending_rows {
+                        promote_pending_annotation(
+                            tx,
+                            user,
+                            &song_id,
+                            *starred,
+                            *rating,
+                            starred_utc,
+                            *play_count,
+                            last_played_utc.as_deref(),
                         )?;
                         favorites_promoted += 1;
                     }
@@ -3251,9 +3357,10 @@ impl UserDataStore {
                     "UPDATE playlist_track SET song_id = ?1 WHERE song_id = ?2",
                     params![song_id, ext_id],
                 )?;
-                let pending_rows: Vec<(String, bool, i32, String)> = {
+                let pending_rows: Vec<(String, bool, i32, String, i64, Option<String>)> = {
                     let mut stmt = tx.prepare(
-                        "SELECT username, starred, rating, starred_utc FROM pending_favorite WHERE ext_id = ?1",
+                        "SELECT username, starred, rating, starred_utc, play_count, last_played_utc
+                         FROM pending_favorite WHERE ext_id = ?1",
                     )?;
                     let mapped = stmt.query_map([&ext_id], |r| {
                         Ok((
@@ -3261,25 +3368,22 @@ impl UserDataStore {
                             r.get::<_, i64>(1)? != 0,
                             r.get::<_, i32>(2)?,
                             r.get::<_, String>(3)?,
+                            r.get::<_, i64>(4)?,
+                            r.get::<_, Option<String>>(5)?,
                         ))
                     })?;
                     mapped.collect::<rusqlite::Result<Vec<_>>>()?
                 };
-                for (user, starred, rating, starred_utc) in pending_rows {
-                    tx.execute(
-                        "INSERT INTO annotation (username, item_type, item_id, starred, starred_utc, rating, play_count)
-                         VALUES (?1, 'song', ?2, ?3, ?4, ?5, 0)
-                         ON CONFLICT(username, item_type, item_id) DO UPDATE SET
-                             starred = MAX(annotation.starred, excluded.starred),
-                             starred_utc = COALESCE(annotation.starred_utc, excluded.starred_utc),
-                             rating = CASE WHEN annotation.rating > 0 THEN annotation.rating ELSE excluded.rating END",
-                        params![
-                            user,
-                            song_id,
-                            if starred { 1i64 } else { 0i64 },
-                            if starred { Some(starred_utc.as_str()) } else { None },
-                            rating,
-                        ],
+                for (user, starred, rating, starred_utc, play_count, last_played_utc) in pending_rows {
+                    promote_pending_annotation(
+                        tx,
+                        &user,
+                        &song_id,
+                        starred,
+                        rating,
+                        &starred_utc,
+                        play_count,
+                        last_played_utc.as_deref(),
                     )?;
                     favorites_promoted += 1;
                 }
@@ -3323,7 +3427,7 @@ impl UserDataStore {
                 let pending_favorites: i64 = conn.query_row(
                     "SELECT COUNT(*) FROM pending_favorite p
                      JOIN external_track e ON e.ext_id = p.ext_id
-                     WHERE e.bound_song_id IS NULL",
+                     WHERE e.bound_song_id IS NULL AND (p.starred != 0 OR p.rating > 0)",
                     [],
                     |r| r.get(0),
                 )?;
@@ -3482,6 +3586,424 @@ impl UserDataStore {
             .await?;
         Ok(inserted)
     }
+
+    pub async fn upsert_pending_source_aliases(
+        &self,
+        aliases: &[PendingSourceAliasRecord],
+    ) -> Result<usize, UserDataError> {
+        if aliases.is_empty() {
+            return Ok(0);
+        }
+        let store = self.ensure_open().await?;
+        let batch = aliases.to_vec();
+        let written = store
+            .write(move |tx| {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO pending_source_alias (
+                         source_kind, item_type, source_id, library_id, rel_path,
+                         title, artist, album, duration_secs, bound_id, bound_utc, created_utc
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                     ON CONFLICT(source_kind, item_type, source_id) DO UPDATE SET
+                         library_id = excluded.library_id,
+                         rel_path = excluded.rel_path,
+                         title = excluded.title,
+                         artist = excluded.artist,
+                         album = excluded.album,
+                         duration_secs = excluded.duration_secs
+                     WHERE pending_source_alias.bound_id IS NULL",
+                )?;
+                let mut count = 0usize;
+                for alias in &batch {
+                    count += stmt.execute(params![
+                        alias.source_kind,
+                        alias.item_type.as_str(),
+                        alias.source_id,
+                        alias.library_id,
+                        alias.rel_path,
+                        alias.title,
+                        alias.artist,
+                        alias.album,
+                        alias.duration_secs,
+                        alias.bound_id,
+                        alias.bound_utc,
+                        alias.created_utc,
+                    ])?;
+                }
+                Ok(count)
+            })
+            .await?;
+        Ok(written)
+    }
+
+    pub async fn list_unbound_source_aliases(
+        &self,
+    ) -> Result<Vec<PendingSourceAliasRecord>, UserDataError> {
+        if !self.exists_or_open() {
+            return Ok(Vec::new());
+        }
+        let store = self.ensure_open().await?;
+        let rows = store
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT source_kind, item_type, source_id, library_id, rel_path,
+                            title, artist, album, duration_secs, bound_id, bound_utc, created_utc
+                     FROM pending_source_alias
+                     WHERE bound_id IS NULL
+                     ORDER BY created_utc ASC, source_kind ASC, item_type ASC, source_id ASC",
+                )?;
+                let list = stmt
+                    .query_map([], read_pending_source_alias_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(list)
+            })
+            .await?;
+        Ok(rows)
+    }
+
+    pub async fn rekey_migrated_entities(
+        &self,
+        bindings: &[(String, ItemType, String, String)],
+        bound_utc: &str,
+    ) -> Result<RekeyOutcome, UserDataError> {
+        if bindings.is_empty() || !self.exists_or_open() {
+            return Ok(RekeyOutcome::default());
+        }
+        let _changed = self.after_everyone(true);
+        let store = self.ensure_open().await?;
+        let batch = bindings.to_vec();
+        let now = bound_utc.to_string();
+        let outcome = store
+            .write(move |tx| {
+                let mut out = RekeyOutcome::default();
+                let plan = resolve_rekey_plan(&batch);
+                let mut mark_stmt = tx.prepare_cached(
+                    "UPDATE pending_source_alias
+                     SET bound_id = ?1, bound_utc = ?2
+                     WHERE source_kind = ?3 AND item_type = ?4 AND source_id = ?5
+                       AND bound_id IS NULL",
+                )?;
+
+                for (source_kind, item_type, old_id, new_id) in &batch {
+                    let target_id = if let Some(resolved) = plan
+                        .resolved_by_type
+                        .get(item_type)
+                        .and_then(|m| m.get(old_id))
+                    {
+                        Some(resolved.as_str())
+                    } else if plan
+                        .directed_by_type
+                        .get(item_type)
+                        .is_some_and(|m| m.contains_key(old_id))
+                    {
+                        None
+                    } else if old_id == new_id {
+                        Some(new_id.as_str())
+                    } else {
+                        None
+                    };
+                    if let Some(final_new_id) = target_id {
+                        out.aliases_marked += mark_stmt.execute(params![
+                            final_new_id,
+                            now,
+                            source_kind,
+                            item_type.as_str(),
+                            old_id,
+                        ])?;
+                    }
+                }
+                drop(mark_stmt);
+
+                for (item_type, old_id, new_id) in &plan.dedup_rekeys {
+                    let kind_str = item_type.as_str();
+                    let old_anns: Vec<(String, i64, Option<String>, i32, i64, Option<String>)> = {
+                        let mut stmt = tx.prepare_cached(
+                            "SELECT username, starred, starred_utc, rating, play_count, last_played_utc
+                             FROM annotation
+                             WHERE item_type = ?1 AND item_id = ?2",
+                        )?;
+                        let mapped = stmt.query_map(params![kind_str, old_id], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                        })?;
+                        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+                    };
+
+                    for (user, o_star, o_star_utc, o_rating, o_plays, o_played) in old_anns {
+                        let o_star_utc = o_star_utc.filter(|s| !s.trim().is_empty());
+                        let o_played = o_played.filter(|s| !s.trim().is_empty());
+                        let existing: Option<(i64, Option<String>, i32, i64, Option<String>)> = tx
+                            .query_row(
+                                "SELECT starred, starred_utc, rating, play_count, last_played_utc
+                                 FROM annotation
+                                 WHERE username = ?1 AND item_type = ?2 AND item_id = ?3",
+                                params![&user, kind_str, new_id],
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                            )
+                            .optional()?;
+
+                        match existing {
+                            Some((n_star, n_star_utc, n_rating, n_plays, n_played)) => {
+                                let n_star_utc = n_star_utc.filter(|s| !s.trim().is_empty());
+                                let n_played = n_played.filter(|s| !s.trim().is_empty());
+                                let starred = if o_star != 0 || n_star != 0 { 1i64 } else { 0i64 };
+                                let starred_utc = if starred != 0 {
+                                    min_opt_ts(o_star_utc, n_star_utc)
+                                } else {
+                                    None
+                                };
+                                let rating = o_rating.max(n_rating);
+                                let play_count = n_plays.max(o_plays);
+                                let last_played_utc = max_opt_ts(o_played, n_played);
+                                tx.execute(
+                                    "UPDATE annotation
+                                     SET starred = ?1, starred_utc = ?2, rating = ?3,
+                                         play_count = ?4, last_played_utc = ?5
+                                     WHERE username = ?6 AND item_type = ?7 AND item_id = ?8",
+                                    params![
+                                        starred,
+                                        starred_utc,
+                                        rating,
+                                        play_count,
+                                        last_played_utc,
+                                        &user,
+                                        kind_str,
+                                        new_id,
+                                    ],
+                                )?;
+                            }
+                            None => {
+                                tx.execute(
+                                    "INSERT INTO annotation (
+                                         username, item_type, item_id, starred, starred_utc,
+                                         rating, play_count, last_played_utc
+                                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                                    params![
+                                        &user,
+                                        kind_str,
+                                        new_id,
+                                        o_star,
+                                        o_star_utc,
+                                        o_rating,
+                                        o_plays,
+                                        o_played,
+                                    ],
+                                )?;
+                            }
+                        }
+                        tx.execute(
+                            "DELETE FROM annotation
+                             WHERE username = ?1 AND item_type = ?2 AND item_id = ?3",
+                            params![&user, kind_str, old_id],
+                        )?;
+                        out.annotations_rekeyed += 1;
+                    }
+
+                    if *item_type == ItemType::Song {
+                        tx.execute(
+                            "UPDATE playlist
+                             SET updated_utc = ?1
+                             WHERE id IN (SELECT DISTINCT playlist_id FROM playlist_track WHERE song_id = ?2)",
+                            params![&now, old_id],
+                        )?;
+                        let deduped = tx.execute(
+                            "DELETE FROM playlist_track
+                             WHERE song_id = ?1
+                               AND playlist_id IN (SELECT playlist_id FROM playlist_track WHERE song_id = ?2)",
+                            params![old_id, new_id],
+                        )?;
+                        let updated_pl = tx.execute(
+                            "UPDATE playlist_track SET song_id = ?1 WHERE song_id = ?2",
+                            params![new_id, old_id],
+                        )?;
+                        out.playlist_entries_rekeyed += deduped + updated_pl;
+
+                        tx.execute(
+                            "INSERT OR IGNORE INTO bookmark (
+                                 username, song_id, position_ms, comment, created_utc, updated_utc
+                             )
+                             SELECT username, ?1, position_ms, comment, created_utc, updated_utc
+                             FROM bookmark
+                             WHERE song_id = ?2",
+                            params![new_id, old_id],
+                        )?;
+                        let moved_bm = tx.execute("DELETE FROM bookmark WHERE song_id = ?1", [old_id])?;
+                        out.bookmarks_rekeyed += moved_bm;
+
+                        let moved_scrobbles = tx.execute(
+                            "UPDATE scrobble_history SET song_id = ?1 WHERE song_id = ?2",
+                            params![new_id, old_id],
+                        )?;
+                        out.scrobbles_rekeyed += moved_scrobbles;
+                    }
+                }
+
+                if !plan.song_rekey_map.is_empty() {
+                    let queues: Vec<(String, Option<String>, String)> = {
+                        let mut stmt =
+                            tx.prepare("SELECT username, current_id, song_ids_json FROM play_queue")?;
+                        let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+                    };
+                    for (username, current_id, song_ids_json) in queues {
+                        let mut changed = false;
+                        let new_current = match current_id {
+                            Some(cid) => match plan.song_rekey_map.get(&cid) {
+                                Some(mapped) => {
+                                    changed = true;
+                                    Some(mapped.clone())
+                                }
+                                None => Some(cid),
+                            },
+                            None => None,
+                        };
+                        let mut song_ids: Vec<String> =
+                            serde_json::from_str(&song_ids_json).unwrap_or_default();
+                        for sid in &mut song_ids {
+                            if let Some(mapped) = plan.song_rekey_map.get(sid.as_str()) {
+                                *sid = mapped.clone();
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            let rewritten_json =
+                                serde_json::to_string(&song_ids).unwrap_or_else(|_| "[]".to_string());
+                            tx.execute(
+                                "UPDATE play_queue
+                                 SET current_id = ?1, song_ids_json = ?2
+                                 WHERE username = ?3",
+                                params![new_current, rewritten_json, username],
+                            )?;
+                            out.play_queues_rekeyed += 1;
+                        }
+                    }
+                }
+
+                if !plan.any_rekey_map.is_empty() {
+                    let shares: Vec<(String, String)> = {
+                        let mut stmt = tx.prepare("SELECT id, entry_ids_json FROM share")?;
+                        let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+                    };
+                    for (share_id, entry_ids_json) in shares {
+                        let entry_ids: Vec<String> =
+                            serde_json::from_str(&entry_ids_json).unwrap_or_default();
+                        let mut changed = false;
+                        let mut seen = HashSet::with_capacity(entry_ids.len());
+                        let mut rewritten = Vec::with_capacity(entry_ids.len());
+                        for eid in &entry_ids {
+                            let target = match plan.any_rekey_map.get(eid.as_str()) {
+                                Some(mapped) => {
+                                    changed = true;
+                                    mapped.as_str()
+                                }
+                                None => eid.as_str(),
+                            };
+                            if seen.insert(target) {
+                                rewritten.push(target.to_string());
+                            }
+                        }
+                        if changed {
+                            let rewritten_json =
+                                serde_json::to_string(&rewritten).unwrap_or_else(|_| "[]".to_string());
+                            tx.execute(
+                                "UPDATE share
+                                 SET entry_ids_json = ?1, updated_utc = ?2
+                                 WHERE id = ?3",
+                                params![rewritten_json, &now, share_id],
+                            )?;
+                            out.shares_rekeyed += 1;
+                        }
+                    }
+                }
+
+                Ok(out)
+            })
+            .await?;
+        Ok(outcome)
+    }
+}
+
+struct ResolvedRekeyPlan {
+    directed_by_type: HashMap<ItemType, HashMap<String, String>>,
+    resolved_by_type: HashMap<ItemType, HashMap<String, String>>,
+    dedup_rekeys: Vec<(ItemType, String, String)>,
+    song_rekey_map: HashMap<String, String>,
+    any_rekey_map: HashMap<String, String>,
+}
+
+fn resolve_rekey_plan(batch: &[(String, ItemType, String, String)]) -> ResolvedRekeyPlan {
+    let mut directed_by_type: HashMap<ItemType, HashMap<String, String>> = HashMap::new();
+    let mut order_by_type: HashMap<ItemType, Vec<String>> = HashMap::new();
+
+    for (_, item_type, old_id, new_id) in batch {
+        if old_id != new_id {
+            let directed = directed_by_type.entry(*item_type).or_default();
+            if !directed.contains_key(old_id) {
+                directed.insert(old_id.clone(), new_id.clone());
+                order_by_type
+                    .entry(*item_type)
+                    .or_default()
+                    .push(old_id.clone());
+            }
+        }
+    }
+
+    let mut resolved_by_type: HashMap<ItemType, HashMap<String, String>> = HashMap::new();
+    let mut dedup_rekeys: Vec<(ItemType, String, String)> = Vec::new();
+    let mut song_rekey_map: HashMap<String, String> = HashMap::new();
+    let mut any_rekey_map: HashMap<String, String> = HashMap::new();
+    let mut ambiguous_share_ids: HashSet<String> = HashSet::new();
+
+    for item_type in [ItemType::Song, ItemType::Album, ItemType::Artist] {
+        let Some(directed) = directed_by_type.get(&item_type) else {
+            continue;
+        };
+        let Some(ordered_starts) = order_by_type.get(&item_type) else {
+            continue;
+        };
+        let mut resolved_map: HashMap<String, String> = HashMap::new();
+        for start in ordered_starts {
+            let mut visited: HashSet<&str> = HashSet::new();
+            visited.insert(start.as_str());
+            let mut cur = start.as_str();
+            let mut has_cycle = false;
+            while let Some(next) = directed.get(cur) {
+                if !visited.insert(next.as_str()) {
+                    has_cycle = true;
+                    break;
+                }
+                cur = next.as_str();
+            }
+            if !has_cycle && cur != start.as_str() {
+                let final_new = cur.to_string();
+                resolved_map.insert(start.clone(), final_new.clone());
+                dedup_rekeys.push((item_type, start.clone(), final_new.clone()));
+                if item_type == ItemType::Song {
+                    song_rekey_map.insert(start.clone(), final_new.clone());
+                }
+                if !ambiguous_share_ids.contains(start) {
+                    if let Some(existing) = any_rekey_map.get(start) {
+                        if existing != &final_new {
+                            any_rekey_map.remove(start);
+                            ambiguous_share_ids.insert(start.clone());
+                        }
+                    } else {
+                        any_rekey_map.insert(start.clone(), final_new);
+                    }
+                }
+            }
+        }
+        if !resolved_map.is_empty() {
+            resolved_by_type.insert(item_type, resolved_map);
+        }
+    }
+
+    ResolvedRekeyPlan {
+        directed_by_type,
+        resolved_by_type,
+        dedup_rekeys,
+        song_rekey_map,
+        any_rekey_map,
+    }
 }
 
 /// Durable metadata for an imported/streaming track awaiting local acquisition.
@@ -3501,6 +4023,39 @@ pub struct ExternalTrackRecord {
     pub bound_song_id: Option<String>,
     pub bound_utc: Option<String>,
     pub created_utc: String,
+    pub source_path: Option<String>,
+    pub source_roots_json: Option<String>,
+    pub path_prefix_from: Option<String>,
+    pub path_prefix_to: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingSourceAliasRecord {
+    pub source_kind: String,
+    pub item_type: ItemType,
+    pub source_id: String,
+    pub library_id: i64,
+    pub rel_path: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration_secs: Option<i32>,
+    pub bound_id: Option<String>,
+    pub bound_utc: Option<String>,
+    pub created_utc: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RekeyOutcome {
+    pub annotations_rekeyed: usize,
+    pub playlist_entries_rekeyed: usize,
+    pub bookmarks_rekeyed: usize,
+    pub play_queues_rekeyed: usize,
+    pub shares_rekeyed: usize,
+    pub scrobbles_rekeyed: usize,
+    pub aliases_marked: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3569,7 +4124,79 @@ fn read_external_track_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<External
         bound_song_id: row.get(10)?,
         bound_utc: row.get(11)?,
         created_utc: row.get(12)?,
+        source_path: row.get(13)?,
+        source_roots_json: row.get(14)?,
+        path_prefix_from: row.get(15)?,
+        path_prefix_to: row.get(16)?,
     })
+}
+
+fn read_pending_source_alias_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<PendingSourceAliasRecord> {
+    let raw_type: String = row.get(1)?;
+    let item_type = ItemType::parse(&raw_type).unwrap_or(ItemType::Song);
+    Ok(PendingSourceAliasRecord {
+        source_kind: row.get(0)?,
+        item_type,
+        source_id: row.get(2)?,
+        library_id: row.get(3)?,
+        rel_path: row.get(4)?,
+        title: row.get(5)?,
+        artist: row.get(6)?,
+        album: row.get(7)?,
+        duration_secs: row.get(8)?,
+        bound_id: row.get(9)?,
+        bound_utc: row.get(10)?,
+        created_utc: row.get(11)?,
+    })
+}
+
+fn promote_pending_annotation(
+    tx: &Connection,
+    user: &str,
+    song_id: &str,
+    starred: bool,
+    rating: i32,
+    starred_utc: &str,
+    play_count: i64,
+    last_played_utc: Option<&str>,
+) -> rusqlite::Result<()> {
+    let starred_ts = if starred && !starred_utc.trim().is_empty() {
+        Some(starred_utc)
+    } else {
+        None
+    };
+    let last_played = last_played_utc.map(str::trim).filter(|s| !s.is_empty());
+    tx.execute(
+        "INSERT INTO annotation (
+             username, item_type, item_id, starred, starred_utc, rating, play_count, last_played_utc
+         ) VALUES (?1, 'song', ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(username, item_type, item_id) DO UPDATE SET
+             starred = MAX(annotation.starred, excluded.starred),
+             starred_utc = CASE
+                 WHEN MAX(annotation.starred, excluded.starred) != 0
+                 THEN COALESCE(annotation.starred_utc, excluded.starred_utc)
+                 ELSE annotation.starred_utc
+             END,
+             rating = CASE WHEN annotation.rating > 0 THEN annotation.rating ELSE excluded.rating END,
+             play_count = MAX(annotation.play_count, excluded.play_count),
+             last_played_utc = COALESCE(
+                 MAX(annotation.last_played_utc, excluded.last_played_utc),
+                 annotation.last_played_utc,
+                 excluded.last_played_utc
+             )",
+        params![
+            user,
+            song_id,
+            if starred { 1i64 } else { 0i64 },
+            starred_ts,
+            rating.clamp(0, 5),
+            play_count.max(0),
+            last_played,
+        ],
+    )?;
+    Ok(())
 }
 
 /// Formats a UTC timestamp in canonical RFC 3339 format (`YYYY-MM-DDTHH:MM:SSZ`).
@@ -3893,6 +4520,956 @@ mod retention_tests {
         assert_eq!(listed.len(), 50);
         assert_eq!(listed[0].job_id, "job-059");
         assert_eq!(listed[49].job_id, "job-010");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn external_track_v6_path_columns_and_pending_play_count_promote_cleanly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = UserDataStore::new(dir.path());
+
+        let track = ExternalTrackRecord {
+            ext_id: "ext-v6-1".to_string(),
+            track_key: "key-v6-1".to_string(),
+            title: "Everything In Its Right Place".to_string(),
+            artist: "Radiohead".to_string(),
+            album: "Kid A".to_string(),
+            duration_secs: Some(251),
+            isrc: None,
+            spotify_uri: None,
+            youtube_video_id: None,
+            source_kind: "plex".to_string(),
+            bound_song_id: None,
+            bound_utc: None,
+            created_utc: "2026-12-10T00:00:00Z".to_string(),
+            source_path: Some("/data/music/Radiohead/Kid A/01.flac".to_string()),
+            source_roots_json: Some(r#"["/data/music"]"#.to_string()),
+            path_prefix_from: Some("/data/music".to_string()),
+            path_prefix_to: Some(String::new()),
+        };
+        store
+            .upsert_external_tracks(std::slice::from_ref(&track))
+            .await
+            .expect("upsert");
+
+        let update_with_nones = ExternalTrackRecord {
+            source_path: None,
+            source_roots_json: None,
+            path_prefix_from: None,
+            path_prefix_to: None,
+            ..track
+        };
+        store
+            .upsert_external_tracks(&[update_with_nones])
+            .await
+            .expect("conflict preserves path fields");
+        let fetched = store
+            .get_external_track("ext-v6-1")
+            .await
+            .expect("get")
+            .expect("exists");
+        assert_eq!(
+            fetched.source_path.as_deref(),
+            Some("/data/music/Radiohead/Kid A/01.flac")
+        );
+        assert_eq!(fetched.source_roots_json.as_deref(), Some(r#"["/data/music"]"#));
+        assert_eq!(fetched.path_prefix_from.as_deref(), Some("/data/music"));
+        assert_eq!(fetched.path_prefix_to.as_deref(), Some(""));
+
+        store
+            .upsert_pending_annotation(
+                "alice",
+                "ext-v6-1",
+                false,
+                0,
+                19,
+                None,
+                Some("2026-12-09T12:00:00Z"),
+            )
+            .await
+            .expect("play count only pending annotation");
+
+        assert!(
+            store
+                .list_pending_favorites("alice")
+                .await
+                .expect("list")
+                .is_empty(),
+            "play-count-only pending row must not appear in Favorites"
+        );
+        let progress = store.hybrid_progress().await.expect("progress");
+        assert_eq!(progress.pending_favorites, 0);
+
+        store
+            .upsert_pending_annotation(
+                "alice",
+                "ext-v6-1",
+                true,
+                4,
+                7,
+                Some("2026-12-08T00:00:00Z"),
+                Some("2026-12-10T06:00:00Z"),
+            )
+            .await
+            .expect("merge star and rating");
+        assert_eq!(store.list_pending_favorites("alice").await.unwrap().len(), 1);
+        assert_eq!(store.hybrid_progress().await.unwrap().pending_favorites, 1);
+
+        store
+            .unstar_pending_favorite("alice", "ext-v6-1")
+            .await
+            .expect("unstar");
+        assert!(store.list_pending_favorites("alice").await.unwrap().is_empty());
+
+        store
+            .set_pending_favorite_rating("alice", "ext-v6-1", 0, "2026-12-10T07:00:00Z")
+            .await
+            .expect("clear rating");
+        store
+            .unstar_pending_favorite("alice", "ext-v6-1")
+            .await
+            .expect("unstar again keeps play count");
+
+        let bound = store
+            .bind_external_track("ext-v6-1", "octo-song-1", "2026-12-10T08:00:00Z")
+            .await
+            .expect("bind");
+        assert!(bound.bound);
+        assert_eq!(bound.favorites_promoted, 1);
+
+        let ann = store
+            .get_annotation("alice", ItemType::Song, "octo-song-1")
+            .await
+            .expect("get ann")
+            .expect("promoted annotation");
+        assert!(!ann.starred);
+        assert_eq!(ann.rating, 0);
+        assert_eq!(ann.play_count, 19);
+        assert_eq!(ann.last_played_utc.as_deref(), Some("2026-12-10T06:00:00Z"));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn pending_source_aliases_and_atomic_rekey_merge_all_tables_idempotently() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = UserDataStore::new(dir.path());
+
+        let aliases = vec![
+            PendingSourceAliasRecord {
+                source_kind: "navidrome".to_string(),
+                item_type: ItemType::Song,
+                source_id: "nd-song-1".to_string(),
+                library_id: 1,
+                rel_path: "Radiohead/Kid A/01.flac".to_string(),
+                title: "Everything In Its Right Place".to_string(),
+                artist: "Radiohead".to_string(),
+                album: "Kid A".to_string(),
+                duration_secs: Some(251),
+                bound_id: None,
+                bound_utc: None,
+                created_utc: "2026-12-10T00:00:00Z".to_string(),
+            },
+            PendingSourceAliasRecord {
+                source_kind: "navidrome".to_string(),
+                item_type: ItemType::Song,
+                source_id: "same-song-id".to_string(),
+                library_id: 1,
+                rel_path: "Radiohead/Kid A/02.flac".to_string(),
+                title: "Kid A".to_string(),
+                artist: "Radiohead".to_string(),
+                album: "Kid A".to_string(),
+                duration_secs: Some(284),
+                bound_id: None,
+                bound_utc: None,
+                created_utc: "2026-12-10T00:00:00Z".to_string(),
+            },
+            PendingSourceAliasRecord {
+                source_kind: "navidrome".to_string(),
+                item_type: ItemType::Album,
+                source_id: "nd-album-1".to_string(),
+                library_id: 1,
+                rel_path: "Radiohead/Kid A".to_string(),
+                title: String::new(),
+                artist: "Radiohead".to_string(),
+                album: "Kid A".to_string(),
+                duration_secs: None,
+                bound_id: None,
+                bound_utc: None,
+                created_utc: "2026-12-10T00:00:00Z".to_string(),
+            },
+            PendingSourceAliasRecord {
+                source_kind: "navidrome".to_string(),
+                item_type: ItemType::Artist,
+                source_id: "nd-artist-1".to_string(),
+                library_id: 1,
+                rel_path: String::new(),
+                title: String::new(),
+                artist: "Radiohead".to_string(),
+                album: String::new(),
+                duration_secs: None,
+                bound_id: None,
+                bound_utc: None,
+                created_utc: "2026-12-10T00:00:00Z".to_string(),
+            },
+        ];
+        assert_eq!(store.upsert_pending_source_aliases(&aliases).await.unwrap(), 4);
+        assert_eq!(store.list_unbound_source_aliases().await.unwrap().len(), 4);
+
+        store
+            .upsert_annotations_batch(
+                "alice",
+                ItemType::Song,
+                &[
+                    UserAnnotation {
+                        item_id: "nd-song-1".to_string(),
+                        starred: true,
+                        starred_utc: Some("2026-11-01T00:00:00Z".to_string()),
+                        rating: 5,
+                        play_count: 14,
+                        last_played_utc: Some("2026-12-01T00:00:00Z".to_string()),
+                    },
+                    UserAnnotation {
+                        item_id: "octo-song-1".to_string(),
+                        starred: false,
+                        starred_utc: None,
+                        rating: 3,
+                        play_count: 8,
+                        last_played_utc: Some("2026-12-05T00:00:00Z".to_string()),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        store
+            .upsert_annotations_batch(
+                "alice",
+                ItemType::Album,
+                &[UserAnnotation {
+                    item_id: "nd-album-1".to_string(),
+                    starred: true,
+                    starred_utc: Some("2026-11-02T00:00:00Z".to_string()),
+                    rating: 4,
+                    play_count: 6,
+                    last_played_utc: None,
+                }],
+            )
+            .await
+            .unwrap();
+        store
+            .upsert_annotations_batch(
+                "alice",
+                ItemType::Artist,
+                &[UserAnnotation {
+                    item_id: "nd-artist-1".to_string(),
+                    starred: true,
+                    starred_utc: Some("2026-11-03T00:00:00Z".to_string()),
+                    rating: 5,
+                    play_count: 20,
+                    last_played_utc: None,
+                }],
+            )
+            .await
+            .unwrap();
+
+        let pl = store
+            .create_manual_playlist(
+                "alice",
+                "Mix",
+                "",
+                false,
+                vec![
+                    "nd-song-1".to_string(),
+                    "octo-song-1".to_string(),
+                    "other-song".to_string(),
+                ],
+                "2026-12-01T00:00:00Z",
+            )
+            .await
+            .unwrap();
+        let pl2 = store
+            .create_manual_playlist(
+                "bob",
+                "Bob Mix",
+                "",
+                false,
+                vec!["nd-song-1".to_string()],
+                "2026-12-01T00:00:00Z",
+            )
+            .await
+            .unwrap();
+
+        store
+            .upsert_bookmark("alice", "nd-song-1", 12_000, "Old", "2026-12-01T00:00:00Z")
+            .await
+            .unwrap();
+        store
+            .upsert_bookmark("alice", "octo-song-1", 45_000, "Existing", "2026-12-02T00:00:00Z")
+            .await
+            .unwrap();
+        store
+            .upsert_bookmark("bob", "nd-song-1", 9_000, "Bob", "2026-12-01T00:00:00Z")
+            .await
+            .unwrap();
+
+        store
+            .save_play_queue(PlayQueueRecord {
+                username: "alice".to_string(),
+                current_id: Some("nd-song-1".to_string()),
+                current_index: Some(0),
+                position_ms: 5_000,
+                changed_by: "Web".to_string(),
+                changed_utc: "2026-12-01T00:00:00Z".to_string(),
+                song_ids: vec!["nd-song-1".to_string(), "other-song".to_string()],
+            })
+            .await
+            .unwrap();
+
+        let share = store
+            .create_share(
+                "alice",
+                "Favorites",
+                vec![
+                    "nd-song-1".to_string(),
+                    "octo-song-1".to_string(),
+                    "nd-album-1".to_string(),
+                    "nd-artist-1".to_string(),
+                ],
+                None,
+                true,
+                "2026-12-01T00:00:00Z",
+            )
+            .await
+            .unwrap();
+
+        store
+            .insert_scrobble_history_dedup(
+                "alice",
+                &[("nd-song-1".to_string(), "2026-12-01T10:00:00Z".to_string())],
+            )
+            .await
+            .unwrap();
+
+        let ann_ver_before = store.annotation_version("alice");
+        let pl_ver_before = store.playlist_version();
+
+        let bindings = vec![
+            (
+                "navidrome".to_string(),
+                ItemType::Song,
+                "nd-song-1".to_string(),
+                "octo-song-1".to_string(),
+            ),
+            (
+                "navidrome".to_string(),
+                ItemType::Song,
+                "same-song-id".to_string(),
+                "same-song-id".to_string(),
+            ),
+            (
+                "navidrome".to_string(),
+                ItemType::Album,
+                "nd-album-1".to_string(),
+                "octo-album-1".to_string(),
+            ),
+            (
+                "navidrome".to_string(),
+                ItemType::Artist,
+                "nd-artist-1".to_string(),
+                "octo-artist-1".to_string(),
+            ),
+        ];
+
+        let out = store
+            .rekey_migrated_entities(&bindings, "2026-12-10T12:00:00Z")
+            .await
+            .expect("rekey");
+        assert_eq!(out.aliases_marked, 4);
+        assert_eq!(out.annotations_rekeyed, 3);
+        assert_eq!(out.playlist_entries_rekeyed, 2);
+        assert_eq!(out.bookmarks_rekeyed, 2);
+        assert_eq!(out.play_queues_rekeyed, 1);
+        assert_eq!(out.shares_rekeyed, 1);
+        assert_eq!(out.scrobbles_rekeyed, 1);
+
+        assert_ne!(store.annotation_version("alice"), ann_ver_before);
+        assert_ne!(store.playlist_version(), pl_ver_before);
+        assert!(store.list_unbound_source_aliases().await.unwrap().is_empty());
+
+        assert_eq!(
+            store.upsert_pending_source_aliases(&aliases).await.unwrap(),
+            0,
+            "re-upserting bound aliases must not erase bound_id"
+        );
+        assert!(store.list_unbound_source_aliases().await.unwrap().is_empty());
+
+        let song_ann = store
+            .get_annotation("alice", ItemType::Song, "octo-song-1")
+            .await
+            .unwrap()
+            .expect("merged song annotation");
+        assert!(song_ann.starred);
+        assert_eq!(song_ann.starred_utc.as_deref(), Some("2026-11-01T00:00:00Z"));
+        assert_eq!(song_ann.rating, 5);
+        assert_eq!(song_ann.play_count, 14);
+        assert_eq!(song_ann.last_played_utc.as_deref(), Some("2026-12-05T00:00:00Z"));
+        assert!(
+            store
+                .get_annotation("alice", ItemType::Song, "nd-song-1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_annotation("alice", ItemType::Album, "octo-album-1")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .get_annotation("alice", ItemType::Artist, "octo-artist-1")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let pl_after = store.get_playlist(&pl.id).await.unwrap().unwrap();
+        assert_eq!(pl_after.song_ids, vec!["octo-song-1", "other-song"]);
+        assert_eq!(pl_after.updated_utc, "2026-12-10T12:00:00Z");
+        let pl2_after = store.get_playlist(&pl2.id).await.unwrap().unwrap();
+        assert_eq!(pl2_after.song_ids, vec!["octo-song-1"]);
+
+        let alice_bms = store.list_bookmarks("alice").await.unwrap();
+        assert_eq!(alice_bms.len(), 1);
+        assert_eq!(alice_bms[0].song_id, "octo-song-1");
+        assert_eq!(alice_bms[0].position_ms, 45_000);
+        let bob_bms = store.list_bookmarks("bob").await.unwrap();
+        assert_eq!(bob_bms.len(), 1);
+        assert_eq!(bob_bms[0].song_id, "octo-song-1");
+        assert_eq!(bob_bms[0].position_ms, 9_000);
+
+        let pq = store.get_play_queue("alice").await.unwrap().unwrap();
+        assert_eq!(pq.current_id.as_deref(), Some("octo-song-1"));
+        assert_eq!(pq.song_ids, vec!["octo-song-1", "other-song"]);
+
+        let share_after = store.get_share(&share.id).await.unwrap().unwrap();
+        assert_eq!(
+            share_after.entry_ids,
+            vec!["octo-song-1", "octo-album-1", "octo-artist-1"]
+        );
+
+        let repeat = store
+            .rekey_migrated_entities(&bindings, "2026-12-10T13:00:00Z")
+            .await
+            .expect("repeat rekey");
+        assert_eq!(repeat, RekeyOutcome::default());
+        assert_eq!(
+            store
+                .get_annotation("alice", ItemType::Song, "octo-song-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .play_count,
+            14
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn rekey_migrated_entities_collapses_chains_drops_cycles_and_dedups_sources() {
+        async fn run_chain_case(order_reversed: bool) {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store = UserDataStore::new(dir.path());
+            let aliases = vec![
+                PendingSourceAliasRecord {
+                    source_kind: "navidrome".to_string(),
+                    item_type: ItemType::Song,
+                    source_id: "id-a".to_string(),
+                    library_id: 1,
+                    rel_path: "a.flac".to_string(),
+                    title: "A".to_string(),
+                    artist: "Art".to_string(),
+                    album: "Alb".to_string(),
+                    duration_secs: None,
+                    bound_id: None,
+                    bound_utc: None,
+                    created_utc: "2026-12-10T00:00:00Z".to_string(),
+                },
+                PendingSourceAliasRecord {
+                    source_kind: "navidrome".to_string(),
+                    item_type: ItemType::Song,
+                    source_id: "id-b".to_string(),
+                    library_id: 1,
+                    rel_path: "b.flac".to_string(),
+                    title: "B".to_string(),
+                    artist: "Art".to_string(),
+                    album: "Alb".to_string(),
+                    duration_secs: None,
+                    bound_id: None,
+                    bound_utc: None,
+                    created_utc: "2026-12-10T00:00:00Z".to_string(),
+                },
+            ];
+            store.upsert_pending_source_aliases(&aliases).await.unwrap();
+            store
+                .upsert_annotations_batch(
+                    "alice",
+                    ItemType::Song,
+                    &[
+                        UserAnnotation {
+                            item_id: "id-a".to_string(),
+                            starred: true,
+                            starred_utc: Some("2026-11-01T00:00:00Z".to_string()),
+                            rating: 5,
+                            play_count: 11,
+                            last_played_utc: Some("2026-12-01T00:00:00Z".to_string()),
+                        },
+                        UserAnnotation {
+                            item_id: "id-b".to_string(),
+                            starred: false,
+                            starred_utc: None,
+                            rating: 4,
+                            play_count: 27,
+                            last_played_utc: Some("2026-12-05T00:00:00Z".to_string()),
+                        },
+                    ],
+                )
+                .await
+                .unwrap();
+            let pl = store
+                .create_manual_playlist(
+                    "alice",
+                    "Chain Mix",
+                    "",
+                    false,
+                    vec!["id-a".to_string(), "id-b".to_string(), "id-keep".to_string()],
+                    "2026-12-01T00:00:00Z",
+                )
+                .await
+                .unwrap();
+            store
+                .upsert_bookmark("alice", "id-a", 12_000, "A", "2026-12-01T00:00:00Z")
+                .await
+                .unwrap();
+            store
+                .save_play_queue(PlayQueueRecord {
+                    username: "alice".to_string(),
+                    current_id: Some("id-a".to_string()),
+                    current_index: Some(0),
+                    position_ms: 1_000,
+                    changed_by: "Web".to_string(),
+                    changed_utc: "2026-12-01T00:00:00Z".to_string(),
+                    song_ids: vec!["id-a".to_string(), "id-b".to_string()],
+                })
+                .await
+                .unwrap();
+            let share = store
+                .create_share(
+                    "alice",
+                    "Chain Share",
+                    vec!["id-a".to_string(), "id-b".to_string()],
+                    None,
+                    true,
+                    "2026-12-01T00:00:00Z",
+                )
+                .await
+                .unwrap();
+            store
+                .insert_scrobble_history_dedup(
+                    "alice",
+                    &[
+                        ("id-a".to_string(), "2026-12-01T01:00:00Z".to_string()),
+                        ("id-b".to_string(), "2026-12-01T02:00:00Z".to_string()),
+                    ],
+                )
+                .await
+                .unwrap();
+
+            let bindings = if order_reversed {
+                vec![
+                    (
+                        "navidrome".to_string(),
+                        ItemType::Song,
+                        "id-b".to_string(),
+                        "id-c".to_string(),
+                    ),
+                    (
+                        "navidrome".to_string(),
+                        ItemType::Song,
+                        "id-a".to_string(),
+                        "id-b".to_string(),
+                    ),
+                ]
+            } else {
+                vec![
+                    (
+                        "navidrome".to_string(),
+                        ItemType::Song,
+                        "id-a".to_string(),
+                        "id-b".to_string(),
+                    ),
+                    (
+                        "navidrome".to_string(),
+                        ItemType::Song,
+                        "id-b".to_string(),
+                        "id-c".to_string(),
+                    ),
+                ]
+            };
+
+            let out = store
+                .rekey_migrated_entities(&bindings, "2026-12-10T12:00:00Z")
+                .await
+                .expect("chain rekey");
+            assert_eq!(out.aliases_marked, 2);
+            assert!(store.list_unbound_source_aliases().await.unwrap().is_empty());
+
+            let ann_c = store
+                .get_annotation("alice", ItemType::Song, "id-c")
+                .await
+                .unwrap()
+                .expect("collapsed annotation on id-c");
+            assert!(ann_c.starred);
+            assert_eq!(ann_c.rating, 5);
+            assert_eq!(ann_c.play_count, 27);
+            assert_eq!(ann_c.last_played_utc.as_deref(), Some("2026-12-05T00:00:00Z"));
+            assert!(
+                store
+                    .get_annotation("alice", ItemType::Song, "id-a")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                store
+                    .get_annotation("alice", ItemType::Song, "id-b")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+
+            let pl_after = store.get_playlist(&pl.id).await.unwrap().unwrap();
+            assert_eq!(pl_after.song_ids, vec!["id-c", "id-keep"]);
+            let bms = store.list_bookmarks("alice").await.unwrap();
+            assert_eq!(bms.len(), 1);
+            assert_eq!(bms[0].song_id, "id-c");
+            let pq = store.get_play_queue("alice").await.unwrap().unwrap();
+            assert_eq!(pq.current_id.as_deref(), Some("id-c"));
+            assert_eq!(pq.song_ids, vec!["id-c", "id-c"]);
+            let share_after = store.get_share(&share.id).await.unwrap().unwrap();
+            assert_eq!(share_after.entry_ids, vec!["id-c"]);
+            assert_eq!(out.scrobbles_rekeyed, 2);
+
+            store.close().await;
+        }
+
+        run_chain_case(false).await;
+        run_chain_case(true).await;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = UserDataStore::new(dir.path());
+        let aliases = vec![
+            PendingSourceAliasRecord {
+                source_kind: "navidrome".to_string(),
+                item_type: ItemType::Song,
+                source_id: "cyc-a".to_string(),
+                library_id: 1,
+                rel_path: "ca.flac".to_string(),
+                title: "CA".to_string(),
+                artist: "Art".to_string(),
+                album: "Alb".to_string(),
+                duration_secs: None,
+                bound_id: None,
+                bound_utc: None,
+                created_utc: "2026-12-10T00:00:00Z".to_string(),
+            },
+            PendingSourceAliasRecord {
+                source_kind: "navidrome".to_string(),
+                item_type: ItemType::Song,
+                source_id: "cyc-b".to_string(),
+                library_id: 1,
+                rel_path: "cb.flac".to_string(),
+                title: "CB".to_string(),
+                artist: "Art".to_string(),
+                album: "Alb".to_string(),
+                duration_secs: None,
+                bound_id: None,
+                bound_utc: None,
+                created_utc: "2026-12-10T00:00:00Z".to_string(),
+            },
+            PendingSourceAliasRecord {
+                source_kind: "navidrome".to_string(),
+                item_type: ItemType::Song,
+                source_id: "dup-old".to_string(),
+                library_id: 1,
+                rel_path: "dup.flac".to_string(),
+                title: "Dup".to_string(),
+                artist: "Art".to_string(),
+                album: "Alb".to_string(),
+                duration_secs: None,
+                bound_id: None,
+                bound_utc: None,
+                created_utc: "2026-12-10T00:00:00Z".to_string(),
+            },
+            PendingSourceAliasRecord {
+                source_kind: "plex".to_string(),
+                item_type: ItemType::Song,
+                source_id: "dup-old".to_string(),
+                library_id: 1,
+                rel_path: "dup.flac".to_string(),
+                title: "Dup".to_string(),
+                artist: "Art".to_string(),
+                album: "Alb".to_string(),
+                duration_secs: None,
+                bound_id: None,
+                bound_utc: None,
+                created_utc: "2026-12-10T00:00:00Z".to_string(),
+            },
+        ];
+        store.upsert_pending_source_aliases(&aliases).await.unwrap();
+        store
+            .upsert_annotations_batch(
+                "alice",
+                ItemType::Song,
+                &[
+                    UserAnnotation {
+                        item_id: "cyc-a".to_string(),
+                        starred: true,
+                        starred_utc: None,
+                        rating: 5,
+                        play_count: 9,
+                        last_played_utc: None,
+                    },
+                    UserAnnotation {
+                        item_id: "cyc-b".to_string(),
+                        starred: true,
+                        starred_utc: None,
+                        rating: 4,
+                        play_count: 7,
+                        last_played_utc: None,
+                    },
+                    UserAnnotation {
+                        item_id: "dup-old".to_string(),
+                        starred: true,
+                        starred_utc: None,
+                        rating: 5,
+                        play_count: 33,
+                        last_played_utc: None,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        let pl = store
+            .create_manual_playlist(
+                "alice",
+                "Cycle Mix",
+                "",
+                false,
+                vec!["cyc-a".to_string(), "cyc-b".to_string(), "dup-old".to_string()],
+                "2026-12-01T00:00:00Z",
+            )
+            .await
+            .unwrap();
+
+        let bindings = vec![
+            (
+                "navidrome".to_string(),
+                ItemType::Song,
+                "cyc-a".to_string(),
+                "cyc-b".to_string(),
+            ),
+            (
+                "navidrome".to_string(),
+                ItemType::Song,
+                "cyc-b".to_string(),
+                "cyc-a".to_string(),
+            ),
+            (
+                "navidrome".to_string(),
+                ItemType::Song,
+                "dup-old".to_string(),
+                "dup-first-winner".to_string(),
+            ),
+            (
+                "plex".to_string(),
+                ItemType::Song,
+                "dup-old".to_string(),
+                "dup-second-loser".to_string(),
+            ),
+        ];
+
+        let out = store
+            .rekey_migrated_entities(&bindings, "2026-12-10T14:00:00Z")
+            .await
+            .expect("cycle and dup rekey");
+        assert_eq!(out.aliases_marked, 2);
+        assert_eq!(out.annotations_rekeyed, 1);
+
+        let cyc_a = store
+            .get_annotation("alice", ItemType::Song, "cyc-a")
+            .await
+            .unwrap()
+            .expect("cyc-a preserved untouched");
+        assert_eq!(cyc_a.play_count, 9);
+        let cyc_b = store
+            .get_annotation("alice", ItemType::Song, "cyc-b")
+            .await
+            .unwrap()
+            .expect("cyc-b preserved untouched");
+        assert_eq!(cyc_b.play_count, 7);
+
+        let dup_win = store
+            .get_annotation("alice", ItemType::Song, "dup-first-winner")
+            .await
+            .unwrap()
+            .expect("first binding wins for duplicate old_id");
+        assert_eq!(dup_win.play_count, 33);
+        assert!(
+            store
+                .get_annotation("alice", ItemType::Song, "dup-second-loser")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let pl_after = store.get_playlist(&pl.id).await.unwrap().unwrap();
+        assert_eq!(pl_after.song_ids, vec!["cyc-a", "cyc-b", "dup-first-winner"]);
+
+        let remaining_unbound = store.list_unbound_source_aliases().await.unwrap();
+        assert_eq!(remaining_unbound.len(), 2);
+        assert!(remaining_unbound.iter().all(|a| a.source_id.starts_with("cyc-")));
+
+        let live = store.live_store().expect("live store");
+        let bound_ids: Vec<(String, Option<String>)> = live
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT source_kind, bound_id
+                     FROM pending_source_alias
+                     WHERE source_id = 'dup-old'
+                     ORDER BY source_kind ASC",
+                )?;
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            bound_ids,
+            vec![
+                ("navidrome".to_string(), Some("dup-first-winner".to_string())),
+                ("plex".to_string(), Some("dup-first-winner".to_string())),
+            ]
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn upsert_external_tracks_updates_path_fields_while_unbound_and_preserves_after_bind() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = UserDataStore::new(dir.path());
+
+        let initial = ExternalTrackRecord {
+            ext_id: "ext-remap-1".to_string(),
+            track_key: "key-remap-1".to_string(),
+            title: "Idioteque".to_string(),
+            artist: "Radiohead".to_string(),
+            album: "Kid A".to_string(),
+            duration_secs: Some(309),
+            isrc: None,
+            spotify_uri: None,
+            youtube_video_id: None,
+            source_kind: "plex".to_string(),
+            bound_song_id: None,
+            bound_utc: None,
+            created_utc: "2026-12-10T00:00:00Z".to_string(),
+            source_path: Some("/old/path/01.flac".to_string()),
+            source_roots_json: Some(r#"["/old"]"#.to_string()),
+            path_prefix_from: Some("/old".to_string()),
+            path_prefix_to: Some("sub".to_string()),
+        };
+        store
+            .upsert_external_tracks(std::slice::from_ref(&initial))
+            .await
+            .unwrap();
+
+        let revised_unbound = ExternalTrackRecord {
+            source_path: Some("/mnt/user/data/media/music/01.flac".to_string()),
+            source_roots_json: Some(r#"["/mnt/user/data/media/music"]"#.to_string()),
+            path_prefix_from: Some("/mnt/user/data/media/music".to_string()),
+            path_prefix_to: Some(String::new()),
+            ..initial.clone()
+        };
+        store
+            .upsert_external_tracks(std::slice::from_ref(&revised_unbound))
+            .await
+            .unwrap();
+        let after_revise = store
+            .get_external_track("ext-remap-1")
+            .await
+            .unwrap()
+            .expect("exists");
+        assert_eq!(
+            after_revise.source_path.as_deref(),
+            Some("/mnt/user/data/media/music/01.flac")
+        );
+        assert_eq!(
+            after_revise.source_roots_json.as_deref(),
+            Some(r#"["/mnt/user/data/media/music"]"#)
+        );
+        assert_eq!(
+            after_revise.path_prefix_from.as_deref(),
+            Some("/mnt/user/data/media/music")
+        );
+        assert_eq!(after_revise.path_prefix_to.as_deref(), Some(""));
+
+        let no_prefix_update = ExternalTrackRecord {
+            source_path: None,
+            source_roots_json: None,
+            path_prefix_from: None,
+            path_prefix_to: Some("ignored-without-from".to_string()),
+            ..initial.clone()
+        };
+        store
+            .upsert_external_tracks(std::slice::from_ref(&no_prefix_update))
+            .await
+            .unwrap();
+        let kept = store
+            .get_external_track("ext-remap-1")
+            .await
+            .unwrap()
+            .expect("exists");
+        assert_eq!(kept.path_prefix_to.as_deref(), Some(""));
+
+        store
+            .bind_external_track("ext-remap-1", "octo-song-9", "2026-12-10T05:00:00Z")
+            .await
+            .unwrap();
+        let post_bind_overwrite = ExternalTrackRecord {
+            source_path: Some("/should/not/overwrite.flac".to_string()),
+            source_roots_json: Some(r#"["/should"]"#.to_string()),
+            path_prefix_from: Some("/should".to_string()),
+            path_prefix_to: Some("bad".to_string()),
+            ..initial
+        };
+        store
+            .upsert_external_tracks(std::slice::from_ref(&post_bind_overwrite))
+            .await
+            .unwrap();
+        let final_rec = store
+            .get_external_track("ext-remap-1")
+            .await
+            .unwrap()
+            .expect("exists");
+        assert_eq!(
+            final_rec.source_path.as_deref(),
+            Some("/mnt/user/data/media/music/01.flac")
+        );
+        assert_eq!(
+            final_rec.path_prefix_from.as_deref(),
+            Some("/mnt/user/data/media/music")
+        );
+        assert_eq!(final_rec.path_prefix_to.as_deref(), Some(""));
         store.close().await;
     }
 }

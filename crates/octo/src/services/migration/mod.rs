@@ -4,23 +4,32 @@
 //! internet radio, per-player caps, and scrobbler links idempotently into Octo's own stores.
 
 pub mod aes_gcm;
+pub mod binder;
 pub mod importer;
 pub mod matcher;
 pub mod model;
 pub mod normalizer;
+pub mod preflight;
 pub mod reader;
 pub mod sources;
 pub mod universal;
 
+pub use binder::{
+    SourceAliasReconcileOutcome, drive_migration_reconciler_loop, reconcile_pending_source_aliases,
+};
 pub use importer::{MigrationReport, run_navidrome_migration};
 pub use model::{
     ConnectionProbeRequest, ConnectionProbeResponse, DetectedSourcePath, SourceDescriptor, SourceKind,
     SourcesCatalogResponse, UniversalInspectRequest, UniversalInspectResponse, UniversalRunReport,
     UniversalRunRequest,
 };
+pub use preflight::{
+    LibraryRootPreflight, MusicFilesPreflight, MusicFilesStatus, PreflightInput, PreflightLibraryRoot,
+    PreflightSampleTrack, probe_music_files_preflight,
+};
 pub use reader::{
     MIN_NAVIDROME_MIGRATION, MigrationCounts, MigrationError, MigrationOptions, MigrationPreview,
-    inspect_navidrome_db,
+    inspect_navidrome_db, inspect_navidrome_db_with_music_folder,
 };
 pub use sources::{detect_local_sources, probe_connection};
 pub use universal::{
@@ -763,6 +772,853 @@ mod tests {
             sort_of("pl-play-date"),
             serde_json::json!([{"field": "lastplayed", "order": "asc"}])
         );
+
+        stop.cancel();
+        let _ = runner.await;
+    }
+
+    fn write_tagged_mp3(song_path: &Path, title: &str, artist: &str, album: &str, year: u32) {
+        std::fs::create_dir_all(song_path.parent().expect("album dir")).expect("create album dir");
+        let mut bytes = vec![0u8; 417 * 20];
+        for frame in 0..20 {
+            bytes[frame * 417..frame * 417 + 4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x64]);
+        }
+        std::fs::write(song_path, bytes).expect("write mp3");
+        let mut file = octo_media::tags::TagFile::open(song_path).expect("open mp3 tags");
+        file.set_title(Some(title));
+        file.set_performers(&[artist.to_string()]);
+        file.set_album_artists(&[artist.to_string()]);
+        file.set_album(Some(album));
+        file.set_track(1);
+        file.set_disc(1);
+        file.set_year(year);
+        file.save_fixture().expect("save mp3 tags");
+    }
+
+    #[tokio::test]
+    async fn navidrome_migration_while_own_library_off_binds_and_rekeys_after_scan() {
+        use std::time::Duration;
+
+        use crate::services::user_data::ItemType;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nd_dir = dir.path().join("navidrome");
+        let config_dir = dir.path().join("config");
+        let music_dir = dir.path().join("music");
+        std::fs::create_dir_all(&nd_dir).unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(&music_dir).unwrap();
+
+        write_tagged_mp3(
+            &music_dir.join("Radiohead").join("Kid A").join("01.mp3"),
+            "Everything In Its Right Place",
+            "Radiohead",
+            "Kid A",
+            2000,
+        );
+
+        let nd_db = nd_dir.join("navidrome.db");
+        build_fixture_navidrome_db(&nd_db, 20250601000000, DEFAULT_NAVIDROME_KEY);
+        {
+            let conn = Connection::open(&nd_db).expect("open fixture");
+            conn.execute(
+                "UPDATE media_file SET path = 'Radiohead/Kid A/01.mp3' WHERE id = 'nd-song-1'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO annotation (user_id, item_type, item_id, starred, starred_at, rating, play_count, play_date)
+                 VALUES ('u-1', 'album', 'nd-al-1', 1, '2026-12-01T10:00:00Z', 4, 9, '2026-12-05T18:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO annotation (user_id, item_type, item_id, starred, starred_at, rating, play_count, play_date)
+                 VALUES ('u-1', 'artist', 'nd-ar-1', 1, '2026-12-01T10:00:00Z', 5, 20, '2026-12-05T18:00:00Z')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let opts = MigrationOptions {
+            db_path: nd_db.to_string_lossy().into_owned(),
+            switch_to_octo_mode: true,
+            ..Default::default()
+        };
+        let preview =
+            inspect_navidrome_db_with_music_folder(&opts, Some(&music_dir)).expect("preflight inspect");
+        let pf = preview.music_files.expect("music files preflight");
+        assert_eq!(pf.status, MusicFilesStatus::Verified);
+
+        let mut settings = AppSettings::default();
+        settings.server.mode = ServerMode::Octo;
+        settings.subsonic.url = None;
+        settings.subsonic.auto_detect_download_path = false;
+        settings.subsonic.enable_search_discovery = false;
+
+        let state = AppState::for_tests_with(
+            settings,
+            TestServices {
+                config_dir: Some(config_dir),
+                deezer_base_url: Some("http://127.0.0.1:1".to_string()),
+                last_fm_base_url: Some("http://127.0.0.1:1".to_string()),
+                raw_settings: vec![(
+                    "Library:DownloadPath".to_string(),
+                    music_dir.to_string_lossy().into_owned(),
+                )],
+                ..Default::default()
+            },
+        );
+        state.music_folder.set_for_tests(&music_dir);
+        assert!(state.own_library.live_store().is_none());
+
+        let report = run_navidrome_migration(&state, &opts)
+            .await
+            .expect("migration while own library off");
+        assert_eq!(report.pending_aliases_queued, 3);
+        assert_eq!(report.aliases_recorded, 0);
+        assert_eq!(
+            state
+                .user_data
+                .list_unbound_source_aliases()
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+
+        let stop = CancellationToken::new();
+        let runner = tokio::spawn(state.own_library.clone().run(stop.clone()));
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            state
+                .own_library
+                .state()
+                .wait_for(|s| s.counts.present >= 1 && s.pass.is_none()),
+        )
+        .await
+        .expect("initial scan completes");
+
+        let lib_store = state.own_library.live_store().expect("live library store");
+        let (octo_song_id, octo_album_id, octo_artist_id): (String, String, String) = lib_store
+            .read(|conn| {
+                Ok((
+                    conn.query_row("SELECT id FROM song LIMIT 1", [], |r| r.get(0))?,
+                    conn.query_row("SELECT id FROM album LIMIT 1", [], |r| r.get(0))?,
+                    conn.query_row("SELECT id FROM artist LIMIT 1", [], |r| r.get(0))?,
+                ))
+            })
+            .await
+            .expect("read scanned ids");
+        assert_ne!(octo_song_id, "nd-song-1");
+        assert_ne!(octo_album_id, "nd-al-1");
+        assert_ne!(octo_artist_id, "nd-ar-1");
+
+        let outcome = reconcile_pending_source_aliases(
+            &state.own_library,
+            &state.accounts,
+            &state.user_data,
+        )
+        .await
+        .expect("reconcile aliases");
+        assert_eq!(outcome.songs_bound, 1);
+        assert_eq!(outcome.albums_bound, 1);
+        assert_eq!(outcome.artists_bound, 1);
+        assert_eq!(outcome.aliases_written, 3);
+        assert_eq!(outcome.rekey.annotations_rekeyed, 3);
+        assert_eq!(outcome.rekey.playlist_entries_rekeyed, 1);
+        assert_eq!(outcome.rekey.bookmarks_rekeyed, 1);
+        assert_eq!(outcome.rekey.play_queues_rekeyed, 1);
+        assert_eq!(outcome.rekey.shares_rekeyed, 1);
+
+        let song_anns = state
+            .user_data
+            .annotations_map("brandon", ItemType::Song)
+            .await
+            .unwrap();
+        let song_ann = song_anns.get(&octo_song_id).expect("rekeyed song annotation");
+        assert!(song_ann.starred);
+        assert_eq!(song_ann.rating, 5);
+        assert_eq!(song_ann.play_count, 14);
+        assert!(!song_anns.contains_key("nd-song-1"));
+
+        let album_anns = state
+            .user_data
+            .annotations_map("brandon", ItemType::Album)
+            .await
+            .unwrap();
+        assert_eq!(album_anns.get(&octo_album_id).expect("album ann").rating, 4);
+
+        let artist_anns = state
+            .user_data
+            .annotations_map("brandon", ItemType::Artist)
+            .await
+            .unwrap();
+        assert_eq!(artist_anns.get(&octo_artist_id).expect("artist ann").play_count, 20);
+
+        let pl = state
+            .user_data
+            .get_playlist("pl-manual")
+            .await
+            .unwrap()
+            .expect("manual playlist");
+        assert_eq!(pl.song_ids, vec![octo_song_id.clone()]);
+
+        let bms = state.user_data.list_bookmarks("brandon").await.unwrap();
+        assert_eq!(bms.len(), 1);
+        assert_eq!(bms[0].song_id, octo_song_id);
+
+        let pq = state
+            .user_data
+            .get_play_queue("brandon")
+            .await
+            .unwrap()
+            .expect("play queue");
+        assert_eq!(pq.current_id.as_deref(), Some(octo_song_id.as_str()));
+        assert_eq!(pq.song_ids, vec![octo_song_id.clone()]);
+
+        let share = state
+            .user_data
+            .get_share("sh-1")
+            .await
+            .unwrap()
+            .expect("share");
+        assert_eq!(share.entry_ids, vec![octo_song_id.clone()]);
+
+        let (sa_count, aa_count, ra_count): (i64, i64, i64) = lib_store
+            .read(|conn| {
+                Ok((
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM song_alias WHERE id = 'nd-song-1'",
+                        [],
+                        |r| r.get(0),
+                    )?,
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM album_alias WHERE id = 'nd-al-1'",
+                        [],
+                        |r| r.get(0),
+                    )?,
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM artist_alias WHERE id = 'nd-ar-1'",
+                        [],
+                        |r| r.get(0),
+                    )?,
+                ))
+            })
+            .await
+            .expect("alias counts");
+        assert_eq!((sa_count, aa_count, ra_count), (1, 1, 1));
+        assert!(
+            state
+                .user_data
+                .list_unbound_source_aliases()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let repeat = reconcile_pending_source_aliases(
+            &state.own_library,
+            &state.accounts,
+            &state.user_data,
+        )
+        .await
+        .expect("repeat reconcile");
+        assert_eq!(repeat.songs_bound, 0);
+        assert_eq!(repeat.aliases_written, 0);
+
+        stop.cancel();
+        let _ = runner.await;
+    }
+
+    #[tokio::test]
+    async fn binder_handles_mp3_to_flac_format_upgrade_and_unicode_nfd_to_nfc_paths() {
+        use std::time::Duration;
+
+        use super::matcher::{IndexedSong, MigrationLibraryIndex};
+        use super::model::{MatchTier, SourceTrack};
+        use crate::services::user_data::{ItemType, PendingSourceAliasRecord, UserAnnotation};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_dir = dir.path().join("config");
+        let music_dir = dir.path().join("music");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(&music_dir).unwrap();
+
+        let mut settings = AppSettings::default();
+        settings.server.mode = ServerMode::Octo;
+        settings.subsonic.url = None;
+        settings.subsonic.auto_detect_download_path = false;
+        settings.subsonic.enable_search_discovery = false;
+
+        let state = AppState::for_tests_with(
+            settings,
+            TestServices {
+                config_dir: Some(config_dir),
+                deezer_base_url: Some("http://127.0.0.1:1".to_string()),
+                last_fm_base_url: Some("http://127.0.0.1:1".to_string()),
+                raw_settings: vec![(
+                    "Library:DownloadPath".to_string(),
+                    music_dir.to_string_lossy().into_owned(),
+                )],
+                ..Default::default()
+            },
+        );
+        state.music_folder.set_for_tests(&music_dir);
+        state.user_data.open_store().await.unwrap();
+
+        let stop = CancellationToken::new();
+        let runner = tokio::spawn(state.own_library.clone().run(stop.clone()));
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            state.own_library.state().wait_for(|s| {
+                s.store == crate::services::own_library::state::StoreState::Open
+                    && s.last_pass.is_some()
+                    && s.pass.is_none()
+            }),
+        )
+        .await
+        .expect("own library store opens");
+        stop.cancel();
+        let _ = runner.await;
+
+        let lib_store = state.own_library.live_store().expect("live store");
+        lib_store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT OR IGNORE INTO library (lib, navidrome_library_id, navidrome_prefix, name, root, created_utc)
+                     VALUES (1, 1, x'', 'Music', ?1, 1000)",
+                    params![b"/music".as_slice()],
+                )?;
+                tx.execute(
+                    "INSERT INTO song (id, id_source, lib, rel_path, last_rel_path, birth_utc, created_utc, created_source, updated_utc, title, artist, album, suffix, bit_rate, duration)
+                     VALUES ('octo-ogg-low', 'minted', 1, ?1, ?1, 1000, 1000, 'first-sight', 1000, 'Everything', 'Radiohead', 'Kid A', 'ogg', 192, 251.0)",
+                    params![b"Radiohead/Kid A/01 Everything.ogg".as_slice()],
+                )?;
+                tx.execute(
+                    "INSERT INTO song (id, id_source, lib, rel_path, last_rel_path, birth_utc, created_utc, created_source, updated_utc, title, artist, album, suffix, bit_rate, duration)
+                     VALUES ('octo-flac-1', 'minted', 1, ?1, ?1, 1000, 1000, 'first-sight', 1000, 'Everything', 'Radiohead', 'Kid A', 'flac', 950, 251.0)",
+                    params![b"Radiohead/Kid A/01 Everything.flac".as_slice()],
+                )?;
+                let nfc_path = "Bj\u{00f6}rk/Caf\u{00e9}/01 R\u{00e9}sum\u{00e9}.flac";
+                tx.execute(
+                    "INSERT INTO song (id, id_source, lib, rel_path, last_rel_path, birth_utc, created_utc, created_source, updated_utc, title, artist, album, suffix, bit_rate, duration)
+                     VALUES ('octo-nfc-1', 'minted', 1, ?1, ?1, 1000, 1000, 'first-sight', 1000, 'R\u{00e9}sum\u{00e9}', 'Bj\u{00f6}rk', 'Caf\u{00e9}', 'flac', 1000, 210.0)",
+                    params![nfc_path.as_bytes()],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("seed songs");
+
+        state
+            .user_data
+            .upsert_pending_source_aliases(&[
+                PendingSourceAliasRecord {
+                    source_kind: "navidrome".to_string(),
+                    item_type: ItemType::Song,
+                    source_id: "nd-mp3-1".to_string(),
+                    library_id: 1,
+                    rel_path: "/music/Radiohead/Kid A/01 Everything.mp3".to_string(),
+                    title: String::new(),
+                    artist: String::new(),
+                    album: String::new(),
+                    duration_secs: None,
+                    bound_id: None,
+                    bound_utc: None,
+                    created_utc: "2026-12-10T00:00:00Z".to_string(),
+                },
+                PendingSourceAliasRecord {
+                    source_kind: "navidrome".to_string(),
+                    item_type: ItemType::Song,
+                    source_id: "nd-nfd-1".to_string(),
+                    library_id: 1,
+                    rel_path: "Bjo\u{0308}rk/Cafe\u{0301}/01 Re\u{0301}sume\u{0301}.flac".to_string(),
+                    title: String::new(),
+                    artist: String::new(),
+                    album: String::new(),
+                    duration_secs: None,
+                    bound_id: None,
+                    bound_utc: None,
+                    created_utc: "2026-12-10T00:00:00Z".to_string(),
+                },
+            ])
+            .await
+            .unwrap();
+        state
+            .user_data
+            .upsert_annotations_batch(
+                "brandon",
+                ItemType::Song,
+                &[
+                    UserAnnotation {
+                        item_id: "nd-mp3-1".to_string(),
+                        starred: true,
+                        starred_utc: Some("2026-12-01T00:00:00Z".to_string()),
+                        rating: 5,
+                        play_count: 11,
+                        last_played_utc: None,
+                    },
+                    UserAnnotation {
+                        item_id: "nd-nfd-1".to_string(),
+                        starred: true,
+                        starred_utc: Some("2026-12-02T00:00:00Z".to_string()),
+                        rating: 4,
+                        play_count: 7,
+                        last_played_utc: None,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+        let outcome = reconcile_pending_source_aliases(
+            &state.own_library,
+            &state.accounts,
+            &state.user_data,
+        )
+        .await
+        .expect("reconcile");
+        assert_eq!(outcome.songs_bound, 2);
+        assert_eq!(outcome.aliases_written, 2);
+        assert_eq!(outcome.rekey.annotations_rekeyed, 2);
+
+        let flac_ann = state
+            .user_data
+            .get_annotation("brandon", ItemType::Song, "octo-flac-1")
+            .await
+            .unwrap()
+            .expect("flac annotation");
+        assert_eq!(flac_ann.play_count, 11);
+        let nfc_ann = state
+            .user_data
+            .get_annotation("brandon", ItemType::Song, "octo-nfc-1")
+            .await
+            .unwrap()
+            .expect("nfc annotation");
+        assert_eq!(nfc_ann.play_count, 7);
+
+        let idx = MigrationLibraryIndex::from_rows(vec![IndexedSong {
+            id: "octo-flac-1".to_string(),
+            library_id: 1,
+            rel_path: "Radiohead/Kid A/01 Everything.flac".to_string(),
+            rel_path_norm: "radiohead/kid a/01 everything.flac".to_string(),
+            title: "Everything".to_string(),
+            title_clean: "Everything".to_string(),
+            artist: "Radiohead".to_string(),
+            album: "Kid A".to_string(),
+            suffix: "flac".to_string(),
+            bit_rate: 950,
+            duration_secs: 251,
+            isrcs: Vec::new(),
+            mbz_recording_id: None,
+            mbz_release_track_id: None,
+        }]);
+        let (matches, _) = idx.match_all(
+            &[SourceTrack {
+                local_idx: 0,
+                file_path: Some("/data/music/Radiohead/Kid A/01 Everything.mp3".to_string()),
+                title: "Different Tag".to_string(),
+                artist: "Other".to_string(),
+                ..Default::default()
+            }],
+            SourceKind::Plex,
+            &["/data/music".to_string()],
+            None,
+        );
+        assert_eq!(matches[0].tier, MatchTier::ExactFile);
+        assert_eq!(matches[0].matched_song_id.as_deref(), Some("octo-flac-1"));
+
+        state
+            .own_library
+            .close_after_drain(std::future::ready(()), Duration::from_secs(5))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn mount_drop_unproven_guard_leaves_pending_aliases_and_external_tracks_untouched() {
+        use std::time::Duration;
+
+        use crate::services::own_library::state::Mounted;
+        use crate::services::user_data::{
+            ExternalTrackRecord, ItemType, PendingSourceAliasRecord,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_dir = dir.path().join("config");
+        let music_dir = dir.path().join("music");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(&music_dir).unwrap();
+
+        let mut settings = AppSettings::default();
+        settings.server.mode = ServerMode::Octo;
+        settings.subsonic.url = None;
+        settings.subsonic.auto_detect_download_path = false;
+        settings.subsonic.enable_search_discovery = false;
+
+        let state = AppState::for_tests_with(
+            settings,
+            TestServices {
+                config_dir: Some(config_dir),
+                deezer_base_url: Some("http://127.0.0.1:1".to_string()),
+                last_fm_base_url: Some("http://127.0.0.1:1".to_string()),
+                raw_settings: vec![(
+                    "Library:DownloadPath".to_string(),
+                    music_dir.to_string_lossy().into_owned(),
+                )],
+                ..Default::default()
+            },
+        );
+        state.music_folder.set_for_tests(&music_dir);
+        state.user_data.open_store().await.unwrap();
+
+        let stop = CancellationToken::new();
+        let runner = tokio::spawn(state.own_library.clone().run(stop.clone()));
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            state.own_library.state().wait_for(|s| {
+                s.store == crate::services::own_library::state::StoreState::Open
+                    && s.last_pass.is_some()
+                    && s.pass.is_none()
+            }),
+        )
+        .await
+        .expect("own library store opens");
+        stop.cancel();
+        let _ = runner.await;
+
+        let lib_store = state.own_library.live_store().expect("live store");
+        lib_store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT OR IGNORE INTO library (lib, navidrome_library_id, navidrome_prefix, name, root, created_utc)
+                     VALUES (1, 1, x'', 'Music', ?1, 1000)",
+                    params![b"/music".as_slice()],
+                )?;
+                tx.execute(
+                    "INSERT INTO song (id, id_source, lib, rel_path, last_rel_path, birth_utc, created_utc, created_source, updated_utc, title, artist, album, suffix, bit_rate, duration)
+                     VALUES ('octo-song-guard', 'minted', 1, ?1, ?1, 1000, 1000, 'first-sight', 1000, 'Idioteque', 'Radiohead', 'Kid A', 'flac', 950, 309.0)",
+                    params![b"Radiohead/Kid A/01.flac".as_slice()],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("seed song");
+
+        state
+            .user_data
+            .upsert_pending_source_aliases(&[PendingSourceAliasRecord {
+                source_kind: "navidrome".to_string(),
+                item_type: ItemType::Song,
+                source_id: "nd-song-guard".to_string(),
+                library_id: 1,
+                rel_path: "Radiohead/Kid A/01.flac".to_string(),
+                title: "Idioteque".to_string(),
+                artist: "Radiohead".to_string(),
+                album: "Kid A".to_string(),
+                duration_secs: Some(309),
+                bound_id: None,
+                bound_utc: None,
+                created_utc: "2026-12-10T00:00:00Z".to_string(),
+            }])
+            .await
+            .unwrap();
+        state
+            .user_data
+            .upsert_external_tracks(&[ExternalTrackRecord {
+                ext_id: "ext-guard-1".to_string(),
+                track_key: "key-guard-1".to_string(),
+                title: "Idioteque".to_string(),
+                artist: "Radiohead".to_string(),
+                album: "Kid A".to_string(),
+                duration_secs: Some(309),
+                isrc: None,
+                spotify_uri: None,
+                youtube_video_id: None,
+                source_kind: "plex".to_string(),
+                bound_song_id: None,
+                bound_utc: None,
+                created_utc: "2026-12-10T00:00:00Z".to_string(),
+                source_path: Some("/music/Radiohead/Kid A/01.flac".to_string()),
+                source_roots_json: Some("[\"/music\"]".to_string()),
+                path_prefix_from: None,
+                path_prefix_to: None,
+            }])
+            .await
+            .unwrap();
+
+        state
+            .own_library
+            .state()
+            .update(|s| s.mounted = Mounted::Unproven);
+
+        let blocked_aliases = reconcile_pending_source_aliases(
+            &state.own_library,
+            &state.accounts,
+            &state.user_data,
+        )
+        .await
+        .expect("blocked alias reconcile");
+        assert_eq!(blocked_aliases.songs_bound, 0);
+        assert_eq!(blocked_aliases.aliases_written, 0);
+
+        let blocked_ext = reconcile_unbound_tracks_with(
+            &state.own_library,
+            &state.accounts,
+            &state.user_data,
+        )
+        .await
+        .expect("blocked ext reconcile");
+        assert_eq!(blocked_ext, 0);
+
+        assert_eq!(
+            state
+                .user_data
+                .list_unbound_source_aliases()
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            state
+                .user_data
+                .list_unbound_external_tracks()
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        state
+            .own_library
+            .state()
+            .update(|s| s.mounted = Mounted::Proven);
+
+        let bound_aliases = reconcile_pending_source_aliases(
+            &state.own_library,
+            &state.accounts,
+            &state.user_data,
+        )
+        .await
+        .expect("proven alias reconcile");
+        assert_eq!(bound_aliases.songs_bound, 1);
+        assert_eq!(bound_aliases.aliases_written, 1);
+
+        let bound_ext = reconcile_unbound_tracks_with(
+            &state.own_library,
+            &state.accounts,
+            &state.user_data,
+        )
+        .await
+        .expect("proven ext reconcile");
+        assert_eq!(bound_ext, 1);
+
+        assert!(
+            state
+                .user_data
+                .list_unbound_source_aliases()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            state
+                .user_data
+                .list_unbound_external_tracks()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        state
+            .own_library
+            .close_after_drain(std::future::ready(()), Duration::from_secs(5))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn universal_plex_migration_before_scan_preserves_paths_and_play_count_and_binds_after_scan()
+    {
+        use std::collections::HashMap;
+        use std::time::Duration;
+
+        use crate::services::user_data::ItemType;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plex_dir = dir.path().join("plex");
+        let config_dir = dir.path().join("config");
+        let music_dir = dir.path().join("music");
+        std::fs::create_dir_all(&plex_dir).unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(&music_dir).unwrap();
+
+        write_tagged_mp3(
+            &music_dir
+                .join("Radiohead")
+                .join("Kid A")
+                .join("01 - Idioteque.mp3"),
+            "Idioteque",
+            "Radiohead",
+            "Kid A",
+            2000,
+        );
+
+        let plex_db = plex_dir.join("com.plexapp.plugins.library.db");
+        {
+            let conn = Connection::open(&plex_db).expect("create plex db");
+            conn.execute_batch(
+                "CREATE TABLE library_sections (id INTEGER PRIMARY KEY, section_type INTEGER);
+                 CREATE TABLE section_locations (library_section_id INTEGER, root_path TEXT);
+                 CREATE TABLE accounts (id INTEGER PRIMARY KEY, name TEXT);
+                 CREATE TABLE metadata_items (id INTEGER PRIMARY KEY, parent_id INTEGER, metadata_type INTEGER, guid TEXT, title TEXT, duration INTEGER);
+                 CREATE TABLE media_items (id INTEGER PRIMARY KEY, metadata_item_id INTEGER);
+                 CREATE TABLE media_parts (id INTEGER PRIMARY KEY, media_item_id INTEGER, file TEXT);
+                 CREATE TABLE metadata_item_settings (account_id INTEGER, guid TEXT, rating REAL, view_count INTEGER, last_viewed_at TEXT);
+                 CREATE TABLE play_queue_generators (playlist_id INTEGER, metadata_item_id INTEGER, \"order\" REAL);
+                 INSERT INTO library_sections VALUES (1, 8);
+                 INSERT INTO section_locations VALUES (1, '/data/plex-music');
+                 INSERT INTO accounts VALUES (1, 'brandon');
+                 INSERT INTO metadata_items VALUES (10, NULL, 8, 'plex://artist/1', 'Radiohead', NULL);
+                 INSERT INTO metadata_items VALUES (20, 10, 9, 'plex://album/1', 'Kid A', NULL);
+                 INSERT INTO metadata_items VALUES (30, 20, 10, 'plex://track/1', 'Idioteque', 309000);
+                 INSERT INTO metadata_items VALUES (40, NULL, 15, 'plex://pl/1', 'Plex Late Night', NULL);
+                 INSERT INTO media_items VALUES (100, 30);
+                 INSERT INTO media_parts VALUES (200, 100, '/data/plex-music/Radiohead/Kid A/01 - Idioteque.mp3');
+                 INSERT INTO metadata_item_settings VALUES (1, 'plex://track/1', 10.0, 23, '2026-12-01T00:00:00Z');
+                 INSERT INTO play_queue_generators VALUES (40, 30, 1.0);",
+            )
+            .expect("seed plex db");
+        }
+
+        let mut settings = AppSettings::default();
+        settings.server.mode = ServerMode::Octo;
+        settings.subsonic.url = None;
+        settings.subsonic.auto_detect_download_path = false;
+        settings.subsonic.enable_search_discovery = false;
+
+        let state = AppState::for_tests_with(
+            settings,
+            TestServices {
+                config_dir: Some(config_dir),
+                deezer_base_url: Some("http://127.0.0.1:1".to_string()),
+                last_fm_base_url: Some("http://127.0.0.1:1".to_string()),
+                raw_settings: vec![(
+                    "Library:DownloadPath".to_string(),
+                    music_dir.to_string_lossy().into_owned(),
+                )],
+                ..Default::default()
+            },
+        );
+        state.music_folder.set_for_tests(&music_dir);
+        assert!(state.own_library.live_store().is_none());
+
+        let preview = inspect_universal(
+            &state,
+            &UniversalInspectRequest {
+                source_kind: Some(SourceKind::Plex),
+                target_username: Some("brandon".to_string()),
+                db_path: Some(plex_db.to_string_lossy().into_owned()),
+                path_prefix_from: Some("/data/plex-music".to_string()),
+                path_prefix_to: Some(String::new()),
+                treat_high_ratings_as_loved: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("inspect plex");
+        assert_eq!(preview.library_song_count, 0);
+        assert_eq!(
+            preview.music_files.as_ref().expect("preflight").status,
+            MusicFilesStatus::Verified
+        );
+
+        let report = run_universal_migration(
+            &state,
+            &UniversalRunRequest {
+                session_id: preview.session_id,
+                target_username: Some("brandon".to_string()),
+                source_username: None,
+                selected_playlist_ids: None,
+                merge_playlists: true,
+                keep_highest_play_count: true,
+                keep_existing_ratings: true,
+                hybrid_stream_unmatched: false,
+                acquire_missing: false,
+                track_overrides: HashMap::new(),
+                switch_to_octo_mode: false,
+            },
+        )
+        .await
+        .expect("run plex migration");
+        assert_eq!(report.streaming_hybrid_tracks, 1);
+        assert_eq!(report.playlists_imported, 1);
+        assert_eq!(report.pending_favorites_saved, 1);
+
+        let unbound = state.user_data.list_unbound_external_tracks().await.unwrap();
+        assert_eq!(unbound.len(), 1);
+        assert_eq!(unbound[0].source_kind, "plex");
+        assert_eq!(
+            unbound[0].source_path.as_deref(),
+            Some("/data/plex-music/Radiohead/Kid A/01 - Idioteque.mp3")
+        );
+        assert_eq!(
+            unbound[0].source_roots_json.as_deref(),
+            Some("[\"/data/plex-music\"]")
+        );
+        assert_eq!(
+            unbound[0].path_prefix_from.as_deref(),
+            Some("/data/plex-music")
+        );
+        assert_eq!(unbound[0].path_prefix_to.as_deref(), Some(""));
+
+        let stop = CancellationToken::new();
+        let runner = tokio::spawn(state.own_library.clone().run(stop.clone()));
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            state
+                .own_library
+                .state()
+                .wait_for(|s| s.counts.present >= 1 && s.pass.is_none()),
+        )
+        .await
+        .expect("plex post-migration scan completes");
+
+        let octo_song_id: String = state
+            .own_library
+            .live_store()
+            .expect("live store")
+            .read(|conn| conn.query_row("SELECT id FROM song LIMIT 1", [], |r| r.get(0)))
+            .await
+            .expect("octo song id");
+
+        let upgraded = reconcile_unbound_tracks_with(
+            &state.own_library,
+            &state.accounts,
+            &state.user_data,
+        )
+        .await
+        .expect("reconcile plex tracks");
+        assert_eq!(upgraded, 1);
+
+        let playlists = state
+            .user_data
+            .list_visible_playlists("brandon", Some("brandon"))
+            .await
+            .unwrap();
+        assert_eq!(playlists.len(), 1);
+        assert_eq!(playlists[0].song_ids, vec![octo_song_id.clone()]);
+
+        let ann = state
+            .user_data
+            .get_annotation("brandon", ItemType::Song, &octo_song_id)
+            .await
+            .unwrap()
+            .expect("promoted plex annotation");
+        assert!(ann.starred);
+        assert_eq!(ann.rating, 5);
+        assert_eq!(ann.play_count, 23);
+        assert_eq!(ann.last_played_utc.as_deref(), Some("2026-12-01T00:00:00Z"));
 
         stop.cancel();
         let _ = runner.await;

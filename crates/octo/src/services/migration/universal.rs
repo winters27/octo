@@ -20,6 +20,10 @@ use super::model::{
     PlaylistPreviewRow, SourceAnnotation, SourceKind, SourceTrack, TrackMatch, UniversalInspectRequest,
     UniversalInspectResponse, UniversalRunReport, UniversalRunRequest,
 };
+use super::normalizer::normalize_file_path;
+use super::preflight::{
+    PreflightInput, PreflightLibraryRoot, PreflightSampleTrack, probe_music_files_preflight,
+};
 use super::reader::MigrationError;
 use super::sources::extract_bundle;
 use crate::app::AppState;
@@ -29,6 +33,7 @@ use crate::services::imports::{ImportKeys, ImportTrack};
 use crate::services::library_server::routing_for_external_track;
 use crate::services::own_library::id_authority::{IdKind, live_key};
 use crate::services::own_library::service::OwnLibraryService;
+use crate::services::own_library::state::Mounted;
 use crate::services::user_data::{
     ExternalTrackRecord, ItemType, MigrationJobItemError, MigrationJobRecord, UpdatePlaylistPatch,
     UserAnnotation, UserDataService,
@@ -171,15 +176,69 @@ pub async fn inspect_universal(
         .unwrap_or("")
         .to_string();
 
+    let octo_music_folder = state.music_folder.current();
+    let pf_libs: Vec<PreflightLibraryRoot> = bundle
+        .source_roots
+        .iter()
+        .enumerate()
+        .map(|(idx, root)| PreflightLibraryRoot {
+            id: (idx + 1) as i64,
+            name: format!("Library {}", idx + 1),
+            source_path: root.clone(),
+        })
+        .collect();
+    let norm_pf_roots: Vec<(i64, String)> = pf_libs
+        .iter()
+        .map(|lib| {
+            let mut norm = normalize_file_path(&lib.source_path);
+            if !norm.is_empty() && !norm.ends_with('/') {
+                norm.push('/');
+            }
+            (lib.id, norm)
+        })
+        .filter(|(_, norm)| !norm.is_empty())
+        .collect();
+    let pf_tracks: Vec<PreflightSampleTrack> = bundle
+        .tracks
+        .iter()
+        .filter_map(|tr| {
+            let path = tr.file_path.as_deref()?.trim();
+            if path.is_empty() {
+                return None;
+            }
+            let norm_fp = normalize_file_path(path);
+            let library_id = norm_pf_roots
+                .iter()
+                .filter(|(_, root)| norm_fp.starts_with(root.as_str()))
+                .max_by_key(|(_, root)| root.len())
+                .map(|(id, _)| *id)
+                .unwrap_or(1);
+            Some(PreflightSampleTrack {
+                library_id,
+                path: path.to_string(),
+            })
+        })
+        .collect();
+
     let tracks_clone = bundle.tracks.clone();
     let roots_clone = bundle.source_roots.clone();
     let source_kind = bundle.source_kind;
     let prefix_from_task = prefix_from.clone();
     let prefix_to_task = prefix_to.clone();
+    let music_folder_task = (!octo_music_folder.as_os_str().is_empty()).then_some(octo_music_folder);
 
-    let (matches, summary) = tokio::task::spawn_blocking(move || {
+    let (matches, summary, preflight) = tokio::task::spawn_blocking(move || {
         let pfx = prefix_from_task.as_deref().map(|f| (f, prefix_to_task.as_str()));
-        lib_index.match_all(&tracks_clone, source_kind, &roots_clone, pfx)
+        let (matches, summary) = lib_index.match_all(&tracks_clone, source_kind, &roots_clone, pfx);
+        let preflight = probe_music_files_preflight(&PreflightInput {
+            source_kind,
+            octo_music_folder: music_folder_task.as_deref(),
+            libraries: &pf_libs,
+            sample_tracks: &pf_tracks,
+            path_prefix_from: prefix_from_task.as_deref(),
+            path_prefix_to: prefix_from_task.as_ref().map(|_| prefix_to_task.as_str()),
+        });
+        (matches, summary, preflight)
     })
     .await
     .map_err(|e| MigrationError::Failed(format!("Track matching task failed: {e}")))?;
@@ -256,6 +315,7 @@ pub async fn inspect_universal(
                 .to_string(),
         ],
         trickle_per_hour,
+        music_files: Some(preflight),
     };
 
     let mut sessions = SESSIONS.lock();
@@ -432,7 +492,13 @@ pub async fn run_universal_migration(
 
     // Resolve each referenced track index to either an owned local song ID (verified against
     // target_user's LibraryScope + outside_root = 0) OR a durable `external_track` ID.
-    let mut resolved_ids: HashMap<usize, (String, bool)> = HashMap::new(); // idx -> (id, is_owned)
+    let library_song_count = allowed_index.len();
+    let stage_unbound =
+        req.hybrid_stream_unmatched || (bundle.source_kind.descriptor().is_server && library_song_count == 0);
+    let source_roots_json = (!bundle.source_roots.is_empty())
+        .then(|| serde_json::to_string(&bundle.source_roots).ok())
+        .flatten();
+    let mut resolved_ids: HashMap<usize, (String, bool)> = HashMap::new();
     let mut external_records: Vec<ExternalTrackRecord> = Vec::new();
     let mut unmatched_tracks: Vec<&SourceTrack> = Vec::new();
     let mut owned_matched = 0usize;
@@ -474,7 +540,7 @@ pub async fn run_universal_migration(
         }
 
         unmatched_tracks.push(tr);
-        if req.hybrid_stream_unmatched {
+        if stage_unbound {
             let track_key = import_key_for_source_track(tr);
             let mut rec = ExternalTrackRecord {
                 ext_id: String::new(),
@@ -490,6 +556,10 @@ pub async fn run_universal_migration(
                 bound_song_id: None,
                 bound_utc: None,
                 created_utc: started_utc.clone(),
+                source_path: tr.file_path.clone(),
+                source_roots_json: source_roots_json.clone(),
+                path_prefix_from: session.prefix_from.clone(),
+                path_prefix_to: session.prefix_from.as_ref().map(|_| session.prefix_to.clone()),
             };
             let ext_id = state
                 .external_id_registry
@@ -533,13 +603,25 @@ pub async fn run_universal_migration(
             continue;
         };
         if !*is_owned {
-            if ann.starred || ann.rating > 0 {
+            if ann.starred || ann.rating > 0 || ann.play_count > 0 {
                 match state
                     .user_data
-                    .upsert_pending_favorite(&target_user, song_id, ann.rating, ann.starred_utc.as_deref())
+                    .upsert_pending_annotation(
+                        &target_user,
+                        song_id,
+                        ann.starred,
+                        ann.rating,
+                        ann.play_count,
+                        ann.starred_utc.as_deref(),
+                        ann.last_played_utc.as_deref(),
+                    )
                     .await
                 {
-                    Ok(()) => pending_favorites_saved += 1,
+                    Ok(()) => {
+                        if ann.starred || ann.rating > 0 {
+                            pending_favorites_saved += 1;
+                        }
+                    }
                     Err(e) => item_errors.push(MigrationJobItemError {
                         phase: "pending_favorites".to_string(),
                         item_key: song_id.clone(),
@@ -981,6 +1063,9 @@ pub async fn reconcile_unbound_tracks_with(
     let Some(store) = own_library.live_store() else {
         return Ok(0);
     };
+    if own_library.state().get().mounted == Mounted::Unproven {
+        return Ok(0);
+    }
     let unbound = user_data
         .list_unbound_external_tracks()
         .await
@@ -1001,26 +1086,56 @@ pub async fn reconcile_unbound_tracks_with(
         .map(|r| (r.id.clone(), r.library_id))
         .collect();
 
-    let source_tracks: Vec<SourceTrack> = unbound
-        .iter()
-        .enumerate()
-        .map(|(i, ext)| SourceTrack {
-            local_idx: i,
-            isrc: ext.isrc.clone(),
-            title: ext.title.clone(),
-            artist: ext.artist.clone(),
-            album: if ext.album.is_empty() {
-                None
-            } else {
-                Some(ext.album.clone())
-            },
-            duration_secs: ext.duration_secs,
-            ..Default::default()
-        })
-        .collect();
+    type ReconcileGroupKey = (SourceKind, Vec<String>, Option<String>, Option<String>);
+    let mut groups: HashMap<ReconcileGroupKey, Vec<SourceTrack>> = HashMap::new();
+    for (i, ext) in unbound.iter().enumerate() {
+        let kind = SourceKind::from_id(&ext.source_kind).unwrap_or(SourceKind::Spotify);
+        let roots: Vec<String> = ext
+            .source_roots_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+            .unwrap_or_default();
+        let pfx_from = ext
+            .path_prefix_from
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let pfx_to = pfx_from.as_ref().map(|_| {
+            ext.path_prefix_to
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string()
+        });
+        groups
+            .entry((kind, roots, pfx_from, pfx_to))
+            .or_default()
+            .push(SourceTrack {
+                local_idx: i,
+                file_path: ext.source_path.clone(),
+                isrc: ext.isrc.clone(),
+                title: ext.title.clone(),
+                artist: ext.artist.clone(),
+                album: if ext.album.is_empty() {
+                    None
+                } else {
+                    Some(ext.album.clone())
+                },
+                duration_secs: ext.duration_secs,
+                ..Default::default()
+            });
+    }
 
-    let (matches, _) = tokio::task::spawn_blocking(move || {
-        lib_index.match_all(&source_tracks, SourceKind::Spotify, &[], None)
+    let matches = tokio::task::spawn_blocking(move || {
+        let mut all_matches = Vec::new();
+        for ((kind, roots, pfx_from, pfx_to), group_tracks) in groups {
+            let pfx_to_str = pfx_to.as_deref().unwrap_or("");
+            let pfx = pfx_from.as_deref().map(|f| (f, pfx_to_str));
+            let (group_matches, _) = lib_index.match_all(&group_tracks, kind, &roots, pfx);
+            all_matches.extend(group_matches);
+        }
+        all_matches
     })
     .await
     .map_err(|e| MigrationError::Failed(e.to_string()))?;
@@ -1642,6 +1757,10 @@ mod tests {
             bound_song_id: None,
             bound_utc: None,
             created_utc: "2026-12-07T00:00:00Z".to_string(),
+            source_path: None,
+            source_roots_json: None,
+            path_prefix_from: None,
+            path_prefix_to: None,
         };
         state.user_data.upsert_external_tracks(&[ext]).await.unwrap();
 
