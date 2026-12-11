@@ -3980,3 +3980,6 @@ a.app-tile:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px;
 }
 .app-row-group > .app-row-extra, .app-row-group > .fam-secret { margin: 0 0 var(--s-l) calc(36px + var(--s-xl)); }
 .app-row-group + .app-row, .app-row-group + .app-row-group { border-top: 1px solid var(--hairline); }
+.needs-admin { display: flex; flex-direction: column; align-items: flex-start; gap: var(--s-m); }
+.needs-admin p { margin: 0; }
+.needs-admin-words { color: var(--text-secondary); }

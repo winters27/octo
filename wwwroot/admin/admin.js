@@ -917,6 +917,8 @@ function drawStatusFailure(words) {
     if (action) action.hidden = true;
   });
   setStatusBadge('!', 'Octo did not answer the status check');
+  const summary = document.getElementById('setup-summary');
+  if (summary) summary.innerHTML = '<span class="setup-summary-text">Couldn’t check setup just now.</span>';
 }
 
 // Draws one status answer everywhere it shows.
@@ -936,7 +938,7 @@ function drawStatus(data) {
   // The sidebar badge counts the probes that are not ok. A service nobody set up reports ok, so
   // it never counts here.
   const all = [data.octo, ...Object.values(data.services || {})];
-  const badCount = all.filter(s => !s?.ok).length;
+  const badCount = Math.max(all.filter(s => !s?.ok).length, Number(data.setup?.summary?.missing) || 0);
   setStatusBadge(badCount > 0 ? String(badCount) : '',
     `${badCount} service${badCount === 1 ? '' : 's'} need${badCount === 1 ? 's' : ''} attention`);
   if (statusLastChecked) {
@@ -4904,9 +4906,10 @@ async function showSessionTable(holder, path, head, row, summary = () => '', { e
   if (!holder) return;
   holder.innerHTML = stateBlock('loading', 'Loading…');
   try {
-    let response = await api(path, { credentials: 'same-origin' });
-    if (response.status === 401 && await browseAuthenticate(holder)) {
-      response = await api(path, { credentials: 'same-origin' });
+    const response = await api(path, { credentials: 'same-origin' });
+    if (response.status === 401) {
+      needsAdminCard(holder, () => showSessionTable(holder, path, head, row, summary, { empty, fallback }));
+      return;
     }
     if (!response.ok) throw await failure(response, fallback);
     const body = await response.json();
@@ -7739,7 +7742,16 @@ async function browseFetch(path) {
 // Resolves to {username, password} or null if dismissed. A native prompt() was
 // used here first: it cannot be themed, and it has no password mode, so the
 // password appeared in clear on screen.
+let credentialsPending = null;
 function askCredentials() {
+  if (!credentialsPending) {
+    credentialsPending = askCredentialsOnce();
+    credentialsPending.finally(() => { credentialsPending = null; });
+  }
+  return credentialsPending;
+}
+
+function askCredentialsOnce() {
   const modal = document.getElementById('signin-modal');
   const user = document.getElementById('signin-user');
   const pass = document.getElementById('signin-pass');
@@ -7989,13 +8001,13 @@ function askDialog({ title, message = '', confirm = 'OK', cancel = 'Cancel', dan
 
 const askConfirm = (title, message, confirm, danger = false) => askDialog({ title, message, confirm, danger });
 
-async function browseAuthenticate(result) {
+// One sign-in at a time: callers that ask while one is open share its answer, so two lists loading
+// together make one prompt and one request, and both go on once it is done.
+let browseAuthPending = null;
+
+async function browseAuthenticateOnce() {
   const creds = await askCredentials();
-  if (!creds) {
-    // Without this the area that asked kept saying "Loading…" forever.
-    result.textContent = 'Sign-in canceled. This needs a Navidrome admin account.';
-    return false;
-  }
+  if (!creds) return { ok: false, words: 'Sign-in canceled. This needs a Navidrome admin account.' };
   const r = await api('/api/admin/browse/auth', {
     method: 'POST',
     credentials: 'same-origin',
@@ -8003,12 +8015,36 @@ async function browseAuthenticate(result) {
     body: JSON.stringify(creds),
   });
   const data = await r.json().catch(() => ({}));
-  if (!r.ok) {
-    result.innerHTML = esc(serverWords(data, "Couldn't sign in. Try again in a moment."));
-    return false;
-  }
+  if (!r.ok) return { ok: false, words: serverWords(data, "Couldn't sign in. Try again in a moment.") };
   showSignedIn(data.user);
-  return true;   // the session is now in the cookie the response set, kept for this browser
+  return { ok: true, words: '' };   // the session is now in the cookie the response set, kept for this browser
+}
+
+async function browseAuthenticate(result) {
+  if (!browseAuthPending) {
+    browseAuthPending = browseAuthenticateOnce();
+    browseAuthPending.finally(() => { browseAuthPending = null; });
+  }
+  const outcome = await browseAuthPending;
+  // Without these words the area that asked kept saying "Loading…" forever.
+  if (!outcome.ok && result) result.textContent = outcome.words;
+  return outcome.ok;
+}
+
+// The one way a page says it needs a Navidrome admin's sign-in. It waits for the person: nothing
+// opens until they press the button, and a canceled or refused sign-in says so under it.
+function needsAdminCard(holder, retry, words = '') {
+  if (!holder) return;
+  holder.innerHTML = `<div class="notice notice-warn needs-admin" role="status">
+      <p>This needs your Navidrome admin account.${signedInWithCode ? ' You are signed in with the recovery code, which is not enough here.' : ''}</p>
+      ${words ? `<p class="needs-admin-words">${esc(words)}</p>` : ''}
+      <button type="button" class="btn btn-sm" data-needs-admin>Sign in with Navidrome</button>
+    </div>`;
+  holder.querySelector('[data-needs-admin]').addEventListener('click', async () => {
+    const scratch = document.createElement('div');
+    if (await browseAuthenticate(scratch)) { retry(); return; }
+    needsAdminCard(holder, retry, scratch.textContent);
+  });
 }
 
 // Whether this browser is signed in with the recovery code (nobody's account).
@@ -8027,6 +8063,8 @@ function showSignedIn(user, recovery = false) {
     !user ? '' : recovery ? 'Signed in with the recovery code' : `Signed in as ${user}`;
   const everywhere = document.getElementById('sign-out-everywhere');
   if (everywhere) everywhere.hidden = !user || recovery;
+  const navidrome = document.getElementById('sign-in-navidrome');
+  if (navidrome) navidrome.hidden = !user || !recovery;
 }
 
 async function loadSignedIn() {
@@ -8036,6 +8074,10 @@ async function loadSignedIn() {
     showSignedIn(body.signedIn ? body.user : null, body.recovery);
   } catch { showSignedIn(null); }
 }
+
+document.getElementById('sign-in-navidrome')?.addEventListener('click', () => {
+  browseAuthenticate(document.createElement('div'));
+});
 
 document.getElementById('sign-out')?.addEventListener('click', async () => {
   await api('/api/admin/browse/signout', { method: 'POST', credentials: 'same-origin' });
@@ -12563,10 +12605,10 @@ function impFor(path, forUser = imp.forUser) {
 
 // The page acts for the Navidrome account signed in on it, like Better quality, or for the person
 // picked under Import for.
-async function impFetch(path, options = {}, forUser = imp.forUser) {
+async function impFetch(path, options = {}, forUser = imp.forUser, { ask = true } = {}) {
   const address = impFor(path, forUser);
   let response = await api(address, { credentials: 'same-origin', ...options });
-  if (response.status === 401 && await browseAuthenticate(impEl('imp-lists'))) {
+  if (response.status === 401 && ask && await browseAuthenticate(impEl('imp-lists'))) {
     response = await api(address, { credentials: 'same-origin', ...options });
   }
   return response;
@@ -12580,7 +12622,7 @@ function impForName() {
 
 // Who the page can import for: yourself first, then every Navidrome user, Family members marked.
 async function loadImportPeople() {
-  const response = await impFetch('/api/admin/imports/people', {}, null).catch(() => null);
+  const response = await impFetch('/api/admin/imports/people', {}, null, { ask: false }).catch(() => null);
   const body = await response?.json().catch(() => null);
   const people = response?.ok && Array.isArray(body?.users) ? body.users : [];
   // Asked again on the next load when this one found nobody (a sign-in that was not made).
@@ -12693,7 +12735,8 @@ const impCount = (n, one, many = `${one}s`) => `${Number(n).toLocaleString()} ${
 
 async function loadImportServices() {
   if (imp.services) return;
-  const response = await impFetch('/api/admin/imports/services').catch(() => null);
+  const response = await impFetch('/api/admin/imports/services', {}, imp.forUser, { ask: false }).catch(() => null);
+  if (response?.status === 401) return;
   const body = await response?.json().catch(() => null);
   if (!response?.ok || !Array.isArray(body?.services)) {
     impEl('imp-services').innerHTML = `<p class="set-info-d">Octo couldn't list the services. Reload the page to try again.</p>`;
@@ -12972,7 +13015,11 @@ async function loadImports() {
   if (!imp.view) impEl('imp-lists').innerHTML = stateBlock('loading', imp.forUser ? `Reading ${impForName()}'s lists…` : 'Reading your lists…');
   const forUser = imp.forUser;
   try {
-    const response = await impFetch('/api/admin/imports');
+    const response = await impFetch('/api/admin/imports', {}, imp.forUser, { ask: false });
+    if (response.status === 401) {
+      needsAdminCard(impEl('imp-lists'), loadImports);
+      return;
+    }
     const failed = response.ok ? null : await impFailure(response, "Couldn't load your lists. Try again in a moment.");
     const body = failed ? null : await response.json().catch(() => ({}));
     // A pick changed while this was read: the newer read shows its own person.
