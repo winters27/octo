@@ -660,23 +660,11 @@
   F.RELEASES = 'https://github.com/winters27/octo/releases';
 
   F.getOcto = function () {
-    var platform = F.platform();
-    var android = F.el('div', { class: 'fam-get' },
-      F.el('h3', { class: 'fam-get-title' }, 'Octo for Android'),
-      F.el('ol', { class: 'fam-steps' },
-        F.el('li', null, 'In F-Droid, open Settings, then Repositories, and add the address below.'),
-        F.el('li', null, 'Search for Octo and install it.')),
+    var apps = window.OctoApps;
+    var here = apps.thisDevice(navigator.userAgent, navigator.maxTouchPoints);
+    var repository = F.el('div', { class: 'app-row-extra' },
       F.secret('F-Droid repository', F.FDROID_REPO),
-      F.el('p', { class: 'fam-help' }, 'No F-Droid? ', F.el('a', { href: F.RELEASES, target: '_blank', rel: 'noopener' }, 'Download the app from GitHub'), ' and allow your browser to install it.'));
-    var desktop = F.el('div', { class: 'fam-get' },
-      F.el('h3', { class: 'fam-get-title' }, 'Octo for Windows, macOS and Linux'),
-      F.el('p', { class: 'fam-help' }, 'Download the installer for your computer, open it, then come back to this page.'),
-      F.el('div', null, F.el('a', { class: 'btn btn-primary fam-big', href: F.RELEASES, target: '_blank', rel: 'noopener' }, F.icon('tray'), 'Download Octo')));
-    var ios = F.el('div', { class: 'fam-get' },
-      F.el('h3', { class: 'fam-get-title' }, 'Octo for iPhone and iPad'),
-      F.el('p', { class: 'fam-help' }, 'Already have Octo installed? Use Open in Octo above to sign in right away. Otherwise ask whoever runs this server for the TestFlight link, or use Amperfy or Substreamer with your login below.'));
-    if (platform === 'android') return F.el('div', { class: 'fam-stack' }, android, desktop);
-    if (platform === 'ios') return F.el('div', { class: 'fam-stack' }, ios, desktop, android);
-    return F.el('div', { class: 'fam-stack' }, desktop, android, ios);
+      F.el('p', { class: 'fam-help' }, 'In F-Droid, open Settings, then Repositories, and add the address above. Then search for Octo and install it.'));
+    return apps.deviceList(document, here, { android: repository });
   };
 })();

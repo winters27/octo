@@ -49,3 +49,8 @@ colored.
 
 Octo's own logo is not in the sprite. It marks what came through Octo, so the dashboard shows it
 once, beside the name.
+
+The platform marks in `wwwroot/apps.js` (Apple, Android, Linux and the arrow) are Phosphor
+Regular, MIT, the same set as the sprite. The Windows mark is four plain squares drawn for Octo;
+it is not Microsoft's artwork. They are drawn straight into the Get the apps lists because the
+Family pages do not load the sprite.

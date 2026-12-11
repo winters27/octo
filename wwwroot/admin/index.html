@@ -323,6 +323,13 @@
             Sign in with your usual Navidrome username and password. An app pointed straight at
             Navidrome skips Octo: no discovery, and hearts download nothing.
           </p>
+          <div class="apps-block" id="apps-block">
+            <div class="apps-head">
+              <h4 class="apps-title">Get the apps</h4>
+              <p class="apps-sub">Octo has its own app on every device. Other music apps work too. <a href="https://octoplayer.app/#get-apps" target="_blank" rel="noopener">All downloads</a></p>
+            </div>
+            <div id="apps-tiles"></div>
+          </div>
         </div>
 
         <!-- ─── Downloads: what Octo's checks by sound cannot do right now ─── -->
@@ -3807,6 +3814,22 @@
           </div>
         </div>
 
+        <div class="set-section" id="get-apps-section">
+          <div class="set-head">
+            <h3 class="set-title">Get the apps</h3>
+            <p class="set-desc">Octo has its own app on every device. Other music apps work with Octo too: use the address below as the server.</p>
+          </div>
+          <div class="set-card">
+            <div id="apps-list"></div>
+            <div class="app-signin" id="apps-signin">
+              <span class="app-signin-label">Sign in with</span>
+              <span class="callout-address-words" id="apps-signin-words">Finding the address…</span>
+              <code id="apps-signin-address" hidden></code>
+              <button type="button" class="btn btn-ghost" id="copy-apps-signin-address" hidden><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
+            </div>
+          </div>
+        </div>
+
         <div class="set-section">
           <div class="set-head">
             <h3 class="set-title">Automatic checks</h3>
@@ -3940,6 +3963,7 @@
     </div>
   </div>
 
+  <script src="/apps.js"></script>
   <script src="/admin/listening.js"></script>
   <script src="/admin/crashes.js"></script>
   <script src="/admin/admin.js"></script>

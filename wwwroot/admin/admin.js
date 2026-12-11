@@ -10414,6 +10414,12 @@ function renderOctoAddresses() {
   if (words) { words.textContent = where.sentence || ''; words.hidden = !!where.url; }
   if (copy) copy.hidden = !where.url;
   if (hint) { hint.textContent = where.hint || ''; hint.hidden = !where.hint; }
+  const signinCode = document.getElementById('apps-signin-address');
+  const signinWords = document.getElementById('apps-signin-words');
+  const signinCopy = document.getElementById('copy-apps-signin-address');
+  if (signinCode) { signinCode.textContent = where.url || ''; signinCode.hidden = !where.url; }
+  if (signinWords) { signinWords.textContent = where.sentence || ''; signinWords.hidden = !!where.url; }
+  if (signinCopy) signinCopy.hidden = !where.url;
   const webhook = document.getElementById('lidarr-webhook-address');
   if (webhook) webhook.textContent = lidarrWebhookAddress();
   const webhookCopy = document.getElementById('copy-lidarr-webhook-address');
@@ -10435,7 +10441,15 @@ function renderOctoAddresses() {
   if (setLink) setLink.hidden = !!publicAddr;
 }
 
+function mountApps() {
+  if (!window.OctoApps) return;
+  document.getElementById('apps-tiles')?.replaceChildren(window.OctoApps.tiles(document));
+  document.getElementById('apps-list')?.replaceChildren(window.OctoApps.list(document));
+}
+
+mountApps();
 bindCopy('copy-octo-address', () => appAddress().url);
+bindCopy('copy-apps-signin-address', () => appAddress().url);
 bindCopy('copy-lidarr-webhook-address', () => (appAddress().url ? lidarrWebhookAddress() : null));
 bindCopy('copy-octo-public-address', () => normalizeAddress(publicAddressValue()) || null);
 renderOctoAddresses();

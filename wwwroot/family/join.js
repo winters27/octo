@@ -106,7 +106,7 @@
       ]);
       return;
     }
-    var done = el('button', { class: 'btn btn-primary fam-big', type: 'button', onclick: function () { renderDone(name); } }, 'I’m signed in');
+    var done = el('button', { class: 'btn btn-primary fam-big', type: 'button', onclick: function () { renderDone(name); } }, 'Done');
     show([
       progress(2),
       heading('Your login', 'You are in, ' + name + '. Use this login in Octo or any Subsonic app, on as many devices as you like.'),

@@ -14,6 +14,7 @@ import { parseHtml } from './lib/html_tree.mjs';
 const adminDir = fileURLToPath(new URL('..', import.meta.url));
 const familyDir = fileURLToPath(new URL('../../family', import.meta.url));
 const commonSrc = readFileSync(join(familyDir, 'common.js'), 'utf8');
+const appsSrc = readFileSync(join(familyDir, '..', 'apps.js'), 'utf8');
 const signinSrc = readFileSync(join(familyDir, 'signin.js'), 'utf8');
 
 function makeNode(tag, ns = null) {
@@ -149,6 +150,7 @@ function runFamilyEnv({ userAgent, hash = '', storage = new Map() }) {
     },
   };
   context.window = context;
+  vm.runInNewContext(appsSrc, context, { filename: 'apps.js' });
   vm.runInNewContext(commonSrc, context, { filename: 'family/common.js' });
   return { context, byId, location, replaced, storage };
 }
