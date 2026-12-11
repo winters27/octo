@@ -81,6 +81,9 @@ services:
       Subsonic__YouTubeDownloadFormat: ${YOUTUBE_DOWNLOAD_FORMAT:-Opus}
       Subsonic__UseLocalStaging: ${USE_LOCAL_STAGING:-false}
       Subsonic__ExplicitFilter: ${EXPLICIT_FILTER:-All}
+      # Songs you don't own: StreamAndSave (search, stream and save them), StreamOnly (search
+      # and stream, never save; hearts keep links), Off (a plain Navidrome proxy for them).
+      Subsonic__OutsideMusic: ${OUTSIDE_MUSIC:-StreamAndSave}
       Subsonic__CacheDurationHours: ${CACHE_DURATION_HOURS:-1}
       Subsonic__EnableExternalPlaylists: ${ENABLE_EXTERNAL_PLAYLISTS:-false}
       Subsonic__EnableSearchDiscovery: ${ENABLE_SEARCH_DISCOVERY:-true}

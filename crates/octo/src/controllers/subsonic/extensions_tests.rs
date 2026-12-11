@@ -1338,6 +1338,58 @@ async fn extensions_list_octo_radio_discovery_only_while_radio_is_enabled() {
     }
 }
 
+#[tokio::test]
+async fn extensions_report_the_outside_music_mode_and_off_drops_the_outside_only_ones() {
+    use octo_core::settings::OutsideMusic;
+    for family in [false, true] {
+        for (mode, version) in [
+            (OutsideMusic::Off, 1),
+            (OutsideMusic::StreamOnly, 2),
+            (OutsideMusic::StreamAndSave, 3),
+        ] {
+            let t = AcquisitionApp::new(|s| {
+                s.subsonic.outside_music = mode;
+                s.family.enabled = family;
+                s.last_fm.enable_radio = true;
+                s.last_fm.api_key = "test-key".into();
+            })
+            .await;
+            let at = format!("{mode:?} family={family}");
+
+            let reply = get(
+                &t.app,
+                "/rest/getOpenSubsonicExtensions.view?f=json&v=1.16.1&c=octo-android",
+            )
+            .await;
+            let extensions = extensions_of(&reply.envelope());
+            let listed = extensions
+                .iter()
+                .filter(|(name, _)| name == "octoOutsideMusic")
+                .count();
+            assert_eq!(listed, 1, "{at}");
+            assert_eq!(
+                extension(&extensions, "octoOutsideMusic"),
+                Some(&vec![version]),
+                "{at}"
+            );
+            let shown = mode != OutsideMusic::Off;
+            for name in ["octoRadioDiscovery", "octoStreamVersionChanges"] {
+                assert_eq!(extension(&extensions, name).is_some(), shown, "{name} {at}");
+            }
+            assert!(extension(&extensions, "octoPlaylistSongs").is_some(), "{at}");
+
+            let xml = get(&t.app, "/rest/getOpenSubsonicExtensions?v=1.16.1&c=test").await;
+            let elements = xml_extensions(&xml.text());
+            let ours: Vec<_> = elements
+                .iter()
+                .filter(|e| e.attribute("name") == Some("octoOutsideMusic"))
+                .collect();
+            assert_eq!(ours.len(), 1, "{at}");
+            assert_eq!(first_version(ours[0]), Some(version.to_string()), "{at}");
+        }
+    }
+}
+
 // getLibraryActions
 
 #[tokio::test]

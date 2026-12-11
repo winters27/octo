@@ -128,6 +128,7 @@ pub async fn get_open_subsonic_extensions(State(state): State<AppState>, req: Re
         .relay_safe("rest/getOpenSubsonicExtensions", &call.parameters)
         .await;
     let settings = state.settings.current();
+    let mode = settings.subsonic.outside_music;
     // The master switch only, which names no person, so no listener is looked up for it.
     let policy = LibraryActionPolicy::for_run(&RunCaller::App { user: None }, &settings.library_actions);
     let mut reply = state
@@ -138,20 +139,37 @@ pub async fn get_open_subsonic_extensions(State(state): State<AppState>, req: Re
             relay.as_ref().and_then(|r| r.content_type.as_deref()),
             settings.metadata.looks_up_lyrics(),
             policy.on(),
-            settings.subsonic.enable_search_discovery,
+            settings.subsonic.search_discovery_on(),
             state.song_radio.enabled(),
             super::transitions::offered(&state),
-            super::stations::offered(&state),
+            mode.shows_outside() && super::stations::offered(&state),
             places_available(&state).await,
             state.animated_art.offered(),
         );
+    if !mode.shows_outside()
+        && let Some(body) = audio_gate::without_extension(
+            &reply.body,
+            format == "json",
+            octo_subsonic::subsonic_response_builder::RADIO_DISCOVERY_EXTENSION,
+        )
+    {
+        reply.body = body;
+    }
     // Playlists that keep songs found online, and playlist folders, are always on.
     reply = octo_subsonic::subsonic_response_builder::with_playlist_extensions(reply, &format);
     // Every caller reads which songs' versions changed; only those who may choose are offered
     // choosing.
-    reply =
-        octo_subsonic::subsonic_response_builder::with_stream_versions_extensions(reply, &format, may_pick);
+    if mode.shows_outside() {
+        reply = octo_subsonic::subsonic_response_builder::with_stream_versions_extensions(
+            reply, &format, may_pick,
+        );
+    }
     reply = octo_subsonic::subsonic_response_builder::with_playback_report_extension(reply, &format);
+    reply = octo_subsonic::subsonic_response_builder::with_outside_music_extension(
+        reply,
+        &format,
+        mode.extension_version(),
+    );
     if capped && let Some(body) = audio_gate::without_extension(&reply.body, format == "json", "transcoding")
     {
         reply.body = body;

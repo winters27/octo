@@ -123,7 +123,7 @@ pub async fn search3(State(state): State<AppState>, req: Request) -> Result<Resp
     // songCount, so the most common search in the wild left nothing for discovery at all (#14).
     let (budget_local, external_target) = SearchBudget::compute(
         requested_songs,
-        subsonic.enable_search_discovery,
+        subsonic.search_discovery_on(),
         subsonic.effective_search_library_only_up_to(),
     );
     // The library first for most clients; see page_one_split.
@@ -146,28 +146,26 @@ pub async fn search3(State(state): State<AppState>, req: Request) -> Result<Resp
     // Album discovery runs concurrently with the song fan-out below so it costs no
     // serial latency. It needs no Last.fm key (Deezer's catalog is keyless), so albums
     // still appear for a user who has not set one up.
-    let album_task = (requested_albums > 0
-        && album_offset <= 0
-        && !is_type_ahead_probe
-        && subsonic.enable_search_discovery)
-        .then(|| {
-            let external_search = Arc::clone(&state.external_search);
-            let query = clean_query.clone();
-            // What the library already holds of those albums, from their songs. Its tracklists
-            // come from the same Deezer budget as the song rows, so they are read once the song
-            // build has looked its rows up; the album search itself goes at once.
-            let rows_looked_up = (external_target > 0).then(|| external_search.rows_looked_up(&query));
-            let judging = state.clone();
-            tokio::spawn(async move {
-                let albums = external_search.get_albums(&query, requested_albums.min(20)).await;
-                let found = started.elapsed();
-                if let Some(rows_looked_up) = rows_looked_up {
-                    rows_looked_up.await;
-                }
-                let standings = judge_albums(&judging, &albums, scope).await;
-                (albums, standings, found, started.elapsed())
-            })
-        });
+    let album_task =
+        (requested_albums > 0 && album_offset <= 0 && !is_type_ahead_probe && subsonic.search_discovery_on())
+            .then(|| {
+                let external_search = Arc::clone(&state.external_search);
+                let query = clean_query.clone();
+                // What the library already holds of those albums, from their songs. Its tracklists
+                // come from the same Deezer budget as the song rows, so they are read once the song
+                // build has looked its rows up; the album search itself goes at once.
+                let rows_looked_up = (external_target > 0).then(|| external_search.rows_looked_up(&query));
+                let judging = state.clone();
+                tokio::spawn(async move {
+                    let albums = external_search.get_albums(&query, requested_albums.min(20)).await;
+                    let found = started.elapsed();
+                    if let Some(rows_looked_up) = rows_looked_up {
+                        rows_looked_up.await;
+                    }
+                    let standings = judge_albums(&judging, &albums, scope).await;
+                    (albums, standings, found, started.elapsed())
+                })
+            });
 
     // Artists the same way, and for the same reason: the merge has always known how to
     // fold external artists in and dedupe them against local ones. Keyless like albums,
@@ -175,17 +173,17 @@ pub async fn search3(State(state): State<AppState>, req: Request) -> Result<Resp
     let artist_task = (requested_artists > 0
         && artist_offset <= 0
         && !is_type_ahead_probe
-        && subsonic.enable_search_discovery)
-        .then(|| {
-            let metadata = Arc::clone(&state.metadata_service);
-            let query = clean_query.clone();
-            tokio::spawn(async move {
-                let artists = metadata
-                    .search_artists_raced(&query, requested_artists.min(20))
-                    .await;
-                (artists, started.elapsed())
-            })
-        });
+        && subsonic.search_discovery_on())
+    .then(|| {
+        let metadata = Arc::clone(&state.metadata_service);
+        let query = clean_query.clone();
+        tokio::spawn(async move {
+            let artists = metadata
+                .search_artists_raced(&query, requested_artists.min(20))
+                .await;
+            (artists, started.elapsed())
+        })
+    });
 
     // One build per query, shared by every caller. Started here rather than awaited, so it
     // overlaps the local relay below; how many of its rows we actually use depends on what
@@ -276,7 +274,7 @@ pub async fn search3(State(state): State<AppState>, req: Request) -> Result<Resp
         );
     }
 
-    let playlists: Vec<ExternalPlaylist> = if subsonic.enable_external_playlists && album_offset <= 0 {
+    let playlists: Vec<ExternalPlaylist> = if subsonic.external_playlists_on() && album_offset <= 0 {
         state
             .metadata_service
             .search_playlists(&clean_query, requested_albums)
@@ -440,7 +438,7 @@ async fn search_later_song_page(
     search_endpoint: &str,
     envelope: &str,
 ) -> Result<Option<Response>, AppError> {
-    if !state.settings.current().subsonic.enable_search_discovery {
+    if !state.settings.current().subsonic.search_discovery_on() {
         return Ok(None);
     }
 

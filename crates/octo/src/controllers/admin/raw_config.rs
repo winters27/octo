@@ -59,6 +59,7 @@ const CONFIG_SOURCE_KEYS: &[&str] = &[
     "Subsonic:FolderTemplateCompilations",
     "Subsonic:UseLocalStaging",
     "Subsonic:ExplicitFilter",
+    "Subsonic:OutsideMusic",
     "Subsonic:CacheDurationHours",
     "Subsonic:EnableExternalPlaylists",
     "Subsonic:WaitForSearchDurations",

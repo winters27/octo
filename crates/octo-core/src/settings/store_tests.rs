@@ -958,3 +958,40 @@ fn existing_listen_brainz_token_migrates_submit_library_plays_to_false_while_fre
     let rel_marker = super::listen_brainz_migration_marker_path(Path::new("settings.json"));
     assert_eq!(super::marker_parent_dir(&rel_marker), Path::new("."));
 }
+
+#[test]
+fn outside_music_binds_its_names_numbers_and_spelled_out_words() {
+    use crate::settings::{ExplicitFilter, OutsideMusic};
+    let cases = [
+        ("StreamOnly", OutsideMusic::StreamOnly, true),
+        ("Stream only", OutsideMusic::StreamOnly, true),
+        ("stream-only", OutsideMusic::StreamOnly, true),
+        ("stream and save", OutsideMusic::StreamAndSave, true),
+        ("OFF", OutsideMusic::Off, true),
+        ("0", OutsideMusic::StreamAndSave, true),
+        ("1", OutsideMusic::Off, true),
+        ("2", OutsideMusic::StreamOnly, true),
+        ("3", OutsideMusic::StreamAndSave, false),
+        ("Sideways", OutsideMusic::StreamAndSave, false),
+    ];
+    for (value, expected, clean) in cases {
+        let store = SettingsStore::from_env(env(&[("Subsonic__OutsideMusic", value)]), None);
+        let (settings, warnings) = AppSettings::bind(&store.tree());
+        assert_eq!(settings.subsonic.outside_music, expected, "{value}");
+        assert_eq!(warnings.is_empty(), clean, "{value}: {warnings:?}");
+        assert_eq!(
+            OutsideMusic::from_setting(value),
+            clean.then_some(expected),
+            "{value}: the dashboard accepts exactly what a restart reads"
+        );
+    }
+    let store = SettingsStore::from_env(env(&[("Subsonic__ExplicitFilter", "clean-only")]), None);
+    assert_eq!(
+        store.current().subsonic.explicit_filter,
+        ExplicitFilter::CleanOnly
+    );
+    assert_eq!(
+        AppSettings::default().subsonic.outside_music,
+        OutsideMusic::StreamAndSave
+    );
+}

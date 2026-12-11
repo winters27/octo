@@ -15,8 +15,8 @@ use octo_core::common::layout::Layout;
 use octo_core::json::dom::Node;
 use octo_core::settings::{
     AnimatedArtMode, FamilySettings, FolderStructure, GenreMatchMode, JsonObject, LastFmUserSession,
-    LibraryAction, LibraryActionSettings, ListeningSettings, LyricsSaveTo, PrefetchScope, PrefetchSettings,
-    SettingsWriteError, SpotiflacSettings, SubsonicSettings,
+    LibraryAction, LibraryActionSettings, ListeningSettings, LyricsSaveTo, OutsideMusic, PrefetchScope,
+    PrefetchSettings, SettingsWriteError, SpotiflacSettings, SubsonicSettings,
 };
 use std::collections::HashSet;
 use tracing::{error, info, warn};
@@ -238,6 +238,7 @@ pub fn render(
             ),
             ("UseLocalStaging", Node::Bool(subsonic.use_local_staging)),
             ("ExplicitFilter", name(subsonic.explicit_filter)),
+            ("OutsideMusic", name(subsonic.outside_music)),
             ("CacheDurationHours", n_num(subsonic.cache_duration_hours)),
             (
                 "EnableExternalPlaylists",
@@ -1154,6 +1155,19 @@ pub fn validate_spotiflac_token(patch: &JsonObject) -> Option<&'static str> {
     SpotiflacSettings::token_problem(token.trim())
 }
 
+pub fn validate_outside_music(patch: &JsonObject) -> Option<String> {
+    let subsonic = child(patch, "Subsonic")?;
+    let key = key_of(subsonic, "OutsideMusic")?;
+    let text = match subsonic.get(&key)? {
+        Node::String(text) => text.clone(),
+        Node::Number(number) => number.clone(),
+        _ => String::new(),
+    };
+    OutsideMusic::from_setting(&text)
+        .is_none()
+        .then(|| format!("Outside music must be Off, Stream only or Stream and save, not \"{text}\"."))
+}
+
 /// The Prefetch section a save sends: a scope Octo knows, whole numbers in range for the limits
 /// (each is also clamped at read time), and a folder of its own: never the config folder, the
 /// music folder or any folder inside them, where clearing it would delete what is theirs.
@@ -1365,6 +1379,9 @@ pub async fn save_settings(
         && let Some(message) = validate_spotiflac_token(spotiflac_patch)
     {
         return Ok(error_json(StatusCode::BAD_REQUEST, message));
+    }
+    if let Some(message) = validate_outside_music(&patch) {
+        return Ok(error_json(StatusCode::BAD_REQUEST, &message));
     }
     if let Some((field, message)) = layout_refusal(&patch, &current.subsonic) {
         let mut answer = JsonObject::new();
@@ -1764,6 +1781,26 @@ mod tests {
         assert_eq!(validate_spotiflac_token(&obj(r#"{"Url":"http://x"}"#)), None);
         let kept = format!(r#"{{"Token":"{SECRET_PLACEHOLDER}"}}"#);
         assert_eq!(validate_spotiflac_token(&obj(&kept)), None);
+    }
+
+    #[test]
+    fn outside_music_saves_only_what_the_settings_can_read() {
+        for (body, refused) in [
+            (r#"{"Subsonic":{"OutsideMusic":"Sideways"}}"#, true),
+            (r#"{"Subsonic":{"OutsideMusic":"3"}}"#, true),
+            (r#"{"Subsonic":{"OutsideMusic":true}}"#, true),
+            (r#"{"Subsonic":{"OutsideMusic":"Stream only"}}"#, false),
+            (r#"{"subsonic":{"outsidemusic":"Off"}}"#, false),
+            (r#"{"Subsonic":{"OutsideMusic":2}}"#, false),
+            (r#"{"Subsonic":{"Url":"http://nd"}}"#, false),
+        ] {
+            let message = validate_outside_music(&obj(body));
+            assert_eq!(message.is_some(), refused, "{body}: {message:?}");
+        }
+        assert_eq!(
+            validate_outside_music(&obj(r#"{"Subsonic":{"OutsideMusic":"Sideways"}}"#)).as_deref(),
+            Some("Outside music must be Off, Stream only or Stream and save, not \"Sideways\".")
+        );
     }
 
     #[test]

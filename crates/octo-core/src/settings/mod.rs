@@ -62,7 +62,7 @@ pub use spotiflac::{SpotiflacHeartStep, SpotiflacPlacement, SpotiflacSettings};
 pub use store::{RawConfig, SettingsStore};
 pub use subsonic::{
     DownloadMode, DownloadSource, ExplicitFilter, FolderStructure, HeartDownloadSource, HeartDownloadStep,
-    StorageMode, SubsonicSettings, YouTubeDownloadFormat,
+    OutsideMusic, StorageMode, SubsonicSettings, YouTubeDownloadFormat,
 };
 pub use text::IgnoreCaseSet;
 pub use update::UpdateSettings;

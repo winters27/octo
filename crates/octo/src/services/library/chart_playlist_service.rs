@@ -495,7 +495,7 @@ impl ChartPlaylistService {
         let country = split_list(list).1.or(home).unwrap_or("auto");
         format!(
             "{}|{:?}{}|{country}",
-            settings.subsonic.enable_search_discovery,
+            settings.subsonic.search_discovery_on(),
             self.explicit_filter_for(username),
             if skip_covers_and_instrumentals {
                 "|skip-covers-and-instrumentals"
@@ -749,7 +749,7 @@ impl ChartPlaylistService {
             let (entries, outside) = assemble(
                 &rows,
                 &library,
-                subsonic.enable_search_discovery,
+                subsonic.search_discovery_on(),
                 explicit_filter,
                 skip_covers_and_instrumentals,
                 count,

@@ -263,6 +263,27 @@ pub fn with_playback_report_extension(reply: SubsonicReply, format: &str) -> Sub
     }
 }
 
+/// octoOutsideMusic: the server's Outside music mode as its one version, 1 Off, 2 Stream only,
+/// 3 Stream and save. Listed for every caller.
+pub const OUTSIDE_MUSIC_EXTENSION: &str = "octoOutsideMusic";
+
+pub fn with_outside_music_extension(reply: SubsonicReply, format: &str, version: i32) -> SubsonicReply {
+    let versions = [version];
+    let own: &[(&str, &[i32])] = &[(OUTSIDE_MUSIC_EXTENSION, &versions)];
+    let merged = if format.eq_ignore_ascii_case("json") {
+        merge_extensions_json(&reply.body, own)
+    } else {
+        merge_extensions_xml(&reply.body, own)
+    };
+    let Some(text) = merged else {
+        return reply;
+    };
+    SubsonicReply {
+        body: text.into_bytes(),
+        ..reply
+    }
+}
+
 /// Fields only a file in the library can truthfully have: an outside row never carries `path`
 /// or `created`, and carries `size` only when the stream's exact size is known.
 pub const FILE_ONLY_FIELDS: &[&str] = &["path", "size", "created"];
@@ -1175,8 +1196,7 @@ impl SubsonicResponseBuilder {
             .filter(|(name, _)| library_actions || *name != LIBRARY_ACTIONS_EXTENSION)
             .filter(|(name, _)| top_songs || *name != TOP_SONGS_EXTENSION)
             .filter(|(name, _)| {
-                radio_sources
-                    || (*name != RADIO_SOURCES_EXTENSION && *name != RADIO_DISCOVERY_EXTENSION)
+                radio_sources || (*name != RADIO_SOURCES_EXTENSION && *name != RADIO_DISCOVERY_EXTENSION)
             })
             .filter(|(name, _)| transitions || *name != TRANSITIONS_EXTENSION)
             .filter(|(name, _)| stations || *name != STATIONS_EXTENSION)
