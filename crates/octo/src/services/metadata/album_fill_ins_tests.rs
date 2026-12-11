@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use octo_core::models::domain::Album;
 
-use super::album_fill_ins::{AlbumFillIns, FillIn, FOUND_FOR, KEEP, MISSING_FOR};
+use super::album_fill_ins::{AlbumFillIns, FOUND_FOR, FillIn, KEEP, MISSING_FOR};
 
 fn album(title: &str) -> Album {
     Album {
@@ -63,7 +63,10 @@ async fn a_slow_lookup_answers_pending_then_lands_for_the_next_open() {
             Some(album("DAMN."))
         })
         .await;
-    assert!(matches!(first, FillIn::Pending), "the page does not wait past the budget");
+    assert!(
+        matches!(first, FillIn::Pending),
+        "the page does not wait past the budget"
+    );
     tokio::time::sleep(Duration::from_secs(5)).await;
     let second = fill_ins
         .get("id:al-3".into(), Duration::from_millis(400), || async {
@@ -101,7 +104,9 @@ async fn pages_opened_together_share_one_lookup() {
 async fn a_lookup_that_panics_is_remembered_as_no_match() {
     let fill_ins = AlbumFillIns::new();
     let got = fill_ins
-        .get("id:al-5".into(), Duration::from_secs(1), || async { panic!("catalog client broke") })
+        .get("id:al-5".into(), Duration::from_secs(1), || async {
+            panic!("catalog client broke")
+        })
         .await;
     assert!(matches!(got, FillIn::Ready(None)));
     assert!(matches!(fill_ins.known("id:al-5", Instant::now()), Some(None)));
@@ -134,7 +139,10 @@ fn it_never_keeps_more_than_its_cap() {
 
 #[test]
 fn albums_are_keyed_by_id_and_by_names_when_there_is_none() {
-    assert_eq!(AlbumFillIns::key(Some("al-9"), "Kendrick Lamar", "GNX"), "id:al-9");
+    assert_eq!(
+        AlbumFillIns::key(Some("al-9"), "Kendrick Lamar", "GNX"),
+        "id:al-9"
+    );
     assert_eq!(
         AlbumFillIns::key(Some(""), "Kendrick Lamar", "GNX"),
         AlbumFillIns::key(None, "kendrick lamar", "gnx")

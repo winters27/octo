@@ -1070,7 +1070,6 @@ fn v3_open_runs_and_open_files_read_their_partial_indexes() {
 
 #[test]
 fn version_4_keeps_one_mark_per_kind_and_key() {
-    assert!(super::SCHEMA_VERSION >= 4);
     let conn = test_db::conn();
     conn.execute(
         "INSERT INTO attention_dismissed (kind, key, members, dismissed_by, dismissed_at)

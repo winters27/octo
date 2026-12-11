@@ -1242,9 +1242,15 @@ impl Keeper {
         if quiet < shared.times.heartbeat_ms {
             return;
         }
-        let writer = shared.session.read().as_ref().map(|session| session.writer.clone());
+        let writer = shared
+            .session
+            .read()
+            .as_ref()
+            .map(|session| session.writer.clone());
         if let Some(writer) = writer {
-            let _ = writer.try_send(Box::new(move |core: &mut writer::WriterCore| core.fold_log(written)));
+            let _ = writer.try_send(Box::new(move |core: &mut writer::WriterCore| {
+                core.fold_log(written)
+            }));
         }
     }
 

@@ -484,11 +484,13 @@ fn build_fts5_query(raw: &str) -> Option<String> {
 
 /// `album_count` for an artist row `ar`: the albums it is the album artist of, together with the
 /// albums holding a song it sings on, each counted once. Two indexed halves joined by `UNION`, so
-/// an artist's count reads only its own albums and songs, never every album in the library.
+/// an artist's count reads only its own albums and songs, never every album in the library. The
+/// album artist index is named because `album_lib` looks as good to a planner without statistics,
+/// and one library holds every album.
 pub(crate) fn artist_album_count_sql(a_lib: &str, s_lib: &str) -> String {
     format!(
         "(SELECT COUNT(*) FROM (
-             SELECT a.ak FROM album a
+             SELECT a.ak FROM album a INDEXED BY album_album_artist
              WHERE a.album_artist_id = ar.id AND a.missing_since IS NULL AND {a_lib}
              UNION
              SELECT a.ak FROM song_artist sa
