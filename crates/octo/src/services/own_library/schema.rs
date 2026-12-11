@@ -624,7 +624,7 @@ pub(crate) mod test_db {
     use octo_library::LibPath;
     use rusqlite::{Connection, params};
 
-    use super::{SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4};
+    use super::schema;
     use crate::services::own_library::meta;
 
     /// The table the store creates before any migration.
@@ -635,8 +635,10 @@ pub(crate) mod test_db {
     pub fn apply(conn: &Connection) {
         conn.pragma_update(None, "foreign_keys", true)
             .expect("foreign keys on");
+        let versions: Vec<&str> = schema().migrations.iter().map(|m| m.sql).collect();
         conn.execute_batch(&format!(
-            "BEGIN;\n{META_DDL}\n{SCHEMA_V1}\n{SCHEMA_V2}\n{SCHEMA_V3}\n{SCHEMA_V4}\nCOMMIT;"
+            "BEGIN;\n{META_DDL}\n{}\nCOMMIT;",
+            versions.join("\n")
         ))
         .expect("the schema applies");
     }
