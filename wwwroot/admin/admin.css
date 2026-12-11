@@ -3974,7 +3974,7 @@ a.app-tile:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px;
 .btn-get .get-sub { font-size: 13px; font-weight: 400; }
 .btn-get .out { width: 16px; height: 16px; flex: 0 0 auto; }
 .btn-get.btn-ghost .get-sub { color: var(--text-secondary); }
-.app-tag { font-size: var(--t-meta); color: var(--text-secondary); padding: 3px 10px; border-radius: var(--r-pill); background: var(--nest); box-shadow: var(--nest-rim); }
+.app-tag { display: inline-flex; align-items: center; gap: 5px; font-size: var(--t-meta); color: var(--text-secondary); padding: 3px 10px; border-radius: var(--r-pill); background: var(--nest); box-shadow: var(--nest-rim); }
 .app-tag-here { margin-left: var(--s-s); color: var(--accent); }
 .app-list { container-type: inline-size; }
 .app-list > .app-row + .app-row { border-top: 1px solid var(--hairline); }
@@ -4030,3 +4030,6 @@ a.app-tile:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px;
   .link-button { padding-block: 10px; margin-block: -10px; }
   code { font-size: var(--t-label); }
 }
+
+.app-tag .icon { width: 13px; height: 13px; }
+.apps-foot { margin: var(--s-m) 0 0; }

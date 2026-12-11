@@ -16,24 +16,24 @@
     getApps: GET_APPS,
     rows: [
       { id: 'iphone', name: 'iPhone', tile: 'Beta on TestFlight', icon: ['phone'],
-        note: 'iOS 26 and newer. Today: sideload it with AltStore or SideStore.',
+        note: 'iOS 26 and newer. Today: sideload it with AltStore or SideStore',
         actions: [
           { kind: 'get', label: 'Get the iPhone beta', sub: 'on TestFlight, opening soon', href: SITE + '/testflight/' },
           { label: 'Sideload the .ipa', href: SITE + '/testflight/#today', quiet: true }] },
-      { id: 'android', name: 'Android', tile: 'Our F-Droid repo or APK', icon: ['android'],
-        note: 'Android 10 and newer. Our F-Droid repo keeps it updated.',
+      { id: 'android', name: 'Android', tile: 'F\u2011Droid repo or APK', icon: ['android'],
+        note: 'Android 10 and newer. F\u2011Droid keeps it updated',
         actions: [
-          { kind: 'get', label: 'Get it for Android', sub: 'via our F-Droid repo', href: FDROID, out: true },
-          { label: 'APK on GitHub', href: APPS_REPO + '/releases/latest', quiet: true }] },
+          { kind: 'get', label: 'Get it for Android', sub: 'via our F\u2011Droid repo', href: FDROID, out: true },
+          { label: 'APK on GitHub', href: APPS_REPO + '/releases/latest', quiet: true, out: true }] },
       { id: 'windows', name: 'Windows', tile: 'Installer or portable', icon: ['windows'],
-        note: '64-bit. Installer (.msi) or a portable .zip.',
-        actions: [{ label: 'Download', href: GET_APPS, primary: true }] },
+        note: '64-bit. Installer (.msi) or portable .zip',
+        actions: [{ label: 'Get it on GitHub', href: APPS_REPO + '/releases/latest', primary: true, out: true }] },
       { id: 'mac', name: 'Mac', tile: 'Coming soon', icon: ['laptop'], soon: true,
-        note: 'Apple silicon. Until then, other music apps work.',
+        note: 'For Apple silicon. Until then, any compatible music app works',
         actions: [] },
       { id: 'linux', name: 'Linux', tile: 'AppImage, deb, rpm', icon: ['ubuntu', 'fedora', 'arch'],
-        note: 'AppImage, Flatpak, .deb, .rpm and Arch.',
-        actions: [{ label: 'Download', href: GET_APPS, primary: true }] }
+        note: 'AppImage, Flatpak, .deb, .rpm and Arch',
+        actions: [{ label: 'Get it on GitHub', href: APPS_REPO + '/releases/latest', primary: true, out: true }] }
     ]
   };
 
@@ -46,6 +46,7 @@
     ubuntu: { box: "0 0 24 24", d: "M17.61.455a3.41 3.41 0 0 0-3.41 3.41 3.41 3.41 0 0 0 3.41 3.41 3.41 3.41 0 0 0 3.41-3.41 3.41 3.41 0 0 0-3.41-3.41zM12.92.8C8.923.777 5.137 2.941 3.148 6.451a4.5 4.5 0 0 1 .26-.007 4.92 4.92 0 0 1 2.585.737A8.316 8.316 0 0 1 12.688 3.6 4.944 4.944 0 0 1 13.723.834 11.008 11.008 0 0 0 12.92.8zm9.226 4.994a4.915 4.915 0 0 1-1.918 2.246 8.36 8.36 0 0 1-.273 8.303 4.89 4.89 0 0 1 1.632 2.54 11.156 11.156 0 0 0 .559-13.089zM3.41 7.932A3.41 3.41 0 0 0 0 11.342a3.41 3.41 0 0 0 3.41 3.409 3.41 3.41 0 0 0 3.41-3.41 3.41 3.41 0 0 0-3.41-3.41zm2.027 7.866a4.908 4.908 0 0 1-2.915.358 11.1 11.1 0 0 0 7.991 6.698 11.234 11.234 0 0 0 2.422.249 4.879 4.879 0 0 1-.999-2.85 8.484 8.484 0 0 1-.836-.136 8.304 8.304 0 0 1-5.663-4.32zm11.405.928a3.41 3.41 0 0 0-3.41 3.41 3.41 3.41 0 0 0 3.41 3.41 3.41 3.41 0 0 0 3.41-3.41 3.41 3.41 0 0 0-3.41-3.41z", fill: "#E95420" },
     fedora: { box: "0 0 24 24", d: "M12.001 0C5.376 0 .008 5.369.004 11.992H.002v9.287h.002A2.726 2.726 0 0 0 2.73 24h9.275c6.626-.004 11.993-5.372 11.993-11.997C23.998 5.375 18.628 0 12 0zm2.431 4.94c2.015 0 3.917 1.543 3.917 3.671 0 .197.001.395-.03.619a1.002 1.002 0 0 1-1.137.893 1.002 1.002 0 0 1-.842-1.175 2.61 2.61 0 0 0 .013-.337c0-1.207-.987-1.672-1.92-1.672-.934 0-1.775.784-1.777 1.672.016 1.027 0 2.046 0 3.07l1.732-.012c1.352-.028 1.368 2.009.016 1.998l-1.748.013c-.004.826.006.677.002 1.093 0 0 .015 1.01-.016 1.776-.209 2.25-2.124 4.046-4.424 4.046-2.438 0-4.448-1.993-4.448-4.437.073-2.515 2.078-4.492 4.603-4.469l1.409-.01v1.996l-1.409.013h-.007c-1.388.04-2.577.984-2.6 2.47a2.438 2.438 0 0 0 2.452 2.439c1.356 0 2.441-.987 2.441-2.437l-.001-7.557c0-.14.005-.252.02-.407.23-1.848 1.883-3.256 3.754-3.256z", fill: "#51A2DA" },
     arch: { box: "0 0 24 24", d: "M11.39.605C10.376 3.092 9.764 4.72 8.635 7.132c.693.734 1.543 1.589 2.923 2.554-1.484-.61-2.496-1.224-3.252-1.86C6.86 10.842 4.596 15.138 0 23.395c3.612-2.085 6.412-3.37 9.021-3.862a6.61 6.61 0 01-.171-1.547l.003-.115c.058-2.315 1.261-4.095 2.687-3.973 1.426.12 2.534 2.096 2.478 4.409a6.52 6.52 0 01-.146 1.243c2.58.505 5.352 1.787 8.914 3.844-.702-1.293-1.33-2.459-1.929-3.57-.943-.73-1.926-1.682-3.933-2.713 1.38.359 2.367.772 3.137 1.234-6.09-11.334-6.582-12.84-8.67-17.74zM22.898 21.36v-.623h-.234v-.084h.562v.084h-.234v.623h.331v-.707h.142l.167.5.034.107a2.26 2.26 0 01.038-.114l.17-.493H24v.707h-.091v-.593l-.206.593h-.084l-.205-.602v.602h-.091", fill: "#1793D1" },
+    clock: { box: "0 0 256 256", d: "M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm0,192a88,88,0,1,1,88-88A88.1,88.1,0,0,1,128,216Zm64-88a8,8,0,0,1-8,8H128a8,8,0,0,1-8-8V72a8,8,0,0,1,16,0v48h48A8,8,0,0,1,192,128Z" },
     "arrow-up-right": { box: "0 0 256 256", d: "M200,64V168a8,8,0,0,1-16,0V83.31L69.66,197.66a8,8,0,0,1-11.32-11.32L172.69,72H88a8,8,0,0,1,0-16H192A8,8,0,0,1,200,64Z", fill: null }
   };
 
@@ -130,8 +131,10 @@
       if (action.out) pill.appendChild(glyph(doc, 'arrow-up-right', 'icon out'));
       return pill;
     }
-    var tone = action.quiet || !action.primary || look === 'quiet' ? 'btn btn-sm btn-ghost' : look === 'filled' ? 'btn btn-sm btn-primary' : 'btn btn-sm';
-    return link(doc, action.label, action.href, tone);
+    var filled = action.primary && !action.quiet && look === 'filled';
+    var button = link(doc, action.label, action.href, filled ? 'btn btn-sm btn-primary' : 'btn btn-sm btn-ghost');
+    if (action.out) button.appendChild(glyph(doc, 'arrow-up-right', 'icon out'));
+    return button;
   }
 
   function rowNode(doc, row, here, look) {
@@ -148,7 +151,12 @@
     main.appendChild(info);
     node.appendChild(main);
     var actions = el(doc, 'div', 'app-row-actions');
-    if (row.soon) actions.appendChild(el(doc, 'span', 'app-tag', 'Coming soon'));
+    if (row.soon) {
+      var soon = el(doc, 'span', 'app-tag');
+      soon.appendChild(glyph(doc, 'clock', 'icon'));
+      soon.appendChild(el(doc, 'span', null, 'Coming soon'));
+      actions.appendChild(soon);
+    }
     row.actions.forEach(function (action) { actions.appendChild(actionNode(doc, action, look)); });
     node.appendChild(actions);
     return node;
