@@ -63,8 +63,8 @@
 .ls-big .ls-num { font-size: clamp(56px, 9vw, 92px); font-weight: 800; letter-spacing: -0.045em; line-height: .95; font-variant-numeric: tabular-nums; color: var(--ink); }
 .ls-big .ls-unit { font-size: 22px; font-weight: 600; color: var(--text-secondary); letter-spacing: -0.01em; }
 .ls-delta { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--s-s); font-size: var(--t-meta); color: var(--text-muted); }
-.ls-chip { padding: 2px 8px; border-radius: var(--r-pill); background: var(--good-wash); color: #7ee38d; font-weight: 600; font-variant-numeric: tabular-nums; }
-.ls-chip.down { background: rgba(255, 149, 0, .12); color: #ffbf66; }
+.ls-chip { padding: 2px 8px; border-radius: var(--r-pill); background: var(--good-wash); color: var(--good-ink); font-weight: 600; font-variant-numeric: tabular-nums; }
+.ls-chip.down { background: rgba(255, 149, 0, .12); color: var(--warn-ink); }
 .ls-chip.none { background: var(--ink-4); color: var(--text-secondary); }
 .ls-facts { display: flex; flex-wrap: wrap; gap: var(--s-m) 22px; margin-top: var(--s-xl); }
 @media (max-width: 520px) { .ls-facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s-l) var(--s-xl); } }
@@ -195,7 +195,7 @@
 .ls-state .ls-list span { padding: 4px 12px; border-radius: var(--r-pill); background: var(--inset); box-shadow: inset 0 0 0 .5px rgba(255, 255, 255, .06); color: var(--text-secondary); font-size: var(--t-meta); }
 .ls-state .ls-note { font-size: var(--t-meta); color: var(--text-muted); }
 .ls-state.ls-error .ls-state-ic { background: var(--bad-wash); box-shadow: inset 0 0 0 .5px var(--bad-line); }
-.ls-state.ls-error .ls-state-ic svg { color: #ff8a80; }
+.ls-state.ls-error .ls-state-ic svg { color: var(--bad-ink); }
 
 /* Loading: gray blocks in the final layout, a soft light passing over them. */
 .ls-sk { display: block; border-radius: 8px; background: rgba(255, 255, 255, .07); position: relative; overflow: hidden; }
@@ -217,7 +217,7 @@
 
 /* The recording-off line: its button, its sentence, and its place at the foot of a page with history */
 .ls-note .ls-turn-on { margin-left: var(--s-s); }
-.ls-turn-on-error { display: block; margin-top: var(--s-s); font-size: var(--t-meta); color: #ff8a80; }
+.ls-turn-on-error { display: block; margin-top: var(--s-s); font-size: var(--t-meta); color: var(--bad-ink); }
 .ls-turn-on-error:empty { display: none; }
 .ls-foot { margin-top: var(--s-section); text-align: center; }
 .ls-foot .ls-note { margin: 0; font-size: var(--t-meta); color: var(--text-muted); }

@@ -49,6 +49,10 @@
     --warn: #a65400;
     --bad: #c42828;
     --destructive: #c42828;
+    --bad-ink: var(--bad);
+    --warn-ink: var(--warn);
+    --good-ink: var(--good);
+    --accent-text: var(--accent);
     --good-wash: rgba(22, 131, 58, 0.10);
     --warn-wash: rgba(166, 84, 0, 0.09);
     --bad-wash: rgba(196, 40, 40, 0.08);
