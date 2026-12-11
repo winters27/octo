@@ -40,6 +40,16 @@ use crate::services::subsonic::{
 /// sync, where a catalog that misses one sync is simply on the next.
 const SYNC_CATALOG_WAIT: Duration = Duration::from_secs(15);
 
+/// The longest a search waits for its outside suggestions, counted from when it began. Past it
+/// the page goes out with the library's results; the outside work carries on and fills the
+/// shared caches for the next search.
+const DISCOVERY_WAIT: Duration = Duration::from_millis(2500);
+
+/// `work`'s answer if it comes by `deadline`; a task left behind keeps running.
+async fn by<T>(deadline: tokio::time::Instant, work: impl std::future::Future<Output = T>) -> Option<T> {
+    tokio::time::timeout_at(deadline, work).await.ok()
+}
+
 /// Search3 hijack. We OWN search results: Last.fm-driven external songs (YouTube-resolved on
 /// play) after the local matches that genuinely live in the user's library. The goal is music
 /// DISCOVERY, not library navigation. Library navigation lives in getAlbumList2, getArtists,
@@ -207,6 +217,10 @@ pub async fn search3(State(state): State<AppState>, req: Request) -> Result<Resp
     local_params.insert("artistCount".into(), requested_artists.to_string());
     let local_result = call.proxy.relay_safe(search_endpoint, &local_params).await;
     let library_done = started.elapsed();
+    let discovery_by =
+        tokio::time::Instant::from_std(started) + state.outside_wait.budget(DISCOVERY_WAIT, started);
+    let asked_outside = external_task.is_some() || album_task.is_some() || artist_task.is_some();
+    let mut missed_outside = false;
     let local_body = local_result.as_ref().map(|r| r.body.as_ref());
     let local_type = local_result.as_ref().and_then(|r| r.content_type.as_deref());
 
@@ -233,9 +247,14 @@ pub async fn search3(State(state): State<AppState>, req: Request) -> Result<Resp
     // nothing for is the one most worth answering with suggestions, and the local
     // target is a reservation rather than a promise: Navidrome returns what it has.
     let (built, songs_done): (Arc<Vec<Song>>, Option<Duration>) = match external_task {
-        Some(task) => match task.await {
-            Ok((songs, done)) => (songs, Some(done)),
-            Err(_) => (Arc::new(Vec::new()), None),
+        Some(task) => match by(discovery_by, task).await {
+            Some(Ok((songs, done))) => (songs, Some(done)),
+            Some(Err(_)) => (Arc::new(Vec::new()), None),
+            None => {
+                missed_outside = true;
+                debug!("outside songs for '{clean_query}' missed the search's wait; the library answers alone");
+                (Arc::new(Vec::new()), None)
+            }
         },
         None => (Arc::new(Vec::new()), None),
     };
@@ -262,6 +281,7 @@ pub async fn search3(State(state): State<AppState>, req: Request) -> Result<Resp
     // vouch for) is not remembered at all, so it can never land in someone else's slot.
     if external_target > 0
         && local_result.is_some()
+        && songs_done.is_some()
         && let Some(order_key) = song_order_key(&state, &call, search_endpoint, &clean_query).await?
     {
         state.search_song_order_cache.set(
@@ -277,10 +297,13 @@ pub async fn search3(State(state): State<AppState>, req: Request) -> Result<Resp
     }
 
     let playlists: Vec<ExternalPlaylist> = if subsonic.enable_external_playlists && album_offset <= 0 {
-        state
-            .metadata_service
-            .search_playlists(&clean_query, requested_albums)
-            .await
+        let found = by(
+            discovery_by,
+            state.metadata_service.search_playlists(&clean_query, requested_albums),
+        )
+        .await;
+        missed_outside |= found.is_none();
+        found.unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -289,13 +312,17 @@ pub async fn search3(State(state): State<AppState>, req: Request) -> Result<Resp
     // throttled or unreachable.
     let mut albums_done = None;
     let (external_albums, standings): (Vec<Album>, Vec<Standing>) = match album_task {
-        Some(task) => match task.await {
-            Ok((albums, standings, found, judged)) => {
+        Some(task) => match by(discovery_by, task).await {
+            Some(Ok((albums, standings, found, judged))) => {
                 albums_done = Some((found, judged));
                 (albums.as_ref().clone(), standings)
             }
-            Err(error) => {
+            Some(Err(error)) => {
                 debug!("external album search failed for '{clean_query}': {error}");
+                (Vec::new(), Vec::new())
+            }
+            None => {
+                missed_outside = true;
                 (Vec::new(), Vec::new())
             }
         },
@@ -303,18 +330,27 @@ pub async fn search3(State(state): State<AppState>, req: Request) -> Result<Resp
     };
     let mut artists_done = None;
     let external_artists: Vec<Artist> = match artist_task {
-        Some(task) => match task.await {
-            Ok((artists, done)) => {
+        Some(task) => match by(discovery_by, task).await {
+            Some(Ok((artists, done))) => {
                 artists_done = Some(done);
                 artists
             }
-            Err(error) => {
+            Some(Err(error)) => {
                 debug!("external artist search failed for '{clean_query}': {error}");
+                Vec::new()
+            }
+            None => {
+                missed_outside = true;
                 Vec::new()
             }
         },
         None => Vec::new(),
     };
+    if missed_outside {
+        state.outside_wait.missed(Instant::now());
+    } else if asked_outside {
+        state.outside_wait.answered();
+    }
 
     // Track this response as a "queue" so a later scrobble for any of its
     // songs can drive the sliding-window prewarm of upcoming externals.
@@ -498,7 +534,13 @@ async fn search_later_song_page(
         let prefix_songs = mapper
             .parse_search_response(&prefix.body, prefix.content_type.as_deref())
             .0;
-        let built = built_task.await.unwrap_or_default();
+        let discovery_by = tokio::time::Instant::now()
+            + state.outside_wait.budget(DISCOVERY_WAIT, Instant::now());
+        let Some(built) = by(discovery_by, built_task).await else {
+            state.outside_wait.missed(Instant::now());
+            return Ok(None);
+        };
+        let built = built.unwrap_or_default();
         let rebuilt = SearchSongOrder::from(
             built,
             requested_songs,

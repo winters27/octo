@@ -1,29 +1,28 @@
 //! The catalog album that fills in a library album's missing songs, remembered per album. An album
-//! page waits for it at most `WAIT`; a lookup that takes longer carries on in the background and
-//! the next open has it. Albums the catalog has no match for are remembered too, so an offline
-//! server or an album the catalog lacks never costs the wait twice in a row.
+//! page waits for it at most `WAIT` and otherwise goes out with the library's songs at once; the
+//! lookup carries on in the background, and the next ask has it. Albums the catalog has no match
+//! for are remembered too, so an offline server or an album the catalog lacks costs one lookup.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::FutureExt;
-use futures::future::{BoxFuture, Shared};
 use octo_core::models::domain::Album;
 use parking_lot::Mutex;
 
-/// The longest an album page waits for the catalog before it answers with the library's songs.
-pub const WAIT: Duration = Duration::from_millis(400);
+/// The longest an album page waits for the catalog before it answers with the library's songs:
+/// enough for an answer already at hand, never a network round trip. The page says the fill-in
+/// is still coming (`octoFillInPending`), and the web player asks again for it.
+pub const WAIT: Duration = Duration::from_millis(80);
 /// How long a found catalog album is reused.
 pub const FOUND_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long "the catalog has no match" (or could not be reached) is reused.
 pub const MISSING_FOR: Duration = Duration::from_secs(30 * 60);
 /// Albums remembered at most; the stalest go first.
 pub const KEEP: usize = 4096;
-
-type Lookup = Shared<BoxFuture<'static, Option<Album>>>;
 
 struct Known {
     album: Option<Album>,
@@ -33,7 +32,7 @@ struct Known {
 #[derive(Default)]
 struct Inner {
     known: HashMap<String, Known>,
-    running: HashMap<String, Lookup>,
+    running: HashSet<String>,
 }
 
 /// Remembered fill-ins and the lookups still running, shared by every request.
@@ -77,8 +76,10 @@ impl AlbumFillIns {
         }
     }
 
-    /// The fill-in for `key`: remembered, or looked up once however many pages ask at the same
-    /// time, waiting at most `wait`. `look` runs only when no lookup for `key` is running.
+    /// The fill-in for `key`: remembered, or looked up once however many pages ask, the page that
+    /// starts the lookup waiting at most `wait` for it. A page that finds the lookup already
+    /// running does not wait at all: that lookup has outlasted a wait once. `look` runs only when
+    /// no lookup for `key` is running.
     pub async fn get<F, Fut>(&self, key: String, wait: Duration, look: F) -> FillIn
     where
         F: FnOnce() -> Fut,
@@ -87,33 +88,33 @@ impl AlbumFillIns {
         if let Some(album) = self.known(&key, Instant::now()) {
             return FillIn::Ready(album);
         }
-        let lookup = self.running_or_start(key, look);
+        let Some(lookup) = self.start(key, look) else {
+            return FillIn::Pending;
+        };
         match tokio::time::timeout(wait, lookup).await {
             Ok(album) => FillIn::Ready(album),
             Err(_) => FillIn::Pending,
         }
     }
 
-    fn running_or_start<F, Fut>(&self, key: String, look: F) -> Lookup
+    /// Starts the lookup for `key`, or `None` when one is already running.
+    fn start<F, Fut>(&self, key: String, look: F) -> Option<impl Future<Output = Option<Album>>>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Option<Album>> + Send + 'static,
     {
         let mut inner = self.inner.lock();
-        if let Some(running) = inner.running.get(&key) {
-            return running.clone();
+        if !inner.running.insert(key.clone()) {
+            return None;
         }
         let this = self.clone();
-        let task_key = key.clone();
         let work = look();
         let task = tokio::spawn(async move {
             let album = AssertUnwindSafe(work).catch_unwind().await.ok().flatten();
-            this.remember(task_key, album.clone(), Instant::now());
+            this.remember(key, album.clone(), Instant::now());
             album
         });
-        let lookup: Lookup = async move { task.await.ok().flatten() }.boxed().shared();
-        inner.running.insert(key, lookup.clone());
-        lookup
+        Some(async move { task.await.ok().flatten() })
     }
 
     fn remember(&self, key: String, album: Option<Album>, now: Instant) {

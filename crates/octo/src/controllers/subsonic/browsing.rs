@@ -560,13 +560,14 @@ pub async fn get_album(State(state): State<AppState>, req: Request) -> AppResult
             })
             .await
     };
+    let fill_in_pending = matches!(fill_in, FillIn::Pending);
     let deezer_album = match fill_in {
         FillIn::Ready(album) => album,
-        FillIn::Pending => {
-            debug!("getAlbum '{artist_name} - {album_name}': the catalog is slow; answered with the library's songs");
-            None
-        }
+        FillIn::Pending => None,
     };
+    if fill_in_pending && let Some(album_dict) = album_data.as_object_mut() {
+        album_dict.insert("octoFillInPending".into(), true.into());
+    }
 
     if let Some(deezer_album) = deezer_album {
         // Every song on the page is filed under the album it was opened as, so an app that

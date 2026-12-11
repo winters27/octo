@@ -5984,15 +5984,15 @@
       }
     }
 
-    async function showAlbumDetail(albumId, { updateHash = true } = {}) {
+    async function showAlbumDetail(albumId, { updateHash = true, preloaded = null, fillInTries = 0 } = {}) {
       const nonce = ++ui.viewNonce;
-      const signal = typeof beginViewLoad === 'function' ? beginViewLoad() : null;
+      const signal = !preloaded && typeof beginViewLoad === 'function' ? beginViewLoad() : null;
       const reqOpts = signal ? { signal } : {};
       ui.view = 'album';
       if (updateHash) pushHash(`#/album/${encodeURIComponent(albumId)}`);
-      setLoading('Loading album…', 'detail');
+      if (!preloaded) setLoading('Loading album…', 'detail');
       try {
-        const album = await client.getAlbum(albumId, reqOpts);
+        const album = preloaded || await client.getAlbum(albumId, reqOpts);
         if (nonce !== ui.viewNonce) return;
         if (!album) { setError('Album not found.'); return; }
         const songs = album.song || [];
@@ -6100,11 +6100,35 @@
               <section class="track-table">${rows || stateCard('This album has no songs', 'Its files may have moved. A fresh library scan picks them up again.', { icon: 'pi-disc' })}</section>
             </div>
           </section>`;
-        if (typeof animateStage === 'function') animateStage();
+        if (!preloaded && typeof animateStage === 'function') animateStage();
+        if (album.octoFillInPending && fillInTries < ALBUM_FILL_IN_TRIES) {
+          followAlbumFillIn(albumId, nonce, fillInTries + 1, songs.length);
+        }
       } catch (err) {
         if (err?.aborted || nonce !== ui.viewNonce) return;
         setError(err.message, () => showAlbumDetail(albumId, { updateHash: false }));
       }
+    }
+
+    const ALBUM_FILL_IN_TRIES = 3;
+    const ALBUM_FILL_IN_GAP_MS = 1500;
+
+    function followAlbumFillIn(albumId, nonce, tries, shownSongs) {
+      setTimeout(async () => {
+        if (nonce !== ui.viewNonce) return;
+        let album = null;
+        try {
+          album = await client.getAlbum(albumId);
+        } catch {
+          return;
+        }
+        if (nonce !== ui.viewNonce || !album) return;
+        if ((album.song || []).length !== shownSongs) {
+          showAlbumDetail(albumId, { updateHash: false, preloaded: album, fillInTries: tries });
+        } else if (album.octoFillInPending && tries < ALBUM_FILL_IN_TRIES) {
+          followAlbumFillIn(albumId, nonce, tries + 1, shownSongs);
+        }
+      }, ALBUM_FILL_IN_GAP_MS);
     }
 
     async function showArtists({ updateHash = true, route = null } = {}) {

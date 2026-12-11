@@ -15,10 +15,12 @@ pub mod deezer_stand_in;
 pub mod genre_backfill_journal;
 pub mod genre_backfill_state;
 pub mod genre_backfill_worker;
+pub mod outside_wait;
 #[cfg(test)]
 pub(crate) mod race_rig;
 
 pub use album_fill_ins::{AlbumFillIns, FillIn};
+pub use outside_wait::OutsideWait;
 pub use deezer_metadata_service::{DeezerExplicitCatalog, DeezerMetadataService, DeezerPublishedTempo};
 pub use deezer_race::{Raced, Searched};
 pub use deezer_rate_limit_handler::{AskFor, DeezerRateLimitHandler};

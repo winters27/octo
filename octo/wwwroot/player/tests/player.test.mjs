@@ -1491,7 +1491,7 @@ test('OctoWash Afterglow 3-light ambient handles cover updates, neutral monochro
 });
 
 test('OctoWash Afterglow CSS tokens, initial muted prefs, clearNowPlayingLight race cancellation, Home pill sizing, and desktop Shuffle placement', () => {
-  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v9';/);
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v10';/);
 
   assert.match(playerCss, /--amb-1:\s*rgb\(42,\s*62,\s*84\);/);
   assert.match(playerCss, /--amb-2:\s*rgb\(30,\s*44,\s*62\);/);
@@ -1997,7 +1997,7 @@ test('Add-to-library controls wire all 4 UI surfaces, polling lifecycle, and Pho
   assert.match(indexHtml, /<symbol id="pi-alert" viewBox="0 0 256 256">/);
   assert.match(indexHtml, /<symbol id="pi-playlist-add" viewBox="0 0 256 256">/);
   assert.match(indexHtml, /id="imm-add-pl"[\s\S]*?<use href="#pi-playlist-add"\/>/);
-  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v9';/);
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v10';/);
 
   assert.match(appSrc, /const MAX_ACQ_ENTRIES = 500;/);
   assert.match(appSrc, /const ACQ_POLL_MS = 2000;/);
@@ -2603,9 +2603,22 @@ test('Album acquisition scoping, partial-album eviction, missing album guard, an
       if (id === 'missing-alb') {
         return null;
       }
+      if (id === 'al-filling') {
+        fillingAsks += 1;
+        const own = [{ id: 'lib-f1', title: 'Fill Track 1', artist: 'Kestrel', duration: 200, track: 1, isExternal: false }];
+        return fillingAsks === 1
+          ? { id: 'al-filling', name: 'Half Moon', artist: 'Kestrel', octoFillInPending: true, song: own }
+          : {
+            id: 'al-filling',
+            name: 'Half Moon',
+            artist: 'Kestrel',
+            song: [...own, { id: 'ext-f2', title: 'Fill Track 2', artist: 'Kestrel', duration: 210, track: 2, isExternal: true }],
+          };
+      }
       return null;
     },
   };
+  let fillingAsks = 0;
 
   const engine = {
     getSnapshot: () => ({
@@ -2724,6 +2737,16 @@ test('Album acquisition scoping, partial-album eviction, missing album guard, an
   assert.match(donePartialCard, /data-add-library-album="al-partial"/);
   assert.doesNotMatch(donePartialCard, /In your library/);
   assert.doesNotMatch(donePartialCard, /is-done/);
+
+  scheduledDelays.length = 0;
+  await api.showAlbumDetail('al-filling', { updateHash: false });
+  assert.match(stageEl.innerHTML, /Fill Track 1/, 'the library songs show at once');
+  assert.doesNotMatch(stageEl.innerHTML, /Fill Track 2/);
+  assert.deepEqual(scheduledDelays, [1500], 'a pending fill-in is asked for again');
+  await ctx.lastTimer();
+  assert.equal(fillingAsks, 2);
+  assert.match(stageEl.innerHTML, /Fill Track 2/, 'the missing song joins the page when it comes');
+  assert.deepEqual(scheduledDelays, [1500], 'nothing more is asked once it came');
 
   const starsBeforeDoneAlbumAdd = starCalls.length;
   await api.requestAddAlbum('ext-alb-1', 'Solar Drift', 'Kestrel');
@@ -3038,7 +3061,7 @@ test('OctoWash selects vibrant bottom-quadrant accents, keeps monochrome covers 
 });
 
 test('Smoked frosted glass surface tokens cover Dark, OLED, and Daylight across settings, song lists, reading cards, and manage tables', () => {
-  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v9';/);
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v10';/);
 
   const rootBlock = sliceBlock(playerCss, ':root {', 'html[data-theme="oled"] {');
   const oledBlock = sliceBlock(playerCss, 'html[data-theme="oled"] {', 'html[data-theme="daylight"] {');
@@ -3775,7 +3798,7 @@ test('prefs edge sanitization, subsonic getSimilarSongs2 params, Navidrome gatin
   assert.match(urls[urls.length - 1], /octoOutsideOnly=true/);
 
   assert.match(indexHtml, /src="\/player\/radio_mix\.js"/);
-  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v9'/);
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v10'/);
   assert.match(swSrc, /\/player\/radio_mix\.js/);
   assert.match(indexHtml, /id="radio-mix-popover"/);
   assert.match(indexHtml, /id="track-action-menu"/);
@@ -4541,7 +4564,7 @@ test('T-W1b: engine clearStagedIfSong evicts deck B, updateTrackMetadata patches
 });
 
 test('T-W1c: sw.js v9 bump, Lens markup and layering, mobile imm-actions-bar preservation, and zero-allowlist SONG_FIX_WORDS sweep', () => {
-  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v9';/);
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v10';/);
 
   const immBarStart = indexHtml.indexOf('<div class="imm-actions-bar');
   const immBarEnd = indexHtml.indexOf('</div>', indexHtml.indexOf('id="imm-more"'));

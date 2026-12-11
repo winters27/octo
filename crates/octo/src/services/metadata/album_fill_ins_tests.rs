@@ -77,7 +77,7 @@ async fn a_slow_lookup_answers_pending_then_lands_for_the_next_open() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn pages_opened_together_share_one_lookup() {
+async fn pages_opened_while_a_lookup_runs_answer_at_once_and_start_no_other() {
     let fill_ins = AlbumFillIns::new();
     let looks = Arc::new(AtomicUsize::new(0));
     let open = |fill_ins: AlbumFillIns, looks: Arc<AtomicUsize>| async move {
@@ -89,14 +89,18 @@ async fn pages_opened_together_share_one_lookup() {
             })
             .await
     };
+    let started = tokio::time::Instant::now();
     let (a, b, c) = tokio::join!(
         open(fill_ins.clone(), looks.clone()),
         open(fill_ins.clone(), looks.clone()),
         open(fill_ins.clone(), looks.clone()),
     );
-    for got in [a, b, c] {
-        assert_eq!(title(&got).as_deref(), Some("Mr. Morale"));
-    }
+    assert_eq!(title(&a).as_deref(), Some("Mr. Morale"), "the page that started it waited for it");
+    assert!(matches!(b, FillIn::Pending) && matches!(c, FillIn::Pending));
+    assert_eq!(looks.load(Ordering::SeqCst), 1);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    let again = open(fill_ins.clone(), looks.clone()).await;
+    assert_eq!(title(&again).as_deref(), Some("Mr. Morale"));
     assert_eq!(looks.load(Ordering::SeqCst), 1);
 }
 
