@@ -6110,8 +6110,8 @@
       }
     }
 
-    const ALBUM_FILL_IN_TRIES = 3;
-    const ALBUM_FILL_IN_GAP_MS = 1500;
+    const ALBUM_FILL_IN_TRIES = 5;
+    const ALBUM_FILL_IN_GAP_MS = 700;
 
     function followAlbumFillIn(albumId, nonce, tries, shownSongs) {
       setTimeout(async () => {

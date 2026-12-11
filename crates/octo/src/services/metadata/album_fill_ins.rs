@@ -14,9 +14,9 @@ use octo_core::models::domain::Album;
 use parking_lot::Mutex;
 
 /// The longest an album page waits for the catalog before it answers with the library's songs:
-/// enough for an answer already at hand, never a network round trip. The page says the fill-in
-/// is still coming (`octoFillInPending`), and the web player asks again for it.
-pub const WAIT: Duration = Duration::from_millis(80);
+/// enough for an answer already in memory, never a network round trip. The page says the
+/// fill-in is still coming (`octoFillInPending`), and the web player asks again for it.
+pub const WAIT: Duration = Duration::from_millis(15);
 /// How long a found catalog album is reused.
 pub const FOUND_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long "the catalog has no match" (or could not be reached) is reused.

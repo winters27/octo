@@ -2742,11 +2742,11 @@ test('Album acquisition scoping, partial-album eviction, missing album guard, an
   await api.showAlbumDetail('al-filling', { updateHash: false });
   assert.match(stageEl.innerHTML, /Fill Track 1/, 'the library songs show at once');
   assert.doesNotMatch(stageEl.innerHTML, /Fill Track 2/);
-  assert.deepEqual(scheduledDelays, [1500], 'a pending fill-in is asked for again');
+  assert.deepEqual(scheduledDelays, [700], 'a pending fill-in is asked for again');
   await ctx.lastTimer();
   assert.equal(fillingAsks, 2);
   assert.match(stageEl.innerHTML, /Fill Track 2/, 'the missing song joins the page when it comes');
-  assert.deepEqual(scheduledDelays, [1500], 'nothing more is asked once it came');
+  assert.deepEqual(scheduledDelays, [700], 'nothing more is asked once it came');
 
   const starsBeforeDoneAlbumAdd = starCalls.length;
   await api.requestAddAlbum('ext-alb-1', 'Solar Drift', 'Kestrel');
