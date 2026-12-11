@@ -1031,11 +1031,12 @@
         return aggregateAlbumEntries(trackEntries, trackedIds.length);
       }
       if (id && acq.phases.has(id)) return acq.phases.get(id);
-      if (albumName) {
+      if (albumName && !explicitOnly) {
         const meta = { name: albumName, artist: albumArtist };
         const albumRows = [];
         const trackRows = [];
-        for (const entry of acq.phases.values()) {
+        for (const [entryId, entry] of acq.phases.entries()) {
+          if (entryId === id) continue;
           if (sameAlbumKey(entry.album, entry.artist, meta)) {
             if (entry.kind === 'album') {
               albumRows.push(entry);
@@ -1044,8 +1045,11 @@
             }
           }
         }
-        if (albumRows.length > 0) return aggregateAlbumEntries(albumRows);
-        if (!explicitOnly && trackRows.length > 0) {
+        if (albumRows.length > 0) {
+          const agg = aggregateAlbumEntries(albumRows);
+          if (agg && isInFlightPhase(agg.phase)) return agg;
+        }
+        if (trackRows.length > 0) {
           const agg = aggregateAlbumEntries(trackRows);
           if (agg && isInFlightPhase(agg.phase)) return agg;
         }
@@ -1369,15 +1373,29 @@
           }
           const meta = acq.albumMeta.get(albumId);
           if (!meta) continue;
-          const albumMatched = [];
+          const prior = meta.priorTrackIds;
+          const exactRows = [];
+          const freshTrackRows = [];
+          const priorTrackRows = [];
           for (const item of mappedRows) {
-            if (item.rowId === albumId || sameAlbumKey(item.row.album, item.row.artist, meta)) {
-              albumMatched.push(item.mapped);
+            if (item.rowId === albumId) {
+              exactRows.push(item.mapped);
+            } else if (item.mapped.kind !== 'album' && sameAlbumKey(item.row.album, item.row.artist, meta)) {
+              if (prior && prior.has(item.rowId)) {
+                priorTrackRows.push(item.mapped);
+              } else {
+                freshTrackRows.push(item.mapped);
+              }
             }
           }
+          const albumMatched = exactRows.length > 0
+            ? exactRows
+            : (freshTrackRows.length > 0
+              ? freshTrackRows.concat(priorTrackRows.filter(e => isInFlightPhase(e.phase)))
+              : priorTrackRows.filter(e => isInFlightPhase(e.phase)));
           if (albumMatched.length > 0) {
             const agg = aggregateAlbumEntries(albumMatched);
-            if (agg) {
+            if (agg && (exactRows.length > 0 || freshTrackRows.length > 0 || isInFlightPhase(agg.phase))) {
               matchedIds.add(albumId);
               if (!agg.album) agg.album = meta.name;
               if (!agg.artist) agg.artist = meta.artist;
@@ -1626,7 +1644,17 @@
       }
       acq.consecutiveErrors = 0;
       if (albumName || albumArtist) {
-        acq.albumMeta.set(id, { name: String(albumName || ''), artist: String(albumArtist || '') });
+        const meta = {
+          name: String(albumName || ''),
+          artist: String(albumArtist || ''),
+          priorTrackIds: new Set(),
+        };
+        for (const [entryId, entry] of acq.phases.entries()) {
+          if (entryId !== id && entry.kind !== 'album' && sameAlbumKey(entry.album, entry.artist, meta)) {
+            meta.priorTrackIds.add(entryId);
+          }
+        }
+        acq.albumMeta.set(id, meta);
       }
       acq.phases.set(id, {
         phase: 'waiting',

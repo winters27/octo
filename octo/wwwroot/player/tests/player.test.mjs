@@ -2766,7 +2766,7 @@ test('Album acquisition scoping, partial-album eviction, missing album guard, an
   };
   vm.createContext(ctx);
   vm.runInContext(
-    `${helpersBlock}\n${acqPureBlock}\n${acqBlock}\n${cardRowBlock}\n${albumDetailBlock}\n${modalBlock}\n${signalModalBlock}\nthis.api = { acq, hasInFlightAcquisitions, albumCardHtml, showAlbumDetail, openModal, closeModal, openSignalPathModal, findAlbumAcquisition, requestAddSong, requestAddAlbum, requestAddTracksForAlbum, pollAcquisitions, resetAcquisitions };`,
+    `${helpersBlock}\n${acqPureBlock}\n${acqBlock}\n${cardRowBlock}\n${albumDetailBlock}\n${modalBlock}\n${signalModalBlock}\nthis.api = { acq, hasInFlightAcquisitions, syncAcquisitionControls, albumCardHtml, showAlbumDetail, openModal, closeModal, openSignalPathModal, findAlbumAcquisition, requestAddSong, requestAddAlbum, requestAddTracksForAlbum, pollAcquisitions, resetAcquisitions };`,
     ctx,
   );
   const { api } = ctx;
@@ -2810,8 +2810,28 @@ test('Album acquisition scoping, partial-album eviction, missing album guard, an
   await api.requestAddAlbum('ext-alb-1', 'Solar Drift', 'Kestrel');
   assert.equal(starCalls.length, starsBeforeDoneAlbumAdd + 1);
   assert.equal(starCalls[starCalls.length - 1].albumId, 'ext-alb-1');
+  await api.pollAcquisitions();
+  assert.equal(api.acq.phases.get('ext-alb-1')?.phase, 'waiting');
+  assert.equal(api.hasInFlightAcquisitions(), true);
+  acqRows = [
+    { id: 'ext-s1', state: 'done', progress: 1.0, libraryId: 'lib-1', kind: 'download', album: 'Solar Drift', artist: 'Kestrel' },
+    { id: 'ext-s2', state: 'downloading', progress: 0.5, kind: 'download', album: 'Solar Drift', artist: 'Kestrel' },
+    { id: 'ext-s3', state: 'queued', kind: 'download', album: 'Solar Drift', artist: 'Kestrel' },
+  ];
+  await api.pollAcquisitions();
+  assert.equal(api.acq.phases.get('ext-alb-1')?.phase, 'downloading');
+  assert.equal(api.acq.phases.get('ext-alb-1')?.progress, 25);
+  acqRows = [
+    { id: 'ext-s1', state: 'done', progress: 1.0, libraryId: 'lib-1', kind: 'download', album: 'Solar Drift', artist: 'Kestrel' },
+    { id: 'ext-s2', state: 'done', progress: 1.0, libraryId: 'lib-2', kind: 'download', album: 'Solar Drift', artist: 'Kestrel' },
+    { id: 'ext-s3', state: 'done', progress: 1.0, libraryId: 'lib-3', kind: 'download', album: 'Solar Drift', artist: 'Kestrel' },
+  ];
+  await api.pollAcquisitions();
+  assert.equal(api.acq.phases.get('ext-alb-1')?.phase, 'done');
+  assert.equal(api.hasInFlightAcquisitions(), false);
 
   api.resetAcquisitions();
+  starCalls.length = 0;
   api.acq.phases.set('ext-alb-other', {
     phase: 'done',
     progress: 100,
@@ -2823,9 +2843,24 @@ test('Album acquisition scoping, partial-album eviction, missing album guard, an
     askedAt: Date.now(),
     lastSeenAt: Date.now(),
   });
+  assert.equal(api.findAlbumAcquisition('ext-alb-1', 'Solar Drift', 'Kestrel'), null);
+  assert.equal(api.findAlbumAcquisition('ext-alb-1', 'Solar Drift', 'Kestrel', null, { explicitOnly: true }), null);
   await api.showAlbumDetail('ext-alb-1', { updateHash: false });
   assert.match(stageEl.innerHTML, /Add to library/);
   assert.doesNotMatch(stageEl.innerHTML, /In your library/);
+  api.syncAcquisitionControls();
+  const foreignCardHtml = api.albumCardHtml({ id: 'ext-alb-1', name: 'Solar Drift', artist: 'Kestrel', isExternal: true });
+  assert.doesNotMatch(foreignCardHtml, /In your library/);
+  assert.doesNotMatch(foreignCardHtml, /is-done/);
+  await api.requestAddAlbum('ext-alb-1', 'Solar Drift', 'Kestrel');
+  assert.equal(starCalls.length, 1);
+  assert.equal(starCalls[0].albumId, 'ext-alb-1');
+  acqRows = [
+    { id: 'ext-alb-other', state: 'done', progress: 1.0, libraryId: 'lib-alb-other', kind: 'album', album: 'Solar Drift', artist: 'Kestrel' },
+  ];
+  await api.pollAcquisitions();
+  assert.equal(api.acq.phases.get('ext-alb-1')?.phase, 'waiting');
+  assert.equal(api.hasInFlightAcquisitions(), true);
 
   api.resetAcquisitions();
   starCalls.length = 0;
