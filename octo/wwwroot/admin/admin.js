@@ -1501,6 +1501,7 @@ async function loadSettings() {
   syncMornyeNotifyRow();
   syncNotificationsPage();
   updateStreamSettings();
+  if (typeof syncDiscoverySlider === 'function') syncDiscoverySlider();
   renderHeartSourceOrder(currentSettings?.Subsonic?.HeartDownloadSources);
   updateYouTubeFormat();
   renderLyricsSources(currentSettings?.Metadata?.LyricsSources ?? '');
@@ -1857,6 +1858,7 @@ function revertForm(form) {
   syncPlaybackSourceControl();
   syncSaveSongsInControl();
   updateStreamSettings();
+  if (typeof syncDiscoverySlider === 'function') syncDiscoverySlider(form);
   updateYouTubeFormat();
   syncMinSizeMb();
   syncAlbumHeartsWarning();
@@ -2025,7 +2027,7 @@ function collectPatch(form) {
         return;
       }
     } else if (el.type === 'checkbox') value = el.checked;
-    else if (el.type === 'number' || el.dataset.number === 'true') {
+    else if (el.type === 'number' || el.type === 'range' || el.dataset.number === 'true') {
       value = el.value === '' ? null : Number(el.value);
       if (Number.isNaN(value)) value = null;
     } else value = el.value;
@@ -2409,6 +2411,116 @@ document.getElementById('f-playback-source')?.addEventListener('change', event =
   wait.dispatchEvent(new Event('input', { bubbles: true }));
   updateStreamSettings();
 });
+
+// ── Radio discovery slider ──
+function clampDiscoveryPercent(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 50;
+  return Math.max(0, Math.min(100, Math.round(n)));
+}
+
+function discoveryRatioCopy(percent) {
+  const p = clampDiscoveryPercent(percent);
+  if (p === 0) return 'Only familiar songs';
+  if (p <= 7) return 'About 1 of every 20 songs will be new to the listener';
+  if (p <= 12) return 'About 1 of every 10 songs will be new to the listener';
+  if (p <= 17) return 'About 1 of every 7 songs will be new to the listener';
+  if (p <= 22) return 'About 1 of every 5 songs will be new to the listener';
+  if (p <= 27) return 'About 1 of every 4 songs will be new to the listener';
+  if (p <= 32) return 'About 3 of every 10 songs will be new to the listener';
+  if (p <= 37) return 'About 1 of every 3 songs will be new to the listener';
+  if (p <= 42) return 'About 2 of every 5 songs will be new to the listener';
+  if (p <= 47) return 'Just under half of the songs will be new to the listener';
+  if (p <= 52) return 'About 1 of every 2 songs will be new to the listener';
+  if (p <= 57) return 'Just over half of the songs will be new to the listener';
+  if (p <= 62) return 'About 3 of every 5 songs will be new to the listener';
+  if (p <= 68) return 'About 2 of every 3 songs will be new to the listener';
+  if (p <= 72) return 'About 7 of every 10 songs will be new to the listener';
+  if (p <= 77) return 'About 3 of every 4 songs will be new to the listener';
+  if (p <= 82) return 'About 4 of every 5 songs will be new to the listener';
+  if (p <= 87) return 'About 5 of every 6 songs will be new to the listener';
+  if (p <= 92) return 'About 9 of every 10 songs will be new to the listener';
+  if (p <= 99) return 'Almost all songs will be new to the listener';
+  return 'Only songs new to the listener';
+}
+
+function snapDiscoveryStep(value) {
+  return Math.max(0, Math.min(100, Math.round(clampDiscoveryPercent(value) / 5) * 5));
+}
+
+function stepDiscoveryKey(current, key) {
+  const cur = clampDiscoveryPercent(current);
+  if (key === 'ArrowRight' || key === 'ArrowUp') {
+    return Math.min(100, Math.floor(cur / 5) * 5 + 5);
+  }
+  if (key === 'ArrowLeft' || key === 'ArrowDown') {
+    return Math.max(0, Math.ceil(cur / 5) * 5 - 5);
+  }
+  if (key === 'PageUp') {
+    return Math.min(100, Math.floor(cur / 5) * 5 + 10);
+  }
+  if (key === 'PageDown') {
+    return Math.max(0, Math.ceil(cur / 5) * 5 - 10);
+  }
+  if (key === 'Home') return 0;
+  if (key === 'End') return 100;
+  return null;
+}
+
+function syncDiscoverySlider(scope) {
+  const root = scope || document;
+  const slider = root.querySelector
+    ? root.querySelector('#f-lastfm-discovery-percent')
+    : document.getElementById('f-lastfm-discovery-percent');
+  if (!slider) return;
+  const pct = clampDiscoveryPercent(slider.value === '' ? 50 : slider.value);
+  const badge = document.getElementById('discovery-percent-value');
+  if (badge) badge.textContent = `${pct}%`;
+  const ratio = document.getElementById('discovery-ratio-copy');
+  if (ratio) ratio.textContent = discoveryRatioCopy(pct);
+  const wrap = slider.closest ? slider.closest('.discovery-slider-wrap') : null;
+  const pills = wrap ? wrap.querySelectorAll('[data-discovery-pill]') : document.querySelectorAll('[data-discovery-pill]');
+  pills.forEach(pill => {
+    const active = Number(pill.dataset.discoveryPill) === pct;
+    pill.classList.toggle('active', active);
+    pill.setAttribute('aria-pressed', active ? 'true' : 'false');
+  });
+}
+
+function bindDiscoverySlider() {
+  const slider = document.getElementById('f-lastfm-discovery-percent');
+  if (!slider || slider.dataset.discoveryBound === '1') return;
+  slider.dataset.discoveryBound = '1';
+  slider.addEventListener('input', () => {
+    const snapped = snapDiscoveryStep(slider.value);
+    if (String(snapped) !== String(slider.value)) slider.value = String(snapped);
+    syncDiscoverySlider();
+  });
+  slider.addEventListener('keydown', event => {
+    const next = stepDiscoveryKey(slider.value, event.key);
+    if (next === null) return;
+    event.preventDefault();
+    if (slider.disabled) return;
+    slider.value = String(next);
+    syncDiscoverySlider();
+    slider.dispatchEvent(new Event('input', { bubbles: true }));
+    slider.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  const wrap = slider.closest ? slider.closest('.discovery-slider-wrap') : null;
+  const pills = wrap ? wrap.querySelectorAll('[data-discovery-pill]') : document.querySelectorAll('[data-discovery-pill]');
+  pills.forEach(pill => {
+    pill.addEventListener('click', () => {
+      if (slider.disabled || pill.disabled) return;
+      const target = clampDiscoveryPercent(pill.dataset.discoveryPill);
+      slider.value = String(target);
+      syncDiscoverySlider();
+      slider.dispatchEvent(new Event('input', { bubbles: true }));
+      slider.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+  });
+}
+bindDiscoverySlider();
+// ── end Radio discovery slider ──
 
 // Delegated, so buttons rendered later (the setup checklist) work the same way.
 document.addEventListener('click', event => {
@@ -6148,7 +6260,9 @@ function isFieldDirty(el) {
   const saved = currentSettings?.[section]?.[key];
   let live;
   if (el.type === 'checkbox') live = el.checked;
-  else if (el.type === 'number') live = el.value === '' ? null : Number(el.value);
+  else if (el.type === 'number' || el.type === 'range' || el.dataset.number === 'true') {
+    live = el.value === '' ? null : Number(el.value);
+  }
   else live = el.value;
   if ((saved === null || saved === undefined || saved === '') &&
       (live === null || live === undefined || live === '')) return false;

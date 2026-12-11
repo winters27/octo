@@ -381,6 +381,7 @@ struct Fixture {
     _server: MockServer,
     dir: TempDir,
     upstream: Upstream,
+    metadata: Arc<TestMetadata>,
     state: AppState,
     app: App,
 }
@@ -435,7 +436,10 @@ async fn fixture(change: impl FnOnce(&mut AppSettings)) -> Fixture {
     let state = AppState::for_tests_with(
         settings,
         TestServices {
-            metadata: Some(metadata),
+            metadata: Some(
+                Arc::clone(&metadata)
+                    as Arc<dyn crate::services::i_music_metadata_service::IMusicMetadataService>,
+            ),
             last_fm_base_url: Some(format!("{}/2.0/", server.uri())),
             config_dir: Some(dir.path().to_path_buf()),
             raw_settings: vec![
@@ -456,6 +460,7 @@ async fn fixture(change: impl FnOnce(&mut AppSettings)) -> Fixture {
         _server: server,
         dir,
         upstream,
+        metadata,
         state,
         app,
     }
@@ -1102,4 +1107,142 @@ async fn a_scrobble_prewarms_the_queue_only_for_a_caller_navidrome_accepts() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert_eq!(looked_up(&f), 1, "{:?}", f.calls());
+}
+
+#[tokio::test]
+async fn legacy_request_without_discovery_param_preserves_mix_order() {
+    let f = fixture(|_| {}).await;
+    let body = get_string(
+        &f.app,
+        "/rest/getSimilarSongs2?id=blend&u=alice&t=token&s=salt&f=json&count=30&octoMix=client",
+    )
+    .await;
+    let ids: Vec<String> = songs(&body).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids.len(), 30);
+    assert_eq!(ids.iter().filter(|id| id.starts_with("lib-")).count(), 10);
+    assert_eq!(ids.iter().filter(|id| id.starts_with("ext-")).count(), 20);
+}
+
+#[tokio::test]
+async fn octo_discovery_params_clamp_fallback_and_work_without_client_order() {
+    let f = fixture(|_| {}).await;
+
+    let low = get_string(
+        &f.app,
+        "/rest/getSimilarSongs2?id=blend&u=alice&t=token&s=salt&f=json&count=30&octoDiscovery=-5",
+    )
+    .await;
+    let low_ids: Vec<String> = songs(&low).into_iter().map(|(id, _)| id).collect();
+    assert!(!low_ids.is_empty());
+    assert!(low_ids.iter().all(|id| id.starts_with("lib-")), "clamped 0% must return local only: {low_ids:?}");
+
+    let high = get_string(
+        &f.app,
+        "/rest/getSimilarSongs2?id=blend&u=alice&t=token&s=salt&f=json&count=30&octoDiscovery=150",
+    )
+    .await;
+    let high_ids: Vec<String> = songs(&high).into_iter().map(|(id, _)| id).collect();
+    assert!(!high_ids.is_empty());
+    assert!(high_ids.iter().all(|id| id.starts_with("ext-")), "clamped 100% must return outside only: {high_ids:?}");
+
+    let override_out = get_string(
+        &f.app,
+        "/rest/getSimilarSongs2?id=blend&u=alice&t=token&s=salt&f=json&count=30&octoDiscovery=0&octoOutsideOnly=true",
+    )
+    .await;
+    let override_ids: Vec<String> = songs(&override_out).into_iter().map(|(id, _)| id).collect();
+    assert!(!override_ids.is_empty());
+    assert!(override_ids.iter().all(|id| id.starts_with("ext-")), "octoOutsideOnly=true must win: {override_ids:?}");
+
+    let bad = get_string(
+        &f.app,
+        "/rest/getSimilarSongs2?id=blend&u=alice&t=token&s=salt&f=json&count=30&octoDiscovery=abc",
+    )
+    .await;
+    let bad_ids: Vec<String> = songs(&bad).into_iter().map(|(id, _)| id).collect();
+    assert!(bad_ids.iter().any(|id| id.starts_with("lib-")));
+    assert!(bad_ids.iter().any(|id| id.starts_with("ext-")));
+}
+
+#[tokio::test]
+async fn outside_only_never_relays_to_navidrome_when_disabled_or_empty() {
+    let assert_empty_radio = |body: &str, context: &str| {
+        let doc: Value = serde_json::from_str(body).expect("JSON");
+        assert_eq!(doc["subsonic-response"]["status"], "ok", "{context}: {body}");
+        assert!(
+            doc["subsonic-response"]["similarSongs2"]["song"]
+                .as_array()
+                .is_none_or(Vec::is_empty),
+            "{context} must return empty: {body}"
+        );
+    };
+
+    let disabled = fixture(|s| s.last_fm.api_key = String::new()).await;
+    for extra in ["&octoOutsideOnly=true", "&octoDiscovery=100"] {
+        let body = get_string(
+            &disabled.app,
+            &format!("/rest/getSimilarSongs2?id=teardrop&u=alice&t=token&s=salt&f=json&count=20{extra}"),
+        )
+        .await;
+        assert_empty_radio(&body, &format!("disabled radio with {extra}"));
+    }
+    assert!(
+        !disabled
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("/rest/getSimilarSongs2?")),
+        "must never relay to Navidrome when outside-only: {:?}",
+        disabled.calls()
+    );
+
+    let empty = fixture(|_| {}).await;
+    for extra in ["&octoOutsideOnly=true", "&octoDiscovery=100"] {
+        let body = get_string(
+            &empty.app,
+            &format!("/rest/getSimilarSongs2?id=hush&u=alice&t=token&s=salt&f=json&count=20{extra}"),
+        )
+        .await;
+        assert_empty_radio(&body, &format!("empty outside-only with {extra}"));
+    }
+    assert!(
+        !empty
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("/rest/getSimilarSongs2?")),
+        "must never relay to Navidrome on empty outside-only: {:?}",
+        empty.calls()
+    );
+}
+
+#[tokio::test]
+async fn discovery_zero_route_returns_local_only_and_skips_prewarm() {
+    let f = fixture(|_| {}).await;
+    let body = get_string(
+        &f.app,
+        "/rest/getSimilarSongs2?id=blend&u=alice&t=token&s=salt&f=json&count=30&octoMix=client&octoDiscovery=0",
+    )
+    .await;
+    let ids: Vec<String> = songs(&body).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids.len(), 10);
+    assert!(ids.iter().all(|id| id.starts_with("lib-")), "all songs must be local: {ids:?}");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        f.metadata.prewarms.lock().is_empty(),
+        "local-only radio must skip prewarm_you_tube_ids: {:?}",
+        *f.metadata.prewarms.lock()
+    );
+
+    let _ = get_string(
+        &f.app,
+        "/rest/getSimilarSongs2?id=blend&u=alice&t=token&s=salt&f=json&count=30&octoMix=client&octoDiscovery=100",
+    )
+    .await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while f.metadata.prewarms.lock().is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        !f.metadata.prewarms.lock().is_empty(),
+        "outside radio must still schedule prewarm_you_tube_ids"
+    );
 }

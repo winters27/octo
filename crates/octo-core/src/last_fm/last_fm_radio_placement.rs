@@ -33,10 +33,10 @@ pub fn outside_due(
     if outside as f64 + 1.0 - target > SHARE_SLACK {
         return false;
     }
-    if share < 0.5 && run >= RARER_RUN {
+    if share <= 0.5 && run >= RARER_RUN {
         return false;
     }
-    if share > 0.5 && run <= -RARER_RUN {
+    if share >= 0.5 && run <= -RARER_RUN {
         return true;
     }
     random.next_double() < share
@@ -379,6 +379,30 @@ mod tests {
             outside_due(0.85, 13, 11, -2, &mut Fixed(0.99)),
             "two library in a row is the most over half"
         );
+    }
+
+    #[test]
+    fn outside_due_caps_runs_on_both_sides_at_fifty_percent() {
+        assert!(
+            !outside_due(0.5, 4, 2, RARER_RUN, &mut Fixed(0.0)),
+            "at 50%, two outside in a row forces a library song"
+        );
+        assert!(
+            outside_due(0.5, 4, 2, -RARER_RUN, &mut Fixed(0.99)),
+            "at 50%, two library in a row forces an outside song"
+        );
+        let pool = songs(50, 50);
+        for seed in 0..200 {
+            let order = pattern(&placed(&pool, 0.5, seed)[..40]);
+            assert!(
+                !order.contains("OOO"),
+                "three outside in a row at 50% (seed {seed}): {order}"
+            );
+            assert!(
+                !order.contains("LLL"),
+                "three library in a row at 50% (seed {seed}): {order}"
+            );
+        }
     }
 
     #[test]

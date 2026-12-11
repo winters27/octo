@@ -1283,6 +1283,61 @@ async fn extensions_list_octo_library_actions_only_while_they_are_on_in_xml_too(
     }
 }
 
+#[tokio::test]
+async fn extensions_list_octo_radio_discovery_only_while_radio_is_enabled() {
+    for (enabled, listed) in [(true, true), (false, false)] {
+        let t = AcquisitionApp::new(|s| {
+            s.last_fm.enable_radio = enabled;
+            s.last_fm.api_key = if enabled { "test-key".into() } else { String::new() };
+        })
+        .await;
+
+        let json_reply = get(
+            &t.app,
+            "/rest/getOpenSubsonicExtensions.view?f=json&v=1.16.1&c=octo-web",
+        )
+        .await;
+        let json_exts = extensions_of(&json_reply.envelope());
+        if listed {
+            assert_eq!(
+                extension(&json_exts, "octoRadioDiscovery"),
+                Some(&vec![1]),
+                "JSON should advertise octoRadioDiscovery v1 when enabled"
+            );
+            let sources_pos = json_exts
+                .iter()
+                .position(|(n, _)| n == "octoRadioSources")
+                .expect("octoRadioSources listed");
+            let discovery_pos = json_exts
+                .iter()
+                .position(|(n, _)| n == "octoRadioDiscovery")
+                .expect("octoRadioDiscovery listed");
+            assert_eq!(discovery_pos, sources_pos + 1);
+            if let Some(stations_pos) = json_exts.iter().position(|(n, _)| n == "octoStations") {
+                assert!(discovery_pos < stations_pos);
+            }
+        } else {
+            assert!(
+                extension(&json_exts, "octoRadioDiscovery").is_none(),
+                "JSON must omit octoRadioDiscovery when radio is off"
+            );
+        }
+
+        let xml_reply = get(&t.app, "/rest/getOpenSubsonicExtensions?v=1.16.1&c=test").await;
+        let xml_exts = xml_extensions(&xml_reply.text());
+        let ours: Vec<_> = xml_exts
+            .iter()
+            .filter(|e| e.attribute("name") == Some("octoRadioDiscovery"))
+            .collect();
+        if listed {
+            assert_eq!(ours.len(), 1);
+            assert_eq!(first_version(ours[0]).as_deref(), Some("1"));
+        } else {
+            assert!(ours.is_empty());
+        }
+    }
+}
+
 // getLibraryActions
 
 #[tokio::test]
