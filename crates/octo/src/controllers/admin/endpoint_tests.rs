@@ -1790,7 +1790,7 @@ async fn the_weekly_upgrade_names_the_first_missing_piece_and_its_tab() {
 async fn the_upgrades_and_weekly_upgrade_answers_match_their_contract_fixtures() {
     let upgrades: Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../octo/wwwroot/admin/tests/fixtures/contract/upgrades.json"
+        "/../../wwwroot/admin/tests/fixtures/contract/upgrades.json"
     )))
     .expect("upgrades.json is JSON");
     let (_, no_source) = upgrades_doc(AppSettings::default()).await;
@@ -1805,7 +1805,7 @@ async fn the_upgrades_and_weekly_upgrade_answers_match_their_contract_fixtures()
 
     let weekly_fixture: Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../octo/wwwroot/admin/tests/fixtures/contract/quality-upgrade.json"
+        "/../../wwwroot/admin/tests/fixtures/contract/quality-upgrade.json"
     )))
     .expect("quality-upgrade.json is JSON");
     let weekly_doc = quality_upgrade_doc(weekly()).await;

@@ -1377,7 +1377,7 @@ async fn a_badged_outside_cover_is_kept_and_served_again_from_memory() {
             Arc::new(OnePicture),
         ]));
         // The logo the badge is drawn from, as the image ships it.
-        let logo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../octo/Assets/octo_logo.png");
+        let logo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Assets/octo_logo.png");
         inner.cover_art_service =
             Arc::new(octo_media::cover::CoverArtService::new(None).with_logo_paths(vec![logo]));
     });
@@ -1467,7 +1467,7 @@ fn badging_state(settings: AppSettings) -> crate::app::AppState {
         inner.cover_art_aggregator = Arc::new(crate::services::cover_art::CoverArtAggregator::new(vec![
             Arc::new(OnePicture),
         ]));
-        let logo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../octo/Assets/octo_logo.png");
+        let logo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Assets/octo_logo.png");
         inner.cover_art_service =
             Arc::new(octo_media::cover::CoverArtService::new(None).with_logo_paths(vec![logo]));
     })

@@ -564,7 +564,7 @@ async fn static_files_answer_only_get_and_head() {
 
 #[tokio::test]
 async fn the_real_admin_ui_is_served_with_content_hash_etags() {
-    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../octo");
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let roots = StaticRoots::resolve(None, None, None, Some(&repo));
     let assets = StaticAssets::load(&roots);
     assets.warm_all();
@@ -704,7 +704,7 @@ fn the_web_pages_load_nothing_from_another_host() {
         assert!(outside_loads(sample, script).is_empty(), "{sample}");
     }
 
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../octo/wwwroot");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wwwroot");
     let mut dirs = vec![root.clone()];
     let mut checked = 0;
     let mut found = Vec::new();

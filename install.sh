@@ -678,10 +678,9 @@ folder_release() {
   fi
 }
 
-# What Octo's image is built from (the Dockerfile's COPY lines): the Rust crates, and the files
-# it shares with the C# app that is still in the folder (the dashboard, images, the cover design
-# and the default settings). A change to the C# app alone changes nothing in the image.
-OCTO_FILES=Dockerfile,Cargo.toml,Cargo.lock,crates,VERSION,octo/wwwroot,octo/Assets,octo/Services/CoverArt/Design,octo/appsettings.json,octo/appsettings.Development.json,octo/octo.csproj
+# What Octo's image is built from (the Dockerfile's COPY lines): the Rust crates (with the cover
+# design and the default settings), the dashboard and the images.
+OCTO_FILES=Dockerfile,Cargo.toml,Cargo.lock,crates,VERSION,wwwroot,Assets
 
 echo
 bold "─── Getting images ─────────────────────────────────────────"

@@ -9,7 +9,7 @@ use serde_json::Value;
 
 /// The folder the fixtures live in.
 fn folder() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../octo/wwwroot/admin/tests/fixtures/contract")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../wwwroot/admin/tests/fixtures/contract")
 }
 
 /// The fixture `name`, read.

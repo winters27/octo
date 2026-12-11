@@ -679,7 +679,7 @@ async fn a_find_started_while_two_run_answers_why() {
 fn admin_js() -> String {
     std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../octo/wwwroot/admin/admin.js"
+        "/../../wwwroot/admin/admin.js"
     ))
     .expect("the dashboard script")
 }

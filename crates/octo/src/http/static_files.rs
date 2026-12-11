@@ -53,13 +53,13 @@ pub struct StaticRoots {
 
 impl StaticRoots {
     /// `OCTO_WWWROOT` / `OCTO_ASSETS` when set; else `wwwroot/` and `Assets/` beside the
-    /// executable (the container image's layout); else, in debug builds, `octo/wwwroot` and
-    /// `octo/Assets` in this repository.
+    /// executable (the container image's layout); else, in debug builds, `wwwroot/` and
+    /// `Assets/` at the root of this repository, which has the same layout.
     pub fn from_env() -> StaticRoots {
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(Path::to_path_buf));
-        let repo = cfg!(debug_assertions).then(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../octo"));
+        let repo = cfg!(debug_assertions).then(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
         Self::resolve(
             std::env::var(WWWROOT_ENV).ok(),
             std::env::var(ASSETS_ENV).ok(),

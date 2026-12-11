@@ -11,7 +11,7 @@ use crate::controllers::admin::lastfm::{RADIO_ARTIST_GENRE_NOTE, RADIO_DISCOVERY
 use crate::controllers::admin::system;
 use crate::services::last_fm::last_fm_key::KeyVerdict;
 
-/// A contract fixture from `octo/wwwroot/admin/tests/fixtures/contract/`.
+/// A contract fixture from `wwwroot/admin/tests/fixtures/contract/`.
 fn assert_fixture(actual: &Value, name: &str) {
     crate::controllers::admin::contract_fixtures::assert_matches_fixture(name, actual);
 }

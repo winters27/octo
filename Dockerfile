@@ -3,14 +3,13 @@
 # and built from this folder by docker-compose.yml's octo-source. The same contract as the C#
 # image it replaces: port 8080 (ASPNETCORE_URLS), /app/config for settings and state, /music for
 # the library, /app/downloads created, and the app itself as PID 1 so SIGTERM reaches it and it
-# drains requests and workers within its 10 s budget. The C# app stays in octo/ for now, with
-# its own Dockerfile.csharp; this image holds none of it.
+# drains requests and workers within its 10 s budget.
 #
-# It reads what the C# app already holds: the dashboard (octo/wwwroot), the logo and social
-# images (octo/Assets), the list cover design (octo/Services/CoverArt/Design, built into the
-# binary) and appsettings.json (built in). The release number is the VERSION file (else
-# octo/octo.csproj, octo-core's build.rs). The place data getPlace reads (GeoNames' postal
-# codes) is downloaded and converted here, at build time, never by the running server.
+# Beside the binary go the dashboard and Family pages (wwwroot/) and the logo and social images
+# (Assets/). The list cover design (crates/octo-media/design) and the default settings
+# (crates/octo-core/appsettings.json) are compiled in. The release number is the VERSION file
+# (octo-core's build.rs). The place data getPlace reads (GeoNames' postal codes) is downloaded
+# and converted here, at build time, never by the running server.
 #
 #   docker build -t octo:dev .
 #   docker build --build-arg OCTO_VERSION=2026.11.01.1 -t octo:dev .
@@ -52,13 +51,9 @@ RUN CARGO_PROFILE_RELEASE_LTO=off cargo chef cook --release --locked --package o
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
-# The release (VERSION; octo-core's build.rs reads it unless OCTO_VERSION is set), and what the
-# binary compiles in from the C# tree: the list cover design (JSON, Inter fonts, painted
-# backgrounds) and appsettings.json. octo.csproj is build.rs's fallback for a tree without
-# VERSION.
+# The release (VERSION; octo-core's build.rs reads it unless OCTO_VERSION is set). What the
+# binary compiles in (the cover design, appsettings.json) came with crates/ above.
 COPY VERSION ./
-COPY octo/Services/CoverArt/Design octo/Services/CoverArt/Design
-COPY octo/appsettings.json octo/appsettings.Development.json octo/octo.csproj octo/
 ARG OCTO_VERSION
 # octo-places, the converter the place data stage below runs (it is not in the image): built
 # from octo-core alone and without LTO, so it needs no large link, and its own RUN, so the
@@ -168,12 +163,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && mkdir -p /app/downloads /app/config
 
 # The binary looks for wwwroot/ and Assets/ beside itself (StaticRoots::from_env, and the
-# cover service's logo lookup), as the C# app looked in its publish root.
+# cover service's logo lookup).
 COPY --from=build /out/octo /app/octo
-COPY octo/wwwroot /app/wwwroot
-COPY octo/Assets /app/Assets
+COPY wwwroot /app/wwwroot
+COPY Assets /app/Assets
 # Inter is compiled into the binary; its license ships beside it.
-COPY octo/Services/CoverArt/Design/Fonts/OFL.txt /app/licenses/Inter-OFL.txt
+COPY crates/octo-media/design/Fonts/OFL.txt /app/licenses/Inter-OFL.txt
 # The place data getPlace reads (data/places.bin beside the binary) and its license.
 COPY --from=places /out/ /app/
 

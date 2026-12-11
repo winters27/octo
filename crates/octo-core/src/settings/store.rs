@@ -24,11 +24,12 @@ use crate::common::layout::caps_to_remember;
 use crate::config::{ConfigNode, ConfigTree};
 use crate::json::dom::Node;
 
-/// `octo/appsettings.json`, compiled in, so the binary needs no file beside it.
-pub const APPSETTINGS_JSON: &str = include_str!("../../../../octo/appsettings.json");
+/// `crates/octo-core/appsettings.json`, compiled in, so the binary needs no file beside it.
+pub const APPSETTINGS_JSON: &str = include_str!("../../appsettings.json");
 
-/// `octo/appsettings.Development.json`, layered over it when the environment is Development.
-pub const APPSETTINGS_DEVELOPMENT_JSON: &str = include_str!("../../../../octo/appsettings.Development.json");
+/// `crates/octo-core/appsettings.Development.json`, layered over it when the environment is
+/// Development.
+pub const APPSETTINGS_DEVELOPMENT_JSON: &str = include_str!("../../appsettings.Development.json");
 
 /// Where settings.json lives in the container.
 pub const DEFAULT_SETTINGS_PATH: &str = "/app/config/settings.json";

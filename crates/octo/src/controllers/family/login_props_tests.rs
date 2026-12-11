@@ -1849,7 +1849,7 @@ async fn with_family_off_the_new_routes_answer_family_off_and_make_nothing() {
 // ------------------------------------------------------------------------------------------
 
 fn family_pages() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../octo/wwwroot/family")
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wwwroot/family")
 }
 
 fn page_source(name: &str) -> String {

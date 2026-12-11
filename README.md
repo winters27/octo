@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="octo/Assets/octo_logo.png" alt="Octo" width="280" />
+<img src="Assets/octo_logo.png" alt="Octo" width="280" />
 
 # Octo
 
@@ -1435,7 +1435,7 @@ cargo clippy --workspace --tests -- -D warnings
 cargo fmt --all
 ```
 
-A debug build serves the dashboard and images from the C# folder they still live in: set `OCTO_WWWROOT=octo/wwwroot` and `OCTO_ASSETS=octo/Assets` when you run it from the repository.
+A debug build serves the dashboard and images from `wwwroot/` and `Assets/` in the repository, the same layout the image has beside the binary. `OCTO_WWWROOT` and `OCTO_ASSETS` point it at other folders.
 
 `getPlace` reads `data/places.bin` beside the binary (in the image, `/app/data/places.bin`), else `places.bin` in the config folder; `OCTO_PLACES_FILE` names another file. Without one, every place answers error 70, `octoPlaces` is not listed and the log says so once. The image build makes it from GeoNames' postal codes, downloaded once per release (`PLACES_REFRESH` downloads them again; `PLACES_DOWNLOAD=0` builds without them, and the build log warns when an image has none); to make one by hand:
 
@@ -1443,8 +1443,6 @@ A debug build serves the dashboard and images from the C# folder they still live
 curl -O https://download.geonames.org/export/zip/allCountries.zip && unzip allCountries.zip allCountries.txt
 cargo run --release -p octo-core --bin octo-places -- allCountries.txt places.bin
 ```
-
-The C# Octo (2026.10.05 and earlier) is still in `octo/` and `octo.Tests/`, with `Dockerfile.csharp`, until it is removed after the Rust release; nothing ships it. The Rust server reads the files the two share from there: the dashboard (`octo/wwwroot`), images (`octo/Assets`), the list cover design and `appsettings.json`.
 
 To run your changes in the stack, build Octo from the folder; `docker-compose.yml` otherwise pulls the published image:
 
@@ -1472,9 +1470,12 @@ Project layout:
 | `crates/octo/src/services/last_fm/`, `services/radio/` | Last.fm client, Radio state/recommendations, in-process refresh queue and worker |
 | `crates/octo/src/workers/` | the background workers |
 | `crates/octo-core/` | settings, models, tagging rules and the logic the server and its tests share |
-| `crates/octo-media/` | tags (lofty), audio checks, list covers |
+| `crates/octo-core/appsettings.json` | the default settings, compiled into the binary |
+| `crates/octo-media/` | tags (lofty), audio checks, list covers (their design in `design/`) |
 | `crates/octo-subsonic/` | request parsing, response building |
-| `octo/wwwroot/admin/` | the admin UI (vanilla JS, hand-rolled CSS, no build step) |
+| `wwwroot/admin/` | the admin UI (vanilla JS, hand-rolled CSS, no build step) |
+| `wwwroot/family/` | the Family pages |
+| `Assets/` | the logo and social images |
 | `yt-dlp-shim/` | Python/Flask sidecar (~200 lines) |
 | `sonic/` | octo-sonic, the Sounds alike and transition profile reader (Rust) |
 
@@ -1487,9 +1488,9 @@ Project layout:
 [GPL-3.0](LICENSE)
 
 Octo ships [Inter](https://github.com/rsms/inter) 4.1 under the SIL Open Font License: the
-dashboard and Family pages load it from Octo itself (`octo/wwwroot/fonts/`, license in
-`octo/wwwroot/fonts/OFL.txt`), and list covers are drawn with it (`licenses/Inter-OFL.txt` in
-the image).
+dashboard and Family pages load it from Octo itself (`wwwroot/fonts/`, license in
+`wwwroot/fonts/OFL.txt`), and list covers are drawn with it (`licenses/Inter-OFL.txt` in the
+image).
 
 ## Acknowledgments
 

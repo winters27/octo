@@ -20,7 +20,7 @@ use crate::services::test_support::{LogCapture, refused_address};
 use crate::services::updates::native_install::InstallKind;
 
 const FIXTURE: &str =
-    include_str!("../../../../../octo/wwwroot/admin/tests/fixtures/contract/browse-session.json");
+    include_str!("../../../../../wwwroot/admin/tests/fixtures/contract/browse-session.json");
 
 /// Octo with the sign-in on, its state in `dir`, and Navidrome at `navidrome` (no address when
 /// `None`).

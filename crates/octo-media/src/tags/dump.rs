@@ -1,6 +1,6 @@
 //! This side of the tag-dump check: every frame, field and atom of a file as it reads back
 //! here, then Octo's own readers' views, in exactly the text the reference generator's
-//! `Dumper` writes (docs/rust-migration/fixtures/tags/generator).
+//! `Dumper` wrote (docs/rust-migration/fixtures/tags/csharp holds its output).
 
 use std::fmt::Write as _;
 use std::path::Path;

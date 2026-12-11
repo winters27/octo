@@ -273,17 +273,18 @@ expect_images "without ghcr.io everything is built" "octo yt-dlp-shim octo-sonic
 
 # In a git checkout, an image whose folder changed since the release the folder names is built,
 # because its published image is not what the folder holds: Octo's own code, its Dockerfile, the
-# dashboard it serves, or a sidecar. A change to the C# app alone is not in the image, so Octo is
-# still pulled. One the user pinned with OCTO_IMAGE_TAG is pulled anyway. The release is the
-# VERSION file's; the C# project's number is not read once there is one.
+# dashboard it serves, or a sidecar. A change to a file no image is built from, such as the docs,
+# still pulls Octo. One the user pinned with OCTO_IMAGE_TAG is pulled anyway. The release is the
+# VERSION file's; the old C# project's number (octo/octo.csproj, still in folders from 2026.10.05
+# and earlier) is read only when there is no VERSION.
 fresh
 (
   cd "$work/octo" || exit 1
-  mkdir -p octo/wwwroot crates/octo/src yt-dlp-shim sonic
+  mkdir -p octo wwwroot crates/octo/src yt-dlp-shim sonic docs
   echo 2026.10.08 > VERSION
   printf '<InformationalVersion>2026.10.05</InformationalVersion>\n' > octo/octo.csproj
-  echo one > crates/octo/src/main.rs && echo one > Dockerfile && echo one > octo/wwwroot/admin.js
-  echo one > octo/Program.cs
+  echo one > crates/octo/src/main.rs && echo one > Dockerfile && echo one > wwwroot/admin.js
+  echo one > docs/notes.md
   echo one > yt-dlp-shim/app.py && echo one > sonic/main.rs
   git init -q . && git config core.autocrlf false && git add -A && git -c user.email=t@example.com -c user.name=t commit -qm release && git tag 2026.10.08
 ) || fail "could not make the test checkout"
@@ -299,14 +300,14 @@ expect_images "Octo changed since the release is built, never pulled over" "yt-d
 grep -q 'octo changed since its release, so it is built from this folder' "$work/out.log" \
   && pass "the installer says why Octo is built" || fail "the installer did not say why Octo is built"
 git -C "$work/octo" checkout -q -- crates
-echo two > "$work/octo/octo/wwwroot/admin.js"
+echo two > "$work/octo/wwwroot/admin.js"
 run
 expect_images "a changed dashboard builds Octo" "yt-dlp-shim octo-sonic | octo-source"
-git -C "$work/octo" checkout -q -- octo
-echo two > "$work/octo/octo/Program.cs"
+git -C "$work/octo" checkout -q -- wwwroot
+echo two > "$work/octo/docs/notes.md"
 run
-expect_images "a change to the C# app alone still pulls Octo" "octo yt-dlp-shim octo-sonic | "
-git -C "$work/octo" checkout -q -- octo
+expect_images "a change to the docs alone still pulls Octo" "octo yt-dlp-shim octo-sonic | "
+git -C "$work/octo" checkout -q -- docs
 echo two > "$work/octo/Dockerfile"
 run
 expect_images "a changed Dockerfile builds Octo" "yt-dlp-shim octo-sonic | octo-source"
