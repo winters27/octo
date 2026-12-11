@@ -1162,3 +1162,374 @@ test('admin and migration motion rules define Firefox-proof keyframes, sliding s
   assert.match(migCss, /\.mig-focus-bar:not\(\[hidden\]\)\s*\{[^}]*animation:\s*migReveal\s+220ms/);
   assert.match(migCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\.mig-panel:not\(\[hidden\]\)/);
 });
+
+test('Navidrome Done renders live milestones, prominent Restart Octo now CTA when switched, and drives Restart to Octo Active to Live Scan handoff', async () => {
+  const M = loadMigration();
+  const doc = makeFakeDoc();
+  for (const id of ['mig-run-progress', 'mig-done-headline', 'mig-done-cta-row', 'mig-done-handoff']) {
+    doc.elements.set(id, makeFakeElement(id));
+  }
+  doc.elements.get('mig-run-progress').hidden = true;
+  doc.elements.get('mig-done-handoff').hidden = true;
+
+  let fakeNow = 0;
+  let statusCall = 0;
+  let restartCalls = 0;
+  const hookEvents = [];
+  let releaseImport = null;
+
+  const api = async (url, init = {}) => {
+    if (url === '/api/admin/migration/run') {
+      await new Promise((resolve) => { releaseImport = resolve; });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          dbPath: '/navidrome/navidrome.db',
+          schemaVersion: 20250601000000,
+          preSnapshotTaken: true,
+          librariesImported: 1,
+          usersCreated: 2,
+          usersUpdated: 0,
+          aliasesRecorded: 120,
+          annotationsImported: 95,
+          playlistsImported: 5,
+          smartPlaylistsImported: 1,
+          playQueuesImported: 0,
+          bookmarksImported: 0,
+          sharesImported: 0,
+          internetRadiosImported: 0,
+          playerCapsImported: 0,
+          lastFmSessionsImported: 0,
+          listenBrainzTokensImported: 0,
+          usersNeedingPasswordReset: [],
+          lastFmUsersToRelink: [],
+          switchedToOctoMode: true,
+          rollbackNotes: [],
+        }),
+      };
+    }
+    if (url === '/api/admin/restart' && init.method === 'POST') {
+      restartCalls += 1;
+      return { ok: true, status: 200, json: async () => ({ restarting: true }) };
+    }
+    if (url === '/api/admin/status') {
+      statusCall += 1;
+      if (statusCall === 1) {
+        fakeNow = 500;
+        return { ok: true, status: 200, json: async () => ({ startupMode: 'navidrome', serverMode: 'Octo' }) };
+      }
+      if (statusCall === 2) {
+        fakeNow = 2000;
+        throw new Error('ECONNREFUSED');
+      }
+      if (statusCall === 3) {
+        fakeNow = 3600;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            startupMode: 'octo',
+            serverMode: 'Octo',
+            playerUrl: '/player/',
+            library: { scanning: true, songs: 0, scanPhase: 'listing', scanListed: 2827 },
+          }),
+        };
+      }
+      if (statusCall === 4) {
+        fakeNow = 5600;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            startupMode: 'octo',
+            serverMode: 'Octo',
+            playerUrl: '/player/',
+            library: { scanning: true, songs: 1240, scanPhase: 'reading', scanRead: 1240, scanTotal: 2827 },
+          }),
+        };
+      }
+      fakeNow = 7600;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          startupMode: 'octo',
+          serverMode: 'Octo',
+          playerUrl: '/player/',
+          library: { scanning: false, songs: 2827, scanRead: 2827, scanTotal: 2827 },
+        }),
+      };
+    }
+    throw new Error(`unexpected url ${url}`);
+  };
+
+  const ctrl = M.mount({
+    document: doc,
+    api,
+    toast: () => {},
+    now: () => fakeNow,
+    restartPollMs: 5,
+    restartGraceMs: 1500,
+    scanPollMs: 5,
+    onRestartAndTrack: async (ev) => {
+      hookEvents.push(ev.phase);
+      if (ev.phase === 'scanning' && ev.progress?.scanListed === 2827 && !ev.progress?.scanTotal) {
+        assert.match(doc.elements.get('mig-done-handoff').innerHTML, /Finding music files \(2,827 found\)\.\.\./);
+      }
+      if (ev.phase === 'scanning' && ev.progress?.scanRead === 1240) {
+        const html = doc.elements.get('mig-done-handoff').innerHTML;
+        assert.match(html, /Indexing 1,240 of 2,827 songs\.\.\./);
+        assert.match(html, /Open Web Player \(1,240 ready\)/);
+      }
+    },
+  });
+
+  doc.elements.get('mig-db-path').value = '/navidrome/navidrome.db';
+  const importPromise = ctrl.runImport();
+  assert.equal(doc.elements.get('mig-run-progress').hidden, false);
+  const progressHtml = doc.elements.get('mig-run-progress').innerHTML;
+  assert.match(progressHtml, /Taking pre-migration safety backup snapshot/);
+  assert.match(progressHtml, /Importing accounts, playlists, favorites &amp; listening history/);
+  assert.match(progressHtml, /Saving Octo built-in server mode/);
+
+  releaseImport();
+  await importPromise;
+  assert.equal(doc.elements.get('mig-run-progress').hidden, true);
+
+  const ctaBeforeRestart = doc.elements.get('mig-done-cta-row').innerHTML;
+  assert.match(ctaBeforeRestart, /id="mig-restart-now-btn"/);
+  assert.match(ctaBeforeRestart, /btn btn-primary[^>]*id="mig-restart-now-btn"/);
+  assert.match(ctaBeforeRestart, /Restart Octo now/);
+  assert.doesNotMatch(ctaBeforeRestart, /Open Web Player/);
+  assert.match(doc.elements.get('mig-done-summary').textContent, /Restart Octo now to switch over/);
+  assert.match(doc.elements.get('mig-done-summary').textContent, /5 to 10 seconds/);
+
+  const finalStatus = await ctrl.startRestartHandoff('navidrome');
+  assert.ok(finalStatus);
+  assert.equal(restartCalls, 1);
+  assert.equal(statusCall, 5);
+  assert.deepEqual(hookEvents, ['active', 'scanning', 'scanning', 'ready']);
+
+  const handoffHtml = doc.elements.get('mig-done-handoff').innerHTML;
+  assert.match(handoffHtml, /mig-handoff-card is-complete/);
+  assert.match(handoffHtml, /2,827 songs ready in Octo!/);
+  assert.match(doc.elements.get('mig-done-badges').innerHTML, /Octo mode active/);
+  const ctaAfterReady = doc.elements.get('mig-done-cta-row').innerHTML;
+  assert.match(ctaAfterReady, /btn btn-primary[^>]*href="\/player\/"[^>]*>Open Web Player<\/a>/);
+  assert.doesNotMatch(ctaAfterReady, /mig-restart-now-btn/);
+
+  ctrl.renderReport({
+    preSnapshotTaken: true,
+    usersCreated: 1,
+    usersUpdated: 0,
+    annotationsImported: 10,
+    playlistsImported: 1,
+    smartPlaylistsImported: 0,
+    switchedToOctoMode: false,
+  });
+  const unchangedCta = doc.elements.get('mig-done-cta-row').innerHTML;
+  assert.match(unchangedCta, /btn btn-primary[^>]*>Open Web Player<\/a>/);
+  assert.doesNotMatch(unchangedCta, /mig-restart-now-btn/);
+});
+
+test('Universal Hub Step 4 renders Restart Octo now primary CTA when switchedToOctoMode is true and completes Restart to Scan handoff cleanly', async () => {
+  const M = loadMigration();
+  const doc = makeFakeDoc();
+  const hubIds = [
+    'move-to-octo-hub',
+    'mig-navidrome-card',
+    'mig-back-to-hub-btn',
+    'umig-error',
+    'umig-pill-1',
+    'umig-pill-2',
+    'umig-pill-3',
+    'umig-pill-4',
+    'umig-step-1',
+    'umig-step-2',
+    'umig-step-3',
+    'umig-step-4',
+    'umig-source-groups',
+    'umig-hybrid-strip',
+    'umig-hybrid-meta',
+    'umig-hybrid-owned-bar',
+    'umig-hybrid-stream-bar',
+    'umig-reconcile-btn',
+    'umig-switch-octo',
+    'umig-run-progress',
+  ];
+  for (const id of hubIds) {
+    const el = makeFakeElement(id);
+    el.style = {};
+    if (id === 'umig-switch-octo') el.checked = true;
+    doc.elements.set(id, el);
+  }
+
+  let statusCall = 0;
+  let fakeNow = 0;
+  const api = async (url, init = {}) => {
+    if (url === '/api/admin/migration/sources') {
+      return {
+        ok: true,
+        json: async () => ({
+          sources: M.DEFAULT_SOURCES,
+          detectedPaths: [],
+          ownServerMode: false,
+          librarySongCount: 0,
+          tricklePerHour: 12,
+          users: ['brandon'],
+        }),
+      };
+    }
+    if (url === '/api/admin/migration/progress') {
+      return { ok: true, json: async () => ({ hybrid: { ownedCount: 0, streamingCount: 0 }, jobs: [] }) };
+    }
+    if (url === '/api/admin/migration/universal/inspect') {
+      return {
+        ok: true,
+        json: async () => ({
+          sessionId: 'sess-plex-1',
+          sourceKind: 'plex',
+          sourceLabel: 'Plex / Plexamp',
+          onboardingMode: 'collector_diff',
+          matchSummary: { total: 40, matchedTotal: 40, ambiguous: 0, unmatched: 0, matchPct: 100, elapsedMs: 6 },
+          playlists: [{ id: 'p1', name: 'Favorites', trackCount: 40, matchedCount: 40, isSmart: false }],
+          annotationsCount: 40,
+          playEventsCount: 120,
+          radiosCount: 0,
+          sourceUsers: [],
+          ambiguousSamples: [],
+          warnings: [],
+          rollbackNotes: [],
+          tricklePerHour: 12,
+        }),
+      };
+    }
+    if (url === '/api/admin/migration/universal/run') {
+      return {
+        ok: true,
+        json: async () => ({
+          jobId: 'job-plex-1',
+          sourceKind: 'plex',
+          sourceLabel: 'Plex / Plexamp',
+          status: 'completed',
+          preSnapshotTaken: true,
+          targetUsername: 'brandon',
+          ownedMatched: 40,
+          streamingHybridTracks: 0,
+          queuedToAcquire: 0,
+          playlistsImported: 1,
+          playlistsMerged: 0,
+          smartPlaylistsImported: 0,
+          annotationsImported: 40,
+          pendingFavoritesSaved: 0,
+          playEventsImported: 120,
+          radiosImported: 0,
+          unmatchedCount: 0,
+          switchedToOctoMode: true,
+          errors: [],
+          itemErrors: [],
+          notes: [],
+        }),
+      };
+    }
+    if (url === '/api/admin/restart' && init.method === 'POST') {
+      return { ok: true, json: async () => ({ restarting: true }) };
+    }
+    if (url === '/api/admin/status') {
+      statusCall += 1;
+      fakeNow += 2000;
+      if (statusCall === 1) {
+        return {
+          ok: true,
+          json: async () => ({
+            startupMode: 'octo',
+            playerUrl: '/player/',
+            library: { scanning: true, songs: 20, scanRead: 20, scanTotal: 40 },
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          startupMode: 'octo',
+          playerUrl: '/player/',
+          library: { scanning: false, songs: 40, scanRead: 40, scanTotal: 40 },
+        }),
+      };
+    }
+    throw new Error(`unexpected url ${url}`);
+  };
+
+  const ctrl = M.mount({
+    document: doc,
+    api,
+    toast: () => {},
+    now: () => fakeNow,
+    restartPollMs: 5,
+    restartGraceMs: 0,
+    scanPollMs: 5,
+  });
+  await new Promise((r) => setTimeout(r, 10));
+
+  ctrl.hub.openSourceStep2(M.DEFAULT_SOURCES.find((s) => s.kind === 'plex'));
+  await ctrl.hub.runUniversalInspect();
+  await ctrl.hub.runUniversalCommit();
+
+  const beforeRestartHtml = doc.elements.get('umig-step-4').innerHTML;
+  assert.match(beforeRestartHtml, /id="umig-restart-now-btn"/);
+  assert.match(beforeRestartHtml, /Restart Octo now/);
+  assert.doesNotMatch(beforeRestartHtml, /Open Web Player/);
+  assert.match(beforeRestartHtml, /Octo mode enabled \(restart to apply\)/);
+  assert.match(beforeRestartHtml, /Restart Octo now to switch over/);
+
+  await ctrl.hub.startRestartHandoff();
+  const afterReadyHtml = doc.elements.get('umig-step-4').innerHTML;
+  assert.match(afterReadyHtml, /mig-handoff-card is-complete/);
+  assert.match(afterReadyHtml, /40 songs ready in Octo!/);
+  assert.match(afterReadyHtml, /Octo mode active/);
+  assert.match(afterReadyHtml, /btn btn-primary[^>]*href="\/player\/"[^>]*>Open Web Player<\/a>/);
+  assert.doesNotMatch(afterReadyHtml, /umig-restart-now-btn/);
+});
+
+test('Handoff tracker cleans up polling timers immediately when navigating away from migration pane', async () => {
+  const M = loadMigration();
+  const doc = makeFakeDoc();
+  const body = makeFakeElement('body', 'body');
+  const migPane = makeFakeElement('mig-pane', 'section');
+  migPane.classList.add('active');
+  doc.body = body;
+  doc.querySelector = (sel) => (sel === 'section[data-pane="migration"]' ? migPane : null);
+  for (const id of ['mig-done-cta-row', 'mig-done-handoff', 'mig-done-headline']) {
+    doc.elements.set(id, makeFakeElement(id));
+  }
+
+  let statusPolls = 0;
+  const api = async (url) => {
+    if (url === '/api/admin/restart') return { ok: true, json: async () => ({}) };
+    if (url === '/api/admin/status') {
+      statusPolls += 1;
+      return { ok: true, json: async () => ({ startupMode: 'navidrome' }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+
+  const ctrl = M.mount({
+    document: doc,
+    api,
+    toast: () => {},
+    restartPollMs: 15,
+    restartGraceMs: 1500,
+    scanPollMs: 15,
+  });
+
+  const handoffPromise = ctrl.startRestartHandoff('navidrome');
+  await new Promise((r) => setTimeout(r, 25));
+  migPane.classList.remove('active');
+  ctrl.syncFocusMode();
+  const result = await handoffPromise;
+  const pollsAtCancel = statusPolls;
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(result, null);
+  assert.equal(statusPolls, pollsAtCancel);
+});

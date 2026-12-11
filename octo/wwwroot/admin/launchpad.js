@@ -160,7 +160,7 @@
       ? mb.connected
       : (isOcto ? true : Boolean(configured && navProbe?.ok));
 
-    const scanning = Boolean(mb ? mb.scanning : (isOcto && statusData?.library?.scanning));
+    const scanning = Boolean(mb && 'scanning' in mb ? mb.scanning : (isOcto && statusData?.library?.scanning));
 
     const playerUrl = safeLaunchUrl(opts?.playerUrl || statusData?.playerUrl) || '/player/';
     const rawWebUrl = mb && 'webUrl' in mb
@@ -172,6 +172,11 @@
     const albums = numOrNull(mb && 'albums' in mb ? mb.albums : (isOcto ? statusData?.library?.albums : null));
     const artists = numOrNull(mb && 'artists' in mb ? mb.artists : (isOcto ? statusData?.library?.artists : null));
     const streamingTracks = numOrNull(mb && 'streamingTracks' in mb ? mb.streamingTracks : null);
+    const scanPhaseRaw = mb?.scanPhase ?? statusData?.library?.scanPhase;
+    const scanPhase = typeof scanPhaseRaw === 'string' && scanPhaseRaw.trim() ? scanPhaseRaw.trim() : null;
+    const scanListed = numOrNull(mb?.scanListed ?? statusData?.library?.scanListed);
+    const scanRead = numOrNull(mb?.scanRead ?? statusData?.library?.scanRead);
+    const scanTotal = numOrNull(mb?.scanTotal ?? statusData?.library?.scanTotal);
 
     const rawName = String(mb?.name || '').trim();
     const serverName = isOcto
@@ -218,8 +223,16 @@
       quickLine = 'Set up your music server';
     } else if (!connected) {
       quickLine = 'Check server connection';
-    } else if (scanning && tracks !== null) {
-      quickLine = `Scanning · ${fmtNum(tracks)} ${tracks === 1 ? 'track' : 'tracks'}`;
+    } else if (scanning) {
+      if (scanTotal !== null && scanTotal > 0) {
+        quickLine = `Scanning · ${fmtNum(scanRead ?? 0)} / ${fmtNum(scanTotal)} tracks`;
+      } else if (scanListed !== null && scanListed > 0) {
+        quickLine = `Scanning · ${fmtNum(scanListed)} files found`;
+      } else if (tracks !== null && tracks > 0) {
+        quickLine = `Scanning · ${fmtNum(tracks)} ${tracks === 1 ? 'track' : 'tracks'}`;
+      } else {
+        quickLine = 'Scanning library...';
+      }
     } else if (tracks !== null && albums !== null) {
       if (tracks === 0 && streamingTracks && streamingTracks > 0) {
         quickLine = `${fmtNum(streamingTracks)} streaming ${streamingTracks === 1 ? 'track' : 'tracks'}`;
@@ -254,6 +267,10 @@
       configured,
       connected,
       scanning,
+      scanPhase,
+      scanListed,
+      scanRead,
+      scanTotal,
       statusKind,
       statusLabel,
       rawName,
@@ -268,7 +285,7 @@
       ctaLabel,
       quickLine,
       stats,
-      showMoveShortcut: isOcto && tracks === 0,
+      showMoveShortcut: isOcto && !scanning && tracks === 0,
       showUpgradeCard: !isOcto && !isUpgradeDismissed(opts?.storage),
       livePlayback: readLivePlayback(opts),
     };

@@ -633,3 +633,91 @@ test('Admin Status callout includes Octo native apps showcase with verified URLs
   assert.match(adminCss, /\.lp-side-card\.is-live-playing\s*\{/);
   assert.match(adminCss, /\.apps-promo-grid\s*\{/);
 });
+
+test('Octo mode scanning renders live scan progress counts honestly, never Scanning 0 tracks, and hides Move music here while scanning', () => {
+  const L = loadLaunchpad();
+  const sideSlot = makeSlot('sidebar-player-launchpad');
+  const heroSlot = makeSlot('status-player-hero');
+  const doc = {
+    getElementById: (id) => (
+      id === 'sidebar-player-launchpad'
+        ? sideSlot
+        : id === 'status-player-hero'
+          ? heroSlot
+          : null
+    ),
+  };
+
+  const readingModel = L.apply(doc, {
+    serverMode: 'Octo',
+    musicBackend: {
+      kind: 'octo',
+      connected: true,
+      configured: true,
+      scanning: true,
+      webUrl: '/player/',
+      tracks: 0,
+      albums: 0,
+      artists: 0,
+      scanPhase: 'reading',
+      scanRead: 1240,
+      scanTotal: 2827,
+    },
+  });
+  assert.equal(readingModel.scanning, true);
+  assert.equal(readingModel.quickLine, 'Scanning · 1,240 / 2,827 tracks');
+  assert.equal(readingModel.showMoveShortcut, false);
+  assert.match(sideSlot.innerHTML, /Scanning · 1,240 \/ 2,827 tracks/);
+  assert.doesNotMatch(heroSlot.innerHTML, /Move music here/);
+
+  const listingModel = L.normalizeBackend({
+    serverMode: 'Octo',
+    library: {
+      scanning: true,
+      songs: 0,
+      scanPhase: 'listing',
+      scanListed: 2827,
+    },
+    musicBackend: {
+      kind: 'octo',
+      connected: true,
+      configured: true,
+      scanning: true,
+      webUrl: '/player/',
+      tracks: 0,
+    },
+  });
+  assert.equal(listingModel.quickLine, 'Scanning · 2,827 files found');
+  assert.equal(listingModel.showMoveShortcut, false);
+
+  const fallbackCountModel = L.normalizeBackend({
+    serverMode: 'Octo',
+    musicBackend: {
+      kind: 'octo',
+      connected: true,
+      configured: true,
+      scanning: true,
+      webUrl: '/player/',
+      tracks: 312,
+    },
+  });
+  assert.equal(fallbackCountModel.quickLine, 'Scanning · 312 tracks');
+  assert.equal(fallbackCountModel.showMoveShortcut, false);
+
+  const startingModel = L.normalizeBackend({
+    serverMode: 'Octo',
+    musicBackend: {
+      kind: 'octo',
+      connected: true,
+      configured: true,
+      scanning: true,
+      webUrl: '/player/',
+      tracks: 0,
+      scanListed: 0,
+      scanTotal: 0,
+    },
+  });
+  assert.equal(startingModel.quickLine, 'Scanning library...');
+  assert.doesNotMatch(startingModel.quickLine, /0 tracks/);
+  assert.equal(startingModel.showMoveShortcut, false);
+});

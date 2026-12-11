@@ -189,6 +189,143 @@
       </details>`;
   }
 
+  function shouldAnimateSteps() {
+    if (typeof root.matchMedia !== 'function') return false;
+    try {
+      return !root.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function readScanProgress(statusData) {
+    const lib = statusData?.library || null;
+    const mb = statusData?.musicBackend || null;
+    const scanning = Boolean(lib?.scanning || mb?.scanning);
+    const num = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null);
+    const songs = num(lib?.songs ?? mb?.tracks);
+    const scanPhaseRaw = lib?.scanPhase ?? mb?.scanPhase;
+    const scanPhase = typeof scanPhaseRaw === 'string' && scanPhaseRaw.trim() ? scanPhaseRaw.trim().toLowerCase() : null;
+    const scanListed = num(lib?.scanListed ?? mb?.scanListed);
+    const scanRead = num(lib?.scanRead ?? mb?.scanRead);
+    const scanTotal = num(lib?.scanTotal ?? mb?.scanTotal);
+    return { scanning, songs, scanPhase, scanListed, scanRead, scanTotal };
+  }
+
+  function summarizeImportProgressDetail(report, isUniversal) {
+    const r = report || {};
+    if (!isUniversal) {
+      const accounts = Number(r.usersCreated || 0) + Number(r.usersUpdated || 0);
+      const annotations = Number(r.annotationsImported || 0);
+      const playlists = Number(r.playlistsImported || 0) + Number(r.smartPlaylistsImported || 0);
+      return `${fmtNum(accounts)} ${accounts === 1 ? 'account' : 'accounts'}, ${fmtNum(annotations)} stars & plays, ${fmtNum(playlists)} ${playlists === 1 ? 'playlist' : 'playlists'}`;
+    }
+    const parts = [];
+    const playable = Number(r.ownedMatched || 0) + Number(r.streamingHybridTracks || 0);
+    if (playable > 0) parts.push(`${fmtNum(playable)} ${playable === 1 ? 'track' : 'tracks'}`);
+    const playlists = Number(r.playlistsImported || 0) + Number(r.playlistsMerged || 0) + Number(r.smartPlaylistsImported || 0);
+    if (playlists > 0) parts.push(`${fmtNum(playlists)} ${playlists === 1 ? 'playlist' : 'playlists'}`);
+    const favs = Number(r.annotationsImported || 0) + Number(r.pendingFavoritesSaved || 0);
+    if (favs > 0) parts.push(`${fmtNum(favs)} stars & favorites`);
+    const plays = Number(r.playEventsImported || 0);
+    if (plays > 0) parts.push(`${fmtNum(plays)} listens`);
+    return parts.length ? parts.join(', ') : 'Migration data saved';
+  }
+
+  function buildMigrationMilestones(includeModeSwitch) {
+    const stages = [
+      {
+        id: 'snapshot',
+        label: 'Taking pre-migration safety backup snapshot',
+        detail: 'Saving rollback snapshot before writing...',
+        state: 'active',
+      },
+      {
+        id: 'import',
+        label: 'Importing accounts, playlists, favorites & listening history',
+        detail: 'Waiting...',
+        state: 'pending',
+      },
+    ];
+    if (includeModeSwitch) {
+      stages.push({
+        id: 'mode',
+        label: 'Saving Octo built-in server mode',
+        detail: 'Waiting...',
+        state: 'pending',
+      });
+    }
+    return stages;
+  }
+
+  function stageIconSymbol(stageState) {
+    if (stageState === 'done') return 'i-check';
+    if (stageState === 'active') return 'i-circle-notch';
+    if (stageState === 'warn') return 'i-warning';
+    return 'i-circle-dashed';
+  }
+
+  function renderStageListHtml(stages) {
+    return `<ol class="mig-stage-list">${stages.map((st) => {
+      const cls = `mig-stage-item is-${esc(st.state || 'pending')}`;
+      const spinCls = st.state === 'active' ? ' is-spin' : '';
+      return `<li class="${cls}" data-stage-id="${esc(st.id || '')}" data-stage-state="${esc(st.state || 'pending')}">
+        <span class="mig-stage-icon" aria-hidden="true">
+          <svg class="icon${spinCls}" aria-hidden="true"><use href="#${stageIconSymbol(st.state)}"/></svg>
+        </span>
+        <div class="mig-stage-copy">
+          <div class="mig-stage-label">${esc(st.label)}</div>
+          ${st.detail ? `<div class="mig-stage-detail">${esc(st.detail)}</div>` : ''}
+        </div>
+      </li>`;
+    }).join('')}</ol>`;
+  }
+
+  function renderLiveProgressMarkup(title, stages, pct, indeterminate) {
+    const fillStyle = indeterminate ? '' : ` style="width:${Math.max(0, Math.min(100, Number(pct || 0)))}%"`;
+    const isDone = !indeterminate && Number(pct || 0) >= 100;
+    return `
+      <div class="mig-handoff-head">
+        <span class="mig-handoff-title">${esc(title)}</span>
+        <span class="mig-handoff-pct">${indeterminate ? 'Working...' : `${Math.round(Number(pct || 0))}%`}</span>
+      </div>
+      <div class="mig-progress-track${indeterminate ? ' is-indeterminate' : ''}" role="progressbar" aria-valuemin="0" aria-valuemax="100"${indeterminate ? '' : ` aria-valuenow="${Math.round(Number(pct || 0))}"`}>
+        <div class="mig-progress-fill${isDone ? ' is-done' : ''}"${fillStyle}></div>
+      </div>
+      ${renderStageListHtml(stages)}`;
+  }
+
+  function renderHandoffMarkup(view) {
+    const toneCls = view.complete ? ' is-complete' : view.warn ? ' is-warn' : '';
+    const indeterminate = view.pct === null || view.pct === undefined;
+    const fillStyle = indeterminate ? '' : ` style="width:${Math.max(0, Math.min(100, Number(view.pct)))}%"`;
+    const badgeText = view.badge || (indeterminate ? 'In progress' : `${Math.round(Number(view.pct))}%`);
+    let footHtml = '';
+    if (view.earlyPlayerHref && view.earlySongs > 0) {
+      footHtml = `<div class="mig-handoff-foot">
+        <span class="mig-hint">You can start browsing while the rest of your folder finishes scanning.</span>
+        <a class="btn btn-ghost btn-sm" href="${esc(view.earlyPlayerHref)}" target="_blank" rel="noopener">Open Web Player (${fmtNum(view.earlySongs)} ready)</a>
+      </div>`;
+    } else if (view.showRetry) {
+      footHtml = `<div class="mig-handoff-foot">
+        <span class="mig-hint">${esc(view.retryNote || 'Octo did not answer yet. You can check again once the server finishes restarting.')}</span>
+        <button type="button" class="btn btn-ghost btn-sm" id="${esc(view.retryBtnId)}">Retry check</button>
+      </div>`;
+    }
+    return `
+      <div class="mig-handoff-card${toneCls}" data-handoff-phase="${esc(view.phase || 'restarting')}">
+        <div class="mig-handoff-head">
+          <span class="mig-handoff-title">${esc(view.title)}</span>
+          <span class="mig-handoff-pct">${esc(badgeText)}</span>
+        </div>
+        <div class="mig-progress-track${indeterminate ? ' is-indeterminate' : ''}" role="progressbar" aria-valuemin="0" aria-valuemax="100"${indeterminate ? '' : ` aria-valuenow="${Math.round(Number(view.pct))}"`}>
+          <div class="mig-progress-fill${view.complete ? ' is-done' : ''}"${fillStyle}></div>
+        </div>
+        ${renderStageListHtml(view.stages)}
+        ${footHtml}
+      </div>`;
+  }
+
   async function readErrorMessage(response, fallback) {
     try {
       const data = await response.json();
@@ -199,7 +336,6 @@
         return data.message.trim();
       }
     } catch (_) {
-      // ignore non-JSON body
     }
     return fallback;
   }
@@ -211,6 +347,13 @@
     const onModeSwitched = opts.onModeSwitched || (() => {});
     const onExitFocus = opts.onExitFocus || (() => {});
     const onFocusChange = opts.onFocusChange || (() => {});
+    const onRestartAndTrack = typeof opts.onRestartAndTrack === 'function' ? opts.onRestartAndTrack : null;
+    const getPlayerUrl = typeof opts.getPlayerUrl === 'function' ? opts.getPlayerUrl : null;
+    const nowFn = typeof opts.now === 'function' ? opts.now : () => Date.now();
+    const restartPollMs = typeof opts.restartPollMs === 'number' ? opts.restartPollMs : 1500;
+    const restartGraceMs = typeof opts.restartGraceMs === 'number' ? opts.restartGraceMs : 1500;
+    const scanPollMs = typeof opts.scanPollMs === 'number' ? opts.scanPollMs : 2000;
+    const restartTimeoutMs = typeof opts.restartTimeoutMs === 'number' ? opts.restartTimeoutMs : 60_000;
 
     const rootEl = doc.getElementById('navidrome-migration-section');
     if (!rootEl) return null;
@@ -260,13 +403,125 @@
     const backBtn = doc.getElementById('mig-back-btn');
     const runBtn = doc.getElementById('mig-run-btn');
     const runStatus = doc.getElementById('mig-run-status');
+    const runProgressEl = doc.getElementById('mig-run-progress');
 
+    const doneHeadlineEl = doc.getElementById('mig-done-headline');
     const doneBadgesEl = doc.getElementById('mig-done-badges');
     const doneSummaryEl = doc.getElementById('mig-done-summary');
+    const doneCtaRowEl = doc.getElementById('mig-done-cta-row');
+    const doneHandoffEl = doc.getElementById('mig-done-handoff');
     const doneKpisEl = doc.getElementById('mig-done-kpis');
     const doneNotesBox = doc.getElementById('mig-done-notes');
     const doneNotesList = doc.getElementById('mig-done-notes-list');
     const doneResetBtn = doc.getElementById('mig-done-reset-btn');
+
+    let activeHandoff = null;
+    let activeProgress = null;
+
+    function resolvePlayerUrl(statusData) {
+      const fromStatus = typeof statusData?.playerUrl === 'string' && statusData.playerUrl.trim()
+        ? statusData.playerUrl.trim()
+        : '';
+      if (fromStatus) return fromStatus;
+      const fromGetter = getPlayerUrl ? String(getPlayerUrl() || '').trim() : '';
+      return fromGetter || '/player/';
+    }
+
+    function makeCancelableSession() {
+      return { cancelled: false, timers: new Set() };
+    }
+
+    function cancelSession(session) {
+      if (!session) return;
+      session.cancelled = true;
+      for (const entry of session.timers) {
+        clearTimeout(entry.id);
+        entry.resolve(false);
+      }
+      session.timers.clear();
+    }
+
+    function waitForSession(session, ms) {
+      if (!session || session.cancelled) return Promise.resolve(false);
+      return new Promise((resolve) => {
+        const entry = {
+          id: null,
+          resolve,
+        };
+        entry.id = setTimeout(() => {
+          session.timers.delete(entry);
+          resolve(!session.cancelled);
+        }, Math.max(0, ms));
+        session.timers.add(entry);
+      });
+    }
+
+    function cancelHandoff() {
+      cancelSession(activeHandoff);
+      activeHandoff = null;
+    }
+
+    function cancelProgress() {
+      cancelSession(activeProgress);
+      activeProgress = null;
+    }
+
+    function beginLiveMigrationProgress(containerEl, includeModeSwitch) {
+      cancelProgress();
+      const session = makeCancelableSession();
+      activeProgress = session;
+      const stages = buildMigrationMilestones(includeModeSwitch);
+      if (containerEl) {
+        containerEl.hidden = false;
+        containerEl.innerHTML = renderLiveProgressMarkup('Importing into Octo', stages, 0, true);
+      }
+      return {
+        session,
+        stages,
+        async finish(report, isUniversal) {
+          if (!containerEl || session.cancelled) return;
+          const animate = shouldAnimateSteps();
+          const total = stages.length;
+          const details = {
+            snapshot: report?.preSnapshotTaken ? 'Safety snapshot saved' : 'Snapshot skipped',
+            import: summarizeImportProgressDetail(report, isUniversal),
+            mode: report?.switchedToOctoMode ? 'Octo mode saved (ready to restart)' : 'Server mode unchanged',
+          };
+          for (let i = 0; i < total; i += 1) {
+            if (session.cancelled) return;
+            stages[i].state = 'done';
+            stages[i].detail = details[stages[i].id] || 'Complete';
+            if (i + 1 < total) {
+              stages[i + 1].state = 'active';
+              stages[i + 1].detail = 'Finishing...';
+            }
+            const pct = Math.round(((i + 1) / total) * 100);
+            containerEl.innerHTML = renderLiveProgressMarkup(
+              i + 1 === total ? 'Migration saved' : 'Importing into Octo',
+              stages,
+              pct,
+              false,
+            );
+            if (animate) {
+              const ok = await waitForSession(session, 180);
+              if (!ok) return;
+            }
+          }
+          if (activeProgress === session) {
+            activeProgress = null;
+          }
+        },
+        hide() {
+          if (containerEl) {
+            containerEl.hidden = true;
+            containerEl.innerHTML = '';
+          }
+          if (activeProgress === session) {
+            cancelProgress();
+          }
+        },
+      };
+    }
 
     let state = {
       step: 1,
@@ -284,10 +539,15 @@
     }
 
     function syncFocusMode() {
+      const paneActive = isMigrationPaneActive();
+      if (!paneActive) {
+        cancelHandoff();
+        cancelProgress();
+      }
       const hubState = hub?.getHubState?.() || { step: 1, selectedSource: null };
       const navVisible = Boolean(navCardEl && !navCardEl.hidden);
       const hubActive = hubState.step > 1;
-      const focused = isMigrationPaneActive() && (navVisible || hubActive);
+      const focused = paneActive && (navVisible || hubActive);
       doc.body?.classList?.toggle?.('mig-focused', focused);
       if (focusBarEl) focusBarEl.hidden = !focused;
       if (focusCrumbEl) {
@@ -486,8 +746,31 @@
       }
     }
 
+    function renderNavDoneCta(switchedToOcto, playerHref) {
+      if (!doneCtaRowEl) return;
+      doneCtaRowEl.hidden = false;
+      if (switchedToOcto) {
+        doneCtaRowEl.innerHTML = `<div class="mig-actions-group">
+          <button type="button" class="btn btn-primary" id="mig-restart-now-btn">
+            <svg class="icon" aria-hidden="true"><use href="#i-arrows-clockwise"/></svg>
+            <span>Restart Octo now</span>
+          </button>
+          <button type="button" class="btn btn-ghost" data-open-tab="users">Open Users</button>
+        </div>`;
+      } else {
+        doneCtaRowEl.innerHTML = `<div class="mig-actions-group">
+          <a class="btn btn-primary" href="${esc(playerHref || resolvePlayerUrl())}" target="_blank" rel="noopener">Open Web Player</a>
+          <button type="button" class="btn btn-ghost" data-open-tab="users">Open Users</button>
+        </div>`;
+      }
+    }
+
     function renderReport(report) {
+      cancelHandoff();
       state.report = report;
+      if (doneHeadlineEl) {
+        doneHeadlineEl.textContent = 'Migration complete';
+      }
       if (doneBadgesEl) {
         const badges = [];
         if (report.preSnapshotTaken) {
@@ -501,9 +784,18 @@
         doneBadgesEl.innerHTML = badges.join('');
       }
       if (doneSummaryEl) {
-        doneSummaryEl.textContent = report.switchedToOctoMode
-          ? 'Your Navidrome accounts, stars, playlists, queues, and shares are now stored in Octo. Restart Octo to begin serving your library directly without Navidrome.'
-          : 'Your Navidrome accounts, stars, playlists, queues, and shares have been imported into Octo. Switch Library backend to Octo (built-in) above whenever you are ready.';
+        if (report.switchedToOctoMode) {
+          const importedLine = summarizeImportProgressDetail(report, false);
+          const snapLine = report.preSnapshotTaken ? ' A safety snapshot was saved first.' : '';
+          doneSummaryEl.textContent = `Imported ${importedLine} into Octo.${snapLine} Restart Octo now to switch over. Restarting takes 5 to 10 seconds, and Octo will automatically scan your music folder with live progress right here.`;
+        } else {
+          doneSummaryEl.textContent = 'Your Navidrome accounts, stars, playlists, queues, and shares have been imported into Octo. Switch Library backend to Octo (built-in) above whenever you are ready.';
+        }
+      }
+      renderNavDoneCta(Boolean(report.switchedToOctoMode), resolvePlayerUrl());
+      if (doneHandoffEl) {
+        doneHandoffEl.hidden = true;
+        doneHandoffEl.innerHTML = '';
       }
       if (doneKpisEl) {
         doneKpisEl.innerHTML = renderKpiTiles(summarizeReportKpis(report));
@@ -532,6 +824,244 @@
         doneNotesBox.hidden = notes.length === 0;
         doneNotesList.innerHTML = notes.map((n) => `<li>${esc(n)}</li>`).join('');
       }
+    }
+
+    async function notifyRestartHook(event) {
+      if (onRestartAndTrack) {
+        try {
+          await onRestartAndTrack(event);
+        } catch (_) {
+        }
+        return;
+      }
+      if (event?.phase === 'active') {
+        root.OctoServerMode?.applyStatusMode?.(doc, 'octo');
+        root.OctoServerMode?.applyManagePanes?.(doc, 'octo');
+      }
+    }
+
+    function applyHandoffRender(flow, view, options = {}) {
+      const ready = Boolean(options.ready);
+      const activeMode = Boolean(options.activeMode);
+      const playerHref = options.playerHref || resolvePlayerUrl(options.status);
+      const readySummary = options.readySummary || '';
+      if (flow === 'universal') {
+        hub?.applyHandoffState?.(view, { ready, activeMode, playerHref, readySummary });
+        return;
+      }
+      if (doneHandoffEl) {
+        doneHandoffEl.hidden = false;
+        doneHandoffEl.innerHTML = renderHandoffMarkup(view);
+      }
+      if (activeMode && doneBadgesEl && state.report) {
+        const badges = [];
+        if (state.report.preSnapshotTaken) {
+          badges.push('<span class="mig-badge ok">Safety snapshot saved</span>');
+        }
+        badges.push('<span class="mig-badge ok">Octo mode active</span>');
+        doneBadgesEl.innerHTML = badges.join('');
+      }
+      if (ready) {
+        if (doneHeadlineEl) doneHeadlineEl.textContent = 'Octo is live';
+        if (doneSummaryEl && readySummary) doneSummaryEl.textContent = readySummary;
+        renderNavDoneCta(false, playerHref);
+      } else if (doneCtaRowEl) {
+        doneCtaRowEl.hidden = true;
+      }
+    }
+
+    async function startRestartHandoff(flow, handoffOpts = {}) {
+      cancelHandoff();
+      const session = makeCancelableSession();
+      activeHandoff = session;
+      const skipRestartPost = Boolean(handoffOpts.skipRestartPost);
+      const retryBtnId = flow === 'universal' ? 'umig-handoff-retry-btn' : 'mig-handoff-retry-btn';
+      const stages = [
+        {
+          id: 'restart',
+          label: 'Restarting Octo server',
+          detail: skipRestartPost ? 'Checking if Octo is back online...' : 'Sending restart request...',
+          state: 'active',
+        },
+        { id: 'active', label: 'Octo built-in server active', detail: 'Waiting for server restart...', state: 'pending' },
+        { id: 'scan', label: 'Scanning your music library', detail: 'Starts automatically once Octo is back', state: 'pending' },
+      ];
+
+      applyHandoffRender(flow, {
+        phase: 'restarting',
+        title: 'Switching to Octo built-in server',
+        badge: 'Step 1 of 3',
+        pct: null,
+        stages,
+      });
+
+      let sawDisconnect = skipRestartPost;
+      const startedAt = nowFn();
+      const deadline = startedAt + restartTimeoutMs;
+
+      if (!skipRestartPost) {
+        try {
+          await api('/api/admin/restart', { method: 'POST' });
+        } catch (_) {
+          sawDisconnect = true;
+        }
+        if (session.cancelled) return null;
+
+        stages[0].detail = 'Waiting for Octo to come back online (usually 5 to 10 seconds)...';
+        applyHandoffRender(flow, {
+          phase: 'restarting',
+          title: 'Switching to Octo built-in server',
+          badge: 'Restarting...',
+          pct: null,
+          stages,
+        });
+      }
+
+      let initialStatus = null;
+      while (!session.cancelled && nowFn() < deadline) {
+        const ok = await waitForSession(session, restartPollMs);
+        if (!ok || session.cancelled) return null;
+        const elapsed = nowFn() - startedAt;
+        try {
+          const res = await api('/api/admin/status', { cache: 'no-store' });
+          if (!res || !res.ok) {
+            sawDisconnect = true;
+            continue;
+          }
+          const data = await res.json();
+          const runningMode = typeof data?.startupMode === 'string' ? data.startupMode.trim().toLowerCase() : '';
+          const isOctoRunning = runningMode === 'octo';
+          const returnedAfterDrop = sawDisconnect && elapsed >= restartGraceMs;
+          if (isOctoRunning || returnedAfterDrop) {
+            initialStatus = data;
+            break;
+          }
+        } catch (_) {
+          sawDisconnect = true;
+        }
+      }
+
+      if (session.cancelled) return null;
+
+      if (!initialStatus) {
+        stages[0].state = 'warn';
+        stages[0].detail = 'Octo did not answer within 60 seconds.';
+        applyHandoffRender(flow, {
+          phase: 'timeout',
+          title: 'Still waiting for Octo to restart',
+          badge: 'Timed out',
+          pct: 0,
+          warn: true,
+          showRetry: true,
+          retryBtnId,
+          retryNote: 'Check your container or service status, then retry checking.',
+          stages,
+        });
+        toast('Octo did not answer within 60 seconds.', 'error');
+        if (activeHandoff === session) activeHandoff = null;
+        return null;
+      }
+
+      stages[0].state = 'done';
+      stages[0].detail = 'Octo server restarted';
+      stages[1].state = 'active';
+      stages[1].detail = 'Refreshing admin UI into Octo mode...';
+      applyHandoffRender(flow, {
+        phase: 'active',
+        title: 'Activating Octo built-in server',
+        badge: 'Step 2 of 3',
+        pct: 38,
+        stages,
+      }, { activeMode: true, status: initialStatus });
+
+      await notifyRestartHook({ phase: 'active', status: initialStatus });
+      if (session.cancelled) return null;
+
+      stages[1].state = 'done';
+      stages[1].detail = 'Running built-in OpenSubsonic server';
+
+      let latestStatus = initialStatus;
+      let sawScanning = false;
+      let zeroGracePolls = 0;
+
+      while (!session.cancelled) {
+        const prog = readScanProgress(latestStatus);
+        const playerHref = resolvePlayerUrl(latestStatus);
+
+        if (prog.scanning) {
+          sawScanning = true;
+          let scanDetail = 'Finding music files...';
+          let pct = null;
+          let badge = 'Scanning...';
+          if (prog.scanTotal !== null && prog.scanTotal > 0) {
+            const readCount = prog.scanRead ?? 0;
+            const rawPct = Math.round((readCount / prog.scanTotal) * 100);
+            pct = Math.max(4, Math.min(99, rawPct));
+            badge = `${pct}%`;
+            scanDetail = `Indexing ${fmtNum(readCount)} of ${fmtNum(prog.scanTotal)} songs...`;
+          } else if (prog.scanListed !== null && prog.scanListed > 0) {
+            scanDetail = `Finding music files (${fmtNum(prog.scanListed)} found)...`;
+          } else if (prog.songs !== null && prog.songs > 0) {
+            scanDetail = `Scanning library (${fmtNum(prog.songs)} ${prog.songs === 1 ? 'song' : 'songs'} indexed)...`;
+          }
+          stages[2].state = 'active';
+          stages[2].detail = scanDetail;
+          applyHandoffRender(flow, {
+            phase: 'scanning',
+            title: 'Scanning your music library',
+            badge,
+            pct,
+            earlyPlayerHref: prog.songs && prog.songs > 0 ? playerHref : '',
+            earlySongs: prog.songs || 0,
+            stages,
+          }, { activeMode: true, status: latestStatus, playerHref });
+          await notifyRestartHook({ phase: 'scanning', status: latestStatus, progress: prog });
+        } else if (!sawScanning && (prog.songs === null || prog.songs === 0) && zeroGracePolls < 1) {
+          zeroGracePolls += 1;
+          stages[2].state = 'active';
+          stages[2].detail = 'Checking initial library scan...';
+          applyHandoffRender(flow, {
+            phase: 'scanning',
+            title: 'Checking your music library',
+            badge: 'Step 3 of 3',
+            pct: null,
+            stages,
+          }, { activeMode: true, status: latestStatus, playerHref });
+        } else {
+          const songCount = prog.songs ?? 0;
+          const readyDetail = songCount > 0
+            ? `${fmtNum(songCount)} ${songCount === 1 ? 'song' : 'songs'} ready in Octo!`
+            : 'Library ready. Add music on the Library folder page anytime.';
+          stages[2].state = 'done';
+          stages[2].detail = readyDetail;
+          const readySummary = songCount > 0
+            ? `${readyDetail} Your migrated accounts, playlists, and listening history are ready in the Web Player.`
+            : 'Octo built-in server is live. Point your Library folder at your music and open the Web Player whenever you are ready.';
+          applyHandoffRender(flow, {
+            phase: 'ready',
+            title: 'Octo is live and ready',
+            badge: 'Ready',
+            pct: 100,
+            complete: true,
+            stages,
+          }, { ready: true, activeMode: true, status: latestStatus, playerHref, readySummary });
+          await notifyRestartHook({ phase: 'ready', status: latestStatus, progress: prog });
+          toast('Octo built-in server is live and ready.', 'ok');
+          if (activeHandoff === session) activeHandoff = null;
+          return latestStatus;
+        }
+
+        const ok = await waitForSession(session, scanPollMs);
+        if (!ok || session.cancelled) return null;
+        try {
+          const res = await api('/api/admin/status', { cache: 'no-store' });
+          if (res?.ok) {
+            latestStatus = await res.json();
+          }
+        } catch (_) {
+        }
+      }
+      return null;
     }
 
     async function runInspect() {
@@ -572,8 +1102,10 @@
         setError('Database path is missing.');
         return null;
       }
+      cancelHandoff();
       setError('');
       setBusy(true, 'Taking safety snapshot and importing...');
+      const progress = beginLiveMigrationProgress(runProgressEl, Boolean(payload.switchToOctoMode));
       try {
         const res = await api('/api/admin/migration/run', {
           method: 'POST',
@@ -581,11 +1113,14 @@
           body: JSON.stringify(payload),
         });
         if (!res.ok) {
+          progress.hide();
           const msg = await readErrorMessage(res, `Migration failed (${res.status}).`);
           setError(msg);
           return null;
         }
         const report = await res.json();
+        await progress.finish(report, false);
+        progress.hide();
         renderReport(report);
         setStep(3);
         if (report.switchedToOctoMode) {
@@ -594,6 +1129,7 @@
         toast('Navidrome data imported into Octo.', { source: 'navidrome', iconSymbol: 'b-navidrome' });
         return report;
       } catch (err) {
+        progress.hide();
         setError(err?.message || 'Could not reach Octo to run the migration.');
         return null;
       } finally {
@@ -629,12 +1165,16 @@
     });
 
     changeFileBtn?.addEventListener('click', () => {
+      cancelHandoff();
+      cancelProgress();
       setError('');
       state.hadWalWarning = false;
       setStep(1);
     });
 
     backBtn?.addEventListener('click', () => {
+      cancelHandoff();
+      cancelProgress();
       setError('');
       state.hadWalWarning = false;
       setStep(1);
@@ -645,6 +1185,8 @@
     });
 
     doneResetBtn?.addEventListener('click', () => {
+      cancelHandoff();
+      cancelProgress();
       setError('');
       state.preview = null;
       state.report = null;
@@ -661,10 +1203,20 @@
       }
       if (ev.target?.closest?.('#mig-wal-reinspect-btn')) {
         runInspect();
+        return;
+      }
+      if (ev.target?.closest?.('#mig-restart-now-btn')) {
+        startRestartHandoff('navidrome');
+        return;
+      }
+      if (ev.target?.closest?.('#mig-handoff-retry-btn')) {
+        startRestartHandoff('navidrome', { skipRestartPost: true });
       }
     });
 
     function returnToAllSources() {
+      cancelHandoff();
+      cancelProgress();
       setError('');
       state.hadWalWarning = false;
       if (navCardEl) navCardEl.hidden = true;
@@ -680,6 +1232,8 @@
     });
 
     exitFocusBtn?.addEventListener('click', () => {
+      cancelHandoff();
+      cancelProgress();
       doc.body?.classList?.remove?.('mig-focused');
       if (focusBarEl) focusBarEl.hidden = true;
       onFocusChange(false);
@@ -696,6 +1250,11 @@
       onStateChange: syncFocusMode,
       navCardEl,
       dbPathInput,
+      beginLiveMigrationProgress,
+      startRestartHandoff,
+      cancelHandoff,
+      cancelProgress,
+      resolvePlayerUrl,
     });
 
     syncFocusMode();
@@ -708,6 +1267,8 @@
       renderReport,
       setStep,
       syncFocusMode,
+      startRestartHandoff,
+      cancelHandoff,
       hub,
     };
   }
@@ -836,7 +1397,20 @@
     ];
   }
 
-  function mountUniversalHub({ doc, api, toast, onModeSwitched, onStateChange, navCardEl, dbPathInput }) {
+  function mountUniversalHub({
+    doc,
+    api,
+    toast,
+    onModeSwitched,
+    onStateChange,
+    navCardEl,
+    dbPathInput,
+    beginLiveMigrationProgress,
+    startRestartHandoff,
+    cancelHandoff,
+    cancelProgress,
+    resolvePlayerUrl,
+  }) {
     const hubEl = doc.getElementById('move-to-octo-hub');
     if (!hubEl) return null;
 
@@ -877,6 +1451,11 @@
       acquireMissing: false,
       hybridStream: true,
       hadWalWarning: false,
+      handoffView: null,
+      handoffActiveMode: false,
+      handoffReady: false,
+      handoffPlayerHref: '/player/',
+      handoffReadySummary: '',
     };
 
     function setHubError(msg) {
@@ -1372,6 +1951,8 @@
         </details>
         ${switchModeHtml}
 
+        <div class="mig-live-progress" id="umig-run-progress" hidden aria-live="polite"></div>
+
         <div class="mig-actions">
           <span class="mig-status-note" id="umig-step3-status" aria-live="polite">Automatic safety snapshot saved before writing.</span>
           <div class="mig-actions-group">
@@ -1381,14 +1962,64 @@
         </div>`;
     }
 
+    function buildUniversalDoneBadgesHtml(r, activeMode) {
+      const modeBadge = r.switchedToOctoMode
+        ? (activeMode
+          ? '<span class="mig-badge ok">Octo mode active</span>'
+          : '<span class="mig-badge ok">Octo mode enabled (restart to apply)</span>')
+        : '';
+      return `
+        ${r.preSnapshotTaken ? '<span class="mig-badge ok">Safety snapshot saved</span>' : ''}
+        ${modeBadge}
+        ${r.streamingHybridTracks > 0 ? `<span class="mig-badge ok">${fmtNum(r.ownedMatched + r.streamingHybridTracks)} playable now</span>` : ''}
+        ${r.queuedToAcquire > 0 ? `<span class="mig-badge">${fmtNum(r.queuedToAcquire)} queued to acquire</span>` : ''}`;
+    }
+
+    function buildUniversalDoneCtaHtml(r, needsRestart, playerHref) {
+      const csvBtn = r.unmatchedCount > 0
+        ? `<button type="button" class="btn btn-ghost btn-sm" id="umig-download-csv" data-umig-csv-job="${esc(r.jobId)}">Download unmatched.csv</button>`
+        : '';
+      if (needsRestart) {
+        return `<div class="mig-actions-group">
+          <button type="button" class="btn btn-primary" id="umig-restart-now-btn">
+            <svg class="icon" aria-hidden="true"><use href="#i-arrows-clockwise"/></svg>
+            <span>Restart Octo now</span>
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm" data-open-tab="users">Open Users</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="umig-import-another">Import another source</button>
+          ${csvBtn}
+        </div>`;
+      }
+      return `<div class="mig-actions-group">
+        <a class="btn btn-primary" href="${esc(playerHref || resolvePlayerUrl())}" target="_blank" rel="noopener">Open Web Player</a>
+        ${r.switchedToOctoMode ? '<button type="button" class="btn btn-ghost btn-sm" data-open-tab="users">Open Users</button>' : ''}
+        <button type="button" class="btn btn-ghost btn-sm" id="umig-import-another">Import another source</button>
+        ${csvBtn}
+      </div>`;
+    }
+
     function renderStep4() {
       const r = hState.report;
       const s = hState.selectedSource;
       if (!r || !s || !step4El) return;
       const hasErrors = r.status === 'completed_with_errors' || (r.itemErrors || []).length > 0;
-      const headline = hasErrors
-        ? `Migration finished with ${(r.itemErrors || []).length || 'some'} items skipped`
-        : `All set! Your ${s.name} music is now in Octo.`;
+      const needsRestart = Boolean(r.switchedToOctoMode) && !hState.handoffReady;
+      const handoffRunning = Boolean(hState.handoffView) && !hState.handoffReady;
+      const headline = hState.handoffReady
+        ? 'Octo is live'
+        : hasErrors
+          ? `Migration finished with ${(r.itemErrors || []).length || 'some'} items skipped`
+          : `All set! Your ${s.name} music is now in Octo.`;
+      const notesHtml = (r.notes || []).map((n) => esc(n)).join(' ');
+      let summaryHtml = `Imported for account <strong>${esc(r.targetUsername)}</strong>.${notesHtml ? ` ${notesHtml}` : ''}`;
+      if (hState.handoffReady && hState.handoffReadySummary) {
+        summaryHtml = esc(hState.handoffReadySummary);
+      } else if (needsRestart) {
+        const detailText = summarizeImportProgressDetail(r, true);
+        const snapText = r.preSnapshotTaken ? ' A safety snapshot was saved first.' : '';
+        summaryHtml = `Imported ${esc(detailText)} for account <strong>${esc(r.targetUsername)}</strong>.${snapText}${notesHtml ? ` ${notesHtml}` : ''} Restart Octo now to switch over. Restarting takes 5 to 10 seconds, and Octo will automatically scan your music folder with live progress right here.`;
+      }
+      const handoffHtml = hState.handoffView ? renderHandoffMarkup(hState.handoffView) : '';
 
       step4El.innerHTML = `
         <div class="mig-done-banner${hasErrors ? ' is-warn' : ''}">
@@ -1397,22 +2028,17 @@
               <span class="mig-done-medallion" aria-hidden="true">
                 <svg class="icon" aria-hidden="true"><use href="#${hasErrors ? 'i-warning' : 'i-check-circle'}"/></svg>
               </span>
-              <span>${esc(headline)}</span>
+              <span id="umig-done-headline">${esc(headline)}</span>
             </div>
-            <div class="mig-review-badges">
-              ${r.preSnapshotTaken ? '<span class="mig-badge ok">Safety snapshot saved</span>' : ''}
-              ${r.streamingHybridTracks > 0 ? `<span class="mig-badge ok">${fmtNum(r.ownedMatched + r.streamingHybridTracks)} playable now</span>` : ''}
-              ${r.queuedToAcquire > 0 ? `<span class="mig-badge">${fmtNum(r.queuedToAcquire)} queued to acquire</span>` : ''}
+            <div class="mig-review-badges" id="umig-done-badges">
+              ${buildUniversalDoneBadgesHtml(r, hState.handoffActiveMode)}
             </div>
           </div>
-          <p class="mig-done-text">Imported for account <strong>${esc(r.targetUsername)}</strong>. ${(r.notes || []).map((n) => esc(n)).join(' ')}</p>
-          <div class="mig-done-cta-row">
-            <div class="mig-actions-group">
-              <a class="btn btn-primary" href="/player/" target="_blank" rel="noopener">Open Web Player</a>
-              <button type="button" class="btn btn-ghost btn-sm" id="umig-import-another">Import another source</button>
-              ${r.unmatchedCount > 0 ? `<button type="button" class="btn btn-ghost btn-sm" id="umig-download-csv" data-umig-csv-job="${esc(r.jobId)}">Download unmatched.csv</button>` : ''}
-            </div>
+          <p class="mig-done-text" id="umig-done-summary">${summaryHtml}</p>
+          <div class="mig-done-cta-row" id="umig-done-cta-row"${handoffRunning ? ' hidden' : ''}>
+            ${buildUniversalDoneCtaHtml(r, needsRestart, hState.handoffPlayerHref)}
           </div>
+          <div class="mig-handoff-slot" id="umig-done-handoff"${hState.handoffView ? '' : ' hidden'}>${handoffHtml}</div>
         </div>
 
         <div class="mig-kpi-grid">${renderKpiTiles(summarizeUniversalReportKpis(r))}</div>
@@ -1422,6 +2048,39 @@
             <div class="mig-warn-head"><svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg><span>Skipped items</span></div>
             <ul class="mig-bullet-list">${(r.itemErrors || []).map((e) => `<li><strong>${esc(e.itemLabel)}</strong> (${esc(e.phase)}): ${esc(e.errorMessage)}</li>`).join('')}</ul>
           </div>` : ''}`;
+    }
+
+    function applyHandoffState(view, options = {}) {
+      hState.handoffView = view;
+      if (options.activeMode) hState.handoffActiveMode = true;
+      if (options.ready) hState.handoffReady = true;
+      if (options.playerHref) hState.handoffPlayerHref = options.playerHref;
+      if (options.readySummary) hState.handoffReadySummary = options.readySummary;
+
+      const slot = doc.getElementById('umig-done-handoff');
+      if (slot) {
+        slot.hidden = false;
+        slot.innerHTML = renderHandoffMarkup(view);
+        const badgesEl = doc.getElementById('umig-done-badges');
+        if (badgesEl && hState.report && hState.handoffActiveMode) {
+          badgesEl.innerHTML = buildUniversalDoneBadgesHtml(hState.report, true);
+        }
+        const ctaEl = doc.getElementById('umig-done-cta-row');
+        if (options.ready) {
+          const headlineEl = doc.getElementById('umig-done-headline');
+          if (headlineEl) headlineEl.textContent = 'Octo is live';
+          const summaryEl = doc.getElementById('umig-done-summary');
+          if (summaryEl && hState.handoffReadySummary) summaryEl.textContent = hState.handoffReadySummary;
+          if (ctaEl && hState.report) {
+            ctaEl.hidden = false;
+            ctaEl.innerHTML = buildUniversalDoneCtaHtml(hState.report, false, hState.handoffPlayerHref);
+          }
+        } else if (ctaEl) {
+          ctaEl.hidden = true;
+        }
+        return;
+      }
+      renderStep4();
     }
 
     async function loadSourcesAndProgress() {
@@ -1547,11 +2206,14 @@
 
     async function runUniversalCommit() {
       if (!hState.preview) return null;
+      cancelHandoff();
       setHubError('');
       const btn = doc.getElementById('umig-run-btn');
       const statusEl = doc.getElementById('umig-step3-status');
+      const progressEl = doc.getElementById('umig-run-progress');
       if (btn) btn.disabled = true;
       if (statusEl) statusEl.textContent = 'Saving safety snapshot and importing into Octo…';
+      let progress = null;
       try {
         const plBoxes = Array.from(step3El.querySelectorAll('[data-umig-pl]'));
         const selectedPlaylistIds = plBoxes.length
@@ -1579,16 +2241,24 @@
           trackOverrides,
           switchToOctoMode: Boolean(switchEl?.checked),
         };
+        progress = beginLiveMigrationProgress(progressEl, Boolean(payload.switchToOctoMode));
         const res = await api('/api/admin/migration/universal/run', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
         });
         if (!res.ok) {
+          progress.hide();
           setHubError(await readErrorMessage(res, 'Migration could not complete.'));
           return null;
         }
         hState.report = await res.json();
+        hState.handoffView = null;
+        hState.handoffActiveMode = false;
+        hState.handoffReady = false;
+        hState.handoffReadySummary = '';
+        await progress.finish(hState.report, true);
+        progress.hide();
         renderStep4();
         setHubStep(4);
         if (hState.report.status === 'completed_with_errors') {
@@ -1606,6 +2276,7 @@
         if (hState.report.switchedToOctoMode) onModeSwitched('Octo');
         return hState.report;
       } catch (err) {
+        progress?.hide();
         setHubError(err?.message || 'Could not reach Octo.');
         return null;
       } finally {
@@ -1689,6 +2360,14 @@
       }
       if (ev.target.closest('#umig-run-btn')) {
         runUniversalCommit();
+        return;
+      }
+      if (ev.target.closest('#umig-restart-now-btn')) {
+        startRestartHandoff('universal');
+        return;
+      }
+      if (ev.target.closest('#umig-handoff-retry-btn')) {
+        startRestartHandoff('universal', { skipRestartPost: true });
       }
     });
 
@@ -1795,12 +2474,18 @@
     });
 
     function returnToSourcePicker() {
+      cancelHandoff();
+      cancelProgress();
       setHubError('');
       hState.preview = null;
       hState.report = null;
       hState.uploadedFiles = [];
       hState.selectedSource = null;
       hState.hadWalWarning = false;
+      hState.handoffView = null;
+      hState.handoffActiveMode = false;
+      hState.handoffReady = false;
+      hState.handoffReadySummary = '';
       if (navCardEl) navCardEl.hidden = true;
       hubEl.hidden = false;
       setHubStep(1);
@@ -1846,6 +2531,8 @@
       updateMatchReviewCounts,
       refresh: loadSourcesAndProgress,
       setHubStep,
+      applyHandoffState,
+      startRestartHandoff: () => startRestartHandoff('universal'),
     };
   }
 
@@ -1853,6 +2540,7 @@
     DEFAULT_SOURCES,
     buildPayload,
     classifyMigrationWarnings,
+    readScanProgress,
     renderPauseServerHelpMarkup,
     summarizePreviewKpis,
     summarizeReportKpis,

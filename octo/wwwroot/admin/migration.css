@@ -1505,7 +1505,211 @@ body.mig-focused #umig-back-1 {
   animation: migReveal 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+.mig-live-progress,
+.mig-handoff-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-m);
+  padding: var(--s-l) var(--s-xl);
+  border-radius: var(--r-control);
+  background: var(--inset);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), inset 0 0 0 1px var(--hairline);
+}
+
+.mig-handoff-slot {
+  padding-top: var(--s-xs);
+}
+
+.mig-handoff-card.is-complete {
+  background: linear-gradient(180deg, var(--good-wash), var(--inset));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), inset 0 0 0 1px rgba(40, 205, 65, 0.34);
+}
+
+.mig-handoff-card.is-warn {
+  background: linear-gradient(180deg, var(--warn-wash), var(--inset));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), inset 0 0 0 1px var(--warn-line);
+}
+
+.mig-handoff-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-m);
+  flex-wrap: wrap;
+}
+
+.mig-handoff-title {
+  font-size: var(--t-meta);
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.mig-handoff-pct {
+  font-size: var(--t-label);
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent);
+}
+
+.mig-handoff-card.is-complete .mig-handoff-pct {
+  color: var(--good);
+}
+
+.mig-handoff-card.is-warn .mig-handoff-pct {
+  color: var(--warn);
+}
+
+.mig-progress-track {
+  position: relative;
+  width: 100%;
+  height: 6px;
+  border-radius: var(--r-pill);
+  background: rgba(255, 255, 255, 0.09);
+  overflow: hidden;
+}
+
+.mig-progress-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, rgb(var(--accent-rgb) / 0.72), var(--accent));
+  transition: width 360ms var(--ease), background 240ms var(--ease);
+}
+
+.mig-progress-fill.is-done {
+  background: var(--good);
+}
+
+.mig-progress-track.is-indeterminate .mig-progress-fill {
+  width: 36%;
+  animation: migProgressSweep 1.35s ease-in-out infinite;
+}
+
+.mig-stage-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mig-stage-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
+.mig-stage-icon {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  display: inline-grid;
+  place-items: center;
+  background: rgba(255, 255, 255, 0.06);
+  box-shadow: inset 0 0 0 1px var(--hairline);
+  color: var(--ink-2);
+  margin-top: 1px;
+}
+
+.mig-stage-icon .icon {
+  width: 13px;
+  height: 13px;
+}
+
+.mig-stage-icon .icon.is-spin {
+  animation: migSpin 900ms linear infinite;
+}
+
+.mig-stage-item.is-active .mig-stage-icon {
+  background: var(--accent-wash);
+  box-shadow: inset 0 0 0 1px var(--accent-line);
+  color: var(--accent);
+}
+
+.mig-stage-item.is-done .mig-stage-icon {
+  background: var(--good-wash);
+  box-shadow: inset 0 0 0 1px rgba(40, 205, 65, 0.34);
+  color: var(--good);
+}
+
+.mig-stage-item.is-warn .mig-stage-icon {
+  background: var(--warn-wash);
+  box-shadow: inset 0 0 0 1px var(--warn-line);
+  color: var(--warn);
+}
+
+.mig-stage-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.mig-stage-label {
+  font-size: var(--t-meta);
+  font-weight: 500;
+  color: var(--ink-2);
+  line-height: 1.35;
+}
+
+.mig-stage-item.is-active .mig-stage-label {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.mig-stage-item.is-done .mig-stage-label,
+.mig-stage-item.is-warn .mig-stage-label {
+  color: var(--ink);
+}
+
+.mig-stage-detail {
+  font-size: var(--t-label);
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+}
+
+.mig-stage-item.is-active .mig-stage-detail {
+  color: var(--ink-1);
+}
+
+.mig-handoff-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-m);
+  flex-wrap: wrap;
+  padding-top: var(--s-s);
+  border-top: 1px solid var(--hairline);
+}
+
+@keyframes migProgressSweep {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(310%);
+  }
+}
+
+@keyframes migSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 @media (max-width: 760px) {
+  .mig-live-progress,
+  .mig-handoff-card {
+    padding: var(--s-m) var(--s-l);
+  }
   .mig-focus-bar {
     padding: 8px 10px;
     margin-bottom: var(--s-l);
@@ -1526,11 +1730,18 @@ body.mig-focused #umig-back-1 {
   #mig-navidrome-card:not([hidden]),
   #move-to-octo-hub:not([hidden]),
   .mig-disclosure[open] > .mig-disclosure-body,
-  .mig-focus-bar:not([hidden]) {
+  .mig-focus-bar:not([hidden]),
+  .mig-progress-track.is-indeterminate .mig-progress-fill,
+  .mig-stage-icon .icon.is-spin {
     animation: none;
+  }
+  .mig-progress-track.is-indeterminate .mig-progress-fill {
+    width: 100%;
+    opacity: 0.45;
   }
   .mig-source-card,
   .mig-step-pill,
+  .mig-progress-fill,
   .mig-disclosure > summary::after {
     transition: none;
   }

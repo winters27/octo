@@ -176,6 +176,9 @@ async function ensureSignedIn() {
   startupMode = typeof body.startupMode === 'string' ? body.startupMode : null;
   if (typeof body.playerUrl === 'string' && body.playerUrl) managePlayerUrl = body.playerUrl;
   window.OctoServerMode?.applyManagePanes?.(document, startupMode);
+  if (startupMode || body.serverMode) {
+    window.OctoServerMode?.applyStatusMode?.(document, startupMode || body.serverMode);
+  }
   window.OctoServerMode?.applyManageLinks?.(document, managePlayerUrl);
   document.getElementById('signin-off-banner').hidden = !body.signInOff;
   if (body.signedIn) { showSignedIn(body.user, body.recovery); return; }
@@ -305,7 +308,7 @@ function activateTab(name, { focus = false } = {}) {
     b.classList.toggle('active', on);
     if (on) {
       b.setAttribute('aria-current', 'page');
-      activeLabel = b.querySelector('span:not(.sidebar-nav-badge):not(.nav-flag)')?.textContent?.trim() || '';
+      activeLabel = b.querySelector('span:not(.sidebar-nav-badge):not(.nav-flag):not(.sidebar-nav-icon)')?.textContent?.trim() || '';
     } else {
       b.removeAttribute('aria-current');
     }
@@ -467,9 +470,18 @@ function activityPageOpen(page) {
 
 // The card's mark is the icon its page has in the sidebar, so a card reads as that page.
 function activityIcon(item) {
-  if (item.kind === 'scan') return icon('b-navidrome');
+  if (item.kind === 'scan') {
+    if (item.id === 'octo-scan' || String(startupMode || '').toLowerCase() === 'octo') {
+      return '<img src="/Assets/octo_logo.png" alt="" class="icon brand octo-mode-icon" />';
+    }
+    return icon('b-navidrome');
+  }
   if (item.kind === 'gate') return icon('i-hard-drives');
-  const use = document.querySelector(`.sidebar-nav-item[data-tab="${item.page}"] use`);
+  const navBtn = document.querySelector(`.sidebar-nav-item[data-tab="${item.page}"]`);
+  if (navBtn?.querySelector('.octo-mode-icon')) {
+    return '<img src="/Assets/octo_logo.png" alt="" class="icon brand octo-mode-icon" />';
+  }
+  const use = navBtn?.querySelector('use');
   return icon(use?.getAttribute('href')?.replace('#', '') || 'i-pulse');
 }
 
@@ -752,8 +764,31 @@ function stateBlock(kind, message) {
 // ────────────────────────────────────────────────────────────────
 const statusBadge      = document.querySelector('[data-status-badge]');
 const statusLastChecked = document.getElementById('status-last-checked');
+let statusScanTimer = null;
+let statusRefreshInFlight = false;
+let lastStatusScanning = false;
+
+function clearStatusScanTimer() {
+  if (statusScanTimer !== null) {
+    clearTimeout(statusScanTimer);
+    statusScanTimer = null;
+  }
+}
+
+function syncStatusScanPolling(scanning) {
+  clearStatusScanTimer();
+  if (!scanning || document.hidden) return;
+  statusScanTimer = setTimeout(() => {
+    statusScanTimer = null;
+    if (!document.hidden && !statusRefreshInFlight) {
+      refreshStatus();
+    }
+  }, 2500);
+}
 
 async function refreshStatus() {
+  clearStatusScanTimer();
+  statusRefreshInFlight = true;
   try {
     const r = await api('/api/admin/status');
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -782,7 +817,9 @@ async function refreshStatus() {
     if (typeof renderRestartPending === 'function') renderRestartPending();
     if (data.serverMode) {
       syncServerModeCopy(data.serverMode);
-      window.OctoServerMode?.applyStatusMode(document, data.serverMode);
+    }
+    if (data.startupMode || data.serverMode) {
+      window.OctoServerMode?.applyStatusMode(document, data.startupMode || data.serverMode);
     }
     window.OctoLaunchpad?.apply(document, data, currentSettings, { onOpenTab: openTab, playerUrl: managePlayerUrl });
     updateStatusBadge(data, lastOwnLibraryStatus);
@@ -791,7 +828,15 @@ async function refreshStatus() {
     }
     renderSetupChecklist();
     detectFamily();
+    const isScanning = Boolean(data?.library?.scanning || data?.musicBackend?.scanning);
+    if (isScanning && !lastStatusScanning && typeof activityKick === 'function') {
+      activityKick();
+    }
+    lastStatusScanning = isScanning;
+    syncStatusScanPolling(isScanning);
   } catch (e) {
+    lastStatusScanning = false;
+    clearStatusScanTimer();
     document.querySelectorAll('.status-card').forEach(card => {
       card.classList.add('bad');
       card.classList.remove('off');
@@ -802,6 +847,8 @@ async function refreshStatus() {
       card.querySelectorAll('[data-status-action]').forEach(action => { action.hidden = true; });
     });
     setStatusBadge('!', 'Octo did not answer the status check');
+  } finally {
+    statusRefreshInFlight = false;
   }
 }
 
@@ -994,7 +1041,10 @@ document.getElementById('status-refresh')?.addEventListener('click', refreshStat
 ready.then(refreshStatus);
 // No point probing every service while nobody is looking; catch up when the tab returns.
 setInterval(() => { if (!document.hidden) refreshStatus(); }, 30_000);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshStatus(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) clearStatusScanTimer();
+  else refreshStatus();
+});
 
 // ────────────────────────────────────────────────────────────────
 // AcoustID account (Soulseek, Verify downloads)
@@ -5401,6 +5451,20 @@ async function loadConfigSources() {
 // ────────────────────────────────────────────────────────────────
 // Restart button
 // ────────────────────────────────────────────────────────────────
+function broadcastServerModeChange(mode) {
+  const payload = { mode: String(mode || ''), at: Date.now() };
+  try {
+    if (typeof BroadcastChannel === 'function') {
+      const ch = new BroadcastChannel('octo-server-mode');
+      ch.postMessage(payload);
+      ch.close();
+    }
+  } catch {}
+  try {
+    window.localStorage?.setItem('octo.server.modeChangedAt', JSON.stringify(payload));
+  } catch {}
+}
+
 document.getElementById('restart-btn').addEventListener('click', async () => {
   const unsavedCards = document.querySelectorAll('form.unsaved').length;
   const unsavedNote = unsavedCards
@@ -5428,6 +5492,8 @@ document.getElementById('restart-btn').addEventListener('click', async () => {
         await loadSettings();
         await refreshStatus();
         await loadBackup();
+        const activeMode = startupMode || currentSettings?.Server?.Mode || currentServerMode || 'octo';
+        broadcastServerModeChange(String(activeMode).toLowerCase());
         return;
       }
     } catch { /* keep polling */ }
@@ -12617,13 +12683,15 @@ document.getElementById('f-server-mode')?.addEventListener('change', syncServerM
 // at once, then the settings and the status are read again, so the restart banner names the mode
 // now rather than at the next status check.
 async function refreshAfterModeSwitch(mode) {
-  if (currentSettings?.Server) currentSettings.Server.Mode = mode;
+  if (currentSettings) {
+    if (!currentSettings.Server) currentSettings.Server = {};
+    currentSettings.Server.Mode = mode;
+  }
   renderRestartPending();
   try {
     const r = await api('/api/admin/settings', { cache: 'no-store' });
     if (r.ok) currentSettings = await r.json();
   } catch {
-    // The mode set above stands until the next read.
   }
   renderRestartPending();
   await refreshStatus();
@@ -12636,6 +12704,7 @@ function ensureMigrationController() {
     document,
     api,
     toast,
+    getPlayerUrl: () => managePlayerUrl || '/player/',
     onExitFocus: () => openTab(lastNonMigrationTab || 'status'),
     onFocusChange: (focused) => {
       if (!focused) requestAnimationFrame(() => syncSidebarIndicator(true));
@@ -12649,6 +12718,27 @@ function ensureMigrationController() {
       syncServerModeSettings();
       refreshAfterModeSwitch(mode);
       if (typeof showRestart === 'function') showRestart();
+    },
+    onRestartAndTrack: async (event) => {
+      if (event?.phase === 'active') {
+        startupMode = 'octo';
+        syncServerModeCopy('octo');
+        window.OctoServerMode?.applyStatusMode?.(document, 'octo');
+        window.OctoServerMode?.applyManagePanes?.(document, 'octo');
+        await Promise.allSettled([loadSettings(), refreshStatus(), loadBackup()]);
+        broadcastServerModeChange('octo');
+        window.OctoServerMode?.applyStatusMode?.(document, 'octo');
+        window.OctoServerMode?.applyManagePanes?.(document, 'octo');
+        renderRestartPending();
+        if (typeof activityKick === 'function') activityKick();
+      } else if (event?.phase === 'scanning' && event.status) {
+        lastStatus = event.status;
+        statusCards(event.status).forEach(([k, v]) => setStatusCard(k, v));
+        window.OctoLaunchpad?.apply(document, event.status, currentSettings, { onOpenTab: openTab, playerUrl: managePlayerUrl });
+        updateStatusBadge(event.status, lastOwnLibraryStatus);
+      } else if (event?.phase === 'ready') {
+        await refreshStatus();
+      }
     },
   });
   return migrationController;

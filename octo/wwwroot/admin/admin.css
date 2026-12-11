@@ -382,8 +382,22 @@ h1[tabindex="-1"]:focus-visible { outline-offset: 4px; border-radius: var(--r-ro
   z-index: 1;
   transition: background var(--t-hover) var(--ease), color var(--t-hover) var(--ease), transform var(--t-press) var(--ease);
 }
-.sidebar-nav-item > span:not(.sidebar-nav-badge):not(.visually-hidden) {
+.sidebar-nav-item > span:not(.sidebar-nav-badge):not(.visually-hidden):not(.sidebar-nav-icon) {
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.sidebar-nav-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+}
+.octo-mode-icon {
+  width: 18px;
+  height: 18px;
+  object-fit: contain;
+  display: block;
+  border-radius: 4px;
+  flex: 0 0 auto;
 }
 .sidebar-nav-item .icon { width: 18px; height: 18px; color: var(--text-secondary); }
 .sidebar-nav-item:hover { background: var(--hover); color: var(--ink); }
@@ -1366,6 +1380,7 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
 .status-card-head .icon { width: 26px; height: 26px; }
 /* Octo's own card carries the octopus, the same free-floating mark as the sidebar. */
 .status-card-logo { width: 30px; height: 30px; border-radius: 0; object-fit: contain; }
+.status-card-mark .octo-mode-icon { width: 20px; height: 20px; }
 .status-card-head .status-dot { margin-left: auto; }
 .status-card-title { font-size: var(--t-body); font-weight: 600; color: var(--ink); }
 .status-card-body {
@@ -3255,7 +3270,7 @@ form.set-card.unsaved { border-color: var(--warn-line); box-shadow: var(--glass-
   }
   .sidebar-nav-section + .sidebar-nav-section { margin-top: 0; }
   .sidebar-nav-item { justify-content: center; padding: 0; height: 40px; }
-  .sidebar-nav-item > span:not(.nav-flag):not(.sidebar-nav-badge) {
+  .sidebar-nav-item > span:not(.nav-flag):not(.sidebar-nav-badge):not(.sidebar-nav-icon) {
     position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap;
   }
   .sidebar-nav-item .icon { width: 20px; height: 20px; }

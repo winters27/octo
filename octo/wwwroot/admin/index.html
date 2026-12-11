@@ -74,7 +74,7 @@
         <div class="sidebar-nav-section">
           <div class="sidebar-nav-label">Setup</div>
           <button class="sidebar-nav-item" data-tab="subsonic">
-            <svg class="icon brand" aria-hidden="true"><use href="#b-navidrome"/></svg>
+            <span class="sidebar-nav-icon" id="nav-music-server-icon"><svg class="icon brand" aria-hidden="true"><use href="#b-navidrome"/></svg></span>
             <span>Music server</span>
           </button>
           <button class="sidebar-nav-item" data-tab="migration">
@@ -1670,6 +1670,8 @@
                 </label>
               </div>
 
+              <div class="mig-live-progress" id="mig-run-progress" hidden aria-live="polite"></div>
+
               <div class="mig-actions">
                 <span class="mig-status-note" id="mig-run-status" aria-live="polite"></span>
                 <div class="mig-actions-group">
@@ -1680,15 +1682,24 @@
             </div>
 
             <div class="mig-panel" id="mig-step-done" hidden>
-              <div class="mig-done-banner">
+              <div class="mig-done-banner" id="mig-done-banner">
                 <div class="mig-done-head">
                   <div class="mig-done-title">
-                    <svg class="icon" aria-hidden="true"><use href="#i-check-circle"/></svg>
-                    <span>Migration complete</span>
+                    <span class="mig-done-medallion" aria-hidden="true">
+                      <svg class="icon" aria-hidden="true"><use href="#i-check-circle"/></svg>
+                    </span>
+                    <span id="mig-done-headline">Migration complete</span>
                   </div>
                   <div class="mig-review-badges" id="mig-done-badges"></div>
                 </div>
                 <p class="mig-done-text" id="mig-done-summary"></p>
+                <div class="mig-done-cta-row" id="mig-done-cta-row">
+                  <div class="mig-actions-group">
+                    <a class="btn btn-primary" href="/player/" target="_blank" rel="noopener">Open Web Player</a>
+                    <button type="button" class="btn btn-ghost" data-open-tab="users">Open Users</button>
+                  </div>
+                </div>
+                <div class="mig-handoff-slot" id="mig-done-handoff" hidden></div>
               </div>
 
               <div class="mig-kpi-grid" id="mig-done-kpis"></div>
@@ -1704,10 +1715,6 @@
               <div class="mig-actions">
                 <div class="mig-actions-group">
                   <button type="button" class="btn btn-ghost btn-sm" id="mig-done-reset-btn">Run another import</button>
-                </div>
-                <div class="mig-actions-group">
-                  <button type="button" class="btn btn-ghost" data-open-tab="users">Open Users</button>
-                  <a class="btn btn-primary" href="/player/" target="_blank" rel="noopener">Open Web Player</a>
                 </div>
               </div>
             </div>

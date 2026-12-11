@@ -6,24 +6,45 @@
     return String(value || '').trim().toLowerCase() === 'octo' ? 'octo' : 'navidrome';
   }
 
-  function applyStatusMode(doc, modeValue) {
-    const isOcto = normalizeMode(modeValue) === 'octo';
+  const OCTO_ICON_HTML = '<img src="/Assets/octo_logo.png" alt="" class="icon brand octo-mode-icon" />';
+  const NAVIDROME_ICON_HTML = '<svg class="icon brand" aria-hidden="true"><use href="#b-navidrome"/></svg>';
 
-    const card = doc.querySelector('.status-card[data-svc="navidrome"]');
+  function applyStatusMode(doc, modeValue) {
+    if (!doc) return;
+    const isOcto = normalizeMode(modeValue) === 'octo';
+    const iconHtml = isOcto ? OCTO_ICON_HTML : NAVIDROME_ICON_HTML;
+
+    const card = doc.querySelector?.('.status-card[data-svc="navidrome"]');
     if (card) {
-      const title = card.querySelector('.status-card-title');
-      const foot = card.querySelector('.status-card-foot');
+      const mark = card.querySelector?.('.status-card-mark');
+      const title = card.querySelector?.('.status-card-title');
+      const foot = card.querySelector?.('.status-card-foot');
+      if (mark) mark.innerHTML = iconHtml;
       if (title) title.textContent = isOcto ? 'Octo library' : 'Navidrome';
       if (foot) foot.textContent = isOcto ? 'Built-in OpenSubsonic server' : 'Your music library';
     }
 
-    const lead = doc.getElementById('point-at-octo-lead');
+    const navBtn = doc.querySelector?.('.sidebar-nav-item[data-tab="subsonic"]');
+    const navIconSlot =
+      doc.getElementById?.('nav-music-server-icon') ||
+      navBtn?.querySelector?.('.sidebar-nav-icon') ||
+      doc.querySelector?.('.sidebar-nav-item[data-tab="subsonic"] .sidebar-nav-icon');
+    if (navIconSlot) {
+      navIconSlot.innerHTML = iconHtml;
+    } else {
+      const existingIcon = navBtn?.querySelector?.('.icon');
+      if (existingIcon && typeof existingIcon.outerHTML === 'string') {
+        existingIcon.outerHTML = iconHtml;
+      }
+    }
+
+    const lead = doc.getElementById?.('point-at-octo-lead');
     if (lead) {
       lead.innerHTML = isOcto
         ? 'In your OpenSubsonic or Subsonic app, set the <strong>server address</strong> to Octo below.'
         : 'In your Subsonic app, set the <strong>server address</strong> to Octo rather than to Navidrome.';
     }
-    const fine = doc.getElementById('point-at-octo-fine');
+    const fine = doc.getElementById?.('point-at-octo-fine');
     if (fine) {
       fine.textContent = isOcto
         ? 'Sign in with an Octo account from the Users page, or with an OpenSubsonic API key.'
