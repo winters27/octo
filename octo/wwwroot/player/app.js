@@ -1000,9 +1000,14 @@
       return Number.isFinite(owned) && owned > 0 && Number.isFinite(total) && total > owned;
     }
 
-    function findAlbumAcquisition(albumId, albumName = '', albumArtist = '', missingTrackIds = null) {
+    function findAlbumAcquisition(albumId, albumName = '', albumArtist = '', missingTrackIds = null, opts = {}) {
+      const hasMissingArray = Array.isArray(missingTrackIds);
+      const resolvedOpts = !hasMissingArray && missingTrackIds && typeof missingTrackIds === 'object'
+        ? missingTrackIds
+        : (opts || {});
+      const explicitOnly = Boolean(resolvedOpts.explicitOnly || resolvedOpts.forRequestDedup);
       const id = String(albumId || '');
-      const trackedIds = Array.isArray(missingTrackIds) && missingTrackIds.length > 0
+      const trackedIds = hasMissingArray && missingTrackIds.length > 0
         ? missingTrackIds
         : (id ? (acq.albumTracks.get(id) || null) : null);
       if (trackedIds && trackedIds.length > 0) {
@@ -1028,13 +1033,22 @@
       if (id && acq.phases.has(id)) return acq.phases.get(id);
       if (albumName) {
         const meta = { name: albumName, artist: albumArtist };
-        const matched = [];
+        const albumRows = [];
+        const trackRows = [];
         for (const entry of acq.phases.values()) {
           if (sameAlbumKey(entry.album, entry.artist, meta)) {
-            matched.push(entry);
+            if (entry.kind === 'album') {
+              albumRows.push(entry);
+            } else {
+              trackRows.push(entry);
+            }
           }
         }
-        if (matched.length > 0) return aggregateAlbumEntries(matched);
+        if (albumRows.length > 0) return aggregateAlbumEntries(albumRows);
+        if (!explicitOnly && trackRows.length > 0) {
+          const agg = aggregateAlbumEntries(trackRows);
+          if (agg && isInFlightPhase(agg.phase)) return agg;
+        }
       }
       return null;
     }
@@ -1296,12 +1310,20 @@
           }
         }
 
+        if (!isResume) {
+          for (const [id, entry] of [...acq.phases.entries()]) {
+            if (entry.kind === 'album' || matchedIds.has(id) || !isInFlightPhase(entry.phase)) continue;
+            const refTime = entry.lastSeenAt || entry.askedAt || 0;
+            if (refTime > 0 && (now - refTime) > ACQ_MISSING_GRACE_MS) {
+              acq.phases.delete(id);
+            }
+          }
+        }
+
         const trackedAlbumIds = new Set([...acq.albumMeta.keys(), ...acq.albumTracks.keys()]);
         for (const albumId of trackedAlbumIds) {
           const trackedIds = acq.albumTracks.get(albumId);
           if (Array.isArray(trackedIds) && trackedIds.length > 0) {
-            if (!trackedIds.some(tid => matchedIds.has(tid))) continue;
-            matchedIds.add(albumId);
             const trackEntries = [];
             for (const tid of trackedIds) {
               const e = acq.phases.get(tid);
@@ -1317,8 +1339,18 @@
                 });
               }
             }
+            if (!trackedIds.some(tid => matchedIds.has(tid))) {
+              if (!trackEntries.some(e => isInFlightPhase(e.phase))) {
+                const prevAlbum = acq.phases.get(albumId);
+                if (prevAlbum && isInFlightPhase(prevAlbum.phase)) {
+                  acq.phases.delete(albumId);
+                }
+              }
+              continue;
+            }
             const agg = aggregateAlbumEntries(trackEntries, trackedIds.length);
             if (agg) {
+              matchedIds.add(albumId);
               const meta = acq.albumMeta.get(albumId);
               if (meta) {
                 if (!agg.album) agg.album = meta.name;
@@ -1326,6 +1358,11 @@
               }
               if (applyMappedAcquisition(albumId, agg, now)) {
                 anyNewlyDone = true;
+              }
+            } else {
+              const prevAlbum = acq.phases.get(albumId);
+              if (prevAlbum && isInFlightPhase(prevAlbum.phase)) {
+                acq.phases.delete(albumId);
               }
             }
             continue;
@@ -1339,9 +1376,9 @@
             }
           }
           if (albumMatched.length > 0) {
-            matchedIds.add(albumId);
             const agg = aggregateAlbumEntries(albumMatched);
             if (agg) {
+              matchedIds.add(albumId);
               if (!agg.album) agg.album = meta.name;
               if (!agg.artist) agg.artist = meta.artist;
               if (applyMappedAcquisition(albumId, agg, now)) {
@@ -1490,17 +1527,14 @@
         ? [...new Set(trackIds.map(t => String(t || '').trim()).filter(Boolean))]
         : [];
       if (!id || !ids.length) return;
-      const existing = findAlbumAcquisition(id, albumName, albumArtist, ids);
-      if (existing && (isInFlightPhase(existing.phase) || existing.phase === 'done')) {
-        toast(phaseLabel(existing));
-        return;
-      }
       const pendingIds = ids.filter(tid => {
         if (acq.landed.has(tid)) return false;
         const e = acq.phases.get(tid);
         return !e || (!isInFlightPhase(e.phase) && e.phase !== 'done');
       });
       if (!pendingIds.length) {
+        const existing = findAlbumAcquisition(id, albumName, albumArtist, ids);
+        if (existing) toast(phaseLabel(existing));
         syncAcquisitionControls();
         return;
       }
@@ -1557,7 +1591,7 @@
     async function requestAddAlbum(albumId, albumName = '', albumArtist = '') {
       const id = String(albumId || '');
       if (!id) return;
-      const existing = findAlbumAcquisition(id, albumName, albumArtist);
+      const existing = findAlbumAcquisition(id, albumName, albumArtist, null, { explicitOnly: true });
       if (existing && (isInFlightPhase(existing.phase) || existing.phase === 'done')) {
         toast(phaseLabel(existing));
         return;
@@ -1567,16 +1601,20 @@
         try {
           const detail = await client.getAlbum(id);
           if (gen !== acq.gen) return;
-          const missingIds = (detail?.song || []).filter(isExternalLive).map(s => String(s.id || '')).filter(Boolean);
+          if (!detail) {
+            toast('Album not found.', 'error');
+            return;
+          }
+          const missingIds = (detail.song || []).filter(isExternalLive).map(s => String(s.id || '')).filter(Boolean);
           if (missingIds.length > 0) {
             return requestAddTracksForAlbum(
               id,
               missingIds,
-              albumName || detail?.name || detail?.title || '',
-              albumArtist || detail?.artist || '',
+              albumName || detail.name || detail.title || '',
+              albumArtist || detail.artist || '',
             );
           }
-          if (detail && !isExternalLive(detail)) {
+          if (!isExternalLive(detail)) {
             toast('In your library');
             return;
           }
@@ -2178,10 +2216,12 @@
       if (replaced) replaced();
       $('modal-card')?.classList.toggle('modal-wide', Boolean(wide));
       $('modal-title').textContent = title;
-      $('modal-body').innerHTML = html;
+      const body = $('modal-body');
+      body.onclick = null;
+      body.innerHTML = html;
       openOverlay(bd);
       syncOverlayScrollLock();
-      if (typeof onMount === 'function') onMount($('modal-body'));
+      if (typeof onMount === 'function') onMount(body);
       const focusables = getFocusable(bd);
       if (focusables.length && !bd.contains(doc.activeElement)) {
         focusables[0].focus();
@@ -2196,7 +2236,9 @@
       ui.modalOnClose = null;
       closeOverlay(bd, 190, () => {
         $('modal-card')?.classList.remove('modal-wide');
-        $('modal-body').innerHTML = '';
+        const body = $('modal-body');
+        body.onclick = null;
+        body.innerHTML = '';
         syncOverlayScrollLock();
       });
       syncOverlayScrollLock();
@@ -4896,9 +4938,16 @@
         const defaultDetailLabel = isPartialLocalAlbum
           ? (missingTrackIds.length === 1 ? 'Add missing song' : `Add ${missingTrackIds.length} missing songs`)
           : 'Add to library';
-        const albumAddEntry = albumShowAdd
+        const rawAlbumAddEntry = albumShowAdd
           ? findAlbumAcquisition(album.id, detailAlbumName, detailAlbumArtist, activeMissingIds)
           : null;
+        const albumAddEntry = rawAlbumAddEntry
+          && rawAlbumAddEntry.phase === 'done'
+          && albumIsExternal
+          && missingExternalSongs.length > 0
+          && !acq.phases.has(String(album.id || ''))
+          ? null
+          : rawAlbumAddEntry;
         const albumAddPhase = albumAddEntry?.phase || 'none';
         const albumAddTitle = albumAddPhase === 'none' ? defaultDetailLabel : phaseLabel(albumAddEntry);
         const albumAddCls = albumAddPhase !== 'none'
@@ -5870,7 +5919,7 @@
             <button type="button" class="btn btn-primary btn-sm signal-actions-cta" id="sp-open-settings">All Audio Settings</button>
           </div>
         </div>`, body => {
-        body.addEventListener('click', ev => {
+        body.onclick = ev => {
           if (ev.target.closest('#sp-add-library') && spTrack) {
             requestAddSong(spTrack.id, spTrack.title || '');
             return;
@@ -5900,7 +5949,7 @@
           if (ev.target.closest('#sp-open-settings')) {
             openSettingsModal('playback');
           }
-        });
+        };
       });
     }
 

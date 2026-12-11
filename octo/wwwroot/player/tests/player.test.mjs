@@ -2561,3 +2561,353 @@ test('Runtime surfaces render Add-to-library for external items, Heart for owned
   assert.equal(api.acq.landed.size, 0);
   assert.equal(api.acq.albumTracks.size, 0);
 });
+
+test('Album acquisition scoping, partial-album eviction, missing album guard, and Signal Path click deduplication', async () => {
+  const acqBlock = sliceBlock(appSrc, '    const acq = {', '    function beginViewLoad()');
+  const cardRowBlock = sliceBlock(appSrc, '    function albumCardHtml(album)', '    const LIBRARY_VIEWS =');
+  const albumDetailBlock = sliceBlock(appSrc, '    async function showAlbumDetail(', '    async function showArtists(');
+  const modalBlock = sliceBlock(appSrc, '    function openModal(', '    function syncHistoryButtons()');
+  const signalModalBlock = sliceBlock(appSrc, '    function openSignalPathModal()', '    function copyPlainText(');
+  const helpersBlock = sliceBlock(appSrc, '  function esc(value)', '  function greetingForHour(');
+  const acqPureBlock = sliceBlock(appSrc, '  const MAX_ACQ_ENTRIES = 500;', '  const NEUTRAL_LIGHT =');
+
+  const makeEl = (id = '') => {
+    const classes = new Set();
+    const attrs = new Map();
+    const listeners = new Map();
+    const el = {
+      id,
+      innerHTML: '',
+      textContent: '',
+      title: '',
+      hidden: false,
+      dataset: {},
+      onclick: null,
+      classList: {
+        add(...cs) { for (const c of cs) classes.add(c); },
+        remove(...cs) { for (const c of cs) classes.delete(c); },
+        contains(c) { return classes.has(c); },
+        toggle(c, on) { if (on) classes.add(c); else classes.delete(c); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      contains() { return false; },
+      querySelectorAll() { return []; },
+      addEventListener(t, fn) {
+        const arr = listeners.get(t) || [];
+        arr.push(fn);
+        listeners.set(t, arr);
+      },
+      clickTarget(sel) {
+        const ev = { target: { closest: q => (q === sel ? { dataset: {} } : null) } };
+        if (typeof el.onclick === 'function') el.onclick(ev);
+        for (const fn of listeners.get('click') || []) fn(ev);
+      },
+    };
+    return el;
+  };
+
+  const stageEl = makeEl('main-stage');
+  const dockHeart = makeEl('dock-heart');
+  const immHeart = makeEl('imm-heart');
+  const modalBackdrop = makeEl('modal-backdrop');
+  modalBackdrop.hidden = true;
+  const modalCard = makeEl('modal-card');
+  const modalTitle = makeEl('modal-title');
+  const modalBody = makeEl('modal-body');
+
+  const els = new Map([
+    ['main-stage', stageEl],
+    ['dock-heart', dockHeart],
+    ['imm-heart', immHeart],
+    ['modal-backdrop', modalBackdrop],
+    ['modal-card', modalCard],
+    ['modal-title', modalTitle],
+    ['modal-body', modalBody],
+  ]);
+
+  const starCalls = [];
+  const toasts = [];
+  const scheduledDelays = [];
+  const prefsSetCalls = [];
+  let userPrefs = { replayGainMode: 'off', eqEnabled: false, eqPreset: 'Flat' };
+  let acqRows = [];
+  const playingTrack = { id: 'lib-s9', title: 'Signal Track', artist: 'Kestrel', suffix: 'flac', isExternal: false };
+
+  const viewCache = {
+    home: { stale: false },
+    songs: { songs: [] },
+    albums: new Map([['newest', []]]),
+    artists: { list: [] },
+  };
+  const ui = {
+    viewNonce: 0,
+    view: 'home',
+    detailSongs: [],
+    lastRatingSig: '',
+    lastModalTrigger: null,
+    modalOnClose: null,
+  };
+
+  const client = {
+    isSignedIn: () => true,
+    coverArtUrl: id => `/rest/getCoverArt?id=${id}`,
+    getQuality: () => Sub.QUALITY_PRESETS[0],
+    star: async args => { starCalls.push(args); return {}; },
+    getAcquisitions: async () => acqRows,
+    getAlbum: async id => {
+      if (id === 'ext-alb-1') {
+        return {
+          id: 'ext-alb-1',
+          name: 'Solar Drift',
+          artist: 'Kestrel',
+          isExternal: true,
+          year: 2025,
+          song: [
+            { id: 'ext-s1', title: 'Track 1', artist: 'Kestrel', duration: 200, track: 1, isExternal: true },
+            { id: 'ext-s2', title: 'Track 2', artist: 'Kestrel', duration: 210, track: 2, isExternal: true },
+            { id: 'ext-s3', title: 'Track 3', artist: 'Kestrel', duration: 220, track: 3, isExternal: true },
+          ],
+        };
+      }
+      if (id === 'al-partial') {
+        return {
+          id: 'al-partial',
+          name: 'Solar Drift',
+          artist: 'Kestrel',
+          isExternal: false,
+          ownedCount: 1,
+          songCount: 3,
+          year: 2025,
+          song: [
+            { id: 'lib-s1', title: 'Track 1', artist: 'Kestrel', duration: 200, track: 1, isExternal: false },
+            { id: 'ext-s2', title: 'Track 2', artist: 'Kestrel', duration: 210, track: 2, isExternal: true },
+            { id: 'ext-s3', title: 'Track 3', artist: 'Kestrel', duration: 220, track: 3, isExternal: true },
+          ],
+        };
+      }
+      if (id === 'missing-alb') {
+        return null;
+      }
+      return null;
+    },
+  };
+
+  const engine = {
+    getSnapshot: () => ({
+      track: playingTrack,
+      playing: true,
+      quality: Sub.QUALITY_PRESETS[0],
+      streamSpec: { isTranscoded: false, format: 'raw' },
+      signalPath: Dsp.buildSignalPath({
+        track: playingTrack,
+        streamSpec: { isTranscoded: false, format: 'raw' },
+        quality: Sub.QUALITY_PRESETS[0],
+        dspActive: false,
+      }),
+    }),
+    getSignalPath() {
+      return Dsp.buildSignalPath({
+        track: playingTrack,
+        streamSpec: { isTranscoded: false, format: 'raw' },
+        quality: Sub.QUALITY_PRESETS[0],
+        dspActive: false,
+      });
+    },
+    setQuality() {},
+  };
+
+  const ctx = {
+    root: { OctoSubsonic: Sub, OctoPlayerDsp: Dsp },
+    CSS: { escape: s => String(s) },
+    doc: {
+      hidden: false,
+      activeElement: null,
+      body: makeEl('body'),
+      querySelectorAll: () => [],
+    },
+    $: id => els.get(id) || null,
+    client,
+    engine,
+    prefs: {
+      getUser: () => ({ ...userPrefs }),
+      setUser: patch => {
+        prefsSetCalls.push(patch);
+        userPrefs = { ...userPrefs, ...patch };
+      },
+    },
+    ui,
+    viewCache,
+    formatCodecBadge: App.formatCodecBadge,
+    initials: App.initials,
+    artImgTag: id => `<img src="${id || ''}"/>`,
+    renderStarButtons: () => '',
+    pushHash() {},
+    setLoading() {},
+    setError(msg) { throw new Error(msg); },
+    applyPageLight() {},
+    animateStage() {},
+    toast: (msg, kind = 'info') => toasts.push({ msg, kind }),
+    renderPlayerChrome() {},
+    openSettingsModal() {},
+    isOverlayActive: el => Boolean(el && !el.hidden),
+    openOverlay: el => { if (el) el.hidden = false; },
+    closeOverlay: (el, _ms, cb) => { if (el) el.hidden = true; if (cb) cb(); },
+    syncOverlayScrollLock() {},
+    getFocusable: () => [],
+    setTimeout: (fn, ms) => {
+      scheduledDelays.push(ms);
+      ctx.lastTimer = fn;
+      return scheduledDelays.length;
+    },
+    clearTimeout: () => { ctx.lastTimer = null; },
+    lastTimer: null,
+  };
+  vm.createContext(ctx);
+  vm.runInContext(
+    `${helpersBlock}\n${acqPureBlock}\n${acqBlock}\n${cardRowBlock}\n${albumDetailBlock}\n${modalBlock}\n${signalModalBlock}\nthis.api = { acq, hasInFlightAcquisitions, albumCardHtml, showAlbumDetail, openModal, closeModal, openSignalPathModal, findAlbumAcquisition, requestAddSong, requestAddAlbum, requestAddTracksForAlbum, pollAcquisitions, resetAcquisitions };`,
+    ctx,
+  );
+  const { api } = ctx;
+
+  await api.requestAddSong('ext-s1', 'Track 1');
+  acqRows = [{ id: 'ext-s1', state: 'downloading', progress: 0.42, kind: 'download', album: 'Solar Drift', artist: 'Kestrel' }];
+  await api.pollAcquisitions();
+
+  await api.showAlbumDetail('ext-alb-1', { updateHash: false });
+  assert.doesNotMatch(stageEl.innerHTML, /In your library/);
+  assert.doesNotMatch(stageEl.innerHTML, /is-done/);
+  const downloadingPartialCard = api.albumCardHtml({ id: 'al-partial', name: 'Solar Drift', artist: 'Kestrel', ownedCount: 1, songCount: 3 });
+  assert.doesNotMatch(downloadingPartialCard, /In your library/);
+  assert.doesNotMatch(downloadingPartialCard, /is-done/);
+
+  const starsBeforeDownloadingAlbumAdd = starCalls.length;
+  await api.requestAddAlbum('ext-alb-1', 'Solar Drift', 'Kestrel');
+  assert.equal(starCalls.length, starsBeforeDownloadingAlbumAdd + 1);
+  assert.equal(starCalls[starCalls.length - 1].albumId, 'ext-alb-1');
+
+  api.resetAcquisitions();
+  starCalls.length = 0;
+  await api.requestAddSong('ext-s1', 'Track 1');
+  acqRows = [{ id: 'ext-s1', state: 'done', progress: 1.0, libraryId: 'lib-1', kind: 'download', album: 'Solar Drift', artist: 'Kestrel' }];
+  await api.pollAcquisitions();
+  assert.equal(api.acq.landed.get('ext-s1'), 'lib-1');
+  assert.equal(api.findAlbumAcquisition('ext-alb-1', 'Solar Drift', 'Kestrel'), null);
+
+  await api.showAlbumDetail('ext-alb-1', { updateHash: false });
+  assert.match(stageEl.innerHTML, /id="btn-detail-add-album" data-add-library-album="ext-alb-1"/);
+  assert.match(stageEl.innerHTML, /Add to library/);
+  assert.doesNotMatch(stageEl.innerHTML, /In your library/);
+  assert.doesNotMatch(stageEl.innerHTML, /is-done/);
+
+  const donePartialCard = api.albumCardHtml({ id: 'al-partial', name: 'Solar Drift', artist: 'Kestrel', ownedCount: 1, songCount: 3 });
+  assert.match(donePartialCard, /data-add-library-album="al-partial"/);
+  assert.doesNotMatch(donePartialCard, /In your library/);
+  assert.doesNotMatch(donePartialCard, /is-done/);
+
+  const starsBeforeDoneAlbumAdd = starCalls.length;
+  await api.requestAddAlbum('ext-alb-1', 'Solar Drift', 'Kestrel');
+  assert.equal(starCalls.length, starsBeforeDoneAlbumAdd + 1);
+  assert.equal(starCalls[starCalls.length - 1].albumId, 'ext-alb-1');
+
+  api.resetAcquisitions();
+  api.acq.phases.set('ext-alb-other', {
+    phase: 'done',
+    progress: 100,
+    error: '',
+    libraryId: 'lib-alb-other',
+    kind: 'album',
+    album: 'Solar Drift',
+    artist: 'Kestrel',
+    askedAt: Date.now(),
+    lastSeenAt: Date.now(),
+  });
+  await api.showAlbumDetail('ext-alb-1', { updateHash: false });
+  assert.match(stageEl.innerHTML, /Add to library/);
+  assert.doesNotMatch(stageEl.innerHTML, /In your library/);
+
+  api.resetAcquisitions();
+  starCalls.length = 0;
+  await api.requestAddAlbum('ext-alb-1', 'Solar Drift', 'Kestrel');
+  assert.equal(starCalls.length, 1);
+  assert.equal(starCalls[0].albumId, 'ext-alb-1');
+  acqRows = [
+    { id: 'ext-s1', state: 'downloading', progress: 0.42, kind: 'download', album: 'Solar Drift', artist: 'Kestrel' },
+    { id: 'ext-s2', state: 'queued', kind: 'download', album: 'Solar Drift', artist: 'Kestrel' },
+    { id: 'ext-s3', state: 'queued', kind: 'download', album: 'Solar Drift', artist: 'Kestrel' },
+  ];
+  await api.pollAcquisitions();
+  assert.equal(api.acq.phases.get('ext-alb-1')?.phase, 'downloading');
+  assert.equal(api.acq.phases.get('ext-alb-1')?.progress, 14);
+  acqRows = [
+    { id: 'ext-s1', state: 'done', progress: 1.0, libraryId: 'lib-1', kind: 'download', album: 'Solar Drift', artist: 'Kestrel' },
+    { id: 'ext-s2', state: 'done', progress: 1.0, libraryId: 'lib-2', kind: 'download', album: 'Solar Drift', artist: 'Kestrel' },
+    { id: 'ext-s3', state: 'done', progress: 1.0, libraryId: 'lib-3', kind: 'download', album: 'Solar Drift', artist: 'Kestrel' },
+  ];
+  await api.pollAcquisitions();
+  assert.equal(api.acq.phases.get('ext-alb-1')?.phase, 'done');
+
+  api.resetAcquisitions();
+  starCalls.length = 0;
+  scheduledDelays.length = 0;
+  await api.requestAddTracksForAlbum('al-partial', ['ext-s2', 'ext-s3'], 'Solar Drift', 'Kestrel');
+  assert.deepEqual([...starCalls[0].id], ['ext-s2', 'ext-s3']);
+  acqRows = [{ id: 'ext-s2', state: 'downloading', progress: 0.5, kind: 'download', album: 'Solar Drift', artist: 'Kestrel' }];
+  await api.pollAcquisitions();
+  assert.equal(api.acq.phases.get('al-partial')?.phase, 'downloading');
+  assert.equal(api.hasInFlightAcquisitions(), true);
+
+  api.acq.phases.get('ext-s3').askedAt = Date.now() - 20000;
+  api.acq.timer = null;
+  ctx.lastTimer = null;
+  scheduledDelays.length = 0;
+  acqRows = [{ id: 'ext-s2', state: 'done', progress: 1.0, libraryId: 'lib-s2', kind: 'download', album: 'Solar Drift', artist: 'Kestrel' }];
+  await api.pollAcquisitions();
+  assert.equal(api.acq.phases.has('ext-s3'), false);
+  assert.equal(api.acq.phases.get('al-partial'), undefined);
+  assert.equal(api.hasInFlightAcquisitions(), false);
+  assert.equal(api.acq.timer, null);
+  assert.equal(ctx.lastTimer, null);
+  assert.equal(scheduledDelays.length, 0);
+
+  await api.pollAcquisitions();
+  assert.equal(api.hasInFlightAcquisitions(), false);
+  assert.equal(scheduledDelays.length, 0);
+
+  api.resetAcquisitions();
+  starCalls.length = 0;
+  await api.requestAddSong('ext-s2', 'Track 2');
+  acqRows = [{ id: 'ext-s2', state: 'downloading', progress: 0.42, kind: 'download', album: 'Solar Drift', artist: 'Kestrel' }];
+  await api.pollAcquisitions();
+  await api.requestAddAlbum('al-partial', 'Solar Drift', 'Kestrel');
+  assert.equal(starCalls.length, 2);
+  assert.deepEqual([...starCalls[1].id], ['ext-s3']);
+
+  api.resetAcquisitions();
+  starCalls.length = 0;
+  toasts.length = 0;
+  await api.requestAddAlbum('missing-alb', 'Ghost Album', 'Kestrel');
+  assert.equal(starCalls.length, 0);
+  assert.equal(api.acq.phases.has('missing-alb'), false);
+  assert.deepEqual(toasts[toasts.length - 1], { msg: 'Album not found.', kind: 'error' });
+
+  api.openSignalPathModal();
+  api.openSignalPathModal();
+  api.openSignalPathModal();
+  prefsSetCalls.length = 0;
+  modalBody.clickTarget('#sp-toggle-rg');
+  assert.equal(prefsSetCalls.length, 1);
+  assert.deepEqual({ ...prefsSetCalls[0] }, { replayGainMode: 'smart' });
+  assert.equal(userPrefs.replayGainMode, 'smart');
+
+  modalBody.clickTarget('#sp-toggle-eq');
+  assert.equal(prefsSetCalls.length, 2);
+  assert.deepEqual({ ...prefsSetCalls[1] }, { eqEnabled: true });
+  assert.equal(userPrefs.eqEnabled, true);
+
+  api.openModal('Keyboard Shortcuts', '<p>Shortcuts</p>');
+  assert.equal(modalBody.onclick, null);
+  modalBody.clickTarget('#sp-toggle-rg');
+  assert.equal(prefsSetCalls.length, 2);
+});
