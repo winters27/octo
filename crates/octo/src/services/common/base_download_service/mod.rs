@@ -1769,11 +1769,12 @@ impl BaseDownloadService {
             .as_ref()
             .is_some_and(|f| f.pool_root().is_some());
         let wants_pool = family_active
-            && options
+            && (options
                 .place
                 .pool_members
                 .as_ref()
-                .is_some_and(|members| !members.is_empty());
+                .is_some_and(|members| !members.is_empty())
+                || options.replacement.as_ref().is_some_and(|r| r.is_personal()));
         if options.prefetch {
             if wants_pool {
                 TargetSet::both()
@@ -3688,7 +3689,7 @@ impl BaseDownloadService {
                 .await?;
             let personal = judged_by_own(&options.place) || options.place.keep_anyway;
             let pooled = match (family, &state.pool_members, pool_root) {
-                (Some(family), Some(members), Some(_)) => Some(
+                (Some(family), Some(members), Some(_)) if options.replacement.is_none() => Some(
                     family
                         .placed_with_pass(
                             locks,
@@ -3728,7 +3729,23 @@ impl BaseDownloadService {
                 )
             });
 
-            if pooled.is_none() {
+            let personal_library_id = options
+                .replacement
+                .as_ref()
+                .and_then(|replacement| replacement.personal_library_id());
+            if let Some(library_id) = personal_library_id {
+                if let Some(family) = self.services.family.as_ref() {
+                    let family = Arc::clone(family);
+                    tokio::spawn(async move {
+                        family.trigger_library_scan_of(library_id).await;
+                    });
+                } else {
+                    let library = Arc::clone(&self.local_library);
+                    tokio::spawn(async move {
+                        library.trigger_library_scan_of(library_id).await;
+                    });
+                }
+            } else if pooled.is_none() {
                 let library = Arc::clone(&self.local_library);
                 tokio::spawn(async move {
                     library.trigger_library_scan(false).await;

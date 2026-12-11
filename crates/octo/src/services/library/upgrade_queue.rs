@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -26,8 +26,9 @@ use super::library_action_executor::{
     JournalName, LibraryActionCodes, LibraryActionExecutor, LibraryActionRequest,
 };
 use super::library_api::LibraryApi;
+use super::library_edit_service::EditScope;
 use super::quality_upgrade_worker::{QualityUpgradeAttempt, QualityUpgradeStore};
-use super::replacement_handoff::{FixIssue, FixSpec, WrongVersionKind};
+use super::replacement_handoff::{FixIssue, FixProgressCallback, FixSpec, WrongVersionKind};
 use super::{LibraryActionOutcome, LibraryActionState, ResolvedSongFile, UpgradeSources};
 use octo_media::audio::VocalProfile;
 use crate::services::common::acquisition_tracker::{Attempt, acquisition_event_kinds, acquisition_kinds};
@@ -43,7 +44,7 @@ use crate::services::fingerprint::music_brainz_client::{CatalogQuestions, HeartQ
 use crate::services::fingerprint::{AcoustIdClient, MusicBrainzClient};
 use crate::services::framework::DotnetDictionary;
 use crate::services::gate::library_read::{open_tags, with_file_lock};
-use crate::services::gate::{GateParts, LastAnswer, Target, TargetSet};
+use crate::services::gate::{GateParts, GatedFsError, LastAnswer, PassSet, Target, TargetSet, gated_fs};
 use crate::services::library::navidrome_song_path_resolver::get_full_path;
 use crate::services::local::{ILocalLibraryService, KeptHeart, LocalSongMapping};
 use crate::services::prefetch::HeardSamples;
@@ -166,6 +167,10 @@ pub struct PersistedFixJob {
     pub lrc_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_duration_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_library_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_root: Option<String>,
 }
 
 impl PersistedFixJob {
@@ -182,6 +187,31 @@ impl PersistedFixJob {
             progress_cb: None,
         }
     }
+
+    pub fn edit_scope(&self) -> Option<EditScope> {
+        match (&self.scope, self.personal_library_id, self.personal_root.as_deref()) {
+            (BadCopyScope::Personal(user), Some(library_id), Some(root)) if !root.is_empty() => {
+                Some(EditScope::PersonalOnly {
+                    user: user.clone(),
+                    library_id,
+                    root: root.to_string(),
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+pub trait FixJobObserver: Send + Sync {
+    fn on_fix_started(&self, song_id: &str, fix: &PersistedFixJob) -> Option<FixProgressCallback>;
+
+    fn on_fix_finished(
+        &self,
+        song_id: &str,
+        fix: &PersistedFixJob,
+        upgrade_state: &str,
+        detail: Option<&str>,
+    );
 }
 
 /// The Mornye pause a job waits on: it goes back once the pause ends (one job at a time, the
@@ -481,6 +511,9 @@ impl UpgradeQueue {
         if let Some(existing) = jobs.get_mut(&ask.navidrome_id) {
             match existing.state.as_str() {
                 UpgradeStates::QUEUED | UpgradeStates::WAITING => {
+                    if existing.fix.is_some() {
+                        return Ok(existing.clone());
+                    }
                     existing.state = UpgradeStates::QUEUED.to_string();
                     existing.wait = None;
                     existing.mornye_hold = None;
@@ -997,6 +1030,7 @@ pub struct UpgradeWorker {
     picks: Option<Arc<DownloadPicks>>,
     /// Gate handle for watching closed roots and requeuing folder-waiting jobs once they reopen.
     gate_parts: Option<GateParts>,
+    fix_observer: OnceLock<Arc<dyn FixJobObserver>>,
 }
 
 impl UpgradeWorker {
@@ -1042,6 +1076,10 @@ impl UpgradeWorker {
         self
     }
 
+    pub fn use_fix_observer(&self, observer: Arc<dyn FixJobObserver>) {
+        let _ = self.fix_observer.set(observer);
+    }
+
     /// A worker over the given seams (tests).
     pub fn with_seams(
         queue: Arc<UpgradeQueue>,
@@ -1059,6 +1097,7 @@ impl UpgradeWorker {
             running: Mutex::new(Vec::new()),
             picks: None,
             gate_parts: None,
+            fix_observer: OnceLock::new(),
         }
     }
 
@@ -1170,11 +1209,20 @@ impl UpgradeWorker {
 
     async fn run_job(self: Arc<Self>, mut job: UpgradeJob) {
         if let Err(e) = self.try_run_job(&mut job).await {
-            warn!("Higher quality for {} failed: {e}", job.navidrome_id);
+            let err_text = e.to_string();
+            warn!("Higher quality for {} failed: {err_text}", job.navidrome_id);
             self.queue.update(&job.navidrome_id, |j| {
                 j.state = UpgradeStates::FAILED.to_string();
-                j.detail = Some(e.to_string());
+                j.detail = Some(err_text.clone());
             });
+            if let (Some(fix), Some(observer)) = (&job.fix, self.fix_observer.get()) {
+                observer.on_fix_finished(
+                    &job.navidrome_id,
+                    fix,
+                    UpgradeStates::FAILED,
+                    Some(&err_text),
+                );
+            }
         }
     }
 
@@ -1214,7 +1262,15 @@ impl UpgradeWorker {
         };
         let mut request = LibraryActionRequest::new(action, &job.navidrome_id, &job.requested_by);
         request.picked = wrong_version;
-        request.fix_spec = job.fix.as_ref().map(|fix| Arc::new(fix.to_fix_spec()));
+        if let Some(fix) = &job.fix {
+            let mut spec = fix.to_fix_spec();
+            if let Some(observer) = self.fix_observer.get() {
+                spec.progress_cb = observer.on_fix_started(&job.navidrome_id, fix);
+            }
+            request.fix_spec = Some(Arc::new(spec));
+            request.edit_scope = fix.edit_scope();
+            request.by_person = true;
+        }
         // A replacement Octo started after someone's download (a heart's, a recheck's, a family
         // request's) names them on its record only as Show who asked shows them. A job the person
         // queued, and a copy they picked themselves, is their own act and keeps their name, as
@@ -1430,6 +1486,7 @@ impl UpgradeWorker {
         } else {
             None
         };
+        let detail_for_observer = detail.clone();
         self.queue.finish_run(&job.navidrome_id, |j| {
             j.state = state.to_string();
             j.result = result;
@@ -1437,6 +1494,14 @@ impl UpgradeWorker {
             j.wait = wait_code;
             j.mornye_hold = hold;
         });
+        if let (Some(fix), Some(observer)) = (&job.fix, self.fix_observer.get()) {
+            observer.on_fix_finished(
+                &job.navidrome_id,
+                fix,
+                state,
+                detail_for_observer.as_deref(),
+            );
+        }
         if state == UpgradeStates::NOT_FOUND
             && let (Some(key), Some(attempts)) = (&job.attempt_key, &self.attempts)
         {
@@ -1686,6 +1751,42 @@ impl AudioSummary {
         }
         // Unreadable: the format from the name is still worth saying.
         (Some(format), Some(bytes))
+    }
+
+    pub fn describe_with_pass(
+        passes: &PassSet,
+        path: Option<&str>,
+    ) -> Result<(Option<String>, Option<i64>), GatedFsError> {
+        let Some(path) = path.filter(|p| !p.is_empty()) else {
+            return Ok((None, None));
+        };
+        let stat = match gated_fs::stat(passes, path) {
+            Ok(st) if st.is_file() => st,
+            Ok(_) => return Ok((None, None)),
+            Err(err) if err.is_not_found() => return Ok((None, None)),
+            Err(err) => return Err(err),
+        };
+        let bytes = stat.len() as i64;
+        let format = dotnet::to_upper_invariant(&extension(path));
+        let tagged = with_file_lock(path, || match gated_fs::open_read(passes, path) {
+            Ok(mut file) => Ok(lofty::read_from(&mut file).ok()),
+            Err(err) if err.is_not_found() => Ok(None),
+            Err(err) => Err(err),
+        })?;
+        if let Some(tagged) = tagged {
+            use lofty::file::AudioFile;
+            let properties = tagged.properties();
+            let bits = properties.bit_depth().map_or(0, i32::from);
+            let rate = properties.sample_rate().unwrap_or(0);
+            if Self::LOSSLESS.iter().any(|l| dotnet::eq_ignore_case(l, &format)) && bits > 0 && rate > 0 {
+                let khz = dotnet::format_optional_decimals(f64::from(rate) / 1000.0, 1);
+                return Ok((Some(format!("{format} {bits}-bit {khz} kHz")), Some(bytes)));
+            }
+            if let Some(bitrate) = properties.audio_bitrate().filter(|b| *b > 0) {
+                return Ok((Some(format!("{format} {bitrate} kbps")), Some(bytes)));
+            }
+        }
+        Ok((Some(format), Some(bytes)))
     }
 }
 
@@ -2414,6 +2515,8 @@ mod fix_queue_tests {
             started_utc: started,
             lrc_text: None,
             expected_duration_s: Some(210.0),
+            personal_library_id: None,
+            personal_root: None,
         }
     }
 
@@ -2488,5 +2591,55 @@ mod fix_queue_tests {
         assert_eq!(first.navidrome_id, "fix-song");
         let second = queue.take_next().expect("second");
         assert_eq!(second.navidrome_id, "bg-1");
+    }
+
+    #[test]
+    fn promote_or_enqueue_fix_joins_existing_queued_or_waiting_fix_without_overwriting() {
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap();
+        let queue = UpgradeQueue::new().with_clock(Clock::fixed(t0));
+
+        let first = queue
+            .promote_or_enqueue_fix(
+                UpgradeAsk::new("song-dup"),
+                sample_fix("fix-first", "brandon", t0),
+            )
+            .expect("first fix queued");
+        assert_eq!(
+            first.fix.as_ref().map(|f| f.fix_id.as_str()),
+            Some("fix-first")
+        );
+
+        let second = queue
+            .promote_or_enqueue_fix(
+                UpgradeAsk::new("song-dup"),
+                sample_fix("fix-second", "alex", t0 + TimeDelta::seconds(5)),
+            )
+            .expect("second fix joins first");
+        assert_eq!(
+            second.fix.as_ref().map(|f| f.fix_id.as_str()),
+            Some("fix-first")
+        );
+        assert_eq!(second.requested_by, "brandon");
+        assert_eq!(
+            queue
+                .job_for_song("song-dup")
+                .and_then(|j| j.fix.map(|f| f.fix_id)),
+            Some("fix-first".to_string())
+        );
+
+        queue.update("song-dup", |job| {
+            job.state = UpgradeStates::WAITING.to_string();
+        });
+        let third = queue
+            .promote_or_enqueue_fix(
+                UpgradeAsk::new("song-dup"),
+                sample_fix("fix-third", "alex", t0 + TimeDelta::seconds(10)),
+            )
+            .expect("third fix joins waiting fix without overwriting");
+        assert_eq!(
+            third.fix.as_ref().map(|f| f.fix_id.as_str()),
+            Some("fix-first")
+        );
+        assert_eq!(third.state, UpgradeStates::WAITING);
     }
 }

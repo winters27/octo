@@ -467,6 +467,10 @@ impl StreamChoices {
         self.state.lock().epoch.clone()
     }
 
+    pub fn seq(&self) -> u64 {
+        self.state.lock().seq
+    }
+
     /// Stores `choice` as the record of the song under `key`, with the next change number, and
     /// writes the file at once (a failed write is retried by [`Self::flush`]; the record applies
     /// from memory meanwhile). Answers the record put out to make room, with its key.

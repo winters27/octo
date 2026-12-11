@@ -420,6 +420,9 @@ impl SoulseekDownloadService {
         peer: Option<&str>,
         filename: Option<&str>,
     ) {
+        if !rejection.record_bad_copy {
+            return;
+        }
         let Some(registry) = self.bad_copy_registry(ctx) else {
             return;
         };
@@ -503,10 +506,15 @@ impl SoulseekDownloadService {
             .await;
         }
 
-        let is_auto_upgrade = download.upgrade_search
-            || ctx
-                .as_ref()
-                .is_some_and(|c| c.fix_spec.is_none() && !c.any_quality && c.original_path.is_some());
+        let is_auto_upgrade = match ctx.as_ref() {
+            Some(c) => {
+                c.is_better_quality
+                    && c.fix_spec.is_none()
+                    && !c.any_quality
+                    && (c.original_path.is_some() || download.replacing_path.is_some())
+            }
+            None => download.upgrade_search,
+        };
         if is_auto_upgrade {
             let original_path = ctx
                 .as_ref()
@@ -2659,6 +2667,7 @@ impl SoulseekDownloadService {
                                 sha256: hash,
                                 fingerprint_rule: FingerprintRule::HashOnly,
                                 issue: spec.issue.as_str().to_string(),
+                                record_bad_copy: true,
                             };
                             discard_rejected_download_with_pass(
                                 download.passes.as_ref(),
@@ -2939,7 +2948,9 @@ impl SoulseekDownloadService {
                             &local_path,
                             attempt_started_utc,
                         );
-                        self.reject_soulseek_peer(&hit, &scope, routing, &rejection.reason);
+                        if rejection.record_bad_copy {
+                            self.reject_soulseek_peer(&hit, &scope, routing, &rejection.reason);
+                        }
                         let ctx = self.candidate_context(download);
                         self.record_candidate_rejection(
                             ctx.as_ref(),
@@ -6364,6 +6375,7 @@ mod card13_candidate_tests {
                 "song-ext-s4",
                 Some(spec),
                 false,
+                false,
                 None,
                 "Song",
                 "Album",
@@ -6464,6 +6476,7 @@ mod card13_candidate_tests {
                 "song-ext-s5",
                 Some(spec),
                 false,
+                false,
                 None,
                 "Song",
                 "Album",
@@ -6556,6 +6569,7 @@ mod card13_candidate_tests {
             ActiveCandidateContext::new(
                 "song-ext-s6",
                 Some(spec),
+                false,
                 false,
                 None,
                 "Song",
@@ -6690,6 +6704,7 @@ mod card13_candidate_tests {
                 "song-ext-s7",
                 Some(spec),
                 false,
+                false,
                 None,
                 "Song",
                 "Album",
@@ -6780,6 +6795,7 @@ mod card13_candidate_tests {
             ActiveCandidateContext::new(
                 "song-ext-s8",
                 None,
+                true,
                 false,
                 Some(orig_str.clone()),
                 "Song",
@@ -6842,5 +6858,200 @@ mod card13_candidate_tests {
         .await;
         assert_eq!(any_quality_outcome, CandidateCheckOutcome::Accept);
         assert_eq!(vocal_calls.load(Ordering::SeqCst), calls_before);
+    }
+
+    #[tokio::test]
+    async fn instrumental_fix_rejects_inconclusive_vocal_verdict_and_advances_to_next_peer() {
+        let inconclusive_bytes = make_tagged_flac(180, 50, &[]);
+        let vocal_bytes = make_tagged_flac(180, 51, &[]);
+        let inconclusive_hash = hex::encode(sha2::Sha256::digest(&inconclusive_bytes));
+        let vocal_hash = hex::encode(sha2::Sha256::digest(&vocal_bytes));
+        let inconclusive_hash_cb = inconclusive_hash.clone();
+
+        let mut deps = CandidateCheckDeps::new();
+        deps.vocal_override = Some(Arc::new(move |path, _dur, _lrc| {
+            let inconclusive_hash = inconclusive_hash_cb.clone();
+            async move {
+                let hash = sha256_file(&path).await.unwrap_or_default();
+                if hash == inconclusive_hash {
+                    VocalVerdict::Inconclusive("ffmpeg timed out".into())
+                } else {
+                    VocalVerdict::Present(vocal_profile(0.75, 0.30))
+                }
+            }
+            .boxed()
+        }));
+
+        let rig = build_candidate_rig(
+            vec![
+                PeerSpec {
+                    username: "peer-timeout".into(),
+                    filename: "Music\\Artist\\01 - Song.flac".into(),
+                    upload_speed: 3_000_000,
+                    bytes: inconclusive_bytes,
+                    seconds: 180,
+                },
+                PeerSpec {
+                    username: "peer-vocal-ok".into(),
+                    filename: "Music\\Artist\\01 - Song.flac".into(),
+                    upload_speed: 1_000_000,
+                    bytes: vocal_bytes,
+                    seconds: 180,
+                },
+            ],
+            deps,
+        )
+        .await;
+
+        let spec = Arc::new(FixSpec {
+            fix_id: "fix-inconclusive".into(),
+            issue: FixIssue::Instrumental,
+            mismatch: None,
+            scope: BadCopyScope::Shared,
+            bad_sha256: "0000".into(),
+            old_vocal_profile: Some(vocal_profile(0.24, 0.04)),
+            lrc_text: None,
+            expected_duration_s: Some(180.0),
+            progress_cb: None,
+        });
+        let _pin = rig.fix_specs.pin(
+            "ext-inconclusive",
+            ActiveCandidateContext::new(
+                "song-inconclusive",
+                Some(spec),
+                false,
+                false,
+                None,
+                "Song",
+                "Album",
+                Some(180.0),
+                BadCopyScope::Shared,
+                Some(Arc::clone(&rig.bad_copies)),
+            ),
+        );
+
+        let (routing, mut download) =
+            make_download("ext-inconclusive", "Artist", "Song", "Album", 180, false, None);
+        let ct = CancellationToken::new();
+        let landed = rig
+            .backend
+            .download_via_soulseek(&rig.base, &routing, &mut download, &test_profile(), &ct)
+            .await
+            .expect("peer 2 vocal copy succeeds after peer 1 inconclusive rejection");
+
+        assert_eq!(sha256_file(Path::new(&landed)).await.expect("hash"), vocal_hash);
+        assert_eq!(download.song.source_peer.as_deref(), Some("peer-vocal-ok"));
+        assert!(
+            rig.bad_copies
+                .is_rejected(&BadCopyScope::Shared, &inconclusive_hash, None)
+                .is_none(),
+            "inconclusive vocal verdict must not permanently poison sha256 in bad_copies"
+        );
+        let scope = SongScope::of_routing("soulseek", "ext-inconclusive", &routing);
+        assert!(
+            !rig.rejected.is_denied_for_song(
+                Some(&scope),
+                Some("peer-timeout"),
+                Some("Music\\Artist\\01 - Song.flac"),
+            ),
+            "inconclusive vocal verdict must not permanently deny the peer"
+        );
+    }
+
+    #[tokio::test]
+    async fn wrong_song_and_manual_pick_do_not_trigger_better_quality_vocal_drop_guard() {
+        let orig_bytes = make_tagged_flac(180, 60, &[]);
+        let cand_bytes = make_tagged_flac(180, 61, &[]);
+        let cand_hash = hex::encode(sha2::Sha256::digest(&cand_bytes));
+        let vocal_calls = Arc::new(AtomicUsize::new(0));
+        let vocal_calls_cb = Arc::clone(&vocal_calls);
+
+        let mut deps = CandidateCheckDeps::new();
+        deps.vocal_override = Some(Arc::new(move |_path, _dur, _lrc| {
+            let calls = Arc::clone(&vocal_calls_cb);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                VocalVerdict::Absent(vocal_profile(0.20, 0.03))
+            }
+            .boxed()
+        }));
+
+        let rig = build_candidate_rig(
+            vec![PeerSpec {
+                username: "peer-picked".into(),
+                filename: "Music\\Artist\\01 - Song.flac".into(),
+                upload_speed: 2_000_000,
+                bytes: cand_bytes.clone(),
+                seconds: 180,
+            }],
+            deps,
+        )
+        .await;
+
+        let orig_path = rig.downloads_root.join("orig-wrong-song.flac");
+        std::fs::write(&orig_path, &orig_bytes).expect("write original");
+        let orig_str = orig_path.to_string_lossy().into_owned();
+
+        let _pin_wrong = rig.fix_specs.pin(
+            "ext-wrong-song",
+            ActiveCandidateContext::new(
+                "song-wrong",
+                None,
+                false,
+                false,
+                Some(orig_str.clone()),
+                "Song",
+                "Album",
+                Some(180.0),
+                BadCopyScope::Shared,
+                Some(Arc::clone(&rig.bad_copies)),
+            ),
+        );
+        let (routing_wrong, mut dl_wrong) =
+            make_download("ext-wrong-song", "Artist", "Song", "Album", 180, false, Some(orig_str.clone()));
+        let landed_wrong = rig
+            .backend
+            .download_via_soulseek(
+                &rig.base,
+                &routing_wrong,
+                &mut dl_wrong,
+                &test_profile(),
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("wrong song bypasses better quality vocal guard");
+        assert_eq!(sha256_file(Path::new(&landed_wrong)).await.expect("hash"), cand_hash);
+        assert_eq!(vocal_calls.load(Ordering::SeqCst), 0);
+
+        let _pin_pick = rig.fix_specs.pin(
+            "ext-manual-pick",
+            ActiveCandidateContext::new(
+                "song-manual-pick",
+                None,
+                false,
+                false,
+                Some(orig_str.clone()),
+                "Song",
+                "Album",
+                Some(180.0),
+                BadCopyScope::Shared,
+                Some(Arc::clone(&rig.bad_copies)),
+            ),
+        );
+        let (routing_pick, mut dl_pick) =
+            make_download("ext-manual-pick", "Artist", "Song", "Album", 180, true, Some(orig_str));
+        let landed_pick = rig
+            .backend
+            .download_via_soulseek(
+                &rig.base,
+                &routing_pick,
+                &mut dl_pick,
+                &test_profile(),
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("manual pickFoundSong bypasses better quality vocal guard");
+        assert_eq!(sha256_file(Path::new(&landed_pick)).await.expect("hash"), cand_hash);
+        assert_eq!(vocal_calls.load(Ordering::SeqCst), 0);
     }
 }

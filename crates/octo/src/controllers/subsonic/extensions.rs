@@ -12,7 +12,8 @@ use octo_core::common::dotnet::{self, is_blank};
 use octo_core::settings::LibraryAction;
 use octo_subsonic::subsonic_response_builder::{
     CHECK_VERSION_ACTION, COVER_ACTION, COVER_SWAP_ACTION, EDIT_ACTIONS, JOIN_ALBUM_ACTION, LOOKUP_ACTION,
-    LYRICS_ACTION, LibraryActionsFacts, REMOVE_ACTION, RETAG_ACTION, UNDO_ACTION, UPGRADE_ACTION,
+    LYRICS_ACTION, LibraryActionsFacts, REMOVE_ACTION, RETAG_ACTION, SubsonicReply, UNDO_ACTION,
+    UPGRADE_ACTION,
 };
 use serde_json::Value;
 use tracing::info;
@@ -161,6 +162,7 @@ pub async fn get_open_subsonic_extensions(State(state): State<AppState>, req: Re
     // choosing.
     reply =
         octo_subsonic::subsonic_response_builder::with_stream_versions_extensions(reply, &format, may_pick);
+    reply = with_song_fix_extension(reply, &format);
     // The library manager: octoWanted for everyone; in Octo mode octoLibrary for everyone and
     // octoManage for an admin whose credentials were checked.
     let octo = state.settings.startup_mode().is_octo();
@@ -175,6 +177,10 @@ pub async fn get_open_subsonic_extensions(State(state): State<AppState>, req: Re
         return super::family::with_family_extension(reply, &format).into_response();
     }
     reply.into_response()
+}
+
+pub fn with_song_fix_extension(reply: SubsonicReply, format: &str) -> SubsonicReply {
+    octo_subsonic::subsonic_response_builder::with_song_fix_extension(reply, format)
 }
 
 /// Whether the place data can be read, so getPlace can find anything.
@@ -683,7 +689,7 @@ fn retag_changes(call: &SubsonicCall) -> IndexMap<String, Option<String>> {
 /// Whether the caller's own credentials name an active admin. No credentials: no check, the
 /// public list. Credentials go through the throttled sign-in, so the list answers no more
 /// guesses than a sign-in would; a refused or throttled sign-in reads as not an admin.
-async fn verified_admin(state: &AppState, call: &SubsonicCall) -> bool {
+pub(super) async fn verified_admin(state: &AppState, call: &SubsonicCall) -> bool {
     let bearer = crate::services::accounts::extract_bearer_header(call.headers());
     let named = ["u", "apiKey", "jwt"]
         .iter()

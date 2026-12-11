@@ -58,7 +58,9 @@ pub(super) fn family_with(world: World, songs: &[(&str, Song)], mut services: Do
         notifications: Arc::new(NotificationService::new(Vec::new(), world.settings.clone(), None)),
     };
     let backend = Arc::new(TestBackend::default());
-    services.family = Some(world.pool.clone() as Arc<dyn FamilyPlacement>);
+    services
+        .family
+        .get_or_insert_with(|| world.pool.clone() as Arc<dyn FamilyPlacement>);
     let service = BaseDownloadService::new(core, services, Arc::clone(&backend) as Arc<dyn DownloadBackend>);
     Family {
         world,
@@ -1090,5 +1092,123 @@ async fn a_member_download_of_a_new_disc_lands_loose_beside_the_pools_album() {
     assert!(
         !Path::new(&format!("{pool}/Pink Floyd/The Wall/Disc 2")).exists(),
         "no disc folder"
+    );
+}
+
+#[tokio::test]
+async fn personal_replacement_never_writes_family_pool_json_and_scans_personal_library() {
+    use octo_media::tags::KeptIdentity;
+
+    use crate::services::family::family_pool_store::FamilyPoolStore;
+    use crate::services::family::pool::{FamilyPool, PoolParts, PoolTiming};
+    use crate::services::library::{EditScope, ReplacementHandoff};
+
+    let world = World::new(None);
+    let pool_json = world.dir.path().join("family-pool.json");
+    let pool_store = Arc::new(FamilyPoolStore::new(Some(&pool_json)));
+    let shared_music = world.music();
+    let disk_pool = FamilyPool::with_timing(
+        PoolParts {
+            settings: world.settings.clone(),
+            store: Arc::clone(&pool_store),
+            family: world.family.clone(),
+            index: world.index.clone(),
+            library: world.library.clone(),
+            playlists: world.playlists.clone(),
+            stars: world.stars.clone(),
+            shared_root: Box::new(move || shared_music.clone()),
+        },
+        PoolTiming {
+            poll: std::time::Duration::from_millis(20),
+            max_wait: std::time::Duration::from_millis(600),
+        },
+    );
+    disk_pool.mark_pool_root().expect("pool marker");
+
+    let alex_root = format!("{}/alex", world.members());
+    let original_path = format!("{alex_root}/Artist/Album/01 - Song 1.flac");
+    std::fs::create_dir_all(Path::new(&original_path).parent().expect("parent")).expect("mkdir");
+    std::fs::write(&original_path, crate::services::test_support::flac()).expect("write original");
+
+    let family = family_with(
+        world,
+        &[("1", song("1"))],
+        DownloadServices {
+            family: Some(disk_pool.clone() as Arc<dyn FamilyPlacement>),
+            ..Default::default()
+        },
+    );
+    family.lands("flac", false);
+
+    let orig_for_admit = original_path.clone();
+    let handoff = Arc::new(
+        ReplacementHandoff::new(
+            original_path.clone(),
+            KeptIdentity {
+                title: "Song 1".into(),
+                album: Some("Album".into()),
+                album_artist: vec!["Artist".into()],
+                album_artists: vec!["Artist".into()],
+                album_version: None,
+                release_date: None,
+                album_id: None,
+                release_track_id: None,
+                track: 1,
+                track_count: 1,
+                disc: 1,
+                disc_count: 1,
+                compilation: false,
+            },
+            Arc::new(move |_| {
+                let path = orig_for_admit.clone();
+                Box::pin(async move {
+                    let _ = std::fs::remove_file(&path);
+                    None
+                })
+            }),
+            None,
+        )
+        .with_edit_scope(EditScope::PersonalOnly {
+            user: "alex".into(),
+            library_id: 3,
+            root: alex_root.clone(),
+        }),
+    );
+
+    let landed = family
+        .service
+        .execute_acquisition_to(
+            "test",
+            "1",
+            false,
+            true,
+            None,
+            &CancellationToken::new(),
+            Some(vec!["alex".into()]),
+            false,
+            Some(Arc::clone(&handoff)),
+            for_members(&["alex"]),
+        )
+        .await
+        .expect("personal replacement landed");
+
+    assert_eq!(landed, original_path);
+    assert!(Path::new(&landed).is_file());
+    assert!(
+        pool_store.list().is_empty(),
+        "personal replacement must never write into FamilyPoolStore"
+    );
+    assert!(
+        FamilyPoolStore::new(Some(&pool_json)).list().is_empty(),
+        "personal replacement must never write into family-pool.json"
+    );
+    assert!(
+        crate::services::family::test_support::eventually(|| family.world.library.targeted() == [3]).await,
+        "personal replacement must trigger personal library scan"
+    );
+    assert_eq!(
+        family.world.library.full_scans(),
+        0,
+        "personal replacement must not trigger shared full library scan"
     );
 }

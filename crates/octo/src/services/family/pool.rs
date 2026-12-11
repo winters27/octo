@@ -553,6 +553,12 @@ pub trait FamilyPlacement: Send + Sync {
     ) -> PoolMoveOutcome<String> {
         PoolMoveOutcome::Done(self.settle(path, members, wants_shared, outside_key).await)
     }
+
+    async fn trigger_library_scan_of(&self, _library_id: i64) {}
+
+    fn is_member_root_path(&self, _path: &str) -> bool {
+        false
+    }
 }
 
 /// What favoriting a download on arrival asks of the family pool: a member who cannot see the
@@ -4818,6 +4824,20 @@ impl FamilyPlacement for FamilyPool {
         outside_key: Option<&str>,
     ) -> PoolMoveOutcome<String> {
         FamilyPool::settle_unlocked(self, unlocked, cancel, path, members, wants_shared, outside_key).await
+    }
+
+    async fn trigger_library_scan_of(&self, library_id: i64) {
+        FamilyPool::trigger_library_scan_of(self, library_id).await;
+    }
+
+    fn is_member_root_path(&self, path: &str) -> bool {
+        if !self.active() {
+            return false;
+        }
+        let full = crate::services::library::navidrome_song_path_resolver::get_full_path(path);
+        self.member_roots()
+            .iter()
+            .any(|root| crate::services::library::navidrome_song_path_resolver::is_inside(&full, root))
     }
 }
 

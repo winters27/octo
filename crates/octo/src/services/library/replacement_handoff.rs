@@ -25,8 +25,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::bad_copy_registry::{BadCopyRegistry, BadCopyScope, FingerprintRule};
+use super::library_edit_service::EditScope;
 use super::library_tag_edits;
-use crate::services::gate::library_read::open_tags;
+use crate::services::gate::library_read::{open_tags, while_child_reads, with_file_lock};
 use crate::services::gate::{Exit, GatedFsError, LockOnly, LocksRef, PassSet, gated_fs};
 use crate::services::own_library::ingest::{Ingest, Pending};
 use crate::services::own_library::seam_types::FsStat;
@@ -72,6 +73,15 @@ impl FixIssue {
         }
     }
 
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "instrumental" => Some(Self::Instrumental),
+            "wrongversion" => Some(Self::WrongVersion),
+            "qualityglitch" => Some(Self::QualityGlitch),
+            _ => None,
+        }
+    }
+
     pub const fn library_action(self) -> LibraryAction {
         match self {
             Self::Instrumental | Self::WrongVersion => LibraryAction::WrongVersion,
@@ -96,6 +106,27 @@ impl FixIssue {
                 )
             )
         )
+    }
+}
+
+impl WrongVersionKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::LiveOrAcoustic => "liveOrAcoustic",
+            Self::RemixOrSpeed => "remixOrSpeed",
+            Self::DifferentSong => "differentSong",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "clean" => Some(Self::Clean),
+            "liveoracoustic" => Some(Self::LiveOrAcoustic),
+            "remixorspeed" => Some(Self::RemixOrSpeed),
+            "differentsong" => Some(Self::DifferentSong),
+            _ => None,
+        }
     }
 }
 
@@ -139,6 +170,7 @@ impl FixSpec {
 pub struct ActiveCandidateContext {
     pub song_id: String,
     pub fix_spec: Option<Arc<FixSpec>>,
+    pub is_better_quality: bool,
     pub any_quality: bool,
     pub original_path: Option<String>,
     pub original_title: String,
@@ -154,6 +186,7 @@ impl ActiveCandidateContext {
     pub fn new(
         song_id: impl Into<String>,
         fix_spec: Option<Arc<FixSpec>>,
+        is_better_quality: bool,
         any_quality: bool,
         original_path: Option<String>,
         original_title: impl Into<String>,
@@ -165,6 +198,7 @@ impl ActiveCandidateContext {
         Self {
             song_id: song_id.into(),
             fix_spec,
+            is_better_quality,
             any_quality,
             original_path,
             original_title: original_title.into(),
@@ -271,7 +305,7 @@ impl CandidateCheckDeps {
         if let Some(cb) = &self.vocal_override {
             return cb(path.to_path_buf(), duration_s, lrc_text.map(str::to_string)).await;
         }
-        self.vocal_detector.analyze(path, duration_s, lrc_text).await
+        while_child_reads(path, self.vocal_detector.analyze(path, duration_s, lrc_text)).await
     }
 
     pub async fn check_integrity(
@@ -282,15 +316,14 @@ impl CandidateCheckDeps {
         if let Some(cb) = &self.integrity_override {
             return cb(path.to_path_buf(), expected_duration_s).await;
         }
-        self.audio_integrity.check(path, expected_duration_s).await
+        while_child_reads(path, self.audio_integrity.check(path, expected_duration_s)).await
     }
 
-    pub async fn raw_fingerprint(&self, path: &Path) -> Option<Vec<u32>> {
+    pub async fn raw_print(&self, path: &Path) -> Option<Vec<u32>> {
         if let Some(cb) = &self.raw_print_override {
             return cb(path.to_path_buf()).await;
         }
-        self.fingerprinter
-            .raw_fingerprint(path, 120, 20)
+        while_child_reads(path, self.fingerprinter.raw_fingerprint(path, 120, 20))
             .await
             .map(|raw| raw.items)
     }
@@ -299,7 +332,7 @@ impl CandidateCheckDeps {
         if let Some(cb) = &self.compressed_print_override {
             return cb(path.to_path_buf()).await;
         }
-        let result = self.fingerprinter.fingerprint(path, 120, 20).await;
+        let result = while_child_reads(path, self.fingerprinter.fingerprint(path, 120, 20)).await;
         (result.outcome == FingerprintOutcome::Ok)
             .then_some(result.fingerprint)
             .flatten()
@@ -312,6 +345,7 @@ pub struct CandidateRejection {
     pub sha256: String,
     pub fingerprint_rule: FingerprintRule,
     pub issue: String,
+    pub record_bad_copy: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -332,17 +366,19 @@ pub fn is_explicit_instrumental_song(title: &str, album: &str) -> bool {
 }
 
 pub fn sha256_file_blocking(path: &Path) -> io::Result<String> {
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buf)?;
-        if read == 0 {
-            break;
+    with_file_lock(path, || {
+        let mut file = std::fs::File::open(path)?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let read = file.read(&mut buf)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buf[..read]);
         }
-        hasher.update(&buf[..read]);
-    }
-    Ok(hex::encode(hasher.finalize()))
+        Ok(hex::encode(hasher.finalize()))
+    })
 }
 
 pub async fn sha256_file(path: &Path) -> io::Result<String> {
@@ -402,6 +438,7 @@ pub async fn evaluate_fix_candidate(
             sha256,
             fingerprint_rule: FingerprintRule::HashOnly,
             issue: issue_name,
+            record_bad_copy: true,
         });
     }
 
@@ -413,7 +450,7 @@ pub async fn evaluate_fix_candidate(
         if let Some(cp) = compressed_opt.as_deref() {
             compressed_print::decompress(cp)
         } else {
-            let raw = deps.raw_fingerprint(candidate_path).await;
+            let raw = deps.raw_print(candidate_path).await;
             if compressed_opt.is_none() {
                 compressed_opt = deps.compressed_fingerprint(candidate_path).await;
             }
@@ -442,6 +479,7 @@ pub async fn evaluate_fix_candidate(
             sha256,
             fingerprint_rule: rejection_rule,
             issue: issue_name,
+            record_bad_copy: true,
         });
     }
 
@@ -459,6 +497,7 @@ pub async fn evaluate_fix_candidate(
                         sha256,
                         fingerprint_rule: FingerprintRule::HashOnly,
                         issue: issue_name,
+                        record_bad_copy: true,
                     });
                 }
             }
@@ -471,15 +510,27 @@ pub async fn evaluate_fix_candidate(
             let verdict = deps
                 .analyze_vocals(candidate_path, duration_s, spec.lrc_text.as_deref())
                 .await;
-            if let Some(profile) = verdict.profile()
-                && !verify_vocals(spec.old_vocal_profile.as_ref(), profile)
-            {
-                return CandidateCheckOutcome::Reject(CandidateRejection {
-                    reason: "This copy does not have vocals.".to_string(),
-                    sha256,
-                    fingerprint_rule: FingerprintRule::HashOnly,
-                    issue: issue_name,
-                });
+            match verdict {
+                VocalVerdict::Present(ref profile) | VocalVerdict::Absent(ref profile) => {
+                    if !verify_vocals(spec.old_vocal_profile.as_ref(), profile) {
+                        return CandidateCheckOutcome::Reject(CandidateRejection {
+                            reason: "This copy does not have vocals.".to_string(),
+                            sha256,
+                            fingerprint_rule: FingerprintRule::HashOnly,
+                            issue: issue_name,
+                            record_bad_copy: true,
+                        });
+                    }
+                }
+                VocalVerdict::Inconclusive(reason) => {
+                    return CandidateCheckOutcome::Reject(CandidateRejection {
+                        reason: format!("Could not verify vocals in this copy ({reason})."),
+                        sha256,
+                        fingerprint_rule: FingerprintRule::HashOnly,
+                        issue: issue_name,
+                        record_bad_copy: false,
+                    });
+                }
             }
         }
         FixIssue::WrongVersion => match spec.mismatch {
@@ -503,6 +554,7 @@ pub async fn evaluate_fix_candidate(
                         sha256,
                         fingerprint_rule: FingerprintRule::HashOnly,
                         issue: issue_name,
+                        record_bad_copy: true,
                     });
                 }
             }
@@ -528,6 +580,7 @@ pub async fn evaluate_fix_candidate(
                             sha256,
                             fingerprint_rule: rejection_rule,
                             issue: issue_name,
+                            record_bad_copy: true,
                         });
                     }
                 }
@@ -559,6 +612,7 @@ pub async fn evaluate_fix_candidate(
                             sha256,
                             fingerprint_rule: rejection_rule,
                             issue: issue_name,
+                            record_bad_copy: true,
                         });
                     }
                 }
@@ -577,6 +631,7 @@ pub async fn evaluate_fix_candidate(
                             sha256,
                             fingerprint_rule: rejection_rule,
                             issue: issue_name,
+                            record_bad_copy: true,
                         });
                     }
                 }
@@ -594,6 +649,7 @@ pub async fn evaluate_fix_candidate(
                             sha256,
                             fingerprint_rule: rejection_rule,
                             issue: issue_name,
+                            record_bad_copy: true,
                         });
                     }
                 }
@@ -611,6 +667,7 @@ pub async fn evaluate_fix_candidate(
                     sha256,
                     fingerprint_rule: FingerprintRule::HashOnly,
                     issue: issue_name,
+                    record_bad_copy: true,
                 });
             }
         }
@@ -668,6 +725,7 @@ pub async fn evaluate_better_quality_vocal_guard(
             sha256,
             fingerprint_rule: FingerprintRule::HashOnly,
             issue: "vocalDrop".to_string(),
+            record_bad_copy: true,
         });
     }
     CandidateCheckOutcome::Accept
@@ -716,6 +774,8 @@ pub struct ReplacementHandoff {
     /// action can record the swap before anything else that could fail runs.
     pub on_revealed: Option<OnRevealed>,
 
+    after_commit: Option<OnRevealed>,
+
     /// The replacement's own title and album, as the download tagged it, read just before the
     /// original's identity was written over them.
     arrived: Mutex<Option<ArrivedTags>>,
@@ -723,6 +783,7 @@ pub struct ReplacementHandoff {
     before_stat: Mutex<Option<FsStat>>,
     own_library: Option<Arc<OwnLibraryService>>,
     fix_spec: Option<Arc<FixSpec>>,
+    edit_scope: Option<EditScope>,
     admitted: AtomicBool,
     pending_replace: Mutex<Option<PendingIngestReplace>>,
 }
@@ -751,10 +812,12 @@ impl ReplacementHandoff {
             revealed_path: Mutex::new(None),
             quarantine_path: Mutex::new(None),
             on_revealed,
+            after_commit: None,
             arrived: Mutex::new(None),
             before_stat: Mutex::new(None),
             own_library: None,
             fix_spec: None,
+            edit_scope: None,
             admitted: AtomicBool::new(false),
             pending_replace: Mutex::new(None),
         }
@@ -773,6 +836,35 @@ impl ReplacementHandoff {
     pub fn with_fix_spec(mut self, fix_spec: Arc<FixSpec>) -> Self {
         self.fix_spec = Some(fix_spec);
         self
+    }
+
+    pub fn with_after_commit(mut self, callback: OnRevealed) -> Self {
+        self.after_commit = Some(callback);
+        self
+    }
+
+    pub fn with_edit_scope(mut self, edit_scope: EditScope) -> Self {
+        self.edit_scope = Some(edit_scope);
+        self
+    }
+
+    pub fn after_commit(&self) -> Option<&OnRevealed> {
+        self.after_commit.as_ref()
+    }
+
+    pub fn edit_scope(&self) -> Option<&EditScope> {
+        self.edit_scope.as_ref()
+    }
+
+    pub fn is_personal(&self) -> bool {
+        matches!(self.edit_scope, Some(EditScope::PersonalOnly { .. }))
+    }
+
+    pub fn personal_library_id(&self) -> Option<i64> {
+        match &self.edit_scope {
+            Some(EditScope::PersonalOnly { library_id, .. }) => Some(*library_id),
+            _ => None,
+        }
     }
 
     pub fn own_library(&self) -> Option<&Arc<OwnLibraryService>> {
@@ -951,7 +1043,7 @@ impl ReplacementHandoff {
         .await
     }
 
-    fn candidate_target_path(&self, extension: &str) -> String {
+    pub fn candidate_target_path(&self, extension: &str) -> String {
         let original = Path::new(&self.original_path);
         let directory = original
             .parent()

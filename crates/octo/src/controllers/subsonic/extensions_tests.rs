@@ -2025,3 +2025,57 @@ async fn get_upgrades_tells_the_person_a_hidden_askers_allowlist_skip_as_their_o
         "You are not on the allowlist."
     );
 }
+
+#[tokio::test]
+async fn stations_stays_last_with_song_fix() {
+    use octo_subsonic::subsonic_response_builder::{SONG_FIX_EXTENSION, STATIONS_EXTENSION};
+
+    let t = AcquisitionApp::new(|_| {}).await;
+
+    let base_json = t
+        .state
+        .subsonic_response_builder
+        .merge_open_subsonic_extensions_with(
+            "json", None, None, true, true, true, true, true, true, false, false,
+        );
+    let with_fix_json = super::extensions::with_song_fix_extension(base_json, "json");
+    let parsed_json: Value = serde_json::from_str(&with_fix_json.text()).expect("valid json");
+    let json_exts = extensions_of(&parsed_json["subsonic-response"]);
+    assert_eq!(extension(&json_exts, SONG_FIX_EXTENSION), Some(&vec![1]));
+    assert_eq!(
+        json_exts.last().map(|(name, _)| name.as_str()),
+        Some(STATIONS_EXTENSION)
+    );
+
+    let base_xml = t
+        .state
+        .subsonic_response_builder
+        .merge_open_subsonic_extensions_with(
+            "xml", None, None, true, true, true, true, true, true, false, false,
+        );
+    let with_fix_xml = super::extensions::with_song_fix_extension(base_xml, "xml");
+    let xml_exts = xml_extensions(&with_fix_xml.text());
+    let xml_names: Vec<&str> = xml_exts
+        .iter()
+        .filter_map(|e| e.attribute("name"))
+        .collect();
+    assert!(xml_names.contains(&SONG_FIX_EXTENSION));
+    assert_eq!(xml_names.last().copied(), Some(STATIONS_EXTENSION));
+
+    let http_json = get(
+        &t.app,
+        "/rest/getOpenSubsonicExtensions.view?f=json&v=1.16.1&c=octo-android",
+    )
+    .await;
+    let live_exts = extensions_of(&http_json.envelope());
+    assert_eq!(extension(&live_exts, SONG_FIX_EXTENSION), Some(&vec![1]));
+
+    let http_xml = get(&t.app, "/rest/getOpenSubsonicExtensions?v=1.16.1&c=test").await;
+    let live_xml = xml_extensions(&http_xml.text());
+    let song_fix_xml: Vec<_> = live_xml
+        .iter()
+        .filter(|e| e.attribute("name") == Some(SONG_FIX_EXTENSION))
+        .collect();
+    assert_eq!(song_fix_xml.len(), 1);
+    assert_eq!(first_version(song_fix_xml[0]).as_deref(), Some("1"));
+}

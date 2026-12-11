@@ -120,13 +120,19 @@ impl IDownloadService for PlacingDownloads {
         _: &CancellationToken,
         _: Option<Vec<String>>,
         _: bool,
-        _: Option<Arc<ReplacementHandoff>>,
+        replacement: Option<Arc<ReplacementHandoff>>,
         place: AcquisitionPlace,
     ) -> anyhow::Result<String> {
         let members = place.pool_members.clone().unwrap_or_default();
         self.places.lock().push(Some(place));
         let mut release = self.release.clone();
         let _ = release.wait_for(|released| *released).await;
+        if let Some(handoff) = replacement {
+            let path = handoff.original_path.clone();
+            write_file(&path, 10);
+            handoff.set_revealed_path(&path);
+            return Ok(path);
+        }
         let path = format!("{}/Artist/Album/{external_id}.flac", self.pool_root);
         write_file(&path, 10);
         if let Some(tracked) = &self.tracked {
@@ -895,6 +901,71 @@ async fn a_file_the_pool_moved_is_told_once_and_a_scan_is_asked_for_it_once() {
     assert!(
         at_link <= 1,
         "nothing keeps looking for the link that is gone: {at_link} looks"
+    );
+    rig.stopping.cancel();
+}
+
+#[tokio::test]
+async fn personal_replacement_skips_worker_family_settle_and_never_writes_pool_store() {
+    use octo_media::tags::KeptIdentity;
+
+    use crate::services::library::EditScope;
+
+    let rig = rig();
+    let alex_root = format!("{}/alex", rig.world.members());
+    let personal_file = format!("{alex_root}/Artist/Album/01 - Song.flac");
+    let handoff = Arc::new(
+        ReplacementHandoff::new(
+            personal_file.clone(),
+            KeptIdentity {
+                title: "Song".into(),
+                album: Some("Album".into()),
+                album_artist: vec!["Artist".into()],
+                album_artists: vec!["Artist".into()],
+                album_version: None,
+                release_date: None,
+                album_id: None,
+                release_track_id: None,
+                track: 1,
+                track_count: 1,
+                disc: 1,
+                disc_count: 1,
+                compilation: false,
+            },
+            Arc::new(|_| Box::pin(async { None })),
+            None,
+        )
+        .with_edit_scope(EditScope::PersonalOnly {
+            user: "alex".into(),
+            library_id: 3,
+            root: alex_root,
+        }),
+    );
+
+    let done = rig.queue.enqueue_for(
+        &AcquisitionTarget::Member("alex".into()),
+        false,
+        "test",
+        "99",
+        true,
+        false,
+        true,
+        None,
+        false,
+        Some("alex"),
+        false,
+        Some(handoff),
+    );
+    rig.release.send(true).expect("released");
+    let landed = done
+        .wait_unlocked(crate::services::gate::test_kit::leaked_unlocked())
+        .await
+        .expect("personal replacement finished");
+
+    assert_eq!(landed, personal_file);
+    assert!(
+        rig.world.pool.store().list().is_empty(),
+        "acquisition worker must skip family.settle_unlocked for replacements"
     );
     rig.stopping.cancel();
 }

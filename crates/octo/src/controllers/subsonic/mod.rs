@@ -35,6 +35,7 @@ pub mod lyrics;
 pub mod manage;
 pub mod media;
 pub mod media_convert;
+pub mod song_fix;
 pub mod stars;
 pub mod wanted;
 
@@ -91,6 +92,9 @@ mod scrobble_tests;
 mod search_album_ownership_tests;
 #[cfg(test)]
 mod search_race_tests;
+#[cfg(test)]
+#[path = "song_fix_tests.rs"]
+mod song_fix_controller;
 #[cfg(test)]
 mod stream_length_tests;
 #[cfg(test)]
@@ -196,6 +200,7 @@ pub fn routes() -> RouteSet {
         .merge(folders::routes())
         .merge(attention::routes())
         .merge(stream_versions::routes())
+        .merge(song_fix::routes())
         .merge(wanted::routes())
         .merge(shares::routes())
         .merge(manage::routes())

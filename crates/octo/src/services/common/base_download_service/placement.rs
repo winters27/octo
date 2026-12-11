@@ -41,7 +41,8 @@ use crate::services::gate::locks::{LocksRef, Unlocked};
 use crate::services::gate::outer_loop::{Exit, LoopOutcome};
 use crate::services::gate::tag_commit::StagedCommitter;
 use crate::services::i_download_service::HeldEnd;
-use crate::services::library::navidrome_song_path_resolver::get_full_path;
+use crate::services::library::library_edit_service::{EditScope, check_canonical_personal_scope};
+use crate::services::library::navidrome_song_path_resolver::{get_full_path, is_inside};
 use crate::services::library::replacement_handoff::{ArrivedTags, PendingIngestReplace};
 use crate::services::library::tidy::layout_pass::tag_values;
 use crate::services::library::{ReplacementHandoff, ReplacementRejectedException};
@@ -1867,26 +1868,96 @@ impl BaseDownloadService {
                         };
                         (target, made)
                     }
-                    None => {
-                        let root = self.download_path();
-                        let values = Self::layout_values(song, requested, self.name_from_match());
-                        let filed = self
-                            .file_settled(&self.layout_of(requested), &root, values, extension)
-                            .map_err(|e| Exit::Judge(anyhow::Error::from(e)))?;
-                        let made =
-                            make_folders_with_pass(passes, &self.gate_parts.gate, &root, &filed.settled)?;
-                        let target = if filed.settled.taken.is_some() {
-                            let child = passes.for_child();
-                            let probe = filed.settled.path.clone();
-                            gated_fs::run_blocking(move || resolve_unique_path_with_pass(&child, &probe))
+                    None => match handoff.edit_scope() {
+                        Some(EditScope::PersonalOnly { root, .. }) => {
+                            let candidate = handoff.candidate_target_path(extension);
+                            if !candidate.is_empty() && is_inside(&get_full_path(&candidate), root) {
+                                let child = passes.for_child();
+                                let probe = candidate.clone();
+                                let target = gated_fs::run_blocking(move || {
+                                    resolve_unique_path_with_pass(&child, &probe)
+                                })
+                                .await
+                                .map_err(Exit::from)?;
+                                let made = if let Some(dir) =
+                                    get_directory_name(&target).filter(|d| !d.is_empty())
+                                {
+                                    let child = passes.for_child();
+                                    let dir = dir.to_string();
+                                    gated_fs::run_blocking(move || gated_fs::create_dir_all(&child, &dir))
+                                        .await?
+                                } else {
+                                    Vec::new()
+                                };
+                                (target, made)
+                            } else {
+                                let values = Self::layout_values(song, requested, self.name_from_match());
+                                let filed = self
+                                    .file_settled(&self.layout_of(requested), root, values, extension)
+                                    .map_err(|e| Exit::Judge(anyhow::Error::from(e)))?;
+                                let made = make_folders_with_pass(
+                                    passes,
+                                    &self.gate_parts.gate,
+                                    root,
+                                    &filed.settled,
+                                )?;
+                                let target = if filed.settled.taken.is_some() {
+                                    let child = passes.for_child();
+                                    let probe = filed.settled.path.clone();
+                                    gated_fs::run_blocking(move || {
+                                        resolve_unique_path_with_pass(&child, &probe)
+                                    })
+                                    .await
+                                    .map_err(Exit::from)?
+                                } else {
+                                    filed.settled.path
+                                };
+                                (target, made)
+                            }
+                        }
+                        _ => {
+                            let root = self.download_path();
+                            let values = Self::layout_values(song, requested, self.name_from_match());
+                            let filed = self
+                                .file_settled(&self.layout_of(requested), &root, values, extension)
+                                .map_err(|e| Exit::Judge(anyhow::Error::from(e)))?;
+                            let made =
+                                make_folders_with_pass(passes, &self.gate_parts.gate, &root, &filed.settled)?;
+                            let target = if filed.settled.taken.is_some() {
+                                let child = passes.for_child();
+                                let probe = filed.settled.path.clone();
+                                gated_fs::run_blocking(move || {
+                                    resolve_unique_path_with_pass(&child, &probe)
+                                })
                                 .await
                                 .map_err(Exit::from)?
-                        } else {
-                            filed.settled.path
-                        };
-                        (target, made)
-                    }
+                            } else {
+                                filed.settled.path
+                            };
+                            (target, made)
+                        }
+                    },
                 };
+                if let Some(EditScope::PersonalOnly { user, root, .. }) = handoff.edit_scope() {
+                    let full = get_full_path(&target);
+                    if !is_inside(&full, root) {
+                        remove_made_or_queue(&self.gate_parts.gate, &made);
+                        return Err(Exit::Judge(anyhow::anyhow!(
+                            "Personal replacement target escaped member library root"
+                        )));
+                    }
+                    let user_owned = user.clone();
+                    let root_owned = root.clone();
+                    let contained = tokio::task::spawn_blocking(move || {
+                        check_canonical_personal_scope(&full, &user_owned, &root_owned, None)
+                    })
+                    .await
+                    .map_err(|err| Exit::Judge(anyhow::Error::from(err)))?;
+                    if let Err(msg) = contained {
+                        remove_made_or_queue(&self.gate_parts.gate, &made);
+                        return Err(Exit::Judge(anyhow::anyhow!("{msg}")));
+                    }
+                }
                 if let Some(own_library) = handoff.own_library() {
                     prepare_pending_replace(own_library, &handoff.original_path, &target, pending_slot).await;
                 }
@@ -1922,15 +1993,35 @@ impl BaseDownloadService {
                 )
                 .await;
             }
+            if let Some(after_commit) = handoff.after_commit() {
+                let target_owned = target.clone();
+                let cb = Arc::clone(after_commit);
+                let _ = tokio::task::spawn_blocking(move || cb(&target_owned)).await;
+            }
             info!("Placed the replacement where the original was: {target}");
             let in_pool = self
                 .services
                 .family
                 .as_ref()
                 .is_some_and(|family| family.is_pool_path(&target));
+            let in_member_root = self
+                .services
+                .family
+                .as_ref()
+                .is_some_and(|family| family.is_member_root_path(&target));
             if !in_pool {
-                let values = Self::layout_values(song, requested, self.name_from_match());
-                self.note_placed(&values, &target, PlacedScope::Shared, None);
+                match handoff.edit_scope() {
+                    Some(EditScope::PersonalOnly { user, .. }) => {
+                        let values = Self::layout_values(song, requested, self.name_from_match());
+                        let members = [user.clone()];
+                        self.note_placed(&values, &target, PlacedScope::of(Some(&members)), None);
+                    }
+                    _ if !in_member_root => {
+                        let values = Self::layout_values(song, requested, self.name_from_match());
+                        self.note_placed(&values, &target, PlacedScope::Shared, None);
+                    }
+                    _ => {}
+                }
             }
             let album_dir = self.album_folder_of(song, requested, &target);
             Ok(Placement::new(target, false).in_album_folder(album_dir))
@@ -1968,11 +2059,11 @@ impl BaseDownloadService {
         staged: &str,
         handoff: &ReplacementHandoff,
     ) -> anyhow::Result<Placement> {
-        let targets = if self
-            .services
-            .family
-            .as_ref()
-            .is_some_and(|family| family.is_pool_path(&handoff.original_path))
+        let targets = if self.services.family.as_ref().is_some_and(|family| {
+            family.is_pool_path(&handoff.original_path)
+                || (family.pool_root().is_some() && handoff.is_personal())
+        }) || (handoff.is_personal()
+            && self.gate_parts.gate.root_of(&handoff.original_path) == Some(Target::Pool))
         {
             TargetSet::both()
         } else {
@@ -4483,6 +4574,181 @@ mod own_library_replace_tests {
         abandon_pending_replace(&mut pending).await;
         assert!(pending.is_none());
         assert_eq!(pending_move_count(&kit).await, 0);
+        kit.stop().await;
+    }
+
+    #[tokio::test]
+    async fn personal_cross_extension_collision_stays_in_member_root_and_updates_secondary_ingest() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use octo_core::settings::AppSettings;
+        use octo_media::tags::KeptIdentity;
+
+        use crate::services::common::base_download_service::DownloadServices;
+        use crate::services::common::recent_placements::RecentPlacements;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let shared_root = dir.path().join("music");
+        let member_root = dir.path().join("members").join("alex");
+        let old_rel = "Artist/Album/01 Song.mp3";
+        let old_abs = member_root.join("Artist").join("Album").join("01 Song.mp3");
+        let collide_abs = member_root.join("Artist").join("Album").join("01 Song.flac");
+        std::fs::create_dir_all(&shared_root).expect("shared root");
+        std::fs::create_dir_all(old_abs.parent().unwrap()).expect("member album dir");
+        std::fs::write(&old_abs, song("Song", "Album", "Artist", 1)).expect("write mp3");
+        std::fs::write(&collide_abs, song("Other Song", "Album", "Artist", 2)).expect("write colliding flac");
+
+        let kit = ServiceKit::start(Setup {
+            music_root: Some(shared_root.clone()),
+            use_disk_fs: true,
+            ..Setup::default()
+        })
+        .await;
+        kit.apply().await;
+        kit.wholes(1).await;
+
+        let member_root_str = member_root.to_string_lossy().into_owned();
+        let member_root_bytes = member_root_str.as_bytes().to_vec();
+        kit.store()
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO library (lib, navidrome_library_id, navidrome_prefix, name, root, created_utc)
+                     VALUES (2, 2, x'', 'alex', ?1, 0)",
+                    rusqlite::params![member_root_bytes],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("insert secondary library");
+        kit.service.sync_secondary_libraries().await;
+
+        let (sec_ingest, old_lib_path) = kit
+            .service
+            .ingest_for_path(&old_abs)
+            .expect("secondary ingest for original");
+        sec_ingest.ingest(&old_lib_path).await.expect("ingest mp3");
+        let (_, collide_lib_path) = kit
+            .service
+            .ingest_for_path(&collide_abs)
+            .expect("secondary ingest for colliding flac");
+        sec_ingest
+            .ingest(&collide_lib_path)
+            .await
+            .expect("ingest colliding flac");
+
+        let before_ids = kit.ids().await;
+        let original_id = before_ids
+            .iter()
+            .find_map(|(id, path)| (path.as_deref() == Some(old_rel)).then(|| id.clone()))
+            .expect("original id in secondary root");
+        let collide_id = before_ids
+            .iter()
+            .find_map(|(id, path)| {
+                (path.as_deref() == Some("Artist/Album/01 Song.flac")).then(|| id.clone())
+            })
+            .expect("colliding id in secondary root");
+
+        let placements = Arc::new(RecentPlacements::new(None));
+        let mut settings = AppSettings::default();
+        settings.family.members_path = dir.path().join("members").to_string_lossy().into_owned();
+        let harness = super::super::test_support::build(
+            &shared_root,
+            settings,
+            None,
+            None,
+            DownloadServices {
+                recent_placements: Some(Arc::clone(&placements)),
+                ..Default::default()
+            },
+        );
+
+        let staged = shared_root
+            .join(INCOMING_FOLDER_NAME)
+            .join("staged-replacement.flac");
+        std::fs::create_dir_all(staged.parent().unwrap()).expect("incoming dir");
+        std::fs::write(&staged, song("Song", "Album", "Artist", 1)).expect("write staged");
+        std::fs::remove_file(&old_abs).expect("simulate quarantined original");
+
+        let after_commit_called = Arc::new(AtomicBool::new(false));
+        let after_commit_flag = Arc::clone(&after_commit_called);
+        let handoff = ReplacementHandoff::new(
+            old_abs.to_string_lossy(),
+            KeptIdentity {
+                title: "Song".into(),
+                album: Some("Album".into()),
+                album_artist: vec!["Artist".into()],
+                album_artists: vec!["Artist".into()],
+                album_version: None,
+                release_date: None,
+                album_id: None,
+                release_track_id: None,
+                track: 1,
+                track_count: 1,
+                disc: 1,
+                disc_count: 1,
+                compilation: false,
+            },
+            Arc::new(|_| Box::pin(async { None })),
+            None,
+        )
+        .with_own_library(Arc::clone(&kit.service))
+        .with_edit_scope(EditScope::PersonalOnly {
+            user: "alex".into(),
+            library_id: 2,
+            root: member_root_str.clone(),
+        })
+        .with_after_commit(Arc::new(move |_| {
+            after_commit_flag.store(true, Ordering::SeqCst);
+        }));
+        handoff.mark_admitted();
+
+        let domain_song = Song {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            track: Some(1),
+            ..Default::default()
+        };
+        let requested = RequestedIdentity::new("Artist", "Song", "Album", Some(1));
+        let placed = harness
+            .service
+            .reveal_replacement(
+                &domain_song,
+                &requested,
+                &staged.to_string_lossy(),
+                &handoff,
+            )
+            .await
+            .expect("personal collision reveal succeeds inside member root");
+
+        let expected_abs = member_root.join("Artist").join("Album").join("01 Song (1).flac");
+        assert_eq!(placed.path, expected_abs.to_string_lossy());
+        assert!(expected_abs.is_file());
+        assert!(collide_abs.is_file());
+        assert!(!is_inside(&get_full_path(&placed.path), &shared_root.to_string_lossy()));
+        assert!(is_inside(&get_full_path(&placed.path), &member_root_str));
+        assert!(after_commit_called.load(Ordering::SeqCst));
+        assert_eq!(pending_move_count(&kit).await, 0);
+
+        let after_ids = kit.ids().await;
+        assert!(
+            after_ids.contains(&(original_id, Some("Artist/Album/01 Song (1).flac".to_string()))),
+            "song id preserved in secondary root: {after_ids:?}"
+        );
+        assert!(
+            after_ids.contains(&(collide_id, Some("Artist/Album/01 Song.flac".to_string()))),
+            "colliding song untouched in secondary root: {after_ids:?}"
+        );
+
+        assert!(
+            placements
+                .of(&PlacedScope::Shared, "album", "artist")
+                .is_empty(),
+            "personal replacement must never record PlacedScope::Shared"
+        );
+        let member_placed = placements.of(&PlacedScope::Members(vec!["alex".into()]), "album", "artist");
+        assert_eq!(member_placed.len(), 1);
+        assert_eq!(member_placed[0].path, placed.path);
         kit.stop().await;
     }
 }

@@ -414,7 +414,7 @@ impl AcquisitionWorker {
         // want moves there, and a member who cannot see the shared library a file landed in
         // gets a pool copy of it.
         let attempt = match (attempt, &self.family) {
-            (Ok(path), Some(family)) => {
+            (Ok(path), Some(family)) if request.replacement.is_none() => {
                 let members = request.pool_members();
                 if members.is_empty() && !request.wants_shared() {
                     Ok(path)

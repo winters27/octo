@@ -4371,11 +4371,14 @@ impl LibraryActionExecutor {
             (None, Some(EditScope::PersonalOnly { user, .. })) => BadCopyScope::personal(user),
             (None, _) => BadCopyScope::Shared,
         };
+        let is_better_quality =
+            request.action == LibraryAction::BetterQuality && !request.picked && request.picked_id.is_none();
         let _fix_pin = self.fix_specs_store().pin(
             external_id.clone(),
             ActiveCandidateContext::new(
                 original.navidrome_id.clone(),
                 request.fix_spec.clone(),
+                is_better_quality,
                 request.anyway.is_some(),
                 Some(original.absolute_path.clone()),
                 original.title.clone(),
@@ -4433,6 +4436,7 @@ impl LibraryActionExecutor {
             any_quality: request.anyway.is_some(),
             forgotten: Mutex::new(Vec::new()),
             picked: request.picked,
+            has_picked_id: request.picked_id.is_some(),
             known: KnownSwap::default(),
             fix_spec: request.fix_spec.clone(),
             edit_scope: request.edit_scope.clone(),
@@ -4868,7 +4872,9 @@ impl LibraryActionExecutor {
         }
         let quarantined = quarantine_path();
         if handoff.is_none() {
-            self.ids.record_library_change(&original.navidrome_id);
+            let ids = Arc::clone(&self.ids);
+            let song_id = original.navidrome_id.clone();
+            let _ = tokio::task::spawn_blocking(move || ids.record_library_change(&song_id)).await;
         }
         self.settle_original_unlocked(unlocked, targets, driver, quarantined.as_deref(), &replacement)
             .await;
@@ -6157,6 +6163,7 @@ struct Admission {
     forgotten: Mutex<Vec<LocalSongMapping>>,
     /// A copy picked for a Wrong version: refused when it is the original's very master.
     picked: bool,
+    has_picked_id: bool,
     /// The known replacement recorded before the swap.
     known: KnownSwap,
     fix_spec: Option<Arc<FixSpec>>,
@@ -6191,15 +6198,24 @@ impl Admission {
         });
         let revealing = self.clone();
         let revealed: OnRevealed = Arc::new(move |path: &str| revealing.revealed(path));
+        let ids_for_change = Arc::clone(&self.executor.ids);
+        let song_id_for_change = self.original.navidrome_id.clone();
+        let after_commit: OnRevealed = Arc::new(move |_path: &str| {
+            ids_for_change.record_library_change(&song_id_for_change);
+        });
         let mut handoff = LibraryActionExecutor::handoff_for(&self.original, identity, admit, Some(revealed))
             .with_gated_admit(admit_gated)
             .with_gated_admit_locks(admit_locks)
-            .with_mark_revealing(mark_revealing);
+            .with_mark_revealing(mark_revealing)
+            .with_after_commit(after_commit);
         if let Some(own_library) = self.executor.own_library.get() {
             handoff = handoff.with_own_library(Arc::clone(own_library));
         }
         if let Some(spec) = &self.fix_spec {
             handoff = handoff.with_fix_spec(Arc::clone(spec));
+        }
+        if let Some(scope) = &self.edit_scope {
+            handoff = handoff.with_edit_scope(scope.clone());
         }
         handoff
     }
@@ -6259,7 +6275,11 @@ impl Admission {
             {
                 return Ok(Some(rejection.reason));
             }
-        } else if self.action == LibraryAction::BetterQuality && !self.any_quality {
+        } else if self.action == LibraryAction::BetterQuality
+            && !self.any_quality
+            && !self.picked
+            && !self.has_picked_id
+        {
             let duration_s = f64::from(self.original.duration_seconds.unwrap_or(0).max(0));
             if let CandidateCheckOutcome::Reject(rejection) = evaluate_better_quality_vocal_guard(
                 self.any_quality,
@@ -6477,7 +6497,6 @@ impl Admission {
     /// Recorded asynchronously the moment the replacement is in the original's place, never
     /// blocking the placement callback.
     fn revealed(&self, path: &str) {
-        self.executor.ids.record_library_change(&self.original.navidrome_id);
         self.executor.send_driver_event(
             &self.driver_inbox,
             self.worker_id,

@@ -173,9 +173,12 @@ pub struct RestorableCopy {
     pub song_id: String,
     pub trash_path: String,
     pub original_path: String,
+    pub revealed_path: Option<String>,
     pub fix_id: Option<String>,
     pub action: LibraryAction,
     pub at_utc: DateTime<Utc>,
+    pub was_summary: Option<String>,
+    pub now_summary: Option<String>,
 }
 
 pub(crate) fn check_canonical_personal_scope(
@@ -1252,47 +1255,111 @@ impl LibraryEditService {
             return None;
         }
         let gate = self.gate_parts().gate;
-        let target = gate.root_of(Path::new(&trash_path))?;
-        if matches!(gate.last_answer(target), LastAnswer::Wait { .. }) {
+        let trash_target = gate.root_of(Path::new(&trash_path))?;
+        if matches!(gate.last_answer(trash_target), LastAnswer::Wait { .. }) {
             return None;
         }
-        let mut probe_path = PathBuf::from(&trash_path);
+        let now_path = match &found {
+            Trashed::Row(entry) => entry
+                .revealed_path
+                .clone()
+                .filter(|p| !p.is_empty())
+                .or_else(|| entry.source_path.clone().filter(|p| !p.is_empty())),
+            Trashed::Note(note) => note
+                .revealed_path
+                .clone()
+                .filter(|p| !p.is_empty())
+                .or_else(|| (!note.original_path.is_empty()).then(|| note.original_path.clone())),
+        };
+        let now_target = now_path
+            .as_deref()
+            .and_then(|p| gate.root_of(Path::new(p)));
+        let now_same_target = now_target == Some(trash_target);
+        let mut probe_state = (
+            trash_path.clone(),
+            now_same_target.then(|| now_path.clone()).flatten(),
+        );
         let outcome = gate
             .outer_loop(
                 unlocked,
-                TargetSet::single(target),
+                TargetSet::single(trash_target),
                 &GateCancel::none(),
-                &mut probe_path,
-                |_locks, passes, path| {
+                &mut probe_state,
+                |_locks, passes, state| {
                     let child = passes.for_child();
-                    let path_owned = path.clone();
+                    let trash_owned = state.0.clone();
+                    let now_owned = state.1.clone();
                     Box::pin(async move {
-                        gated_fs::run_blocking(move || gated_fs::is_file(&child, &path_owned))
-                            .await
-                            .map_err(Exit::from)
+                        gated_fs::run_blocking(move || {
+                            if !gated_fs::is_file(&child, Path::new(&trash_owned))? {
+                                return Ok(None);
+                            }
+                            let was = AudioSummary::describe_with_pass(&child, Some(&trash_owned))?.0;
+                            let now = match now_owned.as_deref() {
+                                Some(path) => AudioSummary::describe_with_pass(&child, Some(path))?.0,
+                                None => None,
+                            };
+                            Ok(Some((was, now)))
+                        })
+                        .await
+                        .map_err(Exit::from)
                     })
                 },
             )
             .await;
-        if !matches!(outcome, LoopOutcome::Done(true)) {
+        let LoopOutcome::Done(Some((was_summary, mut now_summary))) = outcome else {
             return None;
+        };
+        if !now_same_target
+            && let Some(nt) = now_target
+            && !matches!(gate.last_answer(nt), LastAnswer::Wait { .. })
+            && let Some(mut now_owned) = now_path
+        {
+            let now_outcome = gate
+                .outer_loop(
+                    unlocked,
+                    TargetSet::single(nt),
+                    &GateCancel::none(),
+                    &mut now_owned,
+                    |_locks, passes, path| {
+                        let child = passes.for_child();
+                        let path_owned = path.clone();
+                        Box::pin(async move {
+                            gated_fs::run_blocking(move || {
+                                Ok(AudioSummary::describe_with_pass(&child, Some(&path_owned))?.0)
+                            })
+                            .await
+                            .map_err(Exit::from)
+                        })
+                    },
+                )
+                .await;
+            if let LoopOutcome::Done(desc) = now_outcome {
+                now_summary = desc;
+            }
         }
         match found {
             Trashed::Row(entry) => Some(RestorableCopy {
                 song_id: entry.navidrome_id,
                 trash_path,
                 original_path: entry.source_path.unwrap_or_default(),
+                revealed_path: entry.revealed_path,
                 fix_id: entry.fix_id,
                 action: entry.action,
                 at_utc: entry.at_utc,
+                was_summary,
+                now_summary,
             }),
             Trashed::Note(note) => Some(RestorableCopy {
                 song_id: note.navidrome_id,
                 trash_path,
                 original_path: note.original_path,
+                revealed_path: note.revealed_path,
                 fix_id: note.fix_id,
                 action: action_named(&note.action).unwrap_or(LibraryAction::BetterQuality),
                 at_utc: note.at_utc,
+                was_summary,
+                now_summary,
             }),
         }
     }
@@ -1556,15 +1623,19 @@ impl LibraryEditService {
                             );
                             this.actions.flush();
                         }
-                        if let Some(ids) = this.id_registry.get() {
-                            ids.record_library_change(found.navidrome_id());
-                        }
                         drop(share);
                         if let Some(own_library) = this.own_library.get()
                             && let Some((ingest, rel)) = own_library.ingest_for_path(Path::new(&put_back))
                             && let Err(err) = ingest.ingest(&rel).await
                         {
                             warn!("own library ingest on restore failed for {}: {err}", rel.display());
+                        }
+                        if let Some(ids) = this.id_registry.get().cloned() {
+                            let song_id = found.navidrome_id().to_string();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                ids.record_library_change(&song_id);
+                            })
+                            .await;
                         }
                         if let EditScope::PersonalOnly { library_id, .. } = scope
                             && let Some(pool) = this.pool.get()
@@ -2021,9 +2092,6 @@ impl LibraryEditService {
                             .or_else(|| this.actions.fix_id_for(&entry.key, entry.action_id.as_deref()))
                             .or_else(|| note_fix_id.clone());
                         this.undo_replacement_marks(entry, effective_fix_id.as_deref(), *has_row);
-                        if let Some(ids) = this.id_registry.get() {
-                            ids.record_library_change(&entry.navidrome_id);
-                        }
                         info!("{username} put back {restored} in place of {now}, which went to {newer}");
                         if renamed && let Some(own) = own {
                             if restored == *now {
@@ -2139,6 +2207,13 @@ impl LibraryEditService {
                                 Some(before_stat),
                                 pending_slot,
                             )
+                            .await;
+                        }
+                        if let Some(ids) = this.id_registry.get().cloned() {
+                            let song_id = entry.navidrome_id.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                ids.record_library_change(&song_id);
+                            })
                             .await;
                         }
                         if let EditScope::PersonalOnly { library_id, .. } = scope

@@ -45,6 +45,7 @@ pub mod quality_upgrade_worker;
 pub mod quarantine_sweep_worker;
 pub mod rejections;
 pub mod replacement_handoff;
+pub mod song_fix_service;
 pub mod stamp_written;
 mod state_dictionary;
 pub mod tidy;
@@ -120,8 +121,15 @@ pub use replacement_handoff::{
     PendingIngestReplace, ReplacementHandoff, ReplacementRejectedException, WrongVersionKind,
     active_fix_specs, is_explicit_instrumental_song,
 };
+pub use song_fix_service::{
+    FFMPEG_MISSING_VOCAL_DETAIL, ROLE_REASON_ADMIN_ONLY, ROLE_REASON_KID,
+    ROLE_REASON_LIBRARY_ACTIONS_OFF, ROLE_REASON_LISTENER_REQUEST, ROLE_REASON_NO_FIXES,
+    ROLE_REASON_NO_SOURCES, ROLE_REASON_NOT_ALLOWED, ROLE_REASON_SHARED_REQUEST,
+    ROLE_REASON_STREAM_BLOCKED, SongFixAction, SongFixCaller, SongFixError, SongFixParts,
+    SongFixService, StartFixRequest, reload_mode_for,
+};
 pub use upgrade_queue::{
-    AudioSummary, PersistedFixJob, UpgradeAsk, UpgradeJob, UpgradeQueue, UpgradeResult, UpgradeStates,
-    UpgradeWorker, UpgradeWorkerParts, UpgradeWorkerSeams,
+    AudioSummary, FixJobObserver, PersistedFixJob, UpgradeAsk, UpgradeJob, UpgradeQueue,
+    UpgradeResult, UpgradeStates, UpgradeWorker, UpgradeWorkerParts, UpgradeWorkerSeams,
 };
 pub use upgrade_sources::UpgradeSources;

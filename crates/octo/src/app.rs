@@ -111,6 +111,7 @@ use crate::services::library::album_rule::{
     DEFAULT_ALBUM_PID, LibraryRule, NavidromeRuleSettings, RuleSource, ServerInfoFn, classify,
 };
 use crate::services::library::artist_country::{self, ArtistCountryLookup, CountryLibrary};
+use crate::services::library::bad_copy_registry::{BAD_COPIES_FILENAME, BadCopyRegistry};
 use crate::services::library::edit_written::{EditWritten, LibraryWrittenSources};
 use crate::services::library::explicit_backfill::{
     ExplicitBackfill, ExplicitBackfillServices, ExplicitBackfillStore,
@@ -137,10 +138,11 @@ use crate::services::library::tidy::worker::ListSongs;
 use crate::services::library::tidy::{TidyJournal, TidyServices, TidyStore, TidyWorker};
 use crate::services::library::upgrade_queue::{KeptRechecks, UpgradeAsk};
 use crate::services::library::{
-    ActionDrivers, HeartOwnership, LibraryActionExecutor, LibraryActionExecutorParts, LibraryActionJournal,
+    ActionDrivers, CandidateCheckDeps, FixJobObserver, FixSpecStore, HeartOwnership,
+    LibraryActionExecutor, LibraryActionExecutorParts, LibraryActionJournal,
     LibraryActionPlaylistWorker, LibraryActionQuarantine, LibraryActionRatingWorker, LibraryOwnership,
     MissingRows, NavidromePlaylistApi, NavidromeSongPathResolver, NoticeQueue, OwnershipNavidrome,
-    RejectionStore, SongAnswers, UpgradeQueue, UpgradeSources,
+    RejectionStore, SongAnswers, SongFixParts, SongFixService, UpgradeQueue, UpgradeSources,
 };
 use crate::services::library::{AlbumOwnership, AlbumRuleReader, GeneratedPlaylistService, LibrarySnapshot};
 use crate::services::library::{ChartPlaylistService, LibraryMatchCache};
@@ -655,6 +657,8 @@ pub struct AppInner {
     /// `LibraryEditService`: the apps' Library health fixes, tags written in place, albums
     /// joined, covers added, and a removed song put back.
     pub library_edits: Arc<LibraryEditService>,
+    pub bad_copies: Arc<BadCopyRegistry>,
+    pub song_fix: Arc<SongFixService>,
     /// `LibraryHealthService`: Library health for the dashboard, the app's checks and fixes run
     /// on the server.
     pub library_health: Arc<LibraryHealthService>,
@@ -957,6 +961,9 @@ fn library_edits(
             edit_written: Some(stores.edit_written.clone()),
         },
     ));
+    edits.use_family_pool(Arc::clone(&navidrome.family_pool_service));
+    edits.use_bad_copy_registry(Arc::clone(&stores.bad_copies));
+    edits.use_id_registry(Arc::clone(&stores.external_id_registry));
     (rescan, edits)
 }
 
@@ -1035,6 +1042,7 @@ struct Tagging {
     tag_preview: Arc<TagPreview>,
     download_verification: Arc<DownloadVerificationService>,
     download_cover_resolver: Arc<DownloadCoverResolver>,
+    candidate_deps: Arc<CandidateCheckDeps>,
 }
 
 impl Tagging {
@@ -1070,6 +1078,10 @@ impl Tagging {
             Arc::clone(settings),
             Some(Arc::clone(&clients.itunes_cover_art)),
         ));
+        let candidate_deps = Arc::new(CandidateCheckDeps {
+            fingerprinter: Arc::clone(&audio_fingerprinter),
+            ..CandidateCheckDeps::new()
+        });
         Tagging {
             loudness_meter,
             audio_fingerprinter,
@@ -1078,6 +1090,7 @@ impl Tagging {
             tag_preview,
             download_verification,
             download_cover_resolver,
+            candidate_deps,
         }
     }
 }
@@ -1280,6 +1293,9 @@ impl Acquisition {
                 );
                 // A play's own pick registers as a flight a settle joins.
                 backend.use_pick_flights(stores.stream_size_warmer.flights());
+                backend.use_bad_copy_registry(Arc::clone(&stores.bad_copies));
+                backend.use_fix_specs(Arc::clone(&stores.fix_specs));
+                backend.use_candidate_deps(Arc::clone(&downloads.tagging.candidate_deps));
                 (
                     download_base.clone() as Arc<dyn IDownloadService>,
                     Some(backend),
@@ -2245,6 +2261,8 @@ struct Stores {
     directory_browser: Arc<DirectoryBrowser>,
     browse_sessions: Arc<BrowseSessionStore>,
     rejected_peers: Arc<RejectedPeerRegistry>,
+    bad_copies: Arc<BadCopyRegistry>,
+    fix_specs: Arc<FixSpecStore>,
     release_check: Arc<ReleaseCheck>,
     subsonic_response_builder: Arc<SubsonicResponseBuilder>,
     library_action_journal: Arc<LibraryActionJournal>,
@@ -2407,6 +2425,10 @@ impl Stores {
                 config_dir.join("browse-sessions.json"),
             ))),
             rejected_peers,
+            bad_copies: Arc::new(BadCopyRegistry::new(Some(
+                config_dir.join(BAD_COPIES_FILENAME),
+            ))),
+            fix_specs: Arc::new(FixSpecStore::new()),
             release_check: Arc::new(ReleaseCheck::new(
                 config_dir.join("update").join("release.json"),
                 settings.clone(),
@@ -3481,6 +3503,7 @@ impl LibraryActions {
         acquisition: &Acquisition,
         soulseek_link: Arc<dyn ISoulseekLink>,
         spectrum: Arc<SpectrumAnalyzer>,
+        candidate_deps: Arc<CandidateCheckDeps>,
         answers: SongAnswers,
     ) -> Self {
         let notice_queue = stores.notice_queue.clone();
@@ -3507,6 +3530,10 @@ impl LibraryActions {
         executor.use_kept_rechecks(acquisition.kept_rechecks.clone());
         executor.use_master(Arc::new(HeardMasterCheck::new(stores.heard_samples.clone())));
         executor.use_edit_written(stores.edit_written.clone());
+        executor.use_family_pool(Arc::clone(&navidrome.family_pool_service));
+        executor.use_bad_copy_registry(Arc::clone(&stores.bad_copies));
+        executor.use_fix_specs(Arc::clone(&stores.fix_specs));
+        executor.use_candidate_deps(candidate_deps);
         let rating_worker = Arc::new(LibraryActionRatingWorker::new(
             executor.clone(),
             navidrome.subsonic_proxy.clone(),
@@ -3700,6 +3727,7 @@ pub struct TestServices {
     /// When `true`, skips calling `library_action_executor.start_runtime()` during test setup so
     /// a test can assert behavior before startup adoption publishes `reconciled`.
     pub hold_action_reconcile: bool,
+    pub candidate_deps: Option<Arc<CandidateCheckDeps>>,
 }
 
 /// MusicBrainz at a test's mock server, paced for a test that runs in seconds.
@@ -4520,6 +4548,7 @@ impl AppState {
             &acquisition,
             soulseek.link.clone(),
             tagging.spectrum_analyzer.clone(),
+            tagging.candidate_deps.clone(),
             lyrics.song_answers(&genre_cover_jobs.cover_upgrade_worker),
         );
         library_actions.executor.set_gate_parts(gate_parts.clone());
@@ -4858,6 +4887,51 @@ impl AppState {
         library_actions
             .executor
             .set_known_replacements(Arc::clone(&own_library) as Arc<dyn KnownReplacements>);
+        library_edits.use_own_library(Arc::clone(&own_library));
+        library_actions
+            .executor
+            .use_own_library(Arc::clone(&own_library));
+        let song_fix = Arc::new(SongFixService::new(SongFixParts {
+            settings: Arc::clone(&settings),
+            resolver: navidrome.navidrome_song_path_resolver.clone(),
+            local_library: navidrome.local_library.clone(),
+            library_edits: Arc::clone(&library_edits),
+            personal_library: navidrome.personal_library.clone(),
+            family_request_service: Arc::clone(&family_requests.service),
+            upgrade_queue: Arc::clone(&acquisition.upgrade_queue),
+            upgrade_sources: Arc::clone(&acquisition.upgrade_sources),
+            action_journal: Arc::clone(&stores.library_action_journal),
+            bad_copies: Arc::clone(&stores.bad_copies),
+            rejected_peers: Arc::clone(&stores.rejected_peers),
+            id_registry: Arc::clone(&stores.external_id_registry),
+            song_finder: Arc::clone(&acquisition.song_finder),
+            lyrics_service: Arc::clone(&lyrics.service),
+            lyrics_choices: Arc::clone(&lyrics.choice_store),
+            candidate_deps: Arc::clone(&tagging.candidate_deps),
+        }));
+        library_jobs
+            .upgrade_worker
+            .use_fix_observer(Arc::clone(&song_fix) as Arc<dyn FixJobObserver>);
+        let song_fix_for_requests = Arc::clone(&song_fix);
+        family_requests
+            .service
+            .use_fix_runner(Arc::new(move |song_id, spec, owner| {
+                let service = Arc::clone(&song_fix_for_requests);
+                Box::pin(async move {
+                    match service
+                        .start_approved_fix_request(&song_id, &spec, &owner)
+                        .await
+                    {
+                        Ok(snapshot) if matches!(snapshot.state.as_str(), "failed" | "busy") => {
+                            Err(snapshot
+                                .detail
+                                .unwrap_or_else(|| "Could not start fixing this song.".to_string()))
+                        }
+                        Ok(_) => Ok(()),
+                        Err(err) => Err(err.message),
+                    }
+                })
+            }));
         let (journal, run_journal) = edit_journal(
             &config_dir,
             &own_library,
@@ -5243,6 +5317,8 @@ impl AppState {
             fingerprint_sweep_verifier: library_jobs.fingerprint_sweep_verifier,
             library_rescan,
             library_edits,
+            bad_copies: stores.bad_copies,
+            song_fix,
             library_health,
             attention: Arc::new(crate::services::manage::attention::hub::AttentionHub::new()),
             imports: imports.service,
@@ -5417,7 +5493,10 @@ impl AppState {
         }
         // The link file in the test's own config folder; no worker asks AcoustID about it.
         clients.acoust_id.keep_link_in(link_file(&config_dir));
-        let tagging = Tagging::build(&settings, &clients);
+        let mut tagging = Tagging::build(&settings, &clients);
+        if let Some(deps) = overrides.candidate_deps.clone() {
+            tagging.candidate_deps = deps;
+        }
         let lyrics = Lyrics::build(&settings, None);
         // The Last.fm, ListenBrainz and notification clients point at the real hosts too, and
         // the default settings give none of them a key, token or URL to use.
@@ -5534,6 +5613,7 @@ impl AppState {
             &acquisition,
             soulseek.link.clone(),
             tagging.spectrum_analyzer.clone(),
+            tagging.candidate_deps.clone(),
             lyrics.song_answers(&genre_cover_jobs.cover_upgrade_worker),
         );
         library_actions.executor.set_gate_parts(gate_parts.clone());
@@ -5772,6 +5852,51 @@ impl AppState {
         library_actions
             .executor
             .set_known_replacements(Arc::clone(&own_library) as Arc<dyn KnownReplacements>);
+        library_edits.use_own_library(Arc::clone(&own_library));
+        library_actions
+            .executor
+            .use_own_library(Arc::clone(&own_library));
+        let song_fix = Arc::new(SongFixService::new(SongFixParts {
+            settings: Arc::clone(&settings),
+            resolver: navidrome.navidrome_song_path_resolver.clone(),
+            local_library: navidrome.local_library.clone(),
+            library_edits: Arc::clone(&library_edits),
+            personal_library: navidrome.personal_library.clone(),
+            family_request_service: Arc::clone(&family_requests.service),
+            upgrade_queue: Arc::clone(&acquisition.upgrade_queue),
+            upgrade_sources: Arc::clone(&acquisition.upgrade_sources),
+            action_journal: Arc::clone(&stores.library_action_journal),
+            bad_copies: Arc::clone(&stores.bad_copies),
+            rejected_peers: Arc::clone(&stores.rejected_peers),
+            id_registry: Arc::clone(&stores.external_id_registry),
+            song_finder: Arc::clone(&acquisition.song_finder),
+            lyrics_service: Arc::clone(&lyrics.service),
+            lyrics_choices: Arc::clone(&lyrics.choice_store),
+            candidate_deps: Arc::clone(&tagging.candidate_deps),
+        }));
+        library_jobs
+            .upgrade_worker
+            .use_fix_observer(Arc::clone(&song_fix) as Arc<dyn FixJobObserver>);
+        let song_fix_for_requests = Arc::clone(&song_fix);
+        family_requests
+            .service
+            .use_fix_runner(Arc::new(move |song_id, spec, owner| {
+                let service = Arc::clone(&song_fix_for_requests);
+                Box::pin(async move {
+                    match service
+                        .start_approved_fix_request(&song_id, &spec, &owner)
+                        .await
+                    {
+                        Ok(snapshot) if matches!(snapshot.state.as_str(), "failed" | "busy") => {
+                            Err(snapshot
+                                .detail
+                                .unwrap_or_else(|| "Could not start fixing this song.".to_string()))
+                        }
+                        Ok(_) => Ok(()),
+                        Err(err) => Err(err.message),
+                    }
+                })
+            }));
         // Synchronous tests build this state outside a runtime; they make no music writes.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let (journal, _run_journal) = edit_journal(
@@ -6051,6 +6176,8 @@ impl AppState {
             fingerprint_sweep_verifier: library_jobs.fingerprint_sweep_verifier,
             library_rescan,
             library_edits,
+            bad_copies: stores.bad_copies,
+            song_fix,
             library_health,
             attention: Arc::new(crate::services::manage::attention::hub::AttentionHub::new()),
             imports: imports.service,

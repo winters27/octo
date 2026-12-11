@@ -890,6 +890,10 @@ impl ExternalIdRegistry {
         store_file::blocking(|| self.flush());
     }
 
+    pub fn choice_seq(&self) -> u64 {
+        self.choices.seq()
+    }
+
     pub fn record_library_change(&self, song_id: &str) -> u64 {
         self.choices.record_library_change(song_id)
     }

@@ -279,6 +279,16 @@ pub struct RequestParts {
     pub playlists: Arc<FamilyPlaylistStore>,
 }
 
+pub type FixRequestRunner = Arc<
+    dyn Fn(
+            String,
+            FixRequestSpec,
+            String,
+        ) -> futures::future::BoxFuture<'static, Result<(), String>>
+        + Send
+        + Sync,
+>;
+
 /// Members' requests. See the module comment.
 pub struct RequestService {
     me: Weak<RequestService>,
@@ -297,6 +307,7 @@ pub struct RequestService {
     /// Per-request withdrawal signals waking any gate wait if the request is canceled, declined,
     /// or its member leaves the family.
     withdrawals: Mutex<HashMap<String, RootSend<bool>>>,
+    fix_runner: OnceLock<FixRequestRunner>,
 }
 
 /// The target of a playlist addition request: `<playlist id>:<song id>`.
@@ -349,7 +360,12 @@ impl RequestService {
             timing,
             resumed: AtomicBool::new(false),
             withdrawals: Mutex::new(HashMap::new()),
+            fix_runner: OnceLock::new(),
         })
+    }
+
+    pub fn use_fix_runner(&self, runner: FixRequestRunner) {
+        let _ = self.fix_runner.set(runner);
     }
 
     pub fn events(&self) -> &Arc<FamilyEvents> {
@@ -1213,16 +1229,40 @@ impl RequestService {
                 }
                 None => self.failed(&request, "The song is no longer waiting in that playlist."),
             },
-            RequestKind::Fix => {
-                let song_id = request
-                    .fix
-                    .as_ref()
-                    .and_then(|spec| spec.song_id.clone())
-                    .or_else(|| Some(request.target.clone()));
-                self.done(&request, None, song_id);
-            }
+            RequestKind::Fix => self.run_fix(&request).await,
         }
         self.clear_withdrawal(&request.id);
+    }
+
+    async fn run_fix(&self, request: &FamilyRequest) {
+        let song_id = request
+            .fix
+            .as_ref()
+            .and_then(|spec| spec.song_id.clone())
+            .filter(|id| !id.trim().is_empty())
+            .or_else(|| (!request.target.trim().is_empty()).then(|| request.target.clone()));
+        let Some(song_id) = song_id else {
+            self.failed(request, "This fix request did not name a song.");
+            return;
+        };
+        if let Some(runner) = self.fix_runner.get() {
+            let Some(spec) = request.fix.clone() else {
+                self.failed(request, "This fix request did not name what to fix.");
+                return;
+            };
+            let configured_owner = self.family.owner();
+            let owner = if !configured_owner.trim().is_empty() {
+                configured_owner
+            } else {
+                request.decided_by.clone().unwrap_or_default()
+            };
+            match (runner)(song_id.clone(), spec, owner).await {
+                Ok(()) => self.done(request, None, Some(song_id)),
+                Err(reason) => self.failed(request, &reason),
+            }
+        } else {
+            self.done(request, None, Some(song_id));
+        }
     }
 
     /// Lets go of a pool file after a request was withdrawn or failed, waiting holding nothing
