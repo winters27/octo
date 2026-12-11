@@ -320,6 +320,7 @@ button.m-colhead:hover { color: var(--ink); }
   padding-bottom: 26px;
 }
 .m-card { min-width: 0; border-radius: var(--r-md); cursor: pointer; outline: none; }
+.m-row, .m-card { -webkit-user-select: none; user-select: none; }
 .m-card-art {
   position: relative;
   display: grid;

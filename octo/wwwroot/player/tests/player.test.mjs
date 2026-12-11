@@ -1318,15 +1318,19 @@ test('Desktop Songs FilterBar helpers filter by text, added date, never played, 
   assert.match(playerCss, /\.filter-menu\s*\{/);
 });
 
-test('OctoWash WebGL optical ribbon handles native sizing, idle-static 0 FPS, 15 FPS playing drift, paused crossfade settle, resize, context loss, and pagehide cleanup', () => {
+test('OctoWash Afterglow 3-light ambient handles cover updates, neutral monochrome fallback, reduced-motion pause, 0 FPS grain, and cleanup without curveY', () => {
   assert.equal(Wash.CANVAS_SIZE, 960);
   assert.equal(Wash.DEFAULT_WIDTH, 960);
   assert.equal(Wash.DEFAULT_HEIGHT, 540);
   assert.equal(Wash.IDLE_PALETTE.length, 4);
-  assert.match(Wash.FRAGMENT_SHADER_SRC, /uniform vec2 uResolution;/);
-  assert.match(Wash.FRAGMENT_SHADER_SRC, /hash32\(floor\(gl_FragCoord\.xy\)\)/);
-  assert.match(Wash.FRAGMENT_SHADER_SRC, /smoothstep\(0\.02, 0\.72, lightField\)/);
-  assert.match(Wash.FRAGMENT_SHADER_SRC, /curveY/);
+  assert.ok(Wash.THEME_CONFIG && Wash.THEME_CONFIG.dark && Wash.THEME_CONFIG.oled && Wash.THEME_CONFIG.daylight);
+  assert.doesNotMatch(washSrc, /curveY/);
+  assert.doesNotMatch(washSrc, /curveSlope/);
+  assert.equal(Wash.FRAGMENT_SHADER_SRC, undefined);
+  assert.match(indexHtml, /<span class="ambient-light a1"><\/span>/);
+  assert.match(indexHtml, /<span class="ambient-light a2"><\/span>/);
+  assert.match(indexHtml, /<span class="ambient-light a3"><\/span>/);
+  assert.match(indexHtml, /<div class="ambient-veil"><\/div>/);
   assert.match(indexHtml, /<canvas class="ambient-wash" id="ambient-wash-canvas" width="960" height="540" aria-hidden="true"><\/canvas>/);
   assert.match(indexHtml, /<script src="\/player\/wash\.js" defer><\/script>/);
   assert.doesNotMatch(washSrc, /\/\/|\/\*/);
@@ -1346,12 +1350,8 @@ test('OctoWash WebGL optical ribbon handles native sizing, idle-static 0 FPS, 15
     { width: 320, height: 240 },
   );
 
-  assert.equal(Wash.computeTargetFps({ hidden: false, glowOff: false, reducedMotion: false, focused: true, playing: true }), 15);
+  assert.equal(Wash.computeTargetFps({ hidden: false, glowOff: false, reducedMotion: false, focused: true, playing: true }), 0);
   assert.equal(Wash.computeTargetFps({ hidden: false, glowOff: false, reducedMotion: false, focused: true, playing: false }), 0);
-  assert.equal(Wash.computeTargetFps({ hidden: false, glowOff: false, reducedMotion: false, focused: false, playing: true }), 0);
-  assert.equal(Wash.computeTargetFps({ hidden: true, glowOff: false, reducedMotion: false, focused: true, playing: true }), 0);
-  assert.equal(Wash.computeTargetFps({ hidden: false, glowOff: true, reducedMotion: false, focused: true, playing: true }), 0);
-  assert.equal(Wash.computeTargetFps({ hidden: false, glowOff: false, reducedMotion: true, focused: true, playing: true }), 0);
 
   const motion = Wash.createWashMotion();
   motion.step(0.05, 0.025);
@@ -1362,208 +1362,145 @@ test('OctoWash WebGL optical ribbon handles native sizing, idle-static 0 FPS, 15
   assert.equal(pal.length, 4);
   assert.ok(pal.every(c => c.length === 3 && c.every(v => v >= 0 && v <= 1)));
 
-  const fallbackCtl = Wash.createWashController({
-    canvas: {
-      width: 0,
-      height: 0,
-      classList: { set: new Set(), toggle(k, v) { if (v) this.set.add(k); else this.set.delete(k); } },
-      getContext: () => null,
-      addEventListener() {},
-      removeEventListener() {},
-    },
-    doc: { hidden: false, body: { classList: { toggle() {} } }, addEventListener() {}, removeEventListener() {} },
-    win: { addEventListener() {}, removeEventListener() {}, requestAnimationFrame: () => 1, cancelAnimationFrame() {} },
-  });
-  assert.equal(fallbackCtl.isWebGlActive(), false);
-  assert.equal(fallbackCtl.isRunning(), false);
-  fallbackCtl.destroy();
+  const darkVibrant = Wash.afterglowColorsFromPalette(pal, 'dark');
+  assert.equal(darkVibrant.length, 3);
+  for (const c of darkVibrant) assert.match(c, /^rgb\(\d+, \d+, \d+\)$/);
+  assert.notDeepEqual(darkVibrant, [...Wash.AFTERGLOW_IDLE.dark]);
 
-  let lostExtCalls = 0;
-  let drawCalls = 0;
-  let lastRes = null;
-  let nextRaf = 1;
-  const rafQueue = new Map();
+  const daylightVibrant = Wash.afterglowColorsFromPalette(pal, 'daylight');
+  assert.equal(daylightVibrant.length, 3);
+  for (const c of daylightVibrant) {
+    const nums = c.match(/\d+/g).map(Number);
+    assert.ok((nums[0] + nums[1] + nums[2]) / 3 > 165);
+  }
+
+  const neutralDark = Wash.afterglowColorsFromPalette(Wash.paletteFromPixels(flatCover(128, 129, 128), 24, 24), 'dark');
+  assert.deepEqual([...neutralDark], ['rgb(42, 62, 84)', 'rgb(30, 44, 62)', 'rgb(52, 44, 72)']);
+
   const docListeners = new Map();
   const winListeners = new Map();
-  const canvasListeners = new Map();
-  const pendingTimers = new Map();
-  let nextTimerId = 1;
   const addTo = (map, type, fn) => { if (!map.has(type)) map.set(type, new Set()); map.get(type).add(fn); };
   const remFrom = (map, type, fn) => { map.get(type)?.delete(fn); };
   const emitMap = (map, type, ev = {}) => { for (const fn of [...(map.get(type) || [])]) fn(ev); };
 
-  const mockGl = {
-    VERTEX_SHADER: 1,
-    FRAGMENT_SHADER: 2,
-    COMPILE_STATUS: 3,
-    LINK_STATUS: 4,
-    ARRAY_BUFFER: 5,
-    STATIC_DRAW: 6,
-    FLOAT: 16,
-    TRIANGLE_STRIP: 19,
-    createShader: () => ({}),
-    shaderSource() {},
-    compileShader() {},
-    getShaderParameter: () => true,
-    deleteShader() {},
-    createProgram: () => ({}),
-    attachShader() {},
-    linkProgram() {},
-    getProgramParameter: () => true,
-    deleteProgram() {},
-    createBuffer: () => ({}),
-    bindBuffer() {},
-    bufferData() {},
-    deleteBuffer() {},
-    getUniformLocation: (_p, name) => ({ name }),
-    getAttribLocation: () => 0,
-    viewport() {},
-    useProgram() {},
-    enableVertexAttribArray() {},
-    vertexAttribPointer() {},
-    uniform1f() {},
-    uniform2f(loc, x, y) { if (loc?.name === 'uResolution') lastRes = [x, y]; },
-    uniform3f() {},
-    drawArrays() { drawCalls += 1; },
-    getExtension: name => (name === 'WEBGL_lose_context' ? { loseContext() { lostExtCalls += 1; } } : null),
+  let grainDraws = 0;
+  const mock2d = {
+    createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+    putImageData() { grainDraws += 1; },
   };
-
-  let boxW = 1440;
-  let boxH = 900;
+  const styleProps = new Map();
+  const rootAttrs = new Map();
   const canvasClasses = new Set();
   const bodyClasses = new Set();
   const fakeDoc = {
     hidden: false,
     hasFocus: () => true,
+    documentElement: {
+      style: {
+        setProperty: (k, v) => styleProps.set(k, v),
+        removeProperty: k => styleProps.delete(k),
+      },
+      setAttribute: (k, v) => rootAttrs.set(k, v),
+      removeAttribute: k => rootAttrs.delete(k),
+    },
     body: { classList: { toggle(k, v) { if (v) bodyClasses.add(k); else bodyClasses.delete(k); } } },
     addEventListener: (t, fn) => addTo(docListeners, t, fn),
     removeEventListener: (t, fn) => remFrom(docListeners, t, fn),
   };
   const fakeWin = {
-    devicePixelRatio: 1,
     addEventListener: (t, fn) => addTo(winListeners, t, fn),
     removeEventListener: (t, fn) => remFrom(winListeners, t, fn),
-    setTimeout: fn => { const id = nextTimerId++; pendingTimers.set(id, fn); return id; },
-    clearTimeout: id => { pendingTimers.delete(id); },
-    requestAnimationFrame: fn => { const id = nextRaf++; rafQueue.set(id, fn); return id; },
-    cancelAnimationFrame: id => { rafQueue.delete(id); },
   };
   const fakeCanvas = {
     width: 0,
     height: 0,
-    getBoundingClientRect: () => ({ width: boxW, height: boxH }),
     classList: { toggle(k, v) { if (v) canvasClasses.add(k); else canvasClasses.delete(k); } },
-    getContext: () => mockGl,
-    addEventListener: (t, fn) => addTo(canvasListeners, t, fn),
-    removeEventListener: (t, fn) => remFrom(canvasListeners, t, fn),
+    getContext: type => (type === '2d' ? mock2d : null),
   };
 
   const ctl = Wash.createWashController({ canvas: fakeCanvas, doc: fakeDoc, win: fakeWin });
-  assert.equal(ctl.isWebGlActive(), true);
+  assert.equal(ctl.isWebGlActive(), false);
   assert.equal(ctl.isRunning(), false);
   assert.equal(ctl.getTargetFps(), 0);
-  assert.equal(fakeCanvas.width, 1440);
-  assert.equal(fakeCanvas.height, 900);
-  assert.deepEqual(lastRes, [1440, 900]);
+  assert.equal(grainDraws, 1);
   assert.equal(canvasClasses.has('is-ready'), true);
   assert.equal(bodyClasses.has('has-wash'), true);
-  assert.equal(drawCalls, 1);
-
-  boxW = 1280;
-  boxH = 720;
-  emitMap(winListeners, 'resize');
-  assert.equal(pendingTimers.size, 1);
-  for (const [id, fn] of [...pendingTimers]) {
-    pendingTimers.delete(id);
-    fn();
-  }
-  assert.equal(fakeCanvas.width, 1280);
-  assert.equal(fakeCanvas.height, 720);
-  assert.equal(drawCalls, 2);
+  assert.equal(rootAttrs.get('data-ambient-playing'), 'false');
 
   ctl.setCover('/rest/getCoverArt?id=a1', pal);
   assert.equal(ctl.getState().hasCover, true);
-  assert.equal(ctl.isRunning(), true);
-  const crossfadeStep = [...rafQueue.values()][0];
-  rafQueue.clear();
-  crossfadeStep(Date.now() + 5000);
-  assert.equal(ctl.isRunning(), false);
+  assert.equal(styleProps.get('--amb-1'), darkVibrant[0]);
+  assert.equal(styleProps.get('--amb-2'), darkVibrant[1]);
+  assert.equal(styleProps.get('--amb-3'), darkVibrant[2]);
 
   ctl.setPlaying(true);
-  assert.equal(ctl.getTargetFps(), 15);
-  assert.equal(ctl.isRunning(), true);
+  assert.equal(ctl.isDrifting(), true);
+  assert.equal(rootAttrs.get('data-ambient-playing'), 'true');
 
   emitMap(winListeners, 'blur');
-  assert.equal(ctl.getTargetFps(), 0);
-  assert.equal(ctl.isRunning(), false);
+  assert.equal(ctl.isDrifting(), false);
+  assert.equal(rootAttrs.get('data-ambient-playing'), 'false');
   emitMap(winListeners, 'focus');
-  assert.equal(ctl.getTargetFps(), 15);
-  assert.equal(ctl.isRunning(), true);
+  assert.equal(ctl.isDrifting(), true);
+  assert.equal(rootAttrs.get('data-ambient-playing'), 'true');
 
   fakeDoc.hidden = true;
   emitMap(docListeners, 'visibilitychange');
-  assert.equal(ctl.isRunning(), false);
-  assert.equal(rafQueue.size, 0);
-
+  assert.equal(rootAttrs.get('data-ambient-playing'), 'false');
   fakeDoc.hidden = false;
   emitMap(docListeners, 'visibilitychange');
-  assert.equal(ctl.isRunning(), true);
+  assert.equal(rootAttrs.get('data-ambient-playing'), 'true');
 
   ctl.setAppearance({ glow: false });
-  assert.equal(ctl.isRunning(), false);
+  assert.equal(rootAttrs.get('data-ambient-playing'), 'false');
   ctl.setAppearance({ glow: true });
-  assert.equal(ctl.isRunning(), true);
+  assert.equal(rootAttrs.get('data-ambient-playing'), 'true');
 
-  const drawsBeforeReduced = drawCalls;
   ctl.setAppearance({ reducedMotion: true });
-  assert.equal(ctl.isRunning(), false);
-  assert.equal(drawCalls, drawsBeforeReduced + 1);
+  assert.equal(ctl.isDrifting(), false);
+  assert.equal(rootAttrs.get('data-ambient-playing'), 'false');
   ctl.setAppearance({ reducedMotion: false });
-  assert.equal(ctl.isRunning(), true);
+  assert.equal(ctl.isDrifting(), true);
 
-  let prevented = false;
-  emitMap(canvasListeners, 'webglcontextlost', { preventDefault() { prevented = true; } });
-  assert.equal(prevented, true);
-  assert.equal(ctl.isWebGlActive(), false);
-  assert.equal(canvasClasses.has('is-ready'), false);
-
-  emitMap(canvasListeners, 'webglcontextrestored');
-  assert.equal(ctl.isWebGlActive(), true);
-  assert.equal(canvasClasses.has('is-ready'), true);
+  ctl.setAppearance({ theme: 'daylight' });
+  assert.equal(styleProps.get('--amb-1'), daylightVibrant[0]);
 
   ctl.clearCover();
   assert.equal(ctl.getState().hasCover, false);
+  assert.equal(styleProps.has('--amb-1'), false);
+  assert.equal(styleProps.has('--amb-2'), false);
+  assert.equal(styleProps.has('--amb-3'), false);
 
-  const drawsBeforeBfcache = drawCalls;
   emitMap(winListeners, 'pagehide', { persisted: true });
   assert.equal(ctl.getState().destroyed, false);
-  assert.equal(ctl.isWebGlActive(), true);
-  assert.equal(ctl.isRunning(), false);
-  assert.equal(lostExtCalls, 0);
+  assert.equal(rootAttrs.get('data-ambient-playing'), 'false');
 
   emitMap(winListeners, 'pageshow', { persisted: true });
   assert.equal(ctl.getState().destroyed, false);
-  assert.equal(ctl.isWebGlActive(), true);
-  assert.equal(ctl.isRunning(), true);
-  assert.equal(drawCalls, drawsBeforeBfcache + 1);
+  assert.equal(rootAttrs.get('data-ambient-playing'), 'true');
 
   emitMap(winListeners, 'pagehide', { persisted: false });
   assert.equal(ctl.getState().destroyed, true);
-  assert.equal(ctl.isRunning(), false);
-  assert.equal(winListeners.get('resize')?.size || 0, 0);
+  assert.equal(rootAttrs.has('data-ambient-playing'), false);
   assert.equal(winListeners.get('pageshow')?.size || 0, 0);
-  assert.equal(lostExtCalls, 1);
 });
 
-test('OctoWash highp pixel-locked grain, initial muted prefs, clearNowPlayingLight race cancellation, Home pill sizing, and desktop Shuffle placement', () => {
-  assert.match(Wash.FRAGMENT_SHADER_SRC, /#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif/);
-  assert.match(Wash.FRAGMENT_SHADER_SRC, /vec3 hash32\(vec2 p\)/);
-  assert.match(Wash.FRAGMENT_SHADER_SRC, /h\.y < 0\.62/);
-  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v6';/);
+test('OctoWash Afterglow CSS tokens, initial muted prefs, clearNowPlayingLight race cancellation, Home pill sizing, and desktop Shuffle placement', () => {
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v7';/);
 
-  assert.match(playerCss, /\.ambient-wash\.is-ready\s*\{\s*opacity:\s*1;\s*\}/);
-  assert.match(playerCss, /html\[data-theme="oled"\]\s+\.ambient-wash\.is-ready\s*\{\s*opacity:\s*0\.92;\s*\}/);
-  assert.match(playerCss, /html\[data-theme="daylight"\]\s+\.ambient-wash\.is-ready\s*\{\s*opacity:\s*0\.95;\s*\}/);
+  assert.match(playerCss, /--amb-1:\s*rgb\(42,\s*62,\s*84\);/);
+  assert.match(playerCss, /--amb-2:\s*rgb\(30,\s*44,\s*62\);/);
+  assert.match(playerCss, /--amb-3:\s*rgb\(52,\s*44,\s*72\);/);
+  assert.match(playerCss, /--amb-strength:\s*0\.40;/);
+  assert.match(playerCss, /--amb-strength:\s*0\.24;/);
+  assert.match(playerCss, /--amb-strength:\s*0\.44;/);
+  assert.match(playerCss, /\.ambient-light\s*\{[^}]*filter:\s*blur\(150px\)/);
+  assert.match(playerCss, /html\[data-ambient-playing="true"\]\s+\.ambient-light\s*\{[^}]*animation-play-state:\s*running/);
+  assert.match(playerCss, /@media \(prefers-reduced-transparency: reduce\)\s*\{[^}]*\.ambient-light/);
+  assert.match(playerCss, /\.ambient::after\s*\{[^}]*rgba\(10,\s*10,\s*15,\s*0\.24\)/);
+  assert.match(playerCss, /\.ambient-wash\.is-ready\s*\{\s*opacity:\s*0\.45;\s*\}/);
+  assert.match(playerCss, /html\[data-theme="oled"\]\s+\.ambient-wash\.is-ready\s*\{\s*opacity:\s*0\.30;\s*\}/);
+  assert.match(playerCss, /html\[data-theme="daylight"\]\s+\.ambient-wash\.is-ready\s*\{\s*opacity:\s*0\.28;\s*\}/);
   assert.match(playerCss, /\.nav-item\s*\{[^}]*flex-shrink:\s*0;[^}]*min-height:\s*34px/);
   assert.match(playerCss, /\.nav-group\s*\{[^}]*flex-shrink:\s*0/);
   assert.match(playerCss, /\.sidebar-pl-btn\s*\{[^}]*flex-shrink:\s*0;[^}]*min-height:\s*36px/);
@@ -1574,45 +1511,19 @@ test('OctoWash highp pixel-locked grain, initial muted prefs, clearNowPlayingLig
   assert.match(appSrc, /id="btn-home-shuffle" data-action="quick-shuffle"/);
   assert.match(appSrc, /ev\.target\.closest\('\[data-action="quick-shuffle"\]'\)/);
 
-  let initDrawCalls = 0;
-  const mockGl = {
-    VERTEX_SHADER: 1,
-    FRAGMENT_SHADER: 2,
-    COMPILE_STATUS: 3,
-    LINK_STATUS: 4,
-    ARRAY_BUFFER: 5,
-    STATIC_DRAW: 6,
-    FLOAT: 16,
-    TRIANGLE_STRIP: 19,
-    createShader: () => ({}),
-    shaderSource() {},
-    compileShader() {},
-    getShaderParameter: () => true,
-    deleteShader() {},
-    createProgram: () => ({}),
-    attachShader() {},
-    linkProgram() {},
-    getProgramParameter: () => true,
-    deleteProgram() {},
-    createBuffer: () => ({}),
-    bindBuffer() {},
-    bufferData() {},
-    deleteBuffer() {},
-    getUniformLocation: () => ({}),
-    getAttribLocation: () => 0,
-    viewport() {},
-    useProgram() {},
-    enableVertexAttribArray() {},
-    vertexAttribPointer() {},
-    uniform1f() {},
-    uniform2f() {},
-    uniform3f() {},
-    drawArrays() { initDrawCalls += 1; },
-    getExtension: () => null,
+  let initGrainDraws = 0;
+  const mock2d = {
+    createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+    putImageData() { initGrainDraws += 1; },
   };
   const makeFakeDoc = () => ({
     hidden: false,
     hasFocus: () => true,
+    documentElement: {
+      style: { setProperty() {}, removeProperty() {} },
+      setAttribute() {},
+      removeAttribute() {},
+    },
     body: { classList: { toggle() {} } },
     addEventListener() {},
     removeEventListener() {},
@@ -1620,16 +1531,12 @@ test('OctoWash highp pixel-locked grain, initial muted prefs, clearNowPlayingLig
   const fakeWin = {
     addEventListener() {},
     removeEventListener() {},
-    requestAnimationFrame: () => 1,
-    cancelAnimationFrame() {},
   };
   const makeCanvas = () => ({
     width: 0,
     height: 0,
     classList: { toggle() {} },
-    getContext: () => mockGl,
-    addEventListener() {},
-    removeEventListener() {},
+    getContext: type => (type === '2d' ? mock2d : null),
   });
 
   const mutedCtl = Wash.createWashController({
@@ -1644,7 +1551,8 @@ test('OctoWash highp pixel-locked grain, initial muted prefs, clearNowPlayingLig
   assert.equal(mutedCtl.getState().glowOn, false);
   assert.equal(mutedCtl.getState().reducedMotion, true);
   assert.equal(mutedCtl.isRunning(), false);
-  assert.equal(initDrawCalls, 0);
+  assert.equal(mutedCtl.isDrifting(), false);
+  assert.equal(initGrainDraws, 0);
   mutedCtl.destroy();
 
   let pendingImg = null;
@@ -2084,7 +1992,7 @@ test('Add-to-library controls wire all 4 UI surfaces, polling lifecycle, and Pho
   assert.match(indexHtml, /<symbol id="pi-alert" viewBox="0 0 256 256">/);
   assert.match(indexHtml, /<symbol id="pi-playlist-add" viewBox="0 0 256 256">/);
   assert.match(indexHtml, /id="imm-add-pl"[\s\S]*?<use href="#pi-playlist-add"\/>/);
-  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v6';/);
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v7';/);
 
   assert.match(appSrc, /const MAX_ACQ_ENTRIES = 500;/);
   assert.match(appSrc, /const ACQ_POLL_MS = 2000;/);
@@ -3028,11 +2936,19 @@ test('Album acquisition scoping, partial-album eviction, missing album guard, an
   assert.equal(prefsSetCalls.length, 2);
 });
 
-test('OctoWash selects vibrant bottom-quadrant accents, keeps monochrome covers neutral, and wires flowing album-reactive grain', () => {
-  assert.match(Wash.FRAGMENT_SHADER_SRC, /float smoothDust\(vec2 p\)/);
-  assert.match(Wash.FRAGMENT_SHADER_SRC, /float grainFlow =/);
-  assert.match(Wash.FRAGMENT_SHADER_SRC, /vec3 albumGrainHue =/);
-  assert.match(Wash.FRAGMENT_SHADER_SRC, /vec2 driftPos = gl_FragCoord\.xy \* 0\.42 - tanDir \* \(t \* 24\.0\);/);
+test('OctoWash selects vibrant bottom-quadrant accents, keeps monochrome covers neutral, and derives calm Afterglow bloom triples', () => {
+  assert.doesNotMatch(washSrc, /curveY/);
+  const vibrantThree = Wash.afterglowColorsFromPalette([
+    [0.85, 0.14, 0.22],
+    [0.95, 0.56, 0.16],
+    [0.20, 0.45, 0.88],
+    [0.12, 0.12, 0.14],
+  ], 'dark');
+  assert.equal(vibrantThree.length, 3);
+  assert.equal(new Set(vibrantThree).size, 3);
+  const oledThree = Wash.afterglowColorsFromPalette([[0.85, 0.14, 0.22], [0.20, 0.45, 0.88]], 'oled');
+  assert.equal(oledThree.length, 3);
+  assert.ok(oledThree[0].match(/\d+/g).map(Number).reduce((a, b) => a + b, 0) < vibrantThree[0].match(/\d+/g).map(Number).reduce((a, b) => a + b, 0));
 
   const bottomVibrant = new Uint8ClampedArray(24 * 24 * 4);
   for (let y = 0; y < 24; y += 1) {
@@ -3117,7 +3033,7 @@ test('OctoWash selects vibrant bottom-quadrant accents, keeps monochrome covers 
 });
 
 test('Smoked frosted glass surface tokens cover Dark, OLED, and Daylight across settings, song lists, reading cards, and manage tables', () => {
-  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v6';/);
+  assert.match(swSrc, /const CACHE_NAME = 'octo-afterglow-shell-v7';/);
 
   const rootBlock = sliceBlock(playerCss, ':root {', 'html[data-theme="oled"] {');
   const oledBlock = sliceBlock(playerCss, 'html[data-theme="oled"] {', 'html[data-theme="daylight"] {');
@@ -3205,4 +3121,559 @@ test('Sidebar places owner account and Server dashboard in top-left meta above s
   const manyCard = App.renderScanningLibraryCard({ scanning: true, count: 1234 });
   assert.match(manyCard, /Indexed 1,234 songs so far\./);
   assert.doesNotMatch(manyCard, /No music here yet/);
+});
+
+test('Command Palette markup, z-index layer, buildCommandPaletteItems filtering, Octo-admin gating, and keyboard navigation helper work cleanly', () => {
+  assert.match(indexHtml, /<div class="cmd-palette-backdrop" id="command-palette" role="dialog" aria-modal="true" aria-label="Quick search and commands" hidden>/);
+  assert.match(indexHtml, /id="cmd-palette-input"/);
+  assert.match(indexHtml, /id="cmd-palette-list"/);
+  assert.match(indexHtml, /id="btn-cmd-palette-hint"/);
+  assert.match(playerCss, /--z-palette:\s*68;/);
+  assert.match(playerCss, /\.cmd-palette-backdrop\s*\{[^}]*z-index:\s*var\(--z-palette\)/);
+  assert.equal(typeof sandbox.window.OctoCommandPalette?.buildCommandPaletteItems, 'function');
+  assert.equal(typeof sandbox.window.OctoPlayer?.buildCommandPaletteItems, 'function');
+
+  const listenerView = App.buildCommandPaletteItems('', {
+    isAdmin: false,
+    octoAdmin: false,
+    playlists: [{ id: 'pl-1', name: 'Late Night Synth', songCount: 18 }],
+  });
+  const listenerTitles = listenerView.items.map(i => i.title);
+  assert.ok(listenerTitles.includes('Home'));
+  assert.ok(listenerTitles.includes('Songs'));
+  assert.ok(listenerTitles.includes('Shuffle library'));
+  assert.ok(listenerTitles.includes('Open Settings'));
+  assert.ok(listenerTitles.includes('Switch theme: OLED'));
+  assert.ok(listenerTitles.includes('Late Night Synth'));
+  assert.equal(listenerTitles.includes('Server dashboard'), false);
+  assert.equal(listenerTitles.includes('Needs attention'), false);
+  assert.equal(listenerTitles.includes('Trash'), false);
+  assert.equal(listenerTitles.includes('Wanted'), false);
+
+  const adminNoOcto = App.buildCommandPaletteItems('', { isAdmin: true, octoAdmin: false });
+  const adminNoOctoTitles = adminNoOcto.items.map(i => i.title);
+  assert.equal(adminNoOctoTitles.includes('Server dashboard'), true);
+  assert.equal(adminNoOctoTitles.includes('Needs attention'), false);
+  assert.equal(adminNoOctoTitles.includes('Trash'), false);
+  assert.equal(adminNoOctoTitles.includes('Wanted'), false);
+
+  const octoAdminView = App.buildCommandPaletteItems('', { isAdmin: true, octoAdmin: true, hasWanted: true });
+  const octoTitles = octoAdminView.items.map(i => i.title);
+  assert.equal(octoTitles.includes('Server dashboard'), true);
+  assert.equal(octoTitles.includes('Needs attention'), true);
+  assert.equal(octoTitles.includes('Trash'), true);
+  assert.equal(octoTitles.includes('Wanted'), true);
+
+  const octoNoWanted = App.buildCommandPaletteItems('', { isAdmin: true, octoAdmin: true, hasWanted: false });
+  assert.equal(octoNoWanted.items.some(i => i.title === 'Trash'), true);
+  assert.equal(octoNoWanted.items.some(i => i.title === 'Wanted'), false);
+
+  const searchRes = App.buildCommandPaletteItems('kestrel', {
+    isAdmin: true,
+    octoAdmin: true,
+    songs: [
+      { id: 's-1', title: 'Glass Kestrel', artist: 'Winter Choir', album: 'Skylight' },
+      { id: 's-2', title: 'Kestrel Dawn', artist: 'Winter Choir', album: 'Skylight' },
+    ],
+    albums: [{ id: 'a-1', name: 'Kestrel Sessions', artist: 'Winter Choir', year: 2025 }],
+    artists: [{ id: 'ar-1', name: 'Kestrel Choir', albumCount: 3 }],
+    playlists: [{ id: 'pl-9', name: 'Kestrel Favorites', songCount: 12 }],
+    remote: {
+      songs: [
+        { id: 's-2', title: 'Kestrel Dawn', artist: 'Winter Choir', album: 'Skylight' },
+        { id: 's-3', title: 'Kestrel Acoustic', artist: 'Winter Choir', album: 'B-Sides' },
+      ],
+      albums: [],
+      artists: [],
+    },
+  });
+  const songGroup = searchRes.groups.find(g => g.id === 'songs');
+  assert.ok(songGroup);
+  assert.equal(songGroup.items.length, 3);
+  assert.equal(songGroup.items[0].title, 'Kestrel Dawn');
+  assert.equal(searchRes.groups.some(g => g.id === 'albums'), true);
+  assert.equal(searchRes.groups.some(g => g.id === 'artists'), true);
+  assert.equal(searchRes.groups.some(g => g.id === 'playlists'), true);
+
+  assert.equal(App.stepCommandPaletteIndex(0, 'ArrowDown', 4), 1);
+  assert.equal(App.stepCommandPaletteIndex(3, 'ArrowDown', 4), 0);
+  assert.equal(App.stepCommandPaletteIndex(0, 'ArrowUp', 4), 3);
+  assert.equal(App.stepCommandPaletteIndex(2, 'Home', 4), 0);
+  assert.equal(App.stepCommandPaletteIndex(0, 'End', 4), 3);
+  assert.equal(App.stepCommandPaletteIndex(0, 'ArrowDown', 0), -1);
+});
+
+test('Album and artist cards provide hover action strip with Quick-Play and context button, and manage.js Shift-click range selection tracks lastAnchorId', () => {
+  assert.match(appSrc, /class="card-more-btn" data-card-menu="album" data-card-id="\$\{esc\(album\.id\)\}"/);
+  assert.match(appSrc, /class="card-more-btn" data-card-menu="artist" data-card-id="\$\{esc\(artist\.id\)\}"/);
+  assert.match(appSrc, /data-play-artist="\$\{esc\(artist\.id\)\}"/);
+  assert.match(appSrc, /class="artist-media"/);
+  assert.match(playerCss, /\.album-card:hover \.card-more-btn,\s*\.album-card:focus-within \.card-more-btn/);
+  assert.match(playerCss, /\.artist-card:hover \.album-card-play,\s*\.artist-card:focus-within \.album-card-play/);
+  assert.match(playerCss, /\.artist-card-actions\s*\{/);
+
+  const manageCoreSrc = read('../manage-core.js');
+  const manageSrc = read('../manage.js');
+  const manageSandbox = { window: {}, URLSearchParams, setTimeout, clearTimeout };
+  vm.createContext(manageSandbox);
+  vm.runInContext(manageCoreSrc, manageSandbox);
+  vm.runInContext(manageSrc, manageSandbox);
+  const Manage = manageSandbox.window.OctoManage;
+
+  assert.equal(typeof Manage.computeRangeSelectionIds, 'function');
+  const order = ['s1', 's2', 's3', 's4', 's5'];
+  assert.deepEqual([...Manage.computeRangeSelectionIds(order, 's2', 's4')], ['s2', 's3', 's4']);
+  assert.deepEqual([...Manage.computeRangeSelectionIds(order, 's5', 's3')], ['s3', 's4', 's5']);
+  assert.deepEqual([...Manage.computeRangeSelectionIds(order, 's3', 's3')], ['s3']);
+  assert.deepEqual([...Manage.computeRangeSelectionIds(order, null, 's2')], ['s2']);
+  assert.deepEqual([...Manage.computeRangeSelectionIds(order, 'missing', 's4')], ['s4']);
+  assert.deepEqual([...Manage.computeRangeSelectionIds(order, 's1', 'nope')], []);
+
+  assert.match(manageSrc, /let lastAnchorId = null;/);
+  const clickIdx = manageSrc.indexOf('function onGridClick(ev)');
+  const clickSnippet = manageSrc.slice(clickIdx, clickIdx + 1800);
+  const shiftIdx = clickSnippet.indexOf('if (ev.shiftKey)');
+  const checkIdx = clickSnippet.indexOf("ev.target.closest('[data-m-check]')");
+  assert.ok(shiftIdx > 0 && checkIdx > shiftIdx);
+  const clearIdx = manageSrc.indexOf('function clearSelection()');
+  assert.match(manageSrc.slice(clearIdx, clearIdx + 260), /lastAnchorId = null;/);
+});
+
+test('Command Palette runtime enforces gating, overlay handoff, shortcut isolation, diacritic/remote search loading/error states, broken cover fallback, and hydrated isAdmin', async () => {
+  const helpersBlock = sliceBlock(appSrc, '  function esc(value)', '  function greetingForHour(');
+  const cmdPureBlock = sliceBlock(appSrc, '  function normalizeCommandText(value)', '  function boot()');
+  const authBlock = sliceBlock(appSrc, "    function showAuthScreen(errorMsg = '')", '    function showShell()');
+  const cmdBlock = sliceBlock(appSrc, '    const cmdPalette = {', "    doc.querySelectorAll('[data-toggle-group]').forEach");
+  const keyBlock = sliceBlock(appSrc, "    doc.addEventListener('keydown', ev => {", '    async function bootSession() {');
+
+  const makeEl = (id = '', hidden = false) => {
+    const listeners = new Map();
+    const attrs = new Map();
+    const classes = new Set();
+    let focusedCount = 0;
+    const el = {
+      id,
+      tagName: id === 'cmd-palette-input' ? 'INPUT' : 'DIV',
+      hidden,
+      value: '',
+      innerHTML: '',
+      textContent: '',
+      clientWidth: 500,
+      dataset: {},
+      classList: {
+        add(...cs) { for (const c of cs) classes.add(c); },
+        remove(...cs) { for (const c of cs) classes.delete(c); },
+        contains(c) { return classes.has(c); },
+        toggle(c, on) { if (on) classes.add(c); else classes.delete(c); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      getBoundingClientRect: () => ({ left: 100, top: 100, width: 520, height: 300 }),
+      querySelectorAll: () => [],
+      closest: () => null,
+      focus() { focusedCount += 1; doc.activeElement = el; },
+      get focusedCount() { return focusedCount; },
+      addEventListener(type, fn, capture = false) {
+        const key = `${type}:${Boolean(capture)}`;
+        if (!listeners.has(key)) listeners.set(key, []);
+        listeners.get(key).push(fn);
+      },
+      emit(type, ev = {}, capture = false) {
+        const key = `${type}:${Boolean(capture)}`;
+        for (const fn of listeners.get(key) || []) fn(ev);
+      },
+    };
+    return el;
+  };
+
+  const els = new Map([
+    ['app-shell', makeEl('app-shell', false)],
+    ['auth-screen', makeEl('auth-screen', true)],
+    ['auth-error', makeEl('auth-error', true)],
+    ['auth-user', makeEl('auth-user', false)],
+    ['player-dock', makeEl('player-dock', false)],
+    ['mobile-tabs', makeEl('mobile-tabs', false)],
+    ['modal-backdrop', makeEl('modal-backdrop', true)],
+    ['immersive-view', makeEl('immersive-view', true)],
+    ['queue-drawer-backdrop', makeEl('queue-drawer-backdrop', true)],
+    ['account-menu', makeEl('account-menu', true)],
+    ['command-palette', makeEl('command-palette', true)],
+    ['cmd-palette-input', makeEl('cmd-palette-input', false)],
+    ['cmd-palette-list', makeEl('cmd-palette-list', false)],
+    ['btn-sidebar-search-rail', makeEl('btn-sidebar-search-rail', false)],
+    ['btn-cmd-palette-hint', makeEl('btn-cmd-palette-hint', false)],
+  ]);
+
+  const doc = makeEl('document', false);
+  doc.documentElement = { dataset: { theme: 'dark' } };
+  doc.activeElement = makeEl('trigger-btn', false);
+
+  const navCalls = [];
+  const overlayCalls = [];
+  const leaked = [];
+  const playedTracks = [];
+  const toasts = [];
+  let sheetOpen = false;
+  let searchImpl = async () => ({ songs: [], albums: [], artists: [] });
+  const pendingTimers = new Map();
+  let timerSeq = 0;
+
+  const ui = {
+    userProfile: null,
+    playlists: [{ id: 'pl-1', name: 'Focus Mix', songCount: 8, coverArt: 'pl-art-1' }],
+    detailSongs: [],
+    albumsLoaded: [],
+    stageTracks: new Map(),
+    stageAlbums: new Map(),
+    stageArtists: new Map(),
+    closeSongsFilterMenu: null,
+    accountAnchor: null,
+  };
+
+  const ctx = {
+    doc,
+    window: { location: { href: '/player' } },
+    $: id => els.get(id) || null,
+    ui,
+    viewCache: { albums: new Map(), songs: null, artists: null },
+    capabilities: { current: () => ({ state: 'ok', octoMode: true, canManage: true, hasWanted: true }) },
+    manage: {
+      isSheetOpen: () => sheetOpen,
+      closePop() {},
+      ownsKeys: () => false,
+      handleUndoKey: () => { leaked.push('manageUndo'); return true; },
+      handleEscape: () => false,
+    },
+    client: {
+      isSignedIn: () => true,
+      coverArtUrl: (id, size) => `/rest/getCoverArt?id=${id}&size=${size}`,
+      search3: (q, opts) => searchImpl(q, opts),
+    },
+    prefs: {
+      getDevice: () => ({ singleKeyShortcuts: true }),
+      setDevice: patch => { doc.documentElement.dataset.theme = patch.theme; },
+    },
+    engine: {
+      getSnapshot: () => ({ track: { id: 's-1', title: 'Now' }, currentTime: 40 }),
+      togglePlay: () => leaked.push('togglePlay'),
+      toggleMute: () => leaked.push('toggleMute'),
+      toggleShuffle: () => leaked.push('toggleShuffle'),
+      cycleRepeat: () => leaked.push('cycleRepeat'),
+      next: () => leaked.push('next'),
+      prev: () => leaked.push('prev'),
+      seek: () => leaked.push('seek'),
+    },
+    isOverlayActive: el => Boolean(el && !el.hidden && !el.classList.contains('is-closing')),
+    openOverlay: el => { if (el) el.hidden = false; },
+    closeOverlay: (el, _ms, cb) => { if (el) el.hidden = true; if (cb) cb(); },
+    syncOverlayScrollLock() {},
+    getFocusable: () => [],
+    setAccountMenuOpen() {},
+    closeItemContextMenu() {},
+    isItemContextMenuOpen: () => false,
+    closeModal() {},
+    setImmersiveOpen: open => {
+      overlayCalls.push(['immersive', Boolean(open)]);
+      els.get('immersive-view').hidden = !open;
+    },
+    toggleQueueDrawer: open => {
+      overlayCalls.push(['queue', Boolean(open)]);
+      els.get('queue-drawer-backdrop').hidden = !open;
+    },
+    navigateRoute: route => navCalls.push(route),
+    openSettingsModal: tab => navCalls.push({ name: 'settings', tab }),
+    openSignalPathModal: () => leaked.push('signalPath'),
+    focusGlobalSearch: () => leaked.push('focusSearch'),
+    triggerQuickShuffle: () => navCalls.push({ name: 'shuffle' }),
+    playTracksWithUndo: tracks => playedTracks.push(tracks),
+    runUndo: () => { leaked.push('runUndo'); return true; },
+    isExternalLive: () => false,
+    requestAddSong: () => leaked.push('addSong'),
+    toggleStarSong: () => leaked.push('star'),
+    toast: msg => toasts.push(msg),
+    setTimeout: (fn, ms) => {
+      timerSeq += 1;
+      pendingTimers.set(timerSeq, { fn, ms });
+      return timerSeq;
+    },
+    clearTimeout: id => { pendingTimers.delete(id); },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(
+    `${helpersBlock}\n${cmdPureBlock}\n${authBlock}\n${cmdBlock}\n${keyBlock}\nthis.api = { cmdPalette, canOpenCommandPalette, isCommandPaletteOpen, openCommandPalette, closeCommandPalette, executeCommandPaletteItem, showAuthScreen, buildCommandPaletteItems, scoreCommandMatch };`,
+    ctx,
+  );
+  const { api } = ctx;
+
+  const fireKey = (key, opts = {}) => {
+    let prevented = false;
+    doc.emit('keydown', {
+      key,
+      ctrlKey: Boolean(opts.ctrlKey),
+      metaKey: Boolean(opts.metaKey),
+      altKey: Boolean(opts.altKey),
+      shiftKey: Boolean(opts.shiftKey),
+      isComposing: Boolean(opts.isComposing),
+      target: opts.target || { tagName: 'DIV' },
+      preventDefault() { prevented = true; },
+    });
+    return prevented;
+  };
+
+  els.get('auth-screen').hidden = false;
+  assert.equal(api.canOpenCommandPalette(), false);
+  assert.equal(fireKey('k', { ctrlKey: true }), false);
+  assert.equal(api.isCommandPaletteOpen(), false);
+  api.openCommandPalette();
+  assert.equal(api.isCommandPaletteOpen(), false);
+  els.get('auth-screen').hidden = true;
+
+  els.get('app-shell').hidden = true;
+  assert.equal(api.canOpenCommandPalette(), false);
+  assert.equal(fireKey('k', { ctrlKey: true }), false);
+  els.get('app-shell').hidden = false;
+
+  els.get('modal-backdrop').hidden = false;
+  assert.equal(api.canOpenCommandPalette(), false);
+  assert.equal(fireKey('k', { ctrlKey: true }), false);
+  els.get('modal-backdrop').hidden = true;
+
+  sheetOpen = true;
+  assert.equal(api.canOpenCommandPalette(), false);
+  assert.equal(fireKey('k', { metaKey: true }), false);
+  sheetOpen = false;
+
+  assert.equal(api.canOpenCommandPalette(), true);
+  assert.equal(fireKey('k', { ctrlKey: true }), true);
+  assert.equal(api.isCommandPaletteOpen(), true);
+  assert.equal(api.cmdPalette.items.some(i => i.title === 'Server dashboard'), false);
+
+  sheetOpen = true;
+  assert.equal(fireKey('k', { ctrlKey: true }), true);
+  assert.equal(api.isCommandPaletteOpen(), false);
+  sheetOpen = false;
+
+  ui.userProfile = { adminRole: false };
+  api.openCommandPalette();
+  assert.equal(api.cmdPalette.items.some(i => i.title === 'Server dashboard'), false);
+  api.closeCommandPalette({ restoreFocus: false });
+
+  ui.userProfile = { adminRole: true };
+  api.openCommandPalette();
+  assert.equal(api.cmdPalette.items.some(i => i.title === 'Server dashboard'), true);
+
+  const beforeAuthFocus = doc.activeElement;
+  api.showAuthScreen('Signed out');
+  assert.equal(api.isCommandPaletteOpen(), false);
+  assert.equal(doc.activeElement, els.get('auth-user'));
+  assert.notEqual(doc.activeElement, beforeAuthFocus);
+
+  els.get('auth-screen').hidden = true;
+  els.get('app-shell').hidden = false;
+  els.get('immersive-view').hidden = false;
+  els.get('queue-drawer-backdrop').hidden = false;
+  api.openCommandPalette();
+  const homeItem = api.cmdPalette.items.find(i => i.route === 'home');
+  api.executeCommandPaletteItem(homeItem);
+  assert.equal(els.get('immersive-view').hidden, true);
+  assert.equal(els.get('queue-drawer-backdrop').hidden, true);
+  assert.equal(navCalls[navCalls.length - 1].name, 'home');
+
+  els.get('immersive-view').hidden = false;
+  api.openCommandPalette();
+  api.executeCommandPaletteItem({ kind: 'song', payload: { id: 's-42', title: 'Track' } });
+  assert.equal(els.get('immersive-view').hidden, false);
+  assert.equal(playedTracks.length, 1);
+
+  api.openCommandPalette();
+  assert.equal(api.cmdPalette.activeIdx, 0);
+  assert.equal(fireKey('ArrowDown'), true);
+  assert.equal(api.cmdPalette.activeIdx, 1);
+  assert.equal(fireKey('End'), true);
+  assert.equal(api.cmdPalette.activeIdx, api.cmdPalette.items.length - 1);
+  assert.equal(fireKey('Home'), true);
+  assert.equal(api.cmdPalette.activeIdx, 0);
+  assert.equal(fireKey('ArrowUp'), true);
+  assert.equal(api.cmdPalette.activeIdx, api.cmdPalette.items.length - 1);
+
+  leaked.length = 0;
+  for (const k of [' ', 'k', '/', '?', ',', 'n', 'p', 'f', 'q', 'm', 's', 'r', 'i', 'l', 'ArrowLeft', 'ArrowRight']) {
+    fireKey(k);
+  }
+  fireKey('z', { ctrlKey: true });
+  assert.deepEqual(leaked, []);
+
+  const beforeComposing = navCalls.length;
+  fireKey('Enter', { isComposing: true });
+  assert.equal(api.isCommandPaletteOpen(), true);
+  assert.equal(navCalls.length, beforeComposing);
+
+  let cardDownPrevented = false;
+  els.get('command-palette').emit('mousedown', {
+    target: { closest: sel => (sel === '.cmd-palette-card' ? {} : null) },
+    preventDefault() { cardDownPrevented = true; },
+  });
+  assert.equal(cardDownPrevented, true);
+
+  let inputDownPrevented = false;
+  els.get('command-palette').emit('mousedown', {
+    target: els.get('cmd-palette-input'),
+    preventDefault() { inputDownPrevented = true; },
+  });
+  assert.equal(inputDownPrevented, false);
+
+  let scrollbarDownPrevented = false;
+  els.get('command-palette').emit('mousedown', {
+    target: els.get('cmd-palette-list'),
+    clientX: 605,
+    preventDefault() { scrollbarDownPrevented = true; },
+  });
+  assert.equal(scrollbarDownPrevented, false);
+
+  let resolveSearch = null;
+  searchImpl = () => new Promise(res => { resolveSearch = res; });
+  els.get('cmd-palette-input').emit('input', { target: { value: 'acdc' } });
+  assert.equal(api.cmdPalette.searching, true);
+  assert.match(els.get('cmd-palette-list').innerHTML, /Searching library\.\.\./);
+  assert.doesNotMatch(els.get('cmd-palette-list').innerHTML, /No matches/);
+
+  const timerEntry = [...pendingTimers.values()][0];
+  pendingTimers.clear();
+  const searchTask = timerEntry.fn();
+  resolveSearch({
+    songs: [{ id: 's-acdc', title: 'T.N.T.', artist: 'AC/DC', album: 'High Voltage', coverArt: 'cov-acdc' }],
+    albums: [{ id: 'al-acdc', name: 'High Voltage', artist: 'AC/DC', coverArt: 'cov-al' }],
+    artists: [{ id: 'ar-acdc', name: 'AC/DC', albumCount: 16 }],
+  });
+  await searchTask;
+  assert.equal(api.cmdPalette.searching, false);
+  assert.equal(api.cmdPalette.items.some(i => i.title === 'T.N.T.'), true);
+  assert.equal(api.cmdPalette.items.some(i => i.title === 'High Voltage'), true);
+  assert.equal(api.cmdPalette.items.some(i => i.title === 'AC/DC'), true);
+  assert.match(els.get('cmd-palette-list').innerHTML, /data-fallback-icon="pi-disc"/);
+
+  const iconBox = { innerHTML: '<img src="/bad" />' };
+  els.get('cmd-palette-list').emit('error', {
+    target: { tagName: 'IMG', dataset: { fallbackIcon: 'pi-disc' }, parentElement: iconBox },
+  }, true);
+  assert.equal(iconBox.innerHTML, '<svg class="ic" aria-hidden="true"><use href="#pi-disc"/></svg>');
+
+  searchImpl = async () => { throw new Error('Server offline'); };
+  els.get('cmd-palette-input').emit('input', { target: { value: 'zzzmissing' } });
+  assert.match(els.get('cmd-palette-list').innerHTML, /Searching library\.\.\./);
+  const errTimer = [...pendingTimers.values()][0];
+  pendingTimers.clear();
+  await errTimer.fn();
+  assert.equal(api.cmdPalette.searching, false);
+  assert.match(els.get('cmd-palette-list').innerHTML, /Could not search library: Server offline/);
+  assert.doesNotMatch(els.get('cmd-palette-list').innerHTML, /No matches/);
+
+  els.get('cmd-palette-input').emit('input', { target: { value: '' } });
+  assert.equal(api.cmdPalette.searching, false);
+  assert.equal(api.cmdPalette.searchError, '');
+
+  const diacriticRes = api.buildCommandPaletteItems('bjork', {
+    artists: [
+      { id: 'ar-1', name: 'Björk', albumCount: 9 },
+      { id: 'ar-2', name: 'Coldplay', albumCount: 8 },
+    ],
+  });
+  assert.equal(diacriticRes.groups.find(g => g.id === 'artists')?.items.length, 1);
+  assert.equal(diacriticRes.groups.find(g => g.id === 'artists')?.items[0].title, 'Björk');
+
+  const serverPreserveRes = api.buildCommandPaletteItems('acdc', {
+    artists: [{ id: 'ar-2', name: 'Coldplay' }],
+    remote: {
+      songs: [{ id: 's-1', title: 'Back in Black', artist: 'AC/DC' }],
+      albums: [{ id: 'al-1', name: 'Highway to Hell', artist: 'AC/DC' }],
+      artists: [{ id: 'ar-1', name: 'AC/DC' }],
+    },
+  });
+  assert.equal(serverPreserveRes.groups.find(g => g.id === 'songs')?.items[0].title, 'Back in Black');
+  assert.equal(serverPreserveRes.groups.find(g => g.id === 'albums')?.items[0].title, 'Highway to Hell');
+  assert.equal(serverPreserveRes.groups.find(g => g.id === 'artists')?.items.length, 1);
+  assert.equal(serverPreserveRes.groups.find(g => g.id === 'artists')?.items[0].title, 'AC/DC');
+});
+
+test('OctoWash renders crisp 1:1 repeating 256px grain tile, Daylight --ink-3 meets WCAG AA >= 4.5:1, and player.css uses LF endings', () => {
+  assert.equal(playerCss.includes('\r'), false);
+  assert.match(playerCss, /\.ambient-wash\s*\{[^}]*background-repeat:\s*repeat;[^}]*background-size:\s*256px 256px;/);
+
+  const daylightBlock = sliceBlock(playerCss, 'html[data-theme="daylight"] {', 'html[data-glow="off"]');
+  assert.match(daylightBlock, /--ink-3:\s*#4b5d66;/);
+
+  const srgbToLin = c => {
+    const v = c / 255;
+    return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+  };
+  const relLum = (r, g, b) => 0.2126 * srgbToLin(r) + 0.7152 * srgbToLin(g) + 0.0722 * srgbToLin(b);
+  const contrast = (a, b) => {
+    const l1 = relLum(a[0], a[1], a[2]);
+    const l2 = relLum(b[0], b[1], b[2]);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  };
+  const blend = (top, bottom, alpha) => top.map((v, i) => v * alpha + bottom[i] * (1 - alpha));
+  const daylightBase = [239, 238, 234];
+  const afterglowTop = blend(daylightBase, blend([186, 206, 218], daylightBase, 0.44), 0.26);
+  const ink3 = [0x4b, 0x5d, 0x66];
+  assert.ok(contrast(ink3, afterglowTop) >= 4.5);
+  assert.ok(contrast(ink3, daylightBase) >= 4.5);
+
+  let putCalls = 0;
+  let clearCalls = [];
+  let dataUrlCalls = 0;
+  const mock2d = {
+    createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+    putImageData() { putCalls += 1; },
+    clearRect(x, y, w, h) { clearCalls.push([x, y, w, h]); },
+  };
+  const canvasStyle = {
+    backgroundImage: '',
+    backgroundRepeat: '',
+    backgroundSize: '',
+    removeProperty(k) {
+      if (k === 'background-image') this.backgroundImage = '';
+      if (k === 'background-repeat') this.backgroundRepeat = '';
+      if (k === 'background-size') this.backgroundSize = '';
+    },
+  };
+  const fakeCanvas = {
+    width: 960,
+    height: 540,
+    style: canvasStyle,
+    classList: { toggle() {} },
+    getContext: type => (type === '2d' ? mock2d : null),
+    toDataURL(mime) {
+      dataUrlCalls += 1;
+      assert.equal(mime, 'image/png');
+      return 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    },
+  };
+  const fakeDoc = {
+    hidden: false,
+    hasFocus: () => true,
+    documentElement: { style: { setProperty() {}, removeProperty() {} }, setAttribute() {}, removeAttribute() {} },
+    body: { classList: { toggle() {} } },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const fakeWin = { addEventListener() {}, removeEventListener() {} };
+
+  const ctl = Wash.createWashController({ canvas: fakeCanvas, doc: fakeDoc, win: fakeWin });
+  assert.equal(fakeCanvas.width, 256);
+  assert.equal(fakeCanvas.height, 256);
+  assert.equal(putCalls, 1);
+  assert.equal(dataUrlCalls, 1);
+  assert.deepEqual(clearCalls, [[0, 0, 256, 256]]);
+  assert.equal(canvasStyle.backgroundImage, 'url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")');
+  assert.equal(canvasStyle.backgroundRepeat, 'repeat');
+  assert.equal(canvasStyle.backgroundSize, '256px 256px');
+  assert.equal(ctl.getTargetFps(), 0);
+  assert.equal(ctl.isRunning(), false);
+
+  ctl.destroy();
+  assert.equal(canvasStyle.backgroundImage, '');
+  assert.equal(canvasStyle.backgroundRepeat, '');
+  assert.equal(canvasStyle.backgroundSize, '');
 });

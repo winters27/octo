@@ -1131,3 +1131,117 @@ test('exported buildSingleTarget, openInspector, splitTarget, and removeTarget o
   assert.equal(t.hosts.toast.children.length, 1);
   t.manage.destroy();
 });
+
+test('Shift-clicking a checkbox or row selects contiguous range from lastAnchorId and clears anchor on clearSelection or route change', async () => {
+  const page = listPage({ list: songPages(6), rowHeight: () => 48 });
+  page.manage.setCapabilities({ state: 'ok', octoMode: true, canManage: true, hasWanted: false, isAdmin: true });
+  page.manage.renderRoute({ name: 'songs' });
+  await flush();
+
+  const grid = page.parts['[data-m-grid]'];
+  const clickCheck = (idx, shiftKey = false) => {
+    const cell = {
+      dataset: { mIndex: String(idx) },
+      closest: sel => (sel === '[data-m-check]' || sel === '[data-m-index]' ? cell : null),
+    };
+    for (const fn of grid.listeners.get('click')) fn({ target: cell, shiftKey });
+  };
+  const clickRow = (idx, shiftKey = false) => {
+    const row = {
+      dataset: { mIndex: String(idx) },
+      closest: sel => (sel === '[data-m-index]' ? row : null),
+    };
+    for (const fn of grid.listeners.get('click')) fn({ target: row, shiftKey });
+  };
+
+  clickCheck(1, false);
+  assert.equal(page.manage.selectionCount(), 1);
+  clickCheck(4, true);
+  assert.equal(page.manage.selectionCount(), 4);
+  assert.match(page.spacer.innerHTML, /data-m-id="s1"[^>]*aria-selected="true"|aria-selected="true"[^>]*data-m-id="s1"/);
+  assert.match(page.spacer.innerHTML, /data-m-id="s2"[^>]*aria-selected="true"|aria-selected="true"[^>]*data-m-id="s2"/);
+  assert.match(page.spacer.innerHTML, /data-m-id="s3"[^>]*aria-selected="true"|aria-selected="true"[^>]*data-m-id="s3"/);
+  assert.match(page.spacer.innerHTML, /data-m-id="s4"[^>]*aria-selected="true"|aria-selected="true"[^>]*data-m-id="s4"/);
+  assert.match(page.spacer.innerHTML, /data-m-id="s0"[^>]*aria-selected="false"|aria-selected="false"[^>]*data-m-id="s0"/);
+
+  const doneBtn = { dataset: { mBar: 'done' }, closest: sel => (sel === '[data-m-bar]' ? doneBtn : null) };
+  for (const fn of page.hosts.bar.children[0].listeners.get('click')) fn({ target: doneBtn });
+  assert.equal(page.manage.selectionCount(), 0);
+
+  clickRow(4, false);
+  clickCheck(2, true);
+  assert.equal(page.manage.selectionCount(), 3);
+
+  page.manage.renderRoute({ name: 'albums' });
+  await flush();
+  assert.equal(page.manage.selectionCount(), 0);
+  page.manage.destroy();
+});
+
+test('Shift-click suppresses text selection on mousedown/click, manage.css disables row/card user-select, and evicted anchor falls back to target row', async () => {
+  const manageCss = readFileSync(path.join(playerDir, 'manage.css'), 'utf8');
+  assert.match(manageCss, /\.m-row,\s*\.m-card\s*\{[^}]*user-select:\s*none;/);
+
+  const TOTAL = 10000;
+  let clearedRanges = 0;
+  const page = listPage({ list: songPages(TOTAL), rowHeight: () => 48 });
+  page.winTarget.getSelection = () => ({
+    removeAllRanges() { clearedRanges += 1; },
+  });
+  page.manage.setCapabilities({ state: 'ok', octoMode: true, canManage: true, hasWanted: false, isAdmin: true });
+  page.manage.renderRoute({ name: 'songs' });
+  await flush();
+
+  const grid = page.parts['[data-m-grid]'];
+  const makeRowTarget = idx => {
+    const cell = {
+      dataset: { mIndex: String(idx) },
+      closest: sel => (sel === '[data-m-check]' || sel === '[data-m-index]' ? cell : null),
+    };
+    return cell;
+  };
+
+  let shiftDownPrevented = false;
+  for (const fn of grid.listeners.get('mousedown') || []) {
+    fn({ shiftKey: true, target: makeRowTarget(1), preventDefault() { shiftDownPrevented = true; } });
+  }
+  assert.equal(shiftDownPrevented, true);
+
+  let plainDownPrevented = false;
+  for (const fn of grid.listeners.get('mousedown') || []) {
+    fn({ shiftKey: false, target: makeRowTarget(1), preventDefault() { plainDownPrevented = true; } });
+  }
+  assert.equal(plainDownPrevented, false);
+
+  let outsideShiftPrevented = false;
+  for (const fn of grid.listeners.get('mousedown') || []) {
+    fn({ shiftKey: true, target: { closest: () => null }, preventDefault() { outsideShiftPrevented = true; } });
+  }
+  assert.equal(outsideShiftPrevented, false);
+
+  for (const fn of grid.listeners.get('click')) fn({ target: makeRowTarget(2), shiftKey: false });
+  assert.equal(page.manage.selectionCount(), 1);
+
+  let steps = 0;
+  for (; steps < 100; steps += 1) {
+    await scrollPage(page, Math.max(0, parseFloat(page.spacer.style.height) + 200 - 800));
+    const last = page.spacer.children[page.spacer.children.length - 1];
+    if (last && last.index === TOTAL - 1) break;
+  }
+  assert.ok(steps < 100);
+
+  const visibleIdx = page.spacer.children.find(r => r.index >= TOTAL - 20)?.index;
+  assert.ok(Number.isInteger(visibleIdx));
+
+  clearedRanges = 0;
+  for (const fn of grid.listeners.get('click')) fn({ target: makeRowTarget(visibleIdx), shiftKey: true });
+  assert.equal(clearedRanges, 1);
+  assert.equal(page.manage.selectionCount(), 2);
+
+  const nextIdx = Math.min(TOTAL - 1, visibleIdx + 2);
+  for (const fn of grid.listeners.get('click')) fn({ target: makeRowTarget(nextIdx), shiftKey: true });
+  assert.equal(clearedRanges, 2);
+  assert.equal(page.manage.selectionCount(), 2 + (nextIdx - visibleIdx));
+
+  page.manage.destroy();
+});

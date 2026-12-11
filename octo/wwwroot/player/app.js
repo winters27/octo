@@ -814,6 +814,242 @@
       </div>`;
   }
 
+  function normalizeCommandText(value) {
+    return String(value || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase();
+  }
+
+  function scoreCommandMatch(tokens, primaryText, secondaryText = '') {
+    if (!tokens.length) return 1;
+    const primary = normalizeCommandText(primaryText);
+    const combined = `${primary} ${normalizeCommandText(secondaryText)}`.trim();
+    for (let i = 0; i < tokens.length; i += 1) {
+      if (!combined.includes(tokens[i])) return -1;
+    }
+    const first = tokens[0];
+    if (primary.startsWith(first)) return 3;
+    if (primary.includes(first)) return 2;
+    return 1;
+  }
+
+  function stepCommandPaletteIndex(currentIndex, key, count) {
+    const total = Math.max(0, Math.floor(Number(count) || 0));
+    if (!total) return -1;
+    const cur = Number.isFinite(currentIndex) ? Math.floor(currentIndex) : -1;
+    if (key === 'ArrowDown') return cur < 0 ? 0 : (cur + 1) % total;
+    if (key === 'ArrowUp') return cur <= 0 ? total - 1 : cur - 1;
+    if (key === 'Home') return 0;
+    if (key === 'End') return total - 1;
+    return Math.max(0, Math.min(total - 1, cur < 0 ? 0 : cur));
+  }
+
+  function buildCommandPaletteItems(query, context = {}) {
+    const q = normalizeCommandText(String(query || '').trim());
+    const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
+    const ctx = context && typeof context === 'object' ? context : {};
+    const currentTheme = String(ctx.currentTheme || 'dark').toLowerCase();
+    const isAdmin = Boolean(ctx.isAdmin);
+    const octoAdmin = Boolean(ctx.octoAdmin);
+    const includeWanted = octoAdmin && ctx.hasWanted !== false;
+
+    const actionDefs = [
+      { id: 'act-home', title: 'Home', subtitle: 'Library overview', icon: 'pi-home', route: 'home', keywords: 'start overview jump back' },
+      { id: 'act-songs', title: 'Songs', subtitle: 'Browse all tracks', icon: 'pi-note', route: 'songs', keywords: 'tracks library music' },
+      { id: 'act-albums', title: 'Albums', subtitle: 'Browse album grid', icon: 'pi-disc', route: 'albums', keywords: 'records library' },
+      { id: 'act-artists', title: 'Artists', subtitle: 'Browse artists', icon: 'pi-users', route: 'artists', keywords: 'musicians bands' },
+      { id: 'act-genres', title: 'Genres', subtitle: 'Browse by genre', icon: 'pi-tag', route: 'genres', keywords: 'styles' },
+      { id: 'act-playlists', title: 'Playlists', subtitle: 'Your playlists', icon: 'pi-playlist', route: 'playlists', keywords: 'mixes smart' },
+      { id: 'act-favorites', title: 'Favorites', subtitle: 'Starred music', icon: 'pi-heart', route: 'favorites', keywords: 'starred loved hearts' },
+      { id: 'act-recent', title: 'Recently added', subtitle: 'Latest additions', icon: 'pi-clock', route: 'recent', keywords: 'new albums latest' },
+      { id: 'act-radio', title: 'Live radio', subtitle: 'Internet radio stations', icon: 'pi-radio', route: 'explore', keywords: 'stations stream explore' },
+      { id: 'act-shuffle', title: 'Shuffle library', subtitle: 'Play 50 random songs', icon: 'pi-shuffle', action: 'shuffle', keywords: 'random mix play' },
+      { id: 'act-settings', title: 'Open Settings', subtitle: 'Audio, EQ, appearance, shortcuts', icon: 'pi-gear', action: 'settings', keywords: 'preferences equalizer audio theme' },
+      { id: 'act-theme-dark', title: 'Switch theme: Dark', subtitle: currentTheme === 'dark' ? 'Active theme' : 'Smoked dark appearance', icon: 'pi-moon', action: 'theme', value: 'dark', keywords: 'switch theme dark mode appearance' },
+      { id: 'act-theme-oled', title: 'Switch theme: OLED', subtitle: currentTheme === 'oled' ? 'Active theme' : 'True black appearance', icon: 'pi-moon', action: 'theme', value: 'oled', keywords: 'switch theme oled black amoled appearance' },
+      { id: 'act-theme-daylight', title: 'Switch theme: Daylight', subtitle: currentTheme === 'daylight' ? 'Active theme' : 'Light paper appearance', icon: 'pi-moon', action: 'theme', value: 'daylight', keywords: 'switch theme daylight light mode appearance' },
+    ];
+
+    if (isAdmin) {
+      actionDefs.push({
+        id: 'act-admin',
+        title: 'Server dashboard',
+        subtitle: 'Open /admin console',
+        icon: 'pi-sliders',
+        action: 'admin',
+        keywords: 'admin server dashboard manage',
+      });
+    }
+    if (octoAdmin) {
+      actionDefs.push(
+        { id: 'act-attention', title: 'Needs attention', subtitle: 'Library health and fixes', icon: 'pi-bell', route: 'attention', keywords: 'issues duplicates missing lyrics library' },
+        { id: 'act-trash', title: 'Trash', subtitle: 'Removed items you can restore', icon: 'pi-trash', route: 'trash', keywords: 'deleted removed restore put back' },
+      );
+      if (includeWanted) {
+        actionDefs.push({
+          id: 'act-wanted',
+          title: 'Wanted',
+          subtitle: 'Tracked downloads and missing music',
+          icon: 'pi-signal',
+          route: 'wanted',
+          keywords: 'downloads missing acquisitions wanted',
+        });
+      }
+    }
+
+    const dedupeById = list => {
+      const seen = new Set();
+      const out = [];
+      for (const entry of list) {
+        if (!entry || entry.id === undefined || entry.id === null) continue;
+        const key = String(entry.id);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(entry);
+      }
+      return out;
+    };
+
+    const pickMatches = (rawList, limit, mapFn, remoteIds = null) => {
+      const scored = [];
+      for (let i = 0; i < rawList.length; i += 1) {
+        const entry = rawList[i];
+        const mapped = mapFn(entry);
+        if (!mapped) continue;
+        let score = scoreCommandMatch(tokens, mapped.title, `${mapped.subtitle || ''} ${mapped.keywords || ''}`);
+        if (score < 0 && remoteIds && entry && entry.id !== undefined && entry.id !== null && remoteIds.has(String(entry.id))) {
+          score = 1;
+        }
+        if (score < 0) continue;
+        scored.push({ score, order: i, item: mapped });
+      }
+      scored.sort((a, b) => (b.score - a.score) || (a.order - b.order));
+      return scored.slice(0, limit).map(s => s.item);
+    };
+
+    const groups = [];
+    const matchedActions = pickMatches(actionDefs, tokens.length ? 8 : actionDefs.length, a => ({
+      id: a.id,
+      kind: 'action',
+      group: 'actions',
+      title: a.title,
+      subtitle: a.subtitle,
+      tag: a.route ? 'Go to' : 'Action',
+      icon: a.icon,
+      route: a.route || '',
+      action: a.action || '',
+      value: a.value || '',
+      keywords: a.keywords || '',
+      payload: a,
+    }));
+    if (matchedActions.length) {
+      groups.push({ id: 'actions', label: 'Actions', items: matchedActions });
+    }
+
+    const playlists = dedupeById(Array.isArray(ctx.playlists) ? ctx.playlists : []);
+    if (!tokens.length) {
+      const quickPlaylists = playlists.slice(0, 5).map(pl => ({
+        id: `pl-${pl.id}`,
+        kind: 'playlist',
+        group: 'playlists',
+        title: pl.name || 'Untitled playlist',
+        subtitle: pl.songCount !== undefined ? `${pl.songCount} ${Number(pl.songCount) === 1 ? 'song' : 'songs'}` : 'Playlist',
+        tag: 'Playlist',
+        icon: 'pi-playlist',
+        coverArt: pl.coverArt || '',
+        payload: pl,
+      }));
+      if (quickPlaylists.length) {
+        groups.push({ id: 'playlists', label: 'Playlists', items: quickPlaylists });
+      }
+    } else {
+      const remoteSongs = Array.isArray(ctx.remote?.songs) ? ctx.remote.songs : [];
+      const remoteAlbums = Array.isArray(ctx.remote?.albums) ? ctx.remote.albums : [];
+      const remoteArtists = Array.isArray(ctx.remote?.artists) ? ctx.remote.artists : [];
+      const toIdSet = list => new Set(
+        list
+          .filter(x => x && x.id !== undefined && x.id !== null)
+          .map(x => String(x.id)),
+      );
+      const remoteSongIds = toIdSet(remoteSongs);
+      const remoteAlbumIds = toIdSet(remoteAlbums);
+      const remoteArtistIds = toIdSet(remoteArtists);
+
+      const songs = dedupeById([
+        ...remoteSongs,
+        ...(Array.isArray(ctx.songs) ? ctx.songs : []),
+      ]);
+      const albums = dedupeById([
+        ...remoteAlbums,
+        ...(Array.isArray(ctx.albums) ? ctx.albums : []),
+      ]);
+      const artists = dedupeById([
+        ...remoteArtists,
+        ...(Array.isArray(ctx.artists) ? ctx.artists : []),
+      ]);
+
+      const matchedSongs = pickMatches(songs, 6, s => ({
+        id: `song-${s.id}`,
+        kind: 'song',
+        group: 'songs',
+        title: s.title || 'Untitled',
+        subtitle: [s.artist, s.album].filter(Boolean).join(' · '),
+        tag: 'Play',
+        icon: 'pi-note',
+        coverArt: s.coverArt || s.albumId || s.id || '',
+        payload: s,
+      }), remoteSongIds);
+      if (matchedSongs.length) groups.push({ id: 'songs', label: 'Songs', items: matchedSongs });
+
+      const matchedAlbums = pickMatches(albums, 4, a => ({
+        id: `album-${a.id}`,
+        kind: 'album',
+        group: 'albums',
+        title: a.name || a.title || 'Untitled Album',
+        subtitle: [a.artist, a.year ? String(a.year) : ''].filter(Boolean).join(' · '),
+        tag: 'Album',
+        icon: 'pi-disc',
+        coverArt: a.coverArt || a.id || '',
+        payload: a,
+      }), remoteAlbumIds);
+      if (matchedAlbums.length) groups.push({ id: 'albums', label: 'Albums', items: matchedAlbums });
+
+      const matchedArtists = pickMatches(artists, 4, ar => ({
+        id: `artist-${ar.id}`,
+        kind: 'artist',
+        group: 'artists',
+        title: ar.name || 'Unknown Artist',
+        subtitle: ar.albumCount !== undefined ? `${ar.albumCount} ${Number(ar.albumCount) === 1 ? 'album' : 'albums'}` : 'Artist',
+        tag: 'Artist',
+        icon: 'pi-users',
+        coverArt: ar.coverArt || '',
+        roundIcon: true,
+        payload: ar,
+      }), remoteArtistIds);
+      if (matchedArtists.length) groups.push({ id: 'artists', label: 'Artists', items: matchedArtists });
+
+      const matchedPlaylists = pickMatches(playlists, 4, pl => ({
+        id: `pl-${pl.id}`,
+        kind: 'playlist',
+        group: 'playlists',
+        title: pl.name || 'Untitled playlist',
+        subtitle: pl.songCount !== undefined ? `${pl.songCount} ${Number(pl.songCount) === 1 ? 'song' : 'songs'}` : 'Playlist',
+        tag: 'Playlist',
+        icon: 'pi-playlist',
+        coverArt: pl.coverArt || '',
+        payload: pl,
+      }));
+      if (matchedPlaylists.length) groups.push({ id: 'playlists', label: 'Playlists', items: matchedPlaylists });
+    }
+
+    const items = [];
+    for (const g of groups) {
+      for (const it of g.items) items.push(it);
+    }
+    return { groups, items };
+  }
+
   function boot() {
     const doc = document;
     const $ = id => doc.getElementById(id);
@@ -2353,7 +2589,8 @@
     }
 
     function syncOverlayScrollLock() {
-      const locked = isOverlayActive($('modal-backdrop'))
+      const locked = isOverlayActive($('command-palette'))
+        || isOverlayActive($('modal-backdrop'))
         || isOverlayActive($('immersive-view'))
         || isOverlayActive($('queue-drawer-backdrop'))
         || Boolean(manage?.isSheetOpen());
@@ -3095,6 +3332,9 @@
             ${art}
             <span class="album-art-scrim" aria-hidden="true"></span>
             ${addBtnHtml}
+            <button type="button" class="card-more-btn" data-card-menu="album" data-card-id="${esc(album.id)}" aria-label="More actions for ${esc(albumName || 'album')}" title="More actions">
+              <svg class="ic" aria-hidden="true"><use href="#pi-dots"/></svg>
+            </button>
             <button type="button" class="album-card-play" data-play-album="${esc(album.id)}" aria-label="Play ${esc(album.name || album.title)}">
               <svg class="ic"><use href="#pi-play"/></svg>
             </button>
@@ -3111,7 +3351,17 @@
       const count = Number(artist.albumCount || 0);
       return `
         <article class="artist-card" data-open-artist="${esc(artist.id)}" tabindex="0" role="button">
-          <div class="artist-avatar">${artImgTag(artist.coverArt, 240, esc(initials(artist.name)))}</div>
+          <div class="artist-media">
+            <div class="artist-avatar">${artImgTag(artist.coverArt, 240, esc(initials(artist.name)))}</div>
+            <div class="card-action-strip artist-card-actions">
+              <button type="button" class="card-more-btn" data-card-menu="artist" data-card-id="${esc(artist.id)}" aria-label="More actions for ${esc(artist.name)}" title="More actions">
+                <svg class="ic" aria-hidden="true"><use href="#pi-dots"/></svg>
+              </button>
+              <button type="button" class="album-card-play artist-card-play" data-play-artist="${esc(artist.id)}" aria-label="Play ${esc(artist.name)}" title="Play ${esc(artist.name)}">
+                <svg class="ic" aria-hidden="true"><use href="#pi-play"/></svg>
+              </button>
+            </div>
+          </div>
           <div class="album-card-title">${esc(artist.name)}</div>
           ${showAlbumCount && artist.albumCount !== undefined ? `<div class="album-card-sub">${esc(count)} ${count === 1 ? 'album' : 'albums'}</div>` : ''}
         </article>`;
@@ -6495,6 +6745,7 @@
       ['F', 'Full-screen Now Playing'],
       ['I', 'Inspect Signal Path'],
       ['/', 'Focus search'],
+      ['Ctrl / Cmd + K', 'Quick search and command palette'],
       [',', 'Open Settings'],
       ['?', 'Show keyboard shortcuts'],
       ['Alt + Up / Down', 'Reorder focused queue track'],
@@ -7328,6 +7579,7 @@
       if (typeof closeItemContextMenu === 'function') closeItemContextMenu();
       if (typeof stopInitialLibraryScanWatch === 'function') stopInitialLibraryScanWatch();
       if (typeof ui.closeSongsFilterMenu === 'function') ui.closeSongsFilterMenu();
+      if (typeof closeCommandPalette === 'function') closeCommandPalette({ restoreFocus: false });
       if (typeof clearViewCache === 'function') clearViewCache();
       if (typeof resetAcquisitions === 'function') resetAcquisitions();
       if (manage) manage.destroy();
@@ -7380,6 +7632,7 @@
     }
 
     function showAuthScreen(errorMsg = '') {
+      if (typeof closeCommandPalette === 'function') closeCommandPalette({ restoreFocus: false });
       $('app-shell').hidden = true;
       $('player-dock').hidden = true;
       $('mobile-tabs').hidden = true;
@@ -7432,6 +7685,9 @@
       const immShare = $('imm-share');
       if (immShare) immShare.hidden = prof.shareRole === false;
       if (typeof syncUpgradePromo === 'function') syncUpgradePromo();
+      if (typeof isCommandPaletteOpen === 'function' && isCommandPaletteOpen()) {
+        renderCommandPalette({ preserveActiveId: cmdPalette.items[cmdPalette.activeIdx]?.id || '' });
+      }
       return prof;
     }
 
@@ -8012,7 +8268,316 @@
       $('global-search')?.focus();
     }
 
-    $('btn-sidebar-search-rail')?.addEventListener('click', () => focusGlobalSearch());
+    const cmdPalette = {
+      query: '',
+      activeIdx: 0,
+      items: [],
+      reqSeq: 0,
+      timer: null,
+      remote: null,
+      searching: false,
+      searchError: '',
+      returnFocus: null,
+    };
+
+    function isCommandPaletteOpen() {
+      return isOverlayActive($('command-palette'));
+    }
+
+    function canOpenCommandPalette() {
+      return !$('app-shell')?.hidden
+        && Boolean($('auth-screen')?.hidden)
+        && !isOverlayActive($('modal-backdrop'))
+        && !manage?.isSheetOpen?.();
+    }
+
+    function collectCommandPaletteContext() {
+      const caps = capabilities?.current ? capabilities.current() : null;
+      const octoAdmin = Boolean(caps?.state === 'ok' && caps?.octoMode && caps?.canManage);
+      const cachedAlbums = [];
+      if (viewCache.albums instanceof Map) {
+        for (const entry of viewCache.albums.values()) {
+          if (Array.isArray(entry?.albums)) cachedAlbums.push(...entry.albums);
+        }
+      }
+      return {
+        isAdmin: Boolean(ui.userProfile && ui.userProfile.adminRole !== false),
+        octoAdmin,
+        hasWanted: Boolean(caps?.state === 'ok' && caps?.hasWanted === true),
+        currentTheme: doc.documentElement?.dataset?.theme || 'dark',
+        playlists: ui.playlists || [],
+        songs: [
+          ...(Array.isArray(ui.detailSongs) ? ui.detailSongs : []),
+          ...(Array.isArray(viewCache.songs?.songs) ? viewCache.songs.songs : []),
+          ...Array.from(ui.stageTracks?.values?.() || []),
+        ],
+        albums: [
+          ...(Array.isArray(ui.albumsLoaded) ? ui.albumsLoaded : []),
+          ...Array.from(ui.stageAlbums?.values?.() || []),
+          ...cachedAlbums,
+        ],
+        artists: [
+          ...(Array.isArray(viewCache.artists?.artists) ? viewCache.artists.artists : []),
+          ...Array.from(ui.stageArtists?.values?.() || []),
+        ],
+        remote: cmdPalette.remote,
+      };
+    }
+
+    function syncCommandPaletteActiveDom() {
+      const list = $('cmd-palette-list');
+      const input = $('cmd-palette-input');
+      if (!list) return;
+      const rows = list.querySelectorAll('.cmd-palette-item');
+      let activeEl = null;
+      rows.forEach((el, idx) => {
+        const on = idx === cmdPalette.activeIdx;
+        el.classList.toggle('is-active', on);
+        el.setAttribute('aria-selected', String(on));
+        if (on) activeEl = el;
+      });
+      if (input) {
+        if (activeEl?.id) input.setAttribute('aria-activedescendant', activeEl.id);
+        else input.removeAttribute('aria-activedescendant');
+      }
+      if (activeEl && typeof activeEl.scrollIntoView === 'function') {
+        activeEl.scrollIntoView({ block: 'nearest' });
+      }
+    }
+
+    function renderCommandPalette({ preserveActiveId = '' } = {}) {
+      const list = $('cmd-palette-list');
+      if (!list) return;
+      const { groups, items } = buildCommandPaletteItems(cmdPalette.query, collectCommandPaletteContext());
+      cmdPalette.items = items;
+      if (!items.length) {
+        cmdPalette.activeIdx = -1;
+        if (cmdPalette.searching) {
+          list.innerHTML = '<div class="cmd-palette-empty" role="status" aria-live="polite">Searching library...</div>';
+        } else if (cmdPalette.searchError) {
+          list.innerHTML = `<div class="cmd-palette-empty is-error" role="alert">${esc(cmdPalette.searchError)}</div>`;
+        } else {
+          list.innerHTML = `<div class="cmd-palette-empty">No matches for "${esc(cmdPalette.query)}".</div>`;
+        }
+        $('cmd-palette-input')?.removeAttribute('aria-activedescendant');
+        return;
+      }
+      if (preserveActiveId) {
+        const found = items.findIndex(it => it.id === preserveActiveId);
+        cmdPalette.activeIdx = found >= 0 ? found : 0;
+      } else if (cmdPalette.activeIdx < 0 || cmdPalette.activeIdx >= items.length) {
+        cmdPalette.activeIdx = 0;
+      }
+      let flatIdx = 0;
+      const html = groups.map(group => {
+        const rows = group.items.map(it => {
+          const idx = flatIdx;
+          flatIdx += 1;
+          const active = idx === cmdPalette.activeIdx;
+          const artUrl = it.coverArt && typeof client?.coverArtUrl === 'function' ? client.coverArtUrl(it.coverArt, 80) : '';
+          const fallbackIcon = it.icon || 'pi-search';
+          const iconHtml = artUrl
+            ? `<img src="${esc(artUrl)}" alt="" loading="lazy" decoding="async" data-fallback-icon="${esc(fallbackIcon)}" />`
+            : `<svg class="ic" aria-hidden="true"><use href="#${esc(fallbackIcon)}"/></svg>`;
+          return `<button type="button" class="cmd-palette-item${active ? ' is-active' : ''}" id="cmd-opt-${idx}" role="option" aria-selected="${active}" data-cmd-idx="${idx}">
+            <span class="cmd-palette-item-icon${it.roundIcon ? ' is-round' : ''}" aria-hidden="true">${iconHtml}</span>
+            <span class="cmd-palette-item-copy">
+              <span class="cmd-palette-item-title">${esc(it.title)}</span>
+              ${it.subtitle ? `<span class="cmd-palette-item-sub">${esc(it.subtitle)}</span>` : ''}
+            </span>
+            ${it.tag ? `<span class="cmd-palette-item-tag">${esc(it.tag)}</span>` : ''}
+          </button>`;
+        }).join('');
+        return `<div class="cmd-palette-group-label" role="presentation">${esc(group.label)}</div>${rows}`;
+      }).join('');
+      list.innerHTML = html;
+      syncCommandPaletteActiveDom();
+    }
+
+    function closeCommandPalette({ restoreFocus = true } = {}) {
+      const bd = $('command-palette');
+      if (!bd) return;
+      cmdPalette.reqSeq += 1;
+      cmdPalette.searching = false;
+      cmdPalette.searchError = '';
+      if (cmdPalette.timer !== null) {
+        clearTimeout(cmdPalette.timer);
+        cmdPalette.timer = null;
+      }
+      const trigger = cmdPalette.returnFocus;
+      cmdPalette.returnFocus = null;
+      if (!isOverlayActive(bd)) return;
+      closeOverlay(bd, 160, syncOverlayScrollLock);
+      syncOverlayScrollLock();
+      if (restoreFocus && trigger && typeof trigger.focus === 'function') {
+        try { trigger.focus({ preventScroll: true }); } catch {}
+      }
+    }
+
+    function openCommandPalette() {
+      const bd = $('command-palette');
+      if (!bd || !canOpenCommandPalette()) return;
+      if (typeof closeItemContextMenu === 'function') closeItemContextMenu();
+      if (typeof ui.closeSongsFilterMenu === 'function') ui.closeSongsFilterMenu();
+      if (isOverlayActive($('account-menu'))) setAccountMenuOpen(false);
+      if (typeof manage !== 'undefined' && manage?.closePop) manage.closePop();
+      cmdPalette.returnFocus = doc.activeElement;
+      cmdPalette.query = '';
+      cmdPalette.remote = null;
+      cmdPalette.searching = false;
+      cmdPalette.searchError = '';
+      cmdPalette.activeIdx = 0;
+      cmdPalette.reqSeq += 1;
+      if (cmdPalette.timer !== null) {
+        clearTimeout(cmdPalette.timer);
+        cmdPalette.timer = null;
+      }
+      const input = $('cmd-palette-input');
+      if (input) input.value = '';
+      renderCommandPalette();
+      openOverlay(bd);
+      syncOverlayScrollLock();
+      if (input && typeof input.focus === 'function') input.focus();
+    }
+
+    function toggleCommandPalette() {
+      if (isCommandPaletteOpen()) closeCommandPalette({ restoreFocus: true });
+      else openCommandPalette();
+    }
+
+    function executeCommandPaletteItem(item) {
+      if (!item) return;
+      closeCommandPalette({ restoreFocus: false });
+      const dismissOverlaysForNav = () => {
+        if (isOverlayActive($('immersive-view'))) setImmersiveOpen(false);
+        if (isOverlayActive($('queue-drawer-backdrop'))) toggleQueueDrawer(false);
+      };
+      if (item.kind === 'action') {
+        if (item.route) {
+          dismissOverlaysForNav();
+          navigateRoute({ name: item.route });
+        } else if (item.action === 'shuffle') {
+          triggerQuickShuffle();
+        } else if (item.action === 'settings') {
+          dismissOverlaysForNav();
+          openSettingsModal('playback');
+        } else if (item.action === 'theme' && item.value) {
+          if (prefs?.setDevice) prefs.setDevice({ theme: item.value });
+          else applyAppearancePrefs({ theme: item.value });
+          const label = item.value === 'oled' ? 'OLED' : (item.value === 'daylight' ? 'Daylight' : 'Dark');
+          toast(`Switched theme to ${label}.`);
+        } else if (item.action === 'admin') {
+          window.location.href = '/admin';
+        }
+        return;
+      }
+      if (item.kind === 'playlist' && item.payload?.id) {
+        dismissOverlaysForNav();
+        navigateRoute({ name: 'playlist', id: String(item.payload.id) });
+      } else if (item.kind === 'album' && item.payload?.id) {
+        dismissOverlaysForNav();
+        navigateRoute({ name: 'album', id: String(item.payload.id) });
+      } else if (item.kind === 'artist' && item.payload?.id) {
+        dismissOverlaysForNav();
+        navigateRoute({ name: 'artist', id: String(item.payload.id) });
+      } else if (item.kind === 'song' && item.payload) {
+        playTracksWithUndo([item.payload], 0);
+      }
+    }
+
+    $('command-palette')?.addEventListener('mousedown', ev => {
+      const target = ev.target;
+      if (!target || target === $('command-palette')) return;
+      if (target === $('cmd-palette-input') || target.closest?.('#cmd-palette-input')) return;
+      const list = $('cmd-palette-list');
+      if (list && target === list && typeof list.getBoundingClientRect === 'function' && Number.isFinite(ev.clientX)) {
+        const rect = list.getBoundingClientRect();
+        if (list.clientWidth > 0 && ev.clientX >= rect.left + list.clientWidth) return;
+      }
+      if (target.closest?.('.cmd-palette-card')) {
+        ev.preventDefault();
+      }
+    });
+
+    $('command-palette')?.addEventListener('click', ev => {
+      if (ev.target === $('command-palette')) {
+        closeCommandPalette({ restoreFocus: true });
+      }
+    });
+
+    $('cmd-palette-input')?.addEventListener('input', ev => {
+      const nextQ = String(ev.target.value || '');
+      if (cmdPalette.timer !== null) {
+        clearTimeout(cmdPalette.timer);
+        cmdPalette.timer = null;
+      }
+      const trimmed = nextQ.trim();
+      const seq = ++cmdPalette.reqSeq;
+      const willSearch = Boolean(trimmed && client.isSignedIn());
+      cmdPalette.query = nextQ;
+      cmdPalette.remote = null;
+      cmdPalette.searchError = '';
+      cmdPalette.searching = willSearch;
+      cmdPalette.activeIdx = 0;
+      renderCommandPalette();
+      if (!willSearch) return;
+      cmdPalette.timer = setTimeout(async () => {
+        cmdPalette.timer = null;
+        try {
+          const res = await client.search3(trimmed, { songCount: 6, albumCount: 4, artistCount: 4 });
+          if (seq !== cmdPalette.reqSeq || !isCommandPaletteOpen()) return;
+          const prevId = cmdPalette.items[cmdPalette.activeIdx]?.id || '';
+          cmdPalette.searching = false;
+          cmdPalette.searchError = '';
+          cmdPalette.remote = {
+            songs: Array.isArray(res?.songs) ? res.songs : [],
+            albums: Array.isArray(res?.albums) ? res.albums : [],
+            artists: Array.isArray(res?.artists) ? res.artists : [],
+          };
+          renderCommandPalette({ preserveActiveId: prevId });
+        } catch (err) {
+          if (seq !== cmdPalette.reqSeq || !isCommandPaletteOpen()) return;
+          cmdPalette.searching = false;
+          const msg = String(err?.message || '').trim();
+          cmdPalette.searchError = msg ? `Could not search library: ${msg}` : 'Could not search library right now.';
+          renderCommandPalette();
+        }
+      }, 160);
+    });
+
+    $('cmd-palette-list')?.addEventListener('error', ev => {
+      const img = ev.target;
+      if (!img || String(img.tagName || '').toUpperCase() !== 'IMG') return;
+      const box = img.parentElement || img.closest?.('.cmd-palette-item-icon');
+      if (!box) return;
+      const iconId = img.dataset?.fallbackIcon || 'pi-note';
+      box.innerHTML = `<svg class="ic" aria-hidden="true"><use href="#${esc(iconId)}"/></svg>`;
+    }, true);
+
+    $('cmd-palette-list')?.addEventListener('mousemove', ev => {
+      const row = ev.target?.closest?.('[data-cmd-idx]');
+      if (!row) return;
+      const idx = Number(row.dataset.cmdIdx);
+      if (Number.isFinite(idx) && idx !== cmdPalette.activeIdx) {
+        cmdPalette.activeIdx = idx;
+        syncCommandPaletteActiveDom();
+      }
+    });
+
+    $('cmd-palette-list')?.addEventListener('click', ev => {
+      const row = ev.target?.closest?.('[data-cmd-idx]');
+      if (!row) return;
+      const idx = Number(row.dataset.cmdIdx);
+      if (Number.isFinite(idx) && cmdPalette.items[idx]) {
+        executeCommandPaletteItem(cmdPalette.items[idx]);
+      }
+    });
+
+    $('btn-sidebar-search-rail')?.addEventListener('click', () => openCommandPalette());
+    $('btn-cmd-palette-hint')?.addEventListener('click', ev => {
+      ev.stopPropagation();
+      openCommandPalette();
+    });
 
     doc.querySelectorAll('[data-toggle-group]').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -8217,6 +8782,36 @@
             addAlbumBtn.dataset.albumArtist || '',
           );
         }
+        return;
+      }
+      const cardMenuBtn = ev.target.closest('[data-card-menu]');
+      if (cardMenuBtn) {
+        ev.stopPropagation();
+        const kind = cardMenuBtn.dataset.cardMenu === 'artist' ? 'artist' : 'album';
+        const id = cardMenuBtn.dataset.cardId || '';
+        const cardEl = cardMenuBtn.closest('.album-card, .artist-card');
+        const item = kind === 'artist'
+          ? (ui.stageArtists?.get(String(id)) || {
+            id,
+            name: cardEl?.querySelector('.album-card-title')?.textContent?.trim() || 'Artist',
+          })
+          : (ui.stageAlbums?.get(String(id)) || {
+            id,
+            name: cardEl?.querySelector('.album-card-title')?.textContent?.trim() || 'Album',
+            artist: cardEl?.querySelector('.album-card-sub')?.textContent?.trim() || '',
+          });
+        const rect = typeof cardMenuBtn.getBoundingClientRect === 'function'
+          ? cardMenuBtn.getBoundingClientRect()
+          : { x: ev.clientX || 0, y: ev.clientY || 0 };
+        openItemContextMenu({ kind, item, anchor: rect, triggerEl: cardMenuBtn });
+        return;
+      }
+      const playArtist = ev.target.closest('[data-play-artist]');
+      if (playArtist) {
+        ev.stopPropagation();
+        const artistId = playArtist.dataset.playArtist;
+        const artist = ui.stageArtists?.get(String(artistId)) || { id: artistId };
+        playManagedItems('artist', [artist]);
         return;
       }
       const playAlbum = ev.target.closest('[data-play-album]');
@@ -8743,6 +9338,12 @@
       const tag = (ev.target?.tagName || '').toLowerCase();
       const typing = tag === 'input' || tag === 'textarea' || tag === 'select' || Boolean(ev.target?.isContentEditable);
 
+      if (ev.key === 'Tab' && isCommandPaletteOpen()) {
+        ev.preventDefault();
+        $('cmd-palette-input')?.focus();
+        return;
+      }
+
       if (ev.key === 'Tab' && isOverlayActive($('modal-backdrop'))) {
         const focusables = getFocusable($('modal-backdrop'));
         if (focusables.length > 0) {
@@ -8760,6 +9361,11 @@
       }
 
       if (ev.key === 'Escape') {
+        if (isCommandPaletteOpen()) {
+          ev.preventDefault();
+          closeCommandPalette({ restoreFocus: true });
+          return;
+        }
         if (typeof ui.closeSongsFilterMenu === 'function') {
           ui.closeSongsFilterMenu();
           $('songs-add-filter')?.focus();
@@ -8781,8 +9387,25 @@
       if (ev.key !== 'Escape' && typeof ui.closeSongsFilterMenu === 'function') return;
 
       if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && (ev.key === 'k' || ev.key === 'K')) {
-        ev.preventDefault();
-        focusGlobalSearch();
+        if (isCommandPaletteOpen() || canOpenCommandPalette()) {
+          ev.preventDefault();
+          toggleCommandPalette();
+        }
+        return;
+      }
+
+      if (isCommandPaletteOpen()) {
+        if (!ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+          if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp' || ev.key === 'Home' || ev.key === 'End') {
+            ev.preventDefault();
+            cmdPalette.activeIdx = stepCommandPaletteIndex(cmdPalette.activeIdx, ev.key, cmdPalette.items.length);
+            syncCommandPaletteActiveDom();
+          } else if (ev.key === 'Enter' && !ev.isComposing) {
+            ev.preventDefault();
+            const picked = cmdPalette.items[cmdPalette.activeIdx];
+            if (picked) executeCommandPaletteItem(picked);
+          }
+        }
         return;
       }
 
@@ -8921,9 +9544,16 @@
     bindArtImageListeners,
     formatScanningLibraryMessage,
     renderScanningLibraryCard,
+    buildCommandPaletteItems,
+    stepCommandPaletteIndex,
     publishLiveState,
     updateDynamicFavicon,
     boot,
+  };
+  root.OctoPlayer = root.OctoWebPlayer;
+  root.OctoCommandPalette = {
+    buildCommandPaletteItems,
+    stepCommandPaletteIndex,
   };
 
   if (typeof document !== 'undefined') {

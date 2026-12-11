@@ -50,6 +50,28 @@
     ));
   }
 
+  function computeRangeSelectionIds(orderedIds, anchorId, targetId) {
+    if (!Array.isArray(orderedIds) || !orderedIds.length) return [];
+    const target = String(targetId ?? '');
+    const targetIdx = orderedIds.findIndex(id => String(id) === target);
+    if (targetIdx < 0) return [];
+    if (anchorId === null || anchorId === undefined || anchorId === '') {
+      return [String(orderedIds[targetIdx])];
+    }
+    const anchor = String(anchorId);
+    const anchorIdx = orderedIds.findIndex(id => String(id) === anchor);
+    if (anchorIdx < 0) {
+      return [String(orderedIds[targetIdx])];
+    }
+    const start = Math.min(anchorIdx, targetIdx);
+    const end = Math.max(anchorIdx, targetIdx);
+    const out = [];
+    for (let k = start; k <= end; k += 1) {
+      out.push(String(orderedIds[k]));
+    }
+    return out;
+  }
+
   function createManage(deps) {
     const core = root.OctoManageCore;
     const { doc, win, client, esc, fmtTime, toast, announce, openModal, closeModal } = deps;
@@ -997,6 +1019,7 @@
       let perRow = 1;
       let active = 0;
       let anchor = null;
+      let lastAnchorId = null;
       let offerAll = false;
       let selectMode = false;
       let textTimer = null;
@@ -1411,6 +1434,7 @@
         error = '';
         active = 0;
         anchor = null;
+        lastAnchorId = null;
         version += 1;
         writeHash();
         renderControls();
@@ -1427,6 +1451,8 @@
         const cleared = sel.isAll();
         if (cleared) {
           sel.clear();
+          anchor = null;
+          lastAnchorId = null;
           offerAll = false;
           selectMode = false;
           syncBar();
@@ -1463,12 +1489,46 @@
         if (i?.isOpen() && sel.count()) i.follow(selectionTarget());
       }
 
+      function findIndexById(id) {
+        if (id === null || id === undefined || id === '') return -1;
+        const target = String(id);
+        const count = model.loadedCount();
+        for (let k = 0; k < count; k += 1) {
+          const it = model.itemAt(k);
+          if (it && String(it.id) === target) return k;
+        }
+        return -1;
+      }
+
       function pick(i, { toggle = false, range = false } = {}) {
         const item = model.itemAt(i);
         if (!item) return;
         guardSelection(() => {
           if (range) {
-            const from = anchor === null ? active : anchor;
+            const anchorById = findIndexById(lastAnchorId);
+            let from;
+            if (lastAnchorId !== null) {
+              if (anchorById >= 0) {
+                from = anchorById;
+                anchor = anchorById;
+              } else {
+                from = i;
+                anchor = i;
+                lastAnchorId = String(item.id);
+              }
+            } else {
+              const candidate = anchor === null ? active : anchor;
+              const anchorItem = model.itemAt(candidate);
+              if (anchorItem) {
+                from = candidate;
+                anchor = candidate;
+                lastAnchorId = String(anchorItem.id);
+              } else {
+                from = i;
+                anchor = i;
+                lastAnchorId = String(item.id);
+              }
+            }
             const [a, b] = from <= i ? [from, i] : [i, from];
             for (let k = a; k <= b; k += 1) {
               const it = model.itemAt(k);
@@ -1478,6 +1538,7 @@
             if (sel.has(item.id)) sel.remove(item);
             else sel.add(item);
             anchor = i;
+            lastAnchorId = String(item.id);
           }
           active = i;
           offerAll = false;
@@ -1494,6 +1555,8 @@
         guardSelection(() => {
           if (allLoadedSelected()) {
             sel.clear();
+            anchor = null;
+            lastAnchorId = null;
             offerAll = false;
             selectMode = false;
           } else {
@@ -1515,6 +1578,8 @@
       function clearSelection() {
         guardSelection(() => {
           sel.clear();
+          anchor = null;
+          lastAnchorId = null;
           offerAll = false;
           selectMode = false;
           selectionChanged();
@@ -1874,8 +1939,13 @@
         if (!count) return;
         const next = Math.max(0, Math.min(count - 1, i));
         if (extend) {
-          if (anchor === null) anchor = active;
-          const from = anchor;
+          if (anchor === null) {
+            anchor = active;
+            const anchorItem = model.itemAt(anchor);
+            lastAnchorId = anchorItem ? String(anchorItem.id) : null;
+          }
+          const anchorById = findIndexById(lastAnchorId);
+          const from = anchorById >= 0 ? anchorById : anchor;
           guardSelection(() => {
             const [a, b] = from <= next ? [from, next] : [next, from];
             for (let k = a; k <= b; k += 1) {
@@ -1889,6 +1959,7 @@
           return;
         }
         anchor = null;
+        lastAnchorId = null;
         active = next;
         version += 1;
         paint(true);
@@ -1930,6 +2001,12 @@
         }
       }
 
+      function onGridMouseDown(ev) {
+        if (ev.shiftKey && ev.target?.closest?.('[data-m-index]')) {
+          ev.preventDefault();
+        }
+      }
+
       function onGridClick(ev) {
         if (ev.target.closest('[data-m-headcheck]')) {
           toggleLoaded();
@@ -1962,8 +2039,10 @@
         if (!cell) return;
         const i = Number(cell.dataset.mIndex);
         gridEl.focus({ preventScroll: true });
-        if (ev.target.closest('[data-m-check]')) pick(i, { toggle: true });
-        else if (ev.shiftKey) pick(i, { range: true });
+        if (ev.shiftKey) {
+          win.getSelection?.()?.removeAllRanges?.();
+          pick(i, { range: true });
+        } else if (ev.target.closest('[data-m-check]')) pick(i, { toggle: true });
         else if (ev.ctrlKey || ev.metaKey) pick(i, { toggle: true });
         else if (sel.count() > 0 || selectMode) pick(i, { toggle: true });
         else {
@@ -1980,6 +2059,8 @@
           const hadSelection = sel.count() > 0;
           mutate();
           sel.clear();
+          anchor = null;
+          lastAnchorId = null;
           offerAll = false;
           selectMode = false;
           syncBar();
@@ -2243,6 +2324,7 @@
       controlsEl.addEventListener('change', onControlsChange);
       controlsEl.addEventListener('click', onControlsClick);
       gridEl.addEventListener('keydown', onGridKey);
+      gridEl.addEventListener('mousedown', onGridMouseDown);
       gridEl.addEventListener('click', onGridClick);
       gridEl.addEventListener('contextmenu', onGridContextMenu);
       statusEl.addEventListener('click', onStatusClick);
@@ -2306,6 +2388,8 @@
           if (ctl) ctl.abort();
           if (textTimer !== null) clearT(textTimer);
           if (widthWatch) widthWatch.disconnect();
+          anchor = null;
+          lastAnchorId = null;
           sel.clear();
         },
       };
@@ -2422,5 +2506,5 @@
     };
   }
 
-  root.OctoManage = { createManage, registerView };
+  root.OctoManage = { createManage, registerView, computeRangeSelectionIds };
 })(typeof window !== 'undefined' ? window : globalThis);

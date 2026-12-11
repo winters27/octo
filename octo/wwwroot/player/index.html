@@ -23,6 +23,10 @@
   <div id="sr-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
   <!-- Atmosphere: the playing cover's light pooling in from the top, veiled into the page -->
   <div class="ambient" aria-hidden="true">
+    <span class="ambient-light a1"></span>
+    <span class="ambient-light a2"></span>
+    <span class="ambient-light a3"></span>
+    <div class="ambient-veil"></div>
     <canvas class="ambient-wash" id="ambient-wash-canvas" width="960" height="540" aria-hidden="true"></canvas>
     <div class="ambient-art" id="ambient-art"></div>
   </div>
@@ -184,7 +188,7 @@
           <button type="button" class="search-clear" id="search-clear" aria-label="Clear search" hidden>
             <svg class="ic" aria-hidden="true"><use href="#pi-close"/></svg>
           </button>
-          <kbd class="search-key" aria-hidden="true">/</kbd>
+          <button type="button" class="search-key" id="btn-cmd-palette-hint" aria-label="Open command palette (Ctrl+K)" title="Command palette (Ctrl+K)">Ctrl K</button>
         </div>
       </div>
 
@@ -620,6 +624,34 @@
         </button>
       </header>
       <div class="modal-body" id="modal-body"></div>
+    </div>
+  </div>
+
+  <div class="cmd-palette-backdrop" id="command-palette" role="dialog" aria-modal="true" aria-label="Quick search and commands" hidden>
+    <div class="cmd-palette-card">
+      <div class="cmd-palette-input-row">
+        <svg class="ic cmd-palette-search-ic" aria-hidden="true"><use href="#pi-search"/></svg>
+        <input
+          type="search"
+          id="cmd-palette-input"
+          class="cmd-palette-input"
+          placeholder="Search songs, albums, artists, playlists, or commands..."
+          autocomplete="off"
+          spellcheck="false"
+          role="combobox"
+          aria-expanded="true"
+          aria-controls="cmd-palette-list"
+          aria-autocomplete="list"
+          aria-label="Search library and commands"
+        />
+        <kbd class="cmd-palette-esc" aria-hidden="true">Esc</kbd>
+      </div>
+      <div class="cmd-palette-list" id="cmd-palette-list" role="listbox" aria-label="Command palette results"></div>
+      <footer class="cmd-palette-foot" aria-hidden="true">
+        <span><kbd>Up</kbd><kbd>Down</kbd> Navigate</span>
+        <span><kbd>Enter</kbd> Open or play</span>
+        <span><kbd>Esc</kbd> Close</span>
+      </footer>
     </div>
   </div>
 
