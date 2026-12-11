@@ -3949,17 +3949,25 @@ textarea.set-input.layout-template {
 }
 a.app-tile:hover { background: rgba(255, 255, 255, 0.10); }
 a.app-tile:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
-.app-tile .app-ico { width: 22px; height: 22px; color: var(--accent); margin-bottom: var(--s-m); }
+.app-tile .app-ico { width: 22px; height: 22px; margin-bottom: var(--s-m); }
 .app-tile-name { font-size: var(--t-table); font-weight: 600; }
 .app-tile-note { font-size: var(--t-meta); color: var(--text-muted); }
 .app-tile-go { position: absolute; top: var(--s-l); right: var(--s-l); width: 14px; height: 14px; color: var(--text-muted); }
-.app-tile.soon .app-ico { color: var(--text-muted); }
+.app-tile.soon .app-ico { opacity: 0.55; }
 .app-tile.soon .app-tile-note { color: var(--text-secondary); }
 
 .app-row { display: flex; align-items: center; justify-content: space-between; gap: var(--s-page); padding: var(--s-xl) var(--s-2xl); }
 .app-row-main { display: flex; align-items: center; gap: var(--s-xl); min-width: 0; }
-.app-row-ico { flex: 0 0 auto; display: grid; place-items: center; width: 36px; height: 36px; border-radius: var(--r-control); background: var(--nest); box-shadow: var(--nest-rim); color: var(--accent); }
+.app-row-ico { flex: 0 0 auto; display: grid; place-items: center; width: 36px; height: 36px; border-radius: var(--r-control); background: var(--nest); box-shadow: var(--nest-rim); color: var(--ink); }
 .app-row-ico .app-ico { width: 20px; height: 20px; }
+.app-ico-cluster { display: inline-flex; align-items: center; gap: 3px; margin-bottom: var(--s-m); }
+.app-ico-cluster .app-ico { width: 14px; height: 14px; margin: 0; }
+.app-row-ico .app-ico-cluster { gap: 2px; }
+.app-row-ico .app-ico-cluster .app-ico { width: 10px; height: 10px; }
+.app-row-ico:has(.app-ico-cluster) { overflow: hidden; }
+.app-row-ico .app-ico-cluster { margin: 0; }
+.app-tile .app-ico-cluster { height: 22px; }
+.app-tile .app-ico-cluster .app-ico { margin-bottom: 0; }
 .app-row-actions { display: flex; flex-wrap: wrap; gap: var(--s-s); flex: 0 0 auto; }
 .app-tag { font-size: var(--t-meta); color: var(--text-secondary); padding: 3px 10px; border-radius: var(--r-pill); background: var(--nest); box-shadow: var(--nest-rim); }
 .app-tag-here { margin-left: var(--s-s); color: var(--accent); }
