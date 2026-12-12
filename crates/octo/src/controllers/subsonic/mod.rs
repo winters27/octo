@@ -10,6 +10,7 @@ pub mod native;
 pub mod ping;
 pub mod places;
 pub mod playlists;
+pub mod scrobble_links;
 pub mod search;
 pub mod shares;
 pub mod similar_songs;
@@ -90,6 +91,8 @@ mod prefetch_stream_tests;
 mod radio_ban_tests;
 #[cfg(test)]
 mod rating_tests;
+#[cfg(test)]
+mod scrobble_links_tests;
 #[cfg(test)]
 mod scrobble_tests;
 #[cfg(test)]
@@ -210,4 +213,5 @@ pub fn routes() -> RouteSet {
         .merge(wanted::routes())
         .merge(shares::routes())
         .merge(manage::routes())
+        .merge(scrobble_links::routes())
 }

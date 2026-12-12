@@ -20,7 +20,7 @@
   const LIVE_STATE_KEY = 'octo.player.liveState.v1';
   const LIVE_CHANNEL_NAME = 'octo-live-playback';
   const DEFAULT_FAVICON_URL = '/Assets/octo_logo.png';
-  const SETTINGS_TABS = ['playback', 'eq', 'appearance', 'lyrics', 'apps', 'shortcuts'];
+  const SETTINGS_TABS = ['playback', 'eq', 'appearance', 'lyrics', 'apps', 'scrobbling', 'shortcuts'];
   const OCTO_APP_URLS = Object.freeze({
     releases: 'https://github.com/winters27/octo/releases',
     fdroid: 'https://winters27.github.io/octo/fdroid/',
@@ -8786,6 +8786,7 @@
         { key: 'appearance', label: 'Appearance', icon: 'pi-moon' },
         { key: 'lyrics', label: 'Lyrics & Stage', icon: 'pi-lyrics' },
         { key: 'apps', label: 'Octo Apps', icon: 'pi-device' },
+        { key: 'scrobbling', label: 'Scrobbling', icon: 'pi-signal' },
         { key: 'shortcuts', label: 'Shortcuts & Account', icon: 'pi-keyboard' },
       ];
 
@@ -8795,6 +8796,7 @@
         const snap = engine.getSnapshot();
         const curQ = client.getQuality().key;
         const canSink = Boolean($('audio-el') && typeof $('audio-el').setSinkId === 'function' && navigator.mediaDevices?.enumerateDevices);
+        if (tabKey === 'scrobbling' && root.OctoScrobbleLinks) return root.OctoScrobbleLinks.render();
 
         if (tabKey === 'playback') {
           const capKbps = Number(ui.userProfile?.maxBitRate || 0);
@@ -9297,6 +9299,7 @@
       const rootEl = stage.querySelector('#settings-page-root');
       const pane = rootEl?.querySelector('#settings-pane');
       if (activeTab === 'playback') hydrateOutputDevices(pane);
+      if (activeTab === 'scrobbling') root.OctoScrobbleLinks?.mount(pane, { client, toast });
 
       let discoveryKeyTimer = null;
       let isKeyStepping = false;
@@ -9335,6 +9338,7 @@
           pane.innerHTML = renderTabContent(activeTab);
           animatePanelIn(pane);
           if (activeTab === 'playback') hydrateOutputDevices(pane);
+          if (activeTab === 'scrobbling') root.OctoScrobbleLinks?.mount(pane, { client, toast });
           return;
         }
         const themeBtn = ev.target.closest('[data-device-theme]');

@@ -20,6 +20,8 @@ const SHELL_ASSETS = [
   '/player/manage-attention.css',
   '/player/manage-wanted.js',
   '/player/manage-wanted.css',
+  '/player/scrobble-links.js',
+  '/player/scrobble-links.css',
   '/player/player-pages.js',
   '/player/player-pages.css',
   '/player/account.js',

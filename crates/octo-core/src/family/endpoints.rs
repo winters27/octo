@@ -233,6 +233,11 @@ pub const REST_ENDPOINTS: &[(&str, EndpointClass)] = &[
     ("retryWanted", LibraryWrite),
     // An admin gives the Wanted rows of a name that is no longer an account to an account.
     ("moveWanted", Admin),
+    ("getScrobbleLinks", Read),
+    ("linkLastFm", Read),
+    ("unlinkLastFm", Read),
+    ("linkListenBrainz", Read),
+    ("unlinkListenBrainz", Read),
 ];
 
 /// The `/rest` endpoint a path names (`/rest/getAlbum.view` is `getAlbum`), or None for any

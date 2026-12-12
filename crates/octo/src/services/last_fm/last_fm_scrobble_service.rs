@@ -273,6 +273,9 @@ pub struct LastFmScrobbleService {
     // rather than the listener revoking Octo.
     refused_at: Mutex<HashMap<String, DateTime<Utc>>>,
     pending_approvals: Mutex<IgnoreCaseMap<(String, DateTime<Utc>)>>,
+    /// The one-use codes of links a person started from their own settings: code to the person
+    /// and when the code stops working.
+    web_links: Mutex<HashMap<String, (String, DateTime<Utc>)>>,
     // A session Finish has just written. settings.json reaches the running settings a moment
     // after the write, and until then the listener would read as not connected, so the session
     // is used from here until the reloaded settings carry the same key.
@@ -304,6 +307,9 @@ impl LastFmScrobbleService {
 
     // Last.fm's auth tokens last an hour. A little less, so Finish never races the expiry.
     const TOKEN_LIFETIME: TimeDelta = TimeDelta::minutes(55);
+    /// How long a person has to approve Octo on last.fm after starting a link from their own
+    /// settings.
+    pub const WEB_LINK_LIFETIME: TimeDelta = TimeDelta::minutes(10);
     const LONGEST_RETRY_WAIT: TimeDelta = TimeDelta::minutes(30);
     const LONGEST_PAUSE: TimeDelta = TimeDelta::hours(1);
 
@@ -362,6 +368,7 @@ impl LastFmScrobbleService {
             revoked_keys: Mutex::new(HashSet::new()),
             refused_at: Mutex::new(HashMap::new()),
             pending_approvals: Mutex::new(IgnoreCaseMap::default()),
+            web_links: Mutex::new(HashMap::new()),
             just_saved: Mutex::new(IgnoreCaseMap::default()),
             last_sent: Mutex::new(IgnoreCaseMap::default()),
             notices: Mutex::new(IgnoreCaseMap::default()),
@@ -544,16 +551,7 @@ impl LastFmScrobbleService {
             }
         };
 
-        let reply = self
-            .call(
-                vec![
-                    ("method", "auth.getSession".to_string()),
-                    ("api_key", settings.api_key.trim().to_string()),
-                    ("token", token),
-                ],
-                settings.api_secret.trim(),
-            )
-            .await;
+        let reply = self.get_session(&settings, token).await;
         if !reply.ok() {
             if reply.error == Self::ERROR_TOKEN_NOT_AUTHORIZED {
                 return Err(LastFmScrobbleException::new(
@@ -576,7 +574,105 @@ impl LastFmScrobbleService {
             )
             .into());
         }
+        self.keep_session(&user, &reply)
+    }
 
+    /// Starts a link from a person's own settings, Last.fm's web flow: a one-use code that names
+    /// this person and rides in the address Last.fm sends them back to. Starting again replaces
+    /// the person's earlier code.
+    pub fn begin_web_link(&self, username: &str) -> Result<String, LastFmScrobbleException> {
+        let user = require_username(username)?;
+        if !is_ready_with(&self.last_fm()) {
+            return Err(LastFmScrobbleException::new(
+                "Save the Last.fm API key and shared secret first.",
+                0,
+            ));
+        }
+        let code = hex::encode(rand::random::<[u8; 32]>());
+        let now = self.now();
+        let mut links = self.web_links.lock();
+        links.retain(|_, (owner, expires)| *expires > now && !dotnet::eq_ignore_case(owner, &user));
+        links.insert(code.clone(), (user, now + Self::WEB_LINK_LIFETIME));
+        Ok(code)
+    }
+
+    /// The page on last.fm where the person approves Octo. Last.fm then sends them to `callback`
+    /// with `token` added to it.
+    pub fn web_approval_url(&self, callback: &str) -> String {
+        format!(
+            "{}?api_key={}&cb={}",
+            Self::AUTH_URL,
+            dotnet::escape_data_string(self.last_fm().api_key.trim()),
+            dotnet::escape_data_string(callback)
+        )
+    }
+
+    /// Finishes a link started with [`begin_web_link`](Self::begin_web_link): the code (good
+    /// once) names the person, and `token` is the one Last.fm added on the way back. Saves the
+    /// session for that person and returns who they are.
+    pub async fn finish_web_link(
+        &self,
+        code: &str,
+        token: &str,
+    ) -> Result<(String, LastFmUserSession), LastFmConnectError> {
+        let now = self.now();
+        let found = self.web_links.lock().remove(code.trim());
+        let user = match found {
+            Some((user, expires)) if expires >= now => user,
+            _ => {
+                return Err(LastFmScrobbleException::new(
+                    "This link has expired or was already used. Start again from your settings in Octo.",
+                    0,
+                )
+                .into());
+            }
+        };
+        if dotnet::is_blank(token) {
+            return Err(LastFmScrobbleException::new(
+                "Last.fm did not send an approval. Start again from your settings in Octo.",
+                0,
+            )
+            .into());
+        }
+        let settings = self.last_fm();
+        if !is_ready_with(&settings) {
+            return Err(
+                LastFmScrobbleException::new("Save the Last.fm API key and shared secret first.", 0).into(),
+            );
+        }
+        let reply = self.get_session(&settings, token.trim().to_string()).await;
+        if !reply.ok() {
+            let message = match reply.error {
+                Self::ERROR_TOKEN_NOT_AUTHORIZED => {
+                    "Last.fm did not get your approval. Start again from your settings in Octo.".to_string()
+                }
+                Self::ERROR_TOKEN_EXPIRED | 4 => {
+                    "That approval has expired. Start again from your settings in Octo.".to_string()
+                }
+                _ => describe(&reply),
+            };
+            return Err(LastFmScrobbleException::new(message, reply.error).into());
+        }
+        let session = self.keep_session(&user, &reply)?;
+        Ok((user, session))
+    }
+
+    async fn get_session(&self, settings: &LastFmSettings, token: String) -> Reply {
+        self.call(
+            vec![
+                ("method", "auth.getSession".to_string()),
+                ("api_key", settings.api_key.trim().to_string()),
+                ("token", token),
+            ],
+            settings.api_secret.trim(),
+        )
+        .await
+    }
+
+    /// Saves the session an `auth.getSession` answer carries for this user, and sends their
+    /// waiting plays with it.
+    fn keep_session(&self, user: &str, reply: &Reply) -> Result<LastFmUserSession, LastFmConnectError> {
+        let user = user.to_string();
         let session_node = reply.body.as_ref().and_then(|body| body.get("session"));
         let key = session_node
             .and_then(|session| session.get("key"))

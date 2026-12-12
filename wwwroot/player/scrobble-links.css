@@ -1,0 +1,21 @@
+/* The Scrobbling settings section (scrobble-links.js): link rows, the token form, and notes. */
+.sl-host { display: flex; flex-direction: column; gap: 10px; }
+.sl-label { display: flex; align-items: center; gap: 8px; }
+.sl-chip { margin: 0; }
+.sl-note-warn { color: var(--bad-ink); }
+.sl-banner { padding: 0 4px; }
+.sl-actions { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
+.sl-token-form { display: flex; align-items: flex-end; gap: 10px; }
+.sl-token-field { flex: 1 1 auto; min-width: 0; }
+.sl-token-form .btn { flex: 0 0 auto; min-height: 42px; }
+.sl-error { margin: 0; }
+.sl-where {
+  align-self: flex-start;
+  font-size: 12.5px;
+  color: var(--accent-bright);
+  text-decoration: none;
+}
+.sl-where:hover { text-decoration: underline; }
+@media (max-width: 560px) {
+  .sl-token-form { flex-direction: column; align-items: stretch; }
+}
