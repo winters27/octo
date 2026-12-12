@@ -2252,3 +2252,38 @@ mod uploads {
         }
     }
 }
+
+#[tokio::test]
+async fn under_outside_music_off_an_encoded_answer_loses_its_outside_rows() {
+    let f = family(true).await;
+    let mut settings = (*f.state.settings.current()).clone();
+    settings.subsonic.outside_music = octo_core::settings::OutsideMusic::Off;
+    f.state.settings.set(settings);
+    let owner = FamilyCaller::unmanaged("winters", true);
+    let plain = json!({"subsonic-response": {"status": "ok", "randomSongs": {"song": [
+        {"id": "nd-1"}, {"id": "ext-deezer-song-77"}
+    ]}}})
+    .to_string();
+    let mut parameters = Parameters::new();
+    parameters.insert("f".into(), "json".into());
+    for coding in ["gzip", "deflate", "br"] {
+        let answer = now_playing_answer(encoded(coding, plain.as_bytes()), Some(coding));
+        let out = apply_answer_rules(
+            &f.state,
+            answer,
+            &owner,
+            &Method::GET,
+            "getRandomSongs",
+            "/rest/getRandomSongs",
+            &parameters,
+        )
+        .await;
+        assert_eq!(out.status(), StatusCode::OK, "{coding}");
+        let body = out.into_body().collect().await.expect("a body").to_bytes();
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains("nd-1") && !text.contains("ext-deezer-song-77"),
+            "{coding}: {text}"
+        );
+    }
+}

@@ -922,7 +922,7 @@ pub struct AlbumOnDisk {
     pub query: AlbumCoverQuery,
     /// The picture the album shows now, when it shows one.
     pub shown: Option<Vec<u8>>,
-    folder_cover: Option<String>,
+    pub(crate) folder_cover: Option<String>,
 }
 
 /// A picture and where it came from, for [`CoverUpgradeWorker::put_album_cover`].
@@ -2209,6 +2209,19 @@ impl CoverUpgradeWorker {
         })
     }
 
+    /// Looks up a replacement cover for `album` without writing anything yet, so callers can
+    /// verify availability (and `is_busy`) before detaching pooled family files.
+    pub(crate) async fn find_replacement_cover(
+        &self,
+        album: &AlbumOnDisk,
+        rejected: &RejectedCovers,
+    ) -> Result<Option<crate::services::cover_art::album_cover_finder::FoundCover>, String> {
+        if self.is_busy() {
+            return Err("The cover upgrade is running; this waits until it is done.".into());
+        }
+        Ok(self.finder.find_excluding(&album.query, rejected).await)
+    }
+
     /// Puts a cover none of `rejected` is on every song of one album, and in its folder's cover
     /// file, whatever size it is: the one there was wrong, not small. Each replaced picture is
     /// kept first, as a run keeps them, so Undo puts these back too. None when no other cover
@@ -2218,10 +2231,7 @@ impl CoverUpgradeWorker {
         album: &AlbumOnDisk,
         rejected: &RejectedCovers,
     ) -> Result<Option<AlbumCoverReplaced>, String> {
-        if self.is_busy() {
-            return Err("The cover upgrade is running; this waits until it is done.".into());
-        }
-        let Some(found) = self.finder.find_excluding(&album.query, rejected).await else {
+        let Some(found) = self.find_replacement_cover(album, rejected).await? else {
             return Ok(None);
         };
         self.put_album_cover(album, found.bytes, found.source)

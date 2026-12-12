@@ -1027,3 +1027,36 @@ async fn quiet_deezer_an_apple_artist_is_memoed_while_apple_answers_searches() {
     assert_eq!(id, Some(apple_coded(HANS_ZIMMER)));
     assert_eq!(builder.artists.lock().len(), 1);
 }
+
+#[tokio::test]
+async fn artist_cache_sweeps_expired_and_caps_live_entries_on_resolve() {
+    let upstream = ForYouUpstream::start().await;
+    let builder = make(&upstream);
+    let now = Utc::now();
+    {
+        let mut artists = builder.artists.lock();
+        // Seed expired entries plus a full set of live entries.
+        for i in 0..50 {
+            artists.insert(
+                format!("expired-{i}"),
+                (Some(format!("e{i}")), now - TimeDelta::minutes(5)),
+            );
+        }
+        for i in 0..ARTIST_CACHE_MOST {
+            artists.insert(
+                format!("live-{i}"),
+                (Some(format!("l{i}")), now + TimeDelta::minutes(10 + i as i64)),
+            );
+        }
+    }
+
+    let resolved = builder.resolve("Big Artist").await;
+    assert_eq!(resolved.as_deref(), Some("7"));
+
+    let artists = builder.artists.lock();
+    assert_eq!(artists.len(), ARTIST_CACHE_MOST);
+    assert!(!artists.contains_key("expired-0"), "expired entries swept");
+    assert!(!artists.contains_key("live-0"), "soonest live entry evicted");
+    assert!(artists.contains_key("live-1"));
+    assert!(artists.contains_key(&SongIdentity::key("Big Artist")));
+}

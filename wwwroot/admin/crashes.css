@@ -1,0 +1,132 @@
+/* The Crashes page. Titles and lines wrap; nothing here cuts text short. */
+
+.cr-header-end:empty { display: none; }
+.cr-header-end { display: flex; align-items: center; gap: var(--s-m); flex: 0 0 auto; }
+
+/* The views and the Server log's controls share one line; Copy and Download sit at its end. */
+.cr-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-m); margin: 0 0 var(--s-l); }
+.cr-line .cr-views { margin: 0; }
+.cr-line:has(> .cr-views[hidden]):has(> .cr-log-bar[hidden]) { display: none; }
+/* The log's own filter is a step below the views: a hairline apart, its two choices in one quieter track. */
+.cr-log-bar {
+  flex: 1 1 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-s);
+  padding-left: var(--s-m);
+  border-left: 1px solid var(--hairline);
+}
+/* The track's own padding hangs outside the line, so the views row keeps its height with or without it. */
+.cr-log-segs { display: inline-flex; gap: 2px; padding: 3px; border-radius: var(--r-pill, 999px); background: var(--nest); }
+.cr-log-segs .btn { height: 28px; background: transparent; border-color: transparent; color: var(--text-secondary); font-size: var(--t-meta); }
+.cr-log-segs .btn:hover { color: var(--ink); }
+.cr-log-segs .btn.on { background: var(--accent-tonal); color: var(--ink); }
+.cr-log-bar .btn .icon { width: 14px; height: 14px; }
+/* Both choices carry the check and only the chosen one shows it, so no label moves. */
+.cr-log-segs .btn:not(.on) .icon { visibility: hidden; }
+.cr-log-bar .cr-log-actions { margin-left: auto; display: inline-flex; gap: var(--s-s); }
+.cr-log-actions .btn { color: var(--text-secondary); }
+.cr-log-actions .btn:hover { color: var(--ink); }
+/* One quiet line above the log text, saying what the text on screen is for. */
+.cr-log-caption { margin: 0 0 var(--s-m); color: var(--text-secondary); font-size: var(--t-meta); }
+
+/* The list: one raised card, one button row per crash. */
+.cr-list { padding: 0; overflow: hidden; }
+.cr-row {
+  display: flex;
+  align-items: center;
+  gap: var(--s-l);
+  width: 100%;
+  padding: var(--s-l) var(--s-xl);
+  background: transparent;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s var(--ease);
+}
+.cr-row:hover { background: var(--nest); }
+.cr-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.cr-ic { flex: 0 0 auto; display: inline-flex; color: var(--text-muted); }
+.cr-ic .icon { width: 18px; height: 18px; }
+.cr-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: var(--s-2xs); }
+.cr-title { font-weight: 600; color: var(--ink); line-height: 1.35; overflow-wrap: anywhere; }
+.cr-meta { font-size: var(--t-meta); color: var(--text-muted); line-height: 1.4; overflow-wrap: anywhere; }
+.cr-tags { flex: 0 0 auto; display: flex; align-items: center; gap: var(--s-s); }
+.cr-chip {
+  padding: 2px 10px;
+  border-radius: var(--r-pill, 999px);
+  background: rgb(var(--accent-rgb) / 0.16);
+  color: var(--ink);
+  font-size: var(--t-meta);
+  font-weight: 600;
+}
+.cr-pill {
+  padding: 2px 10px;
+  border-radius: var(--r-pill, 999px);
+  border: 1px solid var(--hairline);
+  color: var(--text-secondary);
+  font-size: var(--t-meta);
+}
+.cr-foot { margin: var(--s-l) var(--s-2xs) 0; font-size: var(--t-meta); color: var(--text-muted); line-height: 1.5; }
+
+/* One crash. The Back button sits on the title's first line. */
+.cr-detail-head { align-items: flex-start; }
+.cr-detail-head h1 { font-size: 26px; overflow-wrap: anywhere; }
+.cr-detail-head > .btn { margin-top: -1px; }
+.cr-flip { transform: rotate(180deg); }
+.cr-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-m); margin-bottom: var(--s-section); }
+.cr-bar .cr-remove { margin-left: auto; color: var(--text-muted); }
+.cr-bar .cr-remove:hover { color: var(--bad); }
+.cr-bar + .inline-note { margin: calc(var(--s-section) * -0.5) 0 var(--s-section); }
+
+.cr-facts { container-type: inline-size; }
+.cr-fact { display: grid; grid-template-columns: 9rem 1fr; gap: var(--s-m); padding: var(--s-m) var(--s-xl); }
+.cr-k { color: var(--text-muted); font-size: var(--t-meta); line-height: 1.6; }
+.cr-v { color: var(--ink-1); overflow-wrap: anywhere; line-height: 1.5; }
+@container (max-width: 480px) {
+  .cr-fact { grid-template-columns: 1fr; gap: var(--s-2xs); }
+}
+
+.cr-pre {
+  margin: 0;
+  padding: var(--s-l) var(--s-xl);
+  font-family: var(--mono);
+  font-size: var(--t-meta);
+  line-height: 1.55;
+  color: var(--ink-1);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+/* Tall enough to fill the page under the header and views, short enough that the page itself never scrolls. */
+.cr-log { max-height: max(320px, calc(100dvh - 22rem)); overflow: auto; white-space: pre; overflow-wrap: normal; }
+.cr-none { margin: 0; padding: var(--s-l) var(--s-xl); color: var(--text-muted); }
+
+.cr-issue { padding: var(--s-l) var(--s-xl); }
+.cr-link-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-m); }
+.cr-link-row .set-input { flex: 1 1 16rem; min-width: 0; }
+.cr-link-row + .inline-note { margin-top: var(--s-s); }
+.cr-more > summary {
+  display: flex;
+  align-items: center;
+  gap: var(--s-s);
+  margin-bottom: var(--s-m);
+  color: var(--text-secondary);
+  cursor: pointer;
+  list-style: none;
+}
+.cr-more > summary::-webkit-details-marker { display: none; }
+.cr-more > summary .icon { width: 14px; height: 14px; transition: transform 0.15s var(--ease); }
+.cr-more[open] > summary .icon { transform: rotate(90deg); }
+.cr-more:not([open]) > summary { margin-bottom: 0; }
+
+@media (max-width: 760px) {
+  .cr-row { flex-wrap: wrap; padding: var(--s-l); }
+  .cr-tags { flex-basis: 100%; padding-left: calc(18px + var(--s-l)); }
+  .cr-tags:empty { display: none; }
+  .cr-detail-head.page-header > .btn { margin-left: 0; }
+  .cr-fact { padding: var(--s-m) var(--s-l); }
+  .cr-pre, .cr-none, .cr-issue { padding: var(--s-l); }
+}

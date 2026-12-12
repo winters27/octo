@@ -2091,6 +2091,7 @@ mod tests {
             heard_seconds: None,
             expected_seconds: ExpectedSeconds::NotComputed,
             legacy_heard_seconds: None,
+            keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
             reading: HeardReading::NotHeard,
         }
     }

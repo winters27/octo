@@ -983,6 +983,7 @@ impl Inner {
         name: String,
         owned: HashSet<String>,
         page_key: String,
+        require_match: bool,
     ) -> Vec<AlbumHit> {
         let library_page = !owned.is_empty();
         let picked = if library_page {
@@ -1009,7 +1010,11 @@ impl Inner {
         let from_apple = raced.from_apple;
         let candidates = same_name(raced.rows, &name);
         let Some(mut pick) = most_followed(&candidates).cloned() else {
-            return known_releases.unwrap_or_default();
+            return if require_match {
+                Vec::new()
+            } else {
+                known_releases.unwrap_or_default()
+            };
         };
         let mut releases: Option<Vec<AlbumHit>> = None;
         if candidates.len() > 1 && !owned.is_empty() {
@@ -1027,11 +1032,17 @@ impl Inner {
                 pick = candidate.clone();
                 releases = Some(theirs);
             }
+            if require_match && best == 0 {
+                return Vec::new();
+            }
         }
         let releases = match releases {
             Some(releases) => releases,
             None => self.deezer.get_artist_albums(&pick.deezer_id, &name).await,
         };
+        if require_match && !owned.is_empty() && shared_count(&releases, &owned) == 0 {
+            return Vec::new();
+        }
 
         if from_apple {
             // Apple's rows were for this one answer: the choice is kept nowhere.
@@ -1159,6 +1170,7 @@ impl Inner {
         external_id: &str,
         library_album_titles: Option<&[String]>,
         fill_counts: bool,
+        require_match: bool,
     ) -> Vec<Album> {
         if !is_ours(external_provider) {
             return Vec::new();
@@ -1179,7 +1191,8 @@ impl Inner {
         let mut sorted: Vec<&String> = owned.iter().collect();
         sorted.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
         let key = format!(
-            "{external_id}|{}",
+            "{external_id}|{}|{}",
+            if require_match { "strict" } else { "any" },
             sorted
                 .iter()
                 .map(|s| s.as_str())
@@ -1198,7 +1211,8 @@ impl Inner {
             move || {
                 let walk = this.clone();
                 this.release_walks.run(&key.clone(), async move {
-                    walk.find_artist_releases(routing, name, owned, key).await
+                    walk.find_artist_releases(routing, name, owned, key, require_match)
+                        .await
                 })
             }
         };
@@ -1226,6 +1240,33 @@ impl Inner {
 
         // Each caller gets albums of its own: a library artist's page relinks them to itself.
         self.to_albums(&name, &walk)
+    }
+
+    async fn artist_albums_for_catalog_id(
+        self: &Arc<Self>,
+        artist_name: &str,
+        catalog_artist_id: &str,
+    ) -> Vec<Album> {
+        let id = catalog_artist_id.trim();
+        if id.is_empty() {
+            return Vec::new();
+        }
+        let key = format!("catalog-artist|{id}");
+        let this = Arc::clone(self);
+        let name = artist_name.to_string();
+        let id_owned = id.to_string();
+        let walk = self
+            .count_walks
+            .run(&key, async move {
+                let found = this.deezer.get_artist_albums(&id_owned, &name).await;
+                let counts = this.fill_track_counts(&found, true).await;
+                ArtistWalk {
+                    releases: found,
+                    counts,
+                }
+            })
+            .await;
+        self.to_albums(artist_name, &walk)
     }
 
     /// An album the catalog cannot list still has the songs Octo showed under it: at least the
@@ -2192,7 +2233,34 @@ impl IMusicMetadataService for SoulseekMetadataService {
         library_album_titles: Option<&[String]>,
     ) -> Vec<Album> {
         self.inner
-            .artist_albums(external_provider, external_id, library_album_titles, true)
+            .artist_albums(external_provider, external_id, library_album_titles, true, false)
+            .await
+    }
+
+    async fn get_artist_albums_for_library_strict(
+        &self,
+        external_provider: &str,
+        external_id: &str,
+        library_album_titles: &[String],
+    ) -> Vec<Album> {
+        self.inner
+            .artist_albums(
+                external_provider,
+                external_id,
+                Some(library_album_titles),
+                true,
+                true,
+            )
+            .await
+    }
+
+    async fn get_artist_albums_by_catalog_id(
+        &self,
+        artist_name: &str,
+        catalog_artist_id: &str,
+    ) -> Vec<Album> {
+        self.inner
+            .artist_albums_for_catalog_id(artist_name, catalog_artist_id)
             .await
     }
 
@@ -2201,7 +2269,7 @@ impl IMusicMetadataService for SoulseekMetadataService {
     /// asks the catalog for the missing counts; asking again here doubled the traffic.
     async fn get_artist_albums_known_counts(&self, external_provider: &str, external_id: &str) -> Vec<Album> {
         self.inner
-            .artist_albums(external_provider, external_id, None, false)
+            .artist_albums(external_provider, external_id, None, false, false)
             .await
     }
 

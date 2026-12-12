@@ -77,6 +77,8 @@ const RATED_KEPT: usize = 1000;
 const DRAWS_AT_ONCE: usize = 3;
 /// The kept draws' file, beside the mixes' own.
 const DRAWS_FILE: &str = "mix-draws.json";
+/// Maximum number of listeners whose last Liked Songs snapshot is cached in memory.
+const MAX_LAST_LIKED_USERS: usize = 256;
 
 /// A library song's marks as its listener left them: when it was hearted, and its rating.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -269,7 +271,7 @@ pub struct GeneratedPlaylistService {
     /// Told each time the kept draws were written.
     draws_saved: OnceLock<DrawsSaved>,
     /// The last read of each listener's hearted songs that succeeded, for Liked Songs.
-    last_liked: Mutex<HashMap<String, Arc<Vec<Node>>>>,
+    last_liked: Mutex<IndexMap<String, Arc<Vec<Node>>>>,
     #[cfg(test)]
     draw_gate: OnceLock<Arc<DrawGate>>,
     /// Each listener's hearts, read from Navidrome at most once a minute.
@@ -327,7 +329,7 @@ impl GeneratedPlaylistService {
             walked: Mutex::new(HashMap::new()),
             late_draw: OnceLock::new(),
             draws_saved: OnceLock::new(),
-            last_liked: Mutex::new(HashMap::new()),
+            last_liked: Mutex::new(IndexMap::new()),
             #[cfg(test)]
             draw_gate: OnceLock::new(),
             marks: MemoryCache::new(256),
@@ -1263,18 +1265,18 @@ impl GeneratedPlaylistService {
         cancellation_token: &CancellationToken,
     ) -> anyhow::Result<Vec<Node>> {
         if for_you_lists::is_for_you(&playlist.kind) {
-            return Ok(self.stored_for_you(username, &playlist.kind));
+            return Ok(self.shown(self.stored_for_you(username, &playlist.kind)));
         }
         if playlist.key.starts_with(ARTIST_PREFIX) {
-            return Ok(self.stored_artist_mix(username, &playlist.key));
+            return Ok(self.shown(self.stored_artist_mix(username, &playlist.key)));
         }
         if let Some(kept) = self.kept_draw(username, playlist) {
-            return Ok(kept.songs.as_ref().clone());
+            return Ok(self.shown(kept.songs.as_ref().clone()));
         }
         let draw = self.draw(username, playlist, auth);
         tokio::select! {
             drawn = draw => drawn
-                .map(|songs| songs.as_ref().clone())
+                .map(|songs| self.shown(songs.as_ref().clone()))
                 .map_err(|error| anyhow::anyhow!("{error:#}")),
             () = cancellation_token.cancelled() => Err(OperationCanceled.into()),
         }
@@ -1449,13 +1451,22 @@ impl GeneratedPlaylistService {
     /// None. Never fetches.
     pub fn drawn(&self, username: &str, playlist: &GeneratedPlaylist) -> Option<Vec<Node>> {
         if for_you_lists::is_for_you(&playlist.kind) {
-            return Some(self.stored_for_you(username, &playlist.kind));
+            return Some(self.shown(self.stored_for_you(username, &playlist.kind)));
         }
         if playlist.key.starts_with(ARTIST_PREFIX) {
-            return Some(self.stored_artist_mix(username, &playlist.key));
+            return Some(self.shown(self.stored_artist_mix(username, &playlist.key)));
         }
         self.kept_draw(username, playlist)
-            .map(|drawn| drawn.songs.as_ref().clone())
+            .map(|drawn| self.shown(drawn.songs.as_ref().clone()))
+    }
+
+    fn shown(&self, rows: Vec<Node>) -> Vec<Node> {
+        if self.settings.current().subsonic.outside_music.shows_outside() {
+            return rows;
+        }
+        rows.into_iter()
+            .filter(|row| !matches!(row.get("isExternal"), Some(Node::Bool(true))))
+            .collect()
     }
 
     /// The draw kept for `playlist`'s mix, when it is of the playlist's period or a newer one.
@@ -1880,25 +1891,38 @@ impl GeneratedPlaylistService {
         }
         let settings = self.settings.current().generated_playlists.clone();
         let user = user_key(username);
+        let max_liked = settings.effective_liked_songs_max() as usize;
         let read = match self.starred_songs.get(&marks_key(username)) {
             Some(songs) => Some(songs),
             None => self.read_starred(username, auth).await.map(|(_, songs)| songs),
         };
         let songs = match read {
             Some(songs) => {
-                self.last_liked.lock().insert(user, Arc::clone(&songs));
+                let mut songs: Vec<Node> = songs.as_ref().clone();
+                let text =
+                    |song: &Node, key: &str| song.get(key).and_then(Node::as_str).unwrap_or("").to_string();
+                songs.sort_by(|a, b| {
+                    text(b, "starred")
+                        .cmp(&text(a, "starred"))
+                        .then_with(|| text(a, "id").cmp(&text(b, "id")))
+                });
+                songs.truncate(max_liked);
+                let cached = Arc::new(songs.clone());
+                let mut last = self.last_liked.lock();
+                last.shift_remove(&user);
+                last.insert(user, cached);
+                while last.len() > MAX_LAST_LIKED_USERS {
+                    last.shift_remove_index(0);
+                }
                 songs
             }
-            None => self.last_liked.lock().get(&user).cloned()?,
+            None => {
+                let cached = self.last_liked.lock().get(&user).cloned()?;
+                let mut songs: Vec<Node> = cached.as_ref().clone();
+                songs.truncate(max_liked);
+                songs
+            }
         };
-        let mut songs: Vec<Node> = songs.as_ref().clone();
-        let text = |song: &Node, key: &str| song.get(key).and_then(Node::as_str).unwrap_or("").to_string();
-        songs.sort_by(|a, b| {
-            text(b, "starred")
-                .cmp(&text(a, "starred"))
-                .then_with(|| text(a, "id").cmp(&text(b, "id")))
-        });
-        songs.truncate(settings.effective_liked_songs_max() as usize);
         // The list changed when its newest heart was given; now only when no heart says when.
         let newest = songs
             .iter()
@@ -1925,6 +1949,34 @@ impl GeneratedPlaylistService {
     pub fn forget_marks(&self, username: &str) {
         self.marks.forget(&marks_key(username));
         self.starred_songs.forget(&marks_key(username));
+    }
+
+    /// Drops all cached and persisted playlist state for a removed person without affecting anyone else.
+    pub fn forget_person(&self, username: &str) {
+        if dotnet::is_blank(username) {
+            return;
+        }
+        let user = user_key(username);
+        let marks = marks_key(username);
+        self.marks.forget(&marks);
+        self.starred_songs.forget(&marks);
+        self.last_liked.lock().shift_remove(&user);
+        self.rated.lock().remove(&user);
+        self.listener_songs.lock().remove(&user);
+        let prefix = format!("{user}|");
+        self.draws_failed.lock().retain(|key| !key.starts_with(&prefix));
+        {
+            let mut state = self.state.lock();
+            let removed = state.users.shift_remove(&user).is_some();
+            state.last_attempt.remove(&user);
+            if removed {
+                self.save_locked(&state);
+            }
+        }
+        let drew = self.draws_kept.lock().shift_remove(&user).is_some();
+        if drew {
+            self.save_draws();
+        }
     }
 
     /// The listener rated a song through Octo, and Navidrome took it.

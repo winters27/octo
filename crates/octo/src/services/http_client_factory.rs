@@ -50,17 +50,33 @@ pub fn status_failure_message(status: reqwest::StatusCode) -> String {
     }
 }
 
-/// What a connection that failed says, as far as it can be told from reqwest's error: refused
-/// (nothing listening at that address) or a name that could not be looked up, with the address
-/// it tried. Anything else gets reqwest's description.
-pub fn connect_failure_message(error: &reqwest::Error) -> String {
-    let endpoint = error.url().map(|url| {
+/// The host and port of a reqwest error's URL, without any path or query string.
+fn endpoint_of(error: &reqwest::Error) -> Option<String> {
+    error.url().map(|url| {
         format!(
             "{}:{}",
             url.host_str().unwrap_or(""),
             url.port_or_known_default().unwrap_or(0)
         )
-    });
+    })
+}
+
+/// Formats a `reqwest::Error` without its URL (and therefore without any query-string credentials
+/// such as Subsonic `u`/`t`/`s` or API keys), keeping `host:port` when known.
+pub fn reqwest_failure_message(error: reqwest::Error) -> String {
+    let endpoint = endpoint_of(&error);
+    let without_url = error.without_url().to_string();
+    match endpoint {
+        Some(endpoint) => format!("{without_url} ({endpoint})"),
+        None => without_url,
+    }
+}
+
+/// What a connection that failed says, as far as it can be told from reqwest's error: refused
+/// (nothing listening at that address) or a name that could not be looked up, with the address
+/// it tried. Anything else gets reqwest's description without the URL or its query string.
+pub fn connect_failure_message(error: &reqwest::Error) -> String {
+    let endpoint = endpoint_of(error);
     let mut source = error.source();
     while let Some(cause) = source {
         if let Some(io) = cause.downcast_ref::<std::io::Error>()
@@ -74,7 +90,18 @@ pub fn connect_failure_message(error: &reqwest::Error) -> String {
         }
         source = cause.source();
     }
-    error.to_string()
+    let raw = error.to_string();
+    let without_url = match error.url() {
+        Some(url) => raw.strip_suffix(&format!(" for url ({url})")).unwrap_or_else(|| {
+            raw.split_once(" for url (")
+                .map_or(raw.as_str(), |(before, _)| before)
+        }),
+        None => &raw,
+    };
+    match endpoint {
+        Some(endpoint) => format!("{without_url} ({endpoint})"),
+        None => without_url.to_string(),
+    }
 }
 
 fn could_not_connect(endpoint: Option<&str>, why: &str) -> String {
@@ -128,5 +155,39 @@ mod tests {
             connect_failure_message(&error),
             format!("Could not connect to {address}: the connection was refused.")
         );
+    }
+
+    #[tokio::test]
+    async fn reqwest_failure_messages_strip_query_credentials() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            drop(socket);
+        });
+
+        let error = default_client()
+            .get(format!(
+                "http://{address}/rest/stream?u=alice&t=TOPSECRET&s=SALTY"
+            ))
+            .send()
+            .await
+            .expect_err("reset mid-request");
+        let conn_msg = connect_failure_message(&error);
+        assert!(conn_msg.contains(&address.to_string()), "{conn_msg}");
+        for secret in ["t=", "s=", "TOPSECRET", "SALTY", "u=alice"] {
+            assert!(!conn_msg.contains(secret), "{conn_msg}");
+        }
+        let req_msg = reqwest_failure_message(error);
+        assert!(req_msg.contains(&address.to_string()), "{req_msg}");
+        for secret in ["t=", "s=", "TOPSECRET", "SALTY", "u=alice"] {
+            assert!(!req_msg.contains(secret), "{req_msg}");
+        }
     }
 }

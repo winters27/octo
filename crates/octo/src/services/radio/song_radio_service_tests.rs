@@ -90,7 +90,8 @@ impl Respond for ScriptedNavidrome {
         match &self.mode {
             NavidromeMode::AlwaysFail => ResponseTemplate::new(500),
             NavidromeMode::UnreadableMatch => {
-                // Fractional duration fails library_song() so local_copy returns Some(None).
+                // Fractional duration fails library_song() so local_copy returns Some(None),
+                // which try_find_local_match_checked maps to LocalLookup::Failed.
                 let mut parts = search.splitn(2, ' ');
                 let artist = parts.next().unwrap_or("Artist");
                 let title = parts.next().unwrap_or("Title");
@@ -239,6 +240,7 @@ fn owned_keys(prefix: &str, range: std::ops::RangeInclusive<usize>) -> HashSet<S
         .collect()
 }
 
+// Pure Library (octoDiscovery=0) returns local-only songs and never mints externals.
 #[tokio::test]
 async fn discovery_zero_returns_only_local_songs_and_mints_zero_externals() {
     let catalog: Arc<dyn IRadioSource> = Arc::new(ScriptedSource {
@@ -277,6 +279,8 @@ async fn discovery_zero_returns_only_local_songs_and_mints_zero_externals() {
     );
 }
 
+// Pure All New (octoDiscovery=100) excludes SoundsAlike, returns zero local songs,
+// and expands via tag_all when initial pool is heavily owned.
 #[tokio::test]
 async fn discovery_hundred_excludes_sounds_alike_and_expands_via_tag_all() {
     let sounds_alike_asked = Arc::new(AtomicUsize::new(0));
@@ -342,6 +346,8 @@ async fn discovery_hundred_excludes_sounds_alike_and_expands_via_tag_all() {
     );
 }
 
+// High discovery (octoDiscovery=75) hits >= 75% outside supply even when top 73%+ are
+// owned and SoundsAlike returns 100 local songs.
 #[tokio::test]
 async fn discovery_seventy_five_meets_outside_quota_under_heavy_ownership() {
     let catalog: Arc<dyn IRadioSource> = Arc::new(ScriptedSource {
@@ -395,6 +401,7 @@ async fn discovery_seventy_five_meets_outside_quota_under_heavy_ownership() {
     );
 }
 
+// LocalLookup fails closed at 100% on both Navidrome HTTP failure and unreadable rows.
 #[tokio::test]
 async fn discovery_hundred_fails_closed_on_lookup_failure_and_unreadable_row() {
     for mode in [NavidromeMode::AlwaysFail, NavidromeMode::UnreadableMatch] {
@@ -433,6 +440,7 @@ async fn discovery_hundred_fails_closed_on_lookup_failure_and_unreadable_row() {
     }
 }
 
+// Injectable soft budget caps slow resolution cleanly without hanging.
 #[tokio::test]
 async fn discovery_soft_budget_caps_slow_resolution_and_returns_promptly() {
     let catalog: Arc<dyn IRadioSource> = Arc::new(ScriptedSource {

@@ -1457,7 +1457,7 @@ async fn the_dashboard_says_how_far_the_profiles_are_updated() {
 
     let js = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../octo/wwwroot/admin/admin.js"
+        "/../../wwwroot/admin/admin.js"
     ))
     .expect("the dashboard script");
     let start = js.find("const sonicStates = ").expect("the analysis's states");

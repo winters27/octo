@@ -97,7 +97,7 @@ pub(crate) async fn take_back_hearts(
         // Every un-hearted outside song and album leaves the Lidarr follow its heart is on, held or
         // not: a follow nobody's heart is on any more ends.
         for (provider, id) in hearts.followed {
-            if taken.reached.contains(&key_of(provider, id)) {
+            if who.bound.is_some() || taken.reached.contains(&key_of(provider, id)) {
                 coordinator.finish_reached(provider, id, signed_in, arrival, || {
                     state.lidarr_hearts.unhearted(provider, id, signed_in)
                 });
@@ -119,7 +119,7 @@ pub(crate) async fn take_back_hearts(
                 }
             };
             let row = key_of(provider, external_id);
-            if taken.reached.contains(&row) {
+            if who.bound.is_some() || taken.reached.contains(&row) {
                 coordinator.finish_reached(provider, external_id, holder, arrival, release);
             } else {
                 release();

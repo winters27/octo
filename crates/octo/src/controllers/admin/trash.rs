@@ -3,9 +3,9 @@
 //! Find songs are in `downloads`.
 //!
 //! Everything here names files or people, or changes the library, so every call needs a
-//! Navidrome admin's own dashboard sign-in (never the recovery code) and acts as that person: the
-//! library actions gates (switched on, on the allowed list, dry run only rehearses), exactly as in
-//! the apps.
+//! Navidrome admin's own dashboard sign-in (never the recovery code) and acts as that person with
+//! the dashboard's Library actions policy: on, listed and never rehearsing, so a Put back here is
+//! always real.
 
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
@@ -21,7 +21,9 @@ use super::json_body::{FromBody, Shape, text_record};
 use super::plumbing::{BROWSE_COOKIE_NAME, BROWSE_TOKEN_HEADER, ok, request_cookie};
 use super::request_binding::{SIGN_IN_FIRST, error, split, utc, utc_opt};
 use crate::app::AppState;
+use crate::controllers::admin::run_caller::AdminRun;
 use crate::http::routes::RouteSet;
+use crate::services::library::library_action_policy::LibraryActionPolicy;
 use crate::services::subsonic::subsonic_response_builder::with_replaced;
 
 pub fn routes() -> RouteSet {
@@ -47,22 +49,23 @@ fn sign_in() -> Response {
 }
 
 /// Why this admin may not see or put back removed songs, or None when they may.
-fn trash_refusal(state: &AppState, user: &str) -> Option<String> {
-    state.library_edits.refusal(Some(user), true)
+fn trash_refusal(state: &AppState, policy: &LibraryActionPolicy) -> Option<String> {
+    state.library_edits.refusal(policy, true)
 }
 
 /// The songs removed from the library that are still in the server's trash, newest first: who
 /// removed each and when, when the sweep deletes it for good, the files of its own that went
 /// with it, and whether the removal keeps it from being downloaded again.
-async fn trash(State(state): State<AppState>, request: Request) -> Response {
+async fn trash(State(state): State<AppState>, AdminRun(run): AdminRun, request: Request) -> Response {
     let (parts, _) = request.into_parts();
-    let Some(user) = admin(&state, &parts) else {
+    if admin(&state, &parts).is_none() {
         return sign_in();
-    };
-    if let Some(refused) = trash_refusal(&state, &user) {
-        return error(StatusCode::FORBIDDEN, refused);
     }
     let settings = state.settings.current().library_actions.clone();
+    let policy = LibraryActionPolicy::for_run(&run, &settings);
+    if let Some(refused) = trash_refusal(&state, &policy) {
+        return error(StatusCode::FORBIDDEN, refused);
+    }
     let songs: Vec<_> = state
         .library_edits
         .trash()
@@ -86,7 +89,7 @@ async fn trash(State(state): State<AppState>, request: Request) -> Response {
         .collect();
     ok(&json!({
         "keepDays": settings.effective_quarantine_retention_days(),
-        "dryRun": settings.dry_run,
+        "dryRun": policy.rehearse(),
         "songs": songs,
     }))
 }
@@ -104,7 +107,7 @@ impl FromBody for RestoreRequest {
 }
 
 /// Puts a removed song back where it was, with its own files, as the signed-in admin.
-async fn restore(State(state): State<AppState>, request: Request) -> Response {
+async fn restore(State(state): State<AppState>, AdminRun(run): AdminRun, request: Request) -> Response {
     let (parts, body) = split(request).await;
     let request: Option<RestoreRequest> = match bind_optional_body(&parts.headers, &body) {
         Ok(r) => r,
@@ -113,7 +116,8 @@ async fn restore(State(state): State<AppState>, request: Request) -> Response {
     let Some(user) = admin(&state, &parts) else {
         return sign_in();
     };
-    if let Some(refused) = trash_refusal(&state, &user) {
+    let policy = LibraryActionPolicy::for_run(&run, &state.settings.current().library_actions);
+    if let Some(refused) = trash_refusal(&state, &policy) {
         return error(StatusCode::FORBIDDEN, refused);
     }
     let Some(id) = request
@@ -124,8 +128,8 @@ async fn restore(State(state): State<AppState>, request: Request) -> Response {
     };
     // Not tied to the request: a move that has started finishes.
     let edits = state.library_edits.clone();
-    let (task_id, task_user) = (id.trim().to_string(), user.clone());
-    let outcome = tokio::spawn(async move { edits.restore(&task_id, &task_user).await })
+    let (task_id, task_user, task_policy) = (id.trim().to_string(), user.clone(), policy.clone());
+    let outcome = tokio::spawn(async move { edits.restore(&task_id, &task_user, &task_policy).await })
         .await
         .unwrap_or_else(|e| {
             crate::services::library::LibraryEditOutcome::new(

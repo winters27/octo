@@ -3,14 +3,16 @@ use std::sync::{Arc, OnceLock};
 use async_trait::async_trait;
 use octo_core::fingerprint::name_check;
 use octo_core::models::domain::{Album, Song};
-use octo_core::settings::SettingsStore;
+use octo_core::settings::{LibraryAction, SettingsStore};
 
+use super::library_action_policy::{LibraryActionPolicy, RunCaller};
 use super::upgrade_queue::{UpgradeAsk, UpgradeQueue};
 use super::upgrade_sources::UpgradeSources;
 use super::{LibraryOwnership, OwnedCopy};
 use crate::services::common::base_download_service::PersonOwned;
 use crate::services::family::LibraryScope;
 use crate::services::i_music_metadata_service::IMusicMetadataService;
+use crate::services::outside_music::outside_saves;
 
 /// What a person's own Navidrome sign-in said of an album they hearted.
 pub enum PersonAlbum {
@@ -226,13 +228,19 @@ impl HeartOwnership {
         let (Some(navidrome_id), Some(upgrades)) = (&owned.navidrome_id, &self.upgrades) else {
             return false;
         };
-        if owned.lossless {
+        if owned.lossless || outside_saves(&self.settings.current()).is_err() {
             return false;
         }
         if self.sources.as_ref().is_some_and(|sources| !sources.ready()) {
             return false;
         }
-        if !LibraryOwnership::upgrade_allowed(&self.settings.current().library_actions, requested_by) {
+        let policy = LibraryActionPolicy::for_run(
+            &RunCaller::App {
+                user: requested_by.map(str::to_string),
+            },
+            &self.settings.current().library_actions,
+        );
+        if !policy.acts_for_real(LibraryAction::BetterQuality) {
             return false;
         }
         upgrades.add(
@@ -247,6 +255,7 @@ impl HeartOwnership {
             }],
             requested_by.unwrap_or_default(),
             "heart",
+            None,
         );
         true
     }

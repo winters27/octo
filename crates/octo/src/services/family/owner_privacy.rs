@@ -68,9 +68,13 @@ pub fn applies(caller: &FamilyCaller, endpoint: &str, family: &FamilySettings) -
     (rules.libraries || rules.playlists).then_some(rules)
 }
 
-/// Whether a playlist row is a member's (its owner is a member), given the members' names in
-/// lower case. Family playlists are owned by "Family" and stay.
-pub fn hides_playlist(members: &HashSet<String>, owner: Option<&str>) -> bool {
+/// Whether a playlist row is a member's private playlist (its owner is a member and it is not
+/// marked public), given the members' names in lower case. Family playlists are owned by "Family"
+/// and stay; playlists marked public in Navidrome stay visible to everyone.
+pub fn hides_playlist(members: &HashSet<String>, owner: Option<&str>, public: Option<bool>) -> bool {
+    if public == Some(true) {
+        return false;
+    }
     owner.is_some_and(|owner| members.contains(&owner.to_lowercase()))
 }
 
@@ -347,12 +351,14 @@ mod tests {
     }
 
     #[test]
-    fn member_playlists_are_told_by_owner() {
+    fn member_playlists_are_told_by_owner_unless_public() {
         let members: HashSet<String> = ["alex".to_string()].into();
-        assert!(hides_playlist(&members, Some("Alex")));
-        assert!(!hides_playlist(&members, Some("winters")));
-        assert!(!hides_playlist(&members, Some("Family")));
-        assert!(!hides_playlist(&members, None));
+        assert!(hides_playlist(&members, Some("Alex"), Some(false)));
+        assert!(hides_playlist(&members, Some("Alex"), None));
+        assert!(!hides_playlist(&members, Some("Alex"), Some(true)));
+        assert!(!hides_playlist(&members, Some("winters"), Some(false)));
+        assert!(!hides_playlist(&members, Some("Family"), Some(true)));
+        assert!(!hides_playlist(&members, None, None));
     }
 
     #[test]

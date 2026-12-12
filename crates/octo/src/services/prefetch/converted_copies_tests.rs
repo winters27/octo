@@ -958,3 +958,89 @@ async fn a_copy_build_holds_the_lock_and_a_tier_four_write_waits_until_it_ends()
         "the build let go of the file when it ended"
     );
 }
+
+#[tokio::test]
+async fn a_failed_build_immediately_drops_its_upstream_feed() {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    struct PendingFeed(Arc<AtomicBool>);
+    impl futures::Stream for PendingFeed {
+        type Item = std::io::Result<Bytes>;
+        fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Pending
+        }
+    }
+    impl Drop for PendingFeed {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct FailingStdoutRunner;
+    #[async_trait]
+    impl Runner for FailingStdoutRunner {
+        async fn spawn(&self, _: Vec<String>) -> std::io::Result<RunningJob> {
+            let (stdin_write, _stdin_read) = tokio::io::duplex(64);
+            struct BrokenStdout;
+            impl tokio::io::AsyncRead for BrokenStdout {
+                fn poll_read(
+                    self: Pin<&mut Self>,
+                    _: &mut Context<'_>,
+                    _: &mut tokio::io::ReadBuf<'_>,
+                ) -> Poll<std::io::Result<()>> {
+                    Poll::Ready(Err(std::io::Error::other("broken pipe")))
+                }
+            }
+            Ok(RunningJob {
+                stdin: Some(Box::new(stdin_write)),
+                stdout: Box::new(BrokenStdout),
+                done: Box::pin(async { Ok(false) }),
+                kill: Box::new(|| {}),
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (clock, _) = clock();
+    let copies = store(dir.path(), Arc::new(FailingStdoutRunner), 1, timings(), clock);
+    let dropped = Arc::new(AtomicBool::new(false));
+    let feed = CopyFeed {
+        video: "aaaaaaaaaaa".into(),
+        total: 1000,
+        content_type: "audio/mp4".into(),
+        body: Box::pin(PendingFeed(Arc::clone(&dropped))),
+        complete_path: None,
+        hold: None,
+    };
+    let rx = copies.join_or_start(&key("aaaaaaaaaaa"), BuildInput::Copy(feed), MP3_128, true);
+    assert!(ended(rx).await.is_err());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !dropped.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("failed build must drop its upstream feed immediately");
+}
+
+#[tokio::test]
+async fn a_panicking_build_clears_its_claim_and_signals_failure() {
+    struct PanickingRunner;
+    #[async_trait]
+    impl Runner for PanickingRunner {
+        async fn spawn(&self, _: Vec<String>) -> std::io::Result<RunningJob> {
+            panic!("simulated runner panic");
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (clock, _) = clock();
+    let copies = store(dir.path(), Arc::new(PanickingRunner), 1, timings(), clock);
+    let k = key("aaaaaaaaaaa");
+    let rx = copies.join_or_start(&k, input(dir.path(), "a.flac"), MP3_128, true);
+    let err = ended(rx).await.expect_err("panicking build signals failure");
+    assert!(err.contains("stopped unexpectedly"), "{err}");
+    assert!(copies.building(&k).is_none(), "in-flight claim was cleared");
+    assert!(copies.failed(&k), "failure was recorded");
+}

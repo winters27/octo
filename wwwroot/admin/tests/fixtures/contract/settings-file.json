@@ -1,0 +1,8 @@
+{
+  "text": "{\n  \"Lidarr\": {\n    \"BaseUrl\": \"http://lidarr:8686\",\n    \"ApiKey\": \"(saved, not shown)\"\n  }\n}\n",
+  "source": "file",
+  "version": "<any>",
+  "path": "<any>",
+  "install": "docker",
+  "error": null
+}

@@ -14,8 +14,10 @@ use tracing::{error, info};
 
 use super::library_action_executor::{LibraryActionCodes, LibraryActionExecutor, LibraryActionRequest};
 use super::library_action_journal::{LibraryActionState, action_name};
+use super::library_action_policy::{LibraryActionPolicy, RunCaller};
 use crate::services::family::MemberCredentials;
 use crate::services::gate::{GateCancel, Target, TargetSet};
+use crate::services::outside_music::OutsideMusicRefused;
 use crate::services::subsonic::SubsonicProxyService;
 
 /// A rating that asked for an action, with the sign-in needed to clear it again.
@@ -51,6 +53,8 @@ pub enum RatingIgnored {
     QueueFull,
     /// Octo is shutting down.
     Stopping,
+    /// The action fetches a new copy, and this server does not save songs found online.
+    OutsideMusic(OutsideMusicRefused),
 }
 
 impl RatingIgnored {
@@ -80,6 +84,7 @@ impl RatingIgnored {
                 "Too many ratings were waiting, so this one was dropped. Rate the song again in a minute.".into()
             }
             RatingIgnored::Stopping => "Octo was stopping, so the rating was dropped. Rate the song again.".into(),
+            RatingIgnored::OutsideMusic(refused) => refused.words().into(),
         }
     }
 }
@@ -171,16 +176,22 @@ impl LibraryActionRatingWorker {
     pub fn check(&self, username: Option<&str>) -> Result<(), RatingIgnored> {
         let settings = self.settings.current();
         let settings = &settings.library_actions;
-        if !settings.enabled {
+        let policy = LibraryActionPolicy::for_run(
+            &RunCaller::App {
+                user: username.map(str::to_string),
+            },
+            settings,
+        );
+        if !policy.on() {
             return Err(RatingIgnored::LibraryActionsOff);
         }
         if !settings.ratings_enabled {
             return Err(RatingIgnored::RatingsOff);
         }
-        let Some(username) = username.filter(|u| !u.trim().is_empty()) else {
+        let Some(_username) = username.filter(|u| !u.trim().is_empty()) else {
             return Err(RatingIgnored::UnknownUser);
         };
-        if !settings.is_allowed(Some(username)) {
+        if !policy.listed() {
             return Err(RatingIgnored::NotAllowed);
         }
         Ok(())
@@ -273,9 +284,15 @@ impl LibraryActionRatingWorker {
                 let mut request = self.refreshed(request);
                 // Per-item handling is mandatory: one failed action must not stop the worker.
                 loop {
+                    let policy = LibraryActionPolicy::for_run(
+                        &RunCaller::App {
+                            user: Some(request.username.clone()),
+                        },
+                        &self.settings.current().library_actions,
+                    );
                     match self
                         .executor
-                        .apply_unlocked(&mut unlocked, Self::to_action_request(&request))
+                        .apply_unlocked(&mut unlocked, Self::to_action_request(&request, policy))
                         .await
                     {
                         Ok(outcome) if outcome.state == LibraryActionState::FolderUnavailable => {
@@ -333,11 +350,15 @@ impl LibraryActionRatingWorker {
 
     /// The executor's request, with the rater's own sign-in, so a replaced song keeps the
     /// favorite they gave it.
-    pub fn to_action_request(request: &RatingActionRequest) -> LibraryActionRequest {
+    pub fn to_action_request(
+        request: &RatingActionRequest,
+        policy: LibraryActionPolicy,
+    ) -> LibraryActionRequest {
         LibraryActionRequest::new(
             request.action,
             request.navidrome_id.clone(),
             request.username.clone(),
+            policy,
         )
         .with_credential(Some(request.credential.clone()))
         .with_by_person(true)
@@ -615,12 +636,20 @@ mod tests {
     /// The action a rating asks for carries the rater's own sign-in.
     #[test]
     fn rating_carries_the_raters_sign_in() {
-        let request = LibraryActionRatingWorker::to_action_request(&RatingActionRequest {
-            action: LibraryAction::BetterQuality,
-            navidrome_id: "nd-1".into(),
-            username: "alice".into(),
-            credential: sign_in(&[("u", "alice"), ("t", "token"), ("s", "salt")]),
-        });
+        let request = LibraryActionRatingWorker::to_action_request(
+            &RatingActionRequest {
+                action: LibraryAction::BetterQuality,
+                navidrome_id: "nd-1".into(),
+                username: "alice".into(),
+                credential: sign_in(&[("u", "alice"), ("t", "token"), ("s", "salt")]),
+            },
+            LibraryActionPolicy::for_run(
+                &RunCaller::App {
+                    user: Some("alice".into()),
+                },
+                &LibraryActionSettings::default(),
+            ),
+        );
 
         assert_eq!(request.action, LibraryAction::BetterQuality);
         assert_eq!(request.navidrome_id, "nd-1");

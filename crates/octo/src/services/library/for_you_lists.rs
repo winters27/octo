@@ -163,6 +163,8 @@ const MISSED: TimeDelta = TimeDelta::days(1);
 const ARTIST_CANDIDATES: i32 = 5;
 const RELEASES_AT_ONCE: usize = 4;
 const ARTIST_ALBUM_PAGES: i32 = 3;
+/// Maximum number of artist lookup results kept in `NewReleasesBuilder::artists`.
+const ARTIST_CACHE_MOST: usize = 4_000;
 
 impl NewReleasesBuilder {
     pub fn new(deezer: Arc<DeezerMetadataService>, registry: Arc<ExternalIdRegistry>) -> Self {
@@ -386,8 +388,23 @@ impl NewReleasesBuilder {
             return id;
         }
         // Candidates but none of that very name: the catalog does not know them, for a day.
-        let until = Utc::now() + if id.is_none() { MISSED } else { FOUND };
-        self.artists.lock().insert(key, (id.clone(), until));
+        let now = Utc::now();
+        let until = now + if id.is_none() { MISSED } else { FOUND };
+        let mut artists = self.artists.lock();
+        artists.retain(|_, (_, expiry)| *expiry > now);
+        if !artists.contains_key(&key) {
+            while artists.len() >= ARTIST_CACHE_MOST {
+                let Some(soonest) = artists
+                    .iter()
+                    .min_by_key(|(_, (_, expiry))| *expiry)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                artists.remove(&soonest);
+            }
+        }
+        artists.insert(key, (id.clone(), until));
         id
     }
 }

@@ -26,6 +26,43 @@ impl SpotiflacPlacement {
         SpotiflacPlacement::BeforeSoulseek,
         SpotiflacPlacement::BeforeSoulseekForAsianScripts,
     ];
+
+    /// The placement's name, as the settings file stores it.
+    pub fn name(self) -> &'static str {
+        match self {
+            SpotiflacPlacement::AfterSoulseek => "AfterSoulseek",
+            SpotiflacPlacement::BeforeSoulseek => "BeforeSoulseek",
+            SpotiflacPlacement::BeforeSoulseekForAsianScripts => "BeforeSoulseekForAsianScripts",
+        }
+    }
+
+    /// A placement as configuration gives it: its name in any case, or its number in declaration
+    /// order. None for anything else.
+    pub fn from_config(text: &str) -> Option<SpotiflacPlacement> {
+        let text = text.trim();
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|placement| placement.name().eq_ignore_ascii_case(text))
+            .or_else(|| {
+                text.parse::<usize>()
+                    .ok()
+                    .and_then(|at| Self::ALL.get(at).copied())
+            })
+    }
+}
+
+/// Mornye's own row among the heart download sources.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct SpotiflacHeartStep {
+    /// The source just above the row: `Soulseek`, `YouTube` or `Lidarr`. Blank when the row is
+    /// first; any other name reads as `Soulseek`.
+    pub after: String,
+    /// Song hearts ask Mornye.
+    pub song_enabled: bool,
+    /// Album hearts ask Mornye.
+    pub album_enabled: bool,
 }
 
 /// The qualities Octo asks SpotiFLAC for: CD quality lossless, or hi-res lossless where there is
@@ -78,6 +115,14 @@ pub struct SpotiflacSettings {
     /// Octo's assist helper beside Mornye, which "Pass Mornye's check" talks to. Blank: port
     /// 8011 of Octo's own spotiflac service, when the address is that service. SPOTIFLAC_ASSIST_URL.
     pub assist_url: String,
+
+    /// Mornye's own row among the heart download sources, once a save stored one. Until then the
+    /// row is worked out from the placement.
+    pub heart_step: Option<SpotiflacHeartStep>,
+
+    /// Mornye is asked just above Soulseek for a song written in Chinese, Japanese, Korean or
+    /// Thai script while its row stands below Soulseek. Unset: the placement says.
+    pub asian_scripts_first: Option<bool>,
 }
 
 impl Default for SpotiflacSettings {
@@ -95,6 +140,8 @@ impl Default for SpotiflacSettings {
             web_url: String::new(),
             web_port: 8010,
             assist_url: String::new(),
+            heart_step: None,
+            asian_scripts_first: None,
         }
     }
 }

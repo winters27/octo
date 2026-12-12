@@ -1924,3 +1924,42 @@ fn a_withdrawn_turn_leaves_its_wants_open_and_an_unsaid_one_fails_them() {
     drop(tracker.attempt("soulseek", "t1").expect("still open"));
     assert_eq!(*ended.lock(), [("soulseek:t1".to_string(), false)]);
 }
+
+#[tokio::test]
+async fn while_saves_are_off_a_queued_row_says_it_waits_for_them() {
+    use crate::services::outside_music::{SAVES_OFF_WAITING, set_outside_music};
+    use octo_core::common::Clock;
+    use octo_core::settings::{AppSettings, OutsideMusic, SettingsStore};
+
+    let tracker = AcquisitionTracker::new(None, Clock::system());
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings::default()));
+    tracker.use_settings(settings.clone());
+    tracker.begin(
+        "soulseek",
+        "t1",
+        None,
+        Some("alice"),
+        Some("Massive Attack"),
+        Some("Teardrop"),
+        None,
+    );
+    let note = |rows: Vec<AcquisitionSnapshot>| rows.into_iter().next().and_then(|row| row.note);
+    assert_ne!(note(tracker.all()).as_deref(), Some(SAVES_OFF_WAITING));
+
+    set_outside_music(&settings, OutsideMusic::StreamOnly);
+    assert_eq!(note(tracker.all()).as_deref(), Some(SAVES_OFF_WAITING));
+    assert_eq!(
+        note(tracker.for_user("alice")).as_deref(),
+        Some(SAVES_OFF_WAITING)
+    );
+    assert_eq!(
+        tracker
+            .detail("soulseek:t1", None)
+            .and_then(|row| row.note)
+            .as_deref(),
+        Some(SAVES_OFF_WAITING)
+    );
+
+    set_outside_music(&settings, OutsideMusic::StreamAndSave);
+    assert_ne!(note(tracker.all()).as_deref(), Some(SAVES_OFF_WAITING));
+}

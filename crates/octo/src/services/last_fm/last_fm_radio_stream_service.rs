@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock, OnceLock};
+use std::time::Duration;
 
 use chrono::{TimeDelta, Utc};
 use futures::FutureExt;
@@ -444,7 +445,10 @@ impl LastFmRadioStreamService {
     pub fn resolve(&self, session: &LastFmRadioStreamSession) -> Option<LastFmRadioStation> {
         let settings = self.shared.settings.current();
         let last_fm = &settings.last_fm;
-        if !last_fm.enable_radio || !last_fm.expose_radio_as_streams {
+        if !last_fm.enable_radio
+            || !last_fm.expose_radio_as_streams
+            || !settings.subsonic.outside_music.shows_outside()
+        {
             return None;
         }
         let station = self
@@ -537,6 +541,13 @@ impl LastFmRadioStreamService {
         let mut failures = 0usize;
         let mut kept_out = 0usize;
         let mut continuation = Continuation::default();
+        let mut pacer = StreamPacer::new(
+            self.shared
+                .settings
+                .current()
+                .last_fm
+                .effective_radio_stream_bitrate_kbps(),
+        );
 
         while !cancellation_token.is_cancelled() {
             next_index = self
@@ -588,7 +599,7 @@ impl LastFmRadioStreamService {
             let played = async {
                 stream_output.set_track(&prepared.track);
                 let mut cached = self.shared.cache.open_read(&prepared.path).await?;
-                let mut buffer = vec![0u8; 81920];
+                let mut buffer = vec![0u8; RADIO_PACE_CHUNK_BYTES];
                 loop {
                     let read = tokio::select! {
                         biased;
@@ -598,6 +609,7 @@ impl LastFmRadioStreamService {
                     if read == 0 {
                         break;
                     }
+                    pacer.wait_for(read, cancellation_token).await?;
                     tokio::select! {
                         biased;
                         () = cancellation_token.cancelled() => return Err(OperationCanceled.into()),
@@ -833,6 +845,7 @@ impl LastFmRadioStreamService {
             .into_iter()
             .filter(|station| {
                 !station.tracks.is_empty()
+                    && settings.subsonic.outside_music.shows_outside()
                     && if station.personalized {
                         settings.last_fm.enable_personalized_stations
                     } else {
@@ -1374,9 +1387,6 @@ impl LastFmRadioStreamService {
             // otherwise vanish from the listener's history. Not awaited: the stream is mid-song
             // and a listen is a record, not a step.
             if let Some(listen_brainz) = &self.shared.listen_brainz {
-                let listen_brainz = Arc::clone(listen_brainz);
-                let username = session.username.clone();
-                let track = track.clone();
                 let duration = track.duration.or(song.duration);
                 // The proof's ids only while the video this stream played is the proven one.
                 let streamed = self.shared.streamed.lock().get(cache_key).cloned();
@@ -1384,19 +1394,15 @@ impl LastFmRadioStreamService {
                     let id = song.external_id.as_deref().unwrap_or(&song.id);
                     self.shared.registry.proven_for_stream(id, &video)
                 });
-                tokio::spawn(async move {
-                    listen_brainz
-                        .submit_proven_listen(
-                            &username,
-                            &track.artist,
-                            &track.title,
-                            track.album.as_deref(),
-                            duration,
-                            Utc::now(),
-                            proven.as_ref(),
-                        )
-                        .await
-                });
+                listen_brainz.enqueue_listen(
+                    &session.username,
+                    &track.artist,
+                    &track.title,
+                    track.album.as_deref(),
+                    duration,
+                    Utc::now(),
+                    proven,
+                );
             }
             // Last.fm dates a scrobble from when the song started, and this one just ended. The
             // station picked it, not the listener, and Last.fm is told as much.
@@ -1466,6 +1472,56 @@ fn set_ignore_case(parameters: &mut IndexMap<String, String>, key: &str, value: 
         None => {
             parameters.insert(key.to_string(), value.to_string());
         }
+    }
+}
+
+/// Startup pre-buffer allowed at full speed before realtime pacing kicks in, so players begin
+/// playback immediately without stalling.
+const RADIO_PACE_BURST_SECONDS: f64 = 10.0;
+
+/// Chunk size read from cached MP3 files while pacing continuous radio streams.
+const RADIO_PACE_CHUNK_BYTES: usize = 16 * 1024;
+
+/// Token-bucket byte-rate pacer for continuous MP3 radio streams. Prevents aggressive clients from
+/// buffering hours of tracks ahead and triggering completion scrobbles faster than realtime.
+struct StreamPacer {
+    bytes_per_sec: f64,
+    burst_bytes: f64,
+    tokens: f64,
+    last: tokio::time::Instant,
+}
+
+impl StreamPacer {
+    fn new(bitrate_kbps: i32) -> Self {
+        let bytes_per_sec = f64::from(bitrate_kbps.max(32)) * 1000.0 / 8.0;
+        let burst_bytes = bytes_per_sec * RADIO_PACE_BURST_SECONDS;
+        Self {
+            bytes_per_sec,
+            burst_bytes,
+            tokens: burst_bytes,
+            last: tokio::time::Instant::now(),
+        }
+    }
+
+    async fn wait_for(&mut self, bytes: usize, cancel: &CancellationToken) -> anyhow::Result<()> {
+        let now = tokio::time::Instant::now();
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.last = now;
+        self.tokens = (self.tokens + elapsed * self.bytes_per_sec).min(self.burst_bytes);
+        let need = bytes as f64;
+        if self.tokens < need {
+            let wait = Duration::from_secs_f64((need - self.tokens) / self.bytes_per_sec);
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(OperationCanceled.into()),
+                () = tokio::time::sleep(wait) => {}
+            }
+            self.last = tokio::time::Instant::now();
+            self.tokens = 0.0;
+        } else {
+            self.tokens -= need;
+        }
+        Ok(())
     }
 }
 

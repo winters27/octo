@@ -464,6 +464,15 @@ async fn fam_with(change: impl FnOnce(&mut AppSettings), sign_in: Option<&str>) 
 
 /// [`fam_with`] with the YouTube helper at `shim` (None: an address that refuses at once).
 async fn fam_on(change: impl FnOnce(&mut AppSettings), sign_in: Option<&str>, shim: Option<&str>) -> Fam {
+    fam_on_with(change, sign_in, shim, None).await
+}
+
+async fn fam_on_with(
+    change: impl FnOnce(&mut AppSettings),
+    sign_in: Option<&str>,
+    shim: Option<&str>,
+    listen_brainz_api_base: Option<String>,
+) -> Fam {
     let nd = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/rest/ping"))
@@ -534,6 +543,7 @@ async fn fam_on(change: impl FnOnce(&mut AppSettings), sign_in: Option<&str>, sh
                 ),
                 ("Soulseek:BaseUrl".into(), closed),
             ],
+            listen_brainz_api_base,
             ..Default::default()
         },
     );
@@ -1372,6 +1382,259 @@ async fn my_last_fm_is_for_members() {
             .status,
         StatusCode::FORBIDDEN
     );
+}
+
+#[tokio::test]
+async fn my_listen_brainz_is_self_service_for_members_and_surfaces_trouble() {
+    use wiremock::matchers::{header, method, path};
+
+    let lb = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/1/validate-token"))
+        .and(header("authorization", "Token alex-good"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"valid":true,"user_name":"alex_lb"}"#))
+        .mount(&lb)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/1/validate-token"))
+        .and(header("authorization", "Token alex-bad"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&lb)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/1/submit-listens"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("unauthorized"))
+        .mount(&lb)
+        .await;
+
+    let f = fam_on_with(
+        |s| {
+            s.listen_brainz.user_tokens.insert("sam".into(), "sam-tok".into());
+        },
+        None,
+        None,
+        Some(lb.uri()),
+    )
+    .await;
+    // Seed sam's token in settings.json as well to verify alex's updates never disturb it on disk.
+    f.state
+        .settings_writer
+        .update(|root| {
+            let mut tokens = indexmap::IndexMap::new();
+            tokens.insert("sam".into(), octo_core::json::dom::Node::String("sam-tok".into()));
+            let mut section = indexmap::IndexMap::new();
+            section.insert("UserTokens".into(), octo_core::json::dom::Node::Object(tokens));
+            root.insert("ListenBrainz".into(), octo_core::json::dom::Node::Object(section));
+            true
+        })
+        .expect("seeded");
+
+    // Owner cannot use /me/listenbrainz (members only, like /me/lastfm).
+    assert_eq!(
+        f.get("/api/family/me/listenbrainz", Some(&f.owner_cookie()))
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+
+    // Initially unconfigured for alex, no trouble.
+    let initial = f.get("/api/family/me/listenbrainz", Some(&f.alex())).await;
+    assert_eq!(initial.status, StatusCode::OK);
+    assert_eq!(initial.json()["configured"], false);
+    assert!(initial.json()["trouble"].is_null());
+
+    // Rejected token returns 400 with clear 401 wording and is never saved.
+    let bad = f
+        .put(
+            "/api/family/me/listenbrainz",
+            Some(&f.alex()),
+            json!({ "token": "alex-bad" }),
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{}", bad.body);
+    assert!(bad.body.contains("rejected this token"), "{}", bad.body);
+
+    // Valid token saves for alex only, never returning the raw token in GET.
+    let good = f
+        .put(
+            "/api/family/me/listenbrainz",
+            Some(&f.alex()),
+            json!({ "token": "alex-good" }),
+        )
+        .await;
+    assert_eq!(good.status, StatusCode::OK, "{}", good.body);
+    assert_eq!(good.json()["configured"], true);
+    assert_eq!(good.json()["userName"], "alex_lb");
+    let after = f.get("/api/family/me/listenbrainz", Some(&f.alex())).await;
+    assert_eq!(after.json()["configured"], true);
+    assert!(!after.body.contains("alex-good"));
+
+    // Runtime 401 submission failure surfaces on GET /api/family/me/listenbrainz for alex only.
+    assert!(
+        !f.state
+            .listen_brainz
+            .submit_listen("alex", "Artist", "Song", None, None, Utc::now())
+            .await
+    );
+    let with_trouble = f.get("/api/family/me/listenbrainz", Some(&f.alex())).await;
+    assert_eq!(with_trouble.json()["trouble"]["status"], 401);
+    assert!(
+        with_trouble.json()["trouble"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("rejected this token")
+    );
+    let sam_view = f.get("/api/family/me/listenbrainz", Some(&f.sam())).await;
+    assert_eq!(sam_view.json()["configured"], true);
+    assert!(sam_view.json()["trouble"].is_null());
+
+    // Validating alex's saved token succeeds and clears the trouble.
+    let validated = f
+        .post("/api/family/me/listenbrainz/validate", Some(&f.alex()), json!({}))
+        .await;
+    assert_eq!(validated.status, StatusCode::OK, "{}", validated.body);
+    assert_eq!(validated.json()["valid"], true);
+    assert!(f.get("/api/family/me/listenbrainz", Some(&f.alex())).await.json()["trouble"].is_null());
+
+    // Even when SubmitExternalPlays is false, alex's saved token remains visible and checkable.
+    {
+        let mut paused = (*f.state.settings.current()).clone();
+        paused.listen_brainz.submit_external_plays = false;
+        f.state.settings.set(paused);
+    }
+    let paused_view = f.get("/api/family/me/listenbrainz", Some(&f.alex())).await;
+    assert_eq!(paused_view.json()["configured"], true);
+    assert_eq!(paused_view.json()["enabled"], false);
+    let paused_check = f
+        .post("/api/family/me/listenbrainz/validate", Some(&f.alex()), json!({}))
+        .await;
+    assert_eq!(paused_check.status, StatusCode::OK, "{}", paused_check.body);
+    assert_eq!(paused_check.json()["configured"], true);
+    assert_eq!(paused_check.json()["valid"], true);
+    {
+        let mut resumed = (*f.state.settings.current()).clone();
+        resumed.listen_brainz.submit_external_plays = true;
+        f.state.settings.set(resumed);
+    }
+
+    // Disconnecting removes alex's token while preserving sam's token.
+    let removed = f
+        .delete("/api/family/me/listenbrainz", Some(&f.alex()), None)
+        .await;
+    assert_eq!(removed.status, StatusCode::OK, "{}", removed.body);
+    assert_eq!(removed.json()["configured"], false);
+    assert_eq!(
+        f.state
+            .settings
+            .current()
+            .listen_brainz
+            .token_for_listener("sam", true)
+            .as_deref(),
+        Some("sam-tok")
+    );
+    assert_eq!(
+        f.state
+            .settings
+            .current()
+            .listen_brainz
+            .token_for_listener("alex", true),
+        None
+    );
+
+    // A malformed non-object ListenBrainz section returns 503 instead of fake 200 OK;
+    // a null ListenBrainz section is cleanly replaced with an object on save.
+    f.state
+        .settings_writer
+        .update(|root| {
+            root.insert(
+                "ListenBrainz".into(),
+                octo_core::json::dom::Node::String("broken".into()),
+            );
+            true
+        })
+        .expect("seeded broken");
+    let broken_save = f
+        .put(
+            "/api/family/me/listenbrainz",
+            Some(&f.alex()),
+            json!({ "token": "alex-good" }),
+        )
+        .await;
+    assert_eq!(
+        broken_save.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        broken_save.body
+    );
+
+    f.state
+        .settings_writer
+        .update(|root| {
+            root.insert("ListenBrainz".into(), octo_core::json::dom::Node::Null);
+            true
+        })
+        .expect("seeded null");
+    let null_save = f
+        .put(
+            "/api/family/me/listenbrainz",
+            Some(&f.alex()),
+            json!({ "token": "alex-good" }),
+        )
+        .await;
+    assert_eq!(null_save.status, StatusCode::OK, "{}", null_save.body);
+    assert_eq!(
+        f.state
+            .settings
+            .current()
+            .listen_brainz
+            .saved_token_for_listener("alex", true)
+            .as_deref(),
+        Some("alex-good")
+    );
+}
+
+#[tokio::test]
+async fn family_listen_brainz_connect_writes_submit_library_plays_and_survives_restart() {
+    use wiremock::matchers::{header, method, path};
+
+    let lb_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/1/validate-token"))
+        .and(header("authorization", "Token alex-fresh"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"valid":true,"user_name":"alex_lb"}"#))
+        .mount(&lb_server)
+        .await;
+
+    let f = fam_on_with(|_| {}, None, None, Some(lb_server.uri())).await;
+    let settings_path = f.state.settings_writer.file_path().to_path_buf();
+    std::fs::write(&settings_path, "{}").expect("seed empty settings.json");
+    let _ = f.state.settings.reload_now();
+
+    let saved = f
+        .put(
+            "/api/family/me/listenbrainz",
+            Some(&f.alex()),
+            json!({ "token": "alex-fresh" }),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+
+    let disk = std::fs::read_to_string(&settings_path).expect("read settings.json");
+    assert!(
+        disk.contains(r#""SubmitLibraryPlays": true"#),
+        "Family connect must write SubmitLibraryPlays explicitly on first token save: {disk}"
+    );
+    let restarted = octo_core::settings::SettingsStore::from_env(vec![], Some(settings_path.clone()));
+    assert!(
+        restarted.current().listen_brainz.submit_library_plays,
+        "reloading after Family connect must keep SubmitLibraryPlays = true"
+    );
+    // Even if the migration marker is absent, the explicit SubmitLibraryPlays key keeps it true.
+    let _ = std::fs::remove_file(
+        settings_path.with_file_name(octo_core::settings::store::LISTEN_BRAINZ_LIBRARY_PLAYS_MIGRATION_FILE),
+    );
+    let restarted_no_marker = octo_core::settings::SettingsStore::from_env(vec![], Some(settings_path));
+    assert!(restarted_no_marker.current().listen_brainz.submit_library_plays);
 }
 
 // ------------------------------------------------------------------------------------------
@@ -4105,4 +4368,216 @@ async fn the_family_page_refuses_imports_without_the_ability_or_outside_the_fami
     .await;
     assert_eq!(bare.status, StatusCode::FORBIDDEN);
     assert!(f.state.imports.overview("sam").lists.is_empty());
+}
+
+#[tokio::test]
+async fn remove_member_clears_placed_library_rows_and_forgets_generated_playlists_only_when_account_deleted()
+{
+    use crate::services::family::family_service::Actor;
+    use octo_core::family::abilities::Role;
+
+    let f = fam().await;
+    let owner = Actor {
+        user: "winters".into(),
+        role: Role::Owner,
+    };
+
+    // Both alex (will delete account) and sam (will keep account) have personal libraries & playlist ratings.
+    let alex = f.state.family_store.member("alex").expect("alex");
+    let sam = f.state.family_store.member("sam").expect("sam");
+    let alex_lib = alex.personal_library_id.expect("alex library");
+    let sam_lib = sam.personal_library_id.expect("sam library");
+
+    f.state
+        .library_index
+        .note_placed(alex_lib, "/members/alex/a.flac", 100);
+    f.state
+        .library_index
+        .note_placed(sam_lib, "/members/sam/s.flac", 100);
+    f.state.library_index.note_placed(1, "/music/shared.flac", 100);
+
+    // Seed per-user state in generated_playlists via rated() + overlay().
+    f.state.generated_playlists.rated("alex", "song-a", 5);
+    f.state.generated_playlists.rated("sam", "song-s", 4);
+
+    // Remove alex with keep_account = false: both alex's placed rows AND generated_playlists state are cleared.
+    f.state
+        .family
+        .remove_member(&f.state, &owner, "alex", "alex", FilesChoice::Delete, false)
+        .await
+        .expect("alex removed");
+    assert_eq!(
+        f.state.library_index.placed_library_of("/members/alex/a.flac"),
+        None,
+        "deleted member's placed rows cleared"
+    );
+    assert_eq!(
+        f.state.library_index.placed_library_of("/music/shared.flac"),
+        Some(1),
+        "shared library placed rows untouched"
+    );
+    let mut alex_song = [octo_core::json::dom::Node::parse(r#"{"id":"song-a"}"#).expect("node")];
+    f.state
+        .generated_playlists
+        .overlay("alex", &mut alex_song, &std::collections::HashMap::new());
+    assert!(
+        alex_song[0].get("userRating").is_none(),
+        "deleted account's generated playlist state cleared"
+    );
+
+    // Remove sam with keep_account = true: sam's personal library placed rows are cleared,
+    // while sam's generated_playlists state is preserved because their Navidrome account stays.
+    f.state
+        .family
+        .remove_member(&f.state, &owner, "sam", "sam", FilesChoice::Delete, true)
+        .await
+        .expect("sam removed keeping account");
+    assert_eq!(
+        f.state.library_index.placed_library_of("/members/sam/s.flac"),
+        None,
+        "deleted personal library's placed rows cleared even when keeping account"
+    );
+    let mut sam_song = [octo_core::json::dom::Node::parse(r#"{"id":"song-s"}"#).expect("node")];
+    f.state
+        .generated_playlists
+        .overlay("sam", &mut sam_song, &std::collections::HashMap::new());
+    assert!(
+        sam_song[0].get("userRating").is_some(),
+        "kept account's generated playlist state preserved"
+    );
+}
+
+#[tokio::test]
+async fn suspend_and_remove_member_revoke_radio_sessions_and_handovers() {
+    use crate::services::family::family_service::{Actor, EditMember};
+    use octo_core::family::abilities::Role;
+
+    let f = fam().await;
+    let owner = Actor {
+        user: "winters".into(),
+        role: Role::Owner,
+    };
+
+    // Issue a radio stream session and an in-flight sign-in handover for alex.
+    let radio_alex = f.state.last_fm_radio_stream_sessions.issue(
+        "alex",
+        "station-1",
+        [("u", "alex"), ("t", "tok"), ("s", "salt")],
+        None,
+    );
+    let (handover_alex, _) = f.state.family.handover.start("alex");
+    assert!(
+        f.state
+            .last_fm_radio_stream_sessions
+            .get(&radio_alex, None)
+            .is_some()
+    );
+
+    // Suspending alex revokes both their radio stream session and pending handover.
+    f.state
+        .family
+        .edit_member(
+            &f.state,
+            &owner,
+            "alex",
+            EditMember {
+                suspended: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("alex suspended");
+    assert!(
+        f.state
+            .last_fm_radio_stream_sessions
+            .get(&radio_alex, None)
+            .is_none(),
+        "suspending a member must revoke active radio stream sessions"
+    );
+    assert!(
+        f.state
+            .family
+            .handover
+            .redeem("127.0.0.1", &handover_alex, "Phone", "iOS")
+            .is_err(),
+        "suspending a member must cancel pending sign-in handovers"
+    );
+
+    // Deleting a member (keep_account = false) must also revoke their radio sessions and handovers
+    // so /radio/stream/{token} cannot keep streaming as an unmanaged user after removal.
+    let radio_alex2 = f.state.last_fm_radio_stream_sessions.issue(
+        "alex",
+        "station-2",
+        [("u", "alex"), ("t", "tok"), ("s", "salt")],
+        None,
+    );
+    let radio_sam = f.state.last_fm_radio_stream_sessions.issue(
+        "sam",
+        "station-3",
+        [("u", "sam"), ("t", "tok"), ("s", "salt")],
+        None,
+    );
+    let (handover_sam, _) = f.state.family.handover.start("sam");
+    f.state
+        .family
+        .remove_member(&f.state, &owner, "alex", "alex", FilesChoice::Delete, false)
+        .await
+        .expect("alex deleted");
+    assert!(
+        f.state
+            .last_fm_radio_stream_sessions
+            .get(&radio_alex2, None)
+            .is_none(),
+        "deleting a member must revoke radio stream sessions"
+    );
+    assert!(
+        f.state
+            .last_fm_radio_stream_sessions
+            .get(&radio_sam, None)
+            .is_some(),
+        "other members' radio stream sessions stay untouched"
+    );
+    // Removing sam with keep_account = true still cancels Family sign-in handovers.
+    f.state
+        .family
+        .remove_member(&f.state, &owner, "sam", "sam", FilesChoice::Delete, true)
+        .await
+        .expect("sam removed keeping account");
+    assert!(
+        f.state
+            .family
+            .handover
+            .redeem("127.0.0.1", &handover_sam, "Phone", "iOS")
+            .is_err(),
+        "removing a member must cancel pending Family sign-in handovers"
+    );
+}
+
+#[tokio::test]
+async fn me_reports_save_only_and_the_mode_while_saves_are_off() {
+    use octo_core::family::abilities::AddToLibrary;
+    use octo_core::settings::OutsideMusic;
+    let f = fam().await;
+    for (mode, word, add) in [
+        (OutsideMusic::StreamAndSave, "StreamAndSave", "Request"),
+        (OutsideMusic::StreamOnly, "StreamOnly", "SaveOnly"),
+        (OutsideMusic::Off, "Off", "SaveOnly"),
+    ] {
+        let mut settings = (*f.state.settings.current()).clone();
+        settings.subsonic.outside_music = mode;
+        f.state.settings.set(settings);
+        let me = f.get("/api/family/me", Some(&f.alex())).await.json();
+        assert_eq!(me["abilities"]["addToLibrary"], add, "{word}");
+        assert_eq!(me["outsideMusic"], word);
+        assert_eq!(
+            f.state
+                .family_store
+                .member("alex")
+                .expect("alex")
+                .abilities()
+                .add_to_library,
+            AddToLibrary::Request,
+            "{word}: the stored choice is kept"
+        );
+    }
 }

@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, TimeZone, Utc};
 use octo_core::common::Clock;
-use octo_core::settings::{AppSettings, PrefetchSettings, SettingsStore};
+use octo_core::settings::{AppSettings, OutsideMusic, PrefetchSettings, SettingsStore};
 use parking_lot::Mutex;
 
 use super::keep_ready::{
@@ -204,8 +204,13 @@ struct World {
 }
 
 fn world(enabled: bool, recording: bool) -> World {
+    world_with(enabled, recording, |_| {})
+}
+
+/// [`world`], with its settings changed by `change`.
+fn world_with(enabled: bool, recording: bool, change: impl FnOnce(&mut AppSettings)) -> World {
     let dir = tempfile::tempdir().unwrap();
-    let settings = Arc::new(SettingsStore::for_tests(AppSettings {
+    let mut app = AppSettings {
         prefetch: PrefetchSettings {
             enabled,
             keep_ready_count: 2,
@@ -213,7 +218,9 @@ fn world(enabled: bool, recording: bool) -> World {
             ..Default::default()
         },
         ..Default::default()
-    }));
+    };
+    change(&mut app);
+    let settings = Arc::new(SettingsStore::for_tests(app));
     let sources = Arc::new(FakeSources {
         recording,
         ..Default::default()
@@ -395,6 +402,37 @@ async fn nothing_is_kept_ready_while_getting_songs_ahead_is_off() {
 
     assert_eq!(world.copies.sizes().0, 0);
     assert!(!world.service.view("sam").await.enabled);
+}
+
+#[tokio::test]
+async fn under_off_a_pass_copies_nothing_and_queues_no_flac_for_a_picked_list_of_outside_songs() {
+    for mode in [OutsideMusic::Off, OutsideMusic::StreamAndSave] {
+        let world = world_with(true, true, |s| s.subsonic.outside_music = mode);
+        let songs = songs_with_videos(&world, "w", 3, 1);
+        world
+            .sources
+            .lists
+            .lock()
+            .insert("sam".into(), vec![list("oi-weekly", songs)]);
+        world
+            .service
+            .choose("sam", vec!["oi-weekly".into()], false)
+            .await
+            .unwrap();
+
+        world.service.pass().await;
+
+        if mode == OutsideMusic::Off {
+            tokio::time::sleep(StdDuration::from_millis(100)).await;
+            assert_eq!(world.copies.sizes().0, 0, "{mode:?}");
+            assert!(world.flac.queued.lock().is_empty(), "{mode:?}");
+        } else {
+            wait_for(&world.copies, 3).await;
+            let queued = world.flac.queued.lock().clone();
+            assert_eq!(queued.len(), 1, "{mode:?}");
+            assert!(!queued[0].1.is_empty(), "{mode:?}");
+        }
+    }
 }
 
 #[tokio::test]

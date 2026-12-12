@@ -12,7 +12,7 @@
 //!   `Access-Control-Allow-Methods` echoing the requested method, and
 //!   `Access-Control-Allow-Origin: *`.
 //! - Any other request with `Origin` gets `Access-Control-Allow-Origin: *` and
-//!   `Access-Control-Expose-Headers: X-Content-Duration,X-Total-Count,X-Nd-Authorization`,
+//!   `Access-Control-Expose-Headers: X-Content-Duration,X-Octo-Duration-Ms,X-Octo-Seconds,X-Total-Count,X-Nd-Authorization`,
 //!   on every status, errors included. No `Vary`.
 //!
 //! On `/api/admin*` the admin guard, which runs outside this layer, answers the preflight first
@@ -27,11 +27,12 @@ use axum::response::Response;
 use super::has_segment_prefix;
 
 /// The exposed headers on standard Subsonic API routes, comma-joined without spaces.
-pub const EXPOSED_HEADERS: &str = "X-Content-Duration,X-Total-Count,X-Nd-Authorization";
+pub const EXPOSED_HEADERS: &str =
+    "X-Content-Duration,X-Octo-Duration-Ms,X-Octo-Seconds,X-Total-Count,X-Nd-Authorization";
 
 /// Extended exposed headers on media, cover art, transcode, and share routes so browser web
 /// players can read range, ETag, and stream telemetry headers cross-origin.
-pub const MEDIA_EXPOSED_HEADERS: &str = "X-Content-Duration,X-Total-Count,X-Nd-Authorization,Accept-Ranges,Content-Range,Content-Length,ETag,X-Octo-Stream-Mode,X-Octo-Transcode-Format,X-Octo-Transcode-Bitrate,X-Octo-Video";
+pub const MEDIA_EXPOSED_HEADERS: &str = "X-Content-Duration,X-Octo-Duration-Ms,X-Octo-Seconds,X-Total-Count,X-Nd-Authorization,Accept-Ranges,Content-Range,Content-Length,ETag,X-Octo-Stream-Mode,X-Octo-Transcode-Format,X-Octo-Transcode-Bitrate,X-Octo-Video";
 
 /// Whether a path serves media, cover art, or public shares where shared caches must vary by
 /// `Origin` to prevent CORS cache poisoning when `<audio crossorigin="anonymous">` reuses a URL.

@@ -604,6 +604,7 @@ async fn a_heart_whose_gate_heard_that_very_copy_still_keeps_it() {
         heard_seconds: None,
         expected_seconds: ExpectedSeconds::NotComputed,
         legacy_heard_seconds: None,
+        keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
         reading: HeardReading::NotHeard,
     };
     super::test_support::run_download_internal(

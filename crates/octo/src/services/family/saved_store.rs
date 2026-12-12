@@ -181,6 +181,23 @@ impl SavedStore {
         })
     }
 
+    /// Whether `user` has a saved song or album now: false for a name whose last link was taken
+    /// back.
+    pub fn has_any(&self, user: &str) -> bool {
+        self.saved
+            .lock()
+            .get(&key(user))
+            .is_some_and(|entry| !entry.songs.is_empty() || !entry.albums.is_empty())
+    }
+
+    /// Whether nobody has a saved song or album now.
+    pub fn is_empty(&self) -> bool {
+        self.saved
+            .lock()
+            .values()
+            .all(|entry| entry.songs.is_empty() && entry.albums.is_empty())
+    }
+
     /// Forgets everything `user` saved (the member was removed).
     pub fn remove_user(&self, user: &str) {
         if self.saved.lock().shift_remove(&key(user)).is_some() {
@@ -275,5 +292,21 @@ mod tests {
         assert_eq!(reloaded.albums("ALEX"), vec![album("a1")]);
         reloaded.remove_user("alex");
         assert!(SavedStore::new(Some(&path)).list("alex").is_empty());
+    }
+
+    #[test]
+    fn has_any_and_is_empty_read_only_sets_with_something_in_them() {
+        let store = SavedStore::in_memory();
+        assert!(store.is_empty());
+        assert!(!store.has_any("alex"));
+        store.add("Alex", song("s1"));
+        store.add_album("sam", album("a1"));
+        assert!(!store.is_empty());
+        assert!(store.has_any("ALEX") && store.has_any("sam"));
+        assert!(!store.has_any("kim"));
+        store.remove("alex", "s1");
+        assert!(!store.has_any("alex"), "a name whose last link went has none");
+        store.remove("sam", "a1");
+        assert!(store.is_empty(), "emptied sets count as nothing saved");
     }
 }

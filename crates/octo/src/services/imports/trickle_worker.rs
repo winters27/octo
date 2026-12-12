@@ -27,6 +27,7 @@ use crate::services::common::acquisition_tracker::{
 use crate::services::common::{HeartAcquisitionCoordinator, TrackAcquisitionQueue};
 use crate::services::gate::Target;
 use crate::services::library::LibraryOwnership;
+use crate::services::outside_music::outside_saves;
 use crate::services::soulseek::{ExternalIdRegistry, ISoulseekLink, SoulseekMetadataService};
 use crate::services::spotiflac::SpotiflacClient;
 
@@ -88,6 +89,9 @@ pub mod trickle_states {
     pub const WAITING_FOR_MUSIC_DATABASE: &str = "waitingForMusicDatabase";
     /// Downloads are parked waiting for the music folder to come back.
     pub const WAITING_FOR_MUSIC_FOLDER: &str = "waitingForMusicFolder";
+    /// Outside music is Stream only or Off: this server saves nothing it finds online, so the
+    /// trickle waits.
+    pub const SAVES_OFF: &str = "savesOff";
 
     /// The trickle's state in the words a person reads, the dashboard and the apps alike.
     /// Running reads "Fetching" while a song downloads.
@@ -104,6 +108,7 @@ pub mod trickle_states {
             WAITING_FOR_MORNYE => "Waiting for Mornye",
             WAITING_FOR_MUSIC_DATABASE => "Waiting for MusicBrainz",
             WAITING_FOR_MUSIC_FOLDER => "Waiting for the music folder",
+            SAVES_OFF => crate::services::outside_music::SAVES_OFF_WAITING,
             _ => "Working on it",
         }
     }
@@ -114,8 +119,7 @@ pub mod trickle_states {
 fn soulseek_step_alone(settings: &SettingsStore) -> bool {
     let steps: Vec<HeartDownloadSource> = settings
         .current()
-        .subsonic
-        .effective_heart_download_sources()
+        .heart_steps_in_use()
         .into_iter()
         .filter(|step| step.song_enabled == Some(true))
         .map(|step| step.source)
@@ -536,6 +540,13 @@ impl TrickleWorker {
                     per_hour,
                 };
             }
+            if outside_saves(&self.settings.current()).is_err() {
+                return TrickleStatus {
+                    state: trickle_states::SAVES_OFF,
+                    next_utc: None,
+                    per_hour,
+                };
+            }
             let waiting = *self.waiting_for.lock();
             if matches!(
                 waiting,
@@ -595,6 +606,9 @@ impl TrickleWorker {
         }
         let per_hour = self.settings.current().imports.effective_songs_per_hour();
         if per_hour == 0 {
+            return false;
+        }
+        if outside_saves(&self.settings.current()).is_err() {
             return false;
         }
         if self.next_start(per_hour).is_some_and(|next| next > self.now()) {

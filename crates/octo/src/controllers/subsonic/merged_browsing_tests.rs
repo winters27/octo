@@ -18,9 +18,11 @@ use wiremock::{Mock, MockServer, Request as MockRequest, Respond, ResponseTempla
 use super::test_app::*;
 use crate::app::AppState;
 use crate::services::cover_art::CoverArtAggregator;
+use crate::services::fingerprint::MusicBrainzClient;
 use crate::services::metadata::{DeezerMetadataService, DeezerRateLimitHandler, DeezerRateLimiter};
 use crate::services::soulseek::SoulseekMetadataService;
 use crate::services::you_tube::YouTubeResolver;
+use url::Url;
 
 const AUTH: &str = "u=alice&t=good&s=salt&v=1.16.1&c=test";
 
@@ -57,7 +59,27 @@ impl Respond for FakeDeezer {
                 r#"{"data":[{"id":30,"title":"Nightcore","record_type":"album","nb_tracks":3,"artist":{"name":"Nightcore"}}]}"#,
             );
         }
+        if path.starts_with("/search/album") && q.contains("Multidisc Album") {
+            return json(
+                r#"{"data":[{"id":40,"title":"Multidisc Album","record_type":"album","nb_tracks":8,"artist":{"name":"Test Artist"}}]}"#,
+            );
+        }
         match path.as_str() {
+            "/album/40" => json(
+                r#"{"id":40,"title":"Multidisc Album","release_date":"2001-01-01","artist":{"name":"Test Artist"}}"#,
+            ),
+            "/album/40/tracks" => json(
+                r#"{"total":8,"data":[
+                  {"title":"First","duration":100,"track_position":1,"disk_number":1},
+                  {"title":"Tie B","duration":100,"track_position":2,"disk_number":1},
+                  {"title":"Tie A","duration":100,"track_position":2,"disk_number":1},
+                  {"title":"Zero","duration":100,"track_position":3,"disk_number":1},
+                  {"title":"Invalid","duration":100,"track_position":4,"disk_number":1},
+                  {"title":"Disc Two Opener","duration":100,"track_position":1,"disk_number":2},
+                  {"title":"Disc Two Closer","duration":100,"track_position":2,"disk_number":2},
+                  {"title":"Disc Three Opener","duration":100,"track_position":1,"disk_number":3}
+                ]}"#,
+            ),
             "/album/30/tracks" => json(
                 r#"{"total":3,"data":[
                   {"title":"Love Tonight (Nightcore Remix)","duration":142,"track_position":1,"disk_number":1,"artist":{"name":"Nightcore"}},
@@ -87,6 +109,21 @@ impl Respond for FakeDeezer {
             ),
             // A bigger act whose name contains this one comes first, and a better known
             // artist of the very same name before the one the library holds.
+            _ if path.starts_with("/search/artist") && q.contains("Mija") => json(
+                r#"{"data":[{"id":500,"name":"Mija","nb_fan":90000,"picture_xl":"https://cdn/wrong-mija.jpg"}]}"#,
+            ),
+            _ if path.starts_with("/artist/500/albums") => json(
+                r#"{"data":[{"id":5001,"title":"Wrong Artist Album","record_type":"album","release_date":"2020-01-01"}]}"#,
+            ),
+            "/album/5001" => json(
+                r#"{"id":5001,"title":"Wrong Artist Album","nb_tracks":8,"release_date":"2020-01-01","artist":{"name":"Mija"}}"#,
+            ),
+            _ if path.starts_with("/artist/501/albums") => json(
+                r#"{"data":[{"id":5011,"title":"Desert Trash","record_type":"album","release_date":"2020-02-14"}]}"#,
+            ),
+            "/album/5011" => json(
+                r#"{"id":5011,"title":"Desert Trash","nb_tracks":10,"release_date":"2020-02-14","artist":{"name":"Mija"}}"#,
+            ),
             _ if path.starts_with("/search/artist") => json(
                 r#"{"data":[{"id":8,"name":"Test Artist Orchestra","nb_fan":90000,"picture_xl":"https://cdn/orchestra.jpg"},{"id":9,"name":"Test Artist","nb_fan":5000,"picture_xl":"https://cdn/somebody-else.jpg"},{"id":7,"name":"Test Artist","nb_fan":10,"picture_xl":"https://cdn/test-artist.jpg"}]}"#,
             ),
@@ -101,6 +138,37 @@ impl Respond for FakeDeezer {
             _ => ResponseTemplate::new(404),
         }
     }
+}
+
+fn multidisc_library_album(id: &str) -> ResponseTemplate {
+    let mut songs = vec![
+        serde_json::json!({"id":"md-first","title":"First","track":1}),
+        serde_json::json!({"id":"md-b","title":"Tie B","track":2,"discNumber":1}),
+        serde_json::json!({"id":"md-a","title":"Tie A","track":2,"discNumber":1}),
+        serde_json::json!({"id":"md-zero","title":"Zero","track":3,"discNumber":0}),
+        serde_json::json!({"id":"md-invalid","title":"Invalid","track":4,"discNumber":"unknown"}),
+        serde_json::json!({"id":"md-d2-1","title":"Disc Two Opener","track":1,"discNumber":2}),
+        serde_json::json!({"id":"md-d2-2","title":"Disc Two Closer","track":2,"discNumber":2}),
+        serde_json::json!({"id":"md-d3-1","title":"Disc Three Opener","track":1,"discNumber":"3"}),
+    ];
+    if id == "al-md-partial" {
+        songs.retain(|song| song["id"] != "md-d2-1");
+    }
+    for song in &mut songs {
+        song["albumId"] = id.into();
+        song["parent"] = id.into();
+        song["duration"] = 100.into();
+    }
+    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        "subsonic-response": {
+            "status": "ok",
+            "version": "1.16.1",
+            "album": {
+                "id": id, "name": "Multidisc Album", "artist": "Test Artist",
+                "songCount": songs.len(), "song": songs
+            }
+        }
+    }))
 }
 
 /// Navidrome holding two of the album's four tracks.
@@ -120,14 +188,19 @@ impl Respond for FakeNavidrome {
                 .lock()
                 .push(query.get("f").cloned().unwrap_or_else(|| "xml".into()));
         }
+        if path.ends_with("/rest/getAlbum")
+            && let Some(id @ ("al-md-full" | "al-md-partial")) = query.get("id").map(String::as_str)
+        {
+            return multidisc_library_album(id);
+        }
         if path.ends_with("/rest/getAlbum") && query.get("id").map(String::as_str) == Some("al-nc") {
             return json(
                 r#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome","album":{
                   "id":"al-nc","name":"Nightcore","artist":"Nightcore","songCount":3,"duration":518,
                   "song":[
-                    {"id":"nc-1","title":"Believer (Rock Version)","album":"Nightcore","artist":"Missigno","track":1,"duration":216},
-                    {"id":"nc-2","title":"Mi Mi Mi (Rock Version)","album":"Nightcore","artist":"Missigno","track":2,"duration":168},
-                    {"id":"nc-3","title":"MAGIC","album":"Nightcore","artist":"Missigno","track":3,"duration":134}
+                    {"id":"nc-1","title":"Believer (Rock Version)","album":"Nightcore","artist":"Missigno","track":1,"discNumber":2,"duration":216},
+                    {"id":"nc-2","title":"Mi Mi Mi (Rock Version)","album":"Nightcore","artist":"Missigno","track":2,"discNumber":1,"duration":168},
+                    {"id":"nc-3","title":"MAGIC","album":"Nightcore","artist":"Missigno","track":1,"discNumber":1,"duration":134}
                   ]}}}"#,
             );
         }
@@ -147,6 +220,16 @@ impl Respond for FakeNavidrome {
                     r#"<subsonic-response xmlns="http://subsonic.org/restapi" status="ok" version="1.16.1"><album id="al-1" name="Test Album" artist="Test Artist" songCount="2"><song id="s-1" title="One" track="1"/><song id="s-3" title="Three" track="3"/></album></subsonic-response>"#,
                 )
             };
+        }
+        if path.ends_with("/rest/getArtist") && query.get("id").map(String::as_str) == Some("ar-mb-direct") {
+            return json(
+                r#"{"subsonic-response":{"status":"ok","version":"1.16.1","artist":{"id":"ar-mb-direct","name":"Mija","musicBrainzId":"11111111-2222-3333-4444-555555555555","albumCount":1,"album":[{"id":"al-mb-1","name":"Bootleg Tape","artist":"Mija","songCount":3}]}}}"#,
+            );
+        }
+        if path.ends_with("/rest/getArtist") && query.get("id").map(String::as_str) == Some("ar-mb-nomatch") {
+            return json(
+                r#"{"subsonic-response":{"status":"ok","version":"1.16.1","artist":{"id":"ar-mb-nomatch","name":"Mija","musicBrainzId":"22222222-2222-3333-4444-555555555555","albumCount":1,"album":[{"id":"al-mb-2","name":"Bootleg Tape","artist":"Mija","songCount":3}]}}}"#,
+            );
         }
         if path.ends_with("/rest/getArtist") {
             return if is_json {
@@ -171,11 +254,15 @@ struct Merged {
     state: octo_gate_ticket::Guarded<AppState>,
     deezer: FakeDeezer,
     navidrome: FakeNavidrome,
-    _servers: (MockServer, MockServer),
+    _servers: (MockServer, MockServer, Option<MockServer>),
 }
 
 impl Merged {
     async fn new() -> Merged {
+        Self::with_music_brainz(None).await
+    }
+
+    async fn with_music_brainz(mb_server: Option<MockServer>) -> Merged {
         let navidrome = FakeNavidrome::default();
         let navidrome_server = MockServer::builder().start().await;
         Mock::given(any())
@@ -190,6 +277,9 @@ impl Merged {
             .await;
 
         let deezer_base = deezer_server.uri();
+        let mb_base = mb_server
+            .as_ref()
+            .map(|s| Url::parse(&format!("{}/ws/2/", s.uri())).expect("mb url"));
         let state = state_with(settings(&navidrome_server.uri()), move |inner| {
             let deezer_settings = Arc::new(SettingsStore::for_tests(AppSettings::default()));
             let http = Arc::new(DeezerRateLimitHandler::new(Arc::new(DeezerRateLimiter::new())));
@@ -206,12 +296,15 @@ impl Merged {
                 None,
             ));
             inner.metadata_service = inner.music_metadata.clone();
+            if let Some(base) = mb_base {
+                inner.music_brainz = Arc::new(MusicBrainzClient::with_base_url(base));
+            }
         });
         Merged {
             state,
             deezer,
             navidrome,
-            _servers: (navidrome_server, deezer_server),
+            _servers: (navidrome_server, deezer_server, mb_server),
         }
     }
 
@@ -223,6 +316,20 @@ impl Merged {
         let reply = self.get(uri).await;
         assert_eq!(reply.status, StatusCode::OK, "{uri}: {}", reply.text());
         reply.json()
+    }
+
+    /// `getAlbum`'s answer once its fill-in has come, asking again while the page says it is
+    /// still coming, as the web player does.
+    async fn album_json(&self, uri: &str) -> Value {
+        let mut answer = self.json(uri).await;
+        for _ in 0..500 {
+            if answer["subsonic-response"]["album"]["octoFillInPending"] != true {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            answer = self.json(uri).await;
+        }
+        answer
     }
 
     async fn xml(&self, uri: &str) -> XElement {
@@ -279,11 +386,85 @@ async fn get_album_xml_carries_the_same_merged_songs_as_json() {
 }
 
 #[tokio::test]
+async fn get_album_keeps_a_complete_multidisc_album_in_disc_and_track_order() {
+    let fixture = Merged::new().await;
+    let json = fixture
+        .json(&format!("/rest/getAlbum.view?{AUTH}&f=json&id=al-md-full"))
+        .await;
+    let album = &json["subsonic-response"]["album"];
+    assert_eq!(
+        names(&album["song"], "id"),
+        [
+            "md-first",
+            "md-b",
+            "md-a",
+            "md-zero",
+            "md-invalid",
+            "md-d2-1",
+            "md-d2-2",
+            "md-d3-1"
+        ]
+    );
+    assert_eq!(album["songCount"], 8);
+    assert_eq!(album["duration"], 800);
+    assert!(
+        album["song"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|song| song["isExternal"].as_bool() == Some(false))
+    );
+    assert!(
+        fixture
+            .deezer
+            .calls
+            .lock()
+            .iter()
+            .any(|c| c == "/album/40/tracks")
+    );
+}
+
+#[tokio::test]
+async fn get_album_places_an_external_song_on_its_disc_in_json_and_xml() {
+    let fixture = Merged::new().await;
+    let uri = format!("/rest/getAlbum.view?{AUTH}&id=al-md-partial");
+    let json = fixture.json(&format!("{uri}&f=json")).await;
+    let album = &json["subsonic-response"]["album"];
+    let songs = album["song"].as_array().unwrap();
+    let ids = names(&album["song"], "id");
+    assert_eq!(ids.len(), 8);
+    assert_eq!(ids[..5], ["md-first", "md-b", "md-a", "md-zero", "md-invalid"]);
+    assert_eq!(ids[6..], ["md-d2-2", "md-d3-1"]);
+    assert!(!ids[5].is_empty());
+    assert_eq!(ids.iter().filter(|id| *id == &ids[5]).count(), 1);
+    assert_eq!(album["songCount"], 8);
+    assert_eq!(album["duration"], 800);
+    for (index, song) in songs.iter().enumerate() {
+        assert_eq!(song["albumId"], "al-md-partial");
+        assert_eq!(song["parent"], "al-md-partial");
+        assert_eq!(song["isExternal"], index == 5);
+    }
+    assert_eq!(songs[5]["title"], "Disc Two Opener");
+    assert_eq!(songs[5]["discNumber"], 2);
+    assert_eq!(songs[5]["track"], 1);
+
+    let xml = fixture.xml(&uri).await;
+    let album = child(&xml, "album");
+    let songs = children(album, "song");
+    let xml_ids: Vec<_> = songs.iter().map(|song| song.attribute("id").unwrap()).collect();
+    assert_eq!(xml_ids, ids);
+    assert_eq!(songs[5].attribute("discNumber"), Some("2"));
+    assert_eq!(songs[5].attribute("track"), Some("1"));
+    assert_eq!(album.attribute("songCount"), Some("8"));
+    assert_eq!(album.attribute("duration"), Some("800"));
+}
+
+#[tokio::test]
 async fn get_album_leaves_an_album_alone_when_the_catalog_album_only_shares_its_name() {
     let fixture = Merged::new().await;
 
     let json = fixture
-        .json(&format!("/rest/getAlbum.view?{AUTH}&f=json&id=al-nc"))
+        .album_json(&format!("/rest/getAlbum.view?{AUTH}&f=json&id=al-nc"))
         .await;
     let album = &json["subsonic-response"]["album"];
 
@@ -583,4 +764,57 @@ async fn missing_and_unknown_ids_answer_without_the_catalog() {
         relayed.envelope()["error"]["message"],
         "External service unavailable"
     );
+}
+
+#[tokio::test]
+async fn get_artist_uses_musicbrainz_deezer_relation_over_namesake() {
+    let mb_server = MockServer::builder().start().await;
+    Mock::given(any())
+        .respond_with(json(
+            r#"{
+                "id": "11111111-2222-3333-4444-555555555555",
+                "relations": [{"ended": false, "url": {"resource": "https://www.deezer.com/artist/501"}}],
+                "release-groups": [{"title": "Desert Trash"}]
+            }"#,
+        ))
+        .mount(&mb_server)
+        .await;
+    let fixture = Merged::with_music_brainz(Some(mb_server)).await;
+
+    let reply = fixture
+        .json(&format!("/rest/getArtist.view?{AUTH}&f=json&id=ar-mb-direct"))
+        .await;
+    let albums = names(&reply["subsonic-response"]["artist"]["album"], "name");
+    assert_eq!(albums, ["Bootleg Tape", "Desert Trash"]);
+    assert!(
+        !fixture
+            .deezer
+            .calls
+            .lock()
+            .iter()
+            .any(|p| p.starts_with("/search/artist")),
+        "direct Deezer relation should skip name search"
+    );
+}
+
+#[tokio::test]
+async fn get_artist_refuses_unmatched_namesake_when_musicbrainz_releases_exist() {
+    let mb_server = MockServer::builder().start().await;
+    Mock::given(any())
+        .respond_with(json(
+            r#"{
+                "id": "22222222-2222-3333-4444-555555555555",
+                "relations": [],
+                "release-groups": [{"title": "Desert Trash"}]
+            }"#,
+        ))
+        .mount(&mb_server)
+        .await;
+    let fixture = Merged::with_music_brainz(Some(mb_server)).await;
+
+    let reply = fixture
+        .json(&format!("/rest/getArtist.view?{AUTH}&f=json&id=ar-mb-nomatch"))
+        .await;
+    let albums = names(&reply["subsonic-response"]["artist"]["album"], "name");
+    assert_eq!(albums, ["Bootleg Tape"]);
 }

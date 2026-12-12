@@ -181,7 +181,7 @@ impl<'p> GatedTagCommitter<'p> {
     }
 
     /// One committer for many files of one run: their temp copies and backups share `run`.
-    pub fn for_run(passes: &'p PassSet, run: impl Into<String>) -> Self {
+    pub fn of_run(passes: &'p PassSet, run: impl Into<String>) -> Self {
         Self {
             passes,
             run: run.into(),

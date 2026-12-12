@@ -6,7 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use octo_core::common::dotnet;
 use octo_core::notifications::discord_sink::build_payload;
-use octo_core::settings::SettingsStore;
+use octo_core::settings::{NotificationSettings, SettingsStore};
 use reqwest::header::CONTENT_TYPE;
 
 use super::ensure_success_status_code;
@@ -35,15 +35,27 @@ impl INotificationSink for DiscordSink {
     }
 
     fn is_configured(&self) -> bool {
-        !dotnet::is_blank(&self.settings.current().notifications.discord_webhook_url)
+        self.configured_in(&self.settings.current().notifications)
     }
 
     async fn send(&self, message: &NotificationMessage) -> anyhow::Result<()> {
-        let url = self.settings.current().notifications.discord_webhook_url.clone();
+        let settings = self.settings.current().notifications.clone();
+        self.send_in(&settings, message).await
+    }
+
+    fn configured_in(&self, settings: &NotificationSettings) -> bool {
+        !dotnet::is_blank(&settings.discord_webhook_url)
+    }
+
+    async fn send_in(
+        &self,
+        settings: &NotificationSettings,
+        message: &NotificationMessage,
+    ) -> anyhow::Result<()> {
         let body = octo_core::json::to_string(&build_payload(message, chrono::Utc::now()));
         let response = self
             .http
-            .post(&url)
+            .post(&settings.discord_webhook_url)
             .header(CONTENT_TYPE, "application/json; charset=utf-8")
             .body(body)
             .send()

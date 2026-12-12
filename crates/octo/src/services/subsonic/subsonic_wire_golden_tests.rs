@@ -29,6 +29,7 @@ use octo_subsonic::{ReplyKind, SubsonicModelMapper};
 use serde_json::{Map, Value, json};
 
 use super::subsonic_response_builder::{SubsonicResponseBuilderExt, new_subsonic_response_builder};
+use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
 use crate::services::library::{LibraryActionOutcome, LibraryActionState};
 use crate::services::soulseek::ExternalIdRegistry;
 
@@ -1492,10 +1493,15 @@ fn octo_extensions_match_the_recordings() {
         r#""upgradeSource":"Soulseek","upgrade":"off","upgradeSources":"Soulseek"}"#,
     );
     want.content_length = None;
+    let saved = LibraryActionSettings::default();
+    let caller = RunCaller::App {
+        user: Some("admin".into()),
+    };
+    let view = LibraryActionPolicy::for_run(&caller, &saved).apps_view();
     assert_recorded(
         builder().create_library_actions_response(
-            &LibraryActionSettings::default(),
-            Some("admin"),
+            &view,
+            saved.effective_quarantine_retention_days(),
             1,
             true,
             "Soulseek",
@@ -1508,6 +1514,7 @@ fn octo_extensions_match_the_recordings() {
                 upgrade_sources: "Soulseek",
                 album_rule: None,
                 split_notes: None,
+                personal_edits: false,
             },
         ),
         want,

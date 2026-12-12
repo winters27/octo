@@ -18,6 +18,7 @@ pub mod lidarr;
 pub mod listen_brainz;
 pub mod listening;
 pub mod metadata;
+pub mod mornye_place;
 pub mod notification;
 pub mod own_library;
 pub mod prefetch;
@@ -55,6 +56,7 @@ pub use lidarr::{LidarrCompletionMode, LidarrSettings};
 pub use listen_brainz::ListenBrainzSettings;
 pub use listening::ListeningSettings;
 pub use metadata::{AnimatedArtMode, LyricsSaveTo, MetadataSettings};
+pub use mornye_place::{MornyePlace, MornyeWrite, finish_mornye_write, prepare_mornye_write};
 pub use notification::NotificationSettings;
 pub use own_library::OwnLibrarySettings;
 pub use prefetch::{PrefetchScope, PrefetchSettings};
@@ -62,11 +64,11 @@ pub use radio_source::RadioSourceSettings;
 pub use restart_tracker::RestartTracker;
 pub use server::{ServerMode, ServerSettings, StartupMode};
 pub use soulseek::SoulseekSettings;
-pub use spotiflac::{SpotiflacPlacement, SpotiflacSettings};
+pub use spotiflac::{SpotiflacHeartStep, SpotiflacPlacement, SpotiflacSettings};
 pub use store::{RawConfig, SettingsStore};
 pub use subsonic::{
     DownloadMode, DownloadSource, ExplicitFilter, FolderStructure, HeartDownloadSource, HeartDownloadStep,
-    StorageMode, SubsonicSettings, YouTubeDownloadFormat,
+    OutsideMusic, StorageMode, SubsonicSettings, YouTubeDownloadFormat,
 };
 pub use text::IgnoreCaseSet;
 pub use update::UpdateSettings;

@@ -25,11 +25,14 @@ use super::bad_copy_registry::{BadCopyScope, truncate_to_100ns};
 use super::library_action_executor::{
     JournalName, LibraryActionCodes, LibraryActionExecutor, LibraryActionRequest,
 };
+use super::library_action_journal::Via;
+use super::library_action_policy::LibraryActionPolicy;
 use super::library_api::LibraryApi;
 use super::library_edit_service::EditScope;
 use super::quality_upgrade_worker::{QualityUpgradeAttempt, QualityUpgradeStore};
 use super::replacement_handoff::{FixIssue, FixProgressCallback, FixSpec, WrongVersionKind};
 use super::{LibraryActionOutcome, LibraryActionState, ResolvedSongFile, UpgradeSources};
+use crate::controllers::admin::run_caller::{DashboardAdmin, queued_job_caller, via_of};
 use octo_media::audio::VocalProfile;
 use crate::services::common::acquisition_tracker::{Attempt, acquisition_event_kinds, acquisition_kinds};
 use crate::services::common::download_picks::{DownloadPicks, PickedCopy};
@@ -142,6 +145,11 @@ pub struct UpgradeJob {
     /// does not send a second one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mornye_scout: bool,
+
+    /// `Dashboard` when a dashboard ask queued this job or took it over: it then runs as the
+    /// dashboard, for the person in `requested_by`. Absent for every other job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<Via>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix: Option<PersistedFixJob>,
@@ -310,6 +318,7 @@ impl Default for UpgradeJob {
             wait: None,
             mornye_hold: None,
             mornye_scout: false,
+            via: None,
             fix: None,
         }
     }
@@ -382,6 +391,8 @@ impl UpgradeQueue {
     /// Jobs still to run at once, across everyone. Past it a request is refused with a reason.
     pub const MAX_OPEN_JOBS: usize = 5000;
     pub const KEEP_FINISHED: TimeDelta = TimeDelta::days(7);
+    /// Maximum number of finished jobs retained regardless of age.
+    pub const MAX_FINISHED_JOBS: usize = 2_000;
 
     /// A queue in memory only.
     pub fn new() -> Self {
@@ -425,17 +436,23 @@ impl UpgradeQueue {
             }
             jobs.set(job.navidrome_id.clone(), job);
         }
+        Self::cap_finished(jobs);
         Ok(())
     }
 
     /// Queues one job per song not already queued or running. Answers each song's job as it now
-    /// stands, and a reason for the songs left out because the queue is full.
+    /// stands, and a reason for the songs left out because the queue is full. A dashboard ask
+    /// (`via`) marks its new jobs, and takes over an open job of the same song that has no pick
+    /// and has not started: that job keeps its asker and origin and runs as the dashboard.
     pub fn add(
         &self,
         asks: Vec<UpgradeAsk>,
         requester: &str,
         origin: &str,
+        via: Option<&DashboardAdmin>,
     ) -> (Vec<UpgradeJob>, Option<String>) {
+        #[cfg(test)]
+        crate::services::outside_music::counted::admit();
         let mut jobs = self.jobs.lock();
         let now = self.clock.now();
         let mut open = jobs
@@ -454,10 +471,16 @@ impl UpgradeQueue {
             if dotnet::is_blank(&ask.navidrome_id) {
                 continue;
             }
-            if let Some(existing) = jobs.get(&ask.navidrome_id)
-                && UpgradeStates::open(&existing.state)
+            if let Some(job) = jobs.get_mut(&ask.navidrome_id)
+                && UpgradeStates::open(&job.state)
             {
-                answer.push(existing.clone());
+                if let Some(admin) = via
+                    && job.pick.is_none()
+                    && matches!(job.state.as_str(), UpgradeStates::QUEUED | UpgradeStates::WAITING)
+                {
+                    job.via = Some(via_of(admin));
+                }
+                answer.push(job.clone());
                 continue;
             }
             if open >= Self::MAX_OPEN_JOBS {
@@ -477,12 +500,14 @@ impl UpgradeQueue {
                 state: UpgradeStates::QUEUED.to_string(),
                 queued_utc: now,
                 updated_utc: now,
+                via: via.map(via_of),
                 ..Default::default()
             };
             jobs.set(job.navidrome_id.clone(), job.clone());
             open += 1;
             answer.push(job);
         }
+        self.prune(&mut jobs);
         self.save(&jobs);
         let refused = (refused > 0).then(|| {
             format!(
@@ -521,6 +546,7 @@ impl UpgradeQueue {
                     existing.detail = None;
                     existing.requested_by = fix.requested_by.clone();
                     existing.origin = "fix".to_string();
+                    existing.via = None;
                     if existing.title.is_none() {
                         existing.title = ask.title;
                     }
@@ -579,6 +605,7 @@ impl UpgradeQueue {
             ..Default::default()
         };
         jobs.set(job.navidrome_id.clone(), job.clone());
+        self.prune(&mut jobs);
         self.save(&jobs);
         Ok(job)
     }
@@ -595,16 +622,28 @@ impl UpgradeQueue {
             .cloned()
     }
 
-    /// Puts another picked copy on a job that has not started, for the person who asked for it.
-    /// Answers the job as it now stands, or None when it has started or is someone else's: the
-    /// copy it fetches is settled then.
-    pub fn replace_pick(&self, navidrome_id: &str, requester: &str, pick: PickedCopy) -> Option<UpgradeJob> {
+    /// Puts another picked copy on a job that has not started, for the person who asked for it,
+    /// or for a dashboard admin on a job a dashboard ask queued or took over. Answers the job as
+    /// it now stands, or None when it has started or is someone else's: the copy it fetches is
+    /// settled then. A pick from the dashboard (`via`) marks the job, so it runs as the dashboard.
+    pub fn replace_pick(
+        &self,
+        navidrome_id: &str,
+        requester: &str,
+        pick: PickedCopy,
+        via: Option<&DashboardAdmin>,
+    ) -> Option<UpgradeJob> {
         let mut jobs = self.jobs.lock();
         let now = self.clock.now();
         let job = jobs.get_mut(navidrome_id).filter(|job| {
-            matches!(job.state.as_str(), UpgradeStates::QUEUED | UpgradeStates::WAITING)
-                && dotnet::eq_ignore_case(&job.requested_by, requester.trim())
+            let open = matches!(job.state.as_str(), UpgradeStates::QUEUED | UpgradeStates::WAITING);
+            let asker = dotnet::eq_ignore_case(&job.requested_by, requester.trim());
+            let taken_over = via.is_some() && job.via.is_some_and(|mark| mark.is_dashboard());
+            open && (asker || taken_over)
         })?;
+        if let Some(admin) = via {
+            job.via = Some(via_of(admin));
+        }
         job.pick = Some(pick);
         job.updated_utc = now;
         let copy = job.clone();
@@ -620,7 +659,9 @@ impl UpgradeQueue {
     /// Every job, or only one person's, as copies, oldest first (`Snapshot(requester)`).
     pub fn snapshot_for(&self, requester: Option<&str>) -> Vec<UpgradeJob> {
         let mut jobs = self.jobs.lock();
-        self.prune(&mut jobs);
+        if self.prune(&mut jobs) {
+            self.save(&jobs);
+        }
         let mut mine: Vec<UpgradeJob> = jobs
             .values()
             .filter(|job| requester.is_none_or(|r| dotnet::eq_ignore_case(&job.requested_by, r)))
@@ -878,6 +919,7 @@ impl UpgradeQueue {
                 }
             }
         }
+        self.prune(&mut jobs);
         self.save(&jobs);
     }
 
@@ -895,20 +937,42 @@ impl UpgradeQueue {
         };
         change(job);
         job.updated_utc = self.clock.now();
+        self.prune(&mut jobs);
         self.save(&jobs);
     }
 
-    // Called with the lock held.
-    fn prune(&self, jobs: &mut DotnetDictionary<UpgradeJob>) {
+    // Clock-independent cap on finished jobs, ordered oldest-updated first. Never touches open jobs.
+    fn cap_finished(jobs: &mut DotnetDictionary<UpgradeJob>) -> bool {
+        let mut finished: Vec<(DateTime<Utc>, String)> = jobs
+            .values()
+            .filter(|job| !UpgradeStates::open(&job.state))
+            .map(|job| (job.updated_utc, job.navidrome_id.clone()))
+            .collect();
+        if finished.len() <= Self::MAX_FINISHED_JOBS {
+            return false;
+        }
+        finished.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let drop_count = finished.len() - Self::MAX_FINISHED_JOBS;
+        for (_, id) in finished.into_iter().take(drop_count) {
+            jobs.remove(&id);
+        }
+        true
+    }
+
+    // Called with the lock held. Returns true when any finished jobs were removed.
+    fn prune(&self, jobs: &mut DotnetDictionary<UpgradeJob>) -> bool {
         let cutoff = self.clock.now() - Self::KEEP_FINISHED;
         let stale: Vec<String> = jobs
             .values()
             .filter(|job| !UpgradeStates::open(&job.state) && job.updated_utc < cutoff)
             .map(|job| job.navidrome_id.clone())
             .collect();
+        let mut pruned = !stale.is_empty();
         for id in stale {
             jobs.remove(&id);
         }
+        pruned |= Self::cap_finished(jobs);
+        pruned
     }
 
     // Called with the lock held.
@@ -1260,7 +1324,14 @@ impl UpgradeWorker {
         } else {
             LibraryAction::BetterQuality
         };
-        let mut request = LibraryActionRequest::new(action, &job.navidrome_id, &job.requested_by);
+        // The job runs as the caller that queued it, gated by the settings as they are now.
+        let saved = self
+            .settings
+            .as_ref()
+            .map(|settings| settings.current().library_actions.clone())
+            .unwrap_or_default();
+        let policy = LibraryActionPolicy::for_run(&queued_job_caller(job), &saved);
+        let mut request = LibraryActionRequest::new(action, &job.navidrome_id, &job.requested_by, policy);
         request.picked = wrong_version;
         if let Some(fix) = &job.fix {
             let mut spec = fix.to_fix_spec();
@@ -1623,6 +1694,8 @@ fn build_report(
     };
     (result.after, result.after_bytes) = AudioSummary::describe(outcome.new_path.as_deref());
     (result.before, result.before_bytes) = AudioSummary::describe(outcome.quarantine_path.as_deref());
+    // Every replacement is held to these before it may take the original's place. One the
+    // person said to take whatever its quality is held to the song they picked it as.
     let anyway = job.pick.as_ref().is_some_and(|pick| pick.anyway.is_some());
     result.checks.push(
         if anyway {
@@ -1632,8 +1705,15 @@ fn build_report(
         }
         .to_string(),
     );
-    if settings.verify_downloads && acoust_id_on {
-        result.checks.push("AcoustID: the same recording".to_string());
+    if settings.verify_downloads {
+        if acoust_id_on {
+            result.checks.push("AcoustID: the same recording".to_string());
+        } else if job.pick.is_none() && job.fix.is_none() {
+            // A picked copy skips the sound comparison, so it claims none.
+            result
+                .checks
+                .push("Same recording by sound (no AcoustID account)".to_string());
+        }
     }
     if anyway {
         result
@@ -1927,6 +2007,21 @@ impl KeptRechecks {
     /// with, and where files are printed. Once only.
     pub fn use_samples(&self, samples: Arc<HeardSamples>) {
         let _ = self.samples.set(samples);
+    }
+
+    /// AcoustID cannot be asked now: no key is usable.
+    pub fn keyless(&self) -> bool {
+        !self.acoust_id.is_on()
+    }
+
+    /// The whole raw print of `path` (every item of the file), in the `fpcalc` queue's ordinary
+    /// place. None when there is no sample store or the file cannot be printed.
+    pub async fn whole_print(&self, path: &str) -> Option<Vec<u32>> {
+        self.samples
+            .get()?
+            .raw_print(Path::new(path), 0, FpcalcClass::Other)
+            .await
+            .filter(|items| !items.is_empty())
     }
 
     /// MusicBrainz's questions at the background lane, when it is there.
@@ -2241,6 +2336,9 @@ impl KeptRechecks {
     /// with proof 2 against the kept file too. For a file kept anyway (not heard), the heard audio
     /// is the hearting person's latest play of the song, and with none only A1 accepts. A kept
     /// file that is another song refuses its video and holds the heart, as a check of it does.
+    /// While AcoustID cannot be asked every kept file answers `NotKept`, and a reading cached
+    /// from an earlier keyed time is dropped: its replacement then meets the executor's own
+    /// whole-sound comparison, which a gate from a short clip would skip.
     pub async fn gate_for(&self, original_path: &str, requester: &str) -> KeptFor {
         let wanted = get_full_path(original_path);
         let Some(mapping) = self.library.get_mappings().await.into_iter().find(|mapping| {
@@ -2249,6 +2347,10 @@ impl KeptRechecks {
         }) else {
             return KeptFor::NotKept;
         };
+        if self.keyless() {
+            self.read.lock().remove(&mapping.key());
+            return KeptFor::NotKept;
+        }
         let heart = mapping.heart.clone().unwrap_or_default();
         let user = heart
             .users
@@ -2287,6 +2389,7 @@ impl KeptRechecks {
             heard_seconds: heart.seconds,
             expected_seconds: expected,
             legacy_heard_seconds: None,
+            keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
             reading: HeardReading::RStays { tag: None },
         };
         if heart.as_heard {
@@ -2384,6 +2487,9 @@ impl KeptRechecks {
         seconds: Option<i32>,
         class: LookupClass,
     ) -> OriginalSound {
+        if self.keyless() {
+            return OriginalSound::Unread;
+        }
         let Some(samples) = self.samples.get() else {
             return OriginalSound::Unread;
         };
@@ -2531,6 +2637,7 @@ mod fix_queue_tests {
             vec![UpgradeAsk::new("song-trickle"), UpgradeAsk::new("song-target")],
             "system",
             "weekly",
+            None,
         );
         assert!(refused.is_none());
         assert_eq!(added.len(), 2);
@@ -2577,7 +2684,7 @@ mod fix_queue_tests {
     fn promote_or_enqueue_fix_enqueues_ahead_of_older_background_upgrades() {
         let t0 = Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap();
         let queue = UpgradeQueue::new().with_clock(Clock::fixed(t0));
-        queue.add(vec![UpgradeAsk::new("bg-1")], "system", "weekly");
+        queue.add(vec![UpgradeAsk::new("bg-1")], "system", "weekly", None);
 
         let fix_job = queue
             .promote_or_enqueue_fix(
@@ -2643,3 +2750,7 @@ mod fix_queue_tests {
         assert_eq!(third.state, UpgradeStates::WAITING);
     }
 }
+
+#[cfg(test)]
+#[path = "kept_keyless_tests.rs"]
+mod kept_keyless_tests;

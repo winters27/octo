@@ -42,7 +42,7 @@ use super::track_acquisition_queue::{
 };
 use super::{
     AcquisitionHeld, AcquisitionState, AcquisitionTarget, AcquisitionTracker, HeldAcquisition, HeldFiles,
-    HeldKind, SoulseekHoldStore, StarOnArrival,
+    HeldKind, LosslessMember, SoulseekHoldStore, StarOnArrival,
 };
 use crate::services::common::base_download_service::{PERSON_OWNED, PersonOwned};
 use crate::services::family::{FamilyPool, LibraryScope, LibraryWriteGate, WriteDecision};
@@ -520,6 +520,11 @@ fn keep_gates(gates: &[HeartGate]) -> Vec<HeartGate> {
 /// no run's end frees) and each heard sample, so no sweep, cap or re-pin takes them meanwhile.
 type HeldWhileRunning = crate::services::prefetch::heard_samples::RunHold;
 
+/// The line of a hold waiting on AcoustID's answer to which take a file is, while no AcoustID key
+/// is usable.
+pub(crate) const KEYLESS_ACOUST_ID_OFF_LINE: &str =
+    "Waiting: an AcoustID account can tell which take this is";
+
 /// The line a held row shows when its hold kept none of its own.
 pub(crate) fn waiting_line(waiting_for: WaitingFor) -> &'static str {
     match waiting_for {
@@ -561,6 +566,10 @@ fn made_by_octo(holder: &Holder) -> bool {
     holder.heard.as_ref().is_some_and(|heard| heard.server_made)
 }
 
+/// Maximum unproven verification rounds before automatic rechecks stop until the person plays
+/// the song.
+pub const MAX_UNPROVEN_TRIES: u32 = 3;
+
 /// `known` takes what `filed`'s imitation of a play left, unless a real play is kept for them:
 /// the record Octo made or dropped, the videos tried (with those tried before), whether YouTube
 /// did not answer, the video a first gone answer waits on, and the busy rounds counted for it.
@@ -569,6 +578,7 @@ fn settle_imitation(known: &mut Holder, filed: &Holder) {
         || !filed.imitation_tries.is_empty()
         || filed.imitation_busy
         || filed.imitation_video.is_some()
+        || filed.unproven_tries > 0
         || made_by_octo(known);
     if !imitating
         || known.heard.as_ref().is_some_and(|heard| !heard.server_made)
@@ -585,6 +595,7 @@ fn settle_imitation(known: &mut Holder, filed: &Holder) {
     known.imitation_busy = filed.imitation_busy;
     known.imitation_video = filed.imitation_video.clone();
     known.shim_tries = filed.shim_tries;
+    known.unproven_tries = known.unproven_tries.max(filed.unproven_tries);
 }
 
 /// The key of a track's holds, whatever they wait for.
@@ -1634,10 +1645,9 @@ impl HeartAcquisitionCoordinator {
     }
 
     /// [`Self::queue_play_heard`] from `player` ([`ListeningPlays::player_key`]). The play is a
-    /// new song on that player, which ends the wait of the song it played before. With
-    /// DownloadOnPlayAfterSeconds set, its download waits until it has played that long (half
-    /// the song at most, when its length is known), and is dropped when the player starts
-    /// another song first or scrobbles a skip; its album goes to Lidarr at once, as always.
+    /// new song on that player, which ends the wait of the song it played before (unless
+    /// `octo_beats` is set). With DownloadOnPlayAfterSeconds set, its download waits until it has
+    /// played that long (half the song at most, when its length is known).
     #[allow(clippy::too_many_arguments)] // the play's facts, who played it and what it played
     pub fn queue_play_from(
         self: &Arc<Self>,
@@ -1649,8 +1659,38 @@ impl HeartAcquisitionCoordinator {
         owner: Option<&str>,
         heard: Option<HeardRecord>,
     ) {
+        self.queue_play_from_stream(
+            player,
+            provider,
+            external_id,
+            requested_by,
+            client_id,
+            owner,
+            heard,
+            None,
+            false,
+        );
+    }
+
+    /// [`Self::queue_play_from`] carrying the stream request's `octoPlay` token and `octoBeats`
+    /// marker so players that report playback count real playing time.
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_play_from_stream(
+        self: &Arc<Self>,
+        player: &str,
+        provider: &str,
+        external_id: &str,
+        requested_by: Option<&str>,
+        client_id: Option<&str>,
+        owner: Option<&str>,
+        heard: Option<HeardRecord>,
+        octo_play: Option<&str>,
+        octo_beats: bool,
+    ) {
         let song = client_id.unwrap_or(external_id).to_string();
-        self.listening.started(player, &song);
+        if !octo_beats {
+            self.listening.started(player, &song);
+        }
         let settings = self.settings.current().subsonic.clone();
         let lossless = self.extras.frozen_lossless.unwrap_or(false);
         let wait = settings
@@ -1660,6 +1700,13 @@ impl HeartAcquisitionCoordinator {
             self.queue_play_heard(provider, external_id, requested_by, client_id, owner, heard);
             return;
         };
+        if self
+            .family
+            .get()
+            .is_some_and(|family| family.gate.play_target(owner).is_none())
+        {
+            return;
+        }
         let wait = self.listening_wait(external_id, wait);
         self.queue_play_as(
             provider,
@@ -1671,7 +1718,14 @@ impl HeartAcquisitionCoordinator {
             heard.clone(),
             PlayParts::LidarrOnly,
         );
-        let Some(ticket) = self.listening.hold(player, &song, wait) else {
+        if self.play_source().is_none() {
+            return;
+        }
+        let who = owner.unwrap_or("");
+        let Some(ticket) = self
+            .listening
+            .hold_play(player, who, &song, octo_play, heard, wait, octo_beats)
+        else {
             return;
         };
         info!(
@@ -1682,9 +1736,9 @@ impl HeartAcquisitionCoordinator {
         let (provider, external_id, requested_by) = owned3(provider, external_id, requested_by);
         let (client_id, owner) = (client_id.map(str::to_string), owner.map(str::to_string));
         tokio::spawn(async move {
-            if !ticket.listened().await {
+            let Some(heard) = ticket.listened_heard().await else {
                 return;
-            }
+            };
             info!("Download on play: {provider}:{external_id} was listened to; its download starts");
             coordinator.queue_play_as(
                 &provider,
@@ -1764,14 +1818,6 @@ impl HeartAcquisitionCoordinator {
             },
             None => AcquisitionTarget::Shared,
         };
-        // With AcoustID off only the heard audio can prove a play's download, so a play with
-        // none (nothing playable, or a song coming up next) fetches nothing from any source.
-        if heard.is_none() && !self.acoust_id_is_on() {
-            debug!(
-                "AcoustID is off and {provider}:{external_id} has no heard audio; the play fetches nothing"
-            );
-            return;
-        }
         // WaitForLosslessOnPlay acquires the track itself, from its own source. A song coming up
         // is never downloaded early while a play must be listened to first.
         let download = parts != PlayParts::LidarrOnly
@@ -1780,7 +1826,8 @@ impl HeartAcquisitionCoordinator {
             } else {
                 settings.download_on_play && !self.extras.frozen_lossless.unwrap_or(false)
             };
-        let source = self.play_source().filter(|_| download);
+        let play = self.play_source().filter(|_| download);
+        let source = play.map(|(source, _)| source);
         // Lidarr adds whole albums to the shared library, never to a member's own, once per song.
         let lidarr_key = format!("{provider}:{external_id}");
         let lidarr = parts != PlayParts::DownloadOnly
@@ -1798,7 +1845,10 @@ impl HeartAcquisitionCoordinator {
             .soulseek
             .as_ref()
             .is_some_and(|link| link.hold_limit() > TimeDelta::zero());
-        let waits = source.is_some_and(|source| source != DownloadSource::YouTube) && holds;
+        // A play that asks Mornye alone never waits for Soulseek.
+        let waits = play.is_some_and(|(source, member)| {
+            source != DownloadSource::YouTube && member != Some(LosslessMember::Mornye)
+        }) && holds;
         if self.extras.gates.is_none() && !waits {
             if let Some(source) = source {
                 self.queue_play_download(
@@ -2108,6 +2158,11 @@ impl HeartAcquisitionCoordinator {
         gates: Vec<HeartGate>,
         held: Option<HeldWhileRunning>,
     ) {
+        // The lossless sources the play asks, as the walk's first steps give them now.
+        let member = self
+            .play_source()
+            .filter(|(asked, _)| *asked == source)
+            .and_then(|(_, member)| member);
         let on_queued = || {
             // A held song's row keeps the line it waits with: a play never takes it over.
             if self
@@ -2139,6 +2194,8 @@ impl HeartAcquisitionCoordinator {
                     AcquisitionState::Queued,
                     Some(if source == DownloadSource::YouTube {
                         "YouTube"
+                    } else if member == Some(LosslessMember::Mornye) {
+                        "Mornye"
                     } else {
                         "Soulseek"
                     }),
@@ -2155,6 +2212,7 @@ impl HeartAcquisitionCoordinator {
             requested_by,
             Some(&on_queued),
             gates,
+            member,
         ) else {
             return;
         };
@@ -3905,6 +3963,8 @@ impl HeartAcquisitionCoordinator {
         F: FnOnce(Unlocked) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
+        #[cfg(test)]
+        crate::services::outside_music::counted::admit();
         let coordinator = Arc::clone(self);
         let taken: ChainClaims = Arc::new(Mutex::new(
             claims
@@ -4270,6 +4330,10 @@ impl HeartAcquisitionCoordinator {
                 self.run_ended.send_modify(|n| *n = n.wrapping_add(1));
             }
             self.deezer_turn_ended(key);
+            self.shim_run_ended(key);
+            if let Some(heard) = &self.extras.heard {
+                heard.imitation_run_ended(key);
+            }
             self.gave_up.lock().remove(key);
             return false;
         }
@@ -4495,7 +4559,8 @@ impl HeartAcquisitionCoordinator {
     }
 
     /// The holds a heart's proof may check again: every hold a person waits on ("not yet
-    /// proven" hearts and held album tracks), each with since when it waits.
+    /// proven" hearts and held album tracks) that is not currently waiting on `ImitationWake` and
+    /// has not exhausted its automatic verification retries, each with since when it waits.
     pub fn rechecked_holds(&self) -> Vec<(String, DateTime<Utc>)> {
         self.extras
             .holds
@@ -4504,7 +4569,7 @@ impl HeartAcquisitionCoordinator {
                 holds
                     .snapshot()
                     .into_iter()
-                    .filter(waits_for_a_person)
+                    .filter(auto_recheckable_hold)
                     .map(|record| (record.key(), record.held_since_utc))
                     .collect()
             })
@@ -4519,6 +4584,52 @@ impl HeartAcquisitionCoordinator {
         {
             kept.checked_hold(&record.key());
         }
+    }
+
+    /// Every hold that waited on AcoustID, oldest first: the holds whose reason is `AcoustId` or
+    /// `AcoustIdOff` of any kind, and the "not yet proven" holds a person waits on (a heart or a
+    /// hearted album's track, which keyless no longer needs a key to prove). With the clip as the
+    /// proof, each of these is built and judged again.
+    pub(crate) fn holds_waiting_for_acoust_id(&self) -> Vec<(String, DateTime<Utc>)> {
+        let mut found: Vec<(String, DateTime<Utc>)> = self
+            .extras
+            .holds
+            .as_ref()
+            .map(|holds| {
+                holds
+                    .snapshot()
+                    .into_iter()
+                    .filter(|record| {
+                        matches!(
+                            record.waiting_for,
+                            Some(WaitingFor::AcoustId | WaitingFor::AcoustIdOff)
+                        ) || waits_for_a_person(record)
+                    })
+                    .map(|record| (record.key(), record.held_since_utc))
+                    .collect()
+            })
+            .unwrap_or_default();
+        found.sort_by_key(|(_, since)| *since);
+        found
+    }
+
+    /// AcoustID is no longer usable (switched off, or its key dropped): every hold that waited on
+    /// it is checked again by the catalog's clip, one at a time through one chain, oldest first,
+    /// each at the lane's lowest place (the way Octo's start checks them). The same call serves
+    /// Octo's start when no key is usable. Returns at once; the chain runs on its own task.
+    pub fn recheck_after_acoust_id_off(self: &Arc<Self>) {
+        let keys: Vec<String> = self
+            .holds_waiting_for_acoust_id()
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        let coordinator = Arc::clone(self);
+        self.spawn_chain(Vec::new(), Vec::new(), async move {
+            coordinator.recheck_at_start(keys).await;
+        });
     }
 
     /// Runs again now every held acquisition that waits for `waiting_for`: AcoustID turning off
@@ -4838,7 +4949,9 @@ impl HeartAcquisitionCoordinator {
                     | WaitingFor::Shim
                     | WaitingFor::SoundUnread,
                 ) => true,
-                Some(WaitingFor::AcoustIdOff) => self.acoust_id_is_on(),
+                // A new play wakes an `AcoustIdOff` hold in every case: keyed its heard audio is
+                // read again by AcoustID, keyless by the catalog's clip.
+                Some(WaitingFor::AcoustIdOff) => true,
                 _ => false,
             };
             // Octo's own imitation of a play gives way to a real play in every wait.
@@ -4878,6 +4991,7 @@ impl HeartAcquisitionCoordinator {
                     holder.imitation_busy = false;
                     holder.imitation_video = None;
                     holder.shim_video = None;
+                    holder.unproven_tries = 0;
                 }
             });
             if let (Some(updated), Some(heard)) = (&updated, &self.extras.heard) {
@@ -6254,10 +6368,13 @@ impl HeartAcquisitionCoordinator {
         let Some(waiting) = record.waiting_for else {
             return;
         };
-        let line = record
-            .line
-            .clone()
-            .unwrap_or_else(|| waiting_line(waiting).to_string());
+        let line = record.line.clone().unwrap_or_else(|| {
+            if waiting == WaitingFor::AcoustIdOff && !self.acoust_id_is_on() {
+                KEYLESS_ACOUST_ID_OFF_LINE.to_string()
+            } else {
+                waiting_line(waiting).to_string()
+            }
+        });
         self.hold_row_saying(record, &line);
     }
 
@@ -6323,6 +6440,19 @@ impl HeartAcquisitionCoordinator {
             None,
         )
         .await
+    }
+
+    /// Whether a hold on record for this song carries held files: a park that filed them is woken
+    /// by its wait's answer, so the import is not put back on the trickle as well.
+    fn holds_files_of(&self, provider: &str, external_id: &str) -> bool {
+        self.extras.holds.as_ref().is_some_and(|holds| {
+            holds.snapshot().iter().any(|record| {
+                record.kind == HeldKind::Track
+                    && record.provider == provider
+                    && record.external_id == external_id
+                    && !record.held_files.is_empty()
+            })
+        })
     }
 
     /// [`Self::acquire_track`] into one library, run for `origin`. When `reentry` is `Some`, the
@@ -6412,6 +6542,7 @@ impl HeartAcquisitionCoordinator {
         if origin == AcquisitionOrigin::Import
             && let TrackOutcome::Held(waiting) = outcome
             && trickle_waits(waiting)
+            && !self.holds_files_of(provider, external_id)
         {
             return Err(TrickleCheckLater {
                 detail: match waiting {
@@ -6865,7 +6996,9 @@ impl HeartAcquisitionCoordinator {
                 })
                 .flatten();
             let HolderGate { start, mut imitated } = match &album {
-                Some((_, gate, track)) if holder.heard.is_none() => HolderGate {
+                // Keyed, a track nothing was heard of is judged by its own recording as today;
+                // keyless, it is built like any other track so it carries its clip.
+                Some((_, gate, track)) if holder.heard.is_none() && self.acoust_id_is_on() => HolderGate {
                     start: GateStart::Ready(gate.gate_for(track)),
                     imitated: Imitated::of(&holder),
                 },
@@ -7075,7 +7208,13 @@ impl HeartAcquisitionCoordinator {
         if folder_wait && let Some(holds) = self.extras.holds.as_ref() {
             holds.park_folder_wait(&track_base_key(provider, external_id));
         }
-        if !files_hold(origin, waiting_for) {
+        // A park that carries held files is filed whatever its origin or wait, so the files are
+        // never orphaned and the answer that wakes the wait judges them again. A play never holds,
+        // and a folder wait already parked existing holds above.
+        let keeps_files = !folder_wait
+            && origin != AcquisitionOrigin::Play
+            && held.is_some_and(|held| !held.files.is_empty());
+        if !keeps_files && !files_hold(origin, waiting_for) {
             return;
         }
         let Some(holds) = self.extras.holds.as_ref() else {
@@ -7596,6 +7735,7 @@ impl HeartAcquisitionCoordinator {
                 requested_by,
                 step_reentry,
                 heart_run.take(),
+                None,
             );
             heart_run = attached;
             let song_queue_key = super::acquisition_key(provider, external_id, false);
@@ -7680,6 +7820,7 @@ impl HeartAcquisitionCoordinator {
                 *step != HeartDownloadSource::Lidarr || (lidarr && *target == AcquisitionTarget::Shared)
             })
             .collect();
+        let members = self.lossless_members(&steps);
         // A file one of these gates could not tell apart from another version was passed over.
         let mut undecided = false;
         let mut lidarr_checked = !lidarr;
@@ -7872,6 +8013,7 @@ impl HeartAcquisitionCoordinator {
                     requested_by,
                     step_reentry,
                     heart_run.take(),
+                    members[index],
                 );
                 heart_run = attached;
                 let song_queue_key = super::acquisition_key(provider, external_id, false);
@@ -8084,6 +8226,7 @@ impl HeartAcquisitionCoordinator {
         requested_by: Option<&str>,
         reentry: Option<Reentry>,
         heart_run: Option<HeartRun>,
+        lossless_member: Option<LosslessMember>,
     ) -> (Completion, Option<HeartRun>) {
         if let Some(Reentry { kept }) = reentry {
             let request = AcquisitionRequest::new(
@@ -8096,7 +8239,8 @@ impl HeartAcquisitionCoordinator {
                 notify_on_failure,
                 None,
             )
-            .with_origin(origin);
+            .with_origin(origin)
+            .with_lossless_member(lossless_member);
             request.set_arrival_number(kept);
             let request = Arc::new(request);
             request.add_requester(requested_by);
@@ -8123,7 +8267,9 @@ impl HeartAcquisitionCoordinator {
             let completion = self.direct_queue.enqueue_reentered_request(request, kept);
             return (completion, leftover_run);
         }
-        let completion = self.direct_queue.enqueue_holding(
+        let completion = self.direct_queue.enqueue_with_member(
+            None,
+            false,
             Some(origin),
             gates,
             held,
@@ -8139,6 +8285,8 @@ impl HeartAcquisitionCoordinator {
             requested_by,
             false,
             None,
+            None,
+            lossless_member,
         );
         let leftover_run = match (requested_by.map(str::trim).filter(|u| !u.is_empty()), heart_run) {
             (Some(user), Some(run)) => {
@@ -8204,8 +8352,14 @@ impl HeartAcquisitionCoordinator {
                 HeardReading::NotHeard if holder.imitation_busy => {
                     self.busy_line(provider, external_id, &mut holder)
                 }
-                HeardReading::NotHeard => NEVER_PLAYED,
-                HeardReading::AnotherSong => ANOTHER_SONG_PLAYED,
+                HeardReading::NotHeard => {
+                    holder.unproven_tries = holder.unproven_tries.saturating_add(1);
+                    NEVER_PLAYED
+                }
+                HeardReading::AnotherSong => {
+                    holder.unproven_tries = holder.unproven_tries.saturating_add(1);
+                    ANOTHER_SONG_PLAYED
+                }
                 _ => {
                     if gate.heard.is_some() {
                         keeping.push(gate.clone());
@@ -8281,6 +8435,8 @@ impl HeartAcquisitionCoordinator {
                 // Lidarr searches only for an artist with no music in it.
                 HeartDownloadSource::Lidarr => !self.lidarr.left_alone(provider, external_id),
                 HeartDownloadSource::YouTube => false,
+                // Mornye looks for the song itself, as Soulseek does.
+                HeartDownloadSource::Mornye => true,
             }) {
                 words(KEPT_AS_HEARD, KEPT_AS_HEARD_BY_OCTO)
             } else {
@@ -8602,6 +8758,7 @@ impl HeartAcquisitionCoordinator {
         // Every wait before the album's sources is over: the turns this run held hand on now.
         self.gates_up(&album_base_key(provider, album_external_id), true);
         let steps = self.enabled_steps(true);
+        let members = self.lossless_members(&steps);
         for (index, &step) in steps.iter().enumerate() {
             if run.stopped() {
                 return Ok(());
@@ -8675,13 +8832,14 @@ impl HeartAcquisitionCoordinator {
                     return Ok(());
                 }
                 let mut failure = None;
-                let walk = self.direct_downloads.download_album_with_source(
+                let walk = self.direct_downloads.download_album_with_member(
                     provider,
                     album_external_id,
                     to_direct_source(step),
                     !is_last,
                     run.stop(),
                     requested_by.map(|r| vec![r.to_string()]),
+                    members[index],
                 );
                 // The songs the person's own sign-in found stay out of the walk (`PERSON_OWNED`).
                 let walked = match &person_owned {
@@ -8734,14 +8892,12 @@ impl HeartAcquisitionCoordinator {
         Ok(())
     }
 
-    fn enabled_steps(&self, album_heart: bool) -> Vec<HeartDownloadSource> {
-        // SpotiFLAC rides on the Soulseek step, so with SpotiFLAC on the step stays.
-        let soulseek_off = self.extras.soulseek.as_ref().is_some_and(|link| link.is_off())
-            && !self.settings.current().spotiflac.is_on();
+    pub(crate) fn enabled_steps(&self, album_heart: bool) -> Vec<HeartDownloadSource> {
+        // Mornye has a step of its own, so Soulseek's step goes while its link is off.
+        let soulseek_off = self.extras.soulseek.as_ref().is_some_and(|link| link.is_off());
         self.settings
             .current()
-            .subsonic
-            .effective_heart_download_sources()
+            .heart_steps_in_use()
             .into_iter()
             .filter(|step| {
                 if album_heart {
@@ -8755,20 +8911,54 @@ impl HeartAcquisitionCoordinator {
             .collect()
     }
 
-    fn play_source(&self) -> Option<DownloadSource> {
+    /// The source a play's download asks, and which lossless sources it asks: Soulseek and Mornye
+    /// together, in the placement's order, while both have a song step; else the one that has.
+    fn play_source(&self) -> Option<(DownloadSource, Option<LosslessMember>)> {
         let sources: Vec<HeartDownloadSource> = self
             .enabled_steps(false)
             .into_iter()
             .filter(|s| *s != HeartDownloadSource::Lidarr)
             .collect();
         let first = *sources.first()?;
-        Some(if first == HeartDownloadSource::YouTube {
-            DownloadSource::YouTube
-        } else if sources.contains(&HeartDownloadSource::YouTube) {
+        if first == HeartDownloadSource::YouTube {
+            return Some((DownloadSource::YouTube, None));
+        }
+        let source = if sources.contains(&HeartDownloadSource::YouTube) {
             DownloadSource::SoulseekThenYouTube
         } else {
             DownloadSource::Soulseek
-        })
+        };
+        let member = match (
+            sources.contains(&HeartDownloadSource::Soulseek),
+            sources.contains(&HeartDownloadSource::Mornye),
+        ) {
+            (true, true) => None,
+            (false, true) => Some(LosslessMember::Mornye),
+            _ => Some(LosslessMember::Soulseek),
+        };
+        Some((source, member))
+    }
+
+    /// What each step asks of the lossless sources: the Soulseek step Soulseek, the Mornye step
+    /// Mornye. While Mornye's step comes after Soulseek's with Asian scripts first, the Soulseek
+    /// step asks Mornye first for a song written in one of those scripts, and the Mornye step
+    /// leaves such a song alone.
+    fn lossless_members(&self, steps: &[HeartDownloadSource]) -> Vec<Option<LosslessMember>> {
+        let at = |source: HeartDownloadSource| steps.iter().position(|step| *step == source);
+        let asian_first = matches!(
+            (at(HeartDownloadSource::Soulseek), at(HeartDownloadSource::Mornye)),
+            (Some(soulseek), Some(mornye)) if soulseek < mornye
+        ) && self.settings.current().asian_scripts_first_effective();
+        steps
+            .iter()
+            .map(|step| match step {
+                HeartDownloadSource::Soulseek if asian_first => Some(LosslessMember::SoulseekAsianFirst),
+                HeartDownloadSource::Soulseek => Some(LosslessMember::Soulseek),
+                HeartDownloadSource::Mornye if asian_first => Some(LosslessMember::MornyeNotAsian),
+                HeartDownloadSource::Mornye => Some(LosslessMember::Mornye),
+                HeartDownloadSource::YouTube | HeartDownloadSource::Lidarr => None,
+            })
+            .collect()
     }
 
     /// A heart on a song already in the library is a favorite, not a download. Asked first, so
@@ -8968,7 +9158,7 @@ impl HeartAcquisitionCoordinator {
     /// When a Soulseek step stops waiting for slskd, or `None` when it never waits: another
     /// source, no link, the wait switched off, or Lidarr later in the chain. The wait exists so
     /// an outage does not turn a lossless heart into a YouTube MP3; Lidarr can bring a lossless
-    /// copy now, and so can SpotiFLAC when it is on.
+    /// copy now, and so can a Mornye step of the same walk.
     fn soulseek_deadline(
         &self,
         steps: &[HeartDownloadSource],
@@ -8979,7 +9169,7 @@ impl HeartAcquisitionCoordinator {
         (steps[index] == HeartDownloadSource::Soulseek
             && link.hold_limit() > TimeDelta::zero()
             && !steps[index + 1..].contains(&HeartDownloadSource::Lidarr)
-            && !self.settings.current().spotiflac.is_on())
+            && !steps.contains(&HeartDownloadSource::Mornye))
         .then(|| held_since_utc.unwrap_or_else(|| link.utc_now()) + link.hold_limit())
     }
 
@@ -9184,6 +9374,24 @@ pub(crate) fn waits_for_a_person(record: &HeldAcquisition) -> bool {
         )
 }
 
+/// Whether a hold is still eligible for automatic proof/startup rechecks: excludes busy-imitation
+/// holds (owned by `ImitationWake`) and unproven song holds that have hit `MAX_UNPROVEN_TRIES`.
+pub(crate) fn auto_recheckable_hold(record: &HeldAcquisition) -> bool {
+    if !waits_for_a_person(record) || crate::services::fingerprint::imitation_play::is_busy_hold(record) {
+        return false;
+    }
+    if record.album_track.is_none()
+        && !record.holders.is_empty()
+        && record
+            .holders
+            .iter()
+            .all(|holder| holder.unproven_tries >= MAX_UNPROVEN_TRIES)
+    {
+        return false;
+    }
+    true
+}
+
 /// Whether a played song is a held album track by its names: the same artist, the same core title
 /// and a length within max(7 s, 4%) of the track's. Without both lengths, never.
 fn plays_as(track: &HeldAlbumTrack, artist: Option<&str>, title: Option<&str>, length: Option<i32>) -> bool {
@@ -9220,6 +9428,7 @@ fn source_name(source: HeartDownloadSource) -> &'static str {
     match source {
         HeartDownloadSource::Lidarr => "Lidarr",
         HeartDownloadSource::YouTube => "YouTube",
+        HeartDownloadSource::Mornye => "Mornye",
         _ => "Soulseek",
     }
 }

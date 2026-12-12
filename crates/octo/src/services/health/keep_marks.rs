@@ -42,20 +42,22 @@ use crate::services::gate::library_read::{
 };
 use crate::services::gate::tag_commit::GatedTagCommitter;
 use crate::services::gate::{
-    EntryKind, Exit, GateCancel, GateParts, GatedFsError, LoopOutcome, Made, PassSet, RootFileError,
-    TargetSet, gated_fs,
+    EntryKind, Exit, GateCancel, GateParts, GatedFsError, LocksRef, LoopOutcome, Made, PassSet,
+    RootFileError, Target, TargetSet, gated_fs,
 };
 use crate::services::library::edit_written::EditWritten;
 use crate::services::library::kept_notes::{
     FileStamp, KeptAside, KeptCarry, KeptMove, NoteMarks, NotePart, NotePlace, NoteRating, NoteReader,
     NoteReaderMarks,
 };
-use crate::services::library::library_action_journal::KEEP_MARKS_MARK;
+use crate::services::library::library_action_journal::{JournalStamp, KEEP_MARKS_MARK};
+use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
 use crate::services::library::library_api::LibraryApi;
 use crate::services::library::library_edit_service::{KeptClaim, KeptUndo};
 use crate::services::library::library_tag_edits::{self as tag_edits, song_tag_fields};
 use crate::services::library::library_write_gate::LibraryWriteGate;
 use crate::services::library::navidrome_playlist_api::{PlaylistKind, SongMarks};
+use crate::services::library::navidrome_song_path_resolver::{get_full_path, is_inside};
 use crate::services::library::stamp_written::{StampTarget, Stamper, time_of_with_pass};
 use crate::services::library::{
     FileState, KeptWalk, LibraryActionEntry, LibraryActionExecutor, LibraryActionJournal,
@@ -922,6 +924,8 @@ pub struct KeepMarks {
     held: Mutex<Option<Arc<HeldPlaylists>>>,
     /// Told of each marked copy a better sound moved into.
     edit_written: OnceLock<Arc<EditWritten>>,
+    /// Detaches pooled Family symlinks before staging/moving sound.
+    pool: OnceLock<Arc<crate::services::family::FamilyPool>>,
     /// The time each moved-in file is given (the system clock unless a test names another).
     stamper: Mutex<Stamper>,
     #[cfg(test)]
@@ -997,6 +1001,7 @@ impl KeepMarks {
             notes: Mutex::new(Vec::new()),
             held: Mutex::new(None),
             edit_written: OnceLock::new(),
+            pool: OnceLock::new(),
             stamper: Mutex::new(Stamper::default()),
             #[cfg(test)]
             seams: KeepSeams::default(),
@@ -1021,6 +1026,85 @@ impl KeepMarks {
     /// Notes every marked copy a better sound moved into in `written`. Once only.
     pub fn use_edit_written(&self, written: Arc<EditWritten>) {
         let _ = self.edit_written.set(written);
+    }
+
+    /// Connects the Family pool so pooled symlinks are detached before `move_sound` stages or
+    /// replaces them. Once only.
+    pub fn use_family_pool(&self, pool: Arc<crate::services::family::FamilyPool>) {
+        let _ = self.pool.set(pool);
+    }
+
+    async fn detach_if_pooled_in_part(
+        &self,
+        locks: LocksRef<'_>,
+        passes: &PassSet,
+        path: &str,
+    ) -> Result<(), Exit> {
+        let Some(pool) = self.pool.get() else {
+            return Ok(());
+        };
+        let pooled = {
+            let child = passes.for_child();
+            let lookup = Arc::clone(pool);
+            let at = path.to_string();
+            gated_fs::run_blocking(move || lookup.pooled_owner_of_with_pass(&child, &at))
+                .await
+                .map_err(Exit::from)?
+        };
+        if let Some((owner, pool_path)) = pooled {
+            pool.detach_for_edit_in_part(locks, passes, &pool_path, &owner)
+                .await?;
+        }
+        Ok(())
+    }
+
+    fn gate_targets(&self) -> TargetSet {
+        let gate = self.gate_parts().gate;
+        let pooled_root = self
+            .allowed_roots()
+            .iter()
+            .any(|root| gate.root_of(root) == Some(Target::Pool));
+        if pooled_root || self.settings.current().family.enabled {
+            TargetSet::both()
+        } else {
+            TargetSet::music_root()
+        }
+    }
+
+    fn members_root_now(&self, music: &str) -> Option<String> {
+        let members = match self.pool.get() {
+            Some(pool) => pool.members_root(),
+            None if self.settings.current().family.enabled => {
+                crate::services::family::members_place::resolve_in(&self.settings.current(), music)
+            }
+            None => return None,
+        };
+        (!members.trim().is_empty()).then_some(members)
+    }
+
+    /// The allowed root (`music_root` or external `members_root`) that strictly contains `path`.
+    fn root_for(&self, path: &str) -> Option<String> {
+        let full = get_full_path(path);
+        let music = self.resolver.music_root();
+        if is_inside(&full, &music) {
+            return Some(music);
+        }
+        self.members_root_now(&music)
+            .filter(|members| is_inside(&full, members))
+    }
+
+    /// Every distinct root allowed to hold songs: the music root, plus the Family members root
+    /// when personal libraries exist and live outside the music root.
+    fn allowed_roots(&self) -> Vec<String> {
+        let music = self.resolver.music_root();
+        let mut roots = vec![music.clone()];
+        if let Some(members) = self.members_root_now(&music)
+            && !is_inside(&get_full_path(&members), &music)
+            && get_full_path(&members) != get_full_path(&music)
+        {
+            roots.push(members);
+        }
+        roots
     }
 
     /// Swaps playlist entries under the held playlists' locks from now on.
@@ -1309,8 +1393,9 @@ impl KeepMarks {
         into: &str,
         from_marks: &[ReaderMarks],
         trash_path: Option<&str>,
+        policy: &LibraryActionPolicy,
     ) {
-        if self.settings.current().library_actions.dry_run {
+        if policy.rehearse() {
             return;
         }
         let plan = self.plan_carry(from_marks, from, into).await;
@@ -1401,6 +1486,7 @@ impl KeepMarks {
         file: &ResolvedSongFile,
         user: &str,
         copy: bool,
+        stamp: JournalStamp,
     ) -> LibraryActionEntry {
         LibraryActionEntry {
             key: key.to_string(),
@@ -1415,7 +1501,8 @@ impl KeepMarks {
             resolution: Some(file.source),
             state: StoredActionState::Pending,
             detail: None,
-            dry_run: false,
+            dry_run: stamp.rehearsed,
+            via: stamp.via,
             at_utc: Utc::now(),
             history_kept: None,
             revealed_path: None,
@@ -1436,16 +1523,12 @@ impl KeepMarks {
         audio_id: &str,
         user: &str,
         tags: &IndexMap<String, String>,
+        policy: &LibraryActionPolicy,
     ) -> FixAnswer {
-        let settings = self.settings.current().library_actions.clone();
-        if !settings.enabled {
+        if !policy.on() {
             return FixAnswer::new("skipped", Some("Library actions are off."));
         }
-        let removing = settings
-            .effective_actions()
-            .into_iter()
-            .any(|entry| entry.action == LibraryAction::Delete && entry.enabled);
-        if !removing {
+        if !policy.action_on(LibraryAction::Delete) {
             return FixAnswer::new(
                 "skipped",
                 Some("Removing songs is off: turn on the Delete action under Library actions."),
@@ -1473,7 +1556,7 @@ impl KeepMarks {
         if !same_extension(&target.absolute_path, &audio.absolute_path) {
             return FixAnswer::new("failed", Some(FORMAT_DIFFERS));
         }
-        if settings.dry_run {
+        if policy.rehearse() {
             let Some(_claim) = self
                 .executor
                 .claim_songs(&[&target.absolute_path, &audio.absolute_path])
@@ -1483,11 +1566,20 @@ impl KeepMarks {
             return FixAnswer::new(
                 "rehearsed",
                 Some(&format!(
-                    "Dry run: would move the sound of {} into {}",
+                    "Rehearsal: would move the sound of {} into {}",
                     audio.absolute_path, target.absolute_path
                 )),
             );
         }
+        let Some(root) = self
+            .root_for(&target.absolute_path)
+            .filter(|r| self.root_for(&audio.absolute_path).as_deref() == Some(r.as_str()))
+        else {
+            return FixAnswer::new(
+                "failed",
+                Some("Both copies must be inside the same library folder."),
+            );
+        };
         let changes: IndexMap<String, Option<String>> = tags
             .iter()
             .filter_map(|(key, value)| {
@@ -1497,6 +1589,7 @@ impl KeepMarks {
 
         let gate = self.gate_parts().gate;
         let gate_inner = Arc::clone(&gate);
+        let targets = self.gate_targets();
         let mut state = (
             self,
             target_id,
@@ -1506,19 +1599,31 @@ impl KeepMarks {
             audio,
             audio_marks,
             changes,
+            root,
+            JournalStamp::happened(policy),
         );
         let outcome = gate
             .run_root(|mut unlocked| async move {
                 self.library.await_loaded(&mut unlocked).await;
                 gate_inner.outer_loop(
                     &mut unlocked,
-                    TargetSet::music_root(),
+                    targets,
                     &GateCancel::none(),
                     &mut state,
                     |locks, passes, state| {
                         Box::pin(async move {
-                            let (this, target_id, audio_id, user, target, audio, audio_marks, changes) =
-                                state;
+                            let (
+                                this,
+                                target_id,
+                                audio_id,
+                                user,
+                                target,
+                                audio,
+                                audio_marks,
+                                changes,
+                                root,
+                                run_stamp,
+                            ) = state;
                             let Some(_claim) = this
                                 .executor
                                 .claim_songs(&[&target.absolute_path, &audio.absolute_path])
@@ -1528,6 +1633,11 @@ impl KeepMarks {
                                     Some(LibraryActionExecutor::BUSY_TEXT),
                                 ));
                             };
+                            // Strict lock order: claim_songs -> pool.detach_for_edit -> write_share -> spawn_blocking.
+                            this.detach_if_pooled_in_part(locks, passes, &target.absolute_path)
+                                .await?;
+                            this.detach_if_pooled_in_part(locks, passes, &audio.absolute_path)
+                                .await?;
                             let _share = if this.write_gate.is_some() {
                                 Some(locks.write_share_owned().await)
                             } else {
@@ -1567,7 +1677,7 @@ impl KeepMarks {
                                 }
                             };
 
-                            let root = this.resolver.music_root();
+                            let root = root.clone();
                             let stamp = format!("{KEEP_MARKS_MARK}{}", dotnet_ticks(Utc::now()));
                             let target_key = LibraryActionJournal::make_key(
                                 LibraryAction::BetterQuality,
@@ -1580,6 +1690,7 @@ impl KeepMarks {
                                 target,
                                 user,
                                 false,
+                                *run_stamp,
                             ));
                             let failed = |why: &str| {
                                 let _ = gated_fs::undo_create(&staged_receipt);
@@ -1760,6 +1871,7 @@ impl KeepMarks {
                                 audio,
                                 user,
                                 true,
+                                *run_stamp,
                             ));
                             this.journal.flush();
                             let mut record = KeptMove {
@@ -1954,12 +2066,12 @@ impl KeepMarks {
         store_file::blocking(|| self.quarantine.file_state(path))
     }
 
-    /// One walk of the music folder's trash for every keep-marks note and restored note, off the
+    /// One walk of every library root's trash for keep-marks notes and restored notes, off the
     /// async threads.
     async fn walk_notes(&self) -> KeptWalk {
         let quarantine = Arc::clone(&self.quarantine);
-        let root = self.resolver.music_root();
-        tokio::task::spawn_blocking(move || quarantine.walk_kept(&root))
+        let roots = self.allowed_roots();
+        tokio::task::spawn_blocking(move || quarantine.walk_kept_roots(&roots))
             .await
             .unwrap_or_default()
     }
@@ -2084,14 +2196,19 @@ impl KeepMarks {
     /// the best-sounding copy's out of the trash, and what the run's end carried over taken off
     /// again. Only while the moved-in file has not changed since. Works after a restart: the move
     /// is read from its notes in the trash.
-    pub async fn move_back(self: &Arc<Self>, target_id: &str, user: &str) -> FixAnswer {
+    pub async fn move_back(
+        self: &Arc<Self>,
+        target_id: &str,
+        user: &str,
+        policy: &LibraryActionPolicy,
+    ) -> FixAnswer {
         let Some(key) = self.record_for(target_id).await else {
             return FixAnswer::new("skipped", Some(NO_MOVE));
         };
         let Some(_claim) = self.try_claim(&key) else {
             return FixAnswer::new("skipped", Some(LibraryActionExecutor::BUSY_TEXT));
         };
-        if self.settings.current().library_actions.dry_run {
+        if policy.rehearse() {
             let paths = self.read(&key).ok().flatten().and_then(|note| {
                 note.kept_move
                     .map(|record| (record.target_path, note.original_path))
@@ -2099,7 +2216,7 @@ impl KeepMarks {
             let (target, audio) = paths.unwrap_or_default();
             return FixAnswer::new(
                 "rehearsed",
-                Some(&format!("Dry run: would put back {target} and {audio}")),
+                Some(&format!("Rehearsal: would put back {target} and {audio}")),
             );
         }
         match self.put_back_held(&key, &format!("Put back by {user}.")).await {
@@ -2131,19 +2248,19 @@ impl KeepMarks {
         let me = Arc::clone(self);
         let key_owned = key.to_string();
         let detail_owned = detail.to_string();
+        let targets = self.gate_targets();
         let mut state = (me, key_owned, detail_owned);
         let outcome = gate
             .run_root(|mut unlocked| async move {
                 self.library.await_loaded(&mut unlocked).await;
                 gate_inner.outer_loop(
                     &mut unlocked,
-                    TargetSet::music_root(),
+                    targets,
                     &GateCancel::none(),
                     &mut state,
                     |locks, passes, state| {
                         Box::pin(async move {
                             let (this, key, detail) = state;
-                            let root = this.resolver.music_root();
                             let note_read = {
                                 let child = passes.for_child();
                                 let quarantine = Arc::clone(&this.quarantine);
@@ -2191,6 +2308,11 @@ impl KeepMarks {
                             };
                             let Some(record) = note.kept_move.clone() else {
                                 return Ok(Err(NO_MOVE.to_string()));
+                            };
+                            let Some(root) = this.root_for(&note.original_path) else {
+                                return Ok(Err(
+                                    "The file's original folder is outside the library.".to_string()
+                                ));
                             };
                             if let Err(why) = this.paths_ok(key, &note, &root) {
                                 return Ok(Err(why));
@@ -2469,19 +2591,19 @@ impl KeepMarks {
         };
         let gate = self.gate_parts().gate;
         let gate_inner = Arc::clone(&gate);
+        let targets = self.gate_targets();
         let mut state = (self, aside_trash, routed);
         let outcome = gate
             .run_root(|mut unlocked| async move {
                 self.library.await_loaded(&mut unlocked).await;
                 gate_inner.outer_loop(
                     &mut unlocked,
-                    TargetSet::music_root(),
+                    targets,
                     &GateCancel::none(),
                     &mut state,
                     |locks, passes, state| {
                         Box::pin(async move {
                             let (this, aside_trash, routed) = *state;
-                            let root = this.resolver.music_root();
                             let read_note = |passes: &PassSet| {
                                 let child = passes.for_child();
                                 let quarantine = Arc::clone(&this.quarantine);
@@ -2536,6 +2658,11 @@ impl KeepMarks {
                             let (note, aside) = match read_note(passes).await? {
                                 Ok(found) => found,
                                 Err(left) => return Ok(left),
+                            };
+                            let Some(root) = this.root_for(&note.original_path) else {
+                                return Ok(Undone::Left(
+                                    "The file's original folder is outside the library.".to_string(),
+                                ));
                             };
                             if let Err(why) = this.paths_ok(aside_trash, &note, &root) {
                                 return Ok(Undone::Left(why));
@@ -2705,22 +2832,25 @@ impl KeepMarks {
     pub async fn sweep_staging(&self) -> usize {
         let gate = self.gate_parts().gate;
         let gate_inner = Arc::clone(&gate);
-        let root = PathBuf::from(self.resolver.music_root());
-        let mut state = root;
+        let roots: Vec<PathBuf> = self.allowed_roots().into_iter().map(PathBuf::from).collect();
+        let targets = self.gate_targets();
+        let mut state = roots;
         let outcome = gate
             .run_root(|mut unlocked| async move {
                 gate_inner
                     .outer_loop(
                         &mut unlocked,
-                        TargetSet::music_root(),
+                        targets,
                         &GateCancel::none(),
                         &mut state,
-                        |_locks, passes, root| {
-                            let root = root.clone();
+                        |_locks, passes, roots| {
+                            let roots = roots.clone();
                             let child_passes = passes.for_child();
                             Box::pin(async move {
                                 let removed = tokio::task::spawn_blocking(move || {
-                                    sweep_staging_with_pass(&child_passes, &root)
+                                    roots.iter().try_fold(0usize, |sum, root| {
+                                        sweep_staging_with_pass(&child_passes, root).map(|n| sum + n)
+                                    })
                                 })
                                 .await
                                 .unwrap_or(Ok(0))
@@ -2779,7 +2909,6 @@ impl KeepMarks {
         let Some(_claim) = self.try_claim(&key) else {
             return (String::new(), Finished::Skipped);
         };
-        let root = self.resolver.music_root();
         let Ok(Some(note)) = self.read(&key) else {
             return (String::new(), Finished::Skipped);
         };
@@ -2790,13 +2919,23 @@ impl KeepMarks {
         if record.finished || (others_only && record.owner == self.owner) {
             return (target, Finished::Skipped);
         }
+        let Some(root) = self.root_for(&note.original_path) else {
+            return (target, Finished::Skipped);
+        };
         if self.paths_ok(&key, &note, &root).is_err() {
             return (target, Finished::Skipped);
         }
+        let policy = LibraryActionPolicy::for_run(
+            &RunCaller::Unattended {
+                as_user: Some(record.user.clone()),
+            },
+            &self.settings.current().library_actions,
+        );
         let request = LibraryActionRequest::new(
             LibraryAction::BetterQuality,
             record.target_id.clone(),
             record.user.clone(),
+            policy,
         );
         let answer = self
             .executor
@@ -3062,6 +3201,7 @@ impl KeepMarks {
         let gate = self.gate_parts().gate;
         let gate_inner = Arc::clone(&gate);
         let cancel = GateCancel::none().with_run(stop.clone());
+        let targets = self.gate_targets();
         let walk = gate
             .run_root(|mut unlocked| async move {
                 // Wait for startup adoption to finish claiming pending journal rows before walking.
@@ -3080,16 +3220,16 @@ impl KeepMarks {
                     let outcome = gate_inner
                         .outer_loop(
                             &mut unlocked,
-                            TargetSet::music_root(),
+                            targets,
                             &cancel,
                             &mut state,
                             |_locks, _passes, state| {
                                 let me = Arc::clone(&state.0);
                                 let began = state.1;
                                 Box::pin(async move {
-                                    let root = me.resolver.music_root();
+                                    let roots = me.allowed_roots();
                                     let walk =
-                                        tokio::task::spawn_blocking(move || me.start_disk(&root, began))
+                                        tokio::task::spawn_blocking(move || me.start_disk(&roots, began))
                                             .await
                                             .map_err(|e| {
                                                 Exit::Judge(anyhow::anyhow!("start disk failed: {e}"))
@@ -3103,7 +3243,7 @@ impl KeepMarks {
                         LoopOutcome::Done(walk) => return Some(walk),
                         LoopOutcome::GateClosed(_) => {
                             if gate_inner
-                                .await_free(&mut unlocked, TargetSet::music_root(), &cancel)
+                                .await_free(&mut unlocked, targets, &cancel)
                                 .await
                                 .is_err()
                             {
@@ -3126,19 +3266,23 @@ impl KeepMarks {
     }
 
     /// The start pass's disk work, on the blocking pool: notes whose file never moved deleted,
-    /// one walk, the trash's note index filled, every move's marked copy named its move, moves
-    /// made before this build given notes, copies put back whose note could not be renamed found,
-    /// and the journal's keep-marks entries no note names settled. Answers what the walk found.
-    fn start_disk(&self, root: &str, walk_began: DateTime<Utc>) -> KeptWalk {
-        let unmoved = self.quarantine.forget_unmoved(root, walk_began);
+    /// one walk across all allowed roots, the trash's note index filled, every move's marked copy
+    /// named its move, moves made before this build given notes, copies put back whose note could
+    /// not be renamed found, and the journal's keep-marks entries no note names settled. Answers
+    /// what the walk found.
+    fn start_disk(&self, roots: &[String], walk_began: DateTime<Utc>) -> KeptWalk {
+        let unmoved: usize = roots
+            .iter()
+            .map(|root| self.quarantine.forget_unmoved(root, walk_began))
+            .sum();
         if unmoved > 0 {
             info!("Deleted {unmoved} trash note(s) whose files never moved");
         }
-        let mut walk = self.quarantine.walk_kept(root);
-        self.quarantine.fill_index(root, &self.journal);
+        let mut walk = self.quarantine.walk_kept_roots(roots);
+        self.quarantine.fill_index_roots(roots, &self.journal);
         self.name_moves(&walk);
         if self.backfill(&walk) > 0 {
-            walk = self.quarantine.walk_kept(root);
+            walk = self.quarantine.walk_kept_roots(roots);
         }
         self.settle_restored(&mut walk);
         let leftover = self.leftover_rows(&walk, walk_began);
@@ -3418,11 +3562,13 @@ impl KeepMarks {
         let Some(_claim) = self.try_claim(trash_path) else {
             return;
         };
-        let root = self.resolver.music_root();
         let Ok(Some(note)) = self.read(trash_path) else {
             return;
         };
         let Some(carry) = note.kept_carry.clone() else {
+            return;
+        };
+        let Some(root) = self.root_for(&note.original_path) else {
             return;
         };
         if carry.done || carry.owner == self.owner || self.paths_ok(trash_path, &note, &root).is_err() {
@@ -3927,6 +4073,47 @@ pub fn unknown_tag(tags: &IndexMap<String, String>) -> Option<&str> {
         .map(String::as_str)
         .filter(|key| *key != "from" && *key != UNRATED_ONLY)
         .find(|key| song_tag_fields::canonical(key).is_none() || is_blank(key))
+}
+
+#[cfg(test)]
+impl KeepMarks {
+    /// The policy a music app's request has, over the settings as they are now.
+    pub(crate) fn app_policy(&self, user: Option<&str>) -> LibraryActionPolicy {
+        LibraryActionPolicy::for_run(
+            &RunCaller::App {
+                user: user.map(str::to_string),
+            },
+            &self.settings.current().library_actions,
+        )
+    }
+
+    pub(crate) async fn app_carry(
+        &self,
+        from: &str,
+        title: &str,
+        into: &str,
+        from_marks: &[ReaderMarks],
+        trash_path: Option<&str>,
+    ) {
+        self.carry(from, title, into, from_marks, trash_path, &self.app_policy(None))
+            .await
+    }
+
+    pub(crate) async fn app_move_sound(
+        &self,
+        target_id: &str,
+        audio_id: &str,
+        user: &str,
+        tags: &IndexMap<String, String>,
+    ) -> FixAnswer {
+        self.move_sound(target_id, audio_id, user, tags, &self.app_policy(Some(user)))
+            .await
+    }
+
+    pub(crate) async fn app_move_back(self: &Arc<Self>, target_id: &str, user: &str) -> FixAnswer {
+        self.move_back(target_id, user, &self.app_policy(Some(user)))
+            .await
+    }
 }
 
 #[cfg(test)]

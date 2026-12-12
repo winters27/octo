@@ -278,7 +278,7 @@ impl Fixture {
 
     async fn press(&self, action: LibraryAction) -> LibraryActionOutcome {
         self.executor
-            .apply(LibraryActionRequest::new(action, "nd-1", "alice"))
+            .apply_app(LibraryActionRequest::app(action, "nd-1", "alice"))
             .await
             .expect("an outcome")
     }
@@ -508,7 +508,7 @@ async fn wrong_lyrics_and_wrong_cover_return_folder_unavailable_and_pending_unde
             async move {
                 exec.start_http(
                     &mut u,
-                    LibraryActionRequest::new(LibraryAction::WrongLyrics, "nd-1", "alice")
+                    LibraryActionRequest::app(LibraryAction::WrongLyrics, "nd-1", "alice")
                         .with_patience(Some(GateSettings::default().action_patience())),
                 )
                 .await
@@ -533,7 +533,7 @@ async fn wrong_lyrics_and_wrong_cover_return_folder_unavailable_and_pending_unde
                 .run_root(|mut u| async move {
                     exec.start_http(
                         &mut u,
-                        LibraryActionRequest::new(LibraryAction::WrongLyrics, "nd-1", "alice")
+                        LibraryActionRequest::app(LibraryAction::WrongLyrics, "nd-1", "alice")
                             .with_patience(Some(Duration::from_millis(50))),
                     )
                     .await
@@ -613,7 +613,7 @@ async fn wrong_cover_blocked_write_publishes_pending_at_patience() {
                 .run_root(|mut u| async move {
                     exec.start_http(
                         &mut u,
-                        LibraryActionRequest::new(LibraryAction::WrongCover, "nd-1", "alice")
+                        LibraryActionRequest::app(LibraryAction::WrongCover, "nd-1", "alice")
                             .with_patience(Some(Duration::from_millis(50))),
                     )
                     .await

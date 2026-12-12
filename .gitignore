@@ -101,9 +101,11 @@ __pycache__/
 # The parity harness and its runs stay local.
 parity/
 
-# Markdown notes, plans and reports stay local. Published: the READMEs, the Family
-# guide the README links to and the icon attribution.
+# Markdown notes, plans and reports stay local. Published: the READMEs, the name and
+# contribution terms, the Family guide the README links to and the icon attribution.
 *.md
 !README.md
+!/TRADEMARK.md
+!/CONTRIBUTING.md
 !docs/family.md
 !scripts/admin-icons/SOURCES.md

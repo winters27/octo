@@ -152,7 +152,7 @@ fn top_songs(state: &AppState) -> Option<&TopSongsService> {
         .settings
         .current()
         .subsonic
-        .enable_search_discovery
+        .search_discovery_on()
         .then_some(&state.top_songs)
 }
 
@@ -514,7 +514,7 @@ pub async fn get_top_songs(State(state): State<AppState>, req: Request) -> AppRe
         .for_artist(&name, Some(artist_id.as_str()).filter(|id| !id.is_empty()))
         .await;
     let settings = state.settings.current();
-    let outside = settings.subsonic.enable_search_discovery;
+    let outside = settings.subsonic.search_discovery_on();
     let skip_covers_and_instrumentals = settings.soulseek.skip_covers_and_instrumentals;
 
     // With outside songs shown, only the rows asked for are looked up in the library, and the

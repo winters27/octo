@@ -17,7 +17,7 @@ mod library_health_cases_tests;
 pub use health_fixes::{FixAnswer, FixOutcome, FixStep, TagChange, fix_actions};
 pub use library_health::{HealthCheck, HealthReport, HealthTag, IHealthFields};
 pub use library_health_service::{
-    HealthAbilities, HealthLookup, HealthRun, HealthServices, HealthSnapshot, LibraryHealthService,
-    RunProgress,
+    HealthAbilities, HealthLibraryOption, HealthLookup, HealthRun, HealthScope, HealthServices,
+    HealthSnapshot, LibraryHealthService, RunProgress,
 };
 pub use server_song_fields::ServerSongFields;

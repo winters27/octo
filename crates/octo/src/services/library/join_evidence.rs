@@ -2,7 +2,7 @@
 //! (the song it was joined onto, and both files as the join left them), and whether the two files
 //! still carry the album tags the join wrote.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ use parking_lot::Mutex;
 
 use super::album_rule::{FileStamp, JoinRecord, JoinSource};
 use super::library_tag_edits::TagEditJournal;
-use super::stamp_written::same_second;
+use super::stamp_written::{SECOND_TICKS, same_second};
 use crate::services::gate::library_read::read_kept_identity;
 
 /// How many of the newest joins are looked at.
@@ -24,25 +24,60 @@ const NEWER_THAN: TimeDelta = TimeDelta::days(30);
 /// How many answers about the tags of two files are kept.
 const MEMO_LIMIT: usize = 5_000;
 
+type EqualKey = (String, FileStamp, FileStamp);
+
+#[derive(Default)]
+struct EqualMemo {
+    map: HashMap<EqualKey, bool>,
+    order: VecDeque<EqualKey>,
+}
+
+impl EqualMemo {
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    fn get(&self, key: &EqualKey) -> Option<bool> {
+        self.map.get(key).copied()
+    }
+
+    fn insert(&mut self, key: EqualKey, value: bool) {
+        if self.map.insert(key.clone(), value).is_none() {
+            self.order.push_back(key);
+            while self.order.len() > MEMO_LIMIT {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.map.remove(&oldest);
+                }
+            }
+        }
+    }
+}
+
 /// The edit journal's album joins, as the album rule's evidence reads them.
 pub struct JournalJoins {
     journal: Arc<TagEditJournal>,
     /// Whether the album tags of the two files of one join were equal, by the join and the stamps
     /// the files carried: the tags are read once for a pair of files that does not change.
-    equal: Mutex<HashMap<(String, FileStamp, FileStamp), bool>>,
+    equal: Mutex<EqualMemo>,
 }
 
 impl JournalJoins {
     pub fn new(journal: Arc<TagEditJournal>) -> Self {
         JournalJoins {
             journal,
-            equal: Mutex::new(HashMap::new()),
+            equal: Mutex::new(EqualMemo::default()),
         }
     }
 
-    fn tags_equal(&self, key: (String, FileStamp, FileStamp), lead: &str, target: &str) -> bool {
+    fn tags_equal(&self, key: EqualKey, lead: &str, target: &str) -> bool {
         if let Some(known) = self.equal.lock().get(&key) {
-            return *known;
+            return known;
         }
         let (Some(lead), Some(target)) = (
             read_kept_identity(Path::new(lead), None),
@@ -58,11 +93,16 @@ impl JournalJoins {
             && lead.album_version == target.album_version
             && lead.release_date == target.release_date
             && lead.compilation == target.compilation;
-        let mut known = self.equal.lock();
-        if known.len() >= MEMO_LIMIT {
-            known.clear();
+        // Only cache once at least one full second has elapsed since both files' modification
+        // times. An in-place padded tag rewrite within the same coarse filesystem mtime tick
+        // (or right across a wall-clock second boundary) can leave both size and write_ticks
+        // unchanged, which would otherwise serve a stale memo entry.
+        let now_ticks = dotnet_ticks(Utc::now());
+        if now_ticks >= key.1.write_ticks.saturating_add(SECOND_TICKS)
+            && now_ticks >= key.2.write_ticks.saturating_add(SECOND_TICKS)
+        {
+            self.equal.lock().insert(key, equal);
         }
-        known.insert(key, equal);
         equal
     }
 }

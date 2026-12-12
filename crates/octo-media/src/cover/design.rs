@@ -1,17 +1,13 @@
 //! The list cover design, shared with the Octo apps, with its fonts and painted backgrounds,
 //! built into the binary.
 //!
-//! The files live in `octo/Services/CoverArt/Design`. `Fonts/OFL.txt` (Inter's license) ships as
-//! a file (`licenses/Inter-OFL.txt` in the image), not inside the binary.
+//! The files live in `crates/octo-media/design`. `Fonts/OFL.txt` (Inter's license) ships as a
+//! file (`licenses/Inter-OFL.txt` in the image), not inside the binary.
 
 /// A file of the design, for `include_bytes!` / `include_str!`.
 macro_rules! design_path {
     ($file:expr) => {
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../octo/Services/CoverArt/Design/",
-            $file
-        )
+        concat!(env!("CARGO_MANIFEST_DIR"), "/design/", $file)
     };
 }
 

@@ -1,7 +1,7 @@
 //! The process and status actions: the service health dots and the downloads card (`status`), the
 //! library path chain (`library-status`), server discovery, Lidarr's choices and connection test,
-//! the restart, the test notification, the fetched-songs log, the hearted downloads, and the two
-//! recovery levers (clear rejected peers, clear the metadata caches).
+//! the restart, the fetched-songs log, the hearted downloads, and the two recovery levers (clear
+//! rejected peers, clear the metadata caches).
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -15,6 +15,7 @@ use axum::response::Response;
 use chrono::Utc;
 use octo_core::common::dotnet::is_blank;
 use octo_core::fingerprint::heart_gate::WaitingFor;
+use octo_core::lidarr::lidarr_client::LidarrErrorKind;
 use octo_core::lidarr::lidarr_heart_acquisition_service::{IndexerHealth, indexer_health};
 use octo_core::settings::HeartDownloadSource;
 use serde::{Deserialize, Serialize};
@@ -31,7 +32,7 @@ use crate::middleware::admin_port_split::LocalPort;
 use crate::middleware::admin_sign_in_gate::{Caller, caller_of};
 use crate::middleware::forwarded::RequestScheme;
 use crate::services::admin::AdminCaller;
-use crate::services::admin::directory_browser::is_writable_gated;
+use crate::services::admin::deploy_facts::DeployFacts;
 use crate::services::admin::fetched_covers::{entry_cover_path, side_for};
 use crate::services::common::acquisition_tracker::key_of;
 use crate::services::common::heart_acquisition_coordinator::waiting_line;
@@ -44,36 +45,37 @@ use crate::services::lidarr::{CANNOT_SEE, NO_INDEXER_SEARCHES};
 use crate::services::metadata::Reach;
 use crate::services::own_library::kinds::PassPhase;
 use crate::services::own_library::state::PassNow;
-use crate::services::soulseek::soulseek_link::ISoulseekLink;
+use crate::services::soulseek::soulseek_client::SoulseekBuilt;
+use crate::services::soulseek::soulseek_link::{ISoulseekLink, SoulseekLinkState, SoulseekServerReading};
 use crate::services::subsonic::subsonic_response_builder::acquisition_json;
+use crate::services::updates::native_install::InstallKind;
 use crate::services::you_tube::you_tube_resolver::FRESH_HEADER;
 
 /// The downloads card's line while imported downloads go unchecked, with the switch that turns
 /// the checks on.
 pub const VERIFICATION_OFF: &str = "Octo is not checking imported downloads by their sound. Turn it on";
 /// The downloads card's line while AcoustID is off.
-pub const ACOUST_ID_OFF: &str = "AcoustID is off: Octo checks what played against the catalog's own clip of each song, and keeps a copy only when it is the very master you played";
+pub const ACOUST_ID_OFF: &str = "AcoustID is off. Octo still checks each download's sound against the catalog's clip of the song; connect a free AcoustID account to name the exact recording.";
 /// The downloads card's line while a heart waits for AcoustID to answer.
-pub const ACOUST_ID_HOLDS: &str = "AcoustID is not answering; hearts wait for it";
-/// The downloads card's line once AcoustID refused the user key pasted in Settings.
-pub const SUBMISSION_KEY_REFUSED: &str = "AcoustID does not accept the user key you pasted. Fix or clear it under Soulseek, Verify downloads, Paste a user key instead";
+pub const ACOUST_ID_HOLDS: &str = "AcoustID isn't answering, so hearts wait for it.";
+/// The song check row's words once AcoustID refused the user key pasted in Settings.
+pub const SUBMISSION_KEY_REFUSED: &str = "AcoustID doesn't accept the user key you pasted. Fix or clear it on the Download checks page, under Paste a user key instead.";
 /// The downloads card's line once AcoustID refused Octo's own application key, set aside until
 /// the settings change.
-pub const BUILT_IN_KEY_REFUSED: &str = "AcoustID refused Octo's application key, so AcoustID is off. Update Octo; meanwhile an application key under Soulseek, Verify downloads, Use your own AcoustID application works";
-/// The downloads card's account line before the date lookups need a user key.
-pub const ACOUST_ID_CONNECT_BEFORE: &str =
-    "Connect your AcoustID account before January 1, 2027, so Octo keeps checking downloads by their sound";
-/// The downloads card's account line from that date.
-pub const ACOUST_ID_CONNECT_AFTER: &str =
-    "AcoustID now needs your AcoustID account to check downloads. Connect it";
-/// The downloads card's account line while AcoustID is off for want of a user key.
-pub const ACOUST_ID_NEEDS_KEY: &str = "AcoustID is off until you connect your AcoustID account";
-/// The downloads card's account line while a link waits for the person's approval.
-pub const ACOUST_ID_PENDING: &str = "Waiting for you to approve Octo on acoustid.org";
-/// The downloads card's account line for a link made through another application key.
-pub const ACOUST_ID_OTHER_APP: &str = "Your AcoustID account was connected through a different application key than Octo uses now. Connect again";
-/// The yt-dlp shim's line when it is too old to answer a fresh lookup.
-pub const OLD_SHIM: &str = "Update the yt-dlp shim so Octo can check YouTube";
+pub const BUILT_IN_KEY_REFUSED: &str = "AcoustID refused Octo's own key, so the song check is off. Update Octo. Until then, your own AcoustID application works: set it on the Download checks page, under Use your own AcoustID application.";
+/// The song check row's words while no AcoustID account is connected, before the date lookups
+/// need one.
+pub const ACOUST_ID_CONNECT_BEFORE: &str = "Octo checks each download's sound on its own. Connect a free AcoustID account before January 1, 2027 to keep naming the exact recording.";
+/// The song check row's words from that date, or once lookups need a user key.
+pub const ACOUST_ID_CONNECT_AFTER: &str = "Octo checks each download's sound on its own. Connect a free AcoustID account to name the exact recording.";
+/// The song check row's words for a link made through another application key.
+pub const ACOUST_ID_OTHER_APP: &str = "Your AcoustID account was connected for an older version of Octo. Connect again to keep the song check on.";
+/// The YouTube downloader's card when it is too old to answer a fresh lookup.
+pub const OLD_SHIM: &str = "This YouTube downloader is too old. Update its image so Octo can check YouTube.";
+/// The Soulseek card's words while Use Soulseek was turned on after startup.
+pub const SOULSEEK_TURNED_ON: &str = "Turned on. Restart Octo to apply.";
+/// The Soulseek card's words while Use Soulseek was turned off after startup.
+pub const SOULSEEK_TURNED_OFF: &str = "Turned off. Restart Octo to apply.";
 /// The setting the verification line's switch turns on.
 const VERIFY_DOWNLOADS_SETTING: &str = "Soulseek.VerifyDownloads";
 
@@ -111,7 +113,10 @@ pub async fn library_status(State(state): State<AppState>, mut unlocked: Unlocke
     let is_dir = |path: &str| std::path::Path::new(path).is_dir();
     let writable = !effective.is_empty()
         && is_dir(&effective)
-        && is_writable_gated(&mut unlocked, &state.placement_gate, &effective).await;
+        && state
+            .library_folder_check
+            .check_gated(&mut unlocked, &state.placement_gate, &effective, true)
+            .await;
     let libraries: Vec<serde_json::Value> = identity
         .known_libraries()
         .into_iter()
@@ -144,14 +149,6 @@ pub async fn library_status(State(state): State<AppState>, mut unlocked: Unlocke
         "rescanAuthenticated": mode == octo_core::settings::ServerMode::Octo || identity.get_scan_auth().is_some(),
         "libraries": libraries,
     }))
-}
-
-/// `POST /api/admin/test-notification`: sends a test notification through every sink so URLs
-/// and tokens can be verified without waiting for a real download. Reports each sink's outcome,
-/// including the transport's real error text on failure.
-pub async fn test_notification(State(state): State<AppState>) -> Response {
-    let results = state.notifications.send_test().await;
-    ok(&json!({ "results": results }))
 }
 
 /// `GET /api/admin/downloads`: the running log of songs Octo has fetched, newest first. Each
@@ -267,25 +264,66 @@ pub async fn acquisitions(State(state): State<AppState>) -> Response {
     ok(&json!({ "acquisitions": rows }))
 }
 
+/// The dashboard addresses the cards' and rows' buttons open.
+const MUSIC_SERVER_TAB: &str = "subsonic";
+const SOULSEEK_TAB: &str = "soulseek";
+const USE_SOULSEEK_TAB: &str = "soulseek/use-soulseek";
+const LIDARR_TAB: &str = "lidarr";
+const DOWNLOAD_SOURCES_TAB: &str = "downloads/download-sources";
+const SOUND_ANALYSIS_TAB: &str = "radio/sound-analysis";
+const LAST_FM_TAB: &str = "lastfm";
+const MORNYE_TAB: &str = "spotiflac";
+const LIBRARY_TAB: &str = "library";
+const SONG_CHECK_TAB: &str = "checks/acoustid-account";
+const CHECKS_TAB: &str = "checks";
+const RADIO_TAB: &str = "radio";
+const NOTIFICATIONS_TAB: &str = "notifications";
+
+/// How a card reads at a glance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum ProbeState {
+    Ok,
+    Warn,
+    Bad,
+    Off,
+}
+
+/// The page a card's or a checklist row's button opens, and the button's words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(super) struct ProbeFix {
+    pub(super) tab: &'static str,
+    pub(super) label: &'static str,
+}
+
 /// Health of one backing service. `configured` is false for an optional service nobody set
 /// up, which the dashboard shows as off rather than as a failure. `indexers` (sent only when
 /// set) says Lidarr answers and its warning is about its indexers, not its setup. `follows` (sent
 /// only when there are any) lists the Lidarr follows Octo cannot settle, each with its line and
-/// the album "Put Lidarr back" names.
+/// the album "Put Lidarr back" names. `state` is the card's tone and `fix` its button: none while
+/// the card is fine or waits for a restart. `pendingRestart` (Soulseek's card only) says a saved
+/// switch differs from the one in force since startup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-struct ServiceProbe {
-    ok: bool,
-    detail: String,
-    warning: bool,
-    configured: bool,
+pub(super) struct ServiceProbe {
+    pub(super) ok: bool,
+    pub(super) detail: String,
+    pub(super) warning: bool,
+    pub(super) configured: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    indexers: bool,
+    pub(super) indexers: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    follows: Vec<serde_json::Value>,
+    pub(super) follows: Vec<serde_json::Value>,
+    pub(super) state: ProbeState,
+    pub(super) fix: Option<ProbeFix>,
+    #[serde(rename = "pendingRestart", skip_serializing_if = "Option::is_none")]
+    pub(super) pending_restart: Option<bool>,
+    #[serde(rename = "blocksDownloads", skip_serializing_if = "std::ops::Not::not")]
+    pub(super) cannot_download: bool,
 }
 
 impl ServiceProbe {
-    fn new(ok: bool, detail: impl Into<String>) -> Self {
+    /// A card that is ok when `ok`, else bad.
+    pub(super) fn new(ok: bool, detail: impl Into<String>) -> Self {
         ServiceProbe {
             ok,
             detail: detail.into(),
@@ -293,16 +331,73 @@ impl ServiceProbe {
             configured: true,
             indexers: false,
             follows: Vec::new(),
+            state: if ok { ProbeState::Ok } else { ProbeState::Bad },
+            fix: None,
+            pending_restart: None,
+            cannot_download: false,
         }
     }
 
-    fn warning(mut self, warning: bool) -> Self {
-        self.warning = warning;
+    /// The service answers but a heart cannot download through it yet.
+    fn blocks_downloads(mut self) -> Self {
+        self.cannot_download = true;
         self
     }
 
-    fn unconfigured(mut self) -> Self {
+    /// A card that works but has something to say turns from ok to warn.
+    pub(super) fn warning(mut self, warning: bool) -> Self {
+        self.warning = warning;
+        if warning && self.state == ProbeState::Ok {
+            self.state = ProbeState::Warn;
+        }
+        self
+    }
+
+    /// A service nobody set up: off, not failing.
+    pub(super) fn unconfigured(mut self) -> Self {
         self.configured = false;
+        if self.state == ProbeState::Ok {
+            self.state = ProbeState::Off;
+        }
+        self
+    }
+
+    /// The card's tone, set outright.
+    fn tone(mut self, state: ProbeState) -> Self {
+        self.state = state;
+        self
+    }
+
+    /// The button to the page at `tab`, worded by the card's tone: none while it is ok.
+    pub(super) fn fix(mut self, tab: &'static str) -> Self {
+        self.fix = match self.state {
+            ProbeState::Ok => None,
+            ProbeState::Warn | ProbeState::Bad => Some(ProbeFix { tab, label: "Fix" }),
+            ProbeState::Off => Some(ProbeFix { tab, label: "Set up" }),
+        };
+        self
+    }
+
+    /// Off by a switch the person can turn back on at `tab`.
+    pub(super) fn switched_off(mut self, tab: &'static str) -> Self {
+        self.configured = false;
+        self.state = ProbeState::Off;
+        self.fix = Some(ProbeFix {
+            tab,
+            label: "Turn on",
+        });
+        self
+    }
+
+    /// Whether a saved switch waits for a restart. While one does, the card warns and the
+    /// restart is its action, so it has no button of its own.
+    pub(super) fn restart_pending(mut self, pending: bool) -> Self {
+        self.pending_restart = Some(pending);
+        if pending {
+            self.warning = true;
+            self.state = ProbeState::Warn;
+            self.fix = None;
+        }
         self
     }
 }
@@ -318,20 +413,32 @@ fn probe_failure(error: &reqwest::Error) -> String {
     }
 }
 
-/// A GET with the default client and a 5 second timeout: the status, or what went wrong.
-async fn probe_get(state: &AppState, url: &str) -> Result<reqwest::StatusCode, String> {
-    let request = state
-        .http
-        .get(url)
-        .timeout(PROBE_TIMEOUT)
-        .build()
-        .map_err(|e| format!("An invalid request URI was provided. {e}"))?;
-    state
-        .http
-        .execute(request)
-        .await
-        .map(|response| response.status())
-        .map_err(|e| probe_failure(&e))
+/// Why a probe's request got no answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProbeMiss {
+    /// The address makes no request.
+    BadAddress,
+    /// Nothing answered in time.
+    NoAnswer,
+}
+
+/// A GET with the default client and a 5 second timeout: the status, or why there is none.
+/// What went wrong is logged at debug; the card says it in plain words.
+async fn probe_get(state: &AppState, url: &str) -> Result<reqwest::StatusCode, ProbeMiss> {
+    let request = match state.http.get(url).timeout(PROBE_TIMEOUT).build() {
+        Ok(request) => request,
+        Err(e) => {
+            debug!("A status probe has no request for its address: {e}");
+            return Err(ProbeMiss::BadAddress);
+        }
+    };
+    match state.http.execute(request).await {
+        Ok(response) => Ok(response.status()),
+        Err(e) => {
+            debug!("A status probe got no answer: {}", probe_failure(&e));
+            Err(ProbeMiss::NoAnswer)
+        }
+    }
 }
 
 fn octo_library_scan_detail(pass: &PassNow, songs: u64) -> String {
@@ -376,7 +483,7 @@ async fn probe_navidrome(state: &AppState) -> ServiceProbe {
     }
     let url = state.settings.current().subsonic.url.clone().unwrap_or_default();
     if is_blank(&url) {
-        return ServiceProbe::new(false, "Not set up yet. Enter your server under Music server.");
+        return navidrome_row(&url, None);
     }
     // Navidrome's /rest/ping requires auth, but it returns 200 with an error body even on bad
     // credentials, which proves connectivity.
@@ -384,24 +491,108 @@ async fn probe_navidrome(state: &AppState) -> ServiceProbe {
         "{}/rest/ping?u=probe&p=probe&v=1.16.1&c=octo&f=json",
         url.trim_end_matches('/')
     );
-    match probe_get(state, &target).await {
-        Ok(status) => ServiceProbe::new(
-            status.is_success(),
-            format!("HTTP {} from {url}", status.as_u16()),
-        ),
-        Err(message) => ServiceProbe::new(false, message),
-    }
+    let answer = probe_get(state, &target).await;
+    navidrome_row(&url, Some(answer))
 }
 
+/// The Music server card for Navidrome at `url`: `answer` is None while no address is set.
+pub(super) fn navidrome_row(
+    url: &str,
+    answer: Option<Result<reqwest::StatusCode, ProbeMiss>>,
+) -> ServiceProbe {
+    let probe = match answer {
+        None => ServiceProbe::new(
+            false,
+            "Not set up yet. Add your Navidrome address on Music server.",
+        ),
+        Some(Ok(status)) if status.is_success() => ServiceProbe::new(true, format!("Connected to {url}.")),
+        Some(Ok(_)) => ServiceProbe::new(
+            false,
+            "Navidrome answered with an error. Check the address on Music server.",
+        ),
+        Some(Err(ProbeMiss::BadAddress)) => ServiceProbe::new(
+            false,
+            "The Navidrome address isn't valid. Check it on Music server.",
+        ),
+        Some(Err(ProbeMiss::NoAnswer)) => ServiceProbe::new(
+            false,
+            format!("Octo can't reach Navidrome at {url}. Check the address on Music server."),
+        ),
+    };
+    probe.fix(MUSIC_SERVER_TAB)
+}
+
+/// Whether the saved Use Soulseek switch differs from the one the Soulseek link was built with
+/// at startup: only a restart applies it.
+pub(super) fn soulseek_restart_pending(
+    settings: &octo_core::settings::AppSettings,
+    link: &dyn ISoulseekLink,
+) -> bool {
+    settings.soulseek.enabled != link.built().switched_on
+}
+
+/// The Soulseek card. Its cause is the link as built at startup, never the saved settings.
 async fn probe_slskd(state: &AppState) -> ServiceProbe {
-    if state.soulseek_link.is_off() {
-        return ServiceProbe::new(true, "Off. Optional.").unconfigured();
-    }
+    let link = state.soulseek_link.as_ref();
+    let settings = state.settings.current();
+    let restart = soulseek_restart_pending(&settings, link).then_some(settings.soulseek.enabled);
     // slskd answering is not slskd able to search: it can be up and out of Soulseek.
-    let reading = state.soulseek_link.read(true).await;
-    let hold = state.settings.current().soulseek.effective_outage_hold_hours();
-    let (up, warning, detail) = octo_core::soulseek::soulseek_link::describe(reading.as_ref(), hold);
-    ServiceProbe::new(up, detail).warning(warning)
+    let reading = if link.is_off() {
+        None
+    } else {
+        Some(link.read(true).await)
+    };
+    slskd_row(link.built(), restart, reading)
+}
+
+/// The Soulseek card from the link as built at startup (`built`), the saved switch while it waits
+/// for a restart (`restart`), and slskd's reading: None while the link is off, `Some(None)` when
+/// slskd did not answer.
+pub(super) fn slskd_row(
+    built: SoulseekBuilt,
+    restart: Option<bool>,
+    reading: Option<Option<SoulseekServerReading>>,
+) -> ServiceProbe {
+    let probe = match reading {
+        None if !built.switched_on => ServiceProbe::new(true, "Off.").switched_off(USE_SOULSEEK_TAB),
+        None => ServiceProbe::new(true, "Not set up.").unconfigured().fix(SOULSEEK_TAB),
+        Some(None) => ServiceProbe::new(
+            false,
+            "Can't connect. Check the address, user name and password on the Soulseek page.",
+        )
+        .fix(SOULSEEK_TAB),
+        Some(Some(reading)) => match reading.link {
+            SoulseekLinkState::LoggedIn => {
+                match reading.username.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
+                    Some(name) => ServiceProbe::new(true, format!("Connected. Logged in to Soulseek as {name}.")),
+                    None => ServiceProbe::new(true, "Connected."),
+                }
+            }
+            SoulseekLinkState::NotLoggedIn => ServiceProbe::new(
+                true,
+                "Not signed in to the Soulseek network, so hearts can't download from it. Your Soulseek username and password go in the .env file beside docker-compose.yml (SLSKD_SOULSEEK_USERNAME and SLSKD_SOULSEEK_PASSWORD). Then restart Octo.",
+            )
+            .warning(true)
+            .blocks_downloads()
+            .fix(SOULSEEK_TAB),
+            SoulseekLinkState::Unknown => ServiceProbe::new(true, "Connected."),
+        },
+    };
+    match restart {
+        None => probe.restart_pending(false),
+        Some(saved_on) => {
+            let words = if saved_on {
+                SOULSEEK_TURNED_ON
+            } else {
+                SOULSEEK_TURNED_OFF
+            };
+            ServiceProbe {
+                detail: words.to_string(),
+                ..probe
+            }
+            .restart_pending(true)
+        }
+    }
 }
 
 /// Lidarr's card: how Lidarr answers, and the follows Octo cannot settle, whatever Lidarr answers
@@ -427,43 +618,79 @@ async fn probe_lidarr(state: &AppState) -> ServiceProbe {
 async fn probe_lidarr_service(state: &AppState) -> ServiceProbe {
     let settings = state.settings.current();
     let lidarr = &settings.lidarr;
-    let lidarr_enabled = settings
-        .subsonic
-        .effective_heart_download_sources()
-        .iter()
-        .any(|step| {
-            step.source == HeartDownloadSource::Lidarr
-                && (step.song_enabled == Some(true) || step.album_enabled == Some(true))
-        });
-    // An absent optional service is a calm state, not a warning: most installs never configure
-    // Lidarr and their dashboard should not carry a permanent yellow dot for it. Yellow means
-    // "you enabled it but haven't finished setting it up": incomplete config, as opposed to an
-    // outage.
-    if lidarr.base_url.as_deref().is_none_or(is_blank) || lidarr.api_key.as_deref().is_none_or(is_blank) {
-        return if lidarr_enabled {
-            ServiceProbe::new(true, "selected but not configured").warning(true)
+    let lidarr_enabled = settings.heart_steps_in_use().iter().any(|step| {
+        step.source == HeartDownloadSource::Lidarr
+            && (step.song_enabled == Some(true) || step.album_enabled == Some(true))
+    });
+    // Never set up is off, not a warning: most installs never configure Lidarr. A heart step
+    // that uses it without an address or key is a fault to fix.
+    if !lidarr_set_up(lidarr) {
+        return lidarr_row(if lidarr_enabled {
+            LidarrFinding::SourceNotSetUp
         } else {
-            ServiceProbe::new(true, "Not set up. Optional.").unconfigured()
-        };
+            LidarrFinding::NotSetUp
+        });
     }
     if lidarr_enabled
         && (lidarr.root_folder_path.as_deref().is_none_or(is_blank)
             || lidarr.quality_profile_id <= 0
             || lidarr.metadata_profile_id <= 0)
     {
-        return ServiceProbe::new(true, "select a root folder and profiles").warning(true);
+        return lidarr_row(LidarrFinding::NoChoices);
     }
     if !state.lidarr_client.is_reachable().await {
-        return ServiceProbe::new(false, "unreachable / API key invalid");
+        return lidarr_row(LidarrFinding::NoAnswer);
     }
-    match lidarr_indexer_lines(state).await {
-        Some(lines) => {
-            let mut probe = ServiceProbe::new(true, lines).warning(true);
-            probe.indexers = true;
-            probe
+    lidarr_row(match lidarr_indexer_lines(state).await {
+        Some(lines) => LidarrFinding::Indexers(lines),
+        None => LidarrFinding::Answers,
+    })
+}
+
+/// Lidarr is set up: it has an address and an API key.
+pub(super) fn lidarr_set_up(lidarr: &octo_core::settings::LidarrSettings) -> bool {
+    !lidarr.base_url.as_deref().is_none_or(is_blank) && !lidarr.api_key.as_deref().is_none_or(is_blank)
+}
+
+/// What the Lidarr card found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum LidarrFinding {
+    /// No address or key, and no heart step uses it.
+    NotSetUp,
+    /// No address or key, though a heart step uses it.
+    SourceNotSetUp,
+    /// A heart step uses it with no root folder or profiles picked.
+    NoChoices,
+    /// It does not answer, or refuses the key.
+    NoAnswer,
+    /// It answers, and these are its indexers' lines.
+    Indexers(String),
+    /// It answers, with nothing to say.
+    Answers,
+}
+
+/// The Lidarr card for what was found.
+pub(super) fn lidarr_row(finding: LidarrFinding) -> ServiceProbe {
+    let probe = match finding {
+        LidarrFinding::NotSetUp => ServiceProbe::new(true, "Not set up.").unconfigured(),
+        LidarrFinding::SourceNotSetUp => ServiceProbe::new(
+            false,
+            "Switched on as a download source but not set up. Add its address and API key on the Lidarr page.",
+        ),
+        LidarrFinding::NoChoices => {
+            ServiceProbe::new(true, "Pick a root folder and profiles on the Lidarr page.").warning(true)
         }
-        None => ServiceProbe::new(true, "reachable"),
-    }
+        LidarrFinding::NoAnswer => ServiceProbe::new(
+            false,
+            "Can't connect. Check the address and API key on the Lidarr page.",
+        ),
+        LidarrFinding::Indexers(lines) => ServiceProbe {
+            indexers: true,
+            ..ServiceProbe::new(true, lines).warning(true)
+        },
+        LidarrFinding::Answers => ServiceProbe::new(true, "Connected."),
+    };
+    probe.fix(LIDARR_TAB)
 }
 
 /// What Lidarr's card says of its indexers, or None when nothing is wrong with them: hearts
@@ -496,13 +723,37 @@ async fn probe_you_tube_shim(state: &AppState) -> ServiceProbe {
         .raw("YouTube:ShimUrl")
         .unwrap_or_else(|| "http://yt-dlp-shim:8080".to_string());
     let target = format!("{}/health", shim.trim_end_matches('/'));
-    match probe_get(state, &target).await {
-        Ok(status) if status.is_success() && shim_is_old(state, &shim).await => {
-            ServiceProbe::new(true, OLD_SHIM).warning(true)
-        }
-        Ok(status) => ServiceProbe::new(status.is_success(), format!("HTTP {}", status.as_u16())),
-        Err(message) => ServiceProbe::new(false, message),
-    }
+    let answer = probe_get(state, &target).await;
+    let old = matches!(answer, Ok(status) if status.is_success()) && shim_is_old(state, &shim).await;
+    shim_row(&shim, answer, old)
+}
+
+/// The YouTube downloader card for the helper at `shim`: its health answer, and whether it is
+/// too old (`old`, asked only of one that answers).
+pub(super) fn shim_row(
+    shim: &str,
+    answer: Result<reqwest::StatusCode, ProbeMiss>,
+    old: bool,
+) -> ServiceProbe {
+    let probe = match answer {
+        Ok(status) if status.is_success() && old => ServiceProbe::new(true, OLD_SHIM).warning(true),
+        Ok(status) if status.is_success() => ServiceProbe::new(true, "Connected."),
+        Ok(_) => ServiceProbe::new(
+            false,
+            "The YouTube downloader answered with an error. Check its container's log.",
+        ),
+        Err(ProbeMiss::BadAddress) => ServiceProbe::new(
+            false,
+            "The YouTube downloader address isn't valid. Check the YouTube helper address in Streams & hearts.",
+        ),
+        Err(ProbeMiss::NoAnswer) => ServiceProbe::new(
+            false,
+            format!(
+                "Octo can't reach the YouTube downloader at {shim}. Check the YouTube helper address in Streams & hearts."
+            ),
+        ),
+    };
+    probe.fix(DOWNLOAD_SOURCES_TAB)
 }
 
 /// Whether the shim is one from before fresh lookups, which hearts need to check what played: a
@@ -524,14 +775,25 @@ async fn shim_is_old(state: &AppState, shim: &str) -> bool {
 /// on, for how it sounds. Probed either way: it runs for transitions with Sounds alike off.
 async fn probe_sonic(state: &AppState) -> ServiceProbe {
     let radio = state.settings.current().radio_sources.clone();
+    sonic_row(&radio.sonic_url, sonic_finding(state, &radio).await)
+}
+
+/// What octo-sonic's health answer says.
+async fn sonic_finding(state: &AppState, radio: &octo_core::settings::RadioSourceSettings) -> SonicFinding {
     let target = format!("{}/health", radio.sonic_url.trim_end_matches('/'));
     let request = match state.http.get(&target).timeout(PROBE_TIMEOUT).build() {
         Ok(request) => request,
-        Err(e) => return ServiceProbe::new(false, format!("An invalid request URI was provided. {e}")),
+        Err(e) => {
+            debug!("The Sound analysis probe has no request for its address: {e}");
+            return SonicFinding::BadAddress;
+        }
     };
     let response = match state.http.execute(request).await {
         Ok(response) => response,
-        Err(e) => return ServiceProbe::new(false, probe_failure(&e)),
+        Err(e) => {
+            debug!("The Sound analysis probe got no answer: {}", probe_failure(&e));
+            return SonicFinding::NoAnswer;
+        }
     };
     let status = response.status();
     let body = response.bytes().await.unwrap_or_default();
@@ -544,75 +806,171 @@ async fn probe_sonic(state: &AppState) -> ServiceProbe {
             .and_then(serde_json::Value::as_bool)
     };
     if status.is_success() {
-        let sound = radio.sounds_alike && says("soundsAlike") != Some(false);
-        let profiles = document
-            .as_ref()
-            .and_then(|d| d.get("transitionVersion"))
-            .and_then(serde_json::Value::as_i64)
-            .is_some_and(|v| v > 0);
-        return match (sound, profiles) {
-            (true, _) => ServiceProbe::new(true, "reachable"),
-            (false, true) => ServiceProbe::new(true, "running for transitions; Sounds alike is off"),
-            (false, false) => ServiceProbe::new(true, "Sounds alike is off").unconfigured(),
+        return SonicFinding::Runs {
+            sound: radio.sounds_alike && says("soundsAlike") != Some(false),
+            profiles: document
+                .as_ref()
+                .and_then(|d| d.get("transitionVersion"))
+                .and_then(serde_json::Value::as_i64)
+                .is_some_and(|v| v > 0),
+            switched_on: radio.sounds_alike,
         };
     }
     // An octo-sonic from before transition profiles, turned off in .env
     // (RADIO_SOUNDS_ALIKE=false): off, like the switch, not a fault.
     if says("off") == Some(true) {
-        return ServiceProbe::new(true, "Sounds alike is off in .env").unconfigured();
+        return SonicFinding::OffInEnv;
     }
-    ServiceProbe::new(
-        false,
-        if status.as_u16() == 503 {
-            "cannot see the music folder".to_string()
-        } else {
-            format!("HTTP {}", status.as_u16())
-        },
-    )
+    if status.as_u16() == 503 {
+        SonicFinding::CannotSee
+    } else {
+        SonicFinding::Error
+    }
+}
+
+/// What octo-sonic's health answer said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SonicFinding {
+    /// The address makes no request.
+    BadAddress,
+    /// Nothing answered in time.
+    NoAnswer,
+    /// It runs: reading how songs sound (`sound`), making transition profiles (`profiles`), with
+    /// the Radio page's Sounds alike switch as saved (`switched_on`).
+    Runs {
+        sound: bool,
+        profiles: bool,
+        switched_on: bool,
+    },
+    /// An octo-sonic from before transition profiles, turned off in .env.
+    OffInEnv,
+    /// It can't see the music folder.
+    CannotSee,
+    /// Any other error answer.
+    Error,
+}
+
+/// The Sound analysis card for octo-sonic at `url`.
+pub(super) fn sonic_row(url: &str, finding: SonicFinding) -> ServiceProbe {
+    match finding {
+        SonicFinding::BadAddress => ServiceProbe::new(
+            false,
+            "The Sound analysis address isn't valid. Check it in the Sound analysis settings on the Radio page.",
+        )
+        .fix(SOUND_ANALYSIS_TAB),
+        SonicFinding::NoAnswer => ServiceProbe::new(
+            false,
+            format!(
+                "Octo can't reach Sound analysis at {url}. Check its address in the Sound analysis settings on the Radio page."
+            ),
+        )
+        .fix(SOUND_ANALYSIS_TAB),
+        SonicFinding::Runs { sound: true, .. } => ServiceProbe::new(true, "Connected."),
+        SonicFinding::Runs { profiles: true, .. } => {
+            ServiceProbe::new(true, "Running for transitions. Sounds alike is off.")
+                .warning(true)
+                .fix(SOUND_ANALYSIS_TAB)
+        }
+        SonicFinding::Runs { switched_on: false, .. } => {
+            ServiceProbe::new(true, "Off.").switched_off(SOUND_ANALYSIS_TAB)
+        }
+        SonicFinding::Runs { .. } | SonicFinding::OffInEnv => {
+            ServiceProbe::new(true, "Off in .env.").switched_off(SOUND_ANALYSIS_TAB)
+        }
+        SonicFinding::CannotSee => ServiceProbe::new(
+            false,
+            "Can't see the music folder. Mount it into the Sound analysis container.",
+        )
+        .fix(SOUND_ANALYSIS_TAB),
+        SonicFinding::Error => ServiceProbe::new(
+            false,
+            "Sound analysis answered with an error. Check its container's log.",
+        )
+        .fix(SOUND_ANALYSIS_TAB),
+    }
 }
 
 async fn probe_last_fm(state: &AppState) -> ServiceProbe {
+    last_fm_row(last_fm_finding(state).await)
+}
+
+/// What asking Last.fm with the saved key found. Nothing logged here carries the key or the
+/// address that holds it.
+async fn last_fm_finding(state: &AppState) -> LastFmFinding {
     let key = state.settings.current().last_fm.api_key.clone();
-    // Optional: without a key search still finds outside songs and albums through Deezer, and
-    // radio uses its other sources. Red here read as a broken install.
     if key.is_empty() {
-        return ServiceProbe::new(
-            true,
-            "No API key. Search finds outside songs through Deezer; Last.fm radio and scrobbling are off. Optional.",
-        )
-        .unconfigured();
+        return LastFmFinding::NoKey;
     }
     // A key Last.fm refuses is asked nothing more here: the background probe asks again.
     let record = state.last_fm.key();
     if !record.usable("track.getinfo") {
-        return ServiceProbe::new(true, LAST_FM_REFUSED).warning(true);
+        return LastFmFinding::Refused;
     }
     let target = format!(
         "https://ws.audioscrobbler.com/2.0/?method=track.getInfo&artist=cher&track=believe&api_key={key}&format=json"
     );
     let seq = record.begin();
-    let request = match state.http.get(&target).timeout(PROBE_TIMEOUT).build() {
-        Ok(request) => request,
-        Err(e) => return ServiceProbe::new(false, format!("An invalid request URI was provided. {e}")),
+    let Ok(request) = state.http.get(&target).timeout(PROBE_TIMEOUT).build() else {
+        debug!("The Last.fm probe has no request");
+        return LastFmFinding::Error;
     };
     let answer = match state.http.execute(request).await {
         Ok(response) => match crate::services::framework::HttpAnswer::read(response).await {
             Ok(answer) => answer,
-            Err(e) => return ServiceProbe::new(false, e.to_string()),
+            Err(_) => {
+                debug!("The Last.fm probe's answer did not read");
+                return LastFmFinding::Error;
+            }
         },
-        Err(e) => return ServiceProbe::new(false, probe_failure(&e)),
+        Err(e) => {
+            debug!("The Last.fm probe got no answer (timed out: {})", e.is_timeout());
+            return LastFmFinding::Error;
+        }
     };
     let verdict = last_fm_key::classify(&answer);
     record.note(&key, "track.getinfo", seq, verdict);
     match verdict {
-        KeyVerdict::Refused(_) => ServiceProbe::new(true, LAST_FM_REFUSED).warning(true),
-        _ => ServiceProbe::new(answer.is_success(), format!("HTTP {}", answer.status.as_u16())),
+        KeyVerdict::Refused(_) => LastFmFinding::Refused,
+        _ if answer.is_success() => LastFmFinding::Answers,
+        _ => LastFmFinding::Error,
     }
 }
 
-/// The status line for a key Last.fm refuses: not a failure, since radio and search go on without
-/// it.
-pub const LAST_FM_REFUSED: &str = "Last.fm refused this API key. From December 1, 2026 a key works only on an account with Last.fm Pro. Search finds outside songs through Deezer, and your stations keep their songs until Last.fm takes the key again.";
+/// What the Last.fm probe found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LastFmFinding {
+    /// No key is saved.
+    NoKey,
+    /// Last.fm refuses the key.
+    Refused,
+    /// Last.fm answers.
+    Answers,
+    /// Last.fm had an error, or nothing answered.
+    Error,
+}
+
+/// The Last.fm card for what the probe found. A refused key keeps `ok`: radio and search go on
+/// without it.
+pub(super) fn last_fm_row(finding: LastFmFinding) -> ServiceProbe {
+    match finding {
+        LastFmFinding::NoKey => ServiceProbe::new(true, LASTFM_KEY_WORDS)
+            .unconfigured()
+            .fix(LAST_FM_TAB),
+        LastFmFinding::Refused => ServiceProbe::new(true, LAST_FM_REFUSED)
+            .warning(true)
+            .tone(ProbeState::Bad)
+            .fix(LAST_FM_TAB),
+        LastFmFinding::Answers => ServiceProbe::new(true, "Connected."),
+        LastFmFinding::Error => {
+            ServiceProbe::new(false, "Last.fm had an error. Try again in a while.").fix(LAST_FM_TAB)
+        }
+    }
+}
+
+/// The Last.fm card's and the radio row's words for a key Last.fm refuses.
+pub const LAST_FM_REFUSED: &str = "Last.fm refused this key. Since December 1, 2026 a key needs Last.fm Pro.";
+/// What a working Last.fm key adds, on the Last.fm card and the radio row while no key is set.
+pub const LASTFM_KEY_WORDS: &str = "A working key adds Last.fm to radio, artist mixes and search, and lets Octo scrobble. Since December 1, 2026 a key needs Last.fm Pro.";
 
 /// Where albums, artists and song details come from: Deezer, or Apple Music's catalog standing in
 /// where Deezer does not serve the server or cannot be reached. Read from the reach; asks nothing.
@@ -634,13 +992,41 @@ fn catalog_probe(reach: Option<Reach>) -> ServiceProbe {
                 if country.is_empty() { "this server's country" } else { country.as_str() }
             ),
         ),
-        Reach::Unreachable { error } => ServiceProbe::new(
+        Reach::Unreachable { .. } => ServiceProbe::new(
             true,
-            format!(
-                "Octo cannot reach Deezer ({error}), so albums, artists and song details come from Apple Music's catalog."
-            ),
+            "Octo can't reach Deezer right now, so albums, artists and song details come from Apple Music's catalog. It tries again on its own.",
         )
         .warning(true),
+    }
+}
+
+/// Where the music apps reach this Octo, without the host: the page adds the host it was opened
+/// on. Made from the facts read at startup and the saved outside address, never from a request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppAddress {
+    /// The dashboard has a port of its own.
+    pub split: bool,
+    /// That port as bound at startup, when split.
+    pub admin_port: Option<u16>,
+    /// `OCTO_APP_PORT`, else the main listener's port.
+    pub app_port: u16,
+    /// The port is the container's, which may not be the one Docker publishes.
+    pub app_port_guessed: bool,
+    /// `Server:PublicUrl`, trimmed; `None` when blank.
+    pub public_url: Option<String>,
+}
+
+/// The app address from the facts read at startup and `public_url` (`Server:PublicUrl`).
+pub fn app_address(facts: &DeployFacts, public_url: &str) -> AppAddress {
+    let split = facts.admin_port > 0;
+    let public_url = public_url.trim();
+    AppAddress {
+        split,
+        admin_port: split.then_some(facts.admin_port),
+        app_port: facts.app_port_env.unwrap_or(facts.listener_port),
+        app_port_guessed: facts.install == InstallKind::Docker && facts.app_port_env.is_none(),
+        public_url: (!public_url.is_empty()).then(|| public_url.to_string()),
     }
 }
 
@@ -657,7 +1043,8 @@ fn round_trip_offset(now: chrono::DateTime<Utc>) -> String {
 /// shows at a glance whether Octo can reach Navidrome, slskd, Lidarr, the yt-dlp shim, octo-sonic
 /// and Last.fm, and the downloads card's lines (`downloads`, see [`download_lines`]), and whether
 /// this build carries Octo's own AcoustID key (`acoustIdBuiltInKey`, which the AcoustID key's
-/// setting says), and how many crash reports are new (`crashes.new`, left out when the crash
+/// setting says), whether AcoustID can answer now (`acoustIdUsable`, which the page reads to
+/// mark what only an account does), and how many crash reports are new (`crashes.new`, left out when the crash
 /// store cannot answer). Open without a sign-in, but then it answers only `ok` and `configured` per
 /// service (see [`anonymous_status`]).
 pub async fn get_status(
@@ -666,11 +1053,16 @@ pub async fn get_status(
     local_port: Option<Extension<LocalPort>>,
     scheme: Option<Extension<RequestScheme>>,
     headers: HeaderMap,
+    mut unlocked: Unlocked,
 ) -> Response {
     if !caller_of(&caller).is_some_and(AdminCaller::is_admin) {
         return json_ok(&anonymous_status(&state).await);
     }
-    let (mut services, mornye) = tokio::join!(probe_all(&state), mornye_row(&state));
+    let (mut services, mornye, folder) = tokio::join!(
+        probe_all(&state),
+        mornye_row(&state),
+        library_folder_row(&state, &mut unlocked)
+    );
     // Only for an admin, so a signed-out caller never learns that a Mornye exists, and only while
     // Mornye is switched on: a server that never set it up lists no row for it.
     if let Some(mornye) = mornye {
@@ -679,10 +1071,11 @@ pub async fn get_status(
     let mode = state.settings.current().server.mode;
     let mut body = json!({
         "serverMode": mode.as_str(),
-        "octo": ServiceProbe::new(true, "Octo is responding"),
+        "octo": {"ok": true, "detail": "Octo is responding", "warning": false, "configured": true},
         "services": services,
         "downloads": download_lines(&state),
         "acoustIdBuiltInKey": state.acoust_id.has_built_in_key(),
+        "acoustIdUsable": state.acoust_id.is_on(),
         "acoustIdLink": state.acoust_id.link_view(),
         "memory": memory_json(&state, process_rss_bytes()),
         "time": round_trip_offset(Utc::now()),
@@ -731,6 +1124,15 @@ pub async fn get_status(
     } else {
         body["musicBackend"] = external_music_backend_json(&state, services.get("navidrome")).await;
     }
+    // Where the music apps reach Octo, how it was installed, and the build, for an admin only.
+    let facts = state.deploy_facts();
+    body["appAddress"] = json!(app_address(&facts, &state.settings.current().server.public_url));
+    body["install"] = json!(facts.install.as_str());
+    body["version"] = json!(octo_core::VERSION);
+    // The setup checklist reads the cards above; the heart sources read the walk hearts take now.
+    let setup = setup_json(&state, &body["services"], &folder);
+    body["setup"] = setup;
+    body["heartSources"] = heart_sources(&state);
     // How many crash groups are new, for the dashboard's badge; left out when the store cannot
     // answer, so a broken store never takes the status page down.
     if let Some(crashes) = crate::controllers::crash_reports::admin::status_crashes(&state).await {
@@ -1152,6 +1554,7 @@ async fn mornye_row(state: &AppState) -> Option<serde_json::Value> {
                 "Switched on, but it has no address. Set it on the Mornye page."
             )
             .warning(true)
+            .fix(MORNYE_TAB)
         ));
     }
     let url = settings.effective_url();
@@ -1180,23 +1583,31 @@ async fn mornye_row(state: &AppState) -> Option<serde_json::Value> {
     Some(
         keeper
             .kept_for(&url, state.settings.spotiflac_changes())
-            .unwrap_or_else(|| json!(ServiceProbe::new(true, "Mornye has not answered yet.").warning(true))),
+            .unwrap_or_else(mornye_not_answered),
     )
 }
 
-/// Mornye's row: off (optional), unreachable, its check paused (with "pass" when the dashboard can
-/// pass it), its utilities extension missing, or its name and version.
+/// Mornye's row while it has not answered within the keeper's wait.
+fn mornye_not_answered() -> serde_json::Value {
+    json!(
+        ServiceProbe::new(true, "Mornye has not answered yet.")
+            .warning(true)
+            .fix(MORNYE_TAB)
+    )
+}
+
+/// Mornye's row: off, unreachable, its check paused (with "pass" when the dashboard can pass it),
+/// its utilities extension missing, or its name and version.
 pub(super) async fn probe_mornye(state: &AppState) -> serde_json::Value {
     if !state.spotiflac.settings().is_on() {
-        return json!(ServiceProbe::new(true, "Off. Optional.").unconfigured());
+        return json!(ServiceProbe::new(true, "Off.").switched_off(MORNYE_TAB));
     }
     let status = match tokio::time::timeout(PROBE_TIMEOUT, super::spotiflac::mornye_status(state, "")).await {
         Ok(status) => status,
         Err(_) => {
-            return json!(ServiceProbe::new(
-                false,
-                "Mornye did not answer within 5 seconds."
-            ));
+            return json!(
+                ServiceProbe::new(false, "Mornye did not answer within 5 seconds.").fix(MORNYE_TAB)
+            );
         }
     };
     let text = |key: &str| {
@@ -1207,7 +1618,7 @@ pub(super) async fn probe_mornye(state: &AppState) -> serde_json::Value {
             .to_string()
     };
     if !status.get("reachable").and_then(|v| v.as_bool()).unwrap_or(false) {
-        return json!(ServiceProbe::new(false, text("problem")));
+        return json!(ServiceProbe::new(false, text("problem")).fix(MORNYE_TAB));
     }
     if status
         .get("utilitiesMissing")
@@ -1220,6 +1631,7 @@ pub(super) async fn probe_mornye(state: &AppState) -> serde_json::Value {
                 "Mornye needs its utilities extension, which your registry does not list."
             )
             .warning(true)
+            .fix(MORNYE_TAB)
         );
     }
     let now = Utc::now();
@@ -1241,7 +1653,7 @@ pub(super) async fn probe_mornye(state: &AppState) -> serde_json::Value {
             ),
             None => "Check paused".to_string(),
         };
-        let mut row = json!(ServiceProbe::new(true, detail).warning(true));
+        let mut row = json!(ServiceProbe::new(true, detail).warning(true).fix(MORNYE_TAB));
         // The same rule as the dashboard's Pass button, decided once in the status.
         if flag("passable")
             && let Some(object) = row.as_object_mut()
@@ -1262,10 +1674,11 @@ pub(super) async fn probe_mornye(state: &AppState) -> serde_json::Value {
 }
 
 /// The downloads card's lines: what Octo's checks of downloads by their sound cannot do right
-/// now, in the order the card shows them, each with its `id` and whether it is a `warning` (AcoustID
-/// switched off is a choice, so it only informs). The line for imported downloads going unchecked
-/// names the setting its switch turns on (`turnOn`), the same one the Verify downloads card's
-/// switch saves. Empty when there is nothing to say.
+/// now, in the order the card shows them, each with its `id` and whether it is a `warning`. The
+/// line for imported downloads going unchecked names the setting its switch turns on (`turnOn`),
+/// the same one the Verify downloads card's switch saves. The AcoustID account, AcoustID switched
+/// off and a refused pasted key are the setup checklist's song check row. Empty when there is
+/// nothing to say.
 fn download_lines(state: &AppState) -> Vec<serde_json::Value> {
     let holds = state.soulseek_holds.snapshot();
     let waits_for_acoust_id = holds
@@ -1281,50 +1694,10 @@ fn download_lines(state: &AppState) -> Vec<serde_json::Value> {
     if state.acoust_id.built_in_key_refused() {
         lines.push(line("builtInKeyRefused", BUILT_IN_KEY_REFUSED, true));
     }
-    lines.extend(account_line(&state.acoust_id.link_view()));
-    // Off by its setting or for want of an application key; off for want of a user key has the
-    // account line instead.
-    if !state.acoust_id.is_on() && !state.acoust_id.needs_user_key() {
-        lines.push(line("acoustIdOff", ACOUST_ID_OFF, false));
-    }
     if waits_for_acoust_id {
         lines.push(line("acoustIdHolds", ACOUST_ID_HOLDS, true));
     }
-    if state.acoust_id.submission_key_refused() {
-        lines.push(line("submissionKeyRefused", SUBMISSION_KEY_REFUSED, true));
-    }
     lines
-}
-
-/// The downloads card's one AcoustID account line, read from the account row's state alone: a
-/// prompt to connect while no user key is in use (a warning once lookups need one, or from the
-/// date), a wait while a link waits for the person, a link made through another application key.
-/// None while a key is in use or AcoustID is off for another reason. `connect` marks a line whose
-/// button runs Connect; a waiting line carries the page to approve on.
-pub fn account_line(view: &LinkView) -> Option<serde_json::Value> {
-    let (id, text, warning, connect) = match view.state {
-        "idle" | "pastedRefused" | "declined" | "expired" | "revoked" | "unknown" if view.needs_key => {
-            ("acoustIdNeedsKey", ACOUST_ID_NEEDS_KEY, true, true)
-        }
-        "idle" | "pastedRefused" | "declined" | "expired" | "revoked" | "unknown" => {
-            if view.deadline_passed {
-                ("acoustIdConnect", ACOUST_ID_CONNECT_AFTER, true, true)
-            } else {
-                ("acoustIdConnect", ACOUST_ID_CONNECT_BEFORE, false, true)
-            }
-        }
-        "pending" | "checking" => ("acoustIdPending", ACOUST_ID_PENDING, false, false),
-        "otherApp" => ("acoustIdOtherApp", ACOUST_ID_OTHER_APP, true, true),
-        _ => return None,
-    };
-    let mut line = json!({ "id": id, "text": text, "warning": warning });
-    if connect {
-        line["connect"] = json!(true);
-    }
-    if let Some(url) = view.url.as_deref().filter(|_| id == "acoustIdPending") {
-        line["url"] = json!(url);
-    }
-    Some(line)
 }
 
 /// Every service's probe, by name. They run in parallel: the total is the slowest, not the sum.
@@ -1349,6 +1722,469 @@ async fn probe_all(state: &AppState) -> serde_json::Map<String, serde_json::Valu
     .into_iter()
     .map(|(name, probe)| (name.to_string(), json!(probe)))
     .collect()
+}
+
+/// How a setup checklist row reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum SetupState {
+    Ok,
+    Warn,
+    Bad,
+    Off,
+    Pending,
+}
+
+/// One row of the setup checklist: what it is about, how it stands, whether it counts toward the
+/// summary (`required`), its words, the page its button opens, and the button the page draws
+/// instead (`action`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct SetupRow {
+    pub(super) id: &'static str,
+    pub(super) title: &'static str,
+    pub(super) state: SetupState,
+    pub(super) required: bool,
+    pub(super) text: String,
+    pub(super) fix: ProbeFix,
+    pub(super) action: Option<&'static str>,
+}
+
+impl SetupRow {
+    /// A row whose button opens `tab`, worded by its state.
+    pub(super) fn new(
+        id: &'static str,
+        title: &'static str,
+        required: bool,
+        state: SetupState,
+        text: impl Into<String>,
+        tab: &'static str,
+    ) -> Self {
+        let label = match state {
+            SetupState::Ok | SetupState::Pending => "Open",
+            SetupState::Warn | SetupState::Bad => "Fix",
+            SetupState::Off => "Set up",
+        };
+        SetupRow {
+            id,
+            title,
+            state,
+            required,
+            text: text.into(),
+            fix: ProbeFix { tab, label },
+            action: None,
+        }
+    }
+
+    /// Off by a switch the person can turn back on at `tab`.
+    fn turn_on(mut self, tab: &'static str) -> Self {
+        self.fix = ProbeFix {
+            tab,
+            label: "Turn on",
+        };
+        self
+    }
+
+    /// The page draws a Connect button for the AcoustID account instead of the row's button.
+    fn connect(mut self) -> Self {
+        self.action = Some("acoustidConnect");
+        self
+    }
+}
+
+/// The song check row's words while Verify downloads is off.
+pub(super) const SONG_CHECKS_OFF: &str = "Song checks are off, so downloads aren't checked by their sound.";
+/// The song check row's words for a build with no AcoustID application key.
+pub(super) const NO_APP_KEY: &str = "This build of Octo has no AcoustID application key. Set your own on the Download checks page, under Use your own AcoustID application.";
+
+/// What the library folder row knows of the folder new songs are saved to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum FolderRow {
+    /// Octo can write to the folder at this path.
+    Writable(String),
+    /// Octo can't write to the folder at this path, empty when there is none.
+    NotWritable(String),
+    /// Navidrome has not said which folder it scans yet.
+    Checking,
+}
+
+/// Where new songs are saved, worked out as `library-status` does, and whether Octo can write
+/// there, from the kept answer (`AppState::library_folder_check`), which asks the folder at most
+/// once every ten minutes. Checking while Navidrome has not answered within the probe budget.
+async fn library_folder_row(state: &AppState, unlocked: &mut Unlocked) -> FolderRow {
+    let identity = &state.navidrome_identity;
+    if tokio::time::timeout(PROBE_TIMEOUT, identity.detect_music_folder(false))
+        .await
+        .is_err()
+    {
+        return FolderRow::Checking;
+    }
+    let configured = state.settings.raw("Library:DownloadPath").unwrap_or_default();
+    let path = identity.effective_download_path(&configured);
+    if state
+        .library_folder_check
+        .check_gated(unlocked, &state.placement_gate, &path, false)
+        .await
+    {
+        FolderRow::Writable(path)
+    } else {
+        FolderRow::NotWritable(path)
+    }
+}
+
+/// The music server row: the Music server card's answer and words.
+pub(super) fn music_server_row(services: &serde_json::Value) -> SetupRow {
+    let navidrome = &services["navidrome"];
+    let state = if navidrome["ok"] == true {
+        SetupState::Ok
+    } else {
+        SetupState::Bad
+    };
+    let text = navidrome["detail"].as_str().unwrap_or_default();
+    SetupRow::new("musicServer", "Music server", true, state, text, MUSIC_SERVER_TAB)
+}
+
+/// The library folder row.
+pub(super) fn library_folder_setup_row(folder: &FolderRow) -> SetupRow {
+    let (state, text) = match folder {
+        FolderRow::Writable(path) => (SetupState::Ok, format!("New songs are saved to {path}.")),
+        FolderRow::NotWritable(path) if path.is_empty() => (
+            SetupState::Bad,
+            "Octo has no folder to save songs in. Pick one on the Library folder page.".to_string(),
+        ),
+        FolderRow::NotWritable(path) => (
+            SetupState::Bad,
+            format!("Octo can't write to {path}. Check the folder's permissions, or pick another folder."),
+        ),
+        FolderRow::Checking => (SetupState::Pending, "Checking the folder…".to_string()),
+    };
+    SetupRow::new(
+        "libraryFolder",
+        "A folder to save songs in",
+        true,
+        state,
+        text,
+        LIBRARY_TAB,
+    )
+}
+
+/// The download source row, from the heart sources in use (`in_use`, the songs' walk then what
+/// the albums' adds) and the cards: ok while any of them answers, read from its card's `ok`.
+pub(super) fn download_source_row(in_use: &[HeartDownloadSource], services: &serde_json::Value) -> SetupRow {
+    let row = |state, text: String| {
+        SetupRow::new(
+            "downloadSource",
+            "Somewhere to download songs from",
+            true,
+            state,
+            text,
+            DOWNLOAD_SOURCES_TAB,
+        )
+    };
+    if in_use.is_empty() {
+        return row(
+            SetupState::Bad,
+            "No download source is switched on, so hearting a song downloads nothing.".to_string(),
+        );
+    }
+    let answering: Vec<HeartDownloadSource> = in_use
+        .iter()
+        .copied()
+        .filter(|source| {
+            let card = &services[service_of(*source)];
+            card["ok"] == true && card["blocksDownloads"] != true
+        })
+        .collect();
+    if answering.is_empty() {
+        let (signed_out, silent): (Vec<HeartDownloadSource>, Vec<HeartDownloadSource>) = in_use
+            .iter()
+            .copied()
+            .partition(|source| services[service_of(*source)]["blocksDownloads"] == true);
+        let mut text = String::new();
+        if !signed_out.is_empty() {
+            text.push_str(
+                "Soulseek is switched on but isn't signed in to the Soulseek network, so hearts can't download from it.",
+            );
+        }
+        if !silent.is_empty() {
+            let (is, isnt) = if silent.len() == 1 {
+                ("is", "isn't")
+            } else {
+                ("are", "aren't")
+            };
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(&format!(
+                "{} {is} switched on but {isnt} answering.",
+                names(&silent)
+            ));
+        }
+        return row(SetupState::Bad, text);
+    }
+    let is = if answering.len() == 1 { "is" } else { "are" };
+    row(
+        SetupState::Ok,
+        format!(
+            "Hearting a song in your app downloads it. {} {is} answering.",
+            names(&answering)
+        ),
+    )
+}
+
+/// The card a heart source's answer is read from.
+fn service_of(source: HeartDownloadSource) -> &'static str {
+    match source {
+        HeartDownloadSource::Soulseek => "slskd",
+        HeartDownloadSource::Mornye => "mornye",
+        HeartDownloadSource::YouTube => "ytDlpShim",
+        HeartDownloadSource::Lidarr => "lidarr",
+    }
+}
+
+/// A heart source's name as the dashboard shows it.
+fn source_name(source: HeartDownloadSource) -> &'static str {
+    match source {
+        HeartDownloadSource::Soulseek => "Soulseek",
+        HeartDownloadSource::Mornye => "Mornye",
+        HeartDownloadSource::YouTube => "YouTube",
+        HeartDownloadSource::Lidarr => "Lidarr",
+    }
+}
+
+/// Source names joined for a sentence: "A", "A and B", "A, B and C".
+fn names(sources: &[HeartDownloadSource]) -> String {
+    let words: Vec<&str> = sources.iter().map(|source| source_name(*source)).collect();
+    match words.split_last() {
+        None => String::new(),
+        Some((last, [])) => last.to_string(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// The sources hearts walk: the songs' steps, then any the albums' add.
+fn sources_in_use(song: &[HeartDownloadSource], album: &[HeartDownloadSource]) -> Vec<HeartDownloadSource> {
+    let mut in_use = song.to_vec();
+    for source in album {
+        if !in_use.contains(source) {
+            in_use.push(*source);
+        }
+    }
+    in_use
+}
+
+/// The song check row, from the AcoustID account row (`view`) and the Verify downloads switch. An
+/// unconnected account is an optional offer both before and after the date lookups need a user key,
+/// because Octo checks each download's sound against the catalog's clip without one; a broken or
+/// refused connection warns before that date and counts as a fault after.
+pub(super) fn song_check_row(view: &LinkView, verify_downloads: bool) -> SetupRow {
+    let after = view.deadline_passed || view.needs_key;
+    let miss = if after { SetupState::Bad } else { SetupState::Warn };
+    let row = |required, state, text: &str| {
+        SetupRow::new(
+            "songCheck",
+            "Song check account (AcoustID)",
+            required,
+            state,
+            text,
+            SONG_CHECK_TAB,
+        )
+    };
+    if !verify_downloads || view.state == "off" {
+        return row(after, SetupState::Off, SONG_CHECKS_OFF).turn_on(CHECKS_TAB);
+    }
+    match view.state {
+        "connected" | "pasted" => row(after, SetupState::Ok, "Connected."),
+        "pending" | "checking" => row(after, SetupState::Pending, "Waiting for AcoustID to answer."),
+        "declined" => row(
+            after,
+            miss,
+            "Connecting to AcoustID was cancelled. Connect again to keep the song check on.",
+        )
+        .connect(),
+        "expired" => row(
+            after,
+            miss,
+            "The AcoustID connection ran out. Connect again to keep the song check on.",
+        )
+        .connect(),
+        "revoked" | "notTaking" => row(
+            after,
+            miss,
+            "AcoustID access was taken back. Connect again to keep the song check on.",
+        )
+        .connect(),
+        "otherApp" => row(after, miss, ACOUST_ID_OTHER_APP).connect(),
+        "pastedRefused" => row(after, miss, SUBMISSION_KEY_REFUSED),
+        "appKeyRefused" => row(after, miss, BUILT_IN_KEY_REFUSED),
+        "noAppKey" => row(after, miss, NO_APP_KEY),
+        _ if after => row(false, SetupState::Off, ACOUST_ID_CONNECT_AFTER).connect(),
+        _ => row(false, SetupState::Off, ACOUST_ID_CONNECT_BEFORE).connect(),
+    }
+}
+
+/// The radio row: the Last.fm radio switch, then the Last.fm card.
+pub(super) fn radio_row(radio_on: bool, last_fm: &serde_json::Value) -> SetupRow {
+    let row = |state, text: &str, tab| SetupRow::new("radio", "Radio and Last.fm", false, state, text, tab);
+    if !radio_on {
+        return row(SetupState::Off, "Radio is off.", RADIO_TAB).turn_on(RADIO_TAB);
+    }
+    if last_fm["configured"] == false {
+        return row(SetupState::Off, LASTFM_KEY_WORDS, LAST_FM_TAB);
+    }
+    if last_fm["detail"] == LAST_FM_REFUSED {
+        return row(SetupState::Warn, LAST_FM_REFUSED, LAST_FM_TAB);
+    }
+    row(SetupState::Ok, "Last.fm answers.", RADIO_TAB)
+}
+
+/// The notifications row: set up when ntfy or Discord has an address.
+pub(super) fn notifications_row(ntfy_url: &str, discord_webhook_url: &str) -> SetupRow {
+    let (state, text) = if ntfy_url.trim().is_empty() && discord_webhook_url.trim().is_empty() {
+        (SetupState::Off, "A message on your phone when a heart fails.")
+    } else {
+        (
+            SetupState::Ok,
+            "Messages are set up. Send a test from Notifications.",
+        )
+    };
+    SetupRow::new(
+        "notifications",
+        "Notifications",
+        false,
+        state,
+        text,
+        NOTIFICATIONS_TAB,
+    )
+}
+
+/// The setup checklist from the cards (`services`) and the library folder's facts.
+fn setup_json(state: &AppState, services: &serde_json::Value, folder: &FolderRow) -> serde_json::Value {
+    let settings = state.settings.current();
+    let coordinator = &state.heart_acquisition_coordinator;
+    let in_use = sources_in_use(
+        &coordinator.enabled_steps(false),
+        &coordinator.enabled_steps(true),
+    );
+    setup_answer(vec![
+        music_server_row(services),
+        library_folder_setup_row(folder),
+        download_source_row(&in_use, services),
+        song_check_row(&state.acoust_id.link_view(), settings.soulseek.verify_downloads),
+        radio_row(settings.last_fm.enable_radio, &services["lastfm"]),
+        notifications_row(
+            &settings.notifications.ntfy_url,
+            &settings.notifications.discord_webhook_url,
+        ),
+    ])
+}
+
+/// The checklist's answer: the rows, and the summary of the required ones, where `missing`
+/// counts those that are bad and `checking` those still pending.
+pub(super) fn setup_answer(rows: Vec<SetupRow>) -> serde_json::Value {
+    let required = rows.iter().filter(|row| row.required).count();
+    let count = |state| {
+        rows.iter()
+            .filter(|row| row.required && row.state == state)
+            .count()
+    };
+    let missing = count(SetupState::Bad);
+    let checking = count(SetupState::Pending);
+    let text = match (missing, checking) {
+        (0, 0) => "Setup complete. Point your music apps at the address below.".to_string(),
+        (0, _) => "Checking setup…".to_string(),
+        (1, _) => "1 step left before hearts work.".to_string(),
+        (n, _) => format!("{n} steps left before hearts work."),
+    };
+    json!({
+        "rows": rows,
+        "summary": {
+            "required": required,
+            "done": required - missing - checking,
+            "missing": missing,
+            "checking": checking,
+            "text": text,
+        },
+    })
+}
+
+/// The heart sources in order, each with its own switches, whether hearts use it now, why not,
+/// and its place in each walk. Soulseek's entry reads the link as built at startup.
+fn heart_sources(state: &AppState) -> serde_json::Value {
+    let settings = state.settings.current();
+    let link = state.soulseek_link.as_ref();
+    let coordinator = &state.heart_acquisition_coordinator;
+    json!(heart_source_entries(
+        &settings,
+        link.built(),
+        soulseek_restart_pending(&settings, link),
+        &coordinator.enabled_steps(false),
+        &coordinator.enabled_steps(true),
+    ))
+}
+
+/// The `heartSources` entries, one per row of `heart_download_order`, with the walks hearts take
+/// now (`song`, `album`) and the Soulseek link as built (`built`, `restart_pending`).
+pub(super) fn heart_source_entries(
+    settings: &octo_core::settings::AppSettings,
+    built: SoulseekBuilt,
+    restart_pending: bool,
+    song: &[HeartDownloadSource],
+    album: &[HeartDownloadSource],
+) -> Vec<serde_json::Value> {
+    let place = |walk: &[HeartDownloadSource], source| {
+        walk.iter()
+            .position(|step| *step == source)
+            .map(|at| json!({ "position": at + 1, "of": walk.len() }))
+    };
+    settings
+        .heart_download_order()
+        .into_iter()
+        .map(|step| {
+            let source = step.source;
+            let song_on = step.song_enabled == Some(true);
+            let album_on = step.album_enabled == Some(true);
+            let (in_song, in_album) = (place(song, source), place(album, source));
+            let in_use = in_song.is_some() || in_album.is_some();
+            let why = if in_use {
+                None
+            } else {
+                why_not_tried(settings, built, source, song_on || album_on)
+            };
+            let mut entry = json!({
+                "source": source_name(source),
+                "stepOn": { "song": song_on, "album": album_on },
+                "inUse": in_use,
+                "why": why,
+                "song": in_song,
+                "album": in_album,
+            });
+            if source == HeartDownloadSource::Soulseek {
+                entry["pendingRestart"] = json!(restart_pending);
+            }
+            entry
+        })
+        .collect()
+}
+
+/// Why hearts skip a source, the first that applies: its own switches are off, Soulseek was off
+/// when the link was built, Mornye is off, or it isn't set up (for Soulseek, the address was
+/// blank when the link was built).
+fn why_not_tried(
+    settings: &octo_core::settings::AppSettings,
+    built: SoulseekBuilt,
+    source: HeartDownloadSource,
+    step_on: bool,
+) -> Option<&'static str> {
+    if !step_on {
+        return Some("switchedOff");
+    }
+    match source {
+        HeartDownloadSource::Soulseek if !built.switched_on => Some("serviceOff"),
+        HeartDownloadSource::Soulseek if !built.address_set => Some("notSetUp"),
+        HeartDownloadSource::Mornye if !settings.spotiflac.is_on() => Some("mornyeOff"),
+        HeartDownloadSource::Lidarr if !lidarr_set_up(&settings.lidarr) => Some("notSetUp"),
+        _ => None,
+    }
 }
 
 /// The signed-out status answer, kept ten seconds (`AnonymousStatusFor`), with when it was made.
@@ -1412,7 +2248,13 @@ async fn anonymous_status(state: &AppState) -> serde_json::Value {
 pub async fn get_lidarr_options(State(state): State<AppState>) -> Response {
     match state.lidarr_client.get_options().await {
         Ok(options) => json_ok(&options),
-        Err(e) => object_result(StatusCode::BAD_REQUEST, &json!({ "error": e.to_string() })),
+        Err(e) => {
+            warn!("Lidarr's choices could not be read: {e}");
+            object_result(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": lidarr_words(e.kind()) }),
+            )
+        }
     }
 }
 
@@ -1453,6 +2295,13 @@ pub async fn test_lidarr_connection(
             return object_result(StatusCode::BAD_REQUEST, &json!({ "ok": false, "error": words }));
         }
     };
+    // A typed address without a scheme ("lidarr:8686") reads as a URL of scheme "lidarr" and
+    // fails as nothing answering, so it is told here.
+    let address = request.base_url.as_deref().unwrap_or("").trim();
+    let lowered = address.to_ascii_lowercase();
+    if !address.is_empty() && !lowered.starts_with("http://") && !lowered.starts_with("https://") {
+        return lidarr_refusal(LidarrErrorKind::BadAddress);
+    }
     match state
         .lidarr_client
         .test_connection(request.base_url.as_deref().unwrap_or(""), key.unwrap_or(""))
@@ -1463,10 +2312,35 @@ pub async fn test_lidarr_connection(
             "message": "Connected to Lidarr. Choices loaded.",
             "options": options,
         })),
-        Err(e) => object_result(
-            StatusCode::BAD_REQUEST,
-            &json!({ "ok": false, "error": e.to_string() }),
-        ),
+        Err(e) => {
+            warn!("The Lidarr test failed: {e}");
+            lidarr_refusal(e.kind())
+        }
+    }
+}
+
+/// `lidarr/test`'s refusal: the plain words for `kind`, and the kind's name for the page.
+fn lidarr_refusal(kind: LidarrErrorKind) -> Response {
+    object_result(
+        StatusCode::BAD_REQUEST,
+        &json!({ "ok": false, "error": lidarr_words(kind), "kind": kind.name() }),
+    )
+}
+
+/// The dashboard's words for a Lidarr failure. None holds a status code.
+fn lidarr_words(kind: LidarrErrorKind) -> &'static str {
+    match kind {
+        LidarrErrorKind::KeyRefused => {
+            "Lidarr refused this API key. Copy it again from Settings, General, Security in Lidarr."
+        }
+        LidarrErrorKind::BadAddress => "Start the address with http:// or https://.",
+        LidarrErrorKind::Unreachable => {
+            "Nothing answered at that address. Use the address you open Lidarr at, such as http://192.168.1.10:8686."
+        }
+        LidarrErrorKind::TimedOut => "Lidarr took too long to answer. Check the address, then try again.",
+        LidarrErrorKind::NotLidarr => "Something answered, but it isn't Lidarr. Check the address and port.",
+        LidarrErrorKind::ServerError => "Lidarr had an error. Check Lidarr's own log, then try again.",
+        LidarrErrorKind::Missing => "Add Lidarr's address and API key first.",
     }
 }
 
@@ -1564,7 +2438,9 @@ mod tests {
 
     async fn status_as(state: &AppState, caller: Caller) -> serde_json::Value {
         use http_body_util::BodyExt;
-        let reply = get_status(State(state.clone()), caller, None, None, HeaderMap::new()).await;
+        let unlocked =
+            crate::services::gate::test_kit::TestGate::mint_unlocked_with(state.gate_locks.clone());
+        let reply = get_status(State(state.clone()), caller, None, None, HeaderMap::new(), unlocked).await;
         let body = reply.into_body().collect().await.expect("the body").to_bytes();
         serde_json::from_slice(&body).expect("a JSON answer")
     }
@@ -1701,10 +2577,13 @@ mod tests {
             error: "connection refused".into(),
         }));
         assert!(unreachable.ok && unreachable.warning);
+        assert_eq!(
+            unreachable.detail,
+            "Octo can't reach Deezer right now, so albums, artists and song details come from Apple Music's catalog. It tries again on its own."
+        );
         assert!(
-            unreachable
-                .detail
-                .starts_with("Octo cannot reach Deezer (connection refused)")
+            !unreachable.detail.contains("connection refused"),
+            "the engine's own error stays in the log"
         );
     }
 

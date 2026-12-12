@@ -31,6 +31,7 @@ fn gate(origin: AcquisitionOrigin) -> HeartGate {
         heard_seconds: None,
         expected_seconds: ExpectedSeconds::NotComputed,
         legacy_heard_seconds: None,
+        keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
         reading: HeardReading::NotHeard,
     }
 }
@@ -196,6 +197,7 @@ fn download_with(
         artist_free: false,
         import_rule: false,
         names_rerun: false,
+        lossless_member: None,
         expected_seconds: ExpectedSeconds::None,
         lengths: Some(lengths),
         judged: None,
@@ -248,4 +250,63 @@ async fn a_settled_gate_keeps_its_value_when_it_joins_again_unsettled() {
         0,
         "nothing left to work out"
     );
+}
+
+#[test]
+fn keyless_merge_a_live_not_asked_gate_keeps_the_known_found_clip() {
+    use octo_core::fingerprint::heart_gate::HeardRecording;
+    use octo_core::fingerprint::keyless::{ClipFound, KeylessClip, KeylessClipFacts};
+    let r = HeardRecording {
+        title: "Help!".into(),
+        artist: "The Beatles".into(),
+        ..Default::default()
+    };
+    let found = KeylessClip::Found(KeylessClipFacts {
+        print: vec![1, 2, 3],
+        found: ClipFound::Isrc,
+        title: "Help!".into(),
+        version_words_match: true,
+        versions: Vec::new(),
+    });
+    let mut gates = vec![HeartGate {
+        r: Some(r.clone()),
+        keyless_clip: found.clone(),
+        ..gate(AcquisitionOrigin::Heart)
+    }];
+    let live = vec![HeartGate {
+        r: Some(r),
+        ..gate(AcquisitionOrigin::Heart)
+    }];
+
+    merge_gates(&mut gates, live);
+
+    assert_eq!(gates.len(), 1);
+    assert_eq!(gates[0].keyless_clip, found);
+}
+
+#[test]
+fn keyless_merge_another_r_does_not_keep_the_clip() {
+    use octo_core::fingerprint::heart_gate::HeardRecording;
+    use octo_core::fingerprint::keyless::KeylessClip;
+    let a = HeardRecording {
+        title: "A".into(),
+        ..Default::default()
+    };
+    let b = HeardRecording {
+        title: "B".into(),
+        ..Default::default()
+    };
+    let mut gates = vec![HeartGate {
+        r: Some(a),
+        keyless_clip: KeylessClip::NoClip,
+        ..gate(AcquisitionOrigin::Heart)
+    }];
+    merge_gates(
+        &mut gates,
+        vec![HeartGate {
+            r: Some(b),
+            ..gate(AcquisitionOrigin::Heart)
+        }],
+    );
+    assert!(matches!(gates[0].keyless_clip, KeylessClip::NotAsked));
 }

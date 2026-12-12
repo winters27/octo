@@ -176,6 +176,11 @@ impl RadioSourceSet {
         answers.into_iter().map(|(answer, _)| answer).collect()
     }
 
+    /// Whether any configured radio source is currently resting after repeated failures.
+    pub fn has_resting(&self) -> bool {
+        self.resting(None)
+    }
+
     /// Whether a source that would otherwise be asked is resting now.
     fn resting(&self, only: Option<&(dyn Fn(&dyn IRadioSource) -> bool + Sync)>) -> bool {
         let now = Utc::now();

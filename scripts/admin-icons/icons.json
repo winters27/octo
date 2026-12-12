@@ -1,6 +1,7 @@
 {
   "phosphor": {
     "regular": [
+      "android-logo",
       "arrow-clockwise",
       "arrow-counter-clockwise",
       "arrow-square-out",
@@ -16,6 +17,8 @@
       "clipboard-text",
       "clock",
       "copy",
+      "desktop",
+      "device-mobile",
       "dots-six-vertical",
       "file-arrow-up",
       "file-text",
@@ -28,6 +31,7 @@
       "image-square",
       "info",
       "key",
+      "laptop",
       "link-simple",
       "magnifying-glass",
       "microphone-stage",
@@ -38,11 +42,13 @@
       "plus",
       "pulse",
       "radio",
+      "seal-check",
       "sign-in",
       "sliders-horizontal",
       "spotify-logo",
       "stack",
       "tag",
+      "terminal-window",
       "trash",
       "tray-arrow-down",
       "warning",
@@ -80,6 +86,11 @@
     "svc-qobuz",
     "svc-soundcloud",
     "svc-pandora",
-    "svc-youtube"
+    "svc-youtube",
+    "mig-plex",
+    "mig-jellyfin",
+    "mig-emby",
+    "mig-opensubsonic",
+    "mig-playlist-files"
   ]
 }

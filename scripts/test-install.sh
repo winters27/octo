@@ -221,13 +221,32 @@ run
   && pass "a first install makes no SpotiFLAC folder" || fail "a first install made a SpotiFLAC folder"
 for want in SUBSONIC_URL=http://navidrome:4533 COMPOSE_PROFILES=navidrome SUBSONIC_ADMIN_USERNAME=admin "DOWNLOAD_PATH=$work/octo/downloads" \
     DOWNLOAD_SOURCE=YouTube SLSKD_ENABLED=false STORAGE_MODE=Stream FOLDER_STRUCTURE=Flat SLSKD_USERNAME=admin \
-    LIDARR_QUALITY_PROFILE_ID=0 LIDARR_COMPLETION_MODE=Accepted EXPLICIT_FILTER=All; do
+    LIDARR_QUALITY_PROFILE_ID=0 LIDARR_COMPLETION_MODE=Accepted EXPLICIT_FILTER=All LYRICS_BESIDE_DOWNLOADS=true; do
   grep -qx "$want" "$work/octo/.env" && pass "a first install writes $want" || fail "a first install did not write $want"
 done
 [ -n "$(value_of "$work/octo/.env" SLSKD_PASSWORD)" ] \
   && pass "a first install makes an slskd password" || fail "no slskd password on a first install"
 grep -q 'Kept from your earlier' "$work/octo/.env" \
   && fail "a first install has a kept section" || pass "a first install has nothing to keep"
+
+# A first install run again leaves .env as it was: the lyrics line is the installer's own.
+cp "$work/octo/.env" "$work/first-install.env"
+run
+cmp -s "$work/first-install.env" "$work/octo/.env" \
+  && pass "a first install run again changes nothing" || { fail "a first install run again changed .env:"; diff "$work/first-install.env" "$work/octo/.env"; }
+
+# An update leaves Lyrics for downloads as it was: no line stays no line, an owner's false stays false.
+fresh
+known_navidrome
+run
+grep -q '^LYRICS_BESIDE_DOWNLOADS=' "$work/octo/.env" \
+  && fail "an update wrote a Lyrics for downloads line" || pass "an update with no lyrics line writes none"
+fresh
+known_navidrome "LYRICS_BESIDE_DOWNLOADS=false"
+run
+[ "$(grep -c '^LYRICS_BESIDE_DOWNLOADS=' "$work/octo/.env")" = 1 ] && grep -qx 'LYRICS_BESIDE_DOWNLOADS=false' "$work/octo/.env" \
+  && ! grep -q 'Kept from your earlier' "$work/octo/.env" \
+  && pass "an update keeps Lyrics for downloads off, in its own place" || fail "lyrics line on an update: $(grep LYRICS_BESIDE "$work/octo/.env" | paste -sd ' ' -)"
 
 # An older installer wrote some settings empty; a re-run fills them with their defaults.
 fresh
@@ -254,17 +273,18 @@ expect_images "without ghcr.io everything is built" "octo yt-dlp-shim octo-sonic
 
 # In a git checkout, an image whose folder changed since the release the folder names is built,
 # because its published image is not what the folder holds: Octo's own code, its Dockerfile, the
-# dashboard it serves, or a sidecar. A change to the C# app alone is not in the image, so Octo is
-# still pulled. One the user pinned with OCTO_IMAGE_TAG is pulled anyway. The release is the
-# VERSION file's; the C# project's number is not read once there is one.
+# dashboard it serves, or a sidecar. A change to a file no image is built from, such as the docs,
+# still pulls Octo. One the user pinned with OCTO_IMAGE_TAG is pulled anyway. The release is the
+# VERSION file's; the old C# project's number (octo/octo.csproj, still in folders from 2026.10.05
+# and earlier) is read only when there is no VERSION.
 fresh
 (
   cd "$work/octo" || exit 1
-  mkdir -p octo/wwwroot crates/octo/src yt-dlp-shim sonic
+  mkdir -p octo wwwroot crates/octo/src yt-dlp-shim sonic docs
   echo 2026.10.08 > VERSION
   printf '<InformationalVersion>2026.10.05</InformationalVersion>\n' > octo/octo.csproj
-  echo one > crates/octo/src/main.rs && echo one > Dockerfile && echo one > octo/wwwroot/admin.js
-  echo one > octo/Program.cs
+  echo one > crates/octo/src/main.rs && echo one > Dockerfile && echo one > wwwroot/admin.js
+  echo one > docs/notes.md
   echo one > yt-dlp-shim/app.py && echo one > sonic/main.rs
   git init -q . && git config core.autocrlf false && git add -A && git -c user.email=t@example.com -c user.name=t commit -qm release && git tag 2026.10.08
 ) || fail "could not make the test checkout"
@@ -280,14 +300,14 @@ expect_images "Octo changed since the release is built, never pulled over" "yt-d
 grep -q 'octo changed since its release, so it is built from this folder' "$work/out.log" \
   && pass "the installer says why Octo is built" || fail "the installer did not say why Octo is built"
 git -C "$work/octo" checkout -q -- crates
-echo two > "$work/octo/octo/wwwroot/admin.js"
+echo two > "$work/octo/wwwroot/admin.js"
 run
 expect_images "a changed dashboard builds Octo" "yt-dlp-shim octo-sonic | octo-source"
-git -C "$work/octo" checkout -q -- octo
-echo two > "$work/octo/octo/Program.cs"
+git -C "$work/octo" checkout -q -- wwwroot
+echo two > "$work/octo/docs/notes.md"
 run
-expect_images "a change to the C# app alone still pulls Octo" "octo yt-dlp-shim octo-sonic | "
-git -C "$work/octo" checkout -q -- octo
+expect_images "a change to the docs alone still pulls Octo" "octo yt-dlp-shim octo-sonic | "
+git -C "$work/octo" checkout -q -- docs
 echo two > "$work/octo/Dockerfile"
 run
 expect_images "a changed Dockerfile builds Octo" "yt-dlp-shim octo-sonic | octo-source"
@@ -313,6 +333,16 @@ grep -q 'waiting for the other services' "$work/out.log"   && fail "the installe
 fresh
 FAKE_SONIC_DOWN=1 run
 grep -q 'waiting for the other services' "$work/out.log"   && fail "the installer waited for octo-sonic on an empty music folder" || pass "octo-sonic on an empty music folder is not waited for"
+
+# A dashboard on a port of its own: Octo is checked and printed on the .env ports, and the
+# service health, which only the dashboard's port answers, is left to the dashboard.
+fresh
+known_navidrome "OCTO_PORT=6000" "ADMIN_PORT=6001"
+run
+grep -q 'Octo responded on http://localhost:6000' "$work/out.log" && grep -q 'http://localhost:6001/admin' "$work/out.log" \
+  && grep -q 'http://<this-host>:6000' "$work/out.log" && ! grep -q 'Service health' "$work/out.log" \
+  && pass "a split install checks and prints its own ports" || fail "split install: $(grep -E 'responded|/admin|this-host|Service health' "$work/out.log" | paste -sd ' ' -)"
+[ -s "$FAKE_STATUS_CALLS" ] && fail "a split install asked Octo's port for the dashboard's status" || pass "a split install leaves service health to the dashboard"
 
 # The installer's answer decides only the navidrome profile; any other profile stays.
 fresh

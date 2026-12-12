@@ -213,7 +213,7 @@ struct FakeEdits {
 
 #[async_trait]
 impl IdentitySweepEdits for FakeEdits {
-    fn refusal(&self, _: &str) -> Option<String> {
+    fn refusal(&self, _: &LibraryActionPolicy) -> Option<String> {
         None
     }
 
@@ -223,6 +223,7 @@ impl IdentitySweepEdits for FakeEdits {
         user: &str,
         changes: IndexMap<String, Option<String>>,
         expected_stamp: Option<String>,
+        _: &LibraryActionPolicy,
     ) -> LibraryEditOutcome {
         self.asked
             .lock()
@@ -451,7 +452,7 @@ async fn a_release_the_audio_is_not_on_loses_every_id_it_gave() {
 #[tokio::test]
 async fn a_library_that_cannot_be_read_says_why_in_the_hold_line_and_to_check_one_song() {
     let setup = Setup::new();
-    let words = "Octo could not read your library from Navidrome. Navidrome answered HTTP 502.";
+    let words = "Octo could not read your library from Navidrome. Navidrome had an error. Check Navidrome's own log, then try again.";
     *setup.library.down.lock() = Some(words.to_string());
     let sweep = setup.sweep(FakeVerifier::answering(Vec::new()), actions(60));
 
@@ -472,7 +473,7 @@ async fn a_library_that_cannot_be_read_says_why_in_the_hold_line_and_to_check_on
 #[tokio::test]
 async fn a_library_holding_off_is_not_asked_every_tick() {
     let setup = Setup::new();
-    let words = "Octo could not read your library from Navidrome. Navidrome answered HTTP 502.";
+    let words = "Octo could not read your library from Navidrome. Navidrome had an error. Check Navidrome's own log, then try again.";
     *setup.library.down.lock() = Some(words.to_string());
     *setup.library.holding.lock() = true;
     let sweep = setup.sweep(FakeVerifier::answering(Vec::new()), actions(60));
@@ -524,6 +525,10 @@ async fn it_waits_while_a_download_runs_and_does_nothing_when_off_or_paused() {
     let off = setup.sweep(verifier.clone(), actions(0));
     off.tick().await;
     assert_eq!(off.status().state, "Off");
+    assert_eq!(
+        off.status().reason.as_deref(),
+        Some("Set how many songs an hour to check under Tag check on Library health.")
+    );
 
     let sweep = setup.sweep(verifier.clone(), actions(60));
     setup.activity.busy.store(true, Ordering::SeqCst);
@@ -1313,4 +1318,32 @@ async fn a_song_checked_before_loses_its_copies_and_lists_a_track_number_that_sa
     ticks(&sweep, 2).await;
     assert!(verifier.asked().is_empty());
     assert_eq!(setup.edits.asked.lock().len(), 1);
+}
+
+/// Without an AcoustID account the identity sweep, which names recordings, stays paused and says the
+/// review sweep still checks each song's sound; with verification off it says to turn that on.
+#[tokio::test]
+async fn without_an_account_the_identity_sweep_says_the_review_sweep_still_checks_sound() {
+    let setup = Setup::new();
+    setup.song("a.mp3", "Teenagers", "The Black Parade", &[]);
+    let verifier = FakeVerifier::answering(Vec::new());
+    verifier.not_ready.store(true, Ordering::SeqCst);
+    let sweep = setup.sweep(verifier.clone(), actions(60));
+    let line =
+        "Naming recordings needs an AcoustID account; the review sweep checks each song's sound without one.";
+
+    sweep.tick().await;
+    assert_eq!(sweep.status().state, "Paused");
+    assert_eq!(sweep.status().reason.as_deref(), Some(line));
+    assert_eq!(sweep.check_now("a.mp3").await.err().as_deref(), Some(line));
+    assert!(verifier.asked().is_empty());
+
+    let mut off = (*sweep.settings.current()).clone();
+    off.soulseek.verify_downloads = false;
+    sweep.settings.set(off);
+    sweep.tick().await;
+    assert_eq!(
+        sweep.status().reason.as_deref(),
+        Some("Turn on Verify downloads on the Download checks page.")
+    );
 }

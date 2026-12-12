@@ -174,6 +174,7 @@ fn removed(id: &str, title: &str) -> LibraryActionEntry {
         state: StoredActionState::Applied,
         detail: Some("Removed.".into()),
         dry_run: false,
+        via: None,
         at_utc: Utc::now(),
         history_kept: None,
         revealed_path: None,
@@ -769,3 +770,147 @@ async fn with_show_who_asked_off_two_hearts_hold_as_two_and_one_unstar_leaves_th
 
 #[path = "stars_take_back_tests.rs"]
 mod take_back_tests;
+
+fn saved_link(id: &str) -> crate::services::family::SavedSong {
+    crate::services::family::SavedSong {
+        id: id.to_string(),
+        title: "Teardrop".into(),
+        artist: "Massive Attack".into(),
+        album: "Mezzanine".into(),
+        cover_art: id.to_string(),
+        duration: 330,
+        explicit: 0,
+        saved: Utc::now(),
+    }
+}
+
+/// A saved link from outside the family shows in its saver's getStarred and getStarred2, JSON
+/// and XML, songs and albums, and nobody else's; a wrong password lists none.
+#[tokio::test]
+async fn a_saved_link_joins_both_starred_lists_for_its_saver_only() {
+    let t = HeartApp::new().await;
+    let teardrop = t.register(RoutingKind::Song, "Teardrop");
+    t.state.family_saved.add("alice", saved_link(&teardrop));
+    t.state.family_saved.add_album(
+        "alice",
+        crate::services::family::SavedAlbum {
+            id: "ext-deezer-album-9".into(),
+            name: "Mezzanine".into(),
+            artist: "Massive Attack".into(),
+            cover_art: "ext-deezer-album-9".into(),
+            song_count: 11,
+            year: Some(1998),
+            saved: Utc::now(),
+        },
+    );
+
+    assert_eq!(
+        t.starred2_song_ids(&alice()).await,
+        ["nd-7".to_string(), teardrop.clone()]
+    );
+    let json = get(&t.app, &format!("/rest/getStarred2.view?{}&f=json", alice())).await;
+    assert_eq!(
+        json.envelope()["starred2"]["album"][0]["id"],
+        "ext-deezer-album-9",
+        "{}",
+        json.text()
+    );
+    let older = get(&t.app, &format!("/rest/getStarred.view?{}&f=json", alice())).await;
+    assert_eq!(
+        older.envelope()["starred"]["song"][0]["id"],
+        teardrop.as_str(),
+        "{}",
+        older.text()
+    );
+    let xml = get(&t.app, &format!("/rest/getStarred2.view?{}", alice()))
+        .await
+        .text();
+    assert!(
+        xml.contains(r#"id="nd-7""#) && xml.contains(&format!(r#"id="{teardrop}""#)),
+        "{xml}"
+    );
+
+    assert_eq!(
+        t.starred2_song_ids("apiKey=bob-key&v=1.16.1&c=Symfonium").await,
+        ["nd-7"]
+    );
+    let wrong = get(
+        &t.app,
+        &format!(
+            "/rest/getStarred2.view?{}&f=json",
+            auth("alice", "bad", "Symfonium")
+        ),
+    )
+    .await;
+    assert_eq!(wrong.envelope()["error"]["code"], 40, "{}", wrong.text());
+    assert!(!wrong.text().contains(&teardrop));
+}
+
+/// An unstar of saved links alone answers ok without asking Navidrome and forgets them; with a
+/// library id beside them, only the library id goes to Navidrome.
+#[tokio::test]
+async fn unstar_forgets_a_saved_link_without_asking_navidrome() {
+    let t = HeartApp::new().await;
+    let teardrop = t.register(RoutingKind::Song, "Teardrop");
+    t.state.family_saved.add("alice", saved_link(&teardrop));
+
+    let reply = get(
+        &t.app,
+        &format!("/rest/unstar.view?{}&f=json&id={teardrop}", alice()),
+    )
+    .await;
+    assert_eq!(reply.envelope()["status"], "ok", "{}", reply.text());
+    assert!(!t.state.family_saved.is_saved("alice", &teardrop));
+    assert!(t.ids_sent_to("unstar").await.is_empty());
+
+    t.state.family_saved.add("alice", saved_link(&teardrop));
+    let mixed = get(
+        &t.app,
+        &format!("/rest/unstar.view?{}&f=json&id=nd-1&id={teardrop}", alice()),
+    )
+    .await;
+    assert_eq!(mixed.envelope()["status"], "ok", "{}", mixed.text());
+    assert!(!t.state.family_saved.is_saved("alice", &teardrop));
+    assert_eq!(t.ids_sent_to("unstar").await, [vec!["nd-1"]]);
+}
+
+/// A wrong password takes no saved link back: Navidrome answers the sign-in as it always did.
+#[tokio::test]
+async fn a_wrong_password_unstars_no_saved_link() {
+    let t = HeartApp::new().await;
+    let teardrop = t.register(RoutingKind::Song, "Teardrop");
+    t.state.family_saved.add("alice", saved_link(&teardrop));
+
+    let reply = get(
+        &t.app,
+        &format!(
+            "/rest/unstar.view?{}&f=json&id={teardrop}",
+            auth("alice", "bad", "Symfonium")
+        ),
+    )
+    .await;
+    assert_eq!(reply.envelope()["error"]["code"], 40, "{}", reply.text());
+    assert!(t.state.family_saved.is_saved("alice", &teardrop));
+}
+
+/// Under Off a saved link is in no starred list, and it is still kept: Stream only shows it again.
+#[tokio::test]
+async fn under_off_a_saved_link_is_hidden_and_kept() {
+    let t = HeartApp::new().await;
+    let teardrop = t.register(RoutingKind::Song, "Teardrop");
+    t.state.family_saved.add("alice", saved_link(&teardrop));
+    let mode = |mode: octo_core::settings::OutsideMusic| {
+        let mut settings = (*t.state.settings.current()).clone();
+        settings.subsonic.outside_music = mode;
+        t.state.settings.set(settings);
+    };
+
+    mode(octo_core::settings::OutsideMusic::Off);
+    assert_eq!(t.starred2_song_ids(&alice()).await, ["nd-7"]);
+    assert!(t.state.family_saved.is_saved("alice", &teardrop));
+    mode(octo_core::settings::OutsideMusic::StreamOnly);
+    assert_eq!(
+        t.starred2_song_ids(&alice()).await,
+        ["nd-7".to_string(), teardrop]
+    );
+}

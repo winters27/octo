@@ -239,9 +239,19 @@ impl Closed {
             .unwrap_or_default()
     }
 
+    /// The album's songs once its fill-in has come, asking again while the page says it is
+    /// still coming, as the web player does.
     async fn album(&self, id: &str) -> Vec<Value> {
-        self.json(&format!("/rest/getAlbum.view?{AUTH}&f=json&id={id}"))
-            .await["subsonic-response"]["album"]["song"]
+        let uri = format!("/rest/getAlbum.view?{AUTH}&f=json&id={id}");
+        let mut answer = self.json(&uri).await;
+        for _ in 0..500 {
+            if answer["subsonic-response"]["album"]["octoFillInPending"] != true {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            answer = self.json(&uri).await;
+        }
+        answer["subsonic-response"]["album"]["song"]
             .as_array()
             .cloned()
             .unwrap_or_default()

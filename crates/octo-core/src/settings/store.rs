@@ -25,11 +25,12 @@ use crate::common::layout::caps_to_remember;
 use crate::config::{ConfigNode, ConfigTree};
 use crate::json::dom::Node;
 
-/// `octo/appsettings.json`, compiled in, so the binary needs no file beside it.
-pub const APPSETTINGS_JSON: &str = include_str!("../../../../octo/appsettings.json");
+/// `crates/octo-core/appsettings.json`, compiled in, so the binary needs no file beside it.
+pub const APPSETTINGS_JSON: &str = include_str!("../../appsettings.json");
 
-/// `octo/appsettings.Development.json`, layered over it when the environment is Development.
-pub const APPSETTINGS_DEVELOPMENT_JSON: &str = include_str!("../../../../octo/appsettings.Development.json");
+/// `crates/octo-core/appsettings.Development.json`, layered over it when the environment is
+/// Development.
+pub const APPSETTINGS_DEVELOPMENT_JSON: &str = include_str!("../../appsettings.Development.json");
 
 /// Where settings.json lives in the container.
 pub const DEFAULT_SETTINGS_PATH: &str = "/app/config/settings.json";
@@ -40,6 +41,11 @@ pub const SETTINGS_PATH_ENV: &str = "OCTO_SETTINGS_PATH";
 /// The file beside settings.json that remembers the folder caps of every template the settings
 /// have held (`SubsonicSettings::layout_caps`), so they outlive an edit and a restart.
 pub const LAYOUT_CAPS_FILE: &str = "layout-caps.json";
+
+/// Marker file beside settings.json written once when this version first loads settings, so the
+/// one-time `ListenBrainz.SubmitLibraryPlays` upgrade migration never runs again on fresh or
+/// already-migrated installs.
+pub const LISTEN_BRAINZ_LIBRARY_PLAYS_MIGRATION_FILE: &str = ".listenbrainz-library-plays-migrated";
 
 /// How long a burst of file changes must settle before the file is read again.
 const RELOAD_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -84,9 +90,15 @@ struct Inner {
     /// Host keys, appsettings.json, appsettings.{Environment}.json and the environment: fixed
     /// for the life of the process.
     base: ConfigTree,
-    /// Only the process environment variables (`__` mapped to `:`), for reporting which settings
+    /// The environment variables alone, `__` read as `:`: what [`SettingsStore::env_value`]
+    /// answers from, and from which [`SettingsStore::env_overridden_keys`] reports which settings
     /// keys come from environment variables instead of `settings.json`.
     env_layer: ConfigTree,
+    /// The `DOTNET_` and `ASPNETCORE_` variables, from which the defaults read the host keys.
+    host_env: Vec<(String, String)>,
+    /// The settings and the configuration below the environment (host keys and the appsettings
+    /// files), made on first use: what each setting is when nothing overrides it.
+    defaults: std::sync::OnceLock<(AppSettings, ConfigTree)>,
     /// Whether the snapshot is bound from the configuration. A test store's snapshot is only
     /// ever what `set` gave it, so reloading it does nothing.
     bound_from_config: bool,
@@ -140,7 +152,21 @@ impl SettingsStore {
                 && (v.eq_ignore_ascii_case("true") || v.trim() == "1")
         });
         let base = base_layers(&env);
-        let env_layer = ConfigTree::from_env_vars(env.iter().map(|(k, v)| (k.as_str(), v.clone())));
+
+        // One-time upgrade migration: preserve existing ListenBrainz installs that previously left
+        // library plays to Navidrome. Gated on a marker beside settings.json written on the first
+        // load whether or not anything changed, so fresh installs never migrate on later restarts.
+        let env_sets_library_plays = base.get("ListenBrainz:SubmitLibraryPlays").is_some();
+        let env_has_lb_token = base
+            .get("ListenBrainz:Token")
+            .is_some_and(|s| !s.trim().is_empty())
+            || base.iter().any(|(k, v)| {
+                let lower = k.to_ascii_lowercase();
+                lower.starts_with("listenbrainz:usertokens:") && v.is_some_and(|s| !s.trim().is_empty())
+            });
+        let lb_migrated = settings_path.as_deref().is_some_and(|path| {
+            migrate_listen_brainz_library_plays(path, env_sets_library_plays, env_has_lb_token)
+        });
 
         // A settings.json that does not parse does not stop Octo: it keeps running on the
         // other layers, and picks the file up once it is fixed.
@@ -165,6 +191,9 @@ impl SettingsStore {
             unsaved: None,
         });
         let mut settings = bind_logged(&tree);
+        if lb_migrated && tree.get("ListenBrainz:SubmitLibraryPlays").is_none() {
+            settings.listen_brainz.submit_library_plays = false;
+        }
         remember_layout_caps(&layout_caps, layout_caps_path.as_deref(), &mut settings);
         let settings = Arc::new(settings);
         #[allow(clippy::disallowed_methods, reason = "a settings broadcast")]
@@ -174,7 +203,9 @@ impl SettingsStore {
             inner: Arc::new(Inner {
                 settings_path,
                 base,
-                env_layer,
+                env_layer: env_layer(&env),
+                host_env: host_env(&env),
+                defaults: std::sync::OnceLock::new(),
                 bound_from_config: true,
                 use_polling,
                 startup: std::sync::OnceLock::new(),
@@ -194,17 +225,16 @@ impl SettingsStore {
     /// A store holding exactly `settings`, with no configuration behind it, for tests: change
     /// it with [`SettingsStore::set`].
     pub fn for_tests(settings: AppSettings) -> SettingsStore {
-        Self::for_tests_over(settings, ConfigTree::new(), ConfigTree::new())
+        Self::for_tests_over(settings, ConfigTree::new(), &[])
     }
 
     /// [`SettingsStore::for_tests`] where the environment `env` (`KEY=value` pairs) is where its
     /// values are set ([`SettingsStore::set_outside_the_file`]). The snapshot is still `settings`.
     pub fn for_tests_in(settings: AppSettings, env: &[(String, String)]) -> SettingsStore {
-        let env_layer = ConfigTree::from_env_vars(env.iter().map(|(k, v)| (k.as_str(), v.clone())));
-        Self::for_tests_over(settings, base_layers(env), env_layer)
+        Self::for_tests_over(settings, base_layers(env), env)
     }
 
-    fn for_tests_over(settings: AppSettings, base: ConfigTree, env_layer: ConfigTree) -> SettingsStore {
+    fn for_tests_over(settings: AppSettings, base: ConfigTree, env: &[(String, String)]) -> SettingsStore {
         let settings = Arc::new(settings);
         #[allow(clippy::disallowed_methods, reason = "a settings broadcast")]
         let (tx, _) = watch::channel(settings.clone());
@@ -212,7 +242,9 @@ impl SettingsStore {
             inner: Arc::new(Inner {
                 settings_path: None,
                 base,
-                env_layer,
+                env_layer: env_layer(env),
+                host_env: host_env(env),
+                defaults: std::sync::OnceLock::new(),
                 bound_from_config: false,
                 use_polling: false,
                 startup: std::sync::OnceLock::new(),
@@ -326,6 +358,31 @@ impl SettingsStore {
         keys.sort_by_key(|k| k.to_ascii_lowercase());
         keys.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         keys
+    }
+
+    /// The value the environment sets at a `Section:Key` path, ignoring case: a string, or for a
+    /// path with children (`Section__Key__0`), an array when every child is numbered and an
+    /// object otherwise. None when the environment sets nothing there but blanks.
+    pub fn env_value(&self, path: &str) -> Option<Node> {
+        node_value(&self.inner.env_layer.section(path))
+    }
+
+    /// What the settings are with nothing over the defaults: the settings bound from the host
+    /// keys and the appsettings files alone, and that configuration for keys read raw. No
+    /// environment variable and no settings.json is in them.
+    pub fn defaults(&self) -> (&AppSettings, &ConfigTree) {
+        let (settings, tree) = self.inner.defaults.get_or_init(|| {
+            let tree = below_env(&self.inner.host_env);
+            let (settings, _) = AppSettings::bind(&tree);
+            (settings, tree)
+        });
+        (settings, tree)
+    }
+
+    /// The value of `key` below settings.json: the environment's, else appsettings.json's. None
+    /// when neither sets it.
+    pub fn below_the_file(&self, key: &str) -> Option<String> {
+        self.inner.base.get(key).map(str::to_string)
     }
 
     /// Whether the value of `key` in use comes from outside settings.json: the environment (or
@@ -617,6 +674,122 @@ fn save_layout_caps(known: &mut RememberedCaps, path: &Path) {
     }
 }
 
+fn listen_brainz_migration_marker_path(settings_path: &Path) -> PathBuf {
+    settings_path.with_file_name(LISTEN_BRAINZ_LIBRARY_PLAYS_MIGRATION_FILE)
+}
+
+fn marker_parent_dir(marker: &Path) -> &Path {
+    match marker.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    }
+}
+
+fn write_migration_marker(marker: &Path) {
+    let dir = marker_parent_dir(marker);
+    if !dir.is_dir() {
+        return;
+    }
+    let temporary = marker.with_extension("tmp");
+    if std::fs::write(&temporary, "1\n").is_ok() && std::fs::rename(&temporary, marker).is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+}
+
+/// One-time upgrade migration for `ListenBrainz.SubmitLibraryPlays`.
+///
+/// Existing installs configured before `ListenBrainz.SubmitLibraryPlays` existed were told to
+/// link ListenBrainz in Navidrome for library plays. On the first load by this version (when the
+/// marker file beside `settings.json` is absent), if `settings.json` already exists and either
+/// `settings.json` or the environment holds a ListenBrainz token or per-user token without an
+/// explicit `SubmitLibraryPlays` key (and no env/base layer sets it), write
+/// `SubmitLibraryPlays: false` into `settings.json` once and write the marker. Fresh/empty
+/// installs leave `settings.json` untouched and write the marker so linking ListenBrainz later
+/// never triggers this migration on restart.
+fn migrate_listen_brainz_library_plays(
+    path: &Path,
+    env_sets_library_plays: bool,
+    env_has_token: bool,
+) -> bool {
+    let marker = listen_brainz_migration_marker_path(path);
+    if marker.exists() {
+        return false;
+    }
+    if env_sets_library_plays || !path.is_file() {
+        write_migration_marker(&marker);
+        return false;
+    }
+    let writer = crate::settings::SettingsFileWriter::new(path);
+    let mut needed = false;
+    let updated = writer.update(|root| {
+        let section_key = root
+            .keys()
+            .find(|k| super::text::eq_ignore_case(k, "ListenBrainz"))
+            .cloned();
+        let section_key = match section_key {
+            Some(key) => key,
+            None if env_has_token => {
+                root.insert("ListenBrainz".into(), Node::object());
+                "ListenBrainz".to_string()
+            }
+            None => return false,
+        };
+        let Some(Node::Object(section)) = root.get_mut(&section_key) else {
+            return false;
+        };
+        if section
+            .keys()
+            .any(|k| super::text::eq_ignore_case(k, "SubmitLibraryPlays"))
+        {
+            return false;
+        }
+        let has_token = section
+            .iter()
+            .find(|(k, _)| super::text::eq_ignore_case(k, "Token"))
+            .and_then(|(_, v)| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_user_token = section
+            .iter()
+            .find(|(k, _)| super::text::eq_ignore_case(k, "UserTokens"))
+            .and_then(|(_, v)| v.as_object())
+            .is_some_and(|map| {
+                map.values()
+                    .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+            });
+        if !has_token && !has_user_token && !env_has_token {
+            return false;
+        }
+        needed = true;
+        section.insert("SubmitLibraryPlays".into(), Node::Bool(false));
+        true
+    });
+    match updated {
+        Ok(true) => {
+            info!(
+                "Preserved ListenBrainz.SubmitLibraryPlays = false in {} for existing ListenBrainz setup",
+                path.display()
+            );
+            write_migration_marker(&marker);
+        }
+        Ok(false) => {
+            write_migration_marker(&marker);
+        }
+        Err(crate::settings::SettingsWriteError::Corrupt(e)) => {
+            warn!(
+                "Deferred ListenBrainz.SubmitLibraryPlays migration for unreadable {}: {e}",
+                path.display()
+            );
+        }
+        Err(e) => {
+            warn!(
+                "Could not persist ListenBrainz.SubmitLibraryPlays = false in {}: {e}",
+                path.display()
+            );
+        }
+    }
+    needed
+}
+
 /// The process environment, with names and values that are not UTF-8 read lossily.
 fn process_env() -> Vec<(String, String)> {
     std::env::vars_os()
@@ -624,10 +797,21 @@ fn process_env() -> Vec<(String, String)> {
         .collect()
 }
 
-/// Everything below settings.json, lowest first: `DOTNET_*` then `ASPNETCORE_*` variables with
-/// the prefix removed (host keys such as `environment` and `urls`), appsettings.json,
-/// appsettings.{Environment}.json, then every environment variable with `__` meaning `:`.
+/// Everything below settings.json, lowest first: [`below_env`], then every environment
+/// variable with `__` meaning `:`.
 fn base_layers(env: &[(String, String)]) -> ConfigTree {
+    let mut tree = below_env(env);
+    warn_case_only_duplicates(env);
+    tree.merge(&ConfigTree::from_env_vars(
+        env.iter().map(|(k, v)| (k.as_str(), v.clone())),
+    ));
+    tree
+}
+
+/// The layers below the environment, lowest first: `DOTNET_*` then `ASPNETCORE_*` variables
+/// with the prefix removed (host keys such as `environment` and `urls`), appsettings.json, then
+/// appsettings.{Environment}.json.
+fn below_env(env: &[(String, String)]) -> ConfigTree {
     let prefixed = |prefix: &str| {
         ConfigTree::from_env_vars(env.iter().filter_map(|(k, v)| {
             let head = k.get(..prefix.len())?;
@@ -646,12 +830,51 @@ fn base_layers(env: &[(String, String)]) -> ConfigTree {
             APPSETTINGS_DEVELOPMENT_JSON,
         ));
     }
-
-    warn_case_only_duplicates(env);
-    tree.merge(&ConfigTree::from_env_vars(
-        env.iter().map(|(k, v)| (k.as_str(), v.clone())),
-    ));
     tree
+}
+
+/// The environment variables alone, `__` read as `:`.
+fn env_layer(env: &[(String, String)]) -> ConfigTree {
+    ConfigTree::from_env_vars(env.iter().map(|(k, v)| (k.as_str(), v.clone())))
+}
+
+/// The `DOTNET_` and `ASPNETCORE_` variables, the only ones [`below_env`] reads.
+fn host_env(env: &[(String, String)]) -> Vec<(String, String)> {
+    env.iter()
+        .filter(|(k, _)| {
+            ["DOTNET_", "ASPNETCORE_"].iter().any(|prefix| {
+                k.get(..prefix.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// A configuration node as a JSON value, per [`SettingsStore::env_value`].
+fn node_value(node: &ConfigNode) -> Option<Node> {
+    if node.children.is_empty() {
+        return node
+            .value
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .map(|value| Node::String(value.to_string()));
+    }
+    let children = node.ordered_children();
+    if children.iter().all(|(name, _)| name.parse::<u64>().is_ok()) {
+        let items: Vec<Node> = children
+            .iter()
+            .filter_map(|(_, child)| node_value(child))
+            .collect();
+        (!items.is_empty()).then_some(Node::Array(items))
+    } else {
+        let values: super::JsonObject = node
+            .children
+            .iter()
+            .filter_map(|(name, child)| node_value(child).map(|value| (name.clone(), value)))
+            .collect();
+        (!values.is_empty()).then_some(Node::Object(values))
+    }
 }
 
 fn embedded_json(name: &str, text: &str) -> ConfigTree {

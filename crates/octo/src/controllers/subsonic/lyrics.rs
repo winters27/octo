@@ -53,9 +53,10 @@ pub fn routes() -> RouteSet {
         .subsonic("setLyricsChoice", get(set_lyrics_choice).post(set_lyrics_choice))
 }
 
-/// Whether live lookups run: the lyrics service is there (always, here) and `FetchLyrics` is on.
+/// Whether live lookups run: the lyrics service is there (always, here) and Lyrics as songs play
+/// (`FetchLyrics`) is on. Lyrics for downloads never turns them on.
 fn fetching(state: &AppState) -> bool {
-    state.settings.current().metadata.fetch_lyrics
+    state.settings.current().metadata.looks_up_lyrics()
 }
 
 /// OpenSubsonic getLyricsBySongId. Feishin fetches this every time a song plays. An external

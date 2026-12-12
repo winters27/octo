@@ -67,7 +67,7 @@ async fn keep_on_a_track_octo_never_asked_about_is_skipped_and_leaves_no_record(
     let executor = keep_executor(keep_settings(), &journal, Some(asked_about("alice", "nd-asked")));
 
     let outcome = executor
-        .apply(LibraryActionRequest::new(
+        .apply_app(LibraryActionRequest::app(
             LibraryAction::Keep,
             "nd-other",
             "alice",
@@ -87,7 +87,7 @@ async fn keep_on_a_track_octo_asked_about_answers_it_even_in_rehearsal() {
     let executor = keep_executor(keep_settings(), &journal, Some(notices.clone()));
 
     let outcome = executor
-        .apply(LibraryActionRequest::new(
+        .apply_app(LibraryActionRequest::app(
             LibraryAction::Keep,
             "nd-asked",
             "alice",
@@ -102,6 +102,7 @@ async fn keep_on_a_track_octo_asked_about_answers_it_even_in_rehearsal() {
     assert_eq!(entry.action, LibraryAction::Keep);
     assert_eq!(entry.title, "Teardrop");
     assert!(!entry.dry_run);
+    assert_eq!(entry.via, None);
     let asked = notices.for_user("alice", NoticeKind::Review);
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0].state, NoticeState::Kept);
@@ -124,7 +125,7 @@ async fn keep_switched_off_is_not_applied() {
         &Arc::new(LibraryActionJournal::new()),
         Some(notices.clone()),
     )
-    .apply(LibraryActionRequest::new(
+    .apply_app(LibraryActionRequest::app(
         LibraryAction::Keep,
         "nd-asked",
         "alice",
@@ -386,7 +387,7 @@ async fn replacement_of_a_favorite_is_marked_to_carry() {
 
     let carry = executor
         .was_starred_by_requester(
-            &LibraryActionRequest::new(LibraryAction::BetterQuality, "nd-1", "alice")
+            &LibraryActionRequest::app(LibraryAction::BetterQuality, "nd-1", "alice")
                 .with_credential(credential(&[])),
         )
         .await;
@@ -406,7 +407,7 @@ async fn delete_never_reads() {
 
     let carry = executor
         .was_starred_by_requester(
-            &LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice")
+            &LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice")
                 .with_credential(credential(&[])),
         )
         .await;
@@ -421,7 +422,7 @@ async fn playlist_action_without_sign_in_does_not_carry() {
     let executor = star_executor(&calls, true);
 
     let carry = executor
-        .was_starred_by_requester(&LibraryActionRequest::new(
+        .was_starred_by_requester(&LibraryActionRequest::app(
             LibraryAction::BetterQuality,
             "nd-1",
             "alice",
@@ -478,6 +479,7 @@ fn identity_journal() -> Arc<LibraryActionJournal> {
         state: StoredActionState::Applied,
         detail: Some("Replaced with a.flac.".into()),
         dry_run: false,
+        via: None,
         at_utc: Utc::now(),
         history_kept: None,
         revealed_path: None,
@@ -581,7 +583,7 @@ async fn the_original_id_showing_the_new_file_is_history_kept() {
 
     let kept = executor
         .confirm_history_kept(
-            &LibraryActionRequest::new(LibraryAction::BetterQuality, "nd-1", "alice"),
+            &LibraryActionRequest::app(LibraryAction::BetterQuality, "nd-1", "alice"),
             &original(dir.path()),
             &dir.path()
                 .join("Massive Attack - Teardrop.flac")
@@ -622,7 +624,7 @@ async fn navidrome_taking_it_for_a_new_song_falls_back_to_the_raters_favorite() 
 
     let kept = executor
         .confirm_history_kept(
-            &LibraryActionRequest::new(LibraryAction::BetterQuality, "nd-1", "alice")
+            &LibraryActionRequest::app(LibraryAction::BetterQuality, "nd-1", "alice")
                 .with_credential(credential(&[("c", "Symfonium")])),
             &original(dir.path()),
             &dir.path()
@@ -666,7 +668,7 @@ async fn not_kept_without_a_favorite_stars_nothing() {
 
     let kept = executor
         .confirm_history_kept(
-            &LibraryActionRequest::new(LibraryAction::BetterQuality, "nd-1", "alice")
+            &LibraryActionRequest::app(LibraryAction::BetterQuality, "nd-1", "alice")
                 .with_credential(credential(&[("c", "Symfonium")])),
             &original(dir.path()),
             &dir.path()
@@ -867,7 +869,7 @@ async fn no_answer_from_navidrome_leaves_the_replacements_entry_as_it_was() {
     let dir = tempfile::tempdir().expect("temp dir");
     let journal = identity_journal();
     let executor = identity_executor(&journal, None);
-    let request = LibraryActionRequest::new(LibraryAction::BetterQuality, "nd-1", "alice");
+    let request = LibraryActionRequest::app(LibraryAction::BetterQuality, "nd-1", "alice");
     let new_path = dir
         .path()
         .join("Massive Attack - Teardrop.flac")
@@ -1087,7 +1089,7 @@ async fn press_while_closed_returns_folder_unavailable_or_pending_and_finishes_o
             async move {
                 exec.start_http(
                     &mut u,
-                    LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice")
+                    LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice")
                         .with_patience(Some(Duration::from_millis(50))),
                 )
                 .await
@@ -1106,7 +1108,7 @@ async fn press_while_closed_returns_folder_unavailable_or_pending_and_finishes_o
     // Background caller also sees FolderUnavailable with code naming the root.
     let bg = fx
         .executor
-        .apply(LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice"))
+        .apply(LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice"))
         .await
         .expect("bg outcome");
     assert_eq!(bg.state, LibraryActionState::FolderUnavailable);
@@ -1126,7 +1128,7 @@ async fn press_while_closed_returns_folder_unavailable_or_pending_and_finishes_o
             gate.run_root(|mut u| async move {
                 exec.start_http(
                     &mut u,
-                    LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice")
+                    LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice")
                         .with_patience(Some(Duration::from_millis(50))),
                 )
                 .await
@@ -1177,7 +1179,7 @@ async fn patience_and_closed_decide_once_across_both_orders_and_same_turn() {
     // Order 1: Wait arrives before patience -> folderunavailable, 0 entries on disk.
     let fx1 = PressFixture::new(PressFixture::fast_gate_settings()).await;
     let hold1 = fx1.gate.checker.hold_next(Target::MusicRoot);
-    let req1 = LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice")
+    let req1 = LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice")
         .with_patience(Some(Duration::from_millis(50)));
     let live1 = fx1
         .gate
@@ -1216,7 +1218,7 @@ async fn patience_and_closed_decide_once_across_both_orders_and_same_turn() {
     // Wait parks it and reopen completes once.
     let fx2 = PressFixture::new(PressFixture::fast_gate_settings()).await;
     let hold2 = fx2.gate.checker.hold_next(Target::MusicRoot);
-    let req2 = LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice")
+    let req2 = LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice")
         .with_patience(Some(Duration::from_millis(50)));
     let live2 = fx2
         .gate
@@ -1292,7 +1294,7 @@ async fn second_press_joins_first_while_different_picks_and_anyway_stay_separate
             async move {
                 exec.start_press(
                     &mut u,
-                    LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice")
+                    LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice")
                         .with_patience(Some(Duration::from_millis(50))),
                 )
                 .await
@@ -1314,7 +1316,7 @@ async fn second_press_joins_first_while_different_picks_and_anyway_stay_separate
             async move {
                 exec.start_press(
                     &mut u,
-                    LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "bob")
+                    LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "bob")
                         .with_patience(Some(Duration::from_millis(50))),
                 )
                 .await
@@ -1356,20 +1358,20 @@ async fn second_press_joins_first_while_different_picks_and_anyway_stay_separate
 
     // Different picked_id and Replace anyway vs plain WrongSong open separate open rows.
     let hold_picks = fx.gate.checker.hold_next(Target::MusicRoot);
-    let mut pick_a = LibraryActionRequest::new(LibraryAction::WrongVersion, "nd-1", "alice")
+    let mut pick_a = LibraryActionRequest::app(LibraryAction::WrongVersion, "nd-1", "alice")
         .with_picked_id(Some("pick-a".into()));
     pick_a.picked = true;
-    let mut pick_b = LibraryActionRequest::new(LibraryAction::WrongVersion, "nd-1", "alice")
+    let mut pick_b = LibraryActionRequest::app(LibraryAction::WrongVersion, "nd-1", "alice")
         .with_picked_id(Some("pick-b".into()));
     pick_b.picked = true;
-    let mut anyway_req = LibraryActionRequest::new(LibraryAction::WrongSong, "nd-1", "alice");
+    let mut anyway_req = LibraryActionRequest::app(LibraryAction::WrongSong, "nd-1", "alice");
     anyway_req.anyway = Some(AnywaySong {
         title: "Other".into(),
         album: None,
         length: None,
         retitle: false,
     });
-    let plain_req = LibraryActionRequest::new(LibraryAction::WrongSong, "nd-1", "alice");
+    let plain_req = LibraryActionRequest::app(LibraryAction::WrongSong, "nd-1", "alice");
 
     let (r_a, r_b, r_any, r_plain) = fx
         .gate
@@ -1441,7 +1443,7 @@ fn blocking_worker_op_on_single_thread_runtime_still_publishes_pending_via_flush
         async move {
             exec.start_press(
                 &mut u,
-                LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice")
+                LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice")
                     .with_patience(Some(Duration::from_millis(50))),
             )
             .await
@@ -1517,7 +1519,7 @@ async fn joined_http_press_asks_for_promise_and_reads_done_if_ended_mid_join() {
     let bg_task = {
         let exec = Arc::clone(&fx.executor);
         tokio::spawn(async move {
-            exec.apply(LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice"))
+            exec.apply(LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice"))
                 .await
                 .expect("bg")
         })
@@ -1531,7 +1533,7 @@ async fn joined_http_press_asks_for_promise_and_reads_done_if_ended_mid_join() {
             gate.run_root(|mut u| async move {
                 exec.start_http(
                     &mut u,
-                    LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice")
+                    LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice")
                         .with_patience(Some(Duration::from_millis(50))),
                 )
                 .await
@@ -1575,7 +1577,7 @@ async fn promise_save_timeout_error_and_after_touch_publish_honest_answers() {
             gate.run_root(|mut u| async move {
                 exec.start_http(
                     &mut u,
-                    LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice")
+                    LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice")
                         .with_patience(Some(Duration::from_millis(50))),
                 )
                 .await
@@ -1633,7 +1635,7 @@ async fn promise_save_timeout_error_and_after_touch_publish_honest_answers() {
             gate.run_root(|mut u| async move {
                 exec.start_http(
                     &mut u,
-                    LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice")
+                    LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice")
                         .with_patience(Some(Duration::from_millis(50))),
                 )
                 .await
@@ -1830,7 +1832,7 @@ async fn held_park_during_promise_save_and_dropped_ack_and_driver_panic_after_fr
             async move {
                 exec.start_press(
                     &mut u,
-                    LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice")
+                    LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice")
                         .with_patience(Some(Duration::from_millis(50))),
                 )
                 .await
@@ -1910,7 +1912,7 @@ async fn held_park_during_promise_save_and_dropped_ack_and_driver_panic_after_fr
             async move {
                 exec.start_press(
                     &mut u,
-                    LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice"),
+                    LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice"),
                 )
                 .await
                 .expect("start")
@@ -1957,7 +1959,7 @@ async fn held_park_during_promise_save_and_dropped_ack_and_driver_panic_after_fr
 
     let retry = fx_panic
         .executor
-        .apply(LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice"))
+        .apply(LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice"))
         .await
         .expect("retry");
     assert_eq!(retry.state, LibraryActionState::Applied);
@@ -1968,7 +1970,7 @@ async fn held_park_during_promise_save_and_dropped_ack_and_driver_panic_after_fr
         .configure(|seams| seams.panic_worker_supervisor_after_end = true);
     let sup_ans = fx_sup
         .executor
-        .apply(LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice"))
+        .apply(LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice"))
         .await
         .expect("sup outcome");
     assert_eq!(sup_ans.state, LibraryActionState::Applied);
@@ -2039,7 +2041,7 @@ fn panic_inside_data_mutex_on_drivers_thread_stays_quiet_under_held_note_write()
                     gate.run_root(|mut u| async move {
                         exec.start_http(
                             &mut u,
-                            LibraryActionRequest::new(LibraryAction::Delete, "nd-2", "alice")
+                            LibraryActionRequest::app(LibraryAction::Delete, "nd-2", "alice")
                                 .with_patience(Some(Duration::from_millis(50))),
                         )
                         .await
@@ -2058,7 +2060,7 @@ fn panic_inside_data_mutex_on_drivers_thread_stays_quiet_under_held_note_write()
 
             let c_ans = fx
                 .executor
-                .apply(LibraryActionRequest::new(LibraryAction::Delete, "nd-3", "alice"))
+                .apply(LibraryActionRequest::app(LibraryAction::Delete, "nd-3", "alice"))
                 .await
                 .expect("c applied");
             assert_eq!(c_ans.state, LibraryActionState::Applied);
@@ -2150,7 +2152,7 @@ async fn busy_skip_answers_without_root_check_and_keep_runs_while_replace_active
 
     let skip = fx
         .executor
-        .apply(LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice"))
+        .apply(LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice"))
         .await
         .expect("busy skip");
     assert_eq!(skip.state, LibraryActionState::Skipped);
@@ -2168,7 +2170,7 @@ async fn busy_skip_answers_without_root_check_and_keep_runs_while_replace_active
 
     let keep = fx
         .executor
-        .apply(LibraryActionRequest::new(LibraryAction::Keep, "nd-1", "alice"))
+        .apply(LibraryActionRequest::app(LibraryAction::Keep, "nd-1", "alice"))
         .await
         .expect("keep");
     assert_eq!(keep.state, LibraryActionState::Skipped);
@@ -2195,7 +2197,7 @@ async fn promise_refusal_stops_waiting_file_touch_in_same_turn_with_zero_moves()
             gate.run_root(|mut u| async move {
                 exec.start_http(
                     &mut u,
-                    LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice")
+                    LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice")
                         .with_patience(Some(Duration::from_millis(50))),
                 )
                 .await
@@ -2263,7 +2265,7 @@ async fn joiner_seat_merges_before_spawns_avoids_orphans_and_keeps_first_credent
     let calls_a = Arc::new(AtomicUsize::new(0));
     let calls_b = Arc::new(AtomicUsize::new(0));
 
-    let mut req_a = LibraryActionRequest::new(LibraryAction::WrongSong, "nd-1", "alice")
+    let mut req_a = LibraryActionRequest::app(LibraryAction::WrongSong, "nd-1", "alice")
         .with_credential(Some(cred_alice.clone()));
     {
         let calls_a = Arc::clone(&calls_a);
@@ -2272,7 +2274,7 @@ async fn joiner_seat_merges_before_spawns_avoids_orphans_and_keeps_first_credent
         }));
     }
     let mut req_b =
-        LibraryActionRequest::new(LibraryAction::WrongSong, "nd-1", "bob").with_credential(Some(cred_bob));
+        LibraryActionRequest::app(LibraryAction::WrongSong, "nd-1", "bob").with_credential(Some(cred_bob));
     {
         let calls_b = Arc::clone(&calls_b);
         req_b.on_replacement_queued = Some(Arc::new(move |_, _| {
@@ -2329,6 +2331,7 @@ async fn joiner_seat_merges_before_spawns_avoids_orphans_and_keeps_first_credent
         orphan_id.clone(),
         JoinerSeat {
             names: vec!["bob".into()],
+            policies: Vec::new(),
             credential: None,
             listeners: Vec::new(),
             queued: None,
@@ -2394,7 +2397,7 @@ async fn driver_anomalies_log_on_main_runtime_never_on_drivers_thread() {
 
     let outcome = fx
         .executor
-        .apply(LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice"))
+        .apply(LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice"))
         .await
         .expect("applied");
     assert_eq!(outcome.state, LibraryActionState::Applied);
@@ -2426,7 +2429,7 @@ async fn delete_stamps_action_id_and_replacement_stamps_revealing_to_through_pas
     // Delete runs through execute_delete_move -> move_file_with_sidecars_with_pass and stamps
     // action_id into the quarantine manifest.
     let del_req =
-        LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice").with_action_id("act-del-38");
+        LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice").with_action_id("act-del-38");
     let del_outcome = fx.executor.apply(del_req).await.expect("delete applied");
     assert_eq!(del_outcome.state, LibraryActionState::Applied);
     let del_qpath = del_outcome.quarantine_path.as_deref().expect("quarantine path");
@@ -2543,7 +2546,7 @@ async fn wrong_lyrics_and_delete_park_on_root_outage_mid_worker_and_finish_on_re
     let del_task = {
         let exec = Arc::clone(&fx.executor);
         tokio::spawn(async move {
-            exec.apply(LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice"))
+            exec.apply(LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice"))
                 .await
                 .expect("delete")
         })
@@ -2563,7 +2566,7 @@ async fn wrong_lyrics_and_delete_park_on_root_outage_mid_worker_and_finish_on_re
     // same song still skips as busy using zero-disk resolver.song_tags.
     let busy = fx
         .executor
-        .apply(LibraryActionRequest::new(LibraryAction::WrongSong, "nd-1", "bob"))
+        .apply(LibraryActionRequest::app(LibraryAction::WrongSong, "nd-1", "bob"))
         .await
         .expect("busy skip");
     assert_eq!(busy.state, LibraryActionState::Skipped);
@@ -2865,7 +2868,7 @@ async fn adoption_at_new_forgets_unpromised_settles_refused_and_opens_promised_a
             async move {
                 exec.start_press(
                     &mut u,
-                    LibraryActionRequest::new(LibraryAction::Delete, "nd-legacy", "alice"),
+                    LibraryActionRequest::app(LibraryAction::Delete, "nd-legacy", "alice"),
                 )
                 .await
                 .expect("start_press")
@@ -2966,7 +2969,7 @@ async fn adopted_reconcile_on_closed_root_skips_no_longer_at_and_keeps_busy_keys
             async move {
                 exec.start_press(
                     &mut u,
-                    LibraryActionRequest::new(LibraryAction::BetterQuality, "nd-2", "alice"),
+                    LibraryActionRequest::app(LibraryAction::BetterQuality, "nd-2", "alice"),
                 )
                 .await
                 .expect("join")
@@ -2985,7 +2988,7 @@ async fn adopted_reconcile_on_closed_root_skips_no_longer_at_and_keeps_busy_keys
     // (WrongSong) STILL meets it because busy keys are test-and-take.
     let busy_one = fx
         .executor
-        .apply(LibraryActionRequest::new(LibraryAction::Delete, "nd-2", "bob"))
+        .apply(LibraryActionRequest::app(LibraryAction::Delete, "nd-2", "bob"))
         .await
         .expect("busy 1");
     assert_eq!(busy_one.state, LibraryActionState::Skipped);
@@ -2993,7 +2996,7 @@ async fn adopted_reconcile_on_closed_root_skips_no_longer_at_and_keeps_busy_keys
 
     let busy_two = fx
         .executor
-        .apply(LibraryActionRequest::new(LibraryAction::WrongSong, "nd-2", "bob"))
+        .apply(LibraryActionRequest::app(LibraryAction::WrongSong, "nd-2", "bob"))
         .await
         .expect("busy 2");
     assert_eq!(busy_two.state, LibraryActionState::Skipped);
@@ -3085,7 +3088,7 @@ async fn startup_reconcile_publishes_reconciled_while_root_held_and_skips_open_e
             async move {
                 exec.start_press(
                     &mut u,
-                    LibraryActionRequest::new(LibraryAction::BetterQuality, "nd-rep", "alice"),
+                    LibraryActionRequest::app(LibraryAction::BetterQuality, "nd-rep", "alice"),
                 )
                 .await
                 .expect("sweep join")
@@ -3149,7 +3152,7 @@ async fn live_press_joins_loaded_fingerprint_pending_entry_and_reruns_to_applied
             gate.run_root(|mut u| async move {
                 exec.start_http(
                     &mut u,
-                    LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice")
+                    LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice")
                         .with_patience(Some(Duration::from_millis(50))),
                 )
                 .await
@@ -3297,7 +3300,8 @@ async fn adopted_rerun_rebuilds_request_checks_gates_honors_by_person_and_copy_a
     entry.by_person = true;
     entry.picked = true;
     entry.picked_id = Some("slsk:peer1:track.flac".to_string());
-    let rebuilt = rebuild_rerun_request(&entry);
+    let actions = LibraryActionSettings::default();
+    let rebuilt = rebuild_rerun_request(&entry, &|asker: &str| adopted_run_policy(asker, &actions));
     assert_eq!(rebuilt.username, "alice");
     assert_eq!(rebuilt.journal_name, JournalName::Shown(None));
     assert!(rebuilt.only_a_copy);
@@ -3330,6 +3334,7 @@ async fn adopted_rerun_rebuilds_request_checks_gates_honors_by_person_and_copy_a
         ActionKey::new("act-hidden-asker".into()),
         JoinerSeat {
             names: vec!["alice".into(), "carol".into()],
+            policies: Vec::new(),
             credential: None,
             listeners: Vec::new(),
             queued: None,
@@ -3482,7 +3487,7 @@ async fn adopted_rerun_rebuilds_request_checks_gates_honors_by_person_and_copy_a
         .run_root(|mut u| {
             let exec = Arc::clone(&fx.executor);
             async move {
-                let mut req = LibraryActionRequest::new(LibraryAction::WrongVersion, "nd-1", "alice")
+                let mut req = LibraryActionRequest::app(LibraryAction::WrongVersion, "nd-1", "alice")
                     .with_picked_id(Some("slsk:peer9:track.flac".into()));
                 req.picked = true;
                 exec.start_press(&mut u, req).await.expect("join pick")
@@ -3824,7 +3829,7 @@ async fn restart_recovery_finds_quarantine_by_action_id_and_reveal_by_revealing_
     });
     let outcome4 = fx4
         .executor
-        .apply(LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice"))
+        .apply(LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice"))
         .await
         .expect("delete put back");
     assert_eq!(outcome4.state, LibraryActionState::Failed);
@@ -3856,6 +3861,7 @@ async fn joiners_listeners_preserve_earlier_listeners_call_late_joiners_and_bump
         act_id.clone(),
         JoinerSeat {
             names: vec!["alice".into()],
+            policies: Vec::new(),
             credential: None,
             listeners: vec![l0],
             queued: None,
@@ -3877,6 +3883,7 @@ async fn joiners_listeners_preserve_earlier_listeners_call_late_joiners_and_bump
         j1.clone(),
         JoinerSeat {
             names: vec!["bob".into()],
+            policies: Vec::new(),
             credential: None,
             listeners: vec![l1],
             queued: None,
@@ -3890,6 +3897,7 @@ async fn joiners_listeners_preserve_earlier_listeners_call_late_joiners_and_bump
         j2.clone(),
         JoinerSeat {
             names: vec!["carol".into()],
+            policies: Vec::new(),
             credential: None,
             listeners: Vec::new(),
             queued: None,
@@ -3923,6 +3931,7 @@ async fn joiners_listeners_preserve_earlier_listeners_call_late_joiners_and_bump
         j3.clone(),
         JoinerSeat {
             names: vec!["dave".into()],
+            policies: Vec::new(),
             credential: None,
             listeners: vec![l3],
             queued: None,
@@ -4133,7 +4142,7 @@ async fn one_driver_from_restart_to_end_carries_joiner_credential_handles_slow_d
             let cred_a = cred_a.clone();
             let hits = Arc::clone(&dead_listener_hits);
             async move {
-                let mut req = LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice")
+                let mut req = LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice")
                     .with_credential(Some(cred_a));
                 req.on_replacement_queued = Some(Arc::new(move |_, _| {
                     hits.fetch_add(1, AtomicOrdering::SeqCst);
@@ -4159,7 +4168,7 @@ async fn one_driver_from_restart_to_end_carries_joiner_credential_handles_slow_d
             let exec = Arc::clone(&fx.executor);
             let cred_b = cred_b.clone();
             async move {
-                let req = LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "bob")
+                let req = LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "bob")
                     .with_credential(Some(cred_b));
                 exec.start_press(&mut u, req).await.expect("join2")
             }
@@ -4190,7 +4199,7 @@ async fn one_driver_from_restart_to_end_carries_joiner_credential_handles_slow_d
             gate.run_root(|mut u| async move {
                 exec.start_http(
                     &mut u,
-                    LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice")
+                    LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice")
                         .with_patience(Some(Duration::from_millis(50))),
                 )
                 .await
@@ -4273,7 +4282,7 @@ async fn one_driver_from_restart_to_end_carries_joiner_credential_handles_slow_d
     let bob_task = {
         let exec = Arc::clone(&fx2.executor);
         tokio::spawn(async move {
-            exec.apply(LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "bob"))
+            exec.apply(LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "bob"))
                 .await
                 .expect("bob outcome")
         })
@@ -4401,9 +4410,10 @@ async fn sealed_joiner_retry_never_hits_busy_skip_across_thousand_iterations() {
             .await;
 
         // Desk seals seat under Joiners hold, drops share before replying Refused.
+        let actions = settings.current().library_actions.clone();
         let gate_res = joiners.check_gates_and_maybe_seal(
             &asked.id,
-            &settings.current().library_actions,
+            &|asker: &str| adopted_run_policy(asker, &actions),
             LibraryAction::Delete,
             "alice",
             false,
@@ -4481,7 +4491,7 @@ async fn supervised_desk_recovers_from_turn_panic_dead_driver_supervisor_panic_u
             async move {
                 exec.start_press(
                     &mut u,
-                    LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice"),
+                    LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice"),
                 )
                 .await
                 .expect("join a")
@@ -4586,7 +4596,7 @@ async fn supervised_desk_recovers_from_turn_panic_dead_driver_supervisor_panic_u
             async move {
                 exec.start_press(
                     &mut u,
-                    LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice"),
+                    LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice"),
                 )
                 .await
                 .expect("join b")
@@ -4650,7 +4660,7 @@ async fn supervised_desk_recovers_from_turn_panic_dead_driver_supervisor_panic_u
             async move {
                 exec.start_press(
                     &mut u,
-                    LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice"),
+                    LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice"),
                 )
                 .await
                 .expect("join c")
@@ -4701,7 +4711,7 @@ async fn supervised_desk_recovers_from_turn_panic_dead_driver_supervisor_panic_u
             async move {
                 exec.start_press(
                     &mut u,
-                    LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice"),
+                    LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice"),
                 )
                 .await
                 .expect("join d")
@@ -4727,7 +4737,7 @@ async fn supervised_desk_recovers_from_turn_panic_dead_driver_supervisor_panic_u
 
     let next_outcome = fx_d
         .executor
-        .apply(LibraryActionRequest::new(LibraryAction::Delete, "nd-2", "alice"))
+        .apply(LibraryActionRequest::app(LibraryAction::Delete, "nd-2", "alice"))
         .await
         .expect("next song after unpoisoned Joiners");
     assert_eq!(next_outcome.state, LibraryActionState::Applied);
@@ -4756,7 +4766,7 @@ async fn supervised_desk_recovers_from_turn_panic_dead_driver_supervisor_panic_u
             async move {
                 exec.start_press(
                     &mut u,
-                    LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice"),
+                    LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice"),
                 )
                 .await
                 .expect("join e")
@@ -4823,7 +4833,7 @@ async fn close_row_by_id_preserves_newer_open_row_and_shutdown_cancel_leaves_row
     let outcome_a = fx
         .executor
         .apply(
-            LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice").with_action_id("act-first-row"),
+            LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice").with_action_id("act-first-row"),
         )
         .await
         .expect("press A");
@@ -4841,7 +4851,7 @@ async fn close_row_by_id_preserves_newer_open_row_and_shutdown_cancel_leaves_row
             async move {
                 exec.start_press(
                     &mut u,
-                    LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice")
+                    LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice")
                         .with_action_id("act-second-row"),
                 )
                 .await
@@ -4871,7 +4881,7 @@ async fn close_row_by_id_preserves_newer_open_row_and_shutdown_cancel_leaves_row
             async move {
                 exec.start_press(
                     &mut u,
-                    LibraryActionRequest::new(LibraryAction::Delete, "nd-1", "alice"),
+                    LibraryActionRequest::app(LibraryAction::Delete, "nd-1", "alice"),
                 )
                 .await
                 .expect("press C")
@@ -4940,4 +4950,65 @@ fn pending_line_names_the_actual_waiting_folder_target() {
         pool_outcome.detail.as_deref(),
         Some("Will finish when the members folder answers.")
     );
+}
+
+#[tokio::test]
+async fn under_stream_only_the_actions_that_fetch_a_new_copy_are_skipped_with_the_words() {
+    use crate::services::outside_music::{STREAM_ONLY_SAVES, set_outside_music};
+    use octo_core::settings::{
+        AppSettings, LibraryAction, LibraryActionDefinition, LibraryActionSettings, OutsideMusic,
+    };
+
+    let fetching = [
+        LibraryAction::WrongSong,
+        LibraryAction::WrongVersion,
+        LibraryAction::BetterQuality,
+    ];
+    let journal = Arc::new(LibraryActionJournal::new());
+    let settings = store(AppSettings {
+        library_actions: LibraryActionSettings {
+            enabled: true,
+            dry_run: false,
+            allowed_users: vec!["alice".into()],
+            actions: fetching
+                .iter()
+                .map(|action| LibraryActionDefinition {
+                    action: *action,
+                    enabled: true,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    set_outside_music(&settings, OutsideMusic::StreamOnly);
+    let executor = executor(
+        &settings,
+        Extras {
+            journal: Some(journal.clone()),
+            ..Default::default()
+        },
+    );
+
+    for action in fetching {
+        let outcome = executor
+            .apply_app(LibraryActionRequest::app(action, "nd-1", "alice"))
+            .await
+            .expect("an outcome");
+        assert_eq!(outcome.state, LibraryActionState::Skipped, "{action:?}");
+        assert_eq!(outcome.detail.as_deref(), Some(STREAM_ONLY_SAVES), "{action:?}");
+    }
+    assert!(journal.recent(200).is_empty());
+
+    set_outside_music(&settings, OutsideMusic::StreamAndSave);
+    let outcome = executor
+        .apply_app(LibraryActionRequest::app(
+            LibraryAction::BetterQuality,
+            "nd-1",
+            "alice",
+        ))
+        .await
+        .expect("an outcome");
+    assert_ne!(outcome.detail.as_deref(), Some(STREAM_ONLY_SAVES));
 }

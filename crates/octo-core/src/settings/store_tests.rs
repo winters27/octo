@@ -31,6 +31,70 @@ fn settings_file(content: Option<&str>) -> Fixture {
 }
 
 #[test]
+fn env_value_reads_the_environment_alone() {
+    let file = settings_file(Some(r#"{"Lidarr": {"BaseUrl": "http://file"}}"#));
+    let store = SettingsStore::from_env(
+        env(&[
+            ("Lidarr__BaseUrl", "http://env"),
+            ("Lidarr__ApiKey", " "),
+            ("LibraryActions__AllowedUsers__0", "alice"),
+            ("LibraryActions__AllowedUsers__1", "bob"),
+            ("Probe__Parts__ann__Name", "Ann"),
+        ]),
+        Some(file.path.clone()),
+    );
+    assert_eq!(
+        store.env_value("lidarr:baseurl"),
+        Some(Node::String("http://env".into()))
+    );
+    assert_eq!(store.env_value("Lidarr:ApiKey"), None);
+    assert_eq!(store.env_value("Lidarr:RootFolderPath"), None);
+    assert_eq!(
+        store.env_value("LibraryActions:AllowedUsers"),
+        Some(Node::Array(vec![
+            Node::String("alice".into()),
+            Node::String("bob".into())
+        ]))
+    );
+    assert_eq!(
+        store.env_value("Probe:Parts"),
+        Some(Node::parse(r#"{"ann": {"Name": "Ann"}}"#).unwrap())
+    );
+    // The file's value is still the one in force.
+    assert_eq!(store.raw("Lidarr:BaseUrl").as_deref(), Some("http://file"));
+    let in_tests =
+        SettingsStore::for_tests_in(AppSettings::default(), &env(&[("Lidarr__BaseUrl", "http://env")]));
+    assert_eq!(
+        in_tests.env_value("Lidarr:BaseUrl"),
+        Some(Node::String("http://env".into()))
+    );
+    assert_eq!(
+        SettingsStore::for_tests(AppSettings::default()).env_value("Lidarr:BaseUrl"),
+        None
+    );
+}
+
+#[test]
+fn defaults_are_the_appsettings_without_the_environment_or_the_file() {
+    let file = settings_file(Some(r#"{"Soulseek": {"SearchWaitSeconds": 45}}"#));
+    let store = SettingsStore::from_env(
+        env(&[
+            ("Soulseek__BaseUrl", "http://env:5030"),
+            ("Lidarr__BaseUrl", "http://env"),
+        ]),
+        Some(file.path.clone()),
+    );
+    let (defaults, tree) = store.defaults();
+    assert_eq!(defaults.soulseek.base_url.as_deref(), Some("http://slskd:5030"));
+    assert_eq!(defaults.soulseek.search_wait_seconds, 30);
+    assert_eq!(defaults.subsonic.storage_mode, StorageMode::Stream);
+    assert_eq!(tree.get("Lidarr:BaseUrl"), Some(""));
+    let live = store.current();
+    assert_eq!(live.soulseek.base_url.as_deref(), Some("http://env:5030"));
+    assert_eq!(live.soulseek.search_wait_seconds, 45);
+}
+
+#[test]
 fn the_built_in_appsettings_bind_without_warnings() {
     let tree = base_layers(&[]);
     let (settings, warnings) = AppSettings::bind(&tree);
@@ -743,4 +807,237 @@ fn startup_marks_admin_is_the_keeper_in_octo_mode() {
     assert_eq!(octo.marks_admin(), None);
     octo.set_keeper_name(Some("amy".to_string()));
     assert_eq!(octo.marks_admin().as_deref(), Some("amy"));
+}
+
+// ---- GENRE_BLOCKLIST --------------------------------------------------------------------------
+
+use crate::settings::GenreSettings;
+
+#[test]
+fn genre_blocklist_binds_from_a_comma_list_through_compose() {
+    let (key, value) = composed("GENRE_BLOCKLIST", Some("Rap, Trap ,"));
+    assert_eq!(key, "Genre__Blocklist");
+    let none = settings_file(None);
+    let store = SettingsStore::from_env(env(&[(key.as_str(), value.as_str())]), Some(none.path.clone()));
+    assert_eq!(store.current().genre.blocklist, ["Rap", "Trap"]);
+    // Unset, compose passes it blank, which sets nothing.
+    let (key, value) = composed("GENRE_BLOCKLIST", None);
+    let store = SettingsStore::from_env(env(&[(key.as_str(), value.as_str())]), Some(none.path.clone()));
+    assert!(store.current().genre.blocklist.is_empty());
+}
+
+#[test]
+fn a_saved_blocklist_even_an_empty_one_wins_and_keeps_the_rest_of_the_section() {
+    let mapping = r#"{"Id":"m1","Pattern":"hip hop","Genre":"Hip-Hop","Match":"Contains","Enabled":true}"#;
+    for (saved, expected) in [(r#"["Pop"]"#, vec!["Pop".to_string()]), ("[]", Vec::new())] {
+        let file = settings_file(Some(&format!(
+            r#"{{"Genre": {{"Enabled": true, "Mappings": [{mapping}], "Blocklist": {saved}}}}}"#
+        )));
+        let store = SettingsStore::from_env(env(&[("GENRE__BLOCKLIST", "Rap")]), Some(file.path.clone()));
+        let (settings, warnings) = AppSettings::bind(&store.tree());
+        assert!(warnings.is_empty(), "{saved}: {warnings:?}");
+        assert_eq!(settings.genre.blocklist, expected, "{saved}");
+        assert!(settings.genre.enabled, "{saved}: the section kept its switch");
+        assert_eq!(
+            settings.genre.mappings.len(),
+            1,
+            "{saved}: the section kept its mapping"
+        );
+    }
+}
+
+#[test]
+fn the_blocklist_reads_a_json_list_and_a_json_null() {
+    let listed: GenreSettings =
+        serde_json::from_value(serde_json::json!({"Blocklist": ["A", "B"]})).expect("a list");
+    assert_eq!(listed.blocklist, ["A", "B"]);
+    let null: GenreSettings = serde_json::from_value(serde_json::json!({"Blocklist": null})).expect("a null");
+    assert!(null.blocklist.is_empty());
+}
+
+#[test]
+fn env_example_shows_the_genre_blocklist() {
+    assert_eq!(env_example("GENRE_BLOCKLIST"), "");
+}
+
+// ---- LYRICS_BESIDE_DOWNLOADS ------------------------------------------------------------------
+
+/// An older install (LYRICS_FETCH on, no LYRICS_BESIDE_DOWNLOADS) keeps its lyrics files; a new
+/// one with only Lyrics for downloads gets them without live lookups. Through the compose file,
+/// so the mapping, its blank default and the absence of an appsettings.json entry all count.
+#[test]
+fn lyrics_for_downloads_through_compose_follows_fetch_until_set() {
+    let none = settings_file(None);
+    let (fetch_key, fetch_on) = composed("LYRICS_FETCH", Some("true"));
+    let (beside_key, beside_unset) = composed("LYRICS_BESIDE_DOWNLOADS", None);
+    assert_eq!(beside_key, "Metadata__LyricsBesideDownloads");
+    assert_eq!(beside_unset, "");
+    let older = SettingsStore::from_env(
+        env(&[
+            (fetch_key.as_str(), fetch_on.as_str()),
+            (beside_key.as_str(), beside_unset.as_str()),
+        ]),
+        Some(none.path.clone()),
+    );
+    let current = older.current();
+    assert_eq!(current.metadata.lyrics_beside_downloads, None);
+    assert!(current.metadata.writes_lyrics_beside_downloads());
+    assert!(current.metadata.looks_up_lyrics());
+
+    let (_, fetch_unset) = composed("LYRICS_FETCH", None);
+    let (_, beside_on) = composed("LYRICS_BESIDE_DOWNLOADS", Some("true"));
+    let split = SettingsStore::from_env(
+        env(&[
+            (fetch_key.as_str(), fetch_unset.as_str()),
+            (beside_key.as_str(), beside_on.as_str()),
+        ]),
+        Some(none.path.clone()),
+    );
+    let current = split.current();
+    assert_eq!(current.metadata.lyrics_beside_downloads, Some(true));
+    assert!(current.metadata.writes_lyrics_beside_downloads());
+    assert!(!current.metadata.looks_up_lyrics());
+}
+
+#[test]
+fn env_example_turns_on_lyrics_for_downloads() {
+    assert!(
+        repo_file(".env.example")
+            .lines()
+            .any(|line| line == "LYRICS_BESIDE_DOWNLOADS=true"),
+        ".env.example shows LYRICS_BESIDE_DOWNLOADS=true"
+    );
+}
+
+#[test]
+fn existing_listen_brainz_token_migrates_submit_library_plays_to_false_while_fresh_stays_true() {
+    // Existing install with default Token and no SubmitLibraryPlays key -> loads false and writes it.
+    let existing = settings_file(Some(r#"{"ListenBrainz": {"Token": "lb-existing-tok"}}"#));
+    let store = SettingsStore::from_env(env(&[]), Some(existing.path.clone()));
+    assert!(!store.current().listen_brainz.submit_library_plays);
+    let saved = std::fs::read_to_string(&existing.path).expect("migrated settings.json");
+    assert!(
+        saved.contains(r#""SubmitLibraryPlays": false"#),
+        "migration must persist SubmitLibraryPlays = false: {saved}"
+    );
+
+    // Existing install with per-user token and no SubmitLibraryPlays key -> also loads false and writes it.
+    let existing_user = settings_file(Some(
+        r#"{"ListenBrainz": {"UserTokens": {"alice": "lb-alice-tok"}}}"#,
+    ));
+    let store_user = SettingsStore::from_env(env(&[]), Some(existing_user.path.clone()));
+    assert!(!store_user.current().listen_brainz.submit_library_plays);
+    let saved_user = std::fs::read_to_string(&existing_user.path).expect("migrated user settings.json");
+    assert!(
+        saved_user.contains(r#""SubmitLibraryPlays": false"#),
+        "user-token migration must persist SubmitLibraryPlays = false: {saved_user}"
+    );
+
+    // Explicit SubmitLibraryPlays: true is respected and never overwritten.
+    let explicit = settings_file(Some(
+        r#"{"ListenBrainz": {"Token": "lb-tok", "SubmitLibraryPlays": true}}"#,
+    ));
+    let store_explicit = SettingsStore::from_env(env(&[]), Some(explicit.path.clone()));
+    assert!(store_explicit.current().listen_brainz.submit_library_plays);
+
+    // Fresh/empty settings file and missing file stay true without writing settings.json,
+    // and write the one-time marker so linking a token later never flips SubmitLibraryPlays off.
+    let empty = settings_file(Some("{}"));
+    let store_empty = SettingsStore::from_env(env(&[]), Some(empty.path.clone()));
+    assert!(store_empty.current().listen_brainz.submit_library_plays);
+    let marker = empty
+        .path
+        .with_file_name(super::LISTEN_BRAINZ_LIBRARY_PLAYS_MIGRATION_FILE);
+    assert!(marker.exists(), "fresh load must write one-time migration marker");
+
+    // Running migration a second time (even after a token is added without SubmitLibraryPlays)
+    // is a complete no-op: SubmitLibraryPlays stays true and the file is not rewritten.
+    let manual_token = r#"{"ListenBrainz": {"Token": "lb-added-after-upgrade"}}"#;
+    std::fs::write(&empty.path, manual_token).expect("write token after upgrade");
+    let store_restarted = SettingsStore::from_env(env(&[]), Some(empty.path.clone()));
+    assert!(
+        store_restarted.current().listen_brainz.submit_library_plays,
+        "reloading after marker is written must keep SubmitLibraryPlays = true"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&empty.path).expect("read settings"),
+        manual_token,
+        "second migration check must be a no-op"
+    );
+
+    let missing = settings_file(None);
+    let store_missing = SettingsStore::from_env(env(&[]), Some(missing.path.clone()));
+    assert!(store_missing.current().listen_brainz.submit_library_plays);
+    assert!(!missing.path.exists());
+    assert!(
+        missing
+            .path
+            .with_file_name(super::LISTEN_BRAINZ_LIBRARY_PLAYS_MIGRATION_FILE)
+            .exists(),
+        "missing settings.json load must also write the one-time marker"
+    );
+
+    // Existing settings.json with ListenBrainz token configured only in the environment migrates
+    // SubmitLibraryPlays to false and persists it; a fresh install without settings.json keeps true.
+    let env_existing = settings_file(Some(r#"{"Admin": {"Port": 5031}}"#));
+    let store_env_existing = SettingsStore::from_env(
+        env(&[("LISTENBRAINZ__TOKEN", "lb-env-token")]),
+        Some(env_existing.path.clone()),
+    );
+    assert!(!store_env_existing.current().listen_brainz.submit_library_plays);
+    let saved_env = std::fs::read_to_string(&env_existing.path).expect("migrated env settings.json");
+    assert!(
+        saved_env.contains(r#""SubmitLibraryPlays": false"#),
+        "env-only token on existing install must persist SubmitLibraryPlays = false: {saved_env}"
+    );
+    let env_fresh = settings_file(None);
+    let store_env_fresh = SettingsStore::from_env(
+        env(&[("LISTENBRAINZ__TOKEN", "lb-env-token")]),
+        Some(env_fresh.path.clone()),
+    );
+    assert!(store_env_fresh.current().listen_brainz.submit_library_plays);
+
+    // Relative settings.json paths (empty parent) resolve their marker directory to ".".
+    let rel_marker = super::listen_brainz_migration_marker_path(Path::new("settings.json"));
+    assert_eq!(super::marker_parent_dir(&rel_marker), Path::new("."));
+}
+
+#[test]
+fn outside_music_binds_its_names_numbers_and_spelled_out_words() {
+    use crate::settings::{ExplicitFilter, OutsideMusic};
+    let cases = [
+        ("StreamOnly", OutsideMusic::StreamOnly, true),
+        ("Stream only", OutsideMusic::StreamOnly, true),
+        ("stream-only", OutsideMusic::StreamOnly, true),
+        ("stream and save", OutsideMusic::StreamAndSave, true),
+        ("OFF", OutsideMusic::Off, true),
+        ("0", OutsideMusic::StreamAndSave, true),
+        ("1", OutsideMusic::Off, true),
+        ("2", OutsideMusic::StreamOnly, true),
+        ("3", OutsideMusic::StreamAndSave, false),
+        ("Sideways", OutsideMusic::StreamAndSave, false),
+    ];
+    for (value, expected, readable) in cases {
+        let store = SettingsStore::from_env(env(&[("Subsonic__OutsideMusic", value)]), None);
+        let (settings, warnings) = AppSettings::bind(&store.tree());
+        assert_eq!(settings.subsonic.outside_music, expected, "{value}");
+        assert!(
+            warnings.is_empty(),
+            "{value}: an unreadable env value falls to appsettings.json's: {warnings:?}"
+        );
+        assert_eq!(
+            OutsideMusic::from_setting(value),
+            readable.then_some(expected),
+            "{value}: the dashboard saves exactly what a restart reads"
+        );
+    }
+    let store = SettingsStore::from_env(env(&[("Subsonic__ExplicitFilter", "clean-only")]), None);
+    assert_eq!(
+        store.current().subsonic.explicit_filter,
+        ExplicitFilter::CleanOnly
+    );
+    assert_eq!(
+        AppSettings::default().subsonic.outside_music,
+        OutsideMusic::StreamAndSave
+    );
 }

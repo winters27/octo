@@ -25,6 +25,7 @@ use crate::services::gate::{GateCancel, PointOneOutcome, TargetSet, is_gate_canc
 use crate::services::i_download_service::IDownloadService;
 use crate::services::library::ReplacementRejectedException;
 use crate::services::notifications::NotificationService;
+use crate::services::outside_music::until_saves;
 use crate::services::soulseek::ExternalIdRegistry;
 
 /// Drains [`TrackAcquisitionQueue`].
@@ -129,6 +130,9 @@ impl AcquisitionWorker {
                 running.join_next().await;
             }
 
+            if !until_saves(&self.settings, &stopping, None).await {
+                break;
+            }
             let Some(request) = self.queue.dequeue(&stopping).await else {
                 break;
             };

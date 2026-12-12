@@ -428,11 +428,12 @@ async fn the_off_line_reads_whether_acoustid_can_be_used_now() {
     let built = build(&heart, &id, AcquisitionOrigin::Heart, Some(played_help(&heart))).await;
     assert_eq!(
         waits(&built),
-        Some((
-            WaitingFor::AcoustIdOff,
-            waiting_line(WaitingFor::AcoustIdOff).to_string()
-        ))
+        None,
+        "keyless heard build is ready once AcoustID switches off"
     );
+    let gate = gate_of(built);
+    assert_eq!(gate.reading, HeardReading::Clip(ClipReading::NoClip));
+    assert_eq!(gate.keyless_clip, KeylessClip::NoClip);
 }
 
 /// AcoustID on, and its heard answer names another song too faintly to believe (one submission):
@@ -776,6 +777,7 @@ async fn each_gate_expects_its_own_catalog_tracks_length() {
         heard_seconds: None,
         expected_seconds: after_r(&routing, ExpectedOutcome::None, r.catalog_seconds).stored(),
         legacy_heard_seconds: None,
+        keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
         reading: HeardReading::NotHeard,
     };
     let gates = vec![gate("ann", &a), gate("bob", &b)];
@@ -863,6 +865,7 @@ fn a_kept_files_verdict_claims_only_what_the_sound_proved() {
         heard_seconds: None,
         expected_seconds: ExpectedSeconds::NotComputed,
         legacy_heard_seconds: None,
+        keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
         reading: HeardReading::OnlyHeardOrMaster,
     };
     let shipped = VerificationResult {

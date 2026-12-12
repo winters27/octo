@@ -1,5 +1,5 @@
 //! ListenBrainz as a radio source, against answers captured from the live labs service
-//! (`octo.Tests/Fixtures/listenbrainz`, 2026-10-04): a recording found by name or by its tag, its
+//! (`crates/octo/tests/fixtures/listenbrainz`, 2026-10-04): a recording found by name or by its tag, its
 //! similar recordings scaled to 0 to 1, and LB Radio only with a token.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +17,7 @@ use crate::services::listen_brainz::listen_brainz_radio_client::collect_rows;
 
 fn fixture(name: &str) -> String {
     std::fs::read_to_string(format!(
-        "{}/../../octo.Tests/Fixtures/listenbrainz/{name}",
+        "{}/tests/fixtures/listenbrainz/{name}",
         env!("CARGO_MANIFEST_DIR")
     ))
     .expect("the fixture is in the repo")
@@ -337,4 +337,68 @@ async fn lb_radio_asks_in_the_chosen_mode_and_keeps_each_modes_answer_apart() {
         .map(|(call, _)| call.split("mode=").nth(1).unwrap_or("").to_string())
         .collect();
     assert_eq!(modes, ["easy", "hard"]);
+}
+
+#[tokio::test]
+async fn lb_radio_malformed_200_does_not_poison_cache_and_429_respects_reset_header() {
+    use std::sync::atomic::AtomicUsize;
+
+    let server = MockServer::start().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_seen = Arc::clone(&calls);
+    Mock::given(any())
+        .respond_with(move |_req: &wiremock::Request| {
+            let n = calls_seen.fetch_add(1, Ordering::SeqCst);
+            match n {
+                // First call: 200 OK with missing playlist structure (must not poison 6h cache).
+                0 => ResponseTemplate::new(200).set_body_string(r#"{"payload":{"error":"busy"}}"#),
+                // Second call: 429 with X-RateLimit-Reset-In: 1.
+                1 => ResponseTemplate::new(429).insert_header("X-RateLimit-Reset-In", "1"),
+                // Third call: valid playlist.
+                _ => ResponseTemplate::new(200).set_body_string(
+                    r#"{"payload":{"jspf":{"playlist":{"track":[{"title":"Close Eyes","creator":"DVRST","duration":132000}]}}}}"#,
+                ),
+            }
+        })
+        .mount(&server)
+        .await;
+
+    let settings = Arc::new(SettingsStore::for_tests(AppSettings {
+        listen_brainz: ListenBrainzSettings {
+            token: "lb-token".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    let client = ListenBrainzRadioClient::with_urls(settings, &server.uri(), &server.uri())
+        .with_pacing(Duration::ZERO, Duration::from_millis(50));
+
+    // Call 0: malformed payload -> empty, NOT cached.
+    assert!(client.lb_radio("tag:(phonk)", 10).await.unwrap().is_empty());
+    // Call 1: 429 with X-RateLimit-Reset-In: 1 -> sets 1s backoff (> 50ms max_queue_wait).
+    assert!(client.lb_radio("tag:(phonk)", 10).await.unwrap().is_empty());
+    // Immediate call during 1s backoff is skipped without hitting upstream.
+    assert!(client.lb_radio("tag:(phonk)", 10).await.unwrap().is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn similar_recordings_clamps_negative_scores_to_zero() {
+    let (source, _labs, _server) = source(
+        "",
+        Some(Box::new(|request| {
+            if request.url.path() == "/similar-recordings/json" {
+                (
+                    200,
+                    r#"[{"recording_name":"Neg","artist_credit_name":"A","score":-10},{"recording_name":"Pos","artist_credit_name":"B","score":20}]"#.into(),
+                )
+            } else {
+                live(request)
+            }
+        })),
+    )
+    .await;
+    let answer = ask(&source, &murder()).await;
+    assert_eq!(answer.tracks.len(), 2);
+    assert!(answer.tracks.iter().all(|t| (0.0..=1.0).contains(&t.r#match)));
 }

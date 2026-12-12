@@ -177,7 +177,11 @@ fn may_submit_needs_consent_both_keys_and_a_real_run() {
             Some("octo-key"),
         );
         assert_eq!(
-            NoticePlaylistWorker::may_submit(&settings, &soulseek, client.submit_keys().is_some()),
+            NoticePlaylistWorker::may_submit(
+                &LibraryActionPolicy::for_run(&RunCaller::Unattended { as_user: None }, &settings),
+                &soulseek,
+                client.submit_keys().is_some()
+            ),
             expected,
             "{consent} {dry_run} {app_key:?} {user_key:?}"
         );

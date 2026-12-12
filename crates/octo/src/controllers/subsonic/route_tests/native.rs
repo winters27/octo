@@ -591,6 +591,23 @@ fn native_album_objects_keep_their_wire_shape() {
     );
 }
 
+#[test]
+fn a_native_album_the_catalog_calls_a_compilation_says_so() {
+    let object = |artist: &str, types: &[&str]| {
+        let album = Album {
+            id: "al".into(),
+            title: "T".into(),
+            artist: artist.into(),
+            release_types: types.iter().map(|t| t.to_string()).collect(),
+            ..Default::default()
+        };
+        crate::controllers::subsonic::native::native_album_object_with(&album, 1, 0)
+    };
+    assert_eq!(object("Various Artists", &["album"])["compilation"], true);
+    assert_eq!(object("A", &["album", "compilation"])["compilation"], true);
+    assert_eq!(object("A", &["album"])["compilation"], false);
+}
+
 /// Deezer, MusicBrainz, AcoustID and the shim for the Help! context: Deezer and MusicBrainz answer
 /// from what they answered when it was recorded (Deezer under `/deezer`, MusicBrainz under
 /// `/ws/2`); anything else, AcoustID and the shim included, is refused and kept, so a test sees

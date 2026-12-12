@@ -541,7 +541,10 @@ async fn probe_plex_api(url: &str, token: &str) -> ConnectionProbeResponse {
         Ok(r) if r.status().as_u16() == 401 => {
             probe_err("Plex answered 401 Unauthorized. Check that your X-Plex-Token is valid.")
         }
-        Ok(r) => probe_err(format!("Plex answered HTTP {}.", r.status().as_u16())),
+        Ok(r) => probe_err(format!(
+            "Plex answered with an error ({}). Check the address and that Plex is running.",
+            r.status().as_u16()
+        )),
         Err(e) => probe_err(format!("Could not reach {base}: {e}")),
     }
 }
@@ -613,7 +616,7 @@ async fn probe_jellyfin_api(url: &str, token: &str, kind: SourceKind) -> Connect
         }
         Ok(r) => {
             return probe_err(format!(
-                "{} answered HTTP {}.",
+                "{} answered with an error ({}). Check the address and that it is running.",
                 kind.display_name(),
                 r.status().as_u16()
             ));
@@ -712,7 +715,10 @@ async fn probe_opensubsonic_api(url: &str, user: &str, pass: &str) -> Connection
                 probe_err(msg)
             }
         }
-        Ok(r) => probe_err(format!("Server answered HTTP {}.", r.status().as_u16())),
+        Ok(r) => probe_err(format!(
+            "The server answered with an error ({}). Check the address and that it is running.",
+            r.status().as_u16()
+        )),
         Err(e) => probe_err(format!("Could not reach {base}: {e}")),
     }
 }
@@ -746,7 +752,10 @@ async fn probe_listenbrainz(username: &str) -> ConnectionProbeResponse {
             }
         }
         Ok(r) if r.status().as_u16() == 404 => probe_err(format!("ListenBrainz user '{u}' was not found.")),
-        Ok(r) => probe_err(format!("ListenBrainz answered HTTP {}.", r.status().as_u16())),
+        Ok(r) => probe_err(format!(
+            "ListenBrainz answered with an error ({}). Try again in a moment.",
+            r.status().as_u16()
+        )),
         Err(e) => probe_err(format!("Could not reach ListenBrainz: {e}")),
     }
 }

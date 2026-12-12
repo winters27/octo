@@ -12,9 +12,10 @@ use tokio::io::AsyncWriteExt;
 
 use super::soulseek_gate::remux_audio_with_pass;
 use super::*;
+use crate::services::common::acquisition_tracker::AcquisitionTracker;
 use crate::services::gate::library_read::open_tags;
 use crate::services::gate::{GatedFsError, OsErrno, PassSet, RootFileError, RootMatch, UNROOTED, gated_fs};
-use crate::services::prefetch::preview_copies::{PreviewSource, WholePreview, write_whole};
+use crate::services::prefetch::preview_copies::{PreviewSource, WholePreview, write_whole_counted};
 use crate::services::you_tube::you_tube_resolver::Failure;
 
 /// YouTube's Opus stream, about 160 kbps in WebM: its best audio for nearly every video.
@@ -22,6 +23,109 @@ pub(crate) const OPUS_ITAG: u32 = 251;
 
 /// YouTube's AAC stream, about 128 kbps in MP4.
 pub(crate) const AAC_ITAG: u32 = 140;
+
+/// The most often a download's byte count is reported to the downloads list.
+pub(crate) const PROGRESS_EVERY: Duration = Duration::from_millis(250);
+
+/// Decides which byte counts of a download are reported: the first, the last (the file is whole),
+/// and one every `every` between.
+pub(crate) struct ByteThrottle {
+    every: Duration,
+    last: Option<std::time::Instant>,
+}
+
+impl ByteThrottle {
+    pub(crate) fn new(every: Duration) -> Self {
+        Self { every, last: None }
+    }
+
+    /// Whether `done` of `total` bytes, counted at `now`, is to be reported.
+    pub(crate) fn due(&mut self, now: std::time::Instant, done: u64, total: u64) -> bool {
+        let finished = total > 0 && done >= total;
+        let due = finished
+            || self
+                .last
+                .is_none_or(|last| now.duration_since(last) >= self.every);
+        if due {
+            self.last = Some(now);
+        }
+        due
+    }
+}
+
+/// `report(done, total)` as a byte counter that passes on at most one count per `every`, and
+/// always the last.
+pub(crate) fn throttled(every: Duration, report: impl Fn(u64, u64) + Send) -> impl FnMut(u64, u64) + Send {
+    let mut throttle = ByteThrottle::new(every);
+    move |done, total| {
+        if throttle.due(std::time::Instant::now(), done, total) {
+            report(done, total);
+        }
+    }
+}
+
+/// How full the ring may get while the stream of a file that is then encoded to MP3 comes in:
+/// the encode prints nothing, so the last share is left for it, and Checking takes over after.
+pub(crate) const MP3_FILL_CAP: f64 = 0.95;
+
+/// How full a fetch's ring may get before its file lands, by what is done with it after.
+pub(crate) fn fill_cap(landing: Landing) -> f64 {
+    match landing {
+        Landing::Keep => 1.0,
+        Landing::EncodeMp3 => MP3_FILL_CAP,
+    }
+}
+
+/// What `done` of `total` bytes tells the downloads list, as (bytes done, bytes total, percent):
+/// a file kept as it comes tells its bytes; one encoded to MP3 after tells a percent held under
+/// [`MP3_FILL_CAP`] and its total (for the size line), never its bytes, which would read whole.
+pub(crate) fn byte_report(
+    landing: Landing,
+    done: u64,
+    total: u64,
+) -> (Option<i64>, Option<i64>, Option<f64>) {
+    let total_known = i64::try_from(total).ok().filter(|t| *t > 0);
+    match landing {
+        Landing::Keep => (i64::try_from(done).ok(), total_known, None),
+        Landing::EncodeMp3 => {
+            let share = if total == 0 {
+                0.0
+            } else {
+                (done as f64 / total as f64).min(1.0)
+            };
+            (None, total_known, Some(share * MP3_FILL_CAP * 100.0))
+        }
+    }
+}
+
+/// Where a YouTube fetch's figures go: the downloads list row `key` of `provider`, told as
+/// `landing` says.
+pub(crate) struct FetchReport<'a> {
+    pub(crate) provider: &'a str,
+    pub(crate) key: &'a str,
+    pub(crate) landing: Landing,
+}
+
+impl FetchReport<'_> {
+    /// `done` of `total` bytes of the stream written.
+    pub(crate) fn bytes(&self, tracker: &AcquisitionTracker, done: u64, total: u64) {
+        let (done, total, percent) = byte_report(self.landing, done, total);
+        tracker.transfer(self.provider, self.key, done, total, percent, Some("YouTube"));
+    }
+
+    /// The shim's own download at `fraction` (0 to 1).
+    pub(crate) fn fraction(&self, tracker: &AcquisitionTracker, fraction: f64) {
+        let share = fraction.clamp(0.0, 1.0) * fill_cap(self.landing);
+        tracker.transfer(
+            self.provider,
+            self.key,
+            None,
+            None,
+            Some(share * 100.0),
+            Some("YouTube"),
+        );
+    }
+}
 
 /// How long a fetch may receive nothing before it gives up.
 pub(crate) const FETCH_STALL: Duration = Duration::from_secs(30);
@@ -107,17 +211,19 @@ pub(crate) enum YouTubeAudio {
 }
 
 /// Streams `whole` into `part` through `gated_fs::create` when `passes` is present (so rooted
-/// staging paths never go through the unrooted-only `preview_copies::write_whole` helper),
-/// undoing the created file via its receipt on stall or write error.
+/// staging paths never go through the unrooted-only `preview_copies::write_whole_counted`
+/// helper), undoing the created file via its receipt on stall or write error, and telling
+/// `on_bytes(written, total)` after every chunk written.
 async fn write_whole_with_pass(
     whole: WholePreview,
     part: &Path,
     stall: Duration,
     passes: Option<&PassSet>,
+    on_bytes: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Result<Option<(u64, String)>, GatedFsError> {
     let Some(passes) = passes else {
         let _allow = UNROOTED.allow(part);
-        return Ok(write_whole(whole, part, stall).await);
+        return Ok(write_whole_counted(whole, part, stall, on_bytes).await);
     };
     let (music_file, made) = gated_fs::create(passes, part)?;
     // The part file is a `.octo-` staging name, so its write report is dropped by the sink.
@@ -157,6 +263,7 @@ async fn write_whole_with_pass(
             return Err(map_io("write_whole", io_err));
         }
         written += room as u64;
+        on_bytes(written, whole.total);
     }
     if let Err(io_err) = file.sync_data().await {
         drop(file);
@@ -172,7 +279,7 @@ async fn write_whole_with_pass(
     }
 }
 
-/// A video's audio in `format`, fetched into `folder`.
+/// A video's audio in `format`, fetched into `folder`, uncounted (what the tests call).
 #[cfg(test)]
 pub(crate) async fn fetch(
     source: &dyn PreviewSource,
@@ -181,12 +288,27 @@ pub(crate) async fn fetch(
     folder: &str,
     stall: Duration,
 ) -> YouTubeAudio {
-    fetch_with_pass(source, video_id, format, folder, stall, None)
+    fetch_counted(source, video_id, format, folder, stall, &mut |_, _| {}).await
+}
+
+/// A video's audio in `format`, fetched into `folder` outside any gated root, telling
+/// `on_bytes(written, total)` as the stream is written.
+#[cfg(test)]
+pub(crate) async fn fetch_counted(
+    source: &dyn PreviewSource,
+    video_id: &str,
+    format: YouTubeDownloadFormat,
+    folder: &str,
+    stall: Duration,
+    on_bytes: &mut (dyn FnMut(u64, u64) + Send),
+) -> YouTubeAudio {
+    fetch_with_pass(source, video_id, format, folder, stall, None, on_bytes)
         .await
         .unwrap_or(YouTubeAudio::NotNow)
 }
 
-/// Gated counterpart of [`fetch`]: propagates `GatedFsError` on rooted staging failures.
+/// A video's audio in `format`, fetched into `folder`, telling `on_bytes(written, total)` as the
+/// stream is written. Propagates `GatedFsError` on rooted staging failures.
 pub(crate) async fn fetch_with_pass(
     source: &dyn PreviewSource,
     video_id: &str,
@@ -194,6 +316,7 @@ pub(crate) async fn fetch_with_pass(
     folder: &str,
     stall: Duration,
     passes: Option<&PassSet>,
+    on_bytes: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Result<YouTubeAudio, GatedFsError> {
     fetch_streams_with_pass(
         source,
@@ -203,10 +326,12 @@ pub(crate) async fn fetch_with_pass(
         folder,
         stall,
         passes,
+        on_bytes,
     )
     .await
 }
 
+/// [`fetch_streams_with_pass`], uncounted and outside any gated root.
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) async fn fetch_streams(
@@ -217,15 +342,16 @@ pub(crate) async fn fetch_streams(
     folder: &str,
     stall: Duration,
 ) -> YouTubeAudio {
-    fetch_streams_with_pass(source, video_id, itags, landing, folder, stall, None)
+    fetch_streams_with_pass(source, video_id, itags, landing, folder, stall, None, &mut |_, _| {})
         .await
         .unwrap_or(YouTubeAudio::NotNow)
 }
 
 /// The first of `itags` YouTube serves for the video, fetched whole into `folder`, then kept or
-/// encoded as `landing` says. A format YouTube no longer serves, or serves as another type, is
-/// passed over for the next; a refused video ends it as gone; a gated filesystem error propagates
-/// immediately to the caller.
+/// encoded as `landing` says, telling `on_bytes(written, total)` after every chunk written. A
+/// format YouTube no longer serves, or serves as another type, is passed over for the next; a
+/// refused video ends it as gone; a gated filesystem error propagates immediately to the caller.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn fetch_streams_with_pass(
     source: &dyn PreviewSource,
     video_id: &str,
@@ -234,6 +360,7 @@ pub(crate) async fn fetch_streams_with_pass(
     folder: &str,
     stall: Duration,
     passes: Option<&PassSet>,
+    on_bytes: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Result<YouTubeAudio, GatedFsError> {
     create_dir_all_with_pass(passes, folder)?;
     for &itag in itags {
@@ -251,7 +378,8 @@ pub(crate) async fn fetch_streams_with_pass(
             continue;
         }
         let part = combine(folder, &format!("{video_id}-{}.stream", new_guid()));
-        let Some((_, content_type)) = write_whole_with_pass(whole, Path::new(&part), stall, passes).await?
+        let Some((_, content_type)) =
+            write_whole_with_pass(whole, Path::new(&part), stall, passes, on_bytes).await?
         else {
             let _ = remove_file_with_pass(passes, &part);
             return Ok(YouTubeAudio::NotNow);
@@ -271,6 +399,11 @@ pub(crate) async fn fetch_streams_with_pass(
     Ok(YouTubeAudio::Gone)
 }
 
+/// A heard copy kept for a heart or a play, in `format`: as it is when it already is one; for
+/// MP3, the heard copy itself encoded once; else the same video's own stream at the format, kept
+/// as it comes. The heard copy stays as it is when that stream cannot be had now, or when its
+/// length is not the heard copy's. The path that lands; any other file is removed. Uncounted
+/// and outside any gated root (what the tests call).
 #[cfg(test)]
 pub(crate) async fn heard_in_format(
     source: &dyn PreviewSource,
@@ -280,15 +413,14 @@ pub(crate) async fn heard_in_format(
     folder: &str,
     stall: Duration,
 ) -> String {
-    heard_in_format_with_pass(source, heard, video_id, format, folder, stall, None)
+    heard_in_format_with_pass(source, heard, video_id, format, folder, stall, None, &mut |_, _| {})
         .await
         .unwrap_or_else(|_| heard.to_string())
 }
 
-/// A heard copy kept for a heart or a play, in `format`: as it is when it already is one; for
-/// MP3, the heard copy itself encoded once; else the same video's own stream at the format, kept
-/// as it comes. The heard copy stays as it is when that stream cannot be had now, or when its
-/// length is not the heard copy's. The path that lands; any other file is removed.
+/// `heard_in_format`'s rule, telling `on_bytes(written, total)` while the format's own stream
+/// is fetched. An MP3 is encoded from the heard copy and fetches nothing.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn heard_in_format_with_pass(
     source: &dyn PreviewSource,
     heard: &str,
@@ -297,6 +429,7 @@ pub(crate) async fn heard_in_format_with_pass(
     folder: &str,
     stall: Duration,
     passes: Option<&PassSet>,
+    on_bytes: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Result<String, GatedFsError> {
     if fits(format, heard) {
         return Ok(heard.to_string());
@@ -311,6 +444,7 @@ pub(crate) async fn heard_in_format_with_pass(
             folder,
             stall,
             passes,
+            on_bytes,
         )
         .await?
         {
@@ -369,6 +503,8 @@ impl SoulseekDownloadService {
         incoming: &str,
         routing: &SoulseekRouting,
         passes: Option<&PassSet>,
+        on_bytes: &mut (dyn FnMut(u64, u64) + Send),
+        on_fraction: &mut (dyn FnMut(f64) + Send),
     ) -> Result<Option<String>, GatedFsError> {
         match fetch_with_pass(
             self.youtube.as_ref(),
@@ -377,6 +513,7 @@ impl SoulseekDownloadService {
             incoming,
             FETCH_STALL,
             passes,
+            on_bytes,
         )
         .await?
         {
@@ -384,6 +521,9 @@ impl SoulseekDownloadService {
             YouTubeAudio::Gone => Ok(None),
             YouTubeAudio::NotNow => {
                 create_dir_all_with_pass(passes, incoming)?;
+                // The fresh fetch may have counted bytes before it failed; the shim's own
+                // download starts over, so the ring starts over with it.
+                on_fraction(0.0);
                 let dest_without_ext = combine(incoming, &format!("{video_id}-{}", new_guid()));
                 Ok(self
                     .youtube
@@ -393,6 +533,7 @@ impl SoulseekDownloadService {
                         format.shim_name(),
                         routing.artist.as_deref(),
                         routing.title.as_deref(),
+                        on_fraction,
                     )
                     .await)
             }
@@ -410,20 +551,23 @@ pub(crate) async fn encode_mp3_with_pass(
 ) -> Result<Option<String>, GatedFsError> {
     create_dir_all_with_pass(passes, folder)?;
     let out = combine(folder, &format!("{video_id}-{}.mp3", new_guid()));
-    let run = tokio::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-nostdin", "-y", "-i"])
-        .arg(source)
-        .args(["-vn", "-map", "0:a:0", "-c:a", "libmp3lame", "-q:a", "0"])
-        .arg(&out)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .output()
-        .await;
+    let run = tokio::time::timeout(
+        std::time::Duration::from_secs(180),
+        tokio::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-y", "-i"])
+            .arg(source)
+            .args(["-vn", "-map", "0:a:0", "-c:a", "libmp3lame", "-q:a", "0"])
+            .arg(&out)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
     match run {
-        Ok(output) if output.status.success() && file_exists_with_pass(passes, &out)? => Ok(Some(out)),
-        Ok(output) => {
+        Ok(Ok(output)) if output.status.success() && file_exists_with_pass(passes, &out)? => Ok(Some(out)),
+        Ok(Ok(output)) => {
             warn!(
                 "ffmpeg could not encode {} to MP3: {}",
                 source.display(),
@@ -432,8 +576,14 @@ pub(crate) async fn encode_mp3_with_pass(
             let _ = remove_file_with_pass(passes, &out);
             Ok(None)
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             warn!("ffmpeg could not run to encode an MP3: {e}");
+            let _ = remove_file_with_pass(passes, &out);
+            Ok(None)
+        }
+        Err(_) => {
+            warn!("ffmpeg timed out encoding {} to MP3", source.display());
+            let _ = remove_file_with_pass(passes, &out);
             Ok(None)
         }
     }

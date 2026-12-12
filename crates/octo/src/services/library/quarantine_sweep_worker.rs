@@ -205,7 +205,7 @@ impl QuarantineSweepWorker {
         let members = roots
             .members
             .filter(|members| !members.is_empty() && *members != roots.music);
-        let mut sweeps = vec![(roots.music, true)];
+        let mut sweeps = vec![(roots.music.clone(), true)];
         if let Some(members) = members {
             sweeps.push((members, false));
         }
@@ -216,7 +216,8 @@ impl QuarantineSweepWorker {
             .effective_quarantine_retention_days();
 
         let mut report = TickReport::default();
-        for (root, is_music) in sweeps {
+        let mut open_roots: Vec<String> = Vec::new();
+        for (root, is_music) in sweeps.iter().cloned() {
             if root.is_empty() {
                 continue;
             }
@@ -231,7 +232,6 @@ impl QuarantineSweepWorker {
             let gate = Arc::clone(&self.placement_gate);
             let gate_inner = Arc::clone(&gate);
             let quarantine = Arc::clone(&self.quarantine);
-            let journal = Arc::clone(&self.journal);
             let at = root.clone();
             let cancel = GateCancel::none().with_run(stopping.clone());
             let outcome = gate
@@ -245,7 +245,6 @@ impl QuarantineSweepWorker {
                             |_locks, passes, ()| {
                                 let child = passes.for_child();
                                 let quarantine = Arc::clone(&quarantine);
-                                let journal = Arc::clone(&journal);
                                 let at = at.clone();
                                 Box::pin(async move {
                                     let swept = gated_fs::run_blocking(move || {
@@ -255,9 +254,6 @@ impl QuarantineSweepWorker {
                                             }
                                             Reach::Everything => quarantine.sweep_all_with_pass(&child, &at)?,
                                         };
-                                        if is_music {
-                                            quarantine.fill_index(&at, &journal);
-                                        }
                                         Ok::<_, GatedFsError>(swept)
                                     })
                                     .await
@@ -270,7 +266,10 @@ impl QuarantineSweepWorker {
                 })
                 .await;
             let swept = match outcome {
-                LoopOutcome::Done(swept) => swept,
+                LoopOutcome::Done(swept) => {
+                    open_roots.push(root.clone());
+                    swept
+                }
                 LoopOutcome::GateClosed(wait) => {
                     if !is_music && !self.settings.current().family.enabled {
                         debug!(
@@ -309,6 +308,26 @@ impl QuarantineSweepWorker {
             report.files += swept.files;
             report.folders.extend(swept.folders);
             report.failed.extend(swept.failed);
+        }
+
+        // Fill the note index ONCE across all distinct non-nested trash roots after sweeping them.
+        let mut index_roots = vec![roots.music.clone()];
+        if let Some((members, _)) = sweeps.get(1)
+            && !super::navidrome_song_path_resolver::is_inside(
+                &super::navidrome_song_path_resolver::get_full_path(members),
+                &roots.music,
+            )
+            && super::navidrome_song_path_resolver::get_full_path(members)
+                != super::navidrome_song_path_resolver::get_full_path(&roots.music)
+        {
+            index_roots.push(members.clone());
+        }
+        index_roots.retain(|root| open_roots.contains(root));
+        if !index_roots.is_empty() {
+            let quarantine = Arc::clone(&self.quarantine);
+            let journal = Arc::clone(&self.journal);
+            let _ = tokio::task::spawn_blocking(move || quarantine.fill_index_roots(&index_roots, &journal))
+                .await;
         }
 
         let step = self.after_sweep.as_ref().filter(|_| !stopping.is_cancelled());

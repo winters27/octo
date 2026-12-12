@@ -8,12 +8,20 @@ use std::time::Duration;
 use futures::FutureExt;
 use octo_core::notifications::notification_service::{is_enabled, render, render_for_member};
 use octo_core::notifications::{NotificationEvent, NotificationEventType, NotificationTestResult};
-use octo_core::settings::SettingsStore;
+use octo_core::settings::{NotificationSettings, SettingsStore};
 use tracing::warn;
 
 use super::i_notification_sink::INotificationSink;
+use super::{SinkFailure, failure_of};
 use crate::services::framework::http::client_builder;
 use crate::services::metadata::DeezerMetadataService;
+
+/// One sink's test outcome, with the kind of its failure for the test button's words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestOutcome {
+    pub result: NotificationTestResult,
+    pub failure: Option<SinkFailure>,
+}
 
 /// Fans one domain event out to every configured transport, if its toggle is on.
 ///
@@ -168,25 +176,39 @@ impl NotificationService {
     /// Admin test button. Unlike notify this awaits every sink and reports
     /// each outcome, including the transport's real error text on failure.
     pub async fn send_test(&self) -> Vec<NotificationTestResult> {
+        self.send_test_with(None)
+            .await
+            .into_iter()
+            .map(|outcome| outcome.result)
+            .collect()
+    }
+
+    /// [`Self::send_test`] through `typed` (the test card's values) when given, else through the
+    /// saved settings, with each failure's kind. The sinks keep their saved settings.
+    pub async fn send_test_with(&self, typed: Option<NotificationSettings>) -> Vec<TestOutcome> {
+        let settings = typed.unwrap_or_else(|| self.settings.current().notifications.clone());
         let message = render(&NotificationEvent::new(NotificationEventType::Test));
-        let mut results = Vec::new();
+        let mut outcomes = Vec::new();
         for sink in &self.sinks {
-            let result = |configured: bool, ok: bool, detail: String| NotificationTestResult {
-                sink: sink.name().to_string(),
-                configured,
-                ok,
-                detail,
+            let (configured, ok, detail, failure) = if !sink.configured_in(&settings) {
+                (false, false, "not configured".to_string(), None)
+            } else {
+                match sink.send_in(&settings, &message).await {
+                    Ok(()) => (true, true, "delivered".to_string(), None),
+                    Err(e) => (true, false, e.to_string(), Some(failure_of(&e))),
+                }
             };
-            if !sink.is_configured() {
-                results.push(result(false, false, "not configured".to_string()));
-                continue;
-            }
-            match sink.send(&message).await {
-                Ok(()) => results.push(result(true, true, "delivered".to_string())),
-                Err(e) => results.push(result(true, false, e.to_string())),
-            }
+            outcomes.push(TestOutcome {
+                result: NotificationTestResult {
+                    sink: sink.name().to_string(),
+                    configured,
+                    ok,
+                    detail,
+                },
+                failure,
+            });
         }
-        results
+        outcomes
     }
 
     /// Best-effort: fills a missing cover (and album) from Deezer's cached

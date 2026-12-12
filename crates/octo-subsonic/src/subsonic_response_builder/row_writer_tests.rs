@@ -552,3 +552,28 @@ fn proven_ids_on_outside_rows() {
     assert!(none["artists"][0].get("musicBrainzId").is_none());
     assert_eq!(none["isrc"], json!(["GBAAA0000001"]));
 }
+
+#[test]
+fn an_album_the_catalog_calls_a_compilation_is_one_in_both_formats() {
+    let (_, builder) = builder_over(Facts::default());
+    let compilation = Album {
+        id: "al2".into(),
+        title: "Now 100".into(),
+        artist: "Various Artists".into(),
+        release_types: vec!["album".into()],
+        ..Default::default()
+    };
+    let json = builder.convert_album_to_json(&compilation);
+    assert_eq!(json["isCompilation"], true);
+    let id3 = builder.convert_album_to_xml(&compilation, NS);
+    assert_eq!(id3.attribute("isCompilation"), Some("true"));
+
+    let ordinary = Album {
+        id: "al3".into(),
+        title: "Mezzanine".into(),
+        artist: "Massive Attack".into(),
+        release_types: vec!["album".into()],
+        ..Default::default()
+    };
+    assert_eq!(builder.convert_album_to_json(&ordinary)["isCompilation"], false);
+}

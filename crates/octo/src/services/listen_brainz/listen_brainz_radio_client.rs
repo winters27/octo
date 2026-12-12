@@ -144,7 +144,7 @@ impl ListenBrainzRadioClient {
                 let parsed: Vec<(String, String, f64)> = rows
                     .iter()
                     .filter_map(|row| {
-                        let score = number(row, "score").unwrap_or(0.0);
+                        let score = number(row, "score").unwrap_or(0.0).max(0.0);
                         Some((
                             text(row, "artist_credit_name")?,
                             text(row, "recording_name")?,
@@ -211,11 +211,13 @@ impl ListenBrainzRadioClient {
             return Ok(Vec::new());
         };
         let mut tracks = Vec::new();
+        let mut parsed_playlist = false;
         if let Some(payload) = try_get_property(&doc, "payload")?
             && let Some(jspf) = try_get_property(payload, "jspf")?
             && let Some(playlist) = try_get_property(jspf, "playlist")?
             && let Some(Value::Array(list)) = try_get_property(playlist, "track")?
         {
+            parsed_playlist = true;
             for track in list {
                 let title = text(track, "title");
                 let artist = text(track, "creator");
@@ -232,12 +234,15 @@ impl ListenBrainzRadioClient {
                 }
             }
         }
-        self.cache.set(
-            key,
-            Cached::Tracks(tracks.clone()),
-            1,
-            Duration::from_secs(6 * 3600),
-        );
+        // Only cache a real playlist payload; a malformed or error 200 body must not poison the cache.
+        if parsed_playlist {
+            self.cache.set(
+                key,
+                Cached::Tracks(tracks.clone()),
+                1,
+                Duration::from_secs(6 * 3600),
+            );
+        }
         Ok(take(tracks))
     }
 
@@ -282,9 +287,13 @@ impl ListenBrainzRadioClient {
             }
         };
         if response.status().as_u16() == 429 {
-            warn!("ListenBrainz asked Octo to slow down ({path})");
+            let backoff = rate_limit_backoff(response.headers());
+            warn!(
+                "ListenBrainz asked Octo to slow down ({path}); pausing {}s",
+                backoff.as_secs()
+            );
             let mut next = self.next.lock();
-            let later = Instant::now() + Duration::from_secs(10);
+            let later = Instant::now() + backoff;
             if next.is_none_or(|next| later > next) {
                 *next = Some(later);
             }
@@ -330,6 +339,23 @@ pub fn collect_rows(element: &Value, rows: &mut Vec<Value>) {
 /// A number, or None for a missing, null or text value: one odd row never fails the answer.
 fn number(element: &Value, name: &str) -> Option<f64> {
     element.as_object()?.get(name)?.as_f64()
+}
+
+/// How long to pause after HTTP 429: ListenBrainz's `X-RateLimit-Reset-In` or numeric
+/// `Retry-After` clamped to 1..=60 seconds, defaulting to 10 seconds when absent or unreadable.
+fn rate_limit_backoff(headers: &reqwest::header::HeaderMap) -> Duration {
+    const DEFAULT_SECS: u64 = 10;
+    const MIN_SECS: u64 = 1;
+    const MAX_SECS: u64 = 60;
+    let parsed = ["x-ratelimit-reset-in", "retry-after"]
+        .into_iter()
+        .find_map(|name| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+        });
+    Duration::from_secs(parsed.unwrap_or(DEFAULT_SECS).clamp(MIN_SECS, MAX_SECS))
 }
 
 /// A non-empty string.

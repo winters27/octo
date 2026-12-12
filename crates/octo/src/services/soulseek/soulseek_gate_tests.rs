@@ -80,6 +80,13 @@ struct Options {
     started_isrc: Option<&'static str>,
     /// A video whose whole copy the walk's preview copies hold ready from the start.
     heard_copy: Option<&'static str>,
+    /// The person's own pasted AcoustID user key, which keeps a rig keyed after the owner's key is
+    /// turned off. Empty pastes none.
+    user_key: &'static str,
+    /// The catalog's clips are fetched from the walk's own mock server.
+    clip_host: bool,
+    /// The length of "Started" in the walk's routing and song, in seconds, when it is not `TITLES`'s 180.
+    started_seconds: Option<i32>,
 }
 
 /// A 180 s FLAC whose sound is named, with `isrc` as its own tag.
@@ -140,12 +147,21 @@ async fn gated_with(root: &Root, source: DownloadSource, peers: Vec<Peer>, optio
         .iter()
         .enumerate()
         .map(|(i, (title, seconds))| {
+            let length = options
+                .started_seconds
+                .filter(|_| *title == "Started")
+                .unwrap_or(*seconds);
             let id = registry.register(SoulseekRouting {
                 kind: RoutingKind::Song,
                 artist: Some("Drake".into()),
                 title: Some(title.to_string()),
                 album: Some("Nothing Was the Same".into()),
-                duration: Some(*seconds),
+                duration: Some(length),
+                catalog_seconds: options.started_seconds.filter(|_| *title == "Started"),
+                catalog_seconds_from: options
+                    .started_seconds
+                    .filter(|_| *title == "Started")
+                    .map(|_| octo_core::soulseek::catalog_length::CatalogSource::Deezer),
                 track: Some(i as i32 + 1),
                 isrc: options
                     .started_isrc
@@ -160,7 +176,7 @@ async fn gated_with(root: &Root, source: DownloadSource, peers: Vec<Peer>, optio
                 title: title.to_string(),
                 artist: "Drake".into(),
                 album: "Nothing Was the Same".into(),
-                duration: Some(*seconds),
+                duration: Some(length),
                 track: Some(i as i32 + 1),
                 ..Default::default()
             }
@@ -220,6 +236,7 @@ async fn gated_with(root: &Root, source: DownloadSource, peers: Vec<Peer>, optio
         detect_transcodes: false,
         verify_downloads: options.verify,
         acoust_id_api_key: key.into(),
+        acoust_id_user_api_key: options.user_key.into(),
         download_timeout_seconds: 30,
         ..Default::default()
     };
@@ -288,6 +305,7 @@ async fn gated_with(root: &Root, source: DownloadSource, peers: Vec<Peer>, optio
         review_queue: Some(reviews.clone()),
         prefetched: Some(prefetch.clone() as Arc<dyn PrefetchedFiles>),
         album_gates: options.album_gates.clone(),
+        id_registry: Some(Arc::clone(&registry)),
         ..Default::default()
     };
     let acoust_id = url::Url::parse(&format!("{}/", server.uri())).expect("parses");
@@ -329,19 +347,26 @@ async fn gated_with(root: &Root, source: DownloadSource, peers: Vec<Peer>, optio
     master.use_decoder(Arc::new(SoundDecoder::default()));
     let youtube = Arc::new(YouTubeResolver::with_base_url(Some(&server.uri())));
     let rejected = Arc::new(RejectedPeerRegistry::in_memory());
+    let catalog_clip = CatalogClip::new(
+        Arc::new(DeezerMetadataService::with_base_url(
+            Arc::new(DeezerRateLimitHandler::new(Arc::new(DeezerRateLimiter::new()))),
+            settings.clone(),
+            server.uri(),
+        )),
+        rig.samples.clone(),
+        youtube.clone(),
+    );
+    if options.clip_host {
+        let cdn = url::Url::parse(&server.uri()).expect("the shim's address");
+        catalog_clip.use_clip_hosts(Arc::new(move |url: &url::Url| {
+            url.host_str() == cdn.host_str() && url.port() == cdn.port()
+        }));
+    }
     verification.use_heart(HeartParts {
         registry: registry.clone(),
         samples: rig.samples.clone(),
         master,
-        clip: Arc::new(CatalogClip::new(
-            Arc::new(DeezerMetadataService::with_base_url(
-                Arc::new(DeezerRateLimitHandler::new(Arc::new(DeezerRateLimiter::new()))),
-                settings.clone(),
-                server.uri(),
-            )),
-            rig.samples.clone(),
-            youtube.clone(),
-        )),
+        clip: Arc::new(catalog_clip),
         catalog: Arc::new(NoCatalog),
         holds: holds.clone(),
         rejected: rejected.clone(),
@@ -2461,3 +2486,6 @@ mod keep_anyway;
 
 #[path = "soulseek_lidarr_gate_tests.rs"]
 mod lidarr;
+
+#[path = "soulseek_gate_keyless_tests.rs"]
+mod keyless;

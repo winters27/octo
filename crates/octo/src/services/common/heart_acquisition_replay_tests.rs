@@ -40,6 +40,7 @@ impl HeartGates for Rebuilt {
                 heard_seconds: None,
                 expected_seconds: ExpectedSeconds::NotComputed,
                 legacy_heard_seconds: None,
+                keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
                 reading: HeardReading::NotHeard,
             },
             waiting_for: WaitingFor::AcoustIdOff,
@@ -309,12 +310,13 @@ async fn a_replay_runs_whenever_the_note_does_not_hold() {
         // heard copy to keep in this rig, so its run is not waited out.
         assert!(runs(&w, &key), "{why}: it runs");
     }
-    // AcoustID off itself: a play never runs the hold, note or not, as before.
+    // AcoustID off: a new play still wakes the hold so the catalog's clip can judge it keyless.
     let w = world();
     w.off.store(true, Ordering::SeqCst);
     let key = w.holds.hold(could_not_tell(&[("brandon", VIDEO)])).key();
     w.coordinator.heard_again("help", "brandon", &played(VIDEO, 0));
-    assert!(!runs(&w, &key));
+    assert!(runs(&w, &key));
+    runs_out(&w).await;
     assert!(w.channels.load(Ordering::SeqCst));
 }
 

@@ -22,7 +22,7 @@ services:
   # Octo itself. Its image tag is this release's number (bumped with the VERSION file; CI
   # checks it). Every other setting has a dashboard control and a sensible default.
   octo:
-    image: ghcr.io/winters27/octo:${OCTO_IMAGE_TAG:-2026.12.02}
+    image: ghcr.io/winters27/octo:${OCTO_IMAGE_TAG:-2026.12.05}
     restart: unless-stopped
     logging: *logging
     ports:
@@ -59,7 +59,7 @@ services:
 
   # yt-dlp behind a small HTTP service: songs found online play through it. Internal only.
   yt-dlp-shim:
-    image: ghcr.io/winters27/octo-yt-dlp-shim:${OCTO_IMAGE_TAG:-2026.12.02}
+    image: ghcr.io/winters27/octo-yt-dlp-shim:${OCTO_IMAGE_TAG:-2026.12.05}
     restart: unless-stopped
     logging: *logging
     environment:
@@ -78,7 +78,7 @@ services:
 
   # Reads each song once, read-only, for the apps' blends and Sounds alike radio. Internal only.
   octo-sonic:
-    image: ghcr.io/winters27/octo-sonic:${OCTO_IMAGE_TAG:-2026.12.02}
+    image: ghcr.io/winters27/octo-sonic:${OCTO_IMAGE_TAG:-2026.12.05}
     restart: unless-stopped
     logging: *logging
     init: true

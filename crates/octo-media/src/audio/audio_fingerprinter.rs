@@ -1,6 +1,6 @@
 //! Chromaprint fingerprints via fpcalc.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -52,6 +52,39 @@ pub struct RawFingerprint {
     pub items: Vec<u32>,
     /// The whole file's length as fpcalc read it, however much of it was fingerprinted.
     pub seconds: f64,
+}
+
+/// Removes the temporary resampled WAV on every exit path, including cancellation or panic.
+/// On Windows, retries briefly if `TerminateProcess` has not yet closed the child's file handle.
+struct TempWav(PathBuf);
+
+impl Drop for TempWav {
+    fn drop(&mut self) {
+        let Err(error) = std::fs::remove_file(&self.0) else {
+            return;
+        };
+        #[cfg(windows)]
+        if error.kind() != std::io::ErrorKind::NotFound {
+            let path = self.0.clone();
+            let retry = move || {
+                for _ in 0..5 {
+                    std::thread::sleep(Duration::from_millis(50));
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => return,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                        Err(_) => {}
+                    }
+                }
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                drop(handle.spawn_blocking(retry));
+            } else {
+                retry();
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = error;
+    }
 }
 
 /// Chromaprint fingerprints, via the fpcalc binary.
@@ -218,15 +251,15 @@ impl AudioFingerprinter {
         if !(0.5..=2.0).contains(&speed) || self.binary_missing.load(Ordering::Relaxed) {
             return FingerprintResult::missing();
         }
-        let wav = std::env::temp_dir().join(format!(
+        let wav = TempWav(std::env::temp_dir().join(format!(
             "octo-speed-{}-{}.wav",
             std::process::id(),
             SPEED_RUN.fetch_add(1, Ordering::Relaxed)
-        ));
+        )));
         let filter = format!("aresample=44100,asetrate={:.0},aresample=44100", 44_100.0 * speed);
         let length = length_seconds.max(1).to_string();
         let source = path.to_string_lossy();
-        let target = wav.to_string_lossy();
+        let target = wav.0.to_string_lossy();
         let arguments = [
             "-v", "error", "-nostdin", "-y", "-i", &source, "-vn", "-af", &filter, "-t", &length, "-f",
             "wav", &target,
@@ -236,7 +269,7 @@ impl AudioFingerprinter {
             Ok(mut child) => match tokio::time::timeout(timeout, tool::collect(&mut child, false)).await {
                 Ok(Ok(run)) => run.exit_code == 0,
                 Ok(Err(_)) | Err(_) => {
-                    tool::kill(&mut child).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(2), tool::kill(&mut child)).await;
                     false
                 }
             },
@@ -245,13 +278,11 @@ impl AudioFingerprinter {
                 false
             }
         };
-        let result = if made {
-            self.fingerprint(&wav, length_seconds, timeout_seconds).await
+        if made {
+            self.fingerprint(&wav.0, length_seconds, timeout_seconds).await
         } else {
             FingerprintResult::missing()
-        };
-        let _ = std::fs::remove_file(&wav);
-        result
+        }
     }
 
     /// fpcalc -json writes one object to stdout: {"duration": 253.14, "fingerprint": "AQADt..."}.
@@ -470,5 +501,47 @@ mod tests {
         let file = format!("{program}{}", std::env::consts::EXE_SUFFIX);
         std::env::var_os("PATH")
             .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(&file).is_file()))
+    }
+
+    #[tokio::test]
+    async fn temp_wav_deletes_file_on_drop_and_when_fingerprint_at_speed_is_cancelled() {
+        // 1. Direct TempWav drop cleans up an existing file.
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let direct = dir.path().join("direct.wav");
+        std::fs::write(&direct, b"RIFF").expect("written");
+        {
+            let _guard = TempWav(direct.clone());
+            assert!(direct.exists());
+        }
+        assert!(!direct.exists(), "TempWav drop removed the file");
+
+        // 2. Dropping an in-flight fingerprint_at_speed future cleans up its temp WAV.
+        if !which("ffmpeg") {
+            return;
+        }
+        let input = dir.path().join("tone.flac");
+        crate::audio::test_support::run_ffmpeg(
+            dir.path(),
+            "-f lavfi -i anoisesrc=color=pink:duration=30:sample_rate=44100:amplitude=0.3 -c:a flac tone.flac",
+        );
+        let run_before = SPEED_RUN.load(Ordering::Relaxed);
+        let fingerprinter = AudioFingerprinter::new();
+        {
+            let fut = fingerprinter.fingerprint_at_speed(&input, 1.1, 30, 30);
+            tokio::pin!(fut);
+            // Poll briefly so TempWav is created and ffmpeg starts, then drop the future mid-flight.
+            let _ = tokio::time::timeout(Duration::from_millis(50), &mut fut).await;
+        }
+        let run_after = SPEED_RUN.load(Ordering::Relaxed);
+        // Allow brief handle release on Windows if spawn_blocking retry runs.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        for run in run_before..run_after {
+            let wav = std::env::temp_dir().join(format!("octo-speed-{}-{run}.wav", std::process::id()));
+            assert!(
+                !wav.exists(),
+                "cancelled fingerprint_at_speed left {}",
+                wav.display()
+            );
+        }
     }
 }

@@ -63,6 +63,7 @@ use crate::services::lidarr::lidarr_pending_albums::{
     REPLACED_YOURS,
 };
 use crate::services::lidarr::lidarr_pick::{put_back_searched, restore_after_landing, retry_moved_records};
+use crate::services::outside_music::{until_saves, until_saves_stop};
 use tokio_util::sync::CancellationToken;
 
 /// The commands inside which Lidarr writes a file and its row, holding its disk lock.
@@ -1180,12 +1181,15 @@ impl Inner {
                 .client
                 .as_deref()
                 .is_some_and(|client| clients.contains(&dotnet::ordinal_ignore_case_key(client)));
+            // Only a refresh that began after the grab can have seen the download: the queue of an
+            // earlier one never lists it, whatever else its client lists.
+            let after_grab = grab.grabbed_at.is_none_or(|grabbed| refreshed_at > grabbed);
             // Missing from a refresh that began after its grab, its client listing nothing else:
             // Lidarr gives no proof it is gone, so it stays watched, and the Lidarr card says so.
-            if missing && !client_answered && grab.grabbed_at.is_none_or(|grabbed| refreshed_at > grabbed) {
+            if missing && !client_answered && after_grab {
                 unseen.push(grab.download_id.clone());
             }
-            let absent = missing && client_answered;
+            let absent = missing && client_answered && after_grab;
             if !absent {
                 continue;
             }
@@ -1691,9 +1695,11 @@ impl Inner {
         if let Some(claims) = &self.claims {
             claims.heart_ended(key);
         }
-        warn!(
-            "Octo's follow of Lidarr's album {key} is over, but a held track of it cannot be told while its folder is not there; the album's end waits for the folder"
-        );
+        if self.settings.current().subsonic.outside_music.saves_outside() {
+            warn!(
+                "Octo's follow of Lidarr's album {key} is over, but a held track of it cannot be told while its folder is not there; the album's end waits for the folder"
+            );
+        }
         self.park_album(key);
     }
 
@@ -1717,6 +1723,16 @@ impl Inner {
         );
     }
 
+    pub(super) async fn place_held_when_saves_return(self: Arc<Self>) {
+        while until_saves_stop(&self.settings, &self.stopping).await
+            && until_saves(&self.settings, &self.stopping, None).await
+        {
+            info!("This server saves songs found online again; placing the held copies that waited");
+            self.spawn_place_unfollowed();
+        }
+    }
+
+    /// Places every held file that waits for no follow that may still import.
     fn spawn_place_unfollowed(self: &Arc<Self>) {
         for held in self.pending.release_unfollowed() {
             self.spawn_place_held(held, FollowEnd::Done);

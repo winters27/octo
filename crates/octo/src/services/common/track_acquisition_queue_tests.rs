@@ -321,6 +321,7 @@ fn gate(user: &str, origin: AcquisitionOrigin) -> HeartGate {
         heard_seconds: None,
         expected_seconds: ExpectedSeconds::NotComputed,
         legacy_heard_seconds: None,
+        keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
         reading: octo_core::fingerprint::heart_gate::HeardReading::NotHeard,
     }
 }
@@ -467,6 +468,7 @@ async fn a_heart_joining_its_persons_play_claims_its_outcome_at_once() {
             Some("alice"),
             None,
             vec![gate("alice", AcquisitionOrigin::Play)],
+            None,
         )
         .expect("queued");
     assert!(!play.heart_joined());

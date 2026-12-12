@@ -246,6 +246,8 @@ async fn a_member_removes_only_their_own_songs_with_library_actions() {
     let code = envelope["error"]["code"].as_i64();
     assert!(matches!(code, Some(50) | Some(70)), "{answer}");
 
+    // A managed member with a personal library routes edit actions through the scoped
+    // personal-edit path; a shared song is skipped (never modified), never applied.
     let edit = fixture
         .state
         .placement_gate
@@ -260,7 +262,70 @@ async fn a_member_removes_only_their_own_songs_with_library_actions() {
         .expect("answered");
     let body = edit.into_body().collect().await.expect("read").to_bytes();
     let answer: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
-    assert_eq!(answer["subsonic-response"]["error"]["code"], 50);
+    assert_eq!(answer["subsonic-response"]["status"], "ok", "{answer}");
+    assert_eq!(
+        answer["subsonic-response"]["libraryAction"]["state"], "skipped",
+        "{answer}"
+    );
+}
+
+#[tokio::test]
+async fn member_retag_boundaries_for_personal_and_non_personal_members() {
+    let fixture = Fixture::new().await;
+
+    // Even when library actions are enabled and Sam is listed, retagging a shared song
+    // through Sam's personal-edit scope never applies.
+    let mut updated = (*fixture.state.settings.current()).clone();
+    updated.library_actions.enabled = true;
+    updated.library_actions.allowed_users = vec!["sam".into()];
+    fixture.state.settings.set(updated);
+    let edit = fixture
+        .state
+        .placement_gate
+        .run_root(|unlocked| {
+            apply_library_action(
+                State((*fixture.state).clone()),
+                unlocked,
+                fixture.request(
+                    "libraryAction",
+                    "id=shared-1&action=retag&title=Hijacked",
+                    Some(Fixture::sam()),
+                ),
+            )
+        })
+        .await
+        .expect("answered");
+    let body = edit.into_body().collect().await.expect("read").to_bytes();
+    let answer: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+    assert_eq!(answer["subsonic-response"]["status"], "ok", "{answer}");
+    assert!(
+        matches!(
+            answer["subsonic-response"]["libraryAction"]["state"].as_str(),
+            Some("skipped" | "unresolved")
+        ),
+        "{answer}"
+    );
+
+    // A managed member with no personal library still gets Subsonic error 50.
+    let mut guest = member("guest", Preset::Listener, 99);
+    guest.personal_library_id = None;
+    fixture.state.family_store.upsert_member(guest);
+    let guest_caller = FamilyCaller::member("guest", Preset::Listener, Abilities::preset(Preset::Listener));
+    let mut request = Request::builder()
+        .uri("/rest/libraryAction.view?id=shared-1&action=retag&u=guest&t=tok&s=salt&v=1.16.1&c=test&f=json")
+        .body(Body::empty())
+        .expect("a request");
+    request.extensions_mut().insert(guest_caller);
+    let refused = fixture
+        .state
+        .placement_gate
+        .run_root(|unlocked| apply_library_action(State((*fixture.state).clone()), unlocked, request))
+        .await
+        .expect("answered");
+    let body = refused.into_body().collect().await.expect("read").to_bytes();
+    let answer: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+    assert_eq!(answer["subsonic-response"]["status"], "failed", "{answer}");
+    assert_eq!(answer["subsonic-response"]["error"]["code"], 50, "{answer}");
 }
 
 /// A look by `user` at a library song held as FLAC, whose one copy is FLAC too.
@@ -327,7 +392,7 @@ async fn a_look_at(state: &AppState, user: &str, outside: bool) -> (String, Stri
     });
     let look = state
         .song_finder
-        .start("shared-1", user, &tokio_util::sync::CancellationToken::new())
+        .app_start("shared-1", user, &tokio_util::sync::CancellationToken::new())
         .await
         .expect("a look");
     let found = state
@@ -419,7 +484,7 @@ async fn a_pick_reaching_the_finder_from_a_member_who_may_not_add_songs_fetches_
         let pick = fixture
             .state
             .song_finder
-            .pick_copy(&search, &copy, user, None)
+            .app_pick_copy(&search, &copy, user, None)
             .await;
         assert_eq!(pick.state, "skipped", "{user}: {}", pick.detail);
         assert_eq!(pick.detail, said, "{user}");
@@ -433,6 +498,8 @@ async fn a_pick_reaching_the_finder_from_a_member_who_may_not_add_songs_fetches_
 async fn a_dashboard_pick_by_a_member_who_asks_first_asks_instead() {
     use crate::controllers::admin::downloads::pick_found;
     use crate::controllers::admin::plumbing::BROWSE_TOKEN_HEADER;
+    use crate::controllers::admin::run_caller::AdminRun;
+    use crate::services::library::library_action_policy::RunCaller;
 
     let fixture = Fixture::new().await;
     let (search, copy) = a_look_at_a_shared_flac(&fixture.state, "sam").await;
@@ -447,6 +514,9 @@ async fn a_dashboard_pick_by_a_member_who_asks_first_asks_instead() {
 
     let response = pick_found(
         State((*fixture.state).clone()),
+        AdminRun(RunCaller::App {
+            user: Some("sam".to_string()),
+        }),
         axum::extract::Path(search.clone()),
         request,
     )

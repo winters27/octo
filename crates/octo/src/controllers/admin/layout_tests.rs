@@ -52,7 +52,7 @@ async fn a_preset_preview_shows_the_three_songs_as_a_download_files_them() {
         .iter()
         .map(|example| example["label"].as_str().expect("a label"))
         .collect();
-    assert_eq!(labels, ["Album track", "Single", "Compilation track"]);
+    assert_eq!(labels, ["Song on an album", "Single", "Song on a compilation"]);
 }
 
 #[tokio::test]

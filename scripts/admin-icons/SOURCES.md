@@ -1,6 +1,6 @@
 # Dashboard icons
 
-`make_sprite.py` builds `octo/wwwroot/admin/icons.svg` from two sources.
+`make_sprite.py` builds `wwwroot/admin/icons.svg` from two sources.
 
 ## Phosphor
 
@@ -30,9 +30,10 @@ where noted. The marks belong to their owners and are used only to name their se
 
 ### Service badges
 
-The `svc-*.svg` files are the import page's tiles: a 48 x 48 rounded square in the service's
-color with its mark on it, the way its app icon looks. Marks are not redrawn, only placed and
-colored.
+The `svc-*.svg` files are the import page's and Move to Octo's marks: each service's mark alone in
+its own color on a 48 x 48 canvas, floating with no tile behind it. Marks are not redrawn, only
+placed and colored. The `mig-*.svg` files are Move to Octo's other sources (Plex, Jellyfin, Emby,
+any OpenSubsonic server, playlist files), simple marks drawn for Octo in each project's color.
 
 | File | Mark from | Badge |
 | --- | --- | --- |
@@ -49,3 +50,19 @@ colored.
 
 Octo's own logo is not in the sprite. It marks what came through Octo, so the dashboard shows it
 once, beside the name.
+
+The marks in `wwwroot/apps.js` are drawn straight into the Get the apps lists because the Family
+pages do not load the sprite. They are the same files as octoplayer.app (`C:\OctoSite\src\icons`),
+used as served:
+
+| Mark | From | Use |
+| --- | --- | --- |
+| `apple` | Simple Icons `apple` path (`brand-apple.svg`; simple-icons 16.12.0 via `@icons-pack/react-simple-icons` 13.13.0; Simple Icons work CC0 1.0). The mark belongs to Apple Inc. | iPhone and Mac rows and tiles, in the ink color |
+| `testflight` (`wwwroot/brand/testflight-40.png`, `testflight-60.png`) | Apple's TestFlight app icon as served at `https://developer.apple.com/assets/elements/icons/testflight/testflight-128x128_2x.png` (256 x 256), used with Brandon's OK (2026-12-11). Copied from octoplayer.app's `src/assets/brand/`, resized only (bicubic, no crop, no recolor). The mark belongs to Apple Inc. | inside the iPhone get pill, a 20 x 20 `<img>` (2x and 3x files) |
+| `fdroid` | Simple Icons `fdroid` path, byte for byte (`brand-fdroid.svg`; simple-icons 16.12.0 via `@icons-pack/react-simple-icons` 13.13.0). The F-Droid logo is licensed CC BY-SA 3.0 by its authors (F-Droid). | inside the Android get pill (20 px), `#1976D2` |
+| `android`, `ubuntu`, `fedora`, `arch` | Simple Icons paths and brand colors (simple-icons 16.12.0, CC0 1.0) | Android and Linux rows and tiles |
+| `windows` | four plain squares drawn for Octo, not Microsoft's artwork | Windows row and tile |
+| `clock`, `arrow-up-right` | Phosphor Regular 2.1.1, MIT | Coming soon, links that open outside |
+
+The TestFlight icon is a picture, not a path, so it is an `<img>` beside the drawn marks; its
+class carries no tap-target sizing, which would stretch it.

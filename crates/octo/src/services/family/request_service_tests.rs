@@ -1902,3 +1902,49 @@ async fn upgrade_request_deadline_extends_across_music_root_outage() {
         "upgrade request should complete as Done once MusicRoot reopens"
     );
 }
+
+#[tokio::test]
+async fn under_stream_only_requests_are_refused_and_a_waiting_one_stays_waiting() {
+    use crate::services::outside_music::{STREAM_ONLY_SAVES, set_outside_music};
+    use octo_core::settings::OutsideMusic;
+
+    let setup = setup(World::new(None));
+    let waiting = setup
+        .service
+        .create("sam", "ext-test-song-8", RequestQuality::Best, None)
+        .await
+        .expect("made");
+    assert_eq!(waiting.state, RequestState::Pending);
+    set_outside_music(&setup.world.settings, OutsideMusic::StreamOnly);
+
+    let refused = setup
+        .service
+        .create("sam", "ext-test-song-9", RequestQuality::Best, None)
+        .await
+        .expect_err("refused");
+    assert_eq!((refused.code, refused.message.as_str()), (50, STREAM_ONLY_SAVES));
+    let import = setup
+        .service
+        .create_import("sam", "list-1", RequestFacts::default())
+        .expect_err("refused");
+    assert_eq!((import.code, import.message.as_str()), (50, STREAM_ONLY_SAVES));
+    let approve = setup
+        .service
+        .approve(&waiting.id, "winters", None)
+        .expect_err("refused");
+    assert_eq!((approve.code, approve.message.as_str()), (50, STREAM_ONLY_SAVES));
+    assert_eq!(state_of(&setup, &waiting.id), RequestState::Pending);
+    assert!(setup.fetcher.asked.lock().is_empty());
+    assert_eq!(
+        setup.service.requests_of("sam").len(),
+        1,
+        "only the one made before"
+    );
+
+    set_outside_music(&setup.world.settings, OutsideMusic::StreamAndSave);
+    let approved = setup
+        .service
+        .approve(&waiting.id, "winters", None)
+        .expect("approved");
+    assert_eq!(approved.state, RequestState::Approved);
+}

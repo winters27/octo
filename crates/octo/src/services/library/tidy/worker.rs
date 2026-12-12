@@ -1100,7 +1100,7 @@ impl TidyWorker {
             );
             let passes_for_tags = job_gate.passes.for_child();
             let outcome = tokio::task::spawn_blocking(move || {
-                let tags = GatedTagCommitter::for_run(&passes_for_tags, run_id.clone());
+                let tags = GatedTagCommitter::of_run(&passes_for_tags, run_id.clone());
                 retag_file(&tags, &retag_for_write, &run_id, &journal, &stamper)
             })
             .await

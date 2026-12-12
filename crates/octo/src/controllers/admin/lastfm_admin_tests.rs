@@ -313,7 +313,14 @@ async fn raw_config_round_trip_keeps_the_secret_and_sessions() {
     let shown = get(&factory.app, "/api/admin/raw-config").await.text();
     assert!(!shown.contains("stored-secret"));
     assert!(!shown.contains("sk-alice"));
-    let put = admin_write(&factory.app, Method::PUT, "/api/admin/raw-config", Some(&shown)).await;
+    let put = send(
+        &factory.app,
+        Method::PUT,
+        "/api/admin/settings-file",
+        &[("X-Octo-Admin", "1"), ("If-Match", "*")],
+        Some(&shown),
+    )
+    .await;
     assert_eq!(put.status, StatusCode::OK, "{}", put.text());
 
     let saved = Node::parse(&factory.saved()).expect("the file parses");
@@ -366,7 +373,14 @@ async fn raw_config_with_a_session_key_typed_onto_the_placeholder_is_refused() {
     let body = format!(
         r#"{{ "LastFm": {{ "UserSessions": {{ "alice": {{ "SessionKey": "{SECRET_PLACEHOLDER}x" }} }} }} }}"#
     );
-    let put = admin_write(&factory.app, Method::PUT, "/api/admin/raw-config", Some(&body)).await;
+    let put = send(
+        &factory.app,
+        Method::PUT,
+        "/api/admin/settings-file",
+        &[("X-Octo-Admin", "1"), ("If-Match", "*")],
+        Some(&body),
+    )
+    .await;
     assert_eq!(put.status, StatusCode::BAD_REQUEST);
     assert!(put.text().contains("alice"));
     assert_eq!(factory.saved(), stored);
@@ -458,7 +472,14 @@ async fn navidromes_address_is_saved_without_a_trailing_slash() {
     assert_eq!(url(&factory).as_deref(), Some("http://navidrome:4533"));
 
     let body = r#"{ "Subsonic": { "Url": "http://navidrome:4533//" } }"#;
-    let put = admin_write(&factory.app, Method::PUT, "/api/admin/raw-config", Some(body)).await;
+    let put = send(
+        &factory.app,
+        Method::PUT,
+        "/api/admin/settings-file",
+        &[("X-Octo-Admin", "1"), ("If-Match", "*")],
+        Some(body),
+    )
+    .await;
     assert_eq!(put.status, StatusCode::OK, "{}", put.text());
     assert_eq!(url(&factory).as_deref(), Some("http://navidrome:4533"));
 
@@ -516,7 +537,14 @@ async fn slskds_web_address_is_saved_without_spaces() {
     );
 
     let body = r#"{ "Soulseek": { "WebUrl": "\thttps://slskd.example/web/ " } }"#;
-    let put = admin_write(&factory.app, Method::PUT, "/api/admin/raw-config", Some(body)).await;
+    let put = send(
+        &factory.app,
+        Method::PUT,
+        "/api/admin/settings-file",
+        &[("X-Octo-Admin", "1"), ("If-Match", "*")],
+        Some(body),
+    )
+    .await;
     assert_eq!(put.status, StatusCode::OK, "{}", put.text());
     assert_eq!(web_url(&factory).as_deref(), Some("https://slskd.example/web/"));
 }

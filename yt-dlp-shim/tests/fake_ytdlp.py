@@ -85,12 +85,15 @@ def make_zip(path, version):
     """Writes the fake yt-dlp for `version` at `path` (executable, shebang first)."""
     path = str(path)
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    # Pin DOS zip entry timestamps so repeated calls for the same version hash identically across
+    # wall-clock second boundaries.
+    stamp = (2026, 1, 1, 0, 0, 0)
     with open(path, "wb") as out:
         out.write(("#!%s\n" % sys.executable).encode())
         with zipfile.ZipFile(out, "w") as archive:
-            archive.writestr("__main__.py", MAIN)
-            archive.writestr("yt_dlp/__init__.py", INIT)
-            archive.writestr("yt_dlp/version.py", '__version__ = "%s"\n' % version)
+            archive.writestr(zipfile.ZipInfo("__main__.py", stamp), MAIN)
+            archive.writestr(zipfile.ZipInfo("yt_dlp/__init__.py", stamp), INIT)
+            archive.writestr(zipfile.ZipInfo("yt_dlp/version.py", stamp), '__version__ = "%s"\n' % version)
             # Imported by nothing, so only a compile step leaves bytecode for it.
-            archive.writestr("yt_dlp/unused.py", "X = 1\n")
+            archive.writestr(zipfile.ZipInfo("yt_dlp/unused.py", stamp), "X = 1\n")
     os.chmod(path, 0o755)

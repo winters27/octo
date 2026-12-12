@@ -29,6 +29,7 @@ fn teardrop_gate(user: &str) -> HeartGate {
         heard_seconds: None,
         expected_seconds: ExpectedSeconds::NotComputed,
         legacy_heard_seconds: None,
+        keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
         reading: HeardReading::NotHeard,
     }
 }
@@ -1167,4 +1168,97 @@ async fn a_restart_mid_pick_resumes_its_held_tracks_and_puts_back() {
             .iter()
             .any(|c| c == "DELETE /api/v1/album/7?deleteFiles=false&addImportListExclusion=false")
     );
+}
+
+#[tokio::test]
+async fn while_saves_are_off_a_settle_judges_hands_on_and_deletes_nothing() {
+    use crate::services::outside_music::set_outside_music;
+    use octo_core::settings::OutsideMusic;
+
+    let f = Fixture::new().await;
+    let song = format!("soulseek:{}", f.id("Teardrop"));
+    std::fs::create_dir_all(hold_folder(&f)).expect("made");
+    let held = hold_folder(&f).join("0123456789abcdef0123456789abcdef-03 - Teardrop.flac");
+    std::fs::write(&held, b"Lidarr's Teardrop").expect("written");
+    let entry = PendingAlbum {
+        foreign_album_id: ALBUM_ID.into(),
+        lidarr_album_id: 7,
+        artist: "Massive Attack".into(),
+        title: "Mezzanine".into(),
+        search_command: 3,
+        songs: vec![song.clone()],
+        gates: vec![SongGate {
+            song: song.clone(),
+            title: "Teardrop".into(),
+            artist: "Massive Attack".into(),
+            gate: teardrop_gate("alice"),
+            imitation_tries: Vec::new(),
+        }],
+        held_tracks: vec![HeldTrack {
+            track_file_id: 101,
+            track_id: 3,
+            album_id: 7,
+            title: "Teardrop".into(),
+            path: held.to_string_lossy().into_owned(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    f.pending.remember(entry.clone());
+    let service = f.service(None, 30);
+    set_outside_music(&f.settings(), OutsideMusic::StreamOnly);
+    let inner = service.inner.clone();
+    let job = Arc::new(AlbumJob::resumed(
+        crate::services::lidarr::LidarrAlbumCandidate {
+            id: 7,
+            foreign_album_id: ALBUM_ID.into(),
+            title: "Mezzanine".into(),
+            artist: "Massive Attack".into(),
+            year: None,
+            resource: Default::default(),
+        },
+        Album {
+            title: "Mezzanine".into(),
+            artist: "Massive Attack".into(),
+            ..Default::default()
+        },
+        &entry,
+        f.pending.clone(),
+    ));
+
+    inner
+        .clone()
+        .settle(job.clone(), ALBUM_ID.to_string(), true)
+        .await;
+    assert!(held.is_file(), "the held track stays on disk");
+    assert_eq!(
+        f.pending.get(ALBUM_ID).expect("listed").held_tracks.len(),
+        1,
+        "and on the entry"
+    );
+    assert!(f.asked.lock().is_empty(), "nothing is judged");
+
+    inner.clone().settle(job, ALBUM_ID.to_string(), false).await;
+    assert!(f.taken().is_empty());
+    set_outside_music(&f.settings(), OutsideMusic::StreamAndSave);
+    until(|| f.taken() == ["Teardrop"]).await;
+}
+
+#[tokio::test]
+async fn a_copy_left_for_later_while_saves_were_off_is_placed_once_they_return() {
+    use crate::services::outside_music::{counted, set_outside_music};
+    use octo_core::settings::OutsideMusic;
+
+    let f = Fixture::new().await;
+    hold_kept_copy(&f);
+    let service = f.service(None, 30);
+    let wake = tokio::spawn(service.inner.clone().place_held_when_saves_return());
+    set_outside_music(&f.settings(), OutsideMusic::StreamOnly);
+    until(|| counted::waited() >= 1).await;
+    assert!(f.placed.lock().is_empty());
+
+    set_outside_music(&f.settings(), OutsideMusic::StreamAndSave);
+    until(|| f.placed.lock().len() == 1).await;
+    service.stop_following();
+    wake.await.expect("the wake ends with the service");
 }

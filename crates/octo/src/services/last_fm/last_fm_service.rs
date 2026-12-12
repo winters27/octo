@@ -214,6 +214,8 @@ pub struct LastFmService {
 
 /// The largest number of `track.getSimilar` answers kept at once.
 const SIMILAR_CACHE_MOST: usize = 4_000;
+/// The largest number of radio cache answers kept at once.
+const RADIO_CACHE_MOST: usize = 4_000;
 
 impl LastFmService {
     pub const BASE_URL: &'static str = "https://ws.audioscrobbler.com/2.0/";
@@ -728,8 +730,13 @@ impl LastFmService {
         artist: &str,
         limit: i32,
     ) -> anyhow::Result<(Vec<SimilarTrack>, bool)> {
-        let (artist_cap, per_artist_cap) = if limit > 50 { (10usize, 15usize) } else { (5usize, 10usize) };
+        let (artist_cap, per_artist_cap) = if limit > 50 {
+            (10usize, 15usize)
+        } else {
+            (5usize, 10usize)
+        };
 
+        // Get similar artists
         let artist_url = format!(
             "{}?method=artist.getsimilar&artist={}&api_key={}&format=json&limit=10",
             self.base_url,
@@ -751,6 +758,8 @@ impl LastFmService {
 
         info!("Found {} similar artists for {artist}", similar_artists.len());
 
+        // Fetch each similar artist's top tracks with bounded per-request concurrency, preserving
+        // deterministic artist order via join_all.
         let api_key = self.last_fm().api_key;
         let gate = Semaphore::new(4);
         let fetched = futures::future::join_all(similar_artists.iter().map(|similar_artist| {
@@ -1079,11 +1088,24 @@ impl LastFmService {
         Ok(value)
     }
 
-    /// Keeps an answer until the radio cache's lifetime is up, sweeping out the expired ones.
+    /// Keeps an answer until the radio cache's lifetime is up, sweeping out the expired ones
+    /// and evicting the soonest-expiring entry when at capacity.
     fn keep(&self, key: String, value: RadioValue) {
         let now = Utc::now();
         let mut cache = self.radio_cache.lock();
         cache.retain(|_, (expiry, _)| *expiry > now);
+        if !cache.contains_key(&key) {
+            while cache.len() >= RADIO_CACHE_MOST {
+                let Some(soonest) = cache
+                    .iter()
+                    .min_by_key(|(_, (expiry, _))| *expiry)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                cache.remove(&soonest);
+            }
+        }
         cache.insert(key, (self.cache_expiry(), value));
     }
 

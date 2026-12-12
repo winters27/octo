@@ -341,7 +341,7 @@ fn a_run_says_what_was_done_what_was_not_and_how_to_put_it_back() {
         rehearsed: true,
         ..FixOutcome::default()
     };
-    assert!(rehearsed.summary().contains("dry run"));
+    assert!(rehearsed.summary().contains("rehearsal is on"));
     let nothing = FixOutcome {
         unchanged: vec![remove],
         ..FixOutcome::default()
@@ -618,7 +618,7 @@ async fn a_run_sends_each_step_as_the_admin_asks_for_one_scan_and_leaves_the_fix
         .collect();
     assert!(
         health
-            .start_fix("Filling in tags", Some(HealthCheck::NoYear), steps, "winters")
+            .app_start_fix("Filling in tags", Some(HealthCheck::NoYear), steps, "winters")
             .is_none()
     );
     let run = finished(&health).await;
@@ -667,7 +667,7 @@ async fn one_run_at_a_time_and_stop_ends_it_between_songs() {
 
     assert!(
         health
-            .start_fix(
+            .app_start_fix(
                 "Fixing copies",
                 Some(HealthCheck::Duplicates),
                 steps.clone(),
@@ -676,10 +676,10 @@ async fn one_run_at_a_time_and_stop_ends_it_between_songs() {
             .is_none()
     );
     let busy = health
-        .start_fix("Joining albums", Some(HealthCheck::SplitAlbums), steps, "winters")
+        .app_start_fix("Joining albums", Some(HealthCheck::SplitAlbums), steps, "winters")
         .expect("busy");
     assert_eq!(busy.label, "Fixing copies");
-    assert!(health.start_undo("winters").is_some());
+    assert!(health.app_start_undo("winters").is_some());
 
     // Stop while the first song is being sent.
     for _ in 0..500 {
@@ -723,13 +723,13 @@ async fn undo_puts_back_what_the_last_run_did_the_last_first() {
     ];
     assert!(
         health
-            .start_fix("Fixing copies", Some(HealthCheck::Duplicates), steps, "winters")
+            .app_start_fix("Fixing copies", Some(HealthCheck::Duplicates), steps, "winters")
             .is_none()
     );
     finished(&health).await;
     sent.lock().clear();
 
-    assert!(health.start_undo("winters").is_none());
+    assert!(health.app_start_undo("winters").is_none());
     let run = finished(&health).await;
 
     assert_eq!(run.kind, "undo");
@@ -746,7 +746,7 @@ async fn undo_puts_back_what_the_last_run_did_the_last_first() {
     );
     assert_eq!(health.undo_count(), 0);
     assert_eq!(
-        health.start_undo("winters").as_deref(),
+        health.app_start_undo("winters").as_deref(),
         Some("There is nothing to undo.")
     );
 }
@@ -835,7 +835,7 @@ async fn the_activity_feed_shows_a_check_and_a_run_going() {
         .collect();
     assert!(
         health
-            .start_fix("Joining albums", Some(HealthCheck::SplitAlbums), steps, "winters")
+            .app_start_fix("Joining albums", Some(HealthCheck::SplitAlbums), steps, "winters")
             .is_none()
     );
     for _ in 0..500 {
@@ -866,7 +866,9 @@ async fn the_activity_feed_shows_a_check_and_a_run_going() {
 
 #[tokio::test]
 async fn what_the_page_may_do_follows_the_library_action_settings() {
-    let off = service(LibraryActionSettings::default()).0.abilities("winters");
+    let off = service(LibraryActionSettings::default())
+        .0
+        .app_abilities("winters");
     assert!(!off.edit);
     // The banner names everything an admin has to turn on, in the words table's words.
     assert_eq!(
@@ -882,7 +884,7 @@ async fn what_the_page_may_do_follows_the_library_action_settings() {
         ..Default::default()
     })
     .0
-    .abilities("winters");
+    .app_abilities("winters");
     assert!(rehearsing.dry_run);
     assert!(!rehearsing.edit);
     assert_eq!(
@@ -897,7 +899,7 @@ async fn what_the_page_may_do_follows_the_library_action_settings() {
         ..Default::default()
     })
     .0
-    .abilities("bob");
+    .app_abilities("bob");
     assert_eq!(
         stranger.why.as_deref(),
         Some(
@@ -913,8 +915,30 @@ async fn what_the_page_may_do_follows_the_library_action_settings() {
         ..Default::default()
     })
     .0
-    .abilities("winters");
+    .app_abilities("winters");
     assert_eq!(bare.why.as_deref(), Some("This server cannot change these tags."));
+}
+
+/// From the dashboard, default settings (off, rehearsing, nobody listed) leave every switch
+/// open; only what this test server cannot do limits it, in the dashboard's own words. Fails
+/// without the change because `abilities` read the saved switches and named Library actions.
+#[tokio::test]
+async fn a_dashboard_admin_may_fix_on_default_settings() {
+    use crate::controllers::admin::run_caller::DashboardAdmin;
+    use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
+
+    let (health, _, _) = service(LibraryActionSettings::default());
+    let can = health.abilities(&LibraryActionPolicy::for_run(
+        &RunCaller::Dashboard(DashboardAdmin::for_test("winters")),
+        &LibraryActionSettings::default(),
+    ));
+
+    assert!(can.enabled && can.allowed && can.delete_on && can.better_quality_on);
+    assert!(!can.dry_run);
+    assert_eq!(can.why.as_deref(), Some(CANNOT_CHANGE_FILES));
+    assert!(!CANNOT_CHANGE_FILES.contains("Library actions"));
+    assert_eq!(can.refusal(HealthCheck::Duplicates), Some(Refusal::CannotRemove));
+    assert_eq!(can.refusal(HealthCheck::NoYear), Some(Refusal::CannotTags));
 }
 
 /// What the page may do on a server with everything on and everything it needs.
@@ -953,7 +977,9 @@ fn a_server_with_everything_on_refuses_no_check() {
 
 #[tokio::test]
 async fn a_fresh_server_tells_an_admin_everything_to_turn_on_for_each_check() {
-    let can = service(LibraryActionSettings::default()).0.abilities("winters");
+    let can = service(LibraryActionSettings::default())
+        .0
+        .app_abilities("winters");
     assert_eq!(
         said(&can, HealthCheck::Duplicates),
         "To fix these copies here, open Library actions on Octo's dashboard and turn library actions and the Delete action on, add yourself to the allowed list and turn rehearsal off."
@@ -983,7 +1009,7 @@ async fn with_every_setting_on_a_server_that_cannot_change_files_says_what_it_ca
         actions: vec![on(LibraryAction::Delete), on(LibraryAction::BetterQuality)],
         ..Default::default()
     });
-    let can = health.abilities("winters");
+    let can = health.app_abilities("winters");
     assert!(can.enabled && can.allowed && can.delete_on && can.better_quality_on);
     assert_eq!(can.refusal(HealthCheck::Duplicates), Some(Refusal::CannotRemove));
     assert_eq!(
@@ -1085,7 +1111,7 @@ async fn joined_run(answer: FixAnswer) -> (Arc<LibraryHealthService>, Arc<Health
     assert_eq!(found.report.count(HealthCheck::SplitAlbums), 1);
     assert!(
         health
-            .start_fix(
+            .app_start_fix(
                 "Joining albums",
                 Some(HealthCheck::SplitAlbums),
                 vec![FixStep::join("b", "Two", "a")],
@@ -1275,7 +1301,9 @@ async fn a_library_that_could_not_be_read_says_why() {
     assert!(health.report(false).await.is_none());
 
     assert_eq!(health.failure_words().as_deref(), Some(words));
-    let answer = health.fix_copies_of("a", "admin", None).await;
+    let answer = health
+        .fix_copies_of("a", "admin", None, &health.app_policy("admin"))
+        .await;
     assert_eq!(answer.detail, words);
 }
 
@@ -1402,8 +1430,9 @@ async fn health_remove_step_keeps_finding_unsettled_and_skips_carry_on_folder_un
     ));
 
     let step = FixStep::new(actions::REMOVE, "nd-dup", "Song");
+    let policy = health.app_policy("alice");
     let answer = health
-        .send_through_services(&step, "alice")
+        .send_through_services(&step, "alice", &policy)
         .await
         .expect("answer");
     assert_eq!(answer.state, "folderunavailable");
@@ -1449,4 +1478,87 @@ fn pending_library_action_maps_to_pending_not_failed_and_summarizes_as_waiting()
         "{summary}"
     );
     assert!(!summary.contains("could not be done"), "{summary}");
+}
+
+#[tokio::test]
+async fn health_partitions_shared_and_member_scopes_with_exact_library_counts_and_abilities() {
+    let mut shared = song("s1", "Shared Song", "Shared Album", "al-s", Some(2020), "flac");
+    shared.library_id = Some(1);
+    shared.library_path = Some("/music".into());
+    shared.path = "Artist/Shared Album/s1.flac".into();
+
+    let mut alex1 = song("a1", "Alex Song", "Alex Album", "al-a", Some(2021), "flac");
+    alex1.library_id = Some(3);
+    alex1.library_path = Some("/members/alex".into());
+    alex1.path = "Artist/Alex Album/a1.flac".into();
+
+    let mut alex2 = song("a2", "Alex Song", "Alex Album", "al-a", Some(2021), "mp3");
+    alex2.library_id = Some(3);
+    alex2.library_path = Some("/members/alex".into());
+    alex2.path = "Artist/Alex Album/a2.mp3".into();
+
+    let rows = vec![shared, alex1, alex2];
+    let read_page: ReadPage = Arc::new(move |start, _| {
+        let rows = rows.clone();
+        async move {
+            let page = if start == 0 { rows.clone() } else { Vec::new() };
+            let held = page.len();
+            Some((page, held))
+        }
+        .boxed()
+    });
+    let clock = Clock::fixed(Utc.with_ymd_and_hms(2026, 12, 5, 12, 0, 0).unwrap());
+    let snapshot = Arc::new(LibrarySnapshot::with(read_page, clock.clone()));
+    let mut app_settings = AppSettings::default();
+    use octo_core::settings::LibraryActionDefinition;
+    app_settings.library_actions.enabled = true;
+    app_settings.library_actions.allowed_users = vec!["admin".into()];
+    app_settings.library_actions.dry_run = false;
+    app_settings.library_actions.actions = vec![LibraryActionDefinition {
+        action: LibraryAction::BetterQuality,
+        enabled: true,
+        ..Default::default()
+    }];
+    let health = Arc::new(LibraryHealthService::new(
+        snapshot,
+        Arc::new(LibraryRescan::new(None)),
+        Arc::new(SettingsStore::for_tests(app_settings)),
+        HealthServices {
+            scope: Some(crate::services::family::library_index::scope_for_tests(
+                true,
+                &[("alex", 3)],
+            )),
+            ..Default::default()
+        },
+        clock,
+    ));
+
+    let shared_snap = health
+        .report_for(&HealthScope::Shared, false)
+        .await
+        .expect("shared report");
+    assert_eq!(shared_snap.scope, HealthScope::Shared);
+    assert_eq!(shared_snap.report.checked, 1);
+    assert!(shared_snap.report.duplicates.is_empty());
+    assert_eq!(shared_snap.libraries.len(), 2);
+    assert_eq!(shared_snap.libraries[0].id, "shared");
+    assert_eq!(shared_snap.libraries[0].songs, 1);
+    assert_eq!(shared_snap.libraries[1].id, "member:alex");
+    assert_eq!(shared_snap.libraries[1].songs, 2);
+
+    let alex_scope = HealthScope::Member("alex".into());
+    let alex_snap = health.report_for(&alex_scope, false).await.expect("alex report");
+    assert_eq!(alex_snap.scope, alex_scope);
+    assert_eq!(alex_snap.report.checked, 2);
+    assert_eq!(alex_snap.report.duplicates.len(), 1);
+    assert_eq!(ids_of(&alex_snap.report.duplicates[0].copies), ["a1", "a2"]);
+
+    // Better quality upgrades are disabled on member scopes.
+    let policy = health.app_policy("admin");
+    assert!(!health.abilities_for_scope(&policy, &alex_scope).upgrade);
+
+    // SavedUndo without Scope defaults cleanly to Shared.
+    let legacy: SavedUndo =
+        serde_json::from_str(r#"{"User":"admin","RunId":"r1","Steps":[]}"#).expect("parse");
+    assert_eq!(legacy.scope, HealthScope::Shared);
 }

@@ -1058,3 +1058,52 @@ fn flac_build_locks_nobody_holds_are_let_go_past_256() {
     let again = copies.flac_build_lock("held0000000");
     assert!(Arc::ptr_eq(&held, &again), "a held lock is never let go");
 }
+
+struct SeededFakeSource(FakeSource);
+
+#[async_trait]
+impl PreviewSource for SeededFakeSource {
+    fn accepts_seeded_stream(&self) -> bool {
+        true
+    }
+
+    async fn open_whole(&self, video_id: &str) -> Result<WholePreview, Failure> {
+        self.0.open_whole(video_id).await
+    }
+}
+
+#[tokio::test]
+async fn feed_copy_with_seeded_stream_builds_copy_without_reopening_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let (clock, _) = clock();
+    let preview = data(4_000);
+    let source = Arc::new(SeededFakeSource(FakeSource::new(preview.clone())));
+    let copies = PreviewCopies::with_cap(dir.path().join("previews"), source.clone(), clock, || 0, u64::MAX);
+    let pieces: Vec<std::io::Result<Bytes>> = preview
+        .chunks(1_000)
+        .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
+        .collect();
+    let seeded = WholePreview {
+        content_type: "audio/mp4".to_string(),
+        total: preview.len() as u64,
+        length: CopyLength::default(),
+        body: Box::pin(futures::stream::iter(pieces)),
+    };
+
+    let feed = copies
+        .feed_copy_with(VIDEO, Some(preview.len() as u64), soon(), Some(seeded))
+        .await
+        .expect("seeded feed");
+    assert_eq!(feed.total, preview.len() as u64);
+    assert_eq!(feed.content_type, "audio/mp4");
+    let got: Vec<u8> = feed.body.map(|piece| piece.unwrap().to_vec()).concat().await;
+    assert_eq!(got, preview);
+    drop(feed.hold);
+
+    wait_ready(&copies, VIDEO).await;
+    assert_eq!(
+        source.0.opens.load(Ordering::SeqCst),
+        0,
+        "seeded stream must populate the copy without opening a duplicate upstream stream"
+    );
+}

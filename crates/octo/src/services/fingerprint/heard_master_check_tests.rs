@@ -467,3 +467,45 @@ async fn check_once_with_pass_propagates_stale_pass_for_rooted_heard_file() {
         .expect_err("stale pass must not answer HeardGone");
     assert!(err.is_stale(), "{err:?}");
 }
+
+#[test]
+fn a_panic_during_decode_still_stops_and_reaps_the_decoder() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Tracked {
+        stopped: Arc<AtomicBool>,
+        waited: Arc<AtomicBool>,
+    }
+
+    impl Decoder for Tracked {
+        fn open(&self, _: &Path) -> std::io::Result<DecodeRun> {
+            let stopped = Arc::clone(&self.stopped);
+            let waited = Arc::clone(&self.waited);
+            // One stereo f32le frame (8 bytes) so `decode_into` invokes `push`.
+            let frame = [0u8; 8];
+            Ok(DecodeRun {
+                output: Box::new(std::io::Cursor::new(frame)),
+                stop: Box::new(move || stopped.store(true, Ordering::SeqCst)),
+                wait: Box::new(move || {
+                    waited.store(true, Ordering::SeqCst);
+                    true
+                }),
+            })
+        }
+    }
+
+    let stopped = Arc::new(AtomicBool::new(false));
+    let waited = Arc::new(AtomicBool::new(false));
+    let decoder = Tracked {
+        stopped: Arc::clone(&stopped),
+        waited: Arc::clone(&waited),
+    };
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        decode_into(&decoder, Path::new("ignored.wav"), Duration::from_secs(5), |_| {
+            panic!("boom inside decode_into");
+        })
+    }));
+    assert!(panicked.is_err());
+    assert!(stopped.load(Ordering::SeqCst), "Decode::drop must stop child");
+    assert!(waited.load(Ordering::SeqCst), "Decode::drop must reap child");
+}

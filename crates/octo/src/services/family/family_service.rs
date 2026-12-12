@@ -15,8 +15,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use octo_core::common::Clock;
 use octo_core::common::dotnet::eq_ignore_case;
-use octo_core::family::abilities::RequestQuality;
 use octo_core::family::abilities::{Abilities, Preset, Role};
+use octo_core::family::abilities::{AddToLibrary, RequestQuality};
 use octo_core::family::codes::{hidden_password, token};
 use octo_core::family::device::{DEVICE_NAME_LIMIT, Device, NetworkPlace};
 use octo_core::family::quality::DeviceQualityMode;
@@ -808,6 +808,10 @@ impl FamilyService {
         if abilities.storage_limit_bytes().is_none() {
             shown["storageLimitGb"] = json!(0);
         }
+        let outside_music = state.settings.current().subsonic.outside_music;
+        if !outside_music.saves_outside() {
+            shown["addToLibrary"] = json!(AddToLibrary::SaveOnly);
+        }
         json!({
             "username": member.as_ref().map_or(user.to_string(), |m| m.username.clone()),
             "displayName": member.as_ref().map_or(user.to_string(), |m| m.shown_name().to_string()),
@@ -819,6 +823,7 @@ impl FamilyService {
             "place": place,
             "deviceId": if member.is_some() { device_id } else { None },
             "quality": quality_json(&preference, &abilities),
+            "outsideMusic": outside_music,
         })
     }
 
@@ -1273,6 +1278,8 @@ impl FamilyService {
         }
         if member.suspended {
             state.browse_sessions.revoke_user(&member.username);
+            state.last_fm_radio_stream_sessions.revoke_user(&member.username);
+            self.handover.end_user(&member.username);
         }
         state.family_store.upsert_member(member.clone());
         // What they may add may have changed: the holds they wait in are tried again.
@@ -1355,7 +1362,9 @@ impl FamilyService {
         }
         if let Some(library) = member.personal_library_id {
             match hooks.accounts.delete_library(library).await {
-                Ok(()) | Err(AdminError::Status { status: 404, .. }) => {}
+                Ok(()) | Err(AdminError::Status { status: 404, .. }) => {
+                    state.library_index.forget_library(library);
+                }
                 Err(e) => return Err(e.into()),
             }
         }
@@ -1388,11 +1397,27 @@ impl FamilyService {
         drop(repairs);
         state.family_request_service.close_member(&member.username).await;
         state.family_saved.remove_user(&member.username);
+        self.handover.end_user(&member.username);
         if kept.is_some() {
             // Only Family page sign-ins belong to the family; any other of theirs stays.
             state.browse_sessions.revoke_family_user(&member.username);
         } else {
             state.browse_sessions.revoke_user(&member.username);
+            state.last_fm_radio_stream_sessions.revoke_user(&member.username);
+            state.generated_playlists.forget_person(&member.username);
+            state.listen_brainz.clear_trouble(&member.username);
+            if let Err(err) = crate::controllers::family::account::save_member_listen_brainz_token(
+                state,
+                &member.username,
+                None,
+            )
+            .await
+            {
+                warn!(
+                    "FAMILY could not remove ListenBrainz token for deleted member {}: {err}",
+                    member.username
+                );
+            }
         }
         self.applied_libraries
             .lock()

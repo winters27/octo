@@ -978,6 +978,7 @@ async fn find_songs_pick_survives_keep_expiry_restart_with_gates_and_isolation()
         expected_seconds: ExpectedSeconds::NotComputed,
         legacy_heard_seconds: None,
         reading: HeardReading::NotHeard,
+        keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
     };
     let generation = rig.store.upsert_request(ParkedRequestRecord {
         provider: "soulseek".to_string(),

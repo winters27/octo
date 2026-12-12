@@ -91,7 +91,6 @@ pub struct ServeInputs<'a> {
     /// Wait for lossless on play, as the builder froze it.
     pub lossless: bool,
     pub client: GateClient,
-    pub acoust_id_on: bool,
     /// The lossless wait has no time limit.
     pub lossless_timeout_zero: bool,
     /// The caller's plays keep a copy (`play_target`).
@@ -112,7 +111,6 @@ struct OwnedServeInputs {
     prefetch_on: bool,
     lossless: bool,
     client: GateClient,
-    acoust_id_on: bool,
     lossless_timeout_zero: bool,
     play_target: bool,
     check_disk: bool,
@@ -128,7 +126,6 @@ impl OwnedServeInputs {
             prefetch_on: inputs.prefetch_on,
             lossless: inputs.lossless,
             client: inputs.client,
-            acoust_id_on: inputs.acoust_id_on,
             lossless_timeout_zero: inputs.lossless_timeout_zero,
             play_target: inputs.play_target,
             check_disk: inputs.check_disk,
@@ -144,7 +141,6 @@ impl OwnedServeInputs {
             prefetch_on: self.prefetch_on,
             lossless: self.lossless,
             client: self.client,
-            acoust_id_on: self.acoust_id_on,
             lossless_timeout_zero: self.lossless_timeout_zero,
             play_target: self.play_target,
             check_disk: self.check_disk,
@@ -311,7 +307,6 @@ impl HeldSources for AppSources {
 pub struct HeldFilesParts {
     pub sources: Arc<dyn HeldSources>,
     pub settings: Arc<SettingsStore>,
-    pub acoust_id_on: Arc<dyn Fn() -> bool + Send + Sync>,
     pub lossless: bool,
 }
 
@@ -377,10 +372,6 @@ impl HeldFiles {
     /// Whether `user`'s plays keep a copy.
     pub fn play_target(&self, user: Option<&str>) -> bool {
         self.parts.sources.play_target(user)
-    }
-
-    pub fn acoust_id_on(&self) -> bool {
-        (self.parts.acoust_id_on)()
     }
 
     /// Wait for lossless on play, as the builder froze it.
@@ -649,9 +640,8 @@ pub enum ServeBranch {
 
 /// The serve table, first match: a held file (a withheld one counts as none); an Octo app with
 /// getting songs ahead on plays the video; Wait for lossless off, or a caller whose plays keep no
-/// copy, plays the video; AcoustID on, no time limit on the wait and a song that can be proven
-/// gets the lossless file; anything else the FLAC stand-in. With no inputs (outside a request),
-/// the video.
+/// copy, plays the video; no time limit on the wait and a song that can be proven gets the
+/// lossless file; anything else the FLAC stand-in. With no inputs (outside a request), the video.
 pub fn serve_branch(held: &Held, inputs: Option<&ServeInputs<'_>>, not_provable: bool) -> ServeBranch {
     if matches!(held, Held::File { .. } | Held::RelayedAtCeiling { .. }) {
         return ServeBranch::Held;
@@ -665,7 +655,7 @@ pub fn serve_branch(held: &Held, inputs: Option<&ServeInputs<'_>>, not_provable:
     if !inputs.lossless || !inputs.play_target {
         return ServeBranch::Video;
     }
-    if inputs.acoust_id_on && inputs.lossless_timeout_zero && !not_provable {
+    if inputs.lossless_timeout_zero && !not_provable {
         return ServeBranch::Lossless;
     }
     ServeBranch::StandIn

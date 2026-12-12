@@ -91,6 +91,7 @@ fn a_heart_gate_round_trips() {
         reading: HeardReading::RStays {
             tag: Some("a1".into()),
         },
+        keyless_clip: KeylessClip::NotAsked,
     };
     let text = serde_json::to_string(&gate).unwrap();
     let back: HeartGate = serde_json::from_str(&text).unwrap();
@@ -174,6 +175,7 @@ fn plain_gate(origin: AcquisitionOrigin) -> HeartGate {
         expected_seconds: ExpectedSeconds::NotComputed,
         legacy_heard_seconds: None,
         reading: HeardReading::NotHeard,
+        keyless_clip: KeylessClip::NotAsked,
     }
 }
 
@@ -310,4 +312,74 @@ fn r_saves_the_catalog_tracks_length_only_when_known() {
     assert_eq!(serde_json::from_str::<HeardRecording>(&text).unwrap(), r);
     let plain = serde_json::to_string(&HeardRecording::default()).unwrap();
     assert!(!plain.contains("CatalogSeconds"), "{plain}");
+}
+
+/// A gate with a keyless clip saves it as `Clip` and reads it back; a gate with none looked for writes
+/// nothing, and a gate saved before the clip existed reads as not asked. An older build ignores the
+/// field.
+#[test]
+fn a_gate_saves_its_keyless_clip_and_reads_a_gate_without_one() {
+    use crate::fingerprint::keyless::{ClipFound, KeylessClipFacts, VersionClip};
+    let found = KeylessClip::Found(KeylessClipFacts {
+        print: vec![1, 2, 3],
+        found: ClipFound::Isrc,
+        title: "Help!".into(),
+        version_words_match: true,
+        versions: vec![VersionClip {
+            title: "Help! (Live)".into(),
+            words: vec!["live".into()],
+            seconds: 141,
+            print: vec![4, 5],
+        }],
+    });
+    let gate = HeartGate {
+        keyless_clip: found,
+        ..plain_gate(AcquisitionOrigin::Heart)
+    };
+    let saved = serde_json::to_value(&gate).unwrap();
+    assert_eq!(saved["Clip"]["Found"]["Found"], json!("Isrc"));
+    assert_eq!(saved["Clip"]["Found"]["Print"], json!([1, 2, 3]));
+    assert_eq!(saved["Clip"]["Found"]["VersionWordsMatch"], json!(true));
+    assert_eq!(
+        saved["Clip"]["Found"]["Versions"][0]["Title"],
+        json!("Help! (Live)")
+    );
+    assert_eq!(serde_json::from_value::<HeartGate>(saved).unwrap(), gate);
+
+    let none = HeartGate {
+        keyless_clip: KeylessClip::NoClip,
+        ..plain_gate(AcquisitionOrigin::Heart)
+    };
+    let saved = serde_json::to_value(&none).unwrap();
+    assert_eq!(saved["Clip"], json!("NoClip"));
+    assert_eq!(serde_json::from_value::<HeartGate>(saved).unwrap(), none);
+
+    let unasked = plain_gate(AcquisitionOrigin::Heart);
+    let saved = serde_json::to_value(&unasked).unwrap();
+    assert!(saved.get("Clip").is_none(), "{saved}");
+
+    let older =
+        serde_json::from_str::<HeartGate>(r#"{"User":"brandon","Origin":"Heart","Reading":"NotHeard"}"#)
+            .expect("a gate saved before the clip reads");
+    assert_eq!(older.keyless_clip, KeylessClip::NotAsked);
+
+    #[allow(dead_code)]
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct OlderGate {
+        user: String,
+        origin: AcquisitionOrigin,
+        reading: HeardReading,
+    }
+    let text = serde_json::to_string(&gate).unwrap();
+    assert!(serde_json::from_str::<OlderGate>(&text).is_ok(), "{text}");
+}
+
+/// A file's facts start with no keyless reading.
+#[test]
+fn a_file_starts_with_no_keyless_facts() {
+    let facts = FileFacts::new(AcoustIdOutcome::Off, FileLabels::default());
+    assert!(!facts.keyless);
+    assert_eq!(facts.clip, None);
+    assert_eq!(facts.heard_version, None);
 }

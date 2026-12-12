@@ -8,7 +8,7 @@
 //! cannot be read, it holds what the library itself has shown: rows of a still read, and joins
 //! Octo made that Navidrome has read since. Yes or No is only ever claimed from one of those.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -982,6 +982,29 @@ struct Cache {
 
 type Memo = (String, FileStamp, FileStamp);
 
+#[derive(Default)]
+struct BoundedMemo {
+    set: HashSet<Memo>,
+    order: VecDeque<Memo>,
+}
+
+impl BoundedMemo {
+    fn contains(&self, key: &Memo) -> bool {
+        self.set.contains(key)
+    }
+
+    fn insert(&mut self, key: Memo) {
+        if self.set.insert(key.clone()) {
+            self.order.push_back(key);
+            while self.order.len() > MEMO_LIMIT {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.set.remove(&oldest);
+                }
+            }
+        }
+    }
+}
+
 struct Inner {
     fixed: Mutex<Option<(LibraryRule, RuleSource)>>,
     settings: Option<Arc<dyn RuleSettings>>,
@@ -990,7 +1013,7 @@ struct Inner {
     cache: Mutex<Cache>,
     store: Mutex<Store>,
     joins: Mutex<Option<Arc<dyn JoinSource>>>,
-    memo: Mutex<HashSet<Memo>>,
+    memo: Mutex<BoundedMemo>,
     /// How many times evidence was worked out from a read (tests).
     #[cfg(test)]
     evidence_built: std::sync::atomic::AtomicUsize,
@@ -1017,7 +1040,7 @@ impl AlbumRuleReader {
                 cache: Mutex::new(Cache::default()),
                 store: Mutex::new(Store::load(path)),
                 joins: Mutex::new(None),
-                memo: Mutex::new(HashSet::new()),
+                memo: Mutex::new(BoundedMemo::default()),
                 #[cfg(test)]
                 evidence_built: std::sync::atomic::AtomicUsize::new(0),
             }),
@@ -1039,7 +1062,7 @@ impl AlbumRuleReader {
                 cache: Mutex::new(Cache::default()),
                 store: Mutex::new(Store::load(None)),
                 joins: Mutex::new(None),
-                memo: Mutex::new(HashSet::new()),
+                memo: Mutex::new(BoundedMemo::default()),
                 #[cfg(test)]
                 evidence_built: std::sync::atomic::AtomicUsize::new(0),
             }),
@@ -1321,9 +1344,6 @@ impl AlbumRuleReader {
         let rows: HashMap<&str, &LibrarySongRow> =
             index.rows().iter().map(|row| (row.id.as_str(), &**row)).collect();
         let mut memo = self.inner.memo.lock();
-        if memo.len() > MEMO_LIMIT {
-            memo.clear();
-        }
         for record in records {
             let (Some(lead), Some(target)) = (
                 rows.get(record.lead_id.as_str()).copied(),

@@ -23,7 +23,9 @@ use octo_core::lidarr::lidarr_track_fetcher::is_lossless;
 use octo_core::lidarr::{LidarrAlbumCandidate, LidarrError, LidarrImportedTrack, LidarrReleasePick};
 use octo_core::models::domain::{Album, Song};
 use octo_core::notifications::{NotificationEvent, NotificationEventType};
-use octo_core::settings::{DownloadSource, LidarrCompletionMode, LidarrSettings, SettingsStore};
+use octo_core::settings::{
+    DownloadSource, LibraryAction, LidarrCompletionMode, LidarrSettings, SettingsStore,
+};
 use octo_core::soulseek::{RoutingKind, SoulseekRouting};
 use parking_lot::Mutex;
 use tokio::task::JoinHandle;
@@ -62,10 +64,12 @@ use crate::services::gate::{
 };
 use crate::services::i_download_service::IDownloadService;
 use crate::services::i_music_metadata_service::IMusicMetadataService;
+use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
 use crate::services::library::navidrome_song_path_resolver::get_full_path;
 use crate::services::library::{LibraryActionJournal, LibraryOwnership, OwnedCopy, UpgradeAsk, UpgradeQueue};
 use crate::services::metadata::DeezerMetadataService;
 use crate::services::notifications::NotificationService;
+use crate::services::outside_music::until_saves;
 use crate::services::soulseek::{ExternalIdRegistry, SoulseekMetadataService};
 use crate::services::subsonic::NavidromeIdentityService;
 
@@ -1332,6 +1336,7 @@ impl LidarrHeartAcquisitionService {
         let barrier = self.inner.restart.clone().try_write_owned().ok();
         let inner = self.inner.clone();
         runtime.spawn(async move { inner.resume_all(barrier).await });
+        runtime.spawn(self.inner.clone().place_held_when_saves_return());
     }
 
     /// The same, waited for, for tests.
@@ -1504,6 +1509,11 @@ impl Inner {
         origin: AcquisitionOrigin,
         gates: &[HeartGate],
     ) -> anyhow::Result<bool> {
+        if origin != AcquisitionOrigin::Replacement
+            && !until_saves(&self.settings, &self.stopping, None).await
+        {
+            return Ok(false);
+        }
         let song = self
             .metadata
             .get_song(provider, external_id)
@@ -2218,6 +2228,11 @@ impl Inner {
         origin: AcquisitionOrigin,
         gates: &[HeartGate],
     ) -> anyhow::Result<bool> {
+        if origin != AcquisitionOrigin::Replacement
+            && !until_saves(&self.settings, &self.stopping, None).await
+        {
+            return Ok(false);
+        }
         let album = self
             .metadata
             .get_album(provider, external_id)
@@ -3594,7 +3609,13 @@ impl Inner {
         let Some(queue) = &self.upgrades else {
             return false;
         };
-        if !LibraryOwnership::upgrade_allowed(&self.settings.current().library_actions, Some(&askers[0])) {
+        let policy = LibraryActionPolicy::for_run(
+            &RunCaller::App {
+                user: Some(askers[0].clone()),
+            },
+            &self.settings.current().library_actions,
+        );
+        if !policy.acts_for_real(LibraryAction::BetterQuality) {
             return false;
         }
         queue.add(
@@ -3609,6 +3630,7 @@ impl Inner {
             }],
             &askers[0],
             "heart",
+            None,
         );
         true
     }

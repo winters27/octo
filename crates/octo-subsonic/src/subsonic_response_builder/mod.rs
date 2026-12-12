@@ -49,7 +49,7 @@ pub use row_writer::{AlbumShape, RowKind};
 pub use library_actions::{
     CHECK_VERSION_ACTION, COVER_ACTION, COVER_SWAP_ACTION, EDIT_ACTIONS, JOIN_ALBUM_ACTION,
     LIBRARY_ACTIONS_EXTENSION, LIBRARY_ACTIONS_EXTENSION_VERSION, LOOKUP_ACTION, LYRICS_ACTION,
-    LibraryActionsFacts, MAX_SPLIT_NOTES, REMOVE_ACTION, RESTORE_ACTION, RETAG_ACTION,
+    LibraryActionsFacts, LibraryActionsView, MAX_SPLIT_NOTES, REMOVE_ACTION, RESTORE_ACTION, RETAG_ACTION,
     SPLIT_NOTE_CROSS_LIBRARY, SplitNote, UNDO_ACTION, UPGRADE_ACTION,
 };
 pub use lyrics::{CueLineOut, CueWord, LYRICS_EXTENSION, LYRICS_EXTENSION_VERSION};
@@ -289,6 +289,50 @@ pub fn with_library_extensions(
     }
 }
 
+/// octoPlaybackReport: marks stream requests (`octoBeats=1`) and answers marked `reportPlayback`
+/// calls with `octoListening` so Listen first counts real playing time. Listed for every caller.
+pub const PLAYBACK_REPORT_EXTENSION: &str = "octoPlaybackReport";
+pub const PLAYBACK_REPORT_EXTENSION_VERSION: i32 = 1;
+
+/// A getOpenSubsonicExtensions answer (already merged with Octo's own) with
+/// [`PLAYBACK_REPORT_EXTENSION`] added. A failed or unreadable answer goes out as it came.
+pub fn with_playback_report_extension(reply: SubsonicReply, format: &str) -> SubsonicReply {
+    const OWN: &[(&str, &[i32])] = &[(PLAYBACK_REPORT_EXTENSION, &[PLAYBACK_REPORT_EXTENSION_VERSION])];
+    let merged = if format.eq_ignore_ascii_case("json") {
+        merge_extensions_json(&reply.body, OWN)
+    } else {
+        merge_extensions_xml(&reply.body, OWN)
+    };
+    let Some(text) = merged else {
+        return reply;
+    };
+    SubsonicReply {
+        body: text.into_bytes(),
+        ..reply
+    }
+}
+
+/// octoOutsideMusic: the server's Outside music mode as its one version, 1 Off, 2 Stream only,
+/// 3 Stream and save. Listed for every caller.
+pub const OUTSIDE_MUSIC_EXTENSION: &str = "octoOutsideMusic";
+
+pub fn with_outside_music_extension(reply: SubsonicReply, format: &str, version: i32) -> SubsonicReply {
+    let versions = [version];
+    let own: &[(&str, &[i32])] = &[(OUTSIDE_MUSIC_EXTENSION, &versions)];
+    let merged = if format.eq_ignore_ascii_case("json") {
+        merge_extensions_json(&reply.body, own)
+    } else {
+        merge_extensions_xml(&reply.body, own)
+    };
+    let Some(text) = merged else {
+        return reply;
+    };
+    SubsonicReply {
+        body: text.into_bytes(),
+        ..reply
+    }
+}
+
 /// Fields only a file in the library can truthfully have: an outside row never carries `path`
 /// or `created`, and carries `size` only when the stream's exact size is known.
 pub const FILE_ONLY_FIELDS: &[&str] = &["path", "size", "created"];
@@ -407,6 +451,44 @@ impl SubsonicResponseBuilder {
             return self.create_json_response(json!({ "status": "ok", "version": SUBSONIC_VERSION }));
         }
         SubsonicReply::xml(&envelope("ok").child(subsonic_element(element_name)))
+    }
+
+    /// Creates an empty `getSimilarSongs` / `getSimilarSongs2` response, optionally carrying an
+    /// additive `octoRadioNotice` explaining when radio is off, unconfigured, or degraded.
+    pub fn create_empty_radio_response(
+        &self,
+        format: &str,
+        element_name: &str,
+        notice: Option<&str>,
+    ) -> SubsonicReply {
+        let Some(notice) = notice else {
+            return self.create_response(format, element_name);
+        };
+        if format.eq_ignore_ascii_case("json") {
+            return self.create_json_response(json!({
+                "status": "ok",
+                "version": SUBSONIC_VERSION,
+                "octoRadioNotice": notice
+            }));
+        }
+        SubsonicReply::xml(
+            &envelope("ok").child(subsonic_element(element_name).attr("octoRadioNotice", notice)),
+        )
+    }
+
+    /// Creates an ok answer to an Octo-marked `reportPlayback` call, telling the app whether the
+    /// server is still counting playing time for that song (`octoListening`).
+    pub fn create_playback_report_response(&self, format: &str, listening: bool) -> SubsonicReply {
+        if format.eq_ignore_ascii_case("json") {
+            return self.create_json_response(json!({
+                "status": "ok",
+                "version": SUBSONIC_VERSION,
+                "octoListening": listening
+            }));
+        }
+        SubsonicReply::xml(
+            &envelope("ok").child(subsonic_element("reportPlayback").attr("octoListening", listening)),
+        )
     }
 
     /// Creates an ok response with a single element carrying string child fields,
@@ -855,7 +937,7 @@ impl SubsonicResponseBuilder {
         fields.insert("userRating".into(), 0.into());
         fields.insert("genres".into(), genres);
         fields.insert("musicBrainzId".into(), "".into());
-        fields.insert("isCompilation".into(), false.into());
+        fields.insert("isCompilation".into(), album.is_compilation().into());
         fields.insert("sortName".into(), to_lower_invariant(&album.title).into());
         fields.insert("discTitles".into(), Value::Array(Vec::new()));
         fields.insert("originalReleaseDate".into(), Value::Object(Fields::new()));
@@ -1163,8 +1245,7 @@ impl SubsonicResponseBuilder {
             .filter(|(name, _)| library_actions || *name != LIBRARY_ACTIONS_EXTENSION)
             .filter(|(name, _)| top_songs || *name != TOP_SONGS_EXTENSION)
             .filter(|(name, _)| {
-                radio_sources
-                    || (*name != RADIO_SOURCES_EXTENSION && *name != RADIO_DISCOVERY_EXTENSION)
+                radio_sources || (*name != RADIO_SOURCES_EXTENSION && *name != RADIO_DISCOVERY_EXTENSION)
             })
             .filter(|(name, _)| transitions || *name != TRANSITIONS_EXTENSION)
             .filter(|(name, _)| stations || *name != STATIONS_EXTENSION)

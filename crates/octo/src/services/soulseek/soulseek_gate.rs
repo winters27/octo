@@ -21,10 +21,12 @@ use crate::services::common::song_finder::ACOUST_ID_BUSY;
 use crate::services::common::soulseek_hold_store::held_root;
 use crate::services::common::{AcquisitionHeld, GateOutcome, HeldAcquisition, HeldKind, PlayOutcome};
 use crate::services::fingerprint::catalog_clip::ClipPrints;
+use crate::services::fingerprint::download_verification_service::ANOTHER_VERSION_PREFIX;
 use crate::services::fingerprint::download_verification_service::GateBuild;
 use crate::services::fingerprint::download_verification_service::{HeartCandidate, HeartCheck, LabelSource};
 use crate::services::gate::library_read::{open_tags, read_file_facts};
 use octo_core::fingerprint::heart_gate::HeardRecord;
+use octo_core::fingerprint::keyless::KeylessSays;
 use octo_core::settings::YouTubeDownloadFormat;
 
 /// What a source's check point did with one downloaded file.
@@ -106,7 +108,19 @@ fn verdict_words(verdict: &GateVerdict, made: bool) -> (&'static str, &'static s
                 "The same take you heard",
                 "It sounds like what played and runs as long, and names no other version",
             ),
+            octo_core::fingerprint::heart_gate::Acceptance::CatalogClip => (
+                "The catalog's song",
+                "It sounds like the catalog's clip of the song and runs as long; which version is not proven",
+            ),
+            octo_core::fingerprint::heart_gate::Acceptance::Isrc => (
+                "Its ISRC names the recording",
+                "MusicBrainz files its code under the song's recording, with the same title and length",
+            ),
         },
+        GateVerdict::Refuse(Refusal::NotTheSong) => (
+            "Not the song; thrown away",
+            "It does not sound like the catalog's clip of the song",
+        ),
         GateVerdict::Refuse(refusal) => (
             "Not the version you heard; thrown away",
             match refusal {
@@ -116,6 +130,7 @@ fn verdict_words(verdict: &GateVerdict, made: bool) -> (&'static str, &'static s
                 Refusal::NoEntry => "AcoustID has no entry for its sound, and it is not the master you heard",
                 Refusal::Unknown => "AcoustID cannot say what it is, and it is not the master you heard",
                 Refusal::Unreadable => "AcoustID could not check it by its sound",
+                Refusal::NotTheSong => "It does not sound like the catalog's clip of the song",
             },
         ),
         GateVerdict::Undecided(Undecided::KeepHeardCopy) => (
@@ -150,7 +165,19 @@ fn made_verdict_words(verdict: &GateVerdict) -> (&'static str, &'static str) {
                 "The same take as the song's YouTube audio",
                 "It sounds like the song's YouTube audio and runs as long, and names no other version",
             ),
+            octo_core::fingerprint::heart_gate::Acceptance::CatalogClip => (
+                "The catalog's song",
+                "It sounds like the catalog's clip of the song and runs as long; which version is not proven",
+            ),
+            octo_core::fingerprint::heart_gate::Acceptance::Isrc => (
+                "Its ISRC names the recording",
+                "MusicBrainz files its code under the song's recording, with the same title and length",
+            ),
         },
+        GateVerdict::Refuse(Refusal::NotTheSong) => (
+            "Not the song; thrown away",
+            "It does not sound like the catalog's clip of the song",
+        ),
         GateVerdict::Refuse(refusal) => (
             "Not the version Octo plays for this song; thrown away",
             match refusal {
@@ -162,6 +189,7 @@ fn made_verdict_words(verdict: &GateVerdict) -> (&'static str, &'static str) {
                 }
                 Refusal::Unknown => "AcoustID cannot say what it is, and it is not the master Octo plays",
                 Refusal::Unreadable => "AcoustID could not check it by its sound",
+                Refusal::NotTheSong => "It does not sound like the catalog's clip of the song",
             },
         ),
         GateVerdict::Undecided(Undecided::KeepHeardCopy) => (
@@ -537,6 +565,153 @@ pub(crate) fn import_r(
         .find(|r| !r.ids.is_empty())
 }
 
+/// What the keyless step decides for a shipped file.
+pub(super) enum KeylessStep {
+    Keep(VerificationResult),
+    Refuse {
+        reason: String,
+        verdict: VerificationResult,
+    },
+    /// The file waits aside for `waiting`; `unmoved` is what it is kept as when it cannot be moved.
+    Park {
+        waiting: WaitingFor,
+        unmoved: VerificationResult,
+    },
+    /// A play that cannot be settled now: the file is thrown away and the play ends not proven.
+    Drop,
+}
+
+/// The words for a keyless refusal that names no other version.
+const NOT_THE_SONG: &str = "sounds like another song or another take, by the catalog's clip";
+
+/// A file nothing proves and nothing refuses: kept, with a Review question.
+pub(super) fn keyless_unproven(kept: VerificationResult) -> VerificationResult {
+    VerificationResult {
+        verdict: VerificationVerdict::Inconclusive,
+        reason: octo_core::fingerprint::InconclusiveReason::KeylessUnproven,
+        proof: RecordingProof::SongNotProven,
+        recording_id: None,
+        by_code: false,
+        evidence: None,
+        ..kept
+    }
+}
+
+/// The catalog's clip says it is the song; which recording it is stays unproven.
+fn keyless_song(kept: VerificationResult) -> VerificationResult {
+    VerificationResult {
+        verdict: VerificationVerdict::Confirmed,
+        proof: RecordingProof::NotProven,
+        recording_id: None,
+        by_code: false,
+        evidence: None,
+        ..kept
+    }
+}
+
+/// The file's ISRC names R's recording by title and length.
+fn keyless_isrc(kept: VerificationResult, recording: String) -> VerificationResult {
+    VerificationResult {
+        verdict: VerificationVerdict::Confirmed,
+        proof: RecordingProof::Proven,
+        recording_id: Some(recording),
+        by_code: false,
+        evidence: None,
+        ..kept
+    }
+}
+
+/// The deny and refusal words for a keyless refusal.
+fn not_the_song_words(version: Option<&str>) -> String {
+    match version {
+        Some(title) => format!("{ANOTHER_VERSION_PREFIX}{title}"),
+        None => NOT_THE_SONG.to_string(),
+    }
+}
+
+/// A refusal this step made: its `deny_reason` is the keyless words, which no other check writes.
+pub(crate) fn is_keyless_refusal(verdict: &VerificationResult) -> bool {
+    verdict.deny_reason == NOT_THE_SONG || verdict.deny_reason.starts_with(ANOTHER_VERSION_PREFIX)
+}
+
+/// What a read lands as. A file nothing settles is kept for the person's question; only a wait
+/// (a busy catalog, a clip that would not print, a busy MusicBrainz answer) parks, drops or keeps by
+/// origin.
+pub(super) fn keyless_lands(
+    read: KeylessRead,
+    kept: VerificationResult,
+    origin: Option<AcquisitionOrigin>,
+) -> KeylessStep {
+    match read {
+        KeylessRead::Says(KeylessSays::Song) => KeylessStep::Keep(keyless_song(kept)),
+        KeylessRead::Says(KeylessSays::Isrc { recording, .. }) => {
+            KeylessStep::Keep(keyless_isrc(kept, recording))
+        }
+        KeylessRead::Says(KeylessSays::NotTheSong { version }) => {
+            let reason = not_the_song_words(version.as_deref());
+            KeylessStep::Refuse {
+                verdict: VerificationResult {
+                    deny_reason: reason.clone(),
+                    ..keyless_unproven(kept)
+                },
+                reason,
+            }
+        }
+        KeylessRead::Says(KeylessSays::Neither) => KeylessStep::Keep(keyless_unproven(kept)),
+        KeylessRead::Wait(waiting) => match origin {
+            Some(
+                AcquisitionOrigin::Heart
+                | AcquisitionOrigin::AlbumHeart
+                | AcquisitionOrigin::Import
+                | AcquisitionOrigin::Request,
+            ) => KeylessStep::Park {
+                waiting,
+                unmoved: keyless_unproven(kept),
+            },
+            Some(AcquisitionOrigin::Play) => KeylessStep::Drop,
+            _ => KeylessStep::Keep(keyless_unproven(kept)),
+        },
+    }
+}
+
+/// The song a shipped file is held to: its own gate's R, any gate's, or one built from the
+/// routing's names (the download had no heart).
+pub(super) fn keyless_r(
+    origin: Option<AcquisitionOrigin>,
+    download: &TrackDownload,
+    artist: &str,
+    title: &str,
+) -> HeardRecording {
+    import_r(origin, &download.gates, download.import_rule)
+        .or_else(|| download.gates.iter().find_map(|gate| gate.r.clone()))
+        .unwrap_or_else(|| HeardRecording {
+            title: title.to_string(),
+            artist: artist.to_string(),
+            names_only: true,
+            ..Default::default()
+        })
+}
+
+/// The downloads log's line for a file the keyless step confirmed. A file kept unproven is
+/// logged by `log_unproven`.
+pub(super) fn keyless_note(base: &BaseDownloadService, track_key: &str, kept: &VerificationResult) {
+    if kept.verdict != VerificationVerdict::Confirmed {
+        return;
+    }
+    let (title, detail) = if kept.proof == RecordingProof::Proven {
+        (
+            "Its ISRC names the recording",
+            "The catalog lists no clip of the song, and the file's ISRC names the song's recording",
+        )
+    } else {
+        (
+            "Sounds like the catalog's clip",
+            "The file's sound matches the catalog's 30 second clip of the song",
+        )
+    };
+    base.log_step(track_key, acquisition_event_kinds::CHECK, title, Some(detail));
+}
+
 /// The downloads log's line for a file kept with nothing proving it is the song.
 fn log_unproven(base: &BaseDownloadService, track_key: &str, verdict: &VerificationResult) {
     let detail = match verdict.reason {
@@ -544,6 +719,9 @@ fn log_unproven(base: &BaseDownloadService, track_key: &str, verdict: &Verificat
             "AcoustID names it in another script, so its names can neither confirm nor refuse it"
         }
         InconclusiveReason::NamesOnly => "Checked by names only: MusicBrainz did not answer",
+        InconclusiveReason::KeylessUnproven => {
+            "Without an AcoustID account, neither the catalog's clip nor its ISRC could settle it"
+        }
         _ => "Found by its title alone, and its own tags do not name the song's artist",
     };
     base.log_step(
@@ -555,7 +733,7 @@ fn log_unproven(base: &BaseDownloadService, track_key: &str, verdict: &Verificat
 }
 
 /// The line a row holds with while a file waits for `waiting_for`.
-fn file_line(waiting_for: WaitingFor) -> &'static str {
+pub(super) fn file_line(waiting_for: WaitingFor) -> &'static str {
     match waiting_for {
         WaitingFor::AcoustId => "Waiting for AcoustID",
         other => waiting_line(other),
@@ -809,6 +987,7 @@ impl SoulseekDownloadService {
                 }
             }
             let kept = DownloadVerificationService::kept_verification(check, gate);
+            self.verification.note_if_keyless_accept(&check.verdict);
             // The file carries only a code the sound proved: the song's own when it is one of
             // them, else the first of them, and none when none was proven.
             if let GateVerdict::Accept {
@@ -826,11 +1005,12 @@ impl SoulseekDownloadService {
             if matches!(
                 check.verdict,
                 GateVerdict::Accept {
-                    tags: TagClaim::AsHeard,
+                    tags: TagClaim::AsHeard | TagClaim::SongOnly,
                     ..
                 }
             ) {
-                // Kept as heard: no tag may claim a catalog recording the sound did not prove.
+                // Kept as heard, or kept as the song only: no tag may claim a catalog recording the
+                // sound did not prove.
                 download.song.isrc = None;
                 download.song.music_brainz_recording_id = None;
             }
@@ -1143,8 +1323,86 @@ impl SoulseekDownloadService {
         } else {
             kept
         };
+        let mut keyless_ran = false;
+        let kept = if self.verification.keyless_shipped()
+            && download.origin != Some(AcquisitionOrigin::SongFinderPick)
+            && matches!(
+                kept.verdict,
+                VerificationVerdict::Confirmed | VerificationVerdict::Inconclusive
+            ) {
+            keyless_ran = true;
+            let r = keyless_r(download.origin, download, &artist, &title);
+            let read = self
+                .verification
+                .keyless_read(&KeylessAsk {
+                    routing,
+                    expected: routing.duration.filter(|seconds| *seconds > 0),
+                    r: &r,
+                    origin: download.origin,
+                    path,
+                    labels,
+                })
+                .await;
+            match keyless_lands(read, kept, download.origin) {
+                KeylessStep::Keep(kept) => {
+                    keyless_note(base, &track_key, &kept);
+                    kept
+                }
+                KeylessStep::Refuse { reason, verdict } => {
+                    warn!(
+                        "The file of {track_key} reads as another song by the catalog's clip; refusing it: {path}"
+                    );
+                    base.log_step(
+                        &track_key,
+                        acquisition_event_kinds::CHECK,
+                        "Not the song; thrown away",
+                        Some(&reason),
+                    );
+                    return FileJudged::Refuse {
+                        reason,
+                        shared: false,
+                        verdict,
+                        refused: gates_r(),
+                    };
+                }
+                KeylessStep::Park { waiting, unmoved } => match move_to_hold_with_pass(
+                    base,
+                    &download.song,
+                    path,
+                    download.passes.as_ref(),
+                ) {
+                    Ok(Some(moved)) => {
+                        info!(
+                            "The file of {track_key} waits aside for {}: {moved}",
+                            file_line(waiting)
+                        );
+                        return FileJudged::Hold(AcquisitionHeld {
+                            waiting_for: waiting,
+                            line: file_line(waiting).to_string(),
+                            files: vec![moved],
+                            lidarr: Vec::new(),
+                            users: Vec::new(),
+                        });
+                    }
+                    Ok(None) => unmoved,
+                    Err(err) => return FileJudged::GateError(err.into_anyhow()),
+                },
+                KeylessStep::Drop => {
+                    info!("The play of {track_key} cannot be settled now; its file is thrown away: {path}");
+                    let _ = remove_file_with_pass(download.passes.as_ref(), path);
+                    return FileJudged::NotProven(
+                        "the catalog could not settle which song it is just now".to_string(),
+                    );
+                }
+            }
+        } else {
+            kept
+        };
         if kept.proof == RecordingProof::SongNotProven {
             log_unproven(base, &track_key, &kept);
+        }
+        if keyless_ran {
+            self.verification.note_keyless_landed();
         }
         FileJudged::Keep(kept)
     }
@@ -1342,13 +1600,32 @@ impl SoulseekDownloadService {
                 .deny_for_heart(&song, r, Some(username), Some(filename), reason);
         }
     }
+
+    /// Every filename that every gate of a gated download has previously refused from `username`.
+    pub(crate) fn denied_filenames_for_gates(&self, download: &TrackDownload, username: &str) -> Vec<String> {
+        if !gated(download) {
+            return Vec::new();
+        }
+        let Some(first) = download.gates.first() else {
+            return Vec::new();
+        };
+        let song = download.song.external_id.clone().unwrap_or_default();
+        let first_r = first.r.clone().unwrap_or_default();
+        let mut denied = self
+            .rejected_peers
+            .denied_filenames_for_heart(&song, &first_r, username);
+        if download.gates.len() > 1 {
+            denied.retain(|filename| self.denied_for_gates(download, username, filename));
+        }
+        denied
+    }
 }
 
 impl SoulseekDownloadService {
     /// A0 for a heart's or a play's own heard video: a whole copy of that video's own stream at the
     /// heard format and size, remuxed without re-encoding (AAC in mp4 stays `.m4a`, Opus in webm
     /// becomes `.opus`), then judged with its own identity. Kept, it lands as that video's audio
-    /// in the server's YouTube download format (`you_tube_audio::heard_in_format`). None when no
+    /// in the server's YouTube download format (`you_tube_audio::heard_in_format_with_pass`). None when no
     /// gate heard a video or no such copy is had now; the error when the file waits or a play's is
     /// not proven.
     pub(crate) async fn heard_stream_copy(
@@ -1374,6 +1651,20 @@ impl SoulseekDownloadService {
             .map(|gate| gate.user.clone())
             .collect();
         let format = base.settings().current().subsonic.you_tube_download_format;
+        // A fresh fetch of a heard video is a download the person waits on: its bytes go to the
+        // row as the YouTube download's do.
+        let provider = base.provider_name().to_string();
+        let track_key = download.song.external_id.clone().unwrap_or_default();
+        let fresh = super::you_tube_audio::FetchReport {
+            provider: &provider,
+            key: &track_key,
+            landing: super::you_tube_audio::landing(format),
+        };
+        let heard_stream = super::you_tube_audio::FetchReport {
+            provider: &provider,
+            key: &track_key,
+            landing: super::you_tube_audio::Landing::Keep,
+        };
         let mut busy = false;
         for (user, record) in heard {
             let source = record.source.clone();
@@ -1408,8 +1699,19 @@ impl SoulseekDownloadService {
             let (remuxed, identity, in_format) = if made {
                 // Nobody heard particular bytes of the stream Octo made its record of: any copy of
                 // that very video is it.
+                let mut on_bytes =
+                    super::you_tube_audio::throttled(super::you_tube_audio::PROGRESS_EVERY, |done, total| {
+                        base.track(|t| fresh.bytes(t, done, total))
+                    });
                 match self
-                    .made_copy(&copies, id, format, incoming, download.passes.as_ref())
+                    .made_copy(
+                        &copies,
+                        id,
+                        format,
+                        incoming,
+                        download.passes.as_ref(),
+                        &mut on_bytes,
+                    )
                     .await
                 {
                     Ok(MadeCopy::Here(remuxed, identity)) => (remuxed, identity, false),
@@ -1422,7 +1724,11 @@ impl SoulseekDownloadService {
                     Err(err) => return Some(Err(err.into_anyhow())),
                 }
             } else {
-                let copy = match copies.heard_copy(&source).await {
+                let mut on_bytes =
+                    super::you_tube_audio::throttled(super::you_tube_audio::PROGRESS_EVERY, |done, total| {
+                        base.track(|t| heard_stream.bytes(t, done, total))
+                    });
+                let copy = match copies.heard_copy(&source, &mut on_bytes).await {
                     crate::services::prefetch::HeardCopy::Ready(copy) => copy,
                     crate::services::prefetch::HeardCopy::Busy => {
                         busy = true;
@@ -1452,6 +1758,7 @@ impl SoulseekDownloadService {
                     };
                 (remuxed, identity, false)
             };
+            base.track(|t| t.stage(&provider, &track_key, AcquisitionState::Verifying, None, None));
             match self
                 .judge_file(base, routing, download, &remuxed, Some(identity), length_known)
                 .await
@@ -1467,6 +1774,10 @@ impl SoulseekDownloadService {
                     let landed = if in_format {
                         remuxed.clone()
                     } else {
+                        let mut on_bytes = super::you_tube_audio::throttled(
+                            super::you_tube_audio::PROGRESS_EVERY,
+                            |done, total| base.track(|t| heard_stream.bytes(t, done, total)),
+                        );
                         match super::you_tube_audio::heard_in_format_with_pass(
                             self.youtube.as_ref(),
                             &remuxed,
@@ -1475,6 +1786,7 @@ impl SoulseekDownloadService {
                             incoming,
                             super::you_tube_audio::FETCH_STALL,
                             download.passes.as_ref(),
+                            &mut on_bytes,
                         )
                         .await
                         {
@@ -1546,7 +1858,8 @@ impl SoulseekDownloadService {
     /// A whole copy of the video `id` for a keep of the version Octo plays, whatever its size and
     /// format: the complete copy here, remuxed into `incoming`; else the video's audio fetched
     /// once fresh in the server's YouTube download `format` straight into `incoming`, never into
-    /// the copies (every receive bounded by [`super::you_tube_audio::FETCH_STALL`]).
+    /// the copies (every receive bounded by [`super::you_tube_audio::FETCH_STALL`]). A fresh fetch
+    /// tells `on_bytes(written, total)` as it is written; a copy here tells nothing.
     async fn made_copy(
         &self,
         copies: &PreviewCopies,
@@ -1554,6 +1867,7 @@ impl SoulseekDownloadService {
         format: YouTubeDownloadFormat,
         incoming: &str,
         passes: Option<&PassSet>,
+        on_bytes: &mut (dyn FnMut(u64, u64) + Send),
     ) -> Result<MadeCopy, GatedFsError> {
         if let Some(copy) = copies.copy_path_of(id, None, None) {
             let kind = copies
@@ -1577,6 +1891,7 @@ impl SoulseekDownloadService {
             incoming,
             super::you_tube_audio::FETCH_STALL,
             passes,
+            on_bytes,
         )
         .await?
         {
@@ -1737,6 +2052,7 @@ impl SoulseekDownloadService {
             }
         }
         let verdict = DownloadVerificationService::kept_verification(check, gate);
+        self.verification.note_if_keyless_accept(&check.verdict);
         verdict.apply_tags_to(&mut download.song);
         download.song.verification = Some(Box::new(verdict));
         true
@@ -1760,20 +2076,23 @@ pub(crate) async fn remux_audio_with_pass(
     };
     create_dir_all_with_pass(passes, folder)?;
     let out = combine(folder, &format!("{video_id}-{}.{extension}", new_guid()));
-    let run = tokio::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-nostdin", "-y", "-i"])
-        .arg(copy)
-        .args(["-vn", "-map", "0:a:0", "-c:a", "copy"])
-        .arg(&out)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .output()
-        .await;
+    let run = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        tokio::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-y", "-i"])
+            .arg(copy)
+            .args(["-vn", "-map", "0:a:0", "-c:a", "copy"])
+            .arg(&out)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
     match run {
-        Ok(output) if output.status.success() && file_exists_with_pass(passes, &out)? => Ok(Some(out)),
-        Ok(output) => {
+        Ok(Ok(output)) if output.status.success() && file_exists_with_pass(passes, &out)? => Ok(Some(out)),
+        Ok(Ok(output)) => {
             warn!(
                 "ffmpeg could not remux the stream of {}: {}",
                 copy.display(),
@@ -1782,8 +2101,14 @@ pub(crate) async fn remux_audio_with_pass(
             let _ = remove_file_with_pass(passes, &out);
             Ok(None)
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             warn!("ffmpeg could not run to remux a heard stream: {e}");
+            let _ = remove_file_with_pass(passes, &out);
+            Ok(None)
+        }
+        Err(_) => {
+            warn!("ffmpeg timed out remuxing the stream of {}", copy.display());
+            let _ = remove_file_with_pass(passes, &out);
             Ok(None)
         }
     }
@@ -1879,6 +2204,8 @@ mod made_words_tests {
             Acceptance::Sound,
             Acceptance::HeardMaster,
             Acceptance::SameTake,
+            Acceptance::CatalogClip,
+            Acceptance::Isrc,
         ]
         .into_iter()
         .map(|by| GateVerdict::Accept {
@@ -1894,6 +2221,7 @@ mod made_words_tests {
                 Refusal::NoEntry,
                 Refusal::Unknown,
                 Refusal::Unreadable,
+                Refusal::NotTheSong,
             ]
             .into_iter()
             .map(GateVerdict::Refuse),
@@ -1926,6 +2254,116 @@ mod made_words_tests {
             for said in ["you heard", "you hear", "what played", "preview", "\u{2014}"] {
                 assert!(!lower.contains(said), "{line:?} says {said:?}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod keyless_lands_tests {
+    use super::*;
+
+    fn confirmed() -> VerificationResult {
+        VerificationResult {
+            verdict: VerificationVerdict::Confirmed,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_song_lands_confirmed_with_no_recording_tags() {
+        let KeylessStep::Keep(kept) = keyless_lands(
+            KeylessRead::Says(KeylessSays::Song),
+            confirmed(),
+            Some(AcquisitionOrigin::Heart),
+        ) else {
+            panic!("kept");
+        };
+        assert_eq!(kept.verdict, VerificationVerdict::Confirmed);
+        assert_eq!(kept.proof, RecordingProof::NotProven);
+        assert!(kept.recording_id.is_none());
+        assert!(!kept.proof.allows_recording_tags());
+    }
+
+    #[test]
+    fn an_isrc_lands_proven_with_its_recording() {
+        let read = KeylessRead::Says(KeylessSays::Isrc {
+            recording: "rec-1".into(),
+            code: "USCM51400001".into(),
+        });
+        let KeylessStep::Keep(kept) = keyless_lands(read, confirmed(), Some(AcquisitionOrigin::Heart)) else {
+            panic!("kept");
+        };
+        assert_eq!(kept.proof, RecordingProof::Proven);
+        assert_eq!(kept.recording_id.as_deref(), Some("rec-1"));
+        assert!(!kept.by_code);
+    }
+
+    #[test]
+    fn another_version_carries_its_title() {
+        let read = KeylessRead::Says(KeylessSays::NotTheSong {
+            version: Some("Live".into()),
+        });
+        let KeylessStep::Refuse { reason, verdict } =
+            keyless_lands(read, confirmed(), Some(AcquisitionOrigin::Replacement))
+        else {
+            panic!("refused");
+        };
+        assert_eq!(reason, format!("{ANOTHER_VERSION_PREFIX}Live"));
+        assert_eq!(verdict.deny_reason, reason);
+        assert!(is_keyless_refusal(&verdict));
+    }
+
+    #[test]
+    fn neither_is_kept_unproven_for_every_origin() {
+        for origin in [
+            Some(AcquisitionOrigin::Heart),
+            Some(AcquisitionOrigin::AlbumHeart),
+            Some(AcquisitionOrigin::Import),
+            Some(AcquisitionOrigin::Request),
+            Some(AcquisitionOrigin::Play),
+            Some(AcquisitionOrigin::Replacement),
+            None,
+        ] {
+            let KeylessStep::Keep(kept) =
+                keyless_lands(KeylessRead::Says(KeylessSays::Neither), confirmed(), origin)
+            else {
+                panic!("kept for {origin:?}");
+            };
+            assert_eq!(
+                kept.reason,
+                octo_core::fingerprint::InconclusiveReason::KeylessUnproven
+            );
+            assert!(kept.needs_review(), "{origin:?}");
+        }
+    }
+
+    #[test]
+    fn a_wait_parks_drops_or_keeps_by_origin() {
+        for origin in [
+            AcquisitionOrigin::Heart,
+            AcquisitionOrigin::AlbumHeart,
+            AcquisitionOrigin::Import,
+            AcquisitionOrigin::Request,
+        ] {
+            let step = keyless_lands(KeylessRead::Wait(WaitingFor::Deezer), confirmed(), Some(origin));
+            let KeylessStep::Park { waiting, unmoved } = step else {
+                panic!("parked for {origin:?}");
+            };
+            assert_eq!(waiting, WaitingFor::Deezer);
+            assert_eq!(
+                unmoved.reason,
+                octo_core::fingerprint::InconclusiveReason::KeylessUnproven
+            );
+        }
+        let play = keyless_lands(
+            KeylessRead::Wait(WaitingFor::Deezer),
+            confirmed(),
+            Some(AcquisitionOrigin::Play),
+        );
+        assert!(matches!(play, KeylessStep::Drop));
+        for origin in [Some(AcquisitionOrigin::Replacement), None] {
+            let step = keyless_lands(KeylessRead::Wait(WaitingFor::MusicBrainz), confirmed(), origin);
+            assert!(matches!(step, KeylessStep::Keep(_)), "{origin:?}");
         }
     }
 }

@@ -35,6 +35,7 @@ use crate::services::common::acquisition_tracker::{
 };
 use crate::services::family::request_service::{RequestFacts, RequestService};
 use crate::services::family::{LibraryWriteGate, WriteDecision};
+use crate::services::outside_music::{OUTSIDE_OFF, outside_saves};
 
 /// What a list saved from a Spotify account says: it is kept and matched, never read again.
 pub const ACCOUNT_LIST_NOTE: &str = "Octo does not read Spotify accounts, so this list stays as it was. Export it with TuneMyMusic and import the file to bring it up to date, or remove it.";
@@ -289,6 +290,9 @@ impl ImportService {
 
     /// Toggle only the virtual playlist: never starts the trickle or writes to Navidrome.
     pub fn set_streaming(&self, user: &str, id: &str, on: bool) -> ImportActionResult {
+        if on && !self.settings.current().subsonic.outside_music.shows_outside() {
+            return ImportActionResult::failed(OUTSIDE_OFF);
+        }
         if !self
             .store
             .update(user, id, |list| list.stream_without_downloading = on)
@@ -716,6 +720,9 @@ impl ImportService {
     /// who add songs at once, and a list an approver said yes to), become one request for the
     /// list, or nothing (an account that only saves songs).
     fn list_write(&self, user: &str, list: &ImportList) -> ListWrite {
+        if let Err(refused) = outside_saves(&self.settings.current()) {
+            return ListWrite::Refuse(refused.words().to_string());
+        }
         let Some(family) = self.family.get() else {
             return ListWrite::Fetch;
         };
@@ -870,6 +877,9 @@ impl ImportService {
     // ---- The trickle -------------------------------------------------------------------------
 
     pub fn pause(&self, user: &str, paused: bool) -> ImportActionResult {
+        if !paused && let Err(refused) = outside_saves(&self.settings.current()) {
+            return ImportActionResult::failed(refused.words());
+        }
         self.queue.set_paused(user, paused);
         ImportActionResult::ok(if paused {
             "Paused. A song already running finishes."
@@ -888,6 +898,9 @@ impl ImportService {
     }
 
     pub fn retry(&self, user: &str, keys: Option<&[String]>) -> ImportActionResult {
+        if let Err(refused) = outside_saves(&self.settings.current()) {
+            return ImportActionResult::failed(refused.words());
+        }
         let chosen: Vec<String> = match keys.filter(|k| !k.is_empty()) {
             Some(keys) => keys.to_vec(),
             None => self

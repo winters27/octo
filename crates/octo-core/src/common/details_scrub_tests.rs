@@ -144,7 +144,7 @@ fn run_cases(file: &str) -> (usize, Vec<String>) {
             "tail-in-lines" => {
                 let input = decode(value(first, "tail-in-lines"));
                 let want = decode(value(second, "tail-out-lines"));
-                let got = server_tail(&input, &config.needles, &config.folders);
+                let got = server_tail(&input, &config.needles, &config.folders, None);
                 (input, want, got)
             }
             other => panic!("case kind {other}"),
@@ -356,4 +356,57 @@ fn a_huge_line_with_many_known_values_is_quick() {
 fn no_hit_leaves_the_text_alone() {
     let plain = "nothing to see here: a 4 b";
     assert_eq!(text(plain, &["user:Zoë".to_string()]), plain);
+}
+
+const CODE: &str = "ABCDE-FGHJK-LMNPQ-RSTUV";
+
+/// T-R6h. Fails without the change because `mask_recovery_codes` does not exist.
+#[test]
+fn the_printed_code_and_a_long_current_one_are_masked() {
+    assert_eq!(
+        mask_recovery_codes(&format!("sign in with {CODE} now"), None),
+        "sign in with [recovery code] now"
+    );
+    let long = "ABCDEFGHJKLMNPQRSTUV";
+    assert_eq!(long.len(), 20);
+    assert_eq!(
+        mask_recovery_codes(&format!("typed {long} here"), Some(long)),
+        "typed [recovery code] here"
+    );
+    assert_eq!(
+        mask_recovery_codes("the music folder is empty", Some("music")),
+        "the music folder is empty"
+    );
+    for kept in [
+        "commit 3f786850e387550fdab836ed7e6dc881de23001b",
+        "id 550E8400-E29B-41D4-A716-446655440000",
+        "lower abcde-fghjk-lmnpq-rstuv",
+        "spaced ABCDE FGHJK LMNPQ RSTUV",
+        "WARN skipped peer: these peers never share files",
+        "Never Watch Every Track",
+    ] {
+        assert_eq!(mask_recovery_codes(kept, Some(CODE)), kept);
+    }
+}
+
+/// T-R6f, the builders. Fails without the change because they take no code and leave it in.
+#[test]
+fn every_server_builder_masks_the_code_and_the_app_scrub_does_not() {
+    let line = format!("2026-12-03T10:00:01Z WARN octo::a: opened with {CODE}");
+    for out in [
+        server_tail(&line, &[], &[], None),
+        server_text_in(&line, &[], &[], None),
+        server_text(&line, &[]),
+        upload_text(&line, &[], None),
+    ] {
+        assert!(!out.contains(CODE), "{out}");
+        assert!(out.contains(RECOVERY_MARK), "{out}");
+    }
+    let long = "ABCDEFGHJKLMNPQRSTUV";
+    let typed = format!("2026-12-03T10:00:01Z WARN octo::a: typed {long}");
+    let out = server_tail(&typed, &[], &[], Some(long));
+    assert!(!out.contains(long), "{out}");
+    assert!(out.contains(RECOVERY_MARK), "{out}");
+    // The apps' own scrub runs the shared cases, which know nothing of the server's code.
+    assert!(text(&line, &[]).contains(CODE));
 }

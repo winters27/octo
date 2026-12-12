@@ -8,10 +8,14 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use indexmap::IndexMap;
 use octo_core::soulseek::SoulseekRouting;
 use parking_lot::RwLock;
 
 use crate::services::soulseek::external_id_registry::RoutingRecovery;
+
+/// Maximum number of empty-key revision tombstones retained for stale-revision rejection.
+const MAX_EMPTY_REVISIONS: usize = 4_096;
 
 /// The key a held playlist's entries are kept and indexed under.
 pub fn held_key(playlist_id: &str) -> String {
@@ -35,8 +39,10 @@ pub struct SeedIndex {
 
 #[derive(Default)]
 struct Inner {
-    /// Each key's last revision and its seeds.
+    /// Each non-empty key's last revision and its seeds.
     by_key: HashMap<String, (u64, Vec<(String, Arc<SoulseekRouting>)>)>,
+    /// Bounded LRU of emptied keys and their last revision so stale updates are still ignored.
+    empty_revisions: IndexMap<String, u64>,
     /// Each id's holder count and its latest seed.
     by_id: HashMap<String, (usize, Arc<SoulseekRouting>)>,
 }
@@ -59,7 +65,12 @@ impl SeedIndex {
         unique.reverse();
         let mut guard = self.inner.write();
         let inner = &mut *guard;
-        if inner.by_key.get(key).is_some_and(|(last, _)| revision < *last) {
+        let last_revision = inner
+            .by_key
+            .get(key)
+            .map(|(last, _)| *last)
+            .or_else(|| inner.empty_revisions.get(key).copied());
+        if last_revision.is_some_and(|last| revision < last) {
             return;
         }
         if let Some((_, old)) = inner.by_key.remove(key) {
@@ -72,6 +83,15 @@ impl SeedIndex {
                 }
             }
         }
+        if unique.is_empty() {
+            inner.empty_revisions.shift_remove(key);
+            inner.empty_revisions.insert(key.to_string(), revision);
+            while inner.empty_revisions.len() > MAX_EMPTY_REVISIONS {
+                inner.empty_revisions.shift_remove_index(0);
+            }
+            return;
+        }
+        inner.empty_revisions.shift_remove(key);
         for (id, seed) in &unique {
             let held = inner
                 .by_id
@@ -160,5 +180,33 @@ mod tests {
         assert_eq!(held_key("p1"), "hp1");
         assert_ne!(held_key("p1"), replaced_key("p1"));
         assert_ne!(held_key("p1"), family_key("p1"));
+    }
+
+    #[test]
+    fn empty_key_revisions_are_bounded_and_equal_revisions_still_apply() {
+        let index = SeedIndex::new();
+        for i in 0..6_000usize {
+            let key = held_key(&format!("p{i}"));
+            index.set(&key, 1, vec![(format!("id-{i}"), seed("S"))]);
+            index.set(&key, 2, Vec::new());
+        }
+        {
+            let inner = index.inner.read();
+            assert!(inner.by_key.is_empty());
+            assert!(inner.by_id.is_empty());
+            assert_eq!(inner.empty_revisions.len(), MAX_EMPTY_REVISIONS);
+            // Oldest empty key evicted, newest retained.
+            assert!(!inner.empty_revisions.contains_key(&held_key("p0")));
+            assert_eq!(inner.empty_revisions.get(&held_key("p5999")), Some(&2));
+        }
+
+        // Equal-revision refresh on an emptied key still applies.
+        let recent = held_key("p5999");
+        index.set(&recent, 2, vec![("refreshed".into(), seed("R"))]);
+        assert_eq!(
+            index.find("refreshed").and_then(|r| r.title).as_deref(),
+            Some("R")
+        );
+        assert!(!index.inner.read().empty_revisions.contains_key(&recent));
     }
 }

@@ -32,6 +32,7 @@ pub mod manage;
 pub mod metadata;
 pub mod migration;
 pub mod notifications;
+pub mod outside_music;
 pub mod own_library;
 pub mod playlists;
 pub mod prefetch;

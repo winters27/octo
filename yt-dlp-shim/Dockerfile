@@ -50,11 +50,11 @@ RUN set -eux; \
 COPY requirements.txt /app/
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
-# facts.py, gate.py, loudness.py, ytdlp_unpack.py and ytm.py too, not just app.py -- app.py imports them at module scope, so omitting
+# dlprogress.py, facts.py, gate.py, loudness.py, ytdlp_unpack.py and ytm.py too, not just app.py -- app.py imports them at module scope, so omitting
 # one here is a ModuleNotFoundError at startup and total loss of playback. CI
 # builds this image only to publish it, after a merge, so no pull request
 # check would catch that.
-COPY app.py facts.py gate.py loudness.py ytdlp_unpack.py ytm.py /app/
+COPY app.py dlprogress.py facts.py gate.py loudness.py ytdlp_unpack.py ytm.py /app/
 
 # An unpacked copy of the yt-dlp above, with its bytecode compiled. Python never keeps bytecode
 # for a module run from a zip, so every start of the zip compiles yt-dlp again (about 2 s on a

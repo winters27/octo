@@ -28,6 +28,7 @@ use super::service::ManageService;
 use super::tag_write;
 use crate::services::health::health_words::{CROSS_LIBRARY_LINE, OLD_APP_LINE};
 use crate::services::library::album_rule::{Merge, MergeReason};
+use crate::services::library::library_action_policy::LibraryActionPolicy;
 use crate::services::library::{LibraryEditOutcome, LibraryEditService};
 
 /// How long an app's `libraryAction` waits for its run before answering pending.
@@ -104,6 +105,7 @@ pub struct AppAsk {
     pub song_id: String,
     pub username: String,
     pub edit: AppEdit,
+    pub policy: LibraryActionPolicy,
 }
 
 /// What the answer of a finished run says.
@@ -374,14 +376,14 @@ impl ManageService {
 
 /// The edit as the library edit service makes it, without a run.
 async fn by_edit_service(edits: &Arc<LibraryEditService>, ask: &AppAsk) -> LibraryEditOutcome {
-    let (id, user) = (ask.song_id.as_str(), ask.username.as_str());
+    let (id, user, policy) = (ask.song_id.as_str(), ask.username.as_str(), &ask.policy);
     match &ask.edit {
-        AppEdit::Retag(changes) => edits.retag(id, user, changes.clone()).await,
-        AppEdit::JoinAlbum { like, marker } => edits.join_album(id, like, user, *marker).await,
-        AppEdit::Cover => edits.add_cover(id, user, false).await,
-        AppEdit::CoverPreview => edits.add_cover(id, user, true).await,
-        AppEdit::Undo => edits.undo(id, user).await,
-        AppEdit::Restore => edits.restore(id, user).await,
+        AppEdit::Retag(changes) => edits.retag(id, user, changes.clone(), policy).await,
+        AppEdit::JoinAlbum { like, marker } => edits.join_album(id, like, user, *marker, policy).await,
+        AppEdit::Cover => edits.add_cover(id, user, false, policy).await,
+        AppEdit::CoverPreview => edits.add_cover(id, user, true, policy).await,
+        AppEdit::Undo => edits.undo(id, user, policy).await,
+        AppEdit::Restore => edits.restore(id, user, policy).await,
     }
 }
 

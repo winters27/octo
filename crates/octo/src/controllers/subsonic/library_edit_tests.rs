@@ -830,7 +830,7 @@ async fn retag_from_a_file_replaced_since_its_tags_were_read_writes_nothing() {
     let refused = f
         .state
         .library_edits
-        .retag_unchanged("s1", "alice", changes(), Some(&read))
+        .app_retag_unchanged("s1", "alice", changes(), Some(&read))
         .await;
     assert_eq!(refused.state, "skipped");
     assert_eq!(refused.detail.as_deref(), Some(CHANGED_SINCE_TEXT));
@@ -841,7 +841,7 @@ async fn retag_from_a_file_replaced_since_its_tags_were_read_writes_nothing() {
     let written = f
         .state
         .library_edits
-        .retag_unchanged("s1", "alice", changes(), Some(&now))
+        .app_retag_unchanged("s1", "alice", changes(), Some(&now))
         .await;
     assert_eq!(written.state, "applied", "{:?}", written.detail);
     assert_eq!(tag(&path, "album").as_deref(), Some("Mezzanine"));
@@ -863,7 +863,7 @@ async fn retag_from_tags_read_before_the_mount_cut_the_files_time_to_the_second_
     let written = f
         .state
         .library_edits
-        .retag_unchanged("s1", "alice", changes, Some(&read))
+        .app_retag_unchanged("s1", "alice", changes, Some(&read))
         .await;
 
     assert_eq!(written.state, "applied", "{:?}", written.detail);
@@ -1534,6 +1534,50 @@ async fn get_library_actions_sends_split_notes_only_from_a_finished_check_and_on
     f.navidrome.admin.store(false, Ordering::SeqCst);
     let listener = actions(&f).await;
     assert!(listener.get("splitNotes").is_none(), "{listener}");
+
+    // A managed family member with personalEdits receives splitNotes explaining cross-library
+    // splits, without needing server admin rights.
+    {
+        use crate::services::family::{FamilyCaller, Member, SharedLibraries};
+        use axum::body::Body;
+        use axum::extract::State;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use octo_core::family::abilities::{Abilities, Preset};
+
+        f.state.settings.set_raw("Family:Enabled", Some("true"));
+        f.state.family_store.upsert_member(Member {
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            preset: Preset::Member,
+            edits: serde_json::Map::new(),
+            navidrome_user_id: "nd-alice".into(),
+            navidrome_password: String::new(),
+            personal_library_id: Some(2),
+            shared_libraries: SharedLibraries::All,
+            account_password: String::new(),
+            created: chrono::Utc::now(),
+            suspended: false,
+            ntfy_topic: String::new(),
+        });
+        let mut req = Request::builder()
+            .uri(format!("/rest/getLibraryActions.view?{AUTH}"))
+            .body(Body::empty())
+            .expect("req");
+        req.extensions_mut().insert(FamilyCaller::member(
+            "alice",
+            Preset::Member,
+            Abilities::preset(Preset::Member),
+        ));
+        let resp = super::extensions::get_library_actions(State(f.state.clone()), req).await;
+        let body = resp.into_body().collect().await.expect("body").to_bytes();
+        let doc: Value = serde_json::from_slice(&body).expect("json");
+        let member_actions = &doc["subsonic-response"]["libraryActions"];
+        assert_eq!(member_actions["personalEdits"], true, "{member_actions}");
+        let member_notes = member_actions["splitNotes"].as_array().expect("splitNotes");
+        assert_eq!(member_notes.len(), 1, "{member_actions}");
+        assert_eq!(member_notes[0]["reason"], "crossLibrary");
+    }
 }
 
 // ---- Covers --------------------------------------------------------------------------------
@@ -1652,7 +1696,7 @@ async fn the_dashboard_lists_the_trash_and_puts_a_song_back() {
     assert!(path.with_extension("lrc").exists());
 
     let bob = f.state.browse_sessions.create("bob");
-    let refused = send(
+    let allowed = send(
         &app,
         Method::GET,
         "/api/admin/trash",
@@ -1660,11 +1704,8 @@ async fn the_dashboard_lists_the_trash_and_puts_a_song_back() {
         None,
     )
     .await;
-    assert_eq!(refused.status, StatusCode::FORBIDDEN);
-    assert_eq!(
-        refused.text(),
-        r#"{"error":"bob is not on the library actions allowed list."}"#
-    );
+    assert_eq!(allowed.status, StatusCode::OK, "{}", allowed.text());
+    assert_eq!(allowed.json()["dryRun"], false);
 }
 
 /// The undo of an ISRC retag takes the code off the file, as its answer says.
@@ -1705,7 +1746,7 @@ async fn retag_waits_while_a_job_writes_the_music_folder() {
     let edits = f.state.library_edits.clone();
     let editing = tokio::spawn(async move {
         let changes = indexmap::IndexMap::from([("genre".to_string(), Some("Trip Hop".to_string()))]);
-        edits.retag("s1", "alice", changes).await
+        edits.app_retag("s1", "alice", changes).await
     });
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!editing.is_finished(), "the tags were written during a job");
@@ -2074,14 +2115,14 @@ async fn restore_and_swap_back_refuse_closed_root_and_route_mappings_with_pass()
     assert_eq!(state(&edit_closed), "folderunavailable", "{edit_closed}");
     assert_eq!(tag(&edit_path, "year"), None);
 
-    let restore_closed = f.state.library_edits.restore("s-closed", "alice").await;
+    let restore_closed = f.state.library_edits.app_restore("s-closed", "alice").await;
     assert_eq!(restore_closed.state, "folderunavailable", "{restore_closed:?}");
     assert!(!song_path.exists());
     assert!(Path::new(&trash_path).exists());
 
     // Reopen the music root: both tag edits and restore succeed through outer_loop.
     checker.set_pass(Target::MusicRoot);
-    let restored = f.state.library_edits.restore("s-closed", "alice").await;
+    let restored = f.state.library_edits.app_restore("s-closed", "alice").await;
     assert_eq!(restored.state, "applied", "{restored:?}");
     assert!(song_path.exists());
     assert!(!Path::new(&trash_path).exists());

@@ -1107,3 +1107,67 @@ async fn the_trickle_names_its_state_in_words() {
     assert_eq!(view["trickle"]["state"], "idle");
     assert_eq!(view["trickle"]["label"], "Nothing to fetch");
 }
+
+#[tokio::test]
+async fn under_stream_only_getting_missing_songs_is_refused_and_streaming_still_works() {
+    use crate::services::outside_music::{STREAM_ONLY_SAVES, set_outside_music};
+    use octo_core::settings::OutsideMusic;
+
+    let rig = rig().await;
+    let overview = rig.saved_from_spotify().await;
+    let road = Rig::list(&overview, "Road trip").id.clone();
+    set_outside_music(&rig.service.settings, OutsideMusic::StreamOnly);
+
+    let asked = rig.service.set_get_missing("alice", &road, true);
+    assert!(!asked.ok);
+    assert_eq!(asked.message, STREAM_ONLY_SAVES);
+    let missing: Vec<String> = rig
+        .store
+        .get("alice", &road)
+        .expect("the list")
+        .tracks
+        .iter()
+        .filter(|track| track.library_id.is_none())
+        .map(|track| track.key.clone())
+        .collect();
+    assert!(!missing.is_empty());
+    let chosen = rig.service.get_songs("alice", &road, &missing);
+    assert!(!chosen.ok);
+    assert_eq!(chosen.message, STREAM_ONLY_SAVES);
+    for answer in [
+        rig.service.retry("alice", None),
+        rig.service.pause("alice", false),
+    ] {
+        assert!(!answer.ok);
+        assert_eq!(answer.message, STREAM_ONLY_SAVES);
+    }
+    assert!(rig.service.pause("alice", true).ok, "pausing is always fine");
+    assert!(rig.queue.snapshot(None).is_empty());
+    assert!(
+        rig.service.set_streaming("alice", &road, true).ok,
+        "streaming keeps working"
+    );
+
+    set_outside_music(&rig.service.settings, OutsideMusic::StreamAndSave);
+    assert!(rig.service.set_get_missing("alice", &road, true).ok);
+    assert_eq!(rig.queue.snapshot(Some("alice")).len(), 1);
+}
+
+#[tokio::test]
+async fn under_off_a_list_cannot_become_a_streaming_playlist() {
+    use crate::services::outside_music::{OUTSIDE_OFF, set_outside_music};
+    use octo_core::settings::OutsideMusic;
+
+    let rig = rig().await;
+    let overview = rig.saved_from_spotify().await;
+    let road = Rig::list(&overview, "Road trip").id.clone();
+    set_outside_music(&rig.service.settings, OutsideMusic::Off);
+
+    let answer = rig.service.set_streaming("alice", &road, true);
+    assert!(!answer.ok);
+    assert_eq!(answer.message, OUTSIDE_OFF);
+    assert!(
+        rig.service.set_streaming("alice", &road, false).ok,
+        "turning it off is fine"
+    );
+}

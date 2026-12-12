@@ -15,15 +15,18 @@ use octo_core::common::dotnet;
 use octo_core::common::live_version;
 use octo_core::common::song_identity::ArtistAgreement;
 use octo_core::common::{Clock, PathHelper, SongIdentity};
+use octo_core::fingerprint::heart_gate::{ClipReading, HeardRecording};
+use octo_core::fingerprint::keyless::{
+    self, ClipFound, FileClip, KEYLESS_PRINT_SECONDS, KeylessClip, KeylessClipFacts,
+};
 use octo_core::fingerprint::verification::{
     InconclusiveReason, VerificationResult, VerificationVerdict, whole_percent,
 };
 use octo_core::json::datetime;
 use octo_core::library::generated_playlist_service::dotnet_ticks;
 use octo_core::models::domain::Song;
-use octo_core::settings::{
-    AppSettings, DownloadSource, LibraryAction, LibraryActionSettings, SettingsStore, SoulseekSettings,
-};
+use octo_core::settings::{AppSettings, DownloadSource, LibraryAction, SettingsStore, SoulseekSettings};
+use octo_core::soulseek::soulseek_metadata_service::{RoutingKind, SoulseekRouting};
 #[cfg(test)]
 use octo_media::tags::TagFile;
 use octo_media::tags::tag_writer_extras::{self, TagFields};
@@ -36,6 +39,7 @@ use super::library_action_executor::{
     LibraryActionCodes, LibraryActionExecutor, LibraryActionOutcome, LibraryActionRequest,
 };
 use super::library_action_journal::LibraryActionState;
+use super::library_action_policy::{LibraryActionPolicy, RunCaller};
 use super::navidrome_playlist_api::SongMarks;
 use super::navidrome_song_path_resolver::get_full_path;
 use super::notice_queue::{NoticeOrigin, NoticeQueue, set_aside};
@@ -45,6 +49,7 @@ use crate::services::common::{IAcquisitionActivity, MusicFolder};
 use crate::services::family::family_store::FamilyStore;
 use crate::services::family::{LibraryScope, NavidromeAdmin, ScopeResolver, ScopeView};
 use crate::services::fingerprint::AcoustIdRateLimiter;
+use crate::services::fingerprint::catalog_clip::CatalogClip;
 use crate::services::fingerprint::preview_check::{Heard, PreviewOutcome, PreviewRequest, PreviewSource};
 use crate::services::framework::DotnetDictionary;
 use crate::services::gate::library_read::open_tags;
@@ -53,6 +58,7 @@ use crate::services::health::keep_marks::MemberMarks;
 use crate::services::library::library_api::LibraryApi;
 use crate::services::library::library_walk;
 use crate::services::local::ILocalLibraryService;
+use crate::services::prefetch::heard_samples::{FpcalcClass, HeardSamples};
 use crate::services::soulseek::ExternalIdRegistry;
 use crate::services::soulseek::soulseek_download_service::excluded_folder_names;
 use crate::services::state_file;
@@ -61,9 +67,20 @@ use crate::services::state_file;
 /// switched off, or AcoustID not usable (off, no key, or no AcoustID account connected).
 pub fn not_ready_line(soulseek: &octo_core::settings::SoulseekSettings) -> &'static str {
     if soulseek.verify_downloads {
-        "AcoustID is not ready: connect your AcoustID account under Soulseek, Verify downloads."
+        "The song check isn't ready. Connect your AcoustID account on the Download checks page."
     } else {
-        "Turn on download verification under Soulseek, Verify downloads."
+        "Turn on Verify downloads on the Download checks page."
+    }
+}
+
+/// Why the identity sweep, which names recordings and so needs a fingerprint lookup, cannot run. With
+/// download verification on, the review sweep still checks each song's sound without an AcoustID
+/// account, and the line says so; with it off, the line is [`not_ready_line`]'s.
+pub fn identity_not_ready_line(soulseek: &octo_core::settings::SoulseekSettings) -> &'static str {
+    if soulseek.verify_downloads {
+        "Naming recordings needs an AcoustID account; the review sweep checks each song's sound without one."
+    } else {
+        not_ready_line(soulseek)
     }
 }
 
@@ -561,6 +578,11 @@ pub struct ReviewSweepState {
     /// until then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaced_today: Option<ReplacedDay>,
+    /// Octo kept a download it could judge only by sound (no AcoustID account). Cleared when the
+    /// re-check of Octo's downloads that a connected account starts is begun. Left out of the file
+    /// while false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keyless_landed: bool,
 }
 
 impl ReviewSweepState {
@@ -615,6 +637,7 @@ impl Default for ReviewSweepState {
             replaced: 0,
             recheck: None,
             replaced_today: None,
+            keyless_landed: false,
         }
     }
 }
@@ -695,6 +718,32 @@ impl ReviewSweepStore {
 
     pub fn read<T>(&self, read: impl FnOnce(&ReviewSweepState) -> T) -> T {
         read(&self.inner.lock().state)
+    }
+
+    /// Remembers that Octo kept a download it could judge only by sound. Cheap and idempotent: once
+    /// set, a call changes and writes nothing.
+    pub fn note_keyless_landed(&self) {
+        if self.read(|s| s.keyless_landed) {
+            return;
+        }
+        self.update(|s| s.keyless_landed = true);
+        self.flush();
+    }
+
+    /// Whether [`ReviewSweepStore::note_keyless_landed`] was called and not yet taken. No I/O.
+    pub fn keyless_landed(&self) -> bool {
+        self.read(|s| s.keyless_landed)
+    }
+
+    /// Clears the flag and says whether it was set.
+    pub fn take_keyless_landed(&self) -> bool {
+        if !self.keyless_landed() {
+            return false;
+        }
+        let mut taken = false;
+        self.update(|s| taken = std::mem::take(&mut s.keyless_landed));
+        self.flush();
+        taken
     }
 
     /// Changes the state in memory. It reaches the disk now if nothing was written in the last
@@ -852,6 +901,200 @@ enum Replacing {
 pub const PICK_IN_FIND_SONGS: &str =
     "Octo cannot tell this version apart by sound; pick the copy you want in Find songs";
 
+/// What follows a stored stamp of a song checked by its sound alone. A keyed pass checks such a song
+/// again; a keyless pass leaves it.
+const KEYLESS_MARK: &str = "#keyless";
+
+/// The status line while the sweep checks by sound alone.
+pub const KEYLESS_LINE: &str = "Checking the sound of each song with an ISRC tag against the catalog's clip of that song; connect an AcoustID account to also check which recording it is.";
+
+/// The status line while Deezer does not answer for the song being checked.
+const WAITING_FOR_DEEZER: &str = "Waiting for Deezer; trying again";
+
+/// Whether a stored stamp still stands for a file whose stamp is `file_stamp`. A stamp with the keyless
+/// mark stands only while the sweep is keyless; any other stands always.
+fn stamp_current(seen: &str, file_stamp: &str, keyless: bool) -> bool {
+    match seen.strip_suffix(KEYLESS_MARK) {
+        Some(plain) => keyless && plain == file_stamp,
+        None => seen == file_stamp,
+    }
+}
+
+/// The catalog's clip and the file's print, behind a seam so tests need no network and no fpcalc.
+#[async_trait]
+pub trait SweepClip: Send + Sync {
+    /// The catalog's clip of the song `routing` names, for a gate whose R is `r`.
+    async fn gate_clip(
+        &self,
+        routing: &SoulseekRouting,
+        r: &HeardRecording,
+        expected: Option<i32>,
+        background: bool,
+    ) -> Result<KeylessClip, ClipReading>;
+
+    /// The raw print of the first [`KEYLESS_PRINT_SECONDS`] of the file; None when it cannot be printed.
+    async fn print_file(&self, path: &Path) -> Option<Vec<u32>>;
+
+    /// What the file's print says of the song against `clip`.
+    async fn file_reading(
+        &self,
+        clip: &KeylessClipFacts,
+        file: &Path,
+        print_120: &[u32],
+        whole_file: bool,
+    ) -> FileClip;
+}
+
+/// [`SweepClip`] over the heart's own catalog clip, shared with the download checks so a clip fetched
+/// for one is not fetched for the other.
+pub struct CatalogSweepClip {
+    clip: Arc<CatalogClip>,
+    samples: Arc<HeardSamples>,
+}
+
+impl CatalogSweepClip {
+    pub fn new(clip: Arc<CatalogClip>, samples: Arc<HeardSamples>) -> Self {
+        CatalogSweepClip { clip, samples }
+    }
+}
+
+#[async_trait]
+impl SweepClip for CatalogSweepClip {
+    async fn gate_clip(
+        &self,
+        routing: &SoulseekRouting,
+        r: &HeardRecording,
+        expected: Option<i32>,
+        background: bool,
+    ) -> Result<KeylessClip, ClipReading> {
+        self.clip.gate_clip(routing, r, expected, background).await
+    }
+
+    async fn print_file(&self, path: &Path) -> Option<Vec<u32>> {
+        let seconds = i32::try_from(KEYLESS_PRINT_SECONDS).unwrap_or(120);
+        self.samples.raw_print(path, seconds, FpcalcClass::Other).await
+    }
+
+    async fn file_reading(
+        &self,
+        clip: &KeylessClipFacts,
+        file: &Path,
+        print_120: &[u32],
+        whole_file: bool,
+    ) -> FileClip {
+        // The sweep reads one song per call and keeps no whole print for a next one. The whole print
+        // (taken only when the first 120 s read as another song and the file is longer) is made in
+        // the `Other` class, behind the hearts.
+        self.clip
+            .file_reading_with(clip, file, print_120, whole_file, FpcalcClass::Other, &mut None)
+            .await
+    }
+}
+
+/// What the sweep's sound check found of one file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KeylessRead {
+    /// Nothing to ask: the song reads as itself, has no ISRC tag, names another sound in its title or
+    /// album, has no usable clip, or its clip was not found by the file's own ISRC.
+    Fine,
+    /// The clip says it is not the song its tags say. The words are the question's.
+    Unlike(String),
+    /// Deezer did not answer; the song is read again on the next tick.
+    Waiting,
+    /// `fpcalc` could not print the file or the clip.
+    Unprinted,
+}
+
+/// The sweep's way of checking by sound when AcoustID cannot answer: the catalog's clip, and whether
+/// AcoustID is usable now. Built once; [`LibraryReviewSweepWorker::with_keyless`] holds it.
+pub struct KeylessSweep {
+    clip: Arc<dyn SweepClip>,
+    acoust_id_usable: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl KeylessSweep {
+    pub fn new(clip: Arc<dyn SweepClip>, acoust_id_usable: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        KeylessSweep {
+            clip,
+            acoust_id_usable,
+        }
+    }
+
+    /// Whether the sweep checks by sound alone now: download verification is on and AcoustID cannot
+    /// answer. With verification off the sweep stays paused, keyed or not.
+    fn is_on(&self, soulseek: &SoulseekSettings) -> bool {
+        soulseek.verify_downloads && !(self.acoust_id_usable)()
+    }
+
+    /// Whether the title or the album names another sound than the plain song (a live album, a remix).
+    /// The clip is the studio song's, so such a file is never read against it.
+    fn names_another_sound(song: &Song) -> bool {
+        !keyless::sound_words(&song.title).is_empty()
+            || !keyless::sound_words_anywhere(&song.album).is_empty()
+    }
+
+    /// The file's sound against the catalog's clip of the song its ISRC tag names. Never raises on
+    /// anything but a trusted reading of another song, take or version, against a clip found by that
+    /// very ISRC.
+    async fn read(&self, file: &SweptFile, path: &str) -> KeylessRead {
+        let song = &file.song;
+        let Some(isrc) = file.isrc.as_deref().filter(|_| file.tagged) else {
+            return KeylessRead::Fine;
+        };
+        if Self::names_another_sound(song) {
+            return KeylessRead::Fine;
+        }
+        let routing = SoulseekRouting {
+            kind: RoutingKind::Song,
+            artist: Some(song.artist.clone()),
+            title: Some(song.title.clone()),
+            album: Some(song.album.clone()).filter(|album| !dotnet::is_blank(album)),
+            duration: song.duration,
+            isrc: Some(isrc.to_string()),
+            ..Default::default()
+        };
+        let r = HeardRecording {
+            title: song.title.clone(),
+            artist: song.artist.clone(),
+            ..Default::default()
+        };
+        let clip = match self.clip.gate_clip(&routing, &r, song.duration, true).await {
+            Err(ClipReading::Busy(_)) => return KeylessRead::Waiting,
+            Err(ClipReading::Unprinted) => return KeylessRead::Unprinted,
+            Err(_) => return KeylessRead::Fine,
+            Ok(KeylessClip::Found(facts)) => facts,
+            Ok(KeylessClip::NotAsked | KeylessClip::NoClip) => return KeylessRead::Fine,
+        };
+        if clip.found != ClipFound::Isrc {
+            return KeylessRead::Fine;
+        }
+        let file_path = Path::new(path);
+        let Some(raw) = self.clip.print_file(file_path).await else {
+            return KeylessRead::Unprinted;
+        };
+        let print_120 = keyless::keyless_print(&raw);
+        let whole_file = song.duration.is_some_and(|seconds| {
+            u32::try_from(seconds).is_ok_and(|seconds| seconds <= KEYLESS_PRINT_SECONDS)
+        });
+        match self
+            .clip
+            .file_reading(&clip, file_path, print_120, whole_file)
+            .await
+        {
+            FileClip::OtherSongOrTake => KeylessRead::Unlike(format!(
+                "Sounds unlike its tags: it does not sound like the catalog's clip of '{} - {}'",
+                song.artist, song.title
+            )),
+            FileClip::AnotherVersion { title } => KeylessRead::Unlike(format!(
+                "Sounds unlike its tags: it sounds like \"{title}\" on Deezer, another version than its title says"
+            )),
+            FileClip::Unprinted => KeylessRead::Unprinted,
+            FileClip::Busy => KeylessRead::Waiting,
+            FileClip::ThisSong | FileClip::Unclear | FileClip::NoClip => KeylessRead::Fine,
+        }
+    }
+}
+
 /// The audio files the sweep walks: the same extensions the cover upgrade walks.
 const AUDIO_EXTENSIONS: [&str; 22] = crate::services::cover_art::CoverUpgradeWorker::AUDIO_EXTENSIONS;
 
@@ -885,6 +1128,8 @@ struct Step<'a> {
     interval: Duration,
     root: &'a str,
     now: DateTime<Utc>,
+    /// Set while the sweep checks by sound alone: AcoustID cannot answer and verification is on.
+    keyless: Option<&'a KeylessSweep>,
 }
 
 /// The file a tick picked, its stamp, the last file passed over on the way, and where the cursor
@@ -943,6 +1188,8 @@ pub struct LibraryReviewSweepWorker {
     scope: Option<ScopeResolver>,
     /// Wrong song for a file that clearly is another song; None replaces nothing.
     replacer: Option<Arc<dyn SweepReplacer>>,
+    /// Checking by sound alone while AcoustID cannot answer; None keeps the sweep paused then.
+    keyless: Option<KeylessSweep>,
 }
 
 impl LibraryReviewSweepWorker {
@@ -989,7 +1236,14 @@ impl LibraryReviewSweepWorker {
             hold: Mutex::new(("Off".to_string(), None)),
             scope: None,
             replacer: None,
+            keyless: None,
         }
+    }
+
+    /// Lets the sweep check each song's sound against the catalog's clip while AcoustID cannot answer.
+    pub fn with_keyless(mut self, keyless: KeylessSweep) -> Self {
+        self.keyless = Some(keyless);
+        self
     }
 
     /// Keeps the sweep to the shared library while Family is on.
@@ -1047,6 +1301,44 @@ impl LibraryReviewSweepWorker {
         .await;
     }
 
+    /// Octo kept a download it could judge only by sound. Cheap, idempotent, persisted.
+    pub fn note_keyless_landed(&self) {
+        self.store.note_keyless_landed();
+    }
+
+    /// Whether Octo kept a download it could judge only by sound and the connected-account re-check
+    /// has not started yet. Synchronous, no I/O; false on a fresh worker.
+    pub fn keyless_landed(&self) -> bool {
+        self.store.keyless_landed()
+    }
+
+    /// AcoustID turned on (an account connected, a key pasted, `off` cleared). A finished pass that
+    /// left songs checked by sound alone starts again at once, so a keyed pass checks them; and with
+    /// [`LibraryReviewSweepWorker::keyless_landed`] set, Octo's downloads are re-checked once and the
+    /// flag cleared. Answers how many downloads that re-check holds, None when it was not started.
+    /// A pass that is part way through carries on as it is: it reaches the songs it checked by sound
+    /// on the next pass, which a keyed sweep starts as soon as this one ends.
+    pub async fn acoust_id_turned_on(&self) -> Option<usize> {
+        self.restart_finished_pass();
+        if self.store.take_keyless_landed() {
+            return Some(self.recheck_octo().await);
+        }
+        None
+    }
+
+    /// Makes a finished pass due now when it left songs stamped as checked by sound alone.
+    fn restart_finished_pass(&self) {
+        let now = self.clock.now();
+        let due = self.store.read(|s| {
+            s.cursor.is_empty()
+                && s.next_pass_utc > now
+                && s.checked.values().any(|stamp| stamp.ends_with(KEYLESS_MARK))
+        });
+        if due {
+            self.store.update(|s| s.next_pass_utc = datetime::min_value());
+        }
+    }
+
     /// The worker loop until the host stops, then a last flush.
     pub async fn run(self: Arc<Self>, stopping: CancellationToken) -> anyhow::Result<()> {
         // Never alongside startup, which already works the disk and Navidrome.
@@ -1091,7 +1383,8 @@ impl LibraryReviewSweepWorker {
         } else {
             own_rate
         };
-        if !settings.enabled || !settings.review_enabled || per_hour == 0 {
+        let policy = LibraryActionPolicy::for_run(&RunCaller::Unattended { as_user: None }, &settings);
+        if !policy.on() || !settings.review_enabled || per_hour == 0 {
             return self.hold(
                 "Off",
                 Some("Set how many songs an hour to check, with library actions and Review on."),
@@ -1101,7 +1394,11 @@ impl LibraryReviewSweepWorker {
         if self.store.read(|s| s.paused) {
             return self.hold("Paused", Some("Paused from the dashboard."), Self::IDLE_CHECK);
         }
-        if !self.verifier.is_ready() {
+        let keyless = self
+            .keyless
+            .as_ref()
+            .filter(|keyless| keyless.is_on(&current.soulseek));
+        if keyless.is_none() && !self.verifier.is_ready() {
             return self.hold(
                 "Paused",
                 Some(not_ready_line(&current.soulseek)),
@@ -1109,7 +1406,7 @@ impl LibraryReviewSweepWorker {
             );
         }
         let admin = self.settings.marks_admin();
-        let Some(keeper) = Self::keeper(&settings, admin.as_deref()) else {
+        let Some(keeper) = policy.roster().and_then(|roster| roster.keeper(admin.as_deref())) else {
             return self.hold(
                 "Paused",
                 Some("Nobody is on the library actions allowlist to ask."),
@@ -1140,6 +1437,7 @@ impl LibraryReviewSweepWorker {
             interval: Duration::from_secs_f64(3600.0 / f64::from(per_hour)),
             root: &root,
             now,
+            keyless,
         };
         if rechecking {
             return self
@@ -1196,7 +1494,7 @@ impl LibraryReviewSweepWorker {
         let mut skip = (*octo_files).clone();
         skip.extend(self.mornye_held().await);
         let cursor = self.store.read(|s| s.cursor.clone());
-        let pick = self.next_target(&files, &root, cursor, &skip);
+        let pick = self.next_target(&files, &root, cursor, &skip, keyless.is_some());
 
         let Some(target) = pick.target.clone() else {
             let present: HashSet<&str> = files.iter().map(String::as_str).collect();
@@ -1258,7 +1556,7 @@ impl LibraryReviewSweepWorker {
                 .unwrap_or_default()
         });
         let held = self.mornye_held().await;
-        let pick = self.next_target(&files, step.root, cursor, &held);
+        let pick = self.next_target(&files, step.root, cursor, &held, step.keyless.is_some());
         let Some(target) = pick.target.clone() else {
             let now = step.now;
             self.record(step.generation, |s| {
@@ -1309,8 +1607,16 @@ impl LibraryReviewSweepWorker {
 
     /// The next file after `cursor` to check, and the last one passed over on the way. A file
     /// that is gone, outside the shared library, in `skip`, already asked about, or checked
-    /// since it last changed is passed over.
-    fn next_target(&self, files: &[String], root: &str, cursor: String, skip: &HashSet<String>) -> Pick {
+    /// since it last changed is passed over; a song checked by sound alone counts as checked only
+    /// while `keyless`.
+    fn next_target(
+        &self,
+        files: &[String],
+        root: &str,
+        cursor: String,
+        skip: &HashSet<String>,
+        keyless: bool,
+    ) -> Pick {
         let scope_view = self.shared_view();
         let reviewed = self.notices.reviewed_paths();
         let mut pick = Pick {
@@ -1335,9 +1641,11 @@ impl LibraryReviewSweepWorker {
                     !Self::in_shared(scope_view.as_ref(), &full)
                         || skip.contains(&full)
                         || reviewed.contains(&full)
-                        || self
-                            .store
-                            .read(|s| s.checked.get(relative).is_some_and(|seen| seen == file_stamp))
+                        || self.store.read(|s| {
+                            s.checked
+                                .get(relative)
+                                .is_some_and(|seen| stamp_current(seen, file_stamp, keyless))
+                        })
                 }
             };
             if passed_over {
@@ -1363,6 +1671,11 @@ impl LibraryReviewSweepWorker {
         let Ok(file) = tokio::task::spawn_blocking(move || Self::read_tags(&read)).await else {
             return interval;
         };
+        if let Some(keyless) = step.keyless {
+            return self
+                .check_keyless(step, keyless, target, pick, &path, &file)
+                .await;
+        }
         let song = &file.song;
         let stamp_text = pick.stamp.clone().unwrap_or_default();
         // The verdict kept for a song whose preview the shim did not send is its own, not asked
@@ -1548,18 +1861,7 @@ impl LibraryReviewSweepWorker {
                 return self.hold("Running", running, interval);
             }
             Outcome::NotFingerprinted => {
-                self.record(generation, |s| set_cursor(s, lane, target));
-                if self.unfingerprinted.fetch_add(1, Ordering::SeqCst) + 1
-                    < Self::MAX_UNFINGERPRINTED_IN_A_ROW
-                {
-                    return self.hold("Running", running, interval);
-                }
-                self.unfingerprinted.store(0, Ordering::SeqCst);
-                return self.hold(
-                    "Paused",
-                    Some("fpcalc could not read five songs in a row. Is the music folder readable?"),
-                    Duration::from_secs(3600),
-                );
+                return self.skip_unprinted(generation, lane, target, running, interval);
             }
             _ => {}
         }
@@ -1682,6 +1984,102 @@ impl LibraryReviewSweepWorker {
         self.hold("Running", running, interval)
     }
 
+    /// A file `fpcalc` could not read: passed over without a stamp, so the next pass tries it again.
+    /// Five in a row pause the sweep for an hour.
+    fn skip_unprinted(
+        &self,
+        generation: i32,
+        lane: Lane,
+        target: &str,
+        running: Option<&str>,
+        interval: Duration,
+    ) -> Duration {
+        self.record(generation, |s| set_cursor(s, lane, target));
+        if self.unfingerprinted.fetch_add(1, Ordering::SeqCst) + 1 < Self::MAX_UNFINGERPRINTED_IN_A_ROW {
+            return self.hold("Running", running, interval);
+        }
+        self.unfingerprinted.store(0, Ordering::SeqCst);
+        self.hold(
+            "Paused",
+            Some("fpcalc could not read five songs in a row. Is the music folder readable?"),
+            Duration::from_secs(3600),
+        )
+    }
+
+    /// Checks one file by its sound alone, against the catalog's clip of the song, and asks about it
+    /// only when the clip says it is not that song (see [`KeylessSweep::read`]). Never replaces: a
+    /// clip is not the proof Wrong song needs. The song is stamped with the keyless mark, so a keyed
+    /// pass checks it again. Deezer not answering leaves the song unstamped and the cursor where it
+    /// was, so the same song is read on the next tick.
+    async fn check_keyless(
+        &self,
+        step: &Step<'_>,
+        keyless: &KeylessSweep,
+        target: &str,
+        pick: Pick,
+        path: &str,
+        file: &SweptFile,
+    ) -> Duration {
+        let (lane, generation, interval) = (step.lane, step.generation, step.interval);
+        let running = match lane {
+            Lane::Library => Some(KEYLESS_LINE),
+            Lane::Recheck => Some(Self::RECHECKING),
+        };
+        let read = keyless.read(file, path).await;
+        if generation != self.generation.load(Ordering::SeqCst) {
+            return interval;
+        }
+        match &read {
+            KeylessRead::Waiting => {
+                if pick.passed != pick.cursor {
+                    self.record(generation, |s| set_cursor(s, lane, &pick.passed));
+                }
+                return self.hold("Waiting", Some(WAITING_FOR_DEEZER), Self::BUSY_CHECK);
+            }
+            KeylessRead::Unprinted => {
+                return self.skip_unprinted(generation, lane, target, running, interval);
+            }
+            KeylessRead::Fine | KeylessRead::Unlike(_) => {}
+        }
+
+        self.lookup_failures.store(0, Ordering::SeqCst);
+        self.unfingerprinted.store(0, Ordering::SeqCst);
+        let song = &file.song;
+        let mut asked = false;
+        if let KeylessRead::Unlike(reason) = &read
+            // A file someone was asked about already stays theirs to answer.
+            && !self.notices.reviewed_paths().contains(path)
+        {
+            asked = self.notices.add_library_question(step.keeper, path, song, reason);
+            if asked {
+                info!(
+                    "Asking {} about '{} - {}' from the library: {}",
+                    step.keeper, song.artist, song.title, reason
+                );
+            }
+        }
+        let stamp = format!("{}{KEYLESS_MARK}", pick.stamp.unwrap_or_default());
+        let now = step.now;
+        self.record(generation, |s| {
+            set_cursor(s, lane, target);
+            s.checked.set(target.to_string(), stamp);
+            s.last_checked_utc = Some(now);
+            match lane {
+                Lane::Library if asked => s.found += 1,
+                Lane::Library => s.fine += 1,
+                Lane::Recheck => {
+                    if let Some(recheck) = s.recheck.as_mut() {
+                        recheck.checked += 1;
+                        if asked {
+                            recheck.found += 1;
+                        }
+                    }
+                }
+            }
+        });
+        self.hold("Running", running, interval)
+    }
+
     /// Wrong song on the file at `path`, as the keeper. True once the replacement went in, which
     /// leaves the keeper a note in Review; false leaves the file a question. A file whose ISRC
     /// tag the heard recording also carries, or one that cannot be checked, is asked about, and
@@ -1768,7 +2166,17 @@ impl LibraryReviewSweepWorker {
         let outcome = replacer
             .replace(LibraryActionRequest {
                 only_source,
-                ..LibraryActionRequest::new(LibraryAction::WrongSong, id.clone(), keeper)
+                ..LibraryActionRequest::new(
+                    LibraryAction::WrongSong,
+                    id.clone(),
+                    keeper,
+                    LibraryActionPolicy::for_run(
+                        &RunCaller::Unattended {
+                            as_user: Some(keeper.to_string()),
+                        },
+                        &self.settings.current().library_actions,
+                    ),
+                )
             })
             .await;
         let now = self.clock.now();
@@ -1890,13 +2298,13 @@ impl LibraryReviewSweepWorker {
         witness: Option<PreviewWitness>,
     ) -> AutoReplace {
         let actions = &settings.library_actions;
-        let wrong_song_on = actions
-            .effective_actions()
-            .iter()
-            .any(|entry| entry.action == LibraryAction::WrongSong && entry.enabled);
-        let may = !actions.dry_run
-            && actions.is_allowed(Some(keeper))
-            && wrong_song_on
+        let policy = LibraryActionPolicy::for_run(
+            &RunCaller::Unattended {
+                as_user: Some(keeper.to_string()),
+            },
+            actions,
+        );
+        let may = policy.acts_for_real(LibraryAction::WrongSong)
             && today.replaced < actions.effective_review_sweep_auto_replace_per_day()
             && today.failed < Self::MAX_FAILED_REPLACEMENTS_PER_DAY;
         // A replacement whose original is not kept could not be put back.
@@ -2187,20 +2595,6 @@ impl LibraryReviewSweepWorker {
         }
     }
 
-    /// The Navidrome admin when they may answer, otherwise the first allowed user. One person,
-    /// because a library file has no requester to ask instead.
-    pub fn keeper(settings: &LibraryActionSettings, admin_username: Option<&str>) -> Option<String> {
-        if settings.is_allowed(admin_username) {
-            return admin_username.map(|admin| admin.trim().to_string());
-        }
-        settings
-            .allowed_users
-            .iter()
-            .map(|user| user.trim())
-            .find(|user| !user.is_empty())
-            .map(str::to_string)
-    }
-
     /// Header only: the fingerprint reads the audio anyway, and a mount is slow. A file with no
     /// title tag is named by its file name, and is never taken as tagged.
     pub fn read_tags(path: &str) -> SweptFile {
@@ -2350,7 +2744,12 @@ impl LibraryReviewSweepWorker {
         let files = self.files.lock().clone();
         let recheck_files = self.recheck_files.lock().clone();
         let (state, reason) = self.hold.lock().clone();
-        let keeper = Self::keeper(&settings.library_actions, self.settings.marks_admin().as_deref());
+        let keeper = LibraryActionPolicy::for_run(
+            &RunCaller::Unattended { as_user: None },
+            &settings.library_actions,
+        )
+        .roster()
+        .and_then(|roster| roster.keeper(self.settings.marks_admin().as_deref()));
         let now = self.clock.now();
         let threshold = settings.soulseek.effective_min_match_score();
         let default_threshold = SoulseekSettings::default().effective_min_match_score();

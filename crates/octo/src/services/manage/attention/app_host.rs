@@ -19,6 +19,7 @@ use super::{CopyRow, Dismissal, Refusal, plural, sql, words};
 use crate::app::AppState;
 use crate::services::health::health_fixes;
 use crate::services::health::library_health_service::{HealthSnapshot, Row, cross_library};
+use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
 use crate::services::library::library_identity_sweep::{TagFinding, VersionRow};
 use crate::services::library::{TrashedSong, UpgradeAsk, UpgradeJob, UpgradeStates};
 use crate::services::manage::app_trash::AppTrashed;
@@ -167,7 +168,7 @@ impl AppHost {
                 let queue = Arc::clone(&state.upgrade_queue);
                 let by = caller.username.clone();
                 let (jobs, refused) = tokio::task::spawn_blocking(move || {
-                    queue.add(vec![UpgradeAsk::new(id)], &by, UPGRADE_ORIGIN)
+                    queue.add(vec![UpgradeAsk::new(id)], &by, UPGRADE_ORIGIN, None)
                 })
                 .await
                 .map_err(|_| Refusal::failed(words::TRY_AGAIN))?;
@@ -252,8 +253,14 @@ impl AppHost {
             Effect::PutBackApp { id } => {
                 // Spawned so a closed request never stops a restore half way.
                 let edits = Arc::clone(&state.library_edits);
+                let policy = LibraryActionPolicy::for_run(
+                    &RunCaller::App {
+                        user: Some(caller.username.clone()),
+                    },
+                    &state.settings.current().library_actions,
+                );
                 let by = caller.username;
-                let outcome = tokio::spawn(async move { edits.restore(&id, &by).await })
+                let outcome = tokio::spawn(async move { edits.restore(&id, &by, &policy).await })
                     .await
                     .map_err(|_| Refusal::failed(words::TRY_AGAIN))?;
                 if outcome.state == "applied" {

@@ -6,10 +6,10 @@
 //!
 //! Never written while a playlist lock is held.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use octo_core::json::datetime;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,10 @@ pub const MAX_FOLDERS: usize = 500;
 pub const MAX_PLACES: usize = 10_000;
 /// The longest folder name, in characters.
 pub const MAX_NAME: usize = 100;
+/// Maximum number of folder tombstones retained per owner.
+pub const MAX_TOMBSTONES: usize = 1_000;
+/// Maximum age of a folder tombstone before pruning on write.
+const TOMBSTONE_TTL: Duration = Duration::days(180);
 
 /// One folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +97,12 @@ struct Tombstone {
     id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "datetime::utc_option"
+    )]
+    deleted_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +130,55 @@ impl OwnerFolders {
 
     fn tombstone(&self, id: &str) -> Option<&Tombstone> {
         self.tombstones.iter().find(|stone| stone.id == id)
+    }
+
+    /// Resolves every tombstone's `parent` chain directly to its nearest surviving live folder or
+    /// `None` (Top), bounding hops so cyclic or corrupted JSON can never loop forever.
+    fn compress_tombstones(&mut self) {
+        if self.tombstones.is_empty() {
+            return;
+        }
+        let live_ids: HashSet<String> = self.folders.iter().map(|folder| folder.id.clone()).collect();
+        let parents: HashMap<String, Option<String>> = self
+            .tombstones
+            .iter()
+            .map(|stone| (stone.id.clone(), stone.parent.clone()))
+            .collect();
+        let max_hops = self.tombstones.len();
+        for stone in &mut self.tombstones {
+            let mut cur = stone.parent.as_deref();
+            let mut resolved = None;
+            for _ in 0..=max_hops {
+                let Some(parent) = cur else {
+                    break;
+                };
+                if live_ids.contains(parent) {
+                    resolved = Some(parent.to_string());
+                    break;
+                }
+                match parents.get(parent) {
+                    Some(next) => cur = next.as_deref(),
+                    None => break,
+                }
+            }
+            stone.parent = resolved;
+        }
+    }
+
+    /// Drops the oldest tombstones from the front when above [`MAX_TOMBSTONES`].
+    fn cap_tombstones(&mut self) {
+        if self.tombstones.len() > MAX_TOMBSTONES {
+            let excess = self.tombstones.len() - MAX_TOMBSTONES;
+            self.tombstones.drain(..excess);
+        }
+    }
+
+    /// Prunes tombstones older than [`TOMBSTONE_TTL`] relative to `now`, then enforces [`MAX_TOMBSTONES`].
+    fn prune_tombstones(&mut self, now: DateTime<Utc>) {
+        let cutoff = now - TOMBSTONE_TTL;
+        self.tombstones
+            .retain(|stone| stone.deleted_at.is_none_or(|deleted_at| deleted_at >= cutoff));
+        self.cap_tombstones();
     }
 
     /// The folder itself while it lives; for a deleted one, its nearest live folder above (or the
@@ -223,8 +282,12 @@ impl PlaylistFolderStore {
 
     pub fn new(path: Option<impl AsRef<Path>>) -> Self {
         let path = store_file::clean_path(path);
-        let (owners, load_warning) =
+        let (mut owners, load_warning) =
             store_file::load_in::<BTreeMap<String, OwnerFolders>>(path.as_deref(), AREA);
+        for folders in owners.values_mut() {
+            folders.compress_tombstones();
+            folders.cap_tombstones();
+        }
         PlaylistFolderStore {
             owners: Mutex::new(owners),
             path,
@@ -352,10 +415,17 @@ impl PlaylistFolderStore {
                 }
                 None => folders.places.retain(|_, folder| folder.as_str() != id),
             }
+            for stone in &mut folders.tombstones {
+                if stone.parent.as_deref() == Some(id) {
+                    stone.parent = parent.clone();
+                }
+            }
             folders.tombstones.push(Tombstone {
                 id: id.to_string(),
                 parent,
+                deleted_at: Some(now),
             });
+            folders.prune_tombstones(now);
             folders.changed = Some(now);
             Ok(true)
         })
@@ -767,5 +837,127 @@ mod tests {
             PlaylistFolderStore::new(Some(&path)).state("alice").places,
             Vec::new()
         );
+    }
+
+    #[test]
+    fn tombstones_are_capped_in_memory_and_on_disk() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("playlist-folders.json");
+        let store = PlaylistFolderStore::new(Some(&path));
+        for n in 0..1_500u32 {
+            let id = fid(n);
+            store
+                .save_folder("alice", &id, "Temp", None, at(0))
+                .expect("created");
+            store.delete_folder("alice", &id, at(0)).expect("deleted");
+        }
+        {
+            let owners = store.owners.lock();
+            assert_eq!(owners["alice"].tombstones.len(), MAX_TOMBSTONES);
+            assert_eq!(owners["alice"].tombstones[0].id, fid(500));
+            assert_eq!(owners["alice"].tombstones[MAX_TOMBSTONES - 1].id, fid(1_499));
+        }
+        let reloaded = PlaylistFolderStore::new(Some(&path));
+        let owners = reloaded.owners.lock();
+        assert_eq!(owners["alice"].tombstones.len(), MAX_TOMBSTONES);
+    }
+
+    #[test]
+    fn expired_tombstones_are_pruned_relative_to_caller_time() {
+        let store = PlaylistFolderStore::in_memory();
+        let t0 = at(0);
+        store
+            .save_folder("alice", &fid(1), "Old", None, t0)
+            .expect("made");
+        store.delete_folder("alice", &fid(1), t0).expect("deleted");
+
+        let t1 = t0 + Duration::days(181);
+        store
+            .save_folder("alice", &fid(2), "New", None, t1)
+            .expect("made");
+        store.delete_folder("alice", &fid(2), t1).expect("deleted");
+
+        let owners = store.owners.lock();
+        assert_eq!(owners["alice"].tombstones.len(), 1);
+        assert_eq!(owners["alice"].tombstones[0].id, fid(2));
+    }
+
+    #[test]
+    fn nested_delete_compresses_tombstone_parents_across_eviction() {
+        let store = PlaylistFolderStore::in_memory();
+        let t0 = at(0);
+        // Live A -> B -> C
+        store.save_folder("alice", &fid(1), "A", None, t0).expect("A");
+        store
+            .save_folder("alice", &fid(2), "B", Some(&fid(1)), t0)
+            .expect("B");
+        store
+            .save_folder("alice", &fid(3), "C", Some(&fid(2)), t0)
+            .expect("C");
+
+        // Delete an older unrelated folder first, then C (child of B), then B (child of A).
+        // Deleting B must compress C's tombstone parent directly to live A.
+        store.save_folder("alice", &fid(9), "Old", None, t0).expect("Old");
+        store.delete_folder("alice", &fid(9), t0).expect("del Old");
+        store.delete_folder("alice", &fid(3), t0).expect("del C");
+        store.delete_folder("alice", &fid(2), t0).expect("del B");
+
+        // Push 997 extra tombstones: total is 1,000 [Old, C, B, 10..1006].
+        for n in 10..1_007u32 {
+            let id = fid(n);
+            store.save_folder("alice", &id, "X", None, t0).expect("X");
+            store.delete_folder("alice", &id, t0).expect("del X");
+        }
+        // Filing under C resolves to live A via its compressed tombstone parent.
+        let state = store
+            .set_places("alice", &["pl1".to_string()], Some(&fid(3)), t0)
+            .expect("filed under C");
+        assert_eq!(place_of(&state, "pl1"), Some(fid(1)));
+
+        // Delete A: Old (index 0) is evicted by the cap, while C survives and reparents to None (Top).
+        store.delete_folder("alice", &fid(1), t0).expect("del A");
+        let state = store
+            .set_places("alice", &["pl2".to_string()], Some(&fid(3)), t0)
+            .expect("filed under C after A deleted");
+        assert_eq!(place_of(&state, "pl2"), None);
+    }
+
+    #[test]
+    fn legacy_and_cyclic_tombstone_json_loads_cleanly_without_hanging() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("playlist-folders.json");
+        let live_id = fid(1);
+        let cycle_a = fid(2);
+        let cycle_b = fid(3);
+        let legacy = fid(4);
+        let json = format!(
+            r#"{{
+  "alice": {{
+    "Folders": [
+      {{ "Id": "{live_id}", "Name": "Live", "Created": "2026-11-14T11:00:00Z" }}
+    ],
+    "Places": {{}},
+    "Tombstones": [
+      {{ "Id": "{cycle_a}", "Parent": "{cycle_b}" }},
+      {{ "Id": "{cycle_b}", "Parent": "{cycle_a}" }},
+      {{ "Id": "{legacy}", "Parent": "{live_id}" }}
+    ]
+  }}
+}}"#
+        );
+        std::fs::write(&path, json).expect("write json");
+
+        let store = PlaylistFolderStore::new(Some(&path));
+        assert!(store.load_warning().is_none());
+        let owners = store.owners.lock();
+        let alice = &owners["alice"];
+        assert_eq!(alice.tombstones.len(), 3);
+        assert_eq!(alice.tombstone(&cycle_a).and_then(|t| t.parent.as_deref()), None);
+        assert_eq!(alice.tombstone(&cycle_b).and_then(|t| t.parent.as_deref()), None);
+        assert_eq!(
+            alice.tombstone(&legacy).and_then(|t| t.parent.as_deref()),
+            Some(live_id.as_str())
+        );
+        assert!(alice.tombstone(&legacy).expect("legacy").deleted_at.is_none());
     }
 }

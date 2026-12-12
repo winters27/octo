@@ -153,6 +153,30 @@ fn a_marker_that_changes_between_the_two_reads_stamps_nothing() {
     assert_eq!(judged, vec![Judged::CANNOT_TELL]);
 }
 
+/// Concurrent mint on a fresh folder: `first` read `Absent`, a sibling settled the marker before
+/// `second`, so re-checking under the settled token stamps the file cleanly instead of parking.
+#[test]
+fn a_marker_minted_between_the_two_reads_rechecks_and_stamps() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let root = held_root(dir.path());
+    let token = new_token();
+    mark(&root, &token);
+    let path = held_file(&root, "a.flac");
+    let judged = judge_root_now(
+        &root,
+        &MarkerRead::Absent,
+        &[(path, None)],
+        Duration::from_secs(5),
+    );
+    assert_eq!(
+        judged,
+        vec![Judged {
+            state: FileState::Present,
+            stamped: Some(token),
+        }]
+    );
+}
+
 /// T23, the healed half.
 #[test]
 fn a_lost_marker_is_written_back_with_the_token_its_unique_files_carry() {
@@ -467,4 +491,216 @@ async fn wait_told_unlocked_answers_once_a_hidden_file_can_be_told() {
         .expect("told in time")
         .expect("join");
     register(owner, std::iter::empty::<(&str, &str)>());
+}
+
+#[test]
+fn hung_judge_root_spawns_only_one_thread_past_limit_and_recovers_after_finish() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let root = held_root(dir.path());
+    let token = new_token();
+    mark(&root, &token);
+    let path = held_file(&root, "hung.flac");
+
+    let proof = FolderProof::new(ProofTimes {
+        check_within: Duration::from_millis(80),
+        retry_every: Duration::from_millis(10),
+    });
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_probe = calls.clone();
+    *proof.before_judge.lock() = Some(Arc::new(move |_| {
+        if calls_probe.fetch_add(1, Ordering::SeqCst) == 0 {
+            let _ = release_rx.lock().recv();
+        }
+    }));
+
+    // First call times out while its helper thread is still blocked.
+    assert_eq!(
+        proof.judge(&[(path.clone(), Some(token.clone()))]),
+        vec![Judged::CANNOT_TELL]
+    );
+    // Repeated calls past the limit must not spawn more helper threads.
+    for _ in 0..5 {
+        assert_eq!(
+            proof.judge(&[(path.clone(), Some(token.clone()))]),
+            vec![Judged::CANNOT_TELL]
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Unblock the hung thread and wait until its guard removes its entry.
+    let _ = release_tx.send(());
+    wait_until("hung judge cleared", || proof.judges.lock().is_empty());
+
+    // Healthy concurrent calls succeed without clobbering each other.
+    proof.set_times(quick());
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let (proof, path, token) = (proof.clone(), path.clone(), token.clone());
+            std::thread::spawn(move || proof.judge(&[(path, Some(token))]))
+        })
+        .collect();
+    for h in handles {
+        assert_eq!(states(h.join().expect("join")), vec![FileState::Present]);
+    }
+    assert!(proof.judges.lock().is_empty());
+}
+
+#[tokio::test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test harness hold points; no gate guard held"
+)]
+async fn dropping_folder_proof_cancels_sleeping_wait_loop_immediately() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let root = held_root(dir.path());
+    let path = held_path(&root, "waiting.flac");
+    let proof = FolderProof::new(ProofTimes {
+        check_within: Duration::from_secs(5),
+        retry_every: Duration::from_secs(60),
+    });
+    let mut done = proof.loop_done.subscribe();
+    proof.park("Track:test:drop", vec![(path, None)], Arc::new(|| true));
+    assert_eq!(proof.parked(), vec!["Track:test:drop".to_string()]);
+    assert!(!*done.borrow());
+
+    drop(proof);
+
+    tokio::time::timeout(Duration::from_millis(500), done.wait_for(|&exited| exited))
+        .await
+        .expect("wait_loop exited promptly on drop")
+        .expect("watch channel open");
+}
+
+#[tokio::test]
+async fn cancelling_wait_told_unparks_waiter_and_empty_park_clears_existing() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let root = held_root(dir.path());
+    let token = new_token();
+    mark(&root, &token);
+    let path = held_file(&root, "stuck.flac");
+    let owner = new_owner();
+    register(owner, [(path.as_str(), token.as_str())]);
+    // Swap marker so judge_known returns CannotTell.
+    mark(&root, &new_token());
+
+    let proof = FolderProof::new(ProofTimes {
+        check_within: Duration::from_secs(5),
+        retry_every: Duration::from_secs(60),
+    });
+
+    // Park a waiter and then clear it with empty files.
+    proof.park("manual", vec![(path.clone(), None)], Arc::new(|| true));
+    assert_eq!(proof.parked(), vec!["manual".to_string()]);
+    proof.park("manual", Vec::new(), Arc::new(|| true));
+    assert!(proof.parked().is_empty());
+
+    // Start wait_told and cancel it while parked.
+    let task = tokio::spawn({
+        let (proof, path) = (proof.clone(), path.clone());
+        async move {
+            proof
+                .wait_told_unlocked(crate::services::gate::test_kit::leaked_unlocked(), vec![path])
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while proof.parked().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("wait_told parked");
+
+    task.abort();
+    let _ = task.await;
+    assert!(proof.parked().is_empty());
+
+    register(owner, std::iter::empty::<(&str, &str)>());
+}
+
+#[test]
+fn path_registry_bounds_seen_owner_and_cleans_restamped_buckets() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let root = held_root(dir.path());
+    let mut reg = PathRegistry::default();
+    let token_a = new_token();
+    let token_b = new_token();
+
+    // Insert 3,000 seen paths exceeding MAX_SEEN_PATHS (2,048).
+    let mut batch = Vec::with_capacity(3_000);
+    for i in 0..3_000 {
+        let p = root.join("Track_test_1").join(format!("file-{i}.flac"));
+        batch.push((p.to_string_lossy().into_owned(), token_a.clone()));
+    }
+    reg.add_seen(batch, MAX_SEEN_PATHS);
+    assert_eq!(reg.seen_order.len(), MAX_SEEN_PATHS);
+    let total_paths: usize = reg
+        .by_owner
+        .get(&SEEN_OWNER)
+        .map(|roots| {
+            roots
+                .values()
+                .flat_map(|tokens| tokens.values())
+                .map(HashSet::len)
+                .sum()
+        })
+        .unwrap_or(0);
+    assert_eq!(total_paths, MAX_SEEN_PATHS);
+    // Oldest evicted, newest retained.
+    let oldest = root
+        .join("Track_test_1")
+        .join("file-0.flac")
+        .to_string_lossy()
+        .into_owned();
+    let newest = root
+        .join("Track_test_1")
+        .join("file-2999.flac")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(reg.registered_token(&oldest), None);
+    assert_eq!(reg.registered_token(&newest), Some(token_a.clone()));
+    assert!(!reg.owner_knows(SEEN_OWNER, &root, &token_a));
+
+    // Re-stamping a path under a new token removes it from the old token bucket and cleans empty buckets.
+    let mut small = PathRegistry::default();
+    small.add_seen(vec![(newest.clone(), token_a.clone())], MAX_SEEN_PATHS);
+    assert_eq!(small.registered_token(&newest), Some(token_a.clone()));
+    small.add_seen(vec![(newest.clone(), token_b.clone())], MAX_SEEN_PATHS);
+    assert_eq!(small.registered_token(&newest), Some(token_b.clone()));
+    let tokens_under_root = small
+        .by_owner
+        .get(&SEEN_OWNER)
+        .and_then(|r| r.get(&root))
+        .expect("root present");
+    assert!(!tokens_under_root.contains_key(&token_a));
+    assert!(tokens_under_root.contains_key(&token_b));
+
+    // Store owner >= 1 takes precedence over SEEN_OWNER.
+    small.register(1, [(newest.as_str(), token_a.as_str())]);
+    assert_eq!(small.registered_token(&newest), Some(token_a));
+}
+
+#[test]
+fn gone_seen_file_remains_judgeable_as_gone_on_repeat_check() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let root = held_root(dir.path());
+    mark(&root, &new_token());
+    let path = held_file(&root, "repeat_gone.flac");
+    let proof = FolderProof::new(quick());
+    assert_eq!(
+        proof.judge_known(std::slice::from_ref(&path)),
+        vec![FileState::Present]
+    );
+    std::fs::remove_file(&path).expect("removed");
+    // Must stay Gone across repeated judge_known checks (wait_told -> re-check loop).
+    assert_eq!(
+        proof.judge_known(std::slice::from_ref(&path)),
+        vec![FileState::Gone]
+    );
+    assert_eq!(
+        proof.judge_known(std::slice::from_ref(&path)),
+        vec![FileState::Gone]
+    );
 }

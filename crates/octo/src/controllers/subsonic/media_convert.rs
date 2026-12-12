@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{HeaderValue, Method, StatusCode, header};
@@ -19,7 +20,7 @@ use octo_core::fingerprint::heart_gate::{HeardRecord, HeardSource};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -28,11 +29,11 @@ use tracing::warn;
 use super::caller_checks::{SubsonicCall, is_first_byte_request};
 use super::media::{
     content_type_for_file, direct_play_response, heard_by_whom, keep_heard, name_video, sample_class,
-    serve_file, serve_handle, stand_in_video, stream_response,
+    serve_file, serve_handle, set_duration_headers, stand_in_video, stream_response, whole_preview_of,
 };
 use crate::app::AppState;
 use crate::http::error::AppError;
-use crate::services::i_download_service::{AudioStream, StreamPlay};
+use crate::services::i_download_service::{AudioStream, DirectStreamInfo, StreamPlay};
 use crate::services::prefetch::convert_rules::{
     self, Ask, AskOf, Codec, Container, GateClient, Plan, SourceAudio, SourceCodec, Target,
 };
@@ -80,6 +81,9 @@ pub(crate) enum Funnel {
     Answer(Response, Option<HeardRecord>),
     /// The source as it is, is what the client asked for.
     AsIs,
+    /// The source as it is, reusing the stream already opened while naming the video so the
+    /// caller avoids a duplicate upstream open.
+    AsIsOpened(DirectStreamInfo),
     /// What was asked cannot be had now: the request takes today's path.
     Today,
 }
@@ -180,9 +184,10 @@ pub(crate) async fn serve_outside_file(
     let continuing = continuing(state, &outside, head);
     if let Some(Answered::Conversion(key)) = &continuing
         && outside.ask.offset == 0
-        && let Some(response) = serve_built(state, call, key).await
+        && let Some(mut response) = serve_built(state, call, key).await
     {
         note(state, &outside, length, Answered::Conversion(key.clone()));
+        set_duration_headers(response.headers_mut(), length);
         return Ok(response);
     }
     let file = PathBuf::from(path);
@@ -254,7 +259,7 @@ pub(crate) async fn serve_outside_file(
     if outside.ask.offset > 0 {
         note(state, &outside, length, Answered::Conversion(key.clone()));
         let built = converted.built_path(&key);
-        return Ok(seek(
+        let mut response = seek(
             state,
             &outside,
             &plan,
@@ -264,7 +269,11 @@ pub(crate) async fn serve_outside_file(
             SeekFrom::Path(file),
         )
         .await
-        .unwrap_or_else(cannot_seek));
+        .unwrap_or_else(cannot_seek);
+        if response.status().is_success() {
+            set_duration_headers(response.headers_mut(), length);
+        }
+        return Ok(response);
     }
     let rx = converted.join_or_start(
         &key,
@@ -276,11 +285,16 @@ pub(crate) async fn serve_outside_file(
         // A later request of a play that got this conversion: its bytes (the running build, or
         // one rebuild of a failed one, which makes the same bytes), or a refusal.
         note(state, &outside, length, Answered::Conversion(key.clone()));
-        return Ok(finished(state, call, &key, rx).await.unwrap_or_else(unavailable));
+        let mut response = finished(state, call, &key, rx).await.unwrap_or_else(unavailable);
+        if response.status().is_success() {
+            set_duration_headers(response.headers_mut(), length);
+        }
+        return Ok(response);
     }
     match answer_build(state, call, &outside, &key, &target_type, file_type, rx).await {
-        Built::Served(response) => {
+        Built::Served(mut response) => {
             note(state, &outside, length, Answered::Conversion(key));
+            set_duration_headers(response.headers_mut(), length);
             Ok(response)
         }
         Built::Busy(response) => Ok(response),
@@ -331,9 +345,11 @@ pub(crate) async fn converted_stream(
             .external_id_registry
             .bound_play(external_id, &outside.request);
         name_video(&mut response, bound.as_ref().map(|bound| bound.video.as_str()));
+        set_duration_headers(response.headers_mut(), length);
         return Ok(Funnel::Answer(response, None));
     }
-    let Some(named) = named_video(state, call, &outside, provider, external_id).await? else {
+    let Some((named, mut opened)) = named_video(state, call, &outside, provider, external_id, head).await?
+    else {
         // A time seek never falls back to the stream from its first byte. Naming the video
         // already waited on its lookup: an Octo app gets 503, which it turns into a reopen at its
         // place; any other player gets 500, so it fails the seek instead of retrying it.
@@ -362,6 +378,9 @@ pub(crate) async fn converted_stream(
     }
     if plan == Plan::AsIs && outside.ask.offset == 0 {
         note(state, &outside, length, Answered::Source);
+        if let Some(opened) = opened.take() {
+            return Ok(Funnel::AsIsOpened(opened));
+        }
         return Ok(Funnel::AsIs);
     }
     let converted = &state.converted_copies;
@@ -371,9 +390,10 @@ pub(crate) async fn converted_stream(
     } else {
         outside.arrived + converted.timings().first_output
     };
+    let seeded = opened.take().and_then(whole_preview_of);
     let Some(feed) = state
         .preview_copies
-        .feed_copy(&named.video, named.total, deadline.into_std())
+        .feed_copy_with(&named.video, named.total, deadline.into_std(), seeded)
         .await
     else {
         if outside.ask.offset > 0 {
@@ -761,7 +781,11 @@ struct NamedVideo {
     content_type: String,
     total: Option<u64>,
     kbps: Option<u32>,
+    seconds: Option<i32>,
     decision: PlayStart,
+    /// True when `named_video` opened the full stream with `Some(&outside.request)`, so
+    /// `get_direct_stream` already ran `note_play`, `bind_play` and `bound_answer`.
+    bound_by_open: bool,
 }
 
 /// Names the play's video. A request that starts a play from its first byte takes the better
@@ -769,15 +793,16 @@ struct NamedVideo {
 /// `stand_in_video` gives it (a chosen version at a play's start, the video a running play is
 /// bound to, else the pin), as every request does. A time seek of a running play keeps its
 /// play's video and switches nothing. Type and size come from the video's copy, else from the
-/// stream's facts while they are that video's, else from a first-bytes probe of the stream,
-/// which also names a video when none is pinned. None when no video can be named.
+/// stream's facts while they are that video's, else from opening the stream (reused on a full play
+/// start instead of probing `bytes=0-1` and reopening). None when no video can be named.
 async fn named_video(
     state: &AppState,
     call: &SubsonicCall,
     outside: &OutsideAsk,
     provider: &str,
     external_id: &str,
-) -> anyhow::Result<Option<NamedVideo>> {
+    head: bool,
+) -> anyhow::Result<Option<(NamedVideo, Option<DirectStreamInfo>)>> {
     let registry = &state.external_id_registry;
     let range = call.header("Range");
     let (decision, video, confirmed) = if !outside.play_start && outside.ask.offset > 0 {
@@ -815,31 +840,44 @@ async fn named_video(
         .and_then(|rate| u32::try_from(rate).ok());
     if let Some(video) = &video {
         if let Some((size, content_type)) = state.preview_copies.copy_facts(video) {
-            return Ok(Some(NamedVideo {
-                video: video.clone(),
-                content_type,
-                total: Some(size),
-                kbps,
-                decision,
-            }));
+            return Ok(Some((
+                NamedVideo {
+                    video: video.clone(),
+                    content_type,
+                    total: Some(size),
+                    kbps,
+                    seconds: None,
+                    decision,
+                    bound_by_open: false,
+                },
+                None,
+            )));
         }
         if let Some(declared) = declared {
-            return Ok(Some(NamedVideo {
-                video: video.clone(),
-                content_type: declared.content_type,
-                total: confirmed,
-                kbps,
-                decision,
-            }));
+            return Ok(Some((
+                NamedVideo {
+                    video: video.clone(),
+                    content_type: declared.content_type,
+                    total: confirmed,
+                    kbps,
+                    seconds: None,
+                    decision,
+                    bound_by_open: false,
+                },
+                None,
+            )));
         }
     }
+    let open_full = !head && outside.ask.offset == 0 && range.is_none();
+    let probe_range = if open_full { None } else { Some("bytes=0-1") };
+    let probe_play = open_full.then_some(&outside.request);
     let probe = state
         .download_service
         .get_direct_stream(
             provider,
             external_id,
-            Some("bytes=0-1"),
-            None,
+            probe_range,
+            probe_play,
             &CancellationToken::new(),
         )
         .await?;
@@ -859,13 +897,25 @@ async fn named_video(
     if video.as_ref().is_some_and(|video| *video != probed) {
         return Ok(None);
     }
-    Ok(Some(NamedVideo {
-        video: probed,
-        content_type: probe.content_type.clone(),
-        total,
-        kbps,
-        decision,
-    }))
+    let content_type = probe.content_type.clone();
+    let seconds = probe.seconds;
+    let opened = if open_full && probe.status_code == 200 {
+        Some(probe)
+    } else {
+        None
+    };
+    Ok(Some((
+        NamedVideo {
+            video: probed,
+            content_type,
+            total,
+            kbps,
+            seconds,
+            decision,
+            bound_by_open: open_full,
+        },
+        opened,
+    )))
 }
 
 /// The song's pinned video, when it has one.
@@ -902,13 +952,28 @@ fn from_video(
         other => return other,
     };
     name_video(&mut response, Some(&named.video));
-    if matches!(named.decision, PlayStart::Start { .. }) {
+    let seconds = named.seconds.or_else(|| {
+        crate::services::fingerprint::heard_length::served_seconds(
+            &state.external_id_registry,
+            external_id,
+            None,
+            Some(&named.video),
+        )
+    });
+    set_duration_headers(response.headers_mut(), seconds);
+    if !named.bound_by_open && matches!(named.decision, PlayStart::Start { .. }) {
         let registry = &state.external_id_registry;
         registry.note_play(external_id);
         registry.bind_play(external_id, &outside.request, &named.video);
         if let Some(total) = total {
             registry.confirm_play_size(external_id, &outside.request, total);
         }
+    } else if named.bound_by_open
+        && let Some(total) = total
+    {
+        state
+            .external_id_registry
+            .confirm_play_size(external_id, &outside.request, total);
     }
     Funnel::Answer(response, heard)
 }
@@ -928,7 +993,7 @@ fn take_pending_video(state: &AppState, external_id: &str) {
     if let Some(routing) = state.external_id_registry.resolve_song(external_id, false)
         && let Some(left) = state.external_id_registry.apply_pending_video(&routing)
     {
-        state.preview_copies.drop_copy(&left);
+        state.preview_copies.drop_copy_background(&left);
     }
 }
 
@@ -1218,7 +1283,46 @@ struct SeekBody {
     feed_failed: CancellationToken,
     run: SeekRun,
     _guard: KillOnDrop,
-    _done: BoxFuture<'static, std::io::Result<bool>>,
+    done: BoxFuture<'static, std::io::Result<bool>>,
+    finish_wait: Duration,
+    song_id: String,
+}
+
+/// Feeds an upstream `AudioStream` into a seek ffmpeg process's stdin, stopping immediately and
+/// dropping the upstream stream when `cancel` fires.
+fn spawn_seek_feed(
+    mut sink: Box<dyn AsyncWrite + Send + Unpin>,
+    mut body: AudioStream,
+    failed: CancellationToken,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        loop {
+            let next = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                chunk = body.next() => chunk,
+            };
+            let Some(chunk) = next else {
+                break;
+            };
+            let Ok(bytes) = chunk else {
+                // Marked before stdin closes, so the answer ends with an error, never a
+                // clean end of a cut song.
+                failed.cancel();
+                return;
+            };
+            let write = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                res = sink.write_all(&bytes) => res,
+            };
+            if write.is_err() {
+                return;
+            }
+        }
+        let _ = sink.shutdown().await;
+    });
 }
 
 /// Runs ffmpeg for a time seek and answers once its first bytes exist: 200, the type, no length,
@@ -1235,6 +1339,8 @@ async fn seek_answer(
     run: SeekRun,
 ) -> Response {
     let until = seek_until(state, outside);
+    let stall = state.converted_copies.timings().stall;
+    let finish_wait = stall.min(Duration::from_secs(5));
     let job = match state.converted_copies.runner().spawn(args).await {
         Ok(job) => job,
         Err(error) => {
@@ -1248,24 +1354,15 @@ async fn seek_answer(
         done,
         kill,
     } = job;
-    let guard = KillOnDrop(Some(kill));
+    let feed_cancel = run.token.child_token();
+    let cancel_on_drop = feed_cancel.clone();
+    let guard = KillOnDrop(Some(Box::new(move || {
+        cancel_on_drop.cancel();
+        kill();
+    })));
     let feed_failed = CancellationToken::new();
-    if let (Some(mut sink), Some(mut body)) = (stdin, feed) {
-        let failed = feed_failed.clone();
-        tokio::spawn(async move {
-            while let Some(chunk) = body.next().await {
-                let Ok(bytes) = chunk else {
-                    // Marked before stdin closes, so the answer ends with an error, never a
-                    // clean end of a cut song.
-                    failed.cancel();
-                    return;
-                };
-                if sink.write_all(&bytes).await.is_err() {
-                    return;
-                }
-            }
-            let _ = sink.shutdown().await;
-        });
+    if let (Some(sink), Some(body)) = (stdin, feed) {
+        spawn_seek_feed(sink, body, feed_failed.clone(), feed_cancel);
     }
     // The wait for the first sound counts from the request's arrival, so a permit's wait and this
     // one together stay within one seek's wait. A newer seek of the same play ends it at once:
@@ -1283,6 +1380,11 @@ async fn seek_answer(
         match read {
             Ok(Ok(read)) if read > 0 => first.extend_from_slice(&buf[..read]),
             Ok(_) => {
+                // Poll ffmpeg's exit future briefly so stderr is logged on failure.
+                tokio::select! {
+                    () = token.cancelled() => {}
+                    _ = tokio::time::timeout(finish_wait, done) => {}
+                }
                 warn!("ffmpeg made no sound for a time seek of {}", outside.id);
                 return cannot_seek();
             }
@@ -1298,7 +1400,9 @@ async fn seek_answer(
         feed_failed,
         run,
         _guard: guard,
-        _done: done,
+        done,
+        finish_wait,
+        song_id: outside.id.clone(),
     };
     let stream = futures::stream::unfold(Some(body), |body| async move {
         let mut body = body?;
@@ -1316,7 +1420,33 @@ async fn seek_answer(
             Some(Ok(0)) if body.feed_failed.is_cancelled() => {
                 Some((Err(std::io::Error::other("the song's copy stopped short")), None))
             }
-            Some(Ok(0)) => None,
+            Some(Ok(0)) => {
+                let ended_well = tokio::select! {
+                    () = token.cancelled() => return None,
+                    res = tokio::time::timeout(body.finish_wait, body.done) => match res {
+                        Ok(Ok(well)) => well,
+                        Ok(Err(error)) => {
+                            warn!(
+                                "ffmpeg could not be waited on for a time seek of {}: {error}",
+                                body.song_id
+                            );
+                            false
+                        }
+                        Err(_) => {
+                            warn!(
+                                "ffmpeg did not end after closing output for a time seek of {}",
+                                body.song_id
+                            );
+                            false
+                        }
+                    },
+                };
+                if ended_well {
+                    None
+                } else {
+                    Some((Err(std::io::Error::other("ffmpeg failed during seek")), None))
+                }
+            }
             Some(Ok(read)) => {
                 buf.truncate(read);
                 Some((Ok(Bytes::from(buf)), Some(body)))
@@ -1855,7 +1985,6 @@ mod tests {
 
     #[test]
     fn a_seek_that_arrived_earlier_never_stops_the_plays_newer_one() {
-        use std::time::Duration;
         let runs = Arc::new(SeekRuns::default());
         let now = Instant::now();
         let newer = runs.start("play", "song", now + Duration::from_millis(5));
@@ -1871,5 +2000,50 @@ mod tests {
         assert!(!next.token.is_cancelled());
         let other = runs.start("another play", "song", now);
         assert!(!other.token.is_cancelled(), "plays never stop each other");
+    }
+
+    #[tokio::test]
+    async fn a_superseded_seek_immediately_drops_its_upstream_feed() {
+        use std::pin::Pin;
+        use std::sync::atomic::AtomicBool;
+        use std::task::{Context, Poll};
+
+        struct PendingStream(Arc<AtomicBool>);
+        impl futures::Stream for PendingStream {
+            type Item = std::io::Result<Bytes>;
+            fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                Poll::Pending
+            }
+        }
+        impl Drop for PendingStream {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let body: AudioStream = Box::pin(PendingStream(Arc::clone(&dropped)));
+        let (sink, _reader) = tokio::io::duplex(64);
+        let runs = Arc::new(SeekRuns::default());
+        let now = Instant::now();
+        let older = runs.start("play", "song", now);
+        let feed_failed = CancellationToken::new();
+        spawn_seek_feed(
+            Box::new(sink),
+            body,
+            feed_failed.clone(),
+            older.token.child_token(),
+        );
+
+        let _newer = runs.start("play", "song", now + Duration::from_millis(5));
+        let until = Instant::now() + Duration::from_secs(2);
+        while !dropped.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < until,
+                "superseded seek leaked its upstream stream"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!feed_failed.is_cancelled());
     }
 }

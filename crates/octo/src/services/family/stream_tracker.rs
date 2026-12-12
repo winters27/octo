@@ -112,6 +112,9 @@ pub struct SongName {
 /// How long a looked-up name is kept for streams of the song that start later.
 const NAME_HOLD: Duration = Duration::from_secs(3 * 60);
 
+/// Maximum number of bump records retained in `Book::bumps`.
+const MAX_BUMPS: usize = 1_024;
+
 struct LiveEntry {
     user_key: String,
     device_key: String,
@@ -135,8 +138,8 @@ struct Book {
     live: IndexMap<u64, LiveEntry>,
     /// (person, device) to when it last sent playing audio.
     last_audio: HashMap<(String, String), Instant>,
-    /// (person, ended device) to the device that ended it.
-    bumps: HashMap<(String, String), Bump>,
+    /// (person, ended device) to the device that ended it, oldest first.
+    bumps: IndexMap<(String, String), Bump>,
     /// Song id to the name a lookup found (None while it looks, or when it found nothing) and
     /// when that lookup began.
     names: HashMap<String, (Option<SongName>, Instant)>,
@@ -167,6 +170,30 @@ impl Book {
                 .last_audio
                 .get(&(user_key.to_string(), device_key.to_string()))
                 .is_some_and(|at| now.saturating_duration_since(*at) < BUMP_HOLD)
+    }
+
+    /// Drops bump entries whose winning device is no longer active within [`BUMP_HOLD`], then caps
+    /// total retained bumps at [`MAX_BUMPS`].
+    fn prune_bumps(&mut self, now: Instant) {
+        let Book {
+            live,
+            last_audio,
+            bumps,
+            ..
+        } = self;
+        bumps.retain(|(user, _), bump| {
+            live.values().any(|entry| {
+                entry.user_key == *user
+                    && entry.device_key == bump.by_device
+                    && entry.view.purpose.is_playing()
+                    && !entry.cancel.is_cancelled()
+            }) || last_audio
+                .get(&(user.clone(), bump.by_device.clone()))
+                .is_some_and(|at| now.saturating_duration_since(*at) < BUMP_HOLD)
+        });
+        while bumps.len() > MAX_BUMPS {
+            bumps.shift_remove_index(0);
+        }
     }
 }
 
@@ -223,7 +250,7 @@ impl StreamTracker {
         if book.device_active(&key.0, &bump.by_device, Instant::now()) {
             return Some(bump.by_name);
         }
-        book.bumps.remove(&key);
+        book.bumps.shift_remove(&key);
         None
     }
 
@@ -310,7 +337,7 @@ fn register(book: &Mutex<Book>, start: StreamStart, cancel: CancellationToken) -
     let user = user_key(&start.user);
     let device = device_key(start.device_id.as_deref());
     if start.purpose.is_playing() {
-        book.bumps.remove(&(user.clone(), device.clone()));
+        book.bumps.shift_remove(&(user.clone(), device.clone()));
         let limit = start.devices_at_once as usize;
         let already_playing = book
             .playing_entries(&user)
@@ -334,8 +361,10 @@ fn register(book: &Mutex<Book>, start: StreamStart, cancel: CancellationToken) -
                         entry.cancel.cancel();
                     }
                 }
+                let bump_key = (user.clone(), oldest);
+                book.bumps.shift_remove(&bump_key);
                 book.bumps.insert(
-                    (user.clone(), oldest),
+                    bump_key,
                     Bump {
                         by_device: device.clone(),
                         by_name: start.device_name.clone(),
@@ -344,6 +373,7 @@ fn register(book: &Mutex<Book>, start: StreamStart, cancel: CancellationToken) -
             }
         }
         book.last_audio.insert((user.clone(), device.clone()), now);
+        book.prune_bumps(now);
     }
     book.next += 1;
     let id = book.next;
@@ -537,6 +567,7 @@ impl Drop for TrackedStream {
         let now = Instant::now();
         book.last_audio
             .retain(|_, at| now.saturating_duration_since(*at) < BUMP_HOLD * 4);
+        book.prune_bumps(now);
         book.forget_old_names(now);
         // A bucket that has filled back up is the same as none, so it is forgotten.
         let Book { live, pacers, .. } = &mut *book;
@@ -895,5 +926,48 @@ mod tests {
         // The playing song keeps its claim; the other may be looked up again.
         assert!(!tracker.start_naming("s1"));
         assert!(tracker.start_naming("gone"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_bumps_are_pruned_on_drop_and_burst_bumps_stay_capped() {
+        let tracker = StreamTracker::new();
+        let mut dev_a = tracker.track(
+            start("alex", Some("dev-a"), StreamPurpose::Play, 1),
+            endless(1, 10),
+        );
+        next(&mut dev_a).await.expect("plays").expect("ok");
+        let mut dev_b = tracker.track(
+            start("alex", Some("dev-b"), StreamPurpose::Play, 1),
+            endless(1, 10),
+        );
+        next(&mut dev_b).await.expect("plays").expect("ok");
+        drop(dev_a);
+        assert_eq!(tracker.book.lock().bumps.len(), 1);
+
+        // Drop dev_b and advance past BUMP_HOLD; dropping another unrelated stream prunes bumps.
+        drop(dev_b);
+        tokio::time::advance(BUMP_HOLD + Duration::from_secs(1)).await;
+        let mut other = tracker.track(start("sam", Some("tv"), StreamPurpose::Play, 0), finite(1, 10));
+        next(&mut other).await.expect("plays").expect("ok");
+        drop(other);
+        assert!(tracker.book.lock().bumps.is_empty());
+
+        // Burst of > MAX_BUMPS bumps stays capped at MAX_BUMPS, keeping the newest bumps.
+        let mut prev = tracker.track(start("alex", Some("d-0"), StreamPurpose::Play, 1), endless(1, 10));
+        next(&mut prev).await.expect("plays").expect("ok");
+        for i in 1..=(MAX_BUMPS + 50) {
+            let mut next_dev = tracker.track(
+                start("alex", Some(&format!("d-{i}")), StreamPurpose::Play, 1),
+                endless(1, 10),
+            );
+            next(&mut next_dev).await.expect("plays").expect("ok");
+            drop(prev);
+            prev = next_dev;
+        }
+        drop(prev);
+        let bumps = &tracker.book.lock().bumps;
+        assert_eq!(bumps.len(), MAX_BUMPS);
+        assert!(!bumps.contains_key(&("alex".into(), "d-0".into())));
+        assert!(bumps.contains_key(&("alex".into(), format!("d-{}", MAX_BUMPS + 49))));
     }
 }

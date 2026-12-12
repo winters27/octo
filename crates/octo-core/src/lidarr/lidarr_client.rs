@@ -50,6 +50,66 @@ impl LidarrError {
     pub fn operation_canceled() -> Self {
         LidarrError::Canceled("The operation was canceled.".to_string())
     }
+
+    /// The dashboard's kind of this failure. The message stays as it is, for the log.
+    pub fn kind(&self) -> LidarrErrorKind {
+        match self {
+            LidarrError::InvalidOperation(text) if text == NOT_SET_UP => LidarrErrorKind::Missing,
+            LidarrError::InvalidOperation(text) if text.starts_with(BAD_URI) => LidarrErrorKind::BadAddress,
+            LidarrError::Http(text) | LidarrError::MaybeSent(text) => match status_of(text) {
+                Some(401 | 403) => LidarrErrorKind::KeyRefused,
+                Some(500..=599) => LidarrErrorKind::ServerError,
+                Some(_) => LidarrErrorKind::NotLidarr,
+                None => LidarrErrorKind::Unreachable,
+            },
+            LidarrError::Canceled(_) => LidarrErrorKind::TimedOut,
+            _ => LidarrErrorKind::NotLidarr,
+        }
+    }
+}
+
+/// What a failed Lidarr call means to the person testing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LidarrErrorKind {
+    KeyRefused,
+    BadAddress,
+    Unreachable,
+    TimedOut,
+    NotLidarr,
+    ServerError,
+    Missing,
+}
+
+impl LidarrErrorKind {
+    /// The kind's name in the dashboard's answer.
+    pub fn name(self) -> &'static str {
+        match self {
+            LidarrErrorKind::KeyRefused => "keyRefused",
+            LidarrErrorKind::BadAddress => "badAddress",
+            LidarrErrorKind::Unreachable => "unreachable",
+            LidarrErrorKind::TimedOut => "timedOut",
+            LidarrErrorKind::NotLidarr => "notLidarr",
+            LidarrErrorKind::ServerError => "serverError",
+            LidarrErrorKind::Missing => "missing",
+        }
+    }
+}
+
+/// The client's words when no address or key is saved or typed.
+pub const NOT_SET_UP: &str = "Lidarr URL and API key are required.";
+/// The start of the client's words for an address that is not a URL.
+pub const BAD_URI: &str = "An invalid request URI was provided.";
+/// The start of the client's words for an error status.
+const STATUS_PREFIX: &str = "Lidarr returned HTTP ";
+
+/// The status in the client's error-status words, or None for a request that got no answer.
+fn status_of(text: &str) -> Option<u16> {
+    text.strip_prefix(STATUS_PREFIX)?
+        .split(':')
+        .next()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

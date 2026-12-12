@@ -609,3 +609,131 @@ fn an_app_that_runs_on_one_platform_names_it() {
     // substreamer runs on both, so its own name says nothing.
     assert_eq!(platform_of("okhttp/4.12.0", "substreamer8"), UNKNOWN_PLATFORM);
 }
+
+#[test]
+fn prune_drops_aged_out_artist_genres_and_names_while_keeping_live_and_pending() {
+    let f = Fixture::new();
+    f.set(ListeningSettings {
+        keep_days: 7,
+        ..Default::default()
+    });
+    let mut old_play = play("old", start() - TimeDelta::days(6), 100);
+    old_play.artist = "Aged Artist".into();
+    f.log.record("AgedUser", old_play);
+
+    let mut live_play = play("live", start(), 100);
+    live_play.artist = "Live Artist".into();
+    f.log.record("LiveUser", live_play);
+
+    let mut neg_play = play("neg", start(), 100);
+    neg_play.artist = "No Genre Artist".into();
+    f.log.record("LiveUser", neg_play);
+
+    // Pending user with a draft artist who has no committed plays yet.
+    let mut pending_draft = draft("p1");
+    pending_draft.play.artist = "Pending Artist".into();
+    f.log.now_playing("PendingUser", "p1", start());
+    f.log
+        .completed("PendingUser", pending_draft, Some(180), None, start());
+    f.log
+        .inner
+        .lock()
+        .meta
+        .names
+        .insert("pendinguser".into(), "PendingUser".into());
+
+    f.log.remember_artist_genre("Aged Artist", Some("Rock"));
+    f.log.remember_artist_genre("Live Artist", Some("Electronic"));
+    f.log.remember_artist_genre("No Genre Artist", None);
+    f.log.remember_artist_genre("Pending Artist", Some("Jazz"));
+
+    f.advance(TimeDelta::days(2));
+    assert_eq!(f.log.prune(), 1);
+
+    // Aged artist and user are removed; live artist, negative "" cache, and pending artist/user stay.
+    let reopened = f.reopened();
+    assert_eq!(reopened.artist_genre("Aged Artist"), None);
+    assert_eq!(
+        reopened.artist_genre("Live Artist"),
+        Some(Some("Electronic".into()))
+    );
+    assert_eq!(reopened.artist_genre("No Genre Artist"), Some(None));
+    assert_eq!(reopened.artist_genre("Pending Artist"), Some(Some("Jazz".into())));
+    assert_eq!(reopened.name_of("ageduser"), "ageduser");
+    assert_eq!(reopened.name_of("liveuser"), "LiveUser");
+    assert_eq!(reopened.name_of("pendinguser"), "PendingUser");
+}
+
+#[test]
+fn clear_all_empties_genre_maps_while_keeping_empty_user_shells() {
+    let f = Fixture::new();
+    f.log.record("Winters", play("a", start(), 100));
+    f.log.remember_artist_genre("Drake", Some("Rap"));
+    f.log.remember_album_genre("al-1", Some("Rap"));
+    assert_eq!(f.log.clear(None), 1);
+
+    {
+        let inner = f.log.inner.lock();
+        assert!(inner.meta.artist_genres.is_empty());
+        assert!(inner.meta.album_genres.is_empty());
+        assert!(inner.meta.names.is_empty());
+        // Empty Vec shell remains so an async Op::Remove never races with ensure_loaded.
+        assert_eq!(inner.users.get("winters").map(Vec::len), Some(0));
+    }
+
+    let reopened = f.reopened();
+    assert_eq!(reopened.artist_genre("Drake"), None);
+    assert_eq!(reopened.album_genre("al-1"), None);
+}
+
+#[test]
+fn genre_caches_stay_bounded_at_their_caps() {
+    let f = Fixture::new();
+    let mut live_play = play("live", start(), 100);
+    live_play.artist = "kept-live-artist".into();
+    f.log.record("Winters", live_play);
+
+    {
+        let mut inner = f.log.inner.lock();
+        inner
+            .meta
+            .artist_genres
+            .insert("kept-live-artist".into(), "Pop".into());
+        for i in 1..MAX_ARTIST_GENRES {
+            inner
+                .meta
+                .artist_genres
+                .insert(format!("old-artist-{i}"), "Rock".into());
+        }
+        for i in 0..MAX_ALBUM_GENRES {
+            inner
+                .meta
+                .album_genres
+                .insert(format!("old-album-{i}"), "Rock".into());
+        }
+    }
+
+    for i in 0..5 {
+        f.log
+            .remember_artist_genre(&format!("new-artist-{i}"), Some("Indie"));
+        f.log
+            .remember_album_genre(&format!("new-album-{i}"), Some("Indie"));
+    }
+
+    let inner = f.log.inner.lock();
+    assert_eq!(inner.meta.artist_genres.len(), MAX_ARTIST_GENRES);
+    assert_eq!(inner.meta.album_genres.len(), MAX_ALBUM_GENRES);
+    // Live artist at index 0 was preserved while oldest non-live artists were evicted.
+    assert_eq!(
+        inner
+            .meta
+            .artist_genres
+            .get("kept-live-artist")
+            .map(String::as_str),
+        Some("Pop")
+    );
+    assert!(!inner.meta.artist_genres.contains_key("old-artist-1"));
+    assert!(inner.meta.artist_genres.contains_key("new-artist-4"));
+    assert!(!inner.meta.album_genres.contains_key("old-album-0"));
+    assert!(inner.meta.album_genres.contains_key("new-album-4"));
+}

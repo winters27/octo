@@ -112,10 +112,12 @@ impl LyricsChoiceStore {
         let pins = self.pins.lock();
         // The newest by `set_utc`, the first of equals.
         let mut best: Option<&LyricsPin> = None;
-        for pin in pins
-            .values()
-            .filter(|pin| match_key(pin) == want && !other_remix(pin, title))
-        {
+        for pin in pins.values().filter(|pin| {
+            pin.artist.as_deref().is_some_and(|a| !a.trim().is_empty())
+                && pin.title.as_deref().is_some_and(|t| !t.trim().is_empty())
+                && match_key(pin) == want
+                && !other_remix(pin, title)
+        }) {
             if best.is_none_or(|best| pin.set_utc > best.set_utc) {
                 best = Some(pin);
             }
@@ -145,7 +147,12 @@ impl LyricsChoiceStore {
         let mut pins = self.pins.lock();
         let ids: Vec<String> = pins
             .values()
-            .filter(|pin| match_key(pin) == want && !other_remix(pin, title))
+            .filter(|pin| {
+                pin.artist.as_deref().is_some_and(|a| !a.trim().is_empty())
+                    && pin.title.as_deref().is_some_and(|t| !t.trim().is_empty())
+                    && match_key(pin) == want
+                    && !other_remix(pin, title)
+            })
             .map(|pin| pin.song_id.clone())
             .collect();
         if ids.is_empty() {
@@ -830,5 +837,41 @@ mod tests {
         assert!(ok_path.exists());
         assert!(ok_store.remove_async("s1").await);
         assert!(LyricsChoiceStore::new(Some(ok_path)).get("s1").is_none());
+    }
+
+    #[test]
+    fn song_id_only_personal_pin_never_matches_or_clears_by_name() {
+        let store = LyricsChoiceStore::new(None);
+        let now = at("2026-10-03T12:00:00Z");
+        store.set(LyricsPin::new(
+            "member-song-1",
+            "x:personal",
+            Some("lrclib".into()),
+            None,
+            Some("member lines".into()),
+            None,
+            None,
+            Some("alex".into()),
+            now,
+        ));
+        store.set(pin("owner-song-1", "x:owner", "Drake", "Too Good", now));
+
+        assert_eq!(
+            store.get("member-song-1").map(|p| p.choice).as_deref(),
+            Some("x:personal")
+        );
+        assert_eq!(
+            store
+                .find_by_name("Drake", "Too Good")
+                .map(|p| p.song_id)
+                .as_deref(),
+            Some("owner-song-1")
+        );
+        assert!(store.remove_by_name(Some("Drake"), Some("Too Good")));
+        assert!(store.get("owner-song-1").is_none());
+        assert!(
+            store.get("member-song-1").is_some(),
+            "song-id-only personal pin must stay untouched by global name clears"
+        );
     }
 }

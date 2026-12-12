@@ -32,6 +32,49 @@ pub enum ExplicitFilter {
     CleanOnly,
 }
 
+/// What the server does with songs it does not own: show and save them (today), stream them
+/// without ever keeping them, or leave them out entirely. Declared in this order on purpose:
+/// the settings binder reads a number as the n-th name, so `1` is Off and `2` is Stream only,
+/// the same numbers `octoOutsideMusic` reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize, Serialize)]
+pub enum OutsideMusic {
+    #[default]
+    StreamAndSave,
+    Off,
+    StreamOnly,
+}
+
+impl OutsideMusic {
+    pub fn shows_outside(self) -> bool {
+        self != Self::Off
+    }
+
+    pub fn saves_outside(self) -> bool {
+        self == Self::StreamAndSave
+    }
+
+    /// The single version `octoOutsideMusic` lists.
+    pub fn extension_version(self) -> i32 {
+        match self {
+            Self::Off => 1,
+            Self::StreamOnly => 2,
+            Self::StreamAndSave => 3,
+        }
+    }
+
+    /// The mode a settings value names, matched as the settings binder matches enum values
+    /// (`config::bind::variant_matches`), so the dashboard refuses exactly what a restart
+    /// could not read.
+    pub fn from_setting(text: &str) -> Option<Self> {
+        let names = ["StreamAndSave", "Off", "StreamOnly"];
+        let index = names
+            .iter()
+            .position(|name| crate::config::bind::variant_matches(name, text))
+            .or_else(|| text.trim().parse::<usize>().ok().filter(|i| *i < names.len()))?;
+        Some([Self::StreamAndSave, Self::Off, Self::StreamOnly][index])
+    }
+}
+
 /// Storage mode for downloaded tracks
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize, Serialize)]
 pub enum StorageMode {
@@ -134,12 +177,24 @@ pub enum HeartDownloadSource {
     Soulseek,
     YouTube,
     Lidarr,
+    /// Mornye's own row. Declared last: a source given as a number binds in declaration order,
+    /// so 0 to 2 stay the three sources above. The heart list never stores it; its row is
+    /// `Spotiflac.HeartStep`.
+    Mornye,
 }
 
 impl HeartDownloadSource {
-    /// `Enum.GetValues<HeartDownloadSource>()`, in declaration order.
-    pub const ALL: [HeartDownloadSource; 3] = [
+    /// The sources the heart list stores, in declaration order.
+    pub const LEGACY: [HeartDownloadSource; 3] = [
         HeartDownloadSource::Soulseek,
+        HeartDownloadSource::YouTube,
+        HeartDownloadSource::Lidarr,
+    ];
+
+    /// Every source, in the order the settings page first lists them.
+    pub const ALL: [HeartDownloadSource; 4] = [
+        HeartDownloadSource::Soulseek,
+        HeartDownloadSource::Mornye,
         HeartDownloadSource::YouTube,
         HeartDownloadSource::Lidarr,
     ];
@@ -193,6 +248,10 @@ pub struct SubsonicSettings {
     /// Values: "All", "ExplicitOnly", "CleanOnly"
     /// Note: Only works with Deezer
     pub explicit_filter: ExplicitFilter,
+
+    /// Outside music (default: StreamAndSave). Environment variable: OUTSIDE_MUSIC
+    /// Values: "StreamAndSave", "StreamOnly", "Off" (spaces, case, `_` and `-` ignored).
+    pub outside_music: OutsideMusic,
 
     /// Legacy direct-download mode (default: Track), retained for playlist jobs.
     /// Environment variable: DOWNLOAD_MODE
@@ -495,6 +554,7 @@ impl Default for SubsonicSettings {
             auto_detect_download_path: true,
             library_path: String::new(),
             explicit_filter: ExplicitFilter::All,
+            outside_music: OutsideMusic::StreamAndSave,
             download_mode: DownloadMode::Track,
             storage_mode: StorageMode::Permanent,
             cache_duration_hours: 1,
@@ -541,6 +601,18 @@ impl SubsonicSettings {
         self.sync_catalog_max_songs.clamp(50, 5000)
     }
 
+    pub fn search_discovery_on(&self) -> bool {
+        self.enable_search_discovery && self.outside_music.shows_outside()
+    }
+
+    pub fn external_playlists_on(&self) -> bool {
+        self.enable_external_playlists && self.outside_music.shows_outside()
+    }
+
+    pub fn sync_catalog_on(&self) -> bool {
+        self.enable_sync_catalog && self.outside_music.shows_outside()
+    }
+
     /// How long a played track must play before DownloadOnPlay downloads it: None while
     /// DownloadOnPlay is off or downloads at once (DownloadOnPlayAfterSeconds 0 or below).
     pub fn download_on_play_wait(&self) -> Option<std::time::Duration> {
@@ -551,7 +623,7 @@ impl SubsonicSettings {
     /// Whether DownloadOnPlay downloads a track as soon as it starts, so a song coming up can be
     /// started early as the play it will be.
     pub fn download_on_play_at_start(&self) -> bool {
-        self.download_on_play && self.download_on_play_wait().is_none()
+        self.download_on_play && self.download_on_play_wait().is_none() && self.outside_music.saves_outside()
     }
 
     /// How long a search, getSong or the song lookup waits for exact lengths: none while
@@ -607,7 +679,10 @@ impl SubsonicSettings {
         // The first step per source is kept, in first-seen order.
         let mut configured: Vec<HeartDownloadStep> = Vec::new();
         for step in &self.heart_download_sources {
-            if configured.iter().any(|s| s.source == step.source) {
+            // Mornye's row is read by `AppSettings::mornye_heart_place`, never as a step here.
+            if step.source == HeartDownloadSource::Mornye
+                || configured.iter().any(|s| s.source == step.source)
+            {
                 continue;
             }
             configured.push(HeartDownloadStep {
@@ -618,7 +693,7 @@ impl SubsonicSettings {
             });
         }
         if !configured.is_empty() {
-            for source in HeartDownloadSource::ALL {
+            for source in HeartDownloadSource::LEGACY {
                 if configured.iter().all(|step| step.source != source) {
                     configured.push(HeartDownloadStep {
                         source,
@@ -872,6 +947,41 @@ mod tests {
     }
 
     #[test]
+    fn outside_music_versions_and_the_switches_it_turns_off() {
+        use OutsideMusic::{Off, StreamAndSave, StreamOnly};
+        assert_eq!(
+            [Off, StreamOnly, StreamAndSave].map(OutsideMusic::extension_version),
+            [1, 2, 3]
+        );
+        for mode in [Off, StreamOnly, StreamAndSave] {
+            let s = SubsonicSettings {
+                outside_music: mode,
+                ..Default::default()
+            };
+            let shown = mode != Off;
+            assert_eq!(
+                (
+                    s.search_discovery_on(),
+                    s.external_playlists_on(),
+                    s.sync_catalog_on()
+                ),
+                (shown, shown, shown),
+                "{mode:?}"
+            );
+            assert_eq!(mode.saves_outside(), mode == StreamAndSave, "{mode:?}");
+        }
+        let switched_off = SubsonicSettings {
+            enable_search_discovery: false,
+            enable_external_playlists: false,
+            enable_sync_catalog: false,
+            ..Default::default()
+        };
+        assert!(!switched_off.search_discovery_on());
+        assert!(!switched_off.external_playlists_on());
+        assert!(!switched_off.sync_catalog_on());
+    }
+
+    #[test]
     fn download_on_play_waits_only_while_on_and_set_above_zero() {
         use std::time::Duration;
         for (on, seconds, wait, at_start) in [
@@ -888,6 +998,22 @@ mod tests {
             };
             assert_eq!(s.download_on_play_wait(), wait, "{on} {seconds}");
             assert_eq!(s.download_on_play_at_start(), at_start, "{on} {seconds}");
+        }
+    }
+
+    #[test]
+    fn download_on_play_never_starts_at_once_while_this_server_does_not_save() {
+        for (mode, at_start) in [
+            (OutsideMusic::StreamAndSave, true),
+            (OutsideMusic::StreamOnly, false),
+            (OutsideMusic::Off, false),
+        ] {
+            let s = SubsonicSettings {
+                download_on_play: true,
+                outside_music: mode,
+                ..Default::default()
+            };
+            assert_eq!(s.download_on_play_at_start(), at_start, "{mode:?}");
         }
     }
 }

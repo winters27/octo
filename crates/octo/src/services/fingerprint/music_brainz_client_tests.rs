@@ -2485,3 +2485,88 @@ async fn a_warm_up_that_panics_does_not_stop_the_warm_ups() {
     assert_eq!(*catalog.asked.lock(), ["bug", "ok"]);
     assert!(calls(&server).await.is_empty());
 }
+
+/// `isrc_songs_on` asks on the lane it is given: a 503 is asked once on the background lane and four times
+/// on the heart lane with its retries, and `isrc_songs_for_heart` is the heart lane's.
+#[tokio::test]
+async fn isrc_songs_are_asked_on_the_lane_they_are_given() {
+    for (lane, sent) in [(Some(Lane::Background), 1), (Some(Lane::Heart), 4), (None, 4)] {
+        let server = MockServer::builder().start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        let client = quick(&server, Duration::from_secs(5));
+        let songs = match lane {
+            Some(lane) => client.isrc_songs_on("GBA077700130", lane).await,
+            None => client.isrc_songs_for_heart("GBA077700130").await,
+        };
+        assert_eq!(songs, MusicBrainzFact::Busy, "{lane:?}");
+        assert_eq!(calls(&server).await.len(), sent, "{lane:?}");
+    }
+}
+
+#[test]
+fn deezer_artist_id_from_url_extracts_standard_and_localized_links() {
+    assert_eq!(
+        deezer_artist_id_from_url("https://www.deezer.com/artist/42"),
+        Some("42".into())
+    );
+    assert_eq!(
+        deezer_artist_id_from_url("https://www.deezer.com/en/artist/42/"),
+        Some("42".into())
+    );
+    assert_eq!(
+        deezer_artist_id_from_url("https://deezer.com/fr/artist/9001?utm=1"),
+        Some("9001".into())
+    );
+    assert_eq!(deezer_artist_id_from_url("https://example.com/artist/42"), None);
+    assert_eq!(deezer_artist_id_from_url("https://www.deezer.com/album/42"), None);
+    assert_eq!(
+        deezer_artist_id_from_url("https://www.deezer.com/artist/abc"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn artist_catalog_links_reads_deezer_relation_and_release_groups_and_caches() {
+    let body = r#"{
+        "id": "11111111-2222-3333-4444-555555555555",
+        "relations": [
+            {"ended": true, "url": {"resource": "https://www.deezer.com/artist/999"}},
+            {"ended": false, "url": {"resource": "https://mija.bandcamp.com"}},
+            {"ended": false, "url": {"resource": "https://www.deezer.com/en/artist/777"}}
+        ],
+        "release-groups": [
+            {"title": "Desert Trash"},
+            {"title": "Just Enough"}
+        ]
+    }"#;
+    let (client, server) = client(ResponseTemplate::new(200).set_body_string(body)).await;
+
+    assert_eq!(client.artist_catalog_links("not-an-mbid").await, None);
+    assert!(calls(&server).await.is_empty());
+
+    let first = client
+        .artist_catalog_links("11111111-2222-3333-4444-555555555555")
+        .await
+        .expect("links");
+    let second = client
+        .artist_catalog_links("11111111-2222-3333-4444-555555555555")
+        .await
+        .expect("cached links");
+
+    assert_eq!(
+        first,
+        ArtistCatalogLinks {
+            deezer_artist_id: Some("777".into()),
+            release_titles: vec!["Desert Trash".into(), "Just Enough".into()],
+        }
+    );
+    assert_eq!(first, second);
+    let sent = calls(&server).await;
+    assert_eq!(sent.len(), 1);
+    assert!(
+        sent[0].contains("artist/11111111-2222-3333-4444-555555555555?inc=url-rels+release-groups&fmt=json")
+    );
+}

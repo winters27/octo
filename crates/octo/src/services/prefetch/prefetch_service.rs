@@ -199,6 +199,14 @@ pub struct PrefetchStatus {
     pub errors: Vec<String>,
     /// Why nothing new is fetched right now, in words, or None.
     pub paused: Option<String>,
+    /// How many downloads ahead may run now: `min(at_once, width - 1)`.
+    pub room: usize,
+    /// Downloads ahead at once, as set (clamped 1 to 3).
+    pub at_once: usize,
+    /// The transfers Octo may run at once now (1 when nothing says).
+    pub width: usize,
+    /// Soulseek's downloads at once, as set (clamped).
+    pub parallel_downloads: usize,
 }
 
 /// Getting upcoming songs ahead.
@@ -424,7 +432,7 @@ impl PrefetchService {
             Some(caller) => caller.managed,
             None => self.parts.write_gate.is_member(Some(user)),
         };
-        !managed || self.parts.write_gate.play_target(Some(user)).is_some()
+        !managed || self.parts.write_gate.decide(Some(user)).target().is_some()
     }
 
     /// Radio offered these songs: with Scope RadioOnly, only such songs are fetched ahead.
@@ -500,13 +508,20 @@ impl PrefetchService {
             settings.scope,
             |song| radio.is_radio(song),
         );
+        let outside_shown = self
+            .parts
+            .settings
+            .current()
+            .subsonic
+            .outside_music
+            .shows_outside();
         let mut wanted: Vec<(String, String, String)> = Vec::new();
         for song in upcoming {
             let (outside, provider, external_id) = self.parts.library.parse_song_id(&song);
             let (Some(provider), Some(external_id)) = (provider, external_id) else {
                 continue;
             };
-            if !outside {
+            if !outside || !outside_shown {
                 continue;
             }
             if self.wanted(&provider, &external_id).await {
@@ -702,6 +717,12 @@ impl PrefetchService {
         let (ready, used_bytes) = self.parts.store.sizes();
         let folder = self.folder();
         let paused = self.paused(&settings).await;
+        let parallel = self
+            .parts
+            .settings
+            .current()
+            .soulseek
+            .effective_parallel_downloads();
         let (running, next, errors) = {
             let state = self.state.lock();
             (
@@ -721,6 +742,10 @@ impl PrefetchService {
             next,
             errors,
             paused,
+            room: self.room(&settings),
+            at_once: settings.effective_at_once(),
+            width: self.width(),
+            parallel_downloads: parallel.max(1) as usize,
         }
     }
 
@@ -747,12 +772,15 @@ impl PrefetchService {
     /// How many downloads ahead may run now: never more than one fewer than the transfers Octo
     /// may run at once, so one is always free for a heart.
     fn room(&self, settings: &PrefetchSettings) -> usize {
-        let width = self
-            .parts
+        settings.effective_at_once().min(self.width() - 1)
+    }
+
+    /// The transfers Octo may run at once now, at least 1.
+    fn width(&self) -> usize {
+        self.parts
             .concurrency
             .as_ref()
-            .map_or(1, |c| c.current().max(1) as usize);
-        settings.effective_at_once().min(width - 1)
+            .map_or(1, |c| c.current().max(1) as usize)
     }
 
     /// Whether work is currently parked waiting for the music folder.

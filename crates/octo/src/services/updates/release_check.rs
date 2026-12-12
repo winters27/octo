@@ -1,6 +1,7 @@
 //! The GitHub release check behind `update/release.json`.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -70,6 +71,8 @@ pub struct ReleaseCheckView {
     pub standing: String,
     pub checked_utc: Option<DateTime<Utc>>,
     pub error: Option<String>,
+    /// Someone pressed Check for updates and GitHub answered (or failed) this run.
+    pub asked_by_hand: bool,
 }
 
 /// Asks GitHub whether a newer Octo release is out: every 6 hours, and when someone presses
@@ -87,6 +90,9 @@ pub struct ReleaseCheck {
     /// One check at a time.
     gate: tokio::sync::Mutex<()>,
     state: Mutex<ReleaseCheckState>,
+    /// A manual check asked GitHub this run, so its answer counts even with checks off. Kept in
+    /// memory only.
+    asked_by_hand: AtomicBool,
 }
 
 static REPO_PATTERN: LazyLock<Regex> =
@@ -152,6 +158,7 @@ impl ReleaseCheck {
             running: running.to_string(),
             gate: tokio::sync::Mutex::new(()),
             state: Mutex::new(state),
+            asked_by_hand: AtomicBool::new(false),
         }
     }
 
@@ -163,6 +170,7 @@ impl ReleaseCheck {
     pub fn view(&self) -> ReleaseCheckView {
         let settings = self.settings.current().updates.clone();
         let state = self.state.lock().clone();
+        let asked_by_hand = self.asked_by_hand.load(Ordering::SeqCst);
         let repo = Self::repo(&settings);
         // An answer about another repo says nothing about this one.
         let releases = if state.repo.as_deref().is_some_and(|r| eq_ignore_case(r, &repo)) {
@@ -202,33 +210,37 @@ impl ReleaseCheck {
             repo,
             running: self.running.clone(),
             latest,
-            update_available: !newer.is_empty(),
+            update_available: !newer.is_empty() && (settings.check || asked_by_hand),
             newer,
             standing: standing.to_string(),
             checked_utc: state.checked_utc,
             error: state.error,
+            asked_by_hand,
         }
     }
 
-    /// Asks GitHub now, unless checks are off or a manual check ran a moment ago. Dropping the
+    /// Asks GitHub now, unless a manual check ran a moment ago. The worker's own check (`manual`
+    /// false) asks nothing while checks are off; a person's press asks anyway. Dropping the
     /// future cancels the check, which then saves nothing.
     pub async fn check(&self, manual: bool) -> ReleaseCheckView {
         let settings = self.settings.current().updates.clone();
-        if !settings.check {
+        if !settings.check && !manual {
             return self.view();
         }
         let _gate = self.gate.lock().await;
         let mut state = self.state.lock().clone();
         let now = self.clock.now();
+        let repo = Self::repo(&settings);
         if manual
+            && state.repo.as_deref().is_some_and(|r| eq_ignore_case(r, &repo))
             && state
                 .attempted_utc
                 .is_some_and(|last| now - last < Self::MANUAL_SPACING)
         {
+            self.asked_by_hand.store(true, Ordering::SeqCst);
             return self.view();
         }
 
-        let repo = Self::repo(&settings);
         if !state.repo.as_deref().is_some_and(|r| eq_ignore_case(r, &repo)) {
             state = ReleaseCheckState {
                 repo: Some(repo.clone()),
@@ -247,6 +259,9 @@ impl ReleaseCheck {
 
         *self.state.lock() = state.clone();
         self.save(&state);
+        if manual {
+            self.asked_by_hand.store(true, Ordering::SeqCst);
+        }
         self.view()
     }
 

@@ -316,6 +316,80 @@ fn an_edited_file_is_read_again() {
 }
 
 #[test]
+fn an_in_place_tag_edit_with_same_size_and_mtime_is_read_again() {
+    let root = TempDir::new().expect("a folder");
+    let path = mp3(
+        &root.path().join("A/01.mp3"),
+        &Tags {
+            album: "Album AA",
+            artist: "X",
+            ..Tags::default()
+        },
+    );
+    assert_eq!(
+        read_layout_tags(&path).and_then(|t| t.album).as_deref(),
+        Some("Album AA")
+    );
+    let before = std::fs::metadata(&path).expect("metadata before edit");
+    let before_size = before.len();
+    let before_mtime = before.modified().expect("mtime before edit");
+
+    let mut file = TagFile::open(&path).expect("open");
+    file.set_album(Some("Album BB"));
+    file.save_fixture().expect("saved");
+
+    // Simulate a coarse filesystem clock (such as ext4/tmpfs jiffies) leaving mtime unchanged.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("reopen to reset mtime")
+        .set_modified(before_mtime)
+        .expect("reset mtime");
+    let after = std::fs::metadata(&path).expect("metadata after edit");
+    assert_eq!(
+        after.len(),
+        before_size,
+        "same-length tag rewrite keeps file size"
+    );
+    assert_eq!(after.modified().expect("mtime after"), before_mtime);
+
+    assert_eq!(
+        read_layout_tags(&path).and_then(|t| t.album).as_deref(),
+        Some("Album BB")
+    );
+
+    // A provisional entry cached while fresh is re-read once when the file ages past FRESH_WINDOW,
+    // and then served from steady-state cache with zero additional tag reads.
+    let aged = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("reopen to age")
+        .set_modified(aged)
+        .expect("age mtime");
+    let reads = || TAG_READS_HERE.with(|reads| reads.get());
+    let before_aged = reads();
+    assert_eq!(
+        read_layout_tags(&path).and_then(|t| t.album).as_deref(),
+        Some("Album BB")
+    );
+    assert_eq!(
+        reads() - before_aged,
+        1,
+        "provisional entry re-verified once aged"
+    );
+    assert_eq!(
+        read_layout_tags(&path).and_then(|t| t.album).as_deref(),
+        Some("Album BB")
+    );
+    assert_eq!(
+        reads() - before_aged,
+        1,
+        "steady-state aged entry hits cache with zero extra reads"
+    );
+}
+
+#[test]
 fn featured_artists_keep_one_album_artist() {
     let tags = |artist: &str| LayoutTags {
         album: Some("DAMN.".into()),

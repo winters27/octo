@@ -37,7 +37,7 @@ async fn the_key_moves_when_an_upgrade_job_does() {
     assert_eq!(host.key().await, before, "nothing moved");
     state
         .upgrade_queue
-        .add(vec![UpgradeAsk::new("song-1")], "ana", "page");
+        .add(vec![UpgradeAsk::new("song-1")], "ana", "page", None);
     assert_ne!(host.key().await, before, "a new job moves the key");
 }
 

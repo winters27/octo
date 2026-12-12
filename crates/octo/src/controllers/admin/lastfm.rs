@@ -6,11 +6,11 @@ use axum::body::Bytes;
 use axum::extract::{RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use octo_core::common::dotnet::is_blank;
+use octo_core::common::dotnet::{eq_ignore_case, is_blank};
 use octo_core::last_fm::last_fm_radio_recommendation_service::carried_note;
 use octo_core::last_fm::last_fm_radio_refresh_policy::FAILURE_RETRY_DELAY;
 use octo_core::last_fm::last_fm_scrobble_service::LastFmScrobbleException;
-use octo_core::settings::SettingsWriteError;
+use octo_core::settings::{ListenBrainzSettings, SettingsWriteError};
 use serde::Deserialize;
 use serde_json::json;
 use tracing::warn;
@@ -114,9 +114,13 @@ pub async fn get_last_fm_radio(
         })
         .unwrap_or_default();
 
+    // The same test the radio's Last.fm source makes before it asks.
+    let key_usable = state.last_fm.key_usable_for("track.getsimilar");
+    let notes = radio_notes(key_usable, &state.settings.current().listen_brainz);
     ok(&json!({
         "enabled": settings.enable_radio,
         "hasApiKey": !is_blank(&settings.api_key),
+        "keyUsable": key_usable,
         "personalizedEnabled": settings.enable_personalized_stations,
         "discoveryEnabled": settings.enable_discovery_stations,
         "playlistsEnabled": settings.expose_radio_as_playlists,
@@ -128,22 +132,48 @@ pub async fn get_last_fm_radio(
         "users": summaries,
         "learning": learning,
         "stations": stations,
+        "notes": notes,
     }))
+}
+
+/// The Radio page's note under tag stations, while no Last.fm key works and no ListenBrainz
+/// token is set.
+pub const RADIO_TAG_NOTE: &str =
+    "Without a Last.fm key, a tag station plays the listener's own songs with that tag.";
+/// The note under genre and artist stations, at the same times.
+pub const RADIO_ARTIST_GENRE_NOTE: &str = "Without a Last.fm key or a ListenBrainz token, genre stations don't appear and artist stations draw on YouTube Music only.";
+/// The note under Discovery Radio, at the same times.
+pub const RADIO_DISCOVERY_NOTE: &str = "Without a Last.fm key, Discovery Radio doesn't appear.";
+
+/// What radio does without Last.fm, said only while no key works and no ListenBrainz token (the
+/// default or a listener's) is set; each is null otherwise.
+fn radio_notes(key_usable: bool, listen_brainz: &ListenBrainzSettings) -> serde_json::Value {
+    let has_token =
+        !is_blank(&listen_brainz.token) || listen_brainz.user_tokens.values().any(|token| !is_blank(token));
+    if key_usable || has_token {
+        return json!({ "tag": null, "artistGenre": null, "discovery": null });
+    }
+    json!({
+        "tag": RADIO_TAG_NOTE,
+        "artistGenre": RADIO_ARTIST_GENRE_NOTE,
+        "discovery": RADIO_DISCOVERY_NOTE,
+    })
 }
 
 /// Checks the ListenBrainz token that applies to a listener (or the default) against
 /// ListenBrainz, so a mistyped token shows up before a play is lost.
 async fn validate_listen_brainz(state: &AppState, user: Option<&str>, token: Option<&str>) -> Response {
     // The page only ever holds the placeholder for a saved token; checking it means the saved one.
-    let candidate = match token {
-        Some(token) if !is_blank(token) && token != SECRET_PLACEHOLDER => token.to_string(),
-        _ => {
+    let typed = token.filter(|t| !is_blank(t) && *t != SECRET_PLACEHOLDER);
+    let candidate = match typed {
+        Some(token) => token.to_string(),
+        None => {
             let user = user.unwrap_or("");
             state
                 .settings
                 .current()
                 .listen_brainz
-                .token_for_listener(user, state.family_credentials.is_member(user))
+                .saved_token_for_listener(user, state.family_credentials.is_member(user))
                 .unwrap_or_default()
         }
     };
@@ -155,11 +185,53 @@ async fn validate_listen_brainz(state: &AppState, user: Option<&str>, token: Opt
         }));
     }
     let check = state.listen_brainz.validate_token(&candidate).await;
+    if check.valid && typed.is_none() {
+        if let Some(user) = user.filter(|u| !is_blank(u)) {
+            state.listen_brainz.clear_trouble(user);
+        } else {
+            // Validating the saved default token clears troubles for listeners using the default.
+            let settings = state.settings.current();
+            for (listener, _) in state.listen_brainz.all_troubles() {
+                if !settings
+                    .listen_brainz
+                    .user_tokens
+                    .keys()
+                    .any(|known| eq_ignore_case(known, &listener))
+                {
+                    state.listen_brainz.clear_trouble(&listener);
+                }
+            }
+        }
+    }
     ok(&json!({
         "configured": true,
         "valid": check.valid,
         "userName": check.user_name,
         "detail": check.detail,
+    }))
+}
+
+/// `GET /api/admin/listenbrainz/status`: recent runtime ListenBrainz submission failures per
+/// listener, so the ListenBrainz pane can surface 401/429 or outage trouble instead of dropping
+/// failures silently to logs.
+pub async fn get_listen_brainz_status(State(state): State<AppState>) -> Response {
+    let settings = state.settings.current();
+    let troubles = state.listen_brainz.all_troubles();
+    // Surface the newest default-token trouble across listeners without an explicit per-user token.
+    let default_trouble = troubles
+        .iter()
+        .filter(|(user, _)| {
+            !settings
+                .listen_brainz
+                .user_tokens
+                .keys()
+                .any(|known| eq_ignore_case(known, user))
+        })
+        .max_by_key(|(_, trouble)| trouble.at_utc.as_str())
+        .map(|(_, trouble)| trouble.clone());
+    ok(&json!({
+        "troubles": troubles,
+        "defaultTrouble": default_trouble,
     }))
 }
 

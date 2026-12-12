@@ -1,5 +1,5 @@
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::http::StatusCode;
 use octo_core::settings::SettingsStore;
@@ -94,6 +94,21 @@ pub struct NavidromeSongPathResolver {
     // The Subsonic and library settings, read at the point of use.
     settings: Arc<SettingsStore>,
     music_folder: MusicFolder,
+    scope: OnceLock<Arc<crate::services::family::ScopeResolver>>,
+}
+
+/// The library's folders as both modes see them: the music folder and, while personal libraries
+/// exist, the Family members folder. Consumers hold this, never the resolver itself.
+pub trait LibraryRoots: Send + Sync {
+    /// The allowed library root (`music_root` or external `members_root`) that strictly contains
+    /// `path`.
+    fn root_for(&self, path: &str) -> Option<String>;
+}
+
+impl LibraryRoots for NavidromeSongPathResolver {
+    fn root_for(&self, path: &str) -> Option<String> {
+        NavidromeSongPathResolver::root_for(self, path)
+    }
 }
 
 impl NavidromeSongPathResolver {
@@ -110,6 +125,7 @@ impl NavidromeSongPathResolver {
             http,
             settings,
             music_folder,
+            scope: OnceLock::new(),
         }
     }
 
@@ -117,6 +133,80 @@ impl NavidromeSongPathResolver {
     pub fn with_music_folder(mut self, music_folder: MusicFolder) -> Self {
         self.music_folder = music_folder;
         self
+    }
+
+    /// Connects the Family scope resolver so external member folders (`Family:MembersPath`)
+    /// stay allowed whenever personal libraries exist (even after Family is turned off).
+    pub fn set_scope(&self, scope: Arc<crate::services::family::ScopeResolver>) {
+        let _ = self.scope.set(scope);
+    }
+
+    /// Whether Family personal libraries exist on this server.
+    pub fn keeps_shared(&self) -> bool {
+        self.scope
+            .get()
+            .map_or_else(|| self.settings.current().family.enabled, |s| s.keeps_shared())
+    }
+
+    /// The resolved Family members folder when personal libraries exist.
+    pub fn members_root(&self) -> Option<String> {
+        if !self.keeps_shared() {
+            return None;
+        }
+        let music = self.music_root();
+        let members = crate::services::family::members_place::resolve_in(&self.settings.current(), &music);
+        (!members.trim().is_empty()).then_some(members)
+    }
+
+    /// Every distinct root allowed to hold songs: the music root, plus the Family members root
+    /// when personal libraries exist and live outside the music root.
+    pub fn allowed_roots(&self) -> Vec<String> {
+        let music = self.music_root();
+        let mut roots = vec![music.clone()];
+        if let Some(members) = self.members_root()
+            && !is_inside(&get_full_path(&members), &music)
+            && get_full_path(&members) != get_full_path(&music)
+        {
+            roots.push(members);
+        }
+        roots
+    }
+
+    /// The allowed root (`music_root` or external `members_root`) that strictly contains `path`.
+    pub fn root_for(&self, path: &str) -> Option<String> {
+        let full = get_full_path(path);
+        let music = self.music_root();
+        if is_inside(&full, &music) {
+            return Some(music);
+        }
+        if let Some(members) = self.members_root()
+            && is_inside(&full, &members)
+        {
+            return Some(members);
+        }
+        None
+    }
+
+    /// Whether `path` lies strictly inside an allowed library root.
+    pub fn is_allowed(&self, path: &str) -> bool {
+        self.root_for(path).is_some()
+    }
+
+    /// Whether `path` sits inside FamilyPool's internal `.pool/` or `.kept/` storage folders.
+    /// Songs must never resolve directly to internal pool or kept-aside paths, and pool-internal
+    /// trash manifests must never appear as user songs in Recently removed.
+    pub fn is_pool_internal(&self, path: &str) -> bool {
+        let full = get_full_path(path);
+        let music = self.music_root();
+        let members = crate::services::family::members_place::resolve_in(&self.settings.current(), &music);
+        if members.trim().is_empty() {
+            return false;
+        }
+        let members_full = get_full_path(&members);
+        let trimmed = members_full.trim_end_matches('/');
+        let pool_dir = format!("{trimmed}/{}", crate::services::family::pool::POOL_FOLDER);
+        let kept_dir = format!("{trimmed}/{}", crate::services::family::pool::KEPT_FOLDER);
+        full == pool_dir || is_inside(&full, &pool_dir) || full == kept_dir || is_inside(&full, &kept_dir)
     }
 
     fn base_url(&self) -> Option<String> {
@@ -517,7 +607,7 @@ impl NavidromeSongPathResolver {
         }
 
         let full = get_full_path(&mapping.local_path);
-        if !is_inside(&full, root) {
+        if (!is_inside(&full, root) && !self.is_allowed(&full)) || self.is_pool_internal(&full) {
             return None;
         }
         let metadata = std::fs::metadata(&full).ok().filter(|m| m.is_file())?;
@@ -606,7 +696,7 @@ impl NavidromeSongPathResolver {
         for attempt in Self::candidate_paths(candidate, root) {
             let full = get_full_path(&attempt);
 
-            if !is_inside(&full, root) {
+            if (!is_inside(&full, root) && !self.is_allowed(&full)) || self.is_pool_internal(&full) {
                 continue;
             }
 

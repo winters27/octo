@@ -214,11 +214,20 @@ pub trait PreviewSource: Send + Sync {
     async fn open_heard(&self, _video_id: &str, _itag: Option<u32>) -> Result<WholePreview, Failure> {
         Err(Failure::Other)
     }
+
+    /// Whether this source accepts an already-opened whole stream (from the same shim) to avoid
+    /// opening a second HTTP stream for the same video.
+    fn accepts_seeded_stream(&self) -> bool {
+        false
+    }
 }
 
 /// The shim's stream from its first byte, which it fetches from YouTube at full speed.
 #[async_trait]
 impl PreviewSource for YouTubeResolver {
+    fn accepts_seeded_stream(&self) -> bool {
+        true
+    }
     async fn still_served(&self, video_id: &str) -> bool {
         matches!(self.facts_fresh(video_id).await, Lookup::Found(_))
     }
@@ -690,7 +699,17 @@ impl PreviewCopies {
         expected: Option<u64>,
         kept_until: Option<DateTime<Utc>>,
     ) -> Copying {
-        match self.begin_fill(video_id, expected, kept_until, None) {
+        self.begin_with_opened(video_id, expected, kept_until, None)
+    }
+
+    fn begin_with_opened(
+        self: &Arc<Self>,
+        video_id: &str,
+        expected: Option<u64>,
+        kept_until: Option<DateTime<Utc>>,
+        opened: Option<WholePreview>,
+    ) -> Copying {
+        match self.begin_fill_with(video_id, expected, kept_until, None, opened) {
             Begun::Ready => Copying::Ready,
             Begun::Filling { .. } => Copying::Started,
             Begun::Busy => Copying::Busy,
@@ -708,6 +727,17 @@ impl PreviewCopies {
         expected: Option<u64>,
         kept_until: Option<DateTime<Utc>>,
         itag: Option<u32>,
+    ) -> Begun {
+        self.begin_fill_with(video_id, expected, kept_until, itag, None)
+    }
+
+    fn begin_fill_with(
+        self: &Arc<Self>,
+        video_id: &str,
+        expected: Option<u64>,
+        kept_until: Option<DateTime<Utc>>,
+        itag: Option<u32>,
+        opened: Option<WholePreview>,
     ) -> Begun {
         if !is_video_id(video_id) {
             return Begun::Refused;
@@ -770,14 +800,21 @@ impl PreviewCopies {
         }
         let copies = Arc::clone(self);
         let id = video_id.to_string();
-        tokio::spawn(async move { copies.fill(id, expected, tx).await });
+        let seeded = opened.filter(|_| self.source.accepts_seeded_stream());
+        tokio::spawn(async move { copies.fill(id, expected, tx, seeded).await });
         Begun::Filling { progress: rx, itag }
     }
 
-    async fn fill(self: Arc<Self>, id: String, expected: Option<u64>, tx: watch::Sender<Progress>) {
+    async fn fill(
+        self: Arc<Self>,
+        id: String,
+        expected: Option<u64>,
+        tx: watch::Sender<Progress>,
+        seeded: Option<WholePreview>,
+    ) {
         let began = Instant::now();
         let part = self.part_path(&id);
-        let outcome = self.write_part(&id, expected, &part, &tx).await;
+        let outcome = self.write_part(&id, expected, &part, &tx, seeded).await;
         let outcome = match outcome {
             Ok(done) => gated_fs::unrooted_rename_async(&part, self.copy_path(&id))
                 .await
@@ -835,18 +872,22 @@ impl PreviewCopies {
         expected: Option<u64>,
         part: &Path,
         tx: &watch::Sender<Progress>,
+        seeded: Option<WholePreview>,
     ) -> Result<(u64, String, CopyLength), (FillEnd, String)> {
         let open_wait = self.open_wait();
-        let whole = match tokio::time::timeout(open_wait, self.source.open_whole(id)).await {
-            Err(_) => {
-                return Err((
-                    FillEnd::ShimBusy,
-                    format!("the shim opened nothing within {} s", open_wait.as_secs()),
-                ));
-            }
-            Ok(Err(Failure::Busy)) => return Err((FillEnd::ShimBusy, "the shim is busy".to_string())),
-            Ok(Err(_)) => return Err((FillEnd::Gone, "the shim had no stream".to_string())),
-            Ok(Ok(whole)) => whole,
+        let whole = match seeded {
+            Some(whole) => whole,
+            None => match tokio::time::timeout(open_wait, self.source.open_whole(id)).await {
+                Err(_) => {
+                    return Err((
+                        FillEnd::ShimBusy,
+                        format!("the shim opened nothing within {} s", open_wait.as_secs()),
+                    ));
+                }
+                Ok(Err(Failure::Busy)) => return Err((FillEnd::ShimBusy, "the shim is busy".to_string())),
+                Ok(Err(_)) => return Err((FillEnd::Gone, "the shim had no stream".to_string())),
+                Ok(Ok(whole)) => whole,
+            },
         };
         if let Some(expected) = expected
             && expected != whole.total
@@ -1015,6 +1056,30 @@ impl PreviewCopies {
         self.persist();
     }
 
+    /// Removes this video's index entry synchronously and offloads disk unlink + JSON flush to a
+    /// background blocking task so `rest/stream` startup never stalls on disk I/O.
+    pub fn drop_copy_background(self: &Arc<Self>, video_id: &str) {
+        let now = self.clock.now();
+        {
+            let mut state = self.state.lock();
+            if state.held(video_id) || state.index.get(video_id).is_none_or(|entry| entry.kept(now)) {
+                return;
+            }
+            state.index.remove(video_id);
+        }
+        let copies = Arc::clone(self);
+        let video = video_id.to_string();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                copies.remove_files(&video);
+                copies.persist();
+            });
+        } else {
+            copies.remove_files(&video);
+            copies.persist();
+        }
+    }
+
     /// Deletes a copy's file and its FLAC stand-in.
     fn remove_files(&self, video_id: &str) {
         if is_video_id(video_id) {
@@ -1123,10 +1188,14 @@ impl PreviewCopies {
     }
 
     /// A whole copy of the heard video's own stream at the heard format and size: the copy here
-    /// when it is that, else one fresh fetch at the heard format. Another size or type from that
-    /// fetch is not the heard file: it counts as gone, never as a match. Any other source has no
-    /// stream copy.
-    pub async fn heard_copy(self: &Arc<Self>, heard: &HeardSource) -> HeardCopy {
+    /// when it is that, else one fresh fetch at the heard format, telling `on_bytes(written,
+    /// total)` while it is written. Another size or type from that fetch is not the heard file: it
+    /// counts as gone, never as a match. Any other source has no stream copy.
+    pub async fn heard_copy(
+        self: &Arc<Self>,
+        heard: &HeardSource,
+        on_bytes: &mut (dyn FnMut(u64, u64) + Send),
+    ) -> HeardCopy {
         let HeardSource::Video {
             id,
             size,
@@ -1151,7 +1220,7 @@ impl PreviewCopies {
             return HeardCopy::Gone;
         }
         let part = self.folder.join(format!("{id}.heard.part"));
-        let written = write_whole(whole, &part, self.fill_stall).await;
+        let written = write_whole_counted(whole, &part, self.fill_stall, on_bytes).await;
         let Some((total, fetched_type)) = written else {
             let _ = gated_fs::unrooted_remove_file_async(&part).await;
             return HeardCopy::Busy;
@@ -1227,6 +1296,17 @@ impl PreviewCopies {
         video_id: &str,
         expected_total: Option<u64>,
     ) -> Option<PathBuf> {
+        self.flac_stand_in_with(video_id, expected_total, None).await
+    }
+
+    /// Like [`Self::flac_stand_in`], reusing an already-opened whole stream when the preview
+    /// source accepts seeded streams so cold stand-in builds avoid a duplicate shim open.
+    pub async fn flac_stand_in_with(
+        self: &Arc<Self>,
+        video_id: &str,
+        expected_total: Option<u64>,
+        opened: Option<WholePreview>,
+    ) -> Option<PathBuf> {
         if !is_video_id(video_id) {
             return None;
         }
@@ -1238,7 +1318,7 @@ impl PreviewCopies {
         }
         if !self.is_ready(video_id) {
             if !matches!(
-                self.begin(video_id, expected_total, None),
+                self.begin_with_opened(video_id, expected_total, None, opened),
                 Copying::Ready | Copying::Started
             ) {
                 return None;
@@ -1356,6 +1436,19 @@ impl PreviewCopies {
         expected_total: Option<u64>,
         deadline: Instant,
     ) -> Option<CopyFeed> {
+        self.feed_copy_with(video_id, expected_total, deadline, None)
+            .await
+    }
+
+    /// Like [`Self::feed_copy`], reusing an already-opened whole stream when starting a new fill
+    /// so cold conversions avoid opening a second HTTP stream to the shim.
+    pub async fn feed_copy_with(
+        self: &Arc<Self>,
+        video_id: &str,
+        expected_total: Option<u64>,
+        deadline: Instant,
+        mut opened: Option<WholePreview>,
+    ) -> Option<CopyFeed> {
         if !is_video_id(video_id) {
             return None;
         }
@@ -1409,7 +1502,7 @@ impl PreviewCopies {
             let freed = self.fill_ended.notified();
             tokio::pin!(freed);
             freed.as_mut().enable();
-            match self.begin(video_id, expected_total, None) {
+            match self.begin_with_opened(video_id, expected_total, None, opened.take()) {
                 Copying::Refused => return None,
                 Copying::Ready => {
                     if ready_seen {
@@ -1757,12 +1850,13 @@ async fn fill_end(mut progress: watch::Receiver<Progress>) -> Option<FillEnd> {
     }
 }
 
-/// Writes a whole stream to `part`, giving up when it stalls (`stall`) or ends short. Its size
-/// and type.
-pub(crate) async fn write_whole(
+/// Writes a whole stream to `part`, giving up when it stalls (`stall`) or ends short, telling
+/// `on_bytes(written, total)` after every chunk it has written. Its size and type.
+pub(crate) async fn write_whole_counted(
     whole: WholePreview,
     part: &Path,
     stall: StdDuration,
+    on_bytes: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Option<(u64, String)> {
     let mut file = gated_fs::unrooted_create_file_async(part).await.ok()?;
     let mut body = whole.body;
@@ -1776,6 +1870,7 @@ pub(crate) async fn write_whole(
         let room = (whole.total - written).min(chunk.len() as u64) as usize;
         file.write_all(&chunk[..room]).await.ok()?;
         written += room as u64;
+        on_bytes(written, whole.total);
     }
     file.sync_data().await.ok()?;
     (written == whole.total && written > 0).then_some((written, whole.content_type))

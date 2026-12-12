@@ -16,7 +16,7 @@ use octo_core::json::dom::Node;
 use octo_core::settings::{
     AnimatedArtMode, BackupSettings, FamilySettings, FolderStructure, GateSettings, GenreMatchMode,
     JsonObject, LastFmUserSession, LibraryAction, LibraryActionSettings, ListeningSettings, LyricsSaveTo,
-    OwnLibrarySettings, PrefetchScope, PrefetchSettings, RadioSourceSettings, ServerMode,
+    OutsideMusic, OwnLibrarySettings, PrefetchScope, PrefetchSettings, RadioSourceSettings, ServerMode,
     SettingsWriteError, SpotiflacSettings, SubsonicSettings,
 };
 use std::collections::HashSet;
@@ -33,6 +33,7 @@ use super::secrets::{
 use crate::app::AppState;
 use crate::http::error::{AppError, AppResult};
 use crate::services::admin::AdminCaller;
+use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
 
 /// An enum as `.ToString()` wrote it: the member's name.
 fn name<T: Debug>(value: T) -> Node {
@@ -107,18 +108,38 @@ pub fn mask_sessions<'a>(sessions: impl IntoIterator<Item = (&'a String, &'a Las
 /// `raw_config` selects raw-config's one difference: `DiscoveryStations` is always the class
 /// serialized, never the file's.
 pub fn effective_document(state: &AppState, raw_config: bool) -> JsonObject {
-    let current = state.settings.current();
+    render(
+        &state.settings.current(),
+        &state.settings_writer.load(),
+        &|key: &str| state.settings.raw(key),
+        raw_config,
+    )
+}
+
+/// [`effective_document`] over given values: `current` the bound settings; `file` the settings
+/// file's object, which the sections listed only once in use read, as do the genre mappings and
+/// (outside the raw view) `DiscoveryStations`; and `raw` the merged value of a key read raw. The
+/// config-sources table renders the defaults through it too, with an empty file.
+pub fn render(
+    current: &octo_core::settings::AppSettings,
+    file: &JsonObject,
+    raw: &dyn Fn(&str) -> Option<String>,
+    raw_config: bool,
+) -> JsonObject {
     let subsonic = &current.subsonic;
     let soulseek = &current.soulseek;
     let lidarr = &current.lidarr;
     let lastfm = &current.last_fm;
     let genre = &current.genre;
     let actions = &current.library_actions;
+    let display = LibraryActionPolicy::for_run(&RunCaller::Display, actions);
+    let shown = display
+        .shown()
+        .expect("a Display policy always shows the stored values");
     let mixes = &current.generated_playlists;
     let notif = &current.notifications;
     let metadata = &current.metadata;
     let listen_brainz = &current.listen_brainz;
-    let file = state.settings_writer.load();
     let opt = |v: &Option<String>| n_str(v.as_deref().unwrap_or(""));
 
     let mut doc = JsonObject::new();
@@ -191,8 +212,8 @@ pub fn effective_document(state: &AppState, raw_config: bool) -> JsonObject {
             (
                 "HeartDownloadSources",
                 Node::Array(
-                    subsonic
-                        .effective_heart_download_sources()
+                    current
+                        .heart_download_order()
                         .iter()
                         .map(|step| {
                             n_obj([
@@ -218,6 +239,7 @@ pub fn effective_document(state: &AppState, raw_config: bool) -> JsonObject {
             ),
             ("UseLocalStaging", Node::Bool(subsonic.use_local_staging)),
             ("ExplicitFilter", name(subsonic.explicit_filter)),
+            ("OutsideMusic", name(subsonic.outside_music)),
             ("CacheDurationHours", n_num(subsonic.cache_duration_hours)),
             (
                 "EnableExternalPlaylists",
@@ -230,16 +252,12 @@ pub fn effective_document(state: &AppState, raw_config: bool) -> JsonObject {
         "Library".into(),
         n_obj([(
             "DownloadPath",
-            n_str(
-                &state
-                    .settings
-                    .raw("Library:DownloadPath")
-                    .unwrap_or_else(|| "/music".to_string()),
-            ),
+            n_str(&raw("Library:DownloadPath").unwrap_or_else(|| "/music".to_string())),
         )]),
     );
-    // Must be listed even though nothing reads it back: PUT raw-config writes this document
-    // wholesale, so a section missing from the GET is a section the next plain Save deletes.
+    // Listed so the form pre-fills it and the config-sources table reads its value. PUT
+    // raw-config writes this document wholesale, so a section missing from the GET is a section
+    // the next plain Save deletes.
     let mut server_fields = vec![("PublicUrl", n_str(&current.server.public_url))];
     let mode_in_file = file
         .iter()
@@ -336,10 +354,7 @@ pub fn effective_document(state: &AppState, raw_config: bool) -> JsonObject {
     );
     doc.insert(
         "YouTube".into(),
-        n_obj([(
-            "ShimUrl",
-            n_str(&state.settings.raw("YouTube:ShimUrl").unwrap_or_default()),
-        )]),
+        n_obj([("ShimUrl", n_str(&raw("YouTube:ShimUrl").unwrap_or_default()))]),
     );
     // Radio's other sources and their weights (multi-source radio).
     let radio = &current.radio_sources;
@@ -443,11 +458,11 @@ pub fn effective_document(state: &AppState, raw_config: bool) -> JsonObject {
     doc.insert(
         "LibraryActions".into(),
         n_obj([
-            ("Enabled", Node::Bool(actions.enabled)),
+            ("Enabled", Node::Bool(shown.on)),
             ("PlaylistsEnabled", Node::Bool(actions.playlists_enabled)),
             ("RatingsEnabled", Node::Bool(actions.ratings_enabled)),
             ("PlaylistPrefix", n_str(&actions.playlist_prefix)),
-            ("DryRun", Node::Bool(actions.dry_run)),
+            ("DryRun", Node::Bool(shown.rehearsal)),
             ("QuarantineDirectory", n_str(&actions.quarantine_directory)),
             (
                 "QuarantineRetentionDays",
@@ -489,7 +504,7 @@ pub fn effective_document(state: &AppState, raw_config: bool) -> JsonObject {
             ("NoticeMaxTracks", n_num(actions.notice_max_tracks)),
             ("RatingsScope", name(actions.ratings_scope)),
             ("KeepRatedCopies", Node::Bool(actions.keep_rated_copies)),
-            ("AllowedUsers", n_str_array(&actions.allowed_users)),
+            ("AllowedUsers", n_str_array(&shown.people)),
             // Effective rather than raw, because the editor needs every action present even
             // when the config names only some of them. Projected so the enum lands as its NAME:
             // serialized directly it becomes a number, and the editor looks the action up by
@@ -497,8 +512,8 @@ pub fn effective_document(state: &AppState, raw_config: bool) -> JsonObject {
             (
                 "Actions",
                 Node::Array(
-                    actions
-                        .effective_actions()
+                    shown
+                        .actions
                         .iter()
                         .map(|action| {
                             n_obj([
@@ -523,6 +538,12 @@ pub fn effective_document(state: &AppState, raw_config: bool) -> JsonObject {
             ("WriteCoverFile", Node::Bool(metadata.write_cover_file)),
             ("EmbedFullSizeCovers", Node::Bool(metadata.embed_full_size_covers)),
             ("FetchLyrics", Node::Bool(metadata.fetch_lyrics)),
+            // The effective value, never the raw unset: a form that rendered unset as off would
+            // save false and stop an older install's lyrics files.
+            (
+                "LyricsBesideDownloads",
+                Node::Bool(metadata.writes_lyrics_beside_downloads()),
+            ),
             ("LyricsSources", n_str(&metadata.lyrics_sources)),
             (
                 "PreferWordTimedLyrics",
@@ -662,6 +683,10 @@ pub fn effective_document(state: &AppState, raw_config: bool) -> JsonObject {
                 "SubmitExternalPlays",
                 Node::Bool(listen_brainz.submit_external_plays),
             ),
+            (
+                "SubmitLibraryPlays",
+                Node::Bool(listen_brainz.submit_library_plays),
+            ),
             ("UserTokens", mask_tokens(&listen_brainz.user_tokens)),
         ]),
     );
@@ -701,25 +726,29 @@ pub fn effective_document(state: &AppState, raw_config: bool) -> JsonObject {
                 ("ManageFromAway", Node::Bool(family.manage_from_away)),
             ]),
         );
-        // The family notices are listed with the Family section, for the same reason.
-        let notif = &current.notifications;
-        if let Some(Node::Object(section)) = doc.get_mut("Notifications") {
-            section.insert(
-                "NotifyFamilyRequests".into(),
-                Node::Bool(notif.notify_family_requests),
-            );
-            section.insert(
-                "NotifyFamilyDevices".into(),
-                Node::Bool(notif.notify_family_devices),
-            );
-        }
+    }
+    // The family notices are always listed, Family on or off, so their switches have a value
+    // whenever the page shows them.
+    let notif = &current.notifications;
+    if let Some(Node::Object(section)) = doc.get_mut("Notifications") {
+        section.insert(
+            "NotifyFamilyRequests".into(),
+            Node::Bool(notif.notify_family_requests),
+        );
+        section.insert(
+            "NotifyFamilyDevices".into(),
+            Node::Bool(notif.notify_family_devices),
+        );
     }
     // SpotiFLAC is off by default, and listed like Family: once it is in use or saved.
     let spotiflac = &current.spotiflac;
     if *spotiflac != SpotiflacSettings::default()
         || file.keys().any(|key| key.eq_ignore_ascii_case("Spotiflac"))
     {
-        doc.insert("Spotiflac".into(), spotiflac_section(spotiflac));
+        doc.insert(
+            "Spotiflac".into(),
+            spotiflac_section(spotiflac, current.asian_scripts_first_effective()),
+        );
     }
     // Getting upcoming songs ahead is off by default, and listed the same way.
     let prefetch = &current.prefetch;
@@ -807,7 +836,7 @@ pub fn effective_document(state: &AppState, raw_config: bool) -> JsonObject {
 }
 
 /// The Spotiflac section as the forms read it, the token as the placeholder.
-fn spotiflac_section(spotiflac: &SpotiflacSettings) -> Node {
+fn spotiflac_section(spotiflac: &SpotiflacSettings, asian_scripts_first: bool) -> Node {
     n_obj([
         ("Enabled", Node::Bool(spotiflac.enabled)),
         ("Url", n_str(&spotiflac.url)),
@@ -816,6 +845,7 @@ fn spotiflac_section(spotiflac: &SpotiflacSettings) -> Node {
         ("Services", n_str(&spotiflac.services)),
         ("Folder", n_str(&spotiflac.folder)),
         ("Placement", name(spotiflac.placement)),
+        ("AsianScriptsFirst", Node::Bool(asian_scripts_first)),
         ("TimeoutSeconds", n_num(spotiflac.timeout_seconds)),
         ("AtOnce", n_num(spotiflac.at_once)),
         ("WebUrl", n_str(&spotiflac.web_url)),
@@ -857,6 +887,8 @@ pub async fn get_settings(State(state): State<AppState>) -> Response {
             ("SecretPlaceholder", n_str(SECRET_PLACEHOLDER)),
             // So a bug report can name a build.
             ("Version", n_str(octo_core::VERSION)),
+            // How Octo was installed, for the Settings file and About pages.
+            ("Install", n_str(state.deploy_facts().install.as_str())),
             // The Trusted proxies field, which the Family section does not carry while Family
             // is unused.
             ("TrustedProxies", trusted_proxies_meta(&state)),
@@ -956,7 +988,11 @@ pub fn validate_library_actions(
     actions: &JsonObject,
     current: &LibraryActionSettings,
 ) -> Result<Option<String>, AppError> {
-    let enabled = get_bool(actions.get("Enabled"))?.unwrap_or(current.enabled);
+    let display = LibraryActionPolicy::for_run(&RunCaller::Display, current);
+    let shown = display
+        .shown()
+        .expect("a Display policy always shows the stored values");
+    let enabled = get_bool(actions.get("Enabled"))?.unwrap_or(shown.on);
     let allowed = match actions.get("AllowedUsers") {
         Some(Node::Array(items)) => Some(items),
         _ => None,
@@ -971,12 +1007,12 @@ pub fn validate_library_actions(
             }
             count
         }
-        None => current.allowed_users.len(),
+        None => shown.people.iter().filter(|u| !is_blank(u)).count(),
     };
 
     if enabled && allowed_count == 0 {
         return Ok(Some(
-            "Library actions need at least one allowed user. An empty list means nobody.".into(),
+            "Add at least one Navidrome username to the allowed list. An empty list means no music app can ask.".into(),
         ));
     }
     if allowed.is_some_and(|items| items.len() > 50) {
@@ -1193,6 +1229,19 @@ pub fn validate_spotiflac_token(patch: &JsonObject) -> Option<&'static str> {
         return None;
     }
     SpotiflacSettings::token_problem(token.trim())
+}
+
+pub fn validate_outside_music(patch: &JsonObject) -> Option<String> {
+    let subsonic = child(patch, "Subsonic")?;
+    let key = key_of(subsonic, "OutsideMusic")?;
+    let text = match subsonic.get(&key)? {
+        Node::String(text) => text.clone(),
+        Node::Number(number) => number.clone(),
+        _ => String::new(),
+    };
+    OutsideMusic::from_setting(&text)
+        .is_none()
+        .then(|| format!("Outside music must be Off, Stream only or Stream and save, not \"{text}\"."))
 }
 
 /// The Prefetch section a save sends: a scope Octo knows, whole numbers in range for the limits
@@ -1538,6 +1587,9 @@ pub async fn save_settings(
     {
         return Ok(error_json(StatusCode::BAD_REQUEST, message));
     }
+    if let Some(message) = validate_outside_music(&patch) {
+        return Ok(error_json(StatusCode::BAD_REQUEST, &message));
+    }
     if let Some((field, message)) = layout_refusal(&patch, &current.subsonic) {
         let mut answer = JsonObject::new();
         answer.insert("error".into(), n_str(&message));
@@ -1637,8 +1689,60 @@ pub async fn save_settings(
 
     normalize_saved_addresses(&mut patch);
 
+    // Mornye's row is stored apart from the heart list, in agreement with its placement.
+    let below_the_file = state
+        .settings
+        .below_the_file("Spotiflac:Placement")
+        .and_then(|text| octo_core::settings::SpotiflacPlacement::from_config(&text))
+        .unwrap_or_default();
+    let mornye = octo_core::settings::prepare_mornye_write(
+        &current,
+        below_the_file,
+        &state.settings_writer.load(),
+        &mut patch,
+    );
+
+    // A card save never pins: a value equal to the one in force while the file lacks it is not
+    // written, and one equal to the environment's leaves the file, so the environment decides it.
+    let on_disk = state.settings_writer.load();
+    let in_force = effective_document(&state, false);
+    let (saving_lb_token, posted_lb_library_plays) = inspect_listen_brainz_token_save(&patch);
+    let mut remove_paths =
+        leave_values_to_their_source(&mut patch, &on_disk, &in_force, &current, &state.settings);
+    // When saving a ListenBrainz token for the first time (while settings.json lacks
+    // SubmitLibraryPlays and the environment does not set it), write SubmitLibraryPlays explicitly
+    // so the file records the listener's choice rather than depending on defaults or markers alone.
+    if saving_lb_token
+        && super::settings_file::leaf(&on_disk, "ListenBrainz:SubmitLibraryPlays").is_none()
+        && state
+            .settings
+            .env_value("ListenBrainz:SubmitLibraryPlays")
+            .is_none()
+    {
+        let explicit =
+            posted_lb_library_plays.unwrap_or(Node::Bool(current.listen_brainz.submit_library_plays));
+        let section_key = patch
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case("ListenBrainz"))
+            .cloned()
+            .unwrap_or_else(|| "ListenBrainz".to_string());
+        if let Some(Node::Object(section)) = patch.get_mut(&section_key)
+            && !section
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("SubmitLibraryPlays"))
+        {
+            section.insert("SubmitLibraryPlays".into(), explicit);
+        }
+    }
+    if mornye.remove_placement {
+        remove_paths.push("Spotiflac:Placement".to_string());
+    }
+
     // UserTokens is a dictionary: merged, a user removed in the dashboard would stay.
-    match state.settings_writer.merge(&patch, &["ListenBrainz.UserTokens"]) {
+    let written = state
+        .settings_writer
+        .merge_and_remove(&patch, &["ListenBrainz.UserTokens"], &remove_paths);
+    match written {
         Ok(merged) => {
             // The file watcher reads the file again only 250 ms after it settles, and a request
             // that came in meanwhile answered from the settings before the save: a list switched
@@ -1646,6 +1750,9 @@ pub async fn save_settings(
             // here means whatever comes after the answer sees the save. A file that does not read
             // back keeps the last good settings, and the reader logs why.
             let _ = state.settings.reload_now();
+            if saving_lb_token {
+                state.listen_brainz.clear_all_troubles();
+            }
             let keys: Vec<&str> = patch.keys().map(String::as_str).collect();
             info!(
                 "{} saved settings: {}",
@@ -1675,6 +1782,178 @@ pub async fn save_settings(
             );
             Ok(error_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
         }
+    }
+}
+
+/// Settings the server works out itself on a save (Mornye's place in the heart download list,
+/// and `Metadata:LyricsBesideDownloads`, which falls back to `Metadata:FetchLyrics` when unset
+/// so saving the Lyrics card must preserve its visible state rather than letting a `FetchLyrics`
+/// change flip it silently), left to that rule.
+const SERVER_COMPUTED_KEYS: &[&str] = &[
+    "Spotiflac:HeartStep",
+    "Spotiflac:Placement",
+    "Spotiflac:AsianScriptsFirst",
+    "Metadata:LyricsBesideDownloads",
+];
+
+/// The stored heart download list's sources by number, as the settings bind them.
+const HEART_SOURCE_NAMES: [&str; 3] = ["Soulseek", "YouTube", "Lidarr"];
+
+/// Returns `(saving_token, posted_submit_library_plays)` for an incoming admin settings patch.
+fn inspect_listen_brainz_token_save(patch: &JsonObject) -> (bool, Option<Node>) {
+    let Some(Node::Object(section)) = patch
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("ListenBrainz"))
+        .map(|(_, v)| v)
+    else {
+        return (false, None);
+    };
+    let has_token = section
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("Token"))
+        .and_then(|(_, v)| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_user_token = section
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("UserTokens"))
+        .and_then(|(_, v)| v.as_object())
+        .is_some_and(|map| {
+            map.values()
+                .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+        });
+    let posted_library_plays = section
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("SubmitLibraryPlays"))
+        .map(|(_, v)| v.clone());
+    (has_token || has_user_token, posted_library_plays)
+}
+
+/// Leaves each posted value that changes nothing to where it comes from, so a card save never
+/// pins one. Per posted `Section.Key` (credentials and the keys the server works out are left
+/// alone):
+/// 1. the file lacks it and it equals the value in force: it is not written;
+/// 2. the environment sets it and it equals the environment's value: it is not written, and is
+///    returned to be removed from the file;
+/// 3. otherwise it is written.
+///
+/// The heart download list's value in force is the list the stored settings derive, compared
+/// row by row. A section this empties is left out of the patch.
+fn leave_values_to_their_source(
+    patch: &mut JsonObject,
+    file: &JsonObject,
+    in_force: &JsonObject,
+    current: &octo_core::settings::AppSettings,
+    store: &octo_core::settings::SettingsStore,
+) -> Vec<String> {
+    use super::settings_file::{is_secret_key, leaf, same_value};
+
+    let mut remove = Vec::new();
+    let sections: Vec<String> = patch.keys().cloned().collect();
+    for section in sections {
+        let Some(Node::Object(values)) = patch.get_mut(&section) else {
+            continue;
+        };
+        let names: Vec<String> = values.keys().cloned().collect();
+        let mut dropped = false;
+        for name in names {
+            let path = format!("{section}:{name}");
+            if is_secret_key(&path)
+                || SERVER_COMPUTED_KEYS
+                    .iter()
+                    .any(|key| key.eq_ignore_ascii_case(&path))
+            {
+                continue;
+            }
+            let Some(posted) = values.get(&name) else {
+                continue;
+            };
+            let heart_list = path.eq_ignore_ascii_case("Subsonic:HeartDownloadSources");
+            let same = |other: &Node| {
+                if heart_list {
+                    same_heart_rows(posted, other)
+                } else {
+                    same_value(&path, posted, other)
+                }
+            };
+            let in_file = leaf(file, &path).is_some();
+            let effective = if heart_list {
+                Some(heart_rows(&current.subsonic.effective_heart_download_sources()))
+            } else {
+                leaf(in_force, &path)
+                    .cloned()
+                    .or_else(|| store.raw(&path).map(Node::String))
+            };
+            let env = store.env_value(&path);
+            let keeps_effective = !in_file && effective.as_ref().is_some_and(same);
+            let follows_env = env.as_ref().is_some_and(same);
+            if keeps_effective || follows_env {
+                values.shift_remove(&name);
+                dropped = true;
+                if follows_env && in_file {
+                    remove.push(path);
+                }
+            }
+        }
+        if dropped && values.is_empty() {
+            patch.shift_remove(&section);
+        }
+    }
+    remove
+}
+
+/// The heart download list as the settings GET writes its rows.
+fn heart_rows(steps: &[octo_core::settings::HeartDownloadStep]) -> Node {
+    Node::Array(
+        steps
+            .iter()
+            .map(|step| {
+                n_obj([
+                    ("Source", name(step.source)),
+                    ("SongEnabled", Node::Bool(step.song_enabled == Some(true))),
+                    ("AlbumEnabled", Node::Bool(step.album_enabled == Some(true))),
+                ])
+            })
+            .collect(),
+    )
+}
+
+/// Whether two heart download lists hold the same rows in the same order: each row's source,
+/// `SongEnabled` and `AlbumEnabled`. A missing switch is off; a source may be its name or its
+/// number.
+fn same_heart_rows(a: &Node, b: &Node) -> bool {
+    let (Node::Array(a), Node::Array(b)) = (a, b) else {
+        return false;
+    };
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            heart_source(x).is_some_and(|s| heart_source(y).is_some_and(|t| s.eq_ignore_ascii_case(&t)))
+                && heart_switch(x, "SongEnabled") == heart_switch(y, "SongEnabled")
+                && heart_switch(x, "AlbumEnabled") == heart_switch(y, "AlbumEnabled")
+        })
+}
+
+/// A heart download row's source by name.
+fn heart_source(row: &Node) -> Option<String> {
+    let by_number = |text: &str| {
+        text.trim()
+            .parse::<usize>()
+            .ok()
+            .and_then(|index| HEART_SOURCE_NAMES.get(index))
+            .map(|name| name.to_string())
+    };
+    match row.get_ignore_case("Source")?.1 {
+        Node::Number(text) => by_number(text),
+        Node::String(text) => by_number(text).or_else(|| Some(text.trim().to_string())),
+        _ => None,
+    }
+}
+
+/// A heart download row's switch: true only when it is on.
+fn heart_switch(row: &Node, key: &str) -> bool {
+    match row.get_ignore_case(key).map(|(_, value)| value) {
+        Some(Node::Bool(on)) => *on,
+        Some(Node::String(text)) => text.trim().eq_ignore_ascii_case("true"),
+        _ => false,
     }
 }
 
@@ -1709,6 +1988,26 @@ mod tests {
         assert_eq!(validate_spotiflac_token(&obj(r#"{"Url":"http://x"}"#)), None);
         let kept = format!(r#"{{"Token":"{SECRET_PLACEHOLDER}"}}"#);
         assert_eq!(validate_spotiflac_token(&obj(&kept)), None);
+    }
+
+    #[test]
+    fn outside_music_saves_only_what_the_settings_can_read() {
+        for (body, refused) in [
+            (r#"{"Subsonic":{"OutsideMusic":"Sideways"}}"#, true),
+            (r#"{"Subsonic":{"OutsideMusic":"3"}}"#, true),
+            (r#"{"Subsonic":{"OutsideMusic":true}}"#, true),
+            (r#"{"Subsonic":{"OutsideMusic":"Stream only"}}"#, false),
+            (r#"{"subsonic":{"outsidemusic":"Off"}}"#, false),
+            (r#"{"Subsonic":{"OutsideMusic":2}}"#, false),
+            (r#"{"Subsonic":{"Url":"http://nd"}}"#, false),
+        ] {
+            let message = validate_outside_music(&obj(body));
+            assert_eq!(message.is_some(), refused, "{body}: {message:?}");
+        }
+        assert_eq!(
+            validate_outside_music(&obj(r#"{"Subsonic":{"OutsideMusic":"Sideways"}}"#)).as_deref(),
+            Some("Outside music must be Off, Stream only or Stream and save, not \"Sideways\".")
+        );
     }
 
     #[test]

@@ -497,6 +497,9 @@ impl BaseDownloadService {
     /// under `download_permit -> write_share -> PLACEMENT.placing`, drops all locks, and only then
     /// settles family pool member links in a separate outer loop.
     pub async fn place_held_file_unlocked(&self, unlocked: &mut Unlocked, held: &HeldPlacement) -> HeldEnd {
+        if !self.settings.current().subsonic.outside_music.saves_outside() {
+            return HeldEnd::Later;
+        }
         if self.local_library.await_loaded(unlocked).await != LoadState::Loaded {
             return HeldEnd::Later;
         }
@@ -1227,6 +1230,10 @@ impl BaseDownloadService {
             LoopOutcome::Done(placement) => placement,
             LoopOutcome::JudgedError(e) => {
                 warn!("Could not place {current_path} in the configured layout: {e}");
+                // The folder may have stopped taking files: the next status read asks it again.
+                if let Some(check) = &self.services.folder_check {
+                    check.forget();
+                }
                 let mut failed = Placement::new(current_path, false);
                 failed.failed = Some(e.to_string());
                 failed
@@ -1279,6 +1286,9 @@ impl BaseDownloadService {
                     return Err(Exit::Judge(e));
                 }
                 warn!("Could not place {current_path} in the configured layout: {e}");
+                if let Some(check) = &self.services.folder_check {
+                    check.forget();
+                }
                 let mut failed = Placement::new(current_path, false);
                 failed.failed = Some(e.to_string());
                 Ok(failed)
@@ -2429,7 +2439,9 @@ impl BaseDownloadService {
 
     fn enqueue_lyrics_sidecar(&self, song: &Song, placement: &Placement) {
         let current = self.settings.current();
-        if current.metadata.fetch_lyrics
+        // Lyrics are fetched in the background: this runs under the download lock, and a lyrics
+        // service that is slow or shedding load must not hold up the next download (#52).
+        if current.metadata.writes_lyrics_beside_downloads()
             && let Some(lyrics) = &self.services.lyrics
         {
             let row = match (

@@ -21,7 +21,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use futures::TryStreamExt;
 use octo_core::common::version_gap::{self, Against};
 use octo_core::common::{SongIdentity, dotnet};
-use octo_core::fingerprint::heart_gate::HeardSource;
+use octo_core::fingerprint::heart_gate::{AcquisitionOrigin, HeardRecording, HeardSource};
 use octo_core::fingerprint::name_check::{self, ArtistTest, AskedIdentity, NameDecision};
 use octo_core::fingerprint::recording_identity::{RecordingKind, Takes};
 use octo_core::fingerprint::{InconclusiveReason, VerificationResult, VerificationVerdict};
@@ -69,7 +69,9 @@ use crate::services::common::{
 use crate::services::fingerprint::DownloadVerificationService;
 use crate::services::fingerprint::acoust_id_rate_limiter::{AcoustIdRateLimiter, LookupClass};
 use crate::services::fingerprint::download_verification_service::YOUTUBE_PEER;
-use crate::services::fingerprint::download_verification_service::{LabelSource, trustworthy};
+use crate::services::fingerprint::download_verification_service::{
+    KeylessAsk, KeylessRead, LabelSource, trustworthy,
+};
 use crate::services::fingerprint::preview_check::{
     self, Heard, PreviewFacts, PreviewOutcome, PreviewRequest,
 };
@@ -947,6 +949,18 @@ impl SoulseekDownloadService {
     // YouTube
     // =========================================================================
 
+    /// [`Self::download_via_you_tube`] built on the heap, as [`Self::soulseek_boxed`].
+    fn you_tube_boxed<'a>(
+        &'a self,
+        base: &'a BaseDownloadService,
+        routing: &'a SharedRouting,
+        download: &'a mut TrackDownload,
+        announce_start: bool,
+        ct: &'a CancellationToken,
+    ) -> futures::future::BoxFuture<'a, anyhow::Result<String>> {
+        Box::pin(self.download_via_you_tube(base, routing, download, announce_start, ct))
+    }
+
     // YouTube's own audio in the server's YouTubeDownloadFormat (`you_tube_audio`), written into
     // the staging folder; the base's placement moves it once the tags are settled.
     async fn download_via_you_tube(
@@ -1006,7 +1020,19 @@ impl SoulseekDownloadService {
                     store_source_state(download, source_state);
                     return Err(e);
                 }
-                None => {}
+                None => {
+                    // The heard path may have reported a fetch that kept nothing; what follows
+                    // looks for a video again.
+                    base.track(|t| {
+                        t.stage(
+                            &provider,
+                            &track_key,
+                            AcquisitionState::Searching,
+                            Some("YouTube"),
+                            None,
+                        )
+                    });
+                }
             }
             // Nothing proves which recording played: only the heard audio itself or its very master
             // may be kept, and YouTube's copies are transcodes of neither.
@@ -1080,13 +1106,8 @@ impl SoulseekDownloadService {
         while yt.next_pass < MAX_VIDEOS {
             let pass = yt.next_pass;
             let r = checked_snapshot(routing, download);
-            // A video a heart's or a play's gate refused for this version is not tried for it.
-            let refused_here: Vec<String> = r
-                .you_tube_id
-                .iter()
-                .filter(|video| self.denied_for_gates(download, YOUTUBE_PEER, video))
-                .cloned()
-                .collect();
+            // Every video a heart's or play's gate refused for this version is skipped across runs.
+            let refused_here = self.denied_filenames_for_gates(download, YOUTUBE_PEER);
             let skip: Vec<String> = r
                 .refused_videos
                 .iter()
@@ -1168,12 +1189,30 @@ impl SoulseekDownloadService {
                 Some(&format!("Video {video_id}")),
             );
 
-            // The file is written whole before anything is counted, so there is nothing to count.
+            // Downloading with no figure until the first bytes (or the shim's first progress
+            // line) arrive; then the stream path reports bytes, the shim fallback a fraction.
             base.track(|t| t.transfer(&provider, &track_key, None, None, None, Some("YouTube")));
+            let report = you_tube_audio::FetchReport {
+                provider: &provider,
+                key: &track_key,
+                landing: you_tube_audio::landing(format),
+            };
+            let mut on_bytes = you_tube_audio::throttled(you_tube_audio::PROGRESS_EVERY, |done, total| {
+                base.track(|t| report.bytes(t, done, total))
+            });
+            let mut on_fraction = |fraction: f64| base.track(|t| report.fraction(t, fraction));
             let fetched_path = or_canceled(ct, async {
-                self.you_tube_file(&video_id, format, &incoming, &r, download.passes.as_ref())
-                    .await
-                    .map_err(GatedFsError::into_anyhow)
+                self.you_tube_file(
+                    &video_id,
+                    format,
+                    &incoming,
+                    &r,
+                    download.passes.as_ref(),
+                    &mut on_bytes,
+                    &mut on_fraction,
+                )
+                .await
+                .map_err(GatedFsError::into_anyhow)
             })
             .await;
             let fetched_path = match fetched_path {
@@ -1232,6 +1271,15 @@ impl SoulseekDownloadService {
                     return Err(OperationCanceled.into());
                 }
                 yt.next_pass = pass + 1;
+                base.track(|t| {
+                    t.stage(
+                        &provider,
+                        &track_key,
+                        AcquisitionState::Searching,
+                        Some("YouTube"),
+                        None,
+                    )
+                });
                 continue;
             };
 
@@ -1410,6 +1458,56 @@ impl SoulseekDownloadService {
                 }
             };
             verdict = names_only_settled(verdict, &identity);
+            if self.verification.keyless_shipped()
+                && download.origin != Some(AcquisitionOrigin::SongFinderPick)
+                && matches!(
+                    verdict.verdict,
+                    VerificationVerdict::Confirmed | VerificationVerdict::Inconclusive
+                )
+            {
+                let kept_r = keyless_r(download.origin, download, &artist, &title);
+                let read = self
+                    .verification
+                    .keyless_read(&KeylessAsk {
+                        routing: &r,
+                        expected: r.duration.filter(|seconds| *seconds > 0),
+                        r: &kept_r,
+                        origin: download.origin,
+                        path: &path,
+                        labels: &LabelSource::TheFile,
+                    })
+                    .await;
+                match keyless_lands(read, verdict, download.origin) {
+                    KeylessStep::Keep(kept) | KeylessStep::Park { unmoved: kept, .. } => {
+                        keyless_note(base, &track_key, &kept);
+                        self.verification.note_keyless_landed();
+                        verdict = kept;
+                    }
+                    KeylessStep::Refuse { reason, verdict: _ } => {
+                        let _ = remove_file_with_pass(download.passes.as_ref(), &path);
+                        routing.lock().refuse_video(&video_id);
+                        self.id_registry.mark_changed_routing(routing);
+                        self.id_registry.refuse_video(&track_key, &video_id);
+                        self.id_registry.refuse_song_video(&artist, &title, &video_id);
+                        let gates_r: Vec<HeardRecording> = download
+                            .gates
+                            .iter()
+                            .map(|gate| gate.r.clone().unwrap_or_default())
+                            .collect();
+                        self.deny_for_gates(download, &gates_r, YOUTUBE_PEER, &video_id, &reason);
+                        yt.last_refusal = Some(format!("YouTube's video for '{artist} - {title}' {reason}"));
+                        if ct.is_cancelled() {
+                            return Err(OperationCanceled.into());
+                        }
+                        yt.next_pass = pass + 1;
+                        continue;
+                    }
+                    KeylessStep::Drop => {
+                        let _ = remove_file_with_pass(download.passes.as_ref(), &path);
+                        return Err(not_proven());
+                    }
+                }
+            }
             let song = &mut download.song;
             if verdict.verdict == VerificationVerdict::Mismatch {
                 if verdict.r#match.is_none() && verdict.matched_title.as_deref().is_none_or(str::is_empty) {
@@ -2139,8 +2237,8 @@ impl SoulseekDownloadService {
             if denied > 0 {
                 info!(
                     "Soulseek: {denied} of {} hits for '{artist} - {title}' were downloaded before and \
-                     rejected as the wrong recording, so they are skipped. Use 'Forget rejected peers' on \
-                     the Soulseek admin page if that is wrong.",
+                     rejected as the wrong recording, so they are skipped. Use Forget rejected peers on \
+                     the Download checks page.",
                     hits.len()
                 );
             }
@@ -2877,9 +2975,10 @@ impl SoulseekDownloadService {
                                 &local_path,
                                 attempt_started_utc,
                             );
-                            if shared {
+                            if shared || is_keyless_refusal(&verdict) {
                                 self.deny_candidate(&hit, &scope, routing, &reason);
-                            } else {
+                            }
+                            if !shared {
                                 self.deny_for_gates(
                                     download,
                                     &refused,
@@ -3511,7 +3610,7 @@ impl SoulseekDownloadService {
             .await;
         match built {
             crate::services::fingerprint::download_verification_service::GateBuild::Ready(gate)
-                if gate.r.as_ref().is_some_and(|r| !r.ids.is_empty()) =>
+                if !self.verification.has_api_key() || gate.r.as_ref().is_some_and(|r| !r.ids.is_empty()) =>
             {
                 download.gates.push(gate);
                 (true, held)
@@ -3979,6 +4078,17 @@ impl DownloadBackend for SoulseekDownloadService {
         self.slskd.is_reachable().await
     }
 
+    async fn settle_clips(
+        &self,
+        external_id: &str,
+        gates: &mut [octo_core::fingerprint::heart_gate::HeartGate],
+    ) {
+        if self.verification.has_api_key() {
+            return;
+        }
+        self.verification.fill_clips(external_id, gates).await;
+    }
+
     // Octo's album ids ARE the external id, so this is identity plus a kind check that
     // stops a song or artist id being walked as if it were an album.
     fn extract_external_id_from_album_id(&self, album_id: &str) -> Option<String> {
@@ -4034,8 +4144,11 @@ impl DownloadBackend for SoulseekDownloadService {
         external_id: &str,
         range_header: Option<&str>,
         play: Option<&StreamPlay>,
-        _cancellation_token: &CancellationToken,
+        cancellation_token: &CancellationToken,
     ) -> anyhow::Result<Option<DirectStreamInfo>> {
+        if cancellation_token.is_cancelled() {
+            return Ok(None);
+        }
         if !dotnet::eq_ignore_case(external_provider, SoulseekMetadataService::PROVIDER_NAME) {
             return Ok(None);
         }
@@ -4078,7 +4191,7 @@ impl DownloadBackend for SoulseekDownloadService {
         );
         if let Some(copies) = &self.preview_copies {
             for video in &left {
-                copies.drop_copy(video);
+                copies.drop_copy_background(video);
             }
         }
         if starts && play.is_some() {
@@ -4096,12 +4209,19 @@ impl DownloadBackend for SoulseekDownloadService {
                 .filter(|v| !v.is_empty() && !r.refuses_video(v))
             {
                 Some(video) => Some(video),
-                None => self.pick_video(external_id, &routing).await,
+                None => tokio::select! {
+                    biased;
+                    _ = cancellation_token.cancelled() => return Ok(None),
+                    picked = self.pick_video(external_id, &routing) => picked,
+                },
             },
         };
         let Some(video_id) = video_id else {
             return Ok(None);
         };
+        if cancellation_token.is_cancelled() {
+            return Ok(None);
+        }
 
         // A whole copy answers on its own, as long as it is the size the play knows its video to be.
         let confirmed = match &held {
@@ -4113,24 +4233,34 @@ impl DownloadBackend for SoulseekDownloadService {
                 .and_then(|facts| facts.size),
         };
         let copy = match &self.preview_copies {
-            Some(copies) => copies.serve(&video_id, range_header, confirmed).await,
+            Some(copies) => tokio::select! {
+                biased;
+                _ = cancellation_token.cancelled() => return Ok(None),
+                served = copies.serve(&video_id, range_header, confirmed) => served,
+            },
             None => None,
         };
         let info = match copy {
             Some(copy) => copy,
             None => {
-                let opened = match self.youtube.open_stream(&video_id, range_header).await {
+                let opened = tokio::select! {
+                    biased;
+                    _ = cancellation_token.cancelled() => return Ok(None),
+                    opened = self.youtube.open_stream(&video_id, range_header) => opened,
+                };
+                let opened = match opened {
                     Some(opened) => Some((video_id.clone(), opened)),
-                    None => {
-                        self.after_dead_pick(
+                    None => tokio::select! {
+                        biased;
+                        _ = cancellation_token.cancelled() => return Ok(None),
+                        fallback = self.after_dead_pick(
                             external_id,
                             &routing,
                             &video_id,
                             held.is_none() && switches,
                             range_header,
-                        )
-                        .await
-                    }
+                        ) => fallback,
+                    },
                 };
                 let Some((video_id, opened)) = opened else {
                     warn!("yt-dlp shim failed to open stream for vid={video_id}");
@@ -4276,7 +4406,7 @@ impl DownloadBackend for SoulseekDownloadService {
         let mut lossless = source != DownloadSource::YouTube;
         let fetched = match source {
             DownloadSource::YouTube => {
-                self.download_via_you_tube(base, &routing, download, true, cancellation_token)
+                self.you_tube_boxed(base, &routing, download, true, cancellation_token)
                     .await
             }
             DownloadSource::SoulseekThenYouTube => {
@@ -4285,7 +4415,7 @@ impl DownloadBackend for SoulseekDownloadService {
                 // token.
                 let snapshot = checked_snapshot(&routing, download);
                 match self
-                    .download_lossless(base, &snapshot, download, &profile, cancellation_token)
+                    .lossless_boxed(base, &snapshot, download, &profile, cancellation_token)
                     .await
                 {
                     Ok(path) => Ok(path),
@@ -4323,7 +4453,7 @@ impl DownloadBackend for SoulseekDownloadService {
                         // announce_start false: the fallback event above already announces
                         // YouTube's copy, and one gesture should never ping twice.
                         lossless = false;
-                        self.download_via_you_tube(base, &routing, download, false, cancellation_token)
+                        self.you_tube_boxed(base, &routing, download, false, cancellation_token)
                             .await
                     }
                     Err(e) => Err(e),
@@ -4331,7 +4461,7 @@ impl DownloadBackend for SoulseekDownloadService {
             }
             _ => {
                 let snapshot = checked_snapshot(&routing, download);
-                self.download_lossless(base, &snapshot, download, &profile, cancellation_token)
+                self.lossless_boxed(base, &snapshot, download, &profile, cancellation_token)
                     .await
             }
         };
@@ -5815,9 +5945,9 @@ mod you_tube_audio;
 
 pub(crate) use soulseek_gate::record_joiner;
 use soulseek_gate::{
-    FileJudged, OTHER_SCRIPT_UNFIT, OtherScriptSays, PROVEN_STREAM_AGREES, confirmed_by_proof, gated,
-    move_to_hold_with_pass, names_only_settled, not_proven, only_heard_or_master, proven_asked,
-    settle_other_script,
+    FileJudged, KeylessStep, OTHER_SCRIPT_UNFIT, OtherScriptSays, PROVEN_STREAM_AGREES, confirmed_by_proof,
+    gated, is_keyless_refusal, keyless_lands, keyless_note, keyless_r, move_to_hold_with_pass,
+    names_only_settled, not_proven, only_heard_or_master, proven_asked, settle_other_script,
 };
 pub use spotiflac_download::SPOTIFLAC_SOURCE;
 
@@ -6307,6 +6437,7 @@ mod card13_candidate_tests {
             passes: None,
             source_state: None,
             pending_candidate: false,
+            lossless_member: None,
         };
         (routing, download)
     }

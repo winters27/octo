@@ -1,9 +1,9 @@
 //! The tag-dump differential check: for FLAC, MP3, M4A and Opus, every frame, field and atom
 //! TagLibSharp writes must read back the same from this writer.
 //!
-//! docs/rust-migration/fixtures/tags/generate.sh ran each scenario below with the reference
-//! tagger (TagLibSharp 2.3.0) on the files in input/, and checked in each result and its dump
-//! in the reference fixture folder. Two checks run against those reference dumps:
+//! The C# app's fixture generator (removed with the C# tree) ran each scenario below with the
+//! reference tagger (TagLibSharp 2.3.0) on the files in input/, and checked in each result and
+//! its dump in the reference fixture folder. Two checks run against those reference dumps:
 //!
 //! - the reader's dump of each reference file equals its reference dump: what TagLib# wrote
 //!   reads here as TagLib# reads it;

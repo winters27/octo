@@ -103,7 +103,11 @@ async fn save(app: &App, method: Method, uri: &str, json: &str) {
         app,
         method,
         uri,
-        &[("X-Octo-Admin", "1"), ("content-type", "application/json")],
+        &[
+            ("X-Octo-Admin", "1"),
+            ("content-type", "application/json"),
+            ("If-Match", "*"),
+        ],
         Body::from(json.to_string()),
     )
     .await;
@@ -221,7 +225,7 @@ async fn a_list_switched_off_in_the_dashboard_is_gone_from_the_very_next_get_pla
     save(
         &app,
         Method::PUT,
-        "/api/admin/raw-config",
+        "/api/admin/settings-file",
         r#"{"GeneratedPlaylists":{"NewReleases":false,"Rediscover":true,"DeepCuts":false}}"#,
     )
     .await;

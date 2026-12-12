@@ -830,6 +830,81 @@ async fn a_look_at_a_flac_library_song(t: &AcquisitionApp) -> (String, String) {
     (search, found.copies[0].id.clone())
 }
 
+/// On default settings (Library actions off) an app's look at a library song keeps every gate:
+/// the look fails with the reason and a pick queues nothing. The dashboard's twin is in
+/// `admin_downloads_tests.rs`.
+#[tokio::test]
+async fn on_default_settings_an_apps_look_at_a_library_song_is_still_refused() {
+    use futures::FutureExt;
+
+    use crate::services::common::PickedCopy;
+    use crate::services::common::song_finder::{FindTarget, FoundCopy};
+
+    let t = AcquisitionApp::new(|settings| {
+        settings.soulseek.username = Some("u".into());
+        settings.soulseek.password = Some("p".into());
+    })
+    .await;
+    let finder = t.state.song_finder.clone();
+    finder.seams(|seams| {
+        seams.resolve = std::sync::Arc::new(|_, _| {
+            async {
+                Some(FindTarget {
+                    library_id: Some("nd-1".into()),
+                    owned_format: Some("flac".into()),
+                    owned_quality: Some("FLAC 16-bit 44.1 kHz".into()),
+                    owned_path: Some("/music/Massive Attack/Mezzanine/03 Teardrop.flac".into()),
+                    ..FindTarget::new("Massive Attack", "Teardrop", Some("Mezzanine"), Some(331), "nd-1")
+                })
+            }
+            .boxed()
+        });
+        seams.sources_for = std::sync::Arc::new(|_| vec![("Soulseek".to_string(), None)]);
+        seams.search_soulseek = std::sync::Arc::new(|_, _| {
+            async {
+                Ok((
+                    vec![FoundCopy::new(
+                        octo_core::models::download::AcquisitionCandidate {
+                            source: "Soulseek".into(),
+                            peer: Some("peer1".into()),
+                            file: Some("03 Teardrop.flac".into()),
+                            format: Some("flac".into()),
+                            ..Default::default()
+                        },
+                        PickedCopy {
+                            source: "Soulseek".into(),
+                            peer: Some("peer1".into()),
+                            file: Some(r"Music\Mezzanine\03 Teardrop.flac".into()),
+                            format: Some("flac".into()),
+                            ..Default::default()
+                        },
+                    )],
+                    Vec::new(),
+                    None,
+                ))
+            }
+            .boxed()
+        });
+    });
+    let started = get(
+        &t.app,
+        &format!("/rest/findSongs.view?{}&id=nd-1", acq_auth("alice")),
+    )
+    .await
+    .envelope();
+    let search = started["foundSongs"]["id"].as_str().expect("an id").to_string();
+    let found = finder
+        .wait(&search, std::time::Duration::from_secs(10))
+        .await
+        .expect("the look");
+    assert_eq!(found.state, "failed");
+    assert_eq!(found.error.as_deref(), Some("Library actions are off."));
+
+    let picked = pick_as_alice(&t, &search, "c1", "&anyway=true").await;
+    assert_ne!(picked["state"], "queued", "{picked}");
+    assert!(t.state.upgrade_queue.snapshot().is_empty());
+}
+
 fn may_replace(settings: &mut AppSettings) {
     settings.library_actions = LibraryActionSettings {
         enabled: true,
@@ -1271,6 +1346,58 @@ async fn extensions_list_octo_radio_discovery_only_while_radio_is_enabled() {
     }
 }
 
+#[tokio::test]
+async fn extensions_report_the_outside_music_mode_and_off_drops_the_outside_only_ones() {
+    use octo_core::settings::OutsideMusic;
+    for family in [false, true] {
+        for (mode, version) in [
+            (OutsideMusic::Off, 1),
+            (OutsideMusic::StreamOnly, 2),
+            (OutsideMusic::StreamAndSave, 3),
+        ] {
+            let t = AcquisitionApp::new(|s| {
+                s.subsonic.outside_music = mode;
+                s.family.enabled = family;
+                s.last_fm.enable_radio = true;
+                s.last_fm.api_key = "test-key".into();
+            })
+            .await;
+            let at = format!("{mode:?} family={family}");
+
+            let reply = get(
+                &t.app,
+                "/rest/getOpenSubsonicExtensions.view?f=json&v=1.16.1&c=octo-android",
+            )
+            .await;
+            let extensions = extensions_of(&reply.envelope());
+            let listed = extensions
+                .iter()
+                .filter(|(name, _)| name == "octoOutsideMusic")
+                .count();
+            assert_eq!(listed, 1, "{at}");
+            assert_eq!(
+                extension(&extensions, "octoOutsideMusic"),
+                Some(&vec![version]),
+                "{at}"
+            );
+            let shown = mode != OutsideMusic::Off;
+            for name in ["octoRadioDiscovery", "octoStreamVersionChanges"] {
+                assert_eq!(extension(&extensions, name).is_some(), shown, "{name} {at}");
+            }
+            assert!(extension(&extensions, "octoPlaylistSongs").is_some(), "{at}");
+
+            let xml = get(&t.app, "/rest/getOpenSubsonicExtensions?v=1.16.1&c=test").await;
+            let elements = xml_extensions(&xml.text());
+            let ours: Vec<_> = elements
+                .iter()
+                .filter(|e| e.attribute("name") == Some("octoOutsideMusic"))
+                .collect();
+            assert_eq!(ours.len(), 1, "{at}");
+            assert_eq!(first_version(ours[0]), Some(version.to_string()), "{at}");
+        }
+    }
+}
+
 // getLibraryActions
 
 #[tokio::test]
@@ -1565,7 +1692,7 @@ async fn remove_in_a_dry_run_is_rehearsed_and_moves_nothing() {
         action["detail"]
             .as_str()
             .expect("a detail")
-            .starts_with("Dry run: would remove "),
+            .starts_with("Rehearsal: would remove "),
         "{doc}"
     );
     assert!(t.song_file().exists());
@@ -1667,7 +1794,7 @@ async fn wrong_cover_from_the_app_in_a_dry_run_is_rehearsed_and_writes_nothing()
         action["detail"]
             .as_str()
             .expect("a detail")
-            .starts_with("Dry run: would look for another cover for "),
+            .starts_with("Rehearsal: would look for another cover for "),
         "{doc}"
     );
     assert_eq!(std::fs::read(t.song_file()).expect("readable"), before);
@@ -1919,7 +2046,7 @@ async fn upgrade_is_queued_at_once_and_listed_for_the_caller_first() {
 
 #[tokio::test]
 async fn upgrade_that_could_not_change_anything_is_skipped_with_the_reason() {
-    for (user, dry_run, reason) in [("bob", false, "allowed list"), ("alice", true, "dry run")] {
+    for (user, dry_run, reason) in [("bob", false, "allowed list"), ("alice", true, "Rehearsal is on")] {
         let t = LibraryApp::new(|s| better_quality_on(s, dry_run, true)).await;
         let doc = t.get_json(&upgrade_url(user)).await;
         let action = action(&doc);
@@ -2010,6 +2137,7 @@ async fn get_upgrades_tells_the_person_a_hidden_askers_allowlist_skip_as_their_o
         }],
         "alice",
         "heart",
+        None,
     );
     // The texts are written out (they are `LibraryActionExecutor::ASKER_NOT_ALLOWED` and
     // `YOU_NOT_ALLOWED`), so the test reads what the apps are served.
@@ -2078,4 +2206,173 @@ async fn stations_stays_last_with_song_fix() {
         .collect();
     assert_eq!(song_fix_xml.len(), 1);
     assert_eq!(first_version(song_fix_xml[0]).as_deref(), Some("1"));
+}
+
+#[tokio::test]
+async fn managed_family_member_gets_personal_edits_and_cannot_touch_shared_songs() {
+    use crate::services::family::{FamilyCaller, Member, SharedLibraries};
+    use crate::services::library::OWNER_ONLY_SHARED;
+    use axum::body::Body;
+    use axum::extract::State;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use octo_core::family::abilities::{Abilities, Preset};
+
+    let t = LibraryApp::new(|s| {
+        s.family.enabled = true;
+        s.library_actions.allowed_users = vec!["member1".into()];
+        s.library_actions.actions.push(LibraryActionDefinition {
+            action: LibraryAction::WrongLyrics,
+            enabled: true,
+            ..Default::default()
+        });
+        s.library_actions.actions.push(LibraryActionDefinition {
+            action: LibraryAction::WrongCover,
+            enabled: true,
+            ..Default::default()
+        });
+    })
+    .await;
+    t.admin.store(false, std::sync::atomic::Ordering::SeqCst);
+    let members =
+        crate::services::family::members_place::resolve(&t.state.settings, &t.state.music_folder);
+    std::fs::create_dir_all(&members).expect("the members folder Family keeps");
+    t.state.family_store.upsert_member(Member {
+        username: "member1".into(),
+        display_name: "Member 1".into(),
+        preset: Preset::Member,
+        edits: serde_json::Map::new(),
+        navidrome_user_id: "nd-member1".into(),
+        navidrome_password: String::new(),
+        personal_library_id: Some(7),
+        shared_libraries: SharedLibraries::All,
+        account_password: String::new(),
+        created: chrono::Utc::now(),
+        suspended: false,
+        ntfy_topic: String::new(),
+    });
+    let caller = FamilyCaller::member("member1", Preset::Member, Abilities::preset(Preset::Member));
+
+    // getLibraryActions reports personalEdits: true and offers "remove" for listed managed members.
+    let mut actions_req = Request::builder()
+        .uri(format!("/rest/getLibraryActions.view?{}", lib_auth("member1")))
+        .body(Body::empty())
+        .expect("req");
+    actions_req.extensions_mut().insert(caller.clone());
+    let actions_resp = super::extensions::get_library_actions(State((*t.state).clone()), actions_req).await;
+    let actions_body = actions_resp.into_body().collect().await.expect("body").to_bytes();
+    let actions_doc: Value = serde_json::from_slice(&actions_body).expect("json");
+    let actions = &envelope(&actions_doc)["libraryActions"];
+    assert_eq!(actions["personalEdits"], true, "{actions}");
+    assert_eq!(actions["admin"], false, "{actions}");
+    let offered: Vec<&str> = actions["actions"]
+        .as_array()
+        .expect("actions array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        offered.contains(&"remove"),
+        "remove offered for personalEdits: {offered:?}"
+    );
+    assert!(
+        offered.contains(&"retag"),
+        "retag offered for personalEdits: {offered:?}"
+    );
+
+    // Targeting the shared song via copy=true remove is skipped with OWNER_ONLY_SHARED and zero path echo.
+    let mut remove_req = Request::builder()
+        .uri(format!(
+            "/rest/libraryAction.view?{}&id={SONG_ID}&action=remove&copy=true",
+            lib_auth("member1")
+        ))
+        .body(Body::empty())
+        .expect("req");
+    remove_req.extensions_mut().insert(caller.clone());
+    let remove_resp = t
+        .state
+        .placement_gate
+        .run_root(|unlocked| {
+            super::extensions::apply_library_action(State((*t.state).clone()), unlocked, remove_req)
+        })
+        .await
+        .expect("ok");
+    let remove_body = remove_resp.into_body().collect().await.expect("body").to_bytes();
+    let remove_doc: Value = serde_json::from_slice(&remove_body).expect("json");
+    let remove_outcome = action(&remove_doc);
+    assert_eq!(remove_outcome["state"], "skipped", "{remove_doc}");
+    assert_eq!(remove_outcome["detail"], OWNER_ONLY_SHARED);
+    assert!(t.song_file().exists(), "shared file was never touched");
+
+    // Targeting the shared song via retag is also skipped with OWNER_ONLY_SHARED.
+    let mut retag_req = Request::builder()
+        .uri(format!(
+            "/rest/libraryAction.view?{}&id={SONG_ID}&action=retag&year=2025",
+            lib_auth("member1")
+        ))
+        .body(Body::empty())
+        .expect("req");
+    retag_req.extensions_mut().insert(caller.clone());
+    let retag_resp = t
+        .state
+        .placement_gate
+        .run_root(|unlocked| {
+            super::extensions::apply_library_action(State((*t.state).clone()), unlocked, retag_req)
+        })
+        .await
+        .expect("ok");
+    let retag_body = retag_resp.into_body().collect().await.expect("body").to_bytes();
+    let retag_doc: Value = serde_json::from_slice(&retag_body).expect("json");
+    let retag_outcome = &envelope(&retag_doc)["libraryAction"];
+    assert_eq!(retag_outcome["state"], "skipped", "{retag_doc}");
+    assert_eq!(retag_outcome["detail"], OWNER_ONLY_SHARED);
+
+    // Targeting the shared song via lyrics or cover-swap is also skipped with
+    // OWNER_ONLY_SHARED (routed through the scoped executor rather than refused as owner-only error).
+    for action_name in ["lyrics", "cover-swap"] {
+        let mut req = Request::builder()
+            .uri(format!(
+                "/rest/libraryAction.view?{}&id={SONG_ID}&action={action_name}",
+                lib_auth("member1")
+            ))
+            .body(Body::empty())
+            .expect("req");
+        req.extensions_mut().insert(caller.clone());
+        let resp = t
+            .state
+            .placement_gate
+            .run_root(|unlocked| {
+                super::extensions::apply_library_action(State((*t.state).clone()), unlocked, req)
+            })
+            .await
+            .expect("ok");
+        let body = resp.into_body().collect().await.expect("body").to_bytes();
+        let doc: Value = serde_json::from_slice(&body).expect("json");
+        let outcome = action(&doc);
+        assert_eq!(outcome["state"], "skipped", "{action_name}: {doc}");
+        assert_eq!(outcome["detail"], OWNER_ONLY_SHARED, "{action_name}: {doc}");
+    }
+
+    // Asking for a better copy of a shared song returns a clean sentence without internal IDs.
+    let mut upgrade_req = Request::builder()
+        .uri(format!(
+            "/rest/libraryAction.view?{}&id={SONG_ID}&action=upgrade",
+            lib_auth("member1")
+        ))
+        .body(Body::empty())
+        .expect("req");
+    upgrade_req.extensions_mut().insert(caller);
+    let upgrade_resp = t
+        .state
+        .placement_gate
+        .run_root(|unlocked| {
+            super::extensions::apply_library_action(State((*t.state).clone()), unlocked, upgrade_req)
+        })
+        .await
+        .expect("ok");
+    let upgrade_body = upgrade_resp.into_body().collect().await.expect("body").to_bytes();
+    let upgrade_doc: Value = serde_json::from_slice(&upgrade_body).expect("json");
+    let upgrade_outcome = action(&upgrade_doc);
+    assert_eq!(upgrade_outcome["state"], "pending", "{upgrade_doc}");
+    assert_eq!(upgrade_outcome["detail"], "Asked for a better copy.");
 }

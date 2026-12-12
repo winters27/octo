@@ -2140,15 +2140,18 @@ impl LibraryActionQuarantine {
         forgotten
     }
 
-    /// Every note that carries a keep-marks part, and every restored note, in one walk of the
-    /// music folder's trash folders. A note that cannot be read is skipped, warned about once.
-    pub fn walk_kept(&self, music_root: &str) -> KeptWalk {
+    /// Every note that carries a keep-marks part, and every restored note, across all `roots`
+    /// (`music_root` plus any external Family `members_root`). A note that cannot be read is
+    /// skipped, warned about once.
+    pub fn walk_kept_roots(&self, roots: &[String]) -> KeptWalk {
         let mut paths = Vec::new();
-        self.walk_trash(music_root, false, |path| {
-            if path.ends_with(Self::MANIFEST_SUFFIX) || path.ends_with(Self::RESTORED_SUFFIX) {
-                paths.push(path);
-            }
-        });
+        for root in roots {
+            self.walk_trash(root, false, |path| {
+                if path.ends_with(Self::MANIFEST_SUFFIX) || path.ends_with(Self::RESTORED_SUFFIX) {
+                    paths.push(path);
+                }
+            });
+        }
         let mut walk = KeptWalk::default();
         for path in paths {
             let (trash_path, restored) = match path.strip_suffix(Self::RESTORED_SUFFIX) {
@@ -2182,6 +2185,12 @@ impl LibraryActionQuarantine {
             }
         }
         walk
+    }
+
+    /// Every note that carries a keep-marks part, and every restored note, in one walk of the
+    /// music folder's trash folders. A note that cannot be read is skipped, warned about once.
+    pub fn walk_kept(&self, music_root: &str) -> KeptWalk {
+        self.walk_kept_roots(&[music_root.to_string()])
     }
 
     /// Walks every trash folder under `music_root`, depth first, handing `visit` each file's full
@@ -2224,13 +2233,10 @@ impl LibraryActionQuarantine {
         self.index.lock().filled
     }
 
-    /// Walks the music folder's trash and swaps in a new note index; on the blocking pool only.
-    /// One fill at a time: a caller that finds one walking waits for it to end and uses its
-    /// result. An entry whose note's size and modified time are unchanged is kept as it is. A note
-    /// without a title takes its words from the journal row naming its trash path, else from the
-    /// trashed file's tags (read without cover art), else the title is the file name. What changed
-    /// while it walked is applied on top when the new index is swapped in.
-    pub fn fill_index(&self, music_root: &str, journal: &LibraryActionJournal) {
+    /// Walks every root's trash and swaps in a single combined note index; on the blocking pool
+    /// only. Calling this once across `music_root` and any external `members_root` preserves both
+    /// roots' notes in the index.
+    pub fn fill_index_roots(&self, roots: &[String], journal: &LibraryActionJournal) {
         {
             let mut fill = self.fill.lock();
             if fill.running {
@@ -2256,11 +2262,13 @@ impl LibraryActionQuarantine {
             .filter_map(|row| Some((row.quarantine_path?, (row.title, row.artist, row.album))))
             .collect();
         let mut trashed = Vec::new();
-        self.walk_trash(music_root, true, |path| {
-            if let Some(trash_path) = path.strip_suffix(Self::MANIFEST_SUFFIX) {
-                trashed.push(trash_path.to_string());
-            }
-        });
+        for root in roots {
+            self.walk_trash(root, true, |path| {
+                if let Some(trash_path) = path.strip_suffix(Self::MANIFEST_SUFFIX) {
+                    trashed.push(trash_path.to_string());
+                }
+            });
+        }
 
         let mut fresh = HashMap::with_capacity(trashed.len());
         for trash_path in trashed {
@@ -2302,6 +2310,11 @@ impl LibraryActionQuarantine {
         }
         index.entries = fresh;
         index.filling = false;
+    }
+
+    /// Walks the music folder's trash and swaps in a new note index; on the blocking pool only.
+    pub fn fill_index(&self, music_root: &str, journal: &LibraryActionJournal) {
+        self.fill_index_roots(&[music_root.to_string()], journal);
     }
 
     /// A trashed file's title, artist and album from its tags, read once without cover art; with

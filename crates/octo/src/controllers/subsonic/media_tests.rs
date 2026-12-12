@@ -563,6 +563,334 @@ fn only_a_request_from_the_first_byte_is_a_play() {
     }
 }
 
+#[tokio::test]
+async fn report_playback_marked_feeds_wait_answers_json_and_xml_and_never_relays() {
+    let navidrome = MockServer::start().await;
+    Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/rest/ping"))
+        .and(wiremock::matchers::query_param("t", "good"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "subsonic-response": { "status": "ok", "version": "1.16.1" }
+        })))
+        .mount(&navidrome)
+        .await;
+    Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/rest/ping"))
+        .and(wiremock::matchers::query_param("t", "bad"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "subsonic-response": {
+                "status": "failed",
+                "version": "1.16.1",
+                "error": { "code": 40, "message": "Wrong username or password" }
+            }
+        })))
+        .mount(&navidrome)
+        .await;
+    Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/rest/reportPlayback"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "subsonic-response": { "status": "ok", "version": "1.16.1" }
+        })))
+        .mount(&navidrome)
+        .await;
+    let downloads = Arc::new(FakeStreams::streaming(
+        "soulseek",
+        "track-id",
+        &[1, 2, 3],
+        "audio/mp4",
+    ));
+    let library = Arc::new(FakeLibrary::with_external(
+        "external-track",
+        "soulseek",
+        "track-id",
+    ));
+    let mut settings = playback_settings(&navidrome.uri(), false, true);
+    settings.subsonic.download_on_play_after_seconds = 30;
+    let state = state_with(settings, |inner| {
+        inner.download_service = downloads.clone();
+        inner.local_library = library.clone();
+    });
+    let app = app(&state);
+    let listening = state.heart_acquisition_coordinator.listening();
+    let clock = listening.hand_clock();
+
+    // Open marked stream with octoBeats=1 & octoPlay=e1.0.
+    let res = get(
+        &app,
+        "/rest/stream?id=external-track&f=json&u=alice&t=good&s=salt&v=1.16.1&c=octo&octoPlay=e1.0&octoBeats=1",
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK);
+
+    // Bad credentials on marked report: touches nothing, returns 200 with octoListening: false (no 500).
+    let bad = get(
+        &app,
+        "/rest/reportPlayback?mediaId=external-track&state=playing&positionMs=0&octoPlay=e1.0&octoBeats=1&f=json&u=alice&t=bad&s=salt&v=1.16.1&c=octo",
+    )
+    .await;
+    assert_eq!(bad.status, StatusCode::OK);
+    assert_eq!(
+        bad.text(),
+        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","octoListening":false}}"#
+    );
+
+    // Valid marked JSON report returns exact top-level octoListening: true.
+    let r1 = get(
+        &app,
+        "/rest/reportPlayback?mediaId=external-track&state=playing&positionMs=0&octoPlay=e1.0&octoBeats=1&f=json&u=alice&t=good&s=salt&v=1.16.1&c=octo",
+    )
+    .await;
+    assert_eq!(r1.status, StatusCode::OK);
+    assert_eq!(
+        r1.text(),
+        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","octoListening":true}}"#
+    );
+
+    // Valid marked XML report returns <reportPlayback octoListening="true" />.
+    clock.advance(10);
+    let r2 = get(
+        &app,
+        "/rest/reportPlayback?mediaId=external-track&state=playing&positionMs=10000&octoPlay=e1.0&octoBeats=1&f=xml&u=alice&t=good&s=salt&v=1.16.1&c=octo",
+    )
+    .await;
+    assert_eq!(r2.status, StatusCode::OK);
+    assert!(
+        r2.text().contains(r#"<reportPlayback octoListening="true" />"#),
+        "{}",
+        r2.text()
+    );
+
+    // Marked report for a library song is answered directly by Octo (octoListening: false) and NEVER relayed.
+    let lib_marked = get(
+        &app,
+        "/rest/reportPlayback?mediaId=library-track&state=playing&positionMs=0&octoPlay=l1.0&octoBeats=1&f=json&u=alice&t=good&s=salt&v=1.16.1&c=octo",
+    )
+    .await;
+    assert_eq!(lib_marked.status, StatusCode::OK);
+    assert_eq!(
+        lib_marked.text(),
+        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","octoListening":false}}"#
+    );
+    let relayed_reports = navidrome
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.url.path().ends_with("/rest/reportPlayback"))
+        .count();
+    assert_eq!(
+        relayed_reports, 0,
+        "marked reports must never be relayed to Navidrome"
+    );
+
+    // Reach 30 s -> octoListening flips false and download is queued.
+    clock.advance(20);
+    let r3 = get(
+        &app,
+        "/rest/reportPlayback?mediaId=external-track&state=playing&positionMs=30000&octoPlay=e1.0&octoBeats=1&f=json&u=alice&t=good&s=salt&v=1.16.1&c=octo",
+    )
+    .await;
+    assert_eq!(
+        r3.text(),
+        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","octoListening":false}}"#
+    );
+
+    // Unmarked reportPlayback keeps exact legacy ok body for outside ids and relays library ids (warming reporting_keys).
+    let unmarked_ext = get(
+        &app,
+        "/rest/reportPlayback?mediaId=external-track&state=playing&positionMs=0&f=json&u=alice&t=good&s=salt&v=1.16.1&c=feishin",
+    )
+    .await;
+    assert_eq!(
+        unmarked_ext.text(),
+        r#"{"subsonic-response":{"status":"ok","version":"1.16.1"}}"#
+    );
+    let unmarked_lib = get(
+        &app,
+        "/rest/reportPlayback?mediaId=library-track&state=playing&positionMs=0&f=json&u=alice&t=good&s=salt&v=1.16.1&c=feishin",
+    )
+    .await;
+    assert_eq!(unmarked_lib.status, StatusCode::OK);
+    let relayed_after = navidrome
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.url.path().ends_with("/rest/reportPlayback"))
+        .count();
+    assert_eq!(relayed_after, 1, "unmarked library report relays to Navidrome");
+    // Unmarked library relay must warm reporting_keys for `feishin` so an unmarked outside hold
+    // starts pending instead of using a Timer.
+    let feishin_key = ListeningPlays::player_key("alice", None, "feishin");
+    let feishin_wait = tokio::spawn(
+        listening
+            .hold_play(
+                &feishin_key,
+                "alice",
+                "ext-warm",
+                None,
+                None,
+                Duration::from_secs(30),
+                false,
+            )
+            .unwrap()
+            .listened(),
+    );
+    clock.advance(35);
+    tokio::task::yield_now().await;
+    assert!(
+        !feishin_wait.is_finished(),
+        "warmed unmarked reporter should wait for reports, not Timer"
+    );
+    let s_stop = listening.next_seq();
+    listening.reported(
+        &feishin_key,
+        "alice",
+        "ext-warm",
+        crate::services::common::listening_plays::ReportState::Stopped,
+        0,
+        1.0,
+        None,
+        false,
+        listening.now(),
+        s_stop,
+    );
+    assert!(!feishin_wait.await.unwrap());
+}
+
+#[tokio::test]
+async fn octo_beats_stream_does_not_drop_existing_timer_wait_and_extension_is_advertised() {
+    let navidrome = MockServer::start().await;
+    Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/rest/getOpenSubsonicExtensions"))
+        .and(wiremock::matchers::query_param("f", "json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "subsonic-response": { "status": "ok", "version": "1.16.1", "openSubsonicExtensions": [] }
+        })))
+        .mount(&navidrome)
+        .await;
+    Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/rest/getOpenSubsonicExtensions"))
+        .and(wiremock::matchers::query_param("f", "xml"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/xml")
+                .set_body_string(
+                    r#"<?xml version="1.0" encoding="UTF-8"?><subsonic-response xmlns="http://subsonic.org/restapi" status="ok" version="1.16.1" type="navidrome" serverVersion="0.54.0" openSubsonic="true"></subsonic-response>"#,
+                ),
+        )
+        .mount(&navidrome)
+        .await;
+    Mock::given(any())
+        .respond_with(navidrome_json(
+            r#"{"subsonic-response":{"status":"ok","version":"1.16.1"}}"#,
+        ))
+        .mount(&navidrome)
+        .await;
+    let downloads = Arc::new(FakeStreams::streaming(
+        "soulseek",
+        "track-id",
+        &[1, 2, 3],
+        "audio/mp4",
+    ));
+    let library = Arc::new(FakeLibrary::with_external(
+        "external-track",
+        "soulseek",
+        "track-id",
+    ));
+    let mut settings = playback_settings(&navidrome.uri(), false, true);
+    settings.subsonic.download_on_play_after_seconds = 30;
+    let state = state_with(settings, |inner| {
+        inner.download_service = downloads.clone();
+        inner.local_library = library.clone();
+    });
+    let app = app(&state);
+    let listening = state.heart_acquisition_coordinator.listening();
+    let player = ListeningPlays::player_key("alice", None, "octo");
+
+    // Advertises octoPlaybackReport v1 in both JSON and XML.
+    let ext = get(
+        &app,
+        "/rest/getOpenSubsonicExtensions?f=json&u=alice&t=good&s=salt&v=1.16.1&c=octo",
+    )
+    .await;
+    assert_eq!(ext.status, StatusCode::OK);
+    assert!(
+        ext.text().contains(r#""name":"octoPlaybackReport""#),
+        "{}",
+        ext.text()
+    );
+    let ext_xml = get(
+        &app,
+        "/rest/getOpenSubsonicExtensions?f=xml&u=alice&t=good&s=salt&v=1.16.1&c=octo",
+    )
+    .await;
+    assert_eq!(ext_xml.status, StatusCode::OK);
+    assert!(
+        ext_xml.text().contains(r#"name="octoPlaybackReport""#),
+        "{}",
+        ext_xml.text()
+    );
+
+    // Older app starts Timer wait on `player`.
+    let _timer = listening
+        .hold(&player, "older-song", Duration::from_secs(30))
+        .unwrap();
+    // New app opens a library stream with octoBeats=1 on same `player` -> must NOT drop Timer wait.
+    get(
+        &app,
+        "/rest/stream?id=library-track&f=json&u=alice&t=good&s=salt&v=1.16.1&c=octo&octoPlay=l1.0&octoBeats=1",
+    )
+    .await;
+    // New app opens an outside stream with octoBeats=1 on same `player` -> must NOT drop Timer wait.
+    get(
+        &app,
+        "/rest/stream?id=external-track&f=json&u=alice&t=good&s=salt&v=1.16.1&c=octo&octoPlay=e2.0&octoBeats=1",
+    )
+    .await;
+    assert!(
+        listening.could_match(
+            "older-song",
+            crate::services::common::listening_plays::ReportState::Playing,
+            None,
+            false
+        ),
+        "older Timer wait must still be alive"
+    );
+
+    // Without a play source (only Lidarr enabled, which is never a song play source),
+    // stream skips hold_play so reportPlayback answers octoListening: false.
+    let mut no_source_settings = playback_settings(&navidrome.uri(), false, true);
+    no_source_settings.subsonic.download_on_play_after_seconds = 30;
+    no_source_settings.soulseek.enabled = false;
+    no_source_settings.subsonic.heart_download_sources = vec![octo_core::settings::HeartDownloadStep {
+        source: octo_core::settings::HeartDownloadSource::Lidarr,
+        enabled: Some(true),
+        song_enabled: Some(true),
+        album_enabled: Some(true),
+    }];
+    let no_source_state = state_with(no_source_settings, |inner| {
+        inner.download_service = downloads.clone();
+        inner.local_library = library.clone();
+    });
+    let no_source_app = self::app(&no_source_state);
+    let s_res = get(
+        &no_source_app,
+        "/rest/stream?id=external-track&f=json&u=alice&t=good&s=salt&v=1.16.1&c=octo&octoPlay=ns1.0&octoBeats=1",
+    )
+    .await;
+    assert_eq!(s_res.status, StatusCode::OK);
+    let rp = get(
+        &no_source_app,
+        "/rest/reportPlayback?mediaId=external-track&state=playing&positionMs=0&octoPlay=ns1.0&octoBeats=1&f=json&u=alice&t=good&s=salt&v=1.16.1&c=octo",
+    )
+    .await;
+    assert_eq!(
+        rp.text(),
+        r#"{"subsonic-response":{"status":"ok","version":"1.16.1","octoListening":false}}"#
+    );
+}
+
 // ---- The sign-in check in front of outside songs -----------------------------------------
 
 /// Navidrome as these calls need it: a ping that accepts the token "good" or the API key
@@ -1072,7 +1400,7 @@ async fn a_badged_outside_cover_is_kept_and_served_again_from_memory() {
             Arc::new(OnePicture),
         ]));
         // The logo the badge is drawn from, as the image ships it.
-        let logo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../octo/Assets/octo_logo.png");
+        let logo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Assets/octo_logo.png");
         inner.cover_art_service =
             Arc::new(octo_media::cover::CoverArtService::new(None).with_logo_paths(vec![logo]));
     });
@@ -1162,7 +1490,7 @@ fn badging_state(settings: AppSettings) -> octo_gate_ticket::Guarded<crate::app:
         inner.cover_art_aggregator = Arc::new(crate::services::cover_art::CoverArtAggregator::new(vec![
             Arc::new(OnePicture),
         ]));
-        let logo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../octo/Assets/octo_logo.png");
+        let logo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Assets/octo_logo.png");
         inner.cover_art_service =
             Arc::new(octo_media::cover::CoverArtService::new(None).with_logo_paths(vec![logo]));
     })
@@ -1804,19 +2132,59 @@ mod outcomes {
         reply.body.starts_with(b"fLaC")
     }
 
+    /// With AcoustID off, Wait for lossless still queues the play's lossless copy and the play
+    /// waits for it: the file that lands is what streams, never the stand-in.
+    ///
+    /// Fails without the change because the wait was skipped at once and the FLAC stand-in
+    /// streamed, with nothing queued.
     #[tokio::test]
-    async fn with_acoust_id_off_wait_for_lossless_skips_the_wait_and_the_flac_stand_in_streams() {
+    async fn with_acoust_id_off_wait_for_lossless_still_waits_for_the_lossless_copy() {
         let dir = tempfile::tempdir().unwrap();
         let p = lossless_play(false, dir.path()).await;
+        assert!(!p.state.acoust_id.is_on(), "AcoustID is off in this play");
+        let state = p.state.clone();
+        let reply = tokio::spawn(async move { stream(&state, None).await });
+        let request = tokio::time::timeout(
+            Duration::from_secs(30),
+            p.state.track_acquisition_queue.dequeue(&CancellationToken::new()),
+        )
+        .await
+        .expect("the play queued its lossless copy")
+        .expect("a request");
+        assert_eq!(request.origin, Some(AcquisitionOrigin::Play));
+        let landed = dir.path().join("landed.flac");
+        std::fs::write(&landed, [4, 5, 6]).unwrap();
+        request
+            .completion
+            .try_set_result(landed.to_string_lossy().into_owned());
+        p.state.track_acquisition_queue.release(&request);
+        let reply = tokio::time::timeout(Duration::from_secs(30), reply)
+            .await
+            .expect("the play is answered")
+            .unwrap();
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(
+            reply.body.as_ref(),
+            [4, 5, 6],
+            "the copy that landed, not the stand-in"
+        );
+        assert_eq!(reply.header("content-type"), Some("audio/flac"));
+    }
+
+    /// With AcoustID off, a copy the gate could not prove ends the wait at once and the FLAC
+    /// stand-in streams, with the video the play heard.
+    ///
+    /// Fails without the change only through its helper: the play must queue before it can be
+    /// answered.
+    #[tokio::test]
+    async fn with_acoust_id_off_an_unproven_copy_ends_the_wait_and_the_flac_stand_in_streams() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = lossless_play(false, dir.path()).await;
+        let _answers = answer_waits_unproven(&p.state);
         let reply = stream(&p.state, None).await;
         assert_eq!(reply.status, StatusCode::OK);
         assert_eq!(reply.header("content-type"), Some("audio/flac"));
         assert!(is_flac(&reply));
-        assert_eq!(
-            p.state.track_acquisition_queue.waiting_plays(),
-            0,
-            "nothing waited for"
-        );
         assert!(
             dir.path()
                 .join("copies")
@@ -1834,6 +2202,7 @@ mod outcomes {
     async fn a_stand_in_play_start_asks_its_loudness_as_a_play() {
         let dir = tempfile::tempdir().unwrap();
         let p = lossless_play(false, dir.path()).await;
+        let _answers = answer_waits_unproven(&p.state);
         let reply = stream(&p.state, None).await;
         assert!(is_flac(&reply));
         let player = ListeningPlays::player_key("alice", None, "test");
@@ -1908,6 +2277,7 @@ mod outcomes {
     async fn the_flac_stand_in_answers_a_probe_a_seek_and_a_head_as_a_file_does() {
         let dir = tempfile::tempdir().unwrap();
         let p = lossless_play(false, dir.path()).await;
+        let _answers = answer_waits_unproven(&p.state);
         let url = "/rest/stream?id=external-track&u=alice&t=good&s=salt&v=1.16.1&c=test";
         // Before it is built, a HEAD gets the type alone and builds nothing.
         let head = send(&app(&p.state), Method::HEAD, url, &[], Body::empty()).await;
@@ -2706,6 +3076,7 @@ mod play_gate_tests {
                 expected_seconds: octo_core::fingerprint::heart_gate::ExpectedSeconds::NotComputed,
                 legacy_heard_seconds: None,
                 reading: octo_core::fingerprint::heart_gate::HeardReading::NotHeard,
+                keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
             }],
             &member,
             false,
@@ -3313,4 +3684,214 @@ mod play_gate_tests {
         assert_eq!(w.state.placement_gate.parked(Target::MusicRoot), 0);
         assert_eq!(w.checker.proof_asks_for(Target::MusicRoot), 0);
     }
+}
+
+#[tokio::test]
+async fn outside_stream_emits_truthful_duration_headers_and_request_cancel_drops_cleanly() {
+    let navidrome = ping_ok().await;
+    let downloads = Arc::new(FakeStreams::default());
+    downloads.answer_with(
+        "soulseek",
+        "track-dur",
+        Box::new(|| {
+            let chunk: std::io::Result<bytes::Bytes> = Ok(bytes::Bytes::from_static(&[1, 2, 3, 4]));
+            Some(crate::services::i_download_service::DirectStreamInfo {
+                audio_stream: Box::pin(futures::stream::iter([chunk])),
+                content_type: "audio/mp4".to_string(),
+                content_length: Some(4),
+                quality: None,
+                status_code: 200,
+                content_range: None,
+                video_id: Some("vid-dur".to_string()),
+                itag: Some(140),
+                seconds: Some(215),
+            })
+        }),
+    );
+    let library = Arc::new(FakeLibrary::with_external(
+        "external-dur",
+        "soulseek",
+        "track-dur",
+    ));
+    let state = state_with(playback_settings(&navidrome.uri(), false, false), |inner| {
+        inner.download_service = downloads.clone();
+        inner.local_library = library.clone();
+    });
+    let app = app(&state);
+
+    let response = get(
+        &app,
+        "/rest/stream?id=external-dur&f=json&u=alice&t=good&s=salt&v=1.16.1&c=test",
+    )
+    .await;
+
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.body.as_ref(), [1, 2, 3, 4]);
+    assert_eq!(response.header("x-octo-duration-ms"), Some("215000"));
+    assert_eq!(response.header("x-content-duration"), Some("215"));
+    assert_eq!(response.header("x-octo-seconds"), Some("215"));
+
+    // Only HTTP 200 full responses with positive length can seed PreviewCopies.
+    let partial = crate::services::i_download_service::DirectStreamInfo {
+        audio_stream: Box::pin(futures::stream::empty()),
+        content_type: "audio/mp4".to_string(),
+        content_length: Some(2),
+        quality: None,
+        status_code: 206,
+        content_range: Some("bytes 0-1/4".to_string()),
+        video_id: Some("vid-dur".to_string()),
+        itag: Some(140),
+        seconds: Some(215),
+    };
+    assert!(super::media::whole_preview_of(partial).is_none());
+
+    let whole = crate::services::i_download_service::DirectStreamInfo {
+        audio_stream: Box::pin(futures::stream::empty()),
+        content_type: "audio/mp4".to_string(),
+        content_length: Some(4),
+        quality: None,
+        status_code: 200,
+        content_range: None,
+        video_id: Some("vid-dur".to_string()),
+        itag: Some(140),
+        seconds: Some(215),
+    };
+    let seeded = super::media::whole_preview_of(whole).expect("200 whole stream seeds preview copy");
+    assert_eq!(seeded.total, 4);
+    assert_eq!(seeded.length.seconds, Some(215));
+}
+
+#[tokio::test]
+#[allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "test harness hold points; no gate guard held"
+)]
+async fn dropping_an_in_flight_stream_request_abandons_the_upstream_open() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use async_trait::async_trait;
+    use octo_core::models::download::DownloadInfo;
+    use octo_core::settings::DownloadSource;
+    use tokio::sync::Notify;
+
+    use crate::services::i_download_service::{AudioStream, DirectStreamInfo, IDownloadService, StreamPlay};
+    use crate::services::library::ReplacementHandoff;
+
+    struct PendingOpen {
+        started: Arc<Notify>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl IDownloadService for PendingOpen {
+        async fn download_song(&self, _: &str, _: &str, _: &CancellationToken) -> anyhow::Result<String> {
+            anyhow::bail!("unused")
+        }
+
+        async fn download_and_stream(
+            &self,
+            _: &str,
+            _: &str,
+            _: &CancellationToken,
+        ) -> anyhow::Result<AudioStream> {
+            anyhow::bail!("unused")
+        }
+
+        fn download_remaining_album_tracks_in_background(&self, _: &str, _: &str, _: &str) {}
+
+        async fn execute_acquisition(
+            &self,
+            _: &str,
+            _: &str,
+            _: bool,
+            _: bool,
+            _: Option<DownloadSource>,
+            _: &CancellationToken,
+            _: Option<Vec<String>>,
+            _: bool,
+            _: Option<Arc<ReplacementHandoff>>,
+        ) -> anyhow::Result<String> {
+            anyhow::bail!("unused")
+        }
+
+        async fn download_album_with_source(
+            &self,
+            _: &str,
+            _: &str,
+            _: DownloadSource,
+            _: bool,
+            _: &CancellationToken,
+            _: Option<Vec<String>>,
+        ) -> anyhow::Result<bool> {
+            anyhow::bail!("unused")
+        }
+
+        fn get_download_status(&self, _: &str) -> Option<DownloadInfo> {
+            None
+        }
+
+        async fn get_local_path_if_exists(&self, _: &str, _: &str) -> Option<String> {
+            None
+        }
+
+        async fn is_available(&self) -> bool {
+            true
+        }
+
+        async fn get_direct_stream(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&StreamPlay>,
+            _: &CancellationToken,
+        ) -> anyhow::Result<Option<DirectStreamInfo>> {
+            struct Guard(Arc<AtomicBool>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            let _guard = Guard(Arc::clone(&self.dropped));
+            self.started.notify_one();
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+    }
+
+    let navidrome = ping_ok().await;
+    let started = Arc::new(Notify::new());
+    let dropped = Arc::new(AtomicBool::new(false));
+    let library = Arc::new(FakeLibrary::with_external(
+        "external-drop",
+        "soulseek",
+        "track-drop",
+    ));
+    let state = state_with(playback_settings(&navidrome.uri(), false, false), |inner| {
+        inner.download_service = Arc::new(PendingOpen {
+            started: Arc::clone(&started),
+            dropped: Arc::clone(&dropped),
+        });
+        inner.local_library = library.clone();
+    });
+    let app = app(&state);
+
+    let in_flight = tokio::spawn(async move {
+        get(
+            &app,
+            "/rest/stream?id=external-drop&f=json&u=alice&t=good&s=salt&v=1.16.1&c=test",
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("upstream open started");
+    assert!(!dropped.load(Ordering::SeqCst));
+    in_flight.abort();
+    let _ = in_flight.await;
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "dropping the HTTP request future must immediately drop the pending upstream open"
+    );
 }

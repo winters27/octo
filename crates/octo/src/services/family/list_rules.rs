@@ -83,6 +83,8 @@ pub struct NodeFacts<'a> {
     pub explicit_status: Option<&'a str>,
     /// A playlist's `owner`.
     pub owner: Option<&'a str>,
+    /// Whether a playlist is marked `public`.
+    pub public: Option<bool>,
 }
 
 /// What happens to one node.
@@ -146,6 +148,9 @@ impl Removed {
 struct Walk<'a, 'b> {
     judge: &'a Judge<'b>,
     changed: bool,
+    /// When set, a top-level playlist node records how many personal-library songs were dropped
+    /// as `octoHiddenPersonalCount` so clients can explain why the list is shorter than expected.
+    note_hidden_personal: bool,
 }
 
 // ---- JSON ----
@@ -169,11 +174,13 @@ impl Walk<'_, '_> {
         let id = json_text(node, "id").unwrap_or_default();
         let explicit = node.get("explicitStatus").and_then(Value::as_str);
         let owner = node.get("owner").and_then(Value::as_str);
+        let public = node.get("public").and_then(Value::as_bool);
         let facts = NodeFacts {
             kind,
             id: &id,
             explicit_status: explicit,
             owner,
+            public,
         };
         (kind, (self.judge)(&facts))
     }
@@ -204,50 +211,52 @@ impl Walk<'_, '_> {
 
     /// Walks one object. `top` is true for `subsonic-response`, whose members are what the
     /// answer is about (the album of getAlbum, the song of getSong): those are never removed.
-    fn object(&mut self, object: &mut Map<String, Value>, top: bool) {
+    fn object(&mut self, object: &mut Map<String, Value>, top: bool, is_playlist: bool) {
         let mut removed = Removed::default();
-        let keys: Vec<String> = object.keys().cloned().collect();
-        for key in keys {
+        let entries = std::mem::take(object);
+        let mut kept = Map::with_capacity(entries.len());
+        for (key, mut value) in entries {
             let kind = kind_for(&key);
             let mut gone = false;
-            match (kind, object.get_mut(&key)) {
-                (Some(kind), Some(Value::Array(items))) => {
+            match (kind, &mut value) {
+                (Some(kind), Value::Array(items)) => {
                     items.retain_mut(|item| match item {
                         Value::Object(node) => self.keep_json(kind, node, &mut removed),
                         _ => true,
                     });
                 }
-                (Some(kind), Some(Value::Object(node))) if top => {
+                (Some(kind), Value::Object(node)) if top => {
                     let (kind, verdict) = self.judge_json(kind, node);
                     if verdict == Verdict::Mark {
                         self.mark_json(node);
                     }
                     if kind != NodeKind::Song {
-                        self.object(node, false);
+                        self.object(node, false, kind == NodeKind::Playlist);
                     }
                 }
-                (Some(kind), Some(Value::Object(node))) => {
+                (Some(kind), Value::Object(node)) => {
                     gone = !self.keep_json(kind, node, &mut removed);
                 }
-                (None, Some(Value::Object(node))) => self.object(node, false),
-                (None, Some(Value::Array(items))) => {
+                (None, Value::Object(node)) => self.object(node, false, false),
+                (None, Value::Array(items)) => {
                     let group = key == "index";
                     items.retain_mut(|item| {
                         let Value::Object(node) = item else {
                             return true;
                         };
                         let before = group.then(|| artists_in_json(node));
-                        self.object(node, false);
+                        self.object(node, false, false);
                         // An index letter whose every artist went goes too.
                         !matches!(before, Some(n) if n > 0 && artists_in_json(node) == 0)
                     });
                 }
                 _ => {}
             }
-            if gone {
-                object.shift_remove(&key);
+            if !gone {
+                kept.insert(key, value);
             }
         }
+        *object = kept;
         if removed.any() {
             for (name, by) in removed.lowered() {
                 if by > 0
@@ -255,6 +264,9 @@ impl Walk<'_, '_> {
                 {
                     object.insert(name.into(), Value::from((count - by).max(0)));
                 }
+            }
+            if self.note_hidden_personal && is_playlist && removed.songs > 0 {
+                object.insert("octoHiddenPersonalCount".into(), Value::from(removed.songs));
             }
         }
     }
@@ -272,6 +284,9 @@ impl Walk<'_, '_> {
             id: element.attribute("id").unwrap_or(""),
             explicit_status: element.attribute("explicitStatus"),
             owner: element.attribute("owner"),
+            public: element
+                .attribute("public")
+                .map(|v| v.trim().eq_ignore_ascii_case("true")),
         };
         (kind, (self.judge)(&facts))
     }
@@ -284,7 +299,7 @@ impl Walk<'_, '_> {
     }
 
     /// Walks one element, as [`Walk::object`] walks an object.
-    fn element(&mut self, element: &mut XElement, top: bool) {
+    fn element(&mut self, element: &mut XElement, top: bool, is_playlist: bool) {
         let mut removed = Removed::default();
         let content = std::mem::take(&mut element.content);
         let mut kept = Vec::with_capacity(content.len());
@@ -300,7 +315,7 @@ impl Walk<'_, '_> {
                         self.mark_xml(&mut child);
                     }
                     if kind != NodeKind::Song {
-                        self.element(&mut child, false);
+                        self.element(&mut child, false, kind == NodeKind::Playlist);
                     }
                 }
                 Some(kind) => {
@@ -318,7 +333,7 @@ impl Walk<'_, '_> {
                 }
                 None => {
                     let before = (child.name == "index").then(|| artists_in_xml(&child));
-                    self.element(&mut child, false);
+                    self.element(&mut child, false, false);
                     if matches!(before, Some(n) if n > 0 && artists_in_xml(&child) == 0) {
                         continue;
                     }
@@ -334,6 +349,9 @@ impl Walk<'_, '_> {
                 {
                     element.set_attr(name, (count - by).max(0).to_string());
                 }
+            }
+            if self.note_hidden_personal && is_playlist && removed.songs > 0 {
+                element.set_attr("octoHiddenPersonalCount", removed.songs.to_string());
             }
         }
     }
@@ -520,20 +538,27 @@ pub fn edit_answer(
 
 /// The answer with `judge` applied to every node, as [`edit`] tells it.
 fn judge_answer(body: &[u8], judge: &Judge<'_>) -> Edit {
+    judge_answer_with(body, judge, false)
+}
+
+/// Like [`judge_answer`], optionally recording `octoHiddenPersonalCount` on top-level playlists
+/// when personal-library songs are stripped for the owner.
+fn judge_answer_with(body: &[u8], judge: &Judge<'_>, note_hidden_personal: bool) -> Edit {
     let walk = std::cell::RefCell::new(Walk {
         judge,
         changed: false,
+        note_hidden_personal,
     });
     edit(
         body,
         |response| {
             let mut walk = walk.borrow_mut();
-            walk.object(response, true);
+            walk.object(response, true, false);
             walk.changed
         },
         |root| {
             let mut walk = walk.borrow_mut();
-            walk.element(root, true);
+            walk.element(root, true, false);
             walk.changed
         },
     )
@@ -618,20 +643,21 @@ fn lists_rule(context: &AnswerContext<'_>, body: Bytes, privacy: &PrivacyCache) 
         HashSet::new()
     };
 
+    let snapshot = index.snapshot();
     let judge = |facts: &NodeFacts<'_>| -> Verdict {
         match facts.kind {
             NodeKind::Song => {
-                let indexed = index.song(facts.id);
+                let indexed = snapshot.song(facts.id);
                 if let Some(unrated) = kid
                     && kid_filter::is_explicit(
-                        indexed.as_ref().map(|s| s.explicit_status.as_str()),
+                        indexed.map(|s| s.explicit_status.as_str()),
                         facts.explicit_status,
                         unrated,
                     )
                 {
                     return Verdict::Drop;
                 }
-                let library = indexed.as_ref().and_then(|s| s.library_id);
+                let library = indexed.and_then(|s| s.library_id);
                 if view.as_ref().is_some_and(|v| v.hides_song(library)) {
                     return Verdict::Drop;
                 }
@@ -641,7 +667,7 @@ fn lists_rule(context: &AnswerContext<'_>, body: Bytes, privacy: &PrivacyCache) 
                 Verdict::Keep
             }
             NodeKind::Playlist => {
-                if owner_privacy::hides_playlist(&members, facts.owner) {
+                if owner_privacy::hides_playlist(&members, facts.owner, facts.public) {
                     Verdict::Drop
                 } else {
                     Verdict::Keep
@@ -656,7 +682,8 @@ fn lists_rule(context: &AnswerContext<'_>, body: Bytes, privacy: &PrivacyCache) 
             }
         }
     };
-    match judge_answer(&body, &judge) {
+    let note_hidden_personal = owner.is_some_and(|o| o.libraries) && eq_ignore_case(endpoint, "getPlaylist");
+    match judge_answer_with(&body, &judge, note_hidden_personal) {
         Edit::Changed(rewritten) => Bytes::from(rewritten),
         Edit::Unchanged => body,
         // An answer these rules apply to is never sent unread.

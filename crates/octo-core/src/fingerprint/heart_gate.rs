@@ -12,6 +12,8 @@ use crate::common::{SongIdentity, SongMatchOptions, SongTitle};
 use crate::fingerprint::acoust_id_client::{AcoustIdAnswer, AcoustIdOutcome, AnswerRecording};
 use crate::fingerprint::clip_check;
 use crate::fingerprint::heart_release::MOST_HEARD_RECORDINGS;
+pub use crate::fingerprint::keyless::KeylessClip;
+use crate::fingerprint::keyless::{self, FileClip, KeylessSays};
 use crate::fingerprint::name_check::SongSays;
 use crate::fingerprint::verification::{
     AnswerReading, MIN_SHARE, MIN_SOURCES_TO_CONFIRM, Reading, SongName, WeighedRecording,
@@ -28,6 +30,11 @@ pub const NATIVE_CLIENT: &str = "navidrome-native";
 /// same take. Measured: the same recording 0.052 to 0.185, another mix or master of it 0.096 to
 /// 0.200, a re-recording 0.272 and up, a live take 0.40 and up, another song 0.425 and up.
 pub const SAME_TAKE_AT_MOST: f64 = clip_check::MATCH_AT_MOST;
+/// The line a same-take file is held to while AcoustID cannot back it with a reading, and its print's
+/// distance from the heard print is the only sound evidence: the same recording read at most 0.063
+/// against a heard print (0.103 in the library), where another arrangement of the song reads 0.075 and
+/// up.
+pub const KEYLESS_SAME_TAKE_AT_MOST: f64 = 0.12;
 /// A file's advisory tag for explicit words, as iTunes numbers it.
 const ADVISORY_EXPLICIT: i32 = 1;
 /// A file's advisory tag for the clean edit, as iTunes numbers it.
@@ -400,6 +407,9 @@ pub struct HeartGate {
     /// expectation is worked out.
     pub legacy_heard_seconds: Option<i32>,
     pub reading: HeardReading,
+    /// The catalog's clip of the song and of its other versions, read while AcoustID cannot answer.
+    /// [`KeylessClip::NotAsked`] until someone looked, and for any gate saved before the clip existed.
+    pub keyless_clip: KeylessClip,
 }
 
 /// A gate as a file carries it. A listen goes under `Heard` with its reading under `Reading`; a
@@ -429,6 +439,10 @@ struct HeartGateWire {
     imitation: Option<HeardRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     imitation_reading: Option<HeardReading>,
+    /// The catalog's clip, written only once someone looked, so a gate saved before it reads as not
+    /// asked and an older build ignores the field.
+    #[serde(default, skip_serializing_if = "KeylessClip::is_not_asked")]
+    clip: KeylessClip,
 }
 
 impl From<HeartGateWire> for HeartGate {
@@ -458,6 +472,7 @@ impl From<HeartGateWire> for HeartGate {
             expected_seconds,
             legacy_heard_seconds,
             reading,
+            keyless_clip: wire.clip,
         }
     }
 }
@@ -481,6 +496,7 @@ impl From<HeartGate> for HeartGateWire {
             reading,
             imitation,
             imitation_reading,
+            clip: gate.keyless_clip,
         }
     }
 }
@@ -586,6 +602,13 @@ pub enum Acceptance {
     /// [`SAME_TAKE_AT_MOST`] of the heard print, as long as the song, and nothing about it naming
     /// another song or another version.
     SameTake,
+    /// The song, by the catalog's clip alone: the file's print read as the clip at the match line, it
+    /// is as long as the song, and nothing about it names another song or another version. Which
+    /// recording it is stays unproven.
+    CatalogClip,
+    /// The recording, by the file's ISRC: the catalog has no clip of the song, and MusicBrainz files
+    /// the file's code under R's recording with R's title and the file's length.
+    Isrc,
 }
 
 /// Which recording-level tags (MusicBrainz recording id, ISRC) an accepted file may carry.
@@ -595,6 +618,9 @@ pub enum TagClaim {
     Recording { id: String, isrcs: Vec<String> },
     /// Kept as heard: names from the routing, marked unconfirmed, and no recording id or ISRC.
     AsHeard,
+    /// The sound proved the song and not the recording: no recording id, no ISRC, marked "version not
+    /// proven".
+    SongOnly,
 }
 
 /// Why a file was refused.
@@ -614,6 +640,9 @@ pub enum Refusal {
     Unknown,
     /// AcoustID could not check this one file by its sound.
     Unreadable,
+    /// The catalog's clips say it is another song, another take or another version of the song than
+    /// the one asked for.
+    NotTheSong,
 }
 
 /// What the heart does with a file the gate can neither accept nor refuse; the file is never kept.
@@ -691,6 +720,17 @@ pub struct FileFacts {
     /// The file's advisory tag: explicit (1), the clean edit (2) or neither (0), as iTunes
     /// numbers it. None when the file carries none.
     pub advisory: Option<i32>,
+    /// AcoustID is unusable now and this file got no answer because of it: the keyless rules judge
+    /// it. False for every file AcoustID answered or could have answered, and for a file `fpcalc`
+    /// could not print on an install whose AcoustID works.
+    pub keyless: bool,
+    /// What the file's own print says against the gate's catalog clip, once the gate asked for it
+    /// ([`Need::CatalogClip`]).
+    pub clip: Option<FileClip>,
+    /// For a heard gate, the title of the song's version nearest the heard print (inner None: no
+    /// version is nearer than the song's clip), once the gate asked for the clip. Outer None: not
+    /// asked.
+    pub heard_version: Option<Option<String>>,
 }
 
 impl FileFacts {
@@ -707,6 +747,9 @@ impl FileFacts {
             seconds: None,
             names: FileNames::default(),
             advisory: None,
+            keyless: false,
+            clip: None,
+            heard_version: None,
         }
     }
 }
@@ -721,6 +764,9 @@ pub enum Need {
     CurrentRecording(String),
     /// The recordings MusicBrainz lists for this code (`isrc/<code>?inc=artist-credits&fmt=json`).
     IsrcRecordings(String),
+    /// The file's print read against the gate's catalog clip: answered by [`FileFacts::clip`] and,
+    /// for a heard gate whose clip was found, [`FileFacts::heard_version`]. Asked once per file.
+    CatalogClip,
 }
 
 /// The gate's answer for one file: its verdict, or the next fact it needs.
@@ -1049,6 +1095,14 @@ impl HeartGate {
     /// be R's song (its names say so, or cannot tell) is asked of MusicBrainz, since AcoustID
     /// never follows MusicBrainz's merges.
     /// Undecided keeps the heard copy when something was heard, else holds "not yet proven".
+    ///
+    /// While [`FileFacts::keyless`] (AcoustID cannot read the file) the same order holds, with these
+    /// changes. A heard reading of an unclear or missing clip no longer holds everything: the file must
+    /// first read as the song by its own clip (unclear), or by its ISRC (no clip), before the heard
+    /// audio, the heard master or the same take can accept it, and what stays undecided holds
+    /// `AcoustIdOff`. The same take needs no reading and is held to
+    /// [`KEYLESS_SAME_TAKE_AT_MOST`], and must read as the same version as what played. A heart or play
+    /// nothing was heard of is proven by the catalog's clip, else by its ISRC, never by both.
     pub fn judge(&self, facts: &FileFacts, min_score: f64) -> Judgement {
         let catalog = self.r.clone().unwrap_or_default();
         if self.proof_two_applies()
@@ -1062,12 +1116,14 @@ impl HeartGate {
             HeardReading::Busy => return hold(WaitingFor::AcoustId),
             HeardReading::Clip(ClipReading::Busy(wait)) => return hold(*wait),
             HeardReading::Clip(ClipReading::Unprinted) => return hold(ClipReading::UNPRINTED_WAITS_FOR),
-            HeardReading::Clip(
-                ClipReading::AnotherSongOrTake | ClipReading::Unclear | ClipReading::NoClip,
-            ) => {
+            HeardReading::Clip(ClipReading::AnotherSongOrTake) => return hold(WaitingFor::AcoustIdOff),
+            HeardReading::Clip(ClipReading::Unclear | ClipReading::NoClip) if !facts.keyless => {
                 return hold(WaitingFor::AcoustIdOff);
             }
             _ => {}
+        }
+        if let Some(waiting) = self.keyless_heard_route(facts, &catalog) {
+            return waiting;
         }
         if self.heard_usable() && facts.identical {
             return accept(Acceptance::HeardAudio, self.heard_tag(&catalog));
@@ -1082,7 +1138,11 @@ impl HeartGate {
         };
         let findings = label_findings(reading.as_ref(), facts, &r);
         let exact = self.exact_verdict(facts, reading.as_ref(), &r, &findings);
-        if self.same_take(&exact, facts, reading.as_ref(), &r, &findings) {
+        let same_take = self.same_take(&exact, facts, reading.as_ref(), &r, &findings);
+        if facts.keyless {
+            return self.keyless_verdict(exact, same_take, facts, &r);
+        }
+        if same_take {
             return accept(Acceptance::SameTake, self.heard_tag(&r));
         }
         exact
@@ -1190,6 +1250,11 @@ impl HeartGate {
     /// - no label and no reading of the file names another song;
     /// - the file's own names add no version the heard title does not carry
     ///   ([`names_another_version`]).
+    ///
+    /// While [`FileFacts::keyless`] there is no reading, so AcoustID's reading is not asked for and
+    /// the reading-based guard is left out, every other guard stays, and the heard distance is held
+    /// to [`KEYLESS_SAME_TAKE_AT_MOST`] instead of [`SAME_TAKE_AT_MOST`]. Whether the file is the same
+    /// version as what played is [`HeartGate::keyless_same_take`]'s to say.
     fn same_take(
         &self,
         exact: &Judgement,
@@ -1198,15 +1263,16 @@ impl HeartGate {
         r: &HeardRecording,
         findings: &[LabelCheck],
     ) -> bool {
-        let Some(reading) = reading else {
+        if reading.is_none() && !facts.keyless {
             return false;
+        }
+        let at_most = if facts.keyless {
+            KEYLESS_SAME_TAKE_AT_MOST
+        } else {
+            SAME_TAKE_AT_MOST
         };
-        let near_reference = || {
-            self.proof_two_applies()
-                && facts
-                    .heard_distance
-                    .is_some_and(|distance| distance <= SAME_TAKE_AT_MOST)
-        };
+        let near_reference =
+            || self.proof_two_applies() && facts.heard_distance.is_some_and(|distance| distance <= at_most);
         // A file the heard print proves is held to the heard audio's length; a heart never played
         // is held to the catalog's track the person chose.
         let (sounds_like, basis) = if same_take_may_replace(exact) {
@@ -1216,7 +1282,7 @@ impl HeartGate {
         {
             // R's recordings among the candidates carry at least two submissions: a lone
             // submission is one person's word, and proves nothing.
-            let sounds_like = match reading.reading {
+            let sounds_like = reading.is_some_and(|reading| match reading.reading {
                 // A file led by a recording outside R is the catalog's take only when its names
                 // say it is R's song: one whose names cannot tell may be another song.
                 Reading::Ambiguous => {
@@ -1234,7 +1300,7 @@ impl HeartGate {
                 }
                 Reading::Clear => r.from_unclear,
                 _ => false,
-            };
+            });
             (sounds_like, LengthBasis::Expected)
         } else {
             (false, LengthBasis::Expected)
@@ -1243,9 +1309,11 @@ impl HeartGate {
             && self.same_length(facts.seconds, basis)
             && !advisory_opposes(r.explicit, facts.advisory)
             && !findings.contains(&LabelCheck::NamesAnother { other_song: true })
-            && reading
-                .dominant()
-                .is_none_or(|dominant| recording_says(reading, r, dominant) != SongSays::Other)
+            && reading.is_none_or(|reading| {
+                reading
+                    .dominant()
+                    .is_none_or(|dominant| recording_says(reading, r, dominant) != SongSays::Other)
+            })
             && !names_another_version(&facts.names, r)
     }
 
@@ -1267,10 +1335,7 @@ impl HeartGate {
                 .or(expected),
             LengthBasis::Expected => expected,
         };
-        let (Some(file), Some(song)) = (seconds.filter(|seconds| *seconds > 0.0), song) else {
-            return false;
-        };
-        (file - song).abs() <= (SAME_TAKE_LENGTH_SHARE * song).max(SAME_TAKE_LENGTH_SECONDS)
+        length_fits_song(seconds, song)
     }
 
     /// Something was heard that may be the song: not a heart never played, and not a stream that
@@ -1305,6 +1370,153 @@ impl HeartGate {
             _ => TagClaim::AsHeard,
         }
     }
+
+    /// What the file's print says against the gate's clip: the answer the judge was given, else
+    /// [`FileClip::NoClip`] for a gate whose catalog has no clip. None while a clip exists and was not
+    /// read against this file yet ([`Need::CatalogClip`]).
+    fn file_clip(&self, facts: &FileFacts) -> Option<FileClip> {
+        match (&facts.clip, &self.keyless_clip) {
+            (Some(clip), _) => Some(clip.clone()),
+            (None, KeylessClip::NoClip) => Some(FileClip::NoClip),
+            (None, _) => None,
+        }
+    }
+
+    /// Nobody heard the song and the gate is a person's own: a heart, an album heart's track or a
+    /// play.
+    fn nothing_heard_personal(&self) -> bool {
+        self.reading == HeardReading::NotHeard
+            && matches!(
+                self.origin,
+                AcquisitionOrigin::Heart | AcquisitionOrigin::AlbumHeart | AcquisitionOrigin::Play
+            )
+    }
+
+    /// While keyless, what a file of a heard gate whose clip reading was unclear or missing must show
+    /// before the heard audio, the heard master or the same take may keep it. None when it showed it
+    /// (or the gate's reading is another); otherwise the fact still to ask or the hold.
+    ///
+    /// - unclear: the file's own clip reads as the song, or as the version that played;
+    /// - no clip: the file's ISRC names R's recording ([`keyless::isrc_agrees`]).
+    fn keyless_heard_route(&self, facts: &FileFacts, r: &HeardRecording) -> Option<Judgement> {
+        if !facts.keyless {
+            return None;
+        }
+        match &self.reading {
+            HeardReading::Clip(ClipReading::Unclear) => match self.file_clip(facts) {
+                None => Some(Judgement::Needs(Need::CatalogClip)),
+                Some(FileClip::ThisSong) => None,
+                Some(FileClip::AnotherVersion { title }) => {
+                    let heard = facts.heard_version.clone().flatten();
+                    if heard.as_deref() == Some(title.as_str()) {
+                        None
+                    } else {
+                        Some(hold(WaitingFor::AcoustIdOff))
+                    }
+                }
+                Some(FileClip::Busy) => Some(hold(WaitingFor::Deezer)),
+                Some(_) => Some(hold(WaitingFor::AcoustIdOff)),
+            },
+            HeardReading::Clip(ClipReading::NoClip) => {
+                if let Some(waiting) = keyless::isrc_wait(facts) {
+                    return Some(waiting);
+                }
+                if keyless::isrc_agrees(facts, r) {
+                    None
+                } else {
+                    Some(hold(WaitingFor::AcoustIdOff))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The verdict of a keyless file, from the exact rule's verdict `exact` and whether the file is
+    /// the same take: the same take is held to the version that played, a heart nobody played is
+    /// proven by the clip or the ISRC, and a heard gate whose clip reading was unclear or missing that
+    /// would still keep the heard copy holds `AcoustIdOff` instead, since the heard audio is not proven
+    /// to be the song.
+    fn keyless_verdict(
+        &self,
+        exact: Judgement,
+        same_take: bool,
+        facts: &FileFacts,
+        r: &HeardRecording,
+    ) -> Judgement {
+        let verdict = if same_take {
+            self.keyless_same_take(facts, r)
+        } else if self.nothing_heard_personal() && exact == undecided(Undecided::NotYetProven) {
+            self.keyless_nothing_heard(facts, r)
+        } else {
+            exact
+        };
+        let unproven_heard = matches!(
+            self.reading,
+            HeardReading::Clip(ClipReading::Unclear | ClipReading::NoClip)
+        );
+        if unproven_heard && verdict == undecided(Undecided::KeepHeardCopy) {
+            return hold(WaitingFor::AcoustIdOff);
+        }
+        verdict
+    }
+
+    /// A same-take file while keyless: accepted when it is the same version as what played (both read
+    /// as the song, or both as the same other version); refused when it reads as another version or
+    /// another song than what played; else the heard copy stays. A gate whose catalog has no clip has
+    /// no versions to tell apart.
+    fn keyless_same_take(&self, facts: &FileFacts, r: &HeardRecording) -> Judgement {
+        let Some(clip) = self.file_clip(facts) else {
+            return Judgement::Needs(Need::CatalogClip);
+        };
+        if clip == FileClip::Busy {
+            return hold(WaitingFor::Deezer);
+        }
+        if clip == FileClip::OtherSongOrTake {
+            return refuse(Refusal::NotTheSong);
+        }
+        let file_version = clip.version_title().map(str::to_string);
+        let heard_version = if self.keyless_clip == KeylessClip::NoClip {
+            None
+        } else {
+            facts.heard_version.clone().flatten()
+        };
+        if file_version == heard_version {
+            accept(Acceptance::SameTake, self.heard_tag(r))
+        } else if matches!(clip, FileClip::AnotherVersion { .. } | FileClip::OtherSongOrTake) {
+            refuse(Refusal::NotTheSong)
+        } else {
+            undecided(Undecided::KeepHeardCopy)
+        }
+    }
+
+    /// A keyless file of a heart or play nothing was heard of, which the exact rule left "not yet
+    /// proven": the catalog's clip is asked for, then (when there is none) the file's ISRC, and
+    /// [`keyless::keyless_judgement`] decides.
+    fn keyless_nothing_heard(&self, facts: &FileFacts, r: &HeardRecording) -> Judgement {
+        let Some(clip) = self.file_clip(facts) else {
+            return Judgement::Needs(Need::CatalogClip);
+        };
+        if clip == FileClip::Busy {
+            return hold(WaitingFor::Deezer);
+        }
+        if clip == FileClip::NoClip
+            && let Some(waiting) = keyless::isrc_wait(facts)
+        {
+            return waiting;
+        }
+        match keyless::keyless_judgement(&clip, facts, r, self.expected_seconds.value()) {
+            KeylessSays::Song => accept(Acceptance::CatalogClip, TagClaim::SongOnly),
+            KeylessSays::Isrc { recording, code } => accept(
+                Acceptance::Isrc,
+                TagClaim::Recording {
+                    id: recording,
+                    isrcs: vec![code],
+                },
+            ),
+            KeylessSays::NotTheSong { .. } => refuse(Refusal::NotTheSong),
+            KeylessSays::Neither => undecided(Undecided::NotYetProven),
+        }
+    }
 }
 
 /// Which length a file's own length is held to.
@@ -1314,6 +1526,16 @@ enum LengthBasis {
     Heard,
     /// The expectation.
     Expected,
+}
+
+/// Whether a file of `seconds` is as long as a song of `song` seconds: within the larger of
+/// [`SAME_TAKE_LENGTH_SECONDS`] and [`SAME_TAKE_LENGTH_SHARE`] of it. Never when either length is
+/// unknown.
+pub fn length_fits_song(seconds: Option<f64>, song: Option<f64>) -> bool {
+    let (Some(file), Some(song)) = (seconds.filter(|seconds| *seconds > 0.0), song) else {
+        return false;
+    };
+    (file - song).abs() <= (SAME_TAKE_LENGTH_SHARE * song).max(SAME_TAKE_LENGTH_SECONDS)
 }
 
 /// Whether the exact rule's verdict is one a same-take file of something heard is accepted in
@@ -1335,7 +1557,7 @@ fn same_take_may_replace(judgement: &Judgement) -> bool {
 /// Whether a file's advisory tag says the other words than the song's: clean for a song marked
 /// explicit, explicit for one marked the clean edit. A file with no advisory tag, or a song
 /// marked neither, says nothing.
-fn advisory_opposes(song: Option<i32>, advisory: Option<i32>) -> bool {
+pub fn advisory_opposes(song: Option<i32>, advisory: Option<i32>) -> bool {
     matches!(
         (song, advisory),
         (Some(explicit_status::EXPLICIT), Some(ADVISORY_CLEAN))
@@ -1351,7 +1573,7 @@ fn advisory_opposes(song: Option<i32>, advisory: Option<i32>) -> bool {
 /// explicit, clean for one marked the clean edit. The title and the file name are read as
 /// titles; the album is read whole, since a release's name says what kind it is anywhere in it
 /// ("Live at the BBC").
-fn names_another_version(names: &FileNames, r: &HeardRecording) -> bool {
+pub fn names_another_version(names: &FileNames, r: &HeardRecording) -> bool {
     let options = SongMatchOptions {
         also_neutral: SAME_TAKE_NEUTRAL.iter().map(|word| word.to_string()).collect(),
         ..Default::default()
@@ -1427,7 +1649,11 @@ fn file_reading(
 }
 
 /// What each of a file's labels says, the recording id first, then each ISRC.
-fn label_findings(reading: Option<&AnswerReading>, facts: &FileFacts, r: &HeardRecording) -> Vec<LabelCheck> {
+pub(crate) fn label_findings(
+    reading: Option<&AnswerReading>,
+    facts: &FileFacts,
+    r: &HeardRecording,
+) -> Vec<LabelCheck> {
     let reading = reading.filter(|reading| !reading.recordings.is_empty());
     let mut findings = Vec::new();
     if let Some(id) = facts
@@ -1623,6 +1849,10 @@ fn refuse(why: Refusal) -> Judgement {
 
 fn hold(wait: WaitingFor) -> Judgement {
     Judgement::Verdict(GateVerdict::Hold(wait))
+}
+
+fn undecided(kind: Undecided) -> Judgement {
+    Judgement::Verdict(GateVerdict::Undecided(kind))
 }
 
 #[cfg(test)]

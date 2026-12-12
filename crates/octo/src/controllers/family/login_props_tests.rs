@@ -1849,7 +1849,7 @@ async fn with_family_off_the_new_routes_answer_family_off_and_make_nothing() {
 // ------------------------------------------------------------------------------------------
 
 fn family_pages() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../octo/wwwroot/family")
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wwwroot/family")
 }
 
 fn page_source(name: &str) -> String {
@@ -1931,6 +1931,7 @@ fn the_sign_in_page_hands_over_through_intent_and_octo_links() {
     let run = |browser: &str, fragment: &str| -> Value {
         let out = std::process::Command::new("node")
             .arg(&harness)
+            .arg(family.join("..").join("apps.js"))
             .arg(family.join("common.js"))
             .arg(family.join("signin.js"))
             .arg(browser)
@@ -2007,7 +2008,7 @@ const SIGN_IN_HARNESS: &str = r#"
 'use strict';
 const fs = require('fs');
 const vm = require('vm');
-const [common, signin, browser, fragment] = process.argv.slice(2);
+const [apps, common, signin, browser, fragment] = process.argv.slice(2);
 const network = [], navigated = [], replaced = [], links = [];
 function node(tag) {
   const n = {
@@ -2072,6 +2073,7 @@ const context = vm.createContext(Object.assign(window, {
   decodeURIComponent, MutationObserver: function () { this.observe = () => {}; this.disconnect = () => {}; },
   requestAnimationFrame: () => 0,
 }));
+vm.runInContext(fs.readFileSync(apps, 'utf8'), context, { filename: apps });
 vm.runInContext(fs.readFileSync(common, 'utf8'), context, { filename: common });
 vm.runInContext(fs.readFileSync(signin, 'utf8'), context, { filename: signin });
 setTimeout(() => {

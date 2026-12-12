@@ -1,0 +1,21 @@
+<!-- Seeded bad markup for the dependents lint: five problems, nothing else. -->
+<div class="set-row" id="missing-row" data-depends-on="no-such-control">
+  <input id="missing-child" type="checkbox" />
+</div>
+<div class="set-row" id="cycle-a" data-depends-on="cycle-b-switch">
+  <input id="cycle-a-switch" type="checkbox" />
+</div>
+<div class="set-row" id="cycle-b" data-depends-on="cycle-a-switch">
+  <input id="cycle-b-switch" type="checkbox" />
+</div>
+<input id="plain-a" type="checkbox" />
+<input id="plain-b" type="checkbox" />
+<div class="set-row" id="two-ids" data-depends-on="plain-a plain-b" data-depends-when="x">
+  <input id="two-child" type="checkbox" />
+</div>
+<div class="set-row" id="writer-one" data-depends-on="plain-a">
+  <input id="one-line-target" type="number" />
+</div>
+<div class="set-row" id="writer-var" data-depends-on="plain-a">
+  <input id="variable-target" type="number" />
+</div>

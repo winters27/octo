@@ -687,13 +687,9 @@ async fn similar_artist_tracks_scales_to_150_with_bounded_concurrency() {
             async move {
                 match params.get("method").map(String::as_str).unwrap_or("") {
                     "artist.getsimilar" => {
-                        let artists: Vec<String> = (1..=10)
-                            .map(|i| format!(r#"{{"name":"Sim{i}"}}"#))
-                            .collect();
-                        format!(
-                            r#"{{"similarartists":{{"artist":[{}]}}}}"#,
-                            artists.join(",")
-                        )
+                        let artists: Vec<String> =
+                            (1..=10).map(|i| format!(r#"{{"name":"Sim{i}"}}"#)).collect();
+                        format!(r#"{{"similarartists":{{"artist":[{}]}}}}"#, artists.join(","))
                     }
                     "artist.gettoptracks" => {
                         let now = active.fetch_add(1, Ordering::SeqCst) + 1;
@@ -718,10 +714,7 @@ async fn similar_artist_tracks_scales_to_150_with_bounded_concurrency() {
         let _ = axum::serve(listener, app).await;
     });
 
-    let last_fm = LastFmService::with_base_url(
-        store("test-key", true, "en"),
-        &format!("http://{addr}/"),
-    );
+    let last_fm = LastFmService::with_base_url(store("test-key", true, "en"), &format!("http://{addr}/"));
 
     let wide = last_fm.get_similar_artist_tracks("WideSeed", 150).await;
     assert_eq!(wide.len(), 150, "expected 10 artists x 15 tracks");
@@ -900,4 +893,28 @@ async fn a_method_refusal_leaves_the_other_methods_asked() {
         last_fm.get_artist_top_tags("Cher", 5).await.expect("tags"),
         ["pop"]
     );
+}
+
+#[test]
+fn radio_cache_caps_entries_and_evicts_soonest_expiring_first() {
+    let last_fm = with("key", true);
+    let now = Utc::now();
+    {
+        let mut cache = last_fm.radio_cache.lock();
+        for i in 0..RADIO_CACHE_MOST {
+            let expiry = now + TimeDelta::minutes(10 + i as i64);
+            cache.insert(format!("k-{i}"), (expiry, RadioValue::Count(i as i64)));
+        }
+    }
+    // Insert 25 additional entries via keep(); soonest-expiring entries k-0..k-24 must be evicted.
+    for i in 0..25 {
+        last_fm.keep(format!("extra-{i}"), RadioValue::Count(10_000 + i));
+    }
+    let cache = last_fm.radio_cache.lock();
+    assert_eq!(cache.len(), RADIO_CACHE_MOST);
+    for i in 0..25 {
+        assert!(!cache.contains_key(&format!("k-{i}")), "k-{i} should be evicted");
+        assert!(cache.contains_key(&format!("extra-{i}")));
+    }
+    assert!(cache.contains_key("k-25"));
 }

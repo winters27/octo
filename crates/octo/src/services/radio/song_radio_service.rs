@@ -162,14 +162,15 @@ impl SongRadioService {
             }
         }
 
+        // Cap purely local sources before blending when a discovery target is active so they cannot
+        // crowd outside candidates out of the blended pool.
         if let Some(pct) = discovery_target {
             if pct == 100 {
                 for answer in &mut answers {
                     answer.library_songs.clear();
                 }
             } else {
-                let outside_target =
-                    ((target_count as f64) * f64::from(pct) / 100.0).ceil() as usize;
+                let outside_target = ((target_count as f64) * f64::from(pct) / 100.0).ceil() as usize;
                 let local_cap = target_count.saturating_sub(outside_target);
                 for answer in &mut answers {
                     if answer.provider == SOUNDS_ALIKE {
@@ -218,11 +219,9 @@ impl SongRadioService {
         let skip_covers_and_instrumentals = settings.soulseek.skip_covers_and_instrumentals;
         let allowed = |song: &Song| {
             let explicit_ok = match filter {
-                ExplicitFilter::CleanOnly => {
-                    octo_core::models::domain::explicit_status::clean_only_allows(
-                        song.explicit_content_lyrics,
-                    )
-                }
+                ExplicitFilter::CleanOnly => octo_core::models::domain::explicit_status::clean_only_allows(
+                    song.explicit_content_lyrics,
+                ),
                 ExplicitFilter::ExplicitOnly => song.explicit_content_lyrics != Some(3),
                 ExplicitFilter::All => true,
             };
@@ -236,6 +235,7 @@ impl SongRadioService {
 
         let songs: Vec<Song> = match discovery_target {
             None => {
+                // Default legacy path: resolve all picks in parallel, local first.
                 let gate = Semaphore::new(10);
                 let resolved: Vec<Option<Song>> = futures::future::join_all(picks.iter().map(|pick| {
                     let gate = &gate;
@@ -275,14 +275,7 @@ impl SongRadioService {
                         budget_capped = true;
                         break;
                     };
-                    let batch = resolve_batch(
-                        chunk,
-                        auth,
-                        resolver,
-                        ResolveMode::LocalOnly,
-                        remaining,
-                    )
-                    .await;
+                    let batch = resolve_batch(chunk, auth, resolver, ResolveMode::LocalOnly, remaining).await;
                     for (pick, song) in chunk.iter().zip(batch) {
                         let Some(song) = song else { continue };
                         if !song.is_local
@@ -315,14 +308,8 @@ impl SongRadioService {
                         budget_capped = true;
                         break;
                     };
-                    let batch = resolve_batch(
-                        chunk,
-                        auth,
-                        resolver,
-                        ResolveMode::OutsideOnly,
-                        remaining,
-                    )
-                    .await;
+                    let batch =
+                        resolve_batch(chunk, auth, resolver, ResolveMode::OutsideOnly, remaining).await;
                     for (pick, song) in chunk.iter().zip(batch) {
                         let Some(song) = song else { continue };
                         if song.is_local
@@ -355,14 +342,8 @@ impl SongRadioService {
                         })
                         .collect();
                     tag_answers.retain(|answer| !answer.tracks.is_empty());
-                    let tag_picks = radio_blend::blend(
-                        &tag_answers,
-                        &weights,
-                        blend_cap,
-                        &seed_key,
-                        seed_id,
-                        count,
-                    );
+                    let tag_picks =
+                        radio_blend::blend(&tag_answers, &weights, blend_cap, &seed_key, seed_id, count);
                     for chunk in tag_picks.chunks(DISCOVERY_BATCH_SIZE) {
                         if outside_candidates.len() >= target_count {
                             quota_reached = true;
@@ -372,14 +353,8 @@ impl SongRadioService {
                             budget_capped = true;
                             break;
                         };
-                        let batch = resolve_batch(
-                            chunk,
-                            auth,
-                            resolver,
-                            ResolveMode::OutsideOnly,
-                            remaining,
-                        )
-                        .await;
+                        let batch =
+                            resolve_batch(chunk, auth, resolver, ResolveMode::OutsideOnly, remaining).await;
                         for (pick, song) in chunk.iter().zip(batch) {
                             let Some(song) = song else { continue };
                             if song.is_local
@@ -402,8 +377,7 @@ impl SongRadioService {
             Some(pct) => {
                 let budget = *self.resolve_budget.lock();
                 let started = Instant::now();
-                let outside_target =
-                    ((target_count as f64) * f64::from(pct) / 100.0).ceil() as usize;
+                let outside_target = ((target_count as f64) * f64::from(pct) / 100.0).ceil() as usize;
                 let mut outside_candidates: Vec<(Song, f64)> = Vec::new();
                 let mut local_candidates: Vec<(Song, f64)> = Vec::new();
 
@@ -418,14 +392,8 @@ impl SongRadioService {
                         budget_capped = true;
                         break;
                     };
-                    let batch = resolve_batch(
-                        chunk,
-                        auth,
-                        resolver,
-                        ResolveMode::PreferLocal,
-                        remaining,
-                    )
-                    .await;
+                    let batch =
+                        resolve_batch(chunk, auth, resolver, ResolveMode::PreferLocal, remaining).await;
                     for (pick, song) in chunk.iter().zip(batch) {
                         let Some(song) = song else { continue };
                         if Some(song.id.as_str()) == seed_id
@@ -463,14 +431,8 @@ impl SongRadioService {
                         })
                         .collect();
                     tag_answers.retain(|answer| !answer.tracks.is_empty());
-                    let tag_picks = radio_blend::blend(
-                        &tag_answers,
-                        &weights,
-                        blend_cap,
-                        &seed_key,
-                        seed_id,
-                        count,
-                    );
+                    let tag_picks =
+                        radio_blend::blend(&tag_answers, &weights, blend_cap, &seed_key, seed_id, count);
                     for chunk in tag_picks.chunks(DISCOVERY_BATCH_SIZE) {
                         if outside_candidates.len() >= outside_target {
                             quota_reached = true;
@@ -480,14 +442,8 @@ impl SongRadioService {
                             budget_capped = true;
                             break;
                         };
-                        let batch = resolve_batch(
-                            chunk,
-                            auth,
-                            resolver,
-                            ResolveMode::OutsideOnly,
-                            remaining,
-                        )
-                        .await;
+                        let batch =
+                            resolve_batch(chunk, auth, resolver, ResolveMode::OutsideOnly, remaining).await;
                         for (pick, song) in chunk.iter().zip(batch) {
                             let Some(song) = song else { continue };
                             if song.is_local
@@ -646,9 +602,7 @@ async fn resolve(
 ) -> Option<Song> {
     let song = match (mode, &pick.library_song, &pick.track) {
         (ResolveMode::OutsideOnly, Some(_), _) => None,
-        (_, Some(library), _) if pick.needs_reading => {
-            resolver.read_library_song(&library.id, auth).await
-        }
+        (_, Some(library), _) if pick.needs_reading => resolver.read_library_song(&library.id, auth).await,
         (_, Some(library), _) => Some(library.clone()),
         (ResolveMode::LocalOnly, None, Some(track)) => {
             resolver

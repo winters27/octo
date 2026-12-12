@@ -558,7 +558,7 @@ mod acoust_id_key_tests {
         let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let read =
             |name: &str| std::fs::read_to_string(repo.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
-        assert!(read("octo/appsettings.json").contains(r#""VerifyDownloads": true,"#));
+        assert!(read("crates/octo-core/appsettings.json").contains(r#""VerifyDownloads": true,"#));
         assert!(
             read("docker-compose.yml").contains("Soulseek__VerifyDownloads: ${SLSKD_VERIFY_DOWNLOADS:-true}")
         );

@@ -404,7 +404,7 @@ fn collect_playlist_names(element: &XElement, names: &mut Vec<String>) {
 pub fn visible_stations(state: &AppState, username: &str) -> Vec<LastFmRadioStation> {
     let settings = state.settings.current();
     let last_fm = &settings.last_fm;
-    if !last_fm.enable_radio || username.is_empty() {
+    if !last_fm.enable_radio || username.is_empty() || !settings.subsonic.outside_music.shows_outside() {
         return Vec::new();
     }
     state

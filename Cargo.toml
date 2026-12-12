@@ -9,8 +9,8 @@ exclude = ["sonic"]
 
 [workspace.package]
 # Not the release the dashboard shows: CARGO_PKG_VERSION cannot hold the leading zero of
-# 2026.10.05. That comes from OCTO_VERSION at build time, else the root VERSION file, else the
-# C# app's octo/octo.csproj while both builds live side by side (crates/octo-core/build.rs).
+# 2026.10.05. That comes from OCTO_VERSION at build time, else the root VERSION file
+# (crates/octo-core/build.rs).
 version = "2026.10.5"
 edition = "2024"
 rust-version = "1.99"

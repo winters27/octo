@@ -1,9 +1,5 @@
 name: CI
 
-# Every check a commit must pass: the Rust server (format, clippy, tests, cargo-deny), the shim,
-# Octo's Mornye helper, octo-sonic, the update helper and the installer, and the C# app that stays in octo/ until it
-# is removed after the Rust release (the migration plan's cleanup). docker.yml calls this before
-# it publishes any image, with the C# job left out: no image holds the C# app.
 on:
   push:
     branches: [main]
@@ -11,25 +7,13 @@ on:
     types: [opened, synchronize, reopened]
     branches: [main]
   workflow_call:
-    inputs:
-      csharp:
-        description: Also build and test the C# app (octo/, octo.Tests/).
-        type: boolean
-        default: true
   workflow_dispatch:
 
-# Superseded PR pushes are pointless to finish, so cancel those. Never cancel on main: a run
-# there is the record of whether that commit is good. github.workflow is the caller's name when
-# docker.yml calls this, so its run never waits behind, or cancels, a push run here.
 concurrency:
   group: ${{ github.workflow }}-ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-env:
-  DOTNET_VERSION: "9.0.x"
-
 jobs:
-  # The Rust server: the workspace in Cargo.toml, crates/.
   rust:
     runs-on: ubuntu-latest
 
@@ -37,22 +21,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      # rustup is on the runner; with no argument it installs what rust-toolchain.toml
-      # names (the channel and the rustfmt and clippy components).
       - name: Rust toolchain
         run: rustup toolchain install
 
-      # ~/.cargo (registry, git) and target/, keyed on the toolchain, Cargo.lock and the
-      # manifests. Saved only from main, so branches and PRs read that cache but never evict it.
       - name: Cache cargo and target
         uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # ffmpeg for the Radio transcoder, loudness and spectrum tests; fpcalc for the
-      # fingerprint tests; Noto CJK, Symbola and DejaVu, as in the image, so the cover tests
-      # draw names in other scripts with the same fallback fonts. Tests that need a missing
-      # tool skip themselves, so a gap here shows up as a skip, not a failure.
       - name: Install ffmpeg, fpcalc and cover fonts
         run: |
           sudo apt-get update
@@ -65,10 +41,6 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --tests -- -D warnings
 
-      # Building the octo crate's tests while others build beside it, then running them, needs
-      # more memory than the runner has; with no room to page, the runner is killed and the job
-      # says only that it lost communication. A 12 GB swap file and two compiles at a time keep
-      # it inside the machine.
       - name: Swap for the test build
         run: |
           sudo swapoff -a
@@ -82,16 +54,10 @@ jobs:
       - name: Test
         run: cargo test --workspace -j 2
 
-      # octo-sonic (sonic/) sits inside this workspace's folder but is its own project
-      # (exclude in Cargo.toml). If that line goes, cargo refuses to run in sonic/; catch it
-      # here rather than in the sonic job.
       - name: sonic stays outside the workspace
         working-directory: sonic
         run: cargo metadata --format-version 1 --no-deps > /dev/null
 
-  # Licenses, banned or duplicated crates and unknown sources (deny.toml). Advisories run
-  # beside them but do not fail the build: a new RustSec advisory against a dependency is
-  # news to act on, not a fault of the commit that happened to run when it was published.
   rust-deny:
     runs-on: ubuntu-latest
     strategy:
@@ -111,53 +77,8 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check ${{ matrix.checks }}
-          # The action's container brings its own toolchain; match rust-toolchain.toml.
           rust-version: "1.99"
 
-  # The C# app (2026.10.05 and earlier) stays in the tree beside the Rust server until it is
-  # removed, so it keeps building and passing its tests until then. docker.yml leaves it out.
-  csharp:
-    if: ${{ inputs.csharp != false }}
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v6
-        with:
-          dotnet-version: ${{ env.DOTNET_VERSION }}
-
-      # ffmpeg for the Radio transcoder; Noto CJK and Symbola, as in the
-      # image, so the cover tests can draw names in other scripts.
-      - name: Install Radio transcoder and cover fonts
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-noto-cjk fonts-symbola
-
-      - name: Restore dependencies
-        run: dotnet restore
-
-      - name: Build
-        run: dotnet build --configuration Release --no-restore
-
-      - name: Test
-        run: dotnet test --configuration Release --no-build --verbosity normal
-        env:
-          # The WebApplicationFactory tests boot the real Program, and on this
-          # runner that first host build has ranged from 1m32s to over 5m
-          # across runs of the same commit's code (2m08s on the PR run, timeout
-          # on the merge run, 1m32s on the release run). The resolver kills the
-          # build at 5m by default, which turned that variance into a flaky
-          # red on main. Locally the same build takes about a second, so this
-          # only widens the CI cliff; a genuine hang still fails the job.
-          DOTNET_HOST_FACTORY_RESOLVER_DEFAULT_TIMEOUT_IN_SECONDS: "600"
-
-  # The shim is Python and its image is built only after a merge (docker.yml
-  # publishes it) or on the deploy host, so before this job a syntax error in
-  # app.py passed CI and was discovered when the container failed to restart in
-  # production. compileall alone justifies
-  # the two minutes; the gate tests cover the concurrency logic that decides
-  # whether a play queues behind background prewarm.
   shim:
     runs-on: ubuntu-latest
 
@@ -176,7 +97,6 @@ jobs:
       - name: Install test dependencies
         run: pip install -r yt-dlp-shim/requirements-dev.txt
 
-      # ffmpeg for the /download format tests, which read the files they land.
       - name: Install ffmpeg
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
 
@@ -185,10 +105,6 @@ jobs:
           OCTO_TESTS_NEED_FFMPEG: "1"
         run: pytest yt-dlp-shim/tests -q
 
-  # Octo's Mornye image (mornye/) adds a launcher and an assist helper to Mornye's published
-  # image; compose builds it on the server. The helper's rules (the token, which of Mornye's
-  # pauses it ends, which browsers it shows, the order of pointer events) and the launcher are
-  # tested here, with the library versions the pinned image ships.
   mornye:
     runs-on: ubuntu-latest
 
@@ -213,8 +129,6 @@ jobs:
       - name: Launcher tests
         run: bash mornye/tests/test_launcher.sh
 
-  # octo-sonic, the Sounds alike reader (Rust, bliss-rs over FFmpeg). Nothing else builds its
-  # image, so the image build is checked here too.
   sonic:
     runs-on: ubuntu-latest
     defaults:
@@ -243,11 +157,6 @@ jobs:
         working-directory: .
         run: docker build ./sonic
 
-  # The update helper runs as root on people's servers and is never built into
-  # an image, so a mistake in it would surface only when someone presses Update
-  # now. shellcheck catches the shell's traps; the test runs it against a
-  # throwaway git origin with Docker faked. The installer rewrites people's .env
-  # on every re-run, so its test checks a re-run keeps everything they set.
   update-helper:
     runs-on: ubuntu-latest
 

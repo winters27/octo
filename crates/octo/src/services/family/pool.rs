@@ -705,6 +705,29 @@ fn has_valid_folder(name: &str) -> bool {
     valid_username(&folder_of(name))
 }
 
+/// One-shot test pause fired right after `move_pool_file_with_pass` in `detach_for_edit`.
+#[cfg(test)]
+struct DetachPause {
+    pool_path: String,
+    reached: std::sync::mpsc::SyncSender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+/// How [`remove_member_link_with_pass`] handles a regular (non-symlink) file at a member's path.
+enum CopyMemberFile {
+    /// Leave real files untouched (Symlink mode and dangling-link sweeps).
+    Keep,
+    /// Move a Copy-mode regular file to trash with metadata from the pool store.
+    Quarantine {
+        quarantine: Arc<LibraryActionQuarantine>,
+        title: String,
+        artist: String,
+        album: String,
+    },
+    /// Delete a Copy-mode duplicate whose canonical file was just promoted to the shared library.
+    DeletePromoted,
+}
+
 /// The family pool. See the module comment.
 pub struct FamilyPool {
     me: Weak<FamilyPool>,
@@ -752,6 +775,9 @@ pub struct FamilyPool {
     /// How long each copy waits before it starts (tests make copies slow with it).
     #[cfg(test)]
     copy_pause: Mutex<Duration>,
+    /// One-shot test pause fired right after `move_pool_file` in `detach_for_edit`.
+    #[cfg(test)]
+    detach_after_move: Mutex<Option<DetachPause>>,
     /// How many sweeps got past the spacing (tests count them).
     #[cfg(test)]
     sweeps_run: std::sync::atomic::AtomicUsize,
@@ -815,6 +841,8 @@ impl FamilyPool {
             timing,
             #[cfg(test)]
             copy_pause: Mutex::new(Duration::ZERO),
+            #[cfg(test)]
+            detach_after_move: Mutex::new(None),
             #[cfg(test)]
             sweeps_run: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -953,6 +981,56 @@ impl FamilyPool {
         *self.copy_pause.lock() = pause;
     }
 
+    /// Arms a one-shot pause right after `move_pool_file` in `detach_for_edit` for `pool_path`.
+    /// Returns `(reached_rx, release_tx)` so tests wait deterministically without sleeps.
+    #[cfg(test)]
+    pub(crate) fn pause_detach_after_move(
+        &self,
+        pool_path: &str,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::SyncSender<()>) {
+        let (reached_tx, reached_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        *self.detach_after_move.lock() = Some(DetachPause {
+            pool_path: pool_path.to_string(),
+            reached: reached_tx,
+            release: release_rx,
+        });
+        (reached_rx, release_tx)
+    }
+
+    #[cfg(test)]
+    fn take_detach_after_move(&self, pool_path: &str) -> Option<DetachPause> {
+        let mut slot = self.detach_after_move.lock();
+        if slot.as_ref().is_some_and(|p| p.pool_path == pool_path) {
+            slot.take()
+        } else {
+            None
+        }
+    }
+
+    fn copy_quarantine_for(&self, pool_path: &str) -> CopyMemberFile {
+        if self.mode() != LinkMode::Copy {
+            return CopyMemberFile::Keep;
+        }
+        let entry = self.store.get(pool_path);
+        let mut title = entry.as_ref().map(|e| e.title.clone()).unwrap_or_default();
+        if title.trim().is_empty() {
+            title = Path::new(pool_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+        }
+        let artist = entry.as_ref().map(|e| e.artist.clone()).unwrap_or_default();
+        let album = entry.as_ref().map(|e| e.album.clone()).unwrap_or_default();
+        CopyMemberFile::Quarantine {
+            quarantine: Arc::clone(&self.quarantine),
+            title,
+            artist,
+            album,
+        }
+    }
+
     #[cfg(test)]
     fn copy_pause(&self) -> Duration {
         *self.copy_pause.lock()
@@ -1038,13 +1116,16 @@ impl FamilyPool {
         Some(format!("{}/{relative}", self.member_root(user)))
     }
 
-    /// The pool file a member's link (or copy) stands for.
+    /// The pool file a member's link (or copy) stands for, by path layout alone.
     pub fn pool_path_of_link(&self, user: &str, link: &str) -> Option<String> {
         let root = self.member_root(user);
         let relative = link.strip_prefix(&root)?.strip_prefix('/')?;
         (!relative.is_empty()).then(|| format!("{}/{relative}", self.pool_root_path()))
     }
 
+    /// Returns the pool path ONLY if `path` is actually pooled for `user`: either a symlink
+    /// targeting `<members>/.pool/<rel>` or (in copy mode) still listed in `store.refs` for
+    /// `user`. Returns `None` for detached or manually placed regular files.
     pub fn is_pooled_for(&self, user: &str, path: &str) -> Option<String> {
         let pool_path = self.pool_path_of_link(user, path)?;
         if is_symlink_to_pool(Path::new(path), &pool_path) {
@@ -1084,6 +1165,9 @@ impl FamilyPool {
         Ok(None)
     }
 
+    /// Finds `(member_username, pool_path)` if `path` belongs to any Family member's folder and
+    /// is currently pooled for that member. Used by admin (`EditScope::Any`) callers before
+    /// editing or quarantining a member's file.
     pub fn pooled_owner_of(&self, path: &str) -> Option<(String, String)> {
         for member in self.family.members() {
             if let Some(pool_path) = self.is_pooled_for(&member.username, path) {
@@ -1106,10 +1190,17 @@ impl FamilyPool {
         Ok(None)
     }
 
+    /// Triggers a Navidrome library scan for a specific library id.
     pub async fn trigger_library_scan_of(&self, library_id: i64) {
         self.library.trigger_library_scan_of(library_id).await;
     }
 
+    /// Detaches `user`'s pooled song (`pool_path`) into a regular file owned exclusively by
+    /// `user` before an in-place tag/cover edit or quarantine move.
+    ///
+    /// Runs to completion as its own task (`whole_child`) so a dropped caller future never leaves
+    /// the pool claim released while disk work runs or `FamilyPoolStore` out of sync with disk.
+    /// Preserves source `mtime` on copy (best-effort) so pre-checked `expected_stamp` stays valid.
     pub async fn detach_for_edit(&self, pool_path: &str, user: &str) -> Result<bool, PoolError> {
         let parts = self.gate_parts();
         parts
@@ -1200,6 +1291,8 @@ impl FamilyPool {
         let member_owned = member_name.clone();
         let pause = self.copy_pause();
         let child_passes = passes.for_child();
+        #[cfg(test)]
+        let after_move = self.take_detach_after_move(pool_path);
         let outcome = on_disk(move || -> Result<DetachedKind, GatedFsError> {
             let link_path = Path::new(&link_owned);
             let pool_file = Path::new(&pool_owned);
@@ -1267,6 +1360,11 @@ impl FamilyPool {
                         }
                     }
                     move_pool_file_with_pass(&child_passes, &places.staging, pool_file, link_path)?;
+                    #[cfg(test)]
+                    if let Some(gate) = after_move {
+                        let _ = gate.reached.send(());
+                        let _ = gate.release.recv();
+                    }
                     if let Some(mtime) = source_mtime
                         && let Err(err) = gated_fs::set_modified(&child_passes, link_path, mtime)
                         && (matches!(err, GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))
@@ -2667,9 +2765,10 @@ impl FamilyPool {
             pool_path.to_string(),
             passes.for_child(),
         );
+        let copy_file = self.copy_quarantine_for(pool_path);
         on_disk(move || -> Result<bool, GatedFsError> {
             let companions = companions_with_pass(&child_passes, &path)?;
-            remove_member_link_if_present_with_pass(&child_passes, &places, &name, &path, &companions)
+            remove_member_link_if_present_with_pass(&child_passes, &places, &name, &path, &companions, &copy_file)
         })
         .await
         .map_err(|err| Exit::Judge(err.into()))?
@@ -2853,10 +2952,19 @@ impl FamilyPool {
                     path.clone(),
                     passes.for_child(),
                 );
-                on_disk(move || remove_member_link_with_pass(&child_passes, &places, &name, &pool_path, &[]))
-                    .await
-                    .map_err(|err| Exit::Judge(err.into()))?
-                    .map_err(Exit::from)?;
+                on_disk(move || {
+                    remove_member_link_with_pass(
+                        &child_passes,
+                        &places,
+                        &name,
+                        &pool_path,
+                        &[],
+                        &CopyMemberFile::Keep,
+                    )
+                })
+                .await
+                .map_err(|err| Exit::Judge(err.into()))?
+                .map_err(Exit::from)?;
                 if let Some(library_id) = self.family.member(user).and_then(|m| m.personal_library_id) {
                     self.library.trigger_library_scan_of(library_id).await;
                 }
@@ -2965,6 +3073,8 @@ impl FamilyPool {
             .map(|member| member.username)
             .filter(|name| has_valid_folder(name))
             .collect();
+        let recorded = self.store.get(pool_path).is_some();
+        let mode = self.mode();
         let (places, path, quarantine, child_passes) = (
             self.places(),
             pool_path.to_string(),
@@ -2972,7 +3082,7 @@ impl FamilyPool {
             passes.for_child(),
         );
         let outcome = on_disk(move || {
-            trash_unless_linked_with_pass(&child_passes, &places, &names, &path, &quarantine)
+            trash_unless_linked_with_pass(&child_passes, &places, &names, &path, &quarantine, mode, recorded)
         })
         .await
         .map_err(|err| Exit::Judge(err.into()))?
@@ -3485,6 +3595,11 @@ impl FamilyPool {
         };
         let moved = {
             let (target, child_passes) = (target.clone(), passes.for_child());
+            let copy_file = if self.mode() == LinkMode::Copy {
+                CopyMemberFile::DeletePromoted
+            } else {
+                CopyMemberFile::Keep
+            };
             on_disk(move || -> Result<(), GatedFsError> {
                 let companions = companions_with_pass(&child_passes, &path)?;
                 wait_before_copy(pause);
@@ -3514,7 +3629,7 @@ impl FamilyPool {
                 );
                 for name in &seer_names {
                     if let Err(e) =
-                        remove_member_link_with_pass(&child_passes, &places, name, &path, &companions)
+                        remove_member_link_with_pass(&child_passes, &places, name, &path, &companions, &copy_file)
                     {
                         warn!("FAMILY could not remove {name}'s link to {path} after move: {e}");
                     }
@@ -4439,6 +4554,7 @@ impl FamilyPool {
         };
         let target = format!("{}/{KEPT_FOLDER}/{name}/{relative}", places.members);
         let (path, name, child_passes) = (pool_path.to_string(), name.to_string(), passes.for_child());
+        let copy_file = self.copy_quarantine_for(pool_path);
         on_disk(move || -> Result<(), GatedFsError> {
             let target = if gated_fs::exists(&child_passes, &target)? {
                 PathHelper::resolve_unique_path(&target)
@@ -4459,7 +4575,7 @@ impl FamilyPool {
                 Path::new(&target),
                 false,
             );
-            let _ = remove_member_link_with_pass(&child_passes, &places, &name, &path, &companions);
+            let _ = remove_member_link_with_pass(&child_passes, &places, &name, &path, &companions, &copy_file);
             if let Some(folder) = Path::new(&path).parent() {
                 let _ = remove_lonely_covers_with_pass(&child_passes, folder);
                 let _ = prune_empty_with_pass(&child_passes, folder, Path::new(&places.pool));
@@ -5402,6 +5518,8 @@ fn is_symlink_with_pass(passes: &PassSet, path: &Path) -> Result<bool, GatedFsEr
     }
 }
 
+/// True when `link` is a symlink on disk whose target resolves to `pool_path`.
+/// Never returns true for regular files (detached or manually placed).
 fn is_symlink_to_pool(link: &Path, pool_path: &str) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(link) else {
         return false;
@@ -5413,6 +5531,7 @@ fn is_symlink_to_pool(link: &Path, pool_path: &str) -> bool {
     {
         return canon_link == canon_pool;
     }
+    // Fallback when pool_path does not exist yet/anymore: resolve relative symlink lexically.
     let Ok(raw_target) = std::fs::read_link(link) else {
         return false;
     };
@@ -5448,6 +5567,7 @@ fn is_symlink_to_pool_with_pass(
     Ok(norm_resolved == norm_pool)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DetachedKind {
     SoleOwner,
     SharedCopy,
@@ -5465,20 +5585,36 @@ enum Trashing {
     Stayed,
 }
 
-/// Sends a pool file to the trash unless one of `names` (members) still has something at its
-/// place in their library, then tidies its folder away when nothing else is in it.
+/// Sends a pool file to the trash unless one of `names` (members) still holds it on disk:
+/// - In symlink mode (or whenever a symlink exists): ONLY a symlink targeting `pool_path` counts,
+///   so a detached or manually placed regular file at the same path is NEVER re-attached.
+/// - In copy mode: if `recorded` is true (its `store` refs were explicitly emptied by unlink or
+///   detach), no regular file is re-attached; only an unrecorded pool file falls back to checking
+///   regular files during crash recovery.
 fn trash_unless_linked_with_pass(
     passes: &PassSet,
     places: &Places,
     names: &[String],
     pool_path: &str,
     quarantine: &LibraryActionQuarantine,
+    mode: LinkMode,
+    recorded: bool,
 ) -> Result<Trashing, GatedFsError> {
     let mut holders = Vec::new();
     if let Some(relative) = places.relative(pool_path) {
         for name in names {
-            match gated_fs::lstat(passes, places.under(name, &relative)) {
-                Ok(_) => holders.push(name.clone()),
+            let candidate = places.under(name, &relative);
+            let path = Path::new(&candidate);
+            if is_symlink_to_pool_with_pass(passes, path, pool_path)? {
+                holders.push(name.clone());
+                continue;
+            }
+            if mode != LinkMode::Copy || recorded {
+                continue;
+            }
+            match gated_fs::lstat(passes, path) {
+                Ok(st) if st.is_file() => holders.push(name.clone()),
+                Ok(_) => {}
                 Err(err) if err.is_not_found() => {}
                 Err(err) => return Err(err),
             }
@@ -5588,14 +5724,23 @@ fn make_link_with_pass(
 /// Removes `name`'s link to a pool file, their links to its `companions` (read before the pool
 /// file moved; never the folder's cover, which the album shares), and their album folder's cover
 /// link and folders once nothing else is in them.
+///
+/// Only symlinks are unlinked directly. If a real file stands at the member path:
+/// - [`CopyMemberFile::Quarantine`] (explicit member removal or keep-aside in [`LinkMode::Copy`]):
+///   the regular file and its sidecars move to trash with title/artist/album from the pool store;
+/// - [`CopyMemberFile::DeletePromoted`] (promotion in [`LinkMode::Copy`]): the duplicate member
+///   copy is deleted outright because the canonical song is already in the shared library;
+/// - [`CopyMemberFile::Keep`] ([`LinkMode::Symlink`] and dangling-link sweeps): the real file is
+///   left untouched so a stop mid-detach can never lose the member's song.
 fn remove_member_link_with_pass(
     passes: &PassSet,
     places: &Places,
     name: &str,
     pool_path: &str,
     companions: &[String],
+    copy_file: &CopyMemberFile,
 ) -> Result<(), GatedFsError> {
-    remove_member_link_if_present_with_pass(passes, places, name, pool_path, companions).map(|_| ())
+    remove_member_link_if_present_with_pass(passes, places, name, pool_path, companions, copy_file).map(|_| ())
 }
 
 fn remove_member_link_if_present_with_pass(
@@ -5604,20 +5749,74 @@ fn remove_member_link_if_present_with_pass(
     name: &str,
     pool_path: &str,
     companions: &[String],
+    copy_file: &CopyMemberFile,
 ) -> Result<bool, GatedFsError> {
     let Some(relative) = places.relative(pool_path) else {
         return Ok(false);
     };
     let link = places.under(name, &relative);
     let link_path = Path::new(&link);
+    let delete_regular_companions = matches!(copy_file, CopyMemberFile::DeletePromoted);
     let link_existed = match gated_fs::lstat(passes, link_path) {
-        Ok(_) => {
+        Ok(st) if st.is_symlink() => {
             match gated_fs::remove_file(passes, link_path) {
                 Ok(()) => {}
                 Err(err) if err.is_not_found() => {}
                 Err(err @ (GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))) => return Err(err),
                 Err(err) if is_lost_disk(&err) => return Err(err),
                 Err(e) => warn!("FAMILY could not remove {link}: {e}"),
+            }
+            true
+        }
+        Ok(st) => {
+            match copy_file {
+                CopyMemberFile::Quarantine {
+                    quarantine,
+                    title,
+                    artist,
+                    album,
+                } => {
+                    let file = ResolvedSongFile {
+                        navidrome_id: String::new(),
+                        absolute_path: link.clone(),
+                        size_bytes: st.size as i64,
+                        title: title.clone(),
+                        artist: artist.clone(),
+                        album: album.clone(),
+                        suffix: extension_of(&link),
+                        duration_seconds: None,
+                        source: PathSource::LocalMappings,
+                        album_artist: None,
+                        raw_path: None,
+                        library_id: None,
+                    };
+                    let moved = quarantine.move_file_with_sidecars_with_pass(
+                        passes,
+                        &file,
+                        &places.members,
+                        LibraryAction::Delete,
+                        "family",
+                        true,
+                        None,
+                    )?;
+                    if !moved.moved {
+                        warn!(
+                            "FAMILY could not move copy-mode {link} to the trash: {}",
+                            moved.error.unwrap_or_default()
+                        );
+                    }
+                }
+                CopyMemberFile::DeletePromoted => match gated_fs::remove_file(passes, link_path) {
+                    Ok(()) => {}
+                    Err(err) if err.is_not_found() => {}
+                    Err(err @ (GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))) => return Err(err),
+                    Err(err) if is_lost_disk(&err) => return Err(err),
+                    Err(e) => warn!("FAMILY could not remove promoted copy-mode file {link}: {e}"),
+                },
+                CopyMemberFile::Keep => {
+                    warn!("FAMILY left real file at {link} untouched (not a pool symlink)");
+                    return Ok(true);
+                }
             }
             true
         }
@@ -5632,7 +5831,19 @@ fn remove_member_link_if_present_with_pass(
             continue;
         }
         if let Some(companion_relative) = places.relative(companion) {
-            match gated_fs::remove_file(passes, places.under(name, &companion_relative)) {
+            let member_comp = places.under(name, &companion_relative);
+            let comp_path = Path::new(&member_comp);
+            let removable = match gated_fs::lstat(passes, comp_path) {
+                Ok(st) => st.is_symlink() || (delete_regular_companions && st.is_file()),
+                Err(err) if err.is_not_found() => false,
+                Err(err @ (GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))) => return Err(err),
+                Err(err) if is_lost_disk(&err) => return Err(err),
+                Err(_) => false,
+            };
+            if !removable {
+                continue;
+            }
+            match gated_fs::remove_file(passes, comp_path) {
                 Ok(()) => {}
                 Err(err) if err.is_not_found() => {}
                 Err(err @ (GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))) => return Err(err),

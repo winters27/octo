@@ -17,6 +17,7 @@ use tracing::{debug, error, info, warn};
 use super::duplicate_fixer::fix_playlist_comment;
 use super::library_action_executor::{LibraryActionExecutor, LibraryActionRequest};
 use super::library_action_journal::{LibraryActionState, action_name};
+use super::library_action_policy::{LibraryActionPolicy, RunCaller};
 use super::{LibraryActionJournal, LibraryActionQuarantine};
 use crate::services::gate::Unlocked;
 use crate::services::library::library_api::LibraryApi;
@@ -98,7 +99,8 @@ impl LibraryActionPlaylistWorker {
 
         // Feature-gated by early return, which leaves the service registered but idle. Turning
         // file removal on is a deliberate act, so it is not worth a restart-free toggle.
-        if !settings.enabled || !settings.playlists_enabled {
+        let policy = LibraryActionPolicy::for_run(&RunCaller::Unattended { as_user: None }, &settings);
+        if !policy.on() || !settings.playlists_enabled {
             info!("Library actions are off; the playlist worker is idle");
             return Ok(());
         }
@@ -149,11 +151,12 @@ impl LibraryActionPlaylistWorker {
 
     async fn sweep_unlocked(&self, unlocked: &mut Unlocked, stopping: &CancellationToken) {
         let settings = self.settings.current().library_actions.clone();
-        if !settings.enabled || !settings.playlists_enabled {
+        let policy = LibraryActionPolicy::for_run(&RunCaller::Unattended { as_user: None }, &settings);
+        if !policy.on() || !settings.playlists_enabled {
             return;
         }
 
-        let wanted = Self::wanted_playlists(&settings);
+        let wanted = Self::wanted_playlists(&settings, &policy);
         if wanted.is_empty() {
             return;
         }
@@ -170,7 +173,13 @@ impl LibraryActionPlaylistWorker {
 
             // The owner comes from Navidrome's own record, not from a request parameter. That
             // is the strongest form of the allowlist check available.
-            if !settings.is_allowed(Some(&playlist.owner)) {
+            let owner = LibraryActionPolicy::for_run(
+                &RunCaller::App {
+                    user: Some(playlist.owner.clone()),
+                },
+                &settings,
+            );
+            if !owner.may_run() {
                 debug!(
                     "Skipping '{}': {} is not on the allowlist",
                     playlist.name, playlist.owner
@@ -184,7 +193,7 @@ impl LibraryActionPlaylistWorker {
                     .await;
             }
             let applied = self
-                .apply_playlist(unlocked, &playlist, action.action, budget, stopping)
+                .apply_playlist(unlocked, &playlist, action.action, budget, stopping, &owner)
                 .await;
             budget -= applied;
             // Check version says on the playlist what adding a song does and what was found.
@@ -203,6 +212,7 @@ impl LibraryActionPlaylistWorker {
         action: LibraryAction,
         budget: i32,
         stopping: &CancellationToken,
+        owner: &LibraryActionPolicy,
     ) -> i32 {
         let tracks = self.api.list_tracks(&playlist.id).await;
         if tracks.is_empty() {
@@ -222,8 +232,13 @@ impl LibraryActionPlaylistWorker {
                 .executor
                 .apply_unlocked(
                     unlocked,
-                    LibraryActionRequest::new(action, track.media_file_id.clone(), playlist.owner.clone())
-                        .with_by_person(true),
+                    LibraryActionRequest::new(
+                        action,
+                        track.media_file_id.clone(),
+                        playlist.owner.clone(),
+                        owner.clone(),
+                    )
+                    .with_by_person(true),
                 )
                 .await
             {
@@ -300,11 +315,13 @@ impl LibraryActionPlaylistWorker {
     }
 
     /// The playlists whose tracks are commands, by title (compared ignoring case).
-    pub fn wanted_playlists(settings: &LibraryActionSettings) -> Vec<(String, LibraryActionDefinition)> {
-        let mut wanted: Vec<(String, LibraryActionDefinition)> = settings
-            .effective_actions()
+    pub fn wanted_playlists(
+        settings: &LibraryActionSettings,
+        policy: &LibraryActionPolicy,
+    ) -> Vec<(String, LibraryActionDefinition)> {
+        let mut wanted: Vec<(String, LibraryActionDefinition)> = policy
+            .actions_on()
             .into_iter()
-            .filter(|action| action.enabled)
             .map(|action| (settings.playlist_title(&action), action))
             .collect();
         // A notice playlist named like an action playlist would have every track Octo asked about
@@ -326,6 +343,13 @@ pub fn find<'a>(
         .iter()
         .find(|(title, _)| dotnet::eq_ignore_case(title, name))
         .map(|(_, action)| action)
+}
+
+/// The policy a library action adopted after a restart re-runs under: Octo's own work, acting for
+/// the person who asked, over `settings` as they are now.
+pub(crate) fn adopted_run_policy(asker: &str, settings: &LibraryActionSettings) -> LibraryActionPolicy {
+    let as_user = (!asker.trim().is_empty()).then(|| asker.to_string());
+    LibraryActionPolicy::for_run(&RunCaller::Unattended { as_user }, settings)
 }
 
 pub fn parse_playlists(root: &Value) -> Vec<PlaylistRow> {

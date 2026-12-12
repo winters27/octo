@@ -163,3 +163,87 @@ fn undone_joins_and_entries_with_no_lead_and_old_ones_are_left_out() {
 
     assert_eq!(ids, ["j1"]);
 }
+
+#[test]
+fn recent_writes_are_not_memoized_until_older_than_one_second() {
+    use std::time::{Duration, SystemTime};
+
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let lead = song(dir.path(), "lead.mp3", "Jazz");
+    let target = song(dir.path(), "target.mp3", "Jazz (Disc 2)");
+    let journal = Arc::new(TagEditJournal::new(None));
+    joined(&journal, "j1", &lead, &target);
+    let joins = JournalJoins::new(Arc::clone(&journal));
+
+    // Fresh files written within the last second must not enter the memo cache so an in-place
+    // padded tag rewrite within the same coarse filesystem mtime tick is never masked.
+    assert!(joins.joins()[0].holds);
+    assert!(joins.equal.lock().is_empty());
+
+    // Backdating both files past one second allows memoization to populate.
+    let older = SystemTime::now() - Duration::from_secs(5);
+    for path in [&lead, &target] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open")
+            .set_modified(older)
+            .expect("backdate");
+    }
+    let lead_stamp = stamp_of(&lead).expect("lead stamp");
+    let target_stamp = stamp_of(&target).expect("target stamp");
+    let mut entry = journal.recent_joins(10).into_iter().next().expect("entry");
+    entry.id = "j2".into();
+    entry.lead_size = lead_stamp.size;
+    entry.lead_write_ticks = lead_stamp.write_ticks;
+    entry.size_after = target_stamp.size;
+    entry.write_ticks_after = target_stamp.write_ticks;
+    journal.record(entry, false);
+
+    let records = joins.joins();
+    let j2 = records.iter().find(|r| r.entry_id == "j2").expect("j2");
+    assert!(j2.holds);
+    assert_eq!(joins.equal.lock().len(), 1);
+}
+
+#[test]
+fn join_evidence_requires_both_stamps_to_match_and_both_files_past_one_second_to_memoize() {
+    use std::time::{Duration, SystemTime};
+
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let lead = song(dir.path(), "lead.mp3", "Jazz");
+    let target = song(dir.path(), "target.mp3", "Jazz (Disc 2)");
+
+    // Backdate only lead past 1s before recording the join while keeping target fresh: memoization
+    // must still wait until both files are older than one second.
+    let older = SystemTime::now() - Duration::from_secs(5);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&lead)
+        .expect("open")
+        .set_modified(older)
+        .expect("backdate");
+
+    let journal = Arc::new(TagEditJournal::new(None));
+    joined(&journal, "j-one-old", &lead, &target);
+    let joins = JournalJoins::new(Arc::clone(&journal));
+    assert!(joins.joins()[0].holds);
+    assert!(
+        joins.equal.lock().is_empty(),
+        "memoization must require both files to be older than 1s"
+    );
+
+    // Changing only target's mtime (while lead is unchanged and tags still match) must invalidate
+    // the join record because both stamps are required to match.
+    let shifted = SystemTime::now() - Duration::from_secs(30);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&target)
+        .expect("open")
+        .set_modified(shifted)
+        .expect("shift mtime");
+    assert!(
+        !joins.joins()[0].holds,
+        "modifying only target stamp must invalidate holds even when lead still matches"
+    );
+}

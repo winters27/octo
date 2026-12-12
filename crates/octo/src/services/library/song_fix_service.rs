@@ -23,6 +23,7 @@ use super::bad_copy_registry::{
     BadCopyEntry, BadCopyRegistry, BadCopyRole, BadCopyScope, FingerprintRule, truncate_to_100ns,
 };
 use super::library_action_journal::LibraryActionJournal;
+use super::library_action_policy::{LibraryActionPolicy, RunCaller};
 use super::library_api::LibraryApi;
 use super::library_edit_service::{
     BUSY_TEXT, EditScope, LibraryEditService, OWNER_ONLY_SHARED, RestorableCopy,
@@ -388,6 +389,12 @@ fn prune_finished_locked(inner: &mut SongFixInner) {
     for (_, id) in finished.into_iter().take(excess) {
         inner.by_fix_id.remove(&id);
     }
+}
+
+/// The policy a person's Song Fix request runs under: a music app's, over `settings` as they are.
+fn app_policy(user: &str, settings: &octo_core::settings::AppSettings) -> LibraryActionPolicy {
+    let user = (!dotnet::is_blank(user)).then(|| user.to_string());
+    LibraryActionPolicy::for_run(&RunCaller::App { user }, &settings.library_actions)
 }
 
 enum ResolvedAccess {
@@ -804,7 +811,7 @@ impl SongFixService {
                         ResolvedAccess::Direct {
                             scope,
                             can_open_manage: false,
-                            library_actions_enabled: settings.library_actions.enabled,
+                            library_actions_enabled: app_policy(&member.user, settings).on(),
                             allowed: true,
                         }
                     } else if member.abilities.add_to_library == AddToLibrary::SaveOnly {
@@ -836,12 +843,12 @@ impl SongFixService {
                 can_choose_lyrics: true,
             };
         }
-        let named = (!dotnet::is_blank(&caller.username)).then_some(caller.username.as_str());
+        let policy = app_policy(&caller.username, settings);
         ResolvedAccess::Direct {
             scope: EditScope::Any,
             can_open_manage: caller.is_admin && caller.octo_manage_offered,
-            library_actions_enabled: settings.library_actions.enabled,
-            allowed: settings.library_actions.is_allowed(named),
+            library_actions_enabled: policy.on(),
+            allowed: policy.listed(),
         }
     }
 
@@ -932,9 +939,10 @@ impl SongFixService {
         let prior_action = restorable.as_ref().map(|r| r.action);
         let prior_fix_id = restorable.as_ref().and_then(|r| r.fix_id.clone());
 
+        let policy = app_policy(&caller.username, &self.settings.current());
         let outcome = self
             .library_edits
-            .restore_scoped(unlocked, song_id, &caller.username, &scope)
+            .restore_scoped_unlocked(unlocked, song_id, &caller.username, &policy, &scope)
             .await;
         let fix_id = mint_fix_id();
 
@@ -1121,7 +1129,12 @@ impl SongFixService {
 
         let Some(found) = self
             .song_finder
-            .start(song_id, &caller.username, &CancellationToken::new())
+            .start(
+                song_id,
+                &caller.username,
+                &CancellationToken::new(),
+                &app_policy(&caller.username, &self.settings.current()),
+            )
             .await
         else {
             return Err(SongFixError::new(70, "No song with this id"));

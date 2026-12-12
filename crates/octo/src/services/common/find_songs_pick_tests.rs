@@ -157,7 +157,7 @@ fn build_with(
 
 async fn look(finder: &Arc<SongFinder>, user: &str) -> FindSnapshot {
     let id = finder
-        .start("nd-1", user, &CancellationToken::new())
+        .app_start("nd-1", user, &CancellationToken::new())
         .await
         .expect("a look")
         .id;
@@ -180,7 +180,7 @@ async fn a_second_pick_before_the_upgrade_starts_takes_the_place_of_the_first() 
     assert_eq!(
         server
             .finder
-            .pick_by_id(&look.id, &look.copies[0].id, "alice")
+            .app_pick_by_id(&look.id, &look.copies[0].id, "alice")
             .await
             .state,
         library_action_states::QUEUED
@@ -189,7 +189,7 @@ async fn a_second_pick_before_the_upgrade_starts_takes_the_place_of_the_first() 
 
     let second = server
         .finder
-        .pick_by_id(&look.id, &look.copies[1].id, "alice")
+        .app_pick_by_id(&look.id, &look.copies[1].id, "alice")
         .await;
 
     assert_eq!(second.state, library_action_states::QUEUED);
@@ -207,13 +207,13 @@ async fn a_pick_for_an_upgrade_already_running_or_someone_elses_says_another_cop
     let alice = look(&server.finder, "alice").await;
     server
         .finder
-        .pick_by_id(&alice.id, &alice.copies[0].id, "alice")
+        .app_pick_by_id(&alice.id, &alice.copies[0].id, "alice")
         .await;
 
     let bobs = look(&server.finder, "bob").await;
     let bob = server
         .finder
-        .pick_by_id(&bobs.id, &bobs.copies[2].id, "bob")
+        .app_pick_by_id(&bobs.id, &bobs.copies[2].id, "bob")
         .await;
     assert_eq!(bob.state, library_action_states::SKIPPED);
     assert_eq!(
@@ -224,7 +224,7 @@ async fn a_pick_for_an_upgrade_already_running_or_someone_elses_says_another_cop
     assert!(server.queue.take_next().is_some());
     let late = server
         .finder
-        .pick_by_id(&alice.id, &alice.copies[1].id, "alice")
+        .app_pick_by_id(&alice.id, &alice.copies[1].id, "alice")
         .await;
     assert_eq!(late.state, library_action_states::SKIPPED);
     assert_eq!(queued_peer(&server.queue).as_deref(), Some("peer1"));
@@ -233,7 +233,7 @@ async fn a_pick_for_an_upgrade_already_running_or_someone_elses_says_another_cop
     assert_eq!(
         server
             .finder
-            .pick_by_id(&alice.id, &alice.copies[0].id, "alice")
+            .app_pick_by_id(&alice.id, &alice.copies[0].id, "alice")
             .await
             .state,
         library_action_states::QUEUED
@@ -255,7 +255,7 @@ async fn a_pick_is_let_go_when_its_download_ends_without_using_it() {
     assert_eq!(
         server
             .finder
-            .pick_by_id(&look.id, &look.copies[0].id, "alice")
+            .app_pick_by_id(&look.id, &look.copies[0].id, "alice")
             .await
             .state,
         library_action_states::QUEUED
@@ -321,6 +321,7 @@ async fn an_upgrade_lets_go_of_a_pick_it_never_used() {
         }],
         "alice",
         "find",
+        None,
     );
     let worker = upgrade_worker(&queue, None, picks.clone(), |request| {
         (request.on_replacement_queued.as_ref().expect("a follower"))("soulseek", "ext1");
@@ -354,7 +355,7 @@ async fn an_app_that_cannot_ask_hears_the_old_refusal_and_one_that_can_is_asked_
     let look = look(&server.finder, "alice").await;
     let copy = &look.copies[0].id;
 
-    let old = server.finder.pick_by_id(&look.id, copy, "alice").await;
+    let old = server.finder.app_pick_by_id(&look.id, copy, "alice").await;
     assert_eq!(old.state, library_action_states::SKIPPED);
     assert_eq!(
         old.detail,
@@ -363,7 +364,7 @@ async fn an_app_that_cannot_ask_hears_the_old_refusal_and_one_that_can_is_asked_
 
     let asked = server
         .finder
-        .pick_copy(&look.id, copy, "alice", Some(false))
+        .app_pick_copy(&look.id, copy, "alice", Some(false))
         .await;
     assert_eq!(asked.state, library_action_states::CONFIRM);
     assert_eq!(asked.detail, SAME_QUALITY);
@@ -373,7 +374,10 @@ async fn an_app_that_cannot_ask_hears_the_old_refusal_and_one_that_can_is_asked_
     );
 
     // Picking by place asks the same way.
-    let by_place = server.finder.pick_place(&look.id, 0, "alice", Some(false)).await;
+    let by_place = server
+        .finder
+        .app_pick_place(&look.id, 0, "alice", Some(false))
+        .await;
     assert_eq!(by_place.state, library_action_states::CONFIRM);
 }
 
@@ -384,7 +388,7 @@ async fn replace_anyway_queues_the_copy_held_to_the_library_song_with_no_quality
 
     let picked = server
         .finder
-        .pick_copy(&look.id, &look.copies[1].id, "alice", Some(true))
+        .app_pick_copy(&look.id, &look.copies[1].id, "alice", Some(true))
         .await;
 
     assert_eq!(picked.state, library_action_states::QUEUED, "{}", picked.detail);
@@ -410,7 +414,7 @@ async fn a_better_copy_asked_about_is_ready_and_then_an_ordinary_pick() {
 
     let asked = server
         .finder
-        .pick_copy(&look.id, &look.copies[0].id, "alice", Some(false))
+        .app_pick_copy(&look.id, &look.copies[0].id, "alice", Some(false))
         .await;
     assert_eq!(asked.state, library_action_states::READY);
     assert!(server.queue.snapshot().is_empty(), "asking fetches nothing");
@@ -422,7 +426,7 @@ async fn a_better_copy_asked_about_is_ready_and_then_an_ordinary_pick() {
 
     let picked = server
         .finder
-        .pick_copy(&look.id, &look.copies[0].id, "alice", Some(true))
+        .app_pick_copy(&look.id, &look.copies[0].id, "alice", Some(true))
         .await;
     assert_eq!(picked.state, library_action_states::QUEUED);
     let jobs = server.queue.snapshot();
@@ -450,7 +454,7 @@ async fn a_live_take_in_the_library_is_named_on_the_look_and_in_the_question() {
 
     let asked = server
         .finder
-        .pick_copy(&look.id, &look.copies[0].id, "alice", Some(false))
+        .app_pick_copy(&look.id, &look.copies[0].id, "alice", Some(false))
         .await;
     assert_eq!(asked.state, library_action_states::CONFIRM);
     let compare = asked.compare.expect("the two copies");
@@ -460,7 +464,7 @@ async fn a_live_take_in_the_library_is_named_on_the_look_and_in_the_question() {
 
     let replaced = server
         .finder
-        .pick_copy(&look.id, &look.copies[0].id, "alice", Some(true))
+        .app_pick_copy(&look.id, &look.copies[0].id, "alice", Some(true))
         .await;
     assert_eq!(replaced.state, library_action_states::QUEUED);
     let song = server.queue.snapshot()[0]
@@ -492,7 +496,7 @@ async fn the_wrong_song_is_refused_even_with_anyway() {
     for anyway in [Some(false), Some(true)] {
         let picked = server
             .finder
-            .pick_copy(&look.id, &look.copies[0].id, "alice", anyway)
+            .app_pick_copy(&look.id, &look.copies[0].id, "alice", anyway)
             .await;
         assert_eq!(picked.state, library_action_states::SKIPPED);
         assert_eq!(
@@ -514,7 +518,7 @@ async fn someone_who_may_no_longer_replace_songs_is_told_so_and_never_asked() {
     for anyway in [Some(false), Some(true)] {
         let picked = server
             .finder
-            .pick_copy(&look.id, &look.copies[0].id, "alice", anyway)
+            .app_pick_copy(&look.id, &look.copies[0].id, "alice", anyway)
             .await;
         assert_eq!(picked.state, library_action_states::SKIPPED);
         assert_eq!(picked.detail, "alice is not on the library actions allowed list.");
@@ -545,6 +549,7 @@ async fn the_upgrade_worker_hands_the_anyway_song_to_the_replacement() {
         }],
         "alice",
         "find",
+        None,
     );
     let heard = Arc::new(parking_lot::Mutex::new(None));
     let seen = heard.clone();
@@ -624,19 +629,27 @@ async fn one_person_runs_two_looks_at_once_and_another_persons_look_is_never_dro
     });
     let ct = CancellationToken::new();
 
-    let bobs = server.finder.start("slow", "bob", &ct).await.expect("bob's look");
+    let bobs = server
+        .finder
+        .app_start("slow", "bob", &ct)
+        .await
+        .expect("bob's look");
     for _ in 0..2 {
         assert_eq!(
             server
                 .finder
-                .start("slow", "alice", &ct)
+                .app_start("slow", "alice", &ct)
                 .await
                 .expect("a look")
                 .state,
             find_states::SEARCHING
         );
     }
-    let third = server.finder.start("slow", "alice", &ct).await.expect("a look");
+    let third = server
+        .finder
+        .app_start("slow", "alice", &ct)
+        .await
+        .expect("a look");
 
     assert_eq!(third.state, find_states::FAILED);
     assert_eq!(
@@ -648,7 +661,7 @@ async fn one_person_runs_two_looks_at_once_and_another_persons_look_is_never_dro
     for i in 0..SongFinder::CAPACITY + 5 {
         let id = server
             .finder
-            .start("quick", &format!("user{i}"), &ct)
+            .app_start("quick", &format!("user{i}"), &ct)
             .await
             .expect("a look")
             .id;
@@ -809,7 +822,7 @@ async fn a_lidarr_pick_listed_before_the_artist_had_music_in_lidarr_is_refused_w
         .clone();
 
     air_has_music(&lidarr);
-    let refused = server.finder.pick_by_id(&look.id, &listed, "alice").await;
+    let refused = server.finder.app_pick_by_id(&look.id, &listed, "alice").await;
 
     assert_eq!(refused.state, library_action_states::SKIPPED);
     assert_eq!(refused.detail, LIDARR_LEFT_ALONE);
@@ -824,7 +837,7 @@ async fn a_lidarr_pick_listed_before_the_artist_had_music_in_lidarr_is_refused_w
     assert_eq!(
         server
             .finder
-            .pick_by_id(&look.id, &soulseek.id, "alice")
+            .app_pick_by_id(&look.id, &soulseek.id, "alice")
             .await
             .state,
         library_action_states::QUEUED
@@ -862,6 +875,7 @@ impl HeartGates for PickGates {
             heard_seconds: None,
             expected_seconds: ExpectedSeconds::NotComputed,
             legacy_heard_seconds: None,
+            keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
             reading: HeardReading::NotHeard,
         };
         match self.hold {
@@ -911,7 +925,7 @@ async fn a_pick_is_held_to_its_songs_recording_and_its_row_ends_with_the_checks_
     // AcoustID's reading names another recording.
     let picked = server
         .finder
-        .pick_by_id(&look.id, &look.copies[0].id, "alice")
+        .app_pick_by_id(&look.id, &look.copies[0].id, "alice")
         .await;
     assert_eq!(picked.state, library_action_states::QUEUED);
     let request = acquisitions
@@ -936,7 +950,7 @@ async fn a_pick_is_held_to_its_songs_recording_and_its_row_ends_with_the_checks_
     // AcoustID busy for the file.
     let picked = server
         .finder
-        .pick_by_id(&look.id, &look.copies[1].id, "alice")
+        .app_pick_by_id(&look.id, &look.copies[1].id, "alice")
         .await;
     assert_eq!(picked.state, library_action_states::QUEUED);
     let request = acquisitions
@@ -988,7 +1002,7 @@ async fn a_pick_with_musicbrainz_busy_is_refused_at_once_and_queues_nothing() {
 
     let picked = server
         .finder
-        .pick_by_id(&look.id, &look.copies[0].id, "alice")
+        .app_pick_by_id(&look.id, &look.copies[0].id, "alice")
         .await;
 
     assert_eq!(picked.state, library_action_states::SKIPPED);
@@ -1038,6 +1052,7 @@ fn marked() -> Arc<LibraryActionJournal> {
         state: StoredActionState::Skipped,
         detail: Some(LibraryActionExecutor::WRONG_VERSION_FIND_SONGS.into()),
         dry_run: false,
+        via: None,
         at_utc: chrono::Utc::now(),
         history_kept: None,
         revealed_path: None,
@@ -1071,18 +1086,21 @@ async fn a_pick_for_a_marked_song_replaces_it_as_wrong_version_asking_first_over
     let look = look(&server.finder, "alice").await;
     let copy = &look.copies[0].id;
 
-    let old = server.finder.pick_by_id(&look.id, copy, "alice").await;
+    let old = server.finder.app_pick_by_id(&look.id, copy, "alice").await;
     assert_eq!(old.state, library_action_states::SKIPPED);
     assert_eq!(old.detail, LOSSY_OVER_LOSSLESS);
     let asked = server
         .finder
-        .pick_copy(&look.id, copy, "alice", Some(false))
+        .app_pick_copy(&look.id, copy, "alice", Some(false))
         .await;
     assert_eq!(asked.state, library_action_states::CONFIRM);
     assert_eq!(asked.detail, LOSSY_OVER_LOSSLESS);
     assert!(server.queue.snapshot().is_empty(), "nothing queued yet");
 
-    let anyway = server.finder.pick_copy(&look.id, copy, "alice", Some(true)).await;
+    let anyway = server
+        .finder
+        .app_pick_copy(&look.id, copy, "alice", Some(true))
+        .await;
     assert_eq!(anyway.state, library_action_states::QUEUED);
     let jobs = server.queue.snapshot();
     assert!(
@@ -1113,7 +1131,11 @@ async fn a_library_songs_look_is_only_for_the_people_who_may_replace_it() {
     let server = build(owned(), None);
     let ct = CancellationToken::new();
 
-    let carol = server.finder.start("nd-1", "carol", &ct).await.expect("a look");
+    let carol = server
+        .finder
+        .app_start("nd-1", "carol", &ct)
+        .await
+        .expect("a look");
 
     assert_eq!(carol.state, find_states::FAILED);
     assert_eq!(
@@ -1123,10 +1145,39 @@ async fn a_library_songs_look_is_only_for_the_people_who_may_replace_it() {
     assert_eq!(
         server
             .finder
-            .start("nd-1", "alice", &ct)
+            .app_start("nd-1", "alice", &ct)
             .await
             .expect("a look")
             .state,
         find_states::SEARCHING
     );
+}
+
+#[tokio::test]
+async fn under_stream_only_a_look_fails_with_the_words_and_no_pick_is_fetched() {
+    use crate::services::outside_music::{STREAM_ONLY_SAVES, set_outside_music};
+    use octo_core::settings::OutsideMusic;
+
+    let server = build(owned_flac(), None);
+    let look = look(&server.finder, "alice").await;
+    set_outside_music(&server.settings, OutsideMusic::StreamOnly);
+
+    for anyway in [None, Some(false), Some(true)] {
+        let picked = server
+            .finder
+            .app_pick_copy(&look.id, &look.copies[0].id, "alice", anyway)
+            .await;
+        assert_eq!(picked.state, library_action_states::SKIPPED, "{anyway:?}");
+        assert_eq!(picked.detail, STREAM_ONLY_SAVES, "{anyway:?}");
+    }
+    assert!(server.queue.snapshot().is_empty());
+
+    let refused = server
+        .finder
+        .app_start("nd-1", "alice", &CancellationToken::new())
+        .await
+        .expect("a look");
+    assert_eq!(refused.state, find_states::FAILED);
+    assert_eq!(refused.error.as_deref(), Some(STREAM_ONLY_SAVES));
+    assert!(refused.sources.is_empty(), "no source was asked");
 }

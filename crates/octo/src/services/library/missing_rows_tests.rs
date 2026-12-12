@@ -181,3 +181,108 @@ async fn many_ids_go_in_calls_of_fifty() {
     let sizes: Vec<usize> = removals(&server).await.iter().map(Vec::len).collect();
     assert_eq!(sizes, [50, 50, 20]);
 }
+
+#[tokio::test]
+async fn persistent_failures_drop_after_max_attempts() {
+    let server = MockServer::builder().start().await;
+    Mock::given(method("POST"))
+        .and(path("/auth/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "token": "jwt-1", "isAdmin": true, "username": "admin"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/missing/stuck"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("fail"))
+        .mount(&server)
+        .await;
+    let rows = rows_for(&server.uri());
+
+    for attempt in 1..MAX_ATTEMPTS {
+        let done = rows
+            .forget(if attempt == 1 {
+                vec!["stuck".into()]
+            } else {
+                Vec::new()
+            })
+            .await;
+        assert_eq!(done.waiting, ["stuck"], "still waiting after attempt {attempt}");
+        assert_eq!(rows.waiting(), ["stuck"]);
+    }
+    let final_pass = rows.forget(Vec::new()).await;
+    assert!(final_pass.waiting.is_empty(), "dropped on attempt {MAX_ATTEMPTS}");
+    assert!(rows.waiting().is_empty());
+}
+
+#[tokio::test]
+async fn waiting_is_capped_and_dedupes_preserving_max_attempts() {
+    let server = MockServer::builder().start().await;
+    Mock::given(method("POST"))
+        .and(path("/auth/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "token": "jwt-1", "isAdmin": true, "username": "admin"
+        })))
+        .mount(&server)
+        .await;
+    // Simulate a slow GET for "dup" so a concurrent insertion into waiting happens mid-flight,
+    // and fail DELETE so all queried removable IDs requeue.
+    Mock::given(method("GET"))
+        .and(path("/api/missing/dup"))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .set_body_string("fail")
+                .set_delay(std::time::Duration::from_millis(60)),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("fail"))
+        .mount(&server)
+        .await;
+    let rows = Arc::new(rows_for(&server.uri()));
+
+    // Seed "dup" at attempt 5, start forget(), and while in flight insert "dup" at attempt 0.
+    rows.waiting.lock().insert("dup".into(), 5);
+    let r1 = Arc::clone(&rows);
+    let t = tokio::spawn(async move { r1.forget(vec!["dup".into(), "dup".into()]).await });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !rows.waiting.lock().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("forget drained waiting");
+    // Simulate a concurrent caller re-enqueuing "dup" with attempt 0 while t is in flight.
+    rows.waiting.lock().insert("dup".into(), 0);
+    let done = t.await.expect("join");
+    assert_eq!(done.waiting, ["dup"]);
+    assert_eq!(
+        rows.waiting.lock().get("dup").copied(),
+        Some(6),
+        "max(0, 6) preserved attempt counter"
+    );
+
+    // Verify MAX_WAITING cap when concurrent entries push waiting above the limit.
+    let rows2 = Arc::new(rows_for(&server.uri()));
+    rows2.waiting.lock().insert("dup".into(), 0);
+    let r2 = Arc::clone(&rows2);
+    let t2 = tokio::spawn(async move { r2.forget(vec!["dup".into()]).await });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !rows2.waiting.lock().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("forget2 drained waiting");
+    {
+        let mut waiting = rows2.waiting.lock();
+        for i in 0..(MAX_WAITING + 15) {
+            waiting.insert(format!("flood-{i}"), 1);
+        }
+    }
+    let _ = t2.await.expect("join");
+    assert_eq!(rows2.waiting.lock().len(), MAX_WAITING);
+    assert!(!rows2.waiting.lock().contains_key("flood-0"));
+    assert!(rows2.waiting.lock().contains_key("dup"));
+}

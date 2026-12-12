@@ -505,6 +505,10 @@ impl NoticeQueue {
                 }
             }
             InconclusiveReason::NamesOnly => "Checked by names only: MusicBrainz did not answer".to_string(),
+            InconclusiveReason::KeylessUnproven => {
+                "Octo could not tell by its sound that this is the song: listen and keep it, or mark it wrong"
+                    .to_string()
+            }
             _ => "Octo could not check this download".to_string(),
         };
         self.insert_review(username, local_path, song, verdict, origin, reason, asker)
@@ -598,14 +602,16 @@ impl NoticeQueue {
     /// preview's words. A link only one person's submissions make is stored as a match AcoustID
     /// was not sure of, which every earlier release reads too, and a Keep on it sends AcoustID a
     /// second link. A match named in another script, and one checked by names alone, are stored
-    /// as a source that disagreed, which every earlier release reads, with words of their own.
+    /// as a source that disagreed, which every earlier release reads, with words of their own. A
+    /// keyless install's unproven file is stored with the same cause: it is a file the checks
+    /// could not settle.
     fn stored_cause(reason: InconclusiveReason) -> InconclusiveReason {
         match reason {
             InconclusiveReason::DiffersFromYouTube => InconclusiveReason::SoundsLikeAnother,
             InconclusiveReason::LoneLink => InconclusiveReason::BelowThreshold,
-            InconclusiveReason::OtherScript | InconclusiveReason::NamesOnly => {
-                InconclusiveReason::SourceDisagreed
-            }
+            InconclusiveReason::OtherScript
+            | InconclusiveReason::NamesOnly
+            | InconclusiveReason::KeylessUnproven => InconclusiveReason::SourceDisagreed,
             other => other,
         }
     }

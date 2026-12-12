@@ -318,11 +318,10 @@ impl Fixture {
                 },
                 ScrobbleTime::system(),
             ));
-            inner.listen_brainz = Arc::new(ListenBrainzService::with_parts(
-                reqwest::Client::new(),
-                &lb_url,
-                inner.settings.clone(),
-            ));
+            inner.listen_brainz = Arc::new(
+                ListenBrainzService::with_parts(reqwest::Client::new(), &lb_url, inner.settings.clone())
+                    .with_pacing(Duration::from_millis(10)),
+            );
             // One minute for the whole test, so plays sent without a time never straddle two.
             inner.recent_scrobbles = Arc::new(RecentScrobbles::with_clock(Clock::fixed(Utc::now())));
             if let Some(identity) = identity {
@@ -404,6 +403,37 @@ impl Fixture {
             .collect()
     }
 
+    /// Individual payload items across all ListenBrainz submissions, waiting until `expected`
+    /// items have arrived (works whether plays arrived as separate `single` calls or `import` batches).
+    async fn listen_items(&self, expected: usize) -> Vec<(String, serde_json::Value)> {
+        self.when_idle().await;
+        for _ in 0..200 {
+            let items = self.listen_brainz_items().await;
+            if items.len() == expected {
+                return items;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        self.listen_brainz_items().await
+    }
+
+    async fn listen_brainz_items(&self) -> Vec<(String, serde_json::Value)> {
+        self.listen_brainz_submissions()
+            .await
+            .into_iter()
+            .flat_map(|(auth, body)| {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+                parsed["payload"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(move |item| (auth.clone(), item))
+            })
+            .collect()
+    }
+
     fn relayed_ids(&self) -> Vec<String> {
         self.upstream.0.relayed_scrobble_ids.lock().clone()
     }
@@ -467,12 +497,12 @@ async fn a_scrobbles_listen_carries_proven_ids_only_for_the_proven_video() {
             .await;
     }
 
-    let listens = fixture.listens(2).await;
+    let listens = fixture.listen_items(2).await;
     assert_eq!(listens.len(), 2, "{listens:?}");
     let body_of = |title: &str| {
         listens
             .iter()
-            .map(|(_, body)| body.clone())
+            .map(|(_, item)| item.to_string())
             .find(|body| body.contains(&format!(r#""track_name":"{title}""#)))
             .expect("its listen")
     };
@@ -623,6 +653,11 @@ async fn outside_song_start_of_play_is_now_playing() {
     assert_eq!(call["track"], "Be Nice 2 Me");
     assert_eq!(call["album"], "Icedancer");
     assert_eq!(call["duration"], "154");
+    let lb = fixture.listens(1).await;
+    assert_eq!(lb.len(), 1, "{lb:?}");
+    assert!(lb[0].1.contains(r#""listen_type":"playing_now""#), "{}", lb[0].1);
+    assert!(!lb[0].1.contains("listened_at"), "{}", lb[0].1);
+    assert!(lb[0].1.contains(r#""track_name":"Be Nice 2 Me""#), "{}", lb[0].1);
 }
 
 /// Navidrome scrobbles only a listener linked in its own settings, so Octo sends library plays
@@ -709,8 +744,21 @@ async fn user_without_a_session_sends_nothing() {
     fixture.when_idle().await;
 
     assert!(fixture.last_fm.calls().is_empty());
-    // ListenBrainz still has alice's default token, so the play was not lost there.
-    assert_eq!(fixture.listens(1).await.len(), 1);
+    // ListenBrainz still has alice's default token, so both playing_now and the completed listen arrived.
+    let lb = fixture.listens(2).await;
+    assert_eq!(lb.len(), 2, "{lb:?}");
+    assert_eq!(
+        lb.iter()
+            .filter(|(_, body)| body.contains(r#""listen_type":"playing_now""#))
+            .count(),
+        1
+    );
+    assert_eq!(
+        lb.iter()
+            .filter(|(_, body)| body.contains(r#""listen_type":"single""#))
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -760,7 +808,12 @@ async fn one_submission_flag_applies_to_every_id() {
 
     assert_eq!(fixture.last_fm.calls_to("track.updateNowPlaying").len(), 2);
     assert!(fixture.last_fm.calls_to("track.scrobble").is_empty());
-    assert!(fixture.listens(0).await.is_empty());
+    let lb = fixture.listens(2).await;
+    assert_eq!(lb.len(), 2, "{lb:?}");
+    assert!(
+        lb.iter()
+            .all(|(_, body)| body.contains(r#""listen_type":"playing_now""#))
+    );
     assert_eq!(fixture.plays("bob"), 0);
 }
 
@@ -820,7 +873,7 @@ async fn a_repeated_finished_play_is_learned_once() {
         .map(|call| call.keys().filter(|key| key.starts_with("artist[")).count())
         .sum();
     assert_eq!(plays, 2);
-    assert_eq!(fixture.listens(2).await.len(), 2);
+    assert_eq!(fixture.listen_items(2).await.len(), 2);
 }
 
 /// The client's answer does not wait on Last.fm: a stalled call still gets an ok.
@@ -901,9 +954,24 @@ async fn api_key_scrobble_reaches_the_key_owners_last_fm() {
     assert_eq!(scrobbles.len(), 1, "{scrobbles:?}");
     assert_eq!(scrobbles[0]["sk"], "sk-bob");
     assert_eq!(fixture.last_fm.calls_to("track.updateNowPlaying").len(), 1);
-    let submissions = fixture.listens(1).await;
-    assert_eq!(submissions.len(), 1, "{submissions:?}");
-    assert_eq!(submissions[0].0, "Token lb-bob-token");
+    let submissions = fixture.listens(2).await;
+    assert_eq!(submissions.len(), 2, "{submissions:?}");
+    assert!(
+        submissions.iter().all(|(auth, _)| auth == "Token lb-bob-token"),
+        "{submissions:?}"
+    );
+    assert!(
+        submissions
+            .iter()
+            .any(|(_, body)| body.contains(r#""listen_type":"single""#)),
+        "{submissions:?}"
+    );
+    assert!(
+        submissions
+            .iter()
+            .any(|(_, body)| body.contains(r#""listen_type":"playing_now""#)),
+        "{submissions:?}"
+    );
     assert_eq!(fixture.plays("bob"), 1);
     // Asked once, then remembered.
     assert_eq!(fixture.token_info_calls(), 1);
@@ -1171,4 +1239,287 @@ async fn with_recording_off_no_play_is_written() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(fixture.state.listening.plays_of("bob").is_empty());
     assert!(fixture.state.listening.people().is_empty());
+}
+
+#[tokio::test]
+async fn scrobble_playing_now_does_not_wait_for_slow_listen_brainz() {
+    let navidrome = MockServer::builder().start().await;
+    Mock::given(any())
+        .respond_with(Upstream::default())
+        .mount(&navidrome)
+        .await;
+    let slow_lb = MockServer::builder().start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(r#"{"status":"ok"}"#)
+                .set_delay(Duration::from_secs(2)),
+        )
+        .mount(&slow_lb)
+        .await;
+
+    let mut cfg: AppSettings = settings(&navidrome.uri());
+    cfg.listen_brainz.token = "lb-default-token".into();
+    cfg.listen_brainz
+        .user_tokens
+        .insert("bob".into(), "lb-bob-token".into());
+    let lb_url = slow_lb.uri();
+    let state = state_with(cfg, |inner| {
+        inner.listen_brainz = Arc::new(ListenBrainzService::with_parts(
+            reqwest::Client::new(),
+            &lb_url,
+            inner.settings.clone(),
+        ));
+    });
+    let id = state.external_id_registry.register(SoulseekRouting {
+        kind: RoutingKind::Song,
+        artist: Some("Bladee".into()),
+        title: Some("Be Nice 2 Me".into()),
+        album: Some("Icedancer".into()),
+        duration: Some(154),
+        ..Default::default()
+    });
+    let app = app(&state);
+
+    let began = std::time::Instant::now();
+    let reply = get(
+        &app,
+        &format!("/rest/scrobble?u=bob&t=token&s=salt&f=json&id={id}&submission=false"),
+    )
+    .await;
+    let elapsed = began.elapsed();
+    assert_eq!(reply.status, StatusCode::OK);
+    assert!(reply.text().contains(r#""status":"ok""#), "{}", reply.text());
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "song-start scrobble waited {elapsed:?} on slow ListenBrainz"
+    );
+
+    // Background submission still completes once ListenBrainz answers.
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let got = slow_lb.received_requests().await.unwrap_or_default();
+        if !got.is_empty() {
+            let body = String::from_utf8_lossy(&got[0].body);
+            assert!(body.contains(r#""listen_type":"playing_now""#), "{body}");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "playing_now never reached ListenBrainz"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn library_song_reaches_listen_brainz_unless_left_to_navidrome() {
+    let fixture = Fixture::new(false, false).await;
+
+    fixture
+        .get("/rest/scrobble?u=bob&t=token&s=salt&f=json&id=one&submission=false")
+        .await;
+    let played_at = (Utc::now() - TimeDelta::minutes(5)).timestamp();
+    fixture
+        .get(&format!(
+            "/rest/scrobble?u=bob&t=token&s=salt&f=json&id=one&submission=true&time={played_at}000"
+        ))
+        .await;
+
+    assert_eq!(fixture.relayed_ids(), ["one"]);
+    let lb = fixture.listens(2).await;
+    assert_eq!(lb.len(), 2, "{lb:?}");
+    assert!(lb.iter().all(|(auth, _)| auth == "Token lb-bob-token"), "{lb:?}");
+    assert!(
+        lb.iter()
+            .any(|(_, body)| body.contains(r#""listen_type":"playing_now""#)
+                && body.contains(r#""track_name":"Title one""#)),
+        "{lb:?}"
+    );
+    assert!(
+        lb.iter()
+            .any(|(_, body)| body.contains(r#""listen_type":"single""#)
+                && body.contains(r#""track_name":"Title one""#)),
+        "{lb:?}"
+    );
+
+    // Turning SubmitLibraryPlays off leaves library plays to Navidrome so they never count twice.
+    let mut cfg = (*fixture.state.settings.current()).clone();
+    cfg.listen_brainz.submit_library_plays = false;
+    fixture.state.settings.set(cfg);
+    fixture
+        .get("/rest/scrobble?u=bob&t=token&s=salt&f=json&id=two&submission=false")
+        .await;
+    fixture
+        .get("/rest/scrobble?u=bob&t=token&s=salt&f=json&id=two&submission=true")
+        .await;
+    // Wait deterministically on a later outside-song listen arriving, instead of a fixed sleep.
+    let outside = fixture.outside_song();
+    fixture
+        .get(&format!(
+            "/rest/scrobble?u=bob&t=token&s=salt&f=json&id={outside}&submission=true"
+        ))
+        .await;
+    let after = fixture.listen_items(3).await;
+    assert_eq!(after.len(), 3, "{after:?}");
+    assert!(
+        after
+            .iter()
+            .all(|(_, item)| !item.to_string().contains(r#""track_name":"Title two""#)),
+        "library play must not be sent when SubmitLibraryPlays is false: {after:?}"
+    );
+    assert!(
+        after
+            .iter()
+            .any(|(_, item)| item.to_string().contains(r#""track_name":"Be Nice 2 Me""#)),
+        "{after:?}"
+    );
+}
+
+#[tokio::test]
+async fn twenty_back_to_back_library_scrobbles_batch_pace_and_retry_429s() {
+    #[derive(Default)]
+    struct PacedState {
+        calls: usize,
+        overlaps: usize,
+        rate_limited: usize,
+        import_batches: usize,
+        arrived_times: Vec<std::time::Instant>,
+        last_arrived: Option<std::time::Instant>,
+        last_finish: Option<std::time::Instant>,
+        accepted_tracks: Vec<String>,
+    }
+
+    struct PacedListenBrainz {
+        pacing: Duration,
+        response_delay: Duration,
+        state: Arc<Mutex<PacedState>>,
+    }
+
+    impl Respond for PacedListenBrainz {
+        fn respond(&self, request: &MockRequest) -> ResponseTemplate {
+            let now = std::time::Instant::now();
+            let mut st = self.state.lock();
+            st.calls += 1;
+            st.arrived_times.push(now);
+            if st.last_finish.is_some_and(|finish| now < finish) {
+                st.overlaps += 1;
+            }
+            let too_soon = st
+                .last_arrived
+                .is_some_and(|prev| now.saturating_duration_since(prev) < self.pacing);
+            st.last_arrived = Some(now);
+            st.last_finish = Some(now + self.response_delay);
+
+            // Force a 429 on the first call as well as any call arriving inside the pacing window.
+            if st.calls == 1 || too_soon {
+                st.rate_limited += 1;
+                return ResponseTemplate::new(429)
+                    .insert_header("X-RateLimit-Reset-In", "0.1")
+                    .set_body_string("rate limited")
+                    .set_delay(self.response_delay);
+            }
+
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&request.body).unwrap_or(serde_json::Value::Null);
+            if parsed["listen_type"].as_str() == Some("import") {
+                st.import_batches += 1;
+            }
+            if let Some(items) = parsed["payload"].as_array() {
+                for item in items {
+                    if let Some(name) = item["track_metadata"]["track_name"].as_str() {
+                        st.accepted_tracks.push(name.to_string());
+                    }
+                }
+            }
+            ResponseTemplate::new(200)
+                .set_body_string(r#"{"status":"ok"}"#)
+                .set_delay(self.response_delay)
+        }
+    }
+
+    let navidrome = MockServer::builder().start().await;
+    Mock::given(any())
+        .respond_with(Upstream::default())
+        .mount(&navidrome)
+        .await;
+    let paced_state = Arc::new(Mutex::new(PacedState::default()));
+    let lb_server = MockServer::builder().start().await;
+    Mock::given(method("POST"))
+        .respond_with(PacedListenBrainz {
+            pacing: Duration::from_millis(100),
+            response_delay: Duration::from_millis(20),
+            state: Arc::clone(&paced_state),
+        })
+        .mount(&lb_server)
+        .await;
+
+    let mut cfg: AppSettings = settings(&navidrome.uri());
+    cfg.listen_brainz.token = "lb-default-token".into();
+    cfg.listen_brainz
+        .user_tokens
+        .insert("bob".into(), "lb-bob-token".into());
+    let lb_url = lb_server.uri();
+    let state = state_with(cfg, |inner| {
+        inner.listen_brainz = Arc::new(
+            ListenBrainzService::with_parts(reqwest::Client::new(), &lb_url, inner.settings.clone())
+                .with_pacing(Duration::from_millis(100)),
+        );
+    });
+    let app = app(&state);
+
+    let base_secs = (Utc::now() - TimeDelta::minutes(30)).timestamp();
+    for i in 0..20 {
+        let played_at_ms = (base_secs + (i as i64) * 60) * 1000;
+        let reply = get(
+            &app,
+            &format!(
+                "/rest/scrobble?u=bob&t=token&s=salt&f=json&id=lib-{i}&submission=true&time={played_at_ms}"
+            ),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let done = state.listen_brainz.is_idle() && paced_state.lock().accepted_tracks.len() == 20;
+        if done {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for 20 queued listens; got {:?}",
+            paced_state.lock().accepted_tracks
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let st = paced_state.lock();
+    let expected: Vec<String> = (0..20).map(|i| format!("Title lib-{i}")).collect();
+    assert_eq!(st.overlaps, 0, "no two ListenBrainz requests may overlap");
+    assert_eq!(
+        st.rate_limited, 1,
+        "only the forced initial 429 should occur; later calls must stay outside the pacing window"
+    );
+    assert!(
+        st.arrived_times.len() >= 2,
+        "expected initial 429 plus paced retry/import calls"
+    );
+    for pair in st.arrived_times.windows(2) {
+        let gap = pair[1].saturating_duration_since(pair[0]);
+        assert!(
+            gap >= Duration::from_millis(100),
+            "consecutive ListenBrainz requests arrived {gap:?} apart (< 100 ms pacing interval)"
+        );
+    }
+    assert!(
+        st.import_batches >= 1,
+        "expected back-to-back plays to batch with listen_type=import"
+    );
+    assert_eq!(st.accepted_tracks, expected);
+    assert!(
+        state.listen_brainz.trouble_for("bob").is_none(),
+        "successful retry should clear any ListenBrainz trouble"
+    );
 }

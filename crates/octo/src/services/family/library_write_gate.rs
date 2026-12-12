@@ -21,6 +21,7 @@ use super::caller::FamilyCaller;
 use super::family_store::FamilyStore;
 use super::personal_library::PersonalLibrary;
 use crate::services::common::AcquisitionTarget;
+use crate::services::outside_music::outside_saves;
 
 /// What a member reads when their account only saves songs.
 pub const SAVE_ONLY_MESSAGE: &str = "Adding songs to your library is off for this account.";
@@ -59,6 +60,19 @@ pub enum HeartOutcome {
     /// Save it as a link (it plays from the source). With `request`, a request for a copy is
     /// made too: a `Direct` member whose library is full, with the message saying so.
     Save { user: String, request: Option<String> },
+    /// Save it as a link for whoever is signed in: this server does not save songs found
+    /// online, so nothing is downloaded for anyone outside the family.
+    SaveLink,
+}
+
+impl HeartOutcome {
+    /// Whether the heart saves a link rather than downloading, so it needs no download source.
+    pub fn saves_link(&self) -> bool {
+        match self {
+            HeartOutcome::Download(_) => false,
+            HeartOutcome::Save { .. } | HeartOutcome::SaveLink => true,
+        }
+    }
 }
 
 /// The gate. See the module comment.
@@ -172,6 +186,18 @@ impl LibraryWriteGate {
 
     /// What a heart on an outside song or album does for this caller.
     pub fn heart(&self, caller: Option<&FamilyCaller>) -> HeartOutcome {
+        if outside_saves(&self.settings.current()).is_err() {
+            return match caller.filter(|c| c.managed) {
+                Some(caller) => HeartOutcome::Save {
+                    user: self
+                        .family
+                        .member(caller.user.trim())
+                        .map_or_else(|| caller.user.clone(), |member| member.username),
+                    request: None,
+                },
+                None => HeartOutcome::SaveLink,
+            };
+        }
         match self.decide_for(caller) {
             WriteDecision::Shared => HeartOutcome::Download(AcquisitionTarget::Shared),
             WriteDecision::Member(user) => HeartOutcome::Download(AcquisitionTarget::Member(user)),
@@ -183,6 +209,7 @@ impl LibraryWriteGate {
     /// Where a play that keeps a copy (download on play, the lossless wait) goes for `user`;
     /// None skips it (anyone who would have to ask first, or whose library is full).
     pub fn play_target(&self, user: Option<&str>) -> Option<AcquisitionTarget> {
+        outside_saves(&self.settings.current()).ok()?;
         self.decide(user).target()
     }
 }
@@ -377,5 +404,49 @@ mod tests {
         );
         assert!(!gate.is_member(Some("alex")));
         assert!(gate_on.is_member(Some("alex")));
+    }
+
+    #[test]
+    fn while_saves_are_off_hearts_save_links_and_plays_keep_no_copy() {
+        use crate::services::outside_music::set_outside_music;
+        use octo_core::family::abilities::Abilities;
+        use octo_core::settings::OutsideMusic;
+
+        let world = World::new(None);
+        let gate = gate(&world);
+        let alex = FamilyCaller::member("Alex", Preset::Member, Abilities::preset(Preset::Member));
+        set_outside_music(&world.settings, OutsideMusic::StreamOnly);
+
+        assert_eq!(gate.heart(None), HeartOutcome::SaveLink);
+        assert_eq!(
+            gate.heart(Some(&FamilyCaller::unmanaged("winters", true))),
+            HeartOutcome::SaveLink
+        );
+        assert_eq!(
+            gate.heart(Some(&alex)),
+            HeartOutcome::Save {
+                user: "alex".into(),
+                request: None
+            }
+        );
+        assert_eq!(gate.play_target(Some("alex")), None);
+        assert_eq!(gate.play_target(None), None);
+        assert_eq!(
+            gate.decide(Some("alex")),
+            WriteDecision::Member("alex".into()),
+            "the decision itself is the mode's business nowhere else"
+        );
+        assert!(HeartOutcome::SaveLink.saves_link());
+        assert!(!HeartOutcome::Download(AcquisitionTarget::Shared).saves_link());
+
+        set_outside_music(&world.settings, OutsideMusic::StreamAndSave);
+        assert_eq!(
+            gate.heart(None),
+            HeartOutcome::Download(AcquisitionTarget::Shared)
+        );
+        assert_eq!(
+            gate.play_target(Some("alex")),
+            Some(AcquisitionTarget::Member("alex".into()))
+        );
     }
 }

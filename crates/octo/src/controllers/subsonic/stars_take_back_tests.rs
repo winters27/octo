@@ -1134,23 +1134,32 @@ async fn a_re_heart_from_the_octo_app_before_the_take_back_is_not_relayed() {
     assert!(rig.holds_for(&tune, "alice"));
 }
 
-/// A held record alice shares with bob, her favorite and a follow, re-hearted while her unstar waits.
-async fn shared_re_heart(rig: &Rig, paused: bool) -> Seen {
+/// A shared held record re-hearted by alice while her unstar waits preserves her favorite,
+/// her Lidarr follow, and her place on the shared hold alongside bob's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shared_hold_re_hearted_before_the_take_back_preserves_her_favorite_hold_and_follow() {
+    let rig = Rig::new().await;
     let tune = rig.tune("Teardrop");
     rig.hold_favorite(&tune, "alice");
     rig.file_record(&tune, &["alice", "bob"], Some("alice"));
     rig.follow(&tune);
-    let reply = re_heart_before_the_take_back(rig, &tune, OTHER, paused).await;
-    rig.seen(&reply, &[&tune]).await
-}
 
-/// A shared held record is left to today's removal even when a re-heart lands before the
-/// take-back.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_shared_hold_re_hearted_before_the_take_back_is_left_as_today() {
-    let seen = shared_re_heart(&Rig::new().await, true).await;
-    let today = shared_re_heart(&Rig::today().await, false).await;
-    assert_eq!(seen, today);
+    let reply = re_heart_before_the_take_back(&rig, &tune, OTHER, true).await;
+
+    assert_eq!(reply.envelope()["status"], "ok", "{}", reply.text());
+    assert!(rig.holds_for(&tune, "alice"), "her shared hold stays");
+    assert!(rig.holds_for(&tune, "bob"), "bob's shared hold stays");
+    assert!(
+        rig.state
+            .star_on_arrival
+            .holds_song(&tune.provider, &tune.external_id),
+        "her waiting favorite stays"
+    );
+    assert!(rig.lidarr.unhearted.lock().is_empty(), "her follow stays");
+    assert!(
+        rig.ids_sent_to("unstar").await.is_empty(),
+        "the outside id is not relayed"
+    );
 }
 
 /// A heart that comes back after the unstar while the take-back acts ends the take-back's wait: the

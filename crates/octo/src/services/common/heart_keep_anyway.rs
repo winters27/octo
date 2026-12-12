@@ -550,6 +550,7 @@ impl HeartAcquisitionCoordinator {
             heard_seconds: None,
             expected_seconds: ExpectedSeconds::None,
             legacy_heard_seconds: None,
+            keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
             reading: HeardReading::NotHeard,
         };
         for attempt in 0..2 {
@@ -738,6 +739,7 @@ impl HeartAcquisitionCoordinator {
             ),
             expected_seconds: ExpectedSeconds::None,
             legacy_heard_seconds: None,
+            keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
             reading: HeardReading::OnlyHeardOrMaster,
         };
         for attempt in 0..2 {

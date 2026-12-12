@@ -26,6 +26,7 @@ use serde_repr::{Deserialize_repr, Serialize_repr};
 use tracing::{info, warn};
 
 use super::PathSource;
+use super::library_action_policy::LibraryActionPolicy;
 use crate::services::common::download_picks::AnywaySong;
 use crate::services::crash_reports::server_panic::set_thread_name;
 use crate::services::gate::Target;
@@ -210,6 +211,50 @@ pub struct QueuedActionDownload {
     pub id: String,
 }
 
+/// The path a library action came through. Absent means an app or Octo's own work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Via {
+    /// A person signed in on the dashboard.
+    Dashboard,
+}
+
+impl Via {
+    pub fn is_dashboard(&self) -> bool {
+        matches!(self, Via::Dashboard)
+    }
+}
+
+/// What a journal entry records about its run: whether it only rehearsed, and the path it came
+/// through.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JournalStamp {
+    pub rehearsed: bool,
+    pub via: Option<Via>,
+}
+
+impl JournalStamp {
+    /// For an entry that records what the run decided to do.
+    pub fn of(policy: &LibraryActionPolicy) -> Self {
+        JournalStamp {
+            rehearsed: policy.rehearse(),
+            via: mark(policy),
+        }
+    }
+
+    /// For an entry that records something that really happened, whatever the rehearsal setting.
+    pub fn happened(policy: &LibraryActionPolicy) -> Self {
+        JournalStamp {
+            rehearsed: false,
+            via: mark(policy),
+        }
+    }
+}
+
+fn mark(policy: &LibraryActionPolicy) -> Option<Via> {
+    policy.from_dashboard().then_some(Via::Dashboard)
+}
+
 /// One library action, as the journal records it, its fields in the state file's order.
 /// Serialized by hand ([`Serialize`] below) because the file also carries the computed
 /// `BlocksDownloads`, and newer optional fields are omitted at their defaults.
@@ -242,6 +287,10 @@ pub struct LibraryActionEntry {
     pub detail: Option<String>,
     #[serde(default)]
     pub dry_run: bool,
+    /// The path the action came through. None for an app or Octo's own work, and for every entry
+    /// an older build wrote.
+    #[serde(default)]
+    pub via: Option<Via>,
     #[serde(default = "datetime::min_value", with = "datetime::utc")]
     pub at_utc: DateTime<Utc>,
     /// Whether Navidrome kept a replaced song as the same song; None until checked.
@@ -316,6 +365,7 @@ impl Default for LibraryActionEntry {
             state: StoredActionState::Pending,
             detail: None,
             dry_run: false,
+            via: None,
             at_utc: datetime::min_value(),
             history_kept: None,
             revealed_path: None,
@@ -394,6 +444,8 @@ impl Serialize for LibraryActionEntry {
             state: StoredActionState,
             detail: &'a Option<String>,
             dry_run: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            via: Option<Via>,
             #[serde(with = "datetime::utc")]
             at_utc: DateTime<Utc>,
             history_kept: Option<bool>,
@@ -442,6 +494,7 @@ impl Serialize for LibraryActionEntry {
             state: self.state,
             detail: &self.detail,
             dry_run: self.dry_run,
+            via: self.via,
             at_utc: self.at_utc,
             history_kept: self.history_kept,
             revealed_path: &self.revealed_path,
@@ -713,6 +766,7 @@ pub fn ledger_to_entry(entry: LedgerEntry) -> LibraryActionEntry {
         state: StoredActionState::from_entry_state(entry.state),
         detail: entry.detail,
         dry_run: entry.dry_run,
+        via: None,
         at_utc: ledger_time_to_utc(entry.at_ms),
         history_kept: entry.history_kept,
         revealed_path: entry.revealed_path,
@@ -741,10 +795,24 @@ pub fn ledger_to_entry(entry: LedgerEntry) -> LibraryActionEntry {
 struct FixIdMap {
     by_action_id: HashMap<String, String>,
     by_key: HashMap<String, String>,
+    via_by_action_id: HashMap<String, Via>,
+    via_by_key: HashMap<String, Via>,
 }
 
 impl FixIdMap {
+    fn keeps(entry: &LibraryActionEntry) -> bool {
+        entry.fix_id.is_some() || entry.via.is_some()
+    }
+
     fn record_entry(&mut self, entry: &LibraryActionEntry) {
+        if let Some(via) = entry.via {
+            if let Some(id) = entry.action_id.as_deref().filter(|id| !id.is_empty()) {
+                self.via_by_action_id.insert(id.to_string(), via);
+            }
+            if !entry.key.is_empty() {
+                self.via_by_key.insert(entry.key.clone(), via);
+            }
+        }
         let Some(fix_id) = entry.fix_id.as_deref().filter(|id| !id.is_empty()) else {
             return;
         };
@@ -764,6 +832,14 @@ impl FixIdMap {
     }
 
     fn attach(&self, entry: &mut LibraryActionEntry) {
+        if entry.via.is_none() {
+            entry.via = entry
+                .action_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .and_then(|id| self.via_by_action_id.get(id).copied())
+                .or_else(|| self.via_by_key.get(&entry.key).copied());
+        }
         if entry.fix_id.is_some() {
             return;
         }
@@ -1476,7 +1552,7 @@ impl LibraryActionJournal {
 
     /// Atomically opens a new action entry and open-action row, or joins an already open row.
     pub fn open(&self, key: OpenKey, entry: LibraryActionEntry, row: OpenRow) -> OpenResult {
-        if entry.fix_id.is_some() {
+        if FixIdMap::keeps(&entry) {
             self.fix_ids.lock().record_entry(&entry);
         }
         self.ledger.open(key, entry_to_ledger(&entry), row)
@@ -1584,7 +1660,7 @@ impl LibraryActionJournal {
     }
 
     pub fn record(&self, entry: LibraryActionEntry) {
-        if entry.fix_id.is_some() {
+        if FixIdMap::keeps(&entry) {
             self.fix_ids.lock().record_entry(&entry);
         }
         self.ledger.apply(Edit::Record {

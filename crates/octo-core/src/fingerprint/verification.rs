@@ -84,11 +84,14 @@ pub enum InconclusiveReason {
     /// MusicBrainz did not answer, so the request was checked by its names alone, which would have
     /// confirmed the file. Stored as `SourceDisagreed`.
     NamesOnly,
+    /// AcoustID cannot answer, and neither the catalog's clip of the song nor the file's ISRC could
+    /// say whether the file is the song. A person can settle it by listening.
+    KeylessUnproven,
 }
 
 impl InconclusiveReason {
     /// Every member, in declaration order.
-    pub const ALL: [InconclusiveReason; 13] = [
+    pub const ALL: [InconclusiveReason; 14] = [
         Self::None,
         Self::Disabled,
         Self::NotFingerprinted,
@@ -102,6 +105,7 @@ impl InconclusiveReason {
         Self::LoneLink,
         Self::OtherScript,
         Self::NamesOnly,
+        Self::KeylessUnproven,
     ];
 
     /// The reason's name, which the notice queue stores.
@@ -120,6 +124,7 @@ impl InconclusiveReason {
             Self::LoneLink => "LoneLink",
             Self::OtherScript => "OtherScript",
             Self::NamesOnly => "NamesOnly",
+            Self::KeylessUnproven => "KeylessUnproven",
         }
     }
 }
@@ -433,6 +438,7 @@ impl VerificationResult {
                     | InconclusiveReason::LoneLink
                     | InconclusiveReason::OtherScript
                     | InconclusiveReason::NamesOnly
+                    | InconclusiveReason::KeylessUnproven
             )
     }
 
@@ -1187,6 +1193,7 @@ mod tests {
             (InconclusiveReason::LoneLink, true),
             (InconclusiveReason::OtherScript, true),
             (InconclusiveReason::NamesOnly, true),
+            (InconclusiveReason::KeylessUnproven, true),
         ];
         for (reason, expected) in cases {
             let result = VerificationResult {
@@ -1195,6 +1202,29 @@ mod tests {
             };
             assert_eq!(result.needs_review(), expected, "{reason}");
         }
+    }
+
+    #[test]
+    fn keyless_unproven_is_a_review_question_stored_after_every_older_reason() {
+        assert_eq!(InconclusiveReason::ALL.len(), 14);
+        assert_eq!(InconclusiveReason::ALL[12], InconclusiveReason::NamesOnly);
+        assert_eq!(InconclusiveReason::ALL[13], InconclusiveReason::KeylessUnproven);
+        assert_eq!(InconclusiveReason::KeylessUnproven.name(), "KeylessUnproven");
+        assert_eq!(InconclusiveReason::KeylessUnproven.to_string(), "KeylessUnproven");
+        let kept = VerificationResult {
+            verdict: VerificationVerdict::Inconclusive,
+            reason: InconclusiveReason::KeylessUnproven,
+            ..Default::default()
+        };
+        assert!(kept.needs_review());
+        assert_eq!(kept.acoust_id_text(), None);
+        // A confirmed file never asks, whatever its reason says.
+        let confirmed = VerificationResult {
+            verdict: VerificationVerdict::Confirmed,
+            reason: InconclusiveReason::KeylessUnproven,
+            ..Default::default()
+        };
+        assert!(!confirmed.needs_review());
     }
 
     #[test]

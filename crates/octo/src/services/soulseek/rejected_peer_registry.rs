@@ -512,6 +512,30 @@ impl RejectedPeerRegistry {
         self.is_denied_key(&ordinal_ignore_case_key(&entry.key()))
     }
 
+    /// Every non-expired filename a heart's or play's gate refused from `username` for `song` and
+    /// `r`. Used by YouTube fallback so all previously gate-denied videos are skipped across runs.
+    pub fn denied_filenames_for_heart(&self, song: &str, r: &HeardRecording, username: &str) -> Vec<String> {
+        if username.is_empty() {
+            return Vec::new();
+        }
+        let wanted_user = ordinal_ignore_case_key(username);
+        let wanted_heart = ordinal_ignore_case_key(&heart_scope(song, r));
+        let now = self.clock.now();
+        let ttl = (self.ttl_days)();
+        let lru = self.lru.lock();
+        let mut out = Vec::new();
+        for (entry, _) in lru.by_key.values() {
+            if ordinal_ignore_case_key(&entry.username) == wanted_user
+                && ordinal_ignore_case_key(&entry.heart) == wanted_heart
+                && !Self::is_expired(entry.rejected_utc, now, ttl)
+                && !out.contains(&entry.filename)
+            {
+                out.push(entry.filename.clone());
+            }
+        }
+        out
+    }
+
     fn remember(
         &self,
         username: Option<&str>,
@@ -1313,5 +1337,38 @@ mod tests {
         *now.lock() = start + TimeDelta::days(30);
         assert!(!registry.is_denied(Some("peer1"), Some(FILE1)));
         assert_eq!(registry.count(), 0);
+    }
+
+    #[test]
+    fn denied_filenames_for_heart_lists_all_live_videos_for_one_song_and_r() {
+        let start = Utc.with_ymd_and_hms(2026, 10, 1, 0, 0, 0).unwrap();
+        let now = Arc::new(Mutex::new(start));
+        let clock = {
+            let now = now.clone();
+            Clock::new(move || *now.lock())
+        };
+        let registry = RejectedPeerRegistry::with_clock(None::<PathBuf>, None, clock);
+        let r1 = HeardRecording {
+            ids: vec!["rec-1".into()],
+            ..Default::default()
+        };
+        let r2 = HeardRecording {
+            ids: vec!["rec-2".into()],
+            ..Default::default()
+        };
+        registry.deny_for_heart("song-1", &r1, Some("youtube"), Some("vidA"), "no match");
+        registry.deny_for_heart("song-1", &r1, Some("youtube"), Some("vidB"), "no match");
+        registry.deny_for_heart("song-1", &r2, Some("youtube"), Some("vidC"), "other r");
+        registry.deny_for_heart("song-2", &r1, Some("youtube"), Some("vidD"), "other song");
+        registry.deny_for_heart("song-1", &r1, Some("peer1"), Some("file.mp3"), "other peer");
+        let mut found = registry.denied_filenames_for_heart("song-1", &r1, "youtube");
+        found.sort();
+        assert_eq!(found, vec!["vidA".to_string(), "vidB".to_string()]);
+        *now.lock() = start + TimeDelta::days(30);
+        assert!(
+            registry
+                .denied_filenames_for_heart("song-1", &r1, "youtube")
+                .is_empty()
+        );
     }
 }

@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use octo_core::common::dotnet;
 use octo_core::json::{Escaping, Options};
 use octo_core::notifications::ntfy_sink::{build_body, parse_topic_url, tag_for};
-use octo_core::settings::SettingsStore;
+use octo_core::settings::{NotificationSettings, SettingsStore};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use serde_json::{Map, Value, json};
 
@@ -40,11 +40,23 @@ impl INotificationSink for NtfySink {
     }
 
     fn is_configured(&self) -> bool {
-        !dotnet::is_blank(&self.settings.current().notifications.ntfy_url)
+        self.configured_in(&self.settings.current().notifications)
     }
 
     async fn send(&self, message: &NotificationMessage) -> anyhow::Result<()> {
         let settings = self.settings.current().notifications.clone();
+        self.send_in(&settings, message).await
+    }
+
+    fn configured_in(&self, settings: &NotificationSettings) -> bool {
+        !dotnet::is_blank(&settings.ntfy_url)
+    }
+
+    async fn send_in(
+        &self,
+        settings: &NotificationSettings,
+        message: &NotificationMessage,
+    ) -> anyhow::Result<()> {
         let (server_root, topic) = parse_topic_url(&settings.ntfy_url)?;
 
         let mut payload = Map::new();

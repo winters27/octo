@@ -160,7 +160,7 @@ async fn cors_a_request_with_origin_gets_allow_origin_and_the_exposed_headers() 
     assert_eq!(r.header("access-control-allow-origin"), Some("*"));
     assert_eq!(
         r.header("access-control-expose-headers"),
-        Some("X-Content-Duration,X-Total-Count,X-Nd-Authorization")
+        Some("X-Content-Duration,X-Octo-Duration-Ms,X-Octo-Seconds,X-Total-Count,X-Nd-Authorization")
     );
     assert!(r.header("vary").is_none(), "no Vary");
 
@@ -568,7 +568,7 @@ async fn static_files_answer_only_get_and_head() {
 
 #[tokio::test]
 async fn the_real_admin_ui_is_served_with_content_hash_etags() {
-    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../octo");
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let roots = StaticRoots::resolve(None, None, None, Some(&repo));
     let assets = StaticAssets::load(&roots);
     assets.warm_all();
@@ -632,7 +632,7 @@ async fn the_real_admin_ui_is_served_with_content_hash_etags() {
 
 #[tokio::test]
 async fn the_web_ui_tests_are_never_served() {
-    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../octo");
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     for file in [
         "wwwroot/admin/tests/launchpad.test.mjs",
         "wwwroot/player/tests/player.test.mjs",
@@ -732,7 +732,7 @@ fn the_web_pages_load_nothing_from_another_host() {
         assert!(outside_loads(sample, script).is_empty(), "{sample}");
     }
 
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../octo/wwwroot");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wwwroot");
     let mut dirs = vec![root.clone()];
     let mut checked = 0;
     let mut found = Vec::new();
@@ -1057,11 +1057,20 @@ async fn send_on_port(
 
 #[tokio::test]
 async fn double_slash_admin_and_dashboard_paths_do_not_bypass_headers_or_routing() {
+    use crate::middleware::path_canon::collapse_slashes;
+
     let origin = [("Origin", "http://evil.example")];
     for uri in ["///admin", "///dashboard", "/api//admin/settings"] {
-        let r = get_(uri, &origin).await;
-        assert_eq!(r.header("x-frame-options"), Some("SAMEORIGIN"), "{uri}");
-        assert_problem_404(&r, uri);
+        let doubled = get_(uri, &origin).await;
+        let single = get_(&collapse_slashes(uri), &origin).await;
+        assert_eq!(doubled.status, single.status, "{uri} answers as its one spelling");
+        assert_eq!(doubled.header("location"), single.header("location"), "{uri}");
+        assert_eq!(
+            doubled.header("x-frame-options"),
+            single.header("x-frame-options"),
+            "{uri}"
+        );
+        assert_eq!(doubled.has_cors(), single.has_cors(), "{uri}");
     }
 
     let api_get = get_("/api//admin/settings", &origin).await;
@@ -1076,21 +1085,26 @@ async fn double_slash_admin_and_dashboard_paths_do_not_bypass_headers_or_routing
 
 #[tokio::test]
 async fn double_slash_admin_and_dashboard_paths_are_refused_on_split_public_port() {
+    use crate::middleware::path_canon::collapse_slashes;
+
     let a = assets();
     let app = AppState::for_tests(AppSettings::default())
         .map(|state| build_with_port(state, app_routes(&a).merge(dummy_routes()), 5275));
 
-    for port in [None, Some(8080)] {
-        for uri in ["///admin", "///dashboard", "/api//admin/settings"] {
-            let r = send_on_port(&app, Method::GET, uri, &[], port).await;
-            assert_eq!(r.status, StatusCode::NOT_FOUND, "{port:?} {uri}");
-        }
+    for uri in ["///admin", "///dashboard", "/api//admin/settings"] {
+        let public = send_on_port(&app, Method::GET, uri, &[], Some(8080)).await;
+        assert_eq!(public.status, StatusCode::NOT_FOUND, "public port {uri}");
+        let doubled = send_on_port(&app, Method::GET, uri, &[], None).await;
+        let single = send_on_port(&app, Method::GET, &collapse_slashes(uri), &[], None).await;
+        assert_eq!(doubled.status, single.status, "{uri} answers as its one spelling");
+        assert_eq!(doubled.header("location"), single.header("location"), "{uri}");
     }
-
-    let triple_slash = send_on_port(&app, Method::GET, "///", &[], Some(5275)).await;
-    assert_eq!(triple_slash.status, StatusCode::NOT_FOUND);
 
     let root = send_on_port(&app, Method::GET, "/", &[], Some(5275)).await;
     assert_eq!(root.status, StatusCode::FOUND);
     assert_eq!(root.header("location"), Some("/admin/"));
+
+    let triple_slash = send_on_port(&app, Method::GET, "///", &[], Some(5275)).await;
+    assert_eq!(triple_slash.status, root.status);
+    assert_eq!(triple_slash.header("location"), root.header("location"));
 }

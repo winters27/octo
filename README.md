@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="octo/Assets/octo_logo.png" alt="Octo" width="280" />
+<img src="Assets/octo_logo.png" alt="Octo" width="280" />
 
 # Octo
 
@@ -36,8 +36,6 @@ It runs on [Navidrome](https://www.navidrome.org/), the open-source music server
 - **Apps for every device.** [Octo's own apps](#octos-own-apps) for Android, iPhone, Windows and Linux, and [any Subsonic app](#compatible-apps) on Mac and everywhere else.
 - **Yours to run.** The files are on your disk, everyone in the house gets their own login and their own stations, and there is nothing to pay each month.
 
-> If you pay for Qobuz, Deezer or Yandex Music and want that catalog in your library, [V1ck3s/octo-fiesta](https://github.com/V1ck3s/octo-fiesta) fits better, since it downloads from those services directly. Octo needs no paid streaming account.
-
 ## Get started
 
 You need a computer that stays on, such as a home server, a NAS or a Raspberry Pi, with [Docker](https://docs.docker.com/engine/install/) installed.
@@ -54,7 +52,7 @@ The installer asks a few questions, starts everything, and prints where to go ne
 - **A [Last.fm API key](https://www.last.fm/api/account/create)** powers Last.fm radio, scrobbling and the best ranked search. It's optional: without it, search finds outside songs through Deezer. From December 1, 2026 Last.fm only lets a key work while the account that owns it has Last.fm Pro.
 - **A free [Soulseek account](https://www.slsknet.org/news/node/1)** lets Octo download the songs you keep. It's optional: leave the username blank and hearts download from YouTube. An existing [Lidarr](https://github.com/Lidarr/Lidarr) with working indexers can do the downloading instead.
 - **Your heart download source:** Soulseek, YouTube, Soulseek then YouTube, or Lidarr. Change the order later under **Streams & hearts → Heart download priority**.
-- **An [AcoustID user key](https://acoustid.org/api-key)** (optional): from January 1, 2027 AcoustID needs your own. Leave it blank to connect AcoustID on the dashboard instead.
+- **An [AcoustID user key](https://acoustid.org/api-key)** (optional): from January 1, 2027 AcoustID needs your own to name the exact recording of each download. Without one, Octo still checks each download's sound against the catalog's clip of the song. Leave it blank to connect AcoustID on the dashboard instead.
 - **Mornye** (optional): your own Mornye server beside Octo, for songs Soulseek does not have (see [Your own Mornye (SpotiFLAC)](#your-own-mornye-spotiflac)).
 
 When it finishes:
@@ -222,7 +220,7 @@ scripts/updater/install-updater.sh --remove
 Without the helper, **About** shows the command for the new release. From the Octo folder:
 
 ```bash
-git fetch --tags && git checkout --detach 2026.12.02
+git fetch --tags && git checkout --detach 2026.12.05
 docker compose pull octo yt-dlp-shim octo-sonic || docker compose --profile source build octo-source yt-dlp-shim-source octo-sonic-source
 docker compose up -d
 ```
@@ -653,17 +651,6 @@ password itself is never held), and a restart drops it.
 
 The earlier project leaned on SquidWTF (a public TIDAL proxy) for streaming. In April 2026 Tidal hardened their API and broke every TIDAL proxy at once. Rather than patch around it, Octo was rebuilt on two sources that don't depend on a single fragile vendor API: YouTube via yt-dlp, and Soulseek via slskd. The old repo is archived; new development happens here.
 
-### How is Octo different from [octo-fiesta](https://github.com/V1ck3s/octo-fiesta)?
-
-Octo's earliest commits descended from [V1ck3s/octo-fiesta](https://github.com/V1ck3s/octo-fiesta) (via [bransoned/octo-fiestarr](https://github.com/bransoned/octo-fiestarr)), so the *concept* is the same: a Subsonic proxy that fills in songs you don't own. The implementation has diverged completely:
-
-- **Octo-fiesta's model:** when you play an unowned song, it hits the Qobuz / Deezer / Yandex API with your paid streaming credentials, decrypts the audio, and writes the FLAC to disk permanently. Every play = a downloaded file. Excellent if you have a paid streaming sub and want a unified Subsonic UX over your subscription catalog.
-- **Octo's model:** when you play an unowned song, it *streams from YouTube* with zero disk impact. If you decide you want to keep it, you star it and Octo grabs the FLAC from Soulseek peers. Streaming is free, ownership is opt-in.
-
-Different audience. If you pay for streaming and want every play to enrich your library, octo-fiesta is the right tool. If you don't pay for streaming and want discovery + selective FLAC ownership, Octo is the right tool.
-
-Other practical differences in Octo: a real admin UI, multi-peer Soulseek retry, HTTP Range support for iOS clients, Last.fm-driven discovery and radio, an interactive installer.
-
 
 ### Background
 
@@ -767,7 +754,7 @@ older `.env` with `COMPOSE_PROFILES=sonic` keeps working; the profile is no long
 Rules are a pattern-to-genre table applied **in order, first match wins**, edited in the
 dashboard (or as `Genre.Mappings` in settings JSON) because encoding structured rows in
 `.env` is brittle; a broad-genre preset is one click away. A built-in blocklist drops
-YouTube categories, format tags and years, and `GENRE_BLOCKLIST` adds to it. `GENRE_MAX`
+YouTube categories, format tags and years, and `GENRE_BLOCKLIST` (comma separated) adds to it; a list saved in the dashboard, even an empty one, wins. `GENRE_MAX`
 caps how many genres a track keeps, and defaults to keeping what is already there so
 switching normalisation on is not itself destructive; set it to 1 for one broad genre per
 track. `GENRE_ON_EMPTY` decides what happens when nothing
@@ -972,7 +959,11 @@ and Octo keeps the key it is given in `/app/config/acoustid-link.json`, readable
 own user. Disconnecting there forgets it; remove it at acoustid.org/my-keys too. A user key from
 acoustid.org/api-key pasted under Paste a user key instead (`ACOUSTID_USER_KEY`) works in its
 place. Until one is connected after that date, AcoustID is off and the Downloads card says so;
-nothing is refused for it. Octo's published images bring Octo's own AcoustID application key,
+nothing is refused for it, and Octo checks each download's sound against the catalog's clip of the song instead. A
+clip match proves the song, not the exact recording, so such a file is marked version not proven, and Tag from
+MusicBrainz, Name files from the match and Find songs' which take wait for an account (the dashboard says so beside
+each). When you connect, Octo re-checks the songs it downloaded without one. With Verify downloads off none of
+that runs. Octo's published images bring Octo's own AcoustID application key,
 which a blank `ACOUSTID_API_KEY` uses; a server built from source without one has AcoustID off
 until an application key is set (the dashboard's Use your own AcoustID application says which
 yours is). An application key of your own in `ACOUSTID_API_KEY` (or Settings) takes its place,
@@ -1269,9 +1260,9 @@ Set `WAIT_FOR_LOSSLESS_ON_PLAY=true` if you would rather the first play wait for
 
 Set `DOWNLOAD_ON_PLAY=true` to keep a copy of every song played from outside your library, radio included. The copy comes from the first song source in the heart download priority that Octo fetches itself (Soulseek or YouTube, never Lidarr), and playback still starts from YouTube at once. Only the start of a play counts, not a seek. Hearts always go ahead of these downloads, and at most one played song waits its turn: a song played while another is waiting is skipped, and tried again the next time it is played. Each one shows in the app's download list like a heart, and hearting a song that is already downloading this way makes it a heart. `LIDARR_ALBUM_ON_PLAY=true` hands the album of every played song to Lidarr, once per song until Octo restarts; one Lidarr turns down is tried again on the next play. Every hand-off makes Lidarr search all its indexers, so on radio it pulls in an album per song. Both are off by default and have switches under **Streams & hearts, Playing songs you don't own**.
 
-`DOWNLOAD_ON_PLAY_AFTER_SECONDS` (0 by default, which downloads at once) makes Download on play wait until a song has played that many seconds, so a song you skip in the first half minute leaves nothing behind. The wait runs on the player that started the song: starting another song there first drops it, and so does a skip the app reports (a finished scrobble within 30 seconds of the start). An app that reports the song finished later than that starts the download right away, and a song shorter than twice the wait downloads once half of it has played. Buffered bytes never count as listening, since players read ahead. While it is set, songs coming up are fetched ahead as usual but only kept once they have been listened to. It is the **Listen first** field under **Keep what is played** in the dashboard.
+`DOWNLOAD_ON_PLAY_AFTER_SECONDS` (0 by default, which downloads at once) makes Download on play wait until a song has played that many seconds, so a song you skip in the first half minute leaves nothing behind. In Octo's apps and other players that report playback, only time spent playing counts, so pausing keeps nothing and preloaded songs wait until you listen to them. In other players, the wait runs on a timer that drops when another song starts or when a skip is reported (a finished scrobble within 30 seconds of the start). An app that reports the song finished later than that starts the download right away, and a song shorter than twice the wait downloads once half of it has played. Buffered bytes never count as listening, since players read ahead. While it is set, songs coming up are fetched ahead as usual but only kept once they have been listened to. It is the **Listen first** field under **Keep what is played** in the dashboard.
 
-Octo sends plays to Last.fm itself: songs from outside your library, which Navidrome has never heard of, and your library songs too (the dashboard's "Also send library plays", on by default). Octo also sends outside plays to ListenBrainz when a token is set. For Last.fm, paste your API key and its shared secret on the dashboard's Last.fm page (or set `LASTFM_API_KEY` and `LASTFM_API_SECRET`); Save checks both with Last.fm. Then press **Connect** next to a listener and allow access on last.fm while signed in as that person. The dashboard notices by itself when that is done, and for someone else you can copy the link and send it to them. Each listener has their own connection. If Navidrome is also linked to the same Last.fm, or an app scrobbles to Last.fm itself, turn that off (or turn off "Also send library plays") or plays count twice.
+Octo sends plays to Last.fm itself: songs from outside your library, which Navidrome has never heard of, and your library songs too (the dashboard's "Also send library plays", on by default). Octo also sends both outside plays and library plays to ListenBrainz when a token is set ("Also send library plays" on the ListenBrainz page, on for new installs and kept off automatically for existing setups that previously linked ListenBrainz in Navidrome). ListenBrainz plays are queued per listener in memory (batched and paced to respect rate limits, up to 500 per listener), so queued plays still waiting during an outage are not preserved across a restart. For Last.fm, paste your API key and its shared secret on the dashboard's Last.fm page (or set `LASTFM_API_KEY` and `LASTFM_API_SECRET`); Save checks both with Last.fm. Then press **Connect** next to a listener and allow access on last.fm while signed in as that person. The dashboard notices by itself when that is done, and for someone else you can copy the link and send it to them. Each listener has their own connection. If Navidrome is also linked to the same Last.fm or ListenBrainz account, or an app scrobbles itself, turn that off (or turn off "Also send library plays") or plays count twice.
 
 ### Folder layouts
 
@@ -1312,7 +1303,7 @@ Cover art comes from a chain, and the largest cover found wins: Apple's full-siz
 
 **Animated art.** Where an album has it on Apple Music, the Octo apps can play its animated art: a square loop in place of the cover, and often a tall one that fills a full-screen player. Octo matches the album to its Apple release (by barcode when it knows one, otherwise by artist and title, the same strict way it matches covers), reads the album's Apple Music page once and keeps what it found for a month (a week when there was none). An app opening an album gets the artwork with the album if it is already known; the first time, Octo looks it up in the background and the app asks again with `getAnimatedArt`. `ANIMATED_ART` sets how it plays: `direct` (the default) from Apple's own video network, `relay` through Octo so the apps reach nothing but your server, or `off`. Other Subsonic apps see no difference.
 
-`LYRICS_FETCH` (off by default) writes lyrics beside each download, looked up in the background so a slow service never holds up the next download, and answers `getLyricsBySongId` live for any song as it plays, external songs included. Synced lyrics go in a `.lrc` and plain ones in a `.txt` with the audio file's name, both of which Navidrome reads at request time without a rescan; an instrumental gets nothing, and a file that already has lyrics is never touched. `LYRICS_SOURCES` sets the order: `song` (the lyrics a song already has, in its tags or a file beside it, which cannot be switched off and comes first when it is not listed), `kugou` (timed word by word for most songs, but an unofficial API that can change without notice), `lrclib` (open, timed line by line), `lyricsovh` (plain text), and `netease`, which goes much deeper on non-Western and older music but is also an unofficial API, so it only runs when you list it. Leave a source out and it is never contacted. A song's own lyrics rank like any source, so with `kugou` above `song`, a song whose tags hold line-timed lyrics plays KuGou's word-timed ones; with `LYRICS_PREFER_WORD_TIMED` on, word timing wins wherever it ranks. `LYRICS_SAVE_TO` says where found lyrics are saved: `beside` (the default), `inside` the song's tags (which rewrites the audio file, and shows after a Navidrome scan that Octo asks for), or `both`. What Octo writes is marked `[re:Octo]`, and lyrics Octo did not write are never replaced. The order was chosen by measurement: see [docs/lyrics-source-eval.md](docs/lyrics-source-eval.md). Every source is held to the same rule before its lyrics are used: the same title (a remix or a live take never stands in for the original), the same artist, and a length within three seconds. Credits at the top of a lyric are stripped.
+`LYRICS_BESIDE_DOWNLOADS` saves lyrics for each download where `LYRICS_SAVE_TO` says, looked up in the background so a slow service never holds up the next download; the installer turns it on for a first install, and left out it follows `LYRICS_FETCH`, so an install from before the two switches keeps what it had. `LYRICS_FETCH` (off by default) answers `getLyricsBySongId` live for any song as it plays, external songs included; those lyrics are shown, not saved. The dashboard's Better lyrics tools run while either is on. Synced lyrics go in a `.lrc` and plain ones in a `.txt` with the audio file's name, both of which Navidrome reads at request time without a rescan; an instrumental gets nothing, and a file that already has lyrics is never touched. `LYRICS_SOURCES` sets the order: `song` (the lyrics a song already has, in its tags or a file beside it, which cannot be switched off and comes first when it is not listed), `kugou` (timed word by word for most songs, but an unofficial API that can change without notice), `lrclib` (open, timed line by line), `lyricsovh` (plain text), and `netease`, which goes much deeper on non-Western and older music but is also an unofficial API, so it only runs when you list it. Leave a source out and it is never contacted. A song's own lyrics rank like any source, so with `kugou` above `song`, a song whose tags hold line-timed lyrics plays KuGou's word-timed ones; with `LYRICS_PREFER_WORD_TIMED` on, word timing wins wherever it ranks. `LYRICS_SAVE_TO` says where found lyrics are saved: `beside` (the default), `inside` the song's tags (which rewrites the audio file, and shows after a Navidrome scan that Octo asks for), or `both`. What Octo writes is marked `[re:Octo]`, and lyrics Octo did not write are never replaced. The order was chosen by measurement: see [docs/lyrics-source-eval.md](docs/lyrics-source-eval.md). Every source is held to the same rule before its lyrics are used: the same title (a remix or a live take never stands in for the original), the same artist, and a length within three seconds. Credits at the top of a lyric are stripped.
 
 Word timing reaches every client that can use it. A `.lrc` with word timing is enhanced LRC: each line keeps its standard `[mm:ss.xx]` tag, so any player shows it line by line, and `<mm:ss.xx>` tags time the words, which Navidrome turns into OpenSubsonic word cues. `getLyricsBySongId` answers with the same cues for the songs Octo answers itself, but only when the client asks for them with `enhanced=true`; a client that does not ask gets exactly the lines it always got. `LYRICS_PREFER_WORD_TIMED` (on by default) lets a later source with word timing win over an earlier one with only line timing. The legacy `getLyrics` call (artist and title) gets the same lookup as plain text.
 
@@ -1336,7 +1327,7 @@ Octo hijacks these endpoints; everything else proxies to Navidrome unchanged:
 | `getArtist` | an artist's albums, EPs and singles from Deezer beside the ones you own, each with its OpenSubsonic `releaseTypes` and, when counted, `ownedCount` |
 | `getAlbum` | external album tracklists, with the songs you already have given as your library's copies (and `ownedCount`), and fills in tracks you're missing from an album you own |
 | `star` | try enabled heart sources in priority order and stop after the first successful track/album acquisition |
-| `scrobble` | relay library plays to Navidrome, send plays to Last.fm (library ones too unless left to Navidrome) and outside plays to ListenBrainz, prewarm the next 8, and learn deduplicated completed plays for the authenticated user |
+| `scrobble` | relay library plays to Navidrome, send plays to Last.fm and ListenBrainz (library ones too unless left to Navidrome), prewarm the next 8, and learn deduplicated completed plays for the authenticated user |
 | `getTranscodeDecision` | OpenSubsonic: return direct-play for Octo IDs |
 | `getLyricsBySongId`, `getLyrics` | lyrics for outside songs and for library songs Navidrome has none for; chosen or hidden lyrics for every client; word cues with `enhanced=true` |
 | `getLyricsCandidates`, `setLyricsChoice` | the `octoLyrics` extension: every lyrics entry for a song, and pinning one, hiding lyrics, or going back to automatic |
@@ -1437,7 +1428,7 @@ cargo clippy --workspace --tests -- -D warnings
 cargo fmt --all
 ```
 
-A debug build serves the dashboard and images from the C# folder they still live in: set `OCTO_WWWROOT=octo/wwwroot` and `OCTO_ASSETS=octo/Assets` when you run it from the repository.
+A debug build serves the dashboard and images from `wwwroot/` and `Assets/` in the repository, the same layout the image has beside the binary. `OCTO_WWWROOT` and `OCTO_ASSETS` point it at other folders.
 
 `getPlace` reads `data/places.bin` beside the binary (in the image, `/app/data/places.bin`), else `places.bin` in the config folder; `OCTO_PLACES_FILE` names another file. Without one, every place answers error 70, `octoPlaces` is not listed and the log says so once. The image build makes it from GeoNames' postal codes, downloaded once per release (`PLACES_REFRESH` downloads them again; `PLACES_DOWNLOAD=0` builds without them, and the build log warns when an image has none); to make one by hand:
 
@@ -1445,8 +1436,6 @@ A debug build serves the dashboard and images from the C# folder they still live
 curl -O https://download.geonames.org/export/zip/allCountries.zip && unzip allCountries.zip allCountries.txt
 cargo run --release -p octo-core --bin octo-places -- allCountries.txt places.bin
 ```
-
-The C# Octo (2026.10.05 and earlier) is still in `octo/` and `octo.Tests/`, with `Dockerfile.csharp`, until it is removed after the Rust release; nothing ships it. The Rust server reads the files the two share from there: the dashboard (`octo/wwwroot`), images (`octo/Assets`), the list cover design and `appsettings.json`.
 
 To run your changes in the stack, build Octo from the folder; `docker-compose.yml` otherwise pulls the published image:
 
@@ -1474,9 +1463,12 @@ Project layout:
 | `crates/octo/src/services/last_fm/`, `services/radio/` | Last.fm client, Radio state/recommendations, in-process refresh queue and worker |
 | `crates/octo/src/workers/` | the background workers |
 | `crates/octo-core/` | settings, models, tagging rules and the logic the server and its tests share |
-| `crates/octo-media/` | tags (lofty), audio checks, list covers |
+| `crates/octo-core/appsettings.json` | the default settings, compiled into the binary |
+| `crates/octo-media/` | tags (lofty), audio checks, list covers (their design in `design/`) |
 | `crates/octo-subsonic/` | request parsing, response building |
-| `octo/wwwroot/admin/` | the admin UI (vanilla JS, hand-rolled CSS, no build step) |
+| `wwwroot/admin/` | the admin UI (vanilla JS, hand-rolled CSS, no build step) |
+| `wwwroot/family/` | the Family pages |
+| `Assets/` | the logo and social images |
 | `yt-dlp-shim/` | Python/Flask sidecar (~200 lines) |
 | `sonic/` | octo-sonic, the Sounds alike and transition profile reader (Rust) |
 
@@ -1488,10 +1480,15 @@ Project layout:
 
 [GPL-3.0](LICENSE)
 
+"Octo" and the octopus logo are trademarks of Brandon Winters. The license covers the code,
+not the name: an app, build or service of your own needs a name of its own. Forking to send
+changes back is welcome and needs no renaming. See [TRADEMARK.md](TRADEMARK.md) and
+[CONTRIBUTING.md](CONTRIBUTING.md).
+
 Octo ships [Inter](https://github.com/rsms/inter) 4.1 under the SIL Open Font License: the
-dashboard and Family pages load it from Octo itself (`octo/wwwroot/fonts/`, license in
-`octo/wwwroot/fonts/OFL.txt`), and list covers are drawn with it (`licenses/Inter-OFL.txt` in
-the image).
+dashboard and Family pages load it from Octo itself (`wwwroot/fonts/`, license in
+`wwwroot/fonts/OFL.txt`), and list covers are drawn with it (`licenses/Inter-OFL.txt` in the
+image).
 
 ## Acknowledgments
 
@@ -1501,5 +1498,3 @@ the image).
 - [**Lidarr**](https://github.com/Lidarr/Lidarr): optional album acquisition and import manager.
 - [**yt-dlp**](https://github.com/yt-dlp/yt-dlp): makes streaming from YouTube feasible.
 - [**Last.fm**](https://www.last.fm/api): similar-tracks API.
-- [**V1ck3s/octo-fiesta**](https://github.com/V1ck3s/octo-fiesta): the upstream root of this lineage. The Qobuz/Deezer/Yandex Subsonic-proxy concept that Octo eventually rebuilt around YouTube + Soulseek started here.
-- [**bransoned/octo-fiestarr**](https://github.com/bransoned/octo-fiestarr): the intermediate fork of octo-fiesta whose codebase Octo's earliest commits descended from.

@@ -2,8 +2,8 @@
 //! server, and its fixes, for people on other Subsonic clients. Admins only: behind the dashboard
 //! sign-in like every admin endpoint, every call needs a Navidrome admin (the recovery code is
 //! not one, and the gate's `LIBRARY_FILE_ROUTES` refuses it first), and the writes act as that
-//! admin, refused unless they are on the library actions allowed list, exactly as the app's
-//! libraryAction is. Writes carry X-Octo-Admin, as every dashboard write does.
+//! admin with the dashboard's Library actions policy (on, listed, never rehearsing), so only what
+//! the server can do holds a fix back. Writes carry X-Octo-Admin, as every dashboard write does.
 
 use std::collections::{HashMap, HashSet};
 
@@ -25,6 +25,7 @@ use super::json_body::{FromBody, Kind, Member, Shape};
 use super::plumbing::{BROWSE_COOKIE_NAME, accepted, ok, request_cookie};
 use super::request_binding::{SIGN_IN_FIRST, bind_body, error, query, split, status, utc, utc_opt};
 use crate::app::AppState;
+use crate::controllers::admin::run_caller::AdminRun;
 use crate::http::routes::RouteSet;
 use crate::services::admin::{AdminCaller, AdminCallerKind};
 use crate::services::health::health_fixes::{
@@ -35,11 +36,12 @@ use crate::services::health::keep_marks::{self, PlaylistUses, SetMarks};
 use crate::services::health::library_health::{
     self as health, DuplicateSet, HealthCheck, HealthTag, SplitAlbum,
 };
-use crate::services::health::library_health_service::{Row, cross_library};
+use crate::services::health::library_health_service::{HealthScope, Row, cross_library};
 use crate::services::health::{
     HealthAbilities, HealthRun, IHealthFields, LibraryHealthService, ServerSongFields,
 };
 use crate::services::library::album_rule::{AlbumRuleReader, album_rule_wire};
+use crate::services::library::library_action_policy::LibraryActionPolicy;
 use crate::services::library::library_identity_sweep::{IdentitySweepStatus, TagFinding};
 use crate::services::library::library_tag_edits::song_tag_fields;
 use crate::services::library::library_write_gate::LibraryWriteGate;
@@ -108,27 +110,54 @@ pub(crate) fn split_sheet_line(rules: &AlbumRuleReader, lead: &LibrarySongRow) -
     words::RuleClass::from_wire(album_rule_wire(&rule, source)).and_then(words::sheet_line)
 }
 
+/// Parses and validates an optional `?scope=` or JSON `scope` against the configured libraries.
+/// Omitted or `"shared"` selects `HealthScope::Shared`; `"member:<user>"` requires a configured
+/// Family member with a provisioned personal library (HTTP 400 otherwise).
+fn resolve_scope(state: &AppState, raw: Option<&str>) -> Result<(HealthScope, Option<i64>), Box<Response>> {
+    match HealthScope::parse(raw) {
+        Some(HealthScope::Shared) => Ok((HealthScope::Shared, None)),
+        Some(HealthScope::Member(user)) => {
+            let Some(member) = state.family_store.member(&user) else {
+                return Err(Box::new(error(StatusCode::BAD_REQUEST, "Unknown library.")));
+            };
+            let Some(library_id) = member.personal_library_id else {
+                return Err(Box::new(error(StatusCode::BAD_REQUEST, "Unknown library.")));
+            };
+            Ok((HealthScope::Member(member.username), Some(library_id)))
+        }
+        None => Err(Box::new(error(StatusCode::BAD_REQUEST, "Unknown library."))),
+    }
+}
+
+/// Reason shown on a member scope for Better quality (`noLength`) findings.
+const SHARED_ONLY_BETTER_QUALITY: &str = "Better quality runs on the shared library only.";
+
 // ---- reading ----------------------------------------------------------------------------
 
 /// The findings, grouped, with counts, plain-words reasons, paths, and what can be fixed.
-async fn get_report(State(state): State<AppState>, request: Request) -> Response {
+async fn get_report(State(state): State<AppState>, AdminRun(run): AdminRun, request: Request) -> Response {
     let (parts, _) = request.into_parts();
     let Some(user) = navidrome_user(&state, &parts) else {
         return not_admin();
     };
+    let (scope, member_library_id) = match resolve_scope(&state, query(&parts.uri, "scope").as_deref()) {
+        Ok(resolved) => resolved,
+        Err(response) => return *response,
+    };
     // "Check again": read the library from Navidrome now. 1 or true.
     let fresh = matches!(query(&parts.uri, "fresh").as_deref(), Some("1" | "true" | "True"));
     let health = state.library_health.clone();
-    let Some(found) = health.report(fresh).await else {
+    let Some(found) = health.report_for(&scope, fresh).await else {
         let words = health.failure_words().unwrap_or_else(|| {
             "Octo could not read your library from Navidrome. It needs a Navidrome admin sign-in under Music server."
                 .to_string()
         });
         return error(StatusCode::SERVICE_UNAVAILABLE, &words);
     };
-    let (rule, rule_source) = state.album_rule.rules_waiting(None).await;
+    let (rule, rule_source) = state.album_rule.rules_waiting(member_library_id).await;
     let rule_class = words::RuleClass::from_wire(album_rule_wire(&rule, rule_source));
-    let can = health.abilities(&user);
+    let policy = LibraryActionPolicy::for_run(&run, &state.settings.current().library_actions);
+    let can = health.abilities_for_scope(&policy, &scope);
     let report = &found.report;
     let fields = fields_of(&found.fields);
     let mut used: HashSet<String> = HashSet::new();
@@ -155,14 +184,18 @@ async fn get_report(State(state): State<AppState>, request: Request) -> Response
         // Who can fix it (null when anyone on this page can, or the banner above already says it),
         // and the hand edit.
         let banner = !can.blockers(None).is_empty();
-        let (who, hand) = words::dashboard_words(
-            check,
-            can.refusal(check).as_ref(),
-            rule_class,
-            banner,
-            count,
-            all_cross_library,
-        );
+        let (who, hand) = if check == HealthCheck::NoLength && !scope.is_shared() {
+            (Some(SHARED_ONLY_BETTER_QUALITY.to_string()), String::new())
+        } else {
+            words::dashboard_words(
+                check,
+                can.refusal(check).as_ref(),
+                rule_class,
+                banner,
+                count,
+                all_cross_library,
+            )
+        };
         item.insert("whoCanFix".into(), json!(who));
         item.insert("handLine".into(), json!(hand));
         item.insert("fixMeaning".into(), json!(words::fix_meaning_for(check, count)));
@@ -299,14 +332,22 @@ async fn get_report(State(state): State<AppState>, request: Request) -> Response
         checks.push(Value::Object(item));
     }
 
-    // The server's own check: tags held against each song's audio by the library tag check.
-    let (tag_findings, tag_status) = state.library_identity_sweep.findings_and_status();
+    // The server's own checks: tag check and version check run on the shared library only.
+    let (tag_findings, tag_status) = if scope.is_shared() {
+        state.library_identity_sweep.findings_and_status()
+    } else {
+        (Vec::new(), state.library_identity_sweep.status())
+    };
     if !tag_findings.is_empty() {
         checks.push(tags_check(&tag_findings));
         used.extend(tag_findings.iter().map(|finding| finding.id.clone()));
     }
     // The version check's songs and imported songs that point at another version.
-    let versions = super::health_versions::versions_check(&state, &found.songs);
+    let versions = if scope.is_shared() {
+        super::health_versions::versions_check(&state, &found.songs)
+    } else {
+        None
+    };
     let mut version_rows: Vec<(String, String, String, String, String)> = Vec::new();
     if let Some(versions) = &versions {
         for id in versions["songs"]
@@ -356,6 +397,8 @@ async fn get_report(State(state): State<AppState>, request: Request) -> Response
         });
     }
     ok(&json!({
+        "scope": scope.id(),
+        "libraries": found.libraries,
         "checked": report.checked,
         "overview": words::overview_and(
             report,
@@ -371,6 +414,7 @@ async fn get_report(State(state): State<AppState>, request: Request) -> Response
         "songs": by_id,
         "run": run_view(health.run().as_deref()),
         "undoCount": health.undo_count(),
+        "undoScope": health.undo_scope().map(|s| s.id()),
     }))
 }
 
@@ -384,6 +428,7 @@ async fn get_run(State(state): State<AppState>, request: Request) -> Response {
     ok(&json!({
         "run": run_view(health.run().as_deref()),
         "undoCount": health.undo_count(),
+        "undoScope": health.undo_scope().map(|s| s.id()),
         "checking": health.checking_since().is_some(),
     }))
 }
@@ -402,6 +447,7 @@ struct PreviewRequest {
     fills: Option<Vec<String>>,
     choose: Option<IndexMap<String, String>>,
     keep_rated: Option<bool>,
+    scope: Option<String>,
 }
 
 impl FromBody for PreviewRequest {
@@ -433,6 +479,10 @@ impl FromBody for PreviewRequest {
                 name: "keepRated",
                 kind: Kind::Bool,
             },
+            Member {
+                name: "scope",
+                kind: Kind::Text,
+            },
         ],
     };
 }
@@ -444,40 +494,57 @@ impl FromBody for PreviewRequest {
 /// narrows it to some sets, albums or songs. With `keepRated`, every copy someone starred or
 /// rated stays, only the others go, and a set where every copy is starred or rated is left out of
 /// the steps. Each set says what stays and what goes. Writes nothing.
-async fn preview(State(state): State<AppState>, request: Request) -> Response {
+async fn preview(State(state): State<AppState>, AdminRun(run): AdminRun, request: Request) -> Response {
     let (parts, body) = split(request).await;
     let request: PreviewRequest = match bind_body(&parts, &body) {
         Ok(request) => request,
         Err(answer) => return *answer,
     };
-    let Some(user) = navidrome_user(&state, &parts) else {
+    if navidrome_user(&state, &parts).is_none() {
         return not_admin();
+    }
+    let (scope, _) = match resolve_scope(&state, request.scope.as_deref()) {
+        Ok(resolved) => resolved,
+        Err(response) => return *response,
     };
+    let policy = LibraryActionPolicy::for_run(&run, &state.settings.current().library_actions);
     if request
         .check
         .as_deref()
         .is_some_and(|check| eq_ignore_case(check, TAGS))
     {
-        return tags_preview(&state, &user, request.keys.as_deref());
+        if !scope.is_shared() {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Tag check runs on the shared library only.",
+            );
+        }
+        return tags_preview(&state, request.keys.as_deref(), &policy);
     }
     if request
         .check
         .as_deref()
         .is_some_and(|check| eq_ignore_case(check, super::health_versions::VERSIONS))
     {
-        return super::health_versions::preview(&state, &user, request.keys.as_deref());
+        if !scope.is_shared() {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Version check runs on the shared library only.",
+            );
+        }
+        return super::health_versions::preview(&state, request.keys.as_deref(), &policy);
     }
     let Some(check) = parse_check(request.check.as_deref()) else {
         return error(StatusCode::BAD_REQUEST, "Say which finding to fix.");
     };
     let health = state.library_health.clone();
-    let Some(found) = health.report(false).await else {
+    let Some(found) = health.report_for(&scope, false).await else {
         let words = health
             .failure_words()
             .unwrap_or_else(|| "Octo could not read your library from Navidrome.".to_string());
         return error(StatusCode::SERVICE_UNAVAILABLE, &words);
     };
-    let can = health.abilities(&user);
+    let can = health.abilities_for_scope(&policy, &scope);
     let report = &found.report;
     let keys: Option<HashSet<&str>> = request
         .keys
@@ -772,6 +839,8 @@ async fn preview(State(state): State<AppState>, request: Request) -> Response {
                 "canFix": can.upgrade,
                 "why": if can.upgrade {
                     None
+                } else if !scope.is_shared() {
+                    Some(SHARED_ONLY_BETTER_QUALITY.to_string())
                 } else {
                     Some(can.why.clone().unwrap_or_else(|| {
                         "Turn on the Better quality action under Library actions, and set up Soulseek or Lidarr."
@@ -894,8 +963,8 @@ fn tag_check_view(status: &IdentitySweepStatus) -> Value {
 
 /// What Use the audio's tags would write: for the songs in `keys`, or with none named, every
 /// finding whose identity is sure. Writes nothing.
-fn tags_preview(state: &AppState, user: &str, keys: Option<&[String]>) -> Response {
-    let can: HealthAbilities = state.library_health.abilities(user);
+fn tags_preview(state: &AppState, keys: Option<&[String]>, policy: &LibraryActionPolicy) -> Response {
+    let can: HealthAbilities = state.library_health.abilities(policy);
     let findings = state.library_identity_sweep.findings();
     let picked: Vec<&TagFinding> = match keys.filter(|keys| !keys.is_empty()) {
         Some(keys) => {
@@ -986,7 +1055,7 @@ async fn start_tags(State(state): State<AppState>, request: Request) -> Response
     if per_hour == 0 {
         return error(
             StatusCode::BAD_REQUEST,
-            "Set how many songs an hour to check under Library actions first.",
+            "Set how many songs an hour to check under Tag check, on this page, first.",
         );
     }
     state.library_identity_sweep.set_paused(false);
@@ -1243,13 +1312,14 @@ const STEP_REQUEST: &Shape = &Shape {
     ],
 };
 
-/// `ApplyRequest(string? Label, string? Check, List<StepRequest>? Steps)`.
+/// `ApplyRequest(string? Label, string? Check, List<StepRequest>? Steps, string? Scope)`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct ApplyRequest {
     label: Option<String>,
     check: Option<String>,
     steps: Option<Vec<StepRequest>>,
+    scope: Option<String>,
 }
 
 impl FromBody for ApplyRequest {
@@ -1269,13 +1339,17 @@ impl FromBody for ApplyRequest {
                 name: "steps",
                 kind: Kind::RecordList(STEP_REQUEST),
             },
+            Member {
+                name: "scope",
+                kind: Kind::Text,
+            },
         ],
     };
 }
 
 /// Runs the steps a preview gave (or a person picked from a lookup), one song at a time, as the
 /// signed-in admin. 202 when it started; 409 while another run is going.
-async fn apply(State(state): State<AppState>, request: Request) -> Response {
+async fn apply(State(state): State<AppState>, AdminRun(run): AdminRun, request: Request) -> Response {
     let (parts, body) = split(request).await;
     let request: ApplyRequest = match bind_body(&parts, &body) {
         Ok(request) => request,
@@ -1284,8 +1358,13 @@ async fn apply(State(state): State<AppState>, request: Request) -> Response {
     let Some(user) = navidrome_user(&state, &parts) else {
         return not_admin();
     };
+    let (scope, _) = match resolve_scope(&state, request.scope.as_deref()) {
+        Ok(resolved) => resolved,
+        Err(response) => return *response,
+    };
     let health = state.library_health.clone();
-    if let Some(refused) = health.refusal(Some(&user)) {
+    let policy = LibraryActionPolicy::for_run(&run, &state.settings.current().library_actions);
+    if let Some(refused) = health.refusal(&policy) {
         return error(StatusCode::FORBIDDEN, refused);
     }
     if let Some(busy) = job_writing(&state) {
@@ -1317,18 +1396,20 @@ async fn apply(State(state): State<AppState>, request: Request) -> Response {
         _ => "Fixing your library".to_string(),
     };
     let label = first_utf16(&label, 80);
-    if let Some(busy) = health.start_fix(&label, parse_check(request.check.as_deref()), steps, &user) {
+    let check = parse_check(request.check.as_deref());
+    if let Some(busy) = health.start_fix_in(&label, check, steps, &user, policy, scope) {
         return busy_answer(&busy);
     }
     accepted(&json!({ "started": true, "run": run_view(health.run().as_deref()) }))
 }
 
-/// `LookupRequest(List<string>? Ids, string? Check)`.
+/// `LookupRequest(List<string>? Ids, string? Check, string? Scope)`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct LookupRequest {
     ids: Option<Vec<Option<String>>>,
     check: Option<String>,
+    scope: Option<String>,
 }
 
 impl FromBody for LookupRequest {
@@ -1344,6 +1425,10 @@ impl FromBody for LookupRequest {
                 name: "check",
                 kind: Kind::Text,
             },
+            Member {
+                name: "scope",
+                kind: Kind::Text,
+            },
         ],
     };
 }
@@ -1351,7 +1436,7 @@ impl FromBody for LookupRequest {
 /// Looks songs up the way a download is tagged, and writes nothing: the songs named, or with
 /// none named, every song the check found. What it found comes back in the run as it goes, each
 /// change marked picked or not, for a person to choose.
-async fn lookup(State(state): State<AppState>, request: Request) -> Response {
+async fn lookup(State(state): State<AppState>, AdminRun(run): AdminRun, request: Request) -> Response {
     let (parts, body) = split(request).await;
     let request: LookupRequest = match bind_body(&parts, &body) {
         Ok(request) => request,
@@ -1360,8 +1445,13 @@ async fn lookup(State(state): State<AppState>, request: Request) -> Response {
     let Some(user) = navidrome_user(&state, &parts) else {
         return not_admin();
     };
+    let (scope, _) = match resolve_scope(&state, request.scope.as_deref()) {
+        Ok(resolved) => resolved,
+        Err(response) => return *response,
+    };
     let health = state.library_health.clone();
-    if let Some(refused) = health.refusal(Some(&user)) {
+    let policy = LibraryActionPolicy::for_run(&run, &state.settings.current().library_actions);
+    if let Some(refused) = health.refusal(&policy) {
         return error(StatusCode::FORBIDDEN, refused);
     }
     let check = parse_check(request.check.as_deref());
@@ -1371,7 +1461,7 @@ async fn lookup(State(state): State<AppState>, request: Request) -> Response {
             ids.push(id);
         }
     }
-    let found = health.report(false).await;
+    let found = health.report_for(&scope, false).await;
     if ids.is_empty()
         && let (Some(check), Some(found)) = (check, found.as_ref())
     {
@@ -1415,7 +1505,7 @@ async fn lookup(State(state): State<AppState>, request: Request) -> Response {
             )
         })
         .collect();
-    if let Some(busy) = health.start_lookup(songs, check, &user) {
+    if let Some(busy) = health.start_lookup_in(songs, check, &user, scope) {
         return busy_answer(&busy);
     }
     info!("{user} is looking up {} song(s) from Library health", ids.len());
@@ -1433,19 +1523,20 @@ async fn stop(State(state): State<AppState>, request: Request) -> Response {
 
 /// Puts back everything the last finished run did: removed copies out of the trash, tags, albums
 /// and covers as they were (each only while the file has not changed since).
-async fn undo(State(state): State<AppState>, request: Request) -> Response {
+async fn undo(State(state): State<AppState>, AdminRun(run): AdminRun, request: Request) -> Response {
     let (parts, _) = request.into_parts();
     let Some(user) = navidrome_user(&state, &parts) else {
         return not_admin();
     };
     let health = state.library_health.clone();
-    if let Some(refused) = health.refusal(Some(&user)) {
+    let policy = LibraryActionPolicy::for_run(&run, &state.settings.current().library_actions);
+    if let Some(refused) = health.refusal(&policy) {
         return error(StatusCode::FORBIDDEN, refused);
     }
     if let Some(busy) = job_writing(&state) {
         return busy;
     }
-    if let Some(why) = health.start_undo(&user) {
+    if let Some(why) = health.start_undo(&user, policy) {
         return error(StatusCode::CONFLICT, why);
     }
     accepted(&json!({ "started": true, "run": run_view(health.run().as_deref()) }))
@@ -1762,6 +1853,7 @@ pub fn run_view(run: Option<&HealthRun>) -> Value {
         "kind": run.kind,
         "label": run.label,
         "check": run.check.map(check_name),
+        "scope": run.scope.id(),
         "state": progress.state,
         "done": progress.done,
         "total": run.total,

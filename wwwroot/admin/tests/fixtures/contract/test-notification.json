@@ -1,0 +1,19 @@
+{
+  "results": [
+    {
+      "sink": "ntfy",
+      "configured": true,
+      "ok": true,
+      "detail": "delivered",
+      "words": "ntfy: sent. Check your phone."
+    },
+    {
+      "sink": "discord",
+      "configured": false,
+      "ok": false,
+      "detail": "not configured",
+      "words": "Discord: not set up."
+    }
+  ],
+  "words": null
+}

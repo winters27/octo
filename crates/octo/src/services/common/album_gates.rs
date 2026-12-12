@@ -68,6 +68,7 @@ impl AlbumGate {
                 None => ExpectedSeconds::NotComputed,
             },
             legacy_heard_seconds: None,
+            keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
             reading: HeardReading::NotHeard,
         }
     }
@@ -410,7 +411,7 @@ pub fn file_among(checks: &[TrackCheck]) -> TrackFiling {
         .filter(|check| {
             !matches!(
                 check.verdict,
-                GateVerdict::Refuse(Refusal::DiffersFromHeard | Refusal::Unreadable)
+                GateVerdict::Refuse(Refusal::DiffersFromHeard | Refusal::Unreadable | Refusal::NotTheSong)
             )
         })
         .filter(|check| (ambiguous(check) && !check.no_recording) || (unknown(check) && check.fits))

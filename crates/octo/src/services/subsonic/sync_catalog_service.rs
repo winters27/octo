@@ -327,7 +327,7 @@ impl SyncCatalogService {
         let Some(client) = client.filter(|c| !is_blank(c)) else {
             return false;
         };
-        if !settings.enable_sync_catalog {
+        if !settings.sync_catalog_on() {
             return false;
         }
         // A substring match ignoring case: "Symfonium (Android)" is Symfonium.

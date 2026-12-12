@@ -121,6 +121,18 @@ fn normalize(name: &str) -> String {
         .collect()
 }
 
+/// Whether a settings value names an enum value: case, `_`, spaces and `-` are ignored, so
+/// "Stream only", "stream-only" and "StreamOnly" all name `StreamOnly`.
+pub fn variant_matches(variant: &str, text: &str) -> bool {
+    let key = |name: &str| -> String {
+        name.chars()
+            .filter(|c| !matches!(c, '_' | ' ' | '-'))
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    key(variant) == key(text.trim())
+}
+
 #[derive(Clone, Copy)]
 struct NodeDeserializer<'a> {
     node: &'a ConfigNode,
@@ -405,7 +417,7 @@ impl<'de, 'a> de::Deserializer<'de> for NodeDeserializer<'a> {
             |text| {
                 variants
                     .iter()
-                    .find(|v| v.eq_ignore_ascii_case(text) || normalize(v) == normalize(text))
+                    .find(|v| variant_matches(v, text))
                     .copied()
                     .or_else(|| text.parse::<usize>().ok().and_then(|i| variants.get(i).copied()))
             },

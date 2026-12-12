@@ -1356,6 +1356,21 @@ fn an_entries_playlist_keeps_each_entrys_replay_gain_in_xml() {
     assert!(rows[1].elements().next().is_none());
 }
 
+/// The view the octo crate's policy gives an app caller on `settings`: what the builder read from
+/// the settings itself before it took a view.
+fn app_view(settings: &LibraryActionSettings, username: Option<&str>) -> LibraryActionsView {
+    LibraryActionsView {
+        enabled: settings.enabled,
+        allowed: settings.is_allowed(username),
+        dry_run: settings.dry_run,
+        actions: settings
+            .effective_actions()
+            .into_iter()
+            .filter(|action| action.enabled)
+            .collect(),
+    }
+}
+
 /// The facts of a named caller Octo could ask about, with Soulseek as where Better quality looks.
 fn named_facts() -> LibraryActionsFacts<'static> {
     LibraryActionsFacts {
@@ -1364,6 +1379,7 @@ fn named_facts() -> LibraryActionsFacts<'static> {
         upgrade_sources: "Soulseek",
         album_rule: None,
         split_notes: None,
+        personal_edits: false,
     }
 }
 
@@ -1386,8 +1402,8 @@ fn library_actions_say_how_better_quality_stands_and_where_it_looks_whatever_is_
             ..named_facts()
         };
         json_of(&builder().create_library_actions_response(
-            settings,
-            Some("alice"),
+            &app_view(settings, Some("alice")),
+            settings.effective_quarantine_retention_days(),
             1,
             ready,
             sources,
@@ -1416,11 +1432,13 @@ fn library_actions_say_how_better_quality_stands_and_where_it_looks_whatever_is_
 
 #[test]
 fn library_actions_say_whether_the_caller_is_known_and_named() {
-    let off = LibraryActionSettings::default();
+    let saved = LibraryActionSettings::default();
+    let keep = saved.effective_quarantine_retention_days();
+    let off = app_view(&saved, None);
     let said =
         |facts: &LibraryActionsFacts<'_>| {
             json_of(&builder().create_library_actions_response(
-                &off, None, 1, false, "Soulseek", false, false, false, facts,
+                &off, keep, 1, false, "Soulseek", false, false, false, facts,
             ))["subsonic-response"]["libraryActions"]
                 .clone()
         };
@@ -1443,17 +1461,51 @@ fn library_actions_say_whether_the_caller_is_known_and_named() {
 
 #[test]
 fn library_actions_leave_the_album_rule_and_the_split_notes_out_until_there_is_one() {
-    let off = LibraryActionSettings::default();
+    let saved = LibraryActionSettings::default();
+    let keep = saved.effective_quarantine_retention_days();
+    let off = app_view(&saved, None);
     let said =
         |facts: &LibraryActionsFacts<'_>| {
             json_of(&builder().create_library_actions_response(
-                &off, None, 1, false, "Soulseek", false, false, false, facts,
+                &off, keep, 1, false, "Soulseek", false, false, false, facts,
             ))["subsonic-response"]["libraryActions"]
                 .clone()
         };
     let bare = said(&named_facts());
     assert!(bare.get("albumRule").is_none());
     assert!(bare.get("splitNotes").is_none());
+    assert!(bare.get("personalEdits").is_none());
+
+    let personal = json_of(&builder().create_library_actions_response(
+        &LibraryActionsView {
+            enabled: true,
+            allowed: true,
+            dry_run: false,
+            actions: vec![octo_core::settings::LibraryActionDefinition {
+                action: octo_core::settings::LibraryAction::Delete,
+                enabled: true,
+                ..Default::default()
+            }],
+        },
+        keep,
+        1,
+        false,
+        "Soulseek",
+        false,
+        true,
+        true,
+        &LibraryActionsFacts {
+            personal_edits: true,
+            ..named_facts()
+        },
+    ))["subsonic-response"]["libraryActions"]
+        .clone();
+    assert_eq!(personal["admin"], json!(false));
+    assert_eq!(personal["personalEdits"], json!(true));
+    assert!(
+        personal["actions"].as_array().unwrap().contains(&json!("remove")),
+        "personalEdits caller gets remove offered for health duplicates"
+    );
 
     let note = |songs: &[&str]| SplitNote {
         songs: songs.iter().map(|id| id.to_string()).collect(),
@@ -1499,8 +1551,8 @@ fn library_actions_offer_what_is_enabled() {
     assert_eq!(
         builder()
             .create_library_actions_response(
-                &off,
-                Some("admin"),
+                &app_view(&off, Some("admin")),
+                off.effective_quarantine_retention_days(),
                 1,
                 true,
                 "Soulseek",
@@ -1526,8 +1578,8 @@ fn library_actions_offer_what_is_enabled() {
         })
         .collect();
     let json = json_of(&builder().create_library_actions_response(
-        &on,
-        Some(" admin "),
+        &app_view(&on, Some(" admin ")),
+        on.effective_quarantine_retention_days(),
         3,
         true,
         "Lidarr",
@@ -1543,8 +1595,8 @@ fn library_actions_offer_what_is_enabled() {
         json!(["remove", "upgrade", "lyrics", "cover-swap", "checkVersion"])
     );
     let json = json_of(&builder().create_library_actions_response(
-        &on,
-        None,
+        &app_view(&on, None),
+        on.effective_quarantine_retention_days(),
         3,
         false,
         "Lidarr",
@@ -1560,8 +1612,8 @@ fn library_actions_offer_what_is_enabled() {
     // Version 3: remove only for a Navidrome admin; the edits whenever the server can make them,
     // cover last and only with a cover finder.
     let json = json_of(&builder().create_library_actions_response(
-        &on,
-        None,
+        &app_view(&on, None),
+        on.effective_quarantine_retention_days(),
         3,
         true,
         "Lidarr",
@@ -1585,8 +1637,8 @@ fn library_actions_offer_what_is_enabled() {
         ])
     );
     let json = json_of(&builder().create_library_actions_response(
-        &off,
-        None,
+        &app_view(&off, None),
+        off.effective_quarantine_retention_days(),
         1,
         false,
         "Soulseek",
@@ -1626,8 +1678,8 @@ fn wrong_lyrics_and_wrong_cover_are_offered_only_when_switched_on() {
     };
     let offered = |settings: &LibraryActionSettings| {
         json_of(&builder().create_library_actions_response(
-            settings,
-            Some("alice"),
+            &app_view(settings, Some("alice")),
+            settings.effective_quarantine_retention_days(),
             1,
             false,
             "Soulseek",

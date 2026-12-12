@@ -25,6 +25,14 @@ pub use octo_core::soulseek::soulseek_client::{
     CANCEL_GRACE, FIRST_BYTE_WAIT, MAX_TRANSFER_TIME, OPERATION_RETRIES, WAITING_NOTE_AFTER,
 };
 
+/// What the dashboard says when slskd turns a request down; the status and slskd's own text go
+/// to the log.
+const SLSKD_RESCAN_REFUSED: &str =
+    "slskd didn't start looking through your shared folders. Check slskd's own log, then try again.";
+const SLSKD_CHANGE_REFUSED: &str = "slskd didn't take the change. Check slskd's own log, then try again.";
+const SLSKD_DOWNLOAD_REFUSED: &str = "slskd turned the download down. Check slskd's own log for why.";
+const SLSKD_DOWNLOADS_REFUSED: &str = "slskd turned the downloads down. Check slskd's own log for why.";
+
 /// How a Soulseek call that passes its failure to the caller failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SoulseekClientError {
@@ -82,9 +90,21 @@ struct Jwt {
     expires_utc: DateTime<Utc>,
 }
 
+/// What the client was built with at startup: the Use Soulseek switch, and whether slskd's
+/// address was set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SoulseekBuilt {
+    /// Use Soulseek was on.
+    pub switched_on: bool,
+    /// slskd's address was set.
+    pub address_set: bool,
+}
+
 struct Inner {
     /// Soulseek is on: switched on and given slskd's address.
     on: bool,
+    /// What the client was built with.
+    built: SoulseekBuilt,
     http: reqwest::Client,
     /// The address, login and download timeout are deliberately the values Octo started with (a
     /// restart-only setting; see RestartTracker).
@@ -223,6 +243,13 @@ impl SoulseekClient {
             inner: Arc::new(Inner {
                 http,
                 on: settings.is_on(),
+                built: SoulseekBuilt {
+                    switched_on: settings.enabled,
+                    address_set: settings
+                        .base_url
+                        .as_deref()
+                        .is_some_and(|url| !url.trim().is_empty()),
+                },
                 base: settings
                     .base_url
                     .as_deref()
@@ -255,6 +282,11 @@ impl SoulseekClient {
     /// Whether Soulseek is on (as captured at startup). Off, nothing is ever sent to slskd.
     pub fn is_on(&self) -> bool {
         self.inner.on
+    }
+
+    /// The Use Soulseek switch and whether slskd's address was set, as captured at startup.
+    pub fn built(&self) -> SoulseekBuilt {
+        self.inner.built
     }
 
     fn now(&self) -> DateTime<Utc> {
@@ -422,10 +454,13 @@ impl SoulseekClient {
             Ok(resp) if resp.status() == StatusCode::CONFLICT => {
                 Some("slskd is already looking through your shared folders.".to_string())
             }
-            Ok(resp) => Some(format!(
-                "slskd refused the rescan (HTTP {}).",
-                resp.status().as_u16()
-            )),
+            Ok(resp) => {
+                warn!(
+                    "slskd refused the share rescan: status {}",
+                    resp.status().as_u16()
+                );
+                Some(SLSKD_RESCAN_REFUSED.to_string())
+            }
             Err(e) => {
                 warn!(
                     "slskd share rescan failed at {}: {}",
@@ -491,15 +526,12 @@ impl SoulseekClient {
                 ));
             }
             let text = resp.text().await?;
-            let detail = if dotnet::is_blank(&text) {
-                String::new()
-            } else {
-                format!(": {}", text.trim())
-            };
-            Ok(Some(format!(
-                "slskd refused the change (HTTP {}){detail}.",
-                status.as_u16()
-            )))
+            warn!(
+                "slskd refused a settings change: status {} {}",
+                status.as_u16(),
+                text.trim()
+            );
+            Ok(Some(SLSKD_CHANGE_REFUSED.to_string()))
         };
         match write.await {
             Ok(answer) => answer,
@@ -914,10 +946,12 @@ impl SoulseekClient {
         let status = resp.status();
         if !status.is_success() {
             let err = resp.text().await.map_err(|e| to_client_error(e.into()))?;
-            return Err(SoulseekClientError::Failed(format!(
-                "slskd download enqueue failed: HTTP {} {err}",
-                status.as_u16()
-            )));
+            warn!(
+                "slskd turned a download down: status {} {}",
+                status.as_u16(),
+                err.trim()
+            );
+            return Err(SoulseekClientError::Failed(SLSKD_DOWNLOAD_REFUSED.to_string()));
         }
         Ok(())
     }
@@ -974,10 +1008,12 @@ impl SoulseekClient {
             );
             return Ok(BatchEnqueue::not_supported());
         }
-        Err(SoulseekClientError::Failed(format!(
-            "slskd batch enqueue failed: HTTP {} {body}",
-            status.as_u16()
-        )))
+        warn!(
+            "slskd turned a batch of downloads down: status {} {}",
+            status.as_u16(),
+            body.trim()
+        );
+        Err(SoulseekClientError::Failed(SLSKD_DOWNLOADS_REFUSED.to_string()))
     }
 
     /// Polls a download to completion. Returns Succeeded on success or Errored on any kind of

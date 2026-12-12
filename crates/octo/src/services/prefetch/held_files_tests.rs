@@ -129,7 +129,6 @@ fn held_over(fake: Fake) -> (Arc<Fake>, HeldFiles) {
     let held = HeldFiles::new(HeldFilesParts {
         sources: fake.clone(),
         settings: Arc::new(SettingsStore::for_tests(AppSettings::default())),
-        acoust_id_on: Arc::new(|| true),
         lossless: false,
     });
     (fake, held)
@@ -143,7 +142,6 @@ fn inputs<'a>(user: Option<&'a str>, caller: Option<&'a FamilyCaller>) -> ServeI
         prefetch_on: false,
         lossless: false,
         client: GateClient::Other,
-        acoust_id_on: true,
         lossless_timeout_zero: true,
         play_target: true,
         check_disk: false,
@@ -559,21 +557,14 @@ fn the_table_takes_its_first_match() {
         serve_branch(&Held::None, Some(&no_target), false),
         ServeBranch::Video
     );
-    for stand_in in [
-        ServeInputs {
-            acoust_id_on: false,
-            ..lossless.clone()
-        },
-        ServeInputs {
-            lossless_timeout_zero: false,
-            ..lossless.clone()
-        },
-    ] {
-        assert_eq!(
-            serve_branch(&Held::None, Some(&stand_in), false),
-            ServeBranch::StandIn
-        );
-    }
+    let bounded_wait = ServeInputs {
+        lossless_timeout_zero: false,
+        ..lossless.clone()
+    };
+    assert_eq!(
+        serve_branch(&Held::None, Some(&bounded_wait), false),
+        ServeBranch::StandIn
+    );
     assert_eq!(
         serve_branch(&Held::None, Some(&lossless), true),
         ServeBranch::StandIn
@@ -599,7 +590,7 @@ fn each_branch_declares_what_it_serves() {
         loudness_wanted(),
         &Held::None,
         Some(&ServeInputs {
-            acoust_id_on: false,
+            lossless_timeout_zero: false,
             ..lossless.clone()
         }),
         None,
@@ -708,6 +699,43 @@ fn the_frozen_lossless_value_holds_after_a_live_toggle() {
         "restart-required: the frozen value stands"
     );
     assert!(state.held_files().lossless());
+}
+
+/// The lossless wait does not depend on AcoustID: with it off and the wait at its default, a
+/// caller whose plays keep a copy gets the lossless branch, in the inputs the request builder
+/// makes from the app's own state.
+///
+/// Fails without the change because `serve_branch` answered `StandIn` while AcoustID was off.
+#[test]
+fn with_acoust_id_off_the_serve_table_picks_the_lossless_wait() {
+    let (_dir, state) = state_with(|s| {
+        s.subsonic.wait_for_lossless_on_play = true;
+        s.soulseek.acoust_id_api_key = "off".into();
+    });
+    assert!(!state.acoust_id.is_on(), "AcoustID is off in this state");
+    let context = crate::middleware::serve_context::ServeContext {
+        user: Arc::new(std::sync::OnceLock::new()),
+        client: "Symfonium".into(),
+        user_agent: String::new(),
+        octo_device: false,
+        family: None,
+        held: state.held_files(),
+    };
+    context.user.set("alice".to_string()).expect("set once");
+    let ask = context.inputs(Some("WM8bTdBs-cw"));
+    assert!(
+        ask.lossless && ask.play_target && ask.lossless_timeout_zero,
+        "{ask:?}"
+    );
+    assert_eq!(
+        serve_branch(&Held::None, Some(&ask), false),
+        ServeBranch::Lossless
+    );
+    assert_eq!(
+        serve_branch(&Held::None, Some(&ask), true),
+        ServeBranch::StandIn,
+        "a song that cannot be proven still stands in"
+    );
 }
 
 #[test]
@@ -917,7 +945,6 @@ fn candidate_blocking_stats_on_blocking_thread_and_times_out_at_placement_check(
                 local: Arc::clone(&local) as Arc<dyn ILocalLibraryService>,
             }),
             settings: Arc::clone(&settings),
-            acoust_id_on: Arc::new(|| true),
             lossless: true,
         }));
 
@@ -1009,7 +1036,6 @@ async fn loading_mappings_answer_none_without_waiting_in_held_files() {
             local: Arc::clone(&local) as Arc<dyn ILocalLibraryService>,
         }),
         settings: Arc::clone(&tg.settings),
-        acoust_id_on: Arc::new(|| true),
         lossless: true,
     }));
 

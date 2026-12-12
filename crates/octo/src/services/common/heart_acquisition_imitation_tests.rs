@@ -97,6 +97,7 @@ impl ImitatingGates {
             heard_seconds: None,
             expected_seconds: ExpectedSeconds::NotComputed,
             legacy_heard_seconds: None,
+            keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
             reading: HeardReading::NotHeard,
         };
         if let Some(real) = holder.heard.clone().filter(|record| !record.server_made) {

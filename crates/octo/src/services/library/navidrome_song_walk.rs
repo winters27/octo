@@ -29,6 +29,9 @@ use crate::services::framework::http::parse_json;
 use crate::services::library::library_api::LibraryApi;
 use crate::services::subsonic::WalkMemory;
 
+/// What the dashboard says when Navidrome answered an error.
+pub const NAVIDROME_HAD_AN_ERROR: &str = "Navidrome had an error. Check Navidrome's own log, then try again.";
+
 /// Rows a page asks for (every page after the first asks for one more: the row before it).
 pub const PAGE: usize = 1000;
 
@@ -228,7 +231,7 @@ impl WalkFailure {
                 "Navidrome cannot list more than 50,000 songs for Octo. Set ND_DEVOFFSETOPTIMIZE=1073741824 on it."
                     .to_string(),
             ),
-            FailureKind::Refused { status, .. } => Some(format!("Navidrome answered HTTP {status}.")),
+            FailureKind::Refused { .. } => Some(NAVIDROME_HAD_AN_ERROR.to_string()),
             FailureKind::Repeated { .. } | FailureKind::Moved { .. } | FailureKind::Miscounted { .. } => {
                 Some(match self.sort {
                     SongSort::RecentlyAdded => "Navidrome's list kept changing while Octo read it. Octo tries again later; setting ND_DEVOFFSETOPTIMIZE=1073741824 on Navidrome lets Octo read it in an order that changes less."

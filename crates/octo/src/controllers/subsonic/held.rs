@@ -457,13 +457,21 @@ pub(crate) async fn served_rows(
 }
 
 /// The served rows the caller's answer keeps once the family answer rules ran on it (a kid
-/// profile's explicit songs go): what `songIndexToRemove` and a replace count over.
+/// profile's explicit songs go, and under Outside music Off every song found online, Family on or
+/// off): what `songIndexToRemove` and a replace count over.
 pub(crate) fn visible_rows(
     state: &AppState,
     caller: Option<&FamilyCaller>,
     id: &str,
     rows: Vec<ServedRow>,
 ) -> Vec<ServedRow> {
+    let rows: Vec<ServedRow> = if state.settings.current().subsonic.outside_music.shows_outside() {
+        rows
+    } else {
+        rows.into_iter()
+            .filter(|row| !crate::middleware::outside_off::is_outside_id(state, &row.id))
+            .collect()
+    };
     let Some(caller) = caller else {
         return rows;
     };

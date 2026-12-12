@@ -170,7 +170,8 @@ impl FakeNavidrome {
             ]}})),
             "getPlaylists" => ok(json!({"playlists": {"playlist": [
                 {"id": "p-own", "name": "Mine", "owner": "winters", "public": false, "songCount": 1},
-                {"id": "p-alex", "name": "Alex's", "owner": "alex", "public": true, "songCount": 1},
+                {"id": "p-alex", "name": "Alex's", "owner": "alex", "public": false, "songCount": 1},
+                {"id": "p-alex-public", "name": "Alex's public", "owner": "alex", "public": true, "songCount": 1},
             ]}})),
             "getRandomSongs" => ok(json!({"randomSongs": {
                 "song": songs(&["s-clean", "s-explicit", "s-alex"]),
@@ -181,6 +182,20 @@ impl FakeNavidrome {
                 {"value": "Rock", "songCount": 5, "albumCount": 3},
                 {"value": "Pop", "songCount": 1, "albumCount": 1},
             ]}})),
+            "getPlaylist" if query_value(request, "id").as_deref() == Some("p-alex-public") => {
+                ok(json!({"playlist": {
+                    "id": "p-alex-public", "name": "Alex's public", "owner": "alex", "public": true,
+                    "songCount": 3, "duration": 420,
+                    "entry": songs(&["s-clean", "s-alex", "s-alex-only"]),
+                }}))
+            }
+            "getPlaylist" if query_value(request, "id").as_deref() == Some("p-own") => {
+                ok(json!({"playlist": {
+                    "id": "p-own", "name": "Mine", "owner": "winters", "public": false,
+                    "songCount": 1, "duration": 200,
+                    "entry": songs(&["s-clean"]),
+                }}))
+            }
             "getPlaylist" | "updatePlaylist" | "deletePlaylist" => json!({"status": "failed",
                 "version": "1.16.1", "error": {"code": 70, "message": "Playlist not found"}}),
             _ => ok(json!({})),
@@ -490,7 +505,7 @@ async fn get_playlists_unchanged_when_family_off() {
     let answer = f.json("alex", "getPlaylists").await;
     assert_eq!(
         ids(&answer["playlists"]["playlist"]),
-        ["p-own", "p-alex"],
+        ["p-own", "p-alex", "p-alex-public"],
         "{answer}"
     );
 }
@@ -1233,17 +1248,38 @@ async fn owner_artist_page_hides_member_albums() {
 }
 
 #[tokio::test]
-async fn owner_playlists_hide_members() {
+async fn owner_playlists_hide_private_members_and_keep_public() {
     let f = fixture(true).await;
     let id = f.playlist(false, Vec::new());
     let owner = f.json("winters", "getPlaylists").await;
     let shown = ids(&owner["playlists"]["playlist"]);
     assert!(shown.contains(&"p-own".to_string()), "{owner}");
     assert!(!shown.contains(&"p-alex".to_string()), "{owner}");
+    assert!(
+        shown.contains(&"p-alex-public".to_string()),
+        "public member playlists stay visible: {owner}"
+    );
     assert!(shown.contains(&id), "family playlists stay: {owner}");
     let sees = fixture_with(true, |family| family.owner_sees_member_playlists = true).await;
     let owner = sees.json("winters", "getPlaylists").await;
     assert!(ids(&owner["playlists"]["playlist"]).contains(&"p-alex".to_string()));
+    assert!(ids(&owner["playlists"]["playlist"]).contains(&"p-alex-public".to_string()));
+
+    // XML responses apply the exact same public vs private playlist isolation, including when
+    // the member is suspended.
+    let mut alex = f.state.family_store.member("alex").expect("alex");
+    alex.suspended = true;
+    f.state.family_store.upsert_member(alex);
+    let xml = f.get("winters", "getPlaylists").await.text();
+    assert!(xml.contains("id=\"p-own\""), "{xml}");
+    assert!(
+        !xml.contains("id=\"p-alex\""),
+        "suspended member's private playlist stays hidden in XML: {xml}"
+    );
+    assert!(
+        xml.contains("id=\"p-alex-public\""),
+        "public member playlist stays visible in XML: {xml}"
+    );
 }
 
 // ---- members' own songs ----
@@ -1530,4 +1566,74 @@ async fn a_member_gets_songs_of_their_own_stations_only() {
     let theirs = ask("winters", "winters").await;
     assert_eq!(theirs["status"], "ok", "{theirs}");
     assert_eq!(ask("winters", "alex").await["error"]["code"], 70);
+}
+
+#[tokio::test]
+async fn owner_privacy_marks_hidden_personal_tracks_honestly_on_playlists() {
+    // With OwnerSeesMemberLibraries off (default), personal-library tracks are still stripped
+    // from a member's public playlist, and getPlaylist reports octoHiddenPersonalCount in JSON
+    // and XML so clients can explain the difference.
+    let f = fixture(true).await;
+    let public = f.json("winters", "getPlaylist?id=p-alex-public").await;
+    assert_eq!(ids(&public["playlist"]["entry"]), ["s-clean"], "{public}");
+    assert_eq!(public["playlist"]["songCount"], 1, "{public}");
+    assert_eq!(public["playlist"]["duration"], 200, "{public}");
+    assert_eq!(public["playlist"]["octoHiddenPersonalCount"], 2, "{public}");
+
+    let public_xml = f.get("winters", "getPlaylist?id=p-alex-public").await.text();
+    assert!(public_xml.contains("songCount=\"1\""), "{public_xml}");
+    assert!(public_xml.contains("duration=\"200\""), "{public_xml}");
+    assert!(
+        public_xml.contains("octoHiddenPersonalCount=\"2\""),
+        "{public_xml}"
+    );
+
+    // When no personal tracks were stripped, octoHiddenPersonalCount is omitted.
+    let own = f.json("winters", "getPlaylist?id=p-own").await;
+    assert_eq!(own["playlist"]["songCount"], 1, "{own}");
+    assert!(own["playlist"].get("octoHiddenPersonalCount").is_none(), "{own}");
+
+    // On a family playlist containing a member's personal track, getPlaylists and getPlaylist
+    // both agree on the owner's visible count/duration and report octoHiddenPersonalCount.
+    let family_id = f.playlist(
+        false,
+        vec![
+            library("s-alex-only", SHARED_SCOPE, None),
+            library("s-clean", SHARED_SCOPE, None),
+        ],
+    );
+    let owner_list = f.json("winters", "getPlaylists").await;
+    let owner_row = row(&owner_list, &family_id).expect("family row");
+    assert_eq!(owner_row["songCount"], 1, "{owner_row}");
+    assert_eq!(owner_row["duration"], 200, "{owner_row}");
+    assert_eq!(owner_row["octoHiddenPersonalCount"], 1, "{owner_row}");
+
+    let owner_detail = f.json("winters", &format!("getPlaylist?id={family_id}")).await;
+    assert_eq!(owner_detail["playlist"]["songCount"], 1, "{owner_detail}");
+    assert_eq!(owner_detail["playlist"]["duration"], 200, "{owner_detail}");
+    assert_eq!(
+        owner_detail["playlist"]["octoHiddenPersonalCount"], 1,
+        "{owner_detail}"
+    );
+
+    let alex_list = f.json("alex", "getPlaylists").await;
+    let alex_row = row(&alex_list, &family_id).expect("family row");
+    assert_eq!(alex_row["songCount"], 2, "{alex_row}");
+    assert_eq!(alex_row["duration"], 320, "{alex_row}");
+    assert!(alex_row.get("octoHiddenPersonalCount").is_none(), "{alex_row}");
+
+    // With OwnerSeesMemberLibraries enabled, nothing is stripped and no hidden count is added.
+    let sees = fixture_with(true, |family| family.owner_sees_member_libraries = true).await;
+    let full = sees.json("winters", "getPlaylist?id=p-alex-public").await;
+    assert_eq!(
+        ids(&full["playlist"]["entry"]),
+        ["s-clean", "s-alex", "s-alex-only"],
+        "{full}"
+    );
+    assert_eq!(full["playlist"]["songCount"], 3, "{full}");
+    assert_eq!(full["playlist"]["duration"], 420, "{full}");
+    assert!(
+        full["playlist"].get("octoHiddenPersonalCount").is_none(),
+        "{full}"
+    );
 }

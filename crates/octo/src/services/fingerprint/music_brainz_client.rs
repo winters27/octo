@@ -43,6 +43,63 @@ use crate::services::framework::http::{client_builder, parse_json, resolve};
 use crate::services::framework::{HttpAnswer, MemoryCache};
 use crate::services::metadata::deezer_metadata_service::{DeezerAsked, DeezerMetadataService};
 
+/// What MusicBrainz knows about an artist id for resolving their catalog page: a direct Deezer
+/// artist id from `url-rels` when linked, plus their release-group titles.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ArtistCatalogLinks {
+    pub deezer_artist_id: Option<String>,
+    pub release_titles: Vec<String>,
+}
+
+/// Extracts a Deezer numeric artist id from a MusicBrainz URL relation resource, such as
+/// `https://www.deezer.com/artist/12345` or `https://www.deezer.com/en/artist/12345`.
+pub fn deezer_artist_id_from_url(raw: &str) -> Option<String> {
+    let parsed = Url::parse(raw.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host != "deezer.com" && !host.ends_with(".deezer.com") {
+        return None;
+    }
+    let segments: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    let idx = segments.iter().position(|s| s.eq_ignore_ascii_case("artist"))?;
+    let id = segments.get(idx + 1)?;
+    if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
+        Some((*id).to_string())
+    } else {
+        None
+    }
+}
+
+/// Parses an artist lookup (`inc=url-rels+release-groups`) into a direct Deezer artist id and
+/// release-group titles for namesake disambiguation.
+pub fn parse_artist_catalog_links(doc: &Value) -> ArtistCatalogLinks {
+    let deezer_artist_id = doc.get("relations").and_then(Value::as_array).and_then(|rels| {
+        rels.iter().find_map(|rel| {
+            if rel.get("ended").and_then(Value::as_bool) == Some(true) {
+                return None;
+            }
+            let resource = rel.get("url")?.get("resource")?.as_str()?;
+            deezer_artist_id_from_url(resource)
+        })
+    });
+    let release_titles = doc
+        .get("release-groups")
+        .and_then(Value::as_array)
+        .map(|groups| {
+            groups
+                .iter()
+                .filter_map(|g| g.get("title").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    ArtistCatalogLinks {
+        deezer_artist_id,
+        release_titles,
+    }
+}
+
 /// The client's errors, which callers catch.
 #[derive(Debug, thiserror::Error)]
 pub enum MusicBrainzError {
@@ -642,10 +699,17 @@ impl MusicBrainzClient {
     /// file's ISRC label names when AcoustID has no answer for the file; the same question and
     /// remembered answer as [`Self::isrc_recordings_for_heart`].
     pub async fn isrc_songs_for_heart(&self, isrc: &str) -> MusicBrainzFact<Vec<AnswerRecording>> {
+        self.isrc_songs_on(isrc, Lane::Heart).await
+    }
+
+    /// [`Self::isrc_songs_for_heart`] on `lane`: [`Lane::for_gate`] gives the lane a gate's own questions
+    /// are asked on (an import's and a replacement's on the background lane, every other gate's on the heart
+    /// lane with its retries).
+    pub async fn isrc_songs_on(&self, isrc: &str, lane: Lane) -> MusicBrainzFact<Vec<AnswerRecording>> {
         let Some(code) = SongIdentity::normalize_isrc(isrc) else {
             return MusicBrainzFact::NotKnown;
         };
-        match self.isrc_recordings_for_heart(&code).await {
+        match self.code_recordings_on(&code, lane).await {
             Ok(IsrcLookup::Found(doc)) => MusicBrainzFact::Known(
                 release::read_code_recordings(&doc)
                     .into_iter()
@@ -790,6 +854,25 @@ impl MusicBrainzClient {
         self.cache
             .set(key, Cached::Text(country.clone()), 1, Self::ARTIST_TTL);
         Ok(Some(country))
+    }
+
+    /// Resolves a MusicBrainz artist id to a direct Deezer artist id (from `url-rels`) and the
+    /// artist's release-group titles, cached for a day. Returns None when the id is invalid or
+    /// MusicBrainz could not answer.
+    pub async fn artist_catalog_links(&self, mbid: &str) -> Option<ArtistCatalogLinks> {
+        let id = dotnet::to_lower_invariant(mbid.trim());
+        if !pure::is_mbid(&id) {
+            return None;
+        }
+        let key = format!("artist-catalog-links|{id}");
+        if let Some(Cached::Json(doc)) = self.cache.get(&key) {
+            return Some(parse_artist_catalog_links(&doc));
+        }
+        let relative = format!("artist/{id}?inc=url-rels+release-groups&fmt=json");
+        let doc = self.get(&relative, "artist catalog links").await.ok().flatten()?;
+        self.cache
+            .set(key, Cached::Json(doc.clone()), 1, Self::ARTIST_TTL);
+        Some(parse_artist_catalog_links(&doc))
     }
 
     /// Where the artist of this name is from, by a name search that takes only the same name

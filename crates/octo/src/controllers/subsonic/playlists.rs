@@ -5,7 +5,7 @@
 //! served per viewer, and changed through `updatePlaylist` and `deletePlaylist` by whoever
 //! may (see [`crate::services::family::family_playlists`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
@@ -44,7 +44,9 @@ use crate::services::family::family_playlists::{
     self, FAMILY_OWNER, NewEntry, PlaylistError, SHARED_SCOPE, Serve, ShownEntry, personal_scope,
 };
 use crate::services::family::rules::AnswerContext;
-use crate::services::family::{FamilyCaller, FamilyPlaylist, FamilyPlaylistEntry, family_caller, kid_filter};
+use crate::services::family::{
+    FamilyCaller, FamilyPlaylist, FamilyPlaylistEntry, family_caller, kid_filter, owner_privacy,
+};
 use crate::services::library::library_action_playlist_provisioner::{
     REMOVE_PLAYLIST, REQUEST_FLAC_PLAYLIST, REQUEST_PLAYLIST,
 };
@@ -263,7 +265,12 @@ pub(crate) fn chart_playlist_fields(
 /// the length stored in the row (a stored row with neither goes out with no `duration`, A3), so
 /// such a row counts 0.
 fn node_totals(state: &AppState, rows: &[Node]) -> (usize, i64) {
-    let seconds = rows
+    let shows_outside = state.settings.current().subsonic.outside_music.shows_outside();
+    let counted: Vec<&Node> = rows
+        .iter()
+        .filter(|row| shows_outside || !matches!(row.get("isExternal"), Some(Node::Bool(true))))
+        .collect();
+    let seconds = counted
         .iter()
         .map(|row| {
             let outside = matches!(row.get("isExternal"), Some(Node::Bool(true)));
@@ -279,7 +286,7 @@ fn node_totals(state: &AppState, rows: &[Node]) -> (usize, i64) {
             seconds.unwrap_or(0).max(0)
         })
         .sum();
-    (rows.len(), seconds)
+    (counted.len(), seconds)
 }
 
 /// [`node_totals`] over rows held as values.
@@ -380,9 +387,16 @@ fn import_row(
     list: &crate::services::imports::ImportList,
 ) -> serde_json::Map<String, Value> {
     let mut fields = import_row_fields(list);
+    let shows_outside = state.settings.current().subsonic.outside_music.shows_outside();
     let mut ids = Vec::new();
     let mut seconds = 0i64;
-    for track in &list.tracks {
+    let mut count = 0usize;
+    for track in list
+        .tracks
+        .iter()
+        .filter(|track| shows_outside || track.library_id.is_some())
+    {
+        count += 1;
         let cached = track
             .library_id
             .as_deref()
@@ -399,6 +413,7 @@ fn import_row(
         };
         seconds += length.unwrap_or(0).max(0);
     }
+    fields.insert("songCount".into(), count.into());
     fields.insert("duration".into(), seconds.into());
     served_changed(state, username, &mut fields, &ids);
     fields
@@ -635,6 +650,9 @@ impl RowMarks {
         viewer: Option<&FamilyCaller>,
         rows: &[ListedPlaylist],
     ) -> RowMarks {
+        if !state.settings.current().subsonic.outside_music.shows_outside() {
+            return self;
+        }
         let kid = viewer.is_some_and(kid_filter::is_kid);
         let unrated = state.settings.current().family.kid_unrated_is_explicit;
         for row in rows.iter().filter(|row| state.held_playlists.contains(&row.id)) {
@@ -848,16 +866,36 @@ async fn family_rows(
     caller: Option<&FamilyCaller>,
     username: &str,
 ) -> Vec<serde_json::Map<String, Value>> {
-    if !state.settings.current().family.enabled {
+    let family_settings = state.settings.current().family.clone();
+    if !family_settings.enabled {
         return Vec::new();
     }
     let Some(caller) = caller else {
         return Vec::new();
     };
+    let kid = kid_filter::is_kid(caller);
+    let unrated = family_settings.kid_unrated_is_explicit;
+    let hidden_libraries: Option<HashSet<i64>> =
+        owner_privacy::applies(caller, "getPlaylist", &family_settings)
+            .is_some_and(|o| o.libraries)
+            .then(|| state.library_scope.personal_library_ids().into_iter().collect());
+    let snapshot = state.library_index.snapshot();
     let mut rows = Vec::new();
     for playlist in family_playlists::visible_playlists(&state.family_playlists, caller) {
-        let (count, seconds) = family_playlist_totals(state, &playlist, caller).await;
+        let (count, seconds, hidden_personal) = family_playlist_totals(
+            state,
+            &playlist,
+            caller,
+            &snapshot,
+            kid,
+            unrated,
+            hidden_libraries.as_ref(),
+        )
+        .await;
         let mut fields = family_playlist_fields(&playlist, caller, count, seconds);
+        if hidden_personal > 0 {
+            fields.insert("octoHiddenPersonalCount".into(), hidden_personal.into());
+        }
         served_changed(
             state,
             username,
@@ -880,24 +918,37 @@ fn family_outside_ids(playlist: &FamilyPlaylist, viewer: &FamilyCaller) -> Vec<S
         .collect()
 }
 
-/// What a family playlist's row counts for `viewer`: the songs they are shown and how many
-/// seconds those last. A kid profile's count and length leave out explicit songs, library and
-/// outside alike, as their `getPlaylist` answer does.
+/// What a family playlist's row counts for `viewer`: the songs they are shown, how many
+/// seconds those last, and how many personal-library songs are hidden from the owner when
+/// `OwnerSeesMemberLibraries` is off. A kid profile's count and length leave out explicit songs,
+/// library and outside alike, and the owner's count and length leave out hidden personal-library
+/// songs, matching their `getPlaylist` answer.
 async fn family_playlist_totals(
     state: &AppState,
     playlist: &FamilyPlaylist,
     viewer: &FamilyCaller,
-) -> (usize, i64) {
-    let kid = kid_filter::is_kid(viewer);
-    let unrated = state.settings.current().family.kid_unrated_is_explicit;
-    let index = &state.library_index;
-    let songs: Vec<(i64, bool)> = futures::stream::iter(family_playlists::shown_entries(playlist, viewer))
+    snapshot: &crate::services::family::library_index::Songs,
+    kid: bool,
+    unrated: bool,
+    hidden_libraries: Option<&HashSet<i64>>,
+) -> (usize, i64, usize) {
+    let shows_outside = state.settings.current().subsonic.outside_music.shows_outside();
+    let shown: Vec<ShownEntry> = family_playlists::shown_entries(playlist, viewer)
+        .into_iter()
+        .filter(|shown| shows_outside || !matches!(shown.serve, Serve::Outside(_)))
+        .collect();
+    let songs: Vec<(i64, bool, bool)> = futures::stream::iter(shown)
         .map(|shown| async move {
             match shown.serve {
                 Serve::Library { id, .. } => {
-                    let seconds = index.song(&id).map_or(0, |song| i64::from(song.duration));
-                    let explicit = kid && kid_filter::song_is_explicit(index, &id, None, unrated);
-                    (seconds, explicit)
+                    let song = snapshot.song(&id);
+                    let seconds = song.map_or(0, |s| i64::from(s.duration));
+                    let hidden_personal = hidden_libraries.is_some_and(|libs| {
+                        song.and_then(|s| s.library_id).is_some_and(|l| libs.contains(&l))
+                    });
+                    let explicit = kid
+                        && kid_filter::is_explicit(song.map(|s| s.explicit_status.as_str()), None, unrated);
+                    (seconds, explicit, hidden_personal)
                 }
                 Serve::Outside(id) => {
                     let stored = playlist.entries.get(shown.stored);
@@ -906,6 +957,7 @@ async fn family_playlist_totals(
                     (
                         served.or(seconds).unwrap_or(0),
                         kid && mark.blocks_clean_only(unrated),
+                        false,
                     )
                 }
             }
@@ -913,12 +965,21 @@ async fn family_playlist_totals(
         .buffered(FAMILY_SONGS_AT_ONCE)
         .collect()
         .await;
-    songs
-        .iter()
-        .filter(|(_, explicit)| !explicit)
-        .fold((0, 0), |(count, total), (seconds, _)| {
-            (count + 1, total + seconds)
-        })
+    let mut count = 0usize;
+    let mut total = 0i64;
+    let mut hidden_personal = 0usize;
+    for (seconds, explicit, personal) in songs {
+        if explicit {
+            continue;
+        }
+        if personal {
+            hidden_personal += 1;
+            continue;
+        }
+        count += 1;
+        total += seconds;
+    }
+    (count, total, hidden_personal)
 }
 
 /// An outside song's length and explicit mark: as the entry kept them when it was added, else

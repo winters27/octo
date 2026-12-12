@@ -49,8 +49,8 @@ fn fixture(name: &str) -> PathBuf {
 #[test]
 fn a_song_already_queued_is_not_queued_twice() {
     let queue = UpgradeQueue::new();
-    queue.add(asks(&["a", "b"]), "alice", "app");
-    let (jobs, refused) = queue.add(asks(&["a"]), "bob", "page");
+    queue.add(asks(&["a", "b"]), "alice", "app", None);
+    let (jobs, refused) = queue.add(asks(&["a"]), "bob", "page", None);
     assert!(refused.is_none());
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].requested_by, "alice");
@@ -61,7 +61,7 @@ fn a_song_already_queued_is_not_queued_twice() {
 #[test]
 fn only_jobs_that_have_not_started_can_be_canceled() {
     let queue = UpgradeQueue::new();
-    queue.add(asks(&["a", "b"]), "alice", "app");
+    queue.add(asks(&["a", "b"]), "alice", "app", None);
     let running = queue.take_next().expect("a job");
     assert_eq!(queue.cancel(&["a", "b"]), 1);
     let left = queue.snapshot();
@@ -74,7 +74,7 @@ fn a_restart_keeps_the_queue_and_a_running_job_goes_back_in_it() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let path = dir.path().join("upgrades.json");
     let queue = UpgradeQueue::with_path(Some(path.clone()));
-    queue.add(asks(&["a", "b"]), "alice", "app");
+    queue.add(asks(&["a", "b"]), "alice", "app", None);
     assert_eq!(queue.take_next().expect("a job").state, UpgradeStates::WORKING);
 
     let again = UpgradeQueue::with_path(Some(path));
@@ -92,7 +92,7 @@ fn finished_jobs_are_kept_a_week() {
     let now = Arc::new(Mutex::new(Utc.with_ymd_and_hms(2026, 10, 3, 12, 0, 0).unwrap()));
     let clock_now = now.clone();
     let queue = UpgradeQueue::new().with_clock(Clock::new(move || *clock_now.lock()));
-    queue.add(asks(&["a"]), "alice", "app");
+    queue.add(asks(&["a"]), "alice", "app", None);
     queue.update("a", |job| job.state = UpgradeStates::UPGRADED.to_string());
     *now.lock() += chrono::TimeDelta::days(6);
     assert_eq!(queue.snapshot().len(), 1);
@@ -103,8 +103,8 @@ fn finished_jobs_are_kept_a_week() {
 #[test]
 fn each_person_sees_their_own_jobs() {
     let queue = UpgradeQueue::new();
-    queue.add(asks(&["a"]), "alice", "app");
-    queue.add(asks(&["b"]), "bob", "app");
+    queue.add(asks(&["a"]), "alice", "app", None);
+    queue.add(asks(&["b"]), "bob", "app", None);
     let mine = queue.snapshot_for(Some("Alice"));
     assert_eq!(mine.len(), 1);
     assert_eq!(mine[0].navidrome_id, "a");
@@ -113,7 +113,7 @@ fn each_person_sees_their_own_jobs() {
 #[test]
 fn clear_forgets_only_finished_jobs() {
     let queue = UpgradeQueue::new();
-    queue.add(asks(&["a", "b"]), "alice", "app");
+    queue.add(asks(&["a", "b"]), "alice", "app", None);
     queue.update("a", |job| job.state = UpgradeStates::NOT_FOUND.to_string());
     assert_eq!(queue.clear_finished(), 1);
     let left = queue.snapshot();
@@ -242,7 +242,12 @@ fn outcome(state: LibraryActionState, detail: &str) -> LibraryActionOutcome {
 #[tokio::test]
 async fn no_more_run_at_once_than_downloads_may() {
     let queue = Arc::new(UpgradeQueue::new());
-    queue.add((0..6).map(|i| ask(&format!("s{i}"))).collect(), "alice", "app");
+    queue.add(
+        (0..6).map(|i| ask(&format!("s{i}"))).collect(),
+        "alice",
+        "app",
+        None,
+    );
     let (release, released) = tokio::sync::watch::channel(false);
     let inside = Arc::new(AtomicUsize::new(0));
     let most = Arc::new(AtomicUsize::new(0));
@@ -286,7 +291,7 @@ async fn no_more_run_at_once_than_downloads_may() {
 #[tokio::test]
 async fn during_an_outage_a_job_waits_then_runs_once_soulseek_is_back() {
     let queue = Arc::new(UpgradeQueue::new());
-    queue.add(asks(&["a"]), "alice", "app");
+    queue.add(asks(&["a"]), "alice", "app", None);
     let offline = Arc::new(AtomicBool::new(true));
     let tries = Arc::new(AtomicUsize::new(0));
     let (out, tried) = (offline.clone(), tries.clone());
@@ -322,7 +327,7 @@ async fn during_an_outage_a_job_waits_then_runs_once_soulseek_is_back() {
 #[tokio::test]
 async fn a_job_waiting_for_mornyes_check_says_so() {
     let queue = Arc::new(UpgradeQueue::new());
-    queue.add(asks(&["a"]), "alice", "app");
+    queue.add(asks(&["a"]), "alice", "app", None);
     let words = "Waiting for Mornye's check, which it could not pass for Example; it allows its next try at 14:05 UTC.";
     let apply: Apply = Arc::new(move |_| {
         let answer = LibraryActionOutcome {
@@ -345,7 +350,7 @@ async fn a_job_one_gateways_pause_kept_waits_for_that_pause_not_for_every_extens
     let paused_a = Arc::new(AtomicBool::new(true));
     let (_mornye, passed) = mornye_with_a_paused_and_b_passing(paused_a.clone()).await;
     let queue = Arc::new(UpgradeQueue::new());
-    queue.add(asks(&["a"]), "alice", "app");
+    queue.add(asks(&["a"]), "alice", "app", None);
     let tries = Arc::new(AtomicUsize::new(0));
     let tried = tries.clone();
     let until = chrono::Utc::now() + chrono::Duration::minutes(15);
@@ -391,7 +396,7 @@ async fn a_job_one_gateways_pause_kept_waits_for_that_pause_not_for_every_extens
 #[tokio::test]
 async fn once_a_pause_ends_one_kept_job_tries_and_the_others_follow_its_answer() {
     let queue = Arc::new(UpgradeQueue::new());
-    queue.add(asks(&["a", "b", "c"]), "alice", "app");
+    queue.add(asks(&["a", "b", "c"]), "alice", "app", None);
     let tries = Arc::new(AtomicUsize::new(0));
     let tried = tries.clone();
     let ended = chrono::Utc::now() - chrono::Duration::seconds(1);
@@ -439,7 +444,7 @@ async fn a_restart_while_a_scout_is_on_its_way_sends_no_second_one() {
     let ended = chrono::Utc::now() - chrono::Duration::seconds(1);
     {
         let before = UpgradeQueue::with_path(Some(path.clone()));
-        before.add(asks(&["a", "b"]), "alice", "app");
+        before.add(asks(&["a", "b"]), "alice", "app", None);
         // a went back alone when its pause ended and was running at the restart; b still waits.
         before.update("a", |job| {
             job.state = UpgradeStates::WORKING.to_string();
@@ -488,7 +493,7 @@ async fn a_restart_while_a_scout_is_on_its_way_sends_no_second_one() {
 #[test]
 fn a_finished_run_moves_the_holds_it_shares_a_check_with_and_leaves_the_rest() {
     let queue = UpgradeQueue::new();
-    queue.add(asks(&["a", "b", "c"]), "alice", "app");
+    queue.add(asks(&["a", "b", "c"]), "alice", "app", None);
     let early = Utc.with_ymd_and_hms(2026, 11, 1, 12, 0, 0).unwrap();
     let later = Utc.with_ymd_and_hms(2026, 11, 1, 13, 0, 0).unwrap();
     for (id, label) in [("b", "A"), ("c", "B")] {
@@ -539,7 +544,7 @@ fn hold_on(queue: &UpgradeQueue, id: &str, label: &str, until: chrono::DateTime<
 #[test]
 fn a_wait_read_from_mornyes_words_moves_the_holds_on_its_extensions_checks_only() {
     let queue = UpgradeQueue::new();
-    queue.add(asks(&["a", "b", "c"]), "alice", "app");
+    queue.add(asks(&["a", "b", "c"]), "alice", "app", None);
     let early = Utc.with_ymd_and_hms(2026, 11, 1, 12, 0, 0).unwrap();
     let later = Utc.with_ymd_and_hms(2026, 11, 1, 13, 0, 0).unwrap();
     hold_on(&queue, "b", "Qobuz", early);
@@ -570,7 +575,7 @@ fn a_wait_read_from_mornyes_words_moves_the_holds_on_its_extensions_checks_only(
 #[test]
 fn one_ended_job_goes_back_as_the_scout_and_passing_ones_go_back_unmarked() {
     let queue = UpgradeQueue::new();
-    queue.add(asks(&["a", "b", "c"]), "alice", "app");
+    queue.add(asks(&["a", "b", "c"]), "alice", "app", None);
     let now = Utc::now();
     hold_on(&queue, "a", "A", now - chrono::Duration::seconds(1));
     hold_on(&queue, "b", "A", now - chrono::Duration::seconds(1));
@@ -622,7 +627,7 @@ async fn a_pass_read_before_a_scouts_try_on_the_same_check_does_not_let_a_later_
 /// now; b, held on A until `b_ends_in` minutes from now, stays waiting.
 async fn a_pass_read_before_a_scouts_try_leaves_b_waiting(b_ends_in: i64) {
     let queue = Arc::new(UpgradeQueue::new());
-    queue.add(asks(&["a", "b"]), "alice", "app");
+    queue.add(asks(&["a", "b"]), "alice", "app", None);
     let next = Utc::now() + chrono::Duration::minutes(45);
     queue.update("a", |job| {
         job.state = UpgradeStates::WORKING.to_string();
@@ -676,7 +681,7 @@ async fn a_pass_read_before_a_scouts_try_leaves_b_waiting(b_ends_in: i64) {
 #[tokio::test]
 async fn a_scout_that_finishes_while_the_checks_are_read_sends_no_second_one_on_the_old_end() {
     let queue = Arc::new(UpgradeQueue::new());
-    queue.add(asks(&["a", "b"]), "alice", "app");
+    queue.add(asks(&["a", "b"]), "alice", "app", None);
     let ended = Utc::now() - chrono::Duration::seconds(1);
     let next = Utc::now() + chrono::Duration::minutes(45);
     // a is the scout, running; b waits on the same check's pause, which has ended.
@@ -728,7 +733,7 @@ async fn a_scout_that_finishes_while_the_checks_are_read_sends_no_second_one_on_
 #[test]
 fn soulseek_coming_back_leaves_the_jobs_mornyes_check_kept() {
     let queue = UpgradeQueue::new();
-    queue.add(asks(&["a", "b"]), "alice", "app");
+    queue.add(asks(&["a", "b"]), "alice", "app", None);
     queue.update("a", |job| {
         job.state = UpgradeStates::WAITING.to_string();
         job.wait = Some(LibraryActionCodes::SOULSEEK_OFFLINE.to_string());
@@ -795,7 +800,7 @@ async fn untouched_mornye() -> (MockServer, Arc<SettingsStore>, UpgradeWorkerSea
 /// Three jobs Mornye's check at `url` kept for another hour (c on a pause that names no check, as
 /// one read from Mornye's words can), and one waiting for Soulseek.
 fn three_kept_and_one_waiting(queue: &UpgradeQueue, url: &str) {
-    queue.add(asks(&["a", "b", "c", "d"]), "alice", "app");
+    queue.add(asks(&["a", "b", "c", "d"]), "alice", "app", None);
     for id in ["a", "b", "c"] {
         queue.update(id, |job| {
             job.state = UpgradeStates::WAITING.to_string();
@@ -874,7 +879,7 @@ async fn while_mornye_stays_the_same_its_holds_are_kept() {
     let paused_a = Arc::new(AtomicBool::new(true));
     let (mornye, passed) = mornye_with_a_paused_and_b_passing(paused_a).await;
     let queue = Arc::new(UpgradeQueue::new());
-    queue.add(asks(&["a"]), "alice", "app");
+    queue.add(asks(&["a"]), "alice", "app", None);
     queue.update("a", |job| {
         job.state = UpgradeStates::WAITING.to_string();
         job.wait = Some(LibraryActionCodes::MORNYE_KEPT.to_string());
@@ -901,7 +906,7 @@ async fn while_mornye_stays_the_same_its_holds_are_kept() {
 #[tokio::test]
 async fn a_slow_mornye_never_holds_up_a_song_that_is_ready_to_go() {
     let queue = Arc::new(UpgradeQueue::new());
-    queue.add(asks(&["held", "ready"]), "alice", "app");
+    queue.add(asks(&["held", "ready"]), "alice", "app", None);
     hold_on(&queue, "held", "A", Utc::now() + chrono::Duration::hours(1));
     // Mornye never answers whether the held song's checks pass.
     let never: HoldOverFn = Arc::new(|_| futures::future::pending().boxed());
@@ -934,7 +939,7 @@ async fn a_slow_mornye_never_holds_up_a_song_that_is_ready_to_go() {
 #[tokio::test]
 async fn a_slow_read_of_whether_a_source_can_search_never_holds_up_a_song_that_is_ready_to_go() {
     let queue = Arc::new(UpgradeQueue::new());
-    queue.add(asks(&["waiting", "ready"]), "alice", "app");
+    queue.add(asks(&["waiting", "ready"]), "alice", "app", None);
     queue.update("waiting", |job| {
         job.state = UpgradeStates::WAITING.to_string();
         job.wait = Some(LibraryActionCodes::SOULSEEK_OFFLINE.to_string());
@@ -965,7 +970,7 @@ async fn a_slow_read_of_whether_a_source_can_search_never_holds_up_a_song_that_i
 #[tokio::test]
 async fn a_job_waiting_for_a_mornye_that_does_not_answer_says_so_and_goes_back_once_it_can() {
     let queue = Arc::new(UpgradeQueue::new());
-    queue.add(asks(&["a"]), "alice", "app");
+    queue.add(asks(&["a"]), "alice", "app", None);
     let offline = Arc::new(AtomicBool::new(true));
     let first = Arc::new(AtomicBool::new(true));
     let apply: Apply = Arc::new(move |_| {
@@ -1013,7 +1018,7 @@ fn a_kept_jobs_hold_and_scout_mark_survive_a_restart() {
     };
     {
         let before = UpgradeQueue::with_path(Some(path.clone()));
-        before.add(asks(&["a"]), "alice", "app");
+        before.add(asks(&["a"]), "alice", "app", None);
         before.update("a", |job| {
             job.state = UpgradeStates::WAITING.to_string();
             job.wait = Some(LibraryActionCodes::MORNYE_KEPT.to_string());
@@ -1078,7 +1083,7 @@ fn outcomes_map_on_the_code_not_the_words() {
 #[tokio::test]
 async fn the_replacements_download_is_written_on_the_job() {
     let queue = Arc::new(UpgradeQueue::new());
-    queue.add(asks(&["a"]), "alice", "app");
+    queue.add(asks(&["a"]), "alice", "app", None);
     let apply: Apply = Arc::new(|request| {
         if let Some(queued) = &request.on_replacement_queued {
             queued("soulseek", "ext-1");
@@ -1109,6 +1114,7 @@ async fn a_song_with_no_copy_anywhere_is_not_retried_by_the_weekly_run() {
         }],
         "alice",
         "page",
+        None,
     );
     let apply: Apply = Arc::new(|_| {
         async {
@@ -1269,6 +1275,40 @@ fn with_acoust_id_unusable_the_report_does_not_claim_it() {
         &outcome(LibraryActionState::Applied, "ok"),
         &UpgradeJob::default(),
     );
+    assert!(!result.checks.iter().any(|check| check.starts_with("AcoustID")));
+    assert!(
+        result
+            .checks
+            .contains(&"Same recording by sound (no AcoustID account)".to_string())
+    );
+}
+
+/// A picked copy skips the sound comparison, so its report claims none while AcoustID is unusable.
+#[test]
+fn a_picked_copy_claims_no_sound_check_while_acoust_id_is_unusable() {
+    let settings = soulseek(SoulseekSettings {
+        verify_downloads: true,
+        ..Default::default()
+    });
+    let worker = UpgradeWorker::with_seams(
+        Arc::new(UpgradeQueue::new()),
+        UpgradeWorkerSeams {
+            acoust_id_on: Arc::new(|| false),
+            ..idle_seams()
+        },
+        None,
+        None,
+        Some(settings),
+    );
+    let job = UpgradeJob {
+        pick: Some(PickedCopy {
+            source: "Soulseek".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let result = worker.report(&outcome(LibraryActionState::Applied, "ok"), &job);
+    assert!(!result.checks.iter().any(|check| check.contains("sound")));
     assert!(!result.checks.iter().any(|check| check.contains("AcoustID")));
 }
 
@@ -1287,7 +1327,7 @@ fn the_upgrades_fixture_round_trips_byte_for_byte() {
     let written = Utc.with_ymd_and_hms(2026, 10, 3, 12, 0, 0).unwrap();
     let queue = UpgradeQueue::with_path(Some(path.clone())).with_clock(Clock::fixed(written));
     // Add always writes, even when nothing was asked.
-    queue.add(Vec::new(), "nobody", "app");
+    queue.add(Vec::new(), "nobody", "app", None);
     assert_eq!(
         String::from_utf8(std::fs::read(&path).expect("written")).expect("text"),
         String::from_utf8(original).expect("text")
@@ -1306,7 +1346,7 @@ fn an_unreadable_file_starts_an_empty_queue() {
     let queue = UpgradeQueue::with_path(Some(path.clone()));
     assert!(queue.snapshot().is_empty());
     assert_eq!(std::fs::read_dir(dir.path()).expect("listed").count(), 1);
-    queue.add(asks(&["a"]), "alice", "app");
+    queue.add(asks(&["a"]), "alice", "app", None);
     assert!(
         std::fs::read_to_string(&path)
             .expect("read")
@@ -1320,8 +1360,8 @@ fn a_full_queue_refuses_with_a_reason() {
     let many: Vec<UpgradeAsk> = (0..UpgradeQueue::MAX_OPEN_JOBS)
         .map(|i| ask(&i.to_string()))
         .collect();
-    queue.add(many, "alice", "app");
-    let (jobs, refused) = queue.add(asks(&["x", "y", "0"]), "alice", "app");
+    queue.add(many, "alice", "app", None);
+    let (jobs, refused) = queue.add(asks(&["x", "y", "0"]), "alice", "app", None);
     assert_eq!(jobs.len(), 1, "the queued one answers as it stands");
     assert_eq!(
         refused.as_deref(),
@@ -1354,7 +1394,7 @@ async fn journal_names(show: Option<bool>, jobs: &[(&str, &str, bool)]) -> Vec<(
                 ..Default::default()
             });
         }
-        queue.add(vec![asked], "alice", origin);
+        queue.add(vec![asked], "alice", origin, None);
     }
     let seen: Arc<Mutex<Vec<(String, JournalName)>>> = Arc::default();
     let record = seen.clone();
@@ -1474,6 +1514,7 @@ async fn folder_unavailable_keeps_job_waiting_separately_from_soulseek_and_reque
         }],
         "alice",
         "find",
+        None,
     );
 
     let calls = Arc::new(AtomicUsize::new(0));
@@ -1644,7 +1685,7 @@ async fn background_better_quality_waits_on_closed_root_and_finishes_on_reopen()
     exec.gate_parts().gate.set_checker(checker.clone());
 
     let queue = Arc::new(UpgradeQueue::new());
-    queue.add(asks(&["nd-bg"]), "alice", "app");
+    queue.add(asks(&["nd-bg"]), "alice", "app", None);
     let worker = Arc::new(
         UpgradeWorker::with_seams(
             queue.clone(),
@@ -1711,7 +1752,7 @@ async fn background_better_quality_waits_on_closed_root_and_finishes_on_reopen()
 #[tokio::test]
 async fn pool_folder_unavailable_uses_members_folder_vocabulary() {
     let queue = Arc::new(UpgradeQueue::new());
-    queue.add(asks(&["a"]), "alice", "app");
+    queue.add(asks(&["a"]), "alice", "app", None);
     let apply: Apply = Arc::new(|_| {
         async {
             LibraryActionOutcome {
@@ -1729,4 +1770,210 @@ async fn pool_folder_unavailable_uses_members_folder_vocabulary() {
     let job = queue.snapshot().remove(0);
     assert_eq!(job.state, UpgradeStates::WAITING);
     assert_eq!(job.detail.as_deref(), Some("Waiting for the members folder"));
+}
+
+// ---- Dashboard asks ------------------------------------------------------------------------
+
+fn mark_of(queue: &UpgradeQueue, id: &str) -> Option<Via> {
+    queue
+        .snapshot()
+        .into_iter()
+        .find(|job| job.navidrome_id == id)
+        .and_then(|job| job.via)
+}
+
+/// T-R2e. A dashboard ask for a song with an open heart job that has no pick takes that job over:
+/// one job, marked as the dashboard's, its asker and origin unchanged; the admin may then change
+/// its pick; and it runs with a dashboard policy that names the person who hearted. Fails without
+/// the change because `add` answers the open job untouched, `replace_pick` refuses anyone but the
+/// asker, and the runner resolves the asker's app gates.
+#[tokio::test]
+async fn a_dashboard_ask_takes_over_an_open_heart_job_and_runs_it_as_the_dashboard() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("upgrades.json");
+    let queue = Arc::new(UpgradeQueue::with_path(Some(path.clone())));
+    queue.add(asks(&["a"]), "hana", "heart", None);
+    let admin = DashboardAdmin::for_test("root");
+
+    let (jobs, refused) = queue.add(asks(&["a"]), "root", "page", Some(&admin));
+    assert!(refused.is_none());
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(
+        (jobs[0].requested_by.as_str(), jobs[0].origin.as_str()),
+        ("hana", "heart")
+    );
+    assert_eq!(jobs[0].via, Some(Via::Dashboard));
+    assert_eq!(queue.snapshot().len(), 1);
+    let text = std::fs::read_to_string(&path).expect("the queue file");
+    assert!(text.contains("\"Via\""), "{text}");
+
+    let pick = PickedCopy {
+        source: "Soulseek".into(),
+        ..Default::default()
+    };
+    assert!(queue.replace_pick("a", "root", pick.clone(), None).is_none());
+    let picked = queue
+        .replace_pick("a", "root", pick, Some(&admin))
+        .expect("the admin may change the pick");
+    assert_eq!(picked.requested_by, "hana");
+    assert_eq!(picked.via, Some(Via::Dashboard));
+
+    let heard: Arc<Mutex<Option<(bool, Option<String>, String, JournalName)>>> = Arc::default();
+    let record = heard.clone();
+    let apply: Apply = Arc::new(move |request| {
+        let seen = (
+            request.policy.from_dashboard(),
+            request.policy.user().map(str::to_string),
+            request.username.clone(),
+            request.journal_name.clone(),
+        );
+        *record.lock() = Some(seen);
+        async { outcome(LibraryActionState::Skipped, "Recorded.") }.boxed()
+    });
+    let worker = worker(&queue, 1, apply, None);
+    worker.tick(&CancellationToken::new()).await;
+    worker.drain().await;
+    let (from_dashboard, user, username, name) = heard.lock().clone().expect("the job ran");
+    assert!(from_dashboard);
+    assert_eq!(user.as_deref(), Some("hana"));
+    assert_eq!(username, "hana");
+    assert_eq!(name, JournalName::Asker);
+}
+
+/// T-R2e. A dashboard pick that replaces the pick on the admin's own open app job moves that job
+/// onto the dashboard path; a dashboard pick on someone else's unmarked job is refused and leaves
+/// it unmarked. Fails without the change because `replace_pick` never sets `via`, and with a
+/// takeover rule that skipped the mark check the second pick would pass.
+#[test]
+fn a_dashboard_pick_on_the_admins_own_app_job_marks_it() {
+    let queue = UpgradeQueue::new();
+    let mut asked = ask("a");
+    asked.pick = Some(PickedCopy {
+        source: "Soulseek".into(),
+        ..Default::default()
+    });
+    queue.add(vec![asked], "root", "find", None);
+    assert_eq!(mark_of(&queue, "a"), None);
+    let admin = DashboardAdmin::for_test("root");
+    let pick = PickedCopy {
+        source: "Lidarr".into(),
+        ..Default::default()
+    };
+    let moved = queue.replace_pick("a", "root", pick.clone(), Some(&admin));
+    assert!(moved.is_some());
+    assert_eq!(mark_of(&queue, "a"), Some(Via::Dashboard));
+
+    queue.add(asks(&["b"]), "alice", "app", None);
+    let refused = queue.replace_pick("b", "root", pick, Some(&admin));
+    assert!(refused.is_none());
+    assert_eq!(mark_of(&queue, "b"), None);
+}
+
+/// T-R2e. A dashboard ask leaves a job that already has a pick, or is running, as it is, and marks
+/// only the new job; the mark is written to the file once and read back after a restart. Fails
+/// without the change if the takeover skipped its pick or state check, or `via` were not kept on
+/// disk.
+#[test]
+fn a_dashboard_ask_leaves_picked_or_running_jobs_alone_and_its_mark_survives_a_restart() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("upgrades.json");
+    let queue = UpgradeQueue::with_path(Some(path.clone()));
+    queue.add(asks(&["r"]), "hana", "heart", None);
+    assert_eq!(queue.take_next().expect("a job").navidrome_id, "r");
+    let mut asked = ask("p");
+    asked.pick = Some(PickedCopy {
+        source: "Soulseek".into(),
+        ..Default::default()
+    });
+    queue.add(vec![asked], "hana", "find", None);
+    let admin = DashboardAdmin::for_test("root");
+
+    let (jobs, _) = queue.add(asks(&["p", "r", "n"]), "root", "page", Some(&admin));
+    assert_eq!(jobs.len(), 3);
+    assert_eq!(mark_of(&queue, "p"), None);
+    assert_eq!(mark_of(&queue, "r"), None);
+    assert_eq!(mark_of(&queue, "n"), Some(Via::Dashboard));
+    let text = std::fs::read_to_string(&path).expect("the queue file");
+    assert_eq!(text.matches("\"Via\"").count(), 1, "{text}");
+    assert!(text.contains("\"dashboard\""), "{text}");
+
+    let again = UpgradeQueue::with_path(Some(path));
+    assert_eq!(mark_of(&again, "n"), Some(Via::Dashboard));
+}
+
+#[test]
+fn finished_jobs_prune_and_persist_on_snapshot_add_and_finish_run() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("upgrades.json");
+    let t0 = Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap();
+    let now = Arc::new(Mutex::new(t0));
+    let clock = {
+        let now = now.clone();
+        Clock::new(move || *now.lock())
+    };
+    let queue = UpgradeQueue::with_path(Some(path.clone())).with_clock(clock);
+    queue.add(asks(&["old-a", "old-b", "open-c"]), "alice", "app", None);
+    queue.finish_run("old-a", |job| job.state = UpgradeStates::UPGRADED.to_string());
+    queue.finish_run("old-b", |job| job.state = UpgradeStates::FAILED.to_string());
+
+    // Advance past KEEP_FINISHED: snapshot() must prune old finished jobs AND persist to disk.
+    *now.lock() = t0 + UpgradeQueue::KEEP_FINISHED + TimeDelta::minutes(1);
+    let snap = queue.snapshot();
+    assert_eq!(snap.len(), 1);
+    assert_eq!(snap[0].navidrome_id, "open-c");
+
+    // Verify upgrades.json on disk no longer contains old-a or old-b.
+    let disk = std::fs::read_to_string(&path).expect("read upgrades.json");
+    assert!(!disk.contains("old-a"));
+    assert!(!disk.contains("old-b"));
+    assert!(disk.contains("open-c"));
+
+    // Finish open-c, advance past KEEP_FINISHED, then add() a new job -> old finished job pruned too.
+    queue.finish_run("open-c", |job| job.state = UpgradeStates::UPGRADED.to_string());
+    *now.lock() += UpgradeQueue::KEEP_FINISHED + TimeDelta::minutes(1);
+    queue.add(asks(&["fresh"]), "alice", "app", None);
+    let disk2 = std::fs::read_to_string(&path).expect("read upgrades.json");
+    assert!(!disk2.contains("open-c"));
+    assert!(disk2.contains("fresh"));
+}
+
+#[test]
+fn finished_jobs_above_cap_evict_oldest_by_updated_utc_without_touching_open_jobs() {
+    let t0 = Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap();
+    let queue = UpgradeQueue::new().with_clock(Clock::fixed(t0));
+    {
+        let mut jobs = queue.jobs.lock();
+        jobs.set(
+            "open-1".into(),
+            UpgradeJob {
+                navidrome_id: "open-1".into(),
+                state: UpgradeStates::QUEUED.to_string(),
+                queued_utc: t0 - TimeDelta::hours(100),
+                updated_utc: t0 - TimeDelta::hours(100),
+                ..Default::default()
+            },
+        );
+        for i in 0..(UpgradeQueue::MAX_FINISHED_JOBS + 50) {
+            let id = format!("fin-{i:04}");
+            let ts = t0 + TimeDelta::seconds(i as i64);
+            jobs.set(
+                id.clone(),
+                UpgradeJob {
+                    navidrome_id: id,
+                    state: UpgradeStates::UPGRADED.to_string(),
+                    queued_utc: ts,
+                    updated_utc: ts,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    let snap = queue.snapshot();
+    assert_eq!(snap.len(), UpgradeQueue::MAX_FINISHED_JOBS + 1);
+    assert!(snap.iter().any(|j| j.navidrome_id == "open-1"));
+    assert!(!snap.iter().any(|j| j.navidrome_id == "fin-0000"));
+    assert!(!snap.iter().any(|j| j.navidrome_id == "fin-0049"));
+    assert!(snap.iter().any(|j| j.navidrome_id == "fin-0050"));
+    assert!(snap.iter().any(|j| j.navidrome_id == "fin-2049"));
 }

@@ -375,6 +375,7 @@ impl Drop for PlayFlight {
 /// One of settle's flights, as its waiters hold it.
 #[derive(Clone)]
 struct Flight {
+    generation: u64,
     #[allow(
         clippy::disallowed_types,
         reason = "a network fetch's or encoder's progress, never a root's result"
@@ -392,11 +393,44 @@ impl Flight {
         clippy::disallowed_types,
         reason = "a network fetch's or encoder's progress, never a root's result"
     )]
-    fn new(end: watch::Receiver<Option<FlightEnd>>) -> Self {
+    fn new(end: watch::Receiver<Option<FlightEnd>>, generation: u64) -> Self {
         Flight {
+            generation,
             end,
             abandon: CancellationToken::new(),
             waiters: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+/// Ensures a settle flight publishes an end and removes its own `settles` entry on normal finish,
+/// cancellation, or panic.
+struct SettleGuard {
+    warmer: Arc<StreamSizeWarmer>,
+    key: String,
+    generation: u64,
+    sender: Option<watch::Sender<Option<FlightEnd>>>,
+}
+
+impl SettleGuard {
+    fn land(mut self, end: FlightEnd) {
+        if let Some(sender) = self.sender.take() {
+            sender.send_replace(Some(end));
+        }
+    }
+}
+
+impl Drop for SettleGuard {
+    fn drop(&mut self) {
+        if let Some(sender) = self.sender.take() {
+            sender.send_replace(Some(FlightEnd::Busy));
+        }
+        let mut settles = self.warmer.settles.lock();
+        if settles
+            .get(&self.key)
+            .is_some_and(|flight| flight.generation == self.generation)
+        {
+            settles.remove(&self.key);
         }
     }
 }
@@ -563,6 +597,7 @@ pub struct StreamSizeWarmer {
     gate: Arc<Semaphore>,
     settle_gate: Arc<Semaphore>,
     settles: Mutex<HashMap<String, Flight>>,
+    next_settle_gen: AtomicU64,
     flights: Arc<PickFlights>,
     loudness: Mutex<LoudnessAsks>,
     /// Told when an ask waits to be sent.
@@ -604,6 +639,7 @@ impl StreamSizeWarmer {
             gate: Arc::new(Semaphore::new(CONCURRENT)),
             settle_gate: Arc::new(Semaphore::new(SETTLE_AT_ONCE)),
             settles: Mutex::new(HashMap::new()),
+            next_settle_gen: AtomicU64::new(1),
             flights: Arc::new(PickFlights::default()),
             loudness: Mutex::new(LoudnessAsks::default()),
             #[allow(
@@ -1124,7 +1160,7 @@ impl StreamSizeWarmer {
         if may_join && let Some(end) = self.flights.joining(id) {
             #[cfg(test)]
             self.joins.fetch_add(1, Ordering::SeqCst);
-            return Some((Flight::new(end), true));
+            return Some((Flight::new(end, 0), true));
         }
         let key = format!("pick\n{id}");
         if let Some(running) = self
@@ -1149,15 +1185,36 @@ impl StreamSizeWarmer {
             self.want(id, true);
             return None;
         }
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "a network fetch's or encoder's progress, never a root's result"
-        )]
-        let (sender, end) = watch::channel(None);
-        let flight = Flight::new(end);
-        self.settles.lock().insert(key.clone(), flight.clone());
+        let (flight, guard) = {
+            let mut settles = self.settles.lock();
+            if let Some(running) = settles
+                .get(&key)
+                .filter(|flight| flight.end.borrow().is_none())
+                .cloned()
+            {
+                #[cfg(test)]
+                self.joins.fetch_add(1, Ordering::SeqCst);
+                return Some((running, false));
+            }
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a network fetch's or encoder's progress, never a root's result"
+            )]
+            let (sender, end) = watch::channel(None);
+            let generation = self.next_settle_gen.fetch_add(1, Ordering::SeqCst);
+            let flight = Flight::new(end, generation);
+            settles.insert(key.clone(), flight.clone());
+            let guard = SettleGuard {
+                warmer: Arc::clone(&me),
+                key,
+                generation,
+                sender: Some(sender),
+            };
+            (flight, guard)
+        };
         let (id, abandon) = (id.to_string(), flight.abandon.clone());
         tokio::spawn(async move {
+            let guard = guard;
             let permit = tokio::select! {
                 permit = Arc::clone(&me.settle_gate).acquire_owned() => permit.ok(),
                 () = abandon.cancelled() => None,
@@ -1205,8 +1262,7 @@ impl StreamSizeWarmer {
                     );
                 }
             }
-            sender.send_replace(Some(end));
-            me.settles.lock().remove(&key);
+            guard.land(end);
         });
         Some((flight, false))
     }
@@ -1241,15 +1297,37 @@ impl StreamSizeWarmer {
             self.want(&raw.id, false);
             return None;
         };
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "a network fetch's or encoder's progress, never a root's result"
-        )]
-        let (sender, end) = watch::channel(None);
-        let flight = Flight::new(end);
-        self.settles.lock().insert(key.clone(), flight.clone());
+        let (flight, guard) = {
+            let mut settles = self.settles.lock();
+            if let Some(running) = settles
+                .get(&key)
+                .filter(|flight| flight.end.borrow().is_none())
+                .cloned()
+            {
+                drop(permit);
+                #[cfg(test)]
+                self.joins.fetch_add(1, Ordering::SeqCst);
+                return Some(running);
+            }
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a network fetch's or encoder's progress, never a root's result"
+            )]
+            let (sender, end) = watch::channel(None);
+            let generation = self.next_settle_gen.fetch_add(1, Ordering::SeqCst);
+            let flight = Flight::new(end, generation);
+            settles.insert(key.clone(), flight.clone());
+            let guard = SettleGuard {
+                warmer: Arc::clone(&me),
+                key,
+                generation,
+                sender: Some(sender),
+            };
+            (flight, guard)
+        };
         let raw = raw.clone();
         tokio::spawn(async move {
+            let guard = guard;
             // It holds a lookup slot: a start of the warmer's minute now, else a want.
             let outcome = if me.take_start() {
                 me.facts_of(&raw).await
@@ -1258,11 +1336,10 @@ impl StreamSizeWarmer {
                 Outcome::Transient
             };
             drop(permit);
-            sender.send_replace(Some(match outcome {
+            guard.land(match outcome {
                 Outcome::Transient => FlightEnd::Busy,
                 _ => FlightEnd::Answered,
-            }));
-            me.settles.lock().remove(&key);
+            });
         });
         Some(flight)
     }

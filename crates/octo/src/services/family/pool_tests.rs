@@ -2951,3 +2951,294 @@ async fn settle_link_errors_judge_once_for_closed_pool_and_healthy_disk() {
         "healthy disk settles in one check with zero retry loop"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn detach_for_edit_moves_sole_owner_and_copies_shared_owner_preserving_mtime() {
+    use std::time::{Duration, SystemTime};
+
+    let world = World::new(None);
+    // Multi-owner pooled song: Alex and Sam both link to it, with a lyrics sidecar.
+    let shared_pooled = world.pool_file(SONG, 12);
+    let shared_lrc = shared_pooled.replace(".mp3", ".lrc");
+    write_file(&shared_lrc, 8);
+    let pinned_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&shared_pooled)
+        .and_then(|f| f.set_modified(pinned_time))
+        .expect("set mtime");
+    let alex_link = world
+        .pool
+        .link(&shared_pooled, "alex")
+        .await
+        .expect("alex linked");
+    let sam_link = world.pool.link(&shared_pooled, "sam").await.expect("sam linked");
+    assert_eq!(
+        world.pool.is_pooled_for("alex", &alex_link).as_deref(),
+        Some(shared_pooled.as_str())
+    );
+    assert_eq!(
+        world.pool.pooled_owner_of(&sam_link),
+        Some(("sam".to_string(), shared_pooled.clone()))
+    );
+
+    // Detaching Alex copies atomically to Alex's folder, preserves mtime, and leaves .pool + Sam intact.
+    assert!(
+        world
+            .pool
+            .detach_for_edit(&shared_pooled, "alex")
+            .await
+            .expect("detached")
+    );
+    assert!(!is_link(&alex_link), "Alex's file is now a real file");
+    assert_eq!(std::fs::read(&alex_link).expect("alex bytes").len(), 12);
+    let alex_mtime = std::fs::metadata(&alex_link)
+        .and_then(|m| m.modified())
+        .expect("alex mtime");
+    assert_eq!(alex_mtime, pinned_time, "copy_staged preserves mtime");
+    assert!(Path::new(&shared_pooled).is_file(), "pool copy stays for Sam");
+    assert!(is_link(&sam_link), "Sam stays linked");
+    assert_eq!(
+        world.pool.store().get(&shared_pooled).expect("refs").refs,
+        ["sam"]
+    );
+    assert!(
+        world.pool.is_pooled_for("alex", &alex_link).is_none(),
+        "detached file is no longer pooled for Alex"
+    );
+
+    // Detaching Sam (now sole owner) moves the file + .lrc out of .pool and removes the store record.
+    assert!(
+        world
+            .pool
+            .detach_for_edit(&shared_pooled, "sam")
+            .await
+            .expect("sole detach")
+    );
+    assert!(!is_link(&sam_link), "Sam's file is now a real file");
+    assert_eq!(std::fs::read(&sam_link).expect("sam bytes").len(), 12);
+    assert!(!Path::new(&shared_pooled).exists(), "pool file moved out");
+    assert!(!Path::new(&shared_lrc).exists(), "pool lyrics moved out");
+    let sam_lrc = sam_link.replace(".mp3", ".lrc");
+    assert!(Path::new(&sam_lrc).is_file() && !is_link(&sam_lrc));
+    assert!(world.pool.store().get(&shared_pooled).is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn concurrent_detach_for_edit_preserves_shared_song_and_sibling_album_covers() {
+    let world = World::new(None);
+    let shared_song = "Artist/Album/01 Shared.mp3";
+    let alex_only_song = "Artist/Album/02 AlexOnly.mp3";
+    let sam_only_song = "Artist/Album/03 SamOnly.mp3";
+
+    let p_shared = world.pool_file(shared_song, 16);
+    let p_alex = world.pool_file(alex_only_song, 14);
+    let p_sam = world.pool_file(sam_only_song, 18);
+    let pool_cover = Path::new(&p_shared)
+        .parent()
+        .expect("album dir")
+        .join("cover.jpg");
+    std::fs::write(&pool_cover, b"cover-bytes").expect("pool cover");
+
+    let alex_shared = world.pool.link(&p_shared, "alex").await.expect("alex shared");
+    let sam_shared = world.pool.link(&p_shared, "sam").await.expect("sam shared");
+    let alex_sole = world.pool.link(&p_alex, "alex").await.expect("alex sole");
+    let sam_sole = world.pool.link(&p_sam, "sam").await.expect("sam sole");
+
+    // Both members detach the shared song concurrently: one copies, the second moves as sole owner.
+    let (r_alex, r_sam) = tokio::join!(
+        world.pool.detach_for_edit(&p_shared, "alex"),
+        world.pool.detach_for_edit(&p_shared, "sam"),
+    );
+    assert!(r_alex.expect("alex detach"));
+    assert!(r_sam.expect("sam detach"));
+    assert!(!is_link(&alex_shared) && std::fs::read(&alex_shared).expect("alex").len() == 16);
+    assert!(!is_link(&sam_shared) && std::fs::read(&sam_shared).expect("sam").len() == 16);
+    assert!(world.pool.store().get(&p_shared).is_none());
+
+    // Both members detach their own sole-owner tracks in the same album folder concurrently.
+    // Pause Alex deterministically right after `move_pool_file` while Sam finishes completely:
+    // Sam sees zero audio files left in `.pool/Artist/Album` and deletes `pool_cover`, so Alex
+    // must have materialized `alex_cover` BEFORE moving `p_alex` out of the pool.
+    let (reached, release) = world.pool.pause_detach_after_move(&p_alex);
+    let alex_task = tokio::spawn({
+        let pool = world.pool.clone();
+        let p_alex = p_alex.clone();
+        async move { pool.detach_for_edit(&p_alex, "alex").await }
+    });
+    tokio::task::spawn_blocking(move || reached.recv_timeout(std::time::Duration::from_secs(5)))
+        .await
+        .expect("pause waiter joined")
+        .expect("alex reached after-move pause");
+    let r_sam_sole = world.pool.detach_for_edit(&p_sam, "sam").await;
+    assert!(r_sam_sole.expect("sam sole"));
+    assert!(
+        !pool_cover.exists(),
+        "Sam cleaned up the now-lonely pool cover while Alex was paused after move_pool_file"
+    );
+    let _ = release.send(());
+    let r_alex_sole = alex_task.await.expect("alex task joined");
+    assert!(r_alex_sole.expect("alex sole"));
+    assert!(!is_link(&alex_sole) && std::fs::read(&alex_sole).expect("alex sole").len() == 14);
+    assert!(!is_link(&sam_sole) && std::fs::read(&sam_sole).expect("sam sole").len() == 18);
+    let alex_cover = Path::new(&alex_sole).parent().expect("dir").join("cover.jpg");
+    let sam_cover = Path::new(&sam_sole).parent().expect("dir").join("cover.jpg");
+    assert!(
+        alex_cover.is_file() && !is_link(&alex_cover.to_string_lossy()),
+        "Alex must have a materialized cover, not a dangling symlink"
+    );
+    assert!(
+        sam_cover.is_file() && !is_link(&sam_cover.to_string_lossy()),
+        "Sam must have a materialized cover, not a dangling symlink"
+    );
+    assert_eq!(std::fs::read(&alex_cover).expect("alex cover"), b"cover-bytes");
+    assert_eq!(std::fs::read(&sam_cover).expect("sam cover"), b"cover-bytes");
+    assert!(
+        !pool_cover.exists(),
+        "lonely pool cover cleaned up after both detaches"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sweep_dangling_never_deletes_real_file_after_mid_detach_crash() {
+    let world = World::new(None);
+    let pooled = world.pool_file(SONG, 16);
+    let original = std::fs::read(&pooled).expect("original pool bytes");
+    world.library.map("test", "1", &pooled);
+    let link = world.pool.link(&pooled, "alex").await.expect("linked");
+    // Keep another song in `.pool/` so the pool folder and marker are plainly present.
+    world.pool_file("Other/Album/01 Other.mp3", 5);
+
+    // Simulate a crash right after `move_pool_file` replaced Alex's symlink with the real audio
+    // file, before `pool.store.remove(&pooled)` ran: store still lists Alex, `.pool/` file is
+    // gone, and Alex's path holds the real song.
+    std::fs::remove_file(&link).expect("remove symlink");
+    std::fs::rename(&pooled, &link).expect("move pool file onto member path");
+    assert!(!Path::new(&pooled).exists());
+    assert!(!is_link(&link) && Path::new(&link).is_file());
+    assert_eq!(
+        world.pool.store().get(&pooled).expect("stale record").refs,
+        ["alex"]
+    );
+
+    // Two dangling sweeps past SWEEP_SPACING clear the stale store record without touching Alex's
+    // real song on disk.
+    assert_eq!(world.pool.sweep_dangling().await, 0, "first miss records time");
+    world.later(11);
+    assert_eq!(world.pool.sweep_dangling().await, 1, "stale record swept");
+    assert!(
+        !is_link(&link) && Path::new(&link).is_file(),
+        "Alex's real song must survive a post-crash dangling sweep"
+    );
+    assert_eq!(std::fs::read(&link).expect("song bytes intact"), original);
+    assert!(
+        world.pool.store().get(&pooled).is_none(),
+        "stale pool record was cleaned up"
+    );
+}
+
+#[tokio::test]
+async fn copy_mode_unlink_quarantines_regular_file_instead_of_permanently_deleting() {
+    let world = World::new(None);
+    let pooled = world.pool_file(SONG, 12);
+    let member_file = world.pool.link(&pooled, "alex").await.expect("linked");
+    world.pool.link(&pooled, "sam").await.expect("sam linked");
+    let mut record = world.pool.store().get(&pooled).expect("pool record");
+    record.title = "Midnight City".into();
+    record.artist = "M83".into();
+    record.album = "Hurry Up".into();
+    world.pool.store().upsert(record);
+    world.pool.fall_back_to_copies().await;
+    assert_eq!(world.pool.mode(), LinkMode::Copy);
+    assert!(!is_link(&member_file) && Path::new(&member_file).is_file());
+
+    world.pool.unlink(&pooled, "alex").await.expect("unlinked");
+    assert!(
+        !Path::new(&member_file).exists(),
+        "copy-mode member file removed from library"
+    );
+    let trash_root = format!("{}/.octo-trash", world.members());
+    let trashed: Vec<_> = walkdir(&trash_root)
+        .into_iter()
+        .filter(|p| p.ends_with("01 Song.mp3"))
+        .collect();
+    assert_eq!(
+        trashed.len(),
+        1,
+        "copy-mode member file went to quarantine instead of permanent unlink"
+    );
+    let note_path = format!(
+        "{}{}",
+        trashed[0],
+        crate::services::library::library_action_quarantine::LibraryActionQuarantine::MANIFEST_SUFFIX
+    );
+    let note_raw = std::fs::read_to_string(&note_path).expect("read manifest");
+    let note: crate::services::library::library_action_quarantine::QuarantineManifest =
+        serde_json::from_str(&note_raw).expect("parse manifest");
+    assert_eq!(note.title, "Midnight City");
+    assert_eq!(note.artist, "M83");
+    assert_eq!(note.album, "Hurry Up");
+}
+
+#[tokio::test]
+async fn copy_mode_promote_deletes_member_duplicate_without_creating_trash_row() {
+    let world = World::new(None);
+    let pooled = world.pool_file(SONG, 12);
+    let member_file = world.pool.link(&pooled, "alex").await.expect("linked");
+    world.pool.fall_back_to_copies().await;
+    assert_eq!(world.pool.mode(), LinkMode::Copy);
+    assert!(!is_link(&member_file) && Path::new(&member_file).is_file());
+
+    let shared = world.pool.promote(&pooled).await.expect("promoted");
+    assert!(
+        Path::new(&shared).is_file(),
+        "promoted file exists in shared library"
+    );
+    assert!(
+        !Path::new(&member_file).exists(),
+        "duplicate copy-mode member file deleted outright on promote"
+    );
+    let trash_root = format!("{}/.octo-trash", world.members());
+    let trashed: Vec<_> = walkdir(&trash_root)
+        .into_iter()
+        .filter(|p| p.ends_with("01 Song.mp3"))
+        .collect();
+    assert!(
+        trashed.is_empty(),
+        "copy-mode promote must not add a redundant trash row: {trashed:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn detach_for_edit_completes_cleanly_even_when_caller_future_is_dropped() {
+    use std::time::Duration;
+
+    let world = World::new(None);
+    let pooled = world.pool_file(SONG, 20);
+    let alex_link = world.pool.link(&pooled, "alex").await.expect("alex");
+    let sam_link = world.pool.link(&pooled, "sam").await.expect("sam");
+
+    world.pool.slow_copies(Duration::from_millis(80));
+    {
+        let mut fut = Box::pin(world.pool.detach_for_edit(&pooled, "alex"));
+        let _ = tokio::time::timeout(Duration::from_millis(15), &mut fut).await;
+        // Caller drops `fut` while `on_disk` is running.
+    }
+    world.pool.slow_copies(Duration::ZERO);
+    // Sam's detach waits for Alex's claim to finish cleanly, then moves the sole remaining copy.
+    assert!(
+        world
+            .pool
+            .detach_for_edit(&pooled, "sam")
+            .await
+            .expect("sam detach after dropped alex future")
+    );
+    assert!(!is_link(&alex_link) && std::fs::read(&alex_link).expect("alex").len() == 20);
+    assert!(!is_link(&sam_link) && std::fs::read(&sam_link).expect("sam").len() == 20);
+    assert!(!Path::new(&pooled).exists());
+    assert!(world.pool.store().get(&pooled).is_none());
+}

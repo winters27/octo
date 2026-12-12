@@ -70,11 +70,11 @@ pub struct GenreSettings {
     pub mappings: Vec<GenreMappingSettings>,
 
     /// Values that are not genres at all, dropped before mapping. Added to the built-in list,
-    /// never replacing it.
+    /// never replacing it. Read from a list (settings.json, or `Genre__Blocklist__0..n`) or from
+    /// one comma-separated text; a list saved on the dashboard, even an empty one, wins over the
+    /// environment.
     /// Environment variable: GENRE_BLOCKLIST (comma separated)
-    ///
-    /// (Nothing maps GENRE_BLOCKLIST or splits it on commas: the variable is named here but
-    /// never read.)
+    #[serde(deserialize_with = "blocklist_items")]
     pub blocklist: Vec<String>,
 
     /// Where to look when a file has no usable genre left.
@@ -376,6 +376,72 @@ const BROAD_GENRE_PRESET: &[(&str, &str)] = &[
     ("dub", "Reggae"),
     ("pop", "Pop"),
 ];
+
+/// The blocklist in every shape it arrives in: a list, the binder's numbered children (read in
+/// number order), one comma-separated text (`GENRE_BLOCKLIST`), or nothing (a saved empty list,
+/// or a null). Raises no error of its own, so no shape resets the rest of the Genre section; an
+/// item that is not text fails through the item's own reader, which names its path.
+fn blocklist_items<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Items;
+
+    impl<'de> serde::de::Visitor<'de> for Items {
+        type Value = Vec<String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a list of genres or one comma-separated text")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Self::Value, E> {
+            Ok(text
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_string)
+                .collect())
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_some<D2: serde::Deserializer<'de>>(self, inner: D2) -> Result<Self::Value, D2::Error> {
+            inner.deserialize_any(Items)
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut items = Vec::new();
+            while let Some(item) = seq.next_element::<String>()? {
+                items.push(item);
+            }
+            Ok(items)
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut numbered: Vec<(Option<usize>, String, String)> = Vec::new();
+            while let Some(key) = map.next_key::<String>()? {
+                let value = map.next_value::<String>()?;
+                numbered.push((key.trim().parse::<usize>().ok(), key, value));
+            }
+            // Numbered children in number order ("10" after "9"), any other key after them.
+            numbered.sort_by(|a, b| match (a.0, b.0) {
+                (Some(x), Some(y)) => x.cmp(&y),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a.1.cmp(&b.1),
+            });
+            Ok(numbered.into_iter().map(|(_, _, value)| value).collect())
+        }
+    }
+
+    deserializer.deserialize_any(Items)
+}
 
 #[cfg(test)]
 mod tests {

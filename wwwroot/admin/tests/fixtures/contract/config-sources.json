@@ -1,0 +1,14 @@
+{
+  "keys": [
+    { "Key": "Lidarr:BaseUrl", "Value": "http://lidarr:8686", "IsSecret": false, "Source": "file", "EnvSet": true, "SameAsEnv": true, "SameAsDefault": false, "Pinned": true },
+    { "Key": "Lidarr:ApiKey", "Value": "••••••••", "IsSecret": true, "Source": "file", "EnvSet": false, "SameAsEnv": false, "SameAsDefault": false, "Pinned": false },
+    { "Key": "Lidarr:RootFolderPath", "Value": "/music", "IsSecret": false, "Source": "file", "EnvSet": false, "SameAsEnv": false, "SameAsDefault": false, "Pinned": false },
+    { "Key": "Subsonic:CacheDurationHours", "Value": "1", "IsSecret": false, "Source": "file", "EnvSet": false, "SameAsEnv": false, "SameAsDefault": true, "Pinned": false },
+    { "Key": "Soulseek:BaseUrl", "Value": "http://127.0.0.1:1", "IsSecret": false, "Source": "environment", "EnvSet": true, "SameAsEnv": false, "SameAsDefault": false, "Pinned": false },
+    { "Key": "LibraryActions:TagCheckPerHour", "Value": "60", "IsSecret": false, "Source": "default", "EnvSet": false, "SameAsEnv": false, "SameAsDefault": false, "Pinned": false }
+  ],
+  "configFile": "<any>",
+  "fileSource": "file",
+  "pinned": ["Lidarr:BaseUrl"],
+  "version": "<any>"
+}

@@ -934,6 +934,7 @@ async fn a_removed_song_stays_removed() {
         state: StoredActionState::Applied,
         detail: Some("Removed.".into()),
         dry_run: false,
+        via: None,
         at_utc: Utc::now(),
         history_kept: None,
         revealed_path: None,
@@ -1882,6 +1883,7 @@ async fn a_busy_length_catalog_holds_a_hearts_walk_and_lets_a_requests_go_on() {
             heard_seconds: None,
             expected_seconds: ExpectedSeconds::NotComputed,
             legacy_heard_seconds: None,
+            keyless_clip: octo_core::fingerprint::keyless::KeylessClip::NotAsked,
             reading: HeardReading::NotHeard,
         };
 
@@ -2094,3 +2096,58 @@ mod health;
 
 #[path = "lidarr_gate_tests.rs"]
 mod gate;
+
+#[tokio::test]
+async fn while_saves_are_off_a_lidarr_heart_waits_and_asks_lidarr_nothing() {
+    use crate::services::outside_music::{counted, set_outside_music};
+    use octo_core::settings::OutsideMusic;
+
+    let f = Fixture::new().await;
+    f.grabs_at_once("dl-1", &[(1, "Angel", "FLAC"), (3, "Teardrop", "FLAC")]);
+    let service = f.service(None, 30);
+    set_outside_music(&f.settings(), OutsideMusic::StreamOnly);
+    let heart = service.try_acquire_album(
+        "soulseek",
+        "mezzanine",
+        true,
+        Some("alice"),
+        AcquisitionOrigin::AlbumHeart,
+        &[],
+    );
+    tokio::pin!(heart);
+    tokio::select! {
+        biased;
+        _ = &mut heart => panic!("the heart ran while saves were off"),
+        () = until(|| counted::waited() == 1) => {}
+    }
+    assert_eq!(f.lidarr.searches(), 0);
+    assert!(f.searched_albums().is_empty());
+
+    set_outside_music(&f.settings(), OutsideMusic::StreamAndSave);
+    assert!(within(heart).await);
+}
+
+#[tokio::test]
+async fn a_replacement_through_lidarr_never_waits_for_saves() {
+    use crate::services::outside_music::{counted, set_outside_music};
+    use octo_core::settings::OutsideMusic;
+
+    let f = Fixture::new().await;
+    let service = f.service(None, 30);
+    set_outside_music(&f.settings(), OutsideMusic::StreamOnly);
+
+    let _ = tokio::time::timeout(
+        Duration::from_secs(20),
+        service.try_acquire_track(
+            "soulseek",
+            "gone",
+            true,
+            Some("alice"),
+            AcquisitionOrigin::Replacement,
+            &[],
+        ),
+    )
+    .await
+    .expect("a replacement never waits");
+    assert_eq!(counted::waited(), 0);
+}
