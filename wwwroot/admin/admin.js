@@ -5755,8 +5755,9 @@ function musicGraphStatusText(status) {
       const next = musicGraphFormatTime(status.nextScheduledUtc);
       if (next) parts.push(`Next automatic check: ${next}.`);
     }
+    if (status.note) parts.push(`Note: ${String(status.note).trim()}`);
   } else {
-    parts.push('No catalog loaded yet. Place a catalog file in your server config folder or set an update address, then click Update now.');
+    parts.push('No catalog loaded yet. If this copy of Octo was built without its music catalog, download the file named in music-graph.pin once into your server config folder, then click Update now.');
   }
   const err = musicGraphErrorLine(status.lastError);
   if (err) parts.push(err);
@@ -5773,12 +5774,34 @@ function musicGraphPillState(status) {
   return { label: 'Not loaded', tone: 'off' };
 }
 
+function musicGraphBuiltMonth(builtUnixS) {
+  const seconds = Number(builtUnixS);
+  if (!Number.isFinite(seconds) || seconds <= 0) return '';
+  return new Date(seconds * 1000).toLocaleDateString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+}
+
+function musicGraphSourceText(status) {
+  if (!status || typeof status !== 'object' || !status.mounted) return '';
+  if (status.source === 'builtIn') {
+    const month = musicGraphBuiltMonth(status.builtUnixS);
+    return month ? `Built in, ${month}` : 'Built in';
+  }
+  if (status.source === 'named') return 'From the file OCTO_MUSIC_GRAPH_FILE names';
+  if (status.source !== 'configFolder') return '';
+  if (!status.sourceUrlConfigured) return 'From your config folder';
+  const when = musicGraphFormatTime(status.lastUpdatedUtc);
+  return when ? `Downloaded ${when}` : 'Downloaded';
+}
+
 function musicGraphMetricsText(status) {
   if (!status || typeof status !== 'object' || !status.mounted || status.updating) return '';
-  const items = [];
+  const source = musicGraphSourceText(status);
+  const items = source ? [source] : [];
   if (Number(status.artistEdges) > 0) items.push(musicGraphCount(status.artistEdges, 'artist link'));
   if (Number(status.recordingEdges) > 0) items.push(musicGraphCount(status.recordingEdges, 'song link'));
-  if (status.lastUpdatedUtc) {
+  const downloaded = status.source === 'configFolder' && Boolean(status.sourceUrlConfigured);
+  const carried = status.source === 'builtIn' || status.source === 'named';
+  if (status.lastUpdatedUtc && !carried && !downloaded) {
     const updated = musicGraphFormatTime(status.lastUpdatedUtc);
     if (updated) items.push(`Updated ${updated}`);
   }
@@ -5859,6 +5882,10 @@ async function triggerMusicGraphUpdate(button) {
     applyMusicGraphStatus(body);
     if (body.lastError) note(button, body.lastError, 'error');
     else if (body.updating) note(button, 'Catalog update started.', 'info');
+    else if (body.note) note(button, body.note, 'info');
+    else if (body.mounted && body.source === 'builtIn' && !body.sourceUrlConfigured) {
+      note(button, 'Using the built-in catalog. Newer ones come with Octo updates.', 'info');
+    }
     else if (body.mounted) note(button, 'Catalog updated.');
     else note(button, 'No catalog file found yet.', 'info');
   } catch (error) {

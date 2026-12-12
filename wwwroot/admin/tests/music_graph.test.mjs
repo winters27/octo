@@ -262,8 +262,9 @@ test('musicGraphStatusText covers updating, unmounted, schedule off, singular co
   });
   assert.equal(
     unmountedText,
-    'No catalog loaded yet. Place a catalog file in your server config folder or set an update address, then click Update now.',
+    'No catalog loaded yet. If this copy of Octo was built without its music catalog, download the file named in music-graph.pin once into your server config folder, then click Update now.',
   );
+  assert.doesNotMatch(unmountedText, /update address/);
 
   const unmountedErr = context.musicGraphStatusText({
     mounted: false,
@@ -272,7 +273,7 @@ test('musicGraphStatusText covers updating, unmounted, schedule off, singular co
   });
   assert.equal(
     unmountedErr,
-    'No catalog loaded yet. Place a catalog file in your server config folder or set an update address, then click Update now. Last update issue: Catalog file could not be opened.',
+    'No catalog loaded yet. If this copy of Octo was built without its music catalog, download the file named in music-graph.pin once into your server config folder, then click Update now. Last update issue: Catalog file could not be opened.',
   );
 
   assert.equal(context.musicGraphStatusText(null), 'Not loaded yet.');
@@ -473,7 +474,12 @@ test('index.html has exact OpenMusicGraph controls, quiet hours 0..23, weight ro
   assert.match(weightsHtml, /name="RadioSources\.OpenMusicGraphWeight"[^>]*type="number"[^>]*min="0"[^>]*max="3"[^>]*step="0\.1"/);
 
   const mgSectionHtml = formHtml.slice(0, ytPos);
-  assert.match(mgSectionHtml, /Works offline on your server with no outside lookups, and stays fresh with scheduled catalog updates\./);
+  assert.match(mgSectionHtml, /Octo's own music catalog that powers smart radio and recommendations, built into Octo\./);
+  assert.match(mgSectionHtml, /Works offline on your server with no outside lookups, and Octo updates bring newer catalogs\./);
+  assert.doesNotMatch(mgSectionHtml, /stays fresh with scheduled catalog updates/);
+  assert.doesNotMatch(mgSectionHtml, /open listening and genre data/);
+  assert.match(formHtml, /How often Octo checks the update address below\. With no address, Octo updates bring newer catalogs\./);
+  assert.doesNotMatch(formHtml, /How often Octo checks for a refreshed music similarity catalog/);
   assert.doesNotMatch(mgSectionHtml, /learns new releases as you listen/i);
   assert.doesNotMatch(mgSectionHtml, /<!--|[\u2013\u2014]/);
   for (const re of BANNED_JARGON) {
@@ -492,4 +498,85 @@ test('admin.js wires loadMusicGraph on Radio tab open, boot, 30s poll, and save 
   assert.ok(cssStart > 0 && cssEnd > cssStart, 'music-graph CSS block exists, before the Get the apps block');
   assert.ok(adminCss.lastIndexOf('.music-graph-', adminCss.length) < cssEnd, 'every music-graph rule sits in the block');
   assert.doesNotMatch(adminCss.slice(cssStart, cssEnd), /\/\*|\*\/|[\u2013\u2014]/);
+});
+
+test('musicGraphSourceText names where the catalog came from in plain words', () => {
+  const { context } = createHarness();
+  const builtIn = { ...SAMPLE_MOUNTED, source: 'builtIn', builtUnixS: 1797052908 };
+  assert.equal(context.musicGraphSourceText(builtIn), 'Built in, December 2026');
+  assert.equal(
+    context.musicGraphMetricsText(builtIn),
+    'Built in, December 2026 \u00b7 2,610,000 artist links \u00b7 2,060,000 song links',
+  );
+  assert.equal(context.musicGraphSourceText({ ...builtIn, builtUnixS: 0 }), 'Built in');
+
+  const named = { ...SAMPLE_MOUNTED, source: 'named' };
+  assert.equal(context.musicGraphSourceText(named), 'From the file OCTO_MUSIC_GRAPH_FILE names');
+  assert.equal(
+    context.musicGraphMetricsText(named),
+    'From the file OCTO_MUSIC_GRAPH_FILE names \u00b7 2,610,000 artist links \u00b7 2,060,000 song links',
+  );
+
+  const downloaded = { ...SAMPLE_MOUNTED, source: 'configFolder', sourceUrlConfigured: true };
+  assert.match(context.musicGraphSourceText(downloaded), /^Downloaded \S.*$/);
+  const downloadedMetrics = context.musicGraphMetricsText(downloaded);
+  assert.match(downloadedMetrics, /^Downloaded .+ \u00b7 2,610,000 artist links \u00b7 2,060,000 song links$/);
+  assert.doesNotMatch(downloadedMetrics, /Updated /);
+  assert.equal(context.musicGraphSourceText({ ...downloaded, lastUpdatedUtc: null }), 'Downloaded');
+
+  const local = { ...SAMPLE_MOUNTED, source: 'configFolder', sourceUrlConfigured: false };
+  assert.equal(context.musicGraphSourceText(local), 'From your config folder');
+  assert.match(
+    context.musicGraphMetricsText(local),
+    /^From your config folder \u00b7 2,610,000 artist links \u00b7 2,060,000 song links \u00b7 Updated .+$/,
+  );
+
+  assert.equal(context.musicGraphSourceText(SAMPLE_MOUNTED), '');
+  assert.equal(context.musicGraphSourceText({ ...builtIn, mounted: false }), '');
+  assert.equal(context.musicGraphSourceText(null), '');
+  for (const text of [
+    context.musicGraphMetricsText(builtIn),
+    context.musicGraphMetricsText(named),
+    downloadedMetrics,
+    context.musicGraphMetricsText(local),
+  ]) {
+    for (const re of BANNED_JARGON) assert.doesNotMatch(text, re);
+  }
+});
+
+test('a server note reads as a note under a green pill, apart from real update issues', async () => {
+  const builtIn = { ...SAMPLE_MOUNTED, source: 'builtIn', builtUnixS: 1797052908 };
+  const olderNote = 'The catalog at your update address is not newer than the built-in one, so the built-in one stays in use.';
+  const noted = { ...builtIn, sourceUrlConfigured: true, note: olderNote };
+
+  const { context } = createHarness();
+  const text = context.musicGraphStatusText(noted);
+  assert.match(text, /Note: The catalog at your update address is not newer than the built-in one/);
+  assert.doesNotMatch(text, /Last update issue/);
+  assert.deepEqual({ ...context.musicGraphPillState(noted) }, { label: 'Ready', tone: 'ok' });
+  assert.match(
+    context.musicGraphStatusText({ ...noted, lastError: 'Could not download the catalog update.' }),
+    /Note: .+ Last update issue: Could not download the catalog update\./,
+  );
+
+  const olderConfigNote =
+    'The catalog file in your config folder is older than the built-in one and is not used, so you can delete it.';
+  assert.match(
+    context.musicGraphStatusText({ ...builtIn, note: olderConfigNote }),
+    /Note: The catalog file in your config folder is older than the built-in one and is not used, so you can delete it\./,
+  );
+
+  for (const [body, words] of [
+    [{ ...builtIn, sourceUrlConfigured: false }, 'Using the built-in catalog. Newer ones come with Octo updates.'],
+    [noted, olderNote],
+  ]) {
+    const { context: clicked, updateBtn, notes } = createHarness({
+      apiImpl: async () => ({ ok: true, status: 200, json: async () => body }),
+    });
+    await clicked.triggerMusicGraphUpdate(updateBtn);
+    assert.equal(notes.length, 1);
+    assert.equal(notes[0].message, words);
+    assert.equal(notes[0].kind, 'info');
+    for (const re of BANNED_JARGON) assert.doesNotMatch(words, re);
+  }
 });

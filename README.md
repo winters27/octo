@@ -276,7 +276,7 @@ Every release also carries native Linux files beside its images, for a server yo
 | `octo-yt-dlp-shim-<release>.tar.gz` | the yt-dlp shim's Python source, with its pinned `requirements.txt` |
 | `SHA256SUMS` | their checksums: `sha256sum -c --ignore-missing SHA256SUMS` checks the ones you downloaded |
 
-The `octo` binary is copied out of the release's own image, so it is the very file Docker runs. Each Octo file holds `octo` with `wwwroot/`, `Assets/` and `data/places.bin` beside it (Octo finds them there), `native-install.txt` (by which Octo knows it runs from these files, not from Docker; keep it), the licenses and an example `octo.service`. The shim's holds an example `octo-yt-dlp-shim.service`.
+The `octo` binary is copied out of the release's own image, so it is the very file Docker runs. Each Octo file holds `octo` with `wwwroot/`, `Assets/` and `data/` (the place data and the Octo Music Graph) beside it (Octo finds them there), `native-install.txt` (by which Octo knows it runs from these files, not from Docker; keep it), the licenses and an example `octo.service`. The shim's holds an example `octo-yt-dlp-shim.service`.
 
 **What it needs:**
 
@@ -331,7 +331,7 @@ Octo listens on the port `ASPNETCORE_URLS` names in its unit (5274 there, 8080 w
 
 1. Download the new release's Octo file for your CPU, the shim's file and `SHA256SUMS`.
 2. Check them: `sha256sum -c --ignore-missing SHA256SUMS`.
-3. Replace `/opt/octo` with the new Octo folder (the card's command keeps the old one as `/opt/octo.previous`, to go back to), and the shim's `*.py` and `requirements.txt` with the new ones, then run its `pip install -r` again.
+3. Replace `/opt/octo` with the new Octo folder (the card's command keeps the old one as `/opt/octo.previous`, to go back to), and the shim's `*.py` and `requirements.txt` with the new ones, delete the downloaded files (about 120 MB, the Octo Music Graph included), then run its `pip install -r` again.
 4. Give Octo its memory setting, a small systemd file (`/etc/systemd/system/octo.service.d/memory.conf`), so memory Octo frees goes back to the system:
 
    ```bash
@@ -701,10 +701,11 @@ library. **Start radio from this song** remains a one-time `getSimilarSongs[2]` 
 
 #### Radio sources
 
-That queue, and every station, draws on four sources and blends their answers:
+That queue, and every station, draws on five sources and blends their answers:
 
 | Source | What it gives |
 | --- | --- |
+| Octo Music Graph | songs and artists people play together, from Octo's own music catalog that powers smart radio and recommendations; built into Octo, works offline, and nothing is sent anywhere |
 | Last.fm | songs like the seed, by its artist and title; similar artists; tag charts |
 | YouTube Music | YouTube Music's radio for the song, which knows uploads Last.fm never heard of (nightcore and phonk channels included); for an artist, the artist's radio |
 | ListenBrainz | recordings people play alongside it, from ListenBrainz's open listening data; with a ListenBrainz token, LB Radio for artist and genre stations |
@@ -727,7 +728,7 @@ Every radio song carries `octoSuggestedBy`, the source that counted most for it,
 apps show it in the song's info. Radio also learns from listening: a radio song played through
 counts for its source and one skipped counts against it, per listener, and each listener's
 weights lean on the sources they keep (never below 0.3 or above 1.5). The dashboard's Radio page
-has the switches, the base weights (YouTube Music 1.0, Last.fm 0.9, ListenBrainz 0.7, Sounds
+has the switches, the base weights (YouTube Music 1.0, Octo Music Graph 1.0, Last.fm 0.9, ListenBrainz 0.7, Sounds
 alike 0.4), what radio has learned, and "Forget what radio learned". `RADIO_YOUTUBE_MUSIC`,
 `RADIO_LISTENBRAINZ`, `RADIO_SOUNDS_ALIKE` and `RADIO_LEARN_FROM_LISTENING` switch them in `.env`.
 YouTube Music and ListenBrainz receive the artist and title of the song a radio starts from.
@@ -1316,7 +1317,7 @@ Octo hijacks these endpoints; everything else proxies to Navidrome unchanged:
 | Endpoint | Why |
 |---|---|
 | `search3` | merge local + Last.fm-driven external songs and Deezer-driven external albums; later pages carry on through the outside songs page one started; an outside album the library holds whole (by its songs, under any album name) or by its very name is listed as the library's album, and one held in part carries `ownedCount` beside `songCount` |
-| `getSimilarSongs2` | radio queue blended from Last.fm, YouTube Music, ListenBrainz and Sounds alike, local first; a song the catalogs cannot place is led by its album and genre; each song carries `octoSuggestedBy` |
+| `getSimilarSongs2` | radio queue blended from the Octo Music Graph, Last.fm, YouTube Music, ListenBrainz and Sounds alike, local first; a song the catalogs cannot place is led by its album and genre; each song carries `octoSuggestedBy` |
 | `getPlaylists`, `getPlaylist` | append authenticated per-user read-only Radio snapshots, mixes and Popular right now, and materialize tracks local-first |
 | `createPlaylist`, `updatePlaylist`, `deletePlaylist` | protect reserved Radio IDs while relaying ordinary mutations |
 | `getInternetRadioStations` | append startup-warmed authenticated Octo stations immediately, with a one-starter same-request fallback, while preserving ordinary internet radio |
@@ -1415,7 +1416,7 @@ The next source in your heart order is tried. If every one fails and notificatio
 Yes. Enable YouTube for lossy downloads (Opus by default, see `YOUTUBE_DOWNLOAD_FORMAT`), Lidarr for album-level heart acquisition, or disable every song-heart source to keep discovery without automatic acquisition.
 
 **Can it run without Last.fm?**
-Yes. Existing snapshots are served first; Starter and pinned stations can fall back to accessible local seeds/genres, but fresh external discovery is degraded. The Last.fm pane reports that state explicitly.
+Yes. Radio, stations and mixes draw on the built-in Octo Music Graph, YouTube Music and ListenBrainz without any key; Last.fm adds its own suggestions and scrobbling. The Last.fm pane says when its key is missing or refused.
 
 ### Development
 
@@ -1436,6 +1437,8 @@ A debug build serves the dashboard and images from `wwwroot/` and `Assets/` in t
 curl -O https://download.geonames.org/export/zip/allCountries.zip && unzip allCountries.zip allCountries.txt
 cargo run --release -p octo-core --bin octo-places -- allCountries.txt places.bin
 ```
+
+Radio's Octo Music Graph is `data/music-graph/octo-music-graph-v1.octograph` beside the binary (in the image, `/app/data/music-graph/`), read where it lies and never copied. `OCTO_MUSIC_GRAPH_FILE` names another file instead: in Docker, `.env` passes it through `docker-compose.yml`, as a path inside the container such as `/app/config/my-graph.octograph`. A path that is not a file means no built-in graph, and the log names the variable. A graph in the config folder (from the catalog update address, or put there by hand) is used instead when it was built later, and a damaged one gives way to the built-in graph. The image build takes the graph `music-graph.pin` names and checks its SHA-256 (`MUSIC_GRAPH_DOWNLOAD=0` builds without it, and the build log warns when an image has none). A debug build has none beside `target/debug/octo`: `curl -LO` the address in `music-graph.pin` and point `OCTO_MUSIC_GRAPH_FILE` at the file. The graph is licensed CC BY-NC 4.0 (see [License](#license)).
 
 To run your changes in the stack, build Octo from the folder; `docker-compose.yml` otherwise pulls the published image:
 
