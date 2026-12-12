@@ -1058,6 +1058,15 @@ impl OpenMusicGraphStore {
         self.mounted.load().as_ref().as_ref().map(|g| g.meta.clone())
     }
 
+    /// The mounted graph, held as it is now; None when no graph is mounted.
+    pub fn view(&self) -> Option<GraphView> {
+        self.mounted
+            .load()
+            .as_ref()
+            .as_ref()
+            .map(|graph| GraphView { graph: graph.clone() })
+    }
+
     pub fn overlay_len(&self) -> usize {
         let overlay = self.overlay.lock();
         overlay_total_entries(&overlay)
@@ -1893,6 +1902,235 @@ pub fn fnv1a64(s: &str) -> u64 {
         h = h.wrapping_mul(0x100000001b3);
     }
     h
+}
+
+/// The mounted graph, held for one radio so every id it reads comes from the same file.
+#[derive(Clone)]
+pub struct GraphView {
+    graph: Arc<MountedGraph>,
+}
+
+/// Rows read per call while the graph's links are loaded: about 1 MB of recordings at a time.
+const LINK_ROWS_PER_READ: u64 = 16_384;
+
+impl GraphView {
+    /// The SHA-256 of the graph file, which names the ids below.
+    pub fn sha256(&self) -> [u8; 32] {
+        self.graph.meta.sha256
+    }
+
+    /// The song's recording and that recording's artist: by MusicBrainz id, else by artist and
+    /// title, else by main artist and title when it differs.
+    pub fn recording(
+        &self,
+        artist: &str,
+        main_artist: &str,
+        title: &str,
+        recording_mbid: Option<&str>,
+    ) -> Option<(u32, u32)> {
+        self.recording_by_norm(
+            &norm_text(artist),
+            &norm_text(main_artist),
+            &norm_text(title),
+            recording_mbid,
+        )
+    }
+
+    /// [`Self::recording`] for names already through [`norm_text`].
+    pub fn recording_by_norm(
+        &self,
+        artist_norm: &str,
+        main_norm: &str,
+        title_norm: &str,
+        recording_mbid: Option<&str>,
+    ) -> Option<(u32, u32)> {
+        self.graph
+            .find_recording(artist_norm, title_norm, recording_mbid.and_then(parse_uuid))
+            .or_else(|| {
+                (main_norm != artist_norm)
+                    .then(|| self.graph.find_recording_by_norm(main_norm, title_norm))
+                    .flatten()
+            })
+            .map(|(id, row)| (id, row.artist_id))
+    }
+
+    /// The artist the graph names `artist`.
+    pub fn artist_id(&self, artist: &str) -> Option<u32> {
+        self.artist_id_by_norm(&norm_text(artist))
+    }
+
+    /// [`Self::artist_id`] for a name already through [`norm_text`].
+    pub fn artist_id_by_norm(&self, artist_norm: &str) -> Option<u32> {
+        self.graph.find_artist_by_norm(artist_norm).map(|(id, _)| id)
+    }
+
+    /// Every song and artist link of the graph, read once into memory so a radio reads no file;
+    /// None when a read fails.
+    pub fn links(&self) -> Option<GraphLinks> {
+        let graph = &self.graph;
+        let header = &graph.header;
+        let mut links = GraphLinks {
+            sha256: self.sha256(),
+            artist_start: Vec::with_capacity(header.artist_count as usize),
+            artist_len: Vec::with_capacity(header.artist_count as usize),
+            artist_to: Vec::new(),
+            artist_weight: Vec::new(),
+            recording_start: Vec::with_capacity(header.rec_count as usize),
+            recording_len: Vec::with_capacity(header.rec_count as usize),
+            recording_artist: Vec::with_capacity(header.rec_count as usize),
+            recording_to: Vec::new(),
+            recording_weight: Vec::new(),
+        };
+        graph.read_rows(
+            header.artists_off,
+            u64::from(header.artist_count),
+            ARTIST_ROW_LEN,
+            |raw| {
+                links.artist_start.push(le_u32(raw, 20));
+                links.artist_len.push(le_u16(raw, 24));
+            },
+        )?;
+        graph.read_rows(
+            header.recordings_off,
+            u64::from(header.rec_count),
+            REC_ROW_LEN,
+            |raw| {
+                links.recording_artist.push(le_u32(raw, 8));
+                links.recording_start.push(le_u32(raw, 28));
+                links.recording_len.push(le_u16(raw, 32));
+            },
+        )?;
+        let (to, weight) = graph.read_edge_table(header.artist_edges_off, header.artist_edges_count)?;
+        links.artist_to = to;
+        links.artist_weight = weight;
+        let (to, weight) = graph.read_edge_table(header.rec_edges_off, header.rec_edges_count)?;
+        links.recording_to = to;
+        links.recording_weight = weight;
+        Some(links)
+    }
+
+    /// How many reads the graph file has had since it was mounted.
+    #[cfg(test)]
+    pub(crate) fn reads(&self) -> usize {
+        self.graph.reader.reads.load(AtomicOrdering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recording_names(&self, limit: u32) -> Vec<(String, String)> {
+        (0..self.graph.header.rec_count.min(limit))
+            .filter_map(|id| {
+                let row = self.graph.read_recording_row(id)?;
+                let artist = self.graph.read_artist_row(row.artist_id)?;
+                Some((
+                    self.graph.read_string(artist.name_off, artist.name_len)?,
+                    self.graph.read_string(row.title_off, row.title_len)?,
+                ))
+            })
+            .collect()
+    }
+}
+
+impl MountedGraph {
+    fn read_rows(&self, base: u64, count: u64, row_len: u64, mut each: impl FnMut(&[u8])) -> Option<()> {
+        let mut done = 0u64;
+        while done < count {
+            let rows = (count - done).min(LINK_ROWS_PER_READ);
+            let mut buf = vec![0u8; usize::try_from(rows * row_len).ok()?];
+            self.reader
+                .read_exact_at(base.checked_add(done * row_len)?, &mut buf)
+                .ok()?;
+            for raw in buf.chunks_exact(row_len as usize) {
+                each(raw);
+            }
+            done += rows;
+        }
+        Some(())
+    }
+
+    fn read_edge_table(&self, base: u64, count: u64) -> Option<(Vec<u32>, Vec<u16>)> {
+        let mut to = Vec::with_capacity(usize::try_from(count).ok()?);
+        let mut weight = Vec::with_capacity(usize::try_from(count).ok()?);
+        self.read_rows(base, count, EDGE_ROW_LEN, |raw| {
+            to.push(le_u32(raw, 0));
+            weight.push(le_u16(raw, 4));
+        })?;
+        Some((to, weight))
+    }
+}
+
+/// The graph's song and artist links held in memory, for one graph file: about 32 MB for the
+/// shipped graph, one copy for every listener.
+pub struct GraphLinks {
+    sha256: [u8; 32],
+    artist_start: Vec<u32>,
+    artist_len: Vec<u16>,
+    artist_to: Vec<u32>,
+    artist_weight: Vec<u16>,
+    recording_start: Vec<u32>,
+    recording_len: Vec<u16>,
+    recording_artist: Vec<u32>,
+    recording_to: Vec<u32>,
+    recording_weight: Vec<u16>,
+}
+
+impl GraphLinks {
+    pub fn sha256(&self) -> [u8; 32] {
+        self.sha256
+    }
+
+    /// The bytes the links hold.
+    pub fn bytes(&self) -> usize {
+        self.artist_start.capacity() * 4
+            + self.artist_len.capacity() * 2
+            + self.artist_to.capacity() * 4
+            + self.artist_weight.capacity() * 2
+            + self.recording_start.capacity() * 4
+            + self.recording_len.capacity() * 2
+            + self.recording_artist.capacity() * 4
+            + self.recording_to.capacity() * 4
+            + self.recording_weight.capacity() * 2
+    }
+
+    pub fn recording_artist(&self, recording: u32) -> Option<u32> {
+        self.recording_artist.get(recording as usize).copied()
+    }
+
+    /// The recordings linked to one, each with its weight from 0 to 1.
+    pub fn recording_links(&self, recording: u32) -> impl Iterator<Item = (u32, f32)> + '_ {
+        let at = recording as usize;
+        Self::span(
+            &self.recording_to,
+            &self.recording_weight,
+            self.recording_start.get(at).copied(),
+            self.recording_len.get(at).copied(),
+        )
+    }
+
+    /// The artists linked to one, each with its weight from 0 to 1.
+    pub fn artist_links(&self, artist: u32) -> impl Iterator<Item = (u32, f32)> + '_ {
+        let at = artist as usize;
+        Self::span(
+            &self.artist_to,
+            &self.artist_weight,
+            self.artist_start.get(at).copied(),
+            self.artist_len.get(at).copied(),
+        )
+    }
+
+    fn span<'a>(
+        to: &'a [u32],
+        weight: &'a [u16],
+        start: Option<u32>,
+        len: Option<u16>,
+    ) -> impl Iterator<Item = (u32, f32)> + 'a {
+        let start = start.unwrap_or(0) as usize;
+        let end = start.saturating_add(usize::from(len.unwrap_or(0)));
+        let range = if end <= to.len() { start..end } else { 0..0 };
+        to[range.clone()]
+            .iter()
+            .zip(&weight[range])
+            .map(|(id, weight)| (*id, f32::from(*weight) / 65535.0))
+    }
 }
 
 pub fn norm_text(s: &str) -> String {

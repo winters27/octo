@@ -79,6 +79,11 @@ impl LastFmRadioTrackResolver {
         }
     }
 
+    /// The Navidrome this request's library is read from.
+    pub fn proxy(&self) -> &SubsonicProxyService {
+        &self.proxy
+    }
+
     /// The song a scrobbled id names: an external route as its placeholder, or the library song
     /// Navidrome describes. None when neither knows it.
     pub async fn resolve_scrobble(

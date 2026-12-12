@@ -10,6 +10,9 @@ use super::opening_kit::{Ending, LOCK_FAILED, OpeningKit};
 use super::*;
 use crate::http::pipeline;
 use crate::http::static_files::StaticAssets;
+use crate::services::radio::LibraryRadio;
+use crate::services::radio::open_music_graph_store::OpenMusicGraphStore;
+use crate::services::radio::open_music_graph_store::test_support::build_test_octograph_v1;
 
 async fn words(kit: &OpeningKit) -> String {
     let refusal = kit
@@ -125,4 +128,74 @@ async fn an_apps_ping_never_waits_for_the_library() {
     let (status, body) = rest(&kit, "ping").await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains(r#""status":"ok""#), "{body}");
+}
+
+/// Library radio over an empty graph, walking the owner's library as the kit's server answers it.
+fn library_radio(kit: &OpeningKit) -> Arc<LibraryRadio> {
+    let graph = Arc::new(OpenMusicGraphStore::new(kit.dir.path().join("graph")));
+    graph
+        .install_snapshot_bytes(&build_test_octograph_v1(1_796_000_000, &[], &[], &[]))
+        .expect("the test graph mounts");
+    Arc::new(LibraryRadio::new(graph, Arc::clone(&kit.state.settings)))
+}
+
+async fn library_walk(kit: &OpeningKit, radio: &Arc<LibraryRadio>) {
+    let auth = [
+        ("u", "owner"),
+        ("p", "owner-secret-123"),
+        ("v", "1.16.1"),
+        ("c", "test"),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_string(), value.to_string()))
+    .collect();
+    radio
+        .rebuild("owner", &kit.state.subsonic_proxy, &auth)
+        .expect("the slot is free")
+        .await
+        .expect("the walk ends");
+}
+
+#[tokio::test]
+async fn library_radios_walk_waits_for_the_library_to_open_then_indexes_what_it_holds() {
+    let kit = with_owner().await;
+    let radio = library_radio(&kit);
+    kit.while_waiting(library_walk(&kit, &radio), async || kit.end(Ending::Open))
+        .await;
+    assert!(
+        radio.stale("owner", chrono::Utc::now()),
+        "a library with no songs yet leaves no index to wait out"
+    );
+
+    kit.library()
+        .live_store()
+        .expect("open")
+        .write_with(WriteOptions { durable: true }, |ctx| {
+            Ok(ctx.execute(
+                "INSERT INTO song (id, id_source, lib, rel_path, last_rel_path, birth_utc, created_utc,
+                     created_source, updated_utc, title, artist, album, duration, size, mtime_ns, suffix)
+                 SELECT 's1', 'minted', lib, CAST('a/s1.flac' AS BLOB), CAST('a/s1.flac' AS BLOB), 1000,
+                     1000, 'first-sight', 1000, 'Song', 'Artist', 'Album', 180.0, 1000, 7, 'flac'
+                 FROM library",
+                [],
+            )?)
+        })
+        .await
+        .expect("a song");
+    library_walk(&kit, &radio).await;
+    let index = radio.index("owner", chrono::Utc::now()).expect("indexed");
+    assert!(index.contains("s1"));
+}
+
+#[tokio::test]
+async fn library_radios_walk_of_a_library_that_cannot_open_leaves_no_index() {
+    let kit = with_owner().await;
+    let radio = library_radio(&kit);
+    kit.while_waiting(library_walk(&kit, &radio), async || kit.end(Ending::Failed))
+        .await;
+    assert!(radio.is_empty());
+    assert!(
+        radio.stale("owner", chrono::Utc::now()),
+        "the next radio walks again"
+    );
 }

@@ -192,10 +192,11 @@ use crate::services::prefetch::{
     AppKeepReadySources, HeardSampleParts, HeardSamples, KeepReadyService, KeepReadyStore, PrefetchParts,
     PrefetchService, PrefetchStore, PrefetchedFiles, PreviewCopies,
 };
+use crate::services::radio::library_radio::SWEEP_EVERY;
 use crate::services::radio::{
-    IRadioSource, LastFmRadioSource, ListenBrainzRadioSource, OpenMusicGraphRadioSource, OpenMusicGraphStore,
-    OpenMusicGraphUpdater, RadioOutcomeStore, RadioSourceSet, SongRadioService, SoundsAlikeRadioSource,
-    YouTubeMusicRadioSource, build_graph_http_client,
+    IRadioSource, LastFmRadioSource, LibraryRadio, ListenBrainzRadioSource, OpenMusicGraphRadioSource,
+    OpenMusicGraphStore, OpenMusicGraphUpdater, RadioOutcomeStore, RadioSourceSet, SongRadioService,
+    SoundsAlikeRadioSource, YouTubeMusicRadioSource, build_graph_http_client,
 };
 use crate::services::sonic::{
     BackfillOn, BackfillPace, ISonicClient, NavidromeSonicLibrary, SonicAnalysisWorker, SonicClient,
@@ -2211,6 +2212,17 @@ fn fix_runner(song_fix: &Arc<SongFixService>) -> FixRequestRunner {
     })
 }
 
+/// Has library radio index a listener's library again once Octo's own library changes. The radio
+/// holds the library weakly, so neither keeps the other alive.
+fn follow_own_library(song_radio: &SongRadioService, own_library: &Arc<OwnLibraryService>) {
+    if let Some(library_radio) = song_radio.library_radio() {
+        let own_library = Arc::downgrade(own_library);
+        library_radio.follow_library(Arc::new(move || {
+            own_library.upgrade().map_or(0, |library| library.total_commits())
+        }));
+    }
+}
+
 /// Fills the library slot with Octo's own library when nothing filled it at build (Octo mode).
 fn fill_own_library_api(
     navidrome: &NavidromeServices,
@@ -3456,7 +3468,7 @@ impl Radio {
             )),
             Arc::new(ListenBrainzRadioSource::new(listen_brainz, settings.clone())),
             Arc::new(OpenMusicGraphRadioSource::new(
-                music_graph_store,
+                music_graph_store.clone(),
                 settings.clone(),
             )),
             Arc::new(SoundsAlikeRadioSource::new(sonic_store.clone(), settings.clone())),
@@ -3466,6 +3478,7 @@ impl Radio {
             settings.clone(),
             Some(outcomes.clone()),
         ));
+        let library_radio = Arc::new(LibraryRadio::new(music_graph_store, settings.clone()));
         let song_radio = Arc::new(
             SongRadioService::new(
                 sources.clone(),
@@ -3473,13 +3486,15 @@ impl Radio {
                 Some(sonic_store.clone()),
                 Some(outcomes.clone()),
             )
-            .with_family(stores.family_store.clone()),
+            .with_family(stores.family_store.clone())
+            .with_library_radio(library_radio.clone()),
         );
         let state = Arc::new(LastFmRadioStateStore::new(
             config_dir.join("lastfm-radio-state.json"),
             settings.clone(),
             stores.external_id_registry.clone(),
         ));
+        library_radio.use_plays(state.clone());
         let refresh_queue = Arc::new(LastFmRadioRefreshQueue::new());
         let sessions = Arc::new(LastFmRadioStreamSessionStore::new());
         let cache = Arc::new(match &overrides.radio_cache_dir {
@@ -3625,6 +3640,11 @@ impl Radio {
         workers.register("OpenMusicGraphUpdater", move |stopping| {
             music_graph.clone().run_scheduler(stopping)
         });
+        if let Some(library_radio) = self.song_radio.library_radio().cloned() {
+            workers.register("LibraryRadioSweep", move |stopping| {
+                library_radio.clone().run_sweeper(SWEEP_EVERY, stopping)
+            });
+        }
     }
 }
 
@@ -5223,6 +5243,7 @@ impl AppState {
             Arc::clone(&stores.external_id_registry),
         );
         library_server.set_artist_images(crate::services::manage::artist_images::images_dir(&config_dir));
+        follow_own_library(&radio.song_radio, &own_library);
         {
             use crate::services::library_server::artist_info::{ArtistInfoParts, ArtistInfoService};
             let artist_info = ArtistInfoService::new(ArtistInfoParts {
@@ -6119,6 +6140,7 @@ impl AppState {
             Arc::clone(&stores.external_id_registry),
         );
         library_server.set_artist_images(crate::services::manage::artist_images::images_dir(&config_dir));
+        follow_own_library(&radio.song_radio, &own_library);
         if let Some(hosts) = overrides.artist_info_hosts.clone() {
             use crate::services::library_server::artist_info::{ArtistInfoParts, ArtistInfoService};
             library_server.set_artist_info(ArtistInfoService::new(ArtistInfoParts {
@@ -6986,7 +7008,7 @@ mod tests {
                     song_fix external_id_registry download_service lidarr_track_fetcher lidarr_hearts
                     track_acquisition_queue heart_acquisition_coordinator upgrade_queue upgrade_worker
                     song_finder imports prefetch music_metadata library_snapshot edit_written
-                    album_rule library_rescan attention
+                    album_rule library_rescan attention song_radio generated_playlists last_fm_radio_state
                 )
             });
             drop(runtime);

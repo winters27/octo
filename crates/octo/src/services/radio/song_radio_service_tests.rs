@@ -27,10 +27,19 @@ use super::{
 use crate::controllers::subsonic::route_tests::TestMetadata;
 use crate::services::last_fm::LastFmRadioTrackResolver;
 use crate::services::last_fm::last_fm_radio_track_resolver::LocalLookup;
+use crate::services::radio::library_radio::{
+    Builder, IndexRow, LibraryAsk, LibraryIndex, LibraryRadio, Play,
+};
+use crate::services::radio::open_music_graph_store::OpenMusicGraphStore;
+use crate::services::radio::open_music_graph_store::test_support::{
+    TestArtistSpec, TestRecordingSpec, build_test_octograph_v1,
+};
 use crate::services::radio::radio_source::IRadioSource;
 use crate::services::radio::radio_source_set::RadioSourceSet;
 use crate::services::soulseek::ExternalIdRegistry;
 use crate::services::subsonic::SubsonicProxyService;
+use octo_core::common::dotnet_random::DotnetRandom;
+use octo_core::settings::ExplicitFilter;
 
 struct ScriptedSource {
     provider: &'static str,
@@ -81,6 +90,13 @@ impl IRadioSource for ScriptedSource {
 }
 
 enum NavidromeMode {
+    Library(HashMap<String, (String, String)>),
+    /// [`NavidromeMode::Library`] that also answers a library walk a page at a time, in id
+    /// order, and keeps each walk page's query.
+    Walked(
+        HashMap<String, (String, String)>,
+        Arc<parking_lot::Mutex<Vec<HashMap<String, String>>>>,
+    ),
     Owned(HashSet<String>),
     AlwaysFail,
     UnreadableMatch,
@@ -96,6 +112,48 @@ impl Respond for ScriptedNavidrome {
         let query: HashMap<String, String> = request.url.query_pairs().into_owned().collect();
         let search = query.get("query").map(String::as_str).unwrap_or("");
         match &self.mode {
+            NavidromeMode::Walked(songs, walks)
+                if request.url.path().contains("search3") && search == "\"\"" =>
+            {
+                walks.lock().push(query.clone());
+                let number = |name: &str| {
+                    query
+                        .get(name)
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .unwrap_or(0)
+                };
+                let mut ids: Vec<&String> = songs.keys().collect();
+                ids.sort();
+                let page: Vec<serde_json::Value> = ids
+                    .into_iter()
+                    .skip(number("songOffset"))
+                    .take(number("songCount"))
+                    .map(|id| {
+                        let (artist, title) = &songs[id];
+                        json!({ "id": id, "artist": artist, "title": title, "album": format!("{artist} Album"), "duration": 200 })
+                    })
+                    .collect();
+                let body = json!({
+                    "subsonic-response": { "status": "ok", "version": "1.16.1", "searchResult3": { "song": page } }
+                });
+                ResponseTemplate::new(200).set_body_raw(body.to_string(), "application/json")
+            }
+            NavidromeMode::Library(songs) | NavidromeMode::Walked(songs, _) => {
+                let id = query.get("id").map(String::as_str).unwrap_or("");
+                let body = match songs.get(id).filter(|_| request.url.path().contains("getSong")) {
+                    Some((artist, title)) => json!({
+                        "subsonic-response": {
+                            "status": "ok",
+                            "version": "1.16.1",
+                            "song": { "id": id, "artist": artist, "title": title, "album": "Album", "duration": 200 }
+                        }
+                    }),
+                    None => json!({
+                        "subsonic-response": { "status": "ok", "version": "1.16.1", "searchResult3": {} }
+                    }),
+                };
+                ResponseTemplate::new(200).set_body_raw(body.to_string(), "application/json")
+            }
             NavidromeMode::AlwaysFail => ResponseTemplate::new(500),
             NavidromeMode::UnreadableMatch => {
                 // Fractional duration fails library_song() so local_copy returns Some(None),
@@ -1232,4 +1290,563 @@ async fn one_radio_looks_each_song_up_in_the_library_once() {
         .filter(|request| request.url.path().contains("search3"))
         .count();
     assert_eq!(searches, 2, "a resolver that does not remember asks again");
+}
+
+fn smart_radio_graph(dir: &std::path::Path) -> Arc<OpenMusicGraphStore> {
+    let artists = [
+        TestArtistSpec {
+            name: "Seed Artist",
+            mbid: None,
+            era_year: 2018,
+            users: 100,
+            similar: &[
+                ("Near Artist", 60000),
+                ("Second Artist", 55000),
+                ("Third Artist", 50000),
+            ],
+        },
+        TestArtistSpec {
+            name: "Near Artist",
+            mbid: None,
+            era_year: 2018,
+            users: 100,
+            similar: &[("Seed Artist", 60000)],
+        },
+        TestArtistSpec {
+            name: "Second Artist",
+            mbid: None,
+            era_year: 2018,
+            users: 100,
+            similar: &[("Seed Artist", 55000)],
+        },
+        TestArtistSpec {
+            name: "Third Artist",
+            mbid: None,
+            era_year: 2018,
+            users: 100,
+            similar: &[("Seed Artist", 50000)],
+        },
+        TestArtistSpec {
+            name: "Other Artist",
+            mbid: None,
+            era_year: 2018,
+            users: 100,
+            similar: &[],
+        },
+    ];
+    let recordings = [
+        TestRecordingSpec {
+            artist: "Seed Artist",
+            title: "Seed Song",
+            release: "Album",
+            mbid: None,
+            users: 50,
+            similar: &[("Near Artist", "Near 0", 62000)],
+        },
+        TestRecordingSpec {
+            artist: "Near Artist",
+            title: "Near 0",
+            release: "Album",
+            mbid: None,
+            users: 50,
+            similar: &[],
+        },
+    ];
+    let store = Arc::new(OpenMusicGraphStore::new(dir));
+    store
+        .install_snapshot_bytes(&build_test_octograph_v1(
+            1_796_000_000,
+            &artists,
+            &recordings,
+            &[],
+        ))
+        .expect("the test graph mounts");
+    store
+}
+
+fn smart_radio_library() -> (Vec<IndexRow>, HashMap<String, (String, String)>) {
+    let mut rows = vec![IndexRow {
+        id: "seed-1".into(),
+        title: "Seed Song".into(),
+        artist: "Seed Artist".into(),
+        album: "Seed Album".into(),
+        duration: Some(200),
+        ..Default::default()
+    }];
+    for (prefix, artist, count) in [
+        ("near", "Near Artist", 6),
+        ("second", "Second Artist", 3),
+        ("third", "Third Artist", 3),
+        ("other", "Other Artist", 6),
+    ] {
+        for i in 0..count {
+            let title = format!("{} {i}", artist.split(' ').next().unwrap_or(""));
+            rows.push(IndexRow {
+                id: format!("{prefix}-{i}"),
+                title,
+                artist: artist.into(),
+                album: format!("{artist} Album {i}"),
+                duration: Some(200),
+                ..Default::default()
+            });
+        }
+    }
+    let songs = rows
+        .iter()
+        .map(|row| (row.id.clone(), (row.artist.clone(), row.title.clone())))
+        .collect();
+    (rows, songs)
+}
+
+fn graph_source(asked: &Arc<AtomicUsize>) -> Arc<dyn IRadioSource> {
+    Arc::new(ScriptedSource {
+        provider: OPEN_MUSIC_GRAPH,
+        tracks: make_tracks("Graph", 1..=20),
+        library_songs: Vec::new(),
+        tag_tracks: Vec::new(),
+        asked: Arc::clone(asked),
+        tag_asked: Arc::new(AtomicUsize::new(0)),
+    })
+}
+
+fn catalog_source(asked: &Arc<AtomicUsize>) -> Arc<dyn IRadioSource> {
+    Arc::new(ScriptedSource {
+        provider: LAST_FM,
+        tracks: make_tracks("Mix", 1..=5),
+        library_songs: Vec::new(),
+        tag_tracks: Vec::new(),
+        asked: Arc::clone(asked),
+        tag_asked: Arc::new(AtomicUsize::new(0)),
+    })
+}
+
+/// Octo's own radio for alice over `graph`, with her index built from `rows` and `plays`.
+fn smart_radio_for_alice(
+    service: SongRadioService,
+    graph: &Arc<OpenMusicGraphStore>,
+    rows: Vec<IndexRow>,
+    plays: &[Play],
+) -> (SongRadioService, Arc<LibraryRadio>) {
+    let library = Arc::new(LibraryRadio::new(
+        Arc::clone(graph),
+        Arc::clone(&service.settings),
+    ));
+    let view = graph.view().expect("mounted");
+    let links = Arc::new(view.links().expect("the links load"));
+    let now = chrono::Utc::now();
+    library.install(
+        "alice",
+        Arc::new(LibraryIndex::build(rows, false, plays, &view, links, 0, now)),
+        now,
+        Builder::Radio,
+    );
+    (service.with_library_radio(Arc::clone(&library)), library)
+}
+
+async fn radio_for_alice(
+    service: &SongRadioService,
+    seed: &RadioSeed,
+    resolver: &LastFmRadioTrackResolver,
+) -> Vec<Song> {
+    service
+        .build(
+            seed,
+            10,
+            Some("alice"),
+            &IndexMap::new(),
+            &IgnoreCaseKeys::default(),
+            resolver,
+            true,
+            Some(0),
+        )
+        .await
+}
+
+// Outside music off with the listener's library indexed: Octo's own walk answers, from the songs
+// the graph links to the seed, and no source is asked.
+#[tokio::test]
+async fn outside_off_radio_with_an_indexed_library_is_octos_own_walk() {
+    let dir = tempfile::tempdir().unwrap();
+    let graph = smart_radio_graph(dir.path());
+    let (rows, songs) = smart_radio_library();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (_server, service, resolver, mint_calls) =
+        harness(NavidromeMode::Library(songs), vec![graph_source(&asked)]).await;
+    let (service, _) = smart_radio_for_alice(service, &graph, rows, &[]);
+
+    let songs = radio_for_alice(&service, &seed_with_genre("Electronic"), &resolver).await;
+
+    assert!(songs.len() >= 5, "{songs:?}");
+    assert!(
+        songs.iter().all(|song| ["near-", "second-", "third-"]
+            .iter()
+            .any(|linked| song.id.starts_with(linked))),
+        "{songs:?}"
+    );
+    assert!(
+        songs
+            .iter()
+            .all(|song| song.suggested_by.as_deref() == Some("Octo Music Graph"))
+    );
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "no source is asked");
+    assert_eq!(mint_calls.load(Ordering::SeqCst), 0);
+}
+
+// The same radio asked for in two parts (Octo's apps): Octo's own walk answers it whole, with no
+// follow-up, and no source is asked.
+#[tokio::test]
+async fn two_part_outside_off_radio_with_an_indexed_library_is_octos_own_walk() {
+    let dir = tempfile::tempdir().unwrap();
+    let graph = smart_radio_graph(dir.path());
+    let (rows, songs) = smart_radio_library();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (_server, service, resolver, mint_calls) =
+        harness(NavidromeMode::Library(songs), vec![graph_source(&asked)]).await;
+    let (service, _) = smart_radio_for_alice(service, &graph, rows, &[]);
+    let service = Arc::new(service);
+
+    let (songs, token) = service
+        .start(SourceAsk {
+            discovery_target: Some(0),
+            ..asked_for(seed_with_genre("Electronic"), &resolver, 10)
+        })
+        .await;
+
+    assert!(token.is_none(), "the whole radio, no follow-up");
+    assert!(songs.len() >= 5, "{songs:?}");
+    assert!(
+        songs.iter().all(|song| ["near-", "second-", "third-"]
+            .iter()
+            .any(|linked| song.id.starts_with(linked))),
+        "{songs:?}"
+    );
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "no source is asked");
+    assert_eq!(mint_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(service.follow_ups_kept(), 0);
+}
+
+// With no index yet, or Octo's smart radio left out, the blended radio answers as before.
+#[tokio::test]
+async fn outside_off_radio_without_an_index_or_the_smart_radio_is_the_blend() {
+    let dir = tempfile::tempdir().unwrap();
+    let graph = smart_radio_graph(dir.path());
+    let (rows, songs) = smart_radio_library();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (_server, service, resolver, _) =
+        harness(NavidromeMode::Library(songs.clone()), vec![graph_source(&asked)]).await;
+    let library = Arc::new(LibraryRadio::new(
+        Arc::clone(&graph),
+        Arc::clone(&service.settings),
+    ));
+    let _building = library.begin_build().expect("the slot is free");
+    let service = service.with_library_radio(Arc::clone(&library));
+    radio_for_alice(&service, &seed_with_genre("Electronic"), &resolver).await;
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "no index: the sources are asked");
+
+    let catalog_asked = Arc::new(AtomicUsize::new(0));
+    let (_server, service, resolver, _) = harness(
+        NavidromeMode::Library(songs),
+        vec![catalog_source(&catalog_asked)],
+    )
+    .await;
+    let (service, _) = smart_radio_for_alice(service, &graph, rows, &[]);
+    radio_for_alice(&service, &seed_with_genre("Electronic"), &resolver).await;
+    assert_eq!(
+        catalog_asked.load(Ordering::SeqCst),
+        1,
+        "smart radio left out: the blend answers"
+    );
+}
+
+// Octo's smart radio switched off, or weighed at nothing, on the dashboard: the blend answers.
+#[tokio::test]
+async fn outside_off_radio_with_the_smart_radio_switched_off_or_at_nothing_is_the_blend() {
+    let dir = tempfile::tempdir().unwrap();
+    let graph = smart_radio_graph(dir.path());
+    let switches: [fn(&mut RadioSourceSettings); 2] = [
+        |sources| sources.open_music_graph_weight = 0.0,
+        |sources| sources.open_music_graph = false,
+    ];
+    for off in switches {
+        let (rows, songs) = smart_radio_library();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let catalog_asked = Arc::new(AtomicUsize::new(0));
+        let (_server, service, resolver, _) = harness(
+            NavidromeMode::Library(songs),
+            vec![graph_source(&asked), catalog_source(&catalog_asked)],
+        )
+        .await;
+        let mut changed = (*service.settings.current()).clone();
+        off(&mut changed.radio_sources);
+        service.settings.set(changed);
+        let (service, _) = smart_radio_for_alice(service, &graph, rows, &[]);
+        let songs = radio_for_alice(&service, &seed_with_genre("Electronic"), &resolver).await;
+        assert_eq!(catalog_asked.load(Ordering::SeqCst), 1, "the blend answers");
+        assert!(
+            songs
+                .iter()
+                .all(|song| song.suggested_by.as_deref() != Some("Octo Music Graph")),
+            "{songs:?}"
+        );
+    }
+}
+
+// A seed the smart radio does not know, with only songs played beside it: the smart radio vouches
+// for none of them, so the blend answers.
+#[tokio::test]
+async fn outside_off_radio_with_no_graph_link_is_the_blend() {
+    let dir = tempfile::tempdir().unwrap();
+    let graph = smart_radio_graph(dir.path());
+    let (mut rows, mut songs) = smart_radio_library();
+    let mut lone = vec![(
+        "lone-1".to_string(),
+        "Nobody Known".to_string(),
+        "Lone Song".to_string(),
+    )];
+    lone.extend((0..6).map(|i| (format!("pal-{i}"), format!("Pal {i}"), format!("Pal Song {i}"))));
+    for (id, artist, title) in &lone {
+        rows.push(IndexRow {
+            id: id.clone(),
+            title: title.clone(),
+            artist: artist.clone(),
+            album: format!("{artist} Album"),
+            duration: Some(200),
+            ..Default::default()
+        });
+        songs.insert(id.clone(), (artist.clone(), title.clone()));
+    }
+    let start = chrono::Utc::now() - chrono::TimeDelta::days(20);
+    let sittings = [
+        ["lone-1", "pal-0", "pal-1", "pal-2"],
+        ["lone-1", "pal-3", "pal-4", "pal-5"],
+    ];
+    let plays: Vec<Play> = (0..4i64)
+        .flat_map(|sitting| {
+            sittings[sitting as usize % 2]
+                .iter()
+                .enumerate()
+                .map(move |(at, id)| {
+                    let at =
+                        start + chrono::TimeDelta::days(sitting) + chrono::TimeDelta::minutes(4 * at as i64);
+                    (id.to_string(), at)
+                })
+        })
+        .rev()
+        .collect();
+    let catalog_asked = Arc::new(AtomicUsize::new(0));
+    let (_server, service, resolver, _) = harness(
+        NavidromeMode::Library(songs),
+        vec![graph_source(&Arc::default()), catalog_source(&catalog_asked)],
+    )
+    .await;
+    let (service, library) = smart_radio_for_alice(service, &graph, rows, &plays);
+    let seed = RadioSeed {
+        artist: "Nobody Known".into(),
+        title: "Lone Song".into(),
+        duration: Some(200),
+        library_song: Some(Song {
+            id: "lone-1".into(),
+            artist: "Nobody Known".into(),
+            title: "Lone Song".into(),
+            is_local: true,
+            ..Default::default()
+        }),
+        you_tube_id: None,
+    };
+    let index = library.index("alice", chrono::Utc::now()).expect("indexed");
+    assert_eq!(index.together_size().0, 7, "the seed sat beside six songs twice");
+
+    radio_for_alice(&service, &seed, &resolver).await;
+    assert_eq!(catalog_asked.load(Ordering::SeqCst), 1, "the blend answers");
+}
+
+// The smart radio links the seed to only one artist's songs, which never play back to back: under
+// five songs, so the blend answers.
+#[tokio::test]
+async fn outside_off_radio_with_under_five_songs_is_the_blend() {
+    let dir = tempfile::tempdir().unwrap();
+    let graph = smart_radio_graph(dir.path());
+    let (mut rows, songs) = smart_radio_library();
+    rows.retain(|row| {
+        row.id == "seed-1" || row.id == "near-0" || row.id == "near-1" || row.id.starts_with("other-")
+    });
+    let catalog_asked = Arc::new(AtomicUsize::new(0));
+    let (_server, service, resolver, _) = harness(
+        NavidromeMode::Library(songs),
+        vec![graph_source(&Arc::default()), catalog_source(&catalog_asked)],
+    )
+    .await;
+    let (service, library) = smart_radio_for_alice(service, &graph, rows, &[]);
+    let index = library.index("alice", chrono::Utc::now()).expect("indexed");
+    let exclude = HashSet::new();
+    let picks = index.radio(
+        None,
+        &LibraryAsk {
+            seed_song: Some("seed-1"),
+            seed_title: "",
+            seed_recording_mbid: None,
+            seed_artist: "Seed Artist",
+            count: 20,
+            most_per_artist: 0,
+            explicit: ExplicitFilter::All,
+            exclude: &exclude,
+            now: chrono::Utc::now(),
+        },
+        &mut DotnetRandom::new(1),
+    );
+    assert!((1..5).contains(&picks.len()), "{picks:?}");
+    assert!(picks.iter().all(|pick| pick.why.is_graph_link()));
+
+    radio_for_alice(&service, &seed_with_genre("Electronic"), &resolver).await;
+    assert_eq!(catalog_asked.load(Ordering::SeqCst), 1, "the blend answers");
+}
+
+/// Outside-off radio for alice as Navidrome names her, with the song's own id in the call.
+async fn radio_asked_by_alice(
+    service: &SongRadioService,
+    seed: &RadioSeed,
+    resolver: &LastFmRadioTrackResolver,
+) -> Vec<Song> {
+    let auth: IndexMap<String, String> = [("u", "alice"), ("t", "token"), ("s", "salt"), ("id", "seed-1")]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+    service
+        .build(
+            seed,
+            10,
+            Some("alice"),
+            &auth,
+            &IgnoreCaseKeys::default(),
+            resolver,
+            true,
+            Some(0),
+        )
+        .await
+}
+
+/// A service whose library radio has no index for alice yet, over a Navidrome that answers her
+/// library walk; `wait`: how long a first radio waits for her first index.
+async fn unindexed_alice(
+    dir: &std::path::Path,
+    wait: Duration,
+) -> (
+    MockServer,
+    SongRadioService,
+    LastFmRadioTrackResolver,
+    Arc<LibraryRadio>,
+    Arc<AtomicUsize>,
+    Arc<parking_lot::Mutex<Vec<HashMap<String, String>>>>,
+) {
+    let graph = smart_radio_graph(dir);
+    let (_, songs) = smart_radio_library();
+    let walks = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (server, service, resolver, _) = harness(
+        NavidromeMode::Walked(songs, Arc::clone(&walks)),
+        vec![graph_source(&asked)],
+    )
+    .await;
+    let library =
+        Arc::new(LibraryRadio::new(graph, Arc::clone(&service.settings)).with_first_build_wait(wait));
+    let service = service.with_library_radio(Arc::clone(&library));
+    (server, service, resolver, library, asked, walks)
+}
+
+fn from_octos_own_walk(songs: &[Song]) -> bool {
+    songs.len() >= 5
+        && songs
+            .iter()
+            .all(|song| song.suggested_by.as_deref() == Some("Octo Music Graph"))
+}
+
+// With no index yet, an outside-off radio starts alice's own library walk, read as her and over
+// her whole library; the blend answers this once, and the next radio is Octo's own walk.
+#[tokio::test]
+async fn outside_off_radio_with_no_index_walks_the_listeners_library_and_the_next_is_octos_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, service, resolver, library, asked, walks) =
+        unindexed_alice(dir.path(), Duration::ZERO).await;
+
+    radio_asked_by_alice(&service, &seed_with_genre("Electronic"), &resolver).await;
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "no index yet: the blend answers");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while library.index("alice", chrono::Utc::now()).is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the walk the radio started builds alice's index");
+    assert_eq!(library.walks_started(), 1);
+    let pages = walks.lock().clone();
+    assert!(
+        !pages.is_empty()
+            && pages
+                .iter()
+                .all(|page| page.get("u").map(String::as_str) == Some("alice") && !page.contains_key("id")),
+        "{pages:?}"
+    );
+
+    let songs = radio_asked_by_alice(&service, &seed_with_genre("Electronic"), &resolver).await;
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "the next radio asks no source");
+    assert!(from_octos_own_walk(&songs), "{songs:?}");
+}
+
+// A first radio waits for the walk it started and answers from Octo's own walk.
+#[tokio::test]
+async fn outside_off_radio_with_no_index_waits_for_its_first_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, service, resolver, library, asked, _) =
+        unindexed_alice(dir.path(), Duration::from_secs(60)).await;
+
+    let songs = radio_asked_by_alice(&service, &seed_with_genre("Electronic"), &resolver).await;
+
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "no source is asked");
+    assert!(from_octos_own_walk(&songs), "{songs:?}");
+    assert_eq!(library.walks_started(), 1);
+}
+
+// An outside copy of a song alice holds starts her radio from her library song, which the radio
+// then never plays back.
+#[tokio::test]
+async fn outside_off_radio_from_an_outside_copy_of_a_library_song_never_plays_that_song() {
+    let dir = tempfile::tempdir().unwrap();
+    let graph = smart_radio_graph(dir.path());
+    let (rows, songs) = smart_radio_library();
+    let (_server, service, resolver, _) =
+        harness(NavidromeMode::Library(songs), vec![graph_source(&Arc::default())]).await;
+    let (service, _) = smart_radio_for_alice(service, &graph, rows, &[]);
+
+    let songs = radio_for_alice(&service, &plain_seed(), &resolver).await;
+
+    assert!(from_octos_own_walk(&songs), "{songs:?}");
+    assert!(songs.iter().all(|song| song.id != "seed-1"), "{songs:?}");
+}
+
+// Another listener's build held the one slot while alice's first radio was asked: the blend
+// answers her once that build ends, and her own walk starts then.
+#[tokio::test]
+async fn outside_off_radio_asked_during_another_listeners_build_starts_its_own_walk_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, service, resolver, library, asked, _) =
+        unindexed_alice(dir.path(), Duration::from_secs(60)).await;
+    let others_build = library.begin_build().expect("the slot is free");
+    let seed = seed_with_genre("Electronic");
+    let radio = radio_asked_by_alice(&service, &seed, &resolver);
+    tokio::pin!(radio);
+    assert!(futures::poll!(&mut radio).is_pending());
+    assert_eq!(library.walks_started(), 0, "the slot is taken");
+
+    drop(others_build);
+    radio.await;
+
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "the blend answers this once");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while library.index("alice", chrono::Utc::now()).is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("her own walk builds her index");
+    assert_eq!(library.walks_started(), 1);
 }

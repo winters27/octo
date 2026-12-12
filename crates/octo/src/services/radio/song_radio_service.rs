@@ -18,7 +18,7 @@ use octo_core::last_fm::last_fm_radio_seed_normalizer as seed_normalizer;
 use octo_core::last_fm::last_fm_radio_spacing;
 use octo_core::models::domain::Song;
 use octo_core::radio::radio_blend::{self, RadioPick};
-use octo_core::radio::radio_provider::{self, LIBRARY, SOUNDS_ALIKE};
+use octo_core::radio::radio_provider::{self, LIBRARY, OPEN_MUSIC_GRAPH, SOUNDS_ALIKE};
 use octo_core::radio::{RadioAnswer, RadioMatch, RadioSeed};
 use octo_core::settings::{ExplicitFilter, SettingsStore};
 use parking_lot::Mutex;
@@ -27,6 +27,7 @@ use tokio::sync::Semaphore;
 use tokio::task::{AbortHandle, JoinSet};
 use tracing::{debug, info};
 
+use super::library_radio::{LibraryAsk, LibraryRadio, MAX_RADIO_SONGS};
 use super::radio_outcome_store::RadioOutcomeStore;
 use super::radio_source::IRadioSource;
 use super::radio_source_set::{RadioAsk, RadioSourceSet};
@@ -250,6 +251,13 @@ fn not_in_head(head: &[Song], full: Vec<Song>, count: i32) -> Vec<Song> {
         .collect()
 }
 
+/// Library radio picks drawn beyond the count asked for, for the ones a kid profile, a hidden
+/// take or a one-star ban leaves out.
+const LIBRARY_RADIO_SLACK: usize = 10;
+
+/// The fewest songs Octo's own library radio answers with; under it the blended radio answers.
+const LIBRARY_RADIO_FEWEST: usize = 5;
+
 /// Song radio: the parts shared across requests, with each request's resolver handed to
 /// [`SongRadioService::build`].
 pub struct SongRadioService {
@@ -270,6 +278,8 @@ pub struct SongRadioService {
     /// [`FOLLOW_UPS_KEPT_AT_MOST`], none older than `follow_up_kept`.
     follow_ups: Mutex<HashMap<String, FollowUp>>,
     follow_up_kept: Mutex<Duration>,
+    /// Octo's own radio over each listener's library, for radio with outside music off.
+    library: Option<Arc<LibraryRadio>>,
 }
 
 impl SongRadioService {
@@ -290,6 +300,7 @@ impl SongRadioService {
             family: None,
             follow_ups: Mutex::new(HashMap::new()),
             follow_up_kept: Mutex::new(FOLLOW_UP_KEPT),
+            library: None,
         }
     }
 
@@ -307,6 +318,16 @@ impl SongRadioService {
     pub fn with_family(mut self, family: Arc<FamilyStore>) -> Self {
         self.family = Some(family);
         self
+    }
+
+    /// The service with Octo's own radio, which answers radio with outside music off.
+    pub fn with_library_radio(mut self, library: Arc<LibraryRadio>) -> Self {
+        self.library = Some(library);
+        self
+    }
+
+    pub fn library_radio(&self) -> Option<&Arc<LibraryRadio>> {
+        self.library.as_ref()
     }
 
     pub fn sources(&self) -> &Arc<RadioSourceSet> {
@@ -344,6 +365,9 @@ impl SongRadioService {
             client_order,
             discovery_target,
         };
+        if let Some(songs) = self.library_radio_songs(&asked).await {
+            return songs;
+        }
         let songs = self.whole(self.start_asking(&asked), &asked).await;
         self.served(listener, &songs);
         songs
@@ -414,6 +438,9 @@ impl SongRadioService {
             resolver: asked.resolver.remembering(),
             ..asked
         };
+        if let Some(songs) = self.library_radio_songs(&asked).await {
+            return (songs, None);
+        }
         let mut ask = self.start_asking(&asked);
         while !ask.local_done() {
             if ask.next().await.is_none() {
@@ -718,19 +745,7 @@ impl SongRadioService {
             if library_led { ", led by the library" } else { "" }
         );
 
-        let settings = self.settings.current();
-        let filter = kid_filter::explicit_filter_for(&settings, self.family.as_deref(), listener);
-        let skip_covers_and_instrumentals = settings.soulseek.skip_covers_and_instrumentals;
-        let allowed = |song: &Song| {
-            let explicit_ok = match filter {
-                ExplicitFilter::CleanOnly => octo_core::models::domain::explicit_status::clean_only_allows(
-                    song.explicit_content_lyrics,
-                ),
-                ExplicitFilter::ExplicitOnly => song.explicit_content_lyrics != Some(3),
-                ExplicitFilter::All => true,
-            };
-            explicit_ok && !skipped_takes::hides_song(song, skip_covers_and_instrumentals)
-        };
+        let allowed = self.allowed_for(listener);
 
         let mut seen = HashSet::new();
         let mut budget_capped = false;
@@ -1047,6 +1062,165 @@ impl SongRadioService {
                 true,
             );
         }
+    }
+
+    /// Whether a song may play on `listener`'s radio: clean for a kid profile, and no cover or
+    /// instrumental take when the admin hides them.
+    fn allowed_for(&self, listener: Option<&str>) -> impl Fn(&Song) -> bool + use<> {
+        let settings = self.settings.current();
+        let filter = kid_filter::explicit_filter_for(&settings, self.family.as_deref(), listener);
+        let skip_covers_and_instrumentals = settings.soulseek.skip_covers_and_instrumentals;
+        move |song: &Song| {
+            let explicit_ok = match filter {
+                ExplicitFilter::CleanOnly => octo_core::models::domain::explicit_status::clean_only_allows(
+                    song.explicit_content_lyrics,
+                ),
+                ExplicitFilter::ExplicitOnly => song.explicit_content_lyrics != Some(3),
+                ExplicitFilter::All => true,
+            };
+            explicit_ok && !skipped_takes::hides_song(song, skip_covers_and_instrumentals)
+        }
+    }
+
+    /// Radio with outside music off (Discovery 0), from Octo's own walk over the listener's
+    /// library index, in play order, for [`Self::build`] and [`Self::start`] alike. None, so the
+    /// blended radio answers, for any other Discovery share, when there is no listener, no graph,
+    /// Octo's smart radio is off or weighs nothing, the listener's first index is not built
+    /// within [`super::library_radio::FIRST_BUILD_WAIT`] (its build carries on, or starts now when
+    /// another listener's was in its way), no pick has a graph link, or fewer than [`LIBRARY_RADIO_FEWEST`] songs (or the count asked) are found.
+    /// A short answer past that is honest: the library holds no more songs of the seed's kind,
+    /// and none are made up to fill it. A seed song the index does not hold yet starts a build
+    /// once the index is old enough ([`LibraryRadio::needs_rebuild`]); an outside seed the
+    /// library holds by artist and title is that library song.
+    async fn library_radio_songs(&self, asked: &SourceAsk) -> Option<Vec<Song>> {
+        let SourceAsk {
+            seed,
+            count,
+            listener,
+            auth,
+            bans,
+            resolver,
+            discovery_target,
+            ..
+        } = asked;
+        let count = *count;
+        if discovery_target.map(|pct| pct.clamp(0, 100)) != Some(0) {
+            return None;
+        }
+        let library = self.library.as_ref()?;
+        let listener = listener.as_deref()?;
+        if count <= 0
+            || !self
+                .sources
+                .available()
+                .iter()
+                .any(|source| source.provider() == OPEN_MUSIC_GRAPH)
+        {
+            return None;
+        }
+        let graph = library.graph()?;
+        let now = chrono::Utc::now();
+        let library_seed = seed.library_song.as_ref().map(|song| song.id.as_str());
+        if library.needs_rebuild(listener, library_seed, now) {
+            library.rebuild(listener, resolver.proxy(), auth);
+        }
+        let Some(index) = library.index_soon(listener).await else {
+            library.rebuild(listener, resolver.proxy(), auth);
+            return None;
+        };
+        let seed_id = library_seed.or_else(|| {
+            (!seed.title.is_empty())
+                .then(|| index.find(&seed.artist, &seed.title))
+                .flatten()
+        });
+        let started = Instant::now();
+        let exclude = HashSet::new();
+        let ask = LibraryAsk {
+            seed_song: seed_id,
+            seed_title: &seed.title,
+            seed_recording_mbid: seed
+                .library_song
+                .as_ref()
+                .and_then(|song| song.music_brainz_recording_id.as_deref()),
+            seed_artist: &seed.artist,
+            count: (count as usize + LIBRARY_RADIO_SLACK).min(MAX_RADIO_SONGS),
+            most_per_artist: 0,
+            explicit: kid_filter::explicit_filter_for(
+                &self.settings.current(),
+                self.family.as_deref(),
+                Some(listener),
+            ),
+            exclude: &exclude,
+            now,
+        };
+        let randomizer = self.randomizer.lock().clone();
+        let mut random = randomizer();
+        let picks = index.radio(Some(&graph), &ask, &mut *random);
+        let walked = started.elapsed();
+        if !picks.iter().any(|pick| pick.why.is_graph_link()) {
+            info!(
+                "Library radio for '{} - {}': the smart radio links nothing in the library to it",
+                seed.artist, seed.title
+            );
+            return None;
+        }
+        let gate = Semaphore::new(10);
+        let read: Vec<Option<Song>> = futures::future::join_all(picks.iter().map(|pick| {
+            let gate = &gate;
+            async move {
+                let _permit = gate.acquire().await.expect("the gate is never closed");
+                resolver.read_library_song(&pick.id, auth).await
+            }
+        }))
+        .await;
+        let allowed = self.allowed_for(Some(listener));
+        let name = radio_provider::display_name(Some(OPEN_MUSIC_GRAPH)).map(str::to_string);
+        let mut why: IndexMap<&'static str, usize> = IndexMap::new();
+        let songs: Vec<Song> = picks
+            .iter()
+            .zip(read)
+            .filter_map(|(pick, song)| song.map(|song| (pick, song)))
+            .filter(|(_, song)| {
+                allowed(song) && !bans.contains(&seed_normalizer::track_key(&song.artist, &song.title))
+            })
+            .take(count as usize)
+            .map(|(pick, mut song)| {
+                *why.entry(pick.why.name()).or_insert(0) += 1;
+                debug!(
+                    "Library radio pick '{} - {}': {}",
+                    song.artist,
+                    song.title,
+                    pick.why.name()
+                );
+                song.suggested_by = name.clone();
+                song
+            })
+            .collect();
+        info!(
+            "Library radio for '{} - {}': {} of {count} in {} us, from {}",
+            seed.artist,
+            seed.title,
+            songs.len(),
+            walked.as_micros(),
+            why.iter()
+                .map(|(why, n)| format!("{why} {n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        if songs.len() < (count as usize).min(LIBRARY_RADIO_FEWEST) {
+            return None;
+        }
+        if let Some(outcomes) = &self.outcomes {
+            outcomes.served(
+                Some(listener),
+                songs
+                    .iter()
+                    .map(|song| (song.id.as_str(), Some(OPEN_MUSIC_GRAPH))),
+                None,
+                true,
+            );
+        }
+        Some(songs)
     }
 
     /// Sound check: a library pick that sounds far from the seed slips down, one that sounds
