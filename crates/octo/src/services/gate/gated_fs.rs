@@ -1301,35 +1301,62 @@ static LIVE_ROOTS: LazyLock<RwLock<Roots>> = LazyLock::new(|| RwLock::new(Roots:
 /// Publishes the process's live gated roots so `gate::unrooted` can refuse paths under any gated
 /// root without requiring a `PassSet`.
 pub fn set_live_roots(roots: Roots) {
+    #[cfg(test)]
+    assert!(
+        roots.target_of(&std::env::temp_dir().join("a-test")).is_none(),
+        "a test's gate covers the temp folder every other test keeps its files in: {roots:?}"
+    );
     *LIVE_ROOTS.write() = roots;
 }
 
+/// Roots tests hold live beside `LIVE_ROOTS`. Every placement gate a test process builds publishes
+/// its own roots over the last ones, so a test keeps its roots here, where no other gate moves them.
 #[cfg(test)]
-static LIVE_ROOTS_TEST_LOCK: LazyLock<parking_lot::Mutex<()>> = LazyLock::new(|| parking_lot::Mutex::new(()));
+static HELD_ROOTS: RwLock<Vec<(u64, Roots)>> = RwLock::new(Vec::new());
 
-/// RAII test guard that serializes updates to `LIVE_ROOTS` and restores the previous roots on drop.
+/// The live gated roots `path` is judged by.
+#[cfg(not(test))]
+fn live_roots_for(_path: &Path) -> Roots {
+    live_roots_snapshot()
+}
+
+/// The live gated roots `path` is judged by: the ones a test holds over it, else the process's.
 #[cfg(test)]
-#[allow(dead_code)]
+fn live_roots_for(path: &Path) -> Roots {
+    let held = HELD_ROOTS
+        .read()
+        .iter()
+        .map(|(_, roots)| roots)
+        .find(|roots| roots.target_of(path).is_some())
+        .cloned();
+    held.unwrap_or_else(live_roots_snapshot)
+}
+
+/// Where `path` lies among the process's live gated roots.
+pub fn match_live_roots(path: &Path) -> RootMatch {
+    live_roots_for(path).match_path(path)
+}
+
+/// Keeps a test's roots live until it drops.
+#[cfg(test)]
 pub struct LiveRootsGuard {
-    prev: Roots,
-    _lock: parking_lot::MutexGuard<'static, ()>,
+    id: u64,
 }
 
 #[cfg(test)]
 impl Drop for LiveRootsGuard {
     fn drop(&mut self) {
-        *LIVE_ROOTS.write() = self.prev.clone();
+        HELD_ROOTS.write().retain(|(id, _)| *id != self.id);
     }
 }
 
-/// Acquires the global test lock, installs `roots` into `LIVE_ROOTS`, and restores the previous
-/// roots when the returned guard drops.
+/// Holds `roots` live for the paths under them until the returned guard drops.
 #[cfg(test)]
-#[allow(dead_code)]
 pub fn set_live_roots_guard(roots: Roots) -> LiveRootsGuard {
-    let lock = LIVE_ROOTS_TEST_LOCK.lock();
-    let prev = std::mem::replace(&mut *LIVE_ROOTS.write(), roots);
-    LiveRootsGuard { prev, _lock: lock }
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    HELD_ROOTS.write().push((id, roots));
+    LiveRootsGuard { id }
 }
 
 /// Sink installed by test harnesses to record gate invariant violations (undeclared `NeedsGate`
@@ -3405,7 +3432,7 @@ where
     T: Send + 'static,
     F: FnOnce(&Path) -> io::Result<T> + Send + 'static,
 {
-    let roots = LIVE_ROOTS.read().clone();
+    let roots = live_roots_for(path.as_ref());
     unrooted_with_roots(&roots, path, None, op).await
 }
 
@@ -3562,6 +3589,10 @@ fn check_unrooted_path(
     }
 }
 
+fn check_live_unrooted_path(path: &Path) -> Result<PathBuf, GatedFsError> {
+    check_unrooted_path(&live_roots_for(path), path, None)
+}
+
 /// Runs a synchronous filesystem closure for an allowlisted unrooted path against an explicit
 /// [`Roots`] snapshot and optional [`ViolationSink`]. Refuses any path under a gated root or
 /// outside [`UNROOTED`].
@@ -3588,7 +3619,7 @@ pub fn unrooted_sync<T, F>(path: impl AsRef<Path>, op: F) -> Result<T, GatedFsEr
 where
     F: FnOnce(&Path) -> io::Result<T>,
 {
-    let roots = LIVE_ROOTS.read().clone();
+    let roots = live_roots_for(path.as_ref());
     unrooted_sync_with_roots(&roots, path, None, op)
 }
 
@@ -3605,9 +3636,8 @@ pub fn unrooted_write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> Res
 
 /// Renames `from` to `to` when both endpoints are allowlisted unrooted paths.
 pub fn unrooted_rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<(), GatedFsError> {
-    let roots = LIVE_ROOTS.read().clone();
-    let from_norm = check_unrooted_path(&roots, from.as_ref(), None)?;
-    let to_norm = check_unrooted_path(&roots, to.as_ref(), None)?;
+    let from_norm = check_live_unrooted_path(from.as_ref())?;
+    let to_norm = check_live_unrooted_path(to.as_ref())?;
     fs::rename(&from_norm, &to_norm).map_err(|source| GatedFsError::UnrootedIo {
         op: "unrooted_rename",
         path: to_norm,
@@ -3617,9 +3647,8 @@ pub fn unrooted_rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<(
 
 /// Copies `from` to `to` when both endpoints are allowlisted unrooted paths.
 pub fn unrooted_copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<u64, GatedFsError> {
-    let roots = LIVE_ROOTS.read().clone();
-    let from_norm = check_unrooted_path(&roots, from.as_ref(), None)?;
-    let to_norm = check_unrooted_path(&roots, to.as_ref(), None)?;
+    let from_norm = check_live_unrooted_path(from.as_ref())?;
+    let to_norm = check_live_unrooted_path(to.as_ref())?;
     fs::copy(&from_norm, &to_norm).map_err(|source| GatedFsError::UnrootedIo {
         op: "unrooted_copy",
         path: to_norm,
@@ -3642,8 +3671,7 @@ pub fn unrooted_set_modified(path: impl AsRef<Path>, time: SystemTime) -> Result
 
 /// Async counterpart of [`unrooted_create_dir_all`].
 pub async fn unrooted_create_dir_all_async(path: impl AsRef<Path>) -> Result<(), GatedFsError> {
-    let roots = LIVE_ROOTS.read().clone();
-    let normalized = check_unrooted_path(&roots, path.as_ref(), None)?;
+    let normalized = check_live_unrooted_path(path.as_ref())?;
     tokio::fs::create_dir_all(&normalized)
         .await
         .map_err(|source| GatedFsError::UnrootedIo {
@@ -3655,9 +3683,8 @@ pub async fn unrooted_create_dir_all_async(path: impl AsRef<Path>) -> Result<(),
 
 /// Async counterpart of [`unrooted_rename`].
 pub async fn unrooted_rename_async(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<(), GatedFsError> {
-    let roots = LIVE_ROOTS.read().clone();
-    let from_norm = check_unrooted_path(&roots, from.as_ref(), None)?;
-    let to_norm = check_unrooted_path(&roots, to.as_ref(), None)?;
+    let from_norm = check_live_unrooted_path(from.as_ref())?;
+    let to_norm = check_live_unrooted_path(to.as_ref())?;
     tokio::fs::rename(&from_norm, &to_norm)
         .await
         .map_err(|source| GatedFsError::UnrootedIo {
@@ -3669,8 +3696,7 @@ pub async fn unrooted_rename_async(from: impl AsRef<Path>, to: impl AsRef<Path>)
 
 /// Async counterpart of [`unrooted_remove_file`].
 pub async fn unrooted_remove_file_async(path: impl AsRef<Path>) -> Result<(), GatedFsError> {
-    let roots = LIVE_ROOTS.read().clone();
-    let normalized = check_unrooted_path(&roots, path.as_ref(), None)?;
+    let normalized = check_live_unrooted_path(path.as_ref())?;
     tokio::fs::remove_file(&normalized)
         .await
         .map_err(|source| GatedFsError::UnrootedIo {
@@ -3682,8 +3708,7 @@ pub async fn unrooted_remove_file_async(path: impl AsRef<Path>) -> Result<(), Ga
 
 /// Creates or truncates an allowlisted unrooted file asynchronously.
 pub async fn unrooted_create_file_async(path: impl AsRef<Path>) -> Result<tokio::fs::File, GatedFsError> {
-    let roots = LIVE_ROOTS.read().clone();
-    let normalized = check_unrooted_path(&roots, path.as_ref(), None)?;
+    let normalized = check_live_unrooted_path(path.as_ref())?;
     tokio::fs::File::create(&normalized)
         .await
         .map_err(|source| GatedFsError::UnrootedIo {

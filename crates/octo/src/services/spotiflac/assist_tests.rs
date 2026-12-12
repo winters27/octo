@@ -667,9 +667,12 @@ fn check_folder_name() -> String {
 }
 
 /// The song job a restart in the middle of a Pass leaves in mornye-check.json, for `client`'s
-/// Mornye, in a folder made under `dir`.
-fn left_job(client: &SpotiflacClient, dir: &std::path::Path) -> PassJob {
-    let job_dir = dir.join(check_folder_name());
+/// Mornye, in the folder a Pass makes when `music` is the music folder.
+fn left_job(client: &SpotiflacClient, music: &std::path::Path) -> PassJob {
+    let job_dir = music
+        .join(".octo-incoming")
+        .join("spotiflac")
+        .join(check_folder_name());
     std::fs::create_dir_all(&job_dir).expect("made");
     PassJob {
         url: Connection::of(&client.settings()).url,

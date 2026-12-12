@@ -568,7 +568,7 @@ pub async fn is_writable_gated(unlocked: &mut Unlocked, gate: &Arc<PlacementGate
 /// [`is_writable_gated`] instead.
 pub fn is_writable(dir: &str) -> bool {
     if matches!(
-        gated_fs::live_roots_snapshot().match_path(Path::new(dir)),
+        gated_fs::match_live_roots(Path::new(dir)),
         RootMatch::Under { .. } | RootMatch::Escaped { .. }
     ) {
         return false;
@@ -860,10 +860,8 @@ mod tests {
     #[test]
     fn sync_is_writable_refuses_a_path_under_a_live_gated_root() {
         let music = new_temp_dir();
-        let previous = gated_fs::live_roots_snapshot();
-        gated_fs::set_live_roots(gated_fs::Roots::new(music.path(), None));
+        let _roots = gated_fs::set_live_roots_guard(gated_fs::Roots::new(music.path(), None));
         let ok = is_writable(&s(music.path()));
-        gated_fs::set_live_roots(previous);
         assert!(!ok, "sync is_writable refuses paths under a live gated root");
         assert_eq!(std::fs::read_dir(music.path()).expect("lists").count(), 0);
     }

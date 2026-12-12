@@ -318,19 +318,24 @@ async fn stalled_disk_reads_do_not_starve_outside_cover_http_fetches() {
 
 #[tokio::test]
 async fn concurrent_timed_out_requests_dedupe_into_single_reader_and_populate_kept() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let shared_slow = dir.path().join("shared-slow.flac").to_string_lossy().into_owned();
     let server = serving("/fallback.jpg", sample_cover(), 1).await;
     let gate = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
     let gate_reader = Arc::clone(&gate);
     let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let reads_probe = Arc::clone(&reads);
+    let (begins, begun) = std::sync::mpsc::channel();
+    let file_cover = cover_at(100);
 
     let covers = Arc::new(covers(Duration::from_millis(40)).reading_songs_with(move |_| {
         reads_probe.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = begins.send(());
         let mut open = gate_reader.0.lock();
         while !*open {
             gate_reader.1.wait(&mut open);
         }
-        Some(cover_at(100))
+        Some(file_cover.clone())
     }));
 
     let url = format!("{}/fallback.jpg", server.uri());
@@ -343,7 +348,7 @@ async fn concurrent_timed_out_requests_dedupe_into_single_reader_and_populate_ke
     let mut joins = Vec::new();
     for i in 0..20 {
         let c = Arc::clone(&covers);
-        let mut e = entry("/music/shared-slow.flac", Some(url.clone()));
+        let mut e = entry(&shared_slow, Some(url.clone()));
         e.downloaded_at = format!("2021-06-03T12:00:{i:02}.0000000Z");
         joins.push(tokio::spawn(async move { c.entry_cover(&e, SMALL_SIDE).await }));
     }
@@ -351,6 +356,10 @@ async fn concurrent_timed_out_requests_dedupe_into_single_reader_and_populate_ke
         let pic = j.await.expect("join").expect("fallback cover");
         assert_eq!(side_of(&pic), SMALL_SIDE);
     }
+    tokio::task::spawn_blocking(move || begun.recv())
+        .await
+        .expect("join")
+        .expect("the file read began");
     assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
 
     // Release the single reader and wait for in_flight_files to drain and kept to populate.
@@ -378,7 +387,7 @@ async fn concurrent_timed_out_requests_dedupe_into_single_reader_and_populate_ke
 
     // All 20 entry keys were populated in kept by the single reader with the 100 px file cover.
     for i in 0..20 {
-        let mut e = entry("/music/shared-slow.flac", Some(url.clone()));
+        let mut e = entry(&shared_slow, Some(url.clone()));
         e.downloaded_at = format!("2021-06-03T12:00:{i:02}.0000000Z");
         let pic = covers.entry_cover(&e, SMALL_SIDE).await.expect("cached cover");
         assert_eq!(side_of(&pic), 100);
