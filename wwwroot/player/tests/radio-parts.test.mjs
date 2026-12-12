@@ -325,31 +325,96 @@ test('a server without radio discovery is never asked for a discovery share and 
   assert.equal(seen[0].url.searchParams.get('octoOutsideOnly'), null);
 });
 
-test('a retune whose request fails keeps the queue and says so', { timeout: 10000 }, async () => {
-  let failing = false;
+function retuneRig(startSongs) {
+  const state = { failing: false };
   const { fetchImpl } = radioServer({
     start: () => assert.fail('one list only'),
     followUp: () => assert.fail('no follow-up'),
     whole: () => {
-      if (failing) throw new TypeError('network changed');
-      return okResponse({ similarSongs2: { song: lib(40) } });
+      if (state.failing) throw new TypeError('network changed');
+      return okResponse({ similarSongs2: { song: startSongs } });
     },
   });
-  const errors = [];
+  const prefs = Prefs.createPrefsStore();
   const eng = Eng.createEngine({
     audio: makeAudio(),
     audioB: makeAudio(),
     client: signedClient(fetchImpl),
-    prefs: Prefs.createPrefsStore(),
-    onError: msg => errors.push(msg),
+    prefs,
   });
-  await eng.startSongRadio({ seed: song('seed'), overridePercent: 0 });
-  const before = [...eng.getSnapshot().queue.map(t => t.id)];
+  const queueIds = () => [...eng.getSnapshot().queue.map(t => t.id)];
+  return { state, prefs, eng, queueIds, shown: () => eng.getSnapshot().radioSession };
+}
+
+const stays50 = "Couldn't update this radio, so it stays at 50%";
+const stays20 = "Couldn't update this radio, so it stays at 20%";
+const stays0 = "Couldn't update this radio, so it stays at 0%";
+
+test('a retune the server cannot answer keeps Up next, puts the share back and says so with the real share', { timeout: 10000 }, async () => {
+  const rig = retuneRig(lib(40));
+  await rig.eng.startSongRadio({ seed: song('seed') });
+  const before = rig.queueIds();
   assert.ok(before.length > 10);
-  failing = true;
-  const result = await eng.retuneRadioSession(100);
-  assert.deepEqual([...eng.getSnapshot().queue.map(t => t.id)], before);
-  assert.equal(result.pickedCount, 0);
-  assert.equal(eng.getSnapshot().radioRetuning, false);
-  assert.equal(errors.length, 1);
+  rig.state.failing = true;
+  const result = await rig.eng.retuneRadioSession(100);
+  assert.deepEqual(rig.queueIds(), before);
+  assert.equal(result.notice, stays50);
+  assert.equal(rig.shown().overridePercent, null);
+  assert.equal(rig.shown().effectivePercent, 50);
+  assert.equal(rig.shown().notice, stays50);
+  assert.equal(rig.eng.getSnapshot().radioRetuning, false);
+});
+
+test('a failed change goes back to the real share when the saved default changed meanwhile', { timeout: 10000 }, async () => {
+  const rig = retuneRig(lib(40));
+  rig.prefs.setUser({ radioDiscoveryPercent: 20 });
+  await rig.eng.startSongRadio({ seed: song('seed') });
+  rig.state.failing = true;
+  rig.prefs.setUser({ radioDiscoveryPercent: 100 });
+  await until('the failed change is said', () => rig.shown().notice === stays20);
+  assert.equal(rig.shown().overridePercent, 20);
+  assert.equal(rig.shown().effectivePercent, 20);
+});
+
+test('several quick moves where the last fails go back to the share the queue was picked with', { timeout: 10000 }, async () => {
+  const rig = retuneRig(lib(40));
+  await rig.eng.startSongRadio({ seed: song('seed'), overridePercent: 0 });
+  const before = rig.queueIds();
+  rig.state.failing = true;
+  const first = rig.eng.retuneRadioSession(100);
+  const last = rig.eng.retuneRadioSession(75);
+  assert.equal(await first, null);
+  await last;
+  assert.deepEqual(rig.queueIds(), before);
+  assert.equal(rig.shown().effectivePercent, 0);
+  assert.equal(rig.shown().notice, stays0);
+});
+
+test('going to library songs only takes effect even when the server cannot answer', { timeout: 10000 }, async () => {
+  const rig = retuneRig([...out(40), ...lib(5)].filter(s => s.isExternal));
+  await rig.eng.startSongRadio({ seed: song('seed'), overridePercent: 100 });
+  rig.state.failing = true;
+  const result = await rig.eng.retuneRadioSession(0);
+  assert.equal(rig.shown().effectivePercent, 0);
+  assert.equal(rig.shown().overridePercent, 0);
+  assert.doesNotMatch(String(result.notice), /Couldn't update/);
+  assert.doesNotMatch(String(rig.shown().notice), /Couldn't update/);
+});
+
+test('a change without its outside songs keeps the queue even with library picks, and one without its library suggestions only when nothing was picked', { timeout: 10000 }, async () => {
+  const outsideRig = retuneRig(lib(40));
+  await outsideRig.eng.startSongRadio({ seed: song('seed'), overridePercent: 0 });
+  const before = outsideRig.queueIds();
+  outsideRig.state.failing = true;
+  await outsideRig.eng.retuneRadioSession(75);
+  assert.deepEqual(outsideRig.queueIds(), before);
+  assert.equal(outsideRig.shown().notice, stays0);
+
+  const libraryRig = retuneRig([...out(40), ...lib(5)]);
+  await libraryRig.eng.startSongRadio({ seed: song('seed'), overridePercent: 100 });
+  libraryRig.state.failing = true;
+  const partial = await libraryRig.eng.retuneRadioSession(25);
+  assert.ok(partial.pickedCount > 0);
+  assert.equal(libraryRig.shown().effectivePercent, 25);
+  assert.equal(libraryRig.shown().notice === "Couldn't update this radio, so it stays at 100%", false);
 });

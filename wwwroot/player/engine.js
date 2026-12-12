@@ -443,7 +443,7 @@
             sourceName: state.radioSession.sourceName,
             overridePercent: state.radioSession.overridePercent,
             effectivePercent: effectiveRadioPercent,
-            notice: state.radioSession.notice || null,
+            notice: state.radioSession.retuneNotice || state.radioSession.notice || null,
           }
           : null,
         radioRetuning: state.radioRetuning,
@@ -789,6 +789,7 @@
             seedTrack,
             similarSeedId: seedTrack.id,
             overridePercent: override,
+            appliedPercent: effective,
             notice,
             cache: nextCache,
           };
@@ -796,6 +797,7 @@
           state.radioSession.seedTrack = seedTrack;
           state.radioSession.similarSeedId = seedTrack.id;
           state.radioSession.notice = notice;
+          state.radioSession.appliedPercent = effective;
           state.radioSession.cache = nextCache;
         }
 
@@ -1048,6 +1050,7 @@
         seedTrack: { ...seed },
         similarSeedId: querySeedId,
         overridePercent: clampedOverride !== null && clampedOverride !== defPct ? clampedOverride : null,
+        appliedPercent: effective,
         notice: null,
         cache: {
           libraryPool: [],
@@ -1150,16 +1153,25 @@
       const effective = discoveryOffered()
         ? (mix ? mix.effectiveDiscoveryPercent(defPct, clearOverride ? null : target) : target)
         : 0;
-      let fetchFailed = false;
-      const markFailed = () => {
-        fetchFailed = true;
-        return [];
-      };
+      let outsideFailed = false;
+      let libraryFailed = false;
 
       radioGeneration += 1;
       const gen = radioGeneration;
       const session = state.radioSession;
       const sessionId = session.id;
+      const previousOverride = session.overridePercent ?? null;
+      const appliedBefore = session.appliedPercent ?? (mix ? mix.effectiveDiscoveryPercent(defPct, previousOverride) : defPct);
+      const keepsQueue = picked => Boolean(mix) && mix.retuneKeepsQueue(outsideFailed, libraryFailed, picked, effective === 0);
+      const keepQueue = cache => {
+        session.overridePercent = mix.overrideAfterFailedRetune(previousOverride, getUserPrefs().radioDiscoveryPercent ?? 50, appliedBefore);
+        session.cache = cache;
+        session.retuneNotice = mix.retuneFailedNotice(appliedBefore);
+        state.radioRetuning = false;
+        notify();
+        return { sessionId, pickedCount: 0, effectivePercent: appliedBefore, notice: session.retuneNotice };
+      };
+      session.retuneNotice = null;
       session.overridePercent = (clearOverride || target === defPct) ? null : target;
       autoRadioDoneForId = '';
 
@@ -1209,8 +1221,12 @@
       const querySeedId = session.similarSeedId || session.seedTrack?.id || '';
       if (needOutsideFetch && querySeedId && typeof client?.getSimilarSongs2 === 'function') {
         const requestCount = effective >= 50 ? 100 : 50;
-        const fetched = await client.getSimilarSongs2(querySeedId, requestCount, { discoveryPercent: discoveryAsk(effective) }).catch(markFailed);
+        const fetched = await client.getSimilarSongs2(querySeedId, requestCount, { discoveryPercent: discoveryAsk(effective) }).catch(() => {
+          outsideFailed = true;
+          return [];
+        });
         if (gen !== radioGeneration || state.radioSession?.id !== sessionId) return null;
+        if (outsideFailed && keepsQueue(0)) return keepQueue(cache);
         const merged = mix ? mix.splitCandidateBuckets(fetched, nextCache) : nextCache;
         nextCache = {
           ...nextCache,
@@ -1223,7 +1239,10 @@
       }
 
       if (needLibraryFetch && querySeedId && typeof client?.getSimilarSongs2 === 'function') {
-        const fetchedLib = await client.getSimilarSongs2(querySeedId, 50, { discoveryPercent: discoveryAsk(0) }).catch(markFailed);
+        const fetchedLib = await client.getSimilarSongs2(querySeedId, 50, { discoveryPercent: discoveryAsk(0) }).catch(() => {
+          libraryFailed = true;
+          return [];
+        });
         if (gen !== radioGeneration || state.radioSession?.id !== sessionId) return null;
         const mergedLib = mix ? mix.splitCandidateBuckets(fetchedLib, nextCache) : nextCache;
         nextCache = { ...nextCache, ...mergedLib, libraryFetched: true };
@@ -1252,16 +1271,12 @@
           lastArtist: curArtist,
         })
         : [];
-      if (fetchFailed && picked.length === 0) {
-        state.radioRetuning = false;
-        reportErr('Could not change the radio mix. Check your connection and try again.');
-        notify();
-        return { sessionId, pickedCount: 0, effectivePercent: effective, notice: null };
-      }
+      if (keepsQueue(picked.length)) return keepQueue(nextCache);
       const outsideCount = mix ? picked.filter(mix.isOutsideTrack).length : 0;
       const notice = mix ? mix.radioShortfallNotice(effective, picked.length, targetCount, outsideCount) : null;
       session.cache = nextCache;
       session.notice = notice;
+      session.appliedPercent = effective;
       state.radioRetuning = false;
 
       replaceUpcomingRadio(picked, { sessionId, kind: session.kind, gen });

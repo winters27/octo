@@ -126,6 +126,20 @@
     return clampDiscoveryPercent(globalDefaultPercent);
   }
 
+  function retuneKeepsQueue(outsideFailed, libraryFailed, picked, libraryOnly) {
+    return !libraryOnly && (Boolean(outsideFailed) || (Boolean(libraryFailed) && picked === 0));
+  }
+
+  function overrideAfterFailedRetune(previousOverride, globalDefaultPercent, appliedPercent) {
+    const applied = clampDiscoveryPercent(appliedPercent);
+    const before = effectiveDiscoveryPercent(globalDefaultPercent, previousOverride);
+    return before === applied ? (previousOverride ?? null) : applied;
+  }
+
+  function retuneFailedNotice(appliedPercent) {
+    return `Couldn't update this radio, so it stays at ${clampDiscoveryPercent(appliedPercent)}%`;
+  }
+
   function settingsDiscoveryConflict(globalDefaultPercent, radioSession) {
     if (!radioSession) return null;
     const def = clampDiscoveryPercent(globalDefaultPercent);
@@ -344,6 +358,9 @@
     effectiveDiscoveryPercent,
     settingsDiscoveryConflict,
     radioShortfallNotice,
+    retuneKeepsQueue,
+    overrideAfterFailedRetune,
+    retuneFailedNotice,
     createRng,
     runOf,
     pacedShare,
