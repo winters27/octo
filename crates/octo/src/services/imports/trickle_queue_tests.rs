@@ -390,3 +390,72 @@ fn a_song_whose_check_failed_is_left_alone_by_cancel_and_skip() {
         import_track_states::NOT_FOUND
     );
 }
+
+#[test]
+fn a_song_its_chain_sends_back_after_it_began_waits_for_its_next_turn() {
+    let (now, clock) = moving_clock();
+    let queue = TrickleQueue::default();
+    queue.set_clock(clock);
+    queue.add("alice", &[song("a"), song("b")]);
+    assert_eq!(queue.take_next().expect("a").key, "a");
+    let slot = queue.last_start_utc();
+    assert!(queue.begin_attempt("alice", "a"));
+    *now.lock() += TimeDelta::seconds(1);
+    queue.put_back("alice", "a", "Waiting for MusicBrainz to answer", true);
+    let job = queue.get("alice", "a").expect("a");
+    assert_eq!(job.state, import_track_states::QUEUED, "it is not lost");
+    assert_eq!(job.attempts, 0, "a wait is not an attempt");
+    assert_eq!(job.detail.as_deref(), Some("Waiting for MusicBrainz to answer"));
+    assert_eq!(job.queued_utc, *now.lock());
+    assert_eq!(queue.last_start_utc(), slot, "its turn stays used");
+    queue.put_back("alice", "a", "Again", true);
+    assert_eq!(
+        queue.get("alice", "a").expect("a").detail.as_deref(),
+        Some("Waiting for MusicBrainz to answer"),
+        "a second put-back does nothing"
+    );
+    assert_eq!(
+        queue.take_next().expect("the next").key,
+        "b",
+        "it waits behind the others"
+    );
+}
+
+#[test]
+fn an_attempt_end_and_a_put_back_in_either_order_neither_lose_nor_requeue_the_song() {
+    let queue = TrickleQueue::default();
+    queue.add("alice", &[song("a"), song("b")]);
+    assert_eq!(queue.take_next().expect("a").key, "a");
+    assert!(queue.begin_attempt("alice", "a"));
+    queue.update("alice", "a", |job| {
+        job.state = import_track_states::DONE.to_string();
+        job.detail = Some("Fetched".to_string());
+    });
+    queue.put_back("alice", "a", "Waiting for MusicBrainz to answer", false);
+    let ended = queue.get("alice", "a").expect("a");
+    assert_eq!(
+        ended.state,
+        import_track_states::DONE,
+        "an ended attempt stays ended"
+    );
+    assert_eq!(ended.detail.as_deref(), Some("Fetched"));
+    assert_eq!(ended.attempts, 1);
+
+    assert_eq!(queue.take_next().expect("b").key, "b");
+    assert!(queue.begin_attempt("alice", "b"));
+    queue.update("alice", "b", |job| {
+        job.acquisition_key = Some("soulseek:b".to_string())
+    });
+    queue.put_back("alice", "b", "Waiting for MusicBrainz to answer", true);
+    assert_eq!(
+        queue.get("alice", "b").expect("b").state,
+        import_track_states::QUEUED
+    );
+    let again = queue.take_next().expect("b again");
+    assert_eq!(again.key, "b");
+    assert_eq!(again.attempts, 0);
+    assert!(
+        queue.all_by_acquisition("soulseek:b").is_empty(),
+        "the end of the attempt it left cannot settle its next one"
+    );
+}

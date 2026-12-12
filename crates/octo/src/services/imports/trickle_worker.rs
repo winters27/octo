@@ -766,6 +766,10 @@ impl TrickleWorker {
             if let Some(later) = e.downcast_ref::<TrickleCheckLater>() {
                 self.queue
                     .put_back(&job.owner, &job.key, &later.detail, later.turn_back);
+                info!(
+                    "Trickle: '{} - {}' for {} waits ({}); back in the queue.",
+                    job.artist, job.title, job.owner, later.detail
+                );
                 *self.current.lock() = None;
                 return;
             }
