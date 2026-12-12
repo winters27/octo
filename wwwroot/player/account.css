@@ -1,0 +1,39 @@
+/* Your account: the password card. Fields stay at reading width on one glass card, the
+ * show switch sits under them, and the note and the one loud button share the foot line. */
+
+.acct-page .pp-section { max-width: 560px; }
+.acct-card {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 20px 20px 18px;
+}
+.acct-fields { display: flex; flex-direction: column; gap: 14px; }
+.acct-field input { max-width: 100%; }
+.acct-show {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  align-self: flex-start;
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--ink-1);
+  cursor: pointer;
+}
+.acct-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding-top: 14px;
+  box-shadow: inset 0 1px 0 var(--hairline);
+}
+.acct-foot .pp-note { flex: 1 1 auto; }
+.acct-foot .btn { flex-shrink: 0; }
+
+@media (max-width: 640px) {
+  .acct-card { padding: 16px; }
+  .acct-foot { flex-direction: column; align-items: stretch; }
+  .acct-foot .btn { width: 100%; }
+}

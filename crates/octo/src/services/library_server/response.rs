@@ -66,6 +66,8 @@ pub struct ShareView {
     pub created: String,
     pub expires: Option<String>,
     pub visit_count: i64,
+    /// Whether people with the link may download the files, as Navidrome's share record keeps it.
+    pub downloadable: bool,
     pub entries: Vec<SongItem>,
 }
 
@@ -1178,7 +1180,8 @@ pub fn shares(fmt: &WireFormat, items: &[ShareView]) -> RenderedReply {
                     .attr("url", sh.url.as_str())
                     .attr("username", sh.username.as_str())
                     .attr("created", sh.created.as_str())
-                    .attr("visitCount", sh.visit_count);
+                    .attr("visitCount", sh.visit_count)
+                    .attr("downloadable", sh.downloadable);
                 if !sh.description.is_empty() {
                     el.set_attr("description", sh.description.as_str());
                 }
@@ -1208,6 +1211,7 @@ pub fn shares(fmt: &WireFormat, items: &[ShareView]) -> RenderedReply {
                         obj.insert("expires".into(), exp.into());
                     }
                     obj.insert("visitCount".into(), sh.visit_count.into());
+                    obj.insert("downloadable".into(), sh.downloadable.into());
                     if !sh.entries.is_empty() {
                         obj.insert(
                             "entry".into(),

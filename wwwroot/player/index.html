@@ -17,6 +17,10 @@
   <link rel="stylesheet" href="/player/manage.css" />
   <link rel="stylesheet" href="/player/manage-attention.css" />
   <link rel="stylesheet" href="/player/manage-wanted.css" />
+  <link rel="stylesheet" href="/player/player-pages.css" />
+  <link rel="stylesheet" href="/player/account.css" />
+  <link rel="stylesheet" href="/player/shares.css" />
+  <link rel="stylesheet" href="/player/radio-stations.css" />
 </head>
 <body>
   <a class="skip-link" href="#main-stage">Skip to content</a>
@@ -87,6 +91,9 @@
     <symbol id="pi-playlist-add" viewBox="0 0 256 256"><g fill="none" stroke="currentColor" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"><line x1="40" y1="64" x2="216" y2="64"/><line x1="40" y1="128" x2="216" y2="128"/><line x1="40" y1="192" x2="144" y2="192"/><line x1="184" y1="192" x2="232" y2="192"/><line x1="208" y1="168" x2="208" y2="216"/></g></symbol>
     <symbol id="pi-wrench" viewBox="0 0 256 256"><path d="M226.76,69a8,8,0,0,0-12.84-2.88l-40.3,37.19-17.23-3.7-3.7-17.23,37.19-40.3A8,8,0,0,0,187,29.24,72,72,0,0,0,88,96,72.34,72.34,0,0,0,94,124.94L33.79,177c-.15.12-.29.26-.43.39a32,32,0,0,0,45.26,45.26c.13-.13.27-.28.39-.42L131.06,162A72,72,0,0,0,232,96,71.56,71.56,0,0,0,226.76,69ZM160,152a56.14,56.14,0,0,1-27.07-7,8,8,0,0,0-9.92,1.77L67.11,211.51a16,16,0,0,1-22.62-22.62L109.18,133a8,8,0,0,0,1.77-9.93,56,56,0,0,1,58.36-82.31l-31.2,33.81a8,8,0,0,0-1.94,7.1l5.66,26.33a8,8,0,0,0,6.14,6.14l26.35,5.66a8,8,0,0,0,7.1-1.94l33.82-31.2A56.06,56.06,0,0,1,160,152Z"/></symbol>
     <symbol id="pi-info" viewBox="0 0 256 256"><g fill="none" stroke="currentColor" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"><circle cx="128" cy="128" r="96"/><path d="M120,120a8,8,0,0,1,8,8v40a8,8,0,0,0,8,8"/><circle cx="124" cy="84" r="10" fill="currentColor" stroke="none"/></g></symbol>
+    <symbol id="pi-copy" viewBox="0 0 256 256"><path d="M216,32H88a8,8,0,0,0-8,8V80H40a8,8,0,0,0-8,8V216a8,8,0,0,0,8,8H168a8,8,0,0,0,8-8V176h40a8,8,0,0,0,8-8V40A8,8,0,0,0,216,32ZM160,208H48V96H160Zm48-48H176V88a8,8,0,0,0-8-8H96V48H208Z"/></symbol>
+    <symbol id="pi-open" viewBox="0 0 256 256"><path d="M224,104a8,8,0,0,1-16,0V59.32l-66.33,66.34a8,8,0,0,1-11.32-11.32L196.68,48H152a8,8,0,0,1,0-16h64a8,8,0,0,1,8,8Zm-40,24a8,8,0,0,0-8,8v72H48V80h72a8,8,0,0,0,0-16H48A16,16,0,0,0,32,80V208a16,16,0,0,0,16,16H176a16,16,0,0,0,16-16V136A8,8,0,0,0,184,128Z"/></symbol>
+    <symbol id="pi-key" viewBox="0 0 256 256"><path d="M216.57,39.43A80,80,0,0,0,83.91,120.78L28.69,176A15.86,15.86,0,0,0,24,187.31V216a16,16,0,0,0,16,16H72a8,8,0,0,0,8-8V208H96a8,8,0,0,0,8-8V184h16a8,8,0,0,0,5.66-2.34l9.56-9.57A79.73,79.73,0,0,0,160,176h.1A80,80,0,0,0,216.57,39.43ZM224,98.1c-1.09,34.09-29.75,61.86-63.89,61.9H160a63.7,63.7,0,0,1-23.65-4.51,8,8,0,0,0-8.84,1.68L116.69,168H96a8,8,0,0,0-8,8v16H72a8,8,0,0,0-8,8v16H40V187.31l58.83-58.82a8,8,0,0,0,1.68-8.84A63.72,63.72,0,0,1,96,95.92c0-34.14,27.81-62.8,61.9-63.89A64,64,0,0,1,224,98.1ZM192,76a12,12,0,1,1-12-12A12,12,0,0,1,192,76Z"/></symbol>
     <symbol id="pi-undo" viewBox="0 0 256 256"><g fill="none" stroke="currentColor" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"><polyline points="79.76 104 31.76 104 31.76 56"/><path d="M65.8,190.2a88,88,0,1,0,0-124.4L31.76,104"/></g></symbol>
   </svg>
 
@@ -355,6 +362,14 @@
         <span>Settings</span>
         <kbd class="menu-kbd">,</kbd>
       </button>
+      <a class="menu-item foot-link" id="btn-open-account" href="#/account" role="menuitem">
+        <svg class="ic" aria-hidden="true"><use href="#pi-key"/></svg>
+        <span>Account and password</span>
+      </a>
+      <a class="menu-item foot-link" id="btn-open-shares" href="#/shares" role="menuitem">
+        <svg class="ic" aria-hidden="true"><use href="#pi-share"/></svg>
+        <span>Your shares</span>
+      </a>
       <button type="button" class="menu-item foot-link" id="btn-open-apps" role="menuitem">
         <svg class="ic" aria-hidden="true"><use href="#pi-device"/></svg>
         <span>Get Octo apps</span>
@@ -695,6 +710,10 @@
   <script src="/player/manage.js"></script>
   <script src="/player/manage-attention.js"></script>
   <script src="/player/manage-wanted.js"></script>
+  <script src="/player/player-pages.js"></script>
+  <script src="/player/account.js"></script>
+  <script src="/player/shares.js"></script>
+  <script src="/player/radio-stations.js"></script>
   <script src="/player/wash.js" defer></script>
   <script src="/player/app.js"></script>
 </body>

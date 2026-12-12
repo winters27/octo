@@ -2391,6 +2391,7 @@ impl UserDataStore {
         is_admin: bool,
         description: Option<String>,
         expires_utc: Option<Option<String>>,
+        downloadable: Option<bool>,
         now_utc: &str,
     ) -> Result<ShareRecord, UserDataError> {
         let store = self.ensure_open().await?;
@@ -2420,9 +2421,19 @@ impl UserDataStore {
                 if let Some(exp) = expires_utc {
                     rec.expires_utc = exp;
                 }
+                if let Some(flag) = downloadable {
+                    rec.downloadable = flag;
+                }
                 tx.execute(
-                    "UPDATE share SET description = ?1, expires_utc = ?2, updated_utc = ?3 WHERE id = ?4",
-                    params![rec.description, rec.expires_utc, now, id],
+                    "UPDATE share SET description = ?1, expires_utc = ?2, downloadable = ?3,
+                     updated_utc = ?4 WHERE id = ?5",
+                    params![
+                        rec.description,
+                        rec.expires_utc,
+                        i64::from(rec.downloadable),
+                        now,
+                        id
+                    ],
                 )?;
                 rec.updated_utc = now;
                 Ok(Ok(rec))

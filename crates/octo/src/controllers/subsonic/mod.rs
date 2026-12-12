@@ -97,6 +97,8 @@ mod search_album_ownership_tests;
 #[cfg(test)]
 mod search_race_tests;
 #[cfg(test)]
+mod share_edit_tests;
+#[cfg(test)]
 #[path = "song_fix_tests.rs"]
 mod song_fix_controller;
 #[cfg(test)]

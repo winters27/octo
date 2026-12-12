@@ -1,0 +1,148 @@
+// The pages the player draws from their own files (player-pages.js): how a page is opened, the
+// plain words for a failed call, dates in a zone west of UTC, address checks, the shell wiring in
+// app.js and index.html, and the house rules on every page file.
+//   node --test wwwroot/player/tests/player-pages.test.mjs
+
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import vm from 'node:vm';
+
+process.env.TZ = 'America/Los_Angeles';
+
+const read = rel => readFileSync(new URL(rel, import.meta.url), 'utf8');
+const PAGE_FILES = ['player-pages.js', 'account.js', 'shares.js', 'radio-stations.js'];
+const STYLE_FILES = ['player-pages.css', 'account.css', 'shares.css', 'radio-stations.css'];
+
+function load(files = ['player-pages.js']) {
+  const sandbox = { window: {}, URL, TextEncoder, setTimeout, clearTimeout };
+  vm.createContext(sandbox);
+  for (const file of files) vm.runInContext(read(`../${file}`), sandbox, { filename: file });
+  return sandbox.window;
+}
+
+test('a page opens in a fresh view, sets the address and the nav, and draws with the shell', async () => {
+  const win = load();
+  const Pages = win.OctoPlayerPages;
+  const drawn = [];
+  Pages.define('demo', { nav: 'explore', render: ctx => { drawn.push(ctx); return 'drawn'; } });
+  assert.equal(Pages.has('demo'), true);
+  assert.equal(Pages.has('nope'), false);
+  assert.equal(Pages.has(''), false);
+
+  const calls = [];
+  const shell = {
+    client: { name: 'client' },
+    beginView: name => { calls.push(['view', name]); return { signal: 'sig', live: () => true }; },
+    pushHash: hash => calls.push(['hash', hash]),
+    setNavActive: nav => calls.push(['nav', nav]),
+  };
+  const host = Pages.host(shell);
+  assert.equal(host.show({ name: 'demo' }), 'drawn');
+  assert.deepEqual(calls, [['view', 'demo'], ['hash', '#/demo'], ['nav', 'explore']]);
+  assert.equal(drawn[0].client.name, 'client');
+  assert.equal(drawn[0].signal, 'sig');
+  assert.equal(drawn[0].route.name, 'demo');
+  assert.equal(drawn[0].live(), true);
+
+  calls.length = 0;
+  host.show({ name: 'demo' }, { updateHash: false });
+  assert.deepEqual(calls.map(c => c[0]), ['view', 'nav'], 'going back never pushes the address again');
+  assert.equal(host.show({ name: 'nope' }), false);
+});
+
+test('a failed call reads as plain words, and leaving the page says nothing', () => {
+  const { OctoPlayerPages: P } = load();
+  assert.equal(P.errorWords({ aborted: true }), '');
+  assert.equal(P.errorWords({ name: 'AbortError' }), '');
+  assert.equal(P.errorWords({ timedOut: true }), P.WORDS.tooSlow);
+  assert.equal(P.errorWords({ code: 50, message: 'User is not authorized for the given operation' }), P.WORDS.notAllowed);
+  assert.equal(P.errorWords({ code: 70, message: 'Not found' }), P.WORDS.gone);
+  assert.equal(P.errorWords(new Error('Server returned HTTP 502 for getShares.')), P.WORDS.noAnswer);
+  assert.equal(P.errorWords(new TypeError('Failed to fetch')), P.WORDS.noAnswer);
+  assert.equal(P.errorWords(new Error('Unexpected response from server.')), P.WORDS.noAnswer);
+  assert.equal(P.errorWords({ code: 0, message: 'Station name and streamUrl are required.' }), 'Station name and streamUrl are required.');
+  assert.equal(P.httpStatus(new Error('Server returned HTTP 501 for changePassword.')), 501);
+  assert.equal(P.httpStatus({ status: 403, message: 'x' }), 403);
+  assert.equal(P.httpStatus(new Error('nothing here')), 0);
+});
+
+test('dates show in the person\'s own zone, and only http and https addresses pass', () => {
+  const { OctoPlayerPages: P } = load();
+  assert.ok(new Date(2026, 11, 8).getTimezoneOffset() > 0);
+  assert.equal(P.formatDate('2026-12-19T03:00:00Z'), 'Dec 18, 2026');
+  assert.equal(P.formatDate(Date.UTC(2027, 0, 1, 12)), 'Jan 1, 2027');
+  assert.equal(P.formatDate('not a date'), '');
+  assert.equal(P.webAddress(' http://radio.test/live.mp3 '), 'http://radio.test/live.mp3');
+  assert.equal(P.webAddress('https://radio.test'), 'https://radio.test');
+  for (const bad of ['', 'radio.test/live', 'javascript:alert(1)', 'ftp://radio.test/a', 'data:audio/mp3;base64,AA', 'http://']) {
+    assert.equal(P.webAddress(bad), '', bad);
+  }
+  assert.equal(P.hostOf('https://www.radio.test/live'), 'radio.test');
+  assert.equal(P.plural(1, 'link', 'links'), '1 link');
+  assert.equal(P.plural(3, 'link', 'links'), '3 links');
+});
+
+test('each page file defines its page once its script loads after player-pages.js', () => {
+  const win = load(PAGE_FILES);
+  for (const name of ['account', 'shares', 'radio-stations']) {
+    assert.equal(win.OctoPlayerPages.has(name), true, name);
+  }
+});
+
+test('the shell loads the pages, opens them by address, and the menus reach them', () => {
+  const indexHtml = read('../index.html');
+  const appSrc = read('../app.js');
+  const swSrc = read('../sw.js');
+  const scripts = [...indexHtml.matchAll(/<script src="\/player\/([^"]+)"/g)].map(m => m[1]);
+  const at = name => scripts.indexOf(name);
+  for (const file of PAGE_FILES) {
+    assert.ok(at(file) >= 0, `index.html loads ${file}`);
+    assert.ok(at(file) < at('app.js'), `${file} loads before app.js`);
+    assert.ok(swSrc.includes(`'/player/${file}'`), `sw.js caches ${file}`);
+  }
+  assert.ok(at('player-pages.js') < at('account.js'));
+  for (const file of STYLE_FILES) {
+    assert.match(indexHtml, new RegExp(`href="/player/${file.replace('.', '\\.')}"`), `index.html links ${file}`);
+    assert.ok(swSrc.includes(`'/player/${file}'`), `sw.js caches ${file}`);
+  }
+  for (const icon of ['pi-copy', 'pi-open', 'pi-key', 'pi-share', 'pi-pencil', 'pi-trash', 'pi-radio', 'pi-plus', 'pi-play', 'pi-back']) {
+    assert.match(indexHtml, new RegExp(`<symbol id="${icon}"`), `the sprite has ${icon}`);
+  }
+  assert.match(indexHtml, /href="#\/account"[^>]*role="menuitem"/);
+  assert.match(indexHtml, /href="#\/shares"[^>]*role="menuitem"/);
+  assert.match(appSrc, /root\.OctoPlayerPages\?\.has\(head\)/);
+  assert.match(appSrc, /playerPagesHost\(\)\?\.has\(r\.name\)\) return playerPagesHost\(\)\.show\(r, opts\)/);
+  assert.match(appSrc, /href="#\/radio-stations"/);
+
+  const sandbox = { window: {}, URL, TextEncoder, URLSearchParams, setTimeout, clearTimeout };
+  vm.createContext(sandbox);
+  for (const file of PAGE_FILES) vm.runInContext(read(`../${file}`), sandbox, { filename: file });
+  vm.runInContext(appSrc, sandbox, { filename: 'app.js' });
+  const App = sandbox.window.OctoWebPlayer;
+  const plain = v => JSON.parse(JSON.stringify(v));
+  assert.deepEqual(plain(App.parseRouteHash('#/account')), { name: 'account' });
+  assert.deepEqual(plain(App.parseRouteHash('#/shares')), { name: 'shares' });
+  assert.deepEqual(plain(App.parseRouteHash('#/radio-stations')), { name: 'radio-stations' });
+  assert.deepEqual(plain(App.parseRouteHash('#/nothing-here')), { name: 'home' });
+});
+
+test('page files keep the house rules: no dash, no outside address, US spelling, 44 px touch targets', () => {
+  for (const file of [...PAGE_FILES, ...STYLE_FILES]) {
+    const src = read(`../${file}`);
+    assert.equal(src.includes('—'), false, `${file} has an em dash`);
+    assert.doesNotMatch(src, /https?:\/\//, `${file} names an outside address`);
+    assert.doesNotMatch(src, /favourite|colour|cancelled|licence/i, `${file} uses UK spelling`);
+    assert.doesNotMatch(src, /\blossless\b|\bpreview\b/i, `${file} uses a banned word`);
+  }
+  for (const file of STYLE_FILES) {
+    const css = read(`../${file}`);
+    assert.doesNotMatch(css, /text-overflow:\s*ellipsis/, `${file} clips a title`);
+    assert.doesNotMatch(css, /(?<![-\w])color:\s*#[0-9a-f]{3,8}\b/i, `${file} paints text with a raw hex`);
+  }
+  const shared = read('../player-pages.css');
+  const coarse = shared.slice(shared.indexOf('@media (pointer: coarse)'));
+  assert.match(coarse, /\.pp-page \.btn[\s\S]*min-height:\s*44px/);
+  assert.match(coarse, /\.pp-actions \.icon-btn[\s\S]*min-width:\s*44px/);
+  assert.match(read('../account.css'), /\.acct-show\s*\{[^}]*min-height:\s*44px/);
+});

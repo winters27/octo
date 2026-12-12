@@ -2127,6 +2127,7 @@ impl LibraryServer {
             created: share.created_utc.clone(),
             expires: share.expires_utc.clone(),
             visit_count: share.visit_count,
+            downloadable: share.downloadable,
             entries,
         })
     }
@@ -2265,9 +2266,17 @@ impl LibraryServer {
                 .and_then(DateTime::<Utc>::from_timestamp_millis)
                 .map(format_utc)
         });
+        let downloadable = parse_bool(params, "downloadable");
         match self
             .user_data
-            .update_share(id, username, principal.is_admin(), description, expires_utc)
+            .update_share(
+                id,
+                username,
+                principal.is_admin(),
+                description,
+                expires_utc,
+                downloadable,
+            )
             .await
         {
             Ok(_) => response::ok_empty(fmt),

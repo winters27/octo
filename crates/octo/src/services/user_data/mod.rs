@@ -430,10 +430,11 @@ impl UserDataService {
         is_admin: bool,
         description: Option<String>,
         expires_utc: Option<Option<String>>,
+        downloadable: Option<bool>,
     ) -> Result<ShareRecord, UserDataError> {
         let now = self.now_utc_str();
         self.store
-            .update_share(id, caller, is_admin, description, expires_utc, &now)
+            .update_share(id, caller, is_admin, description, expires_utc, downloadable, &now)
             .await
     }
 

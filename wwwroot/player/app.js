@@ -1044,6 +1044,7 @@
       const tab = SETTINGS_TABS.includes(segs[1]) ? segs[1] : 'playback';
       return { name: 'settings', tab };
     }
+    if (root.OctoPlayerPages?.has(head)) return { name: head };
     return { name: 'home' };
   }
 
@@ -1151,6 +1152,8 @@
       { id: 'act-favorites', title: 'Favorites', subtitle: 'Starred music', icon: 'pi-heart', route: 'favorites', keywords: 'starred loved hearts' },
       { id: 'act-recent', title: 'Recently added', subtitle: 'Latest additions', icon: 'pi-clock', route: 'recent', keywords: 'new albums latest' },
       { id: 'act-radio', title: 'Live radio', subtitle: 'Internet radio stations', icon: 'pi-radio', route: 'explore', keywords: 'stations stream explore' },
+      { id: 'act-account', title: 'Change password', subtitle: 'Your account', icon: 'pi-key', route: 'account', keywords: 'password account security sign in' },
+      { id: 'act-shares', title: 'Your shares', subtitle: 'Listening links you made', icon: 'pi-share', route: 'shares', keywords: 'share links public copy' },
       { id: 'act-shuffle', title: 'Shuffle library', subtitle: 'Play 50 random songs', icon: 'pi-shuffle', action: 'shuffle', keywords: 'random mix play' },
       { id: 'act-settings', title: 'Open Settings', subtitle: 'Audio, EQ, appearance, shortcuts', icon: 'pi-gear', action: 'settings', keywords: 'preferences equalizer audio theme' },
       { id: 'act-theme-dark', title: 'Switch theme: Dark', subtitle: currentTheme === 'dark' ? 'Active theme' : 'Smoked dark appearance', icon: 'pi-moon', action: 'theme', value: 'dark', keywords: 'switch theme dark mode appearance' },
@@ -1159,6 +1162,7 @@
     ];
 
     if (isAdmin) {
+      actionDefs.push({ id: 'act-radio-stations', title: 'Edit radio stations', subtitle: 'Add, change or delete stations', icon: 'pi-radio', route: 'radio-stations', keywords: 'radio stations stream add internet' });
       actionDefs.push({
         id: 'act-admin',
         title: 'Server dashboard',
@@ -3143,6 +3147,7 @@
         if ($('mobile-search-clear')) $('mobile-search-clear').hidden = false;
         return showSearch(r.q, opts);
       }
+      if (typeof playerPagesHost === 'function' && playerPagesHost()?.has(r.name)) return playerPagesHost().show(r, opts);
       return showHome(opts);
     }
 
@@ -4186,6 +4191,26 @@
         }
         showAlbums(ui.albumSort, { updateHash });
       }
+    }
+
+    function playerPagesHost() {
+      if (!ui.playerPages && root.OctoPlayerPages) {
+        ui.playerPages = root.OctoPlayerPages.host({
+          client, esc, toast, announce, openModal, closeModal, stateCard, setLoading, animateStage, pushHash, setNavActive,
+          stage: () => $('main-stage'),
+          beginView: name => {
+            const nonce = ++ui.viewNonce;
+            const signal = beginViewLoad();
+            ui.view = name;
+            return { signal, live: () => nonce === ui.viewNonce };
+          },
+          profile: () => Promise.resolve(ui.profilePromise).then(() => ui.userProfile || null),
+          playRadio: station => engine.playRadio(station),
+          liveRadioUrl: () => engine.getSnapshot().activeRadio?.streamUrl || '',
+          fetch: (url, init) => fetch(url, init),
+        });
+      }
+      return ui.playerPages || null;
     }
 
     // The smart playlist builder opens over the Playlists page
@@ -6735,7 +6760,7 @@
             <h1>Live radio</h1>
           </header>
           <section class="shelf">
-            <div class="shelf-head"><h2>Internet radio</h2></div>
+            <div class="shelf-head"><h2>Internet radio</h2>${ui.userProfile?.adminRole === true ? '<a class="shelf-link" href="#/radio-stations"><svg class="ic" aria-hidden="true"><use href="#pi-pencil"/></svg>Edit stations</a>' : ''}</div>
             ${stations.length
               ? `<div class="radio-grid">${stations.map((st, idx) => {
                   const key = String(st.id || `radio-${idx}`);
@@ -6749,7 +6774,9 @@
                     <button type="button" class="btn btn-sm${live ? '' : ' btn-primary'}" data-play-radio-id="${esc(key)}">${live ? 'Playing' : 'Listen'}</button>
                   </div>`;
                 }).join('')}</div>`
-              : stateCard('No radio stations saved', 'Add internet radio streams from any OpenSubsonic app and tune in here.', { icon: 'pi-radio' })}
+              : (ui.userProfile?.adminRole === true
+                ? stateCard('No radio stations yet', 'Add a station and everyone on this server can tune in here.', { icon: 'pi-radio', action: '<a class="btn btn-primary" href="#/radio-stations">Add a station</a>' })
+                : stateCard('No radio stations yet', 'The person who runs this server can add stations for everyone.', { icon: 'pi-radio' }))}
           </section>
           <section class="shelf">
             <div class="shelf-head"><h2>Genres</h2></div>
@@ -9229,6 +9256,7 @@
                   <div class="settings-note">Listening preferences are stored per account; theme and output stay per device.</div>
                   ${chips.length ? `<div class="role-chips">${chips.join('')}</div>` : ''}
                 </div>
+                <a class="btn btn-ghost btn-sm" href="#/account">Change password</a>
                 <button type="button" class="btn btn-ghost btn-sm" id="settings-reset-device">Reset device</button>
               </div>
             </div>
