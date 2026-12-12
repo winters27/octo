@@ -360,6 +360,15 @@
     return code === 40 || code === 41 || code === 42 || code === 44;
   }
 
+  // What the sign-in says went wrong: the server's own words, or plain ones when nothing that
+  // reads like Octo answered.
+  function signInWords(err) {
+    const words = String(err?.message || '');
+    const unanswered = err?.name === 'TypeError' || /^(Server returned HTTP|Unexpected response)/.test(words);
+    if (unanswered) return 'Octo didn’t answer. Check your connection and try again.';
+    return words || 'Couldn’t sign in. Try again in a moment.';
+  }
+
   function hasRadioDiscoveryExtension(extensions) {
     if (!Array.isArray(extensions)) return false;
     return extensions.some(ext => {
@@ -10016,47 +10025,47 @@
       }
     });
 
-    $('auth-mode-pass')?.addEventListener('click', () => {
-      ui.authMode = 'password';
-      $('auth-mode-pass').classList.add('active');
-      $('auth-mode-pass').setAttribute('aria-selected', 'true');
-      $('auth-mode-key').classList.remove('active');
-      $('auth-mode-key').setAttribute('aria-selected', 'false');
-      $('auth-pass-fields').hidden = false;
-      $('auth-key-fields').hidden = true;
-      $('auth-user')?.focus();
-    });
-    $('auth-mode-key')?.addEventListener('click', () => {
-      ui.authMode = 'apiKey';
-      $('auth-mode-key').classList.add('active');
-      $('auth-mode-key').setAttribute('aria-selected', 'true');
-      $('auth-mode-pass').classList.remove('active');
-      $('auth-mode-pass').setAttribute('aria-selected', 'false');
-      $('auth-pass-fields').hidden = true;
-      $('auth-key-fields').hidden = false;
-      $('auth-apikey')?.focus();
-    });
+    if ($('auth-where') && window.location?.host) {
+      $('auth-where').textContent = `Sign in to the music at ${window.location.host}`;
+    }
+
+    function setAuthMode(mode) {
+      const byKey = mode === 'apiKey';
+      ui.authMode = mode;
+      $('auth-pass-fields').hidden = byKey;
+      $('auth-key-fields').hidden = !byKey;
+      $('auth-mode-key').hidden = byKey;
+      $('auth-mode-pass').hidden = !byKey;
+      window.OctoSignIn.say($('auth-error'), '');
+      $(byKey ? 'auth-apikey' : 'auth-user')?.focus();
+    }
+    $('auth-mode-pass')?.addEventListener('click', () => setAuthMode('password'));
+    $('auth-mode-key')?.addEventListener('click', () => setAuthMode('apiKey'));
 
     $('auth-form')?.addEventListener('submit', async ev => {
       ev.preventDefault();
+      const sign = window.OctoSignIn;
+      const form = $('auth-form');
       const err = $('auth-error');
       const btn = $('auth-submit');
-      err.hidden = true;
-      btn.disabled = true;
-      btn.textContent = 'Signing in…';
+      const byKey = ui.authMode === 'apiKey';
+      const secret = $(byKey ? 'auth-apikey' : 'auth-pass');
+      sign.say(err, '');
+      sign.busy(form, btn, 'Checking');
       try {
-        await client.signIn(ui.authMode === 'apiKey'
-          ? { mode: 'apiKey', apiKey: $('auth-apikey').value }
-          : { mode: 'token', username: $('auth-user').value, password: $('auth-pass').value });
+        await client.signIn(byKey
+          ? { mode: 'apiKey', apiKey: secret.value }
+          : { mode: 'token', username: $('auth-user').value, password: secret.value });
         $('auth-pass').value = '';
         $('auth-apikey').value = '';
         await enterApp();
+        sign.busy(form, btn, '');
       } catch (e) {
-        err.textContent = e.message || 'Sign in failed.';
-        err.hidden = false;
-      } finally {
-        btn.disabled = false;
-        btn.textContent = 'Sign in';
+        const refused = isSubsonicAuthError(e);
+        sign.busy(form, btn, '');
+        if (refused) secret.value = '';
+        sign.say(err, signInWords(e), refused ? secret : null);
+        (byKey || $('auth-user').value.trim() ? secret : $('auth-user')).focus();
       }
     });
 
@@ -12328,6 +12337,7 @@
     formatCodecBadge,
     initials,
     isSubsonicAuthError,
+    signInWords,
     hasRadioDiscoveryExtension,
     SONG_FIX_WORDS,
     SONG_FIX_POLL_MS,

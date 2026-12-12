@@ -22,6 +22,8 @@
   <link rel="stylesheet" href="/player/account.css" />
   <link rel="stylesheet" href="/player/shares.css" />
   <link rel="stylesheet" href="/player/radio-stations.css" />
+  <link rel="stylesheet" href="/brand/signin.css" />
+  <link rel="stylesheet" href="/brand/signin-light.css" />
 </head>
 <body>
   <a class="skip-link" href="#main-stage">Skip to content</a>
@@ -102,48 +104,38 @@
   </svg>
 
   <!-- ══ SIGN-IN OVERLAY (Top-layer modal) ══════════════════════════════ -->
-  <div class="auth-screen" id="auth-screen" hidden>
-    <form class="auth-card" id="auth-form" novalidate>
-      <div class="auth-brand">
-        <img src="/Assets/octo_logo.png" alt="" class="auth-logo" onerror="this.hidden=true" />
-        <div>
-          <h1>Octo</h1>
-          <p>Sign in to listen to your library</p>
+  <div class="auth-screen hz" id="auth-screen" hidden>
+    <div class="hz-scene" aria-hidden="true"><div class="hz-sky"></div><div class="hz-bloom"></div><div class="hz-planet"></div><div class="hz-rim"></div><div class="hz-sweep"></div><div class="hz-mark"></div></div>
+    <main class="hz-stack">
+      <h1 class="hz-title">Welcome back</h1>
+      <p class="hz-sub" id="auth-where">Sign in to listen to your library</p>
+      <form class="hz-form" id="auth-form" novalidate>
+        <div class="hz-fields hz-group" id="auth-pass-fields">
+          <div class="hz-row" data-glyph="user">
+            <label for="auth-user">Username</label>
+            <input type="text" id="auth-user" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder=" " />
+          </div>
+          <div class="hz-row" data-glyph="lock">
+            <label for="auth-pass">Password</label>
+            <input type="password" id="auth-pass" name="password" autocomplete="current-password" placeholder=" " />
+            <button type="button" class="hz-eye" data-hz-eye="password" aria-label="Show password" aria-pressed="false" aria-controls="auth-pass"></button>
+          </div>
         </div>
-      </div>
-
-      <div class="auth-seg" role="tablist" aria-label="Sign-in method">
-        <button type="button" class="auth-seg-btn active" id="auth-mode-pass" role="tab" aria-selected="true">Password</button>
-        <button type="button" class="auth-seg-btn" id="auth-mode-key" role="tab" aria-selected="false">API Key</button>
-      </div>
-
-      <div id="auth-pass-fields" class="auth-fields">
-        <label class="field">
-          <span>Username</span>
-          <input type="text" id="auth-user" autocomplete="username" placeholder="Your account username" />
-        </label>
-        <label class="field">
-          <span>Password</span>
-          <input type="password" id="auth-pass" autocomplete="current-password" placeholder="Password" />
-        </label>
-      </div>
-
-      <div id="auth-key-fields" class="auth-fields" hidden>
-        <label class="field">
-          <span>OpenSubsonic API Key</span>
-          <input type="password" id="auth-apikey" autocomplete="off" placeholder="Paste your API key" />
-        </label>
-      </div>
-
-      <div class="auth-error" id="auth-error" role="alert" hidden></div>
-
-      <button type="submit" class="btn btn-primary btn-lg auth-submit" id="auth-submit">Sign in</button>
-
-      <div class="auth-foot">
-        <span>Need to set up an account or scan your library?</span>
-        <a href="/admin">Open Admin Dashboard</a>
-      </div>
-    </form>
+        <div class="hz-fields hz-group" id="auth-key-fields" hidden>
+          <p class="hz-row hz-note" data-glyph="info">An OpenSubsonic API key signs you in on its own, with no username.</p>
+          <div class="hz-row" data-glyph="key">
+            <label for="auth-apikey">API key</label>
+            <input type="password" id="auth-apikey" autocomplete="off" placeholder=" " />
+            <button type="button" class="hz-eye" data-hz-eye="API key" aria-label="Show API key" aria-pressed="false" aria-controls="auth-apikey"></button>
+          </div>
+        </div>
+        <p class="hz-error" id="auth-error" role="alert" hidden></p>
+        <button type="submit" class="hz-go" id="auth-submit">Sign in</button>
+        <button type="button" class="hz-quiet" id="auth-mode-key">Use an API key instead</button>
+        <button type="button" class="hz-quiet" id="auth-mode-pass" hidden>Use your password instead</button>
+      </form>
+      <p class="hz-help">Need to set up an account or scan your library? <a href="/admin">Open the dashboard</a></p>
+    </main>
   </div>
 
   <!-- ══ MAIN APP SHELL ═════════════════════════════════════════════════ -->
@@ -721,6 +713,7 @@
   <script src="/player/shares.js"></script>
   <script src="/player/radio-stations.js"></script>
   <script src="/player/wash.js" defer></script>
+  <script src="/brand/signin.js"></script>
   <script src="/player/app.js"></script>
 </body>
 </html>
