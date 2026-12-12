@@ -108,9 +108,25 @@ pub struct PoolFile {
     /// made from ("about 128 kbps MP3"). None for a real FLAC and for every other format.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcoded_from: Option<String>,
+    /// The members of `refs` whose place holds a real copy Octo made, where a link was not shown
+    /// or could not be made. A real file at anyone else's place is their own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copied_for: Vec<String>,
 }
 
 impl PoolFile {
+    /// Whether `user`'s place holds a real copy Octo made.
+    pub fn is_copied_for(&self, user: &str) -> bool {
+        self.copied_for.iter().any(|name| eq_ignore_case(name, user))
+    }
+
+    /// Drops the copy marks of everyone who no longer links this file.
+    fn keep_marks_of_refs(&mut self) {
+        let refs = &self.refs;
+        self.copied_for
+            .retain(|name| refs.iter().any(|r| eq_ignore_case(r, name)));
+    }
+
     /// A FLAC file that was not made from lossy audio: what a FLAC request takes.
     pub fn is_real_flac(&self) -> bool {
         self.format.eq_ignore_ascii_case("flac") && self.transcoded_from.is_none()
@@ -135,7 +151,7 @@ impl FamilyPoolStore {
     pub fn new(path: Option<impl AsRef<Path>>) -> Self {
         let path = store_file::clean_path(path);
         let (stored, load_warning) = store_file::load::<StoredPool>(path.as_deref());
-        let document = match stored {
+        let mut document = match stored {
             StoredPool::Document(document) => document,
             StoredPool::Files(files) => PoolDocument {
                 links: LinkState::default(),
@@ -143,6 +159,7 @@ impl FamilyPoolStore {
                 copies: Vec::new(),
             },
         };
+        document.files.iter_mut().for_each(PoolFile::keep_marks_of_refs);
         FamilyPoolStore {
             files: Mutex::new(document.files),
             links: Mutex::new(document.links),
@@ -205,22 +222,66 @@ impl FamilyPoolStore {
             .cloned()
     }
 
-    /// Adds a file, or replaces the record with the same path (keeping its refs when the new
-    /// record has none).
+    /// Adds a file, or replaces the record with the same path (keeping its refs, and its copy
+    /// marks, when the new record has none).
     pub fn upsert(&self, mut file: PoolFile) {
         {
             let mut files = self.files.lock();
-            match files.iter_mut().find(|f| f.path == file.path) {
-                Some(existing) => {
-                    if file.refs.is_empty() {
-                        file.refs = std::mem::take(&mut existing.refs);
-                    }
-                    *existing = file;
+            let existing = files.iter_mut().find(|f| f.path == file.path);
+            if let Some(existing) = &existing {
+                if file.refs.is_empty() {
+                    file.refs.clone_from(&existing.refs);
                 }
+                if file.copied_for.is_empty() {
+                    file.copied_for.clone_from(&existing.copied_for);
+                }
+            }
+            file.keep_marks_of_refs();
+            match existing {
+                Some(existing) => *existing = file,
                 None => files.push(file),
             }
         }
         self.save();
+    }
+
+    /// Records that `user`'s place for this file holds a real copy Octo made. False when they do
+    /// not link the file, or it was recorded already.
+    pub fn mark_copied(&self, path: &str, user: &str) -> bool {
+        let marked = {
+            let mut files = self.files.lock();
+            match files.iter_mut().find(|f| f.path == path) {
+                Some(file) if !file.is_copied_for(user) => {
+                    match file.refs.iter().find(|r| eq_ignore_case(r, user)).cloned() {
+                        Some(name) => {
+                            file.copied_for.push(name);
+                            true
+                        }
+                        None => false,
+                    }
+                }
+                _ => false,
+            }
+        };
+        if marked {
+            self.save();
+        }
+        marked
+    }
+
+    /// Records that `user`'s place for this file no longer holds a copy Octo made.
+    pub fn unmark_copied(&self, path: &str, user: &str) {
+        let unmarked = {
+            let mut files = self.files.lock();
+            files.iter_mut().find(|f| f.path == path).is_some_and(|file| {
+                let before = file.copied_for.len();
+                file.copied_for.retain(|name| !eq_ignore_case(name, user));
+                before != file.copied_for.len()
+            })
+        };
+        if unmarked {
+            self.save();
+        }
     }
 
     /// Records that `user` links this file. False when there is no such file or they already
@@ -259,6 +320,7 @@ impl FamilyPoolStore {
             let mut files = self.files.lock();
             let file = files.iter_mut().find(|f| f.path == path)?;
             file.refs.retain(|r| !eq_ignore_case(r, user));
+            file.keep_marks_of_refs();
             file.refs.len()
         };
         self.save();
@@ -408,10 +470,73 @@ mod tests {
             album: "Album".into(),
             refs: refs.iter().map(|r| r.to_string()).collect(),
             transcoded_from: None,
+            copied_for: Vec::new(),
         }
     }
 
     const POOL: &str = "/members/.pool/Artist/Album/01 Song.flac";
+
+    #[test]
+    fn a_copy_mark_survives_a_restart_and_a_move_and_goes_with_the_ref() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("family-pool.json");
+        let store = FamilyPoolStore::new(Some(&path));
+        store.upsert(file(POOL, &["sam", "alex"]));
+        assert!(!store.mark_copied(POOL, "kim"), "only a member who has the file");
+        assert!(!store.mark_copied("/members/.pool/none.flac", "sam"));
+        assert!(store.mark_copied(POOL, "ALEX"));
+        assert!(!store.mark_copied(POOL, "alex"), "marked once");
+        assert!(store.mark_copied(POOL, "sam"));
+
+        let reloaded = FamilyPoolStore::new(Some(&path));
+        assert_eq!(reloaded.get(POOL).expect("there").copied_for, ["alex", "sam"]);
+        reloaded.upsert(file(POOL, &[]));
+        assert_eq!(
+            reloaded.get(POOL).expect("there").copied_for,
+            ["alex", "sam"],
+            "a newer record of the same file keeps them"
+        );
+        let moved = "/members/.pool/Artist/Album (2004)/01 - Song.flac";
+        assert!(reloaded.move_file(POOL, moved));
+        assert_eq!(reloaded.remove_ref(moved, "Alex"), Some(1));
+        assert_eq!(reloaded.get(moved).expect("there").copied_for, ["sam"]);
+        assert!(reloaded.add_ref(moved, "alex"));
+        assert!(!reloaded.get(moved).expect("there").is_copied_for("alex"));
+        reloaded.unmark_copied(moved, "SAM");
+
+        let last = FamilyPoolStore::new(Some(&path)).get(moved).expect("there");
+        assert!(last.copied_for.is_empty());
+        assert_eq!(last.refs, ["sam", "alex"]);
+    }
+
+    #[test]
+    fn a_store_from_before_copy_marks_loads_and_a_mark_without_its_ref_is_dropped() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("family-pool.json");
+        std::fs::write(
+            &path,
+            format!(r#"{{"Files":[{{"Path":"{POOL}","Refs":["sam"]}}]}}"#),
+        )
+        .expect("an older Octo's store");
+        let store = FamilyPoolStore::new(Some(&path));
+        assert!(store.load_warning().is_none());
+        assert!(store.get(POOL).expect("read").copied_for.is_empty());
+        store.add_ref(POOL, "alex");
+        assert!(
+            !std::fs::read_to_string(&path)
+                .expect("saved")
+                .contains("CopiedFor"),
+            "nothing is written for a file with no copies"
+        );
+
+        std::fs::write(
+            &path,
+            format!(r#"{{"Files":[{{"Path":"{POOL}","Refs":["sam"],"CopiedFor":["sam","alex"]}}]}}"#),
+        )
+        .expect("a store edited by hand");
+        let store = FamilyPoolStore::new(Some(&path));
+        assert_eq!(store.get(POOL).expect("read").copied_for, ["sam"]);
+    }
 
     #[test]
     fn lookups_by_outside_id_and_isrc() {

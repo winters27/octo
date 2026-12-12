@@ -11,8 +11,8 @@ use super::io::{
     trash_targets,
 };
 use super::pool_trash::{
-    LinkedBack, PoolRemoved, copy_trash_of, let_go_all, link_back, move_back, place_of, plan, put_back_words,
-    running, trash_of,
+    LinkedBack, PoolRemoved, copy_trash_of, let_go_all, link_back, mark_copies_home, move_back, place_of,
+    plan, put_back_words, running, trash_of,
 };
 use super::remove::Moved;
 use super::runs::words;
@@ -364,7 +364,7 @@ async fn a_put_back_leaves_the_own_copy_of_a_member_who_left_in_the_trash() {
     let passes = both_passes(&gate).await;
     assert_eq!(
         move_back(&passes, &world.pool, &removed).expect("moves"),
-        Moved::Done
+        (Moved::Done, Vec::new())
     );
     assert!(Path::new(&pooled).is_file(), "the pool file is home");
     assert!(
@@ -381,6 +381,46 @@ async fn a_put_back_leaves_the_own_copy_of_a_member_who_left_in_the_trash() {
     );
 }
 
+/// A copy Octo made where a link was not shown is still Octo's after the song's removal is put
+/// back, so the member leaving takes it to the trash; a member's own file that took the place
+/// meanwhile is never taken for it.
+#[tokio::test]
+async fn a_put_back_copy_octo_made_is_still_octos_and_a_new_file_in_its_place_is_not() {
+    for taken in [false, true] {
+        let world = World::new(None);
+        let pooled = world.pool_file(SONG, 10);
+        world.pool.link(&pooled, "alex").await.expect("alex has it");
+        let place = world.pool.link(&pooled, "sam").await.expect("sam has it");
+        assert!(world.pool.copy_unshown_link("sam", &place).await);
+        let removed = plan(&world.pool, "run-4", &pooled, copy_on_disk)
+            .expect("reads")
+            .expect("a pool file");
+        let trashed = copy_trash_of(&world.pool.members_root(), "run-4", "sam", SONG);
+        shift(&pooled, &removed.trash);
+        shift(&place, &trashed);
+        let_go_all(&world.pool, &removed).await;
+        if taken {
+            std::fs::create_dir_all(Path::new(&place).parent().expect("a folder")).expect("folders");
+            std::fs::write(&place, b"sam's own").expect("written");
+        }
+
+        let gate = TestGate::new(world.music(), world.members());
+        let passes = both_passes(&gate).await;
+        let (moved, home) = move_back(&passes, &world.pool, &removed).expect("moves");
+        assert_eq!(moved, Moved::Done);
+        link_back(&world.pool, &removed).await;
+        mark_copies_home(&world.pool, &removed, &home);
+        assert_eq!(refs(&world, &pooled), ["alex", "sam"]);
+
+        world.pool.unlink(&pooled, "sam").await.expect("let go");
+        assert_eq!(
+            there(Path::new(&place)),
+            taken,
+            "only Sam's own file stays (taken: {taken})"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_stopped_members_own_copy_comes_back_intact_and_their_library_shows_it_once_it_starts() {
     let world = World::new(None);
@@ -393,7 +433,7 @@ async fn a_stopped_members_own_copy_comes_back_intact_and_their_library_shows_it
     let passes = both_passes(&gate).await;
     assert_eq!(
         move_back(&passes, &world.pool, &removed).expect("moves"),
-        Moved::Done
+        (Moved::Done, vec!["sam".to_string()])
     );
     assert!(!there(Path::new(&sam_trash)), "Sam's copy left the trash");
     let back = link_back(&world.pool, &removed).await;

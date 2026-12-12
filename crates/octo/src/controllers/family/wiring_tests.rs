@@ -767,6 +767,7 @@ async fn turning_family_on_over_pool_records_whose_disk_is_missing_marks_nothing
         album: "Album".into(),
         refs: vec!["alex".into()],
         transcoded_from: None,
+        copied_for: Vec::new(),
     });
     let on = w
         .send(

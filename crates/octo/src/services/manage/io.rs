@@ -1118,18 +1118,21 @@ impl LiveIo {
         // A member's own copy comes home when they are still in the family, whether or not their
         // library is running; a member who left gets none, and their copy stays in the trash.
         let (moving, members) = (removed.clone(), Arc::clone(&family));
-        match self
+        let home = match self
             .pool_step(&task.stop, move |passes| {
                 pool_trash::move_back(passes, &members, &moving)
             })
             .await
         {
-            Ok(Moved::Done) => {}
-            Ok(Moved::Missing) => return FileOutcome::failed(words::NOT_IN_TRASH, error_kind::NOT_IN_TRASH),
-            Ok(Moved::Taken) => return FileOutcome::failed(words::PLACE_TAKEN, error_kind::PLACE_TAKEN),
+            Ok((Moved::Done, home)) => home,
+            Ok((Moved::Missing, _)) => {
+                return FileOutcome::failed(words::NOT_IN_TRASH, error_kind::NOT_IN_TRASH);
+            }
+            Ok((Moved::Taken, _)) => return FileOutcome::failed(words::PLACE_TAKEN, error_kind::PLACE_TAKEN),
             Err(outcome) => return outcome,
-        }
+        };
         let back = pool_trash::link_back(&family, &removed).await;
+        pool_trash::mark_copies_home(&family, &removed, &home);
         // A stopped library reads the file when it starts; the running ones take it back now.
         let (running, stopped) =
             pool_trash::running(&family, &back.linked, |place| self.own.ingest_for_path(place));

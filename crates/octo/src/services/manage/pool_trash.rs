@@ -144,23 +144,38 @@ pub fn move_out(passes: &PassSet, family: &FamilyPool, removed: &PoolRemoved) ->
 /// reads it when it starts. A copy of a member who left stays in the trash, so no file appears in
 /// a folder no library reads; the link step counts that member as gone. A copy whose place holds
 /// something new stays in the trash too; the member's link step leaves that place as it is.
+/// Answers the members whose copy came home, beside what became of the pool file.
 pub fn move_back(
     passes: &PassSet,
     family: &FamilyPool,
     removed: &PoolRemoved,
-) -> Result<Moved, GatedFsError> {
+) -> Result<(Moved, Vec<String>), GatedFsError> {
+    let mut home = Vec::new();
     let moved = settle_move(passes, Path::new(&removed.trash), Path::new(&removed.pool))?;
     if moved != Moved::Done {
-        return Ok(moved);
+        return Ok((moved, home));
     }
     for link in &removed.links {
         if let Some(copy) = &link.copy
             && family.has_member(&link.member)
+            && copy_at(passes, Path::new(copy))?
+            && settle_move(passes, Path::new(copy), &place_of(family, link))? == Moved::Done
         {
-            settle_move(passes, Path::new(copy), &place_of(family, link))?;
+            home.push(link.member.clone());
         }
     }
-    Ok(Moved::Done)
+    Ok((Moved::Done, home))
+}
+
+/// After [`link_back`]: the copies of `home` ([`move_back`]) that the pool's record says Octo made
+/// are Octo's again, so they go to the trash once their member lets go of the song.
+pub fn mark_copies_home(family: &FamilyPool, removed: &PoolRemoved, home: &[String]) {
+    let Some(record) = &removed.record else {
+        return;
+    };
+    for member in home.iter().filter(|member| record.is_copied_for(member)) {
+        family.store().mark_copied(&removed.pool, member);
+    }
 }
 
 /// Deletes a trashed pool file and the members' trashed copies for good. A file already gone

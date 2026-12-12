@@ -343,6 +343,7 @@ async fn upgrade_repoints_every_link() {
         album: "Album".into(),
         refs: Vec::new(),
         transcoded_from: None,
+        copied_for: Vec::new(),
     });
     let alex_old = world.pool.link(&mp3, "alex").await.expect("linked");
     let sam_old = world.pool.link(&mp3, "sam").await.expect("linked");
@@ -3210,6 +3211,267 @@ async fn copy_mode_promote_deletes_member_duplicate_without_creating_trash_row()
         trashed.is_empty(),
         "copy-mode promote must not add a redundant trash row: {trashed:?}"
     );
+}
+
+/// Every song under the members folder's trash that came out of `user`'s own folder.
+fn trashed_from(world: &World, user: &str) -> Vec<String> {
+    walkdir(&format!("{}/.octo-trash", world.members()))
+        .into_iter()
+        .filter(|path| path.ends_with(".mp3") && path.contains(&format!("/{user}/")))
+        .collect()
+}
+
+/// Alex's and Sam's library hold `SONG` with its lyrics and cover, and Alex's link did not show, so
+/// a copy Octo made stands in its place. Links still work. Answers the pool file and that copy.
+async fn unshown_for_alex(world: &World) -> (String, String) {
+    let pooled = world.pool_file(SONG, 12);
+    write_file(&pooled.replace(".mp3", ".lrc"), 3);
+    write_file(&in_pool(world, "Artist/Album/cover.jpg"), 4);
+    let mut record = unrecorded_file(&pooled, 12, Vec::new());
+    record.title = "Midnight City".into();
+    record.artist = "M83".into();
+    record.album = "Hurry Up".into();
+    world.pool.record(record);
+    let copy = world.pool.link(&pooled, "alex").await.expect("linked");
+    world.pool.link(&pooled, "sam").await.expect("linked");
+    assert!(world.pool.copy_unshown_link("Alex", &copy).await);
+    assert!(!is_link(&copy) && Path::new(&copy).is_file());
+    assert_eq!(world.pool.mode(), LinkMode::Symlink);
+    assert_eq!(copies_of(world, &pooled), ["alex"]);
+    (pooled, copy)
+}
+
+fn copies_of(world: &World, pooled: &str) -> Vec<String> {
+    world
+        .pool
+        .store()
+        .get(pooled)
+        .map(|file| file.copied_for)
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn a_leaving_members_copy_of_an_unshown_link_goes_to_the_trash() {
+    for choice in [FilesChoice::Delete, FilesChoice::Keep, FilesChoice::Promote] {
+        for sam_stays in [true, false] {
+            let world = World::new(None);
+            let (pooled, _) = unshown_for_alex(&world).await;
+            if !sam_stays {
+                world.pool.unlink(&pooled, "sam").await.expect("sam let go");
+            }
+            world.pool.release_member("alex", choice).await.expect("released");
+
+            assert!(
+                walkdir(&world.pool.member_root("alex")).is_empty(),
+                "{choice:?}, sam stays {sam_stays}: {:?}",
+                walkdir(&world.pool.member_root("alex"))
+            );
+            let trashed = trashed_from(&world, "alex");
+            assert_eq!(trashed.len(), 1, "{choice:?}: {trashed:?}");
+            assert_eq!(std::fs::read(&trashed[0]).expect("recoverable").len(), 12);
+            let note = std::fs::read_to_string(format!(
+                "{}{}",
+                trashed[0],
+                crate::services::library::library_action_quarantine::LibraryActionQuarantine::MANIFEST_SUFFIX
+            ))
+            .expect("a note");
+            for said in ["Midnight City", "M83", "Hurry Up"] {
+                assert!(note.contains(said), "{said}: {note}");
+            }
+            assert!(copies_of(&world, &pooled).is_empty());
+            assert_eq!(Path::new(&pooled).is_file(), sam_stays, "{choice:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_member_removing_a_song_takes_the_copy_of_its_unshown_link_too() {
+    let world = World::new(None);
+    let (pooled, copy) = unshown_for_alex(&world).await;
+    assert!(
+        world
+            .pool
+            .unlink_if_present(&pooled, "alex")
+            .await
+            .expect("removed")
+    );
+    assert!(!Path::new(&copy).exists());
+    assert!(walkdir(&world.pool.member_root("alex")).is_empty());
+    assert_eq!(trashed_from(&world, "alex").len(), 1);
+    assert_eq!(world.pool.store().get(&pooled).expect("sam has it").refs, ["sam"]);
+
+    let late = World::new(None);
+    let (pooled, _) = unshown_for_alex(&late).await;
+    late.pool.let_go(&pooled, "alex").await;
+    assert!(walkdir(&late.pool.member_root("alex")).is_empty());
+    assert_eq!(trashed_from(&late, "alex").len(), 1);
+}
+
+/// A real file Octo never made stays, whether it was there before the member was given the song
+/// or took the place of their link, and whatever lets go of the song.
+#[tokio::test]
+async fn a_members_own_file_at_a_songs_place_is_never_taken_for_octos() {
+    for before in [true, false] {
+        for way in ["leave", "remove", "promote"] {
+            let world = World::new(None);
+            let pooled = world.pool_file(SONG, 12);
+            let place = world.pool.link_path(&pooled, "alex").expect("a place");
+            if before {
+                write_file(&place, 5);
+                world.pool.link(&pooled, "alex").await.expect("given");
+            } else {
+                world.pool.link(&pooled, "alex").await.expect("linked");
+                std::fs::remove_file(&place).expect("link gone");
+                write_file(&place, 5);
+                world.pool.link(&pooled, "alex").await.expect("given again");
+            }
+            assert!(copies_of(&world, &pooled).is_empty());
+            match way {
+                "leave" => {
+                    world
+                        .pool
+                        .release_member("alex", FilesChoice::Delete)
+                        .await
+                        .expect("released");
+                }
+                "remove" => world.pool.unlink(&pooled, "alex").await.expect("removed"),
+                _ => {
+                    world.pool.promote(&pooled).await.expect("promoted");
+                }
+            }
+            assert_eq!(
+                std::fs::read(&place).expect("their own file stays").len(),
+                5,
+                "{way}, there before {before}"
+            );
+            assert!(trashed_from(&world, "alex").is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn promote_leaves_no_copy_of_an_unshown_link_behind() {
+    let world = World::new(None);
+    let (pooled, _) = unshown_for_alex(&world).await;
+    let shared = world.pool.promote(&pooled).await.expect("promoted");
+    assert_eq!(std::fs::read(&shared).expect("there").len(), 12);
+    for user in ["alex", "sam"] {
+        assert!(walkdir(&world.pool.member_root(user)).is_empty(), "{user}");
+    }
+    assert_eq!(trashed_from(&world, "alex").len(), 1, "recoverable");
+    assert!(trashed_from(&world, "sam").is_empty(), "a link is not trash");
+    assert!(world.pool.store().list().is_empty());
+}
+
+#[tokio::test]
+async fn a_better_file_leaves_no_copy_of_an_unshown_link_behind() {
+    let world = World::new(None);
+    let (pooled, copy) = unshown_for_alex(&world).await;
+    let better = world.pool_file(&SONG.replace(".mp3", ".flac"), 20);
+    let mut moved = world.pool.repoint(&pooled, &better).await;
+    moved.sort_unstable();
+    assert_eq!(moved, ["alex", "sam"]);
+    assert!(!Path::new(&copy).exists());
+    assert_eq!(trashed_from(&world, "alex").len(), 1);
+    assert!(is_link(&world.pool.link_path(&better, "alex").expect("a place")));
+    assert!(copies_of(&world, &better).is_empty());
+}
+
+#[tokio::test]
+async fn a_copy_mark_goes_once_octo_puts_a_link_back() {
+    let world = World::new(None);
+    let (pooled, copy) = unshown_for_alex(&world).await;
+    world.pool.link(&pooled, "alex").await.expect("nothing to do");
+    assert_eq!(
+        copies_of(&world, &pooled),
+        ["alex"],
+        "the copy still stands there"
+    );
+    std::fs::remove_file(&copy).expect("deleted by hand");
+    world.pool.link(&pooled, "alex").await.expect("linked again");
+    assert!(is_link(&copy));
+    assert!(copies_of(&world, &pooled).is_empty());
+}
+
+#[tokio::test]
+async fn relayout_takes_a_copy_mark_along_and_drops_it_where_it_makes_a_link() {
+    for copy_there in [true, false] {
+        let world = World::new(None);
+        let (old, copy) = unshown_for_alex(&world).await;
+        if !copy_there {
+            std::fs::remove_file(&copy).expect("deleted by hand");
+        }
+        let new = in_pool(&world, "Artist/Album (2004)/01 - Song.mp3");
+        assert_eq!(
+            world.pool.relayout(&old, &new).await.expect("moved"),
+            RelayoutOutcome::Moved
+        );
+        let place = world.pool.link_path(&new, "alex").expect("a place");
+        assert_eq!(is_link(&place), !copy_there);
+        assert_eq!(copies_of(&world, &new).is_empty(), !copy_there);
+        world.pool.unlink(&new, "alex").await.expect("removed");
+        assert!(walkdir(&world.pool.member_root("alex")).is_empty());
+        assert_eq!(trashed_from(&world, "alex").len(), usize::from(copy_there));
+    }
+}
+
+/// An edit makes the copy the member's own song, so nothing takes it later.
+#[tokio::test]
+async fn an_edit_makes_the_copy_of_an_unshown_link_the_members_own() {
+    let world = World::new(None);
+    let (pooled, copy) = unshown_for_alex(&world).await;
+    assert!(
+        world
+            .pool
+            .detach_for_edit(&pooled, "alex")
+            .await
+            .expect("detached")
+    );
+    let record = world.pool.store().get(&pooled).expect("sam has it");
+    assert_eq!(record.refs, ["sam"]);
+    assert!(record.copied_for.is_empty());
+    world
+        .pool
+        .release_member("alex", FilesChoice::Delete)
+        .await
+        .expect("released");
+    assert_eq!(std::fs::read(&copy).expect("theirs now").len(), 12);
+    assert!(trashed_from(&world, "alex").is_empty());
+}
+
+/// The links probe can fail at one start and work at the next. The copies made in between are
+/// Octo's all the same.
+#[tokio::test]
+async fn copies_made_while_links_did_not_work_are_octos_once_they_work_again() {
+    let world = World::new(None);
+    *world.pool.mode.write() = LinkMode::Copy;
+    let pooled = world.pool_file(SONG, 12);
+    let copy = world.pool.link(&pooled, "alex").await.expect("copied");
+    assert!(!is_link(&copy) && Path::new(&copy).is_file());
+    assert_eq!(world.pool.probe_links().links, LinkMode::Symlink);
+    world.pool.unlink(&pooled, "alex").await.expect("removed");
+    assert!(!Path::new(&copy).exists());
+    assert_eq!(trashed_from(&world, "alex").len(), 1);
+}
+
+#[tokio::test]
+async fn a_copy_of_an_unshown_link_is_octos_after_a_restart() {
+    let world = World::new(None);
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let file = dir.path().join("family-pool.json");
+    let pool = pool_over(&world, std::sync::Arc::new(FamilyPoolStore::new(Some(&file))));
+    let pooled = world.pool_file(SONG, 12);
+    let copy = pool.link(&pooled, "alex").await.expect("linked");
+    assert!(pool.copy_unshown_link("alex", &copy).await);
+
+    let restarted = pool_over(&world, std::sync::Arc::new(FamilyPoolStore::new(Some(&file))));
+    assert_eq!(restarted.mode(), LinkMode::Symlink);
+    restarted
+        .release_member("alex", FilesChoice::Delete)
+        .await
+        .expect("released");
+    assert!(!Path::new(&copy).exists());
+    assert_eq!(trashed_from(&world, "alex").len(), 1);
 }
 
 #[cfg(unix)]

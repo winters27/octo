@@ -715,9 +715,9 @@ struct DetachPause {
 
 /// How [`remove_member_link_with_pass`] handles a regular (non-symlink) file at a member's path.
 enum CopyMemberFile {
-    /// Leave real files untouched (Symlink mode and dangling-link sweeps).
+    /// Leave real files untouched (a file the member put there, and dangling-link sweeps).
     Keep,
-    /// Move a Copy-mode regular file to trash with metadata from the pool store.
+    /// Move a copy Octo made to trash with metadata from the pool store.
     Quarantine {
         quarantine: Arc<LibraryActionQuarantine>,
         title: String,
@@ -726,6 +726,17 @@ enum CopyMemberFile {
     },
     /// Delete a Copy-mode duplicate whose canonical file was just promoted to the shared library.
     DeletePromoted,
+}
+
+/// What stands at a member's place for a pool song once Octo has seen to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AtPlace {
+    /// A link.
+    Link,
+    /// A real copy Octo just made.
+    Copied,
+    /// The real file that was there already.
+    Already,
 }
 
 /// The family pool. See the module comment.
@@ -1008,11 +1019,13 @@ impl FamilyPool {
         }
     }
 
-    fn copy_quarantine_for(&self, pool_path: &str) -> CopyMemberFile {
-        if self.mode() != LinkMode::Copy {
+    fn copy_quarantine_for(&self, pool_path: &str, name: &str) -> CopyMemberFile {
+        let entry = self.store.get(pool_path);
+        let octos_copy =
+            self.mode() == LinkMode::Copy || entry.as_ref().is_some_and(|e| e.is_copied_for(name));
+        if !octos_copy {
             return CopyMemberFile::Keep;
         }
-        let entry = self.store.get(pool_path);
         let mut title = entry.as_ref().map(|e| e.title.clone()).unwrap_or_default();
         if title.trim().is_empty() {
             title = Path::new(pool_path)
@@ -1028,6 +1041,18 @@ impl FamilyPool {
             title,
             artist,
             album,
+        }
+    }
+
+    /// Records whether `name`'s place for a pool file holds a copy Octo made, for a change that
+    /// holds the records and has recorded `name` as having the file.
+    fn note_place(&self, pool_path: &str, name: &str, at: AtPlace) {
+        match at {
+            AtPlace::Copied => {
+                self.store.mark_copied(pool_path, name);
+            }
+            AtPlace::Link => self.store.unmark_copied(pool_path, name),
+            AtPlace::Already => {}
         }
     }
 
@@ -1982,6 +2007,9 @@ impl FamilyPool {
         }
     }
 
+    /// [`Self::copy_unshown_link`] inside an active outer-loop part. The copy is recorded as Octo's
+    /// right after it takes the link's place, with nothing in between that can fail, so a stop there
+    /// leaves at worst a copy nobody marked, which is kept as the member's own file.
     async fn copy_unshown_link_in_part(
         &self,
         locks: LocksRef<'_>,
@@ -2006,9 +2034,9 @@ impl FamilyPool {
             if !is_symlink_with_pass(&child_passes, &path)? {
                 return Ok(None);
             }
+            let size = gated_fs::stat(&child_passes, &path)?.size;
             wait_before_copy(pause);
             copy_staged_with_pass(&child_passes, &staging, &path, &path)?;
-            let size = gated_fs::stat(&child_passes, &path)?.size;
             Ok(Some(size))
         })
         .await
@@ -2017,6 +2045,10 @@ impl FamilyPool {
         let Some(size) = copied else {
             return Ok(false);
         };
+        {
+            let _records = self.records.lock();
+            self.note_place(&pool_path, &self.member_name(user), AtPlace::Copied);
+        }
         if let Some(library_id) = self.family.member(user).and_then(|m| m.personal_library_id) {
             self.index.note_placed(library_id, link, size);
             self.library.trigger_library_scan_of(library_id).await;
@@ -2242,22 +2274,21 @@ impl FamilyPool {
             let Some(file) = self.store.get(&listed.path) else {
                 continue;
             };
-            let links: Vec<PathBuf> = file
+            let links: Vec<(String, PathBuf)> = file
                 .refs
                 .iter()
-                .filter_map(|user| self.link_path(&file.path, user))
-                .map(PathBuf::from)
+                .filter_map(|user| Some((user.clone(), PathBuf::from(self.link_path(&file.path, user)?))))
                 .collect();
             let (pause, staging, child_passes) = (self.copy_pause(), self.staging(), passes.for_child());
-            let count = on_disk(move || -> Result<usize, GatedFsError> {
-                let mut done = 0;
-                for link in &links {
-                    if !is_symlink_with_pass(&child_passes, link)? {
-                        continue;
+            let (copied, finished) = on_disk(move || {
+                let mut copied = Vec::new();
+                let finished = links.into_iter().try_for_each(|(user, link)| {
+                    if !is_symlink_with_pass(&child_passes, &link)? {
+                        return Ok(());
                     }
                     wait_before_copy(pause);
-                    match copy_staged_with_pass(&child_passes, &staging, link, link) {
-                        Ok(()) => done += 1,
+                    match copy_staged_with_pass(&child_passes, &staging, &link, &link) {
+                        Ok(()) => copied.push(user),
                         Err(err @ (GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))) => {
                             return Err(err);
                         }
@@ -2266,13 +2297,20 @@ impl FamilyPool {
                             warn!("FAMILY could not make a copy of {}: {e}", link.display());
                         }
                     }
-                }
-                Ok(done)
+                    Ok(())
+                });
+                (copied, finished)
             })
             .await
-            .map_err(|err| Exit::Judge(err.into()))?
-            .map_err(Exit::from)?;
-            replaced += count;
+            .map_err(|err| Exit::Judge(err.into()))?;
+            {
+                let _records = self.records.lock();
+                for user in &copied {
+                    self.note_place(&file.path, user, AtPlace::Copied);
+                }
+            }
+            finished.map_err(Exit::from)?;
+            replaced += copied.len();
         }
         Ok(replaced)
     }
@@ -2446,7 +2484,9 @@ impl FamilyPool {
         outcome_of_result(outcome)
     }
 
-    /// [`Self::link`] for a change that holds the file's claim and gate passes already.
+    /// [`Self::link`] for a change that holds the file's claim and gate passes already. A copy made
+    /// before a later step failed is recorded too: the next try finds it there and could not tell it
+    /// from the member's own file.
     async fn link_claimed_in_part(
         &self,
         passes: &PassSet,
@@ -2463,50 +2503,61 @@ impl FamilyPool {
         };
         let link = places.under(&member.username, &relative);
         let mode = self.mode();
-        let size = {
+        let (at, made) = {
             let (name, path, link, child_passes) = (
                 member.username.clone(),
                 pool_path.to_string(),
                 link.clone(),
                 passes.for_child(),
             );
-            match on_disk(move || -> Result<Option<u64>, GatedFsError> {
-                if !gated_fs::is_file(&child_passes, &path)? {
-                    return Ok(None);
-                }
-                make_link_with_pass(&child_passes, &places.staging, mode, &path, &link, &relative)?;
-                for companion in companions_with_pass(&child_passes, &path)? {
-                    let Some(companion_relative) = places.relative(&companion) else {
-                        continue;
-                    };
-                    let companion_link = places.under(&name, &companion_relative);
-                    match make_link_with_pass(
-                        &child_passes,
-                        &places.staging,
-                        mode,
-                        &companion,
-                        &companion_link,
-                        &companion_relative,
-                    ) {
-                        Ok(()) => {}
-                        Err(err @ (GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))) => {
-                            return Err(err);
-                        }
-                        Err(err) if is_lost_disk(&err) => return Err(err),
-                        Err(e) => {
-                            warn!("FAMILY could not give {name} {companion}: {e}");
+            on_disk(move || {
+                let mut at = AtPlace::Already;
+                let made = (|| -> Result<Option<u64>, GatedFsError> {
+                    if !gated_fs::is_file(&child_passes, &path)? {
+                        return Ok(None);
+                    }
+                    at = make_link_with_pass(&child_passes, &places.staging, mode, &path, &link, &relative)?;
+                    for companion in companions_with_pass(&child_passes, &path)? {
+                        let Some(companion_relative) = places.relative(&companion) else {
+                            continue;
+                        };
+                        let companion_link = places.under(&name, &companion_relative);
+                        match make_link_with_pass(
+                            &child_passes,
+                            &places.staging,
+                            mode,
+                            &companion,
+                            &companion_link,
+                            &companion_relative,
+                        ) {
+                            Ok(_) => {}
+                            Err(err @ (GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))) => {
+                                return Err(err);
+                            }
+                            Err(err) if is_lost_disk(&err) => return Err(err),
+                            Err(e) => {
+                                warn!("FAMILY could not give {name} {companion}: {e}");
+                            }
                         }
                     }
-                }
-                let size = gated_fs::stat(&child_passes, &path)?.size;
-                Ok(Some(size))
+                    let size = gated_fs::stat(&child_passes, &path)?.size;
+                    Ok(Some(size))
+                })();
+                (at, made)
             })
             .await
             .map_err(|err| Exit::Judge(err.into()))?
-            .map_err(Exit::from)?
-            {
-                Some(size) => size,
-                None => return Ok(Err(PoolError::NotInPool(pool_path.to_string()))),
+        };
+        let size = match made {
+            Ok(Some(size)) => size,
+            Ok(None) => return Ok(Err(PoolError::NotInPool(pool_path.to_string()))),
+            Err(err) => {
+                if at == AtPlace::Copied {
+                    let _records = self.records.lock();
+                    self.store.add_ref(pool_path, &member.username);
+                    self.note_place(pool_path, &member.username, at);
+                }
+                return Err(Exit::from(err));
             }
         };
         {
@@ -2515,6 +2566,7 @@ impl FamilyPool {
                 self.store.upsert(unrecorded_file(pool_path, size, Vec::new()));
             }
             self.store.add_ref(pool_path, &member.username);
+            self.note_place(pool_path, &member.username, at);
         }
         // Removing a member takes them out of the family, then lets go of every pool file still
         // recorded for them. A member taken out while this link was being made is seen here, and
@@ -2761,13 +2813,13 @@ impl FamilyPool {
         pool_path: &str,
         name: &str,
     ) -> Result<bool, Exit> {
+        let copy_file = self.copy_quarantine_for(pool_path, name);
         let (places, name, path, child_passes) = (
             self.places(),
             name.to_string(),
             pool_path.to_string(),
             passes.for_child(),
         );
-        let copy_file = self.copy_quarantine_for(pool_path);
         on_disk(move || -> Result<bool, GatedFsError> {
             let companions = companions_with_pass(&child_passes, &path)?;
             remove_member_link_if_present_with_pass(
@@ -3584,7 +3636,18 @@ impl FamilyPool {
         let stars = self.stars_before(pool_path, &seers).await;
 
         let stays_pooled = !keepers.is_empty();
-        let seer_names: Vec<String> = seers.iter().map(|user| self.member_name(user)).collect();
+        let seer_places: Vec<(String, CopyMemberFile)> = seers
+            .iter()
+            .map(|user| {
+                let name = self.member_name(user);
+                let copy_file = if self.mode() == LinkMode::Copy {
+                    CopyMemberFile::DeletePromoted
+                } else {
+                    self.copy_quarantine_for(pool_path, &name)
+                };
+                (name, copy_file)
+            })
+            .collect();
         let (path, pause) = (pool_path.to_string(), self.copy_pause());
         let layout = Layout::from_settings(&self.settings.current().subsonic);
         let naming = self.naming(locks, passes).await?;
@@ -3604,11 +3667,6 @@ impl FamilyPool {
         };
         let moved = {
             let (target, child_passes) = (target.clone(), passes.for_child());
-            let copy_file = if self.mode() == LinkMode::Copy {
-                CopyMemberFile::DeletePromoted
-            } else {
-                CopyMemberFile::Keep
-            };
             on_disk(move || -> Result<(), GatedFsError> {
                 let companions = companions_with_pass(&child_passes, &path)?;
                 wait_before_copy(pause);
@@ -3636,14 +3694,14 @@ impl FamilyPool {
                     Path::new(&target),
                     stays_pooled,
                 );
-                for name in &seer_names {
+                for (name, copy_file) in &seer_places {
                     if let Err(e) = remove_member_link_with_pass(
                         &child_passes,
                         &places,
                         name,
                         &path,
                         &companions,
-                        &copy_file,
+                        copy_file,
                     ) {
                         warn!("FAMILY could not remove {name}'s link to {path} after move: {e}");
                     }
@@ -4163,6 +4221,7 @@ impl FamilyPool {
             artist: song.map(|s| s.artist.clone()).unwrap_or_default(),
             album: song.map(|s| s.album.clone()).unwrap_or_default(),
             refs: Vec::new(),
+            copied_for: Vec::new(),
         });
     }
 
@@ -4358,15 +4417,22 @@ impl FamilyPool {
         }
         let mode = self.mode();
         let child_passes = passes.for_child();
-        on_disk(move || -> Result<(), GatedFsError> {
-            for name in &holders {
-                move_.relink_with_pass(&child_passes, mode, name, &sidecars)?;
-            }
-            Ok(())
+        let (placed, relinked) = on_disk(move || {
+            let mut placed = Vec::new();
+            let relinked = holders.iter().try_for_each(|name| {
+                move_.relink_with_pass(&child_passes, mode, name, &sidecars, &mut placed)
+            });
+            (placed, relinked)
         })
         .await
-        .map_err(|err| Exit::Judge(err.into()))?
-        .map_err(Exit::from)?;
+        .map_err(|err| Exit::Judge(err.into()))?;
+        {
+            let _records = self.records.lock();
+            for (name, at) in &placed {
+                self.note_place(new, name, *at);
+            }
+        }
+        relinked.map_err(Exit::from)?;
         info!("FAMILY {old} moved to {new} for the file layout");
         Ok(Ok(RelayoutOutcome::Moved))
     }
@@ -4567,8 +4633,8 @@ impl FamilyPool {
             return Ok(Err(PoolError::NotInPool(pool_path.to_string())));
         };
         let target = format!("{}/{KEPT_FOLDER}/{name}/{relative}", places.members);
+        let copy_file = self.copy_quarantine_for(pool_path, name);
         let (path, name, child_passes) = (pool_path.to_string(), name.to_string(), passes.for_child());
-        let copy_file = self.copy_quarantine_for(pool_path);
         on_disk(move || -> Result<(), GatedFsError> {
             let target = if gated_fs::exists(&child_passes, &target)? {
                 PathHelper::resolve_unique_path(&target)
@@ -5098,6 +5164,7 @@ impl FamilyPool {
             artist: song.artist.clone(),
             album: song.album.clone(),
             refs: Vec::new(),
+            copied_for: Vec::new(),
         };
         let bettered = older.filter(|older| better(&placed, older));
         self.record(placed);
@@ -5440,6 +5507,7 @@ fn unrecorded_file(pool_path: &str, size: u64, refs: Vec<String>) -> PoolFile {
         album: String::new(),
         refs,
         transcoded_from: None,
+        copied_for: Vec::new(),
     }
 }
 
@@ -5690,7 +5758,7 @@ fn trash_unless_linked_with_pass(
 
 /// Makes `link` stand for `pool_path`: a relative link in link mode, or a copy (in copy mode,
 /// and when the disk refuses the link). Nothing changes when something is there already. A
-/// folder another change tidied away in the meantime is made again.
+/// folder another change tidied away in the meantime is made again. Answers what stands there now.
 fn make_link_with_pass(
     passes: &PassSet,
     staging: &Path,
@@ -5698,11 +5766,14 @@ fn make_link_with_pass(
     pool_path: &str,
     link: &str,
     relative: &str,
-) -> Result<(), GatedFsError> {
+) -> Result<AtPlace, GatedFsError> {
     let link_path = Path::new(link);
+    let copied =
+        || copy_staged_with_pass(passes, staging, Path::new(pool_path), link_path).map(|()| AtPlace::Copied);
     for _ in 0..3 {
         match gated_fs::lstat(passes, link_path) {
-            Ok(_) => return Ok(()),
+            Ok(st) if st.is_symlink() => return Ok(AtPlace::Link),
+            Ok(_) => return Ok(AtPlace::Already),
             Err(err) if err.is_not_found() => {}
             Err(err) => return Err(err),
         }
@@ -5711,20 +5782,20 @@ fn make_link_with_pass(
         }
         let made = match mode {
             LinkMode::Symlink => match gated_fs::symlink(passes, relative_target(relative), link_path) {
-                Ok(_) => Ok(()),
+                Ok(_) => Ok(AtPlace::Link),
                 Err(err @ (GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))) => Err(err),
                 Err(err) if is_lost_disk(&err) => Err(err),
                 Err(err) if err.is_already_exists() || err.is_not_found() => Err(err),
                 Err(e) => {
                     warn!("FAMILY could not link {link}: {e}; copying it instead");
-                    copy_staged_with_pass(passes, staging, Path::new(pool_path), link_path)
+                    copied()
                 }
             },
-            LinkMode::Copy => copy_staged_with_pass(passes, staging, Path::new(pool_path), link_path),
+            LinkMode::Copy => copied(),
         };
         match made {
-            Ok(()) => return Ok(()),
-            Err(err) if err.is_already_exists() => return Ok(()),
+            Ok(at) => return Ok(at),
+            Err(err) if err.is_already_exists() => return Ok(AtPlace::Already),
             Err(err) if err.is_not_found() && gated_fs::exists(passes, pool_path)? => continue,
             Err(err) => return Err(err),
         }
@@ -5741,12 +5812,13 @@ fn make_link_with_pass(
 /// link and folders once nothing else is in them.
 ///
 /// Only symlinks are unlinked directly. If a real file stands at the member path:
-/// - [`CopyMemberFile::Quarantine`] (explicit member removal or keep-aside in [`LinkMode::Copy`]):
-///   the regular file and its sidecars move to trash with title/artist/album from the pool store;
+/// - [`CopyMemberFile::Quarantine`] (every file in [`LinkMode::Copy`], and a copy recorded as Octo's
+///   in [`LinkMode::Symlink`]): the regular file and its sidecars move to trash with
+///   title/artist/album from the pool store;
 /// - [`CopyMemberFile::DeletePromoted`] (promotion in [`LinkMode::Copy`]): the duplicate member
 ///   copy is deleted outright because the canonical song is already in the shared library;
-/// - [`CopyMemberFile::Keep`] ([`LinkMode::Symlink`] and dangling-link sweeps): the real file is
-///   left untouched so a stop mid-detach can never lose the member's song.
+/// - [`CopyMemberFile::Keep`] (any other real file in [`LinkMode::Symlink`], and dangling-link
+///   sweeps): the real file is left untouched so a stop mid-detach can never lose the member's song.
 fn remove_member_link_with_pass(
     passes: &PassSet,
     places: &Places,
@@ -6197,18 +6269,20 @@ fn move_link_with_pass(
     (old_link, new_link): (&str, &str),
     target: &str,
     relative: &str,
-) -> Result<(), GatedFsError> {
+) -> Result<AtPlace, GatedFsError> {
     match gated_fs::lstat(passes, old_link) {
         Ok(meta) if meta.is_symlink() => {
             if eq_ignore_case(old_link, new_link) {
                 gated_fs::remove_file(passes, old_link)?;
                 make_link_with_pass(passes, staging, LinkMode::Symlink, target, new_link, relative)
             } else {
-                make_link_with_pass(passes, staging, LinkMode::Symlink, target, new_link, relative)?;
-                gated_fs::remove_file(passes, old_link)
+                let at = make_link_with_pass(passes, staging, LinkMode::Symlink, target, new_link, relative)?;
+                gated_fs::remove_file(passes, old_link)?;
+                Ok(at)
             }
         }
-        Ok(_) => move_file_with_pass(passes, staging, Path::new(old_link), Path::new(new_link)),
+        Ok(_) => move_file_with_pass(passes, staging, Path::new(old_link), Path::new(new_link))
+            .map(|()| AtPlace::Already),
         Err(err) if err.is_not_found() => {
             make_link_with_pass(passes, staging, mode, target, new_link, relative)
         }
@@ -6389,22 +6463,25 @@ impl PoolMove {
 
     /// Makes `name`'s link at the new place, pointing at the moved file, with links to its moved
     /// lyrics files (`sidecars`, inside the pool) and its new folder's covers, then tidies away
-    /// the folder the old link leaves once nothing else is in it.
+    /// the folder the old link leaves once nothing else is in it. What stands at the song's new
+    /// place goes on `placed` as soon as it does.
     fn relink_with_pass(
         &self,
         passes: &PassSet,
         mode: LinkMode,
         name: &str,
         sidecars: &[(String, String)],
+        placed: &mut Vec<(String, AtPlace)>,
     ) -> Result<(), GatedFsError> {
         let mut moves = vec![(self.old_relative.clone(), self.new_relative.clone())];
         moves.extend(sidecars.iter().cloned());
-        for (from, to) in &moves {
+        for (index, (from, to)) in moves.iter().enumerate() {
             let (old_link, new_link) = (self.places.under(name, from), self.places.under(name, to));
             let target = format!("{}/{to}", self.places.pool);
             let links = (old_link.as_str(), new_link.as_str());
             match move_link_with_pass(passes, &self.places.staging, mode, links, &target, to) {
-                Ok(()) => {}
+                Ok(at) if index == 0 => placed.push((name.to_string(), at)),
+                Ok(_) => {}
                 Err(err @ (GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))) => return Err(err),
                 Err(err) if is_lost_disk(&err) => return Err(err),
                 Err(e) => warn!("FAMILY could not move {name}'s {old_link} to {new_link}: {e}"),
@@ -6417,7 +6494,7 @@ impl PoolMove {
                 };
                 let link = self.places.under(name, &relative);
                 match make_link_with_pass(passes, &self.places.staging, mode, &cover, &link, &relative) {
-                    Ok(()) => {}
+                    Ok(_) => {}
                     Err(err @ (GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))) => return Err(err),
                     Err(err) if is_lost_disk(&err) => return Err(err),
                     Err(e) => warn!("FAMILY could not give {name} {cover}: {e}"),

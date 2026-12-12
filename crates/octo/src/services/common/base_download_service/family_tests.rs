@@ -310,6 +310,7 @@ async fn a_song_the_family_has_is_never_downloaded_again() {
         album: "Album".into(),
         refs: vec!["sam".into()],
         transcoded_from: None,
+        copied_for: Vec::new(),
     });
     family.lands("mp3", false);
     let path = family.get("2", for_members(&["alex"])).await.expect("found");
@@ -781,6 +782,7 @@ async fn a_gated_heart_judges_another_members_pool_file_before_taking_it() {
             album: "Album".into(),
             refs: vec!["sam".into()],
             transcoded_from: None,
+            copied_for: Vec::new(),
         });
         family.lands("mp3", false);
         *family.backend.landed_verdict.lock() = Some(passes);

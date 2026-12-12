@@ -666,6 +666,7 @@ async fn a_members_late_judged_landed_file_is_linked_into_their_own_library() {
             album: "Album".into(),
             refs: vec!["alex".into()],
             transcoded_from: None,
+            copied_for: Vec::new(),
         });
     let queue = chain.queue.clone();
     let landed = pooled.clone();

@@ -1556,7 +1556,7 @@ async fn every_request_ended(setup: &Setup) -> bool {
 
 #[tokio::test]
 async fn a_download_that_lands_while_its_member_is_being_removed_is_let_go_of() {
-    let world = World::new(None);
+    let world = World::waiting(Duration::from_secs(600));
     let navidrome = navidrome_knowing(&world, &[]).await;
     world.point_at(&navidrome.uri());
     let setup = setup(world);
@@ -1569,21 +1569,66 @@ async fn a_download_that_lands_while_its_member_is_being_removed_is_let_go_of() 
     assert_eq!(made.state, RequestState::Approved);
     // The download lands while Navidrome is asked to delete their library and account.
     remove_as_the_family_page_does(&setup, "alex", Duration::from_millis(400)).await;
+    assert!(every_request_ended(&setup).await, "the request still runs");
     let world = &setup.world;
-    assert!(
-        eventually_long(|| left_of(world, "alex").is_empty()).await,
-        "{:#?}",
-        left_of(world, "alex")
-    );
-    tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(left_of(world, "alex").is_empty(), "{:#?}", left_of(world, "alex"));
     assert_eq!(state_of(&setup, &made.id), RequestState::Cancelled);
 }
 
+/// Navidrome never showed the link, so Octo put a real copy in its place before the member left:
+/// the copy goes to the trash with everything else of theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_members_copy_of_a_link_never_shown_goes_to_the_trash() {
+    let world = World::waiting(Duration::from_millis(1));
+    let navidrome = navidrome_knowing(&world, &[]).await;
+    world.point_at(&navidrome.uri());
+    let setup = setup(world);
+    setup
+        .service
+        .create("alex", "ext-test-song-62", RequestQuality::Best, None)
+        .await
+        .expect("made");
+    assert!(every_request_ended(&setup).await, "the request still runs");
+    let world = &setup.world;
+    let is_copy = |path: &String| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file());
+    let copies: Vec<String> = walk(&format!("{}/alex", world.members()))
+        .into_iter()
+        .filter(is_copy)
+        .collect();
+    assert_eq!(
+        copies.len(),
+        1,
+        "a real copy stands where the link was: {copies:?}"
+    );
+
+    remove_as_the_family_page_does(&setup, "alex", Duration::ZERO).await;
+    assert!(left_of(world, "alex").is_empty(), "{:#?}", left_of(world, "alex"));
+    let name = copies[0].rsplit('/').next().expect("a name");
+    assert!(
+        walk(&format!("{}/.octo-trash", world.members()))
+            .iter()
+            .any(|path| path.contains("/alex/") && path.ends_with(name)),
+        "the copy can be put back"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_removed_members_late_downloads_are_let_go_of_whenever_they_land() {
+    late_downloads_are_let_go_of(Duration::from_secs(600)).await;
+}
+
+/// The same with every link given up on at once, so copies take the links' places while the member
+/// is being removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_members_late_downloads_are_let_go_of_while_copies_take_their_links_places() {
+    late_downloads_are_let_go_of(Duration::from_millis(1)).await;
+}
+
+/// Asks for three songs, removes their member at sixteen different moments of the downloads, and
+/// checks that nothing of theirs is left. `max_wait` is how long a link may stay unshown.
+async fn late_downloads_are_let_go_of(max_wait: Duration) {
     for round in 0..16u64 {
-        let world = World::waiting(Duration::from_secs(600));
+        let world = World::waiting(max_wait);
         let navidrome = navidrome_knowing(&world, &[]).await;
         world.point_at(&navidrome.uri());
         let setup = setup(world);
