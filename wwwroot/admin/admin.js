@@ -5703,6 +5703,15 @@ ready.then(loadTagCheck);
 setInterval(() => { if (document.visibilityState === 'visible' && !gatePromise) loadTagCheck(); }, 30000);
 
 let musicGraphUpdatePending = false;
+let musicGraphLastStatus = null;
+
+function musicGraphChanged(before, after) {
+  if (!before || !before.mounted) return true;
+  return before.sha256Prefix !== after.sha256Prefix
+    || before.source !== after.source
+    || before.lastUpdatedUtc !== after.lastUpdatedUtc
+    || Number(before.overlayEntries || 0) !== Number(after.overlayEntries || 0);
+}
 
 function musicGraphCount(n, one, many = `${one}s`) {
   const num = Number(n || 0);
@@ -5755,10 +5764,12 @@ function musicGraphStatusText(status) {
       const next = musicGraphFormatTime(status.nextScheduledUtc);
       if (next) parts.push(`Next automatic check: ${next}.`);
     }
-    if (status.note) parts.push(`Note: ${String(status.note).trim()}`);
+  } else if (status.note) {
+    parts.push('No catalog loaded yet.');
   } else {
     parts.push('No catalog loaded yet. If this copy of Octo was built without its music catalog, download the file named in music-graph.pin once into your server config folder, then click Update now.');
   }
+  if (status.note) parts.push(`Note: ${String(status.note).trim()}`);
   const err = musicGraphErrorLine(status.lastError);
   if (err) parts.push(err);
   return parts.join(' ');
@@ -5824,6 +5835,7 @@ function syncMusicGraphQuietHours() {
 }
 
 function applyMusicGraphStatus(status) {
+  if (status && typeof status === 'object' && !status.updating) musicGraphLastStatus = status;
   const statusEl = document.getElementById('music-graph-status');
   if (statusEl) statusEl.textContent = musicGraphStatusText(status);
   const pill = document.getElementById('music-graph-pill');
@@ -5875,6 +5887,7 @@ async function triggerMusicGraphUpdate(button) {
   button.classList?.add?.('is-busy');
   const label = button.querySelector?.('span');
   if (label) label.textContent = 'Updating...';
+  const before = musicGraphLastStatus;
   try {
     const response = await api('/api/admin/music-graph/update', { method: 'POST' });
     if (!response.ok) throw await failure(response, 'Could not update the catalog right now.');
@@ -5886,6 +5899,10 @@ async function triggerMusicGraphUpdate(button) {
     else if (body.mounted && body.source === 'builtIn' && !body.sourceUrlConfigured) {
       note(button, 'Using the built-in catalog. Newer ones come with Octo updates.', 'info');
     }
+    else if (body.mounted && body.source === 'named' && !body.sourceUrlConfigured) {
+      note(button, 'Using the catalog file OCTO_MUSIC_GRAPH_FILE names.', 'info');
+    }
+    else if (body.mounted && !musicGraphChanged(before, body)) note(button, 'Already up to date.', 'info');
     else if (body.mounted) note(button, 'Catalog updated.');
     else note(button, 'No catalog file found yet.', 'info');
   } catch (error) {

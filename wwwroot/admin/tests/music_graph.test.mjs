@@ -568,6 +568,7 @@ test('a server note reads as a note under a green pill, apart from real update i
 
   for (const [body, words] of [
     [{ ...builtIn, sourceUrlConfigured: false }, 'Using the built-in catalog. Newer ones come with Octo updates.'],
+    [{ ...SAMPLE_MOUNTED, source: 'named', sourceUrlConfigured: false }, 'Using the catalog file OCTO_MUSIC_GRAPH_FILE names.'],
     [noted, olderNote],
   ]) {
     const { context: clicked, updateBtn, notes } = createHarness({
@@ -578,5 +579,46 @@ test('a server note reads as a note under a green pill, apart from real update i
     assert.equal(notes[0].message, words);
     assert.equal(notes[0].kind, 'info');
     for (const re of BANNED_JARGON) assert.doesNotMatch(words, re);
+  }
+});
+
+test('an unmounted status with a note shows the note in place of the generic advice', () => {
+  const namedUnusable =
+    'The catalog file OCTO_MUSIC_GRAPH_FILE names is missing or damaged, so it is not used. Fix the path or clear the variable to use the built-in one.';
+  const { context } = createHarness();
+  const text = context.musicGraphStatusText({ mounted: false, updating: false, lastError: null, note: namedUnusable });
+  assert.equal(text, `No catalog loaded yet. Note: ${namedUnusable}`);
+  assert.doesNotMatch(text, /music-graph\.pin/);
+  assert.equal(
+    context.musicGraphStatusText({ mounted: false, updating: false, lastError: 'No catalog file found.', note: namedUnusable }),
+    `No catalog loaded yet. Note: ${namedUnusable} Last update issue: No catalog file found.`,
+  );
+  assert.deepEqual(
+    { ...context.musicGraphPillState({ mounted: false, note: namedUnusable }) },
+    { label: 'Not loaded', tone: 'off' },
+  );
+  for (const re of BANNED_JARGON) assert.doesNotMatch(text, re);
+});
+
+test('Update now says Already up to date when the catalog did not change', async () => {
+  const downloaded = { ...SAMPLE_MOUNTED, source: 'configFolder', sourceUrlConfigured: true };
+  const newer = { ...downloaded, sha256Prefix: 'c0ffee0000000000', lastUpdatedUtc: '2026-12-12T04:00:00Z' };
+  for (const [after, words, kind] of [
+    [downloaded, 'Already up to date.', 'info'],
+    [newer, 'Catalog updated.', 'ok'],
+  ]) {
+    const { context, updateBtn, notes } = createHarness({
+      apiImpl: async (url, opts) => {
+        if (url === '/api/admin/music-graph/update' && opts.method === 'POST') {
+          return { ok: true, status: 200, json: async () => after };
+        }
+        return { ok: true, status: 200, json: async () => downloaded };
+      },
+    });
+    await context.loadMusicGraph();
+    await context.triggerMusicGraphUpdate(updateBtn);
+    assert.equal(notes.length, 1);
+    assert.equal(notes[0].message, words);
+    assert.equal(notes[0].kind, kind);
   }
 });
