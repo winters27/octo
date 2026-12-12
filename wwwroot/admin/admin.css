@@ -5762,6 +5762,7 @@ textarea.set-input.layout-template {
 }
 .music-graph-status-row .set-info {
   flex: 1 1 auto;
+  min-width: 34ch;
 }
 .music-graph-status-head {
   display: flex;
@@ -5894,9 +5895,21 @@ textarea.set-input.layout-template {
   mask-image: var(--glyph-warning);
 }
 .music-graph-actions {
-  flex-wrap: wrap;
-  justify-content: flex-end;
+  flex-direction: column;
+  align-items: flex-end;
+  flex-shrink: 1;
+  gap: var(--s-s);
   margin-top: calc((var(--t-body) * 1.35 - 34px) / 2);
+}
+.music-graph-actions > .inline-note {
+  align-items: flex-start;
+  max-width: 32ch;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.music-graph-actions > .inline-note .icon {
+  flex-shrink: 0;
+  margin-top: 1px;
 }
 .music-graph-actions .btn.is-busy .icon {
   animation: spin 0.9s linear infinite;
@@ -5949,9 +5962,15 @@ textarea.set-input.layout-template {
     align-items: stretch;
     gap: var(--s-l);
   }
+  .music-graph-status-row .set-info {
+    min-width: 0;
+  }
   .music-graph-actions {
-    justify-content: flex-start;
+    align-items: flex-start;
     margin-top: 0;
+  }
+  .music-graph-actions > .inline-note {
+    text-align: left;
   }
   .music-graph-quiet-pair {
     grid-template-columns: 1fr;
@@ -5963,9 +5982,15 @@ textarea.set-input.layout-template {
     align-items: stretch;
     gap: var(--s-l);
   }
+  .music-graph-status-row .set-info {
+    min-width: 0;
+  }
   .music-graph-actions {
-    justify-content: flex-start;
+    align-items: flex-start;
     margin-top: 0;
+  }
+  .music-graph-actions > .inline-note {
+    text-align: left;
   }
   .music-graph-quiet-pair {
     grid-template-columns: 1fr;

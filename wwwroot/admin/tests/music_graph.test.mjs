@@ -416,7 +416,7 @@ test('loadMusicGraph and Update now button call backend routes, lock during run,
 });
 
 test('Update now surfaces backend errors cleanly and re-enables the button', async () => {
-  const { context, updateBtn, notes } = createHarness({
+  const { context, updateBtn, notes, issueEl } = createHarness({
     apiImpl: async (url, opts) => {
       if (url === '/api/admin/music-graph/update' && opts.method === 'POST') {
         return { ok: false, status: 502, json: async () => ({ error: 'Update address did not reply.' }) };
@@ -428,9 +428,22 @@ test('Update now surfaces backend errors cleanly and re-enables the button', asy
   await context.triggerMusicGraphUpdate(updateBtn);
   assert.equal(updateBtn.disabled, false);
   assert.equal(updateBtn._span.textContent, 'Update now');
-  assert.equal(notes.length, 1);
-  assert.equal(notes[0].message, 'Update address did not reply.');
-  assert.equal(notes[0].kind, 'error');
+  assert.equal(notes.length, 0, 'the card issue line already says it');
+  assert.equal(issueEl.hidden, false);
+  assert.equal(issueEl.textContent, 'Last update issue: Update address did not reply.');
+
+  const { context: offline, updateBtn: offlineBtn, notes: offlineNotes } = createHarness({
+    apiImpl: async (url, opts) => {
+      if (url === '/api/admin/music-graph/update' && opts.method === 'POST') {
+        return { ok: false, status: 502, json: async () => ({ error: 'Update address did not reply.' }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ mounted: false, updating: false, lastError: null }) };
+    },
+  });
+  await offline.triggerMusicGraphUpdate(offlineBtn);
+  assert.equal(offlineNotes.length, 1, 'an error the card does not show still shows beside the button');
+  assert.equal(offlineNotes[0].message, 'Update address did not reply.');
+  assert.equal(offlineNotes[0].kind, 'error');
 });
 
 test('index.html has exact OpenMusicGraph controls, quiet hours 0..23, weight row, icon symbol, and clean copy', () => {
@@ -591,7 +604,6 @@ test('a server note reads as a note under a green pill, apart from real update i
   for (const [body, words] of [
     [{ ...builtIn, sourceUrlConfigured: false }, 'Using the built-in catalog. Newer ones come with Octo updates.'],
     [{ ...SAMPLE_MOUNTED, source: 'named', sourceUrlConfigured: false }, 'Using the catalog file set in OCTO_MUSIC_GRAPH_FILE.'],
-    [noted, olderNote],
   ]) {
     const { context: clicked, updateBtn, notes } = createHarness({
       apiImpl: async () => ({ ok: true, status: 200, json: async () => body }),
@@ -601,6 +613,84 @@ test('a server note reads as a note under a green pill, apart from real update i
     assert.equal(notes[0].message, words);
     assert.equal(notes[0].kind, 'info');
     for (const re of BANNED_JARGON) assert.doesNotMatch(words, re);
+  }
+});
+
+test('Update now puts nothing beside the button that the card line already says (2c and 9)', async () => {
+  const builtIn = { ...SAMPLE_MOUNTED, source: 'builtIn', builtUnixS: 1797052908, sourceUrlConfigured: true };
+  const notNewer = {
+    ...builtIn,
+    note: 'The catalog at your update address is not newer than the built-in one, so the built-in one stays in use.',
+  };
+  const failed = { ...builtIn, lastError: 'Could not download the catalog update. Check the address and try again.' };
+  for (const [label, after] of [['2c', notNewer], ['9', failed]]) {
+    const { context, updateBtn, notes, noteEl, issueEl } = createHarness({
+      apiImpl: async () => ({ ok: true, status: 200, json: async () => after }),
+    });
+    await context.triggerMusicGraphUpdate(updateBtn);
+    assert.deepEqual(notes, [], `${label}: no message beside the button`);
+    assert.equal(noteEl.hidden && issueEl.hidden, false, `${label}: the card line says it`);
+  }
+
+  const { context } = createHarness();
+  assert.equal(context.musicGraphCardSays(notNewer, notNewer.note), true);
+  assert.equal(context.musicGraphCardSays(failed, 'Could not download the catalog update. Check the address and try again'), true);
+  assert.equal(context.musicGraphCardSays(builtIn, 'Already up to date.'), false);
+  assert.equal(context.musicGraphCardSays(null, 'Anything.'), false);
+});
+
+test('the success messages fade, like every good answer beside a button', async () => {
+  const downloaded = { ...SAMPLE_MOUNTED, source: 'configFolder', sourceUrlConfigured: true };
+  const newer = { ...downloaded, sha256Prefix: 'c0ffee0000000000' };
+  const { context } = createHarness();
+  assert.deepEqual([...context.musicGraphUpdateAnswer(downloaded, downloaded)], ['Already up to date.', 'ok']);
+  assert.deepEqual([...context.musicGraphUpdateAnswer(downloaded, newer)], ['Catalog updated.', 'ok']);
+
+  const timers = [];
+  const holderEl = makeElement({ tagName: 'SPAN' });
+  const anchor = makeElement({
+    after(node) {
+      this.nextElementSibling = node;
+    },
+  });
+  const noteContext = {
+    WeakMap,
+    srAlert: null,
+    icon: () => '',
+    esc: (s) => String(s),
+    setTimeout: (fn, ms) => {
+      timers.push({ fn, ms });
+      return timers.length;
+    },
+    clearTimeout: () => {},
+    document: { createElement: () => holderEl },
+  };
+  vm.createContext(noteContext);
+  vm.runInContext(slice(adminJs, 'const noteTimers = new WeakMap();', '\n}\n') + '\n}\n', noteContext);
+  for (const [message, kind] of [['Already up to date.', 'ok'], ['Catalog updated.', 'ok']]) {
+    timers.length = 0;
+    noteContext.note(anchor, message, kind);
+    assert.equal(holderEl.hidden, false);
+    assert.equal(timers.length, 1, `${message} gets a fade timer`);
+    timers[0].fn();
+    assert.equal(holderEl.hidden, true, `${message} fades`);
+  }
+  timers.length = 0;
+  noteContext.note(anchor, 'Using the built-in catalog. Newer ones come with Octo updates.', 'info');
+  assert.equal(timers.length, 0);
+});
+
+test('a message beside Update now wraps under it and never squeezes the status column', () => {
+  const block = adminCss.slice(adminCss.indexOf('.music-graph-status-row'), adminCss.indexOf('/* Get the apps:'));
+  assert.match(block, /\.music-graph-status-row \.set-info \{[^}]*flex: 1 1 auto;[^}]*min-width: 34ch;/);
+  assert.match(block, /\.music-graph-actions \{[^}]*flex-direction: column;[^}]*align-items: flex-end;[^}]*flex-shrink: 1;/);
+  assert.match(block, /\.music-graph-actions > \.inline-note \{[^}]*max-width: 32ch;/);
+  const narrow = [...block.matchAll(/@(?:container|media) \(max-width: (?:480|760)px\) \{([\s\S]*?)\n\}/g)].map((m) => m[1]);
+  assert.equal(narrow.length, 2);
+  for (const rules of narrow) {
+    assert.match(rules, /\.music-graph-status-row \.set-info \{\s*min-width: 0;/);
+    assert.match(rules, /\.music-graph-actions \{[^}]*align-items: flex-start;/);
+    assert.match(rules, /\.music-graph-actions > \.inline-note \{\s*text-align: left;/);
   }
 });
 
@@ -705,7 +795,7 @@ test('Update now says Already up to date when the catalog did not change', async
   const downloaded = { ...SAMPLE_MOUNTED, source: 'configFolder', sourceUrlConfigured: true };
   const newer = { ...downloaded, sha256Prefix: 'c0ffee0000000000', lastUpdatedUtc: '2026-12-12T04:00:00Z' };
   for (const [after, words, kind] of [
-    [downloaded, 'Already up to date.', 'info'],
+    [downloaded, 'Already up to date.', 'ok'],
     [newer, 'Catalog updated.', 'ok'],
   ]) {
     const { context, updateBtn, notes } = createHarness({
