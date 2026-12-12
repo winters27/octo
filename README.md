@@ -1416,7 +1416,7 @@ The next source in your heart order is tried. If every one fails and notificatio
 Yes. Enable YouTube for lossy downloads (Opus by default, see `YOUTUBE_DOWNLOAD_FORMAT`), Lidarr for album-level heart acquisition, or disable every song-heart source to keep discovery without automatic acquisition.
 
 **Can it run without Last.fm?**
-Yes. Radio, stations and mixes draw on the built-in Octo Music Graph, YouTube Music and ListenBrainz without any key; Last.fm adds its own suggestions and scrobbling. The Last.fm pane says when its key is missing or refused.
+Yes. Song and artist radio and stations draw on the built-in Octo Music Graph, YouTube Music and ListenBrainz without any key; Last.fm adds its own suggestions and scrobbling. The Last.fm pane says when its key is missing or refused.
 
 ### Development
 
