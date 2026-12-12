@@ -220,6 +220,21 @@ fn a_damaged_database_offers_a_rebuild_behind_a_confirm() {
     let confirm = rebuild.confirm.as_ref().expect("a confirm");
     assert_eq!(confirm.ok, "Rebuild");
     assert!(confirm.body.contains("keeping it"));
+    assert!(confirm.body.ends_with("Your music files are not touched."));
+    assert!(!confirm.body.contains("Navidrome"), "{}", confirm.body);
+
+    let navidrome = view_with(
+        Mode::Navidrome,
+        Some(&StoreLife::Corrupt {
+            detail: "page 3".to_owned(),
+        }),
+        &library(Mounted::Unknown),
+        &running(),
+        None,
+        &[],
+    );
+    let body = &navidrome.actions[0].confirm.as_ref().expect("a confirm").body;
+    assert!(body.ends_with("Navidrome's songs and your files are not touched."));
 }
 
 #[test]
@@ -256,7 +271,20 @@ fn before_the_root_runs_the_card_says_what_it_waits_for() {
     };
     let card = view_of(Some(&StoreLife::Open), &state, &checking);
     assert_eq!(card.headline, "Checking the music folder");
+    assert_eq!(card.detail.as_deref(), Some("Octo is opening your music folder."));
     assert!(card.busy);
+    let navidrome = view_with(
+        Mode::Navidrome,
+        Some(&StoreLife::Open),
+        &state,
+        &checking,
+        None,
+        &[],
+    );
+    assert_eq!(
+        navidrome.detail.as_deref(),
+        Some("Octo is finding where your music folder sits in Navidrome's library.")
+    );
     let retrying = CardFacts {
         phase: Phase::CheckingRoot,
         root_line: Some("The new music folder is not answering; Octo tries again shortly.".to_owned()),
@@ -286,7 +314,23 @@ fn the_first_index_counts_what_it_found_then_what_it_read() {
     });
     let card = view_of(Some(&StoreLife::Open), &state, &running());
     assert_eq!(card.headline, "Indexing your music for the first time");
+    assert_eq!(
+        card.detail.as_deref(),
+        Some("Every song is read once. Songs show up in your apps as they are read.")
+    );
     assert!(card.busy);
+    let navidrome = view_with(
+        Mode::Navidrome,
+        Some(&StoreLife::Open),
+        &state,
+        &running(),
+        None,
+        &[],
+    );
+    assert_eq!(
+        navidrome.detail.as_deref(),
+        Some("Every song is read once. Navidrome keeps serving your music meanwhile.")
+    );
     let progress = card.progress.expect("progress");
     assert_eq!(
         (progress.total, progress.words.as_str()),

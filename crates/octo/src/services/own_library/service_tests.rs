@@ -465,6 +465,19 @@ async fn a_saved_download_path_waits_for_the_restart() {
     kit.stop().await;
 }
 
+#[test]
+fn an_unknown_music_folder_names_where_each_mode_learns_it() {
+    assert_eq!(
+        no_folder_words(true),
+        "Octo does not know the music folder yet. Choose it on the Library folder page."
+    );
+    assert!(!no_folder_words(true).contains("Navidrome"));
+    assert_eq!(
+        no_folder_words(false),
+        "Octo does not know the music folder yet. It learns it from Navidrome, or from the download path."
+    );
+}
+
 #[tokio::test]
 async fn shutdown_stops_the_passes_and_keeps_the_store_for_the_drain() {
     let kit = ServiceKit::start(Setup::default()).await;

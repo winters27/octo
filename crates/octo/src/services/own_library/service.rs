@@ -88,6 +88,7 @@ pub const LIBRARY_DB: &str = "library.db";
 
 const NO_FOLDER: &str =
     "Octo does not know the music folder yet. It learns it from Navidrome, or from the download path.";
+const NO_FOLDER_OCTO: &str = "Octo does not know the music folder yet. Choose it on the Library folder page.";
 const NONE_FITS: &str = "The music folder moved and its songs are not where they were. Octo checks the new folder before it changes anything.";
 
 /// Who serves the music: Navidrome, with Octo following it, or Octo itself.
@@ -596,6 +597,10 @@ fn real_music_root(folder: MusicFolder) -> MusicRoot {
         }
         std::path::absolute(current).ok()
     })
+}
+
+fn no_folder_words(octo_mode: bool) -> &'static str {
+    if octo_mode { NO_FOLDER_OCTO } else { NO_FOLDER }
 }
 
 /// The quarantine folder inside the root, when it lies there.
@@ -1430,7 +1435,7 @@ impl OwnLibraryService {
         cancel: &CancellationToken,
     ) -> Started {
         let Some(music_root) = (self.music_root)() else {
-            return Started::Retry(NO_FOLDER.to_owned());
+            return Started::Retry(no_folder_words(self.octo_mode()).to_owned());
         };
         let settings = self.settings.current();
         let own = self.own.borrow().clone();

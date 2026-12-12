@@ -478,7 +478,11 @@ pub fn view(input: &CardInput<'_>) -> CardView {
                 view.actions.push(Action {
                     confirm: Some(Confirm {
                         title: "Rebuild the library database?".to_owned(),
-                        body: "Octo moves the damaged file aside, keeping it, and indexes your music folder again. Navidrome's songs and your files are not touched.".to_owned(),
+                        body: match input.mode {
+                            Mode::Navidrome => "Octo moves the damaged file aside, keeping it, and indexes your music folder again. Navidrome's songs and your files are not touched.",
+                            Mode::Octo => "Octo moves the damaged file aside, keeping it, and indexes your music folder again. Your music files are not touched.",
+                        }
+                        .to_owned(),
                         ok: "Rebuild".to_owned(),
                     }),
                     ..action("rebuild", "Rebuild", ActionKind::Danger)
@@ -821,7 +825,13 @@ fn running(input: &CardInput<'_>) -> CardView {
                 Tone::Pending,
                 "Checking the music folder",
                 Some(facts.root_line.clone().unwrap_or_else(|| {
-                    "Octo is finding where your music folder sits in Navidrome's library.".to_owned()
+                    match input.mode {
+                        Mode::Navidrome => {
+                            "Octo is finding where your music folder sits in Navidrome's library."
+                        }
+                        Mode::Octo => "Octo is opening your music folder.",
+                    }
+                    .to_owned()
                 })),
             );
             view.busy = facts.root_line.is_none();
@@ -873,8 +883,15 @@ fn state_card(input: &CardInput<'_>) -> CardView {
             } else {
                 "Checking for changes"
             },
-            first
-                .then(|| "Every song is read once. Navidrome keeps serving your music meanwhile.".to_owned()),
+            first.then(|| {
+                match input.mode {
+                    Mode::Navidrome => {
+                        "Every song is read once. Navidrome keeps serving your music meanwhile."
+                    }
+                    Mode::Octo => "Every song is read once. Songs show up in your apps as they are read.",
+                }
+                .to_owned()
+            }),
         );
         view.busy = true;
         view.progress = Some(if pass.to_read > 0 {

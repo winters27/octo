@@ -81,23 +81,6 @@
     }
   }
 
-  function setupChecklistMusicRow(serverMode, navProbe, pending) {
-    const isOcto = normalizeMode(serverMode) === 'octo';
-    if (!navProbe) return pending;
-    if (navProbe.ok) {
-      return {
-        state: 'ok',
-        detail: isOcto
-          ? (navProbe.detail || 'Octo is serving your library directly.')
-          : 'Navidrome answers.',
-      };
-    }
-    return {
-      state: 'bad',
-      detail: navProbe.detail || (isOcto ? 'Octo library is not ready.' : 'Not answering.'),
-    };
-  }
-
   // Parts of a pane whose per-item lists live in the web player in Octo mode: `hide` ids get
   // data-manage-hidden, `show` ids (cards that point at the player) are shown.
   const MANAGE_PANES = {
@@ -184,7 +167,6 @@
     normalizeMode,
     applyStatusMode,
     applyMusicServerPane,
-    setupChecklistMusicRow,
     MANAGE_PANES,
     manageHides,
     applyManagePanes,

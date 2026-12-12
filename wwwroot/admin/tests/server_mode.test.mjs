@@ -73,23 +73,6 @@ test('applyMusicServerPane hides Navidrome connection fields and reveals built-i
   assert.match(subtitle.textContent, /Navidrome server/);
 });
 
-test('setupChecklistMusicRow uses Octo library detail in Octo mode and Navidrome detail in Navidrome mode', () => {
-  const pending = { state: 'pending', detail: 'Checking…' };
-  assert.deepEqual({ ...M.setupChecklistMusicRow('octo', null, pending) }, pending);
-  assert.deepEqual(
-    { ...M.setupChecklistMusicRow('octo', { ok: true, detail: 'Serving 1,200 songs across 90 albums' }, pending) },
-    { state: 'ok', detail: 'Serving 1,200 songs across 90 albums' }
-  );
-  assert.deepEqual(
-    { ...M.setupChecklistMusicRow('navidrome', { ok: true, detail: '200 OK' }, pending) },
-    { state: 'ok', detail: 'Navidrome answers.' }
-  );
-  assert.deepEqual(
-    { ...M.setupChecklistMusicRow('octo', { ok: false, detail: 'Music folder missing' }, pending) },
-    { state: 'bad', detail: 'Music folder missing' }
-  );
-});
-
 test('admin HTML and admin.js wire Server.Mode segmented control and server-mode.js cleanly', () => {
   assert.match(indexHtml, /src="\/admin\/server-mode\.js"/);
   assert.match(indexHtml, /name="Server\.Mode"/);
