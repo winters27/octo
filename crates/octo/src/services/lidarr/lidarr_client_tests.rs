@@ -451,6 +451,63 @@ async fn a_lookup_with_no_single_match_is_an_invalid_operation() {
     assert!(lookups.contains(&"/api/v1/album/lookup?term=lidarr%3AA".to_string()));
 }
 
+/// Lidarr's metadata service fails some searches of an artist and title (Lidarr answers 503,
+/// "Invalid response received from LidarrAPI") that it answers for the title alone: the album is
+/// found by its title, still matched to its artist.
+#[tokio::test]
+async fn a_failed_lookup_by_artist_and_title_is_asked_again_by_the_title() {
+    struct Lookup;
+    impl Respond for Lookup {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            match request.url.query() {
+                Some("term=Bow%20Down%20To%20The%20Exit%20Sign") => ResponseTemplate::new(200).set_body_string(
+                    r#"[{"foreignAlbumId":"90753ada","title":"Bow Down to the Exit Sign","artist":{"artistName":"David Holmes"}},
+                        {"foreignAlbumId":"1e2679c5","title":"BOW DOWN TO THE TENTACLE","artist":{"artistName":"The Dill Dolls"}}]"#,
+                ),
+                Some("term=Nobody%20Nothing") => ResponseTemplate::new(500).set_body_string("down"),
+                _ => ResponseTemplate::new(503).set_body_string(
+                    r#"{"message":"Search failed. Invalid response received from LidarrAPI."}"#,
+                ),
+            }
+        }
+    }
+    let server = MockServer::start().await;
+    Mock::given(any()).respond_with(Lookup).mount(&server).await;
+    let client = build(&server);
+
+    let found = client
+        .resolve_album("David Holmes", "Bow Down To The Exit Sign", None)
+        .await
+        .expect("found by its title");
+    assert_eq!(found.foreign_album_id, "90753ada");
+    assert_eq!(
+        client
+            .resolve_album("Someone Else", "Bow Down To The Exit Sign", None)
+            .await,
+        Err(LidarrError::InvalidOperation(
+            "Lidarr could not unambiguously match 'Someone Else - Bow Down To The Exit Sign'.".into()
+        ))
+    );
+    // When the title fails too, the first failure is told.
+    let failed = client
+        .resolve_album("Somebody", "Nobody Nothing", None)
+        .await
+        .expect_err("both failed");
+    assert!(
+        matches!(failed, LidarrError::MaybeSent(ref m) if m.contains("LidarrAPI")),
+        "{failed:?}"
+    );
+
+    let lookups: Vec<String> = requests(&server).await.iter().map(path_and_query).collect();
+    assert_eq!(
+        lookups[..2],
+        [
+            "/api/v1/album/lookup?term=David%20Holmes%20Bow%20Down%20To%20The%20Exit%20Sign".to_string(),
+            "/api/v1/album/lookup?term=Bow%20Down%20To%20The%20Exit%20Sign".to_string(),
+        ]
+    );
+}
+
 // ---- Releases: the Lidarr half of Find songs picks ------------------------------------------
 
 #[tokio::test]
