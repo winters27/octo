@@ -1493,6 +1493,11 @@ dashboard and Family pages load it from Octo itself (`wwwroot/fonts/`, license i
 `wwwroot/fonts/OFL.txt`), and list covers are drawn with it (`licenses/Inter-OFL.txt` in the
 image).
 
+The Octo Music Graph, Octo's own music catalog that powers smart radio and recommendations, is
+built by the Octo project and licensed
+[CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/): free for noncommercial use with
+credit to Octo (`licenses/Octo-Music-Graph.txt` in the image and the Linux files).
+
 ## Acknowledgments
 
 - [**Navidrome**](https://www.navidrome.org/): the music server Octo proxies.
