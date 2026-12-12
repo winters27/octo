@@ -963,7 +963,7 @@ test('Octo desktop glass dock and full player alignment: face-value scrubber, cl
   assert.match(playerCss, /\.play-ring-svg\s*\{[^}]*display:\s*none/);
   assert.match(playerCss, /\.play-pill\[data-buffering="true"\]::after\s*\{[^}]*inset:\s*-4px/);
   assert.match(playerCss, /\.dock-progress\s*\{[^}]*opacity:\s*1;[^}]*pointer-events:\s*auto/);
-  assert.match(playerCss, /body:not\(\.has-track\)\s+\.dock-progress\s*\{[^}]*opacity:\s*0\.42/);
+  assert.match(playerCss, /body:not\(\.has-track\)\s+\.dock-progress \.seek-wrap\s*\{[^}]*opacity:\s*0\.42/);
   assert.doesNotMatch(playerCss, /\.dock:has\([^)]*\)\s+\.dock-sub\s*\{[^}]*opacity:\s*0/);
   assert.match(playerCss, /\.dock-art\s*\{[^}]*width:\s*58px;[^}]*height:\s*58px;[^}]*border-radius:\s*11px/);
 
@@ -2035,7 +2035,7 @@ test('Runtime surfaces render Add-to-library for external items, Heart for owned
   const cardRowBlock = sliceBlock(appSrc, '    function albumCardHtml(album)', '    const LIBRARY_VIEWS =');
   const albumDetailBlock = sliceBlock(appSrc, '    async function showAlbumDetail(', '    async function showArtists(');
   const addPlModalBlock = sliceBlock(appSrc, '    function openAddToPlaylistModal(', '    async function openShareModal(');
-  const signalModalBlock = sliceBlock(appSrc, '    function openSignalPathModal()', '    function copyPlainText(');
+  const signalModalBlock = sliceBlock(appSrc, '    function openSignalPathModal()', '    const KEYBOARD_SHORTCUTS');
   const starRateBlock = sliceBlock(appSrc, '    async function toggleStarSong(', '    async function triggerQuickShuffle(');
   const helpersBlock = sliceBlock(appSrc, '  function esc(value)', '  function greetingForHour(');
   const acqPureBlock = sliceBlock(appSrc, '  const MAX_ACQ_ENTRIES = 500;', '  const NEUTRAL_LIGHT =');
@@ -2380,13 +2380,13 @@ test('Runtime surfaces render Add-to-library for external items, Heart for owned
   assert.equal(ratingCalls[0].rating, 5);
 
   api.openAddToPlaylistModal('ext-s1');
-  modalBody.trigger('click', { target: { closest: sel => (sel === '[data-pick-pl]' ? { dataset: { pickPl: 'pl-1' } } : null) } });
+  modalBody.onclick({ target: { closest: sel => (sel === '[data-pick-pl]' ? { dataset: { pickPl: 'pl-1' } } : null) } });
   await Promise.resolve();
   assert.equal(playlistUpdateCalls.length, 1);
   assert.equal(playlistUpdateCalls[0].opts.songIdToAdd, 'lib-real-1');
 
   api.openAddToPlaylistModal(['ext-s1', 'lib-s2']);
-  modalBody.trigger('click', { target: { closest: sel => (sel === '#modal-new-pl-with-song' ? {} : null) } });
+  modalBody.onclick({ target: { closest: sel => (sel === '#modal-new-pl-with-song' ? {} : null) } });
   assert.deepEqual([...createPlaylistCalls[0]], ['lib-real-1', 'lib-s2']);
 
   await api.requestAddTracksForAlbum('al-1', ['ext-m1', 'ext-m2'], 'Half Owned', 'Kestrel');
@@ -2480,7 +2480,7 @@ test('Album acquisition scoping, partial-album eviction, missing album guard, an
   const cardRowBlock = sliceBlock(appSrc, '    function albumCardHtml(album)', '    const LIBRARY_VIEWS =');
   const albumDetailBlock = sliceBlock(appSrc, '    async function showAlbumDetail(', '    async function showArtists(');
   const modalBlock = sliceBlock(appSrc, '    function openModal(', '    function syncHistoryButtons()');
-  const signalModalBlock = sliceBlock(appSrc, '    function openSignalPathModal()', '    function copyPlainText(');
+  const signalModalBlock = sliceBlock(appSrc, '    function openSignalPathModal()', '    const KEYBOARD_SHORTCUTS');
   const helpersBlock = sliceBlock(appSrc, '  function esc(value)', '  function greetingForHour(');
   const acqPureBlock = sliceBlock(appSrc, '  const MAX_ACQ_ENTRIES = 500;', '  const NEUTRAL_LIGHT =');
 
@@ -4246,7 +4246,6 @@ test('Settings Apply now guards stale async repaint and Settings discovery slide
     openShortcutsModal() {},
     recordUndo() {},
     runUndo() {},
-    copyPlainText: () => Promise.resolve(),
     prefs: {
       setUser: patch => setUserCalls.push(patch),
       setDevice() {},

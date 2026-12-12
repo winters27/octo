@@ -1423,6 +1423,7 @@
     let lastLiveSig = null;
 
     const ui = {
+      backLayers: root.OctoBackLayers?.createBackLayers({ win: window }) || null,
       view: 'home', // home | albums | album | artists | artist | playlists | playlist | favorites | explore | genre | search
       albumSort: 'newest',
       albumOffset: 0,
@@ -2420,8 +2421,28 @@
       ui.overlayTimers.delete(key);
     }
 
+    const BACK_CLOSES = {
+      'modal-backdrop': () => closeModal(),
+      'immersive-view': () => setImmersiveOpen(false),
+      'queue-drawer-backdrop': () => toggleQueueDrawer(false),
+      'command-palette': () => closeCommandPalette(),
+      'account-menu': () => setAccountMenuOpen(false),
+      'track-menu': () => closeTrackMenu({ restoreFocus: true }),
+      'item-context-menu': () => closeItemContextMenu({ restoreFocus: true }),
+      'track-action-menu': () => setTrackMenuOpen(false),
+      'radio-mix-popover': () => setRadioMixPopoverOpen(false),
+    };
+    const BACK_TOUCH_ONLY = new Set(['account-menu', 'track-menu', 'item-context-menu', 'track-action-menu', 'radio-mix-popover']);
+
+    function openBackLayer(id) {
+      if (!BACK_CLOSES[id]) return;
+      if (BACK_TOUCH_ONLY.has(id) && !window.matchMedia?.('(max-width: 768px), (pointer: coarse)').matches) return;
+      ui.backLayers.open(id, BACK_CLOSES[id]);
+    }
+
     function openOverlay(el) {
       if (!el) return;
+      if (ui.backLayers) openBackLayer(el.id);
       const alreadyOpen = !el.hidden && el.classList.contains('is-open') && !el.classList.contains('is-closing');
       clearOverlayTimer(el);
       el.classList.remove('is-closing');
@@ -2440,6 +2461,7 @@
         if (typeof onDone === 'function') onDone();
         return;
       }
+      ui.backLayers?.closed(el.id);
       clearOverlayTimer(el);
       if (el.hidden) {
         el.classList.remove('is-open', 'is-closing');
@@ -2867,7 +2889,10 @@
       navigatorObj: window.navigator,
       dsp,
       prefs,
-      onChange: renderPlayerChrome,
+      onChange: snap => {
+        renderPlayerChrome(snap);
+        followRadio(snap);
+      },
       onTick: renderPlaybackTick,
       onError: msg => toast(msg, 'error'),
       radioDiscoveryAvailable: () => ui.supportsRadioDiscovery,
@@ -2913,6 +2938,17 @@
         || isOverlayActive($('queue-drawer-backdrop'))
         || Boolean(manage?.isSheetOpen());
       doc.body.classList.toggle('overlay-open', locked);
+    }
+
+    const SHEET_BACK_LAYERS = ['manage-inspector', 'manage-smart-see'];
+
+    function syncSheetBackLayers() {
+      if (!ui.backLayers) return;
+      const sheets = new Map((manage?.backSheets?.() || []).map(sheet => [sheet.key, sheet.close]));
+      for (const key of SHEET_BACK_LAYERS) {
+        if (!sheets.has(key)) ui.backLayers.closed(key);
+        else if (!ui.backLayers.isOpen(key)) ui.backLayers.open(key, sheets.get(key));
+      }
     }
 
     function getFocusable(rootEl) {
@@ -3057,15 +3093,48 @@
     function pushHash(hashStr) {
       if (typeof window === 'undefined' || !window.location) return;
       const normalized = hashStr.startsWith('#') ? hashStr : `#${hashStr}`;
-      if (window.location.hash === normalized) return;
-      if (window.location.hash && ui.historyStack[ui.historyStack.length - 1] !== window.location.hash) {
-        ui.historyStack.push(window.location.hash);
+      const current = ui.backLayers?.ahead() || window.location.hash;
+      if (current === normalized) return;
+      if (current && ui.historyStack[ui.historyStack.length - 1] !== current) {
+        ui.historyStack.push(current);
         if (ui.historyStack.length > 40) ui.historyStack.shift();
       }
       ui.forwardStack = [];
-      ui.expectedHash = normalized;
-      window.location.hash = normalized;
+      const set = () => {
+        ui.expectedHash = normalized;
+        window.location.hash = normalized;
+      };
+      if (ui.backLayers) ui.backLayers.go(normalized, set);
+      else set();
       syncHistoryButtons();
+    }
+
+    function restoreAddress(hash) {
+      const current = window.location.hash;
+      if (!hash || current === hash) return;
+      if (ui.backLayers && ui.historyStack[ui.historyStack.length - 1] === current) {
+        ui.backLayers.go(hash, () => {
+          ui.expectedHash = hash;
+          window.location.hash = hash;
+        });
+        return;
+      }
+      replaceHashUrl(hash);
+    }
+
+    function leaveSmartAddress() {
+      const from = ui.backLayers?.ahead() || window.location.hash;
+      const to = '#/playlists';
+      if (!from.startsWith('#/smart')) return;
+      if (!ui.backLayers || ui.historyStack[ui.historyStack.length - 1] !== to) {
+        replaceHashUrl(to);
+        return;
+      }
+      ui.expectedHash = to;
+      ui.backLayers.back(to, () => {
+        if (window.location.hash !== to) replaceHashUrl(to);
+      });
+      reconcileHistoryOnHashChange(from, to);
     }
 
     function navigateRoute(route, opts = { updateHash: true }) {
@@ -4212,10 +4281,55 @@
       }
     }
 
+    function liveRadioNow(snap) {
+      return {
+        url: snap.activeRadio?.streamUrl || '',
+        playing: Boolean(snap.playing),
+        loading: Boolean(snap.loading),
+        failed: Boolean(snap.radioFailed),
+      };
+    }
+
+    function radioCardHtml(key, station, live) {
+      const radio = root.OctoRadioStationsPage;
+      const state = radio.stateOf(live, station);
+      const chip = radio.LOOKS[state].chip;
+      const attrs = `data-play-radio-id="${esc(key)}"`;
+      return `
+        <div class="radio-card${state === 'idle' ? '' : ' is-live'}" data-radio-card="${esc(key)}" data-radio-state="${state}">
+          <div class="radio-info">
+            <div class="radio-name">${esc(station.name)}</div>
+            <div class="radio-sub${state === 'failed' ? ' is-error' : ''}">${esc(chip || radio.sourceWords(station))}</div>
+          </div>
+          ${radio.listenHtml(esc, station, state, attrs, state === 'idle' ? ' btn-primary' : '')}
+        </div>`;
+    }
+
+    function followRadio(snap) {
+      const live = liveRadioNow(snap);
+      const sig = JSON.stringify(live);
+      if (sig === ui.lastRadioSig) return;
+      ui.lastRadioSig = sig;
+      if (ui.view === 'explore') {
+        $('main-stage').querySelectorAll('[data-radio-card]').forEach(card => {
+          const key = card.dataset.radioCard;
+          const station = ui.radioStations.get(key);
+          if (!station || card.dataset.radioState === root.OctoRadioStationsPage.stateOf(live, station)) return;
+          const focused = card.contains(doc.activeElement);
+          const box = doc.createElement('div');
+          box.innerHTML = radioCardHtml(key, station, live);
+          const fresh = box.firstElementChild;
+          card.replaceWith(fresh);
+          if (focused) fresh.querySelector('button').focus();
+        });
+      }
+      window.dispatchEvent(new CustomEvent('octo-radio-change'));
+    }
+
     function playerPagesHost() {
       if (!ui.playerPages && root.OctoPlayerPages) {
         ui.playerPages = root.OctoPlayerPages.host({
-          client, esc, toast, announce, openModal, closeModal, stateCard, setLoading, animateStage, pushHash, setNavActive,
+          client, esc, announce, openModal, closeModal, stateCard, setLoading, animateStage, pushHash, setNavActive,
           stage: () => $('main-stage'),
           beginView: name => {
             const nonce = ++ui.viewNonce;
@@ -4224,8 +4338,11 @@
             return { signal, live: () => nonce === ui.viewNonce };
           },
           profile: () => Promise.resolve(ui.profilePromise).then(() => ui.userProfile || null),
+          toast: (message, kind, opts) => toast(message, kind, { showArt: false, ...opts }),
+          adminHref,
           playRadio: station => engine.playRadio(station),
-          liveRadioUrl: () => engine.getSnapshot().activeRadio?.streamUrl || '',
+          toggleRadio: () => engine.togglePlay(),
+          liveRadio: () => liveRadioNow(engine.getSnapshot()),
           fetch: (url, init) => fetch(url, init),
         });
       }
@@ -4373,7 +4490,12 @@
         playlists: () => ui.playlists,
         refreshPlaylists: () => refreshSidebarPlaylists(),
         username: () => client.getSession()?.username || '',
-        onOverlayChange: syncOverlayScrollLock,
+        onOverlayChange: () => {
+          syncOverlayScrollLock();
+          syncSheetBackLayers();
+        },
+        restoreAddress: hash => restoreAddress(hash),
+        leaveSmartAddress: () => leaveSmartAddress(),
         onRunCompleted: ({ hasList }) => {
           if (typeof clearViewCache === 'function') clearViewCache();
           const refreshableViews = new Set(['album', 'artist', 'playlist', 'favorites', 'home', 'search', 'recent', 'genre']);
@@ -6764,15 +6886,12 @@
           client.getInternetRadioStations(reqOpts).catch(err => { if (err?.aborted) throw err; return []; }),
         ]);
         if (nonce !== ui.viewNonce) return;
-        const liveUrl = engine.getSnapshot().activeRadio?.streamUrl;
+        const live = liveRadioNow(engine.getSnapshot());
         ui.radioStations.clear();
         stations.forEach((st, idx) => {
           const key = String(st.id || `radio-${idx}`);
           ui.radioStations.set(key, st);
         });
-        const hostOf = url => {
-          try { return new URL(url).host.replace(/^www\./, ''); } catch { return String(url || ''); }
-        };
         const sortedGenres = genres.slice().sort((a, b) => (Number(b.songCount) || 0) - (Number(a.songCount) || 0));
         $('main-stage').innerHTML = `
           <header class="page-head">
@@ -6781,18 +6900,7 @@
           <section class="shelf">
             <div class="shelf-head"><h2>Internet radio</h2>${ui.userProfile?.adminRole === true ? '<a class="shelf-link" href="#/radio-stations"><svg class="ic" aria-hidden="true"><use href="#pi-pencil"/></svg>Edit stations</a>' : ''}</div>
             ${stations.length
-              ? `<div class="radio-grid">${stations.map((st, idx) => {
-                  const key = String(st.id || `radio-${idx}`);
-                  const live = liveUrl === st.streamUrl;
-                  return `
-                  <div class="radio-card${live ? ' is-live' : ''}">
-                    <div class="radio-info">
-                      <div class="radio-name">${esc(st.name)}</div>
-                      <div class="radio-sub">${esc(live ? 'Playing now' : hostOf(st.homePageUrl || st.streamUrl))}</div>
-                    </div>
-                    <button type="button" class="btn btn-sm${live ? '' : ' btn-primary'}" data-play-radio-id="${esc(key)}">${live ? 'Playing' : 'Listen'}</button>
-                  </div>`;
-                }).join('')}</div>`
+              ? `<div class="radio-grid">${stations.map((st, idx) => radioCardHtml(String(st.id || `radio-${idx}`), st, live)).join('')}</div>`
               : (ui.userProfile?.adminRole === true
                 ? stateCard('No radio stations yet', 'Add a station and everyone on this server can tune in here.', { icon: 'pi-radio', action: '<a class="btn btn-primary" href="#/radio-stations">Add a station</a>' })
                 : stateCard('No radio stations yet', 'The person who runs this server can add stations for everyone.', { icon: 'pi-radio' }))}
@@ -6950,7 +7058,7 @@
           ${opts || '<p style="margin:0;color:var(--ink-2)">No playlists yet. Create one below.</p>'}
         </div>
         <button type="button" class="btn btn-primary" id="modal-new-pl-with-song">+ Create new playlist</button>`, body => {
-        body.addEventListener('click', async ev => {
+        body.onclick = async ev => {
           const btn = ev.target.closest('[data-pick-pl]');
           if (btn) {
             try {
@@ -6966,7 +7074,7 @@
           if (ev.target.closest('#modal-new-pl-with-song')) {
             openCreatePlaylistModal(initialIds);
           }
-        });
+        };
       });
     }
 
@@ -7037,17 +7145,18 @@
                 <button type="button" class="btn btn-primary btn-sm" id="share-copy-btn">Copy</button>
               </div>`, readyBody => {
               readyBody.querySelector('#share-copy-btn')?.addEventListener('click', async () => {
-                try {
-                  await navigator.clipboard.writeText(fullUrl);
-                  toast('Share link copied.');
-                } catch {
-                  readyBody.querySelector('#share-url-input')?.select();
-                  toast('Select and copy the link.');
+                if (await root.OctoPlayerPages.copyText(fullUrl)) {
+                  toast('Link copied.', 'info', { showArt: false });
+                  return;
                 }
+                const box = readyBody.querySelector('#share-url-input');
+                box?.focus();
+                box?.select();
+                toast("Your browser didn't let Octo copy it. The link is selected, so copy it from there.", 'info', { showArt: false });
               });
             });
           } catch (err) {
-            openModal('Could not create share', `<p style="margin:0;color:#fecaca">${esc(err.message)}</p>`);
+            openModal('Could not create share', `<p style="margin:0;color:var(--bad-ink)">${esc(err.message)}</p>`);
           }
         });
       });
@@ -7174,22 +7283,6 @@
           }
         };
       });
-    }
-
-    function copyPlainText(text) {
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        return navigator.clipboard.writeText(text);
-      }
-      const ta = doc.createElement('textarea');
-      ta.value = text;
-      ta.setAttribute('readonly', '');
-      ta.style.position = 'fixed';
-      ta.style.opacity = '0';
-      doc.body.appendChild(ta);
-      ta.select();
-      const ok = doc.execCommand('copy');
-      ta.remove();
-      return ok ? Promise.resolve() : Promise.reject(new Error('copy_failed'));
     }
 
     const KEYBOARD_SHORTCUTS = [
@@ -8805,7 +8898,7 @@
         { key: 'appearance', label: 'Appearance', icon: 'pi-moon' },
         { key: 'lyrics', label: 'Lyrics & Stage', icon: 'pi-lyrics' },
         { key: 'apps', label: 'Octo Apps', icon: 'pi-device' },
-        { key: 'scrobbling', label: 'Scrobbling', icon: 'pi-signal' },
+        { key: 'scrobbling', label: 'Scrobbling', icon: 'pi-send' },
         { key: 'shortcuts', label: 'Shortcuts & Account', icon: 'pi-keyboard' },
       ];
 
@@ -9307,6 +9400,7 @@
           <p class="settings-page-sub">Tune playback, sound, appearance, and connect Octo's native apps.</p>
         </header>
         <div class="settings-page-shell" id="settings-page-root">
+          <label class="settings-page-select"><span class="sr-only">Settings section</span><select class="sort-select" data-settings-select>${tabs.map(t => `<option value="${t.key}"${t.key === activeTab ? ' selected' : ''}>${esc(t.label)}</option>`).join('')}</select></label>
           <nav class="settings-page-nav glaze frosted" role="tablist" aria-label="Settings categories">
             ${tabs.map(t => `<button type="button" class="settings-tab${t.key === activeTab ? ' active' : ''}" data-settings-tab="${t.key}" role="tab" aria-selected="${t.key === activeTab}"><svg class="ic" aria-hidden="true"><use href="#${t.icon}"/></svg><span>${esc(t.label)}</span></button>`).join('')}
           </nav>
@@ -9318,7 +9412,16 @@
       const rootEl = stage.querySelector('#settings-page-root');
       const pane = rootEl?.querySelector('#settings-pane');
       if (activeTab === 'playback') hydrateOutputDevices(pane);
-      if (activeTab === 'scrobbling') root.OctoScrobbleLinks?.mount(pane, { client, toast });
+      if (activeTab === 'scrobbling') mountScrobbleLinks(pane);
+
+      function mountScrobbleLinks(paneEl) {
+        root.OctoScrobbleLinks?.mount(paneEl, {
+          client,
+          toast: (message, kind) => toast(message, kind, { showArt: false }),
+          owner: ui.userProfile?.adminRole === true,
+          adminHref,
+        });
+      }
 
       let discoveryKeyTimer = null;
       let isKeyStepping = false;
@@ -9342,22 +9445,27 @@
         syncSettingsDiscoveryConflict(clamped);
       }
 
+      function selectTab(nextTab) {
+        if (!SETTINGS_TABS.includes(nextTab)) return;
+        activeTab = nextTab;
+        rootEl.querySelectorAll('[data-settings-tab]').forEach(b => {
+          const on = b.dataset.settingsTab === nextTab;
+          b.classList.toggle('active', on);
+          b.setAttribute('aria-selected', String(on));
+        });
+        const select = rootEl.querySelector('[data-settings-select]');
+        if (select) select.value = nextTab;
+        pushHash(`#/settings/${activeTab}`);
+        pane.innerHTML = renderTabContent(activeTab);
+        animatePanelIn(pane);
+        if (activeTab === 'playback') hydrateOutputDevices(pane);
+        if (activeTab === 'scrobbling') mountScrobbleLinks(pane);
+      }
+
       rootEl?.addEventListener('click', ev => {
         const tabBtn = ev.target.closest('[data-settings-tab]');
         if (tabBtn) {
-          const nextTab = tabBtn.dataset.settingsTab;
-          if (!SETTINGS_TABS.includes(nextTab)) return;
-          activeTab = nextTab;
-          rootEl.querySelectorAll('[data-settings-tab]').forEach(b => {
-            const on = b === tabBtn;
-            b.classList.toggle('active', on);
-            b.setAttribute('aria-selected', String(on));
-          });
-          pushHash(`#/settings/${activeTab}`);
-          pane.innerHTML = renderTabContent(activeTab);
-          animatePanelIn(pane);
-          if (activeTab === 'playback') hydrateOutputDevices(pane);
-          if (activeTab === 'scrobbling') root.OctoScrobbleLinks?.mount(pane, { client, toast });
+          selectTab(tabBtn.dataset.settingsTab);
           return;
         }
         const themeBtn = ev.target.closest('[data-device-theme]');
@@ -9421,7 +9529,9 @@
 
       rootEl?.addEventListener('change', ev => {
         const el = ev.target;
-        if (el.matches('[data-set-quality]')) {
+        if (el.matches('[data-settings-select]')) {
+          selectTab(el.value);
+        } else if (el.matches('[data-set-quality]')) {
           engine.setQuality(el.value);
           toast(`Quality set to ${client.getQuality().shortLabel}.`);
         } else if (el.matches('[data-sleep-select]')) {
@@ -9541,9 +9651,9 @@
           <button type="button" class="modal-option" data-mob-action="apps"><span>Get Octo apps</span><span>Desktop &amp; Android</span></button>
           <button type="button" class="modal-option" data-mob-action="shuffle"><span>Shuffle library</span><span>50 tracks</span></button>
           ${isAdmin ? `<a class="modal-option" href="${esc(adminHref())}" style="text-decoration:none"><span>Admin Dashboard</span><span>Server</span></a>` : ''}
-          <button type="button" class="modal-option" data-mob-action="signout" style="color:#fecaca"><span>Sign out</span><span>Account</span></button>
+          <button type="button" class="modal-option is-danger" data-mob-action="signout"><span>Sign out</span><span>Account</span></button>
         </div>`, body => {
-        body.addEventListener('click', ev => {
+        body.onclick = ev => {
           const btn = ev.target.closest('[data-mob-action]');
           if (!btn) return;
           const act = btn.dataset.mobAction;
@@ -9555,7 +9665,7 @@
           else if (act === 'apps') openSettingsModal('apps');
           else if (act === 'shuffle') triggerQuickShuffle();
           else if (act === 'signout') signOutUser();
-        });
+        };
       });
     }
 
@@ -9878,6 +9988,7 @@
       }
       if (!client.isSignedIn()) return;
       const oldHash = extractHashFromUrl(ev?.oldURL);
+      if (ev?.oldURL && oldHash === newHash) return;
       const route = parseRouteHash(newHash);
       const proceed = () => {
         reconcileHistoryOnHashChange(oldHash, newHash);
@@ -10600,6 +10711,7 @@
         const liveTrigger = getRadioMixTrigger();
         renderRadioMixPopoverContent(snap);
         pop.hidden = false;
+        if (ui.backLayers) openBackLayer('radio-mix-popover');
         clampPopoverToViewport(pop, liveTrigger, 320);
         if (liveTrigger) liveTrigger.setAttribute('aria-expanded', 'true');
         pop.querySelector('[data-rmp-slider]')?.focus();
@@ -10610,6 +10722,7 @@
         rmpDragging = false;
         const liveTrigger = getRadioMixTrigger();
         pop.hidden = true;
+        ui.backLayers?.closed('radio-mix-popover');
         if (liveTrigger) liveTrigger.setAttribute('aria-expanded', 'false');
         radioMixTriggerSource = '';
       }
@@ -10643,10 +10756,12 @@
             <svg class="ic" aria-hidden="true"><use href="#pi-playlist"/></svg><span>Add to playlist</span>
           </button>`;
         menu.hidden = false;
+        if (ui.backLayers) openBackLayer('track-action-menu');
         clampPopoverToViewport(menu, trigger, 232);
         menu.querySelector('.menu-item')?.focus();
       } else {
         menu.hidden = true;
+        ui.backLayers?.closed('track-action-menu');
         trackMenuSongIdx = -1;
       }
     }
@@ -11506,7 +11621,10 @@
       const playRadio = ev.target.closest('[data-play-radio-id]');
       if (playRadio) {
         const station = ui.radioStations.get(playRadio.dataset.playRadioId);
-        if (station) engine.playRadio(station);
+        const radio = root.OctoRadioStationsPage;
+        const state = station && radio.stateOf(liveRadioNow(engine.getSnapshot()), station);
+        if (station && radio.LOOKS[state].press === 'toggle') engine.togglePlay();
+        else if (station) engine.playRadio(station);
         return;
       }
 

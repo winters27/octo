@@ -146,3 +146,65 @@ test('page files keep the house rules: no dash, no outside address, US spelling,
   assert.match(coarse, /\.pp-actions \.icon-btn[\s\S]*min-width:\s*44px/);
   assert.match(read('../account.css'), /\.acct-show\s*\{[^}]*min-height:\s*44px/);
 });
+
+function pageWithClipboard({ clipboard, command }) {
+  const win = load();
+  const seen = [];
+  const opener = { focus: () => seen.push('focus back') };
+  win.navigator = clipboard ? { clipboard } : {};
+  win.document = {
+    activeElement: opener,
+    body: { appendChild: box => seen.push(['box', box.value]) },
+    createElement: () => ({ value: '', setAttribute() {}, select() {}, setSelectionRange() {}, remove: () => seen.push('box gone') }),
+    execCommand: name => { seen.push(name); return command; },
+  };
+  return { copy: win.OctoPlayerPages.copyText, seen };
+}
+
+test('copying works at a plain http address, where the browser has no clipboard to write to', async () => {
+  const home = pageWithClipboard({ command: true });
+  assert.equal(await home.copy('http://octo.lan/share/abc'), true);
+  assert.deepEqual(home.seen, [['box', 'http://octo.lan/share/abc'], 'copy', 'box gone', 'focus back']);
+
+  const written = [];
+  const secure = pageWithClipboard({ clipboard: { writeText: async text => written.push(text) } });
+  assert.equal(await secure.copy('x'), true);
+  assert.deepEqual(written, ['x']);
+  assert.deepEqual(secure.seen, []);
+
+  const refused = pageWithClipboard({ clipboard: { writeText: async () => { throw new Error('not allowed'); } }, command: false });
+  assert.equal(await refused.copy('x'), false, 'only then does the page ask for a copy by hand');
+});
+
+test('copyText is the one way the player copies', () => {
+  for (const file of ['app.js', 'shares.js', 'radio-stations.js', 'account.js', 'manage.js', 'manage-inspector.js', 'manage-smart.js', 'scrobble-links.js']) {
+    assert.doesNotMatch(read(`../${file}`), /clipboard\.writeText|execCommand/, file);
+  }
+  assert.match(read('../app.js'), /await root\.OctoPlayerPages\.copyText\(fullUrl\)/);
+  assert.match(read('../shares.js'), /await pagesKit\(\)\.copyText\(url\)/);
+});
+
+test('the new pages\' notices carry no song cover, and Settings on a phone is one dropdown naming the open section', () => {
+  const app = read('../app.js');
+  assert.match(app, /toast: \(message, kind, opts\) => toast\(message, kind, \{ showArt: false, \.\.\.opts \}\)/);
+  assert.match(app, /toast: \(message, kind\) => toast\(message, kind, \{ showArt: false \}\)/);
+  assert.match(app, /data-settings-select>\$\{tabs\.map\(t => `<option value="\$\{t\.key\}"\$\{t\.key === activeTab \? ' selected' : ''\}/);
+  assert.match(app, /el\.matches\('\[data-settings-select\]'\)\) \{\s*selectTab\(el\.value\);/);
+  const css = read('../player.css');
+  const narrow = css.slice(css.indexOf('@media (max-width: 900px) {\n  .settings-page-shell') >= 0 ? css.indexOf('@media (max-width: 900px) {\n  .settings-page-shell') : css.indexOf('@media (max-width: 900px)'));
+  assert.match(narrow, /\.settings-page-nav \{ display: none; \}\s*\.settings-page-select \{ display: inline-flex;/);
+});
+
+test('on a phone the station cards fit the screen, two-button rows wrap under their words, and no notice covers a dialog', () => {
+  const css = read('../player.css');
+  assert.match(css, /\.radio-grid \{ grid-template-columns: minmax\(0, 1fr\); \}/);
+  assert.match(css, /\.settings-row:has\(> \.btn ~ \.btn\) > \.settings-label-wrap,\s*\.settings-row:has\(> \.sl-actions\) > \.settings-label-wrap \{ flex: 1 0 100%; \}/);
+  assert.match(css, /body:has\(> \.modal-backdrop:not\(\[hidden\]\)\) \.toast-host \{ top: [^;]+; bottom: auto; \}/);
+  const manage = read('../manage.css');
+  assert.match(manage, /\.m-rule:not\(\.is-fixed\) > \.m-rule-x \{ position: absolute; right: 0;/);
+});
+
+test('opening Add to playlist twice never adds the first song as well', () => {
+  const app = read('../app.js');
+  assert.doesNotMatch(app, /\$\('modal-body'\)\??\.addEventListener|(?<![\w.$])body\.addEventListener\('click'/);
+});

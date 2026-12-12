@@ -206,7 +206,7 @@ html[data-theme="daylight"] {
   --list-glass-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.84), rgba(250, 249, 246, 0.76));
   --surface-glass-blur: blur(24px) saturate(165%);
   --surface-glass-depth: inset 0 1px 0 rgba(255, 255, 255, 0.96), inset 0 0 0 1px rgba(24, 32, 38, 0.08), 0 14px 32px -18px rgba(24, 32, 38, 0.22), 0 2px 6px rgba(24, 32, 38, 0.06);
-  --sheet-bg: rgba(252, 251, 249, 0.88);
+  --sheet-bg: rgba(252, 251, 249, 0.96);
   /* Light glass. A white floor on a pale page is paper, so the glass here stays thin and
      reads through three cues: what is behind it shows through brighter and more saturated,
      its rim and specular catch the light, and a soft darkening just inside the edge plus a
@@ -2143,6 +2143,8 @@ html[data-theme="daylight"] .topbar-actions .btn-round.active {
   transition: color var(--t-fast) ease, background var(--t-fast) ease;
 }
 .shelf-link .ic { width: 14px; height: 14px; }
+.shelf-link:has(> .ic:first-child) { gap: 6px; }
+.shelf-link:hover { text-decoration: none; }
 .shelf-link:hover { color: var(--ink); background: var(--glass); }
 .shelf-link:disabled { opacity: 0.35; cursor: default; pointer-events: none; }
 
@@ -2225,7 +2227,7 @@ html[data-theme="daylight"] .topbar-actions .btn-round.active {
   margin-left: 3px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
-  opacity: 0.72;
+  opacity: 0.84;
 }
 .load-more { display: flex; justify-content: center; margin-top: 32px; }
 /* Album sort: six choices do not fit a segmented row, so it is one quiet dropdown that says
@@ -3056,8 +3058,9 @@ html[data-theme="daylight"] .star-btn.filled { color: var(--accent); }
 }
 .radio-card.is-live { box-shadow: var(--tile-depth), inset 0 0 0 1px var(--accent-rim); }
 .radio-info { min-width: 0; flex: 1 1 auto; }
-.radio-name { font-size: 14px; font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.radio-sub { font-size: 12px; color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.radio-name { font-size: 14px; font-weight: 600; line-height: 1.35; color: var(--ink); overflow-wrap: anywhere; }
+.radio-sub { margin-top: 2px; font-size: 12px; line-height: 1.35; color: var(--ink-3); overflow-wrap: anywhere; }
+.radio-sub.is-error { color: var(--bad-ink); }
 .genre-cloud {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
@@ -3489,9 +3492,7 @@ html[data-theme="daylight"] .queue-badge { box-shadow: 0 0 0 2px #ffffff; }
   pointer-events: auto;
   transition: opacity var(--t-mid) ease;
 }
-body:not(.has-track) .dock-progress {
-  opacity: 0.42;
-}
+body:not(.has-track) .dock-progress .seek-wrap { opacity: 0.42; }
 .seek-wrap {
   position: relative;
   flex: 1 1 auto;
@@ -4731,7 +4732,7 @@ body.queue-open .toast-host { right: min(436px, calc(100vw - 20px)); }
   .feature-art { width: 56px; height: 56px; }
   .feature-play { opacity: 1; transform: none; }
   .genre-cloud { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .radio-grid { grid-template-columns: 1fr; }
+  .radio-grid { grid-template-columns: minmax(0, 1fr); }
 
   .detail-hero {
     grid-template-columns: 1fr;
@@ -4839,6 +4840,7 @@ body.queue-open .toast-host { right: min(436px, calc(100vw - 20px)); }
   .dock-controls #dock-next .ic { width: 21px; height: 21px; }
   .play-ring { width: 36px; height: 36px; }
   .dock .play-pill { width: 36px; height: 36px; }
+  .dock .play-pill::before { content: ''; position: absolute; inset: -4px; border-radius: 50%; }
   .dock .play-pill .ic { width: 19px; height: 19px; }
   .dock .play-pill .play-icon-stack { width: 19px; height: 19px; }
   .dock-mobile-progress {
@@ -4900,6 +4902,7 @@ body.queue-open .toast-host { right: min(436px, calc(100vw - 20px)); }
     bottom: calc(var(--mobile-tab-h) + var(--dock-h) + 40px + env(safe-area-inset-bottom));
   }
   body.queue-open .toast-host { right: 12px; }
+  body:has(> .modal-backdrop:not([hidden])) .toast-host { top: calc(12px + env(safe-area-inset-top)); bottom: auto; }
   .toast { max-width: none; }
 
   /* Queue: a bottom sheet with a grab handle */
@@ -5316,6 +5319,18 @@ html[data-theme="daylight"] .settings-select { background-color: #ffffff; }
     min-width: 44px;
     min-height: 44px;
   }
+  .settings-page-content .btn,
+  .settings-page-content .settings-select,
+  .settings-page-select .sort-select,
+  .modal-card .btn,
+  .modal-card .settings-select,
+  .modal-card .field input,
+  .share-url-box input,
+  .radio-card .btn,
+  .state-card .btn,
+  .back-btn,
+  .shelf-link,
+  .toast-action { min-height: 44px; }
   .track-tools { opacity: 1; }
 }
 @media (max-width: 768px) {
@@ -5343,6 +5358,10 @@ html[data-theme="daylight"] .settings-select { background-color: #ffffff; }
     gap: 10px;
   }
   .settings-row:has(.settings-select) .settings-select { width: 100%; min-width: 0; }
+  .settings-row:has(> .btn ~ .btn),
+  .settings-row:has(> .sl-actions) { flex-wrap: wrap; justify-content: flex-start; gap: 12px 8px; }
+  .settings-row:has(> .btn ~ .btn) > .settings-label-wrap,
+  .settings-row:has(> .sl-actions) > .settings-label-wrap { flex: 1 0 100%; }
   .theme-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .eq-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); row-gap: 14px; }
   .shortcut-grid { grid-template-columns: 1fr; }
@@ -6214,6 +6233,8 @@ html[data-theme="daylight"] .songs-col-btn .sort-ic {
   padding-bottom: 36px;
 }
 
+.settings-page-select { display: none; }
+
 .settings-page-nav {
   position: sticky;
   top: 94px;
@@ -6384,21 +6405,8 @@ html[data-theme="daylight"] .apps-showcase-kicker {
     grid-template-columns: 1fr;
     gap: 18px;
   }
-  .settings-page-nav {
-    position: static;
-    flex-direction: row;
-    overflow-x: auto;
-    padding: 8px;
-    border-radius: 16px;
-    scrollbar-width: none;
-  }
-  .settings-page-nav::-webkit-scrollbar {
-    display: none;
-  }
-  .settings-page-nav .settings-tab {
-    white-space: nowrap;
-    flex-shrink: 0;
-  }
+  .settings-page-nav { display: none; }
+  .settings-page-select { display: inline-flex; justify-self: start; }
   .settings-page-content {
     max-width: none;
   }

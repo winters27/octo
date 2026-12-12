@@ -245,7 +245,9 @@
           onClose: ({ saved }) => {
             // Closing from inside the builder lands on Playlists; a close caused by going
             // somewhere else leaves that address alone
-            if (win?.history?.replaceState && String(win.location?.hash || '').startsWith('#/smart')) {
+            if (deps.leaveSmartAddress) {
+              deps.leaveSmartAddress();
+            } else if (win?.history?.replaceState && String(win.location?.hash || '').startsWith('#/smart')) {
               win.history.replaceState(win.history.state, '', '#/playlists');
             }
             if (saved) {
@@ -422,6 +424,24 @@
       clearBar();
     }
 
+    function backSheets() {
+      const sheets = [];
+      if (inspector?.isSheetOpen()) {
+        sheets.push({
+          key: 'manage-inspector',
+          close: reason => {
+            if (reason === 'page') return false;
+            inspector.close();
+            return !inspector.isOpen();
+          },
+        });
+      }
+      if (smart?.isSeeing?.()) {
+        sheets.push({ key: 'manage-smart-see', close: () => smart.handleEscape() });
+      }
+      return sheets;
+    }
+
     function isListRoute(route) {
       return Boolean(route && core.ROUTE_KIND[route.name]);
     }
@@ -443,7 +463,9 @@
       const oldHash = text.includes('#') ? text.slice(text.indexOf('#')) : '';
       const go = typeof proceed === 'function' ? proceed : () => deps.openRoute(route);
       const restore = () => {
-        if (oldHash && win?.history?.replaceState && win.location?.hash !== oldHash) {
+        if (deps.restoreAddress) {
+          deps.restoreAddress(oldHash);
+        } else if (oldHash && win?.history?.replaceState && win.location?.hash !== oldHash) {
           win.history.replaceState(win.history.state, '', oldHash);
         }
       };
@@ -2499,6 +2521,7 @@
       buildSingleTarget,
       decoratePlaylistDetail,
       isSheetOpen: () => Boolean(inspector?.isSheetOpen() || smart?.isOpen()),
+      backSheets,
       hasUnsaved: () => Boolean(inspector?.hasUnsaved() || smart?.hasUnsaved()),
       selectionCount: () => (list ? list.selectionCount() : 0),
       runCount: () => runs.size,
