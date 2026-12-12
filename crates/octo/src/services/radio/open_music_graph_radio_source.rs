@@ -20,8 +20,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use super::open_music_graph_store::{
-    GRAPH_HEADER_PEEK_BYTES, GraphTrackHit, MAX_SNAPSHOT_BYTES, NOTE_DOWNLOAD_NOT_NEWER,
-    OpenMusicGraphStatus, OpenMusicGraphStore, SnapshotEncoding, peek_built_unix_s, utc_100ns,
+    GRAPH_HEADER_PEEK_BYTES, GraphTrackHit, MAX_SNAPSHOT_BYTES, OpenMusicGraphStatus, OpenMusicGraphStore,
+    SnapshotEncoding, is_update_address_note, peek_built_unix_s, utc_100ns,
 };
 use super::radio_source::IRadioSource;
 use crate::services::gate::gated_fs;
@@ -243,8 +243,15 @@ struct UpdaterMeta {
     next_flight_id: u64,
     active_flight: Option<ActiveFlight>,
     last_updated_utc: Option<DateTime<Utc>>,
+    last_checked_utc: Option<DateTime<Utc>>,
     last_failed_utc: Option<DateTime<Utc>>,
     last_error: Option<String>,
+}
+
+impl UpdaterMeta {
+    fn schedule_base_utc(&self) -> Option<DateTime<Utc>> {
+        self.last_updated_utc.max(self.last_checked_utc)
+    }
 }
 
 struct TempFileGuard {
@@ -344,8 +351,10 @@ impl UpdateWorker {
                 let note = self.store.notice();
                 let status = {
                     let mut meta = self.meta.lock();
+                    let checked_at = utc_100ns(Utc::now());
+                    meta.last_checked_utc = Some(checked_at);
                     if updated {
-                        meta.last_updated_utc = Some(utc_100ns(Utc::now()));
+                        meta.last_updated_utc = Some(checked_at);
                     }
                     meta.last_error = None;
                     meta.last_failed_utc = None;
@@ -525,16 +534,19 @@ impl UpdateWorker {
                         ERR_UPDATE_FAILED.to_string()
                     })??;
             }
-            DownloadedPayload::NotNewer => {}
+            DownloadedPayload::NotNewer => return Ok(false),
             DownloadedPayload::Snapshot(encoding) => {
+                let before = self.store.snapshot_meta().map(|meta| meta.sha256);
                 let store = Arc::clone(&self.store);
                 let dl_path = dl_tmp.clone();
-                tokio::task::spawn_blocking(move || store.install_snapshot_from_file(&dl_path, encoding))
-                    .await
-                    .map_err(|err| {
-                        warn!("Catalog install task failed: {err}");
-                        ERR_UPDATE_FAILED.to_string()
-                    })??;
+                let installed =
+                    tokio::task::spawn_blocking(move || store.install_snapshot_from_file(&dl_path, encoding))
+                        .await
+                        .map_err(|err| {
+                            warn!("Catalog install task failed: {err}");
+                            ERR_UPDATE_FAILED.to_string()
+                        })??;
+                return Ok(before != Some(installed.sha256));
             }
         }
         Ok(true)
@@ -652,7 +664,7 @@ impl OpenMusicGraphUpdater {
         }
         let (last_updated, last_failed) = {
             let meta = self.meta.lock();
-            (meta.last_updated_utc, meta.last_failed_utc)
+            (meta.schedule_base_utc(), meta.last_failed_utc)
         };
         if let Some(failed_at) = last_failed
             && now < failed_at + FAILED_RETRY_BACKOFF
@@ -736,7 +748,7 @@ fn build_status(
             &schedule,
             quiet_start,
             quiet_end,
-            meta.last_updated_utc,
+            meta.schedule_base_utc(),
         )
     } else {
         None
@@ -764,7 +776,7 @@ fn build_status(
         updating: meta.updating,
         last_error: meta.last_error.clone(),
         note: note
-            .filter(|n| source_url_configured || *n != NOTE_DOWNLOAD_NOT_NEWER)
+            .filter(|n| source_url_configured || !is_update_address_note(n))
             .map(str::to_string),
     }
 }
@@ -985,7 +997,8 @@ mod tests {
     use crate::services::radio::open_music_graph_store::test_support::sample_graph_bytes;
     use crate::services::radio::open_music_graph_store::{
         DeltaPairEntry, GRAPH_FILENAME, GraphDeltaPayload, GraphSource, NOTE_CONFIG_DAMAGED,
-        NOTE_CONFIG_OLDER, NOTE_DOWNLOAD_NOT_NEWER, encode_delta_v1,
+        NOTE_CONFIG_DAMAGED_NAMED, NOTE_CONFIG_OLDER, NOTE_CONFIG_OLDER_NAMED, NOTE_DOWNLOAD_NOT_NEWER,
+        NOTE_DOWNLOAD_NOT_NEWER_NAMED, NOTE_DOWNLOAD_OLDER, NOTE_NAMED_UNUSABLE, encode_delta_v1,
     };
 
     fn dt(year: i32, month: u32, day: u32, hour: u32, min: u32) -> DateTime<Utc> {
@@ -1357,6 +1370,74 @@ mod tests {
             std::fs::read(&local).expect("config graph"),
             sample_graph_bytes(1_765_000_100)
         );
+    }
+
+    #[tokio::test]
+    async fn a_catalog_that_is_not_newer_is_no_update_but_counts_as_a_check() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/older.octograph"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(sample_graph_bytes(1_765_000_050)))
+            .mount(&server)
+            .await;
+
+        let config = tempfile::tempdir().expect("config dir");
+        let image = tempfile::tempdir().expect("image dir");
+        let bundled = image.path().join(GRAPH_FILENAME);
+        std::fs::write(&bundled, sample_graph_bytes(1_765_000_100)).expect("write built-in graph");
+        let store = Arc::new(OpenMusicGraphStore::with_bundled(config.path(), Some(bundled)));
+        let mut app_settings = AppSettings::default();
+        app_settings.radio_sources.open_music_graph_url = format!("{}/older.octograph", server.uri());
+        app_settings.radio_sources.open_music_graph_schedule = "daily".into();
+        app_settings.radio_sources.open_music_graph_quiet_start = 4;
+        app_settings.radio_sources.open_music_graph_quiet_end = 4;
+        let settings = Arc::new(SettingsStore::for_tests(app_settings));
+        let updater = OpenMusicGraphUpdater::new(Arc::clone(&store), settings, build_graph_http_client());
+        let seeded = updater.status().last_updated_utc;
+        let server = &server;
+        let requests = || async move { server.received_requests().await.map_or(0, |seen| seen.len()) };
+
+        let now = Utc::now();
+        assert!(
+            updater.maybe_run_scheduled_in_tz(now, &Utc).await,
+            "the first check runs"
+        );
+        let status = updater.status();
+        assert_eq!(status.source, Some(GraphSource::BuiltIn));
+        assert_eq!(
+            status.last_updated_utc, seeded,
+            "a catalog that is not newer is not an update"
+        );
+        assert_eq!(status.note.as_deref(), Some(NOTE_DOWNLOAD_NOT_NEWER));
+        assert!(status.last_error.is_none());
+        assert!(
+            status
+                .next_scheduled_utc
+                .is_some_and(|next| next > now + TimeDelta::hours(23)),
+            "the next check is a day after this one"
+        );
+        assert_eq!(requests().await, 1);
+
+        assert!(
+            !updater
+                .maybe_run_scheduled_in_tz(now + TimeDelta::hours(1), &Utc)
+                .await,
+            "the check is not repeated an hour later"
+        );
+        assert_eq!(requests().await, 1);
+
+        let clicked = updater.update_now().await.expect("Update now checks again");
+        assert_eq!(clicked.last_updated_utc, seeded);
+        assert_eq!(requests().await, 2);
+
+        assert!(
+            updater
+                .maybe_run_scheduled_in_tz(now + TimeDelta::hours(25), &Utc)
+                .await,
+            "the next day's check runs"
+        );
+        assert_eq!(requests().await, 3);
+        assert!(!store.graph_path().exists(), "an older download is not kept");
     }
 
     #[tokio::test]
@@ -1948,6 +2029,11 @@ mod tests {
             ("older catalog note", NOTE_DOWNLOAD_NOT_NEWER),
             ("damaged config note", NOTE_CONFIG_DAMAGED),
             ("older config note", NOTE_CONFIG_OLDER),
+            ("older catalog note, named file", NOTE_DOWNLOAD_NOT_NEWER_NAMED),
+            ("older catalog note, config folder", NOTE_DOWNLOAD_OLDER),
+            ("damaged config note, named file", NOTE_CONFIG_DAMAGED_NAMED),
+            ("older config note, named file", NOTE_CONFIG_OLDER_NAMED),
+            ("unusable named file note", NOTE_NAMED_UNUSABLE),
         ] {
             assert_clean(label, words);
         }

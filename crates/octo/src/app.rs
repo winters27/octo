@@ -3383,21 +3383,28 @@ impl Radio {
                 .with_pacing(std::time::Duration::ZERO, ListenBrainzRadioClient::MAX_QUEUE_WAIT),
             None => ListenBrainzRadioClient::new(settings.clone()),
         });
-        let graph_named_by_env =
-            std::env::var(crate::services::radio::open_music_graph_store::BUNDLED_GRAPH_FILE_ENV)
-                .is_ok_and(|value| !value.trim().is_empty());
-        let bundled_graph_source = if overrides.music_graph_bundled.is_none() && graph_named_by_env {
-            crate::services::radio::open_music_graph_store::GraphSource::Named
-        } else {
-            crate::services::radio::open_music_graph_store::GraphSource::BuiltIn
+        let (bundled_graph, bundled_graph_source, built_in_graph_fallback, graph_named_by_env) = {
+            use crate::services::radio::open_music_graph_store::{
+                BUNDLED_GRAPH_FILE_ENV, GraphSource, built_in_graph_beside_binary, bundled_graph_file,
+            };
+            match overrides.music_graph_bundled.clone() {
+                Some(bundled) => (bundled, GraphSource::BuiltIn, None, false),
+                None if std::env::var(BUNDLED_GRAPH_FILE_ENV).is_ok_and(|value| !value.trim().is_empty()) => {
+                    (
+                        bundled_graph_file(),
+                        GraphSource::Named,
+                        built_in_graph_beside_binary(),
+                        true,
+                    )
+                }
+                None => (bundled_graph_file(), GraphSource::BuiltIn, None, false),
+            }
         };
         let music_graph_store = Arc::new(OpenMusicGraphStore::with_bundled_as(
             config_dir,
-            overrides
-                .music_graph_bundled
-                .clone()
-                .or_else(crate::services::radio::open_music_graph_store::bundled_graph_file),
+            bundled_graph,
             bundled_graph_source,
+            built_in_graph_fallback,
         ));
         if !music_graph_store.is_mounted() && !graph_named_by_env {
             tracing::warn!(
@@ -3801,8 +3808,10 @@ pub struct TestServices {
     pub sonic_client: Option<Arc<dyn ISonicClient>>,
     /// Where `ListenBrainzRadioClient` sends its labs and API calls, unpaced.
     pub listen_brainz_radio_urls: Option<(String, String)>,
-    /// The music graph the install carries, in place of `data/music-graph/` beside the binary.
-    pub music_graph_bundled: Option<PathBuf>,
+    /// The music graph the install carries, in place of `data/music-graph/` beside the binary
+    /// and `OCTO_MUSIC_GRAPH_FILE`. Handler tests set `Some(None)` when they name none, so the
+    /// shell's environment never reaches them; only production leaves it `None`.
+    pub music_graph_bundled: Option<Option<PathBuf>>,
     /// Where `ListenBrainzService` sends token checks and listen submissions (a test's mock server).
     pub listen_brainz_api_base: Option<String>,
     /// `Admin:SignIn`. None runs the test with the sign-in off, for the tests of what an
@@ -5567,8 +5576,9 @@ impl AppState {
 
     fn for_tests_with_inner(
         settings: AppSettings,
-        overrides: TestServices,
+        mut overrides: TestServices,
     ) -> (AppState, octo_gate_ticket::ViolationGuard) {
+        overrides.music_graph_bundled.get_or_insert(None);
         let mut settings = settings;
         settings.admin.sign_in = overrides.sign_in.clone().unwrap_or_else(|| "off".to_string());
         let store = if overrides.environment.is_empty() {

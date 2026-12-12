@@ -139,7 +139,7 @@ mod tests {
             AppSettings::default(),
             TestServices {
                 config_dir: Some(dir.path().to_path_buf()),
-                music_graph_bundled: Some(bundled),
+                music_graph_bundled: Some(Some(bundled)),
                 ..Default::default()
             },
         );
