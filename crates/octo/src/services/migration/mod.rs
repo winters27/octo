@@ -6,6 +6,7 @@
 pub mod aes_gcm;
 pub mod binder;
 pub mod importer;
+pub mod library_map;
 pub mod matcher;
 pub mod model;
 pub mod normalizer;

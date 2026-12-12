@@ -9,6 +9,7 @@
 
 pub mod artist_info;
 pub mod cover;
+pub mod folder_scope;
 mod idle_cutoff;
 pub mod in_process;
 pub mod lyrics;
@@ -20,6 +21,8 @@ pub mod response;
 pub mod transcode;
 mod zip_download;
 
+#[cfg(test)]
+mod folder_scope_tests;
 #[cfg(test)]
 mod in_process_tests;
 #[cfg(test)]
@@ -292,7 +295,11 @@ impl LibraryServer {
             .authenticate_params(&map, bearer.as_deref(), ip)
             .await
         {
-            AccountAuthOutcome::Accepted(user) => Ok(Principal::User(user)),
+            AccountAuthOutcome::Accepted(user) => Ok(folder_scope::with_admin_libraries(
+                Principal::User(user),
+                self.own_library.live_store(),
+            )
+            .await),
             AccountAuthOutcome::MissingCredentials => Err(Box::new(response::error(
                 fmt,
                 10,
@@ -341,8 +348,10 @@ impl LibraryServer {
             Err(reply) => return *reply,
         };
 
-        let music_folder_id = parse_i64(params, "musicFolderId");
-        let scope = LibraryScope::for_principal(&principal, music_folder_id);
+        let scope = match folder_scope::scope_for(action, &principal, params) {
+            Ok(scope) => scope,
+            Err(id) => return response::error(&fmt, 70, &folder_scope::refusal_words(id)),
+        };
 
         match action.to_ascii_lowercase().as_str() {
             "ping" => response::ok_empty(&fmt),

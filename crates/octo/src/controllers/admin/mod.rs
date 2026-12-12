@@ -31,6 +31,7 @@ pub mod imports;
 pub mod json_body;
 pub mod lastfm;
 pub mod layout;
+pub mod libraries;
 pub mod library_actions;
 pub mod listening;
 pub mod logs;
@@ -213,6 +214,7 @@ pub fn library_and_job_routes() -> RouteSet {
         .merge(radio_admin::routes())
         .merge(prefetch::routes())
         .merge(own_library::routes())
+        .merge(libraries::routes())
 }
 
 /// The activity view behind the progress toasts, and the Afterglow light.
@@ -283,6 +285,10 @@ mod backup_tests;
 #[cfg(test)]
 #[path = "own_library_tests.rs"]
 mod own_library_tests;
+
+#[cfg(test)]
+#[path = "libraries_tests.rs"]
+mod libraries_tests;
 
 #[cfg(test)]
 #[path = "admin_covers_tests.rs"]

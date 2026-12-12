@@ -21,6 +21,7 @@ pub mod id_authority;
 pub mod id_moves;
 pub mod ingest;
 pub mod kinds;
+pub mod libraries;
 #[cfg(test)]
 pub mod mem_fs;
 pub mod meta;

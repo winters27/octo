@@ -2102,6 +2102,31 @@ impl OwnLibraryService {
             .map(|sec| sec.scanner.clone())
     }
 
+    /// Asks a whole pass now of library `lib` alone (`full` reads every file again). False when
+    /// no scanner runs for it, as when its folder was not there when Octo started it.
+    pub fn scan_library(&self, lib: i64, full: bool) -> Result<bool, Refusal> {
+        self.running()?;
+        let Some(scanner) = self.scanner_of(lib) else {
+            return Ok(false);
+        };
+        scanner.request(PassRequest::Whole {
+            full,
+            accept: AcceptMode::No,
+        });
+        Ok(true)
+    }
+
+    /// The state of running library `lib`, the main library's or another's; `None` when no
+    /// scanner runs for it.
+    pub fn library_state(&self, lib: i64) -> Option<LibraryState> {
+        if let Some(root) = self.live.lock().root.as_ref()
+            && root.scanner.lib() == lib
+        {
+            return Some(self.state.get());
+        }
+        self.secondary_roots.lock().get(&lib).map(|sec| sec.state.get())
+    }
+
     /// The root folder of running library `lib`, the main library's or a member's.
     pub fn root_of(&self, lib: i64) -> Option<PathBuf> {
         if let Some(root) = self.live.lock().root.as_ref()

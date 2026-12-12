@@ -14,6 +14,7 @@ use tracing::{info, warn};
 use unicode_normalization::UnicodeNormalization;
 
 use super::binder::reconcile_pending_source_aliases;
+use super::library_map;
 use super::passwords::{
     PasswordAction, PasswordChoices, UserPasswordOutcome, check_set_here_passwords, not_carried,
     plan_passwords, stand_in_password, switch_refusal,
@@ -238,37 +239,26 @@ pub async fn run_navidrome_migration_with(
         .unwrap_or_default();
 
     let mut libraries_imported = 0usize;
+    let mut landings = library_map::Landings::same_ids();
     if let Some(lib_store) = state.own_library.live_store() {
         let nd_libs = std::mem::take(&mut snap.libraries);
-        libraries_imported = lib_store
-            .write(move |tx| {
-                let mut lib_added = 0usize;
-                for lib in &nd_libs {
-                    let changes = tx.execute(
-                        "INSERT OR IGNORE INTO library (lib, navidrome_library_id, navidrome_prefix, name, root, created_utc)
-                         VALUES (?1, ?2, x'', ?3, ?4, ?5)",
-                        params![
-                            lib.id.max(1),
-                            lib.id.max(1),
-                            lib.name,
-                            lib.path.as_bytes(),
-                            now_ms,
-                        ],
-                    )?;
-                    if changes > 0 {
-                        lib_added += 1;
-                    }
-                }
-                Ok(lib_added)
-            })
+        let (added, landed) = lib_store
+            .write(move |tx| Ok(library_map::land(tx, &nd_libs, now_ms)?))
             .await
             .map_err(|e| MigrationError::Failed(format!("Could not update library.db: {e}")))?;
+        libraries_imported = added;
+        for (navidrome_id, octo_id) in landed.moved() {
+            info!(
+                "MIGRATION Navidrome library {navidrome_id} landed on Octo library {octo_id}, the one with its folder"
+            );
+        }
+        landings = landed;
     }
 
     let mut album_libs: HashMap<&str, HashSet<i64>> = HashMap::new();
     let mut artist_libs: HashMap<&str, HashSet<i64>> = HashMap::new();
     for song in &snap.songs {
-        let lib_id = song.library_id.max(1);
+        let lib_id = landings.lib(song.library_id);
         if !song.album_id.is_empty() {
             album_libs
                 .entry(song.album_id.as_str())
@@ -289,18 +279,18 @@ pub async fn run_navidrome_migration_with(
         if song.id.is_empty() {
             continue;
         }
-        let lib_id = song.library_id.max(1);
+        let navidrome_lib = song.library_id.max(1);
         let staged_rel_path = stage_navidrome_song_rel_path(
             &song.path,
             explicit_from_segs.as_deref(),
             &explicit_to_segs,
-            lib_roots_by_id.get(&lib_id),
+            lib_roots_by_id.get(&navidrome_lib),
         );
         pending_aliases.push(PendingSourceAliasRecord {
             source_kind: "navidrome".to_string(),
             item_type: ItemType::Song,
             source_id: song.id.clone(),
-            library_id: lib_id,
+            library_id: landings.lib(navidrome_lib),
             rel_path: staged_rel_path,
             title: song.title.clone(),
             artist: song.artist.clone(),
@@ -436,7 +426,9 @@ pub async fn run_navidrome_migration_with(
     // 2. Users & library grants in accounts.db (idempotent by username)
     let mut grants_by_user_id: HashMap<String, Vec<i64>> = HashMap::new();
     for (uid, lib_id) in &snap.user_libraries {
-        grants_by_user_id.entry(uid.clone()).or_default().push(*lib_id);
+        if let Some(octo_lib) = landings.grant(*lib_id) {
+            grants_by_user_id.entry(uid.clone()).or_default().push(octo_lib);
+        }
     }
 
     let mut users_created = 0usize;

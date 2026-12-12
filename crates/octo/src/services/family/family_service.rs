@@ -1137,6 +1137,13 @@ impl FamilyService {
                         hooks.folders.remove_if_empty(&username).await;
                         let words = e.body().unwrap_or("").to_ascii_lowercase();
                         return Err(match &e {
+                            limit if crate::services::own_library::libraries::is_limit_refusal(limit) => {
+                                FamilyError::Conflict(
+                                    crate::services::own_library::libraries::member_limit_words(
+                                        &display_name,
+                                    ),
+                                )
+                            }
                             AdminError::Status { status, .. }
                                 if (400..500).contains(status)
                                     && ["exist", "directory", "path", "not found", "no such"]

@@ -17,6 +17,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tracing::info;
 
+use super::libraries;
 use super::plumbing::{browse_cookie, error_json, is_https, ok};
 use crate::app::AppState;
 use crate::http::routes::RouteSet;
@@ -128,6 +129,7 @@ async fn list_accounts(State(state): State<AppState>) -> Response {
                 "serverMode": mode.as_str(),
                 "needsBootstrap": needs_bootstrap,
                 "users": users,
+                "familyUserIds": libraries::family_user_ids(&state),
             }))
         }
         Err(err) => account_error(&err),
@@ -169,6 +171,13 @@ async fn create_account(
             );
         }
     };
+    let library_ids = match req.library_ids {
+        Some(ids) => match libraries::checked_library_ids(&state, None, req.is_admin, ids).await {
+            Ok(ids) => ids,
+            Err(refused) => return refused.reply(),
+        },
+        None => libraries::default_library_ids(&state).await,
+    };
     let input = CreateUserInput {
         username: req.username,
         password: req.password,
@@ -176,7 +185,7 @@ async fn create_account(
         email: req.email,
         is_admin: req.is_admin,
         roles: req.roles.unwrap_or_default(),
-        library_ids: req.library_ids.unwrap_or_else(|| vec![1]),
+        library_ids,
     };
     match state.accounts.create_user(input).await {
         Ok(user) => {
@@ -219,6 +228,21 @@ async fn update_account(
         Ok(req) => req,
         Err(_) => return error_json(StatusCode::BAD_REQUEST, "Invalid JSON account update payload."),
     };
+    let library_ids = match req.library_ids {
+        Some(ids) => {
+            let existing = match state.accounts.get_user_by_id(&id).await {
+                Ok(Some(user)) => user,
+                Ok(None) => return account_error(&AccountError::NotFound),
+                Err(err) => return account_error(&err),
+            };
+            let is_admin = req.is_admin.unwrap_or(existing.is_admin);
+            match libraries::checked_library_ids(&state, Some(&existing), is_admin, ids).await {
+                Ok(ids) => Some(ids),
+                Err(refused) => return refused.reply(),
+            }
+        }
+        None => None,
+    };
     let input = UpdateUserInput {
         display_name: req.display_name,
         email: req.email,
@@ -226,7 +250,7 @@ async fn update_account(
         disabled: req.disabled,
         password: None,
         roles: req.roles,
-        library_ids: req.library_ids,
+        library_ids,
     };
     match state.accounts.update_user_by_id(&id, input).await {
         Ok(outcome) => {

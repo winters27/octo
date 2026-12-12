@@ -5,6 +5,7 @@
   'use strict';
 
   const API = '/api/admin/accounts';
+  const LIBRARIES_API = '/api/admin/libraries';
   const MIN_PASSWORD_LEN = 8;
   const NO_ANSWER = 'Octo did not answer. Try again in a moment.';
 
@@ -124,7 +125,47 @@
       + `<span class="users-stat-value">${esc(keys)}</span></div>`;
   }
 
-  function renderUsersList(users) {
+  function libraryList(libs) {
+    return Array.isArray(libs?.libraries) ? libs.libraries : [];
+  }
+
+  function libraryWords(user, libs) {
+    const all = libraryList(libs);
+    if (all.length < 2) return '';
+    if (user?.isAdmin) return 'Every library';
+    const ids = Array.isArray(user?.libraryIds) ? user.libraryIds.map(Number) : [];
+    const names = all.filter(lib => ids.includes(Number(lib.id))).map(lib => lib.name);
+    if (!names.length) return 'No libraries';
+    if (names.length === all.length) return 'Every library';
+    return names.length === 1 ? `Library: ${names[0]}` : `Libraries: ${names.join(', ')}`;
+  }
+
+  function renderLibraryPicker(opts) {
+    const all = libraryList(opts?.libs);
+    if (all.length < 2) return '';
+    const head = '<div class="users-libs-head"><span class="users-switch-title">Libraries</span>';
+    if (opts.isAdmin) {
+      return `${head}<span class="users-switch-desc">Admins can play every library.</span></div>`;
+    }
+    if (opts.family) {
+      const names = all.filter(lib => (opts.chosen || []).map(Number).includes(Number(lib.id))).map(lib => lib.name);
+      return `${head}<span class="users-switch-desc">${esc(opts.username || 'This person')} is in your Family, so their libraries are set on the Family page.</span></div>`
+        + `<div class="users-libs-now">${esc(names.join(', ') || 'No libraries')}</div>`;
+    }
+    const chosen = (opts.chosen || []).map(Number);
+    const boxes = all.map(lib => {
+      const kind = lib.kind === 'main' ? 'Music folder' : lib.kind === 'member' ? (lib.owner ? `Family: ${lib.owner}` : 'Family') : '';
+      return '<label class="users-lib-check">'
+        + `<input type="checkbox" data-lib-pick="${esc(lib.id)}"${chosen.includes(Number(lib.id)) ? ' checked' : ''} />`
+        + `<span class="users-lib-name">${esc(lib.name)}</span>`
+        + (kind ? `<span class="users-lib-kind">${esc(kind)}</span>` : '')
+        + '</label>';
+    }).join('');
+    return `${head}<span class="users-switch-desc">What this person sees in their apps. Pick at least one.</span></div>`
+      + `<div class="users-libs-grid">${boxes}</div>`;
+  }
+
+  function renderUsersList(users, libs) {
     const list = Array.isArray(users) ? users : [];
     if (!list.length) {
       return '<div class="users-empty">'
@@ -145,6 +186,8 @@
       const emailPart = user.email ? `<span>${esc(user.email)}</span>` : '';
       const keyPart = plural(Number(user.apiKeyCount) || 0, 'API key');
       const loginPart = user.lastLoginUtc ? `Last sign-in ${formatUtc(user.lastLoginUtc)}` : 'Never signed in';
+      const libWords = libraryWords(user, libs);
+      const libPart = libWords ? `<span class="users-libs-meta">${esc(libWords)}</span>` : '';
       const deleteTitle = lastAdmin ? ' title="Cannot delete the last active administrator"' : '';
 
       return `<li class="users-row${user.disabled ? ' is-disabled' : ''}" data-user-id="${esc(user.id)}">`
@@ -157,7 +200,7 @@
         + rolePill
         + disabledPill
         + '</div>'
-        + `<div class="users-meta-line">${emailPart}<span>${esc(keyPart)}</span><span>${esc(loginPart)}</span></div>`
+        + `<div class="users-meta-line">${emailPart}${libPart}<span>${esc(keyPart)}</span><span>${esc(loginPart)}</span></div>`
         + '</div>'
         + '</div>'
         + '<div class="users-row-actions">'
@@ -199,6 +242,7 @@
     const byId = id => doc.getElementById(id);
 
     let payload = { serverMode: 'navidrome', needsBootstrap: false, users: [] };
+    let libs = null;
     let editingUserId = null;
     let passwordUserId = null;
     let keysUserId = null;
@@ -242,12 +286,21 @@
       if (statsEl) statsEl.innerHTML = renderStats(payload.users);
 
       const listEl = byId('users-list-root');
-      if (listEl) listEl.innerHTML = renderUsersList(payload.users);
+      if (listEl) listEl.innerHTML = renderUsersList(payload.users, libs);
+    }
+
+    async function loadLibraries() {
+      try {
+        const r = await deps.api(LIBRARIES_API, { cache: 'no-store' });
+        libs = r?.ok ? await r.json() : null;
+      } catch {
+        libs = null;
+      }
     }
 
     async function refresh() {
       try {
-        const r = await deps.api(API, { cache: 'no-store' });
+        const [r] = await Promise.all([deps.api(API, { cache: 'no-store' }), loadLibraries()]);
         if (!r?.ok) return payload;
         payload = await r.json();
         draw();
@@ -255,6 +308,37 @@
       } catch {
         return payload;
       }
+    }
+
+    function isFamily(user) {
+      return Boolean(user && (payload.familyUserIds || []).includes(user.id));
+    }
+
+    function pickerChosen() {
+      return Array.from(doc.querySelectorAll('#ue-libs-section input[data-lib-pick]'))
+        .filter(box => box.checked)
+        .map(box => Number(box.dataset.libPick));
+    }
+
+    function drawLibraryPicker(chosen) {
+      const section = byId('ue-libs-section');
+      if (!section) return;
+      const user = editingUserId ? findUser(editingUserId) : null;
+      const html = renderLibraryPicker({
+        libs,
+        chosen,
+        isAdmin: Boolean(byId('ue-is-admin')?.checked),
+        family: isFamily(user),
+        username: user?.username,
+      });
+      section.innerHTML = html;
+      section.hidden = !html;
+    }
+
+    function pickerSends() {
+      const section = byId('ue-libs-section');
+      if (!section || section.hidden || !section.querySelector('input[data-lib-pick]')) return false;
+      return !byId('ue-is-admin')?.checked;
     }
 
     function readRolesFromForm() {
@@ -325,6 +409,7 @@
       if (byId('ue-admin-note')) byId('ue-admin-note').textContent = 'Can sign in to this dashboard, manage users, and run library actions.';
       if (byId('ue-error')) byId('ue-error').textContent = '';
       fillRolesInForm(DEFAULT_ROLES);
+      drawLibraryPicker(libs?.sharedIds || []);
       syncCreatePasswordHint();
       openModal('user-editor-modal');
     }
@@ -361,6 +446,7 @@
       }
       if (byId('ue-error')) byId('ue-error').textContent = '';
       fillRolesInForm(user.roles);
+      drawLibraryPicker(user.libraryIds || []);
       openModal('user-editor-modal');
     }
 
@@ -369,6 +455,13 @@
       const errEl = byId('ue-error');
       if (errEl) errEl.textContent = '';
       const saveBtn = byId('ue-submit');
+      const sendsLibraries = pickerSends();
+      const libraryIds = sendsLibraries ? pickerChosen() : null;
+      if (sendsLibraries && !libraryIds.length) {
+        if (errEl) errEl.textContent = 'Pick at least one library this person can play.';
+        return;
+      }
+      const withLibraries = body => (libraryIds ? { ...body, libraryIds } : body);
       if (saveBtn) saveBtn.disabled = true;
 
       try {
@@ -388,14 +481,14 @@
           const r = await deps.api(API, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
+            body: JSON.stringify(withLibraries({
               username,
               password: pass,
               displayName: (byId('ue-display-name')?.value || '').trim(),
               email: (byId('ue-email')?.value || '').trim(),
               isAdmin: Boolean(byId('ue-is-admin')?.checked),
               roles: readRolesFromForm(),
-            }),
+            })),
           });
           const data = r ? await r.json().catch(() => ({})) : {};
           if (!r?.ok) {
@@ -409,13 +502,13 @@
           const r = await deps.api(`${API}/${encodeURIComponent(editingUserId)}`, {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
+            body: JSON.stringify(withLibraries({
               displayName: (byId('ue-display-name')?.value || '').trim(),
               email: (byId('ue-email')?.value || '').trim(),
               isAdmin: Boolean(byId('ue-is-admin')?.checked),
               disabled: Boolean(byId('ue-disabled')?.checked),
               roles: readRolesFromForm(),
-            }),
+            })),
           });
           const data = r ? await r.json().catch(() => ({})) : {};
           if (!r?.ok) {
@@ -632,6 +725,11 @@
     byId('ue-pass')?.addEventListener('input', syncCreatePasswordHint);
     byId('ue-pass-confirm')?.addEventListener('input', syncCreatePasswordHint);
     byId('ue-form')?.addEventListener('submit', handleEditorSubmit);
+    byId('ue-is-admin')?.addEventListener('change', () => {
+      const user = editingUserId ? findUser(editingUserId) : null;
+      const chosen = pickerChosen();
+      drawLibraryPicker(chosen.length ? chosen : (user?.libraryIds || libs?.sharedIds || []));
+    });
     byId('ue-cancel')?.addEventListener('click', () => closeModal('user-editor-modal'));
 
     byId('up-pass')?.addEventListener('input', syncResetPasswordHint);
@@ -687,7 +785,7 @@
       openKeysModal,
       handleCreateApiKey,
       handleRevokeApiKey,
-      getState: () => ({ payload, currentKeys, revealedKey }),
+      getState: () => ({ payload, libs, currentKeys, revealedKey }),
     };
   }
 
@@ -703,6 +801,8 @@
     renderStats,
     renderUsersList,
     renderApiKeysList,
+    libraryWords,
+    renderLibraryPicker,
     mount,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

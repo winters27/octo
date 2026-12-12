@@ -15,6 +15,7 @@ use super::family_service::MemberAccounts;
 use super::navidrome_admin::{AdminError, NavidromeAdmin, NdLibrary, NdUser};
 use crate::services::accounts::{AccountError, AccountService, CreateUserInput, UpdateUserInput, UserRoles};
 use crate::services::common::MusicFolder;
+use crate::services::own_library::libraries;
 use crate::services::own_library::service::OwnLibraryService;
 use crate::services::user_data::UserDataService;
 use octo_store::Store;
@@ -266,8 +267,11 @@ impl MemberAccounts for OctoMemberAccounts {
                     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                     let same = trimmed == norm_path;
                     if same {
-                        return Ok(*id);
+                        return Ok(Some(*id));
                     }
+                }
+                if libraries::no_room(existing.len()).is_some() {
+                    return Ok(None);
                 }
 
                 let next_lib: i64 = existing
@@ -281,10 +285,13 @@ impl MemberAccounts for OctoMemberAccounts {
                      VALUES (?1, ?2, x'', ?3, ?4, ?5)",
                     params![next_lib, next_lib, lib_name, norm_path.as_bytes(), now_ms],
                 )?;
-                Ok(next_lib)
+                Ok(Some(next_lib))
             })
             .await
             .map_err(|e| AdminError::Http(format!("Could not create library: {e}")))?;
+        let Some(lib_id) = lib_id else {
+            return Err(libraries::limit_refusal());
+        };
 
         let own = Arc::clone(&self.own_library);
         own.sync_secondary_libraries().await;
