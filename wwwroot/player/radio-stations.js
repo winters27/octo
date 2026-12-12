@@ -13,6 +13,7 @@
     adminsOnlyBody: 'Ask the person who runs this server to add the station you want. You can listen to every station in Live radio.',
     emptyTitle: 'No stations yet',
     emptyBody: 'Add a station with the web address of its stream, and everyone on this server can tune in from Live radio.',
+    madeByOcto: 'Made by Octo from what you play',
     nameMissing: 'Give the station a name.',
     streamMissing: 'Paste the full stream address, starting with http or https.',
     homeBad: 'Use a full web address starting with http or https, or leave it empty.',
@@ -80,16 +81,50 @@
       </form>`;
   }
 
-  function rowHtml(ctx, station, liveUrl) {
+  const LOOKS = Object.freeze({
+    idle: { label: 'Listen', says: 'Listen to', icon: 'pi-play', press: 'play' },
+    connecting: { label: 'Connecting', says: 'Stop connecting to', icon: '', press: 'toggle' },
+    playing: { label: 'Pause', says: 'Pause', icon: 'pi-pause', press: 'toggle', chip: 'Playing now' },
+    paused: { label: 'Listen', says: 'Listen to', icon: 'pi-play', press: 'toggle', chip: 'Paused' },
+    failed: { label: 'Try again', says: 'Try again to listen to', icon: 'pi-play', press: 'play', chip: "Couldn't connect" },
+  });
+
+  function stateOf(live, station) {
+    if (!live?.url || live.url !== station?.streamUrl) return 'idle';
+    if (live.failed) return 'failed';
+    if (live.loading) return 'connecting';
+    return live.playing ? 'playing' : 'paused';
+  }
+
+  function chipHtml(esc, state) {
+    const { chip } = LOOKS[state];
+    return chip ? `<span class="pp-chip${state === 'failed' ? ' is-warn' : ''}">${esc(chip)}</span>` : '';
+  }
+
+  function listenHtml(esc, station, state, attrs, cls = '') {
+    const look = LOOKS[state];
+    const mark = look.icon
+      ? `<svg class="ic" aria-hidden="true"><use href="#${look.icon}"/></svg>`
+      : '<span class="rs-spin" aria-hidden="true"></span>';
+    return `<button type="button" class="btn btn-sm rs-listen${cls}" ${attrs} aria-label="${esc(`${look.says} ${station.name || 'this station'}`)}">${mark}<span>${look.label}</span></button>`;
+  }
+
+  function sourceWords(station) {
+    return isMadeByOcto(station)
+      ? WORDS.madeByOcto
+      : pagesKit().hostOf(station?.homePageUrl || station?.homepageUrl || station?.streamUrl);
+  }
+
+  function rowHtml(ctx, station, live) {
     const { esc } = ctx;
     const kit = pagesKit();
     const id = String(station.id || '');
-    const live = Boolean(liveUrl) && liveUrl === station.streamUrl;
+    const state = stateOf(live, station);
     const made = isMadeByOcto(station);
     const home = station.homePageUrl || station.homepageUrl || '';
     const name = station.name || 'this station';
     const where = made
-      ? '<span>Made by Octo from what you play</span>'
+      ? `<span>${esc(WORDS.madeByOcto)}</span>`
       : `<span>${esc(kit.hostOf(station.streamUrl))}</span>${home ? `<a class="rs-home" href="${esc(home)}" target="_blank" rel="noopener noreferrer">${esc(kit.hostOf(home))}</a>` : ''}`;
     const tools = made
       ? '<span class="rs-tools-gap" aria-hidden="true"></span>'
@@ -100,16 +135,14 @@
             <svg class="ic" aria-hidden="true"><use href="#pi-trash"/></svg>
           </button>`;
     return `
-      <li class="pp-row rs-row${live ? ' is-live' : ''}${made ? ' is-made' : ''}" data-rs-row="${esc(id)}">
+      <li class="pp-row rs-row${state === 'idle' ? '' : ' is-live'}${made ? ' is-made' : ''}" data-rs-row="${esc(id)}" data-rs-state="${state}">
         <span class="pp-art rs-art" aria-hidden="true"></span>
         <div class="pp-text">
-          <div class="pp-title">${esc(station.name || 'Unnamed station')}${live ? ' <span class="pp-chip">Playing now</span>' : ''}</div>
+          <div class="pp-title">${esc(station.name || 'Unnamed station')} ${chipHtml(esc, state)}</div>
           <div class="pp-meta">${where}</div>
         </div>
         <div class="pp-actions">
-          <button type="button" class="btn btn-sm" data-rs-listen="${esc(id)}" aria-label="Listen to ${esc(name)}">
-            <svg class="ic" aria-hidden="true"><use href="#pi-play"/></svg><span>${live ? 'Playing' : 'Listen'}</span>
-          </button>
+          ${listenHtml(esc, station, state, `data-rs-listen="${esc(id)}"`)}
           ${tools}
         </div>
       </li>`;
@@ -121,10 +154,10 @@
       <header class="page-head pp-head">
         <h1>${esc(WORDS.title)}</h1>
         <p class="pp-sub">${esc(WORDS.sub)}</p>
-        ${admin ? `<div class="page-controls">
+        ${admin && count ? `<div class="page-controls">
           <button type="button" class="btn btn-primary" data-rs-add><svg class="ic" aria-hidden="true"><use href="#pi-plus"/></svg>Add station</button>
           <span class="spacer"></span>
-          ${count ? `<span class="page-count">${esc(pagesKit().plural(count, 'station', 'stations'))}</span>` : ''}
+          <span class="page-count">${esc(pagesKit().plural(count, 'station', 'stations'))}</span>
         </div>` : ''}
       </header>`;
   }
@@ -148,7 +181,7 @@
 
     function draw() {
       const { esc } = ctx;
-      const liveUrl = ctx.liveRadioUrl();
+      const live = ctx.liveRadio();
       let body;
       if (!state.admin) {
         body = ctx.stateCard(WORDS.adminsOnlyTitle, WORDS.adminsOnlyBody, {
@@ -161,10 +194,23 @@
           action: '<button type="button" class="btn btn-primary" data-rs-add>Add station</button>',
         });
       } else {
-        body = `<ul class="pp-list" aria-label="Radio stations">${state.stations.map(st => rowHtml(ctx, st, liveUrl)).join('')}</ul>`;
+        body = `<ul class="pp-list" aria-label="Radio stations">${state.stations.map(st => rowHtml(ctx, st, live)).join('')}</ul>`;
       }
       stage.innerHTML = `<div class="pp-page rs-page">${headHtml(esc, { admin: state.admin, count: state.stations.length })}${body}</div>`;
     }
+
+    function follow() {
+      if (!ctx.live()) return;
+      const live = ctx.liveRadio();
+      stage.querySelectorAll('[data-rs-row]').forEach(row => {
+        const station = find(row.dataset.rsRow);
+        if (!station || row.dataset.rsState === stateOf(live, station)) return;
+        const focused = row.querySelector('[data-rs-listen]') === row.ownerDocument?.activeElement;
+        row.outerHTML = rowHtml(ctx, station, live);
+        if (focused) stage.querySelector(`[data-rs-listen="${root.CSS.escape(String(station.id))}"]`)?.focus();
+      });
+    }
+    root.addEventListener?.('octo-radio-change', follow, ctx.signal ? { signal: ctx.signal } : undefined);
 
     function find(id) {
       return state.stations.find(st => String(st.id) === String(id)) || null;
@@ -257,10 +303,8 @@
       const listen = ev.target.closest('[data-rs-listen]');
       if (listen) {
         const station = find(listen.dataset.rsListen);
-        if (station) {
-          ctx.playRadio(station);
-          draw();
-        }
+        if (station && LOOKS[stateOf(ctx.liveRadio(), station)].press === 'toggle') ctx.toggleRadio();
+        else if (station) ctx.playRadio(station);
         return;
       }
       const edit = ev.target.closest('[data-rs-edit]');
@@ -313,6 +357,6 @@
     })();
   }
 
-  root.OctoRadioStationsPage = { WORDS, checkStation, stationParams, isAdmin, isMadeByOcto, render };
+  root.OctoRadioStationsPage = { WORDS, LOOKS, stateOf, listenHtml, sourceWords, checkStation, stationParams, isAdmin, isMadeByOcto, render };
   pagesKit()?.define('radio-stations', { render, nav: 'explore' });
 })(typeof window !== 'undefined' ? window : globalThis);

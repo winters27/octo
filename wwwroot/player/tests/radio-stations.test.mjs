@@ -55,7 +55,7 @@ function fakeStage() {
   };
 }
 
-function pageCtx(stage, { stations = [], profile, liveUrl = '' }) {
+function pageCtx(stage, { stations = [], profile, live = { url: '', playing: false, loading: false, failed: false } }) {
   const calls = [];
   const played = [];
   return {
@@ -71,7 +71,8 @@ function pageCtx(stage, { stations = [], profile, liveUrl = '' }) {
       profile: async () => profile,
       live: () => true,
       signal: null,
-      liveRadioUrl: () => liveUrl,
+      liveRadio: () => live,
+      toggleRadio: () => played.push('toggle'),
       playRadio: station => played.push(station),
       client: {
         call: async (endpoint, params) => {
@@ -101,7 +102,7 @@ test("an admin sees every station with Listen, Edit and Delete, and the playing 
     { id: 'ir_2', name: 'Morning news', streamUrl: 'https://news.test/live' },
   ];
   const stage = fakeStage();
-  const { ctx, calls, played } = pageCtx(stage, { stations, profile: { adminRole: true }, liveUrl: 'https://news.test/live' });
+  const { ctx, calls, played } = pageCtx(stage, { stations, profile: { adminRole: true }, live: { url: 'https://news.test/live', playing: true } });
   await R.render(ctx);
   assert.deepEqual(calls.map(c => c[0]), ['getInternetRadioStations']);
   const html = stage.innerHTML;
@@ -142,4 +143,60 @@ test('an admin with no stations gets the way to add one', async () => {
   await R.render(pageCtx(stage, { profile: { adminRole: true } }).ctx);
   assert.match(stage.innerHTML, new RegExp(R.WORDS.emptyTitle));
   assert.match(stage.innerHTML, /data-rs-add/);
+});
+
+test('a row says what the station is really doing, and its button does the opposite', async () => {
+  const { OctoRadioStationsPage: R } = load();
+  const station = { id: 'ir_1', name: 'Night jazz', streamUrl: 'https://radio.test/jazz' };
+  const url = station.streamUrl;
+  const states = [
+    [{ url: '' }, 'idle', 'Listen', null, 'play'],
+    [{ url: 'https://other.test/live', playing: true }, 'idle', 'Listen', null, 'play'],
+    [{ url, loading: true, playing: true }, 'connecting', 'Connecting', null, 'toggle'],
+    [{ url, playing: true }, 'playing', 'Pause', 'Playing now', 'toggle'],
+    [{ url }, 'paused', 'Listen', 'Paused', 'toggle'],
+    [{ url, failed: true }, 'failed', 'Try again', "Couldn't connect", 'play'],
+  ];
+  for (const [live, state, label, chip, press] of states) {
+    assert.equal(R.stateOf(live, station), state);
+    assert.equal(R.LOOKS[state].press, press);
+    const stage = fakeStage();
+    const { ctx, played } = pageCtx(stage, { stations: [station], profile: { adminRole: true }, live });
+    await R.render(ctx);
+    assert.match(stage.innerHTML, new RegExp(`<span>${label}</span></button>`));
+    if (chip) assert.ok(stage.innerHTML.includes(chip.replace("'", '&#39;')), chip);
+    else assert.doesNotMatch(stage.innerHTML, /pp-chip/, state);
+    const onClick = stage.listeners.find(([type]) => type === 'click')[1];
+    onClick({ target: { closest: sel => (sel === '[data-rs-listen]' ? { dataset: { rsListen: 'ir_1' } } : null) } });
+    assert.equal(played[0] === 'toggle' ? 'toggle' : 'play', press);
+  }
+});
+
+test('the rows follow the player: only a row whose state changed is drawn again', async () => {
+  const win = load();
+  const R = win.OctoRadioStationsPage;
+  const watching = {};
+  win.addEventListener = (type, fn) => { watching[type] = fn; };
+  win.CSS = { escape: s => s };
+  const stations = [
+    { id: 'a', name: 'A', streamUrl: 'https://a.test/live' },
+    { id: 'b', name: 'B', streamUrl: 'https://b.test/live' },
+  ];
+  const live = { url: 'https://a.test/live', loading: true };
+  const stage = fakeStage();
+  await R.render(pageCtx(stage, { stations, profile: { adminRole: true }, live }).ctx);
+  const row = (id, state) => ({ dataset: { rsRow: id, rsState: state }, querySelector: () => null, ownerDocument: { activeElement: {} }, outerHTML: '' });
+  const rows = [row('a', 'connecting'), row('b', 'idle')];
+  stage.querySelectorAll = sel => (sel === '[data-rs-row]' ? rows : []);
+  live.loading = false;
+  live.playing = true;
+  watching['octo-radio-change']();
+  assert.match(rows[0].outerHTML, /Playing now/);
+  assert.equal(rows[1].outerHTML, '');
+});
+
+test('Live radio and Radio stations name a station\'s source the same way', () => {
+  const { OctoRadioStationsPage: R } = load();
+  assert.equal(R.sourceWords({ streamUrl: 'http://127.0.0.1:59911/radio/stream/e91f' }), R.WORDS.madeByOcto);
+  assert.equal(R.sourceWords({ streamUrl: 'https://s1.radio.test/live', homePageUrl: 'https://www.radio.test' }), 'radio.test');
 });

@@ -152,7 +152,11 @@
     onTick,
     onError,
     radioDiscoveryAvailable = null,
+    radioConnectMs = 20000,
   } = {}) {
+    let radioAttempt = 0;
+    let radioHeard = false;
+    let radioTimer = null;
     const decks = audio ? (audioB && audioB !== audio ? [audio, audioB] : [audio]) : [];
     const radioEl = radioAudio || audio || null;
     const hasDualDeck = decks.length === 2;
@@ -217,6 +221,7 @@
       streamSpec: { format: 'raw', maxBitRate: 0, isTranscoded: false, label: 'Original' },
       decodeRetryCount: 0,
       activeRadio: null,
+      radioFailed: false,
       radioSession: null,
       radioRetuning: false,
       scrobbledCurrent: false,
@@ -436,6 +441,7 @@
         index: state.index,
         track: currentTrack(),
         activeRadio: state.activeRadio,
+        radioFailed: Boolean(state.activeRadio && state.radioFailed),
         radioSession: state.radioSession
           ? {
             id: state.radioSession.id,
@@ -1442,6 +1448,10 @@
       if (!targetEl) return;
       if (!currentTrack() && !state.activeRadio) return;
       dsp?.ensureResumed?.();
+      if (state.activeRadio && (state.radioFailed || !radioHeard)) {
+        playRadio(state.activeRadio);
+        return;
+      }
       if (!targetEl.src && currentTrack()) {
         const resumeAt = state.pendingResumeTime;
         loadCurrent(true, { startAt: resumeAt });
@@ -1645,20 +1655,40 @@
       for (const el of decks) {
         if (el !== radioEl) detachElement(el);
       }
+      const attempt = radioAttempt + 1;
+      radioAttempt = attempt;
+      radioHeard = false;
       state.activeRadio = { ...station };
+      state.radioFailed = false;
       state.currentTime = 0;
       state.duration = 0;
+      state.playing = false;
       state.loading = true;
+      clearTimeout(radioTimer);
+      radioTimer = decks.includes(radioEl) ? null : setTimeout(() => failRadio(attempt, true), radioConnectMs);
+      radioTimer?.unref?.();
       radioEl.src = station.streamUrl;
       applyAudioVolume();
       syncMediaSession();
       notify();
-      radioEl.play()?.catch?.(() => {
-        state.loading = false;
-        state.playing = false;
-        reportErr(`Could not tune in to ${station.name}.`);
-        notify();
+      radioEl.play()?.catch?.(err => {
+        if (err?.name !== 'AbortError') failRadio(attempt);
       });
+    }
+
+    function failRadio(attempt, timedOut = false) {
+      const station = state.activeRadio;
+      if (attempt !== radioAttempt || !station || state.radioFailed) return;
+      clearTimeout(radioTimer);
+      state.radioFailed = true;
+      state.loading = false;
+      state.playing = false;
+      if (!radioEl.paused) radioEl.pause();
+      reportErr(radioHeard
+        ? `${station.name} stopped sending music. Try again in a moment.`
+        : `Could not tune in to ${station.name}.${timedOut ? " It isn't answering." : ''}`);
+      syncMediaSession();
+      notify();
     }
 
     function reloadCurrent({ preservePosition = false } = {}) {
@@ -1822,36 +1852,37 @@
 
     if (radioEl && !decks.includes(radioEl) && typeof radioEl.addEventListener === 'function') {
       radioEl.addEventListener('play', () => {
-        if (!state.activeRadio) return;
+        if (!state.activeRadio || state.radioFailed) return;
         state.playing = true;
-        state.loading = false;
+        state.loading = radioEl.readyState === undefined ? false : radioEl.readyState < 3;
         syncMediaSession();
         notify();
       });
       radioEl.addEventListener('pause', () => {
         if (!state.activeRadio) return;
+        clearTimeout(radioTimer);
         state.playing = false;
         state.loading = false;
         syncMediaSession();
         notify();
       });
       radioEl.addEventListener('waiting', () => {
-        if (!state.activeRadio) return;
+        if (!state.activeRadio || state.radioFailed) return;
         state.loading = true;
         notify();
       });
       radioEl.addEventListener('playing', () => {
         if (!state.activeRadio) return;
+        clearTimeout(radioTimer);
+        radioHeard = true;
+        state.radioFailed = false;
         state.loading = false;
         state.playing = true;
         notify();
       });
       radioEl.addEventListener('error', () => {
         if (!state.activeRadio || !radioEl.src) return;
-        state.loading = false;
-        state.playing = false;
-        reportErr(`Stream disconnected for ${state.activeRadio.name}.`);
-        notify();
+        failRadio(radioAttempt);
       });
     }
 
