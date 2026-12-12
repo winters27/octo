@@ -70,6 +70,7 @@ mod tests {
 
     use super::super::test_app::{admin_write, app, get};
     use crate::app::{AppState, TestServices};
+    use crate::services::radio::open_music_graph_store::GRAPH_FILENAME;
     use crate::services::radio::open_music_graph_store::test_support::sample_graph_bytes;
 
     #[tokio::test]
@@ -89,6 +90,8 @@ mod tests {
         let status = status_reply.json();
         assert_eq!(status["enabled"], true);
         assert_eq!(status["mounted"], false);
+        assert!(status["source"].is_null());
+        assert!(status["note"].is_null());
         assert_eq!(status["artists"], 0);
         assert_eq!(status["schedule"], "weekly");
         assert_eq!(status["quietStart"], 2);
@@ -123,5 +126,41 @@ mod tests {
         assert!(updated["sha256Prefix"].as_str().is_some_and(|s| s.len() == 16));
         assert!(updated["lastUpdatedUtc"].is_string());
         assert!(updated["lastError"].is_null());
+        assert_eq!(updated["source"], "configFolder");
+    }
+
+    #[tokio::test]
+    async fn music_graph_status_names_the_built_in_graph_and_update_now_keeps_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let image = tempfile::tempdir().expect("image dir");
+        let bundled = image.path().join(GRAPH_FILENAME);
+        std::fs::write(&bundled, sample_graph_bytes(1_765_000_040)).expect("write built-in graph");
+        let state = AppState::for_tests_with(
+            AppSettings::default(),
+            TestServices {
+                config_dir: Some(dir.path().to_path_buf()),
+                music_graph_bundled: Some(bundled),
+                ..Default::default()
+            },
+        );
+        let router = app((*state).clone());
+
+        let status_reply = get(&router, "/api/admin/music-graph/status").await;
+        assert_eq!(status_reply.status, StatusCode::OK);
+        let status = status_reply.json();
+        assert_eq!(status["mounted"], true);
+        assert_eq!(status["source"], "builtIn");
+        assert_eq!(status["builtUnixS"], 1_765_000_040_i64);
+        assert_eq!(status["artists"], 3);
+        assert_eq!(status["sourceUrlConfigured"], false);
+        assert!(status["lastError"].is_null());
+        assert!(status["note"].is_null());
+
+        let update_reply = admin_write(&router, Method::POST, "/api/admin/music-graph/update", None).await;
+        assert_eq!(update_reply.status, StatusCode::OK, "{}", update_reply.text());
+        let updated = update_reply.json();
+        assert_eq!(updated["source"], "builtIn");
+        assert!(updated["lastError"].is_null());
+        assert!(!dir.path().join(GRAPH_FILENAME).exists());
     }
 }

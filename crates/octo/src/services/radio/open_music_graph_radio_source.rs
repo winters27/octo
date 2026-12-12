@@ -20,7 +20,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use super::open_music_graph_store::{
-    GraphTrackHit, MAX_SNAPSHOT_BYTES, OpenMusicGraphStatus, OpenMusicGraphStore, SnapshotEncoding, utc_100ns,
+    GRAPH_HEADER_PEEK_BYTES, GraphTrackHit, MAX_SNAPSHOT_BYTES, NOTE_DOWNLOAD_NOT_NEWER,
+    OpenMusicGraphStatus, OpenMusicGraphStore, SnapshotEncoding, peek_built_unix_s, utc_100ns,
 };
 use super::radio_source::IRadioSource;
 use crate::services::gate::gated_fs;
@@ -297,6 +298,7 @@ impl Drop for FlightGuard {
 enum DownloadedPayload {
     Delta(Vec<u8>),
     Snapshot(SnapshotEncoding),
+    NotNewer,
 }
 
 #[derive(Clone)]
@@ -339,6 +341,7 @@ impl UpdateWorker {
                 let radio = self.settings.current().radio_sources.clone();
                 let snap = self.store.snapshot_meta();
                 let overlay_entries = self.store.overlay_len();
+                let note = self.store.notice();
                 let status = {
                     let mut meta = self.meta.lock();
                     if updated {
@@ -350,7 +353,7 @@ impl UpdateWorker {
                         meta.active_flight = None;
                         meta.updating = false;
                     }
-                    build_status(&radio, snap.as_ref(), overlay_entries, &meta)
+                    build_status(&radio, snap.as_ref(), overlay_entries, &meta, note)
                 };
                 Ok(status)
             }
@@ -418,7 +421,7 @@ impl UpdateWorker {
 
         let downloaded = match tokio::time::timeout(self.total_timeout, async {
             let mut initial = Vec::with_capacity(64 * 1024);
-            while initial.len() < 8 {
+            while initial.len() < GRAPH_HEADER_PEEK_BYTES {
                 match read_next_chunk(&mut response, self.chunk_timeout, url).await? {
                     Some(chunk) => {
                         if initial.len().saturating_add(chunk.len()) as u64 > MAX_DOWNLOAD_BYTES {
@@ -447,6 +450,12 @@ impl UpdateWorker {
                     initial.extend_from_slice(&chunk);
                 }
                 return Ok(DownloadedPayload::Delta(initial));
+            }
+
+            if let Some(built) = peek_built_unix_s(&initial)
+                && (self.store.has_graph_built_at(built) || self.store.decline_download_not_newer(built))
+            {
+                return Ok(DownloadedPayload::NotNewer);
             }
 
             let encoding = if path_lower.ends_with(".br") {
@@ -516,6 +525,7 @@ impl UpdateWorker {
                         ERR_UPDATE_FAILED.to_string()
                     })??;
             }
+            DownloadedPayload::NotNewer => {}
             DownloadedPayload::Snapshot(encoding) => {
                 let store = Arc::clone(&self.store);
                 let dl_path = dl_tmp.clone();
@@ -591,7 +601,7 @@ impl OpenMusicGraphUpdater {
         let snap = self.store.snapshot_meta();
         let overlay_entries = self.store.overlay_len();
         let meta = self.meta.lock();
-        build_status(&radio, snap.as_ref(), overlay_entries, &meta)
+        build_status(&radio, snap.as_ref(), overlay_entries, &meta, self.store.notice())
     }
 
     pub async fn update_now(&self) -> Result<OpenMusicGraphStatus, String> {
@@ -713,6 +723,7 @@ fn build_status(
     snap: Option<&super::open_music_graph_store::SnapshotMeta>,
     overlay_entries: usize,
     meta: &UpdaterMeta,
+    note: Option<&str>,
 ) -> OpenMusicGraphStatus {
     let schedule = radio.effective_open_music_graph_schedule().to_string();
     let quiet_start = RadioSourceSettings::effective_quiet_hour(radio.open_music_graph_quiet_start);
@@ -733,6 +744,7 @@ fn build_status(
     OpenMusicGraphStatus {
         enabled: radio.open_music_graph,
         mounted: snap.is_some(),
+        source: snap.map(|s| s.source),
         version: snap.map(|s| s.version),
         built_unix_s: snap.map(|s| s.built_unix_s),
         artists: snap.map_or(0, |s| s.artists),
@@ -751,6 +763,9 @@ fn build_status(
         next_scheduled_utc,
         updating: meta.updating,
         last_error: meta.last_error.clone(),
+        note: note
+            .filter(|n| source_url_configured || *n != NOTE_DOWNLOAD_NOT_NEWER)
+            .map(str::to_string),
     }
 }
 
@@ -969,7 +984,8 @@ mod tests {
     use super::*;
     use crate::services::radio::open_music_graph_store::test_support::sample_graph_bytes;
     use crate::services::radio::open_music_graph_store::{
-        DeltaPairEntry, GraphDeltaPayload, encode_delta_v1,
+        DeltaPairEntry, GRAPH_FILENAME, GraphDeltaPayload, GraphSource, NOTE_CONFIG_DAMAGED,
+        NOTE_CONFIG_OLDER, NOTE_DOWNLOAD_NOT_NEWER, encode_delta_v1,
     };
 
     fn dt(year: i32, month: u32, day: u32, hour: u32, min: u32) -> DateTime<Utc> {
@@ -1128,6 +1144,219 @@ mod tests {
         assert_eq!(status.artists, 3);
         assert!(status.last_updated_utc.is_some());
         assert!(status.last_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn update_now_without_an_address_mounts_the_built_in_graph_instead_of_failing() {
+        let config = tempfile::tempdir().expect("config dir");
+        let image = tempfile::tempdir().expect("image dir");
+        let bundled = image.path().join(GRAPH_FILENAME);
+        let store = Arc::new(OpenMusicGraphStore::with_bundled(
+            config.path(),
+            Some(bundled.clone()),
+        ));
+        let settings = Arc::new(SettingsStore::for_tests(AppSettings::default()));
+        let updater = OpenMusicGraphUpdater::new(
+            Arc::clone(&store),
+            Arc::clone(&settings),
+            build_graph_http_client(),
+        );
+        assert!(!updater.status().mounted);
+        assert_eq!(updater.status().source, None);
+
+        std::fs::write(&bundled, sample_graph_bytes(1_765_000_100)).expect("write built-in graph");
+        let status = updater.update_now().await.expect("mounts the built-in graph");
+        assert!(status.mounted);
+        assert_eq!(status.source, Some(GraphSource::BuiltIn));
+        assert_eq!(status.built_unix_s, Some(1_765_000_100));
+        assert!(status.last_error.is_none());
+        assert!(status.note.is_none());
+        assert!(
+            !store.graph_path().exists(),
+            "nothing is copied into the config folder"
+        );
+
+        let again = updater.update_now().await.expect("the same graph again");
+        assert_eq!(again.source, Some(GraphSource::BuiltIn));
+        assert_eq!(again.last_updated_utc, status.last_updated_utc);
+
+        std::fs::write(store.graph_path(), sample_graph_bytes(1_765_000_200)).expect("write newer graph");
+        let newer = updater.update_now().await.expect("mounts the newer config graph");
+        assert_eq!(newer.source, Some(GraphSource::ConfigFolder));
+        assert_eq!(newer.built_unix_s, Some(1_765_000_200));
+
+        std::fs::write(store.graph_path(), sample_graph_bytes(1_765_000_050)).expect("write older graph");
+        let older = updater.update_now().await.expect("the built-in graph is newer");
+        assert_eq!(older.source, Some(GraphSource::BuiltIn));
+        assert_eq!(older.note.as_deref(), Some(NOTE_CONFIG_OLDER));
+        assert!(older.last_error.is_none(), "a note is not an error");
+
+        std::fs::write(store.graph_path(), b"NOT A MUSIC GRAPH").expect("damage the config graph");
+        let damaged = updater.update_now().await.expect("the built-in graph takes over");
+        assert_eq!(damaged.source, Some(GraphSource::BuiltIn));
+        assert_eq!(damaged.note.as_deref(), Some(NOTE_CONFIG_DAMAGED));
+        assert!(damaged.last_error.is_none(), "a note is not an error");
+        let restarted_damaged = OpenMusicGraphUpdater::new(
+            Arc::new(OpenMusicGraphStore::with_bundled(
+                config.path(),
+                Some(bundled.clone()),
+            )),
+            Arc::clone(&settings),
+            build_graph_http_client(),
+        );
+        assert_eq!(
+            restarted_damaged.status().note.as_deref(),
+            Some(NOTE_CONFIG_DAMAGED)
+        );
+
+        std::fs::remove_file(store.graph_path()).expect("remove the config graph");
+        let back = updater.update_now().await.expect("back to the built-in graph");
+        assert_eq!(back.source, Some(GraphSource::BuiltIn));
+        assert_eq!(back.built_unix_s, Some(1_765_000_100));
+        assert!(back.note.is_none());
+
+        let restarted = OpenMusicGraphUpdater::new(
+            Arc::new(OpenMusicGraphStore::with_bundled(config.path(), Some(bundled))),
+            settings,
+            build_graph_http_client(),
+        );
+        assert_eq!(
+            restarted.status().last_updated_utc,
+            DateTime::<Utc>::from_timestamp(1_765_000_100, 0).map(utc_100ns)
+        );
+        assert!(restarted.status().note.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_update_address_with_an_older_catalog_keeps_the_built_in_one_and_says_so() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/older-head.octograph"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(sample_graph_bytes(1_765_000_050)[..200].to_vec()),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/older.octograph.gz"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(gzip_bytes(&sample_graph_bytes(1_765_000_060))),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/newer.octograph"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(sample_graph_bytes(1_765_000_300)))
+            .mount(&server)
+            .await;
+
+        let config = tempfile::tempdir().expect("config dir");
+        let image = tempfile::tempdir().expect("image dir");
+        let bundled = image.path().join(GRAPH_FILENAME);
+        std::fs::write(&bundled, sample_graph_bytes(1_765_000_100)).expect("write built-in graph");
+        let store = Arc::new(OpenMusicGraphStore::with_bundled(config.path(), Some(bundled)));
+        let mut app_settings = AppSettings::default();
+        app_settings.radio_sources.open_music_graph_url = format!("{}/older-head.octograph", server.uri());
+        let settings = Arc::new(SettingsStore::for_tests(app_settings));
+        let updater = OpenMusicGraphUpdater::new(
+            Arc::clone(&store),
+            Arc::clone(&settings),
+            build_graph_http_client(),
+        );
+        let point_at = |route: &str| {
+            let mut next = (*settings.current()).clone();
+            next.radio_sources.open_music_graph_url = if route.is_empty() {
+                String::new()
+            } else {
+                format!("{}{route}", server.uri())
+            };
+            settings.set(next);
+        };
+
+        let head_only = updater
+            .update_now()
+            .await
+            .expect("an older raw graph is declined from its header alone");
+        assert_eq!(head_only.source, Some(GraphSource::BuiltIn));
+        assert_eq!(head_only.built_unix_s, Some(1_765_000_100));
+        assert_eq!(head_only.note.as_deref(), Some(NOTE_DOWNLOAD_NOT_NEWER));
+        assert!(head_only.last_error.is_none());
+        assert!(!store.graph_path().exists(), "an older download is not kept");
+        assert!(!config.path().join(".octo-music-graph.tmp").exists());
+        assert!(!config.path().join(DL_TEMP_FILENAME).exists());
+        assert_eq!(
+            updater.status().note.as_deref(),
+            Some(NOTE_DOWNLOAD_NOT_NEWER),
+            "the note lasts past the click"
+        );
+
+        point_at("");
+        assert!(
+            updater.status().note.is_none(),
+            "the note about the update address goes when the address is cleared"
+        );
+
+        point_at("/older.octograph.gz");
+        let compressed = updater
+            .update_now()
+            .await
+            .expect("an older compressed graph is checked after staging");
+        assert_eq!(compressed.source, Some(GraphSource::BuiltIn));
+        assert_eq!(compressed.note.as_deref(), Some(NOTE_DOWNLOAD_NOT_NEWER));
+        assert!(!store.graph_path().exists());
+        assert!(!config.path().join(".octo-music-graph.tmp").exists());
+        assert!(!config.path().join(DL_TEMP_FILENAME).exists());
+
+        point_at("/newer.octograph");
+        let newer = updater.update_now().await.expect("a newer download is kept");
+        assert_eq!(newer.source, Some(GraphSource::ConfigFolder));
+        assert_eq!(newer.built_unix_s, Some(1_765_000_300));
+        assert!(newer.note.is_none());
+        assert!(newer.last_error.is_none());
+        assert!(store.graph_path().is_file());
+    }
+
+    #[tokio::test]
+    async fn an_update_address_with_the_graph_already_in_use_is_declined_from_its_header() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/same-head.octograph"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(sample_graph_bytes(1_765_000_100)[..200].to_vec()),
+            )
+            .mount(&server)
+            .await;
+
+        let config = tempfile::tempdir().expect("config dir");
+        let image = tempfile::tempdir().expect("image dir");
+        let bundled = image.path().join(GRAPH_FILENAME);
+        std::fs::write(&bundled, sample_graph_bytes(1_765_000_100)).expect("write built-in graph");
+        let local = config.path().join(GRAPH_FILENAME);
+        std::fs::write(&local, sample_graph_bytes(1_765_000_100)).expect("write config graph");
+        let store = Arc::new(OpenMusicGraphStore::with_bundled(config.path(), Some(bundled)));
+        assert_eq!(
+            store.snapshot_meta().expect("mounted").source,
+            GraphSource::ConfigFolder
+        );
+        let mut app_settings = AppSettings::default();
+        app_settings.radio_sources.open_music_graph_url = format!("{}/same-head.octograph", server.uri());
+        let settings = Arc::new(SettingsStore::for_tests(app_settings));
+        let updater = OpenMusicGraphUpdater::new(Arc::clone(&store), settings, build_graph_http_client());
+
+        let status = updater
+            .update_now()
+            .await
+            .expect("a graph built at the same time as the one in use is declined from its header");
+        assert_eq!(status.source, Some(GraphSource::ConfigFolder));
+        assert_eq!(status.built_unix_s, Some(1_765_000_100));
+        assert!(status.note.is_none());
+        assert!(status.last_error.is_none());
+        assert!(!config.path().join(DL_TEMP_FILENAME).exists());
+        assert!(!config.path().join(".octo-music-graph.tmp").exists());
+        assert_eq!(
+            std::fs::read(&local).expect("config graph"),
+            sample_graph_bytes(1_765_000_100)
+        );
     }
 
     #[tokio::test]
@@ -1714,6 +1943,13 @@ mod tests {
         ] {
             let err = validate_graph_url(bad_url).expect_err("invalid url");
             assert_clean(bad_url, &err);
+        }
+        for (label, words) in [
+            ("older catalog note", NOTE_DOWNLOAD_NOT_NEWER),
+            ("damaged config note", NOTE_CONFIG_DAMAGED),
+            ("older config note", NOTE_CONFIG_OLDER),
+        ] {
+            assert_clean(label, words);
         }
 
         let store = Arc::new(OpenMusicGraphStore::new(dir.path()));

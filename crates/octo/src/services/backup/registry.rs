@@ -243,6 +243,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn no_music_graph_file_is_ever_backed_up() {
+        let reg = BackupRegistry::with_defaults();
+        let graph = crate::services::radio::open_music_graph_store::GRAPH_FILENAME;
+        assert!(
+            !reg.files()
+                .iter()
+                .any(|f| f == graph || f.ends_with(".octograph")),
+            "{:?}",
+            reg.files()
+        );
+        assert!(
+            !reg.dirs().iter().any(|d| d == "data" || d.starts_with("data/")),
+            "{:?}",
+            reg.dirs()
+        );
+        assert!(
+            reg.files().iter().any(|f| f == "open-music-graph-overlay.json"),
+            "the learned links stay backed up"
+        );
+    }
+
+    #[test]
     fn exclusions_reject_caches_runtime_files_sidecars_and_traversals() {
         for bad in [
             "backups",

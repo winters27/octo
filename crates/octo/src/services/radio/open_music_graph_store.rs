@@ -21,6 +21,13 @@ use crate::services::gate::{UNROOTED, UnrootedGuard, gated_fs};
 use crate::services::state_file;
 
 pub const GRAPH_FILENAME: &str = "octo-music-graph-v1.octograph";
+pub const BUNDLED_GRAPH_FILE: &str = "data/music-graph/octo-music-graph-v1.octograph";
+pub const BUNDLED_GRAPH_FILE_ENV: &str = "OCTO_MUSIC_GRAPH_FILE";
+pub const GRAPH_HEADER_PEEK_BYTES: usize = 24;
+pub const NOTE_DOWNLOAD_NOT_NEWER: &str = "The catalog at your update address is not newer than the built-in one, so the built-in one stays in use.";
+pub const NOTE_CONFIG_DAMAGED: &str =
+    "The catalog file in your config folder is damaged, so the built-in one is in use.";
+pub const NOTE_CONFIG_OLDER: &str = "The catalog file in your config folder is older than the built-in one and is not used, so you can delete it.";
 pub const OVERLAY_FILENAME: &str = "open-music-graph-overlay.json";
 pub const OVERLAY_MAX_ENTRIES: usize = 5_000;
 pub const CACHE_MAX_ENTRIES: usize = 512;
@@ -84,6 +91,14 @@ pub enum SnapshotEncoding {
     Brotli,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GraphSource {
+    BuiltIn,
+    Named,
+    ConfigFolder,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GraphTrackHit {
@@ -107,6 +122,7 @@ pub struct SnapshotMeta {
     pub sha256: [u8; 32],
     pub sha256_prefix: String,
     pub size_bytes: u64,
+    pub source: GraphSource,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -114,6 +130,7 @@ pub struct SnapshotMeta {
 pub struct OpenMusicGraphStatus {
     pub enabled: bool,
     pub mounted: bool,
+    pub source: Option<GraphSource>,
     pub version: Option<u32>,
     pub built_unix_s: Option<i64>,
     pub artists: u32,
@@ -132,6 +149,7 @@ pub struct OpenMusicGraphStatus {
     pub next_scheduled_utc: Option<DateTime<Utc>>,
     pub updating: bool,
     pub last_error: Option<String>,
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -388,7 +406,7 @@ struct MountedGraph {
 }
 
 impl MountedGraph {
-    fn open_and_verify(path: &Path) -> Result<Self, String> {
+    fn open_and_verify(path: &Path, source: GraphSource) -> Result<Self, String> {
         let mut file = File::open(path).map_err(|err| {
             warn!("Could not open catalog file {}: {err}", path.display());
             ERR_READ_CATALOG.to_string()
@@ -463,6 +481,7 @@ impl MountedGraph {
             sha256: actual_sha,
             sha256_prefix: full_hex[..16].to_string(),
             size_bytes: file_len,
+            source,
         };
 
         Ok(Self {
@@ -888,6 +907,9 @@ pub struct OpenMusicGraphStore {
     config_dir: PathBuf,
     graph_path: PathBuf,
     overlay_path: PathBuf,
+    bundled_path: Option<PathBuf>,
+    bundled_source: GraphSource,
+    notice: Mutex<Option<&'static str>>,
     _unrooted: UnrootedGuard<'static>,
     mounted: ArcSwap<Option<Arc<MountedGraph>>>,
     overlay: Mutex<OverlayFile>,
@@ -898,28 +920,41 @@ pub struct OpenMusicGraphStore {
 
 impl OpenMusicGraphStore {
     pub fn new(config_dir: impl AsRef<Path>) -> Self {
+        Self::with_bundled(config_dir, None)
+    }
+
+    /// The store over `config_dir`, with `bundled_path` as the graph the install carries: the
+    /// newest of the two by build time is mounted where it lies, the config folder's on a tie,
+    /// and a damaged one gives way to the other.
+    pub fn with_bundled(config_dir: impl AsRef<Path>, bundled_path: Option<PathBuf>) -> Self {
+        Self::with_bundled_as(config_dir, bundled_path, GraphSource::BuiltIn)
+    }
+
+    /// [`Self::with_bundled`], with `bundled_source` naming where the bundled graph came from:
+    /// [`GraphSource::Named`] when an owner's `OCTO_MUSIC_GRAPH_FILE` picked it.
+    pub fn with_bundled_as(
+        config_dir: impl AsRef<Path>,
+        bundled_path: Option<PathBuf>,
+        bundled_source: GraphSource,
+    ) -> Self {
         let config_dir = config_dir.as_ref().to_path_buf();
         let graph_path = config_dir.join(GRAPH_FILENAME);
         let overlay_path = config_dir.join(OVERLAY_FILENAME);
         let unrooted = UNROOTED.allow(&config_dir);
         let overlay = load_overlay(&overlay_path);
-        let mounted_graph = if graph_path.is_file() {
-            match MountedGraph::open_and_verify(&graph_path) {
-                Ok(graph) => Some(Arc::new(graph)),
-                Err(err) => {
-                    warn!(
-                        "Could not mount open music graph at {}: {err}",
-                        graph_path.display()
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        let opened =
+            open_newest_graph(&graph_path, bundled_path.as_deref(), bundled_source).unwrap_or_else(|err| {
+                warn!("Could not mount the open music graph: {err}");
+                None
+            });
+        let notice = opened.as_ref().and_then(OpenedGraph::notice);
+        let mounted_graph = opened.map(|opened| Arc::new(opened.graph));
         Self {
             config_dir,
             graph_path,
+            bundled_path,
+            bundled_source,
+            notice: Mutex::new(notice),
             overlay_path,
             _unrooted: unrooted,
             mounted: ArcSwap::from_pointee(mounted_graph),
@@ -950,6 +985,34 @@ impl OpenMusicGraphStore {
         self.is_mounted() || self.overlay_len() > 0
     }
 
+    /// A plain note on why the graph in use is not the one an owner might expect (a damaged or
+    /// older config-folder graph, or an update address with an older catalog), or none.
+    pub fn notice(&self) -> Option<&'static str> {
+        *self.notice.lock()
+    }
+
+    /// True when the graph in use was built at `built_unix_s`, whatever its source, so a
+    /// download of a graph built then brings nothing new.
+    pub fn has_graph_built_at(&self, built_unix_s: i64) -> bool {
+        self.snapshot_meta()
+            .is_some_and(|meta| meta.built_unix_s == built_unix_s)
+    }
+
+    /// True, with the notice set, when the built-in graph is in use and a graph built at
+    /// `built_unix_s` would not be newer, so a download of it is not kept.
+    pub fn decline_download_not_newer(&self, built_unix_s: i64) -> bool {
+        let declined = self.snapshot_meta().is_some_and(|meta| {
+            meta.source != GraphSource::ConfigFolder && meta.built_unix_s >= built_unix_s
+        });
+        if declined {
+            warn!(
+                "The music graph at the update address is not newer than the built-in one, so it is not kept"
+            );
+            *self.notice.lock() = Some(NOTE_DOWNLOAD_NOT_NEWER);
+        }
+        declined
+    }
+
     pub fn snapshot_meta(&self) -> Option<SnapshotMeta> {
         self.mounted.load().as_ref().as_ref().map(|g| g.meta.clone())
     }
@@ -975,20 +1038,35 @@ impl OpenMusicGraphStore {
         }
     }
 
+    /// Mounts the newest graph on disk again (see [`Self::with_bundled`]): true when it is not
+    /// the one that was mounted, false when it is or when there is none.
     pub fn reload_from_disk(&self) -> Result<bool, String> {
         let _install_guard = self.install_lock.lock();
-        if !self.graph_path.is_file() {
+        let Some(opened) = open_newest_graph(
+            &self.graph_path,
+            self.bundled_path.as_deref(),
+            self.bundled_source,
+        )?
+        else {
+            *self.notice.lock() = None;
             return Ok(false);
-        }
-        let graph = MountedGraph::open_and_verify(&self.graph_path)?;
+        };
+        *self.notice.lock() = opened.notice();
+        let graph = opened.graph;
+        let changed = self
+            .mounted
+            .load()
+            .as_ref()
+            .as_ref()
+            .is_none_or(|current| current.meta.sha256 != graph.meta.sha256);
         self.mounted.store(Arc::new(Some(Arc::new(graph))));
         self.invalidate_cache();
-        Ok(true)
+        Ok(changed)
     }
 
     pub fn mount_readonly_path(&self, path: &Path) -> Result<SnapshotMeta, String> {
         let _install_guard = self.install_lock.lock();
-        let graph = MountedGraph::open_and_verify(path)?;
+        let graph = MountedGraph::open_and_verify(path, GraphSource::BuiltIn)?;
         let meta = graph.meta.clone();
         self.mounted.store(Arc::new(Some(Arc::new(graph))));
         self.invalidate_cache();
@@ -1096,7 +1174,13 @@ impl OpenMusicGraphStore {
             }
         }
 
-        MountedGraph::open_and_verify(&tmp_path)?;
+        let staged = MountedGraph::open_and_verify(&tmp_path, GraphSource::ConfigFolder)?.meta;
+        if let Some(in_use) = self.snapshot_meta().filter(|meta| meta.sha256 == staged.sha256) {
+            return Ok(in_use);
+        }
+        if self.decline_download_not_newer(staged.built_unix_s) {
+            return self.snapshot_meta().ok_or_else(|| ERR_READ_CATALOG.to_string());
+        }
 
         if let Err(err) = gated_fs::unrooted_rename(&tmp_path, &self.graph_path) {
             warn!(
@@ -1109,7 +1193,15 @@ impl OpenMusicGraphStore {
         tmp_guard.disarm();
         sync_dir_best_effort(&self.config_dir);
 
-        let graph = MountedGraph::open_and_verify(&self.graph_path)?;
+        let opened = open_newest_graph(
+            &self.graph_path,
+            self.bundled_path.as_deref(),
+            self.bundled_source,
+        )?
+        .ok_or_else(|| ERR_READ_CATALOG.to_string())?;
+        *self.notice.lock() =
+            (opened.graph.meta.source != GraphSource::ConfigFolder).then_some(NOTE_DOWNLOAD_NOT_NEWER);
+        let graph = opened.graph;
         let meta = graph.meta.clone();
         self.mounted.store(Arc::new(Some(Arc::new(graph))));
         self.invalidate_cache();
@@ -1418,7 +1510,7 @@ impl OpenMusicGraphStore {
         hits
     }
 
-    /// The artists the mounted graph links to `artist` (found by its MusicBrainz id, else by
+    /// The artists the mounted graph links to `artist` (found by `artist_mbid`, else by
     /// name), strongest first, at most `limit`, each with its weight from 0 to 1. Empty when no
     /// graph is mounted or the graph does not know the artist.
     pub fn similar_artists(
@@ -1522,6 +1614,137 @@ impl OpenMusicGraphStore {
         );
         hits
     }
+}
+
+/// Where the graph the install carries is: `OCTO_MUSIC_GRAPH_FILE` when set, else
+/// [`BUNDLED_GRAPH_FILE`] beside the executable when it is there (the image and the Linux
+/// tarballs), else none. A variable that names something other than a file is logged by name.
+pub fn bundled_graph_file() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let named = std::env::var(BUNDLED_GRAPH_FILE_ENV).ok();
+    let found = resolve_bundled_graph_file(named.clone(), exe_dir.as_deref());
+    if let Some(path) = found.as_ref().filter(|path| !path.is_file())
+        && named.is_some()
+    {
+        warn!(
+            "{BUNDLED_GRAPH_FILE_ENV} names {}, which is not a file, so no built-in Octo Music Graph is used",
+            path.display()
+        );
+    }
+    found
+}
+
+/// [`bundled_graph_file`] over explicit inputs.
+pub fn resolve_bundled_graph_file(env: Option<String>, exe_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = env.filter(|value| !value.trim().is_empty()) {
+        return Some(PathBuf::from(path.trim()));
+    }
+    exe_dir
+        .map(|dir| dir.join(BUNDLED_GRAPH_FILE))
+        .filter(|path| path.is_file())
+}
+
+/// The build time in a stream's first [`GRAPH_HEADER_PEEK_BYTES`], when it starts as an
+/// uncompressed graph.
+pub fn peek_built_unix_s(prefix: &[u8]) -> Option<i64> {
+    (prefix.len() >= GRAPH_HEADER_PEEK_BYTES && prefix.starts_with(OCTOGRAPH_MAGIC))
+        .then(|| le_i64(prefix, 16))
+}
+
+struct OpenedGraph {
+    graph: MountedGraph,
+    config_damaged: bool,
+    config_built_unix_s: Option<i64>,
+}
+
+impl OpenedGraph {
+    fn notice(&self) -> Option<&'static str> {
+        if self.graph.meta.source == GraphSource::ConfigFolder {
+            return None;
+        }
+        if self.config_damaged {
+            return Some(NOTE_CONFIG_DAMAGED);
+        }
+        self.config_built_unix_s
+            .is_some_and(|built| built < self.graph.meta.built_unix_s)
+            .then_some(NOTE_CONFIG_OLDER)
+    }
+}
+
+fn header_built_unix_s(path: &Path) -> Option<i64> {
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if !(HEADER_LEN + SHA256_LEN..=MAX_SNAPSHOT_BYTES).contains(&file_len) {
+        return None;
+    }
+    let mut hdr = [0u8; HEADER_LEN as usize];
+    file.read_exact(&mut hdr).ok()?;
+    parse_and_validate_header(&hdr, file_len - SHA256_LEN)
+        .ok()
+        .map(|header| header.built_unix_s)
+}
+
+fn newest_graph_first<'a>(
+    config_path: &'a Path,
+    bundled_path: Option<&'a Path>,
+    bundled_source: GraphSource,
+) -> Vec<(&'a Path, GraphSource, Option<i64>)> {
+    let mut found: Vec<(&Path, GraphSource, Option<i64>)> = [
+        (Some(config_path), GraphSource::ConfigFolder),
+        (bundled_path, bundled_source),
+    ]
+    .into_iter()
+    .filter_map(|(path, source)| path.filter(|p| p.is_file()).map(|p| (p, source)))
+    .map(|(path, source)| {
+        let built = header_built_unix_s(path);
+        if built.is_none() {
+            warn!(
+                "The music graph at {} is damaged; any other graph is tried first",
+                path.display()
+            );
+        }
+        (path, source, built)
+    })
+    .collect();
+    found.sort_by_key(|(_, _, built)| std::cmp::Reverse(*built));
+    found
+}
+
+fn open_newest_graph(
+    config_path: &Path,
+    bundled_path: Option<&Path>,
+    bundled_source: GraphSource,
+) -> Result<Option<OpenedGraph>, String> {
+    let candidates = newest_graph_first(config_path, bundled_path, bundled_source);
+    let mut config_damaged = candidates
+        .iter()
+        .any(|(_, source, built)| *source == GraphSource::ConfigFolder && built.is_none());
+    let config_built_unix_s = candidates
+        .iter()
+        .find_map(|(_, source, built)| (*source == GraphSource::ConfigFolder).then_some(*built).flatten());
+    let mut first_err = None;
+    for (path, source, _) in candidates {
+        match MountedGraph::open_and_verify(path, source) {
+            Ok(graph) => {
+                return Ok(Some(OpenedGraph {
+                    graph,
+                    config_damaged,
+                    config_built_unix_s,
+                }));
+            }
+            Err(err) => {
+                warn!(
+                    "Could not mount the music graph at {}: {err}; trying the next one",
+                    path.display()
+                );
+                config_damaged |= source == GraphSource::ConfigFolder;
+                first_err.get_or_insert(err);
+            }
+        }
+    }
+    first_err.map_or(Ok(None), Err)
 }
 
 pub fn fnv1a64(s: &str) -> u64 {
@@ -3052,5 +3275,249 @@ mod tests {
             },
         );
         assert_eq!(store.cache_len(), 1);
+    }
+
+    fn write_graph(path: &Path, built_unix_s: i64) {
+        std::fs::write(path, sample_graph_bytes(built_unix_s)).expect("write graph");
+    }
+
+    #[test]
+    fn the_built_in_graph_mounts_in_place_when_the_config_folder_has_none() {
+        let config = tempfile::tempdir().expect("config dir");
+        let image = tempfile::tempdir().expect("image dir");
+        let bundled = image.path().join(GRAPH_FILENAME);
+        write_graph(&bundled, 1_765_000_100);
+
+        let store = OpenMusicGraphStore::with_bundled(config.path(), Some(bundled.clone()));
+        let meta = store.snapshot_meta().expect("the built-in graph is mounted");
+        assert_eq!(meta.source, GraphSource::BuiltIn);
+        assert_eq!(meta.built_unix_s, 1_765_000_100);
+        assert_eq!(store.notice(), None);
+        assert!(store.has_data());
+        assert_eq!(
+            store.songs_like("Massive Attack", "Teardrop", None, None, 5)[0].title,
+            "Roads"
+        );
+        assert_eq!(
+            std::fs::read_dir(config.path()).expect("config dir").count(),
+            0,
+            "nothing is copied into the config folder"
+        );
+        assert_eq!(
+            std::fs::read(&bundled).expect("still there"),
+            sample_graph_bytes(1_765_000_100)
+        );
+
+        assert!(!OpenMusicGraphStore::with_bundled(config.path(), None).is_mounted());
+        let missing = image.path().join("missing.octograph");
+        assert!(!OpenMusicGraphStore::with_bundled(config.path(), Some(missing)).is_mounted());
+
+        let raw = sample_graph_bytes(1_765_000_100);
+        assert_eq!(
+            peek_built_unix_s(&raw[..GRAPH_HEADER_PEEK_BYTES]),
+            Some(1_765_000_100)
+        );
+        assert_eq!(peek_built_unix_s(&raw[..GRAPH_HEADER_PEEK_BYTES - 1]), None);
+        assert_eq!(peek_built_unix_s(b"\x1f\x8b not a raw graph, gzip magic"), None);
+    }
+
+    #[test]
+    fn the_newest_graph_wins_and_a_tie_keeps_the_config_folder_one() {
+        let config = tempfile::tempdir().expect("config dir");
+        let image = tempfile::tempdir().expect("image dir");
+        let bundled = image.path().join(GRAPH_FILENAME);
+        let local = config.path().join(GRAPH_FILENAME);
+        write_graph(&bundled, 1_765_000_100);
+
+        write_graph(&local, 1_765_000_200);
+        let newer_local = OpenMusicGraphStore::with_bundled(config.path(), Some(bundled.clone()));
+        let meta = newer_local.snapshot_meta().expect("mounted");
+        assert_eq!(
+            (meta.source, meta.built_unix_s),
+            (GraphSource::ConfigFolder, 1_765_000_200)
+        );
+        assert!(
+            !newer_local.decline_download_not_newer(1_765_000_050),
+            "only over the built-in graph"
+        );
+        assert!(newer_local.has_graph_built_at(1_765_000_200));
+        assert!(!newer_local.has_graph_built_at(1_765_000_100));
+
+        write_graph(&local, 1_765_000_050);
+        let store = OpenMusicGraphStore::with_bundled(config.path(), Some(bundled.clone()));
+        let meta = store.snapshot_meta().expect("mounted");
+        assert_eq!(
+            (meta.source, meta.built_unix_s),
+            (GraphSource::BuiltIn, 1_765_000_100)
+        );
+        assert_eq!(
+            store.notice(),
+            Some(NOTE_CONFIG_OLDER),
+            "an older config graph is named as unused, not as damaged"
+        );
+        assert!(local.is_file(), "the older config graph is left where it is");
+
+        write_graph(&local, 1_765_000_100);
+        let tie = OpenMusicGraphStore::with_bundled(config.path(), Some(bundled.clone()));
+        assert_eq!(
+            tie.snapshot_meta().expect("mounted").source,
+            GraphSource::ConfigFolder
+        );
+        assert_eq!(tie.notice(), None);
+
+        write_graph(&local, 1_765_000_300);
+        assert_eq!(store.reload_from_disk(), Ok(true));
+        let meta = store.snapshot_meta().expect("mounted");
+        assert_eq!(
+            (meta.source, meta.built_unix_s),
+            (GraphSource::ConfigFolder, 1_765_000_300)
+        );
+        assert_eq!(store.notice(), None);
+        assert_eq!(
+            store.reload_from_disk(),
+            Ok(false),
+            "the same graph again is no change"
+        );
+
+        let older = store
+            .install_snapshot_bytes(&sample_graph_bytes(1_765_000_060))
+            .expect("an older graph over a newer config graph is checked");
+        assert_eq!(
+            (older.source, older.built_unix_s),
+            (GraphSource::BuiltIn, 1_765_000_100)
+        );
+        assert_eq!(store.notice(), Some(NOTE_DOWNLOAD_NOT_NEWER));
+
+        let discarded = store
+            .install_snapshot_bytes(&sample_graph_bytes(1_765_000_070))
+            .expect("an older graph over the built-in one is checked");
+        assert_eq!(
+            (discarded.source, discarded.built_unix_s),
+            (GraphSource::BuiltIn, 1_765_000_100)
+        );
+        assert_eq!(
+            std::fs::read(&local).expect("not overwritten"),
+            sample_graph_bytes(1_765_000_060),
+            "a download that is not newer is not written"
+        );
+        assert!(!config.path().join(".octo-music-graph.tmp").exists());
+        assert_eq!(store.notice(), Some(NOTE_DOWNLOAD_NOT_NEWER));
+
+        let newer = store
+            .install_snapshot_bytes(&sample_graph_bytes(1_765_000_400))
+            .expect("a newer graph installs");
+        assert_eq!(
+            (newer.source, newer.built_unix_s),
+            (GraphSource::ConfigFolder, 1_765_000_400)
+        );
+        assert_eq!(store.notice(), None);
+
+        let generation = store.generation.load(AtomicOrdering::Acquire);
+        let same = store
+            .install_snapshot_bytes(&sample_graph_bytes(1_765_000_400))
+            .expect("the same graph again");
+        assert_eq!(
+            (same.source, same.built_unix_s),
+            (GraphSource::ConfigFolder, 1_765_000_400)
+        );
+        assert_eq!(
+            store.generation.load(AtomicOrdering::Acquire),
+            generation,
+            "the same graph is not mounted again"
+        );
+        assert!(!config.path().join(".octo-music-graph.tmp").exists());
+        assert_eq!(
+            std::fs::read(&bundled).expect("untouched"),
+            sample_graph_bytes(1_765_000_100)
+        );
+    }
+
+    #[test]
+    fn a_damaged_graph_gives_way_to_the_other_one_and_says_so() {
+        let config = tempfile::tempdir().expect("config dir");
+        let image = tempfile::tempdir().expect("image dir");
+        let bundled = image.path().join(GRAPH_FILENAME);
+        let local = config.path().join(GRAPH_FILENAME);
+        write_graph(&bundled, 1_765_000_100);
+
+        let mut bad_sum = sample_graph_bytes(1_765_000_900);
+        let last = bad_sum.len() - 1;
+        bad_sum[last] ^= 0xff;
+        for damaged in [bad_sum, b"NOT A MUSIC GRAPH".to_vec(), Vec::new()] {
+            std::fs::write(&local, &damaged).expect("write damaged graph");
+            let store = OpenMusicGraphStore::with_bundled(config.path(), Some(bundled.clone()));
+            let meta = store.snapshot_meta().expect("the built-in graph is mounted");
+            assert_eq!(
+                (meta.source, meta.built_unix_s),
+                (GraphSource::BuiltIn, 1_765_000_100)
+            );
+            assert_eq!(store.notice(), Some(NOTE_CONFIG_DAMAGED));
+            assert_eq!(store.reload_from_disk(), Ok(false));
+            assert_eq!(store.notice(), Some(NOTE_CONFIG_DAMAGED));
+            assert_eq!(std::fs::read(&local).expect("left as it was"), damaged);
+        }
+
+        let alone = OpenMusicGraphStore::with_bundled(config.path(), None);
+        assert!(!alone.is_mounted());
+        assert_eq!(alone.reload_from_disk(), Err(ERR_CATALOG_CORRUPT.to_string()));
+
+        let mut bad_built_in = sample_graph_bytes(1_765_000_200);
+        let last = bad_built_in.len() - 1;
+        bad_built_in[last] ^= 0xff;
+        std::fs::write(&bundled, &bad_built_in).expect("write damaged built-in graph");
+        write_graph(&local, 1_765_000_050);
+        let over_damaged = OpenMusicGraphStore::with_bundled(config.path(), Some(bundled.clone()));
+        let meta = over_damaged.snapshot_meta().expect("the config graph is mounted");
+        assert_eq!(
+            (meta.source, meta.built_unix_s),
+            (GraphSource::ConfigFolder, 1_765_000_050)
+        );
+        assert_eq!(over_damaged.notice(), None);
+
+        std::fs::remove_file(&local).expect("remove the config graph");
+        std::fs::write(&bundled, &sample_graph_bytes(1_765_000_100)[..200]).expect("truncate");
+        let truncated = OpenMusicGraphStore::with_bundled(config.path(), Some(bundled));
+        assert!(!truncated.is_mounted());
+        assert_eq!(truncated.reload_from_disk(), Err(ERR_CATALOG_CORRUPT.to_string()));
+    }
+
+    #[test]
+    fn the_built_in_graph_is_found_beside_the_binary_or_where_the_environment_says() {
+        let exe = tempfile::tempdir().expect("exe dir");
+        assert_eq!(resolve_bundled_graph_file(None, Some(exe.path())), None);
+        let beside = exe.path().join(BUNDLED_GRAPH_FILE);
+        std::fs::create_dir_all(beside.parent().expect("parent")).expect("data dir");
+        write_graph(&beside, 1_765_000_100);
+        assert_eq!(
+            resolve_bundled_graph_file(None, Some(exe.path())),
+            Some(beside.clone())
+        );
+        assert_eq!(
+            resolve_bundled_graph_file(Some("  ".into()), Some(exe.path())),
+            Some(beside.clone())
+        );
+        assert_eq!(
+            resolve_bundled_graph_file(Some("/elsewhere/graph.octograph".into()), Some(exe.path())),
+            Some(PathBuf::from("/elsewhere/graph.octograph"))
+        );
+        assert_eq!(resolve_bundled_graph_file(None, None), None);
+        assert!(BUNDLED_GRAPH_FILE.ends_with(GRAPH_FILENAME));
+
+        let config = tempfile::tempdir().expect("config dir");
+        let named = OpenMusicGraphStore::with_bundled_as(config.path(), Some(beside), GraphSource::Named);
+        let meta = named.snapshot_meta().expect("the named graph is mounted");
+        assert_eq!(
+            (meta.source, meta.built_unix_s),
+            (GraphSource::Named, 1_765_000_100)
+        );
+        assert_eq!(
+            serde_json::to_value(GraphSource::Named).expect("serializes"),
+            serde_json::json!("named")
+        );
+        assert!(
+            named.decline_download_not_newer(1_765_000_050),
+            "a named graph is kept over an older download, like the built-in one"
+        );
+        assert_eq!(named.notice(), Some(NOTE_DOWNLOAD_NOT_NEWER));
     }
 }

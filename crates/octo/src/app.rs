@@ -3383,7 +3383,27 @@ impl Radio {
                 .with_pacing(std::time::Duration::ZERO, ListenBrainzRadioClient::MAX_QUEUE_WAIT),
             None => ListenBrainzRadioClient::new(settings.clone()),
         });
-        let music_graph_store = Arc::new(OpenMusicGraphStore::new(config_dir));
+        let graph_named_by_env =
+            std::env::var(crate::services::radio::open_music_graph_store::BUNDLED_GRAPH_FILE_ENV)
+                .is_ok_and(|value| !value.trim().is_empty());
+        let bundled_graph_source = if overrides.music_graph_bundled.is_none() && graph_named_by_env {
+            crate::services::radio::open_music_graph_store::GraphSource::Named
+        } else {
+            crate::services::radio::open_music_graph_store::GraphSource::BuiltIn
+        };
+        let music_graph_store = Arc::new(OpenMusicGraphStore::with_bundled_as(
+            config_dir,
+            overrides
+                .music_graph_bundled
+                .clone()
+                .or_else(crate::services::radio::open_music_graph_store::bundled_graph_file),
+            bundled_graph_source,
+        ));
+        if !music_graph_store.is_mounted() && !graph_named_by_env {
+            tracing::warn!(
+                "No Octo Music Graph beside the binary or in the config folder, so radio goes without it. Download the file named in music-graph.pin once into the config folder, then click Update now on the dashboard's Radio page."
+            );
+        }
         let music_graph = Arc::new(OpenMusicGraphUpdater::new(
             music_graph_store.clone(),
             settings.clone(),
@@ -3781,6 +3801,8 @@ pub struct TestServices {
     pub sonic_client: Option<Arc<dyn ISonicClient>>,
     /// Where `ListenBrainzRadioClient` sends its labs and API calls, unpaced.
     pub listen_brainz_radio_urls: Option<(String, String)>,
+    /// The music graph the install carries, in place of `data/music-graph/` beside the binary.
+    pub music_graph_bundled: Option<PathBuf>,
     /// Where `ListenBrainzService` sends token checks and listen submissions (a test's mock server).
     pub listen_brainz_api_base: Option<String>,
     /// `Admin:SignIn`. None runs the test with the sign-in off, for the tests of what an
