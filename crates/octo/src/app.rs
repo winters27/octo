@@ -139,11 +139,11 @@ use crate::services::library::tidy::worker::ListSongs;
 use crate::services::library::tidy::{TidyJournal, TidyServices, TidyStore, TidyWorker};
 use crate::services::library::upgrade_queue::{KeptRechecks, UpgradeAsk};
 use crate::services::library::{
-    ActionDrivers, CandidateCheckDeps, FixJobObserver, FixSpecStore, HeartOwnership,
-    LibraryActionExecutor, LibraryActionExecutorParts, LibraryActionJournal,
-    LibraryActionPlaylistWorker, LibraryActionQuarantine, LibraryActionRatingWorker, LibraryOwnership,
-    MissingRows, NavidromePlaylistApi, NavidromeSongPathResolver, NoticeQueue, OwnershipNavidrome,
-    RejectionStore, SongAnswers, SongFixParts, SongFixService, UpgradeQueue, UpgradeSources,
+    ActionDrivers, CandidateCheckDeps, FixJobObserver, FixSpecStore, HeartOwnership, LibraryActionExecutor,
+    LibraryActionExecutorParts, LibraryActionJournal, LibraryActionPlaylistWorker, LibraryActionQuarantine,
+    LibraryActionRatingWorker, LibraryOwnership, MissingRows, NavidromePlaylistApi,
+    NavidromeSongPathResolver, NoticeQueue, OwnershipNavidrome, RejectionStore, SongAnswers, SongFixParts,
+    SongFixService, UpgradeQueue, UpgradeSources,
 };
 use crate::services::library::{AlbumOwnership, AlbumRuleReader, GeneratedPlaylistService, LibrarySnapshot};
 use crate::services::library::{ChartPlaylistService, LibraryMatchCache};
@@ -193,9 +193,9 @@ use crate::services::prefetch::{
     PrefetchService, PrefetchStore, PrefetchedFiles, PreviewCopies,
 };
 use crate::services::radio::{
-    IRadioSource, LastFmRadioSource, ListenBrainzRadioSource, OpenMusicGraphRadioSource,
-    OpenMusicGraphStore, OpenMusicGraphUpdater, RadioOutcomeStore, RadioSourceSet, SongRadioService,
-    SoundsAlikeRadioSource, YouTubeMusicRadioSource, build_graph_http_client,
+    IRadioSource, LastFmRadioSource, ListenBrainzRadioSource, OpenMusicGraphRadioSource, OpenMusicGraphStore,
+    OpenMusicGraphUpdater, RadioOutcomeStore, RadioSourceSet, SongRadioService, SoundsAlikeRadioSource,
+    YouTubeMusicRadioSource, build_graph_http_client,
 };
 use crate::services::sonic::{
     BackfillOn, BackfillPace, ISonicClient, NavidromeSonicLibrary, SonicAnalysisWorker, SonicClient,
@@ -2492,9 +2492,7 @@ impl Stores {
                 config_dir.join("browse-sessions.json"),
             ))),
             rejected_peers,
-            bad_copies: Arc::new(BadCopyRegistry::new(Some(
-                config_dir.join(BAD_COPIES_FILENAME),
-            ))),
+            bad_copies: Arc::new(BadCopyRegistry::new(Some(config_dir.join(BAD_COPIES_FILENAME)))),
             fix_specs: Arc::new(FixSpecStore::new()),
             release_check: Arc::new(ReleaseCheck::new(
                 config_dir.join("update").join("release.json"),
@@ -5000,9 +4998,7 @@ impl AppState {
             .executor
             .set_known_replacements(Arc::clone(&own_library) as Arc<dyn KnownReplacements>);
         library_edits.use_own_library(Arc::clone(&own_library));
-        library_actions
-            .executor
-            .use_own_library(Arc::clone(&own_library));
+        library_actions.executor.use_own_library(Arc::clone(&own_library));
         let song_fix = Arc::new(SongFixService::new(SongFixParts {
             settings: Arc::clone(&settings),
             resolver: navidrome.navidrome_song_path_resolver.clone(),
@@ -5030,15 +5026,10 @@ impl AppState {
             .use_fix_runner(Arc::new(move |song_id, spec, owner| {
                 let service = Arc::clone(&song_fix_for_requests);
                 Box::pin(async move {
-                    match service
-                        .start_approved_fix_request(&song_id, &spec, &owner)
-                        .await
-                    {
-                        Ok(snapshot) if matches!(snapshot.state.as_str(), "failed" | "busy") => {
-                            Err(snapshot
-                                .detail
-                                .unwrap_or_else(|| "Could not start fixing this song.".to_string()))
-                        }
+                    match service.start_approved_fix_request(&song_id, &spec, &owner).await {
+                        Ok(snapshot) if matches!(snapshot.state.as_str(), "failed" | "busy") => Err(snapshot
+                            .detail
+                            .unwrap_or_else(|| "Could not start fixing this song.".to_string())),
                         Ok(_) => Ok(()),
                         Err(err) => Err(err.message),
                     }
@@ -5982,9 +5973,7 @@ impl AppState {
             .executor
             .set_known_replacements(Arc::clone(&own_library) as Arc<dyn KnownReplacements>);
         library_edits.use_own_library(Arc::clone(&own_library));
-        library_actions
-            .executor
-            .use_own_library(Arc::clone(&own_library));
+        library_actions.executor.use_own_library(Arc::clone(&own_library));
         let song_fix = Arc::new(SongFixService::new(SongFixParts {
             settings: Arc::clone(&settings),
             resolver: navidrome.navidrome_song_path_resolver.clone(),
@@ -6012,15 +6001,10 @@ impl AppState {
             .use_fix_runner(Arc::new(move |song_id, spec, owner| {
                 let service = Arc::clone(&song_fix_for_requests);
                 Box::pin(async move {
-                    match service
-                        .start_approved_fix_request(&song_id, &spec, &owner)
-                        .await
-                    {
-                        Ok(snapshot) if matches!(snapshot.state.as_str(), "failed" | "busy") => {
-                            Err(snapshot
-                                .detail
-                                .unwrap_or_else(|| "Could not start fixing this song.".to_string()))
-                        }
+                    match service.start_approved_fix_request(&song_id, &spec, &owner).await {
+                        Ok(snapshot) if matches!(snapshot.state.as_str(), "failed" | "busy") => Err(snapshot
+                            .detail
+                            .unwrap_or_else(|| "Could not start fixing this song.".to_string())),
                         Ok(_) => Ok(()),
                         Err(err) => Err(err.message),
                     }

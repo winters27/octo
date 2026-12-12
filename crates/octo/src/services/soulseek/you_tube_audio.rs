@@ -342,9 +342,18 @@ pub(crate) async fn fetch_streams(
     folder: &str,
     stall: Duration,
 ) -> YouTubeAudio {
-    fetch_streams_with_pass(source, video_id, itags, landing, folder, stall, None, &mut |_, _| {})
-        .await
-        .unwrap_or(YouTubeAudio::NotNow)
+    fetch_streams_with_pass(
+        source,
+        video_id,
+        itags,
+        landing,
+        folder,
+        stall,
+        None,
+        &mut |_, _| {},
+    )
+    .await
+    .unwrap_or(YouTubeAudio::NotNow)
 }
 
 /// The first of `itags` YouTube serves for the video, fetched whole into `folder`, then kept or
@@ -413,9 +422,18 @@ pub(crate) async fn heard_in_format(
     folder: &str,
     stall: Duration,
 ) -> String {
-    heard_in_format_with_pass(source, heard, video_id, format, folder, stall, None, &mut |_, _| {})
-        .await
-        .unwrap_or_else(|_| heard.to_string())
+    heard_in_format_with_pass(
+        source,
+        heard,
+        video_id,
+        format,
+        folder,
+        stall,
+        None,
+        &mut |_, _| {},
+    )
+    .await
+    .unwrap_or_else(|_| heard.to_string())
 }
 
 /// `heard_in_format`'s rule, telling `on_bytes(written, total)` while the format's own stream

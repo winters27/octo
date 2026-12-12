@@ -116,7 +116,9 @@ impl LibraryFolderCheck {
     fn kept_answer(facts: Option<&FolderFacts>, path: &str, force: bool, now: DateTime<Utc>) -> Option<bool> {
         facts
             .filter(|kept| {
-                !force && kept.path == path && now - kept.probed_at < TimeDelta::minutes(RECHECK_EVERY_MINUTES)
+                !force
+                    && kept.path == path
+                    && now - kept.probed_at < TimeDelta::minutes(RECHECK_EVERY_MINUTES)
             })
             .map(|kept| kept.writable)
     }

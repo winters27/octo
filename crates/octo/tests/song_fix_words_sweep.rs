@@ -178,10 +178,7 @@ fn scan_source(rel_path: &str, source: &str) -> Vec<String> {
     let mut violations = Vec::new();
     for (idx, line_text) in source.lines().enumerate() {
         if line_text.contains('\u{2014}') || line_text.contains('\u{2013}') {
-            violations.push(format!(
-                "{rel_path}:{}: contains em or en dash",
-                idx + 1
-            ));
+            violations.push(format!("{rel_path}:{}: contains em or en dash", idx + 1));
         }
     }
     let prod = production_slice(source);
@@ -228,10 +225,7 @@ fn song_fix_words_sweep() {
 fn sweep_detects_banned_terms_and_dashes() {
     let bad = format!(
         "const A: &str = \"{};\";\nconst B: &str = r#\"{}\"#;\nconst C: &str = \"{}\";\nconst D: &str = \"{}\";\n",
-        "Check preview now",
-        "Moved to quarantine",
-        "Status HTTP {code}",
-        "favourite colour \u{2014} nice"
+        "Check preview now", "Moved to quarantine", "Status HTTP {code}", "favourite colour \u{2014} nice"
     );
     let hits = scan_source("virtual.rs", &bad);
     assert!(hits.iter().any(|h| h.contains("preview")), "{hits:?}");

@@ -9,9 +9,7 @@ use crate::http::error::AppResult;
 use crate::http::routes::RouteSet;
 use crate::services::family::{FamilyCaller, family_caller};
 use crate::services::gate::Unlocked;
-use crate::services::library::{
-    FixIssue, SongFixAction, SongFixCaller, StartFixRequest, WrongVersionKind,
-};
+use crate::services::library::{FixIssue, SongFixAction, SongFixCaller, StartFixRequest, WrongVersionKind};
 
 pub fn routes() -> RouteSet {
     RouteSet::new()
@@ -75,20 +73,13 @@ pub async fn get_song_fix_options(
             .into_response());
     }
     let caller = resolve_caller(&state, &call, family).await;
-    let options = state
-        .song_fix
-        .get_options(&mut unlocked, &id, &caller)
-        .await;
+    let options = state.song_fix.get_options(&mut unlocked, &id, &caller).await;
     Ok(builder
         .create_song_fix_options_response(&format, &options)
         .into_response())
 }
 
-pub async fn fix_song(
-    State(state): State<AppState>,
-    mut unlocked: Unlocked,
-    req: Request,
-) -> AppResult {
+pub async fn fix_song(State(state): State<AppState>, mut unlocked: Unlocked, req: Request) -> AppResult {
     let family = family_caller(req.extensions()).cloned();
     let call = match SubsonicCall::read(&state, req).await {
         Ok(call) => call,
@@ -190,14 +181,8 @@ pub async fn get_song_fix_status(State(state): State<AppState>, req: Request) ->
     }
     let format = call.format();
     let builder = &state.subsonic_response_builder;
-    let fix_id = call
-        .param_opt("fixId")
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let song_id = call
-        .param_opt("id")
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let fix_id = call.param_opt("fixId").map(str::trim).filter(|s| !s.is_empty());
+    let song_id = call.param_opt("id").map(str::trim).filter(|s| !s.is_empty());
     if fix_id.is_none() && song_id.is_none() {
         return Ok(builder
             .create_error(&format, 10, "Required parameter is missing: fixId or id")
@@ -207,8 +192,6 @@ pub async fn get_song_fix_status(State(state): State<AppState>, req: Request) ->
         Some(snapshot) => Ok(builder
             .create_song_fix_response(&format, &snapshot)
             .into_response()),
-        None => Ok(builder
-            .create_error(&format, 70, "Fix not found")
-            .into_response()),
+        None => Ok(builder.create_error(&format, 70, "Fix not found").into_response()),
     }
 }

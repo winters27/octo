@@ -16,9 +16,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use octo::app::AppState;
 use octo::services::common::music_folder::MusicFolder;
-use octo::services::gate::check::{
-    CheckVerdict, GateOptions, PlacementGate, TargetChecker,
-};
+use octo::services::gate::check::{CheckVerdict, GateOptions, PlacementGate, TargetChecker};
 use octo::services::gate::gated_fs::{HandleTracker, RootDir, Target};
 use octo::services::gate::tag_journal::{FileTagJournal, Step as JournalStep, TagIntent, TagJournal, Tier};
 use octo::services::gate::{GateParts, Locks, RootSpawner};
@@ -275,9 +273,7 @@ fn read_rss_kb_and_fds() -> (u64, usize) {
             rest.split_whitespace().next()?.parse::<u64>().ok()
         })
         .expect("VmRSS line in /proc/self/status");
-    let fds = fs::read_dir("/proc/self/fd")
-        .expect("read /proc/self/fd")
-        .count();
+    let fds = fs::read_dir("/proc/self/fd").expect("read /proc/self/fd").count();
     (rss_kb, fds)
 }
 
@@ -288,10 +284,7 @@ fn read_rss_kb_and_fds() -> (u64, usize) {
 
 fn seed_library_fixtures(music_dir: &Path, count: usize) -> (Vec<PathBuf>, PathBuf) {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let repo_root = manifest
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root");
+    let repo_root = manifest.parent().and_then(Path::parent).expect("workspace root");
     let tag_input = repo_root.join("docs/rust-migration/fixtures/tags/input");
     let flac_bytes = fs::read(tag_input.join("input.flac")).expect("input.flac");
     let cover_bytes = fs::read(tag_input.join("cover.png")).expect("cover.png");
@@ -649,7 +642,11 @@ async fn memory_soak_dst_suite() {
                     .list_migration_jobs(100)
                     .await
                     .expect("list_migration_jobs");
-                assert!(jobs.len() <= 50, "migration_job exceeded 50-row cap: {}", jobs.len());
+                assert!(
+                    jobs.len() <= 50,
+                    "migration_job exceeded 50-row cap: {}",
+                    jobs.len()
+                );
 
                 let ephemeral = format!("ephemeral_{op}");
                 user_data
@@ -669,10 +666,7 @@ async fn memory_soak_dst_suite() {
                         np.set_playing(burst_user, &player, "Client", s);
                     }
                     let active = np.list_active();
-                    let burst_count = active
-                        .iter()
-                        .filter(|entry| entry.username == burst_user)
-                        .count();
+                    let burst_count = active.iter().filter(|entry| entry.username == burst_user).count();
                     assert_eq!(
                         burst_count, 32,
                         "per-user 32-player cap must hold on >32-player burst: got {burst_count}"
@@ -746,9 +740,7 @@ async fn memory_soak_dst_suite() {
                         engine.keep(&run_id).await.expect("keep interrupted");
                         while !matches!(engine.step().await, WorkerStep::Idle) {}
                     }
-                    _ => {
-                        while !matches!(engine.step().await, WorkerStep::Idle) {}
-                    }
+                    _ => while !matches!(engine.step().await, WorkerStep::Idle) {},
                 }
 
                 let key = tag_journal
@@ -894,9 +886,8 @@ async fn memory_soak_dst_suite() {
             }
             8 => {
                 let idx = op % track_paths.len();
-                let rel = LibPath::from_bytes(
-                    format!("SoakArtist/SoakAlbum/track_{idx:02}.flac").into_bytes(),
-                );
+                let rel =
+                    LibPath::from_bytes(format!("SoakArtist/SoakAlbum/track_{idx:02}.flac").into_bytes());
                 if let Some(ingest) = own_library.ingest() {
                     let _ = ingest.ingest(&rel).await;
                 }
@@ -989,10 +980,7 @@ async fn memory_soak_dst_suite() {
         np_per_user_cap_hit,
         "now_playing per-user 32-player cap was never reached"
     );
-    assert!(
-        np_global_cap_hit,
-        "now_playing global 4096 cap was never reached"
-    );
+    assert!(np_global_cap_hit, "now_playing global 4096 cap was never reached");
     let now_playing_len = user_data.now_playing().list_active().len();
     assert_eq!(
         now_playing_len, 4_096,
@@ -1005,7 +993,10 @@ async fn memory_soak_dst_suite() {
         .read(|conn| conn.query_row("SELECT COUNT(*) FROM migration_job", [], |r| r.get(0)))
         .await
         .expect("migration_job count");
-    assert_eq!(mig_count, 50, "migration_job must enforce 50-row cap: {mig_count}");
+    assert_eq!(
+        mig_count, 50,
+        "migration_job must enforce 50-row cap: {mig_count}"
+    );
 
     let tracked_users = user_data.tracked_annotation_users_len();
     assert!(
@@ -1032,28 +1023,39 @@ async fn memory_soak_dst_suite() {
         "PersonAsks must drain to 0 after TTL expiry"
     );
 
-    let (edit_run_count, id_merge_count, purge_log_count, album_moved_count): (i64, i64, i64, i64) =
-        library
-            .read(|conn| {
-                Ok((
-                    conn.query_row("SELECT COUNT(*) FROM edit_run", [], |r| r.get(0))?,
-                    conn.query_row("SELECT COUNT(*) FROM id_merge", [], |r| r.get(0))?,
-                    conn.query_row("SELECT COUNT(*) FROM purge_log", [], |r| r.get(0))?,
-                    conn.query_row("SELECT COUNT(*) FROM album_moved", [], |r| r.get(0))?,
-                ))
-            })
-            .await
-            .expect("library table counts");
+    let (edit_run_count, id_merge_count, purge_log_count, album_moved_count): (i64, i64, i64, i64) = library
+        .read(|conn| {
+            Ok((
+                conn.query_row("SELECT COUNT(*) FROM edit_run", [], |r| r.get(0))?,
+                conn.query_row("SELECT COUNT(*) FROM id_merge", [], |r| r.get(0))?,
+                conn.query_row("SELECT COUNT(*) FROM purge_log", [], |r| r.get(0))?,
+                conn.query_row("SELECT COUNT(*) FROM album_moved", [], |r| r.get(0))?,
+            ))
+        })
+        .await
+        .expect("library table counts");
     let carry_log_count: i64 = user_data
         .live_store()
         .expect("userdata store")
         .read(|conn| conn.query_row("SELECT COUNT(*) FROM carry_log", [], |r| r.get(0)))
         .await
         .expect("carry_log count");
-    assert_eq!(edit_run_count, 0, "edit_run failed to prune to 0: {edit_run_count}");
-    assert_eq!(id_merge_count, 0, "id_merge failed to prune to 0: {id_merge_count}");
-    assert_eq!(carry_log_count, 0, "carry_log failed to prune to 0: {carry_log_count}");
-    assert_eq!(purge_log_count, 0, "purge_log failed to prune to 0: {purge_log_count}");
+    assert_eq!(
+        edit_run_count, 0,
+        "edit_run failed to prune to 0: {edit_run_count}"
+    );
+    assert_eq!(
+        id_merge_count, 0,
+        "id_merge failed to prune to 0: {id_merge_count}"
+    );
+    assert_eq!(
+        carry_log_count, 0,
+        "carry_log failed to prune to 0: {carry_log_count}"
+    );
+    assert_eq!(
+        purge_log_count, 0,
+        "purge_log failed to prune to 0: {purge_log_count}"
+    );
     assert_eq!(
         album_moved_count, 0,
         "album_moved failed to prune to 0: {album_moved_count}"

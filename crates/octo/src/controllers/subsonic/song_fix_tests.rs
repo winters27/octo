@@ -31,8 +31,8 @@ use crate::services::family::test_support::member;
 use crate::services::gate::{CheckVerdict, HandleTracker, Target, TargetChecker};
 use crate::services::library::{
     BadCopyScope, CandidateCheckDeps, FFMPEG_MISSING_VOCAL_DETAIL, FixIssue, FixJobObserver,
-    LibraryActionEntry, LibraryActionJournal, ROLE_REASON_LIBRARY_ACTIONS_OFF, SongFixCaller,
-    SongFixParts, SongFixService, StoredActionState, UpgradeStates, WrongVersionKind,
+    LibraryActionEntry, LibraryActionJournal, ROLE_REASON_LIBRARY_ACTIONS_OFF, SongFixCaller, SongFixParts,
+    SongFixService, StoredActionState, UpgradeStates, WrongVersionKind,
 };
 
 const SHARED_ID: &str = "song-shared";
@@ -234,10 +234,7 @@ struct SongFixRig {
 }
 
 impl SongFixRig {
-    async fn new(
-        library_actions_enabled: bool,
-        overrides: TestServices,
-    ) -> SongFixRig {
+    async fn new(library_actions_enabled: bool, overrides: TestServices) -> SongFixRig {
         let dir = tempfile::tempdir().expect("tempdir");
         let music_dir = dir.path().join("music");
         let members_dir = dir.path().join("members");
@@ -311,9 +308,7 @@ impl SongFixRig {
         dee.edits.insert("addToLibrary".into(), json!("SaveOnly"));
         state.family_store.upsert_member(dee);
 
-        state
-            .family_store
-            .upsert_member(member("kid", Preset::Kid, 6));
+        state.family_store.upsert_member(member("kid", Preset::Kid, 6));
 
         state
             .library_index
@@ -346,16 +341,8 @@ impl SongFixRig {
         read_envelope(response).await
     }
 
-    async fn call_fix_post(
-        &self,
-        user: &str,
-        form_body: &str,
-        caller: Option<FamilyCaller>,
-    ) -> Value {
-        let uri = format!(
-            "/rest/fixSong.view?{}&f=json",
-            auth(user, "good", "octo-android")
-        );
+    async fn call_fix_post(&self, user: &str, form_body: &str, caller: Option<FamilyCaller>) -> Value {
+        let uri = format!("/rest/fixSong.view?{}&f=json", auth(user, "good", "octo-android"));
         let req = direct_post_form_request(&uri, form_body, caller);
         let state = (*self.state).clone();
         let response = self
@@ -558,11 +545,8 @@ async fn options_roles_nonblocking_and_fix_request() {
         })
     );
 
-    let sam_caller =
-        FamilyCaller::member("sam", Preset::Listener, Abilities::preset(Preset::Listener));
-    let sam_shared = rig
-        .call_options(SHARED_ID, "sam", Some(sam_caller.clone()))
-        .await;
+    let sam_caller = FamilyCaller::member("sam", Preset::Listener, Abilities::preset(Preset::Listener));
+    let sam_shared = rig.call_options(SHARED_ID, "sam", Some(sam_caller.clone())).await;
     assert_eq!(sam_shared["songFixOptions"]["canRequestFix"], true);
     assert_eq!(sam_shared["songFixOptions"]["canReplace"], false);
     assert_eq!(
@@ -580,9 +564,7 @@ async fn options_roles_nonblocking_and_fix_request() {
     assert_eq!(dee_shared["songFixOptions"]["canReplace"], false);
 
     let kid_caller = FamilyCaller::member("kid", Preset::Kid, Abilities::preset(Preset::Kid));
-    let kid_shared = rig
-        .call_options(SHARED_ID, "kid", Some(kid_caller.clone()))
-        .await;
+    let kid_shared = rig.call_options(SHARED_ID, "kid", Some(kid_caller.clone())).await;
     assert_eq!(kid_shared["songFixOptions"]["canReplace"], false);
     assert_eq!(kid_shared["songFixOptions"]["canRequestFix"], false);
     assert_eq!(kid_shared["songFixOptions"]["canEditMetadata"], false);
@@ -670,10 +652,7 @@ async fn single_flight_manual_pick_get_and_post_fix_song() {
     assert!(post_reply.status.is_success());
     let post_env = post_reply.envelope();
     assert_eq!(post_env["status"], "ok", "{post_env}");
-    let fix_id = post_env["songFix"]["fixId"]
-        .as_str()
-        .expect("fixId")
-        .to_string();
+    let fix_id = post_env["songFix"]["fixId"].as_str().expect("fixId").to_string();
     assert_eq!(post_env["songFix"]["state"], "queued");
     assert_eq!(post_env["songFix"]["reloadMode"], "keepPosition");
     assert_eq!(post_env["songFix"]["issue"], "qualityGlitch");
@@ -794,9 +773,7 @@ async fn single_flight_manual_pick_get_and_post_fix_song() {
         Method::POST,
         &format!("/rest/fixSong.view?{winters_auth}&f=json"),
         &[("content-type", "application/x-www-form-urlencoded")],
-        format!(
-            "id={MANUAL_ID}&action=replace&issue=wrongVersion&mismatch=liveOrAcoustic&manualPick=true"
-        ),
+        format!("id={MANUAL_ID}&action=replace&issue=wrongVersion&mismatch=liveOrAcoustic&manualPick=true"),
     )
     .await
     .envelope();
@@ -1019,10 +996,7 @@ async fn fast_worker_completing_before_replace_returns_never_reverts_to_queued()
         )
         .await;
     assert_eq!(reply["status"], "ok", "{reply}");
-    let fix_id = reply["songFix"]["fixId"]
-        .as_str()
-        .expect("fixId")
-        .to_string();
+    let fix_id = reply["songFix"]["fixId"].as_str().expect("fixId").to_string();
     assert_eq!(
         reply["songFix"]["state"], "done",
         "fast worker terminal state must not be overwritten back to queued: {reply}"

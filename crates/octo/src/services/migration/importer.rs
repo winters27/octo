@@ -848,12 +848,8 @@ pub async fn run_navidrome_migration_with(
         }
     }
 
-    let reconcile_outcome = reconcile_pending_source_aliases(
-        &state.own_library,
-        &state.accounts,
-        &state.user_data,
-    )
-    .await?;
+    let reconcile_outcome =
+        reconcile_pending_source_aliases(&state.own_library, &state.accounts, &state.user_data).await?;
     let aliases_recorded = reconcile_outcome.aliases_written;
 
     Ok(MigrationReport {

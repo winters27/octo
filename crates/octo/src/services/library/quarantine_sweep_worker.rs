@@ -237,31 +237,25 @@ impl QuarantineSweepWorker {
             let outcome = gate
                 .run_root(|mut unlocked| async move {
                     gate_inner
-                        .outer_loop(
-                            &mut unlocked,
-                            targets,
-                            &cancel,
-                            &mut (),
-                            |_locks, passes, ()| {
-                                let child = passes.for_child();
-                                let quarantine = Arc::clone(&quarantine);
-                                let at = at.clone();
-                                Box::pin(async move {
-                                    let swept = gated_fs::run_blocking(move || {
-                                        let swept = match reach {
-                                            Reach::ByAge => {
-                                                quarantine.sweep_gone_at_with_pass(&child, &at, Utc::now())?
-                                            }
-                                            Reach::Everything => quarantine.sweep_all_with_pass(&child, &at)?,
-                                        };
-                                        Ok::<_, GatedFsError>(swept)
-                                    })
-                                    .await
-                                    .map_err(Exit::from)?;
-                                    Ok(swept)
+                        .outer_loop(&mut unlocked, targets, &cancel, &mut (), |_locks, passes, ()| {
+                            let child = passes.for_child();
+                            let quarantine = Arc::clone(&quarantine);
+                            let at = at.clone();
+                            Box::pin(async move {
+                                let swept = gated_fs::run_blocking(move || {
+                                    let swept = match reach {
+                                        Reach::ByAge => {
+                                            quarantine.sweep_gone_at_with_pass(&child, &at, Utc::now())?
+                                        }
+                                        Reach::Everything => quarantine.sweep_all_with_pass(&child, &at)?,
+                                    };
+                                    Ok::<_, GatedFsError>(swept)
                                 })
-                            },
-                        )
+                                .await
+                                .map_err(Exit::from)?;
+                                Ok(swept)
+                            })
+                        })
                         .await
                 })
                 .await;

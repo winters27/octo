@@ -412,9 +412,7 @@ impl DownloadVerificationService {
             octo_core::fingerprint::acoust_id_client::AcoustIdOutcome::Off,
             labels,
         );
-        facts.seconds = open_tags(ask.path)
-            .ok()
-            .map(|tags| tags.duration().as_secs_f64());
+        facts.seconds = open_tags(ask.path).ok().map(|tags| tags.duration().as_secs_f64());
         facts.advisory = advisory;
         facts.names = FileNames {
             file: path.file_stem().map(|stem| stem.to_string_lossy().into_owned()),

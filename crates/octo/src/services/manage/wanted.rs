@@ -940,9 +940,7 @@ impl Wanted {
             .await?
             .read(rows::users_with_person_asks)
             .await?;
-        self.world
-            .person_asks()
-            .replace(&users, self.world.now_ms());
+        self.world.person_asks().replace(&users, self.world.now_ms());
         Ok(())
     }
 

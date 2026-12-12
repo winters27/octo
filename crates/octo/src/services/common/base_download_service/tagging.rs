@@ -508,8 +508,8 @@ impl BaseDownloadService {
         external_id: &str,
     ) -> anyhow::Result<Option<octo_media::tags::audio_container::ExtensionFix>> {
         let path_ref = Path::new(path);
-        let unrooted_scope = matches!(passes.roots().match_path(path_ref), RootMatch::Outside { .. })
-            .then(|| {
+        let unrooted_scope =
+            matches!(passes.roots().match_path(path_ref), RootMatch::Outside { .. }).then(|| {
                 let mut extras = vec![path_ref.to_path_buf()];
                 if let Some(parent) = path_ref.parent()
                     && !parent.as_os_str().is_empty()
@@ -1407,9 +1407,7 @@ fn fill_album_from_file(song: &mut Song, file_path: &str) {
 }
 
 fn is_gate_abort_error(err: &GatedFsError) -> bool {
-    err.is_stale()
-        || err.is_needs_gate()
-        || err.as_root_file().is_some_and(RootFileError::is_lost_disk)
+    err.is_stale() || err.is_needs_gate() || err.as_root_file().is_some_and(RootFileError::is_lost_disk)
 }
 
 /// Drop a redundant leading "Artist - " from a track title.

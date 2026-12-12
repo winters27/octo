@@ -3321,8 +3321,7 @@ impl UserDataStore {
                             marked_global = true;
                         }
                     }
-                    let did_work =
-                        marked_global || playlist_entries_upgraded > 0 || favorites_promoted > 0;
+                    let did_work = marked_global || playlist_entries_upgraded > 0 || favorites_promoted > 0;
                     return Ok(BindExternalOutcome {
                         bound: did_work,
                         playlist_entries_upgraded,
@@ -3635,9 +3634,7 @@ impl UserDataStore {
         Ok(written)
     }
 
-    pub async fn list_unbound_source_aliases(
-        &self,
-    ) -> Result<Vec<PendingSourceAliasRecord>, UserDataError> {
+    pub async fn list_unbound_source_aliases(&self) -> Result<Vec<PendingSourceAliasRecord>, UserDataError> {
         if !self.exists_or_open() {
             return Ok(Vec::new());
         }
@@ -3939,10 +3936,7 @@ fn resolve_rekey_plan(batch: &[(String, ItemType, String, String)]) -> ResolvedR
             let directed = directed_by_type.entry(*item_type).or_default();
             if !directed.contains_key(old_id) {
                 directed.insert(old_id.clone(), new_id.clone());
-                order_by_type
-                    .entry(*item_type)
-                    .or_default()
-                    .push(old_id.clone());
+                order_by_type.entry(*item_type).or_default().push(old_id.clone());
             }
         }
     }
@@ -4131,9 +4125,7 @@ fn read_external_track_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<External
     })
 }
 
-fn read_pending_source_alias_row(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<PendingSourceAliasRecord> {
+fn read_pending_source_alias_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingSourceAliasRecord> {
     let raw_type: String = row.get(1)?;
     let item_type = ItemType::parse(&raw_type).unwrap_or(ItemType::Song);
     Ok(PendingSourceAliasRecord {

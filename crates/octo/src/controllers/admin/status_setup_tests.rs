@@ -170,7 +170,18 @@ async fn json_of(response: Response) -> Value {
 /// The status answer for `caller`.
 async fn status_as(state: &AppState, caller: Caller) -> Value {
     let unlocked = TestGate::mint_unlocked_with(state.gate_locks.clone());
-    json_of(get_status(State(state.clone()), caller, None, None, HeaderMap::new(), unlocked).await).await
+    json_of(
+        get_status(
+            State(state.clone()),
+            caller,
+            None,
+            None,
+            HeaderMap::new(),
+            unlocked,
+        )
+        .await,
+    )
+    .await
 }
 
 /// The admin status answer without the crash badge, which depends on the crash store.

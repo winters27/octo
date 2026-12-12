@@ -1326,7 +1326,9 @@ impl FamilyPool {
                         }
                         let raw_target = match gated_fs::read_link(&child_passes, &cover_path) {
                             Ok(t) => t,
-                            Err(err @ (GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))) => return Err(err),
+                            Err(err @ (GatedFsError::Stale(_) | GatedFsError::NeedsGate(_))) => {
+                                return Err(err);
+                            }
                             Err(err) if is_lost_disk(&err) => return Err(err),
                             Err(_) => continue,
                         };
@@ -2768,7 +2770,14 @@ impl FamilyPool {
         let copy_file = self.copy_quarantine_for(pool_path);
         on_disk(move || -> Result<bool, GatedFsError> {
             let companions = companions_with_pass(&child_passes, &path)?;
-            remove_member_link_if_present_with_pass(&child_passes, &places, &name, &path, &companions, &copy_file)
+            remove_member_link_if_present_with_pass(
+                &child_passes,
+                &places,
+                &name,
+                &path,
+                &companions,
+                &copy_file,
+            )
         })
         .await
         .map_err(|err| Exit::Judge(err.into()))?
@@ -3628,9 +3637,14 @@ impl FamilyPool {
                     stays_pooled,
                 );
                 for name in &seer_names {
-                    if let Err(e) =
-                        remove_member_link_with_pass(&child_passes, &places, name, &path, &companions, &copy_file)
-                    {
+                    if let Err(e) = remove_member_link_with_pass(
+                        &child_passes,
+                        &places,
+                        name,
+                        &path,
+                        &companions,
+                        &copy_file,
+                    ) {
                         warn!("FAMILY could not remove {name}'s link to {path} after move: {e}");
                     }
                 }
@@ -4575,7 +4589,8 @@ impl FamilyPool {
                 Path::new(&target),
                 false,
             );
-            let _ = remove_member_link_with_pass(&child_passes, &places, &name, &path, &companions, &copy_file);
+            let _ =
+                remove_member_link_with_pass(&child_passes, &places, &name, &path, &companions, &copy_file);
             if let Some(folder) = Path::new(&path).parent() {
                 let _ = remove_lonely_covers_with_pass(&child_passes, folder);
                 let _ = prune_empty_with_pass(&child_passes, folder, Path::new(&places.pool));
@@ -5740,7 +5755,8 @@ fn remove_member_link_with_pass(
     companions: &[String],
     copy_file: &CopyMemberFile,
 ) -> Result<(), GatedFsError> {
-    remove_member_link_if_present_with_pass(passes, places, name, pool_path, companions, copy_file).map(|_| ())
+    remove_member_link_if_present_with_pass(passes, places, name, pool_path, companions, copy_file)
+        .map(|_| ())
 }
 
 fn remove_member_link_if_present_with_pass(

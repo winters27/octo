@@ -56,8 +56,8 @@ pub use lyrics::{CueLineOut, CueWord, LYRICS_EXTENSION, LYRICS_EXTENSION_VERSION
 pub use places::{PLACES_EXTENSION, PLACES_EXTENSION_VERSION};
 pub use reply::{ReplyKind, SubsonicReply};
 pub use song_fix::{
-    MetadataPathsWire, PutBackInfoWire, SONG_FIX_EXTENSION, SONG_FIX_EXTENSION_VERSION,
-    SongFixOptionsWire, SongFixSnapshotWire, with_song_fix_extension,
+    MetadataPathsWire, PutBackInfoWire, SONG_FIX_EXTENSION, SONG_FIX_EXTENSION_VERSION, SongFixOptionsWire,
+    SongFixSnapshotWire, with_song_fix_extension,
 };
 pub use top_songs::{
     ChartChoiceRow, ChartsHeader, POPULAR_COMMENT, RankedRow, TopSongRow, TopSongsHeader,

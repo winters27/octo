@@ -24,7 +24,9 @@ use octo_library::LibPath;
 use octo_library::facts::SongFacts;
 use octo_library::ids::IdSource;
 use octo_library::matcher::Branch;
-use octo_library::read::{Container, DeriveInput, Deriver, Extractor, RawRead, ReadError, StoredRaw, extract_key};
+use octo_library::read::{
+    Container, DeriveInput, Deriver, Extractor, RawRead, ReadError, StoredRaw, extract_key,
+};
 use octo_library::rules::{LibraryRules, NavidromeSettings, NavidromeVersion, table_for};
 use octo_store::{RowError, Store, StoreError};
 use parking_lot::Mutex;

@@ -1557,9 +1557,7 @@ async fn octo_web_gets_unbadged_outside_cover_and_404_when_missing() {
     });
     let app = app(&state);
     let key = state.cover_art_service.badged_key(&id);
-    state
-        .cover_art_service
-        .keep_badged(key, b"badged earlier");
+    state.cover_art_service.keep_badged(key, b"badged earlier");
 
     let reply = get(&app, &format!("/rest/getCoverArt?id={id}&size=300&c=OctoWeb")).await;
     assert_eq!(reply.status, StatusCode::OK);

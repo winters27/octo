@@ -25,10 +25,12 @@ use octo::services::gate::check::{
 };
 use octo::services::gate::file_lock::{StreamRegistry, file_locks, with_header_lock};
 use octo::services::gate::gated_fs::{
-    self, FileOps, FileStat, HandleTracker, MusicEvent, MusicReports, MusicSink, OpError, OpPath,
-    OpenMode, OsErrno, PassSet, RealFileOps, RootDir, RootFileError, Target, WriteHooks,
+    self, FileOps, FileStat, HandleTracker, MusicEvent, MusicReports, MusicSink, OpError, OpPath, OpenMode,
+    OsErrno, PassSet, RealFileOps, RootDir, RootFileError, Target, WriteHooks,
 };
-use octo::services::gate::tag_commit::{CopyCheck, ReadSeek, RealFreeSpace, TagCommitEnv, commit_tags, recover};
+use octo::services::gate::tag_commit::{
+    CopyCheck, ReadSeek, RealFreeSpace, TagCommitEnv, commit_tags, recover,
+};
 use octo::services::gate::tag_journal::{FileTagJournal, Step, TagIntent, TagJournal, Tier};
 use octo::services::gate::{Locks, RootSpawner};
 use octo::services::health::keep_marks::rollback_target_from_trash;
@@ -155,10 +157,7 @@ impl AudioFixtures {
 
 static FIXTURES: LazyLock<AudioFixtures> = LazyLock::new(|| {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let repo_root = manifest
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root");
+    let repo_root = manifest.parent().and_then(Path::parent).expect("workspace root");
     let tag_input = repo_root.join("docs/rust-migration/fixtures/tags/input");
     let taglib = repo_root.join("crates/octo-library/testdata/taglib-tests");
 
@@ -258,9 +257,7 @@ enum FaultRule {
     FailNextOpen(OsErrno),
     FailNextWriteOpen(OsErrno),
     FailNextRename(OsErrno),
-    FailPostRestoreStat {
-        errno: OsErrno,
-    },
+    FailPostRestoreStat { errno: OsErrno },
     FailAllStats(OsErrno),
 }
 
@@ -720,8 +717,8 @@ fn verify_audio_file(
         path.display()
     );
 
-    let tag_file = TagFile::open(path)
-        .unwrap_or_else(|e| panic!("seed {seed}: TagFile::open {}: {e}", path.display()));
+    let tag_file =
+        TagFile::open(path).unwrap_or_else(|e| panic!("seed {seed}: TagFile::open {}: {e}", path.display()));
     if let Some(title) = expected_title {
         assert_eq!(
             tag_file.title().as_deref(),
@@ -1069,7 +1066,10 @@ fn scenario_sidecars_and_escape_attacks(
 
     env.ops.arm_next_rename(OsErrno::NoSpc);
     let copy_res = gated_fs::copy_atomic(&env.passes, &cover_src, &cover_dst);
-    assert!(copy_res.is_err(), "seed {seed}: ENOSPC on rename must fail copy_atomic");
+    assert!(
+        copy_res.is_err(),
+        "seed {seed}: ENOSPC on rename must fail copy_atomic"
+    );
     env.ops.clear();
     assert_eq!(
         fs::read(&cover_dst).expect("existing cover must stay intact"),
@@ -1105,14 +1105,10 @@ fn scenario_sidecars_and_escape_attacks(
 
         let link_dir = dir.join("evil_dir");
         let _ = fs::remove_file(&link_dir);
-        std::os::unix::fs::symlink(
-            env.outside_sentinel.parent().expect("tmp root"),
-            &link_dir,
-        )
-        .expect("create dir symlink");
+        std::os::unix::fs::symlink(env.outside_sentinel.parent().expect("tmp root"), &link_dir)
+            .expect("create dir symlink");
         assert!(
-            gated_fs::write_atomic(&env.passes, link_dir.join("outside_secret.txt"), b"pwned-dir")
-                .is_err(),
+            gated_fs::write_atomic(&env.passes, link_dir.join("outside_secret.txt"), b"pwned-dir").is_err(),
             "seed {seed}: write_atomic through symlinked parent dir must be refused"
         );
         assert_eq!(
@@ -1235,8 +1231,9 @@ fn scenario_quarantine_and_keep_marks_rollback(
     let lost_target = dir.join("lost_target.flac");
     fs::write(&lost_target, &replacement_audio).expect("write lost_target");
     env.ops.arm_all_stats(OsErrno::Stale);
-    let lost_err = rollback_target_from_trash(&env.passes, &quarantine, &lost_target, &trash_path2, &root_str)
-        .expect_err("lost disk must fail");
+    let lost_err =
+        rollback_target_from_trash(&env.passes, &quarantine, &lost_target, &trash_path2, &root_str)
+            .expect_err("lost disk must fail");
     assert!(lost_err.as_root_file().is_some_and(RootFileError::is_lost_disk));
     env.ops.clear();
     env.refresh_passes(seed, rt);
@@ -1379,7 +1376,10 @@ fn audit_tree_invariants(seed: u64, root: &Path) {
                     .and_then(|e| e.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if matches!(ext.as_str(), "flac" | "mp3" | "m4a" | "ogg" | "opus" | "wav" | "aiff") {
+                if matches!(
+                    ext.as_str(),
+                    "flac" | "mp3" | "m4a" | "ogg" | "opus" | "wav" | "aiff"
+                ) {
                     let meta = fs::metadata(&path).expect("audio metadata");
                     assert!(
                         meta.len() > 0,
@@ -1387,7 +1387,10 @@ fn audit_tree_invariants(seed: u64, root: &Path) {
                         path.display()
                     );
                     TagFile::open(&path).unwrap_or_else(|e| {
-                        panic!("seed {seed}: final audit failed TagFile::open on {}: {e}", path.display())
+                        panic!(
+                            "seed {seed}: final audit failed TagFile::open on {}: {e}",
+                            path.display()
+                        )
                     });
                 }
             }
@@ -1420,7 +1423,10 @@ fn run_seed(seed: u64, rt: &tokio::runtime::Runtime) {
 fn file_safety_dst_suite() {
     let _ = &*FIXTURES;
     let (start, count) = if let Ok(single) = std::env::var("OCTO_FS_DST_SEED") {
-        (single.parse::<u64>().expect("OCTO_FS_DST_SEED must be u64"), 1usize)
+        (
+            single.parse::<u64>().expect("OCTO_FS_DST_SEED must be u64"),
+            1usize,
+        )
     } else {
         let start = std::env::var("OCTO_FS_DST_START")
             .ok()
@@ -1468,7 +1474,5 @@ fn file_safety_dst_suite() {
         handle.join().expect("file_safety_dst worker panicked");
     }
 
-    println!(
-        "file_safety_dst: {count} seeds passed, 0 corruptions, 0 data loss, 0 stray temps"
-    );
+    println!("file_safety_dst: {count} seeds passed, 0 corruptions, 0 data loss, 0 stray temps");
 }

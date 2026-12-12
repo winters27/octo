@@ -245,7 +245,12 @@ async fn octo_owned_paths_and_the_root_are_never_relayed() {
         send(&app, Method::POST, "/%61dmin/x", &[], "").await.status,
         StatusCode::NOT_FOUND
     );
-    for uri in ["///admin", "///dashboard", "/api//admin/settings", "/api//family/settings"] {
+    for uri in [
+        "///admin",
+        "///dashboard",
+        "/api//admin/settings",
+        "/api//family/settings",
+    ] {
         assert_eq!(
             send(&app, Method::GET, uri, &[], "").await.status,
             StatusCode::NOT_FOUND,

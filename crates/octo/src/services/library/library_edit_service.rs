@@ -628,10 +628,13 @@ impl LibraryEditService {
         let full = get_full_path(path);
         let members_full = get_full_path(&members);
         let trimmed = members_full.trim_end_matches('/');
-        [crate::services::family::pool::POOL_FOLDER, crate::services::family::pool::KEPT_FOLDER]
-            .iter()
-            .map(|folder| format!("{trimmed}/{folder}"))
-            .any(|dir| full == dir || is_inside(&full, &dir))
+        [
+            crate::services::family::pool::POOL_FOLDER,
+            crate::services::family::pool::KEPT_FOLDER,
+        ]
+        .iter()
+        .map(|folder| format!("{trimmed}/{folder}"))
+        .any(|dir| full == dir || is_inside(&full, &dir))
     }
 
     /// Detaches a pooled symlink before acquiring `write_gate` (strict lock order).
@@ -993,7 +996,9 @@ impl LibraryEditService {
         }
         let username = username.to_string();
         self.locked_scoped(&file, scope, move |this, file, passes| {
-            this.join_locked(file, passes, &lead, &username, marker, &rule, source, run_id, false)
+            this.join_locked(
+                file, passes, &lead, &username, marker, &rule, source, run_id, false,
+            )
         })
         .await
     }
@@ -1335,8 +1340,7 @@ impl LibraryEditService {
             return LibraryEditOutcome::new("skipped", msg);
         }
         let metadata = std::fs::metadata(&path).ok().filter(|m| m.is_file());
-        let Some(metadata) =
-            metadata.filter(|_| same_path(&path, &entry.path) && self.is_allowed(&path))
+        let Some(metadata) = metadata.filter(|_| same_path(&path, &entry.path) && self.is_allowed(&path))
         else {
             return unresolved();
         };
@@ -1520,9 +1524,7 @@ impl LibraryEditService {
                 .filter(|p| !p.is_empty())
                 .or_else(|| (!note.original_path.is_empty()).then(|| note.original_path.clone())),
         };
-        let now_target = now_path
-            .as_deref()
-            .and_then(|p| gate.root_of(Path::new(p)));
+        let now_target = now_path.as_deref().and_then(|p| gate.root_of(Path::new(p)));
         let now_same_target = now_target == Some(trash_target);
         let mut probe_state = (
             trash_path.clone(),
@@ -1908,7 +1910,10 @@ impl LibraryEditService {
                             && let Some((ingest, rel)) = own_library.ingest_for_path(Path::new(&put_back))
                             && let Err(err) = ingest.ingest(&rel).await
                         {
-                            warn!("own library ingest on restore failed for {}: {err}", rel.display());
+                            warn!(
+                                "own library ingest on restore failed for {}: {err}",
+                                rel.display()
+                            );
                         }
                         if let Some(ids) = this.id_registry.get().cloned() {
                             let song_id = found.navidrome_id().to_string();
@@ -3786,7 +3791,13 @@ mod card13_edit_tests {
     use crate::services::subsonic::NavidromeIdentityService;
     use crate::services::test_support::flac;
 
-    fn make_service(music: &str) -> (Arc<LibraryEditService>, Arc<LibraryActionJournal>, Arc<LibraryActionQuarantine>) {
+    fn make_service(
+        music: &str,
+    ) -> (
+        Arc<LibraryEditService>,
+        Arc<LibraryActionJournal>,
+        Arc<LibraryActionQuarantine>,
+    ) {
         let settings = store(AppSettings {
             library_actions: LibraryActionSettings {
                 enabled: true,

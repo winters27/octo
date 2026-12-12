@@ -729,8 +729,7 @@ async fn an_idle_worker_carries_a_new_merge_when_woken() {
 #[tokio::test]
 async fn prune_history_drops_expired_completed_rows_and_preserves_recent_and_open_work() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let library =
-        Store::open(dir.path().join("library.db"), schema::schema()).expect("library store");
+    let library = Store::open(dir.path().join("library.db"), schema::schema()).expect("library store");
     library.opened().await.expect("library ready");
     let user_data = UserDataService::new(dir.path(), octo_core::common::Clock::system());
     user_data.open_store().await.expect("userdata opens");

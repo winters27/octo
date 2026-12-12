@@ -79,11 +79,9 @@ pub(crate) fn has_path_prefix(path: &str, prefix: &str) -> bool {
     let Some(first) = prefix_segments.next() else {
         return false;
     };
-    std::iter::once(first)
-        .chain(prefix_segments)
-        .all(|expected| {
-            path_segments
-                .next()
-                .is_some_and(|segment| segment.eq_ignore_ascii_case(expected))
-        })
+    std::iter::once(first).chain(prefix_segments).all(|expected| {
+        path_segments
+            .next()
+            .is_some_and(|segment| segment.eq_ignore_ascii_case(expected))
+    })
 }

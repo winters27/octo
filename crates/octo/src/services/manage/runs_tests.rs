@@ -2608,11 +2608,7 @@ async fn prune_if_due_drops_expired_runs_merge_pictures_and_empty_dirs_while_kee
     assert!(active_dir.is_dir());
     assert!(recent_backup_dir.join("7.orig").is_file());
 
-    assert_eq!(
-        engine.prune_if_due().await,
-        0,
-        "throttled within 24 hours"
-    );
+    assert_eq!(engine.prune_if_due().await, 0, "throttled within 24 hours");
     rig.kit.close().await;
 }
 

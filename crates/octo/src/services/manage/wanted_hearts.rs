@@ -106,9 +106,10 @@ impl LiveHeartCheck {
         let state = self.state();
         let mut held = self.held.lock();
         let mut emptied = prune_held_locked(&mut held, now);
-        let existing = held
-            .get_mut(&name)
-            .and_then(|list| list.iter_mut().find(|(p, a, _, _)| p == provider && a == album_id));
+        let existing = held.get_mut(&name).and_then(|list| {
+            list.iter_mut()
+                .find(|(p, a, _, _)| p == provider && a == album_id)
+        });
         if let Some(entry) = existing {
             entry.2 = saved;
             entry.3 = now;
@@ -120,9 +121,12 @@ impl LiveHeartCheck {
                 }
                 total = held.values().map(Vec::len).sum();
             }
-            held.entry(name.clone())
-                .or_default()
-                .push((provider.to_string(), album_id.to_string(), saved, now));
+            held.entry(name.clone()).or_default().push((
+                provider.to_string(),
+                album_id.to_string(),
+                saved,
+                now,
+            ));
         }
         emptied.retain(|u| u != &name);
         if let Some(state) = state {
@@ -226,9 +230,7 @@ impl PersonAlbums for LiveHeartCheck {
         } else {
             false
         };
-        if became_empty
-            && let Some(state) = state
-        {
+        if became_empty && let Some(state) = state {
             state.wanted_wake.person_asks.set_hearts(&name, false);
         }
     }

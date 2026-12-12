@@ -69,8 +69,8 @@ pub use top_songs_service::{ChartFetch, TopList, TopSong, TopSongsService};
 pub use track_acquisition_queue::{
     AcquisitionHeld, AcquisitionOutcome, AcquisitionPlace, AcquisitionRequest, AcquisitionTarget, Completion,
     CompletionLevel, GateLedger, GateOutcome, HeldFiles, LosslessMember, ParkResult, ParkStage, ParkState,
-    ParkedEntryView, ParkedSummary, PlayOutcome, QueueGateClosed, QueueTakenBack, ReentryRunner, SettleMember,
-    SharedGates, SharedWanted, SoundDeny, TrackAcquisitionQueue, acquisition_key,
+    ParkedEntryView, ParkedSummary, PlayOutcome, QueueGateClosed, QueueTakenBack, ReentryRunner,
+    SettleMember, SharedGates, SharedWanted, SoundDeny, TrackAcquisitionQueue, acquisition_key,
 };
 
 #[cfg(test)]

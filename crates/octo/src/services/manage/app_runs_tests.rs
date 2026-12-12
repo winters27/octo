@@ -17,8 +17,8 @@ use super::image_in::Picture;
 use super::test_fixture::{Fixture, SongSpec};
 use crate::services::health::health_words::{CROSS_LIBRARY_LINE, OLD_APP_LINE};
 use crate::services::library::library_action_policy::{LibraryActionPolicy, RunCaller};
-use octo_core::settings::LibraryActionSettings;
 use crate::services::own_library::schema::test_db;
+use octo_core::settings::LibraryActionSettings;
 
 const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 

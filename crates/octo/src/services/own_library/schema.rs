@@ -636,11 +636,8 @@ pub(crate) mod test_db {
         conn.pragma_update(None, "foreign_keys", true)
             .expect("foreign keys on");
         let versions: Vec<&str> = schema().migrations.iter().map(|m| m.sql).collect();
-        conn.execute_batch(&format!(
-            "BEGIN;\n{META_DDL}\n{}\nCOMMIT;",
-            versions.join("\n")
-        ))
-        .expect("the schema applies");
+        conn.execute_batch(&format!("BEGIN;\n{META_DDL}\n{}\nCOMMIT;", versions.join("\n")))
+            .expect("the schema applies");
     }
 
     pub fn conn() -> Connection {

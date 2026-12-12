@@ -509,15 +509,24 @@ fn plan(conn: &Connection, sql: &str) -> String {
 #[test]
 fn an_artists_album_count_reads_only_its_own_albums_and_songs() {
     let conn = test_db::conn();
-    let count = crate::services::library_server::query::artist_album_count_sql("a.lib IN (1)", "s.lib IN (1)");
+    let count =
+        crate::services::library_server::query::artist_album_count_sql("a.lib IN (1)", "s.lib IN (1)");
     let found = plan(
         &conn,
         &format!("SELECT ar.id, {count} FROM artist ar WHERE ar.missing_since IS NULL"),
     );
-    assert!(found.contains("album_album_artist"), "album artists are not read by index: {found}");
-    assert!(found.contains("song_artist_artist"), "an artist's songs are not read by index: {found}");
     assert!(
-        !found.split("; ").any(|step| step == "SCAN a" || step.starts_with("SCAN a ")),
+        found.contains("album_album_artist"),
+        "album artists are not read by index: {found}"
+    );
+    assert!(
+        found.contains("song_artist_artist"),
+        "an artist's songs are not read by index: {found}"
+    );
+    assert!(
+        !found
+            .split("; ")
+            .any(|step| step == "SCAN a" || step.starts_with("SCAN a ")),
         "every album is walked per artist: {found}"
     );
 }

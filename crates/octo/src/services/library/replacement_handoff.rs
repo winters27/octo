@@ -91,7 +91,10 @@ impl FixIssue {
 
     pub const fn bypasses_sound_deny_recordings(self, mismatch: Option<WrongVersionKind>) -> bool {
         matches!(self, Self::Instrumental | Self::QualityGlitch)
-            || matches!((self, mismatch), (Self::WrongVersion, Some(WrongVersionKind::Clean)))
+            || matches!(
+                (self, mismatch),
+                (Self::WrongVersion, Some(WrongVersionKind::Clean))
+            )
     }
 
     pub const fn uses_exact_master_fingerprint(self, mismatch: Option<WrongVersionKind>) -> bool {
@@ -296,23 +299,14 @@ impl CandidateCheckDeps {
         }
     }
 
-    pub async fn analyze_vocals(
-        &self,
-        path: &Path,
-        duration_s: f64,
-        lrc_text: Option<&str>,
-    ) -> VocalVerdict {
+    pub async fn analyze_vocals(&self, path: &Path, duration_s: f64, lrc_text: Option<&str>) -> VocalVerdict {
         if let Some(cb) = &self.vocal_override {
             return cb(path.to_path_buf(), duration_s, lrc_text.map(str::to_string)).await;
         }
         while_child_reads(path, self.vocal_detector.analyze(path, duration_s, lrc_text)).await
     }
 
-    pub async fn check_integrity(
-        &self,
-        path: &Path,
-        expected_duration_s: Option<f64>,
-    ) -> IntegrityVerdict {
+    pub async fn check_integrity(&self, path: &Path, expected_duration_s: Option<f64>) -> IntegrityVerdict {
         if let Some(cb) = &self.integrity_override {
             return cb(path.to_path_buf(), expected_duration_s).await;
         }
@@ -571,8 +565,8 @@ pub async fn evaluate_fix_candidate(
                     .flatten()
                 {
                     let got_kinds = RecordingKind::named_in(got);
-                    let unwanted_live =
-                        got_kinds.contains(&RecordingKind::Live) && !asked_kinds.contains(&RecordingKind::Live);
+                    let unwanted_live = got_kinds.contains(&RecordingKind::Live)
+                        && !asked_kinds.contains(&RecordingKind::Live);
                     let gap = version_gap::version_gap(&song.title, got, Against::Title);
                     if unwanted_live || gap.is_some() {
                         return CandidateCheckOutcome::Reject(CandidateRejection {
@@ -598,13 +592,10 @@ pub async fn evaluate_fix_candidate(
                     .flatten()
                 {
                     let got_kinds = RecordingKind::named_in(got);
-                    let unwanted_remix_or_speed = [
-                        RecordingKind::Remix,
-                        RecordingKind::Sped,
-                        RecordingKind::Slowed,
-                    ]
-                    .iter()
-                    .any(|kind| got_kinds.contains(kind) && !asked_kinds.contains(kind));
+                    let unwanted_remix_or_speed =
+                        [RecordingKind::Remix, RecordingKind::Sped, RecordingKind::Slowed]
+                            .iter()
+                            .any(|kind| got_kinds.contains(kind) && !asked_kinds.contains(kind));
                     let gap = version_gap::version_gap(&song.title, got, Against::Title);
                     if unwanted_remix_or_speed || gap.is_some() {
                         return CandidateCheckOutcome::Reject(CandidateRejection {

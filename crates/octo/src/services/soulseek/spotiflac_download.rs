@@ -107,14 +107,10 @@ impl SoulseekDownloadService {
     ) -> anyhow::Result<String> {
         match download.lossless_member {
             Some(LosslessMember::Soulseek) => {
-                return self
-                    .soulseek_boxed(base, routing, download, profile, ct)
-                    .await;
+                return self.soulseek_boxed(base, routing, download, profile, ct).await;
             }
             Some(LosslessMember::SoulseekAsianFirst) if !names_in_asian_script(routing) => {
-                return self
-                    .soulseek_boxed(base, routing, download, profile, ct)
-                    .await;
+                return self.soulseek_boxed(base, routing, download, profile, ct).await;
             }
             Some(LosslessMember::MornyeNotAsian) if names_in_asian_script(routing) => {
                 anyhow::bail!(MORNYE_ASKED_FIRST);
@@ -123,18 +119,14 @@ impl SoulseekDownloadService {
                 let Some(client) = self.spotiflac_on() else {
                     anyhow::bail!(MORNYE_OFF);
                 };
-                return self
-                    .spotiflac_boxed(base, &client, routing, download, ct)
-                    .await;
+                return self.spotiflac_boxed(base, &client, routing, download, ct).await;
             }
             // A song in an Asian script: Mornye first, then Soulseek, below.
             Some(LosslessMember::SoulseekAsianFirst) | None => {}
         }
         let soulseek_on = self.slskd.is_on();
         let Some(client) = self.spotiflac_on() else {
-            return self
-                .soulseek_boxed(base, routing, download, profile, ct)
-                .await;
+            return self.soulseek_boxed(base, routing, download, profile, ct).await;
         };
         let names = [
             routing.artist.as_deref(),
@@ -145,9 +137,7 @@ impl SoulseekDownloadService {
         let mornye_first = download.lossless_member == Some(LosslessMember::SoulseekAsianFirst)
             || client.settings().goes_first(&names);
         if !soulseek_on || mornye_first {
-            let first = self
-                .spotiflac_boxed(base, &client, routing, download, ct)
-                .await;
+            let first = self.spotiflac_boxed(base, &client, routing, download, ct).await;
             return match first {
                 Err(e) if soulseek_on && !ct.is_cancelled() && goes_on(&e) => {
                     info!("Mornye brought nothing ({e}); asking Soulseek");
@@ -158,10 +148,7 @@ impl SoulseekDownloadService {
                         user_safe(Some(&e.to_string())).as_deref(),
                     );
                     let waited = mornye_waited(&e).cloned();
-                    match self
-                        .soulseek_boxed(base, routing, download, profile, ct)
-                        .await
-                    {
+                    match self.soulseek_boxed(base, routing, download, profile, ct).await {
                         // Soulseek had none either: the song is still one Mornye's check keeps. A
                         // file that waits in the hold path, or a play nothing proved, keeps its own.
                         Err(other) if !ct.is_cancelled() && goes_on(&other) => match waited {
@@ -174,10 +161,7 @@ impl SoulseekDownloadService {
                 other => other,
             };
         }
-        match self
-            .soulseek_boxed(base, routing, download, profile, ct)
-            .await
-        {
+        match self.soulseek_boxed(base, routing, download, profile, ct).await {
             Err(e) if !ct.is_cancelled() && goes_on(&e) => {
                 info!("Soulseek brought nothing ({e}); asking Mornye");
                 base.log_step(
@@ -186,8 +170,7 @@ impl SoulseekDownloadService {
                     "Soulseek brought no copy; asking Mornye",
                     user_safe(Some(&e.to_string())).as_deref(),
                 );
-                self.spotiflac_boxed(base, &client, routing, download, ct)
-                    .await
+                self.spotiflac_boxed(base, &client, routing, download, ct).await
             }
             other => other,
         }

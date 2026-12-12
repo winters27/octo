@@ -396,7 +396,10 @@ impl MountedGraph {
         let file_len = file
             .metadata()
             .map_err(|err| {
-                warn!("Could not read catalog file metadata for {}: {err}", path.display());
+                warn!(
+                    "Could not read catalog file metadata for {}: {err}",
+                    path.display()
+                );
                 ERR_READ_CATALOG.to_string()
             })?
             .len();
@@ -408,10 +411,7 @@ impl MountedGraph {
             return Err(ERR_CATALOG_TOO_LARGE.to_string());
         }
         if file_len < HEADER_LEN + SHA256_LEN {
-            warn!(
-                "Catalog file {} is too small ({file_len} bytes)",
-                path.display()
-            );
+            warn!("Catalog file {} is too small ({file_len} bytes)", path.display());
             return Err(ERR_CATALOG_CORRUPT.to_string());
         }
         let payload_len = file_len - SHA256_LEN;
@@ -1162,7 +1162,14 @@ impl OpenMusicGraphStore {
             }
         }
         for entry in payload.tags {
-            if insert_tag_entry(&mut staged, &entry.tag, &entry.artist, &entry.title, entry.score, now) {
+            if insert_tag_entry(
+                &mut staged,
+                &entry.tag,
+                &entry.artist,
+                &entry.title,
+                entry.score,
+                now,
+            ) {
                 applied += 1;
             }
         }
@@ -1206,13 +1213,7 @@ impl OpenMusicGraphStore {
         Ok(())
     }
 
-    pub fn record_overlay_tag(
-        &self,
-        tag: &str,
-        artist: &str,
-        title: &str,
-        score: f64,
-    ) -> Result<(), String> {
+    pub fn record_overlay_tag(&self, tag: &str, artist: &str, title: &str, score: f64) -> Result<(), String> {
         let now = utc_100ns(Utc::now());
         let mut overlay = self.overlay.lock();
         let mut staged = overlay.clone();
@@ -1302,13 +1303,7 @@ impl OpenMusicGraphStore {
                     .map(|(_, row)| row);
             }
             if let Some(artist_row) = resolved_artist_row {
-                graph.similar_artist_tracks(
-                    &artist_row,
-                    limit,
-                    0.72,
-                    &mut candidates,
-                    seed_exclude.as_ref(),
-                );
+                graph.similar_artist_tracks(&artist_row, limit, 0.72, &mut candidates, seed_exclude.as_ref());
             }
         }
 
@@ -1342,12 +1337,7 @@ impl OpenMusicGraphStore {
         (hits, direct_song)
     }
 
-    pub fn artist_songs(
-        &self,
-        artist: &str,
-        artist_mbid: Option<&str>,
-        limit: usize,
-    ) -> Vec<GraphTrackHit> {
+    pub fn artist_songs(&self, artist: &str, artist_mbid: Option<&str>, limit: usize) -> Vec<GraphTrackHit> {
         if limit == 0 {
             return Vec::new();
         }
@@ -1448,8 +1438,7 @@ impl OpenMusicGraphStore {
                     let Some(&rec_id) = recs.get(rec_rank) else {
                         continue;
                     };
-                    let score =
-                        1.0 / (1.0 + 0.08 * (*artist_rank as f64) + 0.18 * (rec_rank as f64));
+                    let score = 1.0 / (1.0 + 0.08 * (*artist_rank as f64) + 0.18 * (rec_rank as f64));
                     if let Some(hit) = graph.recording_hit(rec_id, score) {
                         insert_candidate(&mut candidates, hit, None);
                     }
@@ -1619,7 +1608,10 @@ fn le_i64(bytes: &[u8], off: usize) -> i64 {
     ])
 }
 
-fn parse_and_validate_header(hdr: &[u8; HEADER_LEN as usize], payload_len: u64) -> Result<GraphHeader, String> {
+fn parse_and_validate_header(
+    hdr: &[u8; HEADER_LEN as usize],
+    payload_len: u64,
+) -> Result<GraphHeader, String> {
     if &hdr[0..8] != OCTOGRAPH_MAGIC {
         return Err("Graph snapshot has an invalid header magic.".to_string());
     }
@@ -1649,18 +1641,19 @@ fn parse_and_validate_header(hdr: &[u8; HEADER_LEN as usize], payload_len: u64) 
     let manifest_off = le_u64(hdr, 144);
     let manifest_len = le_u64(hdr, 152);
 
-    let checked_range = |start: u64, count: u64, row_len: u64, next_off: u64, label: &str| -> Result<(), String> {
-        let byte_len = count
-            .checked_mul(row_len)
-            .ok_or_else(|| format!("Graph snapshot {label} byte length overflow."))?;
-        let end = start
-            .checked_add(byte_len)
-            .ok_or_else(|| format!("Graph snapshot {label} offset overflow."))?;
-        if end > next_off || next_off > payload_len {
-            return Err(format!("Graph snapshot {label} section bounds are invalid."));
-        }
-        Ok(())
-    };
+    let checked_range =
+        |start: u64, count: u64, row_len: u64, next_off: u64, label: &str| -> Result<(), String> {
+            let byte_len = count
+                .checked_mul(row_len)
+                .ok_or_else(|| format!("Graph snapshot {label} byte length overflow."))?;
+            let end = start
+                .checked_add(byte_len)
+                .ok_or_else(|| format!("Graph snapshot {label} offset overflow."))?;
+            if end > next_off || next_off > payload_len {
+                return Err(format!("Graph snapshot {label} section bounds are invalid."));
+            }
+            Ok(())
+        };
 
     if artists_off < HEADER_LEN || artists_off > payload_len {
         return Err("Graph snapshot artists offset is out of bounds.".to_string());
@@ -1722,7 +1715,13 @@ fn parse_and_validate_header(hdr: &[u8; HEADER_LEN as usize], payload_len: u64) 
     }
     let rec_edges_count = rec_edges_bytes / EDGE_ROW_LEN;
 
-    checked_range(tags_off, u64::from(tag_count), TAG_ROW_LEN, tag_artists_off, "tags")?;
+    checked_range(
+        tags_off,
+        u64::from(tag_count),
+        TAG_ROW_LEN,
+        tag_artists_off,
+        "tags",
+    )?;
 
     if tag_artists_off > strings_off || strings_off > payload_len {
         return Err("Graph snapshot tag_artists bounds are invalid.".to_string());
@@ -1816,13 +1815,7 @@ fn overlay_pair_key(artist_norm: &str, title_norm: &str) -> Option<String> {
     Some(format!("{artist_norm}|{title_norm}"))
 }
 
-fn upsert_bucket_hit(
-    bucket: &mut OverlayBucket,
-    artist: &str,
-    title: &str,
-    score: f64,
-    now: DateTime<Utc>,
-) {
+fn upsert_bucket_hit(bucket: &mut OverlayBucket, artist: &str, title: &str, score: f64, now: DateTime<Utc>) {
     let clean_artist = artist.trim();
     let clean_title = title.trim();
     if clean_artist.is_empty() || clean_title.is_empty() {
@@ -1946,7 +1939,11 @@ fn enforce_overlay_cap(overlay: &mut OverlayFile, max_entries: usize) {
     for (k, v) in &overlay.tags {
         keys.push((v.updated_utc, 2, k.clone()));
     }
-    keys.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    keys.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
     for (_, kind, key) in keys.into_iter().take(to_remove) {
         match kind {
             0 => {
@@ -1970,7 +1967,10 @@ fn load_overlay(path: &Path) -> OverlayFile {
                 overlay
             }
             Err(err) => {
-                warn!("Could not parse open music graph overlay {}: {err}", path.display());
+                warn!(
+                    "Could not parse open music graph overlay {}: {err}",
+                    path.display()
+                );
                 OverlayFile {
                     version: 1,
                     ..Default::default()
@@ -1982,7 +1982,10 @@ fn load_overlay(path: &Path) -> OverlayFile {
             ..Default::default()
         },
         Err(err) => {
-            warn!("Could not read open music graph overlay {}: {err}", path.display());
+            warn!(
+                "Could not read open music graph overlay {}: {err}",
+                path.display()
+            );
             OverlayFile {
                 version: 1,
                 ..Default::default()
@@ -1997,7 +2000,10 @@ fn persist_overlay(path: &Path, overlay: &OverlayFile) -> Result<(), String> {
         ERR_SAVE_OVERLAY.to_string()
     })?;
     state_file::save_atomic(path, &json).map_err(|err| {
-        warn!("Could not save learned catalog updates to {}: {err}", path.display());
+        warn!(
+            "Could not save learned catalog updates to {}: {err}",
+            path.display()
+        );
         ERR_SAVE_OVERLAY.to_string()
     })
 }
@@ -2034,10 +2040,8 @@ fn insert_candidate(
 }
 
 fn finalize_candidates(map: HashMap<(String, String), GraphTrackHit>, limit: usize) -> Vec<GraphTrackHit> {
-    let mut list: Vec<(String, String, GraphTrackHit)> = map
-        .into_iter()
-        .map(|((na, nt), hit)| (na, nt, hit))
-        .collect();
+    let mut list: Vec<(String, String, GraphTrackHit)> =
+        map.into_iter().map(|((na, nt), hit)| (na, nt, hit)).collect();
     list.sort_by(|a, b| {
         b.2.score
             .partial_cmp(&a.2.score)
@@ -2354,7 +2358,10 @@ pub(crate) mod test_support {
                     release: "Mezzanine",
                     mbid: Some("aaaaaaaa-1111-2222-3333-444444444444"),
                     users: 400,
-                    similar: &[("Portishead", "Roads", 62_000), ("Tricky", "Hell Is Round the Corner", 51_000)],
+                    similar: &[
+                        ("Portishead", "Roads", 62_000),
+                        ("Tricky", "Hell Is Round the Corner", 51_000),
+                    ],
                 },
                 TestRecordingSpec {
                     artist: "Massive Attack",
@@ -2431,8 +2438,8 @@ mod tests {
         assert_eq!(
             parse_uuid("10adbe5e-a2c0-4bf3-8249-2b4cbf6e6ca8"),
             Some([
-                0x10, 0xad, 0xbe, 0x5e, 0xa2, 0xc0, 0x4b, 0xf3, 0x82, 0x49, 0x2b, 0x4c, 0xbf, 0x6e,
-                0x6c, 0xa8
+                0x10, 0xad, 0xbe, 0x5e, 0xa2, 0xc0, 0x4b, 0xf3, 0x82, 0x49, 0x2b, 0x4c, 0xbf, 0x6e, 0x6c,
+                0xa8
             ])
         );
         assert_eq!(parse_uuid("not-a-uuid"), None);
@@ -2557,8 +2564,15 @@ mod tests {
         assert!(store.install_snapshot_bytes(&bad_offset).is_err());
 
         assert!(!dir.path().join(".octo-music-graph.tmp").exists());
-        assert_eq!(store.snapshot_meta().expect("still mounted").sha256, original_meta.sha256);
-        assert!(!store.songs_like("Massive Attack", "Teardrop", None, None, 5).is_empty());
+        assert_eq!(
+            store.snapshot_meta().expect("still mounted").sha256,
+            original_meta.sha256
+        );
+        assert!(
+            !store
+                .songs_like("Massive Attack", "Teardrop", None, None, 5)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2875,7 +2889,9 @@ mod tests {
             }],
         );
 
-        store.install_snapshot_bytes(&raw).expect("install large tag graph");
+        store
+            .install_snapshot_bytes(&raw)
+            .expect("install large tag graph");
         let hits = store.tag_songs("Trip-Hop", 10);
         assert_eq!(hits.len(), 3);
 
@@ -2899,7 +2915,9 @@ mod tests {
         forged[body_end..].copy_from_slice(&sha);
         drop(mounted);
 
-        store.install_snapshot_bytes(&forged).expect("forged graph mounts");
+        store
+            .install_snapshot_bytes(&forged)
+            .expect("forged graph mounts");
         let forged_hits = store.tag_songs("Trip-Hop", 10);
         assert!(forged_hits.is_empty());
     }

@@ -1594,11 +1594,7 @@ fn a_dashboard_entry_keeps_its_mark_through_the_file() {
         let mut removed = plain(LibraryAction::Delete, "song-a", StoredActionState::Applied);
         removed.via = Some(Via::Dashboard);
         journal.record(removed);
-        journal.record(plain(
-            LibraryAction::Delete,
-            "song-b",
-            StoredActionState::Applied,
-        ));
+        journal.record(plain(LibraryAction::Delete, "song-b", StoredActionState::Applied));
         assert!(journal.flush());
     }
 
@@ -1641,11 +1637,7 @@ fn an_old_journal_reads_as_app_and_an_app_entry_writes_no_mark() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].via, None);
 
-    journal.record(plain(
-        LibraryAction::Delete,
-        "song-b",
-        StoredActionState::Applied,
-    ));
+    journal.record(plain(LibraryAction::Delete, "song-b", StoredActionState::Applied));
     assert!(journal.flush());
     let text = std::fs::read_to_string(&path).expect("the journal file");
     assert!(!text.contains("\"Via\""), "{text}");

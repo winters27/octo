@@ -82,7 +82,9 @@ async fn the_session_answer_matches_the_contract_fixture_for_every_install() {
         .deploy
         .set(facts(InstallKind::Docker))
         .expect("facts are set once");
-    let answer = get(&app((*docker).clone()), "/api/admin/browse/session").await.json();
+    let answer = get(&app((*docker).clone()), "/api/admin/browse/session")
+        .await
+        .json();
     assert_eq!(answer, fixture);
 
     for (install, log_command) in [
@@ -93,7 +95,9 @@ async fn the_session_answer_matches_the_contract_fixture_for_every_install() {
         let state = state_in(dir.path(), None);
         state.deploy.set(facts(install)).expect("facts are set once");
         let file = state.admin_recovery_code.file_path().display().to_string();
-        let answer = get(&app((*state).clone()), "/api/admin/browse/session").await.json();
+        let answer = get(&app((*state).clone()), "/api/admin/browse/session")
+            .await
+            .json();
         assert_eq!(
             answer["recoveryHint"]["file"],
             file.as_str(),
@@ -230,9 +234,7 @@ async fn every_sign_in_refusal_says_the_contract_words() {
 #[tokio::test]
 async fn the_family_alert_keys_are_listed_with_family_off() {
     let state = AppState::for_tests(AppSettings::default());
-    let settings = get(&app((*state).clone()), "/api/admin/settings")
-        .await
-        .json();
+    let settings = get(&app((*state).clone()), "/api/admin/settings").await.json();
     assert!(
         settings.get("Family").is_none(),
         "Family stays unlisted while unused"

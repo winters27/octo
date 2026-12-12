@@ -88,13 +88,8 @@ impl Fixture {
         let spawner = RootSpawner::new(locks.clone(), token.clone());
         let music_folder = MusicFolder::new(&self.settings);
         music_folder.set_for_tests(&roots.music);
-        let placement_gate = PlacementGate::new(
-            Arc::clone(&self.settings),
-            music_folder,
-            locks,
-            spawner,
-            token,
-        );
+        let placement_gate =
+            PlacementGate::new(Arc::clone(&self.settings), music_folder, locks, spawner, token);
         QuarantineSweepWorker::new(QuarantineSweepParts {
             quarantine: Arc::clone(&self.quarantine),
             journal: Arc::new(LibraryActionJournal::new()),
@@ -512,13 +507,7 @@ async fn closed_gate_refuses_to_sweep_trash() {
     let spawner = RootSpawner::new(locks.clone(), token.clone());
     let music_folder = MusicFolder::new(&f.settings);
     music_folder.set_for_tests(&f.music);
-    let placement_gate = PlacementGate::new(
-        Arc::clone(&f.settings),
-        music_folder,
-        locks,
-        spawner,
-        token,
-    );
+    let placement_gate = PlacementGate::new(Arc::clone(&f.settings), music_folder, locks, spawner, token);
     let checker = Arc::new(ScriptedChecker::new(
         PathBuf::from(&f.music),
         PathBuf::from(&f.members),
@@ -561,13 +550,7 @@ async fn stop_cancels_in_flight_gate_check_promptly() {
     let spawner = RootSpawner::new(locks.clone(), token.clone());
     let music_folder = MusicFolder::new(&f.settings);
     music_folder.set_for_tests(&f.music);
-    let placement_gate = PlacementGate::new(
-        Arc::clone(&f.settings),
-        music_folder,
-        locks,
-        spawner,
-        token,
-    );
+    let placement_gate = PlacementGate::new(Arc::clone(&f.settings), music_folder, locks, spawner, token);
     let checker = Arc::new(ScriptedChecker::new(
         PathBuf::from(&f.music),
         PathBuf::from(&f.members),

@@ -281,11 +281,7 @@ pub struct RequestParts {
 }
 
 pub type FixRequestRunner = Arc<
-    dyn Fn(
-            String,
-            FixRequestSpec,
-            String,
-        ) -> futures::future::BoxFuture<'static, Result<(), String>>
+    dyn Fn(String, FixRequestSpec, String) -> futures::future::BoxFuture<'static, Result<(), String>>
         + Send
         + Sync,
 >;

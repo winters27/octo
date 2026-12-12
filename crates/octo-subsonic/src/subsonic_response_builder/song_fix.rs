@@ -173,7 +173,10 @@ fn options_value(options: &SongFixOptionsWire) -> Value {
     if let Some(active_fix) = &options.active_fix {
         fields.insert("activeFix".into(), snapshot_value(active_fix));
     }
-    fields.insert("metadataPaths".into(), metadata_paths_value(&options.metadata_paths));
+    fields.insert(
+        "metadataPaths".into(),
+        metadata_paths_value(&options.metadata_paths),
+    );
     Value::Object(fields)
 }
 
@@ -205,11 +208,7 @@ impl SubsonicResponseBuilder {
         )
     }
 
-    pub fn create_song_fix_response(
-        &self,
-        format: &str,
-        snapshot: &SongFixSnapshotWire,
-    ) -> SubsonicReply {
+    pub fn create_song_fix_response(&self, format: &str, snapshot: &SongFixSnapshotWire) -> SubsonicReply {
         let value = snapshot_value(snapshot);
         if format.eq_ignore_ascii_case("json") {
             return self.create_json_response(json!({
@@ -224,11 +223,7 @@ impl SubsonicResponseBuilder {
             &envelope("ok")
                 .attr("type", "octo")
                 .attr("openSubsonic", "true")
-                .child(json_shape_to_xml(
-                    Some(SUBSONIC_NAMESPACE),
-                    "songFix",
-                    &value,
-                )),
+                .child(json_shape_to_xml(Some(SUBSONIC_NAMESPACE), "songFix", &value)),
         )
     }
 }

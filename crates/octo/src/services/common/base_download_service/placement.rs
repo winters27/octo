@@ -1961,11 +1961,9 @@ impl BaseDownloadService {
                             let target = if filed.settled.taken.is_some() {
                                 let child = passes.for_child();
                                 let probe = filed.settled.path.clone();
-                                gated_fs::run_blocking(move || {
-                                    resolve_unique_path_with_pass(&child, &probe)
-                                })
-                                .await
-                                .map_err(Exit::from)?
+                                gated_fs::run_blocking(move || resolve_unique_path_with_pass(&child, &probe))
+                                    .await
+                                    .map_err(Exit::from)?
                             } else {
                                 filed.settled.path
                             };
@@ -2108,7 +2106,14 @@ impl BaseDownloadService {
             .gate_parts
             .gate
             .run_root(|mut unlocked| async move {
-                let mut state = (self, song, requested, staged, handoff, None::<PendingIngestReplace>);
+                let mut state = (
+                    self,
+                    song,
+                    requested,
+                    staged,
+                    handoff,
+                    None::<PendingIngestReplace>,
+                );
                 let result = self
                     .gate_parts
                     .gate
@@ -2405,12 +2410,7 @@ impl BaseDownloadService {
                                 let placement = *placement;
                                 let cover = *cover;
                                 Box::pin(async move {
-                                    this.write_cover_sidecar_with_pass(
-                                        passes,
-                                        song,
-                                        placement,
-                                        Some(cover),
-                                    );
+                                    this.write_cover_sidecar_with_pass(passes, song, placement, Some(cover));
                                     Ok(())
                                 })
                             },
@@ -2421,7 +2421,10 @@ impl BaseDownloadService {
             match outcome {
                 LoopOutcome::Done(()) => {}
                 LoopOutcome::GateClosed(wait) => {
-                    warn!("Could not write cover.jpg beside {}: {}", placement.path, wait.line);
+                    warn!(
+                        "Could not write cover.jpg beside {}: {}",
+                        placement.path, wait.line
+                    );
                 }
                 LoopOutcome::JudgedError(e) => {
                     warn!("Could not write cover.jpg beside {}: {e}", placement.path);
@@ -2496,12 +2499,7 @@ impl BaseDownloadService {
     }
 }
 
-fn should_write_cover_with_pass(
-    passes: &PassSet,
-    dir: &Path,
-    cover: &[u8],
-    folder_is_new: bool,
-) -> bool {
+fn should_write_cover_with_pass(passes: &PassSet, dir: &Path, cover: &[u8], folder_is_new: bool) -> bool {
     let Ok(entries) = gated_fs::read_dir(passes, dir) else {
         return false;
     };
@@ -4469,10 +4467,7 @@ pub(crate) async fn commit_own_library_replace(
         .is_some_and(|(_, old_rel)| old_rel == new_rel);
     if same_path && let Some(before) = before_stat {
         if let Err(err) = new_ingest.replaced(&new_rel, before).await {
-            warn!(
-                "own library replaced failed for {}: {err}",
-                new_rel.display()
-            );
+            warn!("own library replaced failed for {}: {err}", new_rel.display());
         }
     } else if let Err(err) = new_ingest.ingest(&new_rel).await {
         warn!("own library ingest failed for {}: {err}", new_rel.display());
@@ -4596,10 +4591,7 @@ mod own_library_replace_tests {
 
         prepare_pending_replace(&kit.service, &old_str, &new_str, &mut pending).await;
         assert_eq!(pending_move_count(&kit).await, 1);
-        assert_eq!(
-            pending.as_ref().expect("pending").pending.intent().pk,
-            first_pk
-        );
+        assert_eq!(pending.as_ref().expect("pending").pending.intent().pk, first_pk);
 
         std::fs::remove_file(&old_abs).expect("remove old");
         std::fs::write(&new_abs, song("Song", "Album", "Artist", 1)).expect("write flac");
@@ -4711,9 +4703,7 @@ mod own_library_replace_tests {
             .expect("original id in secondary root");
         let collide_id = before_ids
             .iter()
-            .find_map(|(id, path)| {
-                (path.as_deref() == Some("Artist/Album/01 Song.flac")).then(|| id.clone())
-            })
+            .find_map(|(id, path)| (path.as_deref() == Some("Artist/Album/01 Song.flac")).then(|| id.clone()))
             .expect("colliding id in secondary root");
 
         let placements = Arc::new(RecentPlacements::new(None));
@@ -4780,12 +4770,7 @@ mod own_library_replace_tests {
         let requested = RequestedIdentity::new("Artist", "Song", "Album", Some(1));
         let placed = harness
             .service
-            .reveal_replacement(
-                &domain_song,
-                &requested,
-                &staged.to_string_lossy(),
-                &handoff,
-            )
+            .reveal_replacement(&domain_song, &requested, &staged.to_string_lossy(), &handoff)
             .await
             .expect("personal collision reveal succeeds inside member root");
 
@@ -4793,7 +4778,10 @@ mod own_library_replace_tests {
         assert_eq!(placed.path, expected_abs.to_string_lossy());
         assert!(expected_abs.is_file());
         assert!(collide_abs.is_file());
-        assert!(!is_inside(&get_full_path(&placed.path), &shared_root.to_string_lossy()));
+        assert!(!is_inside(
+            &get_full_path(&placed.path),
+            &shared_root.to_string_lossy()
+        ));
         assert!(is_inside(&get_full_path(&placed.path), &member_root_str));
         assert!(after_commit_called.load(Ordering::SeqCst));
         assert_eq!(pending_move_count(&kit).await, 0);
@@ -4809,9 +4797,7 @@ mod own_library_replace_tests {
         );
 
         assert!(
-            placements
-                .of(&PlacedScope::Shared, "album", "artist")
-                .is_empty(),
+            placements.of(&PlacedScope::Shared, "album", "artist").is_empty(),
             "personal replacement must never record PlacedScope::Shared"
         );
         let member_placed = placements.of(&PlacedScope::Members(vec!["alex".into()]), "album", "artist");

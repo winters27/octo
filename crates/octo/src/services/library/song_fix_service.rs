@@ -37,9 +37,9 @@ use super::upgrade_queue::{
 };
 use super::upgrade_sources::UpgradeSources;
 use crate::services::common::song_finder::SongFinder;
+use crate::services::family::FamilyCaller;
 use crate::services::family::personal_library::PersonalLibrary;
 use crate::services::family::request_service::{RequestFacts, RequestService};
-use crate::services::family::FamilyCaller;
 use crate::services::gate::Unlocked;
 use crate::services::local::ILocalLibraryService;
 use crate::services::lyrics::{LyricsChoiceStore, LyricsService, song_lyrics};
@@ -59,8 +59,7 @@ pub const ROLE_REASON_NO_SOURCES: &str =
 pub const ROLE_REASON_ADMIN_ONLY: &str = "Only a server admin can change songs in the library.";
 pub const ROLE_REASON_SHARED_REQUEST: &str =
     "Only the server owner can change songs in the shared library. You can ask the owner to fix this song.";
-pub const ROLE_REASON_LISTENER_REQUEST: &str =
-    "Ask the server owner to fix songs in the shared library.";
+pub const ROLE_REASON_LISTENER_REQUEST: &str = "Ask the server owner to fix songs in the shared library.";
 pub const ROLE_REASON_NO_FIXES: &str = "This account cannot change songs or ask for fixes.";
 pub const ROLE_REASON_KID: &str = "This account cannot change songs in the library.";
 pub const ROLE_REASON_STREAM_BLOCKED: &str = "This account cannot choose stream versions.";
@@ -271,7 +270,9 @@ impl SongFixState {
                 return;
             }
         }
-        inner.active_by_song.insert(record.song_id.clone(), record.clone());
+        inner
+            .active_by_song
+            .insert(record.song_id.clone(), record.clone());
         inner.by_fix_id.insert(record.fix_id.clone(), record);
         prune_finished_locked(&mut inner);
     }
@@ -300,7 +301,9 @@ impl SongFixState {
                 return;
             }
         }
-        inner.active_by_song.insert(joined.song_id.clone(), joined.clone());
+        inner
+            .active_by_song
+            .insert(joined.song_id.clone(), joined.clone());
         inner.by_fix_id.insert(joined.fix_id.clone(), joined);
         prune_finished_locked(&mut inner);
     }
@@ -671,21 +674,12 @@ impl SongFixService {
         match req.action {
             SongFixAction::PutBack => self.run_put_back(unlocked, song_id, caller).await,
             SongFixAction::RequestFix => {
-                self.run_request_fix(
-                    song_id,
-                    req.issue,
-                    req.mismatch,
-                    req.note.as_deref(),
-                    caller,
-                )
-                .await
+                self.run_request_fix(song_id, req.issue, req.mismatch, req.note.as_deref(), caller)
+                    .await
             }
             SongFixAction::Replace => {
                 let Some(issue) = req.issue else {
-                    return Err(SongFixError::new(
-                        10,
-                        "Required parameter is missing: issue",
-                    ));
+                    return Err(SongFixError::new(10, "Required parameter is missing: issue"));
                 };
                 self.run_replace(song_id, issue, req.mismatch, req.manual_pick, caller)
                     .await
@@ -709,12 +703,7 @@ impl SongFixService {
                 "Unknown issue. Choose instrumental, wrongVersion, or qualityGlitch.",
             ));
         };
-        let mismatch = match spec
-            .mismatch
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        let mismatch = match spec.mismatch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => match WrongVersionKind::parse(raw) {
                 Some(kind) => Some(kind),
                 None => {
@@ -732,8 +721,7 @@ impl SongFixService {
             family: None,
             octo_manage_offered: false,
         };
-        self.run_replace(song_id, issue, mismatch, false, &caller)
-            .await
+        self.run_replace(song_id, issue, mismatch, false, &caller).await
     }
 
     pub fn status(&self, fix_id: Option<&str>, song_id: Option<&str>) -> Option<SongFixSnapshotWire> {
@@ -865,11 +853,7 @@ impl SongFixService {
         })
     }
 
-    fn require_direct_scope(
-        &self,
-        song_id: &str,
-        caller: &SongFixCaller,
-    ) -> Result<EditScope, SongFixError> {
+    fn require_direct_scope(&self, song_id: &str, caller: &SongFixCaller) -> Result<EditScope, SongFixError> {
         if dotnet::is_blank(&caller.username) {
             return Err(SongFixError::new(
                 50,
@@ -892,8 +876,9 @@ impl SongFixService {
                 }
                 Ok(scope)
             }
-            ResolvedAccess::RequestOnly { role_reason, .. }
-            | ResolvedAccess::Denied { role_reason, .. } => Err(SongFixError::new(50, role_reason)),
+            ResolvedAccess::RequestOnly { role_reason, .. } | ResolvedAccess::Denied { role_reason, .. } => {
+                Err(SongFixError::new(50, role_reason))
+            }
         }
     }
 
@@ -915,9 +900,7 @@ impl SongFixService {
             candidate_total: None,
             reload_mode: "none".to_string(),
             revision: None,
-            detail: Some(
-                "A fix is already running for this song. Try again in a moment.".to_string(),
-            ),
+            detail: Some("A fix is already running for this song. Try again in a moment.".to_string()),
             put_back_available: false,
             search_id: None,
         };
@@ -999,8 +982,7 @@ impl SongFixService {
             } else if outcome.detail.as_deref() == Some(OWNER_ONLY_SHARED) {
                 OWNER_ONLY_SHARED.to_string()
             } else {
-                "Could not put back the previous copy. Your current file was left untouched."
-                    .to_string()
+                "Could not put back the previous copy. Your current file was left untouched.".to_string()
             };
             SongFixSnapshotWire {
                 fix_id: fix_id.clone(),
@@ -1037,19 +1019,13 @@ impl SongFixService {
         caller: &SongFixCaller,
     ) -> Result<SongFixSnapshotWire, SongFixError> {
         let Some(member) = caller.family.as_ref().filter(|c| c.managed) else {
-            return Err(SongFixError::new(
-                50,
-                "Fix requests are for family accounts.",
-            ));
+            return Err(SongFixError::new(50, "Fix requests are for family accounts."));
         };
         if member.role == Role::Kid || member.abilities.add_to_library == AddToLibrary::SaveOnly {
             return Err(SongFixError::new(50, ROLE_REASON_NO_FIXES));
         }
         let Some(issue) = issue else {
-            return Err(SongFixError::new(
-                10,
-                "Required parameter is missing: issue",
-            ));
+            return Err(SongFixError::new(10, "Required parameter is missing: issue"));
         };
         let facts = self.local_request_facts(song_id).await;
         let spec = FixRequestSpec {
@@ -1150,9 +1126,9 @@ impl SongFixService {
             candidate_total: None,
             reload_mode: "none".to_string(),
             revision: None,
-            detail: found.error.map(|_| {
-                "Could not start a manual search right now. Try again in a moment.".to_string()
-            }),
+            detail: found
+                .error
+                .map(|_| "Could not start a manual search right now. Try again in a moment.".to_string()),
             put_back_available: false,
             search_id: Some(found.id),
         };
@@ -1252,10 +1228,7 @@ impl SongFixService {
                 .unwrap_or(existing_snap));
         }
 
-        let Some(busy_guard) = self
-            .action_journal
-            .take(&[BusyKey::Song(song_id.to_string())])
-        else {
+        let Some(busy_guard) = self.action_journal.take(&[BusyKey::Song(song_id.to_string())]) else {
             return Ok(SongFixSnapshotWire {
                 fix_id: mint_fix_id(),
                 id: song_id.to_string(),
@@ -1326,9 +1299,7 @@ impl SongFixService {
                 .analyze_vocals(&path, duration_s, lrc.as_deref())
                 .await;
             match verdict {
-                VocalVerdict::Present(profile) | VocalVerdict::Absent(profile) => {
-                    (lrc, Some(profile))
-                }
+                VocalVerdict::Present(profile) | VocalVerdict::Absent(profile) => (lrc, Some(profile)),
                 VocalVerdict::Inconclusive(reason) if is_ffmpeg_missing_reason(&reason) => {
                     let snapshot = SongFixSnapshotWire {
                         fix_id: fix_id.clone(),
@@ -1372,9 +1343,7 @@ impl SongFixService {
         .await;
 
         let (personal_library_id, personal_root) = match &scope {
-            EditScope::PersonalOnly {
-                library_id, root, ..
-            } => (Some(*library_id), Some(root.clone())),
+            EditScope::PersonalOnly { library_id, root, .. } => (Some(*library_id), Some(root.clone())),
             EditScope::Any => (None, None),
         };
         let now = truncate_to_100ns(Utc::now());
@@ -1547,11 +1516,7 @@ impl SongFixService {
         }
     }
 
-    async fn resolve_synced_lyrics(
-        &self,
-        song_id: &str,
-        resolved: &ResolvedSongFile,
-    ) -> Option<String> {
+    async fn resolve_synced_lyrics(&self, song_id: &str, resolved: &ResolvedSongFile) -> Option<String> {
         let audio_path = PathBuf::from(&resolved.absolute_path);
         let sidecar_and_tags = tokio::task::spawn_blocking(move || {
             let mut lrc_path: OsString = song_lyrics::stem(&audio_path).into_os_string();
@@ -1576,11 +1541,10 @@ impl SongFixService {
             return sidecar_and_tags;
         }
 
-        if let Some(pin) = self
-            .lyrics_choices
-            .get(song_id)
-            .or_else(|| self.lyrics_choices.find_by_name(&resolved.artist, &resolved.title))
-            && let Some(synced) = pin.synced
+        if let Some(pin) = self.lyrics_choices.get(song_id).or_else(|| {
+            self.lyrics_choices
+                .find_by_name(&resolved.artist, &resolved.title)
+        }) && let Some(synced) = pin.synced
             && is_synced_lrc(&synced)
         {
             return Some(synced);
@@ -1598,8 +1562,7 @@ impl SongFixService {
         let lookup_ct = CancellationToken::new();
         let lookup = tokio::time::timeout(
             LYRICS_LOOKUP_BUDGET,
-            self.lyrics_service
-                .find(&query, &lookup_ct, LyricsTiming::None),
+            self.lyrics_service.find(&query, &lookup_ct, LyricsTiming::None),
         )
         .await;
         match lookup {
@@ -1709,10 +1672,7 @@ impl FixJobObserver for SongFixService {
                 "notFound",
                 "none",
                 false,
-                Some(
-                    "Your original file was left untouched. You can pick a copy yourself."
-                        .to_string(),
-                ),
+                Some("Your original file was left untouched. You can pick a copy yourself.".to_string()),
             ),
             UpgradeStates::WAITING => (
                 "waiting",
@@ -1849,10 +1809,9 @@ fn snapshot_from_job(
             Some("Your original file was left untouched. You can pick a copy yourself.".to_string())
         }
         "waiting" => Some("Waiting for a download source to become available.".to_string()),
-        "failed" => Some(
-            "Could not finish replacing this song. Your original file was left untouched."
-                .to_string(),
-        ),
+        "failed" => {
+            Some("Could not finish replacing this song. Your original file was left untouched.".to_string())
+        }
         _ => None,
     };
     SongFixSnapshotWire {
@@ -1953,10 +1912,7 @@ mod state_tests {
         reservation.commit();
 
         assert!(state.active_for_song("song-1").is_none());
-        assert_eq!(
-            state.by_fix_id("fx-fast").expect("done").snapshot.state,
-            "done"
-        );
+        assert_eq!(state.by_fix_id("fx-fast").expect("done").snapshot.state, "done");
     }
 
     #[test]

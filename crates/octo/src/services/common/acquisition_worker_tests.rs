@@ -468,9 +468,9 @@ async fn the_worker_takes_nothing_while_saves_are_off_and_runs_both_after() {
             Duration::from_secs(10),
             completion.wait_unlocked(crate::services::gate::test_kit::leaked_unlocked()),
         )
-            .await
-            .expect("in time")
-            .expect("the request succeeded");
+        .await
+        .expect("in time")
+        .expect("the request succeeded");
     }
     assert_eq!(running.downloads.started.load(Ordering::SeqCst), 2);
     running.stopping.cancel();

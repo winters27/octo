@@ -247,7 +247,8 @@ impl PersonalLibrary {
                         &GateCancel::none(),
                         &mut (),
                         |locks, passes, ()| {
-                            let (quarantine, root, target) = (Arc::clone(&quarantine), root.clone(), target.clone());
+                            let (quarantine, root, target) =
+                                (Arc::clone(&quarantine), root.clone(), target.clone());
                             let child_passes = passes.for_child();
                             Box::pin(async move {
                                 let _share = locks.write_share().await;

@@ -90,8 +90,8 @@ fn looks_like_label_or_fan_channel(channel: &str) -> bool {
 }
 
 const KNOWN_AUDIO_EXTENSIONS: &[&str] = &[
-    "flac", "mp3", "m4a", "aac", "ogg", "opus", "wav", "aiff", "aif", "wv", "ape", "alac", "wma",
-    "dsf", "dff", "m4b", "mp4",
+    "flac", "mp3", "m4a", "aac", "ogg", "opus", "wav", "aiff", "aif", "wv", "ape", "alac", "wma", "dsf",
+    "dff", "m4b", "mp4",
 ];
 
 fn strip_prefix_ascii_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
@@ -281,10 +281,7 @@ mod tests {
             path_without_extension("dr. dre/01. song.flac"),
             "dr. dre/01. song"
         );
-        assert_eq!(
-            path_without_extension("dr. dre/01. song"),
-            "dr. dre/01. song"
-        );
+        assert_eq!(path_without_extension("dr. dre/01. song"), "dr. dre/01. song");
         assert_eq!(path_without_extension("dr. dre/track"), "dr. dre/track");
         assert_eq!(path_without_extension("artist/cover.jpg"), "artist/cover.jpg");
         assert_eq!(path_without_extension("artist/.flac"), "artist/.flac");

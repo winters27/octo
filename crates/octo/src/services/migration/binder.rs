@@ -14,9 +14,7 @@ use super::reader::MigrationError;
 use crate::services::accounts::{AccountService, UserSummary};
 use crate::services::own_library::service::OwnLibraryService;
 use crate::services::own_library::state::{LibraryState, Mounted};
-use crate::services::user_data::{
-    ItemType, PendingSourceAliasRecord, RekeyOutcome, UserDataService,
-};
+use crate::services::user_data::{ItemType, PendingSourceAliasRecord, RekeyOutcome, UserDataService};
 
 const MAX_LEADING_STRIP_SEGMENTS: usize = 8;
 
@@ -74,9 +72,7 @@ async fn run_reconcile_pass(
     }
     match super::universal::reconcile_unbound_tracks_with(own, accounts, user_data).await {
         Ok(n) if n > 0 => {
-            tracing::info!(
-                "MIGRATION AUTO-RECONCILE upgraded {n} streaming tracks to owned local files"
-            );
+            tracing::info!("MIGRATION AUTO-RECONCILE upgraded {n} streaming tracks to owned local files");
         }
         Ok(_) => {}
         Err(e) => {
@@ -316,12 +312,8 @@ pub async fn reconcile_pending_source_aliases(
                     let id: String = r.get(1)?;
                     let library_id: i64 = r.get(2)?;
                     let rel_path = match r.get_ref(3)? {
-                        rusqlite::types::ValueRef::Blob(b) => {
-                            String::from_utf8_lossy(b).into_owned()
-                        }
-                        rusqlite::types::ValueRef::Text(t) => {
-                            String::from_utf8_lossy(t).into_owned()
-                        }
+                        rusqlite::types::ValueRef::Blob(b) => String::from_utf8_lossy(b).into_owned(),
+                        rusqlite::types::ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(),
                         _ => String::new(),
                     };
                     let title: String = r.get(4)?;
@@ -349,10 +341,8 @@ pub async fn reconcile_pending_source_aliases(
                             bit_rate,
                             duration_secs,
                             isrcs,
-                            mbz_recording_id: mbz_recording_id
-                                .filter(|s| !s.trim().is_empty()),
-                            mbz_release_track_id: mbz_release_track_id
-                                .filter(|s| !s.trim().is_empty()),
+                            mbz_recording_id: mbz_recording_id.filter(|s| !s.trim().is_empty()),
+                            mbz_release_track_id: mbz_release_track_id.filter(|s| !s.trim().is_empty()),
                         },
                     ))
                 })?;
@@ -407,9 +397,8 @@ pub async fn reconcile_pending_source_aliases(
 
             let mut live_artists = Vec::new();
             {
-                let mut stmt = conn.prepare(
-                    "SELECT rk, id, name FROM artist WHERE missing_since IS NULL ORDER BY rk ASC",
-                )?;
+                let mut stmt = conn
+                    .prepare("SELECT rk, id, name FROM artist WHERE missing_since IS NULL ORDER BY rk ASC")?;
                 let mapped = stmt.query_map([], |r| {
                     let rk: i64 = r.get(0)?;
                     Ok(LiveArtistRow {
@@ -450,44 +439,43 @@ pub async fn reconcile_pending_source_aliases(
     .await
     .map_err(|e| MigrationError::Failed(format!("Alias reconciliation matcher failed: {e}")))?;
 
-    let aliases_written = if !plan.song_aliases.is_empty()
-        || !plan.album_aliases.is_empty()
-        || !plan.artist_aliases.is_empty()
-    {
-        let song_aliases = plan.song_aliases;
-        let album_aliases = plan.album_aliases;
-        let artist_aliases = plan.artist_aliases;
-        store
-            .write(move |tx| {
-                let mut written = 0usize;
-                for (old_id, sk) in &song_aliases {
-                    written += tx.execute(
-                        "INSERT OR IGNORE INTO song_alias (id, sk)
+    let aliases_written =
+        if !plan.song_aliases.is_empty() || !plan.album_aliases.is_empty() || !plan.artist_aliases.is_empty()
+        {
+            let song_aliases = plan.song_aliases;
+            let album_aliases = plan.album_aliases;
+            let artist_aliases = plan.artist_aliases;
+            store
+                .write(move |tx| {
+                    let mut written = 0usize;
+                    for (old_id, sk) in &song_aliases {
+                        written += tx.execute(
+                            "INSERT OR IGNORE INTO song_alias (id, sk)
                          SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM song WHERE id = ?1)",
-                        params![old_id, sk],
-                    )?;
-                }
-                for (old_id, ak) in &album_aliases {
-                    written += tx.execute(
-                        "INSERT OR IGNORE INTO album_alias (id, ak)
+                            params![old_id, sk],
+                        )?;
+                    }
+                    for (old_id, ak) in &album_aliases {
+                        written += tx.execute(
+                            "INSERT OR IGNORE INTO album_alias (id, ak)
                          SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM album WHERE id = ?1)",
-                        params![old_id, ak],
-                    )?;
-                }
-                for (old_id, rk) in &artist_aliases {
-                    written += tx.execute(
-                        "INSERT OR IGNORE INTO artist_alias (id, rk)
+                            params![old_id, ak],
+                        )?;
+                    }
+                    for (old_id, rk) in &artist_aliases {
+                        written += tx.execute(
+                            "INSERT OR IGNORE INTO artist_alias (id, rk)
                          SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM artist WHERE id = ?1)",
-                        params![old_id, rk],
-                    )?;
-                }
-                Ok(written)
-            })
-            .await
-            .map_err(|e| MigrationError::Failed(format!("Could not write aliases to library.db: {e}")))?
-    } else {
-        0
-    };
+                            params![old_id, rk],
+                        )?;
+                    }
+                    Ok(written)
+                })
+                .await
+                .map_err(|e| MigrationError::Failed(format!("Could not write aliases to library.db: {e}")))?
+        } else {
+            0
+        };
 
     let rekey = if !plan.bindings.is_empty() {
         let now_utc = user_data.now_utc_str();
@@ -544,19 +532,14 @@ fn build_match_plan(
                     .entry((song.library_id, stem.to_string()))
                     .or_default()
                     .push(slot);
-                song_maps
-                    .by_stem
-                    .entry(stem.to_string())
-                    .or_default()
-                    .push(slot);
+                song_maps.by_stem.entry(stem.to_string()).or_default().push(slot);
             }
         }
     }
 
     let mut album_by_id: HashMap<String, usize> = HashMap::with_capacity(live_albums.len());
     let mut album_by_norm_name_and_artist: HashMap<(String, String), Vec<usize>> = HashMap::new();
-    let mut album_by_norm_name_and_primary_artist: HashMap<(String, String), Vec<usize>> =
-        HashMap::new();
+    let mut album_by_norm_name_and_primary_artist: HashMap<(String, String), Vec<usize>> = HashMap::new();
     let mut album_by_norm_name: HashMap<String, Vec<usize>> = HashMap::new();
 
     for (slot, album) in live_albums.iter().enumerate() {
@@ -752,7 +735,9 @@ fn match_song_fast(
         return None;
     }
 
-    if let Some(slots) = maps.by_lib_and_norm_path.get(&(alias.library_id, norm_path.clone()))
+    if let Some(slots) = maps
+        .by_lib_and_norm_path
+        .get(&(alias.library_id, norm_path.clone()))
         && let Some(best) = pick_best_song(rows, slots)
     {
         return Some(best);
@@ -783,7 +768,9 @@ fn match_song_fast(
 
     let direct_stem = path_without_extension(&norm_path);
     if !direct_stem.is_empty() {
-        if let Some(slots) = maps.by_lib_and_stem.get(&(alias.library_id, direct_stem.to_string()))
+        if let Some(slots) = maps
+            .by_lib_and_stem
+            .get(&(alias.library_id, direct_stem.to_string()))
             && let Some(best) = pick_best_song(rows, slots)
         {
             return Some(best);
@@ -804,7 +791,9 @@ fn match_song_fast(
         if tail_stem.is_empty() {
             continue;
         }
-        if let Some(slots) = maps.by_lib_and_stem.get(&(alias.library_id, tail_stem.to_string()))
+        if let Some(slots) = maps
+            .by_lib_and_stem
+            .get(&(alias.library_id, tail_stem.to_string()))
             && let Some(best) = pick_best_song(rows, slots)
         {
             return Some(best);
@@ -898,11 +887,7 @@ fn match_album(
         .and_then(|slots| pick_allowed_album_slot(live_albums, slots, alias.library_id, policy, true))
 }
 
-fn artist_allowed_for_alias(
-    artist: &LiveArtistRow,
-    source_lib: i64,
-    policy: &LibraryAccessPolicy,
-) -> bool {
+fn artist_allowed_for_alias(artist: &LiveArtistRow, source_lib: i64, policy: &LibraryAccessPolicy) -> bool {
     if artist.libs.is_empty() {
         policy.active_user_libs.is_empty()
     } else {
@@ -1003,13 +988,6 @@ fn primary_artist_token(raw: &str) -> String {
             cut = cut.min(pos);
         }
     }
-    let head = norm[..cut]
-        .trim()
-        .trim_end_matches(['(', '['])
-        .trim();
-    if head.is_empty() {
-        norm
-    } else {
-        head.to_string()
-    }
+    let head = norm[..cut].trim().trim_end_matches(['(', '[']).trim();
+    if head.is_empty() { norm } else { head.to_string() }
 }

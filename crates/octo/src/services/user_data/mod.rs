@@ -733,9 +733,7 @@ impl UserDataService {
         self.store.upsert_pending_source_aliases(aliases).await
     }
 
-    pub async fn list_unbound_source_aliases(
-        &self,
-    ) -> Result<Vec<PendingSourceAliasRecord>, UserDataError> {
+    pub async fn list_unbound_source_aliases(&self) -> Result<Vec<PendingSourceAliasRecord>, UserDataError> {
         self.store.list_unbound_source_aliases().await
     }
 

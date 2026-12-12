@@ -313,16 +313,11 @@ async fn reconcile_hybrid(State(state): State<AppState>, caller: Option<Extensio
     if let Some(resp) = refuse_recovery(caller.as_ref()) {
         return resp;
     }
-    let alias_outcome = match reconcile_pending_source_aliases(
-        &state.own_library,
-        &state.accounts,
-        &state.user_data,
-    )
-    .await
-    {
-        Ok(out) => out,
-        Err(err) => return migration_error(&err),
-    };
+    let alias_outcome =
+        match reconcile_pending_source_aliases(&state.own_library, &state.accounts, &state.user_data).await {
+            Ok(out) => out,
+            Err(err) => return migration_error(&err),
+        };
     match reconcile_unbound_tracks(&state).await {
         Ok(upgraded) => {
             let hybrid = state.user_data.hybrid_progress().await.unwrap_or_default();

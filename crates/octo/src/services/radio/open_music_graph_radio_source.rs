@@ -282,7 +282,11 @@ impl Drop for FlightGuard {
             let err = ERR_UPDATE_FAILED.to_string();
             let mut meta = self.meta.lock();
             meta.last_error = Some(err);
-            if meta.active_flight.as_ref().is_some_and(|f| f.id == self.flight_id) {
+            if meta
+                .active_flight
+                .as_ref()
+                .is_some_and(|f| f.id == self.flight_id)
+            {
                 meta.active_flight = None;
                 meta.updating = false;
             }
@@ -384,19 +388,15 @@ impl UpdateWorker {
 
     async fn download_and_apply(&self, url: &str) -> Result<bool, String> {
         let parsed = validate_graph_url(url)?;
-        let mut response = match tokio::time::timeout(
-            self.request_timeout,
-            self.http.get(parsed.as_str()).send(),
-        )
-        .await
-        {
-            Ok(Ok(resp)) => resp,
-            Ok(Err(err)) => return Err(map_request_error(&err, url)),
-            Err(_) => {
-                warn!("Open Music Graph request timed out for {url}");
-                return Err(ERR_DOWNLOAD_TIMEOUT.to_string());
-            }
-        };
+        let mut response =
+            match tokio::time::timeout(self.request_timeout, self.http.get(parsed.as_str()).send()).await {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(err)) => return Err(map_request_error(&err, url)),
+                Err(_) => {
+                    warn!("Open Music Graph request timed out for {url}");
+                    return Err(ERR_DOWNLOAD_TIMEOUT.to_string());
+                }
+            };
 
         if !response.status().is_success() {
             warn!(
@@ -542,11 +542,7 @@ pub struct OpenMusicGraphUpdater {
 }
 
 impl OpenMusicGraphUpdater {
-    pub fn new(
-        store: Arc<OpenMusicGraphStore>,
-        settings: Arc<SettingsStore>,
-        http: reqwest::Client,
-    ) -> Self {
+    pub fn new(store: Arc<OpenMusicGraphStore>, settings: Arc<SettingsStore>, http: reqwest::Client) -> Self {
         let initial_updated = seed_last_updated(&store);
         Self {
             store,
@@ -653,7 +649,8 @@ impl OpenMusicGraphUpdater {
         {
             return false;
         }
-        let Some(due) = next_scheduled_run_in_tz(now, tz, schedule, quiet_start, quiet_end, last_updated) else {
+        let Some(due) = next_scheduled_run_in_tz(now, tz, schedule, quiet_start, quiet_end, last_updated)
+        else {
             return false;
         };
         if now < due {
@@ -807,9 +804,7 @@ fn is_blocked_metadata_host(host: &str) -> bool {
 
 fn is_blocked_ssrf_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => {
-            v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast()
-        }
+        IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast(),
         IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped()
                 && (mapped.is_link_local()
@@ -1260,8 +1255,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = Arc::new(OpenMusicGraphStore::new(dir.path()));
         let mut app_settings = AppSettings::default();
-        app_settings.radio_sources.open_music_graph_url =
-            format!("{}/scheduled.octograph", server.uri());
+        app_settings.radio_sources.open_music_graph_url = format!("{}/scheduled.octograph", server.uri());
         app_settings.radio_sources.open_music_graph_schedule = "daily".into();
         app_settings.radio_sources.open_music_graph_quiet_start = 2;
         app_settings.radio_sources.open_music_graph_quiet_end = 6;
@@ -1361,10 +1355,10 @@ mod tests {
 
         Mock::given(method("GET"))
             .and(path("/redirect-creds"))
-            .respond_with(
-                ResponseTemplate::new(302)
-                    .insert_header("location", format!("http://u:p@{}/final.octograph", server.address())),
-            )
+            .respond_with(ResponseTemplate::new(302).insert_header(
+                "location",
+                format!("http://u:p@{}/final.octograph", server.address()),
+            ))
             .mount(&server)
             .await;
 
@@ -1469,7 +1463,10 @@ mod tests {
         next.radio_sources.open_music_graph_url = format!("{}/stalled.octograph", server.uri());
         settings.set(next);
 
-        let err = updater.update_now().await.expect_err("stalled download times out");
+        let err = updater
+            .update_now()
+            .await
+            .expect_err("stalled download times out");
         assert_eq!(err, ERR_DOWNLOAD_TIMEOUT);
         assert!(!updater.status().updating);
         assert!(!dir.path().join(DL_TEMP_FILENAME).exists());
@@ -1643,11 +1640,8 @@ mod tests {
 
         let empty_dir = tempfile::tempdir().expect("empty tempdir");
         let empty_store = Arc::new(OpenMusicGraphStore::new(empty_dir.path()));
-        let fail_updater = OpenMusicGraphUpdater::new(
-            empty_store,
-            Arc::clone(&settings),
-            build_graph_http_client(),
-        );
+        let fail_updater =
+            OpenMusicGraphUpdater::new(empty_store, Arc::clone(&settings), build_graph_http_client());
 
         let t0 = dt(2026, 12, 11, 2, 0);
         let t1 = dt(2026, 12, 11, 3, 0);
@@ -1702,7 +1696,10 @@ mod tests {
                 );
             }
             assert!(!msg.contains(&dir_text), "{label} exposed path in: {msg}");
-            assert!(!msg.contains(".octo-music-graph"), "{label} exposed temp filename in: {msg}");
+            assert!(
+                !msg.contains(".octo-music-graph"),
+                "{label} exposed temp filename in: {msg}"
+            );
             assert!(!msg.contains('/'), "{label} exposed slash path in: {msg}");
             assert!(!msg.contains('\\'), "{label} exposed backslash path in: {msg}");
         };

@@ -1236,7 +1236,11 @@ async fn write_sidecars_and_fix_landed_extension_refuse_stale_pass() {
         .service
         .fix_landed_extension(&passes, &misnamed_str, "test", "ext-stale")
         .expect_err("stale pass must abort extension fix");
-    assert!(ext_err.downcast_ref::<GatedFsError>().is_some_and(GatedFsError::is_stale));
+    assert!(
+        ext_err
+            .downcast_ref::<GatedFsError>()
+            .is_some_and(GatedFsError::is_stale)
+    );
     assert!(misnamed.exists());
     assert!(!incoming.join("misnamed.flac").exists());
 }
@@ -1457,7 +1461,10 @@ async fn download_queues_lyrics(fetch_lyrics: bool, lyrics_beside_downloads: Opt
     let placement = Placement::new(root.text("A - T.mp3"), true);
     std::fs::write(&placement.path, mp3()).expect("written");
 
-    harness.service.write_sidecars(&Song::default(), &placement, None).await;
+    harness
+        .service
+        .write_sidecars(&Song::default(), &placement, None)
+        .await;
 
     writer.queued() == 1
 }

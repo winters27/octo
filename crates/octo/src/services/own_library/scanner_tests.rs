@@ -519,8 +519,10 @@ async fn symlinks_are_followed_and_a_loop_ends() {
 async fn scoped_watcher_query_touches_only_target_prefix_and_handles_special_chars() {
     let kit = Kit::new().await;
     kit.fs.put("100%_mix\\rock/1.flac", &song("Hit", "Mix", "Ar", 1));
-    kit.fs.put("100%_mix\\rock/sub/2.flac", &song("Sub", "Mix", "Ar", 2));
-    kit.fs.put("100%_mix\\rock2/3.flac", &song("Sibling", "Mix", "Ar", 3));
+    kit.fs
+        .put("100%_mix\\rock/sub/2.flac", &song("Sub", "Mix", "Ar", 2));
+    kit.fs
+        .put("100%_mix\\rock2/3.flac", &song("Sibling", "Mix", "Ar", 3));
     kit.fs.put("Other/4.flac", &song("Other", "Other", "Ar", 4));
     kit.whole_pass().await;
 
@@ -545,10 +547,9 @@ async fn scoped_watcher_query_touches_only_target_prefix_and_handles_special_cha
     );
 
     kit.advance(60_000);
-    kit.fs.put("100%_mix\\rock/1.flac", &song("Hit Edited", "Mix", "Ar", 1));
-    let outcome = kit
-        .watcher_pass(&["100%_mix\\rock"], WindowMark::Closes)
-        .await;
+    kit.fs
+        .put("100%_mix\\rock/1.flac", &song("Hit Edited", "Mix", "Ar", 1));
+    let outcome = kit.watcher_pass(&["100%_mix\\rock"], WindowMark::Closes).await;
     assert_eq!(outcome.read, 1);
     assert_eq!(title_at(&kit, "100%_mix\\rock/1.flac").await, "Hit Edited");
     assert_eq!(title_at(&kit, "Other/4.flac").await, "Other");
@@ -559,7 +560,10 @@ async fn scoped_watcher_query_touches_only_target_prefix_and_handles_special_cha
 async fn reread_candidates_uses_indexed_filters_and_respects_cap() {
     let kit = Kit::new().await;
     for n in 1..=5 {
-        kit.fs.put(&format!("A/{n}.flac"), &song(&format!("Clean {n}"), "Al", "Ar", n));
+        kit.fs.put(
+            &format!("A/{n}.flac"),
+            &song(&format!("Clean {n}"), "Al", "Ar", n),
+        );
     }
     kit.fs
         .write("B/racy.flac", &song("Racy", "Al", "Ar", 6), ns(KIT_START_MS));
@@ -590,9 +594,7 @@ async fn reread_candidates_uses_indexed_filters_and_respects_cap() {
     let readers_all = Arc::clone(&readers);
     let picked = kit
         .store
-        .read(move |conn| {
-            super::reread_candidates(conn, lib, now_due, window, &readers_all, 10)
-        })
+        .read(move |conn| super::reread_candidates(conn, lib, now_due, window, &readers_all, 10))
         .await
         .expect("reread candidates");
     let mut picked_paths: Vec<(String, bool)> = picked
@@ -612,9 +614,7 @@ async fn reread_candidates_uses_indexed_filters_and_respects_cap() {
     let readers_cap = Arc::clone(&readers);
     let capped = kit
         .store
-        .read(move |conn| {
-            super::reread_candidates(conn, lib, now_due, window, &readers_cap, 2)
-        })
+        .read(move |conn| super::reread_candidates(conn, lib, now_due, window, &readers_cap, 2))
         .await
         .expect("capped reread candidates");
     assert_eq!(capped.len(), 2);

@@ -2535,7 +2535,15 @@ mod tests {
         use http_body_util::BodyExt;
         let unlocked =
             crate::services::gate::test_kit::TestGate::mint_unlocked_with(state.gate_locks.clone());
-        let reply = get_status(State(state.clone()), caller, None, None, HeaderMap::new(), unlocked).await;
+        let reply = get_status(
+            State(state.clone()),
+            caller,
+            None,
+            None,
+            HeaderMap::new(),
+            unlocked,
+        )
+        .await;
         let body = reply.into_body().collect().await.expect("the body").to_bytes();
         serde_json::from_slice(&body).expect("a JSON answer")
     }

@@ -1883,9 +1883,7 @@ impl ManageService {
                     return Ok(self.halted(&loaded, &folders, &songs, album, &[], halt).await);
                 }
                 let op = ItemOp::PutBack(saved.clone());
-                let (members, halt) = self
-                    .item_phase(&store, run, cancel, &saved, &loaded, &op)
-                    .await?;
+                let (members, halt) = self.item_phase(&store, run, cancel, &saved, &loaded, &op).await?;
                 if let Some(halt) = halt {
                     return Ok(self
                         .halted(&loaded, &folders, &songs, album, &members, halt)

@@ -2471,8 +2471,7 @@ impl KeepMarks {
                     && !err.as_root_file().is_some_and(RootFileError::is_lost_disk)
                 {
                     let target_for_log = record.target_path.clone();
-                    if let Err(undo_err) =
-                        gated_fs::run_blocking(move || gated_fs::undo_move(&receipt)).await
+                    if let Err(undo_err) = gated_fs::run_blocking(move || gated_fs::undo_move(&receipt)).await
                     {
                         warn!(
                             "Could not restore staged file back to {target_for_log} after restore error: {undo_err}"
@@ -2485,9 +2484,7 @@ impl KeepMarks {
         if !restored.moved {
             if let Some(receipt) = aside_receipt {
                 let target_for_log = record.target_path.clone();
-                if let Err(undo_err) =
-                    gated_fs::run_blocking(move || gated_fs::undo_move(&receipt)).await
-                {
+                if let Err(undo_err) = gated_fs::run_blocking(move || gated_fs::undo_move(&receipt)).await {
                     warn!(
                         "Could not restore staged file back to {target_for_log} after restore refusal: {undo_err}"
                     );

@@ -12,7 +12,10 @@ pub const HISTORY: &str = "history";
 
 /// The sources that know songs beyond the library.
 pub fn is_catalog(provider: &str) -> bool {
-    matches!(provider, LAST_FM | YOU_TUBE_MUSIC | LISTEN_BRAINZ | OPEN_MUSIC_GRAPH)
+    matches!(
+        provider,
+        LAST_FM | YOU_TUBE_MUSIC | LISTEN_BRAINZ | OPEN_MUSIC_GRAPH
+    )
 }
 
 /// A provider's own key, as a station's source lists are prefixed with.
@@ -68,7 +71,10 @@ mod tests {
             assert!(is_known(key));
         }
         assert_eq!(display_name(Some(OPEN_MUSIC_GRAPH)), Some("Octo Music Graph"));
-        assert_eq!(from_display_name(Some("Octo Music Graph")), Some(OPEN_MUSIC_GRAPH));
+        assert_eq!(
+            from_display_name(Some("Octo Music Graph")),
+            Some(OPEN_MUSIC_GRAPH)
+        );
         assert_eq!(display_name(Some(HISTORY)), None);
         assert_eq!(display_name(None), None);
         assert_eq!(from_display_name(None), None);

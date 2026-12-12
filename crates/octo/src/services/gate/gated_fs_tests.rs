@@ -1380,8 +1380,7 @@ fn write_atomic_uses_unique_temp_names_retries_exist_and_cleans_up_on_rename_fai
     assert_eq!(unique_count.len(), recorded.len());
 
     *ops.fail_rename.lock() = Some(OsErrno::Acces);
-    let err = gated_fs::write_atomic(&passes, &dst, b"third")
-        .expect_err("rename failure must propagate");
+    let err = gated_fs::write_atomic(&passes, &dst, b"third").expect_err("rename failure must propagate");
     assert!(err.as_root_file().is_some_and(|e| e.errno == OsErrno::Acces));
     assert_eq!(fs::read(&dst).expect("original intact"), b"second");
 
@@ -1440,8 +1439,8 @@ fn copy_atomic_copies_cleanly_and_leaves_no_partial_target_on_failure() {
 
     *ops.fail_rename.lock() = Some(OsErrno::NoSpc);
     let rename_dst = pool.join("rename-fail.jpg");
-    let rename_err = gated_fs::copy_atomic(&passes, &src, &rename_dst)
-        .expect_err("rename failure must fail copy_atomic");
+    let rename_err =
+        gated_fs::copy_atomic(&passes, &src, &rename_dst).expect_err("rename failure must fail copy_atomic");
     assert!(rename_err.as_root_file().is_some());
     assert!(!rename_dst.exists());
     *ops.fail_rename.lock() = None;
@@ -1510,8 +1509,7 @@ fn copy_atomic_copies_cleanly_and_leaves_no_partial_target_on_failure() {
     )
     .with_file_ops(short_ops);
     let short_dst = pool.join("short-fail.jpg");
-    gated_fs::copy_atomic(&short_passes, &src, &short_dst)
-        .expect_err("short copy must fail copy_atomic");
+    gated_fs::copy_atomic(&short_passes, &src, &short_dst).expect_err("short copy must fail copy_atomic");
     assert!(!short_dst.exists());
 
     let leftover: Vec<String> = fs::read_dir(&pool)

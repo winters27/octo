@@ -531,6 +531,10 @@ mod mark_tests {
         }
         assert_eq!(capped.marks.len(), MAX_MARKS);
         assert!(!capped.marks.contains_key(&(1, LibPath::from_text("D/0.flac"))));
-        assert!(capped.marks.contains_key(&(1, LibPath::from_text(&format!("D/{}.flac", MAX_MARKS + 9)))));
+        assert!(
+            capped
+                .marks
+                .contains_key(&(1, LibPath::from_text(&format!("D/{}.flac", MAX_MARKS + 9))))
+        );
     }
 }

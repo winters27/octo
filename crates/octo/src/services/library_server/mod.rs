@@ -1601,7 +1601,9 @@ impl LibraryServer {
                             None => Some(id.clone()),
                         })
                         .collect();
-                    query.summarize_songs_by_ids(local_lookup_ids, scope.clone()).await?
+                    query
+                        .summarize_songs_by_ids(local_lookup_ids, scope.clone())
+                        .await?
                 } else {
                     HashMap::new()
                 };

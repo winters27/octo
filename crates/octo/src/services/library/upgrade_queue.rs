@@ -33,7 +33,6 @@ use super::quality_upgrade_worker::{QualityUpgradeAttempt, QualityUpgradeStore};
 use super::replacement_handoff::{FixIssue, FixProgressCallback, FixSpec, WrongVersionKind};
 use super::{LibraryActionOutcome, LibraryActionState, ResolvedSongFile, UpgradeSources};
 use crate::controllers::admin::run_caller::{DashboardAdmin, queued_job_caller, via_of};
-use octo_media::audio::VocalProfile;
 use crate::services::common::acquisition_tracker::{Attempt, acquisition_event_kinds, acquisition_kinds};
 use crate::services::common::download_picks::{DownloadPicks, PickedCopy};
 use crate::services::common::shown_names::shown_one;
@@ -61,6 +60,7 @@ use octo_core::fingerprint::heart_gate::{
     HeardSource, HeartGate, heard_codes, read_heard_answer,
 };
 use octo_core::fingerprint::verification::{Reading, SongName, read_answer};
+use octo_media::audio::VocalProfile;
 
 /// The words a job's state goes by on the wire. A contract with the Octo apps.
 pub struct UpgradeStates;
@@ -197,7 +197,11 @@ impl PersistedFixJob {
     }
 
     pub fn edit_scope(&self) -> Option<EditScope> {
-        match (&self.scope, self.personal_library_id, self.personal_root.as_deref()) {
+        match (
+            &self.scope,
+            self.personal_library_id,
+            self.personal_root.as_deref(),
+        ) {
             (BadCopyScope::Personal(user), Some(library_id), Some(root)) if !root.is_empty() => {
                 Some(EditScope::PersonalOnly {
                     user: user.clone(),
@@ -1280,12 +1284,7 @@ impl UpgradeWorker {
                 j.detail = Some(err_text.clone());
             });
             if let (Some(fix), Some(observer)) = (&job.fix, self.fix_observer.get()) {
-                observer.on_fix_finished(
-                    &job.navidrome_id,
-                    fix,
-                    UpgradeStates::FAILED,
-                    Some(&err_text),
-                );
+                observer.on_fix_finished(&job.navidrome_id, fix, UpgradeStates::FAILED, Some(&err_text));
             }
         }
     }
@@ -1471,9 +1470,9 @@ impl UpgradeWorker {
             {
                 Some(Self::pick_not_taken(outcome.detail.as_deref()))
             }
-            UpgradeStates::NOT_FOUND if job.fix.is_some() => {
-                Some("Could not find a working replacement copy right now. Your copy is unchanged.".to_string())
-            }
+            UpgradeStates::NOT_FOUND if job.fix.is_some() => Some(
+                "Could not find a working replacement copy right now. Your copy is unchanged.".to_string(),
+            ),
             UpgradeStates::NOT_FOUND => Some(format!(
                 "No lossless copy of this song on {} right now. Your copy is unchanged.",
                 (self.seams.source_name)()
@@ -1566,12 +1565,7 @@ impl UpgradeWorker {
             j.mornye_hold = hold;
         });
         if let (Some(fix), Some(observer)) = (&job.fix, self.fix_observer.get()) {
-            observer.on_fix_finished(
-                &job.navidrome_id,
-                fix,
-                state,
-                detail_for_observer.as_deref(),
-            );
+            observer.on_fix_finished(&job.navidrome_id, fix, state, detail_for_observer.as_deref());
         }
         if state == UpgradeStates::NOT_FOUND
             && let (Some(key), Some(attempts)) = (&job.attempt_key, &self.attempts)
@@ -2665,10 +2659,7 @@ mod fix_queue_tests {
 
         let next = queue.take_next().expect("interactive fix takes priority");
         assert_eq!(next.navidrome_id, "song-target");
-        assert_eq!(
-            next.fix.as_ref().map(|f| f.fix_id.as_str()),
-            Some("fix-100")
-        );
+        assert_eq!(next.fix.as_ref().map(|f| f.fix_id.as_str()), Some("fix-100"));
 
         let reloaded = UpgradeQueue::with_path(Some(path));
         let restored = reloaded.job_by_fix_id("fix-100").expect("fix persisted");
@@ -2711,10 +2702,7 @@ mod fix_queue_tests {
                 sample_fix("fix-first", "brandon", t0),
             )
             .expect("first fix queued");
-        assert_eq!(
-            first.fix.as_ref().map(|f| f.fix_id.as_str()),
-            Some("fix-first")
-        );
+        assert_eq!(first.fix.as_ref().map(|f| f.fix_id.as_str()), Some("fix-first"));
 
         let second = queue
             .promote_or_enqueue_fix(
@@ -2722,10 +2710,7 @@ mod fix_queue_tests {
                 sample_fix("fix-second", "alex", t0 + TimeDelta::seconds(5)),
             )
             .expect("second fix joins first");
-        assert_eq!(
-            second.fix.as_ref().map(|f| f.fix_id.as_str()),
-            Some("fix-first")
-        );
+        assert_eq!(second.fix.as_ref().map(|f| f.fix_id.as_str()), Some("fix-first"));
         assert_eq!(second.requested_by, "brandon");
         assert_eq!(
             queue
@@ -2743,10 +2728,7 @@ mod fix_queue_tests {
                 sample_fix("fix-third", "alex", t0 + TimeDelta::seconds(10)),
             )
             .expect("third fix joins waiting fix without overwriting");
-        assert_eq!(
-            third.fix.as_ref().map(|f| f.fix_id.as_str()),
-            Some("fix-first")
-        );
+        assert_eq!(third.fix.as_ref().map(|f| f.fix_id.as_str()), Some("fix-first"));
         assert_eq!(third.state, UpgradeStates::WAITING);
     }
 }

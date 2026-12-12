@@ -1399,9 +1399,7 @@ fn judging_skips_test_modules_reports_raw_reads_and_names_stale_entries() {
             .contains(&"  services/family/pool.rs in copy_file_with_pass: gated_fs::copy(".to_string()),
         "a matched function entry is not stale"
     );
-    assert!(
-        judged.stale.contains(
-            &"  services/family/pool.rs in carry_companions_with_pass: gated_fs::copy_atomic(".to_string()
-        )
-    );
+    assert!(judged.stale.contains(
+        &"  services/family/pool.rs in carry_companions_with_pass: gated_fs::copy_atomic(".to_string()
+    ));
 }

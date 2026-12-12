@@ -96,8 +96,7 @@ mod tests {
         assert_eq!(status["sourceUrlConfigured"], false);
         assert_eq!(status["updating"], false);
 
-        let missing_reply =
-            admin_write(&router, Method::POST, "/api/admin/music-graph/update", None).await;
+        let missing_reply = admin_write(&router, Method::POST, "/api/admin/music-graph/update", None).await;
         assert_eq!(missing_reply.status, StatusCode::BAD_REQUEST);
         assert!(missing_reply.json()["error"].is_string());
 
@@ -112,8 +111,7 @@ mod tests {
         next.radio_sources.open_music_graph_url = format!("{}/v1.octograph", server.uri());
         state.settings.set(next);
 
-        let update_reply =
-            admin_write(&router, Method::POST, "/api/admin/music-graph/update", None).await;
+        let update_reply = admin_write(&router, Method::POST, "/api/admin/music-graph/update", None).await;
         assert_eq!(update_reply.status, StatusCode::OK, "{}", update_reply.text());
         let updated = update_reply.json();
         assert_eq!(updated["mounted"], true);

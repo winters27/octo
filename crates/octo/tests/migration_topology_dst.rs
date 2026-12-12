@@ -1146,13 +1146,9 @@ async fn run_topology_shared_bind_mount(seed: usize, rng: &mut SplitMix64) {
         assert_eq!(report1.aliases_recorded, 0, "seed {seed}");
         assert_eq!(report1.pending_aliases_queued, tracks.len() * 3, "seed {seed}");
         let started = start_own_library_and_wait(&state, tracks.len() as u64).await;
-        let outcome = reconcile_pending_source_aliases(
-            &state.own_library,
-            &state.accounts,
-            &state.user_data,
-        )
-        .await
-        .expect("reconcile pending aliases");
+        let outcome = reconcile_pending_source_aliases(&state.own_library, &state.accounts, &state.user_data)
+            .await
+            .expect("reconcile pending aliases");
         assert_eq!(outcome.songs_bound, tracks.len(), "seed {seed}");
         assert_eq!(outcome.albums_bound, tracks.len(), "seed {seed}");
         assert_eq!(outcome.artists_bound, tracks.len(), "seed {seed}");
@@ -1266,13 +1262,10 @@ async fn run_topology_shared_bind_mount(seed: usize, rng: &mut SplitMix64) {
         .expect("first song annotation after rerun");
     assert_eq!(first_ann.play_count, tracks[0].play_count, "seed {seed}");
 
-    let repeat_reconcile = reconcile_pending_source_aliases(
-        &state.own_library,
-        &state.accounts,
-        &state.user_data,
-    )
-    .await
-    .expect("repeat reconcile");
+    let repeat_reconcile =
+        reconcile_pending_source_aliases(&state.own_library, &state.accounts, &state.user_data)
+            .await
+            .expect("repeat reconcile");
     assert_eq!(repeat_reconcile.songs_bound, 0, "seed {seed}");
     assert_eq!(repeat_reconcile.aliases_written, 0, "seed {seed}");
 
@@ -1735,13 +1728,9 @@ async fn run_topology_multi_library_partial_mount(seed: usize, rng: &mut SplitMi
     .expect("run partial plex migration");
 
     let runner = start_own_library_and_wait(&state, mounted_tracks.len() as u64).await;
-    let alias_out = reconcile_pending_source_aliases(
-        &state.own_library,
-        &state.accounts,
-        &state.user_data,
-    )
-    .await
-    .expect("reconcile partial navidrome aliases");
+    let alias_out = reconcile_pending_source_aliases(&state.own_library, &state.accounts, &state.user_data)
+        .await
+        .expect("reconcile partial navidrome aliases");
     assert_eq!(alias_out.songs_bound, mounted_tracks.len(), "seed {seed}");
     assert_eq!(alias_out.albums_bound, mounted_tracks.len(), "seed {seed}");
     assert_eq!(alias_out.artists_bound, mounted_tracks.len(), "seed {seed}");
@@ -1999,13 +1988,9 @@ async fn run_topology_cloud_fuse_readonly_and_mount_drop(seed: usize, rng: &mut 
         .state()
         .update(|s| s.mounted = Mounted::Unproven);
 
-    let blocked_nd = reconcile_pending_source_aliases(
-        &state.own_library,
-        &state.accounts,
-        &state.user_data,
-    )
-    .await
-    .expect("reconcile during mount drop");
+    let blocked_nd = reconcile_pending_source_aliases(&state.own_library, &state.accounts, &state.user_data)
+        .await
+        .expect("reconcile during mount drop");
     assert_eq!(blocked_nd.songs_bound, 0, "seed {seed}");
     assert_eq!(blocked_nd.albums_bound, 0, "seed {seed}");
     assert_eq!(blocked_nd.artists_bound, 0, "seed {seed}");
@@ -2034,13 +2019,9 @@ async fn run_topology_cloud_fuse_readonly_and_mount_drop(seed: usize, rng: &mut 
 
     state.own_library.state().update(|s| s.mounted = Mounted::Proven);
 
-    let bound_nd = reconcile_pending_source_aliases(
-        &state.own_library,
-        &state.accounts,
-        &state.user_data,
-    )
-    .await
-    .expect("reconcile after mount recovery");
+    let bound_nd = reconcile_pending_source_aliases(&state.own_library, &state.accounts, &state.user_data)
+        .await
+        .expect("reconcile after mount recovery");
     assert_eq!(bound_nd.songs_bound, 4, "seed {seed}");
     assert_eq!(bound_nd.albums_bound, 3, "seed {seed}");
     assert_eq!(bound_nd.artists_bound, 3, "seed {seed}");
@@ -2199,13 +2180,9 @@ async fn run_topology_trapped_in_container_unmounted(seed: usize, rng: &mut Spli
     assert!(!post_pf.do_not_delete_source_warning, "seed {seed}");
 
     let runner = start_own_library_and_wait(&state, tracks.len() as u64).await;
-    let outcome = reconcile_pending_source_aliases(
-        &state.own_library,
-        &state.accounts,
-        &state.user_data,
-    )
-    .await
-    .expect("reconcile after files mounted");
+    let outcome = reconcile_pending_source_aliases(&state.own_library, &state.accounts, &state.user_data)
+        .await
+        .expect("reconcile after files mounted");
     assert_eq!(outcome.songs_bound, tracks.len(), "seed {seed}");
     assert_eq!(outcome.albums_bound, tracks.len(), "seed {seed}");
     assert_eq!(outcome.artists_bound, tracks.len(), "seed {seed}");
@@ -3231,13 +3208,9 @@ async fn dst_navidrome_live_bug_regression_pre_scan_orphan_zero() {
     let runner = start_own_library_and_wait(&state, 3).await;
     music_snap.assert_unchanged(&music_dir, "lxc111 scan");
 
-    let outcome = reconcile_pending_source_aliases(
-        &state.own_library,
-        &state.accounts,
-        &state.user_data,
-    )
-    .await
-    .expect("reconcile pending aliases");
+    let outcome = reconcile_pending_source_aliases(&state.own_library, &state.accounts, &state.user_data)
+        .await
+        .expect("reconcile pending aliases");
     assert_eq!(outcome.songs_bound, 3);
     assert_eq!(outcome.albums_bound, 2);
     assert_eq!(outcome.artists_bound, 2);
@@ -3340,13 +3313,9 @@ async fn dst_navidrome_live_bug_regression_pre_scan_orphan_zero() {
     assert_eq!(report2.users_created, 0);
     assert_eq!(report2.playlists_imported, 0);
     assert_eq!(report2.shares_imported, 0);
-    let reconcile2 = reconcile_pending_source_aliases(
-        &state.own_library,
-        &state.accounts,
-        &state.user_data,
-    )
-    .await
-    .expect("idempotent reconcile 2");
+    let reconcile2 = reconcile_pending_source_aliases(&state.own_library, &state.accounts, &state.user_data)
+        .await
+        .expect("idempotent reconcile 2");
     assert_eq!(reconcile2.songs_bound, 0);
     assert_eq!(reconcile2.albums_bound, 0);
     assert_eq!(reconcile2.artists_bound, 0);
@@ -3544,13 +3513,10 @@ async fn dst_mount_drop_and_recovery_preserves_every_migrated_record() {
         .update(|s| s.mounted = Mounted::Unproven);
 
     for _ in 0..5 {
-        let alias_blocked = reconcile_pending_source_aliases(
-            &state.own_library,
-            &state.accounts,
-            &state.user_data,
-        )
-        .await
-        .expect("blocked alias reconcile");
+        let alias_blocked =
+            reconcile_pending_source_aliases(&state.own_library, &state.accounts, &state.user_data)
+                .await
+                .expect("blocked alias reconcile");
         assert_eq!(alias_blocked.songs_bound, 0);
         assert_eq!(alias_blocked.albums_bound, 0);
         assert_eq!(alias_blocked.artists_bound, 0);
@@ -3589,13 +3555,10 @@ async fn dst_mount_drop_and_recovery_preserves_every_migrated_record() {
 
     state.own_library.state().update(|s| s.mounted = Mounted::Proven);
 
-    let alias_recovered = reconcile_pending_source_aliases(
-        &state.own_library,
-        &state.accounts,
-        &state.user_data,
-    )
-    .await
-    .expect("recovered alias reconcile");
+    let alias_recovered =
+        reconcile_pending_source_aliases(&state.own_library, &state.accounts, &state.user_data)
+            .await
+            .expect("recovered alias reconcile");
     assert_eq!(alias_recovered.songs_bound, 3);
     assert_eq!(alias_recovered.albums_bound, 3);
     assert_eq!(alias_recovered.artists_bound, 3);
@@ -3762,7 +3725,12 @@ async fn dst_auto_reconciler_wakes_on_own_server_state_scan_and_mount_recovery()
         })
         .collect();
     let plex_db = plex_dir.join("com.plexapp.plugins.library.db");
-    build_plex_db(&plex_db, &["/data/plex-music"], "Auto Wake Plex Mix", &plex_entries);
+    build_plex_db(
+        &plex_db,
+        &["/data/plex-music"],
+        "Auto Wake Plex Mix",
+        &plex_entries,
+    );
 
     let state = build_test_state(&config_dir, &music_dir);
     assert!(state.own_library.live_store().is_none());
@@ -3833,7 +3801,12 @@ async fn dst_auto_reconciler_wakes_on_own_server_state_scan_and_mount_recovery()
         6
     );
     assert_eq!(
-        state.user_data.list_unbound_external_tracks().await.unwrap().len(),
+        state
+            .user_data
+            .list_unbound_external_tracks()
+            .await
+            .unwrap()
+            .len(),
         2
     );
 
@@ -3973,7 +3946,12 @@ async fn dst_auto_reconciler_wakes_on_own_server_state_scan_and_mount_recovery()
         1
     );
     assert_eq!(
-        state.user_data.list_unbound_external_tracks().await.unwrap().len(),
+        state
+            .user_data
+            .list_unbound_external_tracks()
+            .await
+            .unwrap()
+            .len(),
         1
     );
 
@@ -4067,9 +4045,10 @@ async fn dst_private_family_library_never_steals_shared_user_alias() {
     let runner = tokio::spawn(state.own_library.clone().run(stop.clone()));
     tokio::time::timeout(
         Duration::from_secs(20),
-        state.own_library.state().wait_for(|s| {
-            s.store == StoreState::Open && s.last_pass.is_some() && s.pass.is_none()
-        }),
+        state
+            .own_library
+            .state()
+            .wait_for(|s| s.store == StoreState::Open && s.last_pass.is_some() && s.pass.is_none()),
     )
     .await
     .expect("own library initializes empty library 1");
@@ -4285,13 +4264,9 @@ async fn dst_private_family_library_never_steals_shared_user_alias() {
         .await
         .unwrap();
 
-    let blocked = reconcile_pending_source_aliases(
-        &state.own_library,
-        &state.accounts,
-        &state.user_data,
-    )
-    .await
-    .expect("reconcile while library 1 unscanned");
+    let blocked = reconcile_pending_source_aliases(&state.own_library, &state.accounts, &state.user_data)
+        .await
+        .expect("reconcile while library 1 unscanned");
     assert_eq!(blocked.songs_bound, 0);
     assert_eq!(blocked.albums_bound, 0);
     assert_eq!(blocked.artists_bound, 0);
@@ -4351,55 +4326,42 @@ async fn dst_private_family_library_never_steals_shared_user_alias() {
     );
 
     write_track_to_disk(&music_dir, &track);
-    let prev_pass = state
-        .own_library
-        .state()
-        .get()
-        .last_pass
-        .as_ref()
-        .map(|p| p.pass);
-    state
-        .own_library
-        .scan(true)
-        .expect("trigger library 1 scan");
+    let prev_pass = state.own_library.state().get().last_pass.as_ref().map(|p| p.pass);
+    state.own_library.scan(true).expect("trigger library 1 scan");
     tokio::time::timeout(
         Duration::from_secs(20),
-        state.own_library.state().wait_for(|s| {
-            s.pass.is_none() && s.last_pass.as_ref().map(|p| p.pass) != prev_pass
-        }),
+        state
+            .own_library
+            .state()
+            .wait_for(|s| s.pass.is_none() && s.last_pass.as_ref().map(|p| p.pass) != prev_pass),
     )
     .await
     .expect("library 1 scan finishes");
 
-    let (lib1_song_sk, lib1_song_id, lib1_album_ak, lib1_album_id): (i64, String, i64, String) =
-        lib_store
-            .read(|conn| {
-                let (sk, sid): (i64, String) = conn.query_row(
-                    "SELECT sk, id FROM song WHERE lib = 1 AND rel_path IS NOT NULL LIMIT 1",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?;
-                let (ak, aid): (i64, String) = conn.query_row(
-                    "SELECT ak, id FROM album WHERE lib = 1 AND missing_since IS NULL LIMIT 1",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?;
-                Ok((sk, sid, ak, aid))
-            })
-            .await
-            .expect("read library 1 canonical rows");
+    let (lib1_song_sk, lib1_song_id, lib1_album_ak, lib1_album_id): (i64, String, i64, String) = lib_store
+        .read(|conn| {
+            let (sk, sid): (i64, String) = conn.query_row(
+                "SELECT sk, id FROM song WHERE lib = 1 AND rel_path IS NOT NULL LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let (ak, aid): (i64, String) = conn.query_row(
+                "SELECT ak, id FROM album WHERE lib = 1 AND missing_since IS NULL LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok((sk, sid, ak, aid))
+        })
+        .await
+        .expect("read library 1 canonical rows");
     assert_ne!(lib1_song_sk, priv_song_sk);
     assert_ne!(lib1_song_id, "octo-priv-song-1");
     assert_ne!(lib1_album_ak, priv_album_ak);
     assert_ne!(lib1_album_id, "octo-priv-album-1");
 
-    let bound = reconcile_pending_source_aliases(
-        &state.own_library,
-        &state.accounts,
-        &state.user_data,
-    )
-    .await
-    .expect("reconcile after library 1 scan");
+    let bound = reconcile_pending_source_aliases(&state.own_library, &state.accounts, &state.user_data)
+        .await
+        .expect("reconcile after library 1 scan");
     assert_eq!(bound.songs_bound, 2);
     assert_eq!(bound.albums_bound, 1);
     assert_eq!(bound.artists_bound, 1);

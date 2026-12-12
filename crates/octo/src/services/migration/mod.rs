@@ -880,12 +880,7 @@ mod tests {
         assert_eq!(report.pending_aliases_queued, 3);
         assert_eq!(report.aliases_recorded, 0);
         assert_eq!(
-            state
-                .user_data
-                .list_unbound_source_aliases()
-                .await
-                .unwrap()
-                .len(),
+            state.user_data.list_unbound_source_aliases().await.unwrap().len(),
             3
         );
 
@@ -916,13 +911,9 @@ mod tests {
         assert_ne!(octo_album_id, "nd-al-1");
         assert_ne!(octo_artist_id, "nd-ar-1");
 
-        let outcome = reconcile_pending_source_aliases(
-            &state.own_library,
-            &state.accounts,
-            &state.user_data,
-        )
-        .await
-        .expect("reconcile aliases");
+        let outcome = reconcile_pending_source_aliases(&state.own_library, &state.accounts, &state.user_data)
+            .await
+            .expect("reconcile aliases");
         assert_eq!(outcome.songs_bound, 1);
         assert_eq!(outcome.albums_bound, 1);
         assert_eq!(outcome.artists_bound, 1);
@@ -956,7 +947,10 @@ mod tests {
             .annotations_map("brandon", ItemType::Artist)
             .await
             .unwrap();
-        assert_eq!(artist_anns.get(&octo_artist_id).expect("artist ann").play_count, 20);
+        assert_eq!(
+            artist_anns.get(&octo_artist_id).expect("artist ann").play_count,
+            20
+        );
 
         let pl = state
             .user_data
@@ -979,12 +973,7 @@ mod tests {
         assert_eq!(pq.current_id.as_deref(), Some(octo_song_id.as_str()));
         assert_eq!(pq.song_ids, vec![octo_song_id.clone()]);
 
-        let share = state
-            .user_data
-            .get_share("sh-1")
-            .await
-            .unwrap()
-            .expect("share");
+        let share = state.user_data.get_share("sh-1").await.unwrap().expect("share");
         assert_eq!(share.entry_ids, vec![octo_song_id.clone()]);
 
         let (sa_count, aa_count, ra_count): (i64, i64, i64) = lib_store
@@ -995,11 +984,9 @@ mod tests {
                         [],
                         |r| r.get(0),
                     )?,
-                    conn.query_row(
-                        "SELECT COUNT(*) FROM album_alias WHERE id = 'nd-al-1'",
-                        [],
-                        |r| r.get(0),
-                    )?,
+                    conn.query_row("SELECT COUNT(*) FROM album_alias WHERE id = 'nd-al-1'", [], |r| {
+                        r.get(0)
+                    })?,
                     conn.query_row(
                         "SELECT COUNT(*) FROM artist_alias WHERE id = 'nd-ar-1'",
                         [],
@@ -1019,13 +1006,9 @@ mod tests {
                 .is_empty()
         );
 
-        let repeat = reconcile_pending_source_aliases(
-            &state.own_library,
-            &state.accounts,
-            &state.user_data,
-        )
-        .await
-        .expect("repeat reconcile");
+        let repeat = reconcile_pending_source_aliases(&state.own_library, &state.accounts, &state.user_data)
+            .await
+            .expect("repeat reconcile");
         assert_eq!(repeat.songs_bound, 0);
         assert_eq!(repeat.aliases_written, 0);
 
@@ -1174,13 +1157,9 @@ mod tests {
             .await
             .unwrap();
 
-        let outcome = reconcile_pending_source_aliases(
-            &state.own_library,
-            &state.accounts,
-            &state.user_data,
-        )
-        .await
-        .expect("reconcile");
+        let outcome = reconcile_pending_source_aliases(&state.own_library, &state.accounts, &state.user_data)
+            .await
+            .expect("reconcile");
         assert_eq!(outcome.songs_bound, 2);
         assert_eq!(outcome.aliases_written, 2);
         assert_eq!(outcome.rekey.annotations_rekeyed, 2);
@@ -1242,9 +1221,7 @@ mod tests {
         use std::time::Duration;
 
         use crate::services::own_library::state::Mounted;
-        use crate::services::user_data::{
-            ExternalTrackRecord, ItemType, PendingSourceAliasRecord,
-        };
+        use crate::services::user_data::{ExternalTrackRecord, ItemType, PendingSourceAliasRecord};
 
         let dir = tempfile::tempdir().expect("tempdir");
         let config_dir = dir.path().join("config");
@@ -1354,32 +1331,21 @@ mod tests {
             .state()
             .update(|s| s.mounted = Mounted::Unproven);
 
-        let blocked_aliases = reconcile_pending_source_aliases(
-            &state.own_library,
-            &state.accounts,
-            &state.user_data,
-        )
-        .await
-        .expect("blocked alias reconcile");
+        let blocked_aliases =
+            reconcile_pending_source_aliases(&state.own_library, &state.accounts, &state.user_data)
+                .await
+                .expect("blocked alias reconcile");
         assert_eq!(blocked_aliases.songs_bound, 0);
         assert_eq!(blocked_aliases.aliases_written, 0);
 
-        let blocked_ext = reconcile_unbound_tracks_with(
-            &state.own_library,
-            &state.accounts,
-            &state.user_data,
-        )
-        .await
-        .expect("blocked ext reconcile");
+        let blocked_ext =
+            reconcile_unbound_tracks_with(&state.own_library, &state.accounts, &state.user_data)
+                .await
+                .expect("blocked ext reconcile");
         assert_eq!(blocked_ext, 0);
 
         assert_eq!(
-            state
-                .user_data
-                .list_unbound_source_aliases()
-                .await
-                .unwrap()
-                .len(),
+            state.user_data.list_unbound_source_aliases().await.unwrap().len(),
             1
         );
         assert_eq!(
@@ -1392,28 +1358,18 @@ mod tests {
             1
         );
 
-        state
-            .own_library
-            .state()
-            .update(|s| s.mounted = Mounted::Proven);
+        state.own_library.state().update(|s| s.mounted = Mounted::Proven);
 
-        let bound_aliases = reconcile_pending_source_aliases(
-            &state.own_library,
-            &state.accounts,
-            &state.user_data,
-        )
-        .await
-        .expect("proven alias reconcile");
+        let bound_aliases =
+            reconcile_pending_source_aliases(&state.own_library, &state.accounts, &state.user_data)
+                .await
+                .expect("proven alias reconcile");
         assert_eq!(bound_aliases.songs_bound, 1);
         assert_eq!(bound_aliases.aliases_written, 1);
 
-        let bound_ext = reconcile_unbound_tracks_with(
-            &state.own_library,
-            &state.accounts,
-            &state.user_data,
-        )
-        .await
-        .expect("proven ext reconcile");
+        let bound_ext = reconcile_unbound_tracks_with(&state.own_library, &state.accounts, &state.user_data)
+            .await
+            .expect("proven ext reconcile");
         assert_eq!(bound_ext, 1);
 
         assert!(
@@ -1440,8 +1396,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn universal_plex_migration_before_scan_preserves_paths_and_play_count_and_binds_after_scan()
-    {
+    async fn universal_plex_migration_before_scan_preserves_paths_and_play_count_and_binds_after_scan() {
         use std::collections::HashMap;
         use std::time::Duration;
 
@@ -1568,10 +1523,7 @@ mod tests {
             unbound[0].source_roots_json.as_deref(),
             Some("[\"/data/plex-music\"]")
         );
-        assert_eq!(
-            unbound[0].path_prefix_from.as_deref(),
-            Some("/data/plex-music")
-        );
+        assert_eq!(unbound[0].path_prefix_from.as_deref(), Some("/data/plex-music"));
         assert_eq!(unbound[0].path_prefix_to.as_deref(), Some(""));
 
         let stop = CancellationToken::new();
@@ -1594,13 +1546,9 @@ mod tests {
             .await
             .expect("octo song id");
 
-        let upgraded = reconcile_unbound_tracks_with(
-            &state.own_library,
-            &state.accounts,
-            &state.user_data,
-        )
-        .await
-        .expect("reconcile plex tracks");
+        let upgraded = reconcile_unbound_tracks_with(&state.own_library, &state.accounts, &state.user_data)
+            .await
+            .expect("reconcile plex tracks");
         assert_eq!(upgraded, 1);
 
         let playlists = state

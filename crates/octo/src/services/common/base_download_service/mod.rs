@@ -127,8 +127,8 @@ use crate::services::common::recent_placements::PlacedScope;
 use crate::services::common::shown_names;
 use crate::services::common::{
     AcquisitionHeld, AcquisitionPlace, AcquisitionState, AcquisitionTracker, AlbumGates, DownloadArrivals,
-    DownloadConcurrency, DownloadPicks, GateLedger, LosslessMember, MusicFolder, QueueTakenBack, SharedWanted,
-    SoundDeny, acquisition_key,
+    DownloadConcurrency, DownloadPicks, GateLedger, LosslessMember, MusicFolder, QueueTakenBack,
+    SharedWanted, SoundDeny, acquisition_key,
 };
 use crate::services::cover_art::DownloadCoverResolver;
 use crate::services::family::FamilyPlacement;

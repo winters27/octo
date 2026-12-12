@@ -2183,10 +2183,7 @@ async fn stations_stays_last_with_song_fix() {
         );
     let with_fix_xml = super::extensions::with_song_fix_extension(base_xml, "xml");
     let xml_exts = xml_extensions(&with_fix_xml.text());
-    let xml_names: Vec<&str> = xml_exts
-        .iter()
-        .filter_map(|e| e.attribute("name"))
-        .collect();
+    let xml_names: Vec<&str> = xml_exts.iter().filter_map(|e| e.attribute("name")).collect();
     assert!(xml_names.contains(&SONG_FIX_EXTENSION));
     assert_eq!(xml_names.last().copied(), Some(STATIONS_EXTENSION));
 
@@ -2234,8 +2231,7 @@ async fn managed_family_member_gets_personal_edits_and_cannot_touch_shared_songs
     })
     .await;
     t.admin.store(false, std::sync::atomic::Ordering::SeqCst);
-    let members =
-        crate::services::family::members_place::resolve(&t.state.settings, &t.state.music_folder);
+    let members = crate::services::family::members_place::resolve(&t.state.settings, &t.state.music_folder);
     std::fs::create_dir_all(&members).expect("the members folder Family keeps");
     t.state.family_store.upsert_member(Member {
         username: "member1".into(),

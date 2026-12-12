@@ -121,7 +121,11 @@ async fn live_heart_check_enforces_ttl_cap_and_user_purge_and_person_asks_prunes
         check.hold_at(&user, "deezer", &format!("al-{i}"), false, at);
     }
     let count_after_cap: usize = (0..16)
-        .map(|u| check.held_of_at(&format!("u{u}"), t0 + Duration::from_secs(1)).len())
+        .map(|u| {
+            check
+                .held_of_at(&format!("u{u}"), t0 + Duration::from_secs(1))
+                .len()
+        })
         .sum();
     assert_eq!(count_after_cap, MAX_HELD_HEARTS);
 
@@ -193,7 +197,13 @@ async fn pruning_and_eviction_clear_person_asks_for_emptied_users() {
         "victim must be evicted once MAX_HELD_HEARTS is exceeded"
     );
 
-    check.hold_at("  MixedCase  ", "deezer", "al-mixed", false, t1 + Duration::from_secs(2));
+    check.hold_at(
+        "  MixedCase  ",
+        "deezer",
+        "al-mixed",
+        false,
+        t1 + Duration::from_secs(2),
+    );
     assert_eq!(state.wanted_wake.person_asks.len(), 17);
     check.release("mixedcase", "deezer", "al-mixed");
     assert_eq!(

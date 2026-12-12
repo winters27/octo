@@ -192,31 +192,28 @@ pub fn probe_music_files_preflight(input: &PreflightInput<'_>) -> MusicFilesPref
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(parse_path_segments);
-    let explicit_to_rel: Option<Vec<String>> = match input
-        .path_prefix_to
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        None => Some(Vec::new()),
-        Some(raw_to) => {
-            let parsed = parse_path_segments(raw_to);
-            if parsed.has_parent_traversal {
-                None
-            } else {
-                let remaining = if !root_parsed.norm_segments.is_empty()
-                    && parsed.norm_segments.starts_with(&root_parsed.norm_segments)
-                {
-                    parsed.raw_segments[root_parsed.norm_segments.len()..].to_vec()
+    let explicit_to_rel: Option<Vec<String>> =
+        match input.path_prefix_to.map(str::trim).filter(|s| !s.is_empty()) {
+            None => Some(Vec::new()),
+            Some(raw_to) => {
+                let parsed = parse_path_segments(raw_to);
+                if parsed.has_parent_traversal {
+                    None
                 } else {
-                    parsed.raw_segments
-                };
-                remaining
-                    .iter()
-                    .all(|s| is_safe_rel_segment(s))
-                    .then_some(remaining)
+                    let remaining = if !root_parsed.norm_segments.is_empty()
+                        && parsed.norm_segments.starts_with(&root_parsed.norm_segments)
+                    {
+                        parsed.raw_segments[root_parsed.norm_segments.len()..].to_vec()
+                    } else {
+                        parsed.raw_segments
+                    };
+                    remaining
+                        .iter()
+                        .all(|s| is_safe_rel_segment(s))
+                        .then_some(remaining)
+                }
             }
-        }
-    };
+        };
 
     let lib_roots_by_id: HashMap<i64, ParsedPath> = input
         .libraries
@@ -278,8 +275,7 @@ pub fn probe_music_files_preflight(input: &PreflightInput<'_>) -> MusicFilesPref
         .libraries
         .iter()
         .map(|lib| {
-            let (lib_sampled, lib_found, lib_remapped) =
-                lib_stats.get(&lib.id).copied().unwrap_or((0, 0, 0));
+            let (lib_sampled, lib_found, lib_remapped) = lib_stats.get(&lib.id).copied().unwrap_or((0, 0, 0));
             let lib_status = if lib_sampled == 0 {
                 MusicFilesStatus::NotApplicable
             } else {
@@ -309,9 +305,7 @@ pub fn probe_music_files_preflight(input: &PreflightInput<'_>) -> MusicFilesPref
     let do_not_delete_source_warning = is_server
         && matches!(
             status,
-            MusicFilesStatus::NotVisible
-                | MusicFilesStatus::FolderMissing
-                | MusicFilesStatus::Partial
+            MusicFilesStatus::NotVisible | MusicFilesStatus::FolderMissing | MusicFilesStatus::Partial
         );
 
     let (summary, guidance) = build_messages(
@@ -371,10 +365,7 @@ fn classify_status(sampled: usize, found: usize, found_via_remap: usize) -> Musi
     }
 }
 
-fn select_majority_prefix(
-    votes: &HashMap<String, (usize, String)>,
-    total_remapped: usize,
-) -> Option<String> {
+fn select_majority_prefix(votes: &HashMap<String, (usize, String)>, total_remapped: usize) -> Option<String> {
     if total_remapped == 0 || votes.is_empty() {
         return None;
     }
@@ -592,8 +583,8 @@ fn resolve_parent_dir(
             continue;
         }
         let norm_seg = normalize_segment(seg);
-        let matched = load_dir_listing(&cur, dir_cache)
-            .and_then(|listing| listing.subdirs.get(&norm_seg).cloned())?;
+        let matched =
+            load_dir_listing(&cur, dir_cache).and_then(|listing| listing.subdirs.get(&norm_seg).cloned())?;
         cur = cur.join(matched);
     }
     cur.is_dir().then_some(cur)
@@ -853,8 +844,7 @@ fn build_messages(
                 "Opened {found_count} of {sample} at the paths {source_name} recorded, under '{folder_display}'. This is a spot check that the folder is mounted and the paths line up; Octo reads every song when it indexes."
             );
             let mut guidance = vec![
-                "Octo reads your existing music files in place with zero copying or moving."
-                    .to_string(),
+                "Octo reads your existing music files in place with zero copying or moving.".to_string(),
             ];
             if is_server {
                 guidance.push(format!(
@@ -958,7 +948,10 @@ mod tests {
 
     #[test]
     fn the_sample_says_how_much_of_the_library_it_covers() {
-        assert_eq!(sample_words(25, 2827), "25 songs sampled across all 2,827 in the library");
+        assert_eq!(
+            sample_words(25, 2827),
+            "25 songs sampled across all 2,827 in the library"
+        );
         assert_eq!(sample_words(12, 12), "the library's 12 songs");
         assert_eq!(sample_words(1, 1), "the library's 1 song");
         assert_eq!(sample_words(1, 3), "1 song sampled across all 3 in the library");
@@ -1064,10 +1057,7 @@ mod tests {
         assert_eq!(out.status, MusicFilesStatus::RemapSuggested);
         assert_eq!(out.found_count, 2);
         assert_eq!(out.found_via_remap_count, 2);
-        assert_eq!(
-            out.suggested_prefix_from.as_deref(),
-            Some("/data/media/music")
-        );
+        assert_eq!(out.suggested_prefix_from.as_deref(), Some("/data/media/music"));
         assert_eq!(out.suggested_prefix_to.as_deref(), Some(""));
         assert!(!out.do_not_delete_source_warning);
 
@@ -1246,7 +1236,12 @@ mod tests {
         assert!(!missing.octo_folder_exists);
         assert!(missing.do_not_delete_source_warning);
         assert!(missing.guidance.iter().any(|g| g.contains("docker cp")));
-        assert!(missing.guidance.iter().any(|g| g.contains("Library:DownloadPath")));
+        assert!(
+            missing
+                .guidance
+                .iter()
+                .any(|g| g.contains("Library:DownloadPath"))
+        );
         assert!(missing.guidance.iter().any(|g| g.contains("Zero-Wait Stream")));
 
         let empty = probe_music_files_preflight(&PreflightInput {
@@ -1270,9 +1265,7 @@ mod tests {
         write_audio_file(&music_dir, "Artist/Album/01.flac");
         let before = snapshot_tree(&music_dir);
 
-        let original_perms = std::fs::metadata(&music_dir)
-            .expect("meta")
-            .permissions();
+        let original_perms = std::fs::metadata(&music_dir).expect("meta").permissions();
         let mut perms = original_perms.clone();
         perms.set_readonly(true);
         std::fs::set_permissions(&music_dir, perms).expect("set readonly");

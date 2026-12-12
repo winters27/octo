@@ -102,7 +102,10 @@ type ReadSong = Arc<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
 type FlightKey = (PathBuf, u32, String);
 
 struct InFlightFile {
-    #[allow(clippy::disallowed_types, reason = "a cover read's picture, never a root's result")]
+    #[allow(
+        clippy::disallowed_types,
+        reason = "a cover read's picture, never a root's result"
+    )]
     rx: watch::Receiver<Option<Picture>>,
     keys: HashSet<String>,
 }

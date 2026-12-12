@@ -2219,10 +2219,7 @@ mod tests {
             None
         );
         assert_eq!(
-            validate_radio_sources(&obj(
-                r#"{"OpenMusicGraphWeight":3.0,"OpenMusicGraphUrl":null}"#
-            ))
-            .unwrap(),
+            validate_radio_sources(&obj(r#"{"OpenMusicGraphWeight":3.0,"OpenMusicGraphUrl":null}"#)).unwrap(),
             None
         );
         assert_eq!(

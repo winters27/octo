@@ -1043,7 +1043,10 @@ mod tests {
             ..stereo_profile.clone()
         };
         let mod_drop = detect_vocal_drop(&stereo_profile, &mod_drop_candidate);
-        assert!(mod_drop.rejected, "expected mod_ratio branch rejection: {mod_drop:?}");
+        assert!(
+            mod_drop.rejected,
+            "expected mod_ratio branch rejection: {mod_drop:?}"
+        );
         assert!(mod_drop.mod_ratio < VOCAL_MOD_DROP_RATIO, "{mod_drop:?}");
 
         let keep = detect_vocal_drop(&stereo_profile, &stereo_profile);

@@ -148,9 +148,10 @@ fn first_line(body: &str) -> String {
 fn from_admin(error: AdminError) -> SourceError {
     match error {
         AdminError::NoServer | AdminError::NoIdentity => SourceError::NoIdentity,
-        AdminError::Status { status, body } if status >= 500 => {
-            SourceError::Down(format!("Navidrome answered with an error ({status}): {}", first_line(&body)))
-        }
+        AdminError::Status { status, body } if status >= 500 => SourceError::Down(format!(
+            "Navidrome answered with an error ({status}): {}",
+            first_line(&body)
+        )),
         AdminError::Status { status, body } => SourceError::Refused {
             status,
             line: first_line(&body),

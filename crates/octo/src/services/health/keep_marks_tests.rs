@@ -2109,10 +2109,7 @@ async fn rollback_keeps_target_intact_when_quarantine_restore_fails() {
     std::fs::create_dir_all(target.parent().expect("parent")).expect("dir");
     std::fs::write(&target, b"moved-in-audio").expect("write target");
 
-    let checker = Arc::new(ScriptedChecker::new(
-        f.root.clone(),
-        f._dir.path().join("pool"),
-    ));
+    let checker = Arc::new(ScriptedChecker::new(f.root.clone(), f._dir.path().join("pool")));
     f.state.placement_gate.set_checker(checker);
 
     let gate = Arc::clone(&f.state.placement_gate);
@@ -2231,8 +2228,7 @@ async fn rollback_never_overwrites_restored_target_on_post_move_error_and_skips_
             if self.fail_stat_lost_disk.load(Ordering::SeqCst) {
                 return Err(OpError::from_errno(OsErrno::Stale));
             }
-            if self.restored_seen.load(Ordering::SeqCst)
-                && !self.fault_injected.swap(true, Ordering::SeqCst)
+            if self.restored_seen.load(Ordering::SeqCst) && !self.fault_injected.swap(true, Ordering::SeqCst)
             {
                 return Err(OpError::from_errno(OsErrno::Acces));
             }
@@ -2281,10 +2277,7 @@ async fn rollback_never_overwrites_restored_target_on_post_move_error_and_skips_
         fault_injected: AtomicBool::new(false),
         fail_stat_lost_disk: AtomicBool::new(false),
     });
-    let checker = Arc::new(ScriptedChecker::new(
-        f.root.clone(),
-        f._dir.path().join("pool"),
-    ));
+    let checker = Arc::new(ScriptedChecker::new(f.root.clone(), f._dir.path().join("pool")));
     let locks = Locks::new();
     let token = CancellationToken::new();
     let spawner = RootSpawner::new(locks.clone(), token.clone());

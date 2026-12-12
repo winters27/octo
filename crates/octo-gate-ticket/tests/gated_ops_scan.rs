@@ -346,11 +346,7 @@ const ALLOWED_SCOPED_FUNCTIONS: &[(&str, &str, Reach)] = &[
         "check_writable_standalone_pool",
         Reach::NotMusicRoot,
     ),
-    (
-        "services/family/pool.rs",
-        "make_dirs",
-        Reach::NotMusicRoot,
-    ),
+    ("services/family/pool.rs", "make_dirs", Reach::NotMusicRoot),
     (
         "services/own_library/service.rs",
         "open_music_root_dir",
@@ -584,9 +580,7 @@ fn is_open_options_root(expr: &Expr, imports: &FsImports) -> bool {
                     {
                         return true;
                     }
-                    if segs.len() == 2
-                        && imports.names.get(&segs[0]).map(String::as_str) == Some("fs_file")
-                    {
+                    if segs.len() == 2 && imports.names.get(&segs[0]).map(String::as_str) == Some("fs_file") {
                         return true;
                     }
                 }

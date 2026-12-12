@@ -40,10 +40,10 @@ use tracing::{debug, info, warn};
 use super::bad_copy_registry::{BadCopyRegistry, BadCopyScope};
 use super::duplicate_fixer::DuplicateFixer;
 use super::library_action_journal::{
-    DeniedSource, JournalStamp, KEEP_MARKS_MARK, LibraryActionEntry, LibraryActionJournal, LibraryActionState,
-    PICK_SUFFIX, QueuedActionDownload, StoredActionState, action_name, denied_to_peer, ledger_time_to_utc,
-    ledger_to_entry, open_key_of, path_source_to_resolution, root_to_target, target_to_root,
-    utc_to_ledger_time,
+    DeniedSource, JournalStamp, KEEP_MARKS_MARK, LibraryActionEntry, LibraryActionJournal,
+    LibraryActionState, PICK_SUFFIX, QueuedActionDownload, StoredActionState, action_name, denied_to_peer,
+    ledger_time_to_utc, ledger_to_entry, open_key_of, path_source_to_resolution, root_to_target,
+    target_to_root, utc_to_ledger_time,
 };
 use super::library_action_playlist_worker::adopted_run_policy;
 use super::library_action_policy::LibraryActionPolicy;
@@ -1324,10 +1324,7 @@ impl LibraryActionExecutor {
     }
 
     fn fix_specs_store(&self) -> Arc<FixSpecStore> {
-        self.fix_specs
-            .get()
-            .cloned()
-            .unwrap_or_else(active_fix_specs)
+        self.fix_specs.get().cloned().unwrap_or_else(active_fix_specs)
     }
 
     fn candidate_deps(&self) -> Arc<CandidateCheckDeps> {
@@ -3290,13 +3287,10 @@ impl LibraryActionExecutor {
                             .find(|member| is_inside(&full, member))
                     })
                     .unwrap_or_else(|| self.resolver.music_root());
-                let resolved_targets = if self
-                    .pool
-                    .get()
-                    .is_some_and(|pool| {
-                        let members = pool.members_root();
-                        !members.is_empty() && is_inside(&get_full_path(&resolved.absolute_path), &members)
-                    }) {
+                let resolved_targets = if self.pool.get().is_some_and(|pool| {
+                    let members = pool.members_root();
+                    !members.is_empty() && is_inside(&get_full_path(&resolved.absolute_path), &members)
+                }) {
                     TargetSet::both()
                 } else {
                     targets
@@ -3713,7 +3707,10 @@ impl LibraryActionExecutor {
             } else {
                 refused.detail.unwrap_or_default()
             };
-            return Ok((LibraryActionOutcome::said(LibraryActionState::Failed, detail), None));
+            return Ok((
+                LibraryActionOutcome::said(LibraryActionState::Failed, detail),
+                None,
+            ));
         }
         let moved = self
             .run_gated_parked(unlocked, targets, driver, |locks, passes| {
@@ -4133,10 +4130,7 @@ impl LibraryActionExecutor {
         for _ in 0..4 {
             match next.take() {
                 Some(own) if own.is_songs_own() => {
-                    answers
-                        .choices
-                        .clear_song_async(id, pin_artist, pin_title)
-                        .await;
+                    answers.choices.clear_song_async(id, pin_artist, pin_title).await;
                     return LibraryActionOutcome::said(
                         LibraryActionState::Applied,
                         "Now showing the lyrics the song has.",
@@ -4185,10 +4179,7 @@ impl LibraryActionExecutor {
                 _ => break,
             }
         }
-        answers
-            .choices
-            .hide_async(id, pin_artist, pin_title, who)
-            .await;
+        answers.choices.hide_async(id, pin_artist, pin_title, who).await;
         LibraryActionOutcome::said(LibraryActionState::Applied, Self::NO_OTHER_LYRICS_TEXT)
     }
 
@@ -4549,7 +4540,10 @@ impl LibraryActionExecutor {
             }
             Ok(Some(found)) => found,
         };
-        if let Err(outcome) = self.detach_paths_for_edit_rooted(&cover_paths, scope, "cover").await {
+        if let Err(outcome) = self
+            .detach_paths_for_edit_rooted(&cover_paths, scope, "cover")
+            .await
+        {
             return outcome;
         }
         match answers

@@ -490,11 +490,7 @@ impl UpdateFixture {
                 inner: Arc::new(inner),
             }
         });
-        UpdateFixture {
-            dir,
-            github,
-            state,
-        }
+        UpdateFixture { dir, github, state }
     }
 
     fn update_dir(&self) -> std::path::PathBuf {

@@ -392,7 +392,10 @@ const MOVERS: [(&str, &str); 37] = [
         "services/lidarr/lidarr_heart_acquisition_service.rs",
         "move_into_dir_gated",
     ),
-    ("services/lidarr/lidarr_hold_folder.rs", "move_new_into_hold_gated"),
+    (
+        "services/lidarr/lidarr_hold_folder.rs",
+        "move_new_into_hold_gated",
+    ),
     ("services/prefetch/heard_samples.rs", "persist"),
     ("services/prefetch/keep_ready.rs", "set"),
     ("services/prefetch/preview_copies.rs", "heard_copy"),

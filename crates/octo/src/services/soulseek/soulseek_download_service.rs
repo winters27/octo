@@ -6036,9 +6036,7 @@ mod card13_candidate_tests {
     use futures::FutureExt;
     use octo_core::fingerprint::heart_gate::ExpectedSeconds;
     use octo_core::settings::{AppSettings, SettingsStore, SubsonicSettings};
-    use octo_media::audio::{
-        AudioFingerprinter, IntegrityVerdict, VocalProfile, VocalVerdict, WindowSource,
-    };
+    use octo_media::audio::{AudioFingerprinter, IntegrityVerdict, VocalProfile, VocalVerdict, WindowSource};
     use serde_json::{Value, json};
     use sha2::Digest;
     use wiremock::matchers::any;
@@ -6065,10 +6063,8 @@ mod card13_candidate_tests {
         bytes.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
         let (sample_rate, channels_minus_one, bits_minus_one): (u64, u64, u64) = (44100, 1, 15);
         let total_samples = 44100u64 * seconds;
-        let packed = (sample_rate << 44)
-            | (channels_minus_one << 41)
-            | (bits_minus_one << 36)
-            | total_samples;
+        let packed =
+            (sample_rate << 44) | (channels_minus_one << 41) | (bits_minus_one << 36) | total_samples;
         bytes.extend_from_slice(&packed.to_be_bytes());
         bytes.extend_from_slice(&[seed; 16]);
 
@@ -6190,8 +6186,7 @@ mod card13_candidate_tests {
             let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
             let method = request.method.as_str();
             let json_ok = |val: Value, status: u16| {
-                ResponseTemplate::new(status)
-                    .set_body_raw(val.to_string().into_bytes(), "application/json")
+                ResponseTemplate::new(status).set_body_raw(val.to_string().into_bytes(), "application/json")
             };
             if path == "/api/v0/session" {
                 return json_ok(json!({"token": "jwt", "expires": 4102444800i64}), 200);
@@ -6297,14 +6292,11 @@ mod card13_candidate_tests {
             }
             if path.starts_with("/api/v0/transfers/downloads/") && method == "GET" {
                 let user = segments.get(5).copied().unwrap_or_default();
-                let transfers = self
-                    .state
-                    .lock()
-                    .transfers
-                    .get(user)
-                    .cloned()
-                    .unwrap_or_default();
-                return json_ok(json!({"username": user, "directories": [{"files": transfers}]}), 200);
+                let transfers = self.state.lock().transfers.get(user).cloned().unwrap_or_default();
+                return json_ok(
+                    json!({"username": user, "directories": [{"files": transfers}]}),
+                    200,
+                );
             }
             if path.starts_with("/api/v0/transfers/downloads/") && method == "DELETE" {
                 return ResponseTemplate::new(204);
@@ -6688,7 +6680,10 @@ mod card13_candidate_tests {
             .await
             .expect("explicit peer accepted");
 
-        assert_eq!(sha256_file(Path::new(&landed)).await.expect("hash"), explicit_hash);
+        assert_eq!(
+            sha256_file(Path::new(&landed)).await.expect("hash"),
+            explicit_hash
+        );
         assert_eq!(download.song.source_peer.as_deref(), Some("peer-explicit"));
         assert!(
             rig.bad_copies
@@ -7000,8 +6995,15 @@ mod card13_candidate_tests {
             ),
         );
 
-        let (routing, mut download) =
-            make_download("ext-s8", "Artist", "Song", "Album", 180, true, Some(orig_str.clone()));
+        let (routing, mut download) = make_download(
+            "ext-s8",
+            "Artist",
+            "Song",
+            "Album",
+            180,
+            true,
+            Some(orig_str.clone()),
+        );
         let ct = CancellationToken::new();
         let landed = rig
             .backend
@@ -7038,16 +7040,7 @@ mod card13_candidate_tests {
         assert_eq!(vocal_calls.load(Ordering::SeqCst), calls_before);
 
         let any_quality_outcome = evaluate_better_quality_vocal_guard(
-            true,
-            &orig_path,
-            "Song",
-            "Album",
-            180.0,
-            &drop_file,
-            180.0,
-            None,
-            None,
-            &deps,
+            true, &orig_path, "Song", "Album", 180.0, &drop_file, 180.0, None, None, &deps,
         )
         .await;
         assert_eq!(any_quality_outcome, CandidateCheckOutcome::Accept);
@@ -7201,8 +7194,15 @@ mod card13_candidate_tests {
                 Some(Arc::clone(&rig.bad_copies)),
             ),
         );
-        let (routing_wrong, mut dl_wrong) =
-            make_download("ext-wrong-song", "Artist", "Song", "Album", 180, false, Some(orig_str.clone()));
+        let (routing_wrong, mut dl_wrong) = make_download(
+            "ext-wrong-song",
+            "Artist",
+            "Song",
+            "Album",
+            180,
+            false,
+            Some(orig_str.clone()),
+        );
         let landed_wrong = rig
             .backend
             .download_via_soulseek(
@@ -7214,7 +7214,10 @@ mod card13_candidate_tests {
             )
             .await
             .expect("wrong song bypasses better quality vocal guard");
-        assert_eq!(sha256_file(Path::new(&landed_wrong)).await.expect("hash"), cand_hash);
+        assert_eq!(
+            sha256_file(Path::new(&landed_wrong)).await.expect("hash"),
+            cand_hash
+        );
         assert_eq!(vocal_calls.load(Ordering::SeqCst), 0);
 
         let _pin_pick = rig.fix_specs.pin(
@@ -7232,8 +7235,15 @@ mod card13_candidate_tests {
                 Some(Arc::clone(&rig.bad_copies)),
             ),
         );
-        let (routing_pick, mut dl_pick) =
-            make_download("ext-manual-pick", "Artist", "Song", "Album", 180, true, Some(orig_str));
+        let (routing_pick, mut dl_pick) = make_download(
+            "ext-manual-pick",
+            "Artist",
+            "Song",
+            "Album",
+            180,
+            true,
+            Some(orig_str),
+        );
         let landed_pick = rig
             .backend
             .download_via_soulseek(
@@ -7245,7 +7255,10 @@ mod card13_candidate_tests {
             )
             .await
             .expect("manual pickFoundSong bypasses better quality vocal guard");
-        assert_eq!(sha256_file(Path::new(&landed_pick)).await.expect("hash"), cand_hash);
+        assert_eq!(
+            sha256_file(Path::new(&landed_pick)).await.expect("hash"),
+            cand_hash
+        );
         assert_eq!(vocal_calls.load(Ordering::SeqCst), 0);
     }
 }

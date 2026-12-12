@@ -1968,13 +1968,30 @@ async fn octo_status_reports_live_scan_counts_and_phase_fields() {
         factory.state.own_library.state().note_read_finished(1, 1);
     }
     let live = factory.get_with_token("/api/admin/status", &token).await.json();
-    assert_eq!(live["library"]["scanRead"], 300, "reads count as they finish, not per batch");
+    assert_eq!(
+        live["library"]["scanRead"], 300,
+        "reads count as they finish, not per batch"
+    );
     assert_eq!(live["musicBackend"]["scanRead"], 300);
-    assert_eq!(live["library"]["songs"], 120, "songs stay what the library has committed");
+    assert_eq!(
+        live["library"]["songs"], 120,
+        "songs stay what the library has committed"
+    );
 
-    let light = factory.get_with_token("/api/admin/library-scan", &token).await.json();
+    let light = factory
+        .get_with_token("/api/admin/library-scan", &token)
+        .await
+        .json();
     assert_eq!(light["startupMode"], "octo");
-    for field in ["songs", "scanning", "scanPhase", "scanKind", "scanListed", "scanRead", "scanTotal"] {
+    for field in [
+        "songs",
+        "scanning",
+        "scanPhase",
+        "scanKind",
+        "scanListed",
+        "scanRead",
+        "scanTotal",
+    ] {
         assert_eq!(light["library"][field], live["library"][field], "{field}");
     }
     assert!(light.get("services").is_none(), "it probes no service: {light}");
@@ -2044,8 +2061,15 @@ async fn double_slash_admin_paths_stay_behind_guard_and_sign_in_gate() {
     );
     let (doubled_status, status) = (doubled_status.json(), status.json());
     let keys = |answer: &Value| answer.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>());
-    assert_eq!(keys(&doubled_status), keys(&status), "the signed-out answer, nothing more");
-    assert_eq!(doubled_status["signedIn"], false, "signed out, the status says so");
+    assert_eq!(
+        keys(&doubled_status),
+        keys(&status),
+        "the signed-out answer, nothing more"
+    );
+    assert_eq!(
+        doubled_status["signedIn"], false,
+        "signed out, the status says so"
+    );
 
     let cookie = cookie_of(&factory.sign_in("admin", "pw").await);
     let signed_in_double_slash = get_cookie(&factory.app, "/api//admin/settings", &cookie).await;

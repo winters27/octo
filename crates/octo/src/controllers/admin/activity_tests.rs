@@ -1181,8 +1181,7 @@ fn library_scan_activity_reports_octo_phases_and_idle() {
         }),
         ..LibraryState::default()
     };
-    let reconciling =
-        library_scan_activity(true, Some(&reconciling_state), None).expect("reconciling item");
+    let reconciling = library_scan_activity(true, Some(&reconciling_state), None).expect("reconciling item");
     assert_eq!(reconciling.id, "octo-scan");
     assert_eq!(reconciling.detail.as_deref(), Some("Finishing library scan"));
     assert_eq!(reconciling.done, Some(2827));

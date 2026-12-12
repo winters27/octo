@@ -1365,28 +1365,25 @@ impl SoulseekDownloadService {
                         refused: gates_r(),
                     };
                 }
-                KeylessStep::Park { waiting, unmoved } => match move_to_hold_with_pass(
-                    base,
-                    &download.song,
-                    path,
-                    download.passes.as_ref(),
-                ) {
-                    Ok(Some(moved)) => {
-                        info!(
-                            "The file of {track_key} waits aside for {}: {moved}",
-                            file_line(waiting)
-                        );
-                        return FileJudged::Hold(AcquisitionHeld {
-                            waiting_for: waiting,
-                            line: file_line(waiting).to_string(),
-                            files: vec![moved],
-                            lidarr: Vec::new(),
-                            users: Vec::new(),
-                        });
+                KeylessStep::Park { waiting, unmoved } => {
+                    match move_to_hold_with_pass(base, &download.song, path, download.passes.as_ref()) {
+                        Ok(Some(moved)) => {
+                            info!(
+                                "The file of {track_key} waits aside for {}: {moved}",
+                                file_line(waiting)
+                            );
+                            return FileJudged::Hold(AcquisitionHeld {
+                                waiting_for: waiting,
+                                line: file_line(waiting).to_string(),
+                                files: vec![moved],
+                                lidarr: Vec::new(),
+                                users: Vec::new(),
+                            });
+                        }
+                        Ok(None) => unmoved,
+                        Err(err) => return FileJudged::GateError(err.into_anyhow()),
                     }
-                    Ok(None) => unmoved,
-                    Err(err) => return FileJudged::GateError(err.into_anyhow()),
-                },
+                }
                 KeylessStep::Drop => {
                     info!("The play of {track_key} cannot be settled now; its file is thrown away: {path}");
                     let _ = remove_file_with_pass(download.passes.as_ref(), path);

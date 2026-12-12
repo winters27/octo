@@ -800,11 +800,7 @@ async fn admin_redirects_to_the_dashboard_page() {
             assert_eq!(r.header("location"), Some("/admin/"), "{method} {uri}");
             assert_eq!(r.header("content-length"), Some("0"), "{method} {uri}");
             assert!(r.body.is_empty(), "{method} {uri}");
-            assert_eq!(
-                r.header("x-frame-options"),
-                Some("SAMEORIGIN"),
-                "{method} {uri}"
-            );
+            assert_eq!(r.header("x-frame-options"), Some("SAMEORIGIN"), "{method} {uri}");
         }
     }
     let r = send(Method::POST, "/dashboard", &[]).await;

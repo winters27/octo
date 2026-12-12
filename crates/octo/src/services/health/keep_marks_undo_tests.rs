@@ -2838,7 +2838,9 @@ async fn start_pass_waits_for_reconciled_and_music_root_outer_loop() {
     let keep = f.keep();
     keep.stop_at(StopAt::AfterStamp);
     assert_eq!(
-        keep.app_move_sound("B", "A", "alice", &IndexMap::new()).await.state,
+        keep.app_move_sound("B", "A", "alice", &IndexMap::new())
+            .await
+            .state,
         "stopped"
     );
 
