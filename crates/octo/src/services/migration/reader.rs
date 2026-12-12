@@ -10,8 +10,11 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use super::aes_gcm::{DEFAULT_NAVIDROME_KEY, decrypt_navidrome_password};
+use super::aes_gcm::{
+    DEFAULT_NAVIDROME_KEY, NAVIDROME_KEY_SUM_PROPERTY, decrypt_navidrome_password, navidrome_key_sum,
+};
 use super::model::SourceKind;
+use super::passwords::{UserPasswordOutcome, not_carried, plan_passwords_without_accounts};
 use super::preflight::{
     MusicFilesPreflight, PreflightInput, PreflightLibraryRoot, PreflightSampleTrack,
     probe_music_files_preflight,
@@ -81,7 +84,11 @@ pub struct MigrationPreview {
     pub counts: MigrationCounts,
     pub custom_password_key_required: bool,
     pub password_key_verified: bool,
+    /// The people whose password can't be carried and who have no Octo password to keep: the
+    /// move won't switch to Octo mode until a password is set for each of them.
     pub users_needing_password_reset: Vec<String>,
+    /// What the move does with each person's password, by name.
+    pub password_outcomes: Vec<UserPasswordOutcome>,
     pub needs_last_fm_keys: bool,
     pub last_fm_users: Vec<String>,
     pub listen_brainz_users: Vec<String>,
@@ -113,6 +120,19 @@ pub struct NavidromeSnapshot {
     /// True when a non-empty `-wal` sidecar existed beside `navidrome.db` and was replayed from a
     /// private temporary copy so uncommitted Navidrome writes were not lost.
     pub had_uncommitted_wal: bool,
+    /// Navidrome's `PasswordsEncryptedKey` property: present only when its passwords are
+    /// encrypted with a custom `PasswordEncryptionKey` (see [`super::aes_gcm::navidrome_key_sum`]).
+    pub password_key_sum: Option<String>,
+}
+
+impl NavidromeSnapshot {
+    /// The key entered for this database: Some(true) when it matches Navidrome's recorded custom
+    /// key, Some(false) when Navidrome recorded a different one, None when nothing tells.
+    pub fn entered_key_matches(&self, password_key: Option<&str>) -> Option<bool> {
+        let recorded = self.password_key_sum.as_deref()?;
+        let entered = password_key.map(str::trim).filter(|s| !s.is_empty())?;
+        Some(navidrome_key_sum(entered).eq_ignore_ascii_case(recorded))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -392,6 +412,20 @@ fn read_schema_version(conn: &Connection) -> Result<i64, MigrationError> {
     Ok(ver)
 }
 
+fn read_password_key_sum(conn: &Connection) -> Option<String> {
+    if !table_exists(conn, "property") {
+        return None;
+    }
+    conn.query_row(
+        "SELECT value FROM property WHERE id = ?1",
+        [NAVIDROME_KEY_SUM_PROPERTY],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+    .map(|sum| sum.trim().to_string())
+    .filter(|sum| !sum.is_empty())
+}
+
 /// Reads the full Navidrome database read-only into memory.
 pub fn read_navidrome_snapshot(
     path: &Path,
@@ -407,10 +441,8 @@ pub fn read_navidrome_snapshot(
         )));
     }
 
-    let key_str = password_key
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_NAVIDROME_KEY);
+    let entered_key = password_key.map(str::trim).filter(|s| !s.is_empty());
+    let password_key_sum = read_password_key_sum(conn);
 
     // 1. Libraries
     let mut libraries = Vec::new();
@@ -475,7 +507,9 @@ pub fn read_navidrome_snapshot(
             if username.trim().is_empty() {
                 continue;
             }
-            let decrypted_password = decrypt_navidrome_password(&raw_password, key_str);
+            let decrypted_password = entered_key
+                .and_then(|key| decrypt_navidrome_password(&raw_password, key))
+                .or_else(|| decrypt_navidrome_password(&raw_password, DEFAULT_NAVIDROME_KEY));
             user_id_to_name.insert(id.clone(), username.clone());
             users.push(NdMigUser {
                 id,
@@ -491,8 +525,11 @@ pub fn read_navidrome_snapshot(
 
     // 3. User-library grants
     let mut user_libraries = Vec::new();
-    if table_exists(conn, "library_user")
-        && let Ok(mut stmt) = conn.prepare("SELECT user_id, library_id FROM library_user")
+    let grants_table = ["user_library", "library_user"]
+        .into_iter()
+        .find(|name| table_exists(conn, name));
+    if let Some(grants_table) = grants_table
+        && let Ok(mut stmt) = conn.prepare(&format!("SELECT user_id, library_id FROM {grants_table}"))
         && let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
     {
         for row in rows.flatten() {
@@ -962,6 +999,7 @@ pub fn read_navidrome_snapshot(
         last_fm_sessions,
         listen_brainz_tokens,
         had_uncommitted_wal,
+        password_key_sum,
     })
 }
 
@@ -1382,6 +1420,16 @@ fn inspect_navidrome_db_inner(
     octo_music_folder: Option<&Path>,
     run_preflight: bool,
 ) -> Result<MigrationPreview, MigrationError> {
+    inspect_navidrome_snapshot(opts, octo_music_folder, run_preflight).map(|(preview, _)| preview)
+}
+
+/// The precheck together with the snapshot it read, so password outcomes can be refined
+/// against Octo's accounts (see [`super::passwords::inspect_navidrome_move`]).
+pub(crate) fn inspect_navidrome_snapshot(
+    opts: &MigrationOptions,
+    octo_music_folder: Option<&Path>,
+    run_preflight: bool,
+) -> Result<(MigrationPreview, NavidromeSnapshot), MigrationError> {
     let db_path = opts.db_path.trim();
     if db_path.is_empty() {
         return Err(MigrationError::InvalidInput(
@@ -1390,17 +1438,20 @@ fn inspect_navidrome_db_inner(
     }
     let snap = read_navidrome_snapshot(Path::new(db_path), opts.password_key.as_deref())?;
 
-    let users_needing_password_reset: Vec<String> = snap
+    let planned = plan_passwords_without_accounts(&snap, opts.password_key.as_deref());
+    let users_needing_password_reset = not_carried(&planned);
+    let password_outcomes = planned.into_iter().map(|p| p.outcome).collect();
+    let locked_passwords = snap
         .users
         .iter()
-        .filter(|u| u.decrypted_password.is_none())
-        .map(|u| u.username.clone())
-        .collect();
-    let custom_password_key_required = !users_needing_password_reset.is_empty()
-        && snap.users.iter().any(|u| u.raw_password.starts_with("enc:"));
+        .filter(|u| u.decrypted_password.is_none() && !u.raw_password.trim().is_empty())
+        .count();
+    let custom_password_key_required = locked_passwords > 0;
 
-    // Optional admin password verification check
-    let mut password_key_verified = !custom_password_key_required;
+    let mut password_key_verified = !custom_password_key_required
+        && snap
+            .entered_key_matches(opts.password_key.as_deref())
+            .unwrap_or(true);
     let mut warnings = Vec::new();
     if snap.had_uncommitted_wal {
         warnings.push(
@@ -1437,8 +1488,7 @@ fn inspect_navidrome_db_inner(
 
     if custom_password_key_required {
         warnings.push(format!(
-            "{} account password(s) could not be decrypted with the current key. Provide Navidrome's PasswordEncryptionKey (ND_PASSWORDENCRYPTIONKEY) or reset those passwords in Octo Users after import.",
-            users_needing_password_reset.len()
+            "{locked_passwords} Navidrome password(s) don't unlock with the key Octo has. Enter Navidrome's PasswordEncryptionKey (ND_PASSWORDENCRYPTIONKEY), or set a password for each of those people before switching to Octo."
         ));
     }
 
@@ -1554,7 +1604,7 @@ fn inspect_navidrome_db_inner(
         None
     };
 
-    Ok(MigrationPreview {
+    let preview = MigrationPreview {
         db_path: db_path.to_string(),
         schema_version: snap.schema_version,
         supported: true,
@@ -1579,13 +1629,15 @@ fn inspect_navidrome_db_inner(
         custom_password_key_required,
         password_key_verified,
         users_needing_password_reset,
+        password_outcomes,
         needs_last_fm_keys,
         last_fm_users,
         listen_brainz_users,
         warnings,
         rollback_notes,
         music_files,
-    })
+    };
+    Ok((preview, snap))
 }
 
 #[cfg(test)]

@@ -20,6 +20,122 @@
     return `${fmtNum(n)} ${Number(n || 0) === 1 ? one : many}`;
   }
 
+  const MIN_NEW_PASSWORD = 8;
+
+  function joinNames(names) {
+    const list = (names || []).map(String);
+    if (list.length <= 1) return list.join('');
+    return `${list.slice(0, -1).join(', ')} and ${list[list.length - 1]}`;
+  }
+
+  function groupPasswordOutcomes(outcomes) {
+    const list = Array.isArray(outcomes) ? outcomes.filter((o) => o && o.username) : [];
+    return {
+      all: list,
+      carried: list.filter((o) => o.status === 'carried'),
+      notCarried: list.filter((o) => o.status === 'notCarried'),
+      keepsOcto: list.filter((o) => o.status === 'keepsOctoPassword'),
+      replaces: list.filter((o) => o.status === 'carried' && o.replacesOctoPassword),
+      short: list.filter((o) => o.status === 'carried' && o.underOctoMinimum),
+    };
+  }
+
+  function passwordRowsFor(outcomes) {
+    const groups = groupPasswordOutcomes(outcomes);
+    const rows = [];
+    groups.all.forEach((o, i) => {
+      if (o.status === 'notCarried') {
+        rows.push({ username: o.username, kind: 'needed', reason: o.reason || '', inputId: `mig-pw-set-${i}`, keepId: '' });
+      } else if (o.status === 'keepsOctoPassword') {
+        rows.push({ username: o.username, kind: 'keeps', reason: o.reason || '', inputId: `mig-pw-set-${i}`, keepId: '' });
+      } else if (o.status === 'carried' && o.replacesOctoPassword) {
+        rows.push({ username: o.username, kind: 'replaces', reason: '', inputId: '', keepId: `mig-pw-keep-${i}` });
+      }
+    });
+    return rows;
+  }
+
+  function passwordLead(groups) {
+    const others = groups.carried.length > 0;
+    if (groups.notCarried.length === 0) {
+      if (groups.carried.length === groups.all.length) {
+        return 'Everyone keeps their Navidrome password: they sign in to Octo with the same name and password they use now.';
+      }
+      if (!others) {
+        return 'Octo can\'t carry these Navidrome passwords, so each person keeps the password their Octo account already has.';
+      }
+      return 'Everyone else keeps their Navidrome password: they sign in to Octo with the same name and password they use now.';
+    }
+    const names = joinNames(groups.notCarried.map((o) => o.username));
+    const tail = others
+      ? ' Everyone else keeps their Navidrome password and signs in to Octo with the same name and password they use now.'
+      : ' Or enter Navidrome\'s password key above and check again.';
+    const setOne = groups.notCarried.length === 1 ? 'Set one for them' : 'Set one for each of them';
+    return `Octo can't carry the Navidrome password for ${names}. ${setOne} here before switching, so nobody is locked out.${tail}`;
+  }
+
+  function renderPasswordFieldMarkup(row, label, placeholder) {
+    return `<div class="mig-field">
+          <label class="mig-label" for="${esc(row.inputId)}">${esc(label)}</label>
+          <div class="mig-secret-wrap">
+            <input class="set-input" id="${esc(row.inputId)}" type="password" autocomplete="new-password" spellcheck="false" data-username="${esc(row.username)}" placeholder="${esc(placeholder)}" />
+            <button type="button" class="mig-secret-toggle" data-target="${esc(row.inputId)}" aria-pressed="false">Show</button>
+          </div>
+        </div>`;
+  }
+
+  function renderPasswordRowMarkup(row) {
+    const name = esc(row.username);
+    if (row.kind === 'needed') {
+      return `<li class="mig-pw-row is-needed">
+        <div class="mig-pw-who"><span class="mig-pw-name">${name}</span><span class="mig-badge warn">Needs a password</span></div>
+        <p class="mig-pw-why">${esc(row.reason)}</p>
+        ${renderPasswordFieldMarkup(row, `Set a password for ${row.username}`, `At least ${MIN_NEW_PASSWORD} characters`)}
+      </li>`;
+    }
+    if (row.kind === 'keeps') {
+      return `<li class="mig-pw-row">
+        <div class="mig-pw-who"><span class="mig-pw-name">${name}</span><span class="mig-badge">Keeps their Octo password</span></div>
+        <p class="mig-pw-why">${esc(row.reason)}</p>
+        ${renderPasswordFieldMarkup(row, `New password for ${row.username} (optional)`, 'Leave empty to keep their Octo password')}
+      </li>`;
+    }
+    return `<li class="mig-pw-row">
+        <div class="mig-pw-who"><span class="mig-pw-name">${name}</span><span class="mig-badge">Octo password changes</span></div>
+        <p class="mig-pw-why">${name} already has an Octo password. The move changes it to their Navidrome password, so they sign in with the one they use in Navidrome now.</p>
+        <label class="mig-pw-keep" for="${esc(row.keepId)}">
+          <input type="checkbox" id="${esc(row.keepId)}" data-username="${name}" />
+          <span>Keep their Octo password instead</span>
+        </label>
+      </li>`;
+  }
+
+  function renderPasswordOutcomesMarkup(outcomes) {
+    const groups = groupPasswordOutcomes(outcomes);
+    if (groups.all.length === 0) return '';
+    const rows = passwordRowsFor(outcomes);
+    const shortNote = groups.short.length
+      ? `<p class="mig-pw-note">Kept exactly as chosen in Navidrome, even though it is shorter than the ${MIN_NEW_PASSWORD} characters Octo asks for new passwords: ${esc(joinNames(groups.short.map((o) => o.username)))}.</p>`
+      : '';
+    const list = rows.length ? `<ul class="mig-pw-list">${rows.map(renderPasswordRowMarkup).join('')}</ul>` : '';
+    return `<div class="mig-pw-head">
+        <div class="mig-pw-title">Passwords</div>
+        <p class="mig-pw-lead">${esc(passwordLead(groups))}</p>
+      </div>
+      ${shortNote}
+      ${list}`;
+  }
+
+  function findPasswordGaps(outcomes, passwords, switching) {
+    const typed = passwords || {};
+    const groups = groupPasswordOutcomes(outcomes);
+    const missing = switching
+      ? groups.notCarried.filter((o) => !typed[o.username]).map((o) => o.username)
+      : [];
+    const tooShort = Object.keys(typed).filter((name) => [...String(typed[name])].length < MIN_NEW_PASSWORD);
+    return { missing, tooShort };
+  }
+
   function buildPayload(fields) {
     const payload = {
       dbPath: String(fields.dbPath || '').trim(),
@@ -732,7 +848,59 @@
       lastDbPath: '',
       pathPrefixFrom: '',
       pathPrefixTo: '',
+      passwordRows: [],
     };
+
+    function passwordsSlot() {
+      const existing = doc.getElementById('mig-review-passwords');
+      if (existing || !panelReview || typeof doc.createElement !== 'function') return existing;
+      const slot = doc.createElement('div');
+      slot.id = 'mig-review-passwords';
+      slot.className = 'mig-passwords';
+      slot.hidden = true;
+      const anchor = panelReview.querySelector?.('.mig-switch-row');
+      if (anchor?.parentNode) anchor.parentNode.insertBefore(slot, anchor);
+      else panelReview.appendChild?.(slot);
+      return slot;
+    }
+
+    function readPasswordDrafts() {
+      const drafts = {};
+      for (const row of state.passwordRows) {
+        const input = row.inputId ? doc.getElementById(row.inputId) : null;
+        const keep = row.keepId ? doc.getElementById(row.keepId) : null;
+        drafts[row.username] = { value: input ? String(input.value || '') : '', keep: Boolean(keep?.checked) };
+      }
+      return drafts;
+    }
+
+    function renderPasswords(outcomes) {
+      const slot = passwordsSlot();
+      const drafts = readPasswordDrafts();
+      state.passwordRows = passwordRowsFor(outcomes);
+      if (!slot) return;
+      const html = renderPasswordOutcomesMarkup(outcomes);
+      slot.innerHTML = html;
+      slot.hidden = !html;
+      for (const row of state.passwordRows) {
+        const draft = drafts[row.username];
+        if (!draft) continue;
+        const input = row.inputId ? doc.getElementById(row.inputId) : null;
+        if (input && draft.value) input.value = draft.value;
+        const keep = row.keepId ? doc.getElementById(row.keepId) : null;
+        if (keep && draft.keep) keep.checked = true;
+      }
+    }
+
+    function collectPasswordChoices() {
+      const passwords = {};
+      const keepOctoPasswords = [];
+      for (const [username, draft] of Object.entries(readPasswordDrafts())) {
+        if (draft.value) passwords[username] = draft.value;
+        if (draft.keep) keepOctoPasswords.push(username);
+      }
+      return { passwords, keepOctoPasswords };
+    }
 
     function isMigrationPaneActive() {
       const pane = rootEl.closest?.('section[data-pane="migration"]')
@@ -974,6 +1142,7 @@
         }
       }
       if (reviewLfmWrap) reviewLfmWrap.hidden = !needLfm;
+      renderPasswords(preview.passwordOutcomes);
 
       const rollback = Array.isArray(preview.rollbackNotes) ? preview.rollbackNotes : [];
       if (rollbackListEl) {
@@ -1039,8 +1208,14 @@
       const notes = [];
       if (Array.isArray(report.usersNeedingPasswordReset) && report.usersNeedingPasswordReset.length > 0) {
         notes.push(
-          `Set a new password on the Users page for: ${report.usersNeedingPasswordReset.join(', ')}.`
+          `Octo has no password ${joinNames(report.usersNeedingPasswordReset)} would know yet, because their Navidrome password couldn't be carried. Set one for each on the Users page before switching to Octo.`
         );
+      }
+      const setHere = (Array.isArray(report.passwordOutcomes) ? report.passwordOutcomes : [])
+        .filter((o) => o?.status === 'setHere')
+        .map((o) => o.username);
+      if (setHere.length > 0) {
+        notes.push(`Tell ${joinNames(setHere)} the new password you set, since it differs from the one they used in Navidrome.`);
       }
       if (Array.isArray(report.lastFmUsersToRelink) && report.lastFmUsersToRelink.length > 0) {
         notes.push(
@@ -1346,6 +1521,20 @@
         setError('Database path is missing.');
         return null;
       }
+      const choices = collectPasswordChoices();
+      const gaps = findPasswordGaps(state.preview?.passwordOutcomes, choices.passwords, payload.switchToOctoMode);
+      if (gaps.tooShort.length) {
+        setError(`A new password needs at least ${MIN_NEW_PASSWORD} characters. Check the one for ${joinNames(gaps.tooShort)}.`);
+        return null;
+      }
+      if (gaps.missing.length) {
+        setError(
+          `Set a password for ${joinNames(gaps.missing)} before switching. Octo can't carry their Navidrome password, and switching without one would lock them out. To import now and set passwords later, turn off the switch below.`
+        );
+        return null;
+      }
+      if (Object.keys(choices.passwords).length) payload.passwords = choices.passwords;
+      if (choices.keepOctoPasswords.length) payload.keepOctoPasswords = choices.keepOctoPasswords;
       cancelHandoff();
       setError('');
       setBusy(true, 'Taking safety snapshot and importing...');
@@ -1460,6 +1649,16 @@
     });
 
     rootEl.addEventListener('click', (ev) => {
+      const pwToggle = ev.target?.closest?.('.mig-pw-list .mig-secret-toggle[data-target]');
+      if (pwToggle) {
+        const target = doc.getElementById(pwToggle.getAttribute('data-target'));
+        if (!target) return;
+        const showing = target.type === 'text';
+        target.type = showing ? 'password' : 'text';
+        pwToggle.textContent = showing ? 'Show' : 'Hide';
+        pwToggle.setAttribute('aria-pressed', String(!showing));
+        return;
+      }
       const copyBtn = ev.target?.closest?.('[data-mig-copy]');
       if (copyBtn) {
         const cmd = copyBtn.getAttribute('data-mig-copy');
@@ -2952,6 +3151,9 @@
     DEFAULT_SOURCES,
     buildPayload,
     classifyMigrationWarnings,
+    findPasswordGaps,
+    groupPasswordOutcomes,
+    renderPasswordOutcomesMarkup,
     readScanProgress,
     renderMusicFilesPreflightMarkup,
     renderPauseServerHelpMarkup,

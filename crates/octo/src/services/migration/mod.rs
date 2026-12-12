@@ -9,6 +9,7 @@ pub mod importer;
 pub mod matcher;
 pub mod model;
 pub mod normalizer;
+pub mod passwords;
 pub mod preflight;
 pub mod reader;
 pub mod sources;
@@ -17,12 +18,13 @@ pub mod universal;
 pub use binder::{
     SourceAliasReconcileOutcome, drive_migration_reconciler_loop, reconcile_pending_source_aliases,
 };
-pub use importer::{MigrationReport, run_navidrome_migration};
+pub use importer::{MigrationReport, run_navidrome_migration, run_navidrome_migration_with};
 pub use model::{
     ConnectionProbeRequest, ConnectionProbeResponse, DetectedSourcePath, SourceDescriptor, SourceKind,
     SourcesCatalogResponse, UniversalInspectRequest, UniversalInspectResponse, UniversalRunReport,
     UniversalRunRequest,
 };
+pub use passwords::{PasswordChoices, PasswordStatus, UserPasswordOutcome, inspect_navidrome_move};
 pub use preflight::{
     LibraryRootPreflight, MusicFilesPreflight, MusicFilesStatus, PreflightInput, PreflightLibraryRoot,
     PreflightSampleTrack, probe_music_files_preflight,

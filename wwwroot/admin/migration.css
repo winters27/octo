@@ -449,6 +449,112 @@
   line-height: 1.45;
 }
 
+.mig-passwords {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-m);
+  padding: var(--s-l) var(--s-xl);
+  border-radius: var(--r-control);
+  background: var(--inset);
+  box-shadow: inset 0 0 0 1px var(--hairline);
+}
+
+.mig-pw-head {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.mig-pw-title {
+  font-size: var(--t-meta);
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.mig-pw-lead,
+.mig-pw-note {
+  margin: 0;
+  font-size: var(--t-label);
+  color: var(--ink-1);
+  line-height: 1.45;
+}
+
+.mig-pw-note {
+  color: var(--text-muted);
+}
+
+.mig-pw-list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.mig-pw-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-s);
+  padding: var(--s-l) 0;
+  border-top: 1px solid var(--hairline);
+}
+
+.mig-pw-row:last-child {
+  padding-bottom: 0;
+}
+
+.mig-pw-who {
+  display: flex;
+  align-items: center;
+  gap: var(--s-m);
+  flex-wrap: wrap;
+}
+
+.mig-pw-name {
+  font-size: var(--t-meta);
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.mig-pw-why {
+  margin: 0;
+  font-size: var(--t-label);
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.mig-pw-row .mig-field {
+  max-width: 420px;
+  margin-top: var(--s-xs);
+}
+
+.mig-pw-row .set-input {
+  min-height: 44px;
+}
+
+.mig-pw-row .mig-secret-toggle {
+  min-height: 44px;
+  min-width: 44px;
+}
+
+.mig-pw-keep {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-m);
+  min-height: 44px;
+  align-self: flex-start;
+  font-size: var(--t-meta);
+  color: var(--ink-1);
+  cursor: pointer;
+}
+
+.mig-pw-keep input {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--accent-fill);
+}
+
 /* ── Completion banner ─────────────────────────────────────────── */
 
 .mig-done-banner {

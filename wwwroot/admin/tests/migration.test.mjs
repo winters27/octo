@@ -2438,3 +2438,140 @@ test('a switched import says one step is left, offers no player, and hands Resta
   assert.doesNotMatch(doc.elements.get('mig-done-cta-row').innerHTML, /mig-restart-now-btn/);
   assert.equal(doc.elements.get('mig-done-handoff').hidden, true);
 });
+
+const PASSWORD_OUTCOMES = [
+  { username: 'golden', status: 'carried', underOctoMinimum: false, octoAccountExists: false, replacesOctoPassword: false },
+  {
+    username: 'alex',
+    status: 'notCarried',
+    reason: 'Navidrome locks its passwords with its own key (PasswordEncryptionKey, or ND_PASSWORDENCRYPTIONKEY), and none was entered.',
+    underOctoMinimum: false,
+    octoAccountExists: false,
+    replacesOctoPassword: false,
+  },
+  { username: 'sam', status: 'carried', underOctoMinimum: false, octoAccountExists: true, replacesOctoPassword: true },
+  { username: 'shorty', status: 'carried', underOctoMinimum: true, octoAccountExists: false, replacesOctoPassword: false },
+];
+
+test('password outcomes name each person who needs a password and say everyone else keeps theirs', () => {
+  const M = loadMigration();
+  const html = M.renderPasswordOutcomesMarkup(PASSWORD_OUTCOMES);
+  assert.match(html, /Octo can&#39;t carry the Navidrome password for alex\. Set one for them here before switching, so nobody is locked out\./);
+  assert.match(html, /Everyone else keeps their Navidrome password and signs in to Octo with the same name and password they use now\./);
+  assert.match(html, /<label class="mig-label" for="mig-pw-set-1">Set a password for alex<\/label>/);
+  assert.match(html, /id="mig-pw-set-1" type="password" autocomplete="new-password"/);
+  assert.match(html, /PasswordEncryptionKey, or ND_PASSWORDENCRYPTIONKEY/);
+  assert.match(html, /sam already has an Octo password\. The move changes it to their Navidrome password/);
+  assert.match(html, /id="mig-pw-keep-2"/);
+  assert.match(html, /Keep their Octo password instead/);
+  assert.match(html, /shorter than the 8 characters Octo asks for new passwords: shorty\./);
+  assert.doesNotMatch(html, /mig-pw-set-0|mig-pw-set-3/, 'people whose password carries get no field');
+  assert.doesNotMatch(html, /—|Subsonic|favourite/);
+
+  const allCarried = M.renderPasswordOutcomesMarkup([PASSWORD_OUTCOMES[0]]);
+  assert.match(allCarried, /Everyone keeps their Navidrome password: they sign in to Octo with the same name and password they use now\./);
+  assert.doesNotMatch(allCarried, /mig-pw-list/);
+  assert.equal(M.renderPasswordOutcomesMarkup(undefined), '');
+});
+
+test('findPasswordGaps blocks a switch that would lock someone out and checks new password length', () => {
+  const M = loadMigration();
+  assert.deepEqual([...M.findPasswordGaps(PASSWORD_OUTCOMES, {}, true).missing], ['alex']);
+  assert.deepEqual([...M.findPasswordGaps(PASSWORD_OUTCOMES, {}, false).missing], []);
+  assert.deepEqual([...M.findPasswordGaps(PASSWORD_OUTCOMES, { alex: 'picked-for-alex' }, true).missing], []);
+  assert.deepEqual([...M.findPasswordGaps(PASSWORD_OUTCOMES, { alex: 'short' }, true).tooShort], ['alex']);
+  assert.deepEqual([...M.findPasswordGaps(undefined, {}, true).missing], []);
+});
+
+test('Navidrome review sets a password for each person who needs one before the switch runs', async () => {
+  const M = loadMigration();
+  const doc = makeFakeDoc();
+  for (const id of ['mig-review-passwords', 'mig-pw-set-1', 'mig-pw-keep-2']) {
+    doc.elements.set(id, makeFakeElement(id));
+  }
+  const runs = [];
+  const api = async (url, init) => {
+    const body = JSON.parse(init.body);
+    if (url === '/api/admin/migration/inspect') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          dbPath: '/navidrome/navidrome.db',
+          schemaVersion: 20261127164354,
+          supported: true,
+          counts: { users: 4, libraries: 1, userLibraryGrants: 4 },
+          customPasswordKeyRequired: true,
+          passwordKeyVerified: false,
+          usersNeedingPasswordReset: ['alex'],
+          passwordOutcomes: PASSWORD_OUTCOMES,
+          needsLastFmKeys: false,
+          warnings: [],
+          rollbackNotes: [],
+        }),
+      };
+    }
+    if (url === '/api/admin/migration/run') {
+      runs.push(body);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          dbPath: '/navidrome/navidrome.db',
+          preSnapshotTaken: true,
+          usersCreated: 3,
+          usersUpdated: 1,
+          usersNeedingPasswordReset: [],
+          passwordOutcomes: [
+            PASSWORD_OUTCOMES[0],
+            { ...PASSWORD_OUTCOMES[1], status: 'setHere', reason: undefined },
+            { ...PASSWORD_OUTCOMES[2], status: 'keepsOctoPassword', replacesOctoPassword: false },
+            PASSWORD_OUTCOMES[3],
+          ],
+          lastFmUsersToRelink: [],
+          switchedToOctoMode: true,
+          rollbackNotes: [],
+        }),
+      };
+    }
+    throw new Error(`unexpected url ${url}`);
+  };
+  const ctrl = M.mount({ document: doc, api, toast: () => {} });
+  doc.elements.get('mig-db-path').value = '/navidrome/navidrome.db';
+  await ctrl.runInspect();
+
+  const slot = doc.elements.get('mig-review-passwords');
+  assert.equal(slot.hidden, false);
+  assert.match(slot.innerHTML, /Set a password for alex/);
+
+  assert.equal(await ctrl.runImport(), null);
+  assert.equal(runs.length, 0, 'the switch never runs while alex would be locked out');
+  assert.match(doc.elements.get('mig-error').textContent, /Set a password for alex before switching/);
+  assert.match(doc.elements.get('mig-error').textContent, /turn off the switch below/);
+
+  doc.elements.get('mig-pw-set-1').value = 'short';
+  assert.equal(await ctrl.runImport(), null);
+  assert.equal(runs.length, 0);
+  assert.match(doc.elements.get('mig-error').textContent, /at least 8 characters\. Check the one for alex\./);
+
+  doc.elements.get('mig-pw-set-1').value = 'picked-for-alex';
+  doc.elements.get('mig-pw-keep-2').checked = true;
+  await ctrl.runInspect();
+  assert.equal(doc.elements.get('mig-pw-set-1').value, 'picked-for-alex', 'a re-check keeps what was typed');
+
+  const report = await ctrl.runImport();
+  assert.ok(report);
+  assert.equal(runs.length, 1);
+  assert.deepEqual({ ...runs[0].passwords }, { alex: 'picked-for-alex' });
+  assert.deepEqual([...runs[0].keepOctoPasswords], ['sam']);
+  assert.equal(runs[0].switchToOctoMode, true);
+  assert.match(doc.elements.get('mig-done-notes-list').innerHTML, /Tell alex the new password you set/);
+
+  doc.elements.get('mig-switch-mode').checked = false;
+  doc.elements.get('mig-pw-set-1').value = '';
+  doc.elements.get('mig-pw-keep-2').checked = false;
+  await ctrl.runInspect();
+  assert.ok(await ctrl.runImport(), 'an import without the switch may leave alex for later');
+  assert.equal(runs[1].switchToOctoMode, false);
+  assert.equal(runs[1].passwords, undefined);
+});

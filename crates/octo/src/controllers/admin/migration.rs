@@ -1,6 +1,8 @@
 //! Admin REST API for migrating an existing Navidrome installation into Octo's own server:
 //! - `POST /api/admin/migration/inspect`: read-only precheck returning counts, secret prompts, and rollback notes.
 //! - `POST /api/admin/migration/run`: atomic idempotent import into `accounts.db`, `library.db`, and `userdata.db`.
+//!   Takes optional `passwords` (`{ username: password }`) and `keepOctoPasswords` (usernames);
+//!   refuses to switch to Octo mode while anyone's password can't be carried or set.
 //!
 //! Protected by `admin_sign_in_gate` and `admin_guard` (deny-by-default).
 
@@ -21,10 +23,10 @@ use crate::app::AppState;
 use crate::http::routes::RouteSet;
 use crate::services::admin::{AdminCaller, AdminCallerKind};
 use crate::services::migration::{
-    ConnectionProbeRequest, MigrationError, MigrationOptions, SourceKind, SourcesCatalogResponse,
-    UniversalInspectRequest, UniversalRunRequest, detect_local_sources, get_unmatched_csv,
-    inspect_navidrome_db_with_music_folder, inspect_universal, probe_connection,
-    reconcile_pending_source_aliases, reconcile_unbound_tracks, run_navidrome_migration,
+    ConnectionProbeRequest, MigrationError, MigrationOptions, PasswordChoices, SourceKind,
+    SourcesCatalogResponse, UniversalInspectRequest, UniversalRunRequest, detect_local_sources,
+    get_unmatched_csv, inspect_navidrome_move, inspect_universal, probe_connection,
+    reconcile_pending_source_aliases, reconcile_unbound_tracks, run_navidrome_migration_with,
     run_universal_migration,
 };
 
@@ -109,18 +111,10 @@ async fn inspect_migration(
         }
     };
     let music_folder = state.music_folder.current();
-    let result = tokio::task::spawn_blocking(move || {
-        let folder = (!music_folder.as_os_str().is_empty()).then_some(music_folder.as_path());
-        inspect_navidrome_db_with_music_folder(&opts, folder)
-    })
-    .await;
-    match result {
-        Ok(Ok(preview)) => ok(&preview),
-        Ok(Err(err)) => migration_error(&err),
-        Err(e) => error_json(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("Inspection task failed: {e}"),
-        ),
+    let folder = (!music_folder.as_os_str().is_empty()).then_some(music_folder);
+    match inspect_navidrome_move(state.accounts.clone(), opts, folder).await {
+        Ok(preview) => ok(&preview),
+        Err(err) => migration_error(&err),
     }
 }
 
@@ -137,16 +131,19 @@ async fn run_migration(
         Err(resp) => return *resp,
     };
 
-    let opts: MigrationOptions = match serde_json::from_slice(&body) {
-        Ok(opts) => opts,
-        Err(_) => {
+    let (opts, choices) = match (
+        serde_json::from_slice::<MigrationOptions>(&body),
+        serde_json::from_slice::<PasswordChoices>(&body),
+    ) {
+        (Ok(opts), Ok(choices)) => (opts, choices),
+        _ => {
             return error_json(
                 StatusCode::BAD_REQUEST,
-                "Send JSON with a dbPath field pointing to navidrome.db.",
+                "Send JSON with a dbPath field pointing to navidrome.db (and, optionally, passwords as { username: password } and keepOctoPasswords as a list of usernames).",
             );
         }
     };
-    match run_navidrome_migration(&state, &opts).await {
+    match run_navidrome_migration_with(&state, &opts, &choices).await {
         Ok(report) => {
             info!(
                 "{} ran Navidrome migration from {} (users_created={}, annotations={}, playlists={}, switched_to_octo={})",

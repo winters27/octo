@@ -14,6 +14,10 @@ use tracing::{info, warn};
 use unicode_normalization::UnicodeNormalization;
 
 use super::binder::reconcile_pending_source_aliases;
+use super::passwords::{
+    PasswordAction, PasswordChoices, UserPasswordOutcome, check_set_here_passwords, not_carried,
+    plan_passwords, stand_in_password, switch_refusal,
+};
 use super::reader::{
     MigrationError, MigrationOptions, NavidromeSnapshot, NdRulesContext, convert_navidrome_smart_rules,
     nd_capped_line, nd_playlist_refs, read_navidrome_snapshot,
@@ -51,14 +55,14 @@ pub struct MigrationReport {
     pub player_caps_imported: usize,
     pub last_fm_sessions_imported: usize,
     pub listen_brainz_tokens_imported: usize,
+    /// People Octo couldn't give a known password to. Only a run that did not switch to Octo
+    /// mode can leave anyone here; a switching run refuses first.
     pub users_needing_password_reset: Vec<String>,
+    /// What the move did with each person's password, by name.
+    pub password_outcomes: Vec<UserPasswordOutcome>,
     pub last_fm_users_to_relink: Vec<String>,
     pub switched_to_octo_mode: bool,
     pub rollback_notes: Vec<String>,
-}
-
-fn generate_fallback_password() -> String {
-    format!("octo-reset-{}", uuid::Uuid::new_v4().simple())
 }
 
 fn strip_prefix_ascii_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
@@ -142,10 +146,23 @@ fn stage_navidrome_song_rel_path(
     raw_path.to_string()
 }
 
-/// Runs a complete, idempotent migration from `opts.db_path` into Octo's own stores.
+/// Runs a complete, idempotent migration from `opts.db_path` into Octo's own stores, with no
+/// passwords set during the move.
 pub async fn run_navidrome_migration(
     state: &AppState,
     opts: &MigrationOptions,
+) -> Result<MigrationReport, MigrationError> {
+    run_navidrome_migration_with(state, opts, &PasswordChoices::default()).await
+}
+
+/// Runs a complete, idempotent migration from `opts.db_path` into Octo's own stores. A password
+/// Navidrome's key unlocks is always carried; `choices` sets or keeps passwords per person. A
+/// run asked to switch to Octo mode refuses before writing anything while anyone would be left
+/// without a password they know.
+pub async fn run_navidrome_migration_with(
+    state: &AppState,
+    opts: &MigrationOptions,
+    choices: &PasswordChoices,
 ) -> Result<MigrationReport, MigrationError> {
     let db_path = opts.db_path.trim();
     if db_path.is_empty() {
@@ -173,6 +190,14 @@ pub async fn run_navidrome_migration(
         .open_store()
         .await
         .map_err(|e| MigrationError::Failed(format!("Could not open userdata.db: {e}")))?;
+
+    let planned_passwords =
+        plan_passwords(&state.accounts, &snap, opts.password_key.as_deref(), choices).await?;
+    check_set_here_passwords(&planned_passwords)?;
+    let users_needing_password_reset = not_carried(&planned_passwords);
+    if opts.switch_to_octo_mode && !users_needing_password_reset.is_empty() {
+        return Err(switch_refusal(&users_needing_password_reset));
+    }
 
     // Take an automatic safety snapshot before mutating Octo's stores.
     let pre_snapshot_taken = match state.backup.take_snapshot(SnapshotReason::PostMigration).await {
@@ -416,32 +441,14 @@ pub async fn run_navidrome_migration(
 
     let mut users_created = 0usize;
     let mut users_updated = 0usize;
-    let mut users_needing_password_reset = Vec::new();
-    for u in &snap.users {
+    let mut password_outcomes = Vec::with_capacity(planned_passwords.len());
+    for (u, planned) in snap.users.iter().zip(planned_passwords) {
         let grants = grants_by_user_id
             .get(&u.id)
             .cloned()
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| vec![1]);
-
-        let decrypted_valid = u
-            .decrypted_password
-            .as_deref()
-            .filter(|p| p.chars().count() >= 8)
-            .map(str::to_string);
-        let password_to_use = match &decrypted_valid {
-            Some(p) => p.clone(),
-            None => {
-                users_needing_password_reset.push(u.username.clone());
-                generate_fallback_password()
-            }
-        };
-
-        let supplied_custom_key = opts
-            .password_key
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty());
+        password_outcomes.push(planned.outcome);
 
         match state.accounts.get_user_by_username(&u.username).await {
             Ok(Some(existing)) => {
@@ -452,11 +459,6 @@ pub async fn run_navidrome_migration(
                         UpdateUserInput {
                             display_name: (!u.display_name.is_empty()).then(|| u.display_name.clone()),
                             email: (!u.email.is_empty()).then(|| u.email.clone()),
-                            password: if supplied_custom_key {
-                                decrypted_valid.clone()
-                            } else {
-                                None
-                            },
                             library_ids: Some(grants),
                             ..Default::default()
                         },
@@ -468,17 +470,35 @@ pub async fn run_navidrome_migration(
                             u.username
                         ))
                     })?;
+                if let PasswordAction::Set(password) = &planned.action {
+                    state
+                        .accounts
+                        .set_moved_password_by_id(&existing.id, password)
+                        .await
+                        .map_err(|e| {
+                            MigrationError::Failed(format!(
+                                "Could not set the password for '{}': {e}",
+                                u.username
+                            ))
+                        })?;
+                }
                 users_updated += 1;
             }
             Ok(None) => {
+                let password = match planned.action {
+                    PasswordAction::Set(password) => password,
+                    PasswordAction::AlreadySet | PasswordAction::Keep | PasswordAction::StandIn => {
+                        stand_in_password()
+                    }
+                };
                 state
                     .accounts
-                    .create_user(CreateUserInput {
+                    .create_moved_user(CreateUserInput {
                         username: u.username.clone(),
                         display_name: u.display_name.clone(),
                         email: u.email.clone(),
                         is_admin: u.is_admin,
-                        password: password_to_use,
+                        password,
                         roles: UserRoles::default(),
                         library_ids: grants,
                     })
@@ -858,6 +878,7 @@ pub async fn run_navidrome_migration(
         last_fm_sessions_imported,
         listen_brainz_tokens_imported,
         users_needing_password_reset,
+        password_outcomes,
         last_fm_users_to_relink,
         switched_to_octo_mode,
         rollback_notes: vec![

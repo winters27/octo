@@ -42,6 +42,25 @@ pub const MAX_PASSWORD_LEN: usize = 1024;
 /// once a timestamp has already been recorded.
 const TOUCH_INTERVAL_SECS: i64 = 60;
 
+/// Start of the stand-in passwords a move from Navidrome gives an account whose Navidrome
+/// password it could not read (only when the move does not switch to Octo mode). Nobody knows a
+/// stand-in, so a later move treats it as no password at all.
+pub const MOVE_STAND_IN_PREFIX: &str = "octo-reset-";
+
+/// Where an Octo account stands before a move from Navidrome sets its password.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MovedPasswordState {
+    /// No Octo account has this name yet.
+    NoAccount,
+    /// The account's password already equals the Navidrome password being carried.
+    Same,
+    /// The account has no password anyone knows: a stand-in from an earlier move, the raw
+    /// Navidrome ciphertext an older Octo copied in, or one `accounts.key` can no longer open.
+    NoKnownPassword,
+    /// The account has a different password someone set in Octo.
+    SetInOcto,
+}
+
 /// Request payload for creating a new Octo account.
 #[derive(Debug, Clone)]
 pub struct CreateUserInput {
@@ -232,8 +251,61 @@ impl AccountService {
     }
 
     pub async fn create_user(&self, input: CreateUserInput) -> Result<UserSummary, AccountError> {
-        let username = validate_username(&input.username)?;
+        validate_username(&input.username)?;
         validate_password(&input.password)?;
+        self.insert_user(input).await
+    }
+
+    /// Creates an account a move from Navidrome brings in, keeping the password the person chose
+    /// there even when it is shorter than [`MIN_PASSWORD_LEN`] (see [`validate_moved_password`]).
+    pub async fn create_moved_user(&self, input: CreateUserInput) -> Result<UserSummary, AccountError> {
+        validate_username(&input.username)?;
+        validate_moved_password(&input.password)?;
+        self.insert_user(input).await
+    }
+
+    /// Sets the password a move from Navidrome carries onto an existing account, bumping
+    /// `password_epoch` like any reset. Returns the account's username.
+    pub async fn set_moved_password_by_id(&self, id: &str, password: &str) -> Result<String, AccountError> {
+        validate_moved_password(password)?;
+        if !self.vault.create_key_if_missing()? {
+            return Err(AccountError::VaultUnavailable);
+        }
+        let sealed = self.vault.seal(password).ok_or(AccountError::VaultUnavailable)?;
+        let now_utc = format_utc(self.clock.now());
+        self.store.set_password_by_id(id, sealed, now_utc).await
+    }
+
+    /// How the account named `username` stands before a move from Navidrome sets its password:
+    /// `carried` is the Navidrome password the move can carry, `navidrome_stored` the raw
+    /// `user.password` value Navidrome keeps for it.
+    pub async fn moved_password_state(
+        &self,
+        username: &str,
+        carried: Option<&str>,
+        navidrome_stored: &str,
+    ) -> Result<MovedPasswordState, AccountError> {
+        if !self.store.exists_or_open() {
+            return Ok(MovedPasswordState::NoAccount);
+        }
+        let Some(rec) = self.store.get_by_username(username).await? else {
+            return Ok(MovedPasswordState::NoAccount);
+        };
+        let Some(current) = self.vault.open_sealed(&rec.sealed_password) else {
+            return Ok(MovedPasswordState::NoKnownPassword);
+        };
+        let stored = navidrome_stored.trim();
+        if current.starts_with(MOVE_STAND_IN_PREFIX) || (!stored.is_empty() && current == stored) {
+            return Ok(MovedPasswordState::NoKnownPassword);
+        }
+        if carried.is_some_and(|c| constant_time_eq(c.as_bytes(), current.as_bytes())) {
+            return Ok(MovedPasswordState::Same);
+        }
+        Ok(MovedPasswordState::SetInOcto)
+    }
+
+    async fn insert_user(&self, input: CreateUserInput) -> Result<UserSummary, AccountError> {
+        let username = validate_username(&input.username)?;
         if !self.vault.create_key_if_missing()? {
             return Err(AccountError::VaultUnavailable);
         }
@@ -709,6 +781,21 @@ pub fn validate_password(password: &str) -> Result<(), AccountError> {
         return Err(AccountError::InvalidPassword(format!(
             "Password must be at least {MIN_PASSWORD_LEN} characters."
         )));
+    }
+    if password.len() > MAX_PASSWORD_LEN {
+        return Err(AccountError::InvalidPassword("Password is too long.".to_string()));
+    }
+    Ok(())
+}
+
+/// Validates a password a move from Navidrome carries in: the person chose it in Navidrome, so
+/// only emptiness and [`MAX_PASSWORD_LEN`] are checked, never [`MIN_PASSWORD_LEN`]. Used only by
+/// [`AccountService::create_moved_user`] and [`AccountService::set_moved_password_by_id`].
+pub fn validate_moved_password(password: &str) -> Result<(), AccountError> {
+    if password.is_empty() {
+        return Err(AccountError::InvalidPassword(
+            "Password cannot be empty.".to_string(),
+        ));
     }
     if password.len() > MAX_PASSWORD_LEN {
         return Err(AccountError::InvalidPassword("Password is too long.".to_string()));

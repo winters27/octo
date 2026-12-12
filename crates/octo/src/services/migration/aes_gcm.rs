@@ -1,16 +1,23 @@
 //! Pure-Rust AES-256-GCM (FIPS 197 + NIST SP 800-38D) for decrypting Navidrome's
-//! `user.password` column (`enc:<base64(nonce12 || ciphertext || tag16)>`) without adding
-//! any external Cargo crate.
+//! `user.password` column without adding any external Cargo crate.
 //!
-//! Navidrome derives its 32-byte key as `SHA-256(key_string)` where the default key string is
-//! `"just for fun"` unless overridden by `ND_PASSWORDENCRYPTIONKEY`.
+//! Matches Navidrome's `utils.Encrypt` / `utils.Decrypt` and `persistence/user_repository.go`
+//! exactly: the column holds `base64.StdEncoding(nonce12 || ciphertext || tag16)` with no prefix
+//! and no additional data, and the 32-byte key is `SHA-256(key_string)`. The key string is
+//! `consts.DefaultEncryptionKey` (`"just for obfuscation"`) unless `PasswordEncryptionKey`
+//! (`ND_PASSWORDENCRYPTIONKEY`) is set, in which case Navidrome re-encrypts every password with
+//! it once and records `hex(SHA-256(SHA-256(key_string)))` in the `property` table under
+//! `PasswordsEncryptedKey`.
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use sha2::{Digest, Sha256};
 
-/// Navidrome's built-in default `PasswordEncryptionKey`.
-pub const DEFAULT_NAVIDROME_KEY: &str = "just for fun";
+/// Navidrome's built-in default `PasswordEncryptionKey` (`consts.DefaultEncryptionKey`).
+pub const DEFAULT_NAVIDROME_KEY: &str = "just for obfuscation";
+
+/// The `property` row where Navidrome records which custom key its passwords are encrypted with.
+pub const NAVIDROME_KEY_SUM_PROPERTY: &str = "PasswordsEncryptedKey";
 
 /// AES forward S-box (FIPS 197 Figure 7).
 const SBOX: [u8; 256] = [
@@ -244,25 +251,31 @@ pub fn navidrome_key_bytes(key_str: &str) -> [u8; 32] {
     key
 }
 
-/// Encrypts a password in Navidrome's `enc:<base64(nonce12 || ct || tag16)>` format (for tests).
+/// The value Navidrome stores under [`NAVIDROME_KEY_SUM_PROPERTY`] for `key_str`:
+/// `hex(SHA-256(SHA-256(key_str)))`.
+pub fn navidrome_key_sum(key_str: &str) -> String {
+    hex::encode(Sha256::digest(navidrome_key_bytes(key_str)))
+}
+
+/// Encrypts a password exactly as Navidrome's `utils.Encrypt` stores it in `user.password`:
+/// `base64(nonce12 || ct || tag16)`, used to build test fixtures.
 pub fn encode_navidrome_password(password: &str, key_str: &str, nonce: &[u8; 12]) -> String {
     let key = navidrome_key_bytes(key_str);
     let ct_tag = encrypt_aes256_gcm(&key, nonce, &[], password.as_bytes());
     let mut combined = Vec::with_capacity(12 + ct_tag.len());
     combined.extend_from_slice(nonce);
     combined.extend_from_slice(&ct_tag);
-    format!("enc:{}", STANDARD.encode(combined))
+    STANDARD.encode(combined)
 }
 
-/// Decrypts a Navidrome `user.password` value (`enc:<base64>` or legacy plaintext).
+/// Decrypts a Navidrome `user.password` value with `key_str`. Returns `None` when the value is
+/// empty, is not Navidrome's ciphertext, or was encrypted with another key: a stored value is
+/// never handed back as if it were the password.
 pub fn decrypt_navidrome_password(raw: &str, key_str: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    let encoded = raw.trim();
+    if encoded.is_empty() {
         return None;
     }
-    let Some(encoded) = trimmed.strip_prefix("enc:") else {
-        return Some(trimmed.to_string());
-    };
     let combined = STANDARD
         .decode(encoded)
         .or_else(|_| STANDARD_NO_PAD.decode(encoded))
@@ -277,7 +290,7 @@ pub fn decrypt_navidrome_password(raw: &str, key_str: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// NIST SP 800-38D Test Case 14 (AES-256-GCM, 96-bit IV, 128-bit plaintext, empty AAD).
@@ -294,18 +307,110 @@ mod tests {
     }
 
     #[test]
-    fn navidrome_enc_password_round_trips_and_rejects_wrong_key() {
+    fn navidrome_password_round_trips_and_rejects_wrong_key() {
         let nonce = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
         let enc = encode_navidrome_password("MySecretPass!", "custom-key-2026", &nonce);
-        assert!(enc.starts_with("enc:"));
+        assert!(!enc.starts_with("enc:"));
         assert_eq!(
             decrypt_navidrome_password(&enc, "custom-key-2026").as_deref(),
             Some("MySecretPass!")
         );
         assert!(decrypt_navidrome_password(&enc, DEFAULT_NAVIDROME_KEY).is_none());
-        assert_eq!(
-            decrypt_navidrome_password("legacy-plain", DEFAULT_NAVIDROME_KEY).as_deref(),
-            Some("legacy-plain")
-        );
+    }
+
+    #[test]
+    fn stored_values_that_are_not_navidrome_ciphertext_are_never_returned_as_passwords() {
+        for raw in [
+            "",
+            "   ",
+            "legacy-plain",
+            "enc:abcd",
+            "c2hvcnQ=",
+            "not base64 at all!",
+        ] {
+            assert_eq!(
+                decrypt_navidrome_password(raw, DEFAULT_NAVIDROME_KEY),
+                None,
+                "{raw:?}"
+            );
+        }
+    }
+
+    /// Navidrome 0.65.0 (`deluan/navidrome:latest`, revision b2debbb3, image
+    /// sha256:9e53a54a), run with default settings on 2026-12-11; users made through its own
+    /// `/auth/createAdmin` and `/api/user`; values read from `navidrome.db` `user.password`.
+    pub(crate) const GOLDEN_DEFAULT_KEY: [(&str, &str, &str); 3] = [
+        (
+            "golden",
+            "golden-pass-1234",
+            "2dFeZ/MjZ6Vk50LXhrTpyO4Qp62czKFu/3hqRo/iBW5ZOWjLLwb3QbbMS8Q=",
+        ),
+        (
+            "shorty",
+            "abc123",
+            "rh/I4O03dml//S4SGGvk9nTFQIg2oQF3f18kygfscr6pYA==",
+        ),
+        (
+            "unicode",
+            "p\u{e4}ssw\u{f6}rd-\u{fc} 1",
+            "e0uSowrX+zAW0qU1SSBfIDgSTsrab3rEZCLOrN/v0INDrM3fm58/K7nteg==",
+        ),
+    ];
+
+    /// The same Navidrome 0.65.0 run with `ND_PASSWORDENCRYPTIONKEY=golden-custom-key-2026`.
+    pub(crate) const GOLDEN_CUSTOM_KEY: &str = "golden-custom-key-2026";
+    pub(crate) const GOLDEN_CUSTOM: [(&str, &str, &str); 3] = [
+        (
+            "golden",
+            "golden-pass-1234",
+            "9VMml6B2jWlNaCzt7IIZLk8EzAX3QksrWSOuRb2t7b0PtQ+kU5wnAt0xrMI=",
+        ),
+        (
+            "shorty",
+            "abc123",
+            "TNwlVDlC156QbPscP2t6bVGdwK4c+rHHsBlkQdys+Rj5FQ==",
+        ),
+        (
+            "unicode",
+            "p\u{e4}ssw\u{f6}rd-\u{fc} 1",
+            "rvOF52oVIPFKioFXLriOeN+A3zJixvyiv07hm5MIe/ZlzQ6GG4MLF2Z+qg==",
+        ),
+    ];
+    /// `property.PasswordsEncryptedKey` from that custom-key run.
+    pub(crate) const GOLDEN_CUSTOM_KEY_SUM: &str =
+        "4efc334345564b534cffaf3d1b9f77ec1af753ff0f5c530d927e0a3ced78584b";
+
+    #[test]
+    fn golden_default_key_ciphertexts_from_a_real_navidrome_decrypt_to_their_passwords() {
+        for (user, password, stored) in GOLDEN_DEFAULT_KEY {
+            assert_eq!(
+                decrypt_navidrome_password(stored, DEFAULT_NAVIDROME_KEY).as_deref(),
+                Some(password),
+                "{user}"
+            );
+            assert_eq!(
+                decrypt_navidrome_password(stored, GOLDEN_CUSTOM_KEY),
+                None,
+                "{user}"
+            );
+        }
+    }
+
+    #[test]
+    fn golden_custom_key_ciphertexts_decrypt_only_with_that_key_and_match_its_key_sum() {
+        for (user, password, stored) in GOLDEN_CUSTOM {
+            assert_eq!(
+                decrypt_navidrome_password(stored, GOLDEN_CUSTOM_KEY).as_deref(),
+                Some(password),
+                "{user}"
+            );
+            assert_eq!(
+                decrypt_navidrome_password(stored, DEFAULT_NAVIDROME_KEY),
+                None,
+                "{user}"
+            );
+        }
+        assert_eq!(navidrome_key_sum(GOLDEN_CUSTOM_KEY), GOLDEN_CUSTOM_KEY_SUM);
+        assert_ne!(navidrome_key_sum(DEFAULT_NAVIDROME_KEY), GOLDEN_CUSTOM_KEY_SUM);
     }
 }
